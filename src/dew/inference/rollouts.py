@@ -396,12 +396,13 @@ class NativeRolloutServer:
         """Serve `server`, its weights at `version`, refused where its draws would end on a criterion no
         draw's policy names or would draw a model that reads the run's progress at the run's end."""
         ending, sampling = server.stopping.ending, server.sampling
-        named = [criterion for criterion in ending if isinstance(criterion, EndOfSequence)
-                 and set(np.asarray(criterion.eos).reshape(-1).tolist()) == set(sampling.stops)]
+        eos = [criterion for criterion in ending if isinstance(criterion, EndOfSequence)]
         strings = [criterion for criterion in ending if isinstance(criterion, StopStrings)]
-        # The policy's EOS criterion and the one its stop strings compile to, and nothing beside them.
-        if (len(named), len(strings)) != (len(sampling.criteria()), int(bool(sampling.stop))) or (
-                len(ending) != len(named) + len(strings)):
+        ids = {token for criterion in eos for token in np.asarray(criterion.eos).reshape(-1).tolist()}
+        # The policy's EOS ids, in however many criteria, and the criterion its stop strings compile to, and
+        # nothing beside them.
+        if ids != set(sampling.stops) or len(strings) != int(bool(sampling.stop)) or (
+                len(ending) != len(eos) + len(strings)):
             raise ValueError("a rollout's draws end on its policy's EOS ids or stop strings, or are cut "
                              "short; this server's task also ends rows on criteria of its own, which no "
                              "draw's policy names")

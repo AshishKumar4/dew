@@ -733,6 +733,22 @@ def digest_table(token: str, until: float | None = None) -> Callable[[], None]:
     return kept
 
 
+def installed(python: str) -> dict[str, list[str]]:
+    """Each top-level module the tests' environment of `python` installs, with the distributions that own it,
+    as its own interpreter reads its metadata (importlib.metadata's `packages_distributions`): the supervisor
+    runs under another Python, whose packages are not the tests' (followed.py's `distributions`). Read once a
+    process for each environment, which every file of a packed task records under (`_installed`)."""
+    return _installed(Path(f".venv-{python}").resolve())
+
+
+@functools.cache
+def _installed(venv: Path) -> dict[str, list[str]]:
+    read = subprocess.run([str(venv / "bin" / "python"), "-c", "import importlib.metadata, json; "
+                           "print(json.dumps(importlib.metadata.packages_distributions()))"],
+                          check=True, capture_output=True, text=True)
+    return json.loads(read.stdout)
+
+
 def record(python: str, rows: list[dict], log: Path, common: str, network: bool = False,
            opened: set[str] | None = None, unkeyed: Container[str] = (),
            changed: Collection[str] = (), began_in: Mapping[str, str | None] | None = None,
@@ -776,7 +792,7 @@ def _record(python: str, rows: list[dict], log: Path, common: str, network: bool
     unnamed = baselines(python, rows, held)
     unrevoked: list[str] = []
     # Each file's record in the process's log (followed.py's `recorded`): none for a file it never reached.
-    executed = followed.recorded(log, invocation.MIRRORED)
+    executed = followed.recorded(log, installed(python), invocation.MIRRORED)
     if opened is not None:
         recorded = {read for ran in executed.values() for read in ran["depends"] or ()}
         opened = opened | native_inputs(opened, recorded)

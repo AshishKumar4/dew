@@ -614,11 +614,11 @@ def test_a_turned_documents_discarded_memory_keeps_every_gradient_finite():
     assert_finite_where_float64_is(operands, seeded)
 
 
-ENTRY_CASES = ["a tie", "a band below", "three levels beside the largest", "the levels' own ties"]
-"""Entry writes whose terms cancel across exponent bands beside a surviving last one: a tie, a band below,
-three levels beside the largest of drawn factors, and those levels as `contract_support.CANCELLING_LEVELS`
-gives them, each key and value scaled by a drawn power of two, so its products keep their exact ties (row
-8840)."""
+ENTRY_CASES = ["three levels beside the largest", "the levels' own ties"]
+"""Entry writes whose terms cancel across exponent bands beside a surviving last one: three levels beside
+the largest of drawn factors, and those levels as `contract_support.CANCELLING_LEVELS` gives them, each key
+and value scaled by a drawn power of two, so its products keep their exact ties (row 8840). A tie and a band
+below two that cancel are the aligned sum's own cases (tests/test_aligned_sum.py)."""
 
 
 @pytest.mark.parametrize("case", ENTRY_CASES)
@@ -626,9 +626,8 @@ gives them, each key and value scaled by a drawn power of two, so its products k
 def test_an_entry_write_of_cancelling_terms_is_its_exact_sum(values_first, case):
     """A document's entry write (`chunked_launch.entry_write`) of cancelling terms across exponent bands
     beside a surviving last term: its write, its tangent along the weight and the weight's gradient on par
-    from float64 with the surviving last term alone (check 1, row 8715), in both layouts, where each band
-    rounded its own sum, its bands' totals aligned at once dropped 2^-100, and three levels cancelling
-    beside the largest summed to inf (row 8757)."""
+    from float64 with the surviving last term alone (check 1, row 8715), in both layouts, where three levels
+    cancelling beside the largest summed to inf (row 8757)."""
     from dew.nn.kernels.chunked_launch import entry_write
 
     def draw(seed):
@@ -639,7 +638,7 @@ def test_an_entry_write_of_cancelling_terms_is_its_exact_sum(values_first, case)
             keys, values = (np.asarray(part) for part in zip(*CANCELLING_LEVELS, strict=True))
             key = (keys[:, None] * 2.0 ** -rng.integers(0, 4, (rows, 1, 4))).astype(np.float32)
             terms = (values[:, None] * 2.0 ** -rng.integers(1, 4, (rows, 1, 4))).astype(np.float32)
-        elif case == "three levels beside the largest":
+        else:
             k0 = (2.0 ** 26 * rng.uniform(0.5, 0.9, (rows, 1, 4))).astype(np.float32)
             k1 = (2.0 * rng.uniform(0.5, 0.9, (rows, 1, 4))).astype(np.float32)
             k2 = rng.uniform(0.5, 0.9, (rows, 1, 4)).astype(np.float32)
@@ -650,22 +649,10 @@ def test_an_entry_write_of_cancelling_terms_is_its_exact_sum(values_first, case)
             v2 = (2.0 ** 103 * rng.uniform(0.5, 0.9, (rows, 1, 4))).astype(np.float32)
             last = (0.5 * np.finfo(np.float32).max * rng.uniform(0.5, 0.9, (rows, 1, 4))).astype(np.float32)
             terms = np.concatenate([v0, v1, -v2, -v1, v2, -v0, last], axis=1)
-        else:
-            scale = 2.0 if case == "a tie" else 2.0 ** -100
-            k0 = rng.uniform(0.5, 1.5, (rows, 1, 4)).astype(np.float32)
-            k1 = rng.uniform(0.5, 1.5, (rows, 1, 4)).astype(np.float32)
-            k2 = rng.uniform(0.5, 1.5, (rows, 1, 4)).astype(np.float32)
-            key = np.concatenate([k0, k0, k1, k1, k1, k2], axis=1)
-            u0 = (2.0 ** 127 * rng.uniform(0.5, 0.9, (rows, 1, 4))).astype(np.float32)
-            u1 = (2.0 ** 25 * rng.uniform(0.5, 0.9, (rows, 1, 4))).astype(np.float32)
-            last = (scale * rng.uniform(0.5, 1.5, (rows, 1, 4))
-                    * rng.choice([-1.0, 1.0], (rows, 1, 4))).astype(np.float32)
-            terms = np.concatenate([u0, -u0, u1, -0.5 * u1, -0.5 * u1, last], axis=1)
         value = np.swapaxes(terms, -1, -2) if values_first else terms
         weight = rng.uniform(0.5, 1.0, (rows, 1, 1)).astype(np.float32)
         dweight = rng.uniform(0.5, 1.0, (rows, 1, 1)).astype(np.float32)
-        cotangent = (rng.uniform(-0.05, 0.05, (rows, 4, 4)) if case in ENTRY_CASES[2:]
-                     else rng.standard_normal((rows, 4, 4))).astype(np.float32)
+        cotangent = rng.uniform(-0.05, 0.05, (rows, 4, 4)).astype(np.float32)
         return (jnp.asarray(key), jnp.asarray(value), jnp.asarray(weight), jnp.asarray(dweight),
                 jnp.asarray(cotangent))
 
@@ -1109,6 +1096,26 @@ def test_a_packed_call_of_whole_chunks_runs_on_its_rows_own_chunks_interpreted(h
     assert_as_exact(aligned, restarted(documents_alone(hooks, 'mosaic_gpu', ALIGNED_DOCUMENTS)), drawn,
                     f'{hooks} over whole-chunk packed rows, against each document alone', seeds=seeds,
                     truth_fn=truth)
+
+
+def test_a_read_before_its_update_takes_the_template_unnamed_where_its_plan_does():
+    """RWKV6's forward, reading the memory entering its token (`Hooks.reads` 'before'), no kernel named,
+    traced for an H100: the template's after-update walk over the laid identity updates
+    (`recurrence_chunk._read_entering`), as a named call's; for a v5e, where no GPU's template takes the
+    automatic route, the portable math's read before the update, no template call traced."""
+    from dew.nn.kernels.templates.recurrence import chunk_forward
+
+    hooks = recurrence.Hooks(decay='vector', delta=False, reads='before', own_weight=True)
+    (operands,) = draw(hooks, packed=False, seed=0)
+    forward = jax.jit(functools.partial(chunk, hooks, chunk_size=CHUNK, dtype=jnp.bfloat16))
+
+    def traced(target: str):
+        with generation.assumed(target), chunk_forward.observed() as calls:
+            forward.trace(_bf16(operands))
+        return calls
+
+    assert traced("sm90")
+    assert not traced("v5e")
 
 
 RATED = recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True)

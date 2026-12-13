@@ -94,11 +94,12 @@ suite on both Pythons."""
 
 
 PLACED_FILES = ("README.md", "CONTRIBUTING.md", "AGENTS.md", "LICENSE", "CHANGELOG.md", "MANIFEST.in",
-                ".gitattributes")
+                ".gitattributes", "constraints.txt")
 """The checkout's own files at its root that tests read as a page is read, and the changelog, which no test
 reads (test_changelog_merge writes its own) and most heads add an entry to: placed by none, it turned the
 cache off for every train holding such a head, which then ran its whole suite on every round (train 149: 30
-task-hours, twice)."""
+task-hours, twice); and constraints.txt, which a run reads only where a test opens it, its effect the locks
+it resolves into, which are keyed (2026-12-13)."""
 
 
 def policy(base: str) -> str:
@@ -123,21 +124,22 @@ def policy(base: str) -> str:
     whole = {*ci.SHARED, *ci.environment_files(), ".armada.json", ".python-version"}
     # A lock the environment is not built from is a GPU lane's alone (`lane_inputs`): it reruns no CPU file.
     changed = [name for name in changed if not name.startswith("locks/") or name in whole]
-    # shared_parts hashes both harness and environment Python files as executable code.
-    changed = [name for name in changed
-               if not (name in whole and name.endswith(".py") and ci.same_code(base, name))]
+    # A shared file whose part every key holds is as it was (`same_shared`: a Python module's code, a lock's
+    # shared pins, pyproject.toml's run fields) changes no key of every row: a bump of one package runs its
+    # importers alone (2026-12-13).
+    changed = [name for name in changed if not (name in whole and ci.same_shared(base, name))]
     if any(not (name.startswith(ci.PLACED) or name in ci.PLACED_FILES)
            for name in changed if name not in whole):
         return "off"
     return "cold" if any(name in whole for name in changed) else "on"
 
 
-def same_code(base: str, name: str) -> bool:
-    """Whether Python file `name` is the same code at commit `base` as in this checkout (`code_of`): a file
-    added or removed since is not."""
+def same_shared(base: str, name: str) -> bool:
+    """Whether file `name` holds at commit `base` what every key holds of it in this checkout (digests.py's
+    `shared_part`): a file added or removed since does not."""
     before = ci.at_commit(base, name)
     return (before is not None and Path(name).is_file()
-            and ci.digests.code_digest(before, name) == ci.code_of(name))
+            and ci.digests.shared_part(name, before) == ci.digests.shared_part(name, Path(name).read_bytes()))
 
 
 def at_commit(commit: str, name: str) -> bytes | None:

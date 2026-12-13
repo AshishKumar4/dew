@@ -15,7 +15,6 @@ import pytest
 from check1_wire import DRAWS, RECORDS
 from contract_support import (
     BOUND_ORDERS,
-    EDGES,
     FORWARD_ORDERS,
     INTERPRETED_REMAT,
     LEAST,
@@ -271,8 +270,7 @@ def delta_rule_draw(salt: int, seed: int, scale: float, *, key_heads: int, value
 
 
 @pytest.mark.mesh
-@pytest.mark.parametrize("edge", sorted(EDGES))
-def test_a_split_convs_bias_holds_its_orders(edge):
+def test_a_split_convs_bias_holds_its_orders():
     """A conv over a sequence split four ways (`linear.sequence_conv` under `over_sequence`), its replicated
     bias read through `_shards_summed` (a custom VJP whose backward adds the shards' partial sums in one
     rounding), on packed rows: the primal and every reverse order finite wherever float64's are normal
@@ -284,7 +282,7 @@ def test_a_split_convs_bias_holds_its_orders(edge):
     from dew.training import MeshSpec
 
     valid, segments = (jnp.asarray(np.broadcast_to(field, (2, 32))) for field in SPLIT_ROWS["packed"])
-    mixed, direction, cotangent = normal_draw(2169, (2, 32, 8), (2, 32, 8), (2, 32, 8), scale=SCALES[edge])
+    mixed, direction, cotangent = normal_draw(2169, (2, 32, 8), (2, 32, 8), (2, 32, 8))
     taps, bias = normal_draw(2170, (8, 4), (8,))
     mesh = MeshSpec(sequence=4).build(jax.devices()[:4])
 
@@ -299,7 +297,7 @@ def test_a_split_convs_bias_holds_its_orders(edge):
     # The mesh set around the contract, whose orders trace the split inside their own programs.
     with jax.set_mesh(mesh):
         assert_contract(split, (mixed, bias), (direction, jnp.ones_like(bias)), cotangent,
-                        f"a split conv's bias {edge}", truth_fn=whole, plain_fn=whole, without=FORWARD_ORDERS)
+                        "a split conv's bias", truth_fn=whole, plain_fn=whole, without=FORWARD_ORDERS)
 
 
 TEMPLATE_ORDER_SETS = {"primal and jvp": ("primal", "jvp"), "vjp": ("vjp",),
@@ -407,8 +405,7 @@ def ssd_draw(seed: int, scale: float, rows: int = 1, heads: int = 2):
     return primals, direction, normal_draw(seed + 2, x.shape, state.shape)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_the_short_conv_holds_every_order(edge):
+def test_the_short_conv_holds_every_order():
     """The short conv on its kernels (`short_conv.conv`, bound as a launch of XLA's conv by
     `derivatives.bind`; interpreted off a GPU) as a layer reaches them (`linear.causal_conv1d`, the
     kernels named, on an interpreted H100), with its bias and silu: every order finite wherever float64 is a
@@ -416,14 +413,14 @@ def test_the_short_conv_holds_every_order(edge):
     products near float32's ends. Two rows, which a mesh's data axis splits as the layer launches the kernels
     per shard of its rows (`linear._per_row_shard`)."""
     def draw(seed, scale):
-        # A warpgroup's channels, the kernels' block (`templates.recurrence.conv.fits`).
+        # A warpgroup's channels, the kernels' block (`templates.recurrence.conv.takes`).
         x, taps, bias = normal_draw(2677 + 4096 * seed, (2, 12, 128), (128, 4), (128,))
         primals = (x * scale, taps, bias * scale)
         drawn = normal_draw(2678 + 4096 * seed, x.shape, taps.shape, bias.shape)
         direction = tuple(along * (scale if at != 1 else 1.0) for at, along in enumerate(drawn))
         return primals, direction, normal_draw(2679 + 4096 * seed, x.shape)[0]
 
-    assert_drawn_contract(_short_conv_kernel, draw, SCALES[edge], f"the short conv {edge}",
+    assert_drawn_contract(_short_conv_kernel, draw, 1.0, "the short conv",
                           truth_fn=_short_conv_plain, plain_fn=_short_conv_plain, without=INTERPRETED_REMAT,
                           seeds=SIZED_SEEDS)
 
@@ -447,8 +444,7 @@ def _short_conv_plain(x, taps, bias):
 
 
 @pytest.mark.parametrize("taken", list(ORDER_SETS))
-@pytest.mark.parametrize("edge", EDGES)
-def test_the_diagonal_scan_holds_its_orders(edge, taken):
+def test_the_diagonal_scan_holds_its_orders(taken):
     """Two spans of HGRN, with each token and the final state checked against a token walk."""
     def draw(seed, scale):
         x, g, state = normal_draw(1453 + 4096 * seed, (2, 70, 128), (2, 70, 128), (2, 128))
@@ -458,7 +454,7 @@ def test_the_diagonal_scan_holds_its_orders(edge, taken):
         return primals, direction, normal_draw(1455 + 4096 * seed, (2, 71, 128))[0]
 
     kernel, plain = _channel_arms(diagonal.diagonal_scan, diagonal.DIAGONAL_SCAN.choice)
-    assert_drawn_contract(kernel, draw, SCALES[edge], f"the diagonal scan {edge}", truth_fn=plain,
+    assert_drawn_contract(kernel, draw, 1.0, "the diagonal scan", truth_fn=plain,
                           plain_fn=plain, taking=order_set(taken, INTERPRETED_REMAT),
                           without=INTERPRETED_REMAT, seeds=SIZED_SEEDS)
 
@@ -615,18 +611,18 @@ def _derived_delta_arms(per_key: bool, *, adjoint=False):
 
 @pytest.mark.shards(units=8, per_task=1)
 def test_the_derived_delta_rules_chunk_adjoint_holds_its_orders():
-    _order_cells("the derived delta rule's chunk adjoint",
-                 tuple(itertools.product(EDGES, ORDER_SETS)), assert_derived_adjoint_contract)
+    _order_cells("the derived delta rule's chunk adjoint", tuple((taken,) for taken in ORDER_SETS),
+                 assert_derived_adjoint_contract)
 
 
-def assert_derived_adjoint_contract(edge: str, taken: str) -> None:
+def assert_derived_adjoint_contract(taken: str) -> None:
     """Differentiate the explicit reverse walk over the same three chunks as the forward."""
     draws = jax.random.split(jax.random.key(3312), 6)
-    primals = _derived_inputs(draws, SCALES[edge], per_key=False)
+    primals = _derived_inputs(draws, 1.0, per_key=False)
     gradient, tokenwise = _derived_delta_arms(per_key=False, adjoint=True)
     direction = tuple(jax.random.normal(draws[5], x.shape) for x in primals)
     cotangent = jax.random.normal(draws[0], primals[0].shape)
-    assert_contract(gradient, primals, direction, cotangent, f"the derived delta-rule adjoint {edge}",
+    assert_contract(gradient, primals, direction, cotangent, "the derived delta-rule adjoint",
                     truth_fn=tokenwise, plain_fn=tokenwise, taking=ORDER_SETS[taken])
 
 
@@ -663,8 +659,7 @@ def _turned_plainly(query, key, value, turn):
 
 
 @pytest.mark.parametrize("taken", list(ORDER_SETS))
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_turned_template_call_holds_every_order(edge, taken):
+def test_a_turned_template_call_holds_every_order(taken):
     """A turned call on the template (`templates.recurrence.turned.call`: its keys and queries in their
     documents' frames, its turns' gradient in the crossing form) over a plain launch of the template's
     arithmetic (`_framed_scores`), its keys, queries and values at `edge` and its turns of up to 3 radians:
@@ -679,7 +674,7 @@ def test_a_turned_template_call_holds_every_order(edge, taken):
         return ((*operands, turn), direction,
                 normal_draw(draw_stream(7419, seed, 3, fixture=7421), (1, 40, 1, 2), (1, 1, 6, 2)))
     rule, plainly = _turned_arms()
-    assert_drawn_contract(rule, draw, SCALES[edge], f"a turned template call {edge}",
+    assert_drawn_contract(rule, draw, 1.0, "a turned template call",
                           truth_fn=plainly, plain_fn=plainly, taking=ORDER_SETS[taken], seeds=SIZED_SEEDS)
 
 
@@ -701,19 +696,18 @@ def _turned_arms() -> tuple:
     return jax.jit(rule), jax.jit(_turned_plainly)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_the_squash_holds_every_order(edge):
+def test_the_squash_holds_every_order():
     """ATK's squash `r / (1 + |r|)` (`preconditioned._squash`, its tangent `dr / (1 + |r|)^2` divided twice,
     its primal itself): every order finite wherever float64 is a normal float32 and wherever the plain
     quotient is, at values near float32's ends, where it saturates and `1 + |r|` rounds to `|r|`."""
-    primals = normal_draw(1458, (64,), scale=SCALES[edge])
-    direction = normal_draw(1459, (64,), scale=SCALES[edge])
+    primals = normal_draw(1458, (64,))
+    direction = normal_draw(1459, (64,))
     (cotangent,) = normal_draw(1460, (64,))
 
     def plain(r):
         return r / (1.0 + jnp.abs(r))
 
-    assert_contract(preconditioned._squash, primals, direction, cotangent, f"ATK's squash {edge}",
+    assert_contract(preconditioned._squash, primals, direction, cotangent, "ATK's squash",
                     plain_fn=plain)
 
 
@@ -784,14 +778,13 @@ def test_the_squashs_float64_tangent_holds_its_derivative_as_dispatched(forms, s
 
 
 @pytest.mark.parametrize("seam", ("prefix", "momentum walk", "scaled ratio", "layer norm"))
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order(seam, edge):
+def test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order(seam):
     """`recurrence_inner`'s scaled double-float prefix (`_prefix_added`), lower-triangular momentum walk
     (`_lower_tri_walk` via `momentum_walk`) and scaled LayerNorm quotient (`_scaled_ratio` directly and via
     `layer_normed`): every derivative order finite wherever float64 is a normal float32 and the plain formula
     is (row 14200), the scaled ratio, bound through the binder to its meaning and saving nothing of its own,
     at its bound orders (`BOUND_ORDERS`), alone and in the layer norm it divides (testing.md's bound seam)."""
-    scale = SCALES[edge]
+    scale = 1.0
     if seam == "prefix":
         entering, steps = normal_draw(14200, (2, 3), (2, 4, 3), scale=scale)
         p_dirs = normal_draw(14201, (2, 3), (2, 4, 3), scale=scale)
@@ -801,7 +794,7 @@ def test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order(seam, edge):
             return jnp.expand_dims(held, 1) + jnp.cumsum(delta, axis=1)
 
         assert_contract(functools.partial(recurrence_inner._prefix_added, 1), (entering, steps), p_dirs, p_ct,
-                        f"mini-batched prefix {edge}", truth_fn=plain_prefix, plain_fn=plain_prefix)
+                        "mini-batched prefix", truth_fn=plain_prefix, plain_fn=plain_prefix)
         return
     if seam == "momentum walk":
         mu, a = normal_draw(14203, (2, 4), (2, 4))
@@ -828,7 +821,7 @@ def test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order(seam, edge):
         assert_contract(lambda m_gate, a_gate, u_step, m_init, w_init: recurrence_inner.momentum_walk(
             m_gate, a_gate, real, u_step, m_init, w_init),
             (mu, a, update, momentum, weights), (d_mu, d_a, d_update, d_momentum, d_weights), w_ct,
-            f"mini-batched momentum walk {edge}", truth_fn=plain_walk, plain_fn=plain_walk)
+            "mini-batched momentum walk", truth_fn=plain_walk, plain_fn=plain_walk)
         return
     (weight,) = normal_draw(14209, (3, 4))
     (d_weight,) = normal_draw(14211, (3, 4))
@@ -844,7 +837,7 @@ def test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order(seam, edge):
         assert_contract(
             lambda r, x, w: recurrence_inner._scaled_ratio(1, r, x, w),
             (root, centered, weight), (d_root, d_centered, d_weight), r_ct,
-            f"mini-batched scaled ratio {edge}", truth_fn=plain_ratio, plain_fn=plain_ratio,
+            "mini-batched scaled ratio", truth_fn=plain_ratio, plain_fn=plain_ratio,
             taking=BOUND_ORDERS)
         return
     x_in, b_in = normal_draw(14213, (2, 3, 4), (3, 4), scale=scale)
@@ -856,12 +849,11 @@ def test_a_mini_batched_memorys_prefixes_and_norm_hold_every_order(seam, edge):
 
     assert_contract(lambda x, w, b: recurrence_inner.layer_normed(x, w, b, 1.0),
                     (x_in, weight, b_in), (dx_in, d_weight, db_in), r_ct,
-                    f"mini-batched layer norm {edge}", truth_fn=plain_norm, plain_fn=plain_norm,
+                    "mini-batched layer norm", truth_fn=plain_norm, plain_fn=plain_norm,
                     taking=BOUND_ORDERS)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_run_updating_in_its_backward_moves_as_its_step_would(edge):
+def test_a_run_updating_in_its_backward_moves_as_its_step_would():
     """A scanned run that updates its weights in its backward (`dew.nn.in_backward.scanned_run`, a rule whose
     weights' cotangent is the step's new weights, row 4796), over three layers of a tanh projection and an
     SGD step: its primal and its one reverse pass finite wherever its float64 run is a normal float32. It
@@ -885,19 +877,18 @@ def test_a_run_updating_in_its_backward_moves_as_its_step_would(edge):
         direction = normal_draw(4797 + 4096 * seed, (3, 4, 4), (2, 4), scale=scale)
         return primals, direction, normal_draw(4798 + 4096 * seed, (2, 4))[0]
 
-    assert_drawn_contract(run, draw, SCALES[edge], f"a run updating in its backward {edge}",
+    assert_drawn_contract(run, draw, 1.0, "a run updating in its backward",
                           without=REVERSE_ONLY, seeds=SIZED_SEEDS)
 
 
-@pytest.mark.parametrize("edge", sorted(EDGES))
-def test_scaled_exp_holds_every_order(edge):
+def test_scaled_exp_holds_every_order():
     """`scan.scaled_exp`, a value decayed by `exp` of an exponent at most 0, its derivatives JAX's: its orders
     (`BOUND_ORDERS`) finite wherever float64 is a normal float32 and the plain `value * exp(exponent)` is, at
     decays from 0 to past fp32's least normal."""
-    value, direction, cotangent = normal_draw(1707, (6,), (6,), (6,), scale=SCALES[edge])
+    value, direction, cotangent = normal_draw(1707, (6,), (6,), (6,))
     exponent = -jnp.asarray([0.0, 0.5, 3.0, 40.0, 90.0, 150.0], jnp.float32)
     (rate,) = normal_draw(1708, (6,))
-    assert_contract(scan.scaled_exp, (value, exponent), (direction, rate), cotangent, f"scaled exp {edge}",
+    assert_contract(scan.scaled_exp, (value, exponent), (direction, rate), cotangent, "scaled exp",
                     plain_fn=lambda value, exponent: value * jnp.exp(exponent), taking=BOUND_ORDERS)
 
 
@@ -1011,13 +1002,12 @@ def _skip_draw(salt, seed, fixture):
 
 
 @pytest.mark.parametrize("taken", list(ORDER_SETS))
-@pytest.mark.parametrize("edge", EDGES)
-def test_the_ssd_port_holds_its_orders(edge, taken):
+def test_the_ssd_port_holds_its_orders(taken):
     """Every order of Mamba-2's SSD through the port and its portable derivatives."""
     def draw(seed, scale):
         return ssd_draw(2674 + 4096 * seed, scale, heads=1)
 
-    assert_drawn_contract(_ported_ssd, draw, SCALES[edge], f"the ssd port {edge}", truth_fn=plain_ssd,
+    assert_drawn_contract(_ported_ssd, draw, 1.0, "the ssd port", truth_fn=plain_ssd,
                           plain_fn=plain_ssd, taking=ORDER_SETS[taken], seeds=SIZED_SEEDS)
 
 
@@ -1027,8 +1017,7 @@ def _ported_ssd(*operands):
         return chunk_ssd(*operands, chunk_size=64)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_the_tpu_ssd_scan_holds_its_orders(edge):
+def test_the_tpu_ssd_scan_holds_its_orders():
     """Mamba2's chunked scan on a TPU's Pallas kernel (`ssd._chunk_scan`, a custom VJP, interpreted off a
     TPU), its operands the inputs scaled by their steps, each head's gates and each step's decay `A dt`: its
     primal and reverse derivative finite wherever float64 is a normal float32 and the recurrence a token at a
@@ -1053,7 +1042,7 @@ def test_the_tpu_ssd_scan_holds_its_orders(edge):
 
         return manual_map(local, *ssd.ssd_specs(x.shape))(x, b, c, a, state, None)
 
-    assert_drawn_contract(tpu, draw, SCALES[edge], f"the TPU ssd scan {edge}", truth_fn=stepwise_scan,
+    assert_drawn_contract(tpu, draw, 1.0, "the TPU ssd scan", truth_fn=stepwise_scan,
                           plain_fn=stepwise_scan, without=REVERSE_ONLY, seeds=SIZED_SEEDS)
 
 

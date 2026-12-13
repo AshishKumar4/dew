@@ -19,6 +19,7 @@ from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.selection import Refusal
 from dew.nn.kernels.templates import (
     attention_algebra as algebra,
+    corrections,
     cost,
     mosaic,
     mosaic_sm90,
@@ -1197,7 +1198,7 @@ class MosaicForward(_Mainloop[Tiles]):
                                                      decides=decides)[1]
                               if target.shared_limit else None)
                     tmem = family.product_columns(products)
-                    joined = placed.correction_roles(family, config.consumers, tmem, tmem_limit)
+                    joined = corrections.joined(family, config.consumers, tmem, tmem_limit)
                     return resources.register_model(family, config.consumers, regs, shared=staged,
                                                     target=target, tmem=tmem, joined=joined).most
 
@@ -1208,8 +1209,8 @@ class MosaicForward(_Mainloop[Tiles]):
     def joined_roles(self, ba: tokamax.BoundArguments, config: Tiles,
                      target: targets.GpuTarget) -> tuple:
         family = bundle_of(config, ba.arguments["query"].dtype, target=target)
-        return placed.correction_roles(family, config.consumers, self.tmem_columns(ba, config, target),
-                                       target.tmem_columns or 0)
+        return corrections.joined(family, config.consumers, self.tmem_columns(ba, config, target),
+                                  target.tmem_columns or 0)
 
     def tmem_columns(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> int:
         family = bundle_of(config, ba.arguments["query"].dtype, target=target)

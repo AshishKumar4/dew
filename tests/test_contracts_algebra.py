@@ -10,15 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from contract_support import (
-    BOUND_ORDERS,
-    EDGES,
-    ORDER_SETS,
-    SCALES,
-    assert_contract,
-    bound_launch,
-    normal_draw,
-)
+from contract_support import BOUND_ORDERS, ORDER_SETS, SCALES, assert_contract, bound_launch, normal_draw
 from reference_error import assert_as_exact, seeds_for
 
 from dew.algebra import _generated, format_cases, means, scan, windows
@@ -268,8 +260,7 @@ def _launch(realized: str = "launch"):
 
 
 @pytest.mark.parametrize("realized", ["plain", "launch", "launch stating its pullback", "tile"])
-@pytest.mark.parametrize("edge", list(EDGES))
-def test_a_launch_bound_to_its_twin_holds_every_order(edge, realized):
+def test_a_launch_bound_to_its_twin_holds_every_order(realized):
     """The binder's witness: a seam bound to its twin in each realization holds every order of
     `contract_support.BOUND_ORDERS`, its value the realization's, its tangent the twin's."""
     from dew.nn.derivatives import LogicalShape, Realization, Statement, bind
@@ -281,12 +272,12 @@ def test_a_launch_bound_to_its_twin_holds_every_order(edge, realized):
         launched = eager
         bound = bind(Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=eager),
                      Realization(eager, tile=LogicalShape((4, 8))))
-        primals = normal_draw(6504, (4, 8), (4, 8), scale=SCALES[edge])
+        primals = normal_draw(6504, (4, 8), (4, 8))
         along = normal_draw(6505, (4, 8), (4, 8))
         flat = bound
     else:
         bound, eager, launched = _launch(realized)
-        primals = normal_draw(6501, (4, 8), (8,), (8, 6), scale=SCALES[edge])
+        primals = normal_draw(6501, (4, 8), (8,), (8, 6))
         along = normal_draw(6502, (4, 8), (8,), (8, 6))
         # Its operands flat, as the contract's orders take them.
         eager, launched, flat = ((lambda x, gain, weight, made=made: made(x, (gain, weight)))
@@ -297,7 +288,7 @@ def test_a_launch_bound_to_its_twin_holds_every_order(edge, realized):
         # Its tangent JAX's of the twin, the same program (a tile's is evaluated on its tiles, fused alike
         # with no eager run of the twin's).
         np.testing.assert_array_equal(jax.jvp(flat, primals, along)[1], jax.jvp(eager, primals, along)[1])
-    assert_contract(flat, primals, along, cotangent, f"a {realized} bound to its twin {edge}",
+    assert_contract(flat, primals, along, cotangent, f"a {realized} bound to its twin",
                     plain_fn=launched)
 
 

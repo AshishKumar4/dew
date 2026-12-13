@@ -39,16 +39,23 @@ from dew.nn.dense import (
     _promoted,
     _rounds_once,
     column_product,
+    delayed,
     intercepting,
     observed,
 )
-from dew.nn.numerics import recipe_role
 from dew.nn.precision import biased, float32_dot_general
 from dew.nn.protocols import ProjectionGroup
 
 from .kernels import gemm, generation
 from .kernels.generation import INHERENT, Choice
-from .kernels.projections import held_whole, kernel_path, mapped_shards, recipe_takes, shard_placement
+from .kernels.projections import (
+    held_whole,
+    joined_columns,
+    kernel_path,
+    mapped_shards,
+    recipe_takes,
+    shard_placement,
+)
 from .kernels.selection import Kernel, KernelRefused, Op, Requirement, forced, select
 from .kernels.templates.gemm import launched_whole
 from .sharding import on_shards
@@ -106,7 +113,8 @@ def projections_of(projections: Sequence[nn.Module], depth: int | None = None) -
         dot_general=all(projection.dot_general in (None, float32_dot_general)
                         and projection.dot_general_cls is None for projection in projections),
         intercepted=any(intercepting(projection) or projection.product_owned() for projection in projections),
-        held=leaves is not None, recipe=any(takes), recipe_apart=_recipe_apart(takes),
+        held=leaves is not None, recipe=any(takes),
+        recipe_apart=_recipe_apart(takes, () if leaves is None else leaves.kernels),
         observed=any(observed(projection) for projection in projections), leaves=leaves)
 
 
@@ -140,7 +148,7 @@ def _recipe_takes(kernels: Sequence[jax.Array]) -> tuple[bool, ...]:
     return tuple(recipe_takes(*shape) for shape in (*shapes, joined))
 
 
-def _recipe_apart(takes: Sequence[bool]) -> bool:
+def _recipe_apart(takes: Sequence[bool], kernels: Sequence[jax.Array]) -> bool:
     """Whether one recipe product of projections would quantize them otherwise than each its own, by whether
     the run's recipe takes each and their join (`takes`, `_recipe_takes`). Taken alike by a recipe whose
     scales are its blocks' alone (blockwise FP8's, MXFP8's), one product of them, each one's columns side by
@@ -149,12 +157,12 @@ def _recipe_apart(takes: Sequence[bool]) -> bool:
     along the width never straddle two of them; the GEMM's sums alone are ordered otherwise. Taken unalike,
     one GEMM of them would not be quantized as they are apart (train 928 F1: two 16-wide gates no MXFP8
     block takes, joined 32 wide, which one does). NVFP4 scales each tensor whole besides its blocks (a
-    weight's and a cotangent's largest magnitude), which one product of them would share where apart each
-    takes its own (train 1731: a 2^24 up projection's scale rounded every gate code to zero)."""
-    if not any(takes):
-        return False
-    held = recipe_role()
-    return not all(takes) or (held is not None and held[0].recipe == "nvfp4")
+    weight's and a cotangent's largest magnitude), which one product of them takes each projection's own
+    (`projections.joined_columns`, row 16536; train 1731: one scale shared by a 2^24 up projection rounded
+    every gate code to zero), but under delayed scaling, where each projection's rows take its own amax
+    history's scale and record their largest magnitude in it (`dense.amax_history`), which one product of
+    `kernels` reads none of."""
+    return any(takes) and (not all(takes) or any(delayed(kernel.shape) is not None for kernel in kernels))
 
 
 def projection_requirements[C](of: Callable[[C], Projections], stands_in: str, *,
@@ -184,8 +192,9 @@ def projection_requirements[C](of: Callable[[C], Projections], stands_in: str, *
                     kind='handoff'),
         (Requirement('recipe', lambda case: not of(case).recipe_apart,
                      "the run's low-precision recipe takes some of the projections' products and not others, "
-                     "or scales each tensor whole (NVFP4's), which one product of them does not quantize as "
-                     "apart (`joined._recipe_apart`)", row=INHERENT, kind='handoff') if quantizes else
+                     "or scales each one's rows by its own amax history (delayed-scaling NVFP4), which one "
+                     "product of them does not quantize as apart (`joined._recipe_apart`)",
+                     row=INHERENT, kind='handoff') if quantizes else
          Requirement('recipe', lambda case: not of(case).recipe,
                      f"the run's low-precision recipe takes the projections' products (`projections."
                      f"recipe_projection`), each quantized as its own, which {stands_in} does not",
@@ -395,8 +404,13 @@ def _one_product(x: jax.Array, projections: Sequence[Dense],
         # The partitioner's product, its kernels gathered whole before it where the step keeps them.
         kernels = held_whole(inputs, kernels, paths)
     def taken(product):
-        # One matrix product of the kernels arranged, as a Dense takes its own (`dense._biased`).
-        return _mapped(lambda inputs, *held: product(inputs, arranged(held)), inputs, kernels, shards)
+        # One matrix product of the kernels arranged, as a Dense takes its own (`dense._biased`), each one's
+        # columns, as wide as the product holds them, a recipe's to quantize as its own
+        # (`projections.joined_columns`).
+        def joined(inputs, *held):
+            with joined_columns([kernel.shape[-1] for kernel in held]):
+                return product(inputs, arranged(held))
+        return _mapped(joined, inputs, kernels, shards)
 
     return _biased(first, inputs, kernels[0], dimensions, flat(operands.biases), lambda bias: bias,
                    flat(operands.stored), taken=taken)

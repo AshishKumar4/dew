@@ -51,6 +51,10 @@ ISSUING = (handoffs.Role("load", handoffs.WARPS - PRODUCTS.count, warp=True, wei
 """The issuing warpgroup's roles after a template's own (`handoffs.Schedule`'s warp roles): its load warps'
 TMA copies, every warp the product warp leaves (a ring's loads on the first alone, a gathered ring's
 step spread over them all, `rings.Ring.issued_by`), and its product warp's MMAs."""
+CLAIMING = handoffs.Role("issuing", weight=0)
+"""A claiming launch's issuing warpgroup (`Tcgen05Rings.persist`'s `claimed`), one role at a warpgroup's
+semantics: it claims each tile (no warp role's asks or reads of a claim lower) and runs its load warp's and
+product warp's work of the tile in its warps."""
 TMEM = plgpu.Layout.TCGEN05_TMEM_NATIVE
 """A tile's register layout as tensor memory loads it natively (a thread a row)."""
 STORED = plgpu.Layout.TCGEN05
@@ -136,10 +140,13 @@ def accumulator_columns(rows: int, columns_: int):
 class Signals:
     """`count` one-phase-a-turn barriers between a program's roles, a turn's slot its remainder (`Signal`):
     tensor-core ordered where a product's commit arrives at it or a role's tensor-memory stores precede its
-    arrival (`tensor_core`), else a load's; `arrivals` arrive at a turn (`handoffs.HandOff`'s producer's)."""
+    arrival (`tensor_core`), else a load's; `arrivals` arrive at a turn (`handoffs.HandOff`'s producer's), on
+    each CTA of a pair (`topology`) where its products span one, whose leader waits for both CTAs' roles
+    (the cluster's barrier, as `Accumulators`' read barrier over a pair)."""
     count: int = 1
     tensor_core: bool = True
     arrivals: int = 1
+    topology: Topology = SINGLE
 
     def arrived(self, produced: int, released: int) -> "Signals":
         del released  # a signal is only filled
@@ -147,6 +154,9 @@ class Signals:
 
     def scratch(self, target: targets.GpuTarget | None = None):
         del target
+        if self.topology.paired:
+            return plgpu.ClusterBarrier(collective_axes=(rings.CLUSTER,), num_arrivals=self.arrivals,
+                                        num_barriers=self.count, orders_tensor_core=self.tensor_core)
         return plgpu.Barrier(num_arrivals=self.arrivals, num_barriers=self.count,
                              orders_tensor_core=self.tensor_core)
 
@@ -808,26 +818,37 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                 else gathered.Committed(**scoped) for name, scoped in allocated.items()}
 
     def persist_schedule(self, consumers: int, width: int, *, summed: bool = False,
-                         rewrites: bool = False, producer: int | None = None) -> handoffs.Schedule:
+                         rewrites: bool = False, producer: int | None = None,
+                         claims: int = 0) -> handoffs.Schedule:
         """A persistent walk's roles: its `consumers` epilogue warpgroups, a rewriting warpgroup where its
         steps' slots are rewritten (`persist`'s `prepared`), and the issuing warpgroup's warps, lowered to
-        `producer` (`handoffs.Schedule.floor`); and its accumulator turns (`turns` of `width` columns,
-        `Accumulators`, their running sums past them where exactly `summed`), which the product warp fills
-        and the epilogue gives back."""
+        `producer` (`handoffs.Schedule.floor`), or the issuing warpgroup whole where its tiles are claimed
+        (a grid index of `claims` places: `CLAIMING`, the claims it hands the epilogue); and its accumulator
+        turns (`turns` of `width` columns, `Accumulators`, their running sums past them where exactly
+        `summed`), which the product warp fills and the epilogue gives back."""
+        if claims and (summed or rewrites or self.topology.paired):
+            raise NotImplementedError("a claiming launch's tiles are one CTA's plain product's: no exact "
+                                      "sums, rewritten steps or pair (the launch control claims a CTA's)")
         rewriting = (handoffs.Role("rewrite", 1),) if rewrites else ()
-        roles = (handoffs.Role("epilogue", consumers), *rewriting, *ISSUING)
+        roles = (handoffs.Role("epilogue", consumers), *rewriting, *((CLAIMING,) if claims else ISSUING))
+        issuer = CLAIMING.name if claims else PRODUCTS.name
+        claimed = ((handoffs.HandOff("claims", persistent.claims(claims), issuer, ("epilogue",)),)
+                   if claims else ())
         return handoffs.Schedule(roles, (handoffs.HandOff(
-            "accumulators", Accumulators(self.turns, self.rows, width, self.topology, running=summed), "mma",
-            ("epilogue",)),), floor=producer)
+            "accumulators", Accumulators(self.turns, self.rows, width, self.topology, running=summed), issuer,
+            ("epilogue",)), *claimed), floor=producer)
 
-    def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *,
-                        pingpong: bool = False, exchanged: bool = False) -> tuple[tuple, int]:
+    def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *, pingpong: bool = False,
+                        exchanged: bool = False, claimed: tuple = ()) -> tuple[tuple, int]:
         del exchanged  # its partials leave tensor memory as its threads' stores
         self.pingponged(pingpong)
         # Its accumulator turns' barriers, filled and drained (`persist`), each rewritten ring's slots'
-        # publish barriers (`prepared`), and its tensor memory's address.
-        (accumulators,) = self.persist_schedule(consumers, 0).stated()
-        return ((*accumulators.barriers(), *rings.publish_barriers(rewrites)),
+        # publish barriers (`prepared`), a claiming launch's claims and its cluster launch control's answers
+        # and barriers (`claimed`), and its tensor memory's address: what `persist` scopes.
+        accumulators, *claims = self.persist_schedule(consumers, 0, claims=len(claimed)).stated()
+        return ((*accumulators.barriers(), *(each.scratch() for each in claims),
+                 *rings.publish_barriers(rewrites),
+                 *(persistent.claiming_scratch(claimed).values() if claimed else ())),
                 resources.TMEM_ADDRESS_BYTES)
 
     def persist(self, streams, tiles: tuple[int, ...], schedule: Callable, issue: Callable, finish: Callable,
@@ -836,22 +857,24 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                 prepared: Callable | None = None, producer: int | None = None,
                 pingpong: bool = False, chunks: tuple[int, int] | None = None,
                 once: dict | None = None, whole: bool = False, exchanged: bool = False,
-                settled: frozenset = frozenset()) -> None:
+                settled: frozenset = frozenset(), claimed: tuple = ()) -> None:
         """`mosaic.Family.persist`, its tiles' accumulators turning in tensor memory, no ping-pong
-        (`takes_pingpong`). With `prepared`, `prepared(tile, index, slots)` rewrites each step's slots before
-        its products read them (a kernel gradient's neighbouring groups' rows zeroed), run by a role of its
-        own past the consumers (`warpgroups`: the launch's consumers one more): it waits for each step's
-        loads, rewrites them, publishes them to the tensor cores and arrives at the step's `masked` barrier,
-        which the product warp waits for in the loads' place (a ring of three parties: the producer's loads,
-        the rewrite, the products). With `summed`, an exactly summed launch's (`exact_sums`): each tile's
-        steps `summed` at a time, a window, each window's products into a turn's partials of their own (its
-        first product not accumulating), which the epilogue warpgroup promotes into the tile's running sums in
-        tensor memory (`promoted`: each chunk of the partial and the running sum out, an IEEE add, the sum
-        back) once their commit arrives, freeing the turn for the window after next; the tile's store reads
-        the running sums. Each window is a turn (`persistent.tiled`'s `turns`), so the products of a window
-        run while the epilogue promotes the one before. Its tiles hold no once streams: a tile's walk is
-        its product warp's and its epilogue's apart, its accumulators in tensor memory, so no one role walks a
-        tile's plan whole (`mosaic.Walk.persisted`)."""
+        (`takes_pingpong`). With `claimed`, a grid's axis names, a program a tile, its tiles claimed as it
+        runs by its issuing warpgroup (`CLAIMING`, `_claiming`) and handed to its epilogue. With `prepared`,
+        `prepared(tile, index, slots)` rewrites each step's slots before its products read them (a kernel
+        gradient's neighbouring groups' rows zeroed), run by a role of its own past the consumers
+        (`warpgroups`: the launch's consumers one more): it waits for each step's loads, rewrites them,
+        publishes them to the tensor cores and arrives at the step's `masked` barrier, which the product warp
+        waits for in the loads' place (a ring of three parties: the producer's loads, the rewrite, the
+        products). With `summed`, an exactly summed launch's (`exact_sums`): each tile's steps `summed` at a
+        time, a window, each window's products into a turn's partials of their own (its first product not
+        accumulating), which the epilogue warpgroup promotes into the tile's running sums in tensor memory
+        (`promoted`: each chunk of the partial and the running sum out, an IEEE add, the sum back) once their
+        commit arrives, freeing the turn for the window after next; the tile's store reads the running sums.
+        Each window is a turn (`persistent.tiled`'s `turns`), so the products of a window run while the
+        epilogue promotes the one before. Its tiles hold no once streams: a tile's walk is its product warp's
+        and its epilogue's apart, its accumulators in tensor memory, so no one role walks a tile's plan whole
+        (`mosaic.Walk.persisted`)."""
         del exchanged  # its partials leave tensor memory as its threads' stores
         self.pingponged(pingpong)
         self.settling(settled)
@@ -880,14 +903,17 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
             return 1 if not summed else (steps + summed - 1) // summed
 
         roles = self.persist_schedule(consumers, width, summed=bool(summed), rewrites=prepared is not None,
-                                      producer=producer)
+                                      producer=producer, claims=len(claimed))
+        handed = len(roles.handoffs)
 
-        def scoped(*allocated):
-            (tensor,) = roles.opened(allocated[:1])
+        def scoped(*allocated, **claiming):
+            tensor, *claims = roles.opened(allocated[:handed])
+            order = persistent.Order(tiles, schedule, axis, claims[0] if claims else None)
             # The product warp reads each step's slots once the rewrite publishes them (`prepared`): each
             # slot's `masked` barrier in its loads' place.
-            masked = dict(zip(opened, allocated[1:1 + len(rewrites)], strict=True)) if rewrites else {}
-            smems = allocated[1 + len(rewrites):]
+            masked = (dict(zip(opened, allocated[handed:handed + len(rewrites)], strict=True)) if rewrites
+                      else {})
+            smems = allocated[handed + len(rewrites):]
             issued = ({name: _published(ring, masked[name]) for name, ring in opened.items()} if masked
                       else opened)
 
@@ -906,7 +932,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
             def epilogue(index):
                 visit = self._read_out(self._stores(smems, index, forms), index, tensor, held, running,
                                        issue, finish, summed=summed, accumulators=accumulators)
-                persistent.tiled(tiles, schedule, visit, axis=axis, turns=windows)
+                order.walked(visit, windows)
                 plgpu.wait_smem_to_gmem(0, wait_read_only=True)
 
             def load(index):
@@ -933,12 +959,46 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                     persistent.tiled(tiles, schedule, rewritten, axis=axis)
 
                 rewriting["rewrite"] = rewrite
-            roles.run(epilogue=epilogue, load=load, mma=issue_all, **rewriting)
+            if claimed:
+                roles.run(epilogue=epilogue, issuing=lambda _: self._claiming(
+                    claimed, claims[0], claiming, schedule, opened, products, tensor, windows, interpret))
+            else:
+                roles.run(epilogue=epilogue, load=load, mma=issue_all, **rewriting)
 
-        (accumulated,) = roles.scratch(generation.gpu_target())
-        # Each ring's slots' rewrites published, a barrier of the ring's own (`prepared`).
-        swizzling.run_scoped(scoped, accumulated, *rings.publish_barriers(rewrites), *staging,
-                             collective_axes="wg")
+        # Each ring's slots' rewrites published, a barrier of the ring's own (`prepared`); a claiming
+        # launch's cluster launch control's (`persistent.claiming_scratch`).
+        swizzling.run_scoped(scoped, *roles.scratch(generation.gpu_target()),
+                             *rings.publish_barriers(rewrites), *staging, collective_axes="wg",
+                             **(persistent.claiming_scratch(claimed) if claimed else {}))
+
+    def _claiming(self, claimed: tuple, claims, allocations, schedule: Callable, opened: dict,
+                  products: Callable, tensor: "Tensor", windows: Callable, interpret) -> None:
+        """A claiming launch's issuing warpgroup (`CLAIMING`): each tile claimed at a warpgroup's semantics
+        and handed to the epilogue (`persistent.claiming`), its first load warp's loads and its product
+        warp's products of it run in its warps, a warp map a tile (no warp reads a claim), then drained."""
+        load, mma = 0, ISSUING[0].count
+        # The first load warp loads every ring whole (a ring spread over the load warps, its first's share).
+        issued = {name: shared for name, ring in opened.items()
+                  if (shared := ring.issued_by(0, 1)) is not None}
+        loads = functools.partial(rings.loads, issued)
+
+        def visit(counter, scheduled, done):
+            @plgpu.warp_map
+            def _(warp):
+                pl.when(warp == load)(lambda: loads(counter, scheduled, done))
+                pl.when(warp == mma)(lambda: products(counter, scheduled, done))
+
+        loaded, computed = persistent.claiming(claimed, claims, allocations, schedule=schedule,
+                                               visit=visit, turns=windows)
+
+        @plgpu.warp_map
+        def drained(warp):
+            def loads_drained():
+                bodies.released(interpret)
+                rings.drain(issued.values(), loaded)
+
+            pl.when(warp == load)(loads_drained)
+            pl.when(warp == mma)(lambda: tensor.drain(computed))
 
     def _read_out(self, store: Callable, index, tensor: "Tensor", held: Callable, running: tuple,
                   issue: Callable, finish: Callable, *, summed: int, accumulators: tuple) -> Callable:

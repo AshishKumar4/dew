@@ -416,9 +416,10 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         return swizzling.run_scoped(lambda *refs, **rings: body(*refs, streams=rings), *allocations,
                                     **streams)
 
-    def roles(self, consumers: int, producer: int | None = None) -> handoffs.Schedule:
+    names_lone_consumer = False  # a core's one consumer, no warpgroup axis (`roles`)
+
+    def takes_consumers(self, consumers: int) -> None:
         _one(consumers)
-        return handoffs.Schedule((handoffs.Role("consumer"),), axis=None)
 
     def streams(self, blocks: dict, stages: int, consumers: int, multicast: tuple[str, ...] = (),
                 swizzles: dict[str, int] | None = None, copies: dict[str, int] | None = None,

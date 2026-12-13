@@ -910,6 +910,13 @@ class Issuer[Accumulator](abc.ABC):
         del width
         return False
 
+    def corrects(self, consumers: int, tmem_columns: int, tmem_limit: int) -> bool:
+        """Whether a launch of `consumers` rescales its kept sums on a warpgroup of their own
+        (`corrections.CORRECTION`), its products' `tmem_columns` of `tmem_limit`: none of a home whose sums
+        no other warpgroup reaches (a register home's)."""
+        del consumers, tmem_columns, tmem_limit
+        return False
+
     issues_ahead: bool = False
     """Whether a role issues a product into an accumulator of its own a step before it reads it
     (`issued_ahead`, `taken`), the walk's next logits running while its softmax does: tcgen05's chunks (row
@@ -1698,11 +1705,38 @@ class Transport[Allocated, Opened](abc.ABC):
         """`body(*refs, streams=...)` with `allocations` scoped across the program's roles and its streams'
         (`streams`), and what it returns: the program's one scope (`scoped`'s)."""
 
-    @abc.abstractmethod
+    places_on_role: bool
+    """`Issuer.places_on_role`, which a family's roles read (`roles`)."""
+
+    loads_on_role: bool = False
+    """Whether a role of its own loads its streams (`roles`' 'producer'): a ring family's producer warpgroup,
+    or a warp of its issuing warpgroup where a role issues its products too (`places_on_role`)."""
+
+    names_lone_consumer: bool = True
+    """Whether a program of one consumer names its warpgroup axis all the same (`handoffs.Schedule.axis`): a
+    warpgroup program's; an sm80 or a TPU program of one has none."""
+
     def roles(self, consumers: int, producer: int | None = None) -> handoffs.Schedule:
-        """A program's roles: its `consumers` compute warpgroups ('consumer') and the producer's ('producer')
-        where the family streams from a role of its own, lowered to `producer` registers a thread
-        (setmaxnreg's least where None: a launch states more where its producer's issue loop holds more)."""
+        """A program's roles, derived from where its loads and products run: its `consumers` compute
+        warpgroups ('consumer'); where a role of its own loads (`loads_on_role`), the producer, a warp of
+        the last warpgroup beside the issuing warp where a role issues its products (`places_on_role`),
+        else a warpgroup at setmaxnreg's least; lowered to `producer` registers a thread (setmaxnreg's least
+        where None: a launch states more where its producer's issue loop holds more)."""
+        self.takes_consumers(consumers)
+        consumer = handoffs.Role("consumer", consumers)
+        if self.loads_on_role and self.places_on_role:
+            roles = (consumer, handoffs.Role("producer", warp=True, weight=0),
+                     handoffs.Role("issuer", warp=True, weight=0))
+        elif self.loads_on_role:
+            roles = (consumer, handoffs.Role("producer", weight=0))
+        else:
+            roles = (consumer,)
+        axis = "wg" if consumers > 1 or self.names_lone_consumer else None
+        return handoffs.Schedule(roles, axis=axis, floor=producer if self.loads_on_role else None)
+
+    def takes_consumers(self, consumers: int) -> None:
+        """Refuses a program of `consumers` compute warpgroups the family runs none of: none refused here."""
+        del consumers
 
     def scheduled(self, consumers: int, consumer, producer, *, floor: int | None = None,
                   exclusive: bool = False, static_consumers: bool = False, issuer: Callable | None = None,
@@ -2013,15 +2047,15 @@ class Transport[Allocated, Opened](abc.ABC):
         del consumers, whole
         return [plgpu.SMEM(shape, dtype) for shape, dtype in refuse_staging(self, chunks, outputs)]
 
-    def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *,
-                        pingpong: bool = False, exchanged: bool = False) -> tuple[tuple, int]:
+    def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *, pingpong: bool = False,
+                        exchanged: bool = False, claimed: tuple = ()) -> tuple[tuple, int]:
         """What `persist` scopes in shared memory besides its outputs' staging, which a template's allocations
         count (`resources.Scope`): its barriers (with `rewrites`, each rewritten ring's slots' publish
         barriers, by its slot count: `persist`'s `prepared`; with `pingpong`, its consumers' turns,
         `turn_barriers`') and its address words (`resources.Scope.addresses`); none else where its
-        accumulators live in registers, nor where its partials move as its threads' loads and stores
-        (`exchanged`: `RingFamily`'s bulk exchange scopes its barriers)."""
-        del rewrites, exchanged
+        accumulators live in registers, nor its partials moved by its threads (`exchanged`: `RingFamily`'s
+        bulk exchange scopes its barriers), nor claims (`claimed`) but a claiming family's."""
+        del rewrites, exchanged, claimed
         self.pingponged(pingpong)
         return ((self.turn_barriers(consumers, named=True),) if pingpong else ()), 0
 

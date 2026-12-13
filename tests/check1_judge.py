@@ -144,11 +144,13 @@ def _pooled_draws(label: str, references: int, pieces: list | None = None):
     arithmetic as one class's pool does when CI does not pin a CPU; the classes are logged."""
     pieces = pooled_units(label) if pieces is None else pieces
     held = pieces[-1][1]
-    modes = {payload["refused"] for _, _, payload in pieces}
-    if len(modes) > 1:
+    # A mode is whether XLA:CPU moved the arms onto YNNPACK's fusions, whatever words each host's refusal
+    # took.
+    refusals = [payload["refused"] for _, _, payload in pieces]
+    if len({refusal is not None for refusal in refusals}) > 1:
         raise PoolRefused(f"{label}: the map tasks ran the arms in different modes: "
-                          f"{sorted(map(str, modes))}", held)
-    refused = modes.pop()
+                          f"{sorted(set(map(str, refusals)))}", held)
+    refused = next((refusal for refusal in refusals if refusal is not None), None)
     if len({payload.get("heavy") for _, _, payload in pieces}) > 1:
         raise PoolRefused(f"{label}: the map tasks weighed by different classes (`Conditioning.digest`)",
                           held)
@@ -242,10 +244,12 @@ def _by_class(label: str, references: int, pieces: list) -> dict[str, tuple[Call
     """Site `label`'s draws by the host class its map tasks ran on (`map_judge.host_class`), from the pool's
     `pieces` (`pooled_units`, read once), each class's joined in seed order and read from its first as
     seed 0 on (`drawn_for(index)(start, stop)`, as `_pooled_draws`'), refused (PoolRefused) past the draws
-    the class holds, beside that count."""
+    the class holds, beside that count; none where the pool holds one class, whose draws are the pool's."""
     classes: dict[str, list] = {}
     for _, _, payload in pieces:
         classes.setdefault(str(payload.get("host")), []).append(payload)
+    if len(classes) < 2:
+        return {}
 
     def read(host: str, payloads: list):
         joined = [functools.reduce(_Draws.joined, (payload["draws"][index] for payload in payloads))

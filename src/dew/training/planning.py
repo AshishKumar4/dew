@@ -51,6 +51,7 @@ from dew.nn.protocols import (
     RecomputeStatement,
     StatesRecompute,
 )
+from dew.nn.sharding import stored_at
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.objectives.lm.head import HeadedObjective
 from dew.state import Accumulation, TrainState, WindowCount, apart, kept_window, local_count, together
@@ -92,6 +93,7 @@ from dew.training.memory import (
     temporaries_factor,
     unlimited,
 )
+from dew.training.narrow import dict_keys, stored_root
 from dew.training.policy import Remat
 from dew.training.profiling import PGLE_CAPTURE
 
@@ -2014,20 +2016,27 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         # counted once, a gradient's partial sum only for what trains (row 15766).
         leaves = [(path, leaf, trained) for collection, trained in (("params", True), (FROZEN, False))
                   for path, leaf in jax.tree_util.tree_leaves_with_path(variables.get(collection, {}))]
-        for path, leaf, trained in leaves:
-            keys = tuple(str(key.key) for key in path if isinstance(key, jax.tree_util.DictKey))
-            if not decoder.gathered_reads(keys, leaf.ndim):
-                continue
-            spec = leaf.sharding.spec if isinstance(leaf.sharding, NamedSharding) else P()
-            kept = P(*(tuple(axis for axis in ((entry,) if isinstance(entry, str) else entry or ())
-                             if axis not in dropped) for entry in spec))
-            held = NamedSharding(self.mesh, kept).shard_shape(leaf.shape)
-            gathered.add(extent(held))
-            copy = at_path(reads, keys)
-            extra = math.prod(held) - math.prod(NamedSharding(self.mesh, spec).shard_shape(leaf.shape))
-            source = copy if isinstance(copy, jax.Array | jax.ShapeDtypeStruct) else leaf
-            copied += extra * source.dtype.itemsize
-            summed += extra * leaf.dtype.itemsize if trained and decoder.summed_reads(keys, leaf.ndim) else 0
+        # Read where the decoder's parameters are stored (`stored_at`): a decision objective's backbone under
+        # its `backbone`, as its passes and `_candidates.handed_of` read them, its lookup tables by their own
+        # declarations (Train 1759's review: read at its relative paths, a split table was priced a copy), the
+        # root of whichever collection holds it (a head-only run's backbone frozen whole).
+        root = stored_root(prepared.variables, variables) or ()
+        with stored_at(*root):
+            for path, leaf, trained in leaves:
+                keys = dict_keys(path)
+                if not decoder.gathered_reads(keys, leaf.ndim):
+                    continue
+                spec = leaf.sharding.spec if isinstance(leaf.sharding, NamedSharding) else P()
+                kept = P(*(tuple(axis for axis in ((entry,) if isinstance(entry, str) else entry or ())
+                                 if axis not in dropped) for entry in spec))
+                held = NamedSharding(self.mesh, kept).shard_shape(leaf.shape)
+                gathered.add(extent(held))
+                copy = at_path(reads, keys)
+                extra = math.prod(held) - math.prod(NamedSharding(self.mesh, spec).shard_shape(leaf.shape))
+                source = copy if isinstance(copy, jax.Array | jax.ShapeDtypeStruct) else leaf
+                copied += extra * source.dtype.itemsize
+                if trained and decoder.summed_reads(keys, leaf.ndim):
+                    summed += extra * leaf.dtype.itemsize
         if not copied + summed:
             return None
         return copied + summed if profile is None else gathered_rise(

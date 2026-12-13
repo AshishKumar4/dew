@@ -43,14 +43,15 @@ def _lm_engine(model: CausalTransformer, kinds: Mapping[str, ResolvedKind]):
         raise ValueError(
             "embedding_multiplier, residual_multiplier, logits_scaling and initializer_range "
             "are lm-engine's; prediction depths and the block drafters do not carry them")
-    if block and (model.hyper_connections is not None
-                  or (model.mixture is not None and model.mixture.parallel)
-                  or model.mlp == 'swigluoai' or model.laurel_rank is not None
+    if block and (model.hyper_connections is not None or model.laurel_rank is not None
                   or model.altup is not None or model.per_layer_input_dim):
         raise ValueError(
             "residual_multiplier and initializer_range are lm-engine's dense and routed "
-            "blocks; hyper-connection streams, Gemma 4's parallel experts, gpt-oss experts, "
-            "LAuReL, AltUp and per-layer inputs do not carry them")
+            "blocks; hyper-connection streams, LAuReL, AltUp and per-layer inputs do not carry them")
+    if model.initializer_range is not None and (
+            (model.mixture is not None and model.mixture.parallel) or model.mlp == 'swigluoai'):
+        raise ValueError("initializer_range draws lm-engine's dense and routed experts; Gemma 4's parallel "
+                         "experts and gpt-oss experts draw their own")
     if model.logits_scaling <= 0 or (model.initializer_range is not None
                                     and model.initializer_range <= 0):
         raise ValueError("logits_scaling and initializer_range are positive")
@@ -170,17 +171,21 @@ def early_exits_refused(model: CausalTransformer) -> str | None:
 
 def _messaged_blocks(model: CausalTransformer, messages: CrossPass) -> None:
     """Refuse a loop passing messages (`Loop.messages`) where its blocks' summaries are not one stream's:
-    hyper-connections and AltUp carry several, a normed residual makes each sublayer's normed input the
-    stream a merge would leave as it is, and under attention residuals a block's summary is the depth
-    state's partial sum, whole only where the message blocks are the depth blocks. A provider's store
-    carries across a pass's message blocks (`looping._passed`, row 12929). The one statement of these
-    refusals (row 10858)."""
-    if model.hyper_connections is not None or model.altup is not None or model.normed_residual:
+    hyper-connections over its blocks and AltUp carry several, a normed residual makes each sublayer's
+    normed input the stream a merge would leave as it is, and under attention residuals a block's summary
+    is the depth state's partial sum, whole only where the message blocks are the depth blocks. A
+    provider's store carries across a pass's message blocks (`looping._passed`, row 12929). The one
+    statement of these refusals (row 10858)."""
+    residuals, loop, hc = model.attention_residuals, model.loop, model.hyper_connections
+    assert loop is not None
+    # Streams over a range of layers apart from the loop's blocks leave its blocks one stream.
+    streamed = hc is not None and (hc.hc_layers is None or any(
+        hc.hc_layers[0] < end and first < hc.hc_layers[1] for first, end in loop.schedule(model.num_layers)))
+    if streamed or model.altup is not None or model.normed_residual:
         raise ValueError("a loop passing messages summarizes each block by its one residual stream and "
                          "merges into a sublayer's input, leaving that stream as it is: hyper-connections "
-                         "and AltUp carry several, and a normed residual makes the normed input the stream")
-    residuals, loop = model.attention_residuals, model.loop
-    assert loop is not None
+                         "over its blocks and AltUp carry several, and a normed residual makes the normed "
+                         "input the stream")
     if loop.exiting and (refused := early_exits_refused(model)) is not None:
         raise ValueError(refused)
     first, _ = loop.span(model.num_layers)
@@ -265,10 +270,6 @@ def refuse_unbuildable(model: CausalTransformer, kinds: Mapping[str, ResolvedKin
     if model.loop is not None and model.loop.schedule(model.num_layers)[-1][1] > model.num_layers:
         raise ValueError(f"the loop's block {model.loop.schedule(model.num_layers)[-1]} ends past layer "
                          f"{model.num_layers}")
-    if model.num_heads % model.kv_heads:
-        raise ValueError(
-            f"num_heads ({model.num_heads}) must be a multiple of num_kv_heads "
-            f"({model.kv_heads})")
     if model.partial_rotary_factor is not None and not 0 < model.partial_rotary_factor <= 1:
         raise ValueError(
             "partial_rotary_factor must be within (0, 1], "

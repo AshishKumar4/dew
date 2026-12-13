@@ -134,6 +134,47 @@ def test_a_module_imported_by_name_is_its_files_input_and_no_earlier_files(ci, t
     assert reused() == [True, False]
 
 
+def test_a_pin_reruns_the_files_that_imported_its_distribution_and_pytests_config_read_none(ci, tmp_path,
+                                                                                          monkeypatch,
+                                                                                          cache_worker):
+    """A file's record names each installed distribution its run imported a module of (followed.py's `DIST`),
+    keyed by its pins in the environment's locks: a bump of einops's pin reruns the file that imported einops
+    and the one that read its installed version alone (importlib.metadata, which imports none of it, from a
+    wheel's dist-info), a bump of vendored's the one that read an unversioned egg's, and each reuses the rest.
+    pytest's own read of pyproject.toml for its configuration is no file's input beside what every key holds
+    of it (followed.py's `configuring`): a lint table's edit reuses every row, and an edit to pytest's options
+    reruns them all (2026-12-13: a lock or pyproject.toml change ran the suite cold)."""
+    project = '[tool.pytest.ini_options]\nmarkers = ["a"]\n\n[tool.ruff]\nline-length = {}\n'
+    (tmp_path / "pyproject.toml").write_text(project.replace("{}", "110"))
+    (tmp_path / ".armada.json").write_text('{"environment": {"key": ["locks/cpu.txt"]}}\n')
+    lock = tmp_path / "locks/cpu.txt"
+    lock.parent.mkdir()
+    pinned = "einops=={} \\\n    --hash=sha256:aa\nvendored=={} \\\n    --hash=sha256:cc\n"
+    lock.write_text(pinned.format(1, 1))
+    # An unversioned egg's metadata (`vendored.egg-info/PKG-INFO`), as a source install leaves it.
+    egg = tmp_path / "site-packages/vendored.egg-info"
+    egg.mkdir(parents=True)
+    (egg / "PKG-INFO").write_text("Metadata-Version: 1.0\nName: vendored\nVersion: 1\n")
+    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, {
+        "test_array.py": "import einops\ndef test_array():\n    assert einops.rearrange\n",
+        "test_b.py": PASSING["test_b.py"],
+        "test_egg.py": f"import sys\nsys.path.insert(0, {str(egg.parent)!r})\n"
+                       "from importlib.metadata import version\n"
+                       "def test_egg():\n    assert version('vendored') == '1'\n",
+        "test_version.py": "from importlib.metadata import version\n"
+                           "def test_version():\n    assert version('einops')\n"}, {})
+    assert reused() == [True, True, True, True]
+    lock.write_text(pinned.format(2, 1))
+    assert reused() == [False, True, True, False]
+    lock.write_text(pinned.format(1, 2))
+    assert reused() == [True, True, False, True]
+    lock.write_text(pinned.format(1, 1))
+    (tmp_path / "pyproject.toml").write_text(project.replace("{}", "100"))
+    assert reused() == [True, True, True, True]
+    (tmp_path / "pyproject.toml").write_text(project.replace("{}", "110").replace('["a"]', '["a", "b"]'))
+    assert reused() == [False, False, False, False]
+
+
 def test_a_file_a_session_parameter_revisits_takes_what_ran_between_its_visits(ci, tmp_path, monkeypatch,
                                                                                 cache_worker):
     """A session-scoped parameter runs A[0], B[0], A[1], B[1] in one process (a census's or a coverage run's,
@@ -395,13 +436,13 @@ def test_a_file_whose_followed_child_opened_a_checkout_file_to_write_says_so(tmp
     children.mkdir()
     (children / "1.log").write_text(
         "owner\ttests/a.py\nbegan\t0\nfile\tsrc/b.py\nfile\treadwrite:tests/data.bin\nended\t1\nclosed\t1\n")
-    record = followed.recorded(log)["tests/a.py"]
+    record = followed.recorded(log, {})["tests/a.py"]
     assert record["depends"] is None and record["why"] == ["opened tests/data.bin to write"]
     (children / "1.log").write_text("owner\ttests/a.py\nbegan\t0\nfile\tsrc/b.py\nended\t1\nclosed\t1\n")
     # Shared harness code a key mirrors is no input; the placement it lacks is, and a file's own run of any.
     harness = "tests/a.py\ttools/armada/session.py::cut\n\ttools/armada/session.py::cut\n\ttools/armada/"
     log.write_text(log.read_text().replace("\tclosed", harness + "session.py::placed\n\tclosed"))
-    record = followed.recorded(log, ("tools/armada/session.py::cut",))["tests/a.py"]
+    record = followed.recorded(log, {}, ("tools/armada/session.py::cut",))["tests/a.py"]
     assert record["depends"] == ["src/b.py", "tests/a.py", "tools/armada/session.py::cut",
                                  "tools/armada/session.py::placed"] and record["why"] is None
 

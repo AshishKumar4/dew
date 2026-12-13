@@ -267,17 +267,19 @@ SKIPPED = {"tests/test_multihost.py"}
 """CI runs it in the multihost job, across the containers of an armada gang."""
 
 
-SHARED = ("pyproject.toml", "constraints.txt", "src/dew/_cleanup.py", *invocation.WHOLE_HARNESS)
-"""The files every test file's key covers whole, a Python module by its code (`code_of`), beside its
-environment's locks (`shared`), the environment's own inputs, which .armada.json names (`environment_files`),
-and .armada.json's parts a test process sees (`armada_seen`): what every test process runs or reads, what it
-is started with and runs under (invocation.py), the process group it runs as and the plugins loaded into it
-among them. The plan's own code (this file, session.py's weights, deadlines and cuts, split.py's selection,
-whose tests a group's key holds itself, `members`) runs outside the tests or decides only which of them a run
-holds, so a change to it reruns none of them; nor does the durations record (`invocation.DURATIONS`), which
-only a split file's groups are cut from, so a group's key covers its own file's entries alone (`cache_key`);
-nor does a fixture or a package's data, which is the input of the files whose runs opened it, however they
-opened it (executed.py's `Opens`)."""
+SHARED = ("pyproject.toml", "src/dew/_cleanup.py", *invocation.WHOLE_HARNESS)
+"""The files every test file's key covers, each as digests.py's `shared_part` reads it (a Python module by
+its code, pyproject.toml by what a test process runs under), beside its environment's locks (`shared`:
+their indexes and shared distributions' pins, each other pin its importers' alone), the environment's own
+inputs, which .armada.json names (`environment_files`), and .armada.json's parts a test process sees
+(`armada_seen`): what every test process runs or reads, what it is started with and runs under
+(invocation.py), the process group it runs as and the plugins loaded into it among them. The plan's own
+code (this file, session.py's weights, deadlines and cuts, split.py's selection, whose tests a group's key
+holds itself, `members`) runs outside the tests or decides only which of them a run holds, so a change to it
+reruns none of them; nor does the durations record (`invocation.DURATIONS`), which only a split file's
+groups are cut from, so a group's key covers its own file's entries alone (`cache_key`); nor does a fixture
+or a package's data, which is the input of the files whose runs opened it, however they opened it
+(executed.py's `Opens`)."""
 PREPARE_SIZE = "large"
 """The container every dry prepare task runs on, a kept one's among them (`prepares.entries`), which
 compiles a kept row its lookup misses (`unrun`): a prepare compiles a GPU group's programs on the CPU,
@@ -312,17 +314,9 @@ was filled with (tools/armada/install.sh), and a pin's file is the input of the 
 
 
 def environment_files() -> list[str]:
-    """The files .armada.json builds the tasks' environments from: each environment's setup and
-    install scripts and its snapshot key's files, but those that key no row (`UNKEYED_ENVIRONMENT`). A
-    shell script runs no Python a record could see."""
-    if not Path(".armada.json").is_file():  # a project armada does not run, as the CI tool's tests make
-        return []
-    config = json.loads(Path(".armada.json").read_text())
-    environments = [config["environment"], *config.get("environments", {}).values()]
-    return sorted({name for environment in environments
-                   for name in (environment.get("setup"), environment.get("install"),
-                                *environment.get("key", ()))
-                   if name and name not in UNKEYED_ENVIRONMENT})
+    """The files .armada.json builds the tasks' environments from (digests.py's `environment_files`), but
+    those that key no row (`UNKEYED_ENVIRONMENT`). A shell script runs no Python a record could see."""
+    return [name for name in digests.environment_files() if name not in UNKEYED_ENVIRONMENT]
 
 
 def shared(python: str, locks: tuple[str, ...] = ()) -> str:
@@ -367,8 +361,13 @@ def shared_parts(python: str, locks: tuple[str, ...] = ()) -> list[tuple[str, by
             and digests.FIXTURES not in path.parents and not digests.fetched.manifest(path).is_file()))))
     armada = Path(".armada.json")
     parts.append((".armada.json", armada_seen(armada.read_text() if armada.is_file() else None).encode()))
-    parts += [(name, name.encode() + (code_of(name) if name.endswith(".py") else digests.contents(name)))
-              for name in sorted({*SHARED, *locks, *environment_files(), "src"})]
+    # A lock the environment is not built from (a GPU lane's CUDA lock, `lane_inputs`) is keyed whole: its
+    # rows' distributions are the environment's locks' alone (digests.py's `distribution`).
+    built = digests.environment_locks()
+    for name in sorted({*SHARED, *locks, *environment_files(), "src"}):
+        shaped = Path(name).is_file() and (name in built or not name.startswith("locks/"))
+        parts.append((name, name.encode() + (digests.shared_part(name, Path(name).read_bytes()) if shaped
+                                             else digests.contents(name))))
     return parts
 
 
@@ -429,9 +428,9 @@ def _sibling(name: str):
 # The definitions this file's code shares, by concern, each in a module of its own.
 packing = _sibling("packing")
 (recorded_tests, weights, measured_cut, estimated, APART, packed, PLACED, PLACED_FILES, policy,
- same_code, at_commit, borrowed) = (
+ same_shared, at_commit, borrowed) = (
     packing.recorded_tests, packing.weights, packing.measured_cut, packing.estimated, packing.APART,
-    packing.packed, packing.PLACED, packing.PLACED_FILES, packing.policy, packing.same_code,
+    packing.packed, packing.PLACED, packing.PLACED_FILES, packing.policy, packing.same_shared,
     packing.at_commit, packing.borrowed)
 planning = _sibling("planning")
 (CLASSES, pinned_classes, reusable, stopped_sites, green_record, reused_classes, reused, fresh, STOPPED,

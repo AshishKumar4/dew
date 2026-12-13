@@ -25,7 +25,7 @@ import threading
 import time
 import types
 from collections import Counter
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 
 TOOLS = {"git", "nvidia-smi", "uname", "file", "ptxas", "nvdisasm", "ffmpeg"}
@@ -226,12 +226,52 @@ def read(event: str, args: tuple, root: str) -> str | None:
     elif listing_tool(sys._getframe(2).f_code.co_filename):
         return None
     name = os.path.abspath(os.fsdecode(path if path is not None else "."))
+    if event == "open" and name == f"{root}pyproject.toml" and configuring():
+        return None
+    if (installed := metadata_of(name)) is not None:
+        return installed
     # A cgroup's CPU quota or memory limit read: the run keys the limit that binds it (host.py's `limit`).
     cgroup = os.environ.get("DEW_CGROUP_ROOT", "/sys/fs/cgroup")
     if os.path.basename(name) in LIMITS and name.startswith(cgroup.rstrip(os.sep) + os.sep):
         return LIMITS[os.path.basename(name)]
     place = placed(name, root)
     return f"{BOTH}{place}" if both and place is not None else place
+
+
+PYTEST_CONFIG = f"{os.sep}_pytest{os.sep}config{os.sep}"
+"""Where pytest reads its configuration (`configuring`)."""
+
+
+def metadata_of(name: str) -> str | None:
+    """The installed distribution (`DIST`) whose metadata file `name` is (a .dist-info's METADATA, an egg's
+    PKG-INFO), or None: importlib.metadata's `version` and `metadata` read it with no import of the
+    distribution's modules, and a run that reads a version depends on it as one that imports it does
+    (2026-12-13: a read of `version('einops')` keyed no pin of it)."""
+    # Its folder is the name, escaped (no "-" in it), then "-" and the version, if any (PEP 427, 376).
+    folder, _, file = name.rpartition(os.sep)
+    if file not in ("METADATA", "PKG-INFO") or "site-packages" not in folder:
+        return None
+    held = os.path.basename(folder)
+    for suffix in (".dist-info", ".egg-info"):
+        if held.endswith(suffix):
+            return DIST + normalized(held.removesuffix(suffix).partition("-")[0])
+    return None
+
+
+def configuring() -> bool:
+    """Whether the open the audit hook reports (`read`, three frames up) is pytest's own read of its
+    configuration, within the few frames between its loader (`PYTEST_CONFIG`) and the open: what of the
+    checkout's pyproject.toml a test process runs under every key holds already (digests.py's
+    `shared_part`), and a test's own read of it is its input whole (2026-12-13: pytest's read keyed every row
+    by the whole file, so a lint table's edit ran the suite cold)."""
+    frame = sys._getframe(3)
+    for _ in range(4):
+        if frame is None:
+            return False
+        if PYTEST_CONFIG in frame.f_code.co_filename:
+            return True
+        frame = frame.f_back
+    return False
 
 
 def placed(name: str, root: str) -> str | None:
@@ -279,11 +319,35 @@ and the name: ci.py's `contents` keys the entries there an import of the name fi
 extension), so the name's arrival reruns the run whose import of it failed, and no other name's does."""
 
 
+SHADOWED = f"{LOOKUP}tests/"
+"""The prefix every import is recorded under (`shadowing`)."""
+DIST = "dist:"
+"""What an installed distribution a run imported a module of is recorded under (`distributions`), by its
+normalized name (`normalized`): digests.py's `distribution` keys its pins in the locks, so a bump of one
+package reruns the runs that imported it, and no other."""
+
+
+def normalized(name: str) -> str:
+    """Distribution `name` as an index and a lock spell it (PEP 503)."""
+    return "-".join(filter(None, name.lower().replace("_", "-").replace(".", "-").split("-")))
+
+
+def distributions(items: Collection[str], owners: Mapping[str, Sequence[str]]) -> set[str]:
+    """The installed distributions (`DIST`) owning each top-level module a run imported among `items` (the
+    lookups `shadowing` records every import by), as `owners`, the tests' environment's metadata, maps them
+    (importlib.metadata's `packages_distributions`, read by its own interpreter: the supervisor runs
+    another): what a run imported of a distribution, its native extensions too, goes through an import of
+    its top-level module, and a module a test reached without importing it was imported earlier in the
+    process, whose record is every later file's."""
+    imported = {item.removeprefix(SHADOWED) for item in items if item.startswith(SHADOWED)}
+    return {DIST + normalized(owner) for top in imported for owner in owners.get(top, ())}
+
+
 def shadowing(name: str) -> str:
     """What module `name`, which a run imported, is recorded under: the lookup of its top-level name in
     tests/ (`LOOKUP`), which leads sys.path, so a helper of that name arriving there, which would shadow it,
     reruns the run (ci.py's `looked_up`), and one of another name does not."""
-    return f"{LOOKUP}tests/{name.partition('.')[0]}"
+    return f"{SHADOWED}{name.partition('.')[0]}"
 
 
 def opening(recorded: Callable[[str], None], root: str, scope: Callable[[], object] = lambda: None) -> None:
@@ -824,10 +888,12 @@ def visited(lines: list[list[str]]) -> list[str]:
     return [name for name, item in lines if item == VISIT and name != SHARED]
 
 
-def recorded(path: Path, mirrored: Collection[str] = ()) -> dict[str, dict]:
+def recorded(path: Path, owners: Mapping[str, Sequence[str]],
+             mirrored: Collection[str] = ()) -> dict[str, dict]:
     """Each test file's record in the log at `path` and its children's (followed.py's `gathered`): the files
     it executed and read, every earlier file's up to the end of its last visit, `SHARED`'s whenever, and its
-    own and `SHARED`'s children's (`depends`, None for a file without a key); its reads of the backend and its
+    own and `SHARED`'s children's, with the distributions owning what they imported (`distributions`, by
+    `owners`) (`depends`, None for a file without a key); its reads of the backend and its
     marks; and the GPU memory it held, its children's pools and shares. A file the log never names has no
     record. The harness's code `SHARED` ran is an input but where a row's key holds what it decided already:
     `mirrored`, each a module or a unit of one (2026-12-10: session.py's `<module>` and cuts, run in every
@@ -862,6 +928,7 @@ def recorded(path: Path, mirrored: Collection[str] = ()) -> dict[str, dict]:
             item for item in shared if not item.startswith(EVIDENCE)}
         held = [each for each in (*peaks, child["peak"], shared_child["peak"]) if each is not None]
         combined = inputs | child["files"] | shared_child["files"]
+        combined |= distributions(combined, owners)
         written = {item for item in combined if item.startswith(BOTH)}
         out[file] = {
             "depends": sorted(combined) if whole and not written else None,

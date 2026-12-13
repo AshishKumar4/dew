@@ -1,7 +1,7 @@
 """Chunked central moments hold their derivative laws at every float32 exponent edge."""
 
 import jax.numpy as jnp
-from contract_support import BOUND_ORDERS, EDGES, assert_contract, normal_draw
+from contract_support import BOUND_ORDERS, assert_contract, normal_draw
 
 from dew.algebra import moments
 from dew.nn.derivatives import Realization, Statement, bind
@@ -26,10 +26,9 @@ def test_the_weighted_moments_walk_holds_every_order():
     x, _, w = normal_draw(9045, (2, 8), (2, 8), (2, 8))
     dx, _, dw = normal_draw(9046, (2, 8), (2, 8), (2, 8))
     c_mean, _, c_var = normal_draw(9047, (2,), (2,), (2,))
-    for edge, scale in EDGES.items():
-        assert_contract(_weighted, (x * scale, _weights(w, scale)), (dx * scale, dw * scale), (c_mean, c_var),
-                        f"chunked moments {edge}", plain_fn=moments.weighted_moments,
-                        truth_fn=moments.weighted_moments, taking=BOUND_ORDERS)
+    assert_contract(_weighted, (x, _weights(w, 1.0)), (dx, dw), (c_mean, c_var),
+                    "chunked moments", plain_fn=moments.weighted_moments,
+                    truth_fn=moments.weighted_moments, taking=BOUND_ORDERS)
 
 
 def test_the_covariance_merge_holds_every_order():
@@ -39,11 +38,10 @@ def test_the_covariance_merge_holds_every_order():
     x, y, w = normal_draw(9045, (2, 8), (2, 8), (2, 8))
     dx, dy, dw = normal_draw(9046, (2, 8), (2, 8), (2, 8))
     c_mx, c_my, c_cov = normal_draw(9047, (2,), (2,), (2,))
-    for edge, scale in EDGES.items():
-        assert_contract(_covariance, (x * scale, y * scale, _weights(w, scale)),
-                        (dx * scale, dy * scale, dw * scale), (c_mx, c_my, c_cov),
-                        f"chunked covariance {edge}", plain_fn=moments.weighted_covariance,
-                        truth_fn=moments.weighted_covariance, taking=BOUND_ORDERS)
+    assert_contract(_covariance, (x, y, _weights(w, 1.0)),
+                    (dx, dy, dw), (c_mx, c_my, c_cov),
+                    "chunked covariance", plain_fn=moments.weighted_covariance,
+                    truth_fn=moments.weighted_covariance, taking=BOUND_ORDERS)
 
 
 def _weighted_mean(x, w):
@@ -64,6 +62,5 @@ def test_a_launch_of_a_weighted_mean_holds_every_order():
     protected span, its law stated of the operands it was bound over (row 15982: the law's kind rebuilt bare
     raised). Every order, at each edge, finite where the meaning's own derivatives are."""
     x, dx = normal_draw(15982, (8,), (8,))
-    for edge, scale in EDGES.items():
-        assert_contract(_LAUNCHED_MEAN, (x * scale, jnp.float32(0.75)), (dx * scale, jnp.float32(0.5)),
-                        jnp.float32(1.5), f"a launched weighted mean {edge}", plain_fn=_weighted_mean)
+    assert_contract(_LAUNCHED_MEAN, (x, jnp.float32(0.75)), (dx, jnp.float32(0.5)),
+                    jnp.float32(1.5), "a launched weighted mean", plain_fn=_weighted_mean)

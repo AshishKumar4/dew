@@ -11,7 +11,9 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import sys
+import tomllib
 import types
 from pathlib import Path
 
@@ -64,6 +66,113 @@ def code_digest(data: bytes, name: str) -> bytes:
             if not block and field == "body" and not isinstance(node, ast.Module):
                 block.append(ast.Pass())
     return hashlib.sha256(ast.dump(tree).encode()).digest()
+
+
+SHARED_DISTRIBUTIONS = re.compile(r"pytest|pytest-.+|pluggy|jax|jaxlib|jax-.+|libtpu.*|nvidia-.+")
+"""The distributions every test process runs under, by their normalized names (`normalized`), whose pins
+every key holds (`shared_part`): pytest and its plugins, which load into every process; jax and jaxlib,
+which every run's compilation and arrays go through; and the native libraries jaxlib opens without an
+import of theirs (its plugins, libtpu, NVIDIA's CUDA libraries), which no record sees. Any other
+distribution is the input of each run that imported a module of it alone (followed.py's `DIST`), its pins
+read from the locks (`distribution`)."""
+PROJECT = ("name", "requires-python", "scripts", "gui-scripts", "entry-points")
+"""pyproject.toml's [project] fields a test process runs under: its dependencies are the locks' to key
+(`distribution`), its description and classifiers no run's."""
+
+
+def pins(text: str) -> dict[str, str]:
+    """Each distribution a lock file's `text` pins, by its normalized name, with its requirement and its
+    hashes, its `# via` comments left out (an importer of it added moves none of its bytes); and the lock's
+    options (its indexes, an editable install) under the empty name."""
+    found: dict[str, list[str]] = {"": []}
+    name = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if line[0].isspace():
+            found[name].append(stripped)
+        elif stripped.startswith("-"):
+            name = ""
+            found[name].append(stripped)
+        else:
+            # A distribution pinned once a platform (its markers) keeps every pin.
+            name = followed.normalized(re.split(r"[\s=<>!~;@\[]", stripped, maxsplit=1)[0])
+            found.setdefault(name, []).append(stripped)
+    return {name: "\n".join(lines) for name, lines in found.items()}
+
+
+def shared_part(name: str, data: bytes) -> bytes:
+    """What every key holds of file `name` whose bytes are `data` (ci.py's `shared_parts`, at any commit:
+    packing.py's `policy`): a Python module by its code (`code_digest`); a lock by its options, its shared
+    distributions' pins (`SHARED_DISTRIBUTIONS`) and the names and markers of all it installs; pyproject.toml
+    by pytest's options, the project's run fields (`PROJECT`) and its build system; any other file by its
+    bytes. A lock's other pins are each the input of the runs that imported their distribution
+    (`distribution`), and pyproject.toml's other tables (ruff's, pyright's, its dependencies) no run's, so a
+    bump of one package or a lint setting runs only what reached it (2026-12-13: every lock or pyproject.toml
+    change ran the whole suite cold)."""
+    if name.endswith(".py"):
+        return code_digest(data, name)
+    if name.startswith("locks/") and name.endswith(".txt"):
+        held = pins(data.decode())
+        kept = [held[each] for each in sorted(held) if each == "" or SHARED_DISTRIBUTIONS.fullmatch(each)]
+        # Every distribution it installs, by name and markers alone: one's arrival or leaving changes what an
+        # import may find, an optional one that failed among them (tfds's find_spec("tensorflow")), which no
+        # record names; its version is its importers' alone (`distribution`).
+        installs = [(each, line) for each in held if each for line in held[each].splitlines()
+                    if not line.startswith("--")]
+        kept += sorted(each + "; " + line.partition(";")[2].rstrip("\\").strip() for each, line in installs)
+        return hashlib.sha256("\n\n".join(kept).encode()).digest()
+    if name == "pyproject.toml":
+        try:
+            table = tomllib.loads(data.decode())
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+            return hashlib.sha256(data).digest()
+        project = table.get("project", {})
+        fields = {"pytest": table.get("tool", {}).get("pytest"),
+                  "project": {field: project.get(field) for field in PROJECT},
+                  "build-system": table.get("build-system")}
+        return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).digest()
+    return hashlib.sha256(data).digest()
+
+
+def environment_files() -> tuple[str, ...]:
+    """The files .armada.json builds the tasks' environments from: each environment's setup and install
+    scripts and its snapshot key's files; none for a project armada does not run, as the CI tool's tests
+    make."""
+    armada = Path(".armada.json")
+    return _environment_files(str(armada.resolve()), armada.stat().st_mtime_ns) if armada.is_file() else ()
+
+
+@functools.lru_cache(maxsize=16)
+def _environment_files(path: str, stamp: int) -> tuple[str, ...]:
+    """`environment_files` of the .armada.json at `path`, read once while its modification time is `stamp`."""
+    config = json.loads(Path(path).read_text())
+    environments = [config["environment"], *config.get("environments", {}).values()]
+    return tuple(sorted({name for environment in environments
+                         for name in (environment.get("setup"), environment.get("install"),
+                                      *environment.get("key", ())) if name}))
+
+
+def environment_locks() -> list[str]:
+    """The locks the tasks' environments are built from (`environment_files`): a GPU lane's other locks key
+    its rows whole (ci.py's `lane_inputs`), never a CPU row's distributions."""
+    return [name for name in environment_files() if name.startswith("locks/") and name.endswith(".txt")]
+
+
+def distribution(name: str) -> bytes:
+    """The pins of distribution `name` (normalized) in the environment's locks (`environment_locks`), each
+    with its lock's name, or `MISSING` where none pins it (a run's import of the project itself, of a package
+    no lock installs): a CUDA lock's pin of it moves no CPU row (2026-12-13)."""
+    held = [f"{lock}\n{found[name]}" for lock in environment_locks() if Path(lock).is_file()
+            and name in (found := _locked(lock, Path(lock).stat().st_mtime_ns))]
+    return hashlib.sha256("\n\n".join(held).encode()).digest() if held else MISSING
+
+
+@functools.lru_cache(maxsize=16)
+def _locked(path: str, stamp: int) -> dict[str, str]:
+    """The pins of the lock at `path` (`pins`), read once while its modification time is `stamp`."""
+    return pins(Path(path).read_text())
 
 
 def unit(path: str, name: str) -> bytes:
@@ -222,7 +331,8 @@ def contents(name: str) -> bytes:
     resolves to, that file's bytes and the cache's (`linker_cache`). A path a run probed (followed.py's
     `PROBED`: "probe:" and the path) is what a probe answers of it (`probed`), never its bytes, which no probe
     reads. An import's search of a checkout directory for a name (followed.py's `LOOKUP`) is what that search
-    finds there (`looked_up`)."""
+    finds there (`looked_up`). An installed distribution a run imported a module of (followed.py's `DIST`)
+    is its pins in the locks (`distribution`)."""
     if name.startswith("limit:"):
         return hashlib.sha256(host().limit(name).encode()).digest()
     if name.startswith(followed.LINKER_CACHE):
@@ -231,6 +341,8 @@ def contents(name: str) -> bytes:
         return probed(Path(name.removeprefix(followed.PROBED)))
     if name.startswith(followed.LOOKUP):
         return looked_up(Path(name.removeprefix(followed.LOOKUP)))
+    if name.startswith(followed.DIST):
+        return distribution(name.removeprefix(followed.DIST))
     if followed.CODE in name:
         path, _, executed = name.partition(followed.CODE)
         if not Path(path).is_file():

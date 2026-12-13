@@ -5,6 +5,7 @@ alone, measured once as Grain's spawned workers run, which automatic loading siz
 import base64
 import functools
 import logging
+import math
 import pickle
 import subprocess
 import sys
@@ -39,7 +40,9 @@ def worker_start() -> tuple[float, int]:
     """How long a loading worker of this process takes to start and the bytes it then holds alone, measured
     once in a fresh interpreter run as a worker of this process's would be (`WORKER`): its seconds and its
     private bytes. A main module whose run as a worker fails is measured importing alone, its bytes
-    `WORKER_PROCESS_BYTES`."""
+    `WORKER_PROCESS_BYTES`. Where no process may start (a sandbox that refuses one: the live site's training
+    contexts), a worker never starts: infinite seconds, which size no worker (`Loading.resolved`), the run
+    reading in its process (2026-12-13: the measure's refused start failed every training cell)."""
     from multiprocessing import spawn
 
     prepared = {key: value for key, value in spawn.get_preparation_data("dew-loading-worker").items()
@@ -50,6 +53,9 @@ def worker_start() -> tuple[float, int]:
                                base64.b64encode(pickle.dumps(prepared)).decode()],
                               check=True, capture_output=True, text=True)
         return time.perf_counter() - began, int(done.stdout.split()[-1])
+    except PermissionError as refused:
+        _log.info("no loading worker may start here (%s): the run reads in its process", refused)
+        return math.inf, WORKER_PROCESS_BYTES
     except (subprocess.CalledProcessError, ValueError, IndexError) as error:
         _log.warning("a loading worker's start, its main module run again, failed (%s); measured importing "
                      "alone, at %d MiB", error, WORKER_PROCESS_BYTES // 2**20)

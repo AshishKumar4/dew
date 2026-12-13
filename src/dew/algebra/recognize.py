@@ -588,12 +588,25 @@ def _constants(index: fusion.Index) -> frozenset[jcore.Var]:
 
 
 def _barriers(index: fusion.Index) -> frozenset[int]:
-    """Places of equations no recognized region may hold (effects or `BARRIERS`), cached once on `index`."""
+    """Places of equations no recognized region may hold (effects, `BARRIERS`, and a move between meshes,
+    `_moved`), cached once on `index`."""
     if index.analysis.barriers is None:
         index.analysis.barriers = frozenset(
             place for place, equation in enumerate(index.jaxpr.eqns)
-            if equation.effects or _binds(equation, BARRIERS))
+            if equation.effects or _binds(equation, BARRIERS) or _moved(equation))
     return index.analysis.barriers
+
+
+def _moved(equation: jcore.JaxprEqn) -> bool:
+    """Whether `equation` moves one value between meshes, its result typed on another mesh than its operand
+    (a reshard onto the Explicit mesh a gathered region traces under, from the step's mesh or from none,
+    `sharding.explicit_over`, and its result's placement back): a region holding it, or a call reading its
+    operand, would bind values of two meshes under one, which JAX refuses."""
+    if len(equation.invars) != 1 or len(equation.outvars) != 1:
+        return False
+    (source,), (made,) = equation.invars, equation.outvars
+    return (isinstance(source, jcore.Var) and isinstance(source.aval, ShapedArray)
+            and isinstance(made.aval, ShapedArray) and source.aval.sharding.mesh != made.aval.sharding.mesh)
 
 
 _UNIT_LAYOUTS = (jax.lax.reshape_p, jax.lax.squeeze_p, jax.lax.broadcast_in_dim_p)
@@ -865,9 +878,11 @@ def _summed_rows(index: fusion.Index, anchor: jcore.Var) -> list[jcore.Var]:
 def _sources(index: fusion.Index, var: jcore.Var, reach: int) -> list[jcore.Var]:
     """`var` and the values it is made from by up to `reach` equations of one operand each (a scale by a
     constant, a cast, a layout, an activation), farthest first: a value made from the body's constants and
-    literals alone (a mask of iotas, a table it closed over, `_constants`) none of them. Read nearest first,
-    the values an operand a region reads may be bound as, the call's own casts and layouts of it the
-    region's equations (a weight cast and broadcast along the rows, a gate's activation)."""
+    literals alone (a mask of iotas, a table it closed over, `_constants`) none of them, nor one past a move
+    between meshes (`_moved`: a call reading it would be typed on the mesh it left, beside the values the
+    region makes on its own). Read nearest first, the values an operand a region reads may be bound as, the
+    call's own casts and layouts of it the region's equations (a weight cast and broadcast along the rows, a
+    gate's activation)."""
     chain, current = [var], var
     for _ in range(reach):
         place = index.producer.get(current)
@@ -875,7 +890,7 @@ def _sources(index: fusion.Index, var: jcore.Var, reach: int) -> list[jcore.Var]
             break
         operands = list(dict.fromkeys(atom for atom in index.jaxpr.eqns[place].invars
                                       if isinstance(atom, jcore.Var) and atom not in _constants(index)))
-        if len(operands) != 1:
+        if len(operands) != 1 or _moved(index.jaxpr.eqns[place]):
             break
         current = operands[0]
         chain.append(current)

@@ -13,7 +13,7 @@ from test_attention_mosaic import CALLS, SEEDS, _bound_backward, _check_spans, _
 
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.templates import assembled, attention as template, attention_mosaic
+from dew.nn.kernels.templates import assembled, attention as template, attention_mosaic, corrections
 from dew.nn.kernels.templates.hooks import Hook
 
 pytestmark = pytest.mark.kernel
@@ -124,8 +124,8 @@ def test_the_forward_on_tcgen05s_rows_at_d256_holds_every_property_in_every_inte
     launch_tmem = placed.ROWS.product_columns(launch_products)
     threads, arrivals = programs(
         _placed_forward(tiles, spans), query, key,
-        threads=tiles.consumers + 1 + len(placed.correction_roles(placed.ROWS, tiles.consumers, launch_tmem,
-                                                                  tmem)),
+        threads=tiles.consumers + 1 + len(corrections.joined(placed.ROWS, tiles.consumers, launch_tmem,
+                                                             tmem)),
         rare=False)
     (issuer,) = [thread for thread in threads if any(ev.kind == "product" for ev in thread)]
     q_smem = _consumer_q_smem(threads, tiles.consumers)
@@ -198,7 +198,7 @@ def test_placed_forward_uses_rounded_tmem_residency_for_query_placement():
     short-circuiting `proposes`."""
     from jax._src.pallas.mosaic_gpu import primitives as gpu_primitives
 
-    from dew.nn.kernels.templates import placed, report
+    from dew.nn.kernels.templates import report
 
     def has_tmem_copy(jaxpr) -> bool:
         return any(eq.primitive is gpu_primitives.async_copy_smem_to_tmem_p
@@ -261,7 +261,7 @@ def test_placed_forward_uses_rounded_tmem_residency_for_query_placement():
                          residuals=template.Kept.NONE, interpret=False)
     with generation.assumed("sm100"):
         assert op_192.joined_roles(ba_192, dataclasses.replace(ROWS_TILES, columns=192), target) == (
-            (placed.CORRECTION, 1),)
+            (corrections.CORRECTION, 1),)
         assert op_192.joined_roles(ba_192, dataclasses.replace(ROWS_TILES, columns=128), target) == ()
     bwd = attention_mosaic.MosaicBackward(scale=128 ** -0.5, keys=256, form="full")
     called = False

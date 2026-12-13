@@ -114,7 +114,7 @@ def test_a_wide_packed_map_fits_both_halves_of_each_side_at_its_requested_reside
         assert emission.resident_of(kernel) * 6 * single.shape[1] <= target.multiprocessor.registers
 
 
-@pytest.mark.parametrize("width", [128, 151, 8192, 8320])
+@pytest.mark.parametrize("width", [128, 151, 2560, 5120, 8192, 8320, 65536])
 def test_a_row_reduction_precedes_the_map_and_partials_keep_their_residue(width):
     def launch(x, weight, *, interpret):
         def terms(value, *, weight, statistic, mask):
@@ -169,3 +169,71 @@ def test_a_whole_bfloat16_rows_norm_gradient_keeps_each_programs_partial():
     dw = (h * dy).reshape(12, 2, -1).sum(0)
     args = (x.astype(jnp.bfloat16), dy.astype(jnp.bfloat16), weight, np.full(24, 4., np.float32))
     _check(normalized, args, (dx.astype(jnp.bfloat16), dw))
+
+
+@pytest.mark.parametrize("chip", ["sm90", "sm100"])
+def test_a_row_wider_than_a_ctas_shared_memory_reduces_over_a_pair(chip):
+    """A forward reduction of rows too wide to stage in one CTA's shared memory runs on CTA pairs, each
+    staging its half of a row and the halves' sums totaled across the pair through distributed shared
+    memory (`across.total_across_pair`): it lowers for an H100 and a B200 and stores across its pair (row
+    16566 C1: QuACK's cluster reduction of a wide row, read from device memory once; interpreted, it runs
+    on one CTA, as the 65536-wide reduction checks)."""
+    from jax.extend import core as jcore
+
+    from dew.nn.kernels.lowered import kernel_calls
+
+    def total(x):
+        def terms(value, *, weight, statistic, mask):
+            return value, value
+
+        def finish(value, total):
+            return (value + total[:, None], None), total
+
+        y, _, stats = rows.reduce_rows((x,), terms, finish, name="total", interpret=False,
+                                       dtypes=(x.dtype, None))
+        return y, stats
+
+    shape = jax.ShapeDtypeStruct((4, 65536), jnp.float32)
+    with generation.assumed(chip):
+        lowered = lowered_for(total, (shape,), chip)
+        closed = jax.make_jaxpr(total)(shape)
+    assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
+    kernels = [eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS]
+    stored = {eqn.primitive.name for kernel in kernels for body in jcore.jaxprs_in_params(kernel.params)
+              for eqn in programs.equations(body)}
+    assert "async_store_smem" in stored
+
+
+@pytest.mark.parametrize("width", [2560, 5120])
+def test_a_row_no_power_of_two_tile_divides_reduces_on_the_warpgroup(width):
+    """A row of 2560 or 5120 columns, which no power-of-two tile of its width divides, walks whole warpgroup
+    tiles that do (512 and 1024 wide, five a row): one Mosaic GPU launch, no masked Triton tile idling part of
+    its lanes (row 16566 C1: Qwen's hidden widths on the row engine)."""
+    from dew.nn.kernels.lowered import kernel_calls
+
+    def total(x):
+        def terms(value, *, weight, statistic, mask):
+            return value, value
+
+        def finish(value, total):
+            return (value + total[:, None], None), total
+
+        return rows.reduce_rows((x,), terms, finish, name="total", interpret=False, dtypes=(x.dtype, None))
+
+    with generation.assumed("sm90"):
+        lowered = lowered_for(total, (jax.ShapeDtypeStruct((8, width), jnp.bfloat16),), "sm90")
+    assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
+
+
+def test_a_norms_reverse_finds_the_programs_its_rows_walk_on_the_warpgroup():
+    """`rows.whole_programs` states the programs at which the warpgroup's walk takes a reverse's rows, as
+    `reduce_rows` takes them: the most up to the count asked whose residues' rows are whole programs (4096
+    rows at up to 342 programs: 256), none where no warpgroup tile divides the width (row 16566 C1: a norm
+    choosing its warps by the engine's own statement of which walk runs)."""
+    with generation.assumed("sm90"):
+        target = generation.gpu_target()
+        found = (rows.whole_programs(target, 4096, 8320, 1, 342, mosaic=True),
+                 rows.whole_programs(target, 4096, 8320, 3, 342, mosaic=True),
+                 rows.whole_programs(target, 4096, 151, 1, 342, mosaic=True),
+                 rows.whole_programs(target, 4096, 8192, 1, 342, mosaic=False))
+    assert found == (256, None, None, None)
