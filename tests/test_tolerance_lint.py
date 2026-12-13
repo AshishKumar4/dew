@@ -367,11 +367,11 @@ def test_only_the_heads_own_rereadings_authorize_a_count_against_its_base(lint, 
     assert (lint.Ratchet.RAISES, "HEAD", "tests/test_a.py") in _held(lint.ratchet(repo, "main"))
 
 
-def test_the_base_is_held_along_its_first_parents_and_a_head_by_its_net_change(lint, tmp_path):
-    """Main's published history is held step by step along its first parents and a head by its net change:
-    a lane that dropped an entry, restored it and dropped it again for good is no loosening, as a head or
-    landed, its restoring commit no step of main's (62009f8a8, a test cut's history); a lane whose net change
-    raises a count lands a raise, held at the merge that brought it to main."""
+def test_a_head_is_held_by_its_net_change_and_mains_published_history_is_not_replayed(lint, tmp_path):
+    """A head is held by its net change: a lane that dropped an entry, restored it and dropped it again for
+    good is no loosening, as a head or landed (62009f8a8, a test cut's history); a lane whose net change
+    raises a count is held as a head, and once main published it, main's history is not replayed against
+    later heads (2026-12-13: a loosening main once published failed every later train)."""
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
@@ -389,11 +389,9 @@ def test_the_base_is_held_along_its_first_parents_and_a_head_by_its_net_change(l
     assert list(lint.ratchet(repo, "main")) == []
     subprocess.run(["git", "checkout", "-q", "-b", "raise"], cwd=repo, check=True)
     _commit(repo, _inventory({"tests/test_b.py": 3}), "the lane raises b")
+    assert (lint.Ratchet.RAISES, "HEAD", "tests/test_b.py") in _held(lint.ratchet(repo, "main"))
     _merged(repo, "raise", "main", _inventory({"tests/test_b.py": 3}), "main lands the raise")
-    landing = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True,
-                             text=True).stdout.strip()
-    [raised] = [finding for finding in lint.ratchet(repo, "main") if finding.ratchet == lint.Ratchet.RAISES]
-    assert (raised.commit, raised.file) == (landing[:9], "tests/test_b.py")
+    assert list(lint.ratchet(repo, "main")) == []
 
 
 def test_a_landing_of_the_rule_alone_authorizes_no_later_raise(lint, tmp_path):
@@ -410,7 +408,6 @@ def test_a_landing_of_the_rule_alone_authorizes_no_later_raise(lint, tmp_path):
     _commit(repo, _inventory({"tests/test_a.py": 1}), "the rule reads more", {lint.RULE: "r = 2\n"})
     _commit(repo, _inventory({"tests/test_a.py": 2}), "a later raise")
     assert (lint.Ratchet.RAISES, "commit", "tests/test_a.py") in _held(lint.ratchet(repo))
-    assert (lint.Ratchet.RAISES, "commit", "tests/test_a.py") in _held(lint.ratchet(repo, "main"))
 
 
 def test_the_ratchet_holds_a_branch_to_its_base_and_refuses_a_shallow_history(lint, tmp_path):

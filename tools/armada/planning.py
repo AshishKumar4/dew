@@ -118,7 +118,13 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
     last run (`green_record`'s `changed`, its first class's), each by the seconds of the rows it reran
     (`weights`, a row's planned seconds, one where none is given)."""
     token, held = os.environ.get(ci.READ_TOKEN), ci.pinned_classes()
-    if not token or not held or "DEW_XLA_CACHE_URL" not in os.environ:
+    # A lookup the plan cannot make is said, each row counted under why (2026-12-13: a plan with no read token
+    # kept nothing and said nothing).
+    endpoint = "DEW_XLA_CACHE_URL" in os.environ
+    if refused := ("no read token" if not token else "no cache endpoint" if not endpoint
+                   else "no class the tasks run on" if not held else None):
+        if rows:
+            missed[refused] = missed.get(refused, 0) + len(rows)
         return {}
     # The plan's one reading of the checkout, which every row's key reads its inputs from.
     reading = ci.run_keys.Reading()
