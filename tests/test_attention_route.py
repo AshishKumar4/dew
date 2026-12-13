@@ -301,6 +301,29 @@ def test_side_of_one_dense_bias_and_route_hooks_stats():
         jax.jit(with_gradients(rows_of)), draw4, "the route's softmax rows", seeds=FEWEST_SEEDS)
 
 
+def test_the_epilogue_takes_a_declared_entrywise_lowered_whole_sided_output_hook_alone():
+    """An inference call's epilogue applies a declared sigmoid gate in place of XLA (`epilogue_hook`); the
+    same gate undeclared, a declared gate shared over heads, a declared side's exponential Mosaic GPU does not
+    lower and a declared hook that is not entrywise stay in XLA past the fp32 output
+    (`attention_route._epilogue_takes`)."""
+    rows, width = (1, 8, 4), 96
+    gate = Side(jnp.zeros((*rows, width), jnp.bfloat16), template.Kind.OUTPUT)
+    shared = Side(jnp.zeros((1, 8, 1, width), jnp.bfloat16), template.Kind.OUTPUT)
+
+    def takes(fn, *sides, declared=True):
+        fn = attention_route.epilogue_hook(fn) if declared else fn
+        return attention_route._epilogue_takes(Hook(fn, sides), rows, width)
+
+    with generation.assumed("sm90"):
+        assert takes(lambda o, g: o * jax.nn.sigmoid(g), gate)
+        assert takes(lambda o: 1 / (o - 1))
+        assert not takes(lambda o, g: o * jax.nn.sigmoid(g), gate, declared=False)
+        assert not takes(lambda o, g: o * jax.nn.sigmoid(g), shared)
+        assert not takes(lambda o, g: o * jnp.expm1(g), gate)
+        # A hook its probe cannot trace declines rather than raises.
+        assert not takes(lambda o: (o.reshape(3, -1) * 2).reshape(o.shape))
+
+
 def test_output_hook_precision_and_cotangent_scaling_contracts():
     """Rows 15224/15326: output hook reads un-narrowed fp32 output and handles fp16 cotangents past max
     or small cotangents beside large ones in both fast and accurate forms."""

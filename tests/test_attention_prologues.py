@@ -459,6 +459,80 @@ def test_a_prologued_mixer_call_is_on_par_with_its_heads_taken_before_it(family)
         truth_fn=lambda *xs: dict.fromkeys(routes, truth(*xs)))
 
 
+def test_a_declared_gate_rides_the_templates_launch_where_no_derivative_is_taken():
+    """A gate declared entrywise (`attention_route.epilogue_hook`, as a model's is) on the template's route is
+    the template's own output hook in a call no derivative is taken of: the call's output is the route's
+    given the gate (`Hooks.output`: its fp32 output gated, rounded once), and a differentiated call's
+    gradients are those of the gate applied past the call, training's form unchanged."""
+    gate = attention_route.epilogue_hook(lambda out, g: out * jax.nn.sigmoid(g).astype(out.dtype))
+    draws = jax.random.split(jax.random.key(3), 5)
+    q, g = (jax.random.normal(draw, (1, 128, 4, 32), jnp.bfloat16) for draw in draws[:2])
+    k, v = (jax.random.normal(draw, (1, 128, 2, 32), jnp.bfloat16) for draw in draws[2:4])
+    cotangent = jax.random.normal(draws[4], (1, 128, 4, 32), jnp.float32)
+    spans = template.spans(128, 128, 1, causal=True)
+
+    def hooked(q, k, v, g):
+        with generation.chosen(attention="template"):
+            return scaled_dot_product_attention(q, k, v, causal=True,
+                                                output_hook=Hook(gate, (Side(g, template.Kind.OUTPUT),)))
+
+    def routed(q, k, v, g):
+        return attention_route.attend(q, k, v, spans,
+                                      template.Hooks(output=Hook(gate, (Side(g, template.Kind.OUTPUT),))))
+
+    def past(q, k, v, g):
+        with generation.chosen(attention="template"):
+            out = scaled_dot_product_attention(q, k, v, causal=True)
+        return template.output_hooked_rows(out, gate, (Side(g, template.Kind.OUTPUT),))
+
+    def gradients(fn):
+        def loss(*operands):
+            return jnp.sum(fn(*operands).astype(jnp.float32) * cotangent)
+        return jax.jit(jax.grad(loss, argnums=(0, 1, 2, 3)))(q, k, v, g)
+
+    assert jnp.array_equal(jax.jit(hooked)(q, k, v, g), jax.jit(routed)(q, k, v, g))
+    for mine, theirs in zip(gradients(hooked), gradients(past), strict=True):
+        assert jnp.array_equal(mine, theirs)
+
+
+def test_a_gated_mixers_inference_on_the_template_is_on_par_with_its_float64_self():
+    """An output-gated mixer (Qwen3.5's, its heads' norm and rotation deferred into the template) whose gate
+    rides the template's launch in a call no derivative is taken of holds Check 1 against the same layer in
+    float64, beside the xla route's gate past the call."""
+    layer = MIXER_LAYERS["qwen3.5"]()
+    params = nn.unbox(layer.init(jax.random.key(0), jnp.zeros((2, TOKENS, 128), jnp.bfloat16)))
+
+    def applied(route: str):
+        def run(p, inp):
+            with generation.chosen(attention=route):
+                return layer.apply(p, inp)
+        return run
+
+    wide = layer.clone(ctx=dataclasses.replace(layer.ctx, dtype=jnp.float64))
+    assert_as_exact(
+        applied("template"), dew_path(applied("xla")),
+        lambda s: (params, jax.random.normal(jax.random.key(s), (2, TOKENS, 128)).astype(jnp.bfloat16)),
+        "a gated mixer's inference on the template", seeds=SEEDS, truth_fn=wide.apply)
+
+
+def test_an_undeclared_output_hook_takes_a_grouped_decode_steps_output_as_its_call_returns_it():
+    """An output hook no one declared entrywise (`attention_route.epilogue_hook`) takes a grouped decode
+    step's output in the call's own layout, every route's: a hook over its rows, which the step's grouping of
+    four query heads into two key heads' rows would mix, is the hook applied past the call."""
+    def across_rows(out):
+        return out - jnp.mean(out, axis=0, keepdims=True)
+
+    q = jax.random.normal(jax.random.key(0), (2, 1, 4, 32), jnp.bfloat16)
+    k, v = (jax.random.normal(jax.random.key(n), (2, 64, 2, 32), jnp.bfloat16) for n in (1, 2))
+    lengths = jnp.asarray([40, 64], jnp.int32)
+    for route in ("template", "xla"):
+        with generation.chosen(attention=route):
+            hooked = scaled_dot_product_attention(q, k, v, key_value_seq_lengths=lengths,
+                                                  output_hook=Hook(across_rows))
+            plain = scaled_dot_product_attention(q, k, v, key_value_seq_lengths=lengths)
+        assert jnp.array_equal(hooked, template.output_hooked_rows(plain, across_rows, ())), route
+
+
 def test_prologue_routing_wide_norm_and_dead_value_pruning():
     """Rows 15217, 15225, 15494: fp64 norm scales run eager without overflow; H100 width-128 fuses Qwen3
     prologue and ignores discarded narrow temps; width-256 falls back to eager norm kernels."""
