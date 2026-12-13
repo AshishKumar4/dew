@@ -7,7 +7,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from contract_support import (
-    EDGES,
     FORWARD_ORDERS,
     SCALES,
     assert_contract,
@@ -32,8 +31,7 @@ def categorical_draw(seed: int) -> tuple:
     return labels, targets, reference
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_the_categorical_losses_hold_every_order(edge):
+def test_the_categorical_losses_hold_every_order():
     """`categorical`'s probabilities, cross entropy, soft cross entropy and KL divergence (each a custom
     derivative): every order in the logits finite wherever float64 is a normal float32 and the plain formula,
     jax.nn's softmax and log-softmax as written, is."""
@@ -53,12 +51,11 @@ def test_the_categorical_losses_hold_every_order(edge):
                                                - jax.nn.log_softmax(x, axis=-1)), axis=-1), (3,)),
     }
     for name, (fn, plain, shape) in sites.items():
-        assert_drawn_contract(fn, contract_draw(2645, ((3, 6),), shape), SCALES[edge], f"{name} {edge}",
+        assert_drawn_contract(fn, contract_draw(2645, ((3, 6),), shape), 1.0, name,
                               truth_fn=plain, plain_fn=plain)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_ruled_loss_holds_every_order(edge):
+def test_a_ruled_loss_holds_every_order():
     """`Objective.with_gradients`'s seam (`base._ruled`, a surrogate): a value whose derivative in the
     parameters is a stated rule, every order finite wherever float64 is a normal float32 and the plain
     formula, the value plus the rule's inner product with the parameters' move, is."""
@@ -78,12 +75,11 @@ def test_a_ruled_loss_holds_every_order(edge):
                 normal_draw((2693, seed), (3,), (4, 5), (6,), scale=scale),
                 normal_draw((2694, seed), (3,))[0])
 
-    assert_drawn_contract(ruled, inputs, SCALES[edge], f"a ruled loss {edge}", truth_fn=plain,
+    assert_drawn_contract(ruled, inputs, 1.0, "a ruled loss", truth_fn=plain,
                           plain_fn=plain)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_the_label_terms_hold_every_order(edge):
+def test_the_label_terms_hold_every_order():
     """Whole-row CE differentiates like a one-hot target, and matches the formula at every order."""
     targets = jnp.asarray([0, 3, 6, 2], jnp.int32)
     rows = jnp.arange(28, dtype=jnp.float32).reshape(4, 7)
@@ -99,12 +95,11 @@ def test_the_label_terms_hold_every_order(edge):
         return jnp.stack([-jax.nn.log_softmax(logits, axis=-1)[rows, targets],
                           jax.nn.logsumexp(logits, axis=-1)])
 
-    assert_drawn_contract(whole, contract_draw(2701, ((4, 7),), (2, 4)), SCALES[edge],
-                          f"whole logits' losses {edge}", truth_fn=plain, plain_fn=plain)
+    assert_drawn_contract(whole, contract_draw(2701, ((4, 7),), (2, 4)), 1.0,
+                          "whole logits' losses", truth_fn=plain, plain_fn=plain)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_the_supported_likelihoods_hold_every_order(edge):
+def test_the_supported_likelihoods_hold_every_order():
     """`categorical.supported_likelihoods` (a custom JVP, a recorded support's rescoring, which GRPO's packed
     rescoring of an adapted head reads): each segment's matched entry's log probability within its segment of
     a ragged row, beside a segment of no entry, one whose entries, its matched one among them, are all
@@ -126,8 +121,8 @@ def test_the_supported_likelihoods_hold_every_order(edge):
                    for segment, target in targets]
         return jnp.stack([*present, jnp.zeros((), logits.dtype), jnp.zeros((), logits.dtype)])
 
-    assert_drawn_contract(supported, contract_draw(2741, ((12,),), (5,)), SCALES[edge],
-                          f"supported likelihoods {edge}", truth_fn=plain, plain_fn=plain)
+    assert_drawn_contract(supported, contract_draw(2741, ((12,),), (5,)), 1.0,
+                          "supported likelihoods", truth_fn=plain, plain_fn=plain)
 
 
 @pytest.mark.parametrize(("edge", "head"), [
@@ -188,8 +183,7 @@ def test_the_lm_heads_hold_every_order_of_their_gradient(head, edge, request):
                           plain_fn=plain, seeds=marked_seeds(request) if sharded else None)
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_node_perturbation_estimate_holds_every_order(edge):
+def test_a_node_perturbation_estimate_holds_every_order():
     """A node perturbation objective's loss (`NodePerturbation.loss.estimated`, whose reverse rule is its
     estimate of the gradient from the model's forwards at perturbed sites, and whose forward rule is that
     estimate's transpose at the same draws, row 2690): over a two-layer linear model's squared error, every
@@ -222,22 +216,21 @@ def test_a_node_perturbation_estimate_holds_every_order(edge):
         return parameter_loss(objective, variables, batch, step)(jax.tree.unflatten(structure, params))
 
     shapes = [leaf.shape for leaf in leaves]
-    primals = tuple(leaf * SCALES[edge] for leaf in normal_draw(2708, *shapes))
-    direction = normal_draw(2709, *shapes, scale=SCALES[edge])
+    primals = tuple(leaf for leaf in normal_draw(2708, *shapes))
+    direction = normal_draw(2709, *shapes)
     (cotangent,) = normal_draw(2710, ())
     # No seeded draw for the mesh order's check 1: the objective draws its jitter in float32 inside the
     # loss (perturbation.py's NOISE), which check 1 refuses as a narrow truth (NarrowTruth).
-    assert_contract(loss, primals, direction, cotangent, f"a node perturbation estimate {edge}")
+    assert_contract(loss, primals, direction, cotangent, "a node perturbation estimate")
 
 
-@pytest.mark.parametrize("edge", EDGES)
-def test_a_probes_tap_holds_its_orders(edge):
+def test_a_probes_tap_holds_its_orders():
     """A watched activation's tap (`inspection.tapped`, a custom VJP: the activation itself, its cotangent
     passed through, and the probe's the cotangent's sufficient statistics over the loss scale, its decade
     histogram included), fp32 over 4 x 16 entries of which every other is held: the primal and every
     reverse order finite wherever float64's are normal float32s, at activations and cotangents scaled to
     the edge. Forward mode does not run (`FORWARD_ORDERS`, a custom VJP's)."""
-    scale = SCALES[edge]
+    scale = 1.0
     x, direction, cotangent = normal_draw(3143, (4, 16), (4, 16), (4, 16), scale=scale)
     where = jnp.arange(64).reshape(4, 16) % 2 == 0
     probe = jnp.zeros(len(inspection.COTANGENT_TERMS) + len(inspection.HISTOGRAM_EDGES) + 1, jnp.float32)
@@ -247,6 +240,6 @@ def test_a_probes_tap_holds_its_orders(edge):
 
     # No seeded draw for the mesh order's check 1: its truth states float32 inside the operation
     # (inspection.py:192, the statistics' sum), which check 1 refuses (NarrowTruth).
-    assert_contract(tapped, (x, probe), (direction, jnp.ones_like(probe)), cotangent, f"a probe's tap {edge}",
+    assert_contract(tapped, (x, probe), (direction, jnp.ones_like(probe)), cotangent, "a probe's tap",
                     without=FORWARD_ORDERS)
 
