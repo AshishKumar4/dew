@@ -16,8 +16,10 @@ dot products with XLA's own dot, not YNNPACK's, which rounds them further
 from exact (not on a TPU, whose libtpu reads XLA_FLAGS too). On CUDA,
 `--xla_gpu_enable_allocator_spatial_partitioning=false` keeps a preallocated
 GPU pool in one piece for a step's temporaries. Dew leaves command buffer
-kinds to XLA because capturing loops that conditionally exchange ragged rows
-can deadlock multi-GPU programs. If you set any of these flags
+kinds at XLA's defaults, which omit loops. Capturing a loop with a conditional
+ragged all-to-all can deadlock multiple GPUs. An explicit
+`--xla_gpu_enable_command_buffer=+WHILE` runs a while loop's trips as a CUDA
+graph's, with no host read of its predicate between them. If you set any of them
 yourself in XLA_FLAGS, your value is kept. A division whose accuracy needs the GPU to
 round to the nearest float asks it in its own program
 (`dew.nn.division.divided_exactly`), the one program compiled so.
