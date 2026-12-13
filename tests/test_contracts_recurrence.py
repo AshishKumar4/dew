@@ -44,7 +44,7 @@ from dew.nn.kernels import (
 from dew.nn.kernels.templates.recurrence import turned
 from dew.nn.linear import causal_conv1d
 from dew.nn.mixers.mamba2 import chunk_ssd
-from dew.nn.programs import equations
+from dew.nn.programs import equations, high_expansion
 from dew.nn.sharding import manual_map
 
 DELTA_RULE_EDGES = {"normal": 1.0, "the largest its chunk holds": 2.0**62, "near the largest": 2.0**63,
@@ -820,10 +820,15 @@ def test_a_walk_traced_for_a_gpu_steps_a_short_walks_tokens_in_turn_and_holds_ev
         program = jax.make_jaxpr(lambda update: recurrence_inner.momentum_walk(
             jnp.full((2, length), 0.5), jnp.full((2, length), 0.9), real, update, jnp.zeros((2, 3)),
             jnp.zeros((2, 3))))(jnp.ones((2, length, 3)))
-        # The walk's own loop: a scan over its tokens carrying its states, not a map over stacked values.
-        scanned = any(equation.primitive is jax.lax.scan_p and equation.params["length"] == length
-                      and equation.params["num_carry"] > 0 for equation in equations(program.jaxpr))
-        assert scanned == stepped
+        def walked(jaxpr) -> bool:
+            # The walk's own loop, within the linear map its expansion runs (`generation.linear_map`): a scan
+            # over its tokens carrying its states, not a map over stacked values.
+            return any((equation.primitive is jax.lax.scan_p and equation.params["length"] == length
+                        and equation.params["num_carry"] > 0)
+                       or ((expansion := high_expansion(equation)) is not None and walked(expansion))
+                       for equation in equations(jaxpr))
+
+        assert walked(program.jaxpr) == stepped
         _momentum_walk_contract(real, f"a {length}-token momentum walk as an sm90 walks it")
 
 
