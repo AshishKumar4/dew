@@ -1810,8 +1810,12 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import _parts_launched, part_counts
 
+    # Sizes known as the call traces read as they are past the batching wrapper (`gemm`'s `held_sizes`).
+    held_sizes = group_sizes if isinstance(group_sizes, np.ndarray) else None
+
     def kernel(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                joined, beside, chained, *, interpret):
+        group_sizes = group_sizes if held_sizes is None else held_sizes
         # An fp32 product asked above the default precision runs as its operands' bf16 parts where a launch
         # takes them (`_in_parts`); the matrix's values are `rhs`'s where the rows' dtype holds them, else
         # theirs rounded to it, as the product multiplies them.
