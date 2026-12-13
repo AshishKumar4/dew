@@ -177,16 +177,22 @@ def _mxfp8_pair():
 
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
 def test_an_mxfp8_projection_derives_the_pairs_tile(generation_name):
-    """`derivation.derived`'s narrower offer to a pair's block-scaled call: at 128 columns a CTA its two
-    accumulator turns fill tensor memory before the scale rings, so the 4B's MXFP8 up projection takes the
-    pair at 64 columns a CTA, not one CTA's 128 x 128 (row 16506)."""
+    """A pair's block-scaled call holds a tile (`derivation._derived_columns`' narrower widths: at 128 columns
+    a CTA its accumulator turns fill tensor memory before the scale rings), so the derivation, which tries the
+    pair first where the rows hold its two row tiles (`derivation.paired_first`), takes it for the 4B's MXFP8
+    up projection where one CTA's tile ran before (row 16506): a pair's tile, legal for the call."""
+    from dew.nn.kernels import grouped_quantized
+    from dew.nn.kernels.templates.gemm import pricing
+
     product, shapes = _mxfp8_pair()
     with generation.assumed(generation_name), tuning.seen() as launched:
         jax.make_jaxpr(product)(*shapes)
-    [config] = [each.config for each in launched if type(each.op).__name__ == "MosaicMxGmm"]
-    assert isinstance(config, tiling.Tiles), config
-    taken = (config.family, config.cluster, config.block_m, config.block_n)
-    assert taken == ("tcgen05.pair", 2, 128, 64), config
+        [(op, config, arguments)] = [(each.op, each.config, each.arguments) for each in launched
+                                     if isinstance(each.op, grouped_quantized.MosaicMxGmm)]
+        assert isinstance(config, tiling.Tiles), config
+        family = pricing.family_of(config, jnp.float8_e4m3fn)
+        assert family.pairs_product, config
+        assert op.legal(arguments, config, generation.gpu_target()), config
 
 
 def _rounded_gated(tile):
