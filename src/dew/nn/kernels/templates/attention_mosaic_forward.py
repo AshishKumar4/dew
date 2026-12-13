@@ -1236,20 +1236,9 @@ def _deferred_step(program: _Program, spec: algebra.Forward, scored: Callable, q
     issued_into = []  # the sums the step before's product was issued into (a value where interpreted)
 
     def issued():
-        keys = slots["keys"].transpose((1, 0))
-        prev_values = slots.previous("values")
-
-        def deferred():
-            # A value only when interpreted: a scoped walk's accumulator is a ref issued into in place.
-            sums = family.deferred_products(acc, weights, prev_values)
-            if pingpong is not None:
-                pingpong.give()
-            return sums if isinstance(sums, jax.Array) else None
-
-        if pingpong is not None:
-            pingpong.take()
-        sums, logits = family.product_with(q, keys, (tiles.block_q, tiles.block_k), deferred)
-        issued_into.append(acc if sums is None else sums)
+        sums, logits = _issued_deferred(family, q, slots, (tiles.block_q, tiles.block_k), acc, weights,
+                                        pingpong)
+        issued_into.append(sums)
         return logits
 
     _, coords, logits, products = scored(index, slots, product=issued)
@@ -1270,6 +1259,27 @@ def _deferred_step(program: _Program, spec: algebra.Forward, scored: Callable, q
     state = algebra.plain_step(spec, algebra.imported((issued_into[0], *carry[:-1])), keys)
     (weighed,) = taken
     return (*algebra.exported(state)[1:], weighed), (state.acc,)
+
+
+def _issued_deferred(family: mosaic.Family, q, slots, tile: tuple[int, int], acc, weights, pingpong
+                     ) -> tuple:
+    """A deferring step's logits issued beside the step before's weighted values, from its carried `weights`
+    and `Slots.previous`'s values (FlashAttention 3's intra-warpgroup overlap): the sums that product went
+    into and the logits; with `pingpong` (`mosaic.Turns`), both in one turn its partner's softmax overlaps."""
+    keys = slots["keys"].transpose((1, 0))
+    prev_values = slots.previous("values")
+
+    def deferred():
+        # A value only when interpreted: a scoped walk's accumulator is a ref issued into in place.
+        sums = family.deferred_products(acc, weights, prev_values)
+        if pingpong is not None:
+            pingpong.give()
+        return sums if isinstance(sums, jax.Array) else None
+
+    if pingpong is not None:
+        pingpong.take()
+    sums, logits = family.product_with(q, keys, tile, deferred)
+    return (acc if sums is None else sums), logits
 
 
 def _inference(walk, step, start: algebra.Partial, unit, family: mosaic.Family, tile: tuple[int, int],
@@ -1789,20 +1799,8 @@ def _deferred_trained(spec: algebra.Forward, family: mosaic.Family, state: algeb
         issued_into = []
 
         def issued():
-            keys = slots["keys"].transpose((1, 0))
-            prev_values = slots.previous("values")
-
-            def deferred():
-                # A value only when interpreted: a scoped walk's accumulator is a ref issued into in place.
-                sums = family.deferred_products(acc, weights, prev_values)
-                if pingpong is not None:
-                    pingpong.give()
-                return sums if isinstance(sums, jax.Array) else None
-
-            if pingpong is not None:
-                pingpong.take()
-            sums, logits = family.product_with(q, keys, tile, deferred)
-            issued_into.append(acc if sums is None else sums)
+            sums, logits = _issued_deferred(family, q, slots, tile, acc, weights, pingpong)
+            issued_into.append(sums)
             return logits
 
         _, coords, logits, products = scored(index, slots, product=issued)

@@ -42,8 +42,8 @@ def test_the_plain_jax_backward_is_on_par_under_every_score_hook(names):
 
 def test_a_fast_walks_maximum_lags_a_tile_by_up_to_its_threshold():
     """A fast form's step keeps its row's maximum where a tile passes it by `algebra.LAG` binades or less, its
-    sums rescaled by exactly one (no pass over them, `Taken.moves`), and takes the tile's past that; either
-    way the finish is the softmax's (FlashAttention 4's rescale threshold)."""
+    sums rescaled by exactly one (no pass over them, `Taken.moves`), and takes the tile's past that
+    (FlashAttention 4's rescale threshold); the walk's Check 1 is the interpreted forwards'."""
     rows, keys, width = 2, 8, 4
     spec = algebra.Forward("full", keys, ids=False, scale=float(1 / algebra.LOG2E), natural=False)
     assert spec.base2 and spec.lag == algebra.LAG
@@ -59,12 +59,6 @@ def test_a_fast_walks_maximum_lags_a_tile_by_up_to_its_threshold():
     state = algebra.plain_step(spec, algebra.Partial(acc, peak, total),
                                algebra.Keys(coords, logits, operand, dot))
     np.testing.assert_array_equal(np.asarray(state.m), [0.0, algebra.LAG + 4])
-    weights = jnp.exp2(logits - state.m[:, None])
-    held = jnp.exp2(peak - state.m)
-    np.testing.assert_allclose(np.asarray(state.acc), np.asarray(held[:, None] * acc + weights @ values),
-                               rtol=2e-6)
-    np.testing.assert_allclose(np.asarray(state.total), np.asarray(held * total + weights.sum(axis=1)),
-                               rtol=2e-6)
 
 
 def test_a_resumed_state_carried_far_is_as_exact_as_the_references():

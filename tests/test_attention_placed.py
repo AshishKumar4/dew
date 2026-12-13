@@ -7,6 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.core import ShapedArray
 from generation_support import COMPILES_ON_CPU, INTERPRETS
 from reference_error import assert_as_exact
 from test_attention_mosaic import CALLS, SEEDS, _bound_backward, _check_spans, _pinned, _sd
@@ -333,11 +334,12 @@ def test_a_blackwell_forward_moves_part_of_its_exponentials_onto_the_lanes():
         with generation.assumed(target):
             traced = jax.make_jaxpr(lambda q, k: attention_mosaic.forward(q, k, k, spans))(q, k)
         found = list(programs.equations(traced.jaxpr))
-        widths = {eqn.outvars[0].aval.shape[-1] for eqn in found
-                  if eqn.primitive is jax.lax.exp2_p and eqn.outvars[0].aval.ndim == 2}
+        def tiles_of(primitive) -> list:
+            return [aval for eqn in found if eqn.primitive is primitive
+                    and isinstance(aval := eqn.outvars[0].aval, ShapedArray) and aval.ndim == 2]
+
         # The emulation places each exponent's integer part in an fp32's exponent bits (`emulated_exp2`).
-        return widths, any(eqn.primitive is jax.lax.shift_left_p and eqn.outvars[0].aval.ndim == 2
-                           for eqn in found)
+        return {aval.shape[-1] for aval in tiles_of(jax.lax.exp2_p)}, bool(tiles_of(jax.lax.shift_left_p))
 
     widths, built = exponentials("sm100", jnp.bfloat16)
     assert built and min(widths) < max(widths), widths

@@ -25,6 +25,18 @@ def drawing(tokens: int, width: int):
     return draw
 
 
+def _arms_and_references(arms: dict, refs: dict) -> tuple:
+    """Every arm's output by name, and the reference's at each arm's spans."""
+    def ours(q, k, v):
+        return {key: fn(q, k, v) for key, (_, fn) in arms.items()}
+
+    def reference(q, k, v):
+        by_tag = {tag: template.reference(q, k, v, spans) for tag, spans in refs.items()}
+        return {key: by_tag[tag] for key, (tag, _) in arms.items()}
+
+    return ours, reference
+
+
 def _grids(fn, *args) -> list[tuple]:
     found = []
     for eqn in equations(jax.make_jaxpr(fn)(*args).jaxpr):
@@ -67,13 +79,7 @@ def test_a_deferring_forward_is_on_par_interpreted(tokens, width, causals, sched
                 assert (min(HEADS * -(-tokens // 128), mps),) in grids, (name, grids)
             arms[f"{tag}-{name}"] = (tag, run_one)
 
-    def ours(q, k, v):
-        return {key: fn(q, k, v) for key, (_, fn) in arms.items()}
-
-    def reference(q, k, v):
-        by_tag = {tag: template.reference(q, k, v, spans) for tag, spans in refs.items()}
-        return {key: by_tag[tag] for key, (tag, _) in arms.items()}
-
+    ours, reference = _arms_and_references(arms, refs)
     assert_as_exact(jax.jit(ours), jax.jit(reference), draw, f"deferring forward {tokens} {width}",
                     seeds=SEEDS)
 
@@ -106,13 +112,7 @@ def test_a_deferring_training_forward_is_on_par_interpreted():
 
             arms[f"{tag}-{'paired' if turns else 'alone'}"] = (tag, run_one)
 
-    def ours(q, k, v):
-        return {key: fn(q, k, v) for key, (_, fn) in arms.items()}
-
-    def reference(q, k, v):
-        by_tag = {tag: template.reference(q, k, v, spans) for tag, spans in refs.items()}
-        return {key: by_tag[tag] for key, (tag, _) in arms.items()}
-
+    ours, reference = _arms_and_references(arms, refs)
     assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "deferring training forward", seeds=SEEDS)
 
 
