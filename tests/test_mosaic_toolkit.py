@@ -1817,3 +1817,21 @@ def test_a_split_exponential_moves_columns_onto_the_lanes_within_a_16_bit_roundi
     assert 0 < derived < 128 and derived % 16 == 0
     assert exponentials.emulated_columns(b200, 128, other=cost.Work(operations=64), unit=16) == 0
     assert exponentials.emulated_columns(generation.gpu_target("v5e"), 128, other=softmax, unit=16) == 0
+
+
+@pytest.mark.parametrize(("tiles", "axis"), [((6, 4), 0), ((3, 8, 2), 1)], ids=["outer", "inner"])
+def test_a_persistent_launch_hands_each_program_its_heaviest_tiles_first(tiles, axis):
+    """`persistent.heaviest_first` remaps a persistent launch's tiles so each program, taking every
+    `programs`-th tile in turn as `tiled` hands them, meets each tile once and the tiles of a growing axis (a
+    causal walk's query blocks) heaviest first, whichever axis grows (row 16566: a longest-processing-time
+    order for the last wave's tail)."""
+    import itertools
+
+    from dew.nn.kernels.templates import persistent
+
+    order = persistent.heaviest_first(lambda index: index, tiles, axis)
+    visited = [order(index) for index in itertools.product(*map(range, tiles))]
+    assert sorted(visited) == list(itertools.product(*map(range, tiles)))
+    for program in range(5):
+        weights = [index[axis] for index in visited[program::5]]
+        assert weights == sorted(weights, reverse=True), (program, weights)
