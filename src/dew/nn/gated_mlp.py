@@ -303,8 +303,8 @@ def _paired_launched(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, dow
             if down_picked != mosaic and (
                     down_picked != xla or scatter is None or down_name(None) != mosaic):
                 return False
-            if dense and not _packed_pull(unclamped_swiglu) and not _gradients_launch(
-                    rows, hidden, gate_3d.shape[-1], down_3d.shape[-1], dtype, precision, whole=whole):
+            if dense and not _gradients_launch(rows, hidden, gate_3d.shape[-1], down_3d.shape[-1], dtype,
+                                               precision, whole=whole):
                 return False
         except KernelRefused:
             return False
