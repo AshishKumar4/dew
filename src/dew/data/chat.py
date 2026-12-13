@@ -31,6 +31,7 @@ unchanged.
 
 from __future__ import annotations
 
+import bisect
 import dataclasses
 import functools
 import inspect
@@ -515,7 +516,7 @@ def render_prompt(tokenizer: PreTrainedTokenizerBase, conversation: Conversation
 
 
 def render_conversation(tokenizer: PreTrainedTokenizerBase, conversation: Conversation,
-                        where: str) -> tuple[np.ndarray, np.ndarray]:
+                        where: str, thinking: bool | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Token ids and per-token roles for one conversation.
 
     Message k's span comes from prefix rendering. An assistant turn is exact:
@@ -534,18 +535,38 @@ def render_conversation(tokenizer: PreTrainedTokenizerBase, conversation: Conver
     for one, has no message of its own and counts as the first message's
     span.
 
-    `where` names the tokenizer and the row for those refusals. The arrays
-    are int32 ids and int8 roles.
+    The whole render is tokenized once; a prefix's render is tokenized only from the last special
+    token it shares with the whole (`_Tokenized.ids_of`), its ids the same as its own tokenization's,
+    so a conversation of many turns costs its length, not its turns times its length.
+
+    `where` names the tokenizer and the row for those refusals, and `thinking`
+    is `_token_ids`'s. The arrays are int32 ids and int8 roles.
     """
     rows = conversation.text_rows(where)
     tools = conversation.tools
-    full = _token_ids(tokenizer, rows, tools, generation_prompt=False, where=where)
+
+    def text(count: int, generation_prompt: bool) -> str:
+        rendered = _rendered(tokenizer, rows[:count], tools, generation_prompt=generation_prompt,
+                             where=where, thinking=thinking, tokenize=False)
+        if not isinstance(rendered, str):
+            raise ValueError(f"tokenizer {where!r} answered the chat template with "
+                             f"{type(rendered).__name__}, not text")
+        return rendered
+
+    whole = _Tokenized(tokenizer, text(len(rows), False))
+    full = whole.ids
     roles = np.zeros(len(full), np.int8)
     agreed = 0
     for index, message in enumerate(conversation.messages):
-        following = _token_ids(tokenizer, rows[:index + 1], tools, generation_prompt=False, where=where)
+        following = whole.ids_of(text(index + 1, False))
         if message.role is Role.ASSISTANT:
-            start, end = _completion_span(tokenizer, rows, tools, full, following, agreed,
+            if index == 0:
+                raise ValueError(
+                    f"{where}: the first message is an assistant turn, so its "
+                    "opening header cannot be separated from its completion "
+                    "through the template; start the conversation with a system "
+                    "or user message")
+            start, end = _completion_span(full, whole.ids_of(text(index, True)), following, agreed,
                                           index, where)
         else:
             start = agreed
@@ -555,30 +576,104 @@ def render_conversation(tokenizer: PreTrainedTokenizerBase, conversation: Conver
     return np.asarray(full, np.int32), roles
 
 
-def _completion_span(tokenizer: PreTrainedTokenizerBase, rows, tools: Sequence[Mapping[str, object]],
-                     full: Sequence[int], following: Sequence[int], agreed: int,
-                     index: int, where: str) -> tuple[int, int]:
+ENCODING = {"add_special_tokens": False, "padding": False, "truncation": False, "max_length": None}
+"""The encoding `apply_chat_template` tokenizes its render with, which `_Tokenized` repeats."""
+
+
+@dataclasses.dataclass(frozen=True)
+class _Ids:
+    """A render's token ids: the whole conversation's first `shared`, then `tail`."""
+
+    shared: int
+    tail: list[int]
+
+    def __len__(self) -> int:
+        return self.shared + len(self.tail)
+
+    def agreeing(self, full: Sequence[int]) -> int:
+        """How many leading ids the render shares with the whole conversation's, `full`."""
+        return self.shared + common_prefix(self.tail, full[self.shared:self.shared + len(self.tail)])
+
+    def ids(self, full: Sequence[int]) -> list[int]:
+        """The render's ids, the whole conversation's being `full`."""
+        return [*full[:self.shared], *self.tail]
+
+
+class _Tokenized:
+    """A conversation's whole render (`text`) tokenized once (`ids`), with the special tokens in it
+    that every render of its first messages shares (`anchors`: each one's characters and its index).
+
+    A fast tokenizer splits its text at its added tokens before anything else reads it and tokenizes
+    each piece between them on its own. So a render that agrees with `text` through one of those tokens
+    tokenizes as `ids` up to it, then as the rest of its own text from that token on (`ids_of`), where
+    the token is matched whole, unstripped and unnormalized, and no other added token holds its text:
+    then no match the render's later text makes reaches back over it. A tokenizer without offsets
+    anchors nothing, and each render is tokenized whole."""
+
+    def __init__(self, tokenizer: PreTrainedTokenizerBase, text: str):
+        self.tokenizer, self.text = tokenizer, text
+        fast = getattr(tokenizer, "is_fast", False)
+        encoded = tokenizer(text, return_offsets_mapping=fast, **ENCODING)
+        self.ids: list[int] = list(encoded["input_ids"])
+        self.anchors: list[tuple[int, int, int]] = []
+        if fast and not getattr(tokenizer, "split_special_tokens", False):
+            added, seen = tokenizer.added_tokens_decoder, set(self.ids)
+            contents = [token.content for token in added.values()]
+            # Matched as written (unstripped, unnormalized, not held to word boundaries), in no other
+            # added token's text: then the token splits every text holding it, whatever follows.
+            whole = {index: token.content for index, token in added.items() if index in seen and not (
+                token.lstrip or token.rstrip or token.normalized or token.single_word
+                or sum(token.content in other for other in contents) > 1)}
+            self.anchors = [(begin, end, position) for position, (token, (begin, end))
+                            in enumerate(zip(self.ids, encoded["offset_mapping"], strict=True))
+                            if token in whole and text[begin:end] == whole[token]]
+        self.ends = [end for _, end, _ in self.anchors]
+
+    def ids_of(self, text: str) -> _Ids:
+        """The ids `text`, another render of the conversation, tokenizes to, as the tokenizer's own
+        tokenization of it gives them: this render's up to the last anchor both share whole, then
+        `text`'s own from that token on."""
+        agreed = len(text) if self.text.startswith(text) else _shared_text(text, self.text)
+        last = bisect.bisect_right(self.ends, agreed) - 1
+        if last >= 0:
+            begin, _, position = self.anchors[last]
+            tail = self.encoded(text[begin:])
+            if tail[:1] == self.ids[position:position + 1]:
+                return _Ids(position, tail)
+        return _Ids(0, self.encoded(text))
+
+    def encoded(self, text: str) -> list[int]:
+        return list(self.tokenizer(text, **ENCODING)["input_ids"])
+
+
+def _shared_text(first: str, second: str) -> int:
+    """How many leading characters `first` and `second` share, by halving: slices compare in C."""
+    low, high = 0, min(len(first), len(second))
+    while low < high:
+        middle = (low + high + 1) // 2
+        if first[:middle] == second[:middle]:
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
+def _completion_span(full: Sequence[int], prefix: _Ids, following: _Ids, agreed: int, index: int,
+                     where: str) -> tuple[int, int]:
     """Where assistant message `index`'s completion begins and ends in `full`.
 
-    The generation prompt over the messages before it is that turn's opening
-    header, so the completion is what follows it up to the turn's own render.
-    Both renders have to be prefixes of the whole conversation, or the span
-    the loss counts is not the span the model will see.
+    The generation prompt over the messages before it (`prefix`) is that turn's
+    opening header, so the completion is what follows it up to the turn's own
+    render (`following`). Both renders have to be prefixes of the whole
+    conversation, or the span the loss counts is not the span the model will see.
     """
-    if index == 0:
-        raise ValueError(
-            f"{where}: the first message is an assistant turn, so its "
-            "opening header cannot be separated from its completion "
-            "through the template; start the conversation with a system "
-            "or user message")
-    prefix = _token_ids(tokenizer, rows[:index], tools, generation_prompt=True, where=where)
-    if full[:len(prefix)] != prefix or len(prefix) < agreed:
+    if prefix.agreeing(full) != len(prefix) or len(prefix) < agreed:
         raise ValueError(
             f"tokenizer {where!r} does not render incrementally at message "
             f"{index} (assistant): the generation prompt tokenizes to "
-            f"{prefix[-8:]}, the conversation to "
+            f"{prefix.ids(full)[-8:]}, the conversation to "
             f"{full[max(0, len(prefix) - 8):len(prefix)]}")
-    if full[:len(following)] != following:
+    if following.agreeing(full) != len(following):
         raise ValueError(
             f"tokenizer {where!r} renders message {index} (assistant) "
             "differently once later messages follow it, so its completion "
@@ -586,16 +681,16 @@ def _completion_span(tokenizer: PreTrainedTokenizerBase, rows, tools: Sequence[M
     return len(prefix), len(following)
 
 
-def _turn_end(full: Sequence[int], following: Sequence[int], agreed: int, role: Role,
+def _turn_end(full: Sequence[int], following: _Ids, agreed: int, role: Role,
               index: int, where: str) -> int:
     """Where message `index`'s span ends in `full`, for a turn that is not
     an assistant's.
 
     The span runs from where the previous turn ended to where this turn's own
-    render stops agreeing with the whole conversation. A turn that rewrites
-    an earlier turn's tokens, or renders to none of its own, fails here.
+    render (`following`) stops agreeing with the whole conversation. A turn that
+    rewrites an earlier turn's tokens, or renders to none of its own, fails here.
     """
-    end = common_prefix(following, full)
+    end = following.agreeing(full)
     if end < agreed:
         raise ValueError(
             f"tokenizer {where!r} rewrites message {index - 1}'s tokens when "
