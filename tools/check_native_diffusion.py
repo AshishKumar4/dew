@@ -677,8 +677,7 @@ def check_model(directory):
 
 
 if __name__ == "__main__":
-    with generation.chosen(attention="xla"):
-        import sys
+    import sys
 
     # tools.* and the tests' reference_error, as the test suite imports them.
     ROOT = Path(__file__).resolve().parents[1]
@@ -691,11 +690,14 @@ if __name__ == "__main__":
     parser.add_argument("--streamed", action="store_true", help="load the pipeline streamed onto a mesh")
     parser.add_argument("--part", choices=PARTS, help="the pipeline check's part; both where none is named")
     args = parser.parse_args()
-    if args.model:
-        check_model(args.directory)
-    elif args.grids:
-        sys.exit(0 if check_grids(args.directory, args.case) else 1)
-    elif args.case:
-        regress(args.directory, args.case)
-    else:
-        check_pipeline(args.directory, PARTS if args.part is None else (args.part,), args.streamed)
+    # Every attention the checks run is XLA's (`attention_impl="xla"`'s, which the run's chosen kernel took
+    # the place of).
+    with generation.chosen(attention="xla"):
+        if args.model:
+            check_model(args.directory)
+        elif args.grids:
+            sys.exit(0 if check_grids(args.directory, args.case) else 1)
+        elif args.case:
+            regress(args.directory, args.case)
+        else:
+            check_pipeline(args.directory, PARTS if args.part is None else (args.part,), args.streamed)
