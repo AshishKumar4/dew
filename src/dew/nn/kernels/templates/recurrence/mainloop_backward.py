@@ -1289,8 +1289,8 @@ def _query_key_chosen(call: Call) -> tuple[int, int, "QueryKeyLaunch"]:
     launched = {vq: query_key_launch(call, vq, splits[vq]) for vq in candidates}
     laid = {vq: laid_launch(call, "recurrence_query_key", **launch.arguments)
             for vq, launch in launched.items()}
-    ranks = query_key_ranks(call, {vq: found[0] for vq, found in laid.items()})
-    vq = max(launched, key=ranks.__getitem__)
+    vq = candidates[0] if len(candidates) == 1 else max(
+        launched, key=query_key_ranks(launched, {vq: found[0] for vq, found in laid.items()}).__getitem__)
     # Its launch takes the winner as laid here: planned once, chosen once a call (cached).
     return vq, splits[vq], launched[vq]._replace(laid=laid[vq])
 
@@ -1304,21 +1304,20 @@ def query_key_splits(call: Call) -> dict[int, int]:
     return {vq: vb for vq, vb in fitting.items() if vb is not None}
 
 
-def query_key_ranks(call: Call, plans: dict) -> dict:
-    """Each value split's rank as `_query_key_chosen` ranks `plans`, a split's plan each: the bytes its plan
-    keeps loading on a multiprocessor at once (its programs there times its ring's depth times a step's
-    streamed bytes; none where no plan holds it, its loads' latency hidden as those bytes over it, Little's
-    law), then its width. Every split's program walks the same columns (`_query_key_steps`), a narrower
-    split's in more, smaller steps: ranked by its plan's slots alone (`resources.hidden`), the 4B SSD's
-    16-column split of its 80 was taken at a fifth of the bytes loading and five times the steps."""
-    return {vq: (found.programs * found.stages * _step_bytes(call, vq) if found else 0, vq)
+def query_key_ranks(launched: dict, plans: dict) -> dict:
+    """Each value split's rank as `_query_key_chosen` ranks its `launched` (`query_key_launch`'s) at their
+    `plans`, a split's each: the bytes its plan keeps loading on a multiprocessor at once (its programs
+    there times its ring's depth times the bytes of a step's walked blocks; none where no plan holds it, its
+    loads' latency hidden as those bytes over it, Little's law), then its width. Every split's program walks
+    the same columns (`_query_key_steps`), a narrower split's in more, smaller steps: ranked by its plan's
+    slots alone (`resources.hidden`), the 4B SSD's 16-column split of its 80 was taken at a fifth of the
+    bytes loading and five times the steps."""
+    def step_bytes(vq: int) -> int:
+        return sum(cost.stored_bytes(shape, dtype)
+                   for shape, dtype in launched[vq].arguments["blocks"].values())
+
+    return {vq: (found.programs * found.stages * step_bytes(vq) if found else 0, vq)
             for vq, found in plans.items()}
-
-
-def _step_bytes(call: Call, vq: int) -> int:
-    """The bytes a `_query_key` step at value split `vq` streams (`_walked_once`'s walked streams' blocks)."""
-    walked, _ = _walked_once(call, _query_key_streams(call, vq))
-    return sum(cost.stored_bytes(shape, dtype) for shape, dtype in walked.values())
 
 
 def _query_key_steps(call: Call, vq: int) -> int:

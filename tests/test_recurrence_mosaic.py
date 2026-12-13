@@ -1825,11 +1825,11 @@ def test_the_query_key_launch_takes_the_value_split_whose_plan_keeps_most_bytes_
             # Under each cap the launch's plan holds programs at the split whose plan keeps the most bytes
             # loading of every split whose plan holds there, and the cap holds.
             call = mainloop_backward.query_key_call(dataclasses.replace(calls[0], residents=config.residents))
-            arguments = {split: mainloop_backward.query_key_launch(call, split, vb).arguments
-                         for split, vb in mainloop_backward.query_key_splits(call).items()}
-            plans = {split: mainloop.laid_launch(call, "recurrence_query_key", **given)[0]
-                     for split, given in arguments.items()}
-            ranks = mainloop_backward.query_key_ranks(call, plans)
+            launched = {split: mainloop_backward.query_key_launch(call, split, vb)
+                        for split, vb in mainloop_backward.query_key_splits(call).items()}
+            plans = {split: mainloop.laid_launch(call, "recurrence_query_key", **given.arguments)[0]
+                     for split, given in launched.items()}
+            ranks = mainloop_backward.query_key_ranks(launched, plans)
             taken = mainloop_backward._query_key_split(call)[0]
             assert launch.resident > 0, (target, config.residents, launch)
             assert ranks[taken] == max(ranks.values()), (target, config.residents, ranks)
