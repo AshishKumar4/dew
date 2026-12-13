@@ -54,6 +54,7 @@ from dew.data.dataset import (
     Position,
     ReadsInProcess,
     StepPhases,
+    rows_of,
     stream_identity,
 )
 from dew.data.handed import Handed
@@ -1415,8 +1416,8 @@ class Trainer(Generic[Loss, Effects]):
                 run.preempted = run.current
                 return self._wind_down(plan, run, interval, state, shardings, position, profiler)
         run.replayable()
-        noted = (lambda: None) if self.checkpoints is None else (
-            lambda: run.placed(interval, position, self.accumulation))
+        noted = (lambda rows=None: None) if self.checkpoints is None else (
+            lambda rows=None: run.placed(interval, position, self.accumulation, rows))
         noted()
         while not plan.ended(run.current, run.clock.read, interval.consumed):
             # A schedule's stage ends where the commits reach its tokens (a resume's start ended those).
@@ -1481,7 +1482,7 @@ class Trainer(Generic[Loss, Effects]):
                 self._display.step(run.current)
                 counted_step(interval, run, self.objective.row_tokens, batch, device, flops, loss,
                              finite, committed, aux)
-                noted()
+                noted(rows_of(batch))
                 # The step's batch is no cooldown branch's to hold beside its own (`_cooled`).
                 batch = device = None
                 if run.first_step is None:
@@ -1586,12 +1587,13 @@ class Trainer(Generic[Loss, Effects]):
                 # accumulation, over the batches the run read then alone (`_written.window_started`).
                 run.replays_to = step
                 run.stop_control.pop(WINDOW_COLLECTIONS, None)  # The restore's to read (`replay_start`).
-                ours = (self.accumulation, list(self._shape.rows or ()))
-                saved = tuple(run.stop_control.pop(name, None) for name in (WINDOW_ACCUMULATION, WINDOW_ROWS))
-                if saved != ours:
-                    raise ValueError(f"the save of step {step} holds the start of an update of (steps, rows "
-                                     f"a batch) {saved}, whose steps its resume replays, and this run's are "
-                                     f"{ours}: resume it as it saved")
+                rows = run.stop_control.pop(WINDOW_ROWS, None)
+                run.replay_rows = {step - len(rows) + 1 + at: int(held) for at, held in enumerate(rows)
+                                   } if isinstance(rows, list) else {}
+                if (saved := run.stop_control.pop(WINDOW_ACCUMULATION, None)) != self.accumulation:
+                    raise ValueError(f"the save of step {step} holds the start of an update of {saved} "
+                                     f"steps, whose steps its resume replays, and this run updates every "
+                                     f"{self.accumulation}: resume it at the accumulation it saved")
                 if resumed.differs:
                     raise ValueError(f"the save of step {step} holds the start of an update, whose steps "
                                      "its resume replays over the batches the run read, and the data's plan "

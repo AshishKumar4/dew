@@ -471,10 +471,14 @@ class FitRun:
     """The run's committed tokens as its budget, cadences and schedule read them (`FitPlan.committed`)."""
     stop_control: dict = dataclasses.field(default_factory=dict)
     last_local_saved: int | None = None
-    places: dict[int, tuple[Any, int, int | None]] = dataclasses.field(default_factory=dict)
+    places: dict[int, tuple[Any, int, int | None, int | None]] = dataclasses.field(default_factory=dict)
     """The data position, examples consumed and microbatches dispatched as each of the run's latest steps left
-    them, by its count of steps (`placed`): what a save inside an update writes as they stood where the
-    update began (`dew.training._written.window_started`)."""
+    them, and the rows its batch held, by its count of steps (`placed`): what a save inside an update writes
+    as they stood where the update began, and the rows its replay reads
+    (`dew.training._written.window_started`)."""
+    replay_rows: dict[int, int] = dataclasses.field(default_factory=dict)
+    """The rows each step a replay runs (`replays_to`) held as the run that saved it read them, by its count
+    of steps, which its batches are held to (`placed`)."""
     replays_to: int | None = None
     """The step a resume from a save inside an update replays the update's steps to (its control's
     `dew.checkpoints._step_records.WINDOW_FROM`), which
@@ -611,10 +615,14 @@ class FitRun:
                              f"{self.replays_to} holds the start of, whose steps its resume replays: its "
                              "data or its budget reads otherwise than the run that saved it")
 
-    def placed(self, interval: Interval, position, steps: int) -> None:
-        """Note where the run's current step leaves its data and clocks (`places`), the latest `steps` kept:
-        an update's, beside the one it began after."""
-        self.places[self.current] = (position, interval.consumed, interval.microbatches)
+    def placed(self, interval: Interval, position, steps: int, rows: int | None = None) -> None:
+        """Note where the run's current step leaves its data and clocks, and the `rows` its batch held
+        (`places`), the latest `steps` kept: an update's, beside the one it began after. A replayed step whose
+        batch held other rows than the run that saved it read (`replay_rows`) is refused."""
+        if (held := self.replay_rows.pop(self.current, rows)) != rows:
+            raise ValueError(f"the replay of step {self.current} read a batch of {rows} rows, and the run "
+                             f"that saved it read {held}: its data reads otherwise than that run's")
+        self.places[self.current] = (position, interval.consumed, interval.microbatches, rows)
         self.places.pop(self.current - steps - 1, None)
 
     def wait_for_evaluation(self, interval: Interval | None = None) -> None:
