@@ -511,9 +511,9 @@ print(json.dumps(written))
 
 @pytest.mark.parametrize("x64", [False, True], ids=["x64 off", "x64 on"])
 def test_a_regions_price_is_read_after_a_restart_in_its_own_context(x64, tmp_path):
-    """A fresh process reads both contexts' prices separately, including with x64 on: the H100's own
-    route (the template's) and an A/B's XLA arm, each writing its own program; a target unlike another in
-    any of its facts (its L2's partitions among them) keys a price of its own."""
+    """A fresh process reads both contexts' prices separately, including with x64 on: two contexts naming
+    different launches each write their own program; a target unlike another in any of its facts (its L2's
+    partitions among them) keys a price of its own."""
     import dataclasses
     import json
 
