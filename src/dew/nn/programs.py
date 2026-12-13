@@ -27,6 +27,7 @@ from jax._src import (
     dtypes,
     effects as jax_effects,
     mesh as mesh_lib,
+    util as jax_util,
     xla_metadata as jax_xla_metadata,
 )
 from jax._src.callback import io_callback_p, pure_callback_p
@@ -722,7 +723,7 @@ def narrow_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var], *,
     neither its elements repeated nor joined with any value but another of `invars` read alike; no
     per-shard map reads it; and a custom derivative's operand is followed out of the output its rule
     returns it at (`derivatives.formed_outputs`), never into its primal, whose cotangent is the rule's."""
-    indexed = functools.cache(_readers)
+    indexed = readers
 
     def grown(held: frozenset, out: jcore.Var) -> frozenset:
         return held | {out} if alone else held
@@ -731,7 +732,10 @@ def narrow_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var], *,
 
     def held_within(body: jcore.Jaxpr, equation: jcore.JaxprEqn, held: frozenset) -> frozenset:
         # The values of `held` the programs `equation` runs bind, each an operand read there alone: once a
-        # call and its held values (several weights entering one call read it alike).
+        # call and its held values (several weights entering one call read it alike). A branch binds none:
+        # another branch may keep one of them in its own dtype, beside whose copy this one would join it.
+        if equation.primitive is jax.lax.cond_p:
+            return frozenset()
         key = (id(equation), held)
         if key not in bound:
             bound[key] = frozenset(
@@ -815,7 +819,7 @@ def _moved_whole(equation: jcore.JaxprEqn, held: frozenset, readers: Mapping) ->
 
 
 def _read_once(readers: Mapping, var: jcore.Var) -> bool:
-    """Whether one operand of one equation reads `var` (`_readers`' `readers`), its program returning it
+    """Whether one operand of one equation reads `var` (`readers`'), its program returning it
     nowhere."""
     held = readers.get(var, ())
     return len(held) == 1 and held[0][0] is not None and len(held[0][1]) == 1
@@ -833,9 +837,11 @@ def _narrowest(found: frozenset) -> np.dtype | None:
     return next(iter(held)) if len(held) == 1 and None not in held else None
 
 
-def _readers(jaxpr: jcore.Jaxpr) -> dict[jcore.Var, list[tuple[jcore.JaxprEqn | None, tuple[int, ...]]]]:
+@jax_util.weakref_lru_cache
+def readers(jaxpr: jcore.Jaxpr) -> dict[jcore.Var, list[tuple[jcore.JaxprEqn | None, tuple[int, ...]]]]:
     """Each variable `jaxpr` reads, with each equation reading it and the operand positions it takes it at,
-    and a None reader where `jaxpr` returns it (`narrow_reads`)."""
+    and a None reader where `jaxpr` returns it (`narrow_reads`), once a program: the keys every value it
+    reads at all (`dew.training.narrow.program_reads`' `read`). Read, never written."""
     readers: dict = {}
     for out in jaxpr.outvars:
         if isinstance(out, jcore.Var):

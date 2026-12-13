@@ -403,7 +403,8 @@ def test_a_weight_a_stack_ties_at_a_layer_boundary_keeps_its_narrow_copy():
     one cast is read as the value the tie returns, its narrow copy kept (row 15471: the tie made the weight's
     first use a custom derivative's, which keeps its own dtype); a custom derivative of the identity of any
     other kind still holds its weight to its own dtype, its cotangent its rule's; and a weight read twice,
-    each read cast alike, keeps its own, its cotangents summed as wide as they were."""
+    each read cast alike, keeps its own, its cotangents summed as wide as they were, and so do weights a
+    branch joins, which another branch may keep apart."""
     from dew.nn.derivative_kinds import Ordered, Protected
     from dew.nn.derivatives import declared_tangent, formed_together
     from dew.training.narrow import program_reads
@@ -443,6 +444,20 @@ def test_a_weight_a_stack_ties_at_a_layer_boundary_keeps_its_narrow_copy():
 
     assert casts(twice) == {}
     assert casts(beside_literals) == {("kernel",): jnp.dtype(jnp.bfloat16)}
+
+    def branched(pair, x):
+        # One branch casts two weights joined; the other reads one as it is, which keeps its own dtype.
+        def joined(first, second):
+            stacked = jax.lax.concatenate([first, second], 0).astype(jnp.bfloat16)
+            return (x.astype(jnp.bfloat16) @ stacked).astype(jnp.float32).sum()
+
+        return jax.lax.cond(x.sum() > 0, joined, lambda first, second: (x @ second.T).sum(),
+                            pair["first"], pair["second"])
+
+    # A copy of the one beside the other's own value would join two dtypes the forward cannot concatenate.
+    pair = {"first": jnp.ones((2, 4), jnp.float32), "second": jnp.ones((2, 4), jnp.float32)}
+    copies = program_reads(jax.make_jaxpr(branched)(pair, x), pair).casts
+    assert copies == {}
 
     def partial(params, x):
         # The stack ties all its weights, but this pass uses only the last output.

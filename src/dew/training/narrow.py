@@ -44,7 +44,7 @@ from jax.extend import core
 
 from dew.batch import FROZEN, Variables, merge, select, under_roots
 from dew.nn.kernels.options import OuterProgram, owned_program
-from dew.nn.programs import narrow_reads
+from dew.nn.programs import narrow_reads, readers
 from dew.nn.protocols import COPIES_SCOPE, GATHERED_COPY
 
 
@@ -69,8 +69,7 @@ def program_reads(closed: core.Jaxpr, tree: Variables, within: tuple[str, ...] =
             and all(isinstance(key, jax.tree_util.DictKey) for key in path)]
     dtypes = narrow_reads(live, [var for _, _, var in held], alone=True)
     casts = {path: dtype for (path, _, _), dtype in zip(held, dtypes, strict=True) if dtype is not None}
-    used = {atom for atom in (*(atom for equation in live.eqns for atom in equation.invars), *live.outvars)
-            if isinstance(atom, core.Var)}
+    used = readers(live)
     return Reads(casts, frozenset(path for path, _, var in held if var in used))
 
 
