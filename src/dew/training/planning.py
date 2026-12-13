@@ -793,11 +793,12 @@ class Planned:
     def released(self) -> Planned:
         """This plan as the run keeps it once admitted: its executables without the programs they were lowered
         from. JAX keeps each executable compiled from a lowering while the lowering lives (its in-memory
-        compilation cache), so releasing them lets go every executable but those the run steps."""
+        compilation cache), so releasing them lets go every executable but those the run steps; the
+        candidate's commit too, which a priced candidate holds lowered (`FitSearch.cheaper`)."""
         sampled = None if self.sampled is None else self.sampled._replace(lowered=None)
         commit = None if self.commit is None else self.commit._replace(lowered=None)
-        return dataclasses.replace(self, candidate=dataclasses.replace(self.candidate, program=None),
-                                   sampled=sampled, commit=commit)
+        candidate = dataclasses.replace(self.candidate, program=None, commit=None)
+        return dataclasses.replace(self, candidate=candidate, sampled=sampled, commit=commit)
 
 
 class ExecutableKey(NamedTuple):
