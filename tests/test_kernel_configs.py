@@ -1342,6 +1342,17 @@ def test_an_amperes_dense_product_compiles_its_tile_within_its_registers():
     assert not failed, "\n".join(failed)
 
 
+@COMPILES_ON_CPU
+def test_a_consumer_fed_dense_kernel_gradient_compiles_its_derived_tile_within_its_registers():
+    """The compile gate's dense kernel gradient on a compile-only RTX PRO 6000 (mma.sync.fed, two consumers),
+    the 4B's up projection's and a decode step's down: the tile its launch derives compiles as derived, its
+    walk's stated steps holding the next step's right block within its model, no spill for certification to
+    step down from (`mosaic_failures`)."""
+    for shape in ("llama up", "deepseek-v3 decode down"):
+        [(_, launch, ba, tile, _)] = list(_derived_calls("sm120", shape, {"dense kernel gradient"}))
+        _compile_tiles("sm120", launch, ba, [(f"{shape} dense kernel gradient {tile}", tile)])
+
+
 def _blockwise_projected():
     """A blockwise-scaled FP8 MoE projection (`gemm.blockwise_fp8_product`, DeepSeek-V3's 1 x 128 rows and
     128 x 128 weight blocks, eight experts) through the template named."""
