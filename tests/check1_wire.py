@@ -13,7 +13,7 @@ CELL = "DEW_CHECK1_CELL"
 cell (`<test>[<id>].draws-<start>-<stop>`, its file marking `<test>` the site): a cell its judge last stopped
 past the site's other cells draws to its own look in the first wave by itself (tools/armada/planning.py's
 `site_entries`). Its records say so (`map_judge.record_units`), and price no draw of the whole site
-(planning.py's `site_records`)."""
+(run_keys.py's `site_records`)."""
 
 RECORDS = "DEW_CHECK1_RECORDS"
 """The directory a map task (DRAWS) writes its records to, one file a site and range."""

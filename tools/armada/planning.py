@@ -289,13 +289,27 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
                 probed.append(miss)
         if key is not None:
             if (placed and os.environ.get("DEW_PUBLISH_RESULT_POINTERS") != "1"
-                    and _valid_green(found, place, key, current, placed=placed, inline=inline)):
+                    and _valid_green(found, place, key, current, placed=placed, inline=inline,
+                                 lookup=(each, token, reading))):
                 return found, each
             kept = ci.recorded(ci.green_key(python, place, each, key), token)
-            if (_valid_green(kept, place, key, current, placed=placed, inline=inline)
+            if (_valid_green(kept, place, key, current, placed=placed, inline=inline,
+                             lookup=(each, token, reading))
                     and (kept["depends"] == recorded_set
                          or ci.run_keys.cache_key(common, name, split, kept["depends"], reading) == key)):
                 return kept, each
+        # The last green run on these shared inputs, where the last run, a red, executed another set: named
+        # by its key alone (`last_green_key`), read where every green is (`green_key`), and standing where
+        # every red since it ran on inputs some part of which differs here (`outlasts`).
+        hint = ci.recorded(ci.last_green_key(python, place, each, common), token)
+        last_key = hint.get("key") if isinstance(hint, dict) else None
+        if isinstance(last_key, str) and last_key != key:
+            last = ci.recorded(ci.green_key(python, place, each, last_key), token)
+            if (usable_record(last, placed=placed, inline=inline, why=why, epoch=current)
+                    and _valid_green(last, place, last_key, current, placed=placed, inline=inline,
+                                     lookup=(each, token, reading))
+                    and ci.run_keys.cache_key(common, name, split, last["depends"], reading) == last_key):
+                return last, each
         # A direct-main gate has no result of its own yet. Its last graded ancestor is the lookup hint;
         # the epoch, executed inputs and key still decide the hit. Prepare baselines keep their own mainline.
         graded_base = None if ci.prepared_row(place) else os.environ.get("DEW_GRADED_RESULT_BASE")
@@ -303,7 +317,8 @@ def green_record(python: str, name: str, split: str, common: str, token: str, cl
         named = {} if base is None else ci.recorded(ci.main_key(base, python, place, each), token) or {}
         main_run = None if not named else ci.recorded(ci.green_key(python, place, each, named["key"]), token)
         if (usable_record(main_run, placed=placed, inline=inline, why=why, epoch=current)
-                and _valid_green(main_run, place, named["key"], current, placed=placed, inline=inline)
+                and _valid_green(main_run, place, named["key"], current, placed=placed, inline=inline,
+                                 lookup=(each, token, reading))
                 and ci.run_keys.cache_key(common, name, split, main_run["depends"], reading) == named["key"]):
             return main_run, each
     return None
@@ -321,18 +336,77 @@ def reused_classes(network: bool = False) -> list[str]:
 
 
 def _valid_green(record, place: str, key: str, epoch: str | None, *, placed: bool,
-                 inline: bool) -> TypeGuard[dict]:
-    """Whether `record` is a standing, admitted green for `place` at `key` on `epoch`."""
+                 inline: bool, lookup: "tuple[str, str, Reading | None] | None" = None) -> TypeGuard[dict]:
+    """Whether `record` is a standing, admitted green for `place` at `key` on `epoch`: recorded in it,
+    or, where `lookup` (its class, the cache's token, the reading) is given, in an earlier one every red
+    since outlasts; its draws its class's where verdicts are isolated by class (`drawn_on`).
+    """
     return (isinstance(record, dict) and isinstance(record.get("row"), dict)
             and usable_record(record, placed=placed, inline=inline) and record.get("key") == key
             and record["row"].get("name") == place and record["row"].get("exitCode") == 0
-            and ci.standing(record, epoch))
+            and drawn_on(record, place, None if lookup is None else lookup[0])
+            and (ci.standing(record, epoch)
+                 or (lookup is not None and outlasts(record, epoch, place, *lookup, placed=placed))))
+
+
+def drawn_on(record: dict, place: str, held: str | None) -> bool:
+    """Whether green `record` of row `place` holds class `held`'s draws alone where verdicts are isolated by
+    host class (`CPU_CLASSES`): a check-1 site judge's pools draws of whichever class its map tasks ran on,
+    while its record is kept under its own host's (running.py's `judging`), so the classes its draws ran
+    on (`draw_classes`) must be `held` alone, none named a miss. A site run inline (its row `inline`) drew
+    on its own host; it, any other row, or any green where verdicts are not isolated, stands as it is."""
+    if os.environ.get(CPU_CLASSES) is None:
+        return True
+    site = ci.invocation.SITE.fullmatch(ci.parsed_row(place)[2])
+    if site is None or site["start"] is not None or record["row"].get("inline"):
+        return True
+    classes = record["row"].get("draw_classes")
+    return held is not None and isinstance(classes, list) and bool(classes) and set(classes) <= {held}
+
+
+def outlasts(record: dict, epoch: str | None, place: str, held: str, token: str,
+             reading: "Reading | None", *, placed: bool) -> bool:
+    """Whether green `record` of row `place`, recorded in an earlier epoch than `epoch`, still stands:
+    each red that began an epoch since (`records.Epoch.reds`) ran on inputs some part of which differs
+    here, as that red kept them (`records.red_key`), so none of them ran on what this green ran on. A red
+    of another tree's change (a train's breaking head) never revokes main's green, where a red on these
+    inputs, whatever path it took (a flaky test's early exit), a red that kept nothing, or one past the
+    chain, still does, as does a red whose evidence names no input this lookup reads otherwise (its digests
+    lost or none kept). Unplaced (the planner, a kept task), a limit read here is no destination's
+    (`deferred_limits`): a red differing only there ran on these inputs as far as can be known, and
+    revokes."""
+    since, reds = record.get("epoch"), getattr(epoch, "reds", ())
+    if not isinstance(since, str) or not reds:
+        return False
+    if since == getattr(epoch, "base", None):
+        after = reds
+    elif since in reds:
+        after = reds[reds.index(since) + 1:]
+    else:
+        return False
+    python, name, split = ci.parsed_row(place)
+    unknown = set() if placed else deferred_limits()
+    for red in after:
+        kept = ci.recorded(ci.red_key(python, place, held, red), token)
+        if (not isinstance(kept, dict) or not isinstance(kept.get("depends"), list)
+                or not isinstance(kept.get("parts"), dict)):
+            return False
+        try:
+            now = ci.run_keys.part_digests(ci.run_keys.key_parts(name, split, kept["depends"], reading))
+        except (OSError, ValueError):
+            return False
+        # Proof it ran on other inputs: an input both name whose digests differ; one missing is no proof.
+        if not {part for part, digest in now.items() if part not in unknown and isinstance(
+                kept["parts"].get(part), str) and kept["parts"][part] != digest}:
+            return False
+    return True
 
 
 def exact_hit(record, name: str, place: str, common: str, key: str, epoch: str | None,
-              reading: "Reading | None", *, inline: bool) -> TypeGuard[dict]:
+              reading: "Reading | None", *, inline: bool,
+              lookup: "tuple[str, str, Reading | None] | None" = None) -> TypeGuard[dict]:
     """The keyed green both the planner and the task are entitled to reuse, on the observed epoch."""
-    return (_valid_green(record, place, key, epoch, placed=False, inline=inline)
+    return (_valid_green(record, place, key, epoch, placed=False, inline=inline, lookup=lookup)
             and ci.fresh(record, name, common, reading))
 
 
@@ -372,7 +446,8 @@ def reused(python: str, name: str, split: str, common: str, network: bool = Fals
                 current = ci.epoch(python, place, kept[0], common, token)[0]
             except ci.Unread:
                 found = None
-            if exact_hit(found, name, place, common, kept[1], current, reading, inline=inline):
+            if exact_hit(found, name, place, common, kept[1], current, reading, inline=inline,
+                         lookup=(kept[0], token, reading)):
                 return hit_row(python, place, found, kept[0], token, named)
         # The read-only fleet planner resolves the exact, placement-independent token it emitted.
         # A kept task may replace it only with another placement-independent hit. Untagged execution
@@ -435,37 +510,17 @@ def site_rate(python: str, name: str, test: str, mark: "Mark", timings: Mapping[
                    measured, timings.get("files", {}), weighed=weighed)
 
 
-def site_records(python: str, name: str, test: str, *, include_cells: bool = False) -> list[dict]:
-    """The records a judge's site's map tasks wrote among their artifacts beside their draws (map_judge's
-    `record_units`: `<site>.<start>-<stop>.seconds.json`), which its inputs hold (ARMADA_INPUTS). Cell-only
-    records (`site_entries`, drawing one cell alone) are excluded by default so cost estimation prices whole
-    sites, and kept when `include_cells=True` for CPU-class provenance (`site_classes`)."""
-    held = ci.run_keys.sites(name)
-    if test not in held:
-        return []
-    found = []
-    for path in ci.run_keys.armada_dir("ARMADA_INPUTS", ci.INPUTS).rglob("*.seconds.json"):
-        record = json.loads(path.read_text())
-        # A cell's own map task (check1_wire's CELL) drew its one cell: exclude from whole-site pricing.
-        if not include_cells and "cell" in record:
-            continue
-        python_, _, rest = record["site"].partition("::")
-        node = rest.rpartition("::")[0]
-        if (python_, ci.grading.owning(node)) == (python, name) and ci.session.site_name(node, held) == test:
-            found.append(record)
-    return found
-
-
 def site_costs(python: str, name: str, test: str) -> dict[str, float]:
-    """A judge's timings of its site's map tasks (`costs.timed`), from their records (`site_records`), an
-    earlier run's told rate and cold rate kept (`costs.kept_told`, `costs.kept_cold`); nothing where its
-    inputs hold none of the site's."""
+    """A judge's timings of its site's map tasks (`costs.timed`), from their records
+    (`run_keys.site_records`), an earlier run's told rate and cold rate kept (`costs.kept_told`,
+    `costs.kept_cold`); nothing where its inputs hold none of the site's."""
     held = ci.run_keys.sites(name)
     if test not in held:
         return {}
     # Each record's own words, those of what its draws paid once among them where it keeps them.
-    records = [ci.costs.Drawn(**{word: record[word] for word in ci.costs.Drawn.__annotations__
-                                 if word in record}) for record in site_records(python, name, test)]
+    words = ci.costs.Drawn.__annotations__
+    records = [ci.costs.Drawn(**{word: record[word] for word in words if word in record})
+               for record in ci.run_keys.site_records(python, name, test)]
     task = ci.run_keys.site_task(python, name, test)
     before = ci.costs.planned(ci.run_keys.armada_dir("ARMADA_FILES", ci.costs.FILES))
     found = ci.costs.timed(task, records, held[test].units)
@@ -474,14 +529,29 @@ def site_costs(python: str, name: str, test: str) -> dict[str, float]:
 
 def site_classes(python: str, name: str, test: str) -> list[str]:
     """The CPU classes the draws a judge pooled were drawn on, each as `host.cpu_class` names it, from its map
-    tasks' records (`site_records(..., include_cells=True)`, their `host`): what its verdict's numerics belong
-    to, never its own host's, which the queue's isolation grades the site on where they are one. None where
-    any record names none (one of a client from before), as a part of the pool's classes is no account of
-    them."""
-    records = site_records(python, name, test, include_cells=True)
+    tasks' records (`run_keys.site_records(..., include_cells=True)`, their `host`): what its verdict's
+    numerics belong to, never its own host's, which the queue's isolation grades the site on where they are
+    one. None where any record names none (one of a client from before), as a part of the pool's classes is
+    no account of them."""
+    records = ci.run_keys.site_records(python, name, test, include_cells=True)
     if not records or any("host" not in record for record in records):
         return []
     return sorted({record["host"] for record in records})
+
+
+def kept_sites(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
+               common: str | None) -> tuple[list[tuple[str, str]], dict[tuple[str, str], str]]:
+    """The check-1 sites of `marked` (`sites`, by its file) under `python`, and those kept whole: a site whose
+    verdict ran green on exactly these inputs, its map tasks' among them (its judge's key covers every draw's
+    executed inputs, `run_keys.site_inputs`), its judge's row read where it was found, no draw and no judge
+    planned (`reusable`). A kept task that does not find it says it stale and never judges it there
+    (`afforded`), so the queue runs the site again whole."""
+    sites = [(name, test) for name, held in marked.items() for test in held]
+    missed: dict[str, int] = {}
+    found = ci.reusable(python, sites, common, missed) if common is not None else {}
+    if sites:
+        print(f"plan: {python}: sites kept {len(found)} of {len(sites)}; not kept: {missed}", file=sys.stderr)
+    return sites, found
 
 
 def site_entries(python: str, marked: "Mapping[str, Mapping[str, Mark]]",
@@ -717,9 +787,6 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
             if common is not None else {}
         if impact is not None and key_impact is not None and common is not None:
             key_impact[python] = {**impact, "declared": ci.run_keys.SHARED_PARTS[common]}
-        if reach is not None:  # reach.py's: the rows and those kept (None off "on")
-            sites = [(name, test) for name, held in marked.items() for test in held]
-            reach[python] = (rows_of + sites, found if cache == "on" else None)
         print(f"plan: {python}: kept {len(found)} of {len(rows_of)}; not kept: {missed}", file=sys.stderr)
         # What changed since each row's last run, by the seconds of the rows it reran: every part that changed
         # (a row under each of its parts), and the parts that alone changed, whose cut would keep their rows
@@ -729,9 +796,15 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
                 ranked = sorted(seconds_of.items(), key=lambda item: -item[1])
                 print(f"plan: {python}: {said} of the rows not kept, by their seconds: "
                       + json.dumps({part: round(seconds) for part, seconds in ranked[:25]}), file=sys.stderr)
-        # A kept task reads ordinary rows only. A judge's verdict alone never replaces its map results.
+        sites, site_found = kept_sites(python, marked, common)
         tasks: list[tuple[list[tuple[str, str]], float]] = [
-            (held, float(len(held))) for held in ci.kept_tasks(python, found, target)]
+            (held, float(len(held))) for kept in (found, site_found)
+            for held in ci.kept_tasks(python, kept, target)]
+        found = {**found, **site_found}
+        if reach is not None:  # reach.py's: the rows and those kept (None off "on")
+            reach[python] = (rows_of + sites, found if cache == "on" else None)
+        marked = {name: {test: mark for test, mark in held.items() if (name, test) not in site_found}
+                  for name, held in marked.items()}
         tasks += [([(name, "")], target) for name, seconds in timed.items()
                   if seconds is None and (name, "") not in found]
         tasks += [([(name, group)], weight) for name, cut in groups.items() for group, weight in cut
