@@ -1776,6 +1776,11 @@ def _coords(family: mosaic.Family, spans: _Spans | None, row, first, k_first, sh
         base, key_offsets = family.column_offsets(shape)
         key_start = k_first + base
         k_pos = key_start + key_offsets
+    elif not family.budgets_registers:
+        # A TPU core's keys as the tile's start and its offsets (`Coords.key_start`), which a comparison
+        # reads against a row's subtraction, not a tile's (`algebra.at_key`, `_keys_before`).
+        key_start, key_offsets = k_first, family.iota(shape, key_axis)
+        k_pos = key_start + key_offsets
     else:
         k_pos = places(k_first, key_axis) if keys_read else k_first + family.iota(shape, key_axis)
     keys = pl.ds(k_first, shape[key_axis])
