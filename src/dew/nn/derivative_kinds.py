@@ -104,9 +104,9 @@ class KernelGlue:
     the launch's statement, its value then whatever it saves; the pullback with a statement whose meaning is
     its meaning's reverse mode (the binder's wide pullback, whatever pullback the launch runs), at the
     forward's saved values and operands and the outputs' cotangent. A span whose call returns fewer results
-    than its function holds the places of those it returns among the function's (`kept`: a saving rule's
-    span returns no operand it saves, `marked`'s `saving`; dead-code elimination drops a result no one reads,
-    `_dropped`), None where it returns them all."""
+    than its function holds the places of those it returns among the function's (`kept`: a span returns a
+    value once and a saving rule's no operand it saves, `marked`; dead-code elimination drops a result no one
+    reads, `_dropped`), None where it returns them all."""
 
     declared: Statement | None = dataclasses.field(default=None, compare=False)
     statics: tuple[tuple[int, object], ...] = dataclasses.field(default=(), compare=False)

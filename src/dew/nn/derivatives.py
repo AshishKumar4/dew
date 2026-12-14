@@ -1166,12 +1166,13 @@ def unheld_while(variable: contextvars.ContextVar) -> contextvars.ContextVar:
 def marked[Result](kind: Kind, function: Callable[..., Result], *,
                    saving: bool = False) -> Callable[..., Result]:
     """`function` as one marked call of `kind` (`marked_call_p`) over its arguments, a tree of arrays: it
-    computes what `function` does, and every transform of it keeps a marked call of `kind`. A rule `saving`
-    residuals (`declared_derivative`'s forward) returns each output that is one of its operands, a residual
-    its backward reads as given, as that operand beside the call (`_forwarded`). An eager call
-    (`_evaluating`), which no program records, is `function`'s own: traced, every such call traced a program
-    a step's steady state paid each step (a decision task's eager scores, train 586). A traced call takes
-    the program a call in the same state traced (`_SPANS`, `_span_key`)."""
+    computes what `function` does, and every transform of it keeps a marked call of `kind`. The call
+    returns each value it makes once, an output repeating an earlier one given as that one beside the call,
+    and a rule `saving` residuals (`declared_derivative`'s forward) returns each output that is one of its
+    operands, a residual its backward reads as given, as that operand beside the call (`_returned`). An
+    eager call (`_evaluating`), which no program records, is `function`'s own: traced, every such call traced
+    a program a step's steady state paid each step (a decision task's eager scores). A traced call
+    takes the program a call in the same state traced (`_SPANS`, `_span_key`)."""
     def call(*arguments):
         if _evaluating():
             return function(*arguments)
@@ -1206,22 +1207,26 @@ def marked[Result](kind: Kind, function: Callable[..., Result], *,
                         *closed.invars],
                 consts=[const for const, is_held in zip(closed.consts, held, strict=True) if not is_held])
             flat = [*lifted, *flat]
-        plan = _forwarded(closed) if saving else None
-        if plan is None:
-            bound = list(marked_call_p.bind(*flat, call_jaxpr=closed, kind=span_kind))
-        else:
-            pruned, forwarded = plan
-            if isinstance(span_kind, KernelGlue) and span_kind.declared is not None:
-                span_kind = dataclasses.replace(span_kind, kept=tuple(
-                    index for index in range(len(closed.outvars)) if index not in forwarded))
-            made = iter(marked_call_p.bind(*flat, call_jaxpr=pruned, kind=span_kind))
-            bound = [flat[forwarded[index]] if index in forwarded else next(made)
-                     for index in range(len(closed.outvars))]
+        pruned, forwarded, repeated = _returned(closed, saving) or (closed, {}, {})
+        given = forwarded.keys() | repeated.keys()
+        if isinstance(span_kind, KernelGlue) and span_kind.declared is not None and given:
+            span_kind = dataclasses.replace(span_kind, kept=tuple(
+                index for index in range(len(closed.outvars)) if index not in given))
+        made = iter(marked_call_p.bind(*flat, call_jaxpr=pruned, kind=span_kind))
         # A value the span names at its top level (`checkpoint_name`) is named again as the call's output,
-        # which the enclosing remat policy reads: inside the call, no policy sees it.
+        # which the enclosing remat policy reads: inside the call, no policy sees it. Each is named once, so
+        # a value the span returns twice is one residual (a forward's kept output, saved and the hook's).
         names = _named_outputs(closed)
-        outputs = iter([checkpoint_name(value, names[index]) if index in names else value
-                        for index, value in enumerate(bound)] if names else bound)
+        bound: list = []
+        for index in range(len(closed.outvars)):
+            if index in forwarded:
+                bound.append(flat[forwarded[index]])
+            elif index in repeated:
+                bound.append(bound[repeated[index]])
+            else:
+                value = next(made)
+                bound.append(checkpoint_name(value, names[index]) if index in names else value)
+        outputs = iter(bound)
         zeros = returned["zeros"]
         return jax.tree.unflatten(returned["structure"], [
             zeros[index] if index in zeros else next(outputs)
@@ -1238,22 +1243,39 @@ def _named_outputs(closed) -> dict[int, str]:
 
 
 @jax_util.weakref_lru_cache
-def _forwarded(closed: jax_core.Jaxpr) -> tuple[jax_core.Jaxpr, dict[int, int]] | None:
-    """A saving rule's span (`marked`'s `saving`) without the outputs that are its own operands, and where
-    each was (its output's position, its operand's), None where none is: such an output, a residual the rule
-    saves as given (a layer's weight its backward reads), is that operand, as a call's output is a value it
-    makes, so a scan over layers took it for a step's own and stacked a copy of every layer's where it
-    forwards the scanned operand itself (row 14222). Held weakly by the span's program, so a span taken
-    again takes the same program and JAX's transforms of it hold theirs; no result holds the program it is
-    held by, so a program no held span keeps (`_holdable`) goes with its trace."""
-    operands = {var: index for index, var in enumerate(closed.invars)}
-    forwarded = {index: operands[var] for index, var in enumerate(closed.outvars)
-                 if isinstance(var, jax_core.Var) and var in operands}
-    if not forwarded:
+def _returned(closed: jax_core.Jaxpr, saving: bool
+              ) -> tuple[jax_core.Jaxpr, dict[int, int], dict[int, int]] | None:
+    """A span's program returning each value it makes once (`marked`), and where each output it no longer
+    returns is, by its position: one of its operands' (`forwarded`, a saving rule's span's alone, `saving`),
+    or an earlier output's (`repeated`); None where it returns each once already. A saving rule's output
+    that is its own operand, a residual it saves as given (a layer's weight its backward reads), is that
+    operand, as a call's output is a value it makes, so a scan over layers took it for a step's own and
+    stacked a copy of every layer's where it forwards the scanned operand itself (row 14222). An output
+    repeating another is that value, as a call's outputs are each one, so an enclosing remat saved a
+    forward's kept output once for each place it returned it (its saved values and its output hook's
+    input). Held weakly by the span's program, so a span taken again takes the same program and JAX's
+    transforms of it hold theirs; no result holds the program it is held by, so a program no held span
+    keeps (`_holdable`) goes with its trace."""
+    operands = {var: index for index, var in enumerate(closed.invars)} if saving else {}
+    forwarded: dict[int, int] = {}
+    repeated: dict[int, int] = {}
+    first: dict[jax_core.Var, int] = {}
+    for index, var in enumerate(closed.outvars):
+        if not isinstance(var, jax_core.Var):
+            continue
+        if var in operands:
+            forwarded[index] = operands[var]
+        elif var in first:
+            repeated[index] = first[var]
+        else:
+            first[var] = index
+    if not (forwarded or repeated):
+        # Not `closed` itself: a result holding its key would keep the program it is held by alive.
         return None
     debug = closed.debug_info._replace(result_paths=None) if closed.debug_info is not None else None
-    return closed.replace(outvars=[var for index, var in enumerate(closed.outvars) if index not in forwarded],
-                          debug_info=debug), forwarded
+    return closed.replace(outvars=[var for index, var in enumerate(closed.outvars)
+                                   if index not in forwarded and index not in repeated],
+                          debug_info=debug), forwarded, repeated
 
 def _formed_value(value, parameters):
     return value, parameters
