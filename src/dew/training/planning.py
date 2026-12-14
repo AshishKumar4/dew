@@ -2364,12 +2364,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             # remat, split, copies, options and Newton-Schulz group), the one whose quote clears the shortfall
             # by most on the process that reads it least first, no compile having told their speeds apart, as
             # a tile that clears it barely may miss on XLA's heap where one that clears it widely fits.
-            # Classes stay in the ladder's order.
+            # Classes in ladder order, an unfused tile after all: its chunked backward costs past a remat.
             least = {pair: min(clear for verdict in read for *read_at, clear in verdict
                                if tuple(read_at) == pair) for pair in common}
             # Each class numbered in the order its first place stands, told apart by equality: a module's
-            # configuration may hold lists, as a checkpoint's config gives a decoder's layer kinds, which no
-            # hash holds.
+            # configuration may hold lists (a checkpoint's config's layer kinds), which no hash holds.
             classes: list[tuple] = []
             numbered: dict[tuple[int, int], int] = {}
             for pair in common:
@@ -2378,7 +2377,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 if stated not in classes:
                     classes.append(stated)
                 numbered[pair] = classes.index(stated)
-            common = sorted(common, key=lambda pair: (numbered[pair], -least[pair]))
+            common.sort(key=lambda pair: (places[pair[0]].tile is not None and not places[pair[0]].fused,
+                                          numbered[pair], -least[pair]))
         # The first place every process reads as fitting that no compile asked, a jump's miss among them.
         unasked = [(at, index) for at, index in common if places[at] not in self.asked]
         at, index = unasked[0] if unasked else common[0]

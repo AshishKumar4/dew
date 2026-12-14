@@ -57,6 +57,25 @@ def test_a_tight_start_compiles_second_a_place_that_fits(tmp_path, monkeypatch):
     assert "kept" not in jump and jump["rung"]["remat"] in (*REMAT_POLICIES, None), jump
 
 
+def test_a_tight_start_recomputes_with_its_head_tiled_fused_before_it_tiles_the_heads_gradient_apart(
+        tmp_path, monkeypatch):
+    """A tight start whose device holds its step recomputing (`minimal`) with its head tiled and fused, or
+    with its head tiled and its gradient taken apart in the backward recomputing nothing, and not with its
+    head tiled and fused recomputing nothing: its jump takes the remat place, where the place first in the
+    ladder took the unfused tile, whose backward walks the head's gradient a chunk at a time (an H100 MoE
+    step's 180 chunks, about 90 ms a step)."""
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
+    unfused = decoder(ROOMY, tiled=True)
+    unfused.objective.unfuse_head()
+    fused, apart, kept = (need_ahead(trainer, TEXT) for trainer in (
+        decoder(ROOMY, tiled=True), unfused, decoder(ROOMY, "minimal", tiled=True)))
+    # Each of the two places holds the step where the fused tile recomputing nothing does not.
+    assert max(apart, kept) < fused, (fused, apart, kept)
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
+    plan = planned(decoder((max(apart, kept) + fused) // 2), TEXT)
+    assert plan["head_fused"] and plan["remat"] is not None, (fused, apart, kept, plan["probes"])
+
+
 def test_a_jump_priced_to_fit_at_more_microbatches_asks_no_fewer_past_its_fit(tmp_path, monkeypatch):
     """A start whose schedule reads its jump's place as fitting first at two microbatches or more, which fits
     there, compiles no coarser split of that place past its fit: the jump's pricing read each short (a 4B
