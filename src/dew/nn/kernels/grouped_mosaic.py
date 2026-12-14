@@ -71,6 +71,7 @@ def _counted_hook_work(hooks: Hooks, name: str, family: mosaic.Family) -> cost.W
         return None
     epilogue = name == 'epilogue'
     hook = hooks.after() if epilogue else hooks.before()
+    assert callable(hook), name
     operands = hook_operands(hook, hooks.epilogue_axes if epilogue else hooks.prologue_axes,
                              hooks.epilogue_dtypes if epilogue else hooks.prologue_dtypes,
                              hooks.accumulators if epilogue else 1)
@@ -1636,7 +1637,7 @@ class MosaicGmm(_Mosaic):
                            partial_bytes=self._slice_bytes(ba, tile, target), serial=summed + formed,
                            tail=self._planned_tail(ba, tile, target), finishing=finishing)
 
-    def _hook_seconds(self, ba, tile: tiling.Tiles, family: mosaic.Family, target, step: float, *,
+    def _hook_seconds(self, ba, tile: tiling.Tiles, family: mosaic.Family, target, step: float | None, *,
                       outputs: int) -> tuple[float, float]:
         """The seconds the launch's hooks' own work takes beside its products at `tile` on `family`
         (`_hook_work`): its prologue's on each step's block of rows (`block_m x block_k` values, at one
@@ -1655,7 +1656,7 @@ class MosaicGmm(_Mosaic):
         block = tile.block_m * tile.block_k
         formed = 0.0 if prologue is None else cost.walked(cost.repeated(prologue, block), target)
         if self._prologue_rewritten(ba, family):
-            formed = max(0.0, formed - step)
+            formed = max(0.0, formed - (step or 0.0))
         finishing = 0.0 if epilogue is None else cost.overlapped(
             cost.units(cost.repeated(epilogue, outputs), cost.rates(target, device=True))[0], target)
         return formed, finishing
