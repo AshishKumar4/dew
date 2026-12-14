@@ -29,7 +29,7 @@ from jax.ad_checkpoint import checkpoint_name
 from jax.sharding import PartitionSpec as P
 
 from dew._cache import INTERCEPTED, QUANTIZED_TRACE
-from dew._records import RUNS
+from dew._records import ADDED, RUNS
 from dew.batch import Variables, merge, part, sows_appended
 from dew.mesh import STAGE_AXIS, LayoutRefused, row_axes
 from dew.nn.dense import NVFP4_AMAX
@@ -442,6 +442,27 @@ class Loop:
     """The evaluations a `spread` walk spaces its times over, its `steps` where None, held when a run sets
     another count (`dataclasses.replace`, `with_passes`), so a shorter walk is a prefix of the longest; None
     for a walk of one evaluation, which spaces none, until a run sets two or more."""
+    router_deltas: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Whether each looped MoE router adds a pass's own change of its kernel on later passes
+    (`moe.Router.pass_delta`, drawn at zero, so a pretrained router routes as before): a row a later pass
+    (`router_rows`), weighed by the pass's rows as a rule weighs them (`ResidualReads.row_weights`, a token's
+    own where its times differ by token), a one-hot of the pass else; the first pass reads the router as
+    stored."""
+
+    @property
+    def router_rows(self) -> int:
+        """The rows of a looped router's pass deltas (`router_deltas`): its rule's (`ResidualReads`' read
+        rows), else one a later pass of the loop's own count (`horizon` where set, which a run's count of
+        passes holds, else `steps`); a later pass past them reads the last."""
+        if isinstance(self.rule, ResidualReads):
+            return self.rule.read_at.rows
+        return max(1, (self.horizon or self.steps) - 1)
+
+    def router_weights(self, step) -> jax.Array:
+        """Later pass `step`'s (from 1, static or traced) weights over a plain loop's router rows
+        (`router_rows`): the one-hot of its row, the last for a pass past them."""
+        return jax.nn.one_hot(jnp.minimum(jnp.asarray(step) - 1, self.router_rows - 1), self.router_rows,
+                              dtype=jnp.float32)
 
     PASSED: ClassVar[tuple[str, ...]] = ("steps", "backprop_steps", "remat", "implicit", "exit_threshold",
                                          "exits", "gathered", "sampler", "horizon")
