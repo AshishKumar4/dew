@@ -479,6 +479,7 @@ def test_a_dispatch_zeroes_its_dropped_slots_rows_only_where_a_capacity_drops_th
         return jnp.sum(slots)
 
     closed = jax.make_jaxpr(jax.grad(summed, argnums=(0, 1)))(x, jnp.ones((4, 16), jnp.float32))
-    masks = [equation for equation in programs.equations(closed.jaxpr) if equation.primitive.name == "select_n"
+    masks = [equation for equation in programs.equations(closed.jaxpr)
+             if equation.primitive.name == "select_n"
              and isinstance(made := equation.outvars[0].aval, ShapedArray) and made.shape == (16, 16)]
     assert bool(masks) == (capacity_factor is not None), masks
