@@ -416,9 +416,9 @@ def test_a_blockwise_recipe_on_blackwell_runs_its_block_scaled_products_as_its_o
     """The blockwise FP8 recipe's projection of grouped rows (`projections.blockwise_fp8_projection`: its
     forward, input and kernel gradients) interpreted as a B200's: each product Blackwell's block-scaled one
     (`MosaicMxGmm`, `MosaicMxTgmm`; `projections.as_mx`: each 1 x 128 or 128 x 128 power-of-two scale its
-    four 32-deep E8M0 blocks'), bitwise the blockwise route's own (MXFP8's template refused: XLA's sum of each
-    block's scaled partial). Values signed powers of two over a few binades, so each block takes its own
-    scale and every sum is exact; one group empty."""
+    four 32-deep E8M0 blocks'), routed and pinned as the recipe's own (`gemm.BLOCKWISE_MX`), bitwise its XLA
+    route's (the recipe pinned there: each block's scaled partial summed). Values signed powers of two over a
+    few binades, so each block takes its own scale and every sum is exact; one group empty."""
     from dew.nn.kernels import tuning
 
     rng = np.random.default_rng(16706)
@@ -435,11 +435,16 @@ def test_a_blockwise_recipe_on_blackwell_runs_its_block_scaled_products_as_its_o
                                                        interpret_on_cpu=True)
             return jnp.sum(out * cotangent), out
 
-        with generation.assumed("sm100"), generation.chosen(mxfp8=kernel), tuning.seen() as seen:
+        with (generation.assumed("sm100"), generation.chosen(blockwise_fp8=kernel), tuning.seen() as seen,
+              generation.routes() as routes):
             (_, out), grads = jax.jit(jax.value_and_grad(loss, argnums=(0, 1), has_aux=True))(x, w)
-        return [np.asarray(each) for each in (out, *grads)], {type(each.op).__name__ for each in seen}
+        taken = {(route.choice, route.kernel) for route in routes if route.choice in (
+            generation.Choice.BLOCKWISE_FP8, generation.Choice.MXFP8)}
+        return [np.asarray(each) for each in (out, *grads)], {type(each.op).__name__ for each in seen}, taken
 
-    (native, launched), (blockwise, _) = step("mosaic"), step("xla")
-    assert {"MosaicMxGmm", "MosaicMxTgmm"} <= launched, launched
+    (native, launched, native_routes), (blockwise, pinned, xla_routes) = step("mosaic"), step("xla")
+    assert {"MosaicMxGmm", "MosaicMxTgmm"} <= launched and not pinned & {"MosaicMxGmm", "MosaicMxTgmm"}
+    assert native_routes == {(generation.Choice.BLOCKWISE_FP8, "mosaic")}, native_routes
+    assert xla_routes == {(generation.Choice.BLOCKWISE_FP8, "xla")}, xla_routes
     for got, want in zip(native, blockwise, strict=True):
         np.testing.assert_array_equal(got, want)

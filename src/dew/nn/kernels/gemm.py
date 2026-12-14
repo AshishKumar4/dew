@@ -1467,6 +1467,11 @@ def _block_scaled_op(choice: generation.Choice, product: str) -> selection.Op[Sc
 MXFP8 = _block_scaled_op(generation.Choice.MXFP8, "an MX product")
 """An MX product's selector (`mxfp8_product`, `_block_scaled_op`)."""
 
+BLOCKWISE_MX = _block_scaled_op(generation.Choice.BLOCKWISE_FP8, "a blockwise FP8 product's MX form")
+"""The blockwise FP8 recipe's products on Blackwell's block-scaled tensor cores (`projections.as_mx`: each
+power-of-two block scale its 32-deep blocks' E8M0), its choice and routes the recipe's own (`BLOCKWISE_FP8`):
+named or pinned as the recipe is, the step-scaled walk's selector deciding wherever this plans no tile."""
+
 
 def mxfp8_product(lhs: MxFp8, matrices: MxFp8, group_blocks: jax.Array, *, out_dtype,
                   interpret_on_cpu: bool = False, gather: jax.Array | None = None,
@@ -1498,15 +1503,16 @@ class Taken[P](NamedTuple):
 
 
 def mxfp8_takes(lhs: Laid, matrices: Laid, group_blocks: jax.Array, *, out_dtype, whole: bool,
-                interpret_on_cpu: bool = False) -> Taken[_Scaled] | None:
+                interpret_on_cpu: bool = False, op: selection.Op[ScaledCase] = MXFP8) -> Taken[_Scaled] | None:
     """`mxfp8_product` into `out_dtype` on operands laid as `lhs` and `matrices` (their codes and scales
-    abstract, `MxFp8.laid`), placed `whole` (`launched_whole` of their sources), as its selector decides it,
-    published nowhere: the decision (`Taken`, which the product's `taken` runs) where it runs the template,
-    else None. A caller forms its operands' codes only on the route that reads them, its other route's
-    operands its own (`projections._mx_backward`'s dequantized kernel gradient)."""
+    abstract, `MxFp8.laid`), placed `whole` (`launched_whole` of their sources), as its selector `op`
+    decides it (`MXFP8`; the blockwise FP8 recipe's `BLOCKWISE_MX`), published nowhere: the decision
+    (`Taken`, which the product's `taken` runs, its route `op`'s) where it runs the template, else None. A
+    caller forms its operands' codes only on the route that reads them, its other route's operands its own
+    (`projections._mx_backward`'s dequantized kernel gradient)."""
     scaled = _scaled(lhs, matrices, group_blocks, interpret_on_cpu, dtypes=(jnp.dtype(out_dtype),),
                      whole=whole)
-    route = selection.decided(MXFP8, scaled.case)
+    route = selection.decided(op, scaled.case)
     return Taken(scaled, route) if route.kernel == 'mosaic' else None
 
 

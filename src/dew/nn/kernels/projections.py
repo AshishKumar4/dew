@@ -27,6 +27,7 @@ from dew.nn.derivatives import Realization, Reverse, Statement, bind, marked, wi
 from dew.nn.kernels import generation, selection
 from dew.nn.kernels.formats import MxFp8, NvFp4Block
 from dew.nn.kernels.gemm import (
+    BLOCKWISE_MX,
     MXFP8,
     NVFP4_BLOCK_OP,
     block_scaled_gradient,
@@ -315,10 +316,10 @@ def recipe_chain(rows: jax.Array, up: jax.Array, down: jax.Array, activation: Ca
             MxFp8.laid(jax.ShapeDtypeStruct((-(-rows.shape[0] // SCALE_DEPTH) * SCALE_DEPTH, rows.shape[1]),
                                             jnp.float8_e4m3fn)),
             MxFp8.laid(as_groups(up), transpose=True), jnp.ones((1,), jnp.int32), out_dtype=out_dtype,
-            whole=True) is not None:
-        # Blackwell's block-scaled products take the blockwise projections (`_blockwise_rows_product`, each
-        # device's rows as the whole's), where the chain's quantizing epilogue is Hopper's step-scaled walk's
-        # alone: its projections apart.
+            whole=True, op=BLOCKWISE_MX) is not None:
+        # Blackwell's block-scaled products take the blockwise projections where the recipe's choice names
+        # or admits them (`_blockwise_rows_product`, each device's rows as the whole's), where the chain's
+        # quantizing epilogue is Hopper's step-scaled walk's alone: its projections apart.
         return None
     along = _recipe_axis(rows)
     if along is not None:
@@ -436,14 +437,15 @@ def _blockwise_rows_product(rows, rows_scales, blocks, blocks_scales, group_bloc
     """A blockwise FP8 product of quantized rows (E4M3 codes `[rows, depth]` and their 1 x 128 scales
     `[depth / 128, rows]`) by quantized matrices (K-major codes `[groups, width, depth]` and their 128 x 128
     scales `[groups, depth / 128, width / 128]`), each group `group_blocks` whole 128-row blocks: on
-    Blackwell's block-scaled tensor cores where MXFP8's template takes it (`mxfp8_takes`, the operands
-    restated `as_mx`), else the blockwise product's own route (`blockwise_fp8_product`: Hopper's
-    step-scaled walk, else XLA's). `sources`, the arrays the operands were quantized from, place the call
-    (`launched_whole`)."""
+    Blackwell's block-scaled tensor cores where the recipe's own selector takes them there (`BLOCKWISE_MX`,
+    its choice and route the recipe's; the operands restated `as_mx`), else the blockwise product's own
+    route (`blockwise_fp8_product`: Hopper's step-scaled walk, else XLA's). `sources`, the arrays the
+    operands were quantized from, place the call with its group sizes (`launched_whole`)."""
     groups, width, depth = blocks.shape
     taken = mxfp8_takes(MxFp8.laid(jax.ShapeDtypeStruct(rows.shape, rows.dtype)),
                         MxFp8.laid(jax.ShapeDtypeStruct((groups, width, depth), blocks.dtype)), group_blocks,
-                        out_dtype=out_dtype, whole=launched_whole(*sources), interpret_on_cpu=interpret)
+                        out_dtype=out_dtype, whole=launched_whole(*sources, group_blocks),
+                        interpret_on_cpu=interpret, op=BLOCKWISE_MX)
     if taken is not None:
         return mxfp8_product(as_mx(rows, rows_scales.T), as_mx(blocks, jnp.swapaxes(blocks_scales, 1, 2),
                                                               SCALE_DEPTH),
@@ -481,13 +483,13 @@ def _projection_backward(out_dtype, interpret, residuals, cotangent):
     rows_t, rows_t_scales = rows_quantized(x.T)
     dy_t, dy_t_scales = rows_quantized(cotangent.T)
     grouped = block_scaled_gradient_takes(
-        MxFp8.laid(x, transpose=True), MxFp8.laid(cotangent, transpose=True), group_blocks, MXFP8,
+        MxFp8.laid(x, transpose=True), MxFp8.laid(cotangent, transpose=True), group_blocks, BLOCKWISE_MX,
         whole=launched_whole(x, cotangent, group_blocks), interpret_on_cpu=interpret)
     if grouped is not None:
         # Blackwell's block-scaled kernel gradient over each group's rows, each 1 x 128 scale its four 32-row
-        # blocks' (`as_mx`).
+        # blocks' (`as_mx`), on the recipe's own route.
         d_w = block_scaled_gradient(as_mx(rows_t, rows_t_scales), as_mx(dy_t, dy_t_scales), group_blocks,
-                                    MXFP8, interpret_on_cpu=interpret, taken=grouped).astype(w.dtype)
+                                    BLOCKWISE_MX, interpret_on_cpu=interpret, taken=grouped).astype(w.dtype)
     else:
         d_w = blockwise_fp8_kernel_gradient(rows_t, dy_t, group_blocks, rows_t_scales.T, dy_t_scales.T,
                                             out_dtype=w.dtype, interpret_on_cpu=interpret)
