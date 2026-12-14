@@ -38,6 +38,7 @@ from flax.typing import Array
 
 from dew._cache import INTERCEPTED
 
+from .copies import read_narrow
 from .derivative_kinds import KernelGlue
 from .derivatives import Realization, Statement, bind, with_tangents_formed
 from .kernels import projections
@@ -468,7 +469,11 @@ def rolled(histories: Mapping, amaxes: Mapping) -> dict:
 
 
 def _promoted(layer: nn.Dense | nn.DenseGeneral, inputs: Array, kernel: Array, bias: Array | None):
-    """The layer's operands through its `promote_dtype`, as flax promotes them."""
+    """The layer's operands through its `promote_dtype`, as flax promotes them, its kernel read in its
+    narrower `dtype` through the step's copy where it holds one (`copies.read_narrow`), under flax's own
+    promotion alone: a promotion of the layer's own sees the kernel as stored."""
+    if layer.dtype is not None and layer.promote_dtype is promote_dtype:
+        kernel = read_narrow(layer, 'kernel', kernel, layer.dtype)
     inputs, kernel, bias = layer.promote_dtype(inputs, kernel, bias, dtype=layer.dtype)
     if inputs is None or kernel is None:
         raise ValueError("a dense layer's promotion must return its input and kernel")

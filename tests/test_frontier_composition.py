@@ -171,10 +171,12 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     widened to an fp32 product (row 16615); every expert exchange cuts its runs into more updates than the
     shards, so the collective fills the GPU's multiprocessors, and moves back over its own runs, no
     all-to-all of their offsets; no reordering of the experts' rows scatters back with atomic adds, a
-    scatter onto as many rows as it scatters (row 16616); and the slots sort by expert under an unsigned key,
-    a radix sort's, never a signed 16-bit one's bitonic network (row 16639); and every expert MLP's fused
-    form is weighed by its price, never refused unpriced (row 16713), whatever its launches then admit on the
-    expert-split mesh."""
+    scatter onto as many rows as it scatters (row 16616); the slots sort by expert under an unsigned key,
+    a radix sort's, never a signed 16-bit one's bitonic network (row 16639); each expert bank's gradient
+    sums across its shards in bf16, the dtype its dispatch reads the bank in, as a dense kernel's does,
+    never widened to fp32 for its derivative, twice the bytes over the wire (row 16705); and every expert
+    MLP's fused form is weighed by its price, never refused unpriced (row 16713), whatever its launches then
+    admit on the expert-split mesh."""
     from moe_support import exchange_read
 
     from dew.nn.kernels import generation
@@ -189,12 +191,17 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     assert experts and {route.preferred for route in experts} == {"fused"}, experts
 
     def read(operation):
-        # A product of the vocabulary head's table or forming its gradient, and the experts' exchange's
-        # operations (`exchange_read`).
+        # A product of the vocabulary head's table or forming its gradient, an expert bank's gradient summed
+        # onto its shards, and the experts' exchange's operations (`exchange_read`).
         if operation.name == "stablehlo.dot_general":
             arrays = typed([*operation.operands, *operation.results])
             if any(shape in ((VOCAB, WIDTH), (WIDTH, VOCAB)) for shape, _ in arrays):
                 return "head", tuple(kind for _, kind in arrays[:2])
+        if operation.name == "stablehlo.reduce_scatter":
+            ((shape, kind),) = typed(operation.operands)
+            if len(shape) == 3:
+                # An expert bank's gradient, `[experts, in, out]`, summed onto its shards.
+                return "bank gradient", kind, shape
         return exchange_read(operation)
 
     found = read_operations(lowered, read)
@@ -208,6 +215,8 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     assert not permuted and not [entry for entry in found if entry[0] == "all-to-all"], found
     keys = {entry[1] for entry in found if entry[0] == "sort"}
     assert "ui16" in keys and "i16" not in keys, keys
+    banks = [(entry[1], entry[2]) for entry in found if entry[0] == "bank gradient"]
+    assert banks and {dtype for dtype, _ in banks} == {"bf16"}, banks
 
 
 RUNS = 72

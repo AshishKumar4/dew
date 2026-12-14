@@ -10,6 +10,7 @@ fixture's whole-stack decoder is the reference arm, check 1 against it in float6
 
 import dataclasses
 import functools
+import math
 from pathlib import Path
 
 import jax
@@ -114,6 +115,54 @@ def test_a_range_its_last_layer_leaves_collapses_as_the_stacks_head_does(name):
                     truth_fn=logits(whole.clone(dtype=jnp.float64)))
 
 
+
+
+def test_a_gated_decoders_sites_each_read_their_normed_streams_in_one_product():
+    """A bf16 Qwen4-Exp decoder's gated sites each read their normed streams, `[B, S, H·D]` rows, in one
+    product, their down and inject maps' kernels side by side (`joined.concatenated_dense`): no product of
+    them writes an inject's `H` columns alone, so the rows are read once where two products read them, and in
+    reverse one product's cotangent of them is formed where two were summed (row 16709)."""
+    from jax.core import ShapedArray
+
+    from dew.nn import programs
+    from dew.nn.kernels.generation import chosen as kernel_choices
+
+    loaded = _loaded("qwen4-exp-tiny")
+    model = loaded.model.clone(dtype=jnp.bfloat16)
+    ids = np.random.default_rng(16709).integers(0, model.vocab_size, (2, 16)).astype(np.int32)
+    streams = model.hyper_connections.hc_mult
+    with kernel_choices(layer_scan="plain"):
+        closed = jax.make_jaxpr(lambda variables: model.apply(variables, ids))(loaded.variables)
+
+    def shape(var) -> tuple[int, ...]:
+        aval = var.aval
+        return tuple(aval.shape) if isinstance(aval, ShapedArray) else ()
+
+    def contracted(equation) -> int:
+        (contracting, _), _ = equation.params["dimension_numbers"]
+        rows = shape(equation.invars[0])
+        return math.prod(rows[axis] for axis in contracting) if rows else 0
+
+    products = [shape(equation.outvars[0]) for equation in programs.equations(closed.jaxpr)
+                if equation.primitive.name == "dot_general"
+                and contracted(equation) == streams * model.emb_features]
+    alone = [written for written in products if written[-1:] == (streams,)]
+    assert products and not alone, alone
+
+
+def test_a_gated_sites_projections_captured_are_each_their_own_call():
+    """A bf16 Qwen4-Exp decoder whose caller captures its gated sites' inject projections
+    (`capture_intermediates`) runs each as its own call, so each site's output is captured, where the sites
+    otherwise read their down and inject maps in one product (`joined.concatenates`)."""
+    loaded = _loaded("qwen4-exp-tiny")
+    model = loaded.model.clone(dtype=jnp.bfloat16)
+    ids = np.random.default_rng(16709).integers(0, model.vocab_size, (2, 16)).astype(np.int32)
+    _, state = model.apply(loaded.variables, ids, mutable=["intermediates"],
+                           capture_intermediates=lambda module, method: (module.name == "block_inject_weight"
+                                                                         and method == "__call__"))
+    captured = [path for path, _ in jax.tree_util.tree_leaves_with_path(state.get("intermediates", {}))]
+    sites = [path for path in loaded.variables["params"].get("layers_0", {}) if path.endswith("_hc")]
+    assert len(captured) == model.num_layers * len(sites) > 0, captured
 
 
 def test_a_bf16_decoders_gated_head_reads_in_bf16_as_its_layers_sites_do():

@@ -16,6 +16,7 @@ from dew.nn.dense import Dense, packed_ternary, watched_or_owned
 
 from ..activations import _SLOPES, UNGATED, ungated_activation
 from ..blocks import normal_kernel
+from ..copies import copied, read_narrow, stored as is_stored
 from ..kernels import projections
 from ..ngpt import gain
 from ..norms import NormSite
@@ -26,9 +27,10 @@ from ..precision import (
     float32_dot_general,
     head_dot_general,
     head_product,
+    rounds_to_bf16,
     scaled_logits,
 )
-from ..protocols import BoundedNorm, OutputTable, Projection, QuantizesInputs
+from ..protocols import COPIES, BoundedNorm, OutputTable, Projection, QuantizesInputs
 from ..sharding import LogicalAxes, declared
 from .decoder_block import decoder_norm
 
@@ -137,7 +139,11 @@ def _scored_logits(decoder: CausalTransformer, x) -> tuple[jax.Array, jnp.dtype]
     # (`dew.nn.precision.head_product`, the chunked loss's arithmetic).
     width = decoder.logits_width
     if decoder.tie_embeddings:
-        logits = head_product('...d,vd->...v', x, decoder.embed_tokens.embedding[:width], decoder.precision)
+        table = decoder.embed_tokens.embedding
+        if rounds_to_bf16(x.dtype, decoder.precision):
+            # The product's bf16 operand, through the step's copy where it holds one (`copies.read_narrow`).
+            table = read_narrow(decoder.embed_tokens, 'embedding', table, jnp.bfloat16)
+        logits = head_product('...d,vd->...v', x, table[:width], decoder.precision)
     elif decoder.lm_head.features == width or not _scored_alone(decoder):
         # Every column the head stores, its first `width` scored (`output_vocab`).
         logits = decoder.lm_head(x)[..., :width]
@@ -146,8 +152,10 @@ def _scored_logits(decoder: CausalTransformer, x) -> tuple[jax.Array, jnp.dtype]
         # `dot_general`): a stored column past them, finite in fp32 and inf in the bf16 product's operands,
         # would meet its zero cotangent in the states' pullback as inf times zero (row 13135).
         head = decoder.lm_head
-        states, kernel, _ = head.promote_dtype(x, decoder.applied_kernel("lm_head")[:, :width], None,
-                                               dtype=head.dtype)
+        kernel = decoder.applied_kernel("lm_head")
+        if head.dtype is not None:
+            kernel = read_narrow(head, 'kernel', kernel, head.dtype)
+        states, kernel, _ = head.promote_dtype(x, kernel[:, :width], None, dtype=head.dtype)
         logits = head.dot_general(states, kernel, (((states.ndim - 1,), (0,)), ((), ())),
                                   precision=head.precision)
     # The head's own dtype stands for the compute's where the model states none (a float64 truth's).
@@ -165,7 +173,8 @@ def _scored_alone(decoder: CausalTransformer) -> bool:
     if decoder.is_initializing():
         return False
     head = decoder.lm_head
-    held = {collection: set(leaves) for collection, leaves in head.variables.items()}
+    # The step's compute copy of the kernel (`COPIES`) is the kernel's, read where the call reads it.
+    held = {collection: set(leaves) for collection, leaves in head.variables.items() if collection != COPIES}
     return (held == {"params": {"kernel"}} and not watched_or_owned(head)
             and decoder.linear_product("lm_head"))
 
@@ -215,13 +224,16 @@ def head_table(decoder: CausalTransformer) -> OutputTable:
         decoder.applied_kernel("project_out"), decoder.precision, compute=decoder.dtype,
         input_quantizer=quantizer(decoder, decoder.project_out),
         path=projections.kernel_path(decoder.project_out))
+    held = (decoder.embed_tokens, 'embedding') if decoder.tie_embeddings else (decoder.lm_head, 'kernel')
+    copy = None if decoder.dtype is None else copied(*held, matrix, decoder.dtype)
     return OutputTable(matrix, decoder.tie_embeddings,
                        _scored(decoder.head_bias_value if decoder.head_bias else None, width),
                        decoder.final_logit_softcap, decoder.precision, compute=decoder.dtype,
                        input_quantizer=(None if decoder.tie_embeddings
                                         else quantizer(decoder, decoder.lm_head)),
                        scale=_scored(token_gains(decoder), width), projection=projection,
-                       scored=None if width == stored else width)
+                       scored=None if width == stored else width, copy=copy,
+                       stored=is_stored(*held, matrix))
 
 
 def _scored(per_token: jax.Array | None, width: int) -> jax.Array | None:

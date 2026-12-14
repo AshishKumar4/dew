@@ -443,8 +443,9 @@ class NodePerturbation[LossT, EffectsT](Objective[LossT, EffectsT]):
                 if not _reads_table(context, output):
                     return output
                 drawn = noise(next(read), draw)
-                return output.replace(matrix=output.matrix + jnp.asarray(sign * self.weight_sigma,
-                                                                          drawn.dtype) * drawn)
+                # A moved matrix, which holds no copy of the stored one's (`OutputTable.with_matrix`).
+                return output.with_matrix(output.matrix + jnp.asarray(sign * self.weight_sigma,
+                                                                       drawn.dtype) * drawn)
 
             with nn.intercept_methods(_outermost(jitter)):
                 return estimating._statistics_and_shares({**variables, "params": params}, batch, step)

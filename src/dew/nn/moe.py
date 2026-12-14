@@ -49,6 +49,7 @@ from dew.mesh import (
     spec_axes,
 )
 from dew.nn import categorical
+from dew.nn.copies import read_narrow
 from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
@@ -277,6 +278,95 @@ def expert_order(ids: jax.Array, bound: int, **sort) -> jax.Array:
 def _inverted(order: jax.Array) -> jax.Array:
     """The inverse of the permutation `order` (`inverted[order] == arange`), each place written once."""
     return jnp.zeros_like(order).at[order].set(jnp.arange(order.size, dtype=order.dtype), unique_indices=True)
+
+
+def _routes(tokens: jax.Array, order: jax.Array, inverse: jax.Array) -> jax.Array:
+    """Each slot's token row in the experts' order (`tokens[order // top_k]`, `order` the sorted slots of
+    `[tokens, top_k]` routes and `inverse` its inverse), bound with a reverse that reads each route's
+    cotangent at its slot (`inverse`) and sums a token's `top_k` in at least fp32, rounded once: no
+    scatter, where JAX's transpose of the gather adds every route's row into its token atomically."""
+    return _routed(tokens, order, inverse)
+
+
+def _routes_value(tokens: jax.Array, order: jax.Array, inverse: jax.Array) -> jax.Array:
+    """`_routes`' value: the rows as they are."""
+    del inverse
+    return tokens[order // _per_token(tokens, order)]
+
+
+def _per_token(tokens: jax.Array, order: jax.Array) -> int:
+    """The routes each of `tokens` takes in `order` (its `top_k`), one for no tokens, which take none."""
+    return max(1, order.size // max(1, tokens.shape[0]))
+
+
+def _routes_meaning(tokens: jax.Array, order: jax.Array, inverse: jax.Array) -> jax.Array:
+    """`_routes`' meaning: the gather of the rows widened (exact either way), whose transpose sums each
+    token's routes wide (`gemm.rows_gathered_wide`'s)."""
+    return _routes_value(tokens.astype(at_least_fp32(tokens.dtype)), order, inverse).astype(tokens.dtype)
+
+
+def _routes_pulled(saved, operands, cotangent, live) -> tuple:
+    """`_routes`' reverse: the cotangent's rows at their slots, a token's `top_k` summed wide."""
+    del saved
+    tokens, order, inverse = operands
+    rows, width = tokens.shape
+
+    def cotangent_of(index: int):
+        if index:
+            return zero_from_primal(operands[index])
+        slots = cotangent[inverse].astype(at_least_fp32(tokens.dtype))
+        return jnp.sum(slots.reshape(rows, _per_token(tokens, order), width), axis=1).astype(tokens.dtype)
+
+    return tuple(cotangent_of(index) for index in live)
+
+
+_routed = bind(Statement("test_an_expert_routes_gather_holds_every_order", meaning=_routes_meaning),
+               Realization(_routes_value, pulled=_routes_pulled))
+
+
+def _combined_routes(projected: jax.Array, weights: jax.Array, order: jax.Array,
+                     inverse: jax.Array) -> jax.Array:
+    """Each token's routes' rows weighed and summed (`[tokens, width]`): `projected` the routes' rows in the
+    experts' order (`[tokens * top_k, width]`), `weights` each token's routes' (`[tokens, top_k]`), `order`
+    the sorted slots and `inverse` its inverse; at least fp32, rounded once to the rows' dtype. Its rows are
+    read at their slots where it sums them, no `[tokens, top_k, width]` copy of them in slot order made, and
+    its reverse reads the token's cotangent at each sorted row (`order`), no scatter of them either."""
+    return _combined(projected, weights, order, inverse)
+
+
+def _combined_value(projected: jax.Array, weights: jax.Array, order: jax.Array,
+                    inverse: jax.Array) -> jax.Array:
+    """`_combined_routes`' value and meaning: the routes' rows at their slots, weighed and summed wide."""
+    del order
+    rows, top_k = weights.shape
+    wide = jnp.result_type(at_least_fp32(projected.dtype), weights.dtype)
+    slots = projected[inverse].reshape(rows, top_k, projected.shape[-1]).astype(wide)
+    return jnp.sum(slots * weights.astype(wide)[..., None], axis=1).astype(projected.dtype)
+
+
+def _combined_pulled(saved, operands, cotangent, live) -> tuple:
+    """`_combined_routes`' reverse: each sorted row's cotangent its token's times its weight, and each
+    weight's its token's cotangent against its route's row, both wide and rounded once."""
+    del saved
+    projected, weights, order, inverse = operands
+    rows, top_k = weights.shape
+    wide = jnp.result_type(at_least_fp32(projected.dtype), weights.dtype)
+    summed = cotangent.astype(wide)
+
+    def cotangent_of(index: int):
+        if index == 0:
+            return (summed[order // top_k] * weights.astype(wide).ravel()[order][:, None]).astype(
+                projected.dtype)
+        if index == 1:
+            slots = projected[inverse].reshape(rows, top_k, projected.shape[-1]).astype(wide)
+            return jnp.sum(slots * summed[:, None, :], axis=-1).astype(weights.dtype)
+        return zero_from_primal(operands[index])
+
+    return tuple(cotangent_of(index) for index in live)
+
+
+_combined = bind(Statement("test_an_expert_routes_combine_holds_every_order", meaning=_combined_value),
+                 Realization(_combined_value, pulled=_combined_pulled))
 
 
 class Landed(NamedTuple):
@@ -1255,9 +1345,9 @@ def _narrowed_before_dispatch(kernel: jax.Array | formats.NvFp4 | Layered, compu
     """Whether an `ExpertMLP`'s stored matrix is cast to `compute` before its dispatch reads it: where its
     float dtype is wider (`programs.narrower`, the rule narrow copies and gathers read), outside the
     dispatch's custom derivative (`_stored_primal`), as a dense projection's kernel is cast before its
-    product. A cast inside, each product's (`gemm.gemm`'s), ran once in the forward and again in the
-    backward and its recompute, every step, and no narrow copy could take its place: a custom
-    derivative's operand keeps its own dtype (`dew.nn.programs.narrow_reads`). A bank read in place
+    product, through the step's copy where it holds one (`dew.nn.copies.read_narrow`). A cast inside, each
+    product's (`gemm.gemm`'s), ran once in the forward and again in the backward and its recompute, every
+    step, and no copy could take its place. A bank read in place
     (`Layered`, whose layer the product reads where it lies), a packed bank and a matrix a run's
     low-precision recipe takes (`_recipe_takes_experts`, its gradient the master's) are read as stored."""
     return (isinstance(kernel, jax.Array) and narrower(jnp.dtype(compute), kernel.dtype)
@@ -1384,9 +1474,9 @@ def expert_dispatch[Parameters](
         input_weights: jax.Array | None = None, initializing: bool = False,
         capacity_factor: float | None = None,
         gathered_project: Callable[[Gathered, jax.Array, jax.Array, Parameters], Projected] | None = None,
-        sizes: jax.Array | None = None) -> Projected:
+        sizes: jax.Array | None = None, combined: bool = False) -> Projected:
     """Run every routed token through its expert, and return the slots in
-    token order.
+    token order, or with `combined` each token's slots weighed by `input_weights` and summed.
 
     `project` takes rows sorted by expert, the group sizes, the sorted expert
     ids and the expert-major parameters, and returns a row per slot, of its own
@@ -1394,9 +1484,13 @@ def expert_dispatch[Parameters](
     `dew.nn.value_experts`), with its projections' largest magnitudes (`Projected`),
     which the dispatch returns beside the slots, each the largest over its calls,
     rounds and devices; `parameter_axes` names the parameters' dimensions.
-    The caller owns the activation, biases and output weights; `input_weights`
-    scales each expert's input instead, as Llama 4 does. `x` is
-    `[batch, length, width]` or `[tokens, width]`.
+    The caller owns the activation and biases, and the output weights but where
+    `combined`: then `input_weights` are each slot's output weight and the dispatch
+    returns `[..., width]`, each token's slots summed by them in at least fp32,
+    where it sorts the slots on each device without gathering them in the
+    product (`_sorted_locally`, no scatter either way), and over an exchange's
+    slots in token order. Otherwise `input_weights` scale each expert's input,
+    as Llama 4 does. `x` is `[batch, length, width]` or `[tokens, width]`.
 
     `dispatch='auto'`, the default, is `'exchange'` on an expert mesh axis greater
     than one that divides the experts, where the experts stay in place, and
@@ -1435,6 +1529,8 @@ def expert_dispatch[Parameters](
     if indices.shape[:-1] != x.shape[:-1] or (
             input_weights is not None and input_weights.shape != indices.shape):
         raise ValueError(f"routing {indices.shape} does not describe tokens {x.shape}")
+    if combined and input_weights is None:
+        raise ValueError("a combined dispatch sums each token's slots by their weights, `input_weights`")
     mesh = jax.sharding.get_abstract_mesh()
     shards = mesh.shape.get(EXPERT_AXIS, 1)
     dispatch = resolved_dispatch(dispatch, num_experts, shards)
@@ -1454,13 +1550,11 @@ def expert_dispatch[Parameters](
     run = functools.partial(
         _dispatched, project, parameter_axes=parameter_axes, num_experts=num_experts,
         dispatch=dispatch, output_dtype=output_dtype, initializing=initializing,
-        capacity=capacity, gathered_project=gathered_project)
+        capacity=capacity, gathered_project=gathered_project, combined=combined)
     if mesh.shape.get(STAGE_AXIS, 1) > 1:
         # A pipeline's stages trace the dispatch inside their own manual
-        # axes, which a jvp rule traced outside them cannot hold; and a
-        # pipeline trains, so its forward has nothing to save by reading
-        # the kernels as stored.
-        return run(x, routing, _widened(parameters), input_weights)
+        # axes, which a jvp rule traced outside them cannot hold.
+        return run(x, routing, parameters, input_weights)
     at_rung = functools.partial(_at_rung, run, RECOMPUTED.value, RETAINED.value)
     return _stored_primal(at_rung, x, routing, parameters, input_weights)
 
@@ -1473,16 +1567,16 @@ def _at_rung(run, recomputed: tuple[str, ...] | None, retained: tuple[str, ...],
 
 
 def _stored(run, x, indices, parameters, input_weights):
-    """`run` over the parameters as stored, and differentiated over them at
-    least fp32 (`_widened`), so a gradient summed across devices meets the
-    master dtype once, after the sum: a
-    kernel's glue (`_stored_primal`, `dew.nn.derivatives.bind`),
-    the whole expert layer, which the algebra pass rewrites as any other math
-    around its launches (a protected span would hold every MoE layer out of
-    the pass). A forward that nothing differentiates, serving above all, reads
-    the stored kernels: widened, every layer's experts were copied to fp32 in
-    the step, 14.35 GiB of live temporaries for gpt-oss-20b served over an
-    expert axis of four RTX 3090s."""
+    """`run` over the parameters as handed in, and differentiated over them as
+    its products read them: an expert's gradient takes the dtype its dispatch
+    reads the matrix in (the compute dtype's, read before the dispatch,
+    `_narrowed_before_dispatch`) and sums across devices in it, as a dense
+    kernel's does. Widened to fp32 for its derivative, a bf16 read's gradient
+    was reduce-scattered in fp32, twice a dense one's bytes (row 16705). A
+    kernel's glue (`_stored_primal`, `dew.nn.derivatives.bind`), the whole
+    expert layer, which the algebra pass rewrites as any other math around its
+    launches (a protected span would hold every MoE layer out of the pass), its
+    experts' gradients formed before its input's (`_formed`)."""
     return run(x, indices, parameters, input_weights)
 
 
@@ -1506,12 +1600,6 @@ def expert_compute_dtype(x: jax.Array, *parameters: "jax.Array | formats.NvFp4",
     return compute
 
 
-def _widened_run(run, x, indices, parameters, input_weights):
-    """`_stored_primal`'s meaning: `run` over the parameters widened (`_widened`), whose derivative sums a
-    gradient across devices in at least fp32 before it meets the master dtype."""
-    return run(x, indices, _widened(parameters), input_weights)
-
-
 def _formed(dx, d_indices, dparameters, dweights) -> tuple:
     """`_stored_primal`'s tangents through the rule's dual (`with_tangents_formed_at`, `x` the first, the
     experts' parameters and the input weights the rest): reverse mode returns `x`'s cotangent only with the
@@ -1523,7 +1611,7 @@ def _formed(dx, d_indices, dparameters, dweights) -> tuple:
     return dx, d_indices, dparameters, dweights
 
 
-_stored_primal = bind(Statement("test_a_stored_expert_primal_holds_every_order", meaning=_widened_run,
+_stored_primal = bind(Statement("test_a_stored_expert_primal_holds_every_order", meaning=_stored,
                                 nondiff_argnums=(0,)),
                       Realization(_stored, kind=KernelGlue(), schedule=_formed))
 
@@ -1542,18 +1630,28 @@ def _dispatched[Parameters](
         input_weights: jax.Array | None, *, parameter_axes: Sequence[LogicalAxes],
         num_experts: int, dispatch: str, output_dtype: Dtype, initializing: bool,
         capacity: int | None,
-        gathered_project: Callable[[Gathered, jax.Array, jax.Array, Parameters], Projected] | None = None
-        ) -> Projected:
+        gathered_project: Callable[[Gathered, jax.Array, jax.Array, Parameters], Projected] | None = None,
+        combined: bool = False) -> Projected:
     """`expert_dispatch` past its checks, over the parameters it is given, `indices` the slots or the slots
     and their counts (`expert_dispatch`'s `sizes`), which a dispatch sorting them where they are reads
-    alone."""
+    alone; `combined`, its `input_weights` the slots' output weights (`expert_dispatch`'s)."""
     indices, sizes = indices if isinstance(indices, tuple) else (indices, None)
     mesh = jax.sharding.get_abstract_mesh()
     shards = mesh.shape.get(EXPERT_AXIS, 1)
     exchanging = dispatch == 'exchange' and not initializing and x.size > 0
     if not exchanging and (initializing or mesh.empty):
-        return _sorted_locally(project, x, indices, parameters, input_weights,
-                               num_experts=num_experts, gathered_project=gathered_project, sizes=sizes)
+        return _sorted_locally(project, x, indices, parameters, input_weights, num_experts=num_experts,
+                               gathered_project=gathered_project, sizes=sizes, combined=combined)
+    if exchanging and combined:
+        # An exchange's slots, each landed back where it was sent from, summed in token order.
+        assert input_weights is not None  # the slots' output weights (`expert_dispatch`'s `combined`)
+        slots, observed = _dispatched(project, x, indices if sizes is None else (indices, sizes), parameters,
+                                      None, parameter_axes=parameter_axes, num_experts=num_experts,
+                                      dispatch=dispatch, output_dtype=output_dtype, initializing=initializing,
+                                      capacity=capacity)
+        wide = jnp.result_type(at_least_fp32(slots.dtype), input_weights.dtype)
+        summed = jnp.sum(slots.astype(wide) * input_weights.astype(wide)[..., None], axis=-2)
+        return summed.astype(slots.dtype), observed
     rows = x.shape[0]
     if exchanging:
         # Each expert shard sends tokens of its own: the rows are padded until
@@ -1598,7 +1696,7 @@ def _dispatched[Parameters](
                                   output_dtype=output_dtype, capacity=capacity)
     else:
         inner = functools.partial(_sorted_locally, project, num_experts=num_experts,
-                                  gathered_project=gathered_project)
+                                  gathered_project=gathered_project, combined=combined)
     # Every device holds every row where no axis larger than one splits them: its slots are the routing's
     # whole, and the routing's counts its groups' sizes (`expert_dispatch`'s `sizes`).
     whole = all(mesh.shape[axis] == 1 for entry in tokens[:-1] for axis in mesh_axes(entry))
@@ -1627,7 +1725,8 @@ def _dispatched[Parameters](
     # MaxText hosts its gmm the same way.
     projected, observed = jax.shard_map(
         body, mesh=mesh, axis_names=manual, in_specs=(tokens, routing, held, weighted, counts),
-        out_specs=(P(*routing, None), P()), check_vma=False)(x, indices, parameters, input_weights, counted)
+        out_specs=(tokens if combined else P(*routing, None), P()), check_vma=False)(
+            x, indices, parameters, input_weights, counted)
     return projected[:rows], observed
 
 
@@ -1683,14 +1782,19 @@ def _sorted_locally[Parameters](
         x: jax.Array, indices: jax.Array, parameters: Parameters,
         input_weights: jax.Array | None, *, num_experts: int,
         gathered_project: Callable[[Gathered, jax.Array, jax.Array, Parameters], Projected] | None = None,
-        sizes: jax.Array | None = None) -> Projected:
+        sizes: jax.Array | None = None, combined: bool = False) -> Projected:
     """Project every slot of `x`'s tokens where they are: sort the slots by
     expert, gather their token rows and put the results back in slot order
     (or hand `gathered_project` the tokens, the rows each slot reads, the
     slot each lands at and each row's input weight where the input is scaled,
     `Gathered`, and take its rows in slot order). A dropped slot's sentinel id
     sorts last, outside every group, and its row comes back zero. The groups' sizes are `sizes` where the
-    routing counted them (`expert_dispatch`'s), else counted here."""
+    routing counted them (`expert_dispatch`'s), else counted here. `combined`, `input_weights` weigh each
+    slot's output and each token's slots are summed (`expert_dispatch`'s): its rows gathered in the experts'
+    order (`_routes`), projected as they lie, each group's rows one contiguous run of the grouped product's
+    output, and summed at their slots (`_combined_routes`), no scatter either way and no row of a slot's
+    made in slot order (`gathered_project`'s epilogue wrote each row at its slot, a scattered output tile
+    the product's own store could not write whole)."""
     top_k = indices.shape[-1]
     tokens = x.reshape(-1, x.shape[-1])
     experts = indices.ravel()
@@ -1702,8 +1806,14 @@ def _sorted_locally[Parameters](
         # reordering reads it: a gathered projection's rows come back in slot order already.
         return _inverted(order)
 
-    weights = None if input_weights is None else _permute(input_weights.ravel(), order, inverse())
     sizes = jnp.bincount(experts, length=num_experts) if sizes is None else sizes
+    if combined:
+        assert input_weights is not None  # the slots' output weights, which `combined` sums them by
+        projected, observed = project(_routes(tokens, order, inverse()), sizes, experts[order], parameters)
+        projected = jnp.where((experts[order] < num_experts)[:, None], projected, 0)
+        summed = _combined_routes(projected, input_weights.reshape(-1, top_k), order, inverse())
+        return summed.reshape(*x.shape[:-1], summed.shape[-1]), observed
+    weights = None if input_weights is None else _permute(input_weights.ravel(), order, inverse())
     if gathered_project is not None:
         rows = Gathered(tokens, order // top_k, order, weights)
         projected, observed = gathered_project(rows, sizes, experts[order], parameters)
@@ -1799,19 +1909,6 @@ def _exchange_shard[Parameters](
     return _permute(returned, inverse, order).reshape(*indices.shape, returned.shape[-1]), observed
 
 
-def _widened[Tree](parameters: Tree) -> Tree:
-    """Floating parameters at least fp32, so a cotangent summed across
-    devices is summed before its master dtype rounds it."""
-    def widen(leaf):
-        if isinstance(leaf, formats.NvFp4):
-            # A packed bank is frozen: its codes, block scales and tensor scales are read as they are.
-            return leaf
-        if jnp.issubdtype(leaf.dtype, jnp.floating):
-            return leaf.astype(at_least_fp32(leaf.dtype))
-        return leaf
-    return jax.tree.map(widen, parameters, is_leaf=lambda leaf: isinstance(leaf, formats.NvFp4))
-
-
 EXPERT_AXES: Mapping[str, LogicalAxes] = {
     'gate_proj': ('exp', 'embed', 'mlp'),
     'up_proj': ('exp', 'embed', 'mlp'),
@@ -1828,14 +1925,16 @@ class ExpertMLP(nn.Module):
     `moe_use_direct_token_gather`), the projections run as grouped
     matmuls, and the results return to token order summed with their router
     weights in fp32 (`maxtext layers/moe.py:940` `permute`, `:1101`
-    `unpermute`). `dispatch` and `capacity_factor` are `expert_dispatch`'s;
+    `unpermute`), the dispatch's own combine (`expert_dispatch`'s `combined`:
+    on a device's own slots no scatter either way, `_routes` and
+    `_combined_routes`). `dispatch` and `capacity_factor` are `expert_dispatch`'s;
     `expert_projection` holds one precision contract under both dispatches.
-    Each stored expert matrix wider than the compute dtype is cast to it
-    before the dispatch, as a dense projection casts its kernel before its
-    product (`_narrowed_before_dispatch`): its gradient is the cast's, summed
-    across devices in fp32, rounded once to the compute dtype and widened to
-    the master's, so a trainer's narrow copy takes the cast's place
-    (`dew.training.narrow`) and its step casts no expert matrix.
+    Each stored expert matrix wider than the compute dtype is read in it
+    before the dispatch, as a dense projection reads its kernel before its
+    product (`_narrowed_before_dispatch`): through the step's copy of it where
+    it holds one, else cast (`dew.nn.copies.read_narrow`), its gradient summed
+    across devices in the compute dtype and widened to the master's at that
+    read, as a dense kernel's is.
 
     `relu2` is Nemotron-H's ungated expert: up_proj, squared ReLU, down_proj.
     It allocates no gate and uses two grouped matmuls. Other activations
@@ -1946,12 +2045,6 @@ class ExpertMLP(nn.Module):
             noted=hidden_rows.append if layers[-1].history is not None else None), Residual.DOWN_PROJ)
         return out, observed()
 
-    def _combine(self, slots: jax.Array, weights: jax.Array) -> jax.Array:
-        wide = at_least_fp32(slots.dtype)
-        if self.scale_inputs:
-            return jnp.sum(slots.astype(wide), axis=-2).astype(slots.dtype)
-        return float32_einsum('...ke,...k->...e', slots.astype(wide),
-                          weights.astype(wide), precision=self.precision).astype(slots.dtype)
 
     def __call__(self, x: jax.Array, weights: jax.Array, indices: jax.Array,
                  sizes: jax.Array | None = None) -> jax.Array:
@@ -1962,11 +2055,12 @@ class ExpertMLP(nn.Module):
         names = ('up_proj', 'down_proj') if self.activation == 'relu2' else tuple(EXPERT_AXES)
         kernels = tuple(getattr(self, name).kernel for name in names)
         # One compute dtype for every projection, named rather than
-        # inferred inside the dispatch, where the parameters may be widened.
+        # inferred inside the dispatch from matrices cast or as stored.
         compute = expert_compute_dtype(x, *(kernel.stack if isinstance(kernel, Layered) else kernel
                                             for kernel in kernels), dtype=self.dtype)
-        kernels = tuple(kernel.astype(compute) if _narrowed_before_dispatch(kernel, compute) else kernel
-                        for kernel in kernels)
+        kernels = tuple(read_narrow(getattr(self, name), 'kernel', kernel, compute)
+                        if _narrowed_before_dispatch(kernel, compute) else kernel
+                        for name, kernel in zip(names, kernels, strict=True))
         project = functools.partial(self._project, dtype=compute)
         # Each leaf's axes: a packed bank's four its own (`quantization.expert_leaf_axes`).
         axes = tuple(leaf for kernel, name in zip(kernels, names, strict=True)
@@ -1974,14 +2068,18 @@ class ExpertMLP(nn.Module):
         slots, observed = expert_dispatch(
             project, x, indices, kernels, axes, num_experts=self.num_experts, dispatch=self.dispatch,
             initializing=self.is_initializing(), output_dtype=compute,
-            input_weights=weights if self.scale_inputs else None,
-            capacity_factor=self.capacity_factor, gathered_project=project, sizes=sizes)
+            input_weights=weights, capacity_factor=self.capacity_factor, gathered_project=project,
+            sizes=sizes, combined=not self.scale_inputs)
         # What each projection holding a history quantized, the largest over the dispatch's calls, rounds and
         # devices, recorded here, outside its transformations (row 12721).
         held = [layer for layer in self._projections() if layer.history is not None]
         for layer, amax in zip(held, observed, strict=True):
             noted_amax(layer, 'amax_history', amax)
-        return self._combine(slots, weights)
+        if not self.scale_inputs:
+            # The dispatch weighed and summed each token's slots (`expert_dispatch`'s `combined`).
+            return slots
+        # Llama 4's slots, their inputs weighed, summed unweighted.
+        return jnp.sum(slots.astype(at_least_fp32(slots.dtype)), axis=-2).astype(slots.dtype)
 
 
 class SparseMLP(nn.Module):

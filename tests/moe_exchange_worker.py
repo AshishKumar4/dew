@@ -12,7 +12,9 @@ import numpy as np
 from flax import linen as nn
 from jax.sharding import NamedSharding, PartitionSpec as P
 
+from dew._accuracy import distance
 from dew.nn.moe import ExpertMLP
+from dew.parity import FACTOR
 from dew.training import MeshSpec
 
 
@@ -36,6 +38,10 @@ def main() -> None:
             parameters = nn.unbox(model.init(jax.random.key(19), x, weights, ids))
             expected = jax.jit(jax.value_and_grad(functools.partial(objective, model, ids),
                                                 (0, 1, 2), has_aux=True))(parameters, x, weights)
+            # The same step in fp32 over the same rows: a 16-bit run's experts' gradients' truth.
+            wide = ExpertMLP(4, 12, 8, dtype=jnp.float32, activation=activation)
+            truth = jax.jit(jax.grad(functools.partial(objective, wide, ids), has_aux=True))(
+                parameters, x.astype(jnp.float32), weights)[0]
             parameters_, x_, weights_, ids_ = parameters, x, weights, ids
         parameter_specs = jax.tree.map(lambda _: split, parameters)
 
@@ -57,9 +63,17 @@ def main() -> None:
         (value_, out_), (d_parameters_, d_x_, d_weights_) = expected
         compared = list(zip(jax.tree.leaves((value, out, d_parameters, d_weights, d_x)),
                             jax.tree.leaves((value_, out_, d_parameters_, d_weights_, d_x_)), strict=True))
+        truths = jax.tree.leaves(truth)
         for at, (ours, theirs) in enumerate(compared):
             whole = np.asarray(theirs).astype(np.float64)
             allowed = 3e-5 + 3e-5 * np.abs(whole)
+            if 2 <= at < 2 + len(truths) and jnp.finfo(dtype).bits < 32:
+                # An expert's gradient, its matrix read in the rows' dtype, rounded to it where each read
+                # forms it: the exchange reads it once a round, the one-process dispatch once
+                # (`moe._exchange_shard`).
+                # Its RMS distance from the step in fp32 within check 1's factor of the dispatch's.
+                maxima += _held(ours, whole, FACTOR, np.asarray(truths[at - 2]).astype(np.float64))
+                continue
             if at == len(compared) - 1 and jnp.finfo(dtype).bits < 32:
                 # The input's narrow cotangent, its routes rounded on the wire (`routes_rounded_bound`).
                 with jax.default_device(jax.local_devices()[0]):
@@ -71,13 +85,17 @@ def main() -> None:
     jax.distributed.shutdown()
 
 
-def _held(ours: jax.Array, whole: np.ndarray, allowed: np.ndarray) -> list[float]:
-    """Each local shard of `ours` within `allowed` of the whole reference, entry by entry, each shard's
-    largest error as its share of what its entry allows."""
+def _held(ours: jax.Array, whole: np.ndarray, allowed, truth: np.ndarray | None = None) -> list[float]:
+    """Each local shard of `ours` within `allowed` of the whole reference, entry by entry; given `truth`,
+    its RMS distance from the truth within `allowed` times the reference's (check 1 of one draw,
+    `dew._accuracy.distance`); each shard's largest error as its share of what it allows."""
     shares = []
     for shard in ours.addressable_shards:
-        error = np.abs(np.asarray(shard.data).astype(np.float64) - whole[shard.index])
-        bound = np.broadcast_to(allowed, whole.shape)[shard.index]
+        mine, theirs = np.asarray(shard.data).astype(np.float64), whole[shard.index]
+        if truth is None:
+            error, bound = np.abs(mine - theirs), np.broadcast_to(allowed, whole.shape)[shard.index]
+        else:
+            error, bound = distance(mine, truth[shard.index]), allowed * distance(theirs, truth[shard.index])
         assert np.all(error <= bound), (error, bound)
         shares.append(float(np.max(error / np.maximum(bound, np.finfo(np.float64).tiny), initial=0)))
     return shares

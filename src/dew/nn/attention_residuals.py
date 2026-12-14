@@ -61,7 +61,7 @@ from .dense import watched_or_owned
 from .derivatives import Realization, Statement, bind
 from .flops import projection_flops
 from .norms import unweighted_rmsnorm
-from .precision import at_least_fp32, computed_einsum
+from .precision import at_least_fp32, computed_einsum, rms_statistics
 from .sharding import constrained, declared
 
 
@@ -580,9 +580,15 @@ def anchored_departure(values, starts, at, queries, bias, adapter_a=None, adapte
     wide = at_least_fp32(values[0].dtype)
     at = over_streams(at, values[0].ndim).astype(wide)
     query = jnp.einsum('...r,rd->...d', at, queries.astype(wide))
-    keys = [unweighted_rmsnorm(value, norm_eps, implementation='xla').astype(wide) for value in values]
     scale = jnp.asarray(queries.shape[-1] ** -0.5, wide)
-    scores = jnp.stack([jnp.sum(key * query, axis=-1) for key in keys], axis=-1) * scale
+
+    def score(value):
+        # The source's normalized rows' dot with the query, its inverse RMS factored out of the sum: no
+        # normalized copy of the source is formed.
+        rows = value.astype(wide)
+        return jnp.sum(rows * query, axis=-1) * rms_statistics(rows, norm_eps)[1][..., 0]
+
+    scores = jnp.stack([score(value) for value in values], axis=-1) * scale
     if valid is not None:
         scores = jnp.where(valid > 0, scores, -jnp.inf)
     shares = jnp.exp(scores - jax.lax.stop_gradient(jnp.max(scores, axis=-1, keepdims=True)))

@@ -71,6 +71,7 @@ from flax.typing import Dtype, PrecisionLike
 
 from dew.nn.activations import logistic, silu
 from dew.nn.dense import Dense
+from dew.nn.joined import concatenated_dense, concatenates
 
 from .flops import projection_flops
 from .norms import RMSNorm, unweighted_rmsnorm
@@ -360,10 +361,24 @@ class HyperHead(nn.Module):
         return collapse_by(pre, streams)
 
 
+class GatedRead(NamedTuple):
+    """A gated site's read of the streams (`GatedResidual`)."""
+
+    read: jax.Array
+    """The sublayer's input `[B, S, D]`."""
+    injection: jax.Array | None
+    """The streams' write weights `[B, S, H]` for the sublayer's output (`gated_write`); None at the head."""
+    streams: jax.Array
+    """The streams the site read `[B, S, H, D]`: those handed in plus the write it was handed."""
+
+
 class GatedResidual(nn.Module):
-    """One Qwen4-Exp site over the streams `[B, S, H, D]` (the module doc):
-    the sublayer's read `[B, S, D]` and, where it `injects`, the streams'
-    write weights `[B, S, H]`, else None, as the model's head. Its weights are
+    """One Qwen4-Exp site over the streams `[B, S, H, D]` (the module doc),
+    as a `GatedRead`: the sublayer's read `[B, S, D]` and, where it `injects`,
+    the streams' write weights `[B, S, H]`, else None, as the model's head.
+    A site handed the write of the sublayer before it (`branch`,
+    `gated_branch`) adds it in its norm's residual seam (`RMSNorm.seam`),
+    which reads the streams once for the sum and its norm. Its weights are
     the release's `hc_norm`, `input_mix_weight_down`, `input_mix_weight_up`
     and `block_inject_weight`."""
 
@@ -391,24 +406,40 @@ class GatedResidual(nn.Module):
         return self.model_flops(lengths)
 
     @nn.compact
-    def __call__(self, streams):
+    def __call__(self, streams, branch=None) -> GatedRead:
         batch, length, hc, width = streams.shape
         dense = functools.partial(Dense, use_bias=False, dtype=self.dtype, precision=self.precision,
                                   dot_general=float32_dot_general)
-        normed = RMSNorm(epsilon=self.norm_eps, scale_offset=True, groups=hc, dtype=streams.dtype,
-                         name='hc_norm')(streams.reshape(batch, length, hc * width))
-        down = dense(self.projections()['input_mix_weight_down'][1], name='input_mix_weight_down')(normed)
+        rows = (batch, length, hc * width)
+        summed, normed = RMSNorm(epsilon=self.norm_eps, scale_offset=True, groups=hc, dtype=streams.dtype,
+                                 name='hc_norm').seam(streams.reshape(rows),
+                                                      None if branch is None else branch.reshape(rows))
+        down_proj = dense(self.projections()['input_mix_weight_down'][1], name='input_mix_weight_down')
+        inject_proj = dense(hc, name='block_inject_weight') if self.injects else None
+        if inject_proj is None:
+            down, injected = down_proj(normed), None
+        elif concatenates((down_proj, inject_proj), normed):
+            # The down and inject projections of the norm one product of their kernels side by side
+            # (`joined.concatenated_dense`): the 4D-wide rows read once, and in reverse one product's
+            # cotangent of them where two were summed.
+            down, injected = concatenated_dense(normed, (down_proj, inject_proj))
+        else:
+            down, injected = down_proj(normed), inject_proj(normed)
         weights = logistic(dense(hc * width, name='input_mix_weight_up')(silu(down / hc)))
         read = jnp.mean(weights.reshape(streams.shape) * normed.reshape(streams.shape), axis=2)
-        if not self.injects:
-            return read, None
-        return read, 2 * logistic(dense(hc, name='block_inject_weight')(normed) / hc)
+        return GatedRead(read, None if injected is None else 2 * logistic(injected / hc),
+                         summed.reshape(streams.shape))
+
+
+def gated_branch(streams, injection, output):
+    """What a sublayer's `output` `[B, S, D]` adds to each stream, at the stream's own weight `injection`
+    `[B, S, H]` (`GatedResidual`), in the streams' dtype (modeling_qwen4_exp.py:1236-1237)."""
+    return (output[:, :, None, :] * injection[..., None]).astype(streams.dtype)
 
 
 def gated_write(streams, injection, output):
-    """Each stream plus the sublayer's `output` `[B, S, D]` at its own weight `injection` `[B, S, H]`
-    (`GatedResidual`), in the streams' dtype (modeling_qwen4_exp.py:1236-1237)."""
-    return streams + (output[:, :, None, :] * injection[..., None]).astype(streams.dtype)
+    """The streams after the sublayer's `output` is written into them (`gated_branch`)."""
+    return streams + gated_branch(streams, injection, output)
 
 
 def stream_head(spec: HyperConnections, emb_features: int, norm_eps: float, *, dtype: Dtype | None = None,
@@ -433,5 +464,5 @@ def collapse_streams(streams, head: HyperHead | GatedResidual | None):
     if head is None:
         return jnp.mean(streams, axis=2)
     collapsed = head(streams)
-    # Qwen4-Exp's gated head returns its read beside the inject it does not take.
-    return collapsed[0] if isinstance(collapsed, tuple) else collapsed
+    # Qwen4-Exp's gated head returns its read beside what it does not take (`GatedRead`).
+    return collapsed.read if isinstance(collapsed, GatedRead) else collapsed

@@ -1055,7 +1055,7 @@ def test_a_transposed_hooks_custom_derivative_holds_every_order():
 
 
 def test_a_stored_expert_primal_holds_every_order():
-    """A stored expert gathers the product in bf16 and sums the kernel's cotangent in fp32."""
+    """A stored expert, its kernel gathered in bf16, differentiates as the dispatch over that kernel."""
     from dew.nn import moe
 
     indices = jnp.zeros((6,), jnp.int32)
@@ -1079,9 +1079,18 @@ def test_a_stored_expert_primal_holds_every_order():
     (cotangent,) = normal_draw(599, (6, 4))
     assert_contract(stored, primals, direction, cotangent, "a stored expert primal", truth_fn=plain,
                     plain_fn=plain, taking=BOUND_ORDERS)
-    # A bf16 cotangent returning over the gather would turn 257 into 256.
-    gradient = jax.grad(lambda k: 257 * stored(jnp.ones((6, 16)), k, jnp.ones(6))[0].sum())(primals[1])
-    np.testing.assert_array_equal(gradient, 257)
+
+
+def test_a_compute_read_holds_every_order():
+    """A master read through its bf16 compute copy (`copies.compute_read`) differentiates as its cast."""
+    from dew.nn.copies import compute_read
+
+    def read(master):
+        return compute_read(master, master.astype(jnp.bfloat16))
+
+    (cotangent,) = normal_draw(16710, (6, 4))
+    assert_contract(read, normal_draw(16708, (6, 4)), normal_draw(16709, (6, 4)), cotangent, "a compute read",
+                    plain_fn=lambda master: master.astype(jnp.bfloat16), taking=BOUND_ORDERS)
 
 
 def test_a_routers_differentiation_report_holds_every_order():
@@ -1148,6 +1157,43 @@ def test_an_expert_permutation_holds_every_order():
     (cotangent,) = normal_draw(16618, (5, 3))
     assert_contract(lambda rows: moe._permute(rows, permutation, inverse), (rows,), (direction,), cotangent,
                     "an expert permutation", plain_fn=lambda rows: rows[permutation], taking=BOUND_ORDERS)
+
+
+ROUTES = np.asarray([3, 0, 5, 1, 4, 2], np.int32)
+"""Three tokens' two routes each, slot `2 t + k`, sorted by expert: the order the routes' contracts walk."""
+
+
+def test_an_expert_routes_gather_holds_every_order():
+    """`moe._routes`, each slot's token row in the experts' order, bound with its reverse: a token's routes'
+    cotangents read at their slots and summed wide, no scatter."""
+    from dew.nn import moe
+
+    inverse = jnp.argsort(ROUTES).astype(jnp.int32)
+    (tokens,) = normal_draw(16705, (3, 4))
+    (direction,) = normal_draw(16706, (3, 4))
+    (cotangent,) = normal_draw(16707, (6, 4))
+    assert_contract(lambda tokens: moe._routes(tokens, ROUTES, inverse), (tokens,), (direction,), cotangent,
+                    "an expert routes gather", plain_fn=lambda tokens: tokens[ROUTES // 2],
+                    taking=BOUND_ORDERS)
+
+
+def test_an_expert_routes_combine_holds_every_order():
+    """`moe._combined_routes`, each token's routes' rows weighed and summed where they lie, bound with its
+    reverse: each sorted row's cotangent read at its token, each weight's its row against its token's, no
+    scatter."""
+    from dew.nn import moe
+
+    inverse = jnp.argsort(ROUTES).astype(jnp.int32)
+    operands = normal_draw(16708, (6, 4), (3, 2))
+    directions = normal_draw(16709, (6, 4), (3, 2))
+    (cotangent,) = normal_draw(16710, (3, 4))
+
+    def plain(projected, weights):
+        return jnp.einsum("tkd,tk->td", projected[inverse].reshape(3, 2, 4), weights)
+
+    assert_contract(lambda projected, weights: moe._combined_routes(projected, weights, ROUTES, inverse),
+                    operands, directions, cotangent, "an expert routes combine", plain_fn=plain,
+                    taking=BOUND_ORDERS)
 
 
 @pytest.mark.mesh(devices=4)
