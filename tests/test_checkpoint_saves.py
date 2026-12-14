@@ -137,7 +137,7 @@ def test_a_cooldown_cut_short_at_a_save_inside_an_update_runs_once_its_resume_re
     import dew.training.trainer as fitting
     from dew.checkpoints._step_records import WINDOW_FROM
     from dew.training import Cooldowns
-    from dew.training.runtime import PreemptionNotice
+    from dew.training.runtime import Preempted, PreemptionNotice
 
     class Overflowing(Counting):
         def __next__(self):
@@ -170,7 +170,7 @@ def test_a_cooldown_cut_short_at_a_save_inside_an_update_runs_once_its_resume_re
 
     whole_tracker, resumed_tracker = RecordingTracker(), RecordingTracker()
     whole = run("whole", whole_tracker)
-    with monkeypatch.context() as patched:
+    with monkeypatch.context() as patched, pytest.raises(Preempted):
         patched.setattr(fitting, "PreemptionNotice", Noticed)
         run("cut", RecordingTracker())
     cut = Checkpoints(str(tmp_path / "cut" / "run"))
