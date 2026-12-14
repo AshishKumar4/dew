@@ -1820,15 +1820,22 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     def kernel(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                joined, beside, chained, *, interpret):
         group_sizes = held(group_sizes)
-        # An fp32 product asked above the default precision runs as its operands' bf16 parts where a launch
-        # takes them (`_in_parts`); the matrix's values are `rhs`'s where the rows' dtype holds them, else
-        # theirs rounded to it, as the product multiplies them.
+        # An fp32 product asked above the default precision runs as its operands' bf16 parts: whole where its
+        # launch forms them (`mosaic_gpu.formed_parts`: its rows read once, row 16795), else through the
+        # launches that take its parts (`_in_parts`); the matrix's values are `rhs`'s where the rows' dtype
+        # holds them, else theirs rounded to it, as the product multiplies them.
         holds = jnp.promote_types(rhs.dtype, lhs.dtype) == jnp.dtype(lhs.dtype)
         counts = part_counts(lhs.dtype, rhs.dtype if holds else lhs.dtype, precision)
         whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                                scatter, joined, beside, chained)
-        if (counts is not None and prologue is None and paired is None and scatter is None and not several
-                and not chained and _parts_launched(*_gemm_call(
+        own = functools.partial(
+            _gemm_call, lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue,
+            epilogue_arrays, epilogue_axes, dtypes, several=several, transpose_rhs=transpose_rhs,
+            interpret=interpret, precision=precision, dense=dense, paired=paired, first=first, gather=gather,
+            scatter=scatter, summed_as=summed_as, joined=joined, beside=beside, chained=chained)
+        formed = counts is not None and _parts_launched(*own(formed=True), whole=whole)
+        if (counts is not None and not formed and prologue is None and paired is None and scatter is None
+                and not several and not chained and _parts_launched(*_gemm_call(
                     # A user's epilogue runs on the last part alone, handed its whole output there where
                     # no fragment computes it (`grouped_matmul._output_launch`): the parts launch as the
                     # product's own.
@@ -1846,11 +1853,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             rows, depth_axis = lhs.shape[0] if gather is None else gather.shape[0], 2 if transpose_rhs else 1
             return _in_parts(part, lhs, rhs, counts, epilogue, epilogue_arrays, epilogue_axes, dtypes,
                              depth_axis=depth_axis, outputs=rows * rhs.shape[3 - depth_axis])
-        call, product = _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue,
-                                   epilogue_arrays, epilogue_axes, dtypes, several=several,
-                                   transpose_rhs=transpose_rhs, interpret=interpret, precision=precision,
-                                   dense=dense, paired=paired, first=first, gather=gather, scatter=scatter,
-                                   summed_as=summed_as, joined=joined, beside=beside, chained=chained)
+        call, product = own(formed=formed)
         # A call no launch takes (a TPU's widths its blocks do not divide) runs XLA's program; a paired one,
         # or matrices side by side, no launch takes whole its products apart, each through the launches
         # that take it (`_apart`).
@@ -1904,11 +1907,12 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
 def _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
                epilogue_axes, dtypes, *, several: bool, transpose_rhs: bool, interpret: bool,
                precision: jax.lax.PrecisionLike, dense: bool, paired, first, gather, scatter,
-               summed_as: tuple, joined=None, beside: tuple = (), chained: tuple = ()):
+               summed_as: tuple, joined=None, beside: tuple = (), chained: tuple = (), formed: bool = False):
     """`_gemm`'s grouped call of its operands (`grouped_matmul.gmm_call`'s launches, arguments and options)
     and the product it declares: one construction for the launch it runs and for a reverse pass's question
     of which launch a call would run (`_keeps_launch`), its operands arrays or, a question's, abstract
-    (`jax.ShapeDtypeStruct`, `side_by_side`'s)."""
+    (`jax.ShapeDtypeStruct`, `side_by_side`'s); `formed`, an fp32 product's whose launch forms its bf16 parts
+    (`product.declared`'s)."""
     from dew.nn.kernels import grouped_matmul
 
     before_sides, before_axes, before_broadcast = hook_sides.launchable(prologue_arrays, prologue_axes)
@@ -1920,7 +1924,8 @@ def _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, 
     hooks = Hooks(prologue, before_axes, epilogue, after_axes, stated,
                   prologue_broadcast=before_broadcast, epilogue_broadcast=after_broadcast,
                   out_forms=stated_forms(epilogue) if stated else None)
-    product = declared(lhs.dtype, precision, outputs=summed_as or dtypes, operands=(lhs.dtype, rhs.dtype))
+    product = declared(lhs.dtype, precision, outputs=summed_as or dtypes, operands=(lhs.dtype, rhs.dtype),
+                       formed=formed)
     def cast(matrix):
         # A matrix in the rows' dtype, as the product multiplies it; an abstract one's statement.
         if isinstance(matrix, jax.ShapeDtypeStruct):
