@@ -448,7 +448,8 @@ def test_a_reads_identity_keys_and_core_read_start_silent(fields):
                                       plain.with_passes(passes).apply(held, tokens))
 
     def loss(params):
-        return jnp.sum(jnp.square(added.apply({**variables, "params": params}, tokens).astype(jnp.float32)))
+        logits = jnp.asarray(added.apply({**variables, "params": params}, tokens), jnp.float32)
+        return jnp.sum(jnp.square(logits))
 
     grads = jax.tree_util.tree_flatten_with_path(jax.grad(loss)(variables["params"]))[0]
     for name in (("identity_query_",) if fields.get("identity_keys") else ()) + (

@@ -80,8 +80,11 @@ from ..pass_rules import (
     answers_refined,
     bank_lanes,
     bank_point,
+    core_read,
     evaluation_plan,
+    first_core_read,
     latest_time,
+    loop_keys,
     over_streams,
     plan_steps,
     refuse_refined,
@@ -447,7 +450,8 @@ def _forms_offsets(module) -> bool:
     reads them, or a caller collects the walk's ends (`REFINEMENT`); a call of one pass forms none."""
     collecting = (answers_refined(module.loop) and module.is_mutable_collection(REFINEMENT)
                   and not module.is_initializing())
-    return module.loop.steps > 1 or collecting or residual_reads(module.loop).core_read
+    reads = residual_reads(module.loop)
+    return module.loop.steps > 1 or collecting or (reads is not None and reads.core_read)
 
 
 def _stream_dtype(module, x) -> jnp.dtype:
@@ -473,7 +477,7 @@ def _read_pass(module, x, bank, *, block: tuple[int, int] | None, train: bool, d
         if grouped and _spans(module, reads, span):
             carried = stack(x, span=span, prior_bank=_recorded(x, reads, span))
             state, point = carried.stream, carried.state.written
-            return (_first_read(module, reads, x, point, state),
+            return (first_core_read(module, reads, x, point, state),
                     initial_bank(reads, point, _stream_dtype(module, x)), store)
         state, offsets = x, []
         # A training step's sub-blocks each one scan of their layers, as its later evaluations' read banks
@@ -487,7 +491,7 @@ def _read_pass(module, x, bank, *, block: tuple[int, int] | None, train: bool, d
             offsets.append(_offset(state, opened))
         point = jnp.stack(offsets)
         bank = initial_bank(reads, point, _stream_dtype(module, x))
-        return _first_read(module, reads, x, point, state), bank, store
+        return first_core_read(module, reads, x, point, state), bank, store
     point, weights = bank
     state, offsets = _evaluated(module, reads, x, point, weights, span, stack)
     return state, offsets, store
@@ -551,7 +555,7 @@ def _span_reads(module, reads: ResidualReads, span: tuple[int, int], fixed: tupl
     for layer in range(first, end):
         site = module.loop_reads[layer - first]
         # Every slot's key, as every source's bias below is padded to every slot.
-        tables = site.read_parameters(loop_keys(module))
+        tables = site.read_parameters(loop_keys(module, reads))
         slots = list(reads.source_slots(span, layer))
         if (bias := tables.bias) is not None:
             tables = tables._replace(
@@ -565,48 +569,6 @@ def _span_reads(module, reads: ResidualReads, span: tuple[int, int], fixed: tupl
     state = SpanState(entered, finished, written, jnp.zeros((), jnp.int32))
     eps = module.loop_reads[0].norm_eps
     return SpanReads(fixed, weights, parameters, state, first, reads.block_size, eps, reads.scaled)
-
-
-def loop_keys(module, slots: Sequence[int] | None = None) -> jax.Array | None:
-    """The looped `module`'s keys of its reads' sources (`ResidualReads.identity_keys`), those of `slots`
-    (`ResidualReads.source_slots`) where given, every slot's otherwise; None where its reads hold none."""
-    reads = residual_reads(module.loop)
-    if reads is None or not reads.identity_keys:
-        return None
-    keys = constrained(module.loop_keys, jax.sharding.PartitionSpec())
-    return keys if slots is None else keys[np.asarray(slots)]
-
-
-def _core_keys(module) -> jax.Array | None:
-    """The keys of the looped `module`'s core read's sources (`ResidualReads.core_read`), where its reads
-    hold keys."""
-    reads = residual_reads(module.loop)
-    assert reads is not None and reads.core_read
-    return (constrained(module.loop_core_keys, jax.sharding.PartitionSpec()) if reads.identity_keys
-            else None)
-
-
-def _first_read(module, reads: ResidualReads, x, offsets, state):
-    """A first pass's output `state` as it leaves the block: its core read (`_core_read`) over its input `x`
-    and its `offsets`, no previous pass's, at the first row a later pass reads (`row_weights`), where the
-    loop holds one; `state` itself otherwise."""
-    if not reads.core_read:
-        return state
-    return _core_read(module, reads, x, None, offsets, state, reads.row_weights(index=0, tau=0.0))
-
-
-def _core_read(module, reads: ResidualReads, anchor, point, offsets, state, weights):
-    """A pass's output `state` read once more as it leaves the block (`ResidualReads.core_read`): the
-    anchor, the previous pass's sub-blocks `point` (None for a first pass, which has none, masked) and its
-    own `offsets`, the stream's sum of them, its departure by the loop's core read added (`shifted_input`)."""
-    stream = state.dtype
-    blocks = offsets.shape[0]
-    previous = jnp.zeros_like(offsets) if point is None else point
-    values = (anchor.astype(stream), *(previous[index].astype(stream) for index in range(blocks)),
-              *(offsets[index].astype(stream) for index in range(blocks)))
-    valid = None if point is not None else jnp.asarray([1.0, *(0.0,) * blocks, *(1.0,) * blocks], jnp.float32)
-    departed = module.loop_core_read(values, weights, _core_keys(module), valid=valid)
-    return shifted_input(state, departed)[0]
 
 
 def _scan_reads(module) -> bool:
@@ -657,14 +619,14 @@ def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[i
         sources = (shifted_anchor, *last, *finished)
         for layer in range(start, start + 1 if grouped else end):
             values = sources if layer == start else (*sources, state - opened)
-            keys = loop_keys(module, reads.source_slots(span, layer))
+            keys = loop_keys(module, reads, reads.source_slots(span, layer))
             departed = layers[layer - first](values, weights, keys)
             shifted, applied = shifted_input(state, departed)
             state = unshifted_output(stack(shifted, span=(layer, layer + 1)), applied)
         if grouped:
             sites = layers[start + 1 - first:end - first]
             # The sub-block's later layers read alike: their sources' slots are its second layer's.
-            keys = loop_keys(module, reads.source_slots(span, start + 1))
+            keys = loop_keys(module, reads, reads.source_slots(span, start + 1))
             bank = ReadBank.over(sources, opened, weights, start + 1, sites, keys)
             state = stack(state, span=(start + 1, end), prior_bank=bank)
         finished.append(state - opened)
@@ -682,7 +644,7 @@ def _write_offsets(module, reads, point, lanes, anchor, entered, state, offsets,
     else:
         state = state + (anchor - entered).astype(state.dtype)
     if reads.core_read:
-        state = _core_read(module, reads, anchor, point, offsets, state, weights)
+        state = core_read(module, reads, anchor, point, offsets, state, weights)
     if lanes is not None:
         lanes = module.loop_memory.update(lanes, jnp.sum(offsets, axis=0), weights)
         return state, MemoryBank(offsets, lanes)
@@ -830,9 +792,11 @@ def draw_reads(model, x) -> None:
     span = model.loop.span(model.num_layers)
     rows = jnp.zeros((reads.read_at.rows,), jnp.float32)
     for layer, read in zip(range(*span), model.loop_reads, strict=True):
-        read((x,) * reads.sources(span, layer), rows, loop_keys(model, reads.source_slots(span, layer)))
+        keys = loop_keys(model, reads, reads.source_slots(span, layer))
+        read((x,) * reads.sources(span, layer), rows, keys)
     if reads.core_read:
-        model.loop_core_read((x,) * len(reads.core_starts(span)), rows, _core_keys(model))
+        keys = model.loop_core_keys if reads.identity_keys else None
+        model.loop_core_read((x,) * len(reads.core_starts(span)), rows, keys)
     if isinstance(reads.read_at, TimeReads) and reads.read_at.anchor_shift:
         model.loop_shift(rows)
     if reads.step_gate:

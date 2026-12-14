@@ -20,7 +20,7 @@ import dataclasses
 import functools
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Literal, NamedTuple
 
@@ -441,10 +441,10 @@ class ResidualReads:
         for name, size in (("adapter_rank", self.adapter_rank), ("memory_lanes", self.memory_lanes)):
             if type(size) is not int or size < 0:
                 raise ValueError(f"{name} must be a nonnegative integer, got {size!r}")
-        flags = {"step_gate": self.step_gate, "identity_keys": self.identity_keys, "scaled": self.scaled,
-                 "anchored": self.anchored, "core_read": self.core_read}
-        for name, flag in flags.items():
-            if not isinstance(flag, bool):
+        switches = {"step_gate": self.step_gate, "identity_keys": self.identity_keys, "scaled": self.scaled,
+                    "anchored": self.anchored, "core_read": self.core_read}
+        for name, chosen in switches.items():
+            if not isinstance(chosen, bool):
                 raise TypeError(f"{name} must be a boolean")
         if not math.isfinite(self.previous_weight):
             raise ValueError(f"previous_weight weighs the last estimate's offsets, finite, got "
@@ -675,3 +675,39 @@ def evaluation_plan(sampler: str, steps: int, horizon: int | None = None) -> tup
     return tuple(stage for index in range(count) for stage in (
         Evaluation(index / count, "state", "first_stage", 1.0 / count),
         Evaluation((index + 1) / count, "stage", "second_stage", 1.0 / count)))
+
+
+def loop_keys(module, reads: ResidualReads, slots: Sequence[int] | None = None) -> jax.Array | None:
+    """The looped `module`'s keys of its `reads`' sources (`ResidualReads.identity_keys`), those of `slots`
+    (`ResidualReads.source_slots`) where given, every slot's otherwise; None where its reads hold none."""
+    if not reads.identity_keys:
+        return None
+    keys = constrained(module.loop_keys, jax.sharding.PartitionSpec())
+    return keys if slots is None else keys[np.asarray(slots)]
+
+
+def first_core_read(module, reads: ResidualReads, x, offsets, state):
+    """A first pass's output `state` as it leaves the block: its core read (`core_read`) over its input `x`
+    and its `offsets`, no previous pass's, at the first row a later pass reads (`row_weights`), where the
+    loop holds one; `state` itself otherwise."""
+    if not reads.core_read:
+        return state
+    return core_read(module, reads, x, None, offsets, state, reads.row_weights(index=0, tau=0.0))
+
+
+def core_read(module, reads: ResidualReads, anchor, point, offsets, state, weights):
+    """A pass's output `state` read once more as it leaves the block (`ResidualReads.core_read`): the
+    anchor, the previous pass's sub-blocks `point` (None for a first pass, which has none, masked) and its
+    own `offsets`, the stream's sum of them, its departure by the loop's core read added (`shifted_input`),
+    its sources' keys the loop's (`loop_core_keys`) where its reads hold keys."""
+    from .attention_residuals import shifted_input
+
+    stream = state.dtype
+    blocks = offsets.shape[0]
+    previous = jnp.zeros_like(offsets) if point is None else point
+    values = (anchor.astype(stream), *(previous[index].astype(stream) for index in range(blocks)),
+              *(offsets[index].astype(stream) for index in range(blocks)))
+    valid = None if point is not None else jnp.asarray([1.0, *(0.0,) * blocks, *(1.0,) * blocks], jnp.float32)
+    keys = (constrained(module.loop_core_keys, jax.sharding.PartitionSpec()) if reads.identity_keys
+            else None)
+    return shifted_input(state, module.loop_core_read(values, weights, keys, valid=valid))[0]
