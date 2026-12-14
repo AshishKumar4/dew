@@ -18,11 +18,11 @@ from dew.nn.kernels.gemm import _gemm_call
 from dew.nn.kernels.templates.gemm import launched_whole, sides as hook_sides
 from dew.nn.kernels.templates.gemm.hooks import NO_HOOKS, Hooks
 from dew.nn.kernels.templates.product import bf16_part_count, declared
-from dew.nn.precision import at_least_fp32, exact_products
+from dew.nn.precision import exact_products
 from dew.nn.precision_values import asks_default_precision
 
 
-def _one_launch(reached: list, group_sizes, dtype, prologue, options: dict, *, whole: bool) -> tuple | None:
+def _one_launch(reached: list, group_sizes, dtype, options: dict, *, whole: bool) -> tuple | None:
     """The one launch an input gradient's products (`reached`'s `(cotangent, matrix)` pairs) take whole over
     their joined depths, as `_input_cotangents` calls it: `(cotangent, matrix, form, route)`, `_gemm`'s first
     product, its `form` and the route Mosaic GPU's launch takes it by (`_mosaic_route`, found unreported:
@@ -35,7 +35,7 @@ def _one_launch(reached: list, group_sizes, dtype, prologue, options: dict, *, w
     6783), where `chained` refuses (e.g. unaligned depth, banked layers, or a family without runtime source
     selection). Cotangents of one dtype and no gathered rows; elsewhere each product runs as before, the next
     adding it in its epilogue. `whole`, whether a launch sees the operands whole (no automatic mesh axis
-    splits them)."""
+    splits them). Its sum stored in `dtype`, as a prologue's VJP reads it too (`_input_cotangents`)."""
     if options['gather'] is not None or len({d.dtype for d, _ in reached}) > 1:
         return None
     forms = []
@@ -47,7 +47,7 @@ def _one_launch(reached: list, group_sizes, dtype, prologue, options: dict, *, w
         (d, matrix), (d_paired, paired) = reached
         forms.append((d, matrix, {'paired': paired, 'joined': d_paired}))
     for d, matrix, form in forms:
-        route = _launch_route(d, matrix, form, group_sizes, dtype, prologue, options, whole)
+        route = _launch_route(d, matrix, form, group_sizes, dtype, options, whole)
         if route:
             return d, matrix, form, route
     return None
@@ -59,12 +59,12 @@ DENSE_SIZES = jax.ShapeDtypeStruct((1,), jnp.int32)
 compile-only GPU's client makes none: a composed step's fit search priced a dense launch)."""
 
 
-def _launch_route(d, matrix, form: dict, group_sizes, dtype, prologue, options: dict, whole: bool):
+def _launch_route(d, matrix, form: dict, group_sizes, dtype, options: dict, whole: bool):
     """The route Mosaic GPU's launch takes `d @ matrix` in `form` (`_one_launch`'s) by, as `_gemm` binds it
     (`_mosaic_route`), else False."""
     interpret = xla_products.interpreted(options['interpret_on_cpu'])
     sizes = DENSE_SIZES if group_sizes is None else group_sizes
-    out = at_least_fp32(dtype) if prologue is not None else jnp.dtype(dtype)
+    out = jnp.dtype(dtype)
     call, product = _gemm_call(d, matrix, sizes, None, (), (), None, (), (), (out,), several=False,
                                transpose_rhs=options['transpose_rhs'], interpret=interpret,
                                precision=options['precision'], dense=options['dense'],
@@ -150,7 +150,7 @@ def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.Groupe
     cutting tensor activity to 41-47% (M-NG-48d, M-NG-56b, M-FS-55). A call of one wave runs every tile at
     once at either residency, so fewer programs a multiprocessor cost it nothing (an A100's paired input
     gradient's `_added` epilogue: 64x64x32 s4 at four programs plain, two hooked, a dozen tiles)."""
-    from dew.nn.kernels.templates.gemm import tiling
+    from dew.nn.kernels.templates.gemm import derivation, pricing, tiling
 
     mosaic = grouped_matmul.MOSAIC.name
     if mosaic not in plain.call.bound or mosaic not in hooked.call.bound:
@@ -174,8 +174,11 @@ def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.Groupe
     h_waves, h_area = _tile_waves(hooked, h_ba, h_tile)
     if h_waves > p_waves:
         return False
-    return p_waves <= 1 or (h_tile.programs >= p_tile.programs
-                            and (h_tile.stages >= p_tile.stages or h_area > p_area))
+    # A ring as deep as the plain one's, or as its family keeps busy (`derivation.busy_stages`), feeds its
+    # products as the plain one's does.
+    family = pricing.family_of(h_tile, h_ba.arguments['tokens'].dtype, hooked.call.target)
+    deep = h_tile.stages >= min(p_tile.stages, derivation.busy_stages(family))
+    return p_waves <= 1 or (h_tile.programs >= p_tile.programs and (deep or h_area > p_area))
 
 
 def _tile_waves(case: grouped_matmul.GroupedCase, ba, tile) -> tuple[int, int]:
