@@ -311,13 +311,14 @@ def test_a_tight_start_whose_copies_free_nothing_keeps_them_at_the_remat_place_t
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
     with chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"):
-        whole = need_ahead(hybrid(ROOMY, split=1), HYBRID_TEXT)
+        whole, kept = (need_ahead(hybrid(ROOMY, remat, split=1), HYBRID_TEXT)
+                       for remat in (None, "minimal_with_scan_and_conv"))
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
-        plan = planned(hybrid(whole - 2**20, split=1), HYBRID_TEXT)
+        plan = planned(hybrid((whole + kept) // 2, split=1), HYBRID_TEXT)
     asked = [(probe["narrow"], probe["remat"], probe["fits"]) for probe in plan["probes"]]
     # The start, then the release of its copies alone, each missing.
-    assert asked[:2] == [(True, None, False), (False, None, False)], asked
-    assert plan["narrow"] is True and plan["remat"] is not None, asked
+    assert asked[:2] == [(True, None, False), (False, None, False)], (whole, kept, asked)
+    assert plan["narrow"] is True and plan["remat"] is not None, (whole, kept, asked)
 
 
 def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_fewer_microbatches(
