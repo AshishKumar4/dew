@@ -29,9 +29,9 @@ from dew.nn import activations, precision_values
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Staged, Statement, bind
 from dew.nn.joined import Projections, projection_requirements, projections_of
-from dew.nn.kernels import gemm, projections
+from dew.nn.kernels import gemm, grouped_matmul, projections, selection
 from dew.nn.kernels.generation import INHERENT, Choice, chosen, gpu_target
-from dew.nn.kernels.selection import Kernel, Op, Requirement, forced, select
+from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, Requirement, analysed, forced, select
 from dew.nn.kernels.targets import GpuTarget
 from dew.nn.kernels.templates.gemm import launched_whole, wide
 from dew.nn.kernels.templates.gemm.hooks import hook_lowers
@@ -40,8 +40,11 @@ from dew.nn.kernels.templates.product import declared
 from dew.nn.residuals import RECOMPUTED, RETAINED, Residual
 from dew.nn.sharding import on_shards
 
-FUSION_ROW = 'ledger 1958'
-"""The row tracking the fused MLP's reach: a projection it does not reproduce, and its receipts."""
+BIAS_ROW = 'ledger 16679'
+"""The row tracking a bias on the fused MLP's products (a checkpoint's `mlp_bias`), its epilogues' sides."""
+
+NVFP4_DOWN_ROW = 'ledger 16680'
+"""The row tracking a prologue on an expert bank's NVFP4 or recipe-quantized down product."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -87,30 +90,36 @@ class GatedCase:
         """The dtype the products run at, the promotion `gated_mlp` runs (`promote_dtype`'s)."""
         return jnp.dtype(self.rows.dtype)
 
-    def launched(self) -> bool:
-        """Check the paired gate/up and down launches themselves, not the two plain products.
-        In particular, a paired epilogue can exhaust a family's tile resources even where each
-        projection separately takes a native launch."""
+    def launch_refusal(self) -> Refusal | None:
+        """Why the paired gate/up and down launches themselves do not run, not the two plain products (a
+        paired epilogue can exhaust a family's tile resources even where each projection separately takes a
+        native launch; a mesh axis splitting them, a CPU, a declared XLA cell, or hooks the gated product's
+        operations do not lower on, an exact GELU's erf behind an optimization barrier): the GEMM
+        selector's own refusal under its row (`_untaken`), None where they run."""
         if self.kernels is None or self.hook is None:
-            return False
+            return Refusal('launched', "the call holds no kernels a launch reads, or no hook")
         # A dense MLP runs under its template backend (`gated_mlp`), as it is admitted.
         with contextlib.nullcontext() if self.grouped else _template_backend():
-            return _paired_launched(
+            return _paired_refusal(
                 self.rows, *self.kernels, self.dtype, self.precision, self.hook, whole=self.whole,
                 dense=not self.grouped, group_sizes=self.group_sizes, gather=self.gather,
                 scatter=self.scatter, layer=self.layer, unclamped_swiglu=self.unclamped_swiglu)
 
-    def wide_launched(self) -> bool:
-        """Whether the GEMM template launches the wide split-epilogue product (`wide.gated_product`) and
-        plain down product (`projections.launches`) on this device, asked only where `wide` is chosen."""
-        from dew.nn.kernels import generation, grouped_matmul, selection
-        from dew.nn.kernels.selection import KernelRefused
+    def wide_refusal(self) -> Refusal | None:
+        """Why the GEMM template does not launch the wide split-epilogue product (`wide.gated_product`) and
+        plain down product (`projections.launches`) on this device, None where it does; asked only where
+        `wide` is chosen. The selector's own refusal under its row where it takes another kernel
+        (`_untaken`)."""
+        from dew.nn.kernels import generation
 
-        if self.grouped or self.kernels is None or self.hook is None or not self.whole:
-            return False
+        if (self.grouped or self.kernels is None or self.hook is None
+                or self.kernels[0].shape[-1] % wide.GROUP):
+            return Refusal('wide_launched', "the call is outside the wide product (grouped, of no kernels or "
+                           "hook, or of an unaligned hidden width)")
+        if not self.whole:
+            return Refusal('wide_launched', "a mesh axis splits the rows or kernels, which the wide product "
+                           "reads whole")
         gate, down = self.kernels
-        if gate.shape[-1] % wide.GROUP:
-            return False
         wide_kernel = jax.ShapeDtypeStruct((1, gate.shape[0], 2 * gate.shape[-1]), self.dtype)
         sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
         hidden = jax.ShapeDtypeStruct((self.rows.shape[0], gate.shape[-1]), self.dtype)
@@ -123,18 +132,21 @@ class GatedCase:
                     precision=self.precision, dense=True, paired=None, first=None, gather=None,
                     scatter=None, summed_as=())
                 case = grouped_matmul.grouped_case(*call, product=product, whole=self.whole)
-                if selection.selected(grouped_matmul.GROUPED, case).name != grouped_matmul.MOSAIC.name:
-                    return False
+                if (picked := _picked(case)) != grouped_matmul.MOSAIC.name:
+                    return _untaken(case, picked, "the wide gated product")
                 # A packed SwiGLU's pullback is XLA's (`_packed_pull`): no launch of its down or gradients.
-                if not _packed_pull(self.unclamped_swiglu) and not (
-                        projections.launches(hidden, down, self.dtype, self.precision, whole=self.whole)
-                        and _gradients_launch(self.rows, hidden, 2 * gate.shape[-1], down.shape[-1],
-                                              self.dtype, self.precision, whole=self.whole)):
-                    return False
-            except KernelRefused:
-                return False
+                if not _packed_pull(self.unclamped_swiglu):
+                    if not projections.launches(hidden, down, self.dtype, self.precision, whole=self.whole):
+                        return Refusal('wide_launched', "no launch of the template takes the down product")
+                    if (refused := _gradients_refusal(self.rows, hidden, 2 * gate.shape[-1], down.shape[-1],
+                                                      self.dtype, self.precision, whole=self.whole)):
+                        return refused
+            except KernelRefused as error:
+                return error.first
         tile = jax.ShapeDtypeStruct((128, 128), self.dtype)
-        return hook_lowers(self.hook, (tile, tile), gpu_target())
+        if not hook_lowers(self.hook, (tile, tile), gpu_target()):
+            return Refusal('wide_launched', "the gated product's hook lowers on no launch of this target")
+        return None
 
 
 def _template_backend():
@@ -211,39 +223,53 @@ def _paired_epilogue(hook: Callable, dtype: jnp.dtype, *, dense: bool,
     return (_RetainedPair(rounded) if retained else rounded), (dtype, dtype, dtype)
 
 
-def _gradients_launch(rows: jax.ShapeDtypeStruct, hidden: jax.ShapeDtypeStruct, gate_width: int,
-                      down_width: int, dtype: jnp.dtype, precision: PrecisionLike, *, whole: bool) -> bool:
-    """Whether a dense fused MLP's kernel gradients run on the template its backend names
-    (`_template_backend`, under which its backward runs too): the gate and up projections' (`rows` times
-    their cotangent, `gate_width` wide) and the down projection's (`hidden` times the output's), as the
-    backward forms them (`gemm._gemm_t`). An H100's fp32 MLP takes its TF32 forwards on mma.sync and no
-    kernel gradient there, so it is not fused. A refusal raises, as the forwards' does."""
-    from dew.nn.kernels import grouped_matmul, selection
+def _picked(case) -> str:
+    """The kernel the GEMM selector takes for a grouped product's `case` (`grouped_matmul.grouped_case`)."""
+    return selection.selected(grouped_matmul.GROUPED, case).name
 
+
+def _untaken(case, picked: str, what: str) -> Refusal:
+    """Why the GEMM selector takes `picked`, not the template, for `what` (`case` its grouped product's): the
+    template kernel's own refusal, its detail naming `what`, under the row of the GEMM requirement that gives
+    it (`selection.Requirement.check` keeps it); else the selector's preference."""
+    found = grouped_matmul.MOSAIC.refused(case)
+    if found is None:
+        return Refusal('launched', f"the GEMM selector prefers {picked} for {what} here")
+    return dataclasses.replace(found, detail=f"{what}: {found.detail}")
+
+
+def _gradients_refusal(rows: jax.ShapeDtypeStruct, hidden: jax.ShapeDtypeStruct, gate_width: int,
+                       down_width: int, dtype: jnp.dtype, precision: PrecisionLike, *,
+                       whole: bool) -> Refusal | None:
+    """Why a dense fused MLP's kernel gradients do not run on the template its backend names
+    (`_template_backend`, under which its backward runs too), None where they do: the gate and up
+    projections' (`rows` times their cotangent, `gate_width` wide) and the down projection's (`hidden` times
+    the output's), as the backward forms them (`gemm._gemm_t`). An H100's fp32 MLP takes its TF32 forwards on
+    mma.sync and no kernel gradient there, so it is not fused. A refusal raises, as the forwards' does."""
     product = declared(dtype, precision, outputs=(dtype,), operands=(dtype, dtype))
     sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
-
-    def launched(lhs: jax.ShapeDtypeStruct, width: int) -> bool:
+    for lhs, width, what in ((rows, gate_width, "the gate and up kernels' gradient"),
+                             (hidden, down_width, "the down kernel's gradient")):
         call = grouped_matmul.tgmm_call(lhs, jax.ShapeDtypeStruct((lhs.shape[0], width), dtype), sizes,
                                         out_dtype=dtype, interpret=False, promoted=product.promoted,
                                         dense=True)
         case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
-        return selection.selected(grouped_matmul.GROUPED, case).name == grouped_matmul.MOSAIC.name
+        if (picked := _picked(case)) != grouped_matmul.MOSAIC.name:
+            return _untaken(case, picked, what)
+    return None
 
-    return launched(rows, gate_width) and launched(hidden, down_width)
 
-
-def _paired_launched(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down: jax.ShapeDtypeStruct,
-                     dtype: jnp.dtype, precision: PrecisionLike,
-                     hook: Callable[[jax.Array, jax.Array], jax.Array], *, whole: bool, dense: bool,
-                     group_sizes: jax.ShapeDtypeStruct | None, gather: jax.ShapeDtypeStruct | None,
-                     scatter: jax.ShapeDtypeStruct | None, layer: jax.ShapeDtypeStruct | None,
-                     unclamped_swiglu: bool) -> bool:
-    """Weigh the same gate/up pair and down call through the GEMM selector, with actual route tables.
-    Dense down reads the pair's formed value. Grouped admission checks the side hook as well, so a
-    grouped target without the needed prologue will not enter the fused chain."""
-    from dew.nn.kernels import generation, grouped_matmul, selection
-    from dew.nn.kernels.selection import KernelRefused
+def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down: jax.ShapeDtypeStruct,
+                    dtype: jnp.dtype, precision: PrecisionLike,
+                    hook: Callable[[jax.Array, jax.Array], jax.Array], *, whole: bool, dense: bool,
+                    group_sizes: jax.ShapeDtypeStruct | None, gather: jax.ShapeDtypeStruct | None,
+                    scatter: jax.ShapeDtypeStruct | None, layer: jax.ShapeDtypeStruct | None,
+                    unclamped_swiglu: bool) -> Refusal | None:
+    """Weigh the same gate/up pair and down call through the GEMM selector, with actual route tables: None
+    where each runs on the template, else the selector's own refusal under its row (`_untaken`). Dense down
+    reads the pair's formed value. Grouped admission checks the side hook as well, so a grouped target
+    without the needed prologue will not enter the fused chain."""
+    from dew.nn.kernels import generation
 
     layered = layer is not None
     if dense:
@@ -253,62 +279,62 @@ def _paired_launched(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, dow
         gate_3d = _grouped_stack(gate, dtype, layered)
         down_3d = _grouped_stack(down, dtype, layered)
     if gate_3d is None or down_3d is None:
-        return False
+        return Refusal('launched', "the expert kernels stack into no grouped launch's operands")
     groups = gate.shape[1 if layered else 0] if not dense else 1
     sizes = jax.ShapeDtypeStruct((groups,) if group_sizes is None else group_sizes.shape, jnp.int32)
     if sizes.ndim != 1:
-        return False
+        return Refusal('launched', "the group sizes are not one vector a grouped launch reads")
     sorted_rows = rows.shape[0] if gather is None else gather.shape[0]
     hidden = jax.ShapeDtypeStruct((sorted_rows, gate_3d.shape[-1]), dtype)
     first = jax.ShapeDtypeStruct((), jnp.int32) if layered else None
 
-    def selected_name(call, product) -> str:
-        case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
-        return selection.selected(grouped_matmul.GROUPED, case).name
-
     epilogue, output_dtypes = _paired_epilogue(hook, dtype, dense=dense, unclamped_swiglu=unclamped_swiglu)
 
-    def pair_name(lhs: jax.ShapeDtypeStruct, table: jax.ShapeDtypeStruct | None, after, dtypes: tuple) -> str:
+    def pair_case(lhs: jax.ShapeDtypeStruct, table: jax.ShapeDtypeStruct | None, after, dtypes: tuple):
         call, product = gemm._gemm_call(
             lhs, gate_3d, sizes, None, (), (), after, (), (), dtypes,
             several=True, transpose_rhs=False, interpret=False, precision=precision, dense=dense,
             paired=gate_3d, first=first, gather=table, scatter=None, summed_as=())
-        return selected_name(call, product)
+        return grouped_matmul.grouped_case(*call, product=product, whole=whole)
 
-    def down_name(table: jax.ShapeDtypeStruct | None) -> str:
+    def down_case(table: jax.ShapeDtypeStruct | None):
         prologue, operands, axes = (None, (), ()) if dense else (hook, (hidden,), (('rows', 'depth'),))
         call, product = gemm._gemm_call(
             hidden, down_3d, sizes, prologue, operands, axes, None, (), (), (dtype,),
             several=False, transpose_rhs=False, interpret=False, precision=precision, dense=dense,
             paired=None, first=first, gather=None, scatter=table, summed_as=())
-        return selected_name(call, product)
+        return grouped_matmul.grouped_case(*call, product=product, whole=whole)
 
-    mosaic, xla = grouped_matmul.MOSAIC.name, grouped_matmul.XLA.name
+    def untabled(case, table, retry, what: str) -> Refusal | None:
+        # Mirror `gemm._gemm`: only when no tabled launch takes `gather`/`scatter` (`XLA`), `gemm._gemm`
+        # gathers/scatters around the untabled grouped launch; CUTLASS runs with an XLA-formed prologue.
+        picked = _picked(case)
+        if picked == mosaic:
+            return None
+        if picked != grouped_matmul.XLA.name or table is None:
+            return _untaken(case, picked, what)
+        retried = retry()
+        return None if (picked := _picked(retried)) == mosaic else _untaken(retried, picked, what)
+
+    mosaic = grouped_matmul.MOSAIC.name
     with generation.routes(alone=True):
         try:
-            # Mirror `gemm._gemm`: only when no tabled launch takes `gather`/`scatter` (`XLA`), `gemm._gemm`
-            # gathers/scatters around the untabled grouped launch; CUTLASS runs with an XLA-formed prologue.
-            pair_picked = pair_name(rows, gather, epilogue, output_dtypes)
-            if pair_picked != mosaic:
-                if pair_picked != xla or gather is None:
-                    return False
-                sorted_lhs = jax.ShapeDtypeStruct((sorted_rows, rows.shape[-1]), dtype)
-                if pair_name(sorted_lhs, None, epilogue, output_dtypes) != mosaic:
-                    return False
-            if isinstance(epilogue, _RetainedPair):
-                visible = output_dtypes[epilogue.residuals:]
-                if pair_name(rows, None, epilogue.unsaved(), visible) != mosaic:
-                    return False
-            down_picked = down_name(scatter)
-            if down_picked != mosaic and (
-                    down_picked != xla or scatter is None or down_name(None) != mosaic):
-                return False
-            if dense and not _gradients_launch(rows, hidden, gate_3d.shape[-1], down_3d.shape[-1], dtype,
-                                               precision, whole=whole):
-                return False
-        except KernelRefused:
-            return False
-    return True
+            sorted_lhs = (sorted_rows, rows.shape[-1])
+            refused = untabled(pair_case(rows, gather, epilogue, output_dtypes), gather,
+                               lambda: pair_case(jax.ShapeDtypeStruct(sorted_lhs, dtype), None, epilogue,
+                                                 output_dtypes), "the paired product")
+            if refused is None and isinstance(epilogue, _RetainedPair):
+                case = pair_case(rows, None, epilogue.unsaved(), output_dtypes[epilogue.residuals:])
+                if (picked := _picked(case)) != mosaic:
+                    refused = _untaken(case, picked, "the paired product's recomputed form")
+            if refused is None:
+                refused = untabled(down_case(scatter), scatter, lambda: down_case(None), "the down product")
+            if refused is None and dense:
+                refused = _gradients_refusal(rows, hidden, gate_3d.shape[-1], down_3d.shape[-1], dtype,
+                                             precision, whole=whole)
+        except KernelRefused as error:
+            refused = error.first
+    return refused
 
 
 FUSED_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
@@ -316,21 +342,18 @@ FUSED_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
     Requirement('uniform', lambda case: case.uniform,
                 "the projections differ in dtype, precision or promotion", row=INHERENT, kind='handoff'),
     Requirement('biased', lambda case: not case.biased,
-                "a projection adds a bias, which no hook of the fused MLP adds yet", row=FUSION_ROW,
+                "a projection adds a bias, which no hook of the fused MLP adds yet", row=BIAS_ROW,
                 kind='handoff'),
     Requirement('paired', lambda case: case.paired,
-                "the gate and up projections cannot run as one paired product", row=FUSION_ROW,
-                kind='handoff'),
+                "the gate and up projections cannot run as one paired product (apart, or of another layer "
+                "stack than the down projection's)", row=INHERENT, kind='handoff'),
     Requirement('down_prologue', lambda case: case.down_prologue,
-                "the down projection takes no prologue (an NVFP4 bank, a recipe taking the experts, or "
-                "another layer stack)", row=FUSION_ROW, kind='handoff'),
+                "the down projection takes no prologue (an NVFP4 bank, or a run's recipe taking the experts)",
+                row=NVFP4_DOWN_ROW, kind='handoff'),
     Requirement('hook', lambda case: case.hook is not None,
-                "the gated activation has no elementwise hook to lower on the template", row=FUSION_ROW,
+                "the gated activation has no elementwise hook to lower on the template", row=INHERENT,
                 kind='handoff'),
-    Requirement('launched', lambda case: case.launched(),
-                "no launch of the GEMM template takes the up or the down product here (a mesh axis splitting "
-                "them, a CPU, a declared XLA cell), or its hooks the gated product's operations (an exact "
-                "GELU's erf behind an optimization barrier)", row=FUSION_ROW, kind='handoff'),
+    analysed('launched', lambda case: case.launch_refusal(), INHERENT, kind='handoff'),
 )
 """What the fused MLP needs to stand in for the projections' own calls: each a handoff, so a call outside
 them runs its projections apart even where the fused MLP is named."""
@@ -341,23 +364,21 @@ FUSED = Kernel[GatedCase]('fused', FUSED_SUPPORTS)
 WIDE_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
     *projection_requirements(lambda case: case.projections, "the wide fused MLP"),
     Requirement('dense', lambda case: not case.grouped,
-                "the wide split-epilogue product takes dense projections alone", row=FUSION_ROW,
+                "the wide split-epilogue product takes dense projections alone", row=INHERENT,
                 kind='handoff'),
     Requirement('uniform', lambda case: case.uniform,
                 "the projections differ in dtype, precision or promotion", row=INHERENT, kind='handoff'),
     Requirement('biased', lambda case: not case.biased,
-                "a projection adds a bias, which no hook of the fused MLP adds yet", row=FUSION_ROW,
+                "a projection adds a bias, which no hook of the fused MLP adds yet", row=BIAS_ROW,
                 kind='handoff'),
     Requirement('aligned_hidden', lambda case: (
                     case.kernels is not None and case.kernels[0].shape[-1] % wide.GROUP == 0),
-                f"the hidden width is not a multiple of {wide.GROUP} columns", row=FUSION_ROW,
-                kind='handoff'),
+                f"the hidden width is not a multiple of {wide.GROUP} columns, the wide product's interleave",
+                row=INHERENT, kind='handoff'),
     Requirement('hook', lambda case: case.hook is not None,
-                "the gated activation has no elementwise hook to lower on the template", row=FUSION_ROW,
+                "the gated activation has no elementwise hook to lower on the template", row=INHERENT,
                 kind='handoff'),
-    Requirement('wide_launched', lambda case: case.wide_launched(),
-                "no launch of the GEMM template stores the narrowed wide gated product or takes the down "
-                "product here", row=FUSION_ROW, kind='handoff'),
+    analysed('wide_launched', lambda case: case.wide_refusal(), INHERENT, kind='handoff'),
 )
 """What the wide split-epilogue MLP needs to stand in for the projections' own calls."""
 

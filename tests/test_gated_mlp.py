@@ -588,7 +588,7 @@ def test_keeps_tile_counts_grouped_waves_and_honors_legal_pins():
 @pytest.mark.parametrize("generation_name", generations("sm90", "sm100"))
 def test_grouped_gated_experts_selector_defaults_apart_and_honors_named_and_handoff_gates(generation_name):
     """Grouped expert MLPs default apart (row 12847), run fused when named on supported 3D expert kernels, and
-    hand off apart when any fused piece fails."""
+    hand off apart when any fused piece fails, a launch the template refuses under the template's row."""
     from dew.nn import gated_mlp
 
     rows = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16)
@@ -610,6 +610,10 @@ def test_grouped_gated_experts_selector_defaults_apart_and_honors_named_and_hand
             assert not gated_mlp.fuses_grouped(
                 rows, (gate, down), None, activations.gated_hook("geglu_exact"))
             assert not gated_mlp.fuses_grouped(rows, (gate, down), None, hook, whole=False)
+            # The template's own refusal of a launch, under the GEMM row that tracks lifting it.
+            split = gated_mlp.FUSED.refused(
+                gated_mlp.grouped_case(rows, (gate, down), None, hook, whole=False))
+            assert split.code != "launched" and split.row != generation.INHERENT
             with jax.enable_x64():
                 wide_rows = jax.ShapeDtypeStruct((256, 128), jnp.float64)
                 assert not gated_mlp.fuses_grouped(wide_rows, (gate, down), None, hook)
