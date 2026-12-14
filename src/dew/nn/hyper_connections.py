@@ -74,7 +74,7 @@ from dew.nn.dense import Dense
 from dew.nn.joined import concatenated_dense, concatenates
 
 from .flops import projection_flops
-from .norms import RMSNorm, unweighted_rmsnorm
+from .norms import Injected, RMSNorm, unweighted_rmsnorm
 from .precision import at_least_fp32, float32_dot_general, float32_einsum, float32_matmul
 
 __all__ = ["HyperConnections"]
@@ -376,11 +376,11 @@ class GatedResidual(nn.Module):
     """One Qwen4-Exp site over the streams `[B, S, H, D]` (the module doc),
     as a `GatedRead`: the sublayer's read `[B, S, D]` and, where it `injects`,
     the streams' write weights `[B, S, H]`, else None, as the model's head.
-    A site handed the write of the sublayer before it (`branch`,
-    `gated_branch`) adds it in its norm's residual seam (`RMSNorm.seam`),
-    which reads the streams once for the sum and its norm. Its weights are
-    the release's `hc_norm`, `input_mix_weight_down`, `input_mix_weight_up`
-    and `block_inject_weight`."""
+    A site handed the write of the sublayer before it (`branch`, its output
+    and injection, `norms.Injected`) adds it in its norm's residual seam
+    (`RMSNorm.seam`), which reads the streams once for the sum and its norm.
+    Its weights are the release's `hc_norm`, `input_mix_weight_down`,
+    `input_mix_weight_up` and `block_inject_weight`."""
 
     spec: HyperConnections
     emb_features: int
@@ -406,14 +406,12 @@ class GatedResidual(nn.Module):
         return self.model_flops(lengths)
 
     @nn.compact
-    def __call__(self, streams, branch=None) -> GatedRead:
+    def __call__(self, streams, branch: Injected | None = None) -> GatedRead:
         batch, length, hc, width = streams.shape
         dense = functools.partial(Dense, use_bias=False, dtype=self.dtype, precision=self.precision,
                                   dot_general=float32_dot_general)
-        rows = (batch, length, hc * width)
         summed, normed = RMSNorm(epsilon=self.norm_eps, scale_offset=True, groups=hc, dtype=streams.dtype,
-                                 name='hc_norm').seam(streams.reshape(rows),
-                                                      None if branch is None else branch.reshape(rows))
+                                 name='hc_norm').seam(streams.reshape(batch, length, hc * width), branch)
         down_proj = dense(self.projections()['input_mix_weight_down'][1], name='input_mix_weight_down')
         inject_proj = dense(hc, name='block_inject_weight') if self.injects else None
         if inject_proj is None:
@@ -431,15 +429,11 @@ class GatedResidual(nn.Module):
                          summed.reshape(streams.shape))
 
 
-def gated_branch(streams, injection, output):
-    """What a sublayer's `output` `[B, S, D]` adds to each stream, at the stream's own weight `injection`
-    `[B, S, H]` (`GatedResidual`), in the streams' dtype (modeling_qwen4_exp.py:1236-1237)."""
-    return (output[:, :, None, :] * injection[..., None]).astype(streams.dtype)
-
-
 def gated_write(streams, injection, output):
-    """The streams after the sublayer's `output` is written into them (`gated_branch`)."""
-    return streams + gated_branch(streams, injection, output)
+    """Each stream plus the sublayer's `output` `[B, S, D]` at its own weight `injection` `[B, S, H]`
+    (`GatedResidual`), in the streams' dtype (modeling_qwen4_exp.py:1236-1237), as a site taking the write in
+    its norm's seam adds it (`norms.Injected`)."""
+    return streams + (output[:, :, None, :] * injection[..., None]).astype(streams.dtype)
 
 
 def stream_head(spec: HyperConnections, emb_features: int, norm_eps: float, *, dtype: Dtype | None = None,

@@ -12,6 +12,7 @@ import enum
 import functools
 import math
 from collections.abc import Callable
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -175,6 +176,42 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
     # (DeepSeek V4's `q_a_norm`, an fp32 `[rows, 1024]` a layer, row 6027).
     return bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
                 Realization(portable, launch=True))(x, branch, scale)
+
+
+class Injected(NamedTuple):
+    """A grouped seam's branch written into each of its groups (`RMSNorm.seam`): `output` `[..., features]`,
+    a row of each group, times each group's `injection` `[..., groups]`, their product rounded to the
+    stream's dtype before it adds, as a hyper-connection's write rounds it
+    (`dew.nn.hyper_connections.gated_write`)."""
+
+    output: jax.Array
+    injection: jax.Array
+
+
+def injected_rms_normalized(x, branch: Injected, scale, epsilon: float, dtype, scale_offset: bool,
+                            scale_after_cast: bool, fp32_statistics: bool, *, implementation: str = 'auto',
+                            axes=None, activation=None):
+    """A grouped pre-norm seam a hyper-connection's write joins: `(stream, normed)` for the streams `x`
+    `[..., groups, features]` plus the write `branch` (`Injected`) and each group's `rms_normalized` under
+    `scale`, a weight row a group. The fused launch (`norm_swiglu.injected_stream_rms_norm`) reads each
+    stream, the output and the injections once and writes the streams beside their norm, the write never
+    formed whole; XLA's write and norm are the portable path and the oracle (`stream_rms_normalized`'s)."""
+    from .kernels import norm_swiglu
+
+    chosen = norm_swiglu.rms_kernel(implementation, x, scale, dtype, fp32_statistics, branch=branch.output,
+                                    inject=branch.injection, axes=axes, epilogue=activation)
+
+    def portable(x, output, injection, scale):
+        stream = x + (injection[..., None] * output[..., None, :]).astype(x.dtype)
+        return stream, _xla_rms_normalized(stream, scale, epsilon, dtype, scale_offset, scale_after_cast,
+                                           fp32_statistics, activation, False)
+
+    if chosen == 'pallas':
+        return norm_swiglu.injected_stream_rms_norm(x, branch.output, branch.injection, scale, epsilon, dtype,
+                                                    scale_offset, scale_after_cast, portable, axes=axes,
+                                                    epilogue=activation)
+    return bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
+                Realization(portable, launch=True))(x, branch.output, branch.injection, scale)
 
 
 def gated_rms_normalized(x, gate, scale, epsilon: float, dtype, activation: str, *,
@@ -458,8 +495,12 @@ class RMSNorm(nn.Module):
     def seam(self, x, branch=None, *, axes=None):
         """A pre-norm block's residual seam: `(stream, normed)` for the stream
         `x + branch` (`x` for a None branch) and its norm, whose fused kernel
-        owns the add and the stream's cotangent (`stream_rms_normalized`)."""
-        stream_dtype = x.dtype if branch is None else jnp.result_type(x, branch)
+        owns the add and the stream's cotangent (`stream_rms_normalized`); a
+        grouped norm's `Injected` branch written into each group
+        (`injected_rms_normalized`)."""
+        # An injected write rounds to the stream's dtype before it adds (`Injected`).
+        stream_dtype = (x.dtype if branch is None or isinstance(branch, Injected)
+                        else jnp.result_type(x, branch))
         epsilon = (float(jnp.finfo(at_least_fp32(stream_dtype)).eps) if self.epsilon is None
                    else self.epsilon)
         scale = self.weight(x.shape[-1])
@@ -473,6 +514,13 @@ class RMSNorm(nn.Module):
         def grouped(value):
             return None if value is None else value.reshape(*value.shape[:-1], self.groups, -1)
 
+        grouped_axes = None if axes is None else (*axes, None)
+        if isinstance(branch, Injected):
+            stream, normed = injected_rms_normalized(
+                grouped(x), branch, grouped(scale), epsilon, dtype, self.scale_offset, self.scale_after_cast,
+                self.fp32_statistics, implementation=self.implementation, axes=grouped_axes,
+                activation=self.activation)
+            return stream.reshape(x.shape), normed.reshape(x.shape)
         # The residual summed first, as it broadcasts; then the groups' own last axis, which the one
         # norm body reduces over under the weight laid out alike, the width's logical axis naming
         # the groups and each group's own span none.
@@ -480,7 +528,7 @@ class RMSNorm(nn.Module):
         _, normed = stream_rms_normalized(
             grouped(stream), None, grouped(scale), epsilon, dtype, self.scale_offset,
             self.scale_after_cast, self.fp32_statistics, implementation=self.implementation,
-            axes=None if axes is None else (*axes, None), activation=self.activation)
+            axes=grouped_axes, activation=self.activation)
         return stream, normed.reshape(stream.shape)
 
 
