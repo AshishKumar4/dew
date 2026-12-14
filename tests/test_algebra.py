@@ -49,19 +49,14 @@ def two_sums(x, y, a):
 
 def test_each_rule_holds_its_right_side_to_its_left_side():
     """Every registered rule's right side is on par with its left side against the float64 truth (check 1),
-    over drawn and adversarial operands, as its set states its instances (`algebra.rules.instances`)."""
-    for name, (left, right, draw) in algebra.rules.instances().items():
-        assert_as_exact(jax.jit(right), jax.jit(left), draw, name, seeds=16)
-
-
-def test_each_rule_holds_its_rounding_class_on_its_adversarial_families():
-    """On adversarial draws, the right sides of the `exact` and `bounded` sets
-    hold check 1 on every one; a `reorders` right side is finite and zero wherever its left side is."""
+    as its set states its instances (`algebra.rules.instances`): over its drawn operands, and over its
+    adversarial families where its set is `exact` or `bounded`; a `reorders` right side is finite and zero
+    there wherever its left side is."""
     for name, (left, right, draw) in algebra.rules.instances().items():
         rounding = algebra.rules.qualified()[name.split(": ", 1)[0]].rounding
         written, made = jax.jit(left), jax.jit(right)
-        for family, drawn in draw.adversarial().items():
-            if rounding != "reorders":
+        for family, drawn in {"drawn": draw, **draw.adversarial()}.items():
+            if family == "drawn" or rounding != "reorders":
                 assert_as_exact(made, written, drawn, f"{name}, {family}", seeds=16)
                 continue
             for seed in range(4):

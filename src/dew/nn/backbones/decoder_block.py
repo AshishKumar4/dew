@@ -24,8 +24,17 @@ from dew._records import JSON, scoped
 from dew.nn.dense import Dense
 from dew.nn.dropout import Dropout
 
-from ..activations import GatedActivation, gated_product
-from ..attention_residuals import DepthAttention, ResidualSite, closed, sources, zero_read_eps
+from ..activations import GatedActivation, gated_product, logistic
+from ..attention_residuals import (
+    DepthAttention,
+    PassRead,
+    ResidualSite,
+    closed,
+    shifted_input,
+    sources,
+    unshifted_output,
+    zero_read_eps,
+)
 from ..cross_attention import NAME as CROSS_ATTENTION, AttendsContext, LayerReads
 from ..cross_pass import MERGE_PREFIX, CrossPass, CrossPassMerge, merged_sites
 from ..engram import Engram
@@ -50,24 +59,37 @@ from ..hyper_connections import (
 from ..inputs import (
     FEEDFORWARD_ROUTES,
     MIXER_ROUTES,
+    REFERENCE_START,
     AttentionMetadata,
     CrossContext,
     LayerInputs,
     MixerCall,
     PredictionPhase,
+    Reference,
     routing_blocks,
 )
 from ..kv_cache import CacheSpec, cache_of
 from ..mlp import GatedMLP
 from ..moe import EXPERT_DISPATCHES, GROUPED_MATMULS, WEIGHT_SUM_EPSILON, SparseMLP, resolved_dispatch
 from ..ngpt import NGPT, stepped
-from ..norms import GatedRMSNorm, Injected, LayerNorm, NormSite, OffsetLayerNorm, RMSNorm
+from ..norms import (
+    DecoderNorm,
+    GatedRMSNorm,
+    Injected,
+    LayerNorm,
+    NormSite,
+    OffsetLayerNorm,
+    RMSNorm,
+    places_kernel,
+    unweighted_rmsnorm,
+)
 from ..numerics import projection_role, recipe_role
-from ..precision import float32_dot_general, scaled
+from ..precision import at_least_fp32, float32_dot_general, scaled
 from ..protocols import (
     RUNG_SCOPE,
     InputSites,
     ProjectionGroup,
+    ReadsReference,
     ReadsTrain,
     declared_groups,
     partitioned_routes,
@@ -82,7 +104,7 @@ from ..residuals import (
     recomputing,
     with_gathered,
 )
-from ..sharding import RESIDUAL, STREAMS, constrain, declared
+from ..sharding import RESIDUAL, STREAMS, constrain, declared, residual_axes
 from ..short_conv_site import ShortConvSite
 
 if TYPE_CHECKING:
@@ -133,7 +155,7 @@ def decoder_norm(kind: Literal['rms', 'layer'], *, epsilon: float | None,
                  bias: bool, scale_offset: bool, scale_after_cast: bool,
                  dtype: Dtype | None, precision: PrecisionLike = None,
                  specs: Mapping[str, NormSpec] | None = None,
-                 routed: bool | None = None, weight_dtype_reads: bool = False) -> Callable[..., nn.Module]:
+                 routed: bool | None = None, weight_dtype_reads: bool = False) -> Callable[..., DecoderNorm]:
     """The decoder's norm factory, building each norm by its `name` as
     `specs` changes it there, a gated one (`NormSpec.gate_rank`) gated where
     `norm_gated` says: a layer's on the layers it names, the `routed` layer's
@@ -145,7 +167,7 @@ def decoder_norm(kind: Literal['rms', 'layer'], *, epsilon: float | None,
     (`RMSNorm.epsilon`); a layer norm states its own. `weight_dtype_reads` gives an RMS norm's output its
     weight's dtype where no `dtype` is set (`RMSNorm.weight_dtype_reads`)."""
 
-    def build(*, name: str, spec_of: str | None = None) -> nn.Module:
+    def build(*, name: str, spec_of: str | None = None) -> DecoderNorm:
         # A site's own name, a plain string (`NormSite`'s value): the module's path holds no enum. A norm
         # built as another site's (`spec_of`: a mixer site's own input norm, its layer's input norm's) takes
         # that site's spec and gate under its own name.
@@ -201,6 +223,13 @@ def prenormed(normed: jax.Array) -> jax.Array:
     """A pre-norm's output as its sublayer reads it, named (`Residual.NORMED`): a rung keeping it hands the
     backward the rows its projections' weight gradients read, where any other replays the norm for them."""
     return checkpoint_name(normed, Residual.NORMED)
+
+
+def _read_prenormed(norm: DecoderNorm, read: jax.Array) -> jax.Array:
+    """`read` through its pre-norm `norm` (`decoder_norm`'s) as its sublayer reads it (`prenormed`): a norm
+    whose fused kernel is placed by its input's logical axes (`RMSNorm.placed`) told the residual's
+    (`residual_axes`), on a mesh as on one device; a layer norm takes no launch to place."""
+    return prenormed(norm(read, axes=residual_axes(read)) if places_kernel(norm) else norm(read))
 
 
 @runtime_checkable
@@ -579,6 +608,10 @@ def scanned_remat() -> contextlib.AbstractContextManager[None]:
 
 
 _DELTA_PROJ_SAVES = (Residual.DELTA_PROJ, Residual.SCAN, Residual.CONV, *MLP_RESIDUALS)
+
+_STRENGTH_START = math.log(REFERENCE_START / (1 - REFERENCE_START))
+"""The logit of a looped pass's differential attention's starting strength `λ₀` (`DecoderBlock._reference`),
+which its bias is drawn at."""
 """What 'minimal_with_delta_proj_scan_and_conv' keeps after the attention's names, which the rungs above it
 keep after the norms' outputs, each recipe's names in the order its name records (`remat_record`)."""
 
@@ -737,6 +770,22 @@ class _Plain(NamedTuple):
     predictions: jax.Array | None
 
 
+def _shifted_by(state, passed: PassRead | None):
+    """`state` (a `_Plain`) its stream plus its feed-forward's read's departure (`DecoderBlock._pass_read`,
+    where its sublayers read apart), and the shift the stream retained (`shifted_input`); as it is, and None,
+    without one."""
+    if passed is None or passed.bank is None:
+        return state, None
+    shifted, applied = shifted_input(state.x, passed.departure(state.x))
+    return state._replace(x=shifted), applied
+
+
+def _unshifted_by(state, applied):
+    """`state` its feed-forward's read's shift `applied` (`_shifted_by`) taken back off its stream, so the
+    stream keeps the feed-forward's own update; as it is where none was applied."""
+    return state if applied is None else state._replace(x=unshifted_output(state.x, applied))
+
+
 class _Streams(NamedTuple):
     """mHC's streams `[B, S, hc_mult, D]` inside a block, and under Single-Pass
     the fp32 `pre` the next site collapses them by. `written` is a gated
@@ -847,6 +896,12 @@ class DecoderBlock(nn.Module):
     """The messages a looped pass merges into the block's sublayer inputs (`Loop.messages`): a merge for
     each of its mixer's input sites and its feed-forward's (`CrossPassMerge`), which a call reads given the
     bank the pass before left (`prior_bank`); None for a block outside such a loop."""
+    differential: bool = False
+    """Whether the block is in a looped block whose later passes difference their attention against the
+    stream before their reads (`ResidualReads.differential_attention`): where its mixer differences
+    (`ReadsReference`), it holds each token's and head's strength `λ` of the difference, a sigmoid of the
+    stream's normalized rows (`differential_strength`, `differential_bias`), which a call reads given the
+    layer's read (`PassRead`)."""
     routed: bool = False  # the feed-forward, or the parallel branch, routes over experts
     media_routed: bool = False  # the feed-forward routes a media span by its own bias
     engram: Engram | None = None
@@ -1099,7 +1154,38 @@ class DecoderBlock(nn.Module):
         self.dropout = Dropout(rate=self.dropout_rate)
         if self.cross_pass is not None:
             self.cross_pass_merges = self._cross_pass_merges(self.cross_pass)
+        if self.differential and isinstance(mixer := self.self_attn, ReadsReference):
+            # λ = sigmoid(W · RMSNorm(h) + b) a token and head, W drawn at zero and b at λ₀'s logit.
+            self.differential_strength = self.param(
+                'differential_strength', declared(nn.initializers.zeros, ('embed', 'heads')),
+                (self.emb_features, mixer.reference_heads), jnp.float32)
+            self.differential_bias = self.param(
+                'differential_bias', nn.initializers.constant(_STRENGTH_START), (mixer.reference_heads,),
+                jnp.float32)
         self._output_convs()
+
+    @nn.nowrap
+    def _references(self) -> bool:
+        """Whether a later pass differences its mixer's attention against the stream before the layer's read
+        (`differential`, `ReadsReference`): a linear attention's block in a hybrid's loop reads none."""
+        return self.differential and isinstance(self.self_attn, ReadsReference)
+
+    def _reference(self, passed: PassRead | None, read) -> Reference | None:
+        """What a later pass's differential attention reads beside its own input (`Reference`): the stream
+        before the layer's read (`PassRead.stream` of the stream `read`), normed as the mixer's input is, and
+        each token's and head's strength `λ = sigmoid(W · RMSNorm(h) + b)` less its drawn start's rounding
+        off `λ₀` (`REFERENCE_START`), so a pass whose reads depart from nothing is its own exactly; None where
+        the call or its mixer reads none."""
+        if passed is None or not passed.differential or not self._references():
+            return None
+        stream = passed.stream(read)
+        wide = at_least_fp32(stream.dtype)
+        normed = unweighted_rmsnorm(stream.astype(wide), self._stated_eps('a differential attention'),
+                                    implementation='xla')
+        logits = (jnp.einsum('...d,dh->...h', normed, self.differential_strength.astype(wide))
+                  + self.differential_bias.astype(wide))
+        start = logistic(jnp.asarray(_STRENGTH_START, wide)) - jnp.asarray(REFERENCE_START, wide)
+        return Reference(self._attention_input(stream), logistic(logits) - start)
 
     def _output_convs(self):
         """Its short convolutions over its mixer's and feed-forward's outputs on the residual's width
@@ -1113,7 +1199,7 @@ class DecoderBlock(nn.Module):
             self.mlp_conv = ShortConvSite(self.emb_features, self.feedforward_conv, dtype=self.dtype,
                                           name='mlp_conv')
 
-    def _depth_reads(self, residual_site: ResidualSite, norm: Callable[..., nn.Module]):
+    def _depth_reads(self, residual_site: ResidualSite, norm: Callable[..., DecoderNorm]):
         """The layer's depth mixtures over Kimi K3's blocks (`residual_site`): its attention's, each of its
         mixer's input sites' under `depth_sites` with its own norm, and its feed-forward's."""
         if (not self.wiring.pre_norms or self.wiring.output_norms or self.wiring.layer_scalar
@@ -1275,7 +1361,8 @@ class DecoderBlock(nn.Module):
         sites = self._mixer_sites()
         site_reads = taken if isinstance(taken, dict) else None
         read = taken[sites[0]] if isinstance(taken, dict) else taken
-        bank = prior_bank if self.cross_pass is not None else None
+        passed = self._pass_read(prior_bank, state)
+        bank = prior_bank if self.cross_pass is not None and passed is None else None
         if self.cross_pass is not None and bank is None and self.is_initializing():
             # A first pass reads no bank; its merges' parameters are declared all the same, so a decoder
             # initialized at one pass resumes at more.
@@ -1305,15 +1392,16 @@ class DecoderBlock(nn.Module):
         mixer_routes, routes = self._routes(per_layer_input)
         mixed = self._mix(
             normed, decode, kv_store, attention_metadata, prediction_phase, train,
-            mixer_routes, None if per_layer_input is None else per_layer_input.depth, site_inputs)
+            mixer_routes, None if per_layer_input is None else per_layer_input.depth, site_inputs,
+            self._reference(passed, read))
         if self.mixer_conv is not None:
             # On the residual's width past its projection, behind its own history (Inkling 2's `attn_sconv`).
             mixed = self.attn_conv(mixed, MixerCall(attention_metadata, decode))
         if self.wiring.output_norms:
             mixed = residual_normed(self.attention_output_norm, mixed)
         attention_branch = self._branch(mixed, train, "attention")
-        # The MLP's merged input is normed apart from the stream (`bank`), which a seam norm would join.
-        joined = None if bank is not None else self._joined(state)
+        # The MLP's merged input (`bank`) and a stream a feed-forward's read shifts are normed apart.
+        joined = None if bank is not None or (passed is not None and passed.apart) else self._joined(state)
         if not (self.wiring.parallel_residual or joined):
             state = self._write(state, "attention", attention_branch, site)
         if self.laurel_rank is not None:
@@ -1323,6 +1411,7 @@ class DecoderBlock(nn.Module):
                 x=(state.x + self.laurel(normed)) * jnp.asarray(1 / math.sqrt(2), state.x.dtype)
             )
         if self.feedforward is not None:
+            state, applied = _shifted_by(state, passed)
             if joined is not None:
                 state, mlp_input = self._stream_normed(*joined, attention_branch)
                 state, read, site = self._read(state, "mlp")
@@ -1337,8 +1426,8 @@ class DecoderBlock(nn.Module):
                     # The attention's norm, of the feed-forward's own merged input where it has one.
                     mlp_input = normed if bank is None else self._attention_input(read)
                 else:
-                    mlp_input = (prenormed(self.post_attention_layernorm(read)) if self.wiring.pre_norms
-                                 else read)
+                    mlp_input = (_read_prenormed(self.post_attention_layernorm, read)
+                                 if self.wiring.pre_norms else read)
                 if self.wiring.normed_residual:
                     state = state._replace(x=mlp_input)
             with projection_role("mlp"):  # The feed-forward's projections, as a recipe takes them by role.
@@ -1360,6 +1449,7 @@ class DecoderBlock(nn.Module):
                 # both norms read the block's original stream.
                 mlp_branch = mlp_branch + attention_branch
             state = self._write(state, "mlp", mlp_branch, site)
+            state = _unshifted_by(state, applied)
         return self._leave(state, train, per_layer_input)
 
     def _crossed(self, state: _BlockState, context, decode: bool, train: bool,
@@ -1402,7 +1492,7 @@ class DecoderBlock(nn.Module):
         """Mixer input site `name`'s states from its `read`: through its own input norm where its depth
         read is its own (`depth_sites`, a site past the first), else as the layer's attention reads them."""
         if self.depth_sites and name in self.site_norms and self.wiring.pre_norms and self.attention_norm:
-            return prenormed(self.site_norms[name](read))
+            return _read_prenormed(self.site_norms[name], read)
         return self._attention_input(read)
 
     def _attention_input(self, read: jax.Array) -> jax.Array:
@@ -1410,7 +1500,7 @@ class DecoderBlock(nn.Module):
         input norm where it pre-norms its attention (`prenormed`), else as they are."""
         if not (self.wiring.pre_norms and self.attention_norm):
             return read
-        return prenormed(self.input_layernorm(read))
+        return _read_prenormed(self.input_layernorm, read)
 
     @nn.nowrap
     def _joined(self, state: _BlockState) -> tuple[SeamNorm, _Plain] | None:
@@ -1487,6 +1577,21 @@ class DecoderBlock(nn.Module):
         # each sublayer: fsdp gathers weights rather than sum partial
         # products, and a row-parallel projection's sum scatters back.
         return _Plain(constrain(x, RESIDUAL), predictions)
+
+    def _pass_read(self, prior_bank, state: _BlockState) -> PassRead | None:
+        """A residual-read loop's later pass's layer's read (`PassRead`) among the call's `prior_bank`: its
+        feed-forward's read where its sublayers read apart (`ResidualReads.sublayers`), and the stream before
+        its read, which its differential attention reads (`_reference`), each of the one residual stream
+        (refused over a multi-stream residual), the first refused where the feed-forward reads no stream its
+        mixer wrote (a parallel or normed residual)."""
+        if not isinstance(prior_bank, PassRead):
+            return None
+        if not isinstance(state, _Plain) or (prior_bank.apart and (self.wiring.parallel_residual
+                                                                   or self.wiring.normed_residual)):
+            raise ValueError("a later pass's feed-forward read (ResidualReads.sublayers) and differential "
+                             "attention (differential_attention) read the one residual stream, the first "
+                             "past its mixer's write: no multi-stream, parallel or normed residual")
+        return prior_bank
 
     def _read(self, state: _BlockState, site: Literal["attention", "mlp"]):
         """What the sublayer at `site` reads, as `(state, input, mapping)`;
@@ -1641,15 +1746,16 @@ class DecoderBlock(nn.Module):
                          reduce_fn=lambda _, value: value, init_fn=lambda: mean)
 
     def _mix(self, x, decode: bool, kv_store, attention_metadata, prediction_phase: PredictionPhase,
-             train: bool, routes: dict, depth=None, site_inputs=None):
+             train: bool, routes: dict, depth=None, site_inputs=None, reference: Reference | None = None):
         """The token mixer over `x`, called with one `MixerCall`. It is never
         called with a `MIXING` field set that it does not read (`ReadsMixing`),
         which it would compute as if unset. The train flag, a prediction phase
         other than ordinary and the layer's replayed experts reach it only
         when the call carries them, since a mixer with no use for one does not
         take it. `site_inputs` are its sites' past the first (`InputSites`) where a looped pass merged
-        its message into each apart."""
-        call = MixerCall(attention_metadata, decode, kv_store, depth, site_inputs)
+        its message into each apart, and `reference` the stream a later pass's differential attention reads
+        beside its own (`ReadsReference`)."""
+        call = MixerCall(attention_metadata, decode, kv_store, depth, site_inputs, reference)
         unread = call.unread(self.self_attn.reads if isinstance(self.self_attn, ReadsMixing) else frozenset())
         if unread:
             raise ValueError(f"{type(self.self_attn).__name__} does not read the call's {', '.join(unread)}, "

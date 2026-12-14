@@ -20,7 +20,7 @@ import dataclasses
 import functools
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Literal, NamedTuple
 
@@ -31,8 +31,10 @@ from flax import linen as nn
 
 from .._records import ADDED
 from .activations import logistic
+from .derivative_kinds import Protected
+from .derivatives import contracted, declared_derivative, declared_tangent
 from .precision import at_least_fp32, rms_statistics
-from .sharding import RESIDUAL, STREAMS, LogicalAxes, constrained
+from .sharding import LogicalAxes, constrained, residual_axes
 
 
 @dataclasses.dataclass(frozen=True)
@@ -134,6 +136,14 @@ def latest_time(sampler: str, step: int, horizon: int) -> float:
     if not WALKS[sampler].spaced:
         return 0.0 if step == 1 else 1.0
     return min(1.0, (step - 1) / max(1, horizon - 2))
+
+
+def later_times(loop, steps: Iterable[int]) -> list[float]:
+    """The time each later pass of `steps` (1 the second) of `loop` (a `Loop`) reads its weights at
+    (`latest_time`): under its sampler where it walks from the last estimate (`Walk.latest`), else the
+    fixed walk's, over its horizon (its passes where it states none)."""
+    sampler = loop.sampler if loop.walk.latest else "fixed"
+    return [latest_time(sampler, step, loop.horizon or loop.steps) for step in steps]
 
 
 def _refuse_under_two(count, why: str) -> None:
@@ -281,7 +291,8 @@ def _gate(entered, delta, weights, wi, ws, bias, eps):
 
 class CrossPassMemory(nn.Module):
     """Read one summary of the previous lanes. Mix them by Sinkhorn normalization,
-    then write the current offset sum into each lane at a learned rate."""
+    then write the current offset sum into each lane at a learned rate. One lane is a gated running mean: read
+    whole, it has no other to mix with, so it holds no readout or mixing parameters and runs no Sinkhorn."""
 
     rows: int
     lanes: int
@@ -291,23 +302,27 @@ class CrossPassMemory(nn.Module):
 
     def setup(self):
         count = self.lanes
-        self.pre = _vectors(self, "q_pre", count, self.features)
         self.beta = _vectors(self, "q_beta", count, self.features)
-        self.mix = tuple(_vectors(self, f"q_mix_{i}", count, self.features) for i in range(count))
-        self.pre_bias = _vectors(self, "pre_bias", self.rows, count)
         # Start fast and slow lanes at distinct rates, and the mixer near the identity.
         rates = np.linspace(1.73, -2.20, count, dtype=np.float32) if count > 1 else np.zeros(1, np.float32)
         self.beta_bias = _vectors(self, "beta_bias", self.rows, count, nn.initializers.constant(rates))
-        self.mix_bias = tuple(tuple(self.param(
-            f"mix_bias_{r}_{i}", nn.initializers.constant(row), (count,), jnp.float32)
-            for i, row in enumerate(2 * np.eye(count, dtype=np.float32))) for r in range(self.rows))
+        if count > 1:
+            self.pre = _vectors(self, "q_pre", count, self.features)
+            self.pre_bias = _vectors(self, "pre_bias", self.rows, count)
+            self.mix = tuple(_vectors(self, f"q_mix_{i}", count, self.features) for i in range(count))
+            self.mix_bias = tuple(tuple(self.param(
+                f"mix_bias_{r}_{i}", nn.initializers.constant(row), (count,), jnp.float32)
+                for i, row in enumerate(2 * np.eye(count, dtype=np.float32))) for r in range(self.rows))
 
     def read(self, lanes, weights):
+        if self.lanes == 1:
+            return lanes[0]
         return _memory_read(lanes, weights, _whole(self.pre), _whole(self.pre_bias), self.norm_eps)
 
     def update(self, lanes, total, weights):
-        return _memory_update(lanes, total, weights, _whole(self.beta), _whole(self.beta_bias),
-                              _whole(tuple(map(_whole, self.mix))), _whole(tuple(map(_whole, self.mix_bias))),
+        mixer = (None, None) if self.lanes == 1 else (_whole(tuple(map(_whole, self.mix))),
+                                                      _whole(tuple(map(_whole, self.mix_bias))))
+        return _memory_update(lanes, total, weights, _whole(self.beta), _whole(self.beta_bias), *mixer,
                               self.norm_eps, self.sinkhorn_iters)
 
 
@@ -337,32 +352,29 @@ def _memory_update(lanes, total, weights, qb, bb, qm, bm, eps, iterations):
     rows, inverse = _rows_and_inverse(lanes, eps)
     weights = over_streams(weights, rows.ndim - 1)
     rate = logistic(_memory_logits(rows, inverse, weights, qb, bb))
+    if qm is None:  # one lane, which no mixer has (`CrossPassMemory`)
+        return mixed_lanes(lanes, None, rate, total)
     scale = _lane_last(inverse)[..., None] * rows.shape[-1] ** -0.5
     logits = jnp.einsum('h...d,hjd->...hj', rows, qm) * scale + jnp.einsum('...r,rhj->...hj', weights, bm)
-    axes = _total_axes(total)
+    axes = residual_axes(total)
     mixing = softmax_sinkhorn(logits, iterations, 1e-6, axes=(*axes[:-1], None, None))
     return _blended_lanes(lanes, mixing, rate, total, axes)
-
-
-def _total_axes(total) -> LogicalAxes:
-    """A pass's total's logical axes, by which its memory's kernels place their launches on a mesh: a
-    residual's `[B, S, D]` (`RESIDUAL`), or hyper-connections' streams `[B, S, M, D]` (`STREAMS`)."""
-    return STREAMS if total.ndim == len(STREAMS) else RESIDUAL
 
 
 def mixed_lanes(lanes, mixing, rate, total):
     """Each lane `i` of `lanes` `[h, ..., d]` mixed by its token's `mixing` `[..., h, h]` and moved toward
     the pass's `total` `[..., d]` at its `rate` `[..., h]`: `(1 - rate_i) * sum_j mixing_ij * lane_j +
     rate_i * total`, in the dtype the mixing promotes the lanes to (fp32 for an fp32 mixing), rounded once to
-    the lanes' dtype: XLA's arithmetic, which the fused blend (`norm_swiglu.memory_blend`) states."""
-    mixed = jnp.einsum('...ij,j...d->i...d', mixing, lanes)
+    the lanes' dtype: XLA's arithmetic, which the fused blend (`norm_swiglu.memory_blend`) states. A `mixing`
+    of None leaves each lane as it is (one lane's, whose mixing is 1)."""
+    mixed = lanes if mixing is None else jnp.einsum('...ij,j...d->i...d', mixing, lanes)
     beta = jnp.moveaxis(rate, -1, 0)[..., None]
     return ((1 - beta) * mixed + beta * total[None]).astype(lanes.dtype)
 
 
 def _blended_lanes(lanes, mixing, rate, total, axes: LogicalAxes):
     """`mixed_lanes`, one launch where the selector runs the fused blend (`norm_swiglu.memory_blend`), XLA's
-    mix and blend apart otherwise; `axes`, the total's logical axes (`_total_axes`), place the launch on a
+    mix and blend apart otherwise; `axes`, the total's logical axes (`residual_axes`), place the launch on a
     mesh of automatic axes, each token's lanes and features whole."""
     from .kernels import norm_swiglu
 
@@ -411,6 +423,47 @@ class ResidualReads:
     """Blend the proposed offsets with the incoming point by a learned per-token step."""
     memory_lanes: int = dataclasses.field(default=0, repr=False, metadata={ADDED: True})
     """Number of persistent summaries of earlier passes, zero to keep only the current point."""
+    identity_keys: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Whether each source holds a learned key of where it lies among the loop's blocks and passes (the loop's
+    `loop_keys`, one a source slot, `source_slots`), which each read's identity query, drawn at zero, scores
+    beside its content (`attention_residuals.source_scores`)."""
+    scaled: bool = dataclasses.field(default=True, repr=False, metadata={ADDED: True})
+    """Whether a read's content score is over the root of the width; unscaled, a unit-RMS source's score is
+    its query's dot with it, as a softmax over normalized sources reads it."""
+    anchored: bool = dataclasses.field(default=True, repr=False, metadata={ADDED: True})
+    """Whether each read departs from the stream by its sources' biased shares (`anchored_departure`, zero at
+    its drawn parameters, so a pretrained decoder's pass is its own); else each layer reads the softmax
+    mixture of its sources, which replaces the stream (`x = Σ_s softmax_s(score_s) v_s`, LoopRes's), and adds
+    its update to its sub-block's partial offset."""
+    core_read: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Whether each pass's output is read once more as it leaves the block (to its coda, or an exit): the
+    anchor, the previous pass's sub-blocks and its own by one read of the loop's (`loop_core_read`),
+    weighed as the stream weighs them (`core_starts`), so its departure is zero at its
+    drawn parameters; a first pass has no previous sub-blocks, which its core read masks."""
+    sublayers: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Whether each layer's feed-forward reads the sources apart from its mixer: a second read a layer
+    (`loop_read_mlp_<layer>`), between the mixer's write and the feed-forward, over the same sources with its
+    sub-block's partial offset holding the mixer's update (one source more at a sub-block's first layer,
+    `sources`' `mid`), its shift taken back off the feed-forward's output as the layer's is."""
+    differential_attention: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Whether a later evaluation's softmax-attention layers difference their attention against the stream
+    before their reads (`dew.nn.protocols.ReadsReference`): each head's output `M` less `λ` times its
+    reference's `R`, the reference's queries the layer's own projection of that stream over the same keys and
+    values (one attention, no cache of its own), `(M - λ R) / (1 - λ₀)` with `λ` each token's and head's
+    sigmoid of the stream's normalized rows, starting at `λ₀` (`dew.nn.inputs.REFERENCE_START`) so the pass
+    is its own where its reads depart from nothing; a block's other mixers (a linear attention's) read
+    none. The first pass is the decoder's own."""
+
+    @classmethod
+    def loop_res(cls, block_size: int, read_at: PassReads | TimeReads, **overrides) -> ResidualReads:
+        """Residual reads as LoopRes reads its looped layers (arXiv 2611.31094, its Eq. 3 and Fig. 8): each
+        sublayer's input the softmax mixture of its sources (`anchored` False, `sublayers`), each scored by
+        its unscaled content query against the source's normalized rows plus its identity query against the
+        source's key (`identity_keys`, `scaled` False), and each pass's output read once more before the coda
+        (`core_read`); `overrides` any field's own value."""
+        fields = {"identity_keys": True, "scaled": False, "anchored": False, "core_read": True,
+                  "sublayers": True}
+        return cls(block_size, read_at, **{**fields, **overrides})
 
     def __post_init__(self):
         if isinstance(self.block_size, bool) or not isinstance(self.block_size, int) or self.block_size < 1:
@@ -422,8 +475,12 @@ class ResidualReads:
         for name, size in (("adapter_rank", self.adapter_rank), ("memory_lanes", self.memory_lanes)):
             if type(size) is not int or size < 0:
                 raise ValueError(f"{name} must be a nonnegative integer, got {size!r}")
-        if not isinstance(self.step_gate, bool):
-            raise TypeError("step_gate must be a boolean")
+        switches = {"step_gate": self.step_gate, "identity_keys": self.identity_keys, "scaled": self.scaled,
+                    "anchored": self.anchored, "core_read": self.core_read, "sublayers": self.sublayers,
+                    "differential_attention": self.differential_attention}
+        for name, chosen in switches.items():
+            if not isinstance(chosen, bool):
+                raise TypeError(f"{name} must be a boolean")
         if not math.isfinite(self.previous_weight):
             raise ValueError(f"previous_weight weighs the last estimate's offsets, finite, got "
                              f"{self.previous_weight}")
@@ -436,17 +493,53 @@ class ResidualReads:
                              "layers, which do not cut it evenly")
         return tuple((start, start + self.block_size) for start in range(first, end, self.block_size))
 
-    def sources(self, span: tuple[int, int], layer: int) -> int:
+    def sources(self, span: tuple[int, int], layer: int, *, mid: bool = False) -> int:
         """How many sources `layer`'s read takes: the block's input, the last estimate's sub-blocks, its
         own evaluation's finished ones, and its own sub-block's partial offset past the sub-block's first
-        layer."""
+        layer; its feed-forward's (`mid`, `sublayers`) the partial offset at every layer, its mixer's update
+        among it."""
         first, _ = span
         block, place = divmod(layer - first, self.block_size)
-        return 1 + len(self.sub_blocks(span)) + bool(self.memory_lanes) + block + (place > 0)
+        return self.fixed_sources(span) + block + (place > 0 or mid)
 
-    def starts(self, span: tuple[int, int], layer: int) -> tuple[float, ...]:
-        """The weight `ω` the stream gives each of `layer`'s sources (`sources`), in their order."""
-        blocks, count = len(self.sub_blocks(span)), self.sources(span, layer)
+    def fixed_sources(self, span: tuple[int, int]) -> int:
+        """The sources every read of a later evaluation takes: the block's input, the last estimate's
+        sub-blocks and the memory's read."""
+        return 1 + len(self.sub_blocks(span)) + bool(self.memory_lanes)
+
+    def source_count(self, span: tuple[int, int]) -> int:
+        """The source slots of a later evaluation's reads (`source_slots`): the fixed sources, each finished
+        sub-block's and one partial offset's, as a scan over the sub-blocks pads every read's to."""
+        return self.fixed_sources(span) + len(self.sub_blocks(span))
+
+    def source_slots(self, span: tuple[int, int], layer: int, *, mid: bool = False) -> tuple[int, ...]:
+        """Where each of `layer`'s sources (`sources`, its feed-forward's where `mid`) lies among the slots
+        (`source_count`): the fixed sources and its evaluation's finished sub-blocks in their place, its own
+        sub-block's partial offset in the last (the slot of its bias, and of its source's key,
+        `identity_keys`)."""
+        first, _ = span
+        block, place = divmod(layer - first, self.block_size)
+        partial = (self.source_count(span) - 1,) if place or mid else ()
+        return (*range(self.fixed_sources(span) + block), *partial)
+
+    def read_sources(self, span: tuple[int, int]) -> tuple[int, ...]:
+        """Each read's sources in a later evaluation (`sources`): its layers', then, under `sublayers`, their
+        feed-forwards'."""
+        layers = range(*span)
+        mids = layers if self.sublayers else ()
+        return (*(self.sources(span, layer) for layer in layers),
+                *(self.sources(span, layer, mid=True) for layer in mids))
+
+    def core_starts(self, span: tuple[int, int]) -> tuple[float, ...]:
+        """The weight `ω` a pass's output gives each of its core read's sources (`core_read`): one on the
+        anchor and its own sub-blocks, zero on the previous pass's, which it holds none of."""
+        blocks = len(self.sub_blocks(span))
+        return (1.0, *(0.0,) * blocks, *(1.0,) * blocks)
+
+    def starts(self, span: tuple[int, int], layer: int, *, mid: bool = False) -> tuple[float, ...]:
+        """The weight `ω` the stream gives each of `layer`'s sources (`sources`, its feed-forward's where
+        `mid`), in their order."""
+        blocks, count = len(self.sub_blocks(span)), self.sources(span, layer, mid=mid)
         previous = (1.0, *(float(self.previous_weight),) * blocks)
         if self.memory_lanes:
             previous += (0.0,)
@@ -628,3 +721,228 @@ def evaluation_plan(sampler: str, steps: int, horizon: int | None = None) -> tup
     return tuple(stage for index in range(count) for stage in (
         Evaluation(index / count, "state", "first_stage", 1.0 / count),
         Evaluation((index + 1) / count, "stage", "second_stage", 1.0 / count)))
+
+
+def loop_keys(module, reads: ResidualReads, slots: Sequence[int] | None = None) -> jax.Array | None:
+    """The looped `module`'s keys of its `reads`' sources (`ResidualReads.identity_keys`), those of `slots`
+    (`ResidualReads.source_slots`) where given, every slot's otherwise; None where its reads hold none."""
+    if not reads.identity_keys:
+        return None
+    keys = constrained(module.loop_keys, jax.sharding.PartitionSpec())
+    return keys if slots is None else keys[np.asarray(slots)]
+
+
+def first_core_read(module, reads: ResidualReads, x, offsets, state):
+    """A first pass's output `state` as it leaves the block: its core read (`core_read`) over its input `x`
+    and its `offsets`, no previous pass's, at the first row a later pass reads (`row_weights`), where the
+    loop holds one; `state` itself otherwise."""
+    if not reads.core_read:
+        return state
+    return core_read(module, reads, x, None, offsets, state, reads.row_weights(index=0, tau=0.0))
+
+
+def core_read(module, reads: ResidualReads, anchor, point, offsets, state, weights):
+    """A pass's output `state` read once more as it leaves the block (`ResidualReads.core_read`): the
+    anchor, the previous pass's sub-blocks `point` (None for a first pass, which has none, masked) and its
+    own `offsets`, the stream's sum of them, its departure by the loop's core read added (`shifted_input`),
+    its sources' keys the loop's (`loop_core_keys`) where its reads hold keys."""
+    from .attention_residuals import shifted_input
+
+    stream = state.dtype
+    blocks = offsets.shape[0]
+    previous = jnp.zeros_like(offsets) if point is None else point
+    values = (anchor.astype(stream), *(previous[index].astype(stream) for index in range(blocks)),
+              *(offsets[index].astype(stream) for index in range(blocks)))
+    valid = None if point is not None else jnp.asarray([1.0, *(0.0,) * blocks, *(1.0,) * blocks], jnp.float32)
+    keys = (constrained(module.loop_core_keys, jax.sharding.PartitionSpec()) if reads.identity_keys
+            else None)
+    return shifted_input(state, module.loop_core_read(values, weights, keys, valid=valid))[0]
+
+
+def read_modules(model, num_layers: int, features: int, norm_eps: float, stream) -> None:
+    """Declare the reads and optional pass controls in the looped module's own scope: a read a layer of the
+    loop's block (`loop_read_<layer>`), and under `sublayers` its feed-forward's (`loop_read_mlp_<layer>`)."""
+    from .attention_residuals import DepthAttention
+
+    loop = model.loop
+    reads = loop.rule
+    assert isinstance(reads, ResidualReads)
+    span = loop.span(num_layers)
+    rows = reads.read_at.rows
+
+    def site(layer: int, name: str, *, mid: bool = False):
+        starts = tuple(float(np.asarray(w, stream)) for w in reads.starts(span, layer, mid=mid))
+        return DepthAttention(emb_features=features, norm_eps=norm_eps, sources=len(starts), rows=rows,
+                              name=name, adapter_rank=reads.adapter_rank, anchored=starts,
+                              scaled=reads.scaled, identity_keys=reads.identity_keys,
+                              mixture=not reads.anchored)
+
+    model.loop_reads = [site(layer, f'loop_read_{layer}') for layer in range(*span)]
+    model.loop_mid_reads = ([site(layer, f'loop_read_mlp_{layer}', mid=True) for layer in range(*span)]
+                            if reads.sublayers else [])
+    if reads.identity_keys:
+        # A key a source slot, drawn apart (N(0, I)), which each read's identity query, drawn at zero, scores.
+        model.loop_keys = model.param('loop_keys', nn.initializers.normal(1.0),
+                                      (reads.source_count(span), features), jnp.float32)
+    if reads.core_read:
+        starts = reads.core_starts(span)
+        model.loop_core_read = DepthAttention(
+            emb_features=features, norm_eps=norm_eps, sources=len(starts), rows=rows, name='loop_core_read',
+            anchored=starts, scaled=reads.scaled, identity_keys=reads.identity_keys,
+            mixture=not reads.anchored)
+        if reads.identity_keys:
+            model.loop_core_keys = model.param('loop_core_keys', nn.initializers.normal(1.0),
+                                               (len(starts), features), jnp.float32)
+    if isinstance(reads.read_at, TimeReads) and reads.read_at.anchor_shift:
+        model.loop_shift = AnchorShift(rows, features, name='loop_shift')
+    if reads.step_gate:
+        model.loop_step_gate = StepGate(rows, features, norm_eps, name='loop_step_gate')
+    if reads.memory_lanes:
+        model.loop_memory = CrossPassMemory(rows, reads.memory_lanes, features, norm_eps, name='loop_memory')
+
+
+def draw_reads(model, x) -> None:
+    """Draw every read of a residual-read loop (`ResidualReads`) on stand-in sources, each as many as its
+    layer reads, and its anchor shift where it holds one: a model drawn at any count of passes, one among
+    them, holds every parameter its loop reads at any other."""
+    reads = model.loop.rule
+    assert isinstance(reads, ResidualReads)
+    span = model.loop.span(model.num_layers)
+    rows = jnp.zeros((reads.read_at.rows,), jnp.float32)
+    for mid, sites in ((False, model.loop_reads), (True, model.loop_mid_reads)):
+        if not sites:
+            continue
+        for layer, read in zip(range(*span), sites, strict=True):
+            keys = loop_keys(model, reads, reads.source_slots(span, layer, mid=mid))
+            read((x,) * reads.sources(span, layer, mid=mid), rows, keys)
+    if reads.core_read:
+        keys = model.loop_core_keys if reads.identity_keys else None
+        model.loop_core_read((x,) * len(reads.core_starts(span)), rows, keys)
+    if isinstance(reads.read_at, TimeReads) and reads.read_at.anchor_shift:
+        model.loop_shift(rows)
+    if reads.step_gate:
+        model.loop_step_gate(x, x, rows)
+    if reads.memory_lanes:
+        model.loop_memory.read(jnp.broadcast_to(x, (reads.memory_lanes, *x.shape)), rows)
+
+
+def exit_buffers(model, x, count: int, states: bool, outputs: bool, gated: bool) -> tuple:
+    """A drawn count's passes' exits carried across its scan (`looping._Passes.counted_step`), each zero for
+    each of `count` passes, a row a pass: the exit state (`states`, shaped as the pass's input `x`), its
+    normed output (`outputs`) and the state its gate reads (`gated`, `model.exit_states`'), None where a
+    pass leaves none. A pass that runs writes its row (`exits_filled`); a skipped pass hands the carry on
+    as it came, so neither its branch nor its transpose writes zeros of its own, each a copy of one."""
+    zero = jnp.zeros_like(x)
+    normed = model.exit_states(zero) if outputs or gated else None
+    exits = (zero if states else None, normed if outputs else None, normed if gated else None)
+    return tuple(None if leaf is None else jnp.zeros((count, *leaf.shape), leaf.dtype) for leaf in exits)
+
+
+def scan_left(state: tuple, exited) -> tuple[tuple, tuple]:
+    """What a later passes' scan left (`looping._Passes.scanned`): its state and bank, and the passes'
+    exits, the rows its carry holds where its count was drawn (`exit_buffers`), else its stacked outputs
+    `exited`."""
+    x, bank, *rows = state
+    return (x, bank), (rows[0] if rows else exited)
+
+def exits_filled(buffers: tuple, exits: tuple, index) -> tuple:
+    """`buffers` (`exit_buffers`) with a pass's `exits` written at its row `index`."""
+    return tuple(None if buffer is None
+                 else jax.lax.dynamic_update_index_in_dim(buffer, leaf.astype(buffer.dtype), index, 0)
+                 for buffer, leaf in zip(buffers, exits, strict=True))
+
+
+
+def _zero(value: jax.Array) -> jax.Array:
+    return jnp.zeros_like(value)
+
+
+def _tap_tangent(primals, tangents):
+    return _zero(primals[0]), tangents[0]
+
+
+def _read(value: jax.Array, tap: jax.Array) -> jax.Array:
+    return value
+
+
+def _read_forward(value: jax.Array, tap: jax.Array):
+    # The value handed back as it came (a saving rule's own operand, `derivatives.marked`), so a switch
+    # reading it saves the parameter it was given for its backward, no output of its own.
+    return value, None
+
+
+def _read_backward(residuals, cotangent):
+    return None, cotangent
+
+
+def _relay_tangent(primals, tangents):
+    # A tangent of a call's own, never the one given: JAX drops an output every branch of a switch forwards,
+    # and with it the skipped branch's identity, its transpose then a zero gradient written for each tap.
+    return primals[0], tangents[0]
+
+
+_tap = contracted("test_a_loops_gradient_taps_hold_every_order")(
+    declared_tangent(Protected(), _zero, _tap_tangent))
+"""A zero shaped as a parameter, its tangent the parameter's: where its gradient gathers (`gradient_taps`)."""
+
+_tapped = contracted("test_a_loops_gradient_taps_hold_every_order")(
+    declared_derivative(Protected(), _read, _read_forward, _read_backward))
+"""A parameter read through its tap (`taps_read`): its value, its gradient the tap's alone, the parameter
+itself saved for the backward, never a value of the read's own."""
+
+_relayed = contracted("test_a_loops_gradient_taps_hold_every_order")(
+    declared_tangent(Protected(), lambda tap: tap, _relay_tangent))
+"""A tap a pass that runs hands on (`taps_relayed`): its value, its tangent a value of its own."""
+
+
+def gradient_taps(model: nn.Module, views: Sequence) -> dict | None:
+    """The parameters of `model` a drawn count's passes read (`looping._Passes.counted_step`), each a zero
+    whose gradient is the parameter's (`_tap`), carried across the passes' scan: a pass that runs reads each
+    through its tap (`taps_read`), the parameters' own values stopped where the switch reads them
+    (`taps_stopped`), and a skipped pass hands the taps on as they came. The skipped branch's transpose is
+    then the identity and the run's adds its gradients to the carry in place, where a switch reading the
+    parameters wrote a zero cotangent of each that a skipped pass does not read, every one a copy (an sm103
+    looped step's hundreds). The entries of the layers `views` run (a pass's block and, exiting, its coda)
+    and of no layer, floating throughout; None while the parameters are made."""
+    from .backbones.decoder_stack import PassView
+    from .backbones.layer_names import group_layers
+
+    if model.is_initializing() or model.is_mutable_collection('params'):
+        return None
+    parts = [part for view in views
+             for part in ((view,) if isinstance(view, PassView) else (view.block, view.coda))]
+    read = {layer for part in parts for layer in range(part.first, part.first + part.count)}
+    return {name: jax.tree.map(_tap, tree) for name, tree in model.variables.get('params', {}).items()
+            if ((run := group_layers(name)) is None or not read.isdisjoint(run))
+            and all(jnp.issubdtype(leaf.dtype, jnp.inexact) for leaf in jax.tree.leaves(tree))}
+
+
+def taps_stopped(function: Callable, taps: dict | None) -> Callable:
+    """`function(module, *args)` reading the tapped parameters (`gradient_taps`) stopped: their gradient
+    flows through their taps alone, none from where a switch reads them."""
+    if taps is None:
+        return function
+
+    def stopped(variables):
+        params = variables['params']
+        stopped = {name: jax.lax.stop_gradient(params[name]) for name in taps}
+        return {**variables, 'params': {**params, **stopped}}
+    return nn.map_variables(function, 'params', trans_in_fn=stopped)
+
+
+def taps_relayed(taps: dict | None) -> dict | None:
+    """The taps (`gradient_taps`) a pass that runs hands on (`_relayed`)."""
+    return None if taps is None else jax.tree.map(_relayed, taps)
+
+
+def taps_read(function: Callable, taps: dict | None) -> Callable:
+    """`function(module, *args)` reading each tapped parameter through its tap (`gradient_taps`,
+    `_tapped`)."""
+    if taps is None:
+        return function
+
+    def read(variables):
+        params = variables['params']
+        return {**variables, 'params': {
+            **params, **{name: jax.tree.map(_tapped, params[name], tap) for name, tap in taps.items()}}}
+    return nn.map_variables(function, 'params', trans_in_fn=read)

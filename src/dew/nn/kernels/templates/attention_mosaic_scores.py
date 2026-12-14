@@ -41,6 +41,8 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     _views_of,
     alike_places,
     bundle,
+    dense_estimate,
+    estimated,
     head_slice,
     held_hook,
     indexed_views,
@@ -138,9 +140,12 @@ class _Backward:
         return self.registered.at(self.program.tiles, dq=dq)
 
     def kernel(self, entry, query, *, out_type: tuple, grid: tuple, grid_names: tuple, name: str,
-               tile_walk: TileWalk, widths: int, asymmetric: bool = False, group: int = 1,
+               tile_walk: TileWalk, widths: int, issued: int, asymmetric: bool = False, group: int = 1,
                reduced: int | None = None, reduces: bool = True, tmem: int = 0) -> Callable:
-        """Charge each launch for the products it owns and the tiles its programs walk."""
+        """Charge each launch for the products it owns (`widths`, `modelled`) and the tiles its programs
+        walk; a spans call's launch, whose walk its data decides (`stated` None), XLA's estimate of its
+        dense tiles at the `issued` product columns it computes, of the operands it is called with (its
+        gradients' buffers among them) and its outputs (`dense_estimate`), its count unsized (`estimated`)."""
         family = self.program.family
         batch, queries, heads, _ = query.shape
         # A walked placement's first compute warpgroup alone copies its resident tile and stores its sums
@@ -153,12 +158,20 @@ class _Backward:
             cost = dataclasses.replace(cost, longest=cost.longest * group)
         if reduced is None:
             reduced = reducing(family, self.consumers, self.reduces)
-        return family.kernel(
-            entry, out_type=out_type, grid=grid, grid_names=grid_names, name=name, consumers=self.consumers,
-            cluster=family.cluster if family.pairs_product else 1,
+        built = functools.partial(
+            family.kernel, entry, out_type=out_type, grid=grid, grid_names=grid_names, name=name,
+            consumers=self.consumers, cluster=family.cluster if family.pairs_product else 1,
             interpret=self.interpret, approx_math=self.approx_math, tmem=tmem, reduces=reduces,
             reducing_warpgroups=reduced, registers=resources.Counted(self.registers(dq=not tile_walk.keyed)),
-            cost=cost, model_flops=modelled(self.spec, batch, heads, self.spec.queries or queries, widths))
+            model_flops=modelled(self.spec, batch, heads, self.spec.queries or queries, widths))
+        if cost is not None:
+            return built(cost=cost)
+
+        def launch(*operands):
+            return estimated(built(cost=dense_estimate(batch, heads, tile_walk, issued, operands, out_type)))(
+                *operands)
+
+        return launch
 
     def places_read(self, *, masked: bool | None = None) -> tuple[bool, bool]:
         return algebra.places_read(self.spec, masked=masked is not False, hooked=self.hooked,
@@ -180,6 +193,13 @@ class _Backward:
     @property
     def scaled(self) -> bool:
         return self.spec.prescale != 1.0 and not self.prescaled_queries and not self.unscaled_logits
+
+    @property
+    def streams_logits(self) -> bool:
+        """Whether a keys-first walk reads its logits' queries (by its power, `by_power`) from a stream of
+        their own beside its queries: not where it takes each score by the power itself (`unscaled_logits`),
+        its queries then its logits' too."""
+        return not self.unscaled_logits
 
     @property
     def unscaled_factor(self) -> float:

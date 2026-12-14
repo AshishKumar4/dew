@@ -283,9 +283,8 @@ def _columns_legal(ba: tokamax.BoundArguments, config: BackwardTiles, family: mo
     return all((width / config.columns) % u == 0 for width, u in zip(widths, units, strict=True))
 
 
-_FORWARD_PRICE_WORK: collections.OrderedDict[
-    Hashable, Held[tuple[tuple[emission.Work, int, int | None, float], ...] | None]
-] = collections.OrderedDict()
+_FORWARD_PRICE_WORK: collections.OrderedDict[Hashable, Held[tuple[tuple, ...] | None]] = (
+    collections.OrderedDict())
 
 _FORWARD_SPLIT_EMITTED: collections.OrderedDict[
     Hashable, Held[tuple[tuple, ...] | Literal[False] | None]
@@ -316,11 +315,22 @@ def _metrics(kernel, launched, target: targets.GpuTarget) -> tuple[emission.Work
     return launched.work, emission.launch_programs(kernel), emission.held_of(kernel, target), launched.warps
 
 
+def _named(kernel):
+    """The forward launch a traced kernel is (`attention_mosaic_launch.Named`, read off its name), or None for
+    a kernel no forward launch names."""
+    from dew.nn.kernels.templates.attention_mosaic_launch import Named
+
+    name = (kernel.params["meshes"][0].kernel_name if kernel.primitive is mpmd.mpmd_map_p
+            else kernel.params.get("name"))
+    return Named.read(assembled.kernel_of(name)[0]) if isinstance(name, str) else None
+
+
 def _trace_forward_direct(hookless, ba: tokamax.BoundArguments, operands: tuple, residuals: Kept,
                           config: Tiles, target: targets.GpuTarget):
     with generation.assumed(target):
         found = _trace_priced(hookless, ba, operands, config, target, residuals)
-        return tuple(_metrics(kernel, launch, target) for kernel, launch in found) if found else None
+        return (tuple((*_metrics(kernel, launch, target), _named(kernel)) for kernel, launch in found)
+                if found else None)
 
 
 def _split_forward_templates(base_op, ba: tokamax.BoundArguments, operands: tuple, residuals: Kept,
@@ -376,7 +386,7 @@ def _split_forward_templates(base_op, ba: tokamax.BoundArguments, operands: tupl
                 return False
             templates.append((counted, base_programs, math.prod(mesh.cluster), buffers, output_avals,
                               emission.held_of(kernel, target), spec, batch, heads, tile_walk,
-                              family.places_on_role))
+                              family.places_on_role, _named(kernel)))
         return tuple(templates)
 
 
@@ -387,20 +397,24 @@ def forward_price_work(
     residuals: Kept,
     config: Tiles,
     target: targets.GpuTarget,
-) -> tuple[tuple[emission.Work, int, int | None, float], ...] | None:
-    """Trace `hookless`'s forward launch at `config` and return `(work, programs, held, warps)` per emitted
-    kernel, cached across calls sharing the same hookless launch, typed operand signature, residuals, config,
-    target and derivation contexts (`_cache.holding`). For full-form split inference launches (`splits >= 2`),
+) -> tuple[tuple, ...] | None:
+    """Trace `hookless`'s forward launch at `config` and return `(work, programs, held, warps, named)` per
+    emitted kernel (`named`, the launch it is: `attention_mosaic_launch.Named`), cached across calls sharing
+    the same hookless launch, typed operand signature, residuals, config, target and derivation contexts
+    (`_cache.holding`). For full-form split inference launches (`splits >= 2`),
     reuses one `splits=2` `Emitted` template via `emission.launched_from` so sweeping split counts traces
     and emits the kernel body once."""
     from dew.nn.kernels.options import abstract_signature
 
-    config = config.scheduled()
+    # A role-placed training walk finds its peaks at its relaunch's tiles (`peaks_tiles`), a launch its main
+    # one's trace takes: its relaunch kept, every other walk's dropped from the key prices share.
+    placed = residuals is Kept.SPLIT and bundle_of(config, operands[0].dtype, target=target).places_on_role
+    config = dataclasses.replace(config, mode=None) if placed else config.scheduled()
     sig = abstract_signature(operands)
     contexts = derivation_contexts()
     work_key = (hookless, sig, residuals, config, target, contexts)
 
-    def compute() -> tuple[tuple[emission.Work, int, int | None, float], ...] | None:
+    def compute() -> tuple[tuple, ...] | None:
         if hookless.splits >= 2 and residuals is not Kept.SPLIT and hookless.form == "full":
             base_op = dataclasses.replace(hookless, splits=2)
             split_key = (base_op, sig, residuals, config, target, contexts)
@@ -414,7 +428,7 @@ def forward_price_work(
                 splits = hookless.splits
                 priced_launches = []
                 for (counted, base_programs, cluster_size, buffers, output_avals, held, spec, batch, heads,
-                     tile_walk, on_role) in templates:
+                     tile_walk, on_role, named) in templates:
                     stated_s = stated(spec, batch, heads, tile_walk=tile_walk._replace(splits=splits),
                                       on_role=on_role)
                     if stated_s is None:
@@ -425,7 +439,8 @@ def forward_price_work(
                              if (out := output_avals.get(at)) is not None else aval)
                         for at, (buf, aval) in buffers.items()}
                     launched = emission.launched_from(counted, stated_s, programs_s, buffers_s, mosaic=True)
-                    priced_launches.append((launched.work, programs_s * cluster_size, held, launched.warps))
+                    priced_launches.append((launched.work, programs_s * cluster_size, held, launched.warps,
+                                            named))
                 return tuple(priced_launches)
         return _trace_forward_direct(hookless, ba, operands, residuals, config, target)
 
@@ -493,6 +508,22 @@ def shared_candidates(family: mosaic.Family, dtype, keys: int, queries: int, sta
     return found
 
 
+def keys_first_launch(family: mosaic.Family, dtype, keys: int, queries: int, dkv: dict, *, stages: int,
+                      fits: Callable[[BackwardTiles], bool]) -> BackwardTiles | None:
+    """The fused backward keys first at `stages`: its dK/dV walk on the fed layout `dkv` names (its consumers
+    splitting a slot's queries, each its tile's Pᵀ and dSᵀ in registers the left operands of dV's and dK's
+    products, `attention_mosaic_dkv._dkv_step`), dQ added from its staged dSᵀ; its logits staged where its
+    queries' stream does not fit beside it. None where `dkv` names no fed layout or no tile fits."""
+    for staged in (False, True) if dkv else ():
+        if config := derive_backward_rows(
+                family, dtype, keys, queries,
+                lambda rows, walked, consumers, narrow, staged=staged: BackwardTiles(
+                    walked, rows, stages, consumers, fused=True, family=family.name, narrow=narrow, **dkv,
+                    staged_logits=staged), fits):
+            return config
+    return None
+
+
 def one_launch(family: mosaic.Family, dtype, keys: int, queries: int, fed: Sequence[mosaic.Family],
                dkv: dict, *, stages: int, raised: bool,
                fits: Callable[[BackwardTiles], bool]) -> BackwardTiles | None:
@@ -513,13 +544,13 @@ def one_launch(family: mosaic.Family, dtype, keys: int, queries: int, fed: Seque
                     walked, rows, stages, family.shared_consumers, fused=True, family=family.name,
                     narrow=narrow), fits))):
         return config
-    for extra in [*({**dkv, "staged_logits": staged} for staged in (False, True) if dkv), {}]:
-        if config := derive_backward_rows(
-                family, dtype, keys, queries,
-                lambda rows, walked, consumers, narrow, extra=extra: BackwardTiles(
-                    walked, rows, stages, consumers, fused=True, family=family.name, narrow=narrow, **extra),
-                fits):
-            return config
+    if config := keys_first_launch(family, dtype, keys, queries, dkv, stages=stages, fits=fits):
+        return config
+    if config := derive_backward_rows(
+            family, dtype, keys, queries,
+            lambda rows, walked, consumers, narrow: BackwardTiles(
+                walked, rows, stages, consumers, fused=True, family=family.name, narrow=narrow), fits):
+        return config
     for layout in layouts:
         if config := derive_backward_rows(
                 layout, dtype, keys, queries,

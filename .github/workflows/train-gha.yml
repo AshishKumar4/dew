@@ -95,7 +95,6 @@ jobs:
           key: uv-cpu-v3-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version') }}
           restore-keys: |
             uv-cpu-v3-${{ runner.os }}-
-            uv-cpu-v2-${{ runner.os }}-
       - id: restore-fixtures
         uses: actions/cache/restore@v4
         with:
@@ -241,8 +240,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: false
-      - id: restore-uv
-        uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@v4
         with:
           path: |
             ${{ env.UV_CACHE_DIR }}
@@ -250,7 +248,6 @@ jobs:
           key: uv-cpu-v3-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version') }}
           restore-keys: |
             uv-cpu-v3-${{ runner.os }}-
-            uv-cpu-v2-${{ runner.os }}-
       - uses: actions/cache/restore@v4
         if: matrix.shard.fixtures
         with:
@@ -266,10 +263,11 @@ jobs:
         run: echo "list=${SHARD_PYTHON:-$(tr -d '\n' < .python-version)}" >> "$GITHUB_OUTPUT"
       # `collect-*` commands run `fetched_fixtures.py fetch --absent` themselves (tools/check_gates:17-18).
       - name: Install locked CPU environment
-        uses: ./.github/actions/locked-env
-        with:
-          pythons: ${{ steps.pythons.outputs.list }}
-          fixtures: skip
+        env:
+          ARMADA_INSTALL_PYTHONS: ${{ steps.pythons.outputs.list }}
+          ARMADA_FIXTURES: skip
+        shell: bash
+        run: sh tools/armada/install.sh
       - name: Run shard gates
         env:
           INPUT_BASE: ${{ inputs.base }}
@@ -452,7 +450,6 @@ jobs:
           key: uv-cpu-v3-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version') }}
           restore-keys: |
             uv-cpu-v3-${{ runner.os }}-
-            uv-cpu-v2-${{ runner.os }}-
       - name: Run package gate and build receipt
         env:
           INPUT_SHA: ${{ inputs.sha }}
@@ -610,8 +607,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: false
-      - id: restore-uv
-        uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@v4
         with:
           path: |
             ${{ env.UV_CACHE_DIR }}
@@ -619,7 +615,6 @@ jobs:
           key: uv-cpu-v3-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version') }}
           restore-keys: |
             uv-cpu-v3-${{ runner.os }}-
-            uv-cpu-v2-${{ runner.os }}-
       - uses: actions/cache/restore@v4
         with:
           path: tests/fixtures/fetched
@@ -645,10 +640,11 @@ jobs:
           )
           echo "list=$needed" >> "$GITHUB_OUTPUT"
       - name: Install locked CPU environments for shard
-        uses: ./.github/actions/locked-env
-        with:
-          pythons: ${{ steps.pythons.outputs.list }}
-          fixtures: absent
+        env:
+          ARMADA_INSTALL_PYTHONS: ${{ steps.pythons.outputs.list }}
+          ARMADA_FIXTURES: absent
+        shell: bash
+        run: sh tools/armada/install.sh
       - name: Run shard CPU tasks
         env:
           INPUT_SHA: ${{ inputs.sha }}

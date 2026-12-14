@@ -111,31 +111,3 @@ def path_attention(query, key, value, w, beta, gate=None, *, scale: float | None
     scores = scores.reshape(batch, heads, padded, padded)[:, :, :length, :length]
     out = _attended(scores, v, None if gate is None else jnp.asarray(gate, work), scale, starts)
     return jnp.moveaxis(out, 1, 2).astype(dtype)
-
-
-def recurrent_path_attention(query, key, value, w, beta, gate=None, *, scale: float | None = None,
-                             starts=None):
-    """`path_attention` from its definition a lag at a time: each query carried back through one token's
-    transform per step, `r <- r - beta_j w_j (w_j . r)`, its score against key `j` read before it passes
-    `H_j`; in at least fp32 (float64 where the operands are); operands and result as `path_attention`'s."""
-    dtype = jnp.result_type(query, key, value)
-    work = at_least_fp32(dtype)
-    _, length, heads, width = query.shape
-    scale = width ** -0.5 if scale is None else scale
-    q, k, v, w = (_headed(t, heads, work) for t in (query, key, value, w))
-    b = _headed(beta, heads, work)
-    tokens = jnp.arange(length)
-
-    def lag(carried, d):
-        # Each query `i` against key `i - d`, then carried past that token's transform.
-        j = jnp.clip(tokens - d, 0, length - 1)
-        keys, ws, bs = k[:, :, j], w[:, :, j], b[:, :, j]
-        score = jnp.sum(carried * keys, axis=-1)
-        passed = carried - (bs * jnp.sum(ws * carried, axis=-1))[..., None] * ws
-        return passed, score
-
-    _, by_lag = jax.lax.scan(lag, q, tokens)
-    lags = jnp.clip(tokens[:, None] - tokens[None, :], 0, length - 1)
-    scores = jnp.moveaxis(by_lag, 0, -1)[:, :, tokens[:, None], lags]
-    out = _attended(scores, v, None if gate is None else jnp.asarray(gate, work), scale, starts)
-    return jnp.moveaxis(out, 1, 2).astype(dtype)

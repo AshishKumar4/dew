@@ -187,6 +187,21 @@ class Keys(resources.ByLaunch):
 
 
 @dataclasses.dataclass(frozen=True)
+class Issuers:
+    """The bundle each of a config's launches issues by (`bundles.named`), by kernel, where its derivation
+    priced another issuer's below its own (`template.Mosaic._issued`); else its own rule's, or `every`'s."""
+
+    chosen: tuple[tuple[str, str], ...] = ()
+    every: str | None = None
+
+    def of(self, launch: str) -> str | None:
+        return dict(self.chosen).get(launch, self.every)
+
+    def only(self, launches: Collection[str]) -> "Issuers":
+        return Issuers(tuple(pair for pair in self.chosen if pair[0] in launches), self.every)
+
+
+@dataclasses.dataclass(frozen=True)
 class Tiles:
     """A forward's tiles, the recurrence template's config, derived from the call's shape and the device's
     and its bundle's facts (`templates.recurrence.template.Mosaic.derived`): the value block the states
@@ -222,6 +237,8 @@ class Tiles:
     """Whether its three-part products' terms of one order share an accumulator (`Family.apart`'s
     `grouped`, `Call.grouped_terms`): the rung a compile's spill steps an accurate call to before its
     ladders' (`template.Mosaic._stepped`)."""
+    issuers: Issuers = dataclasses.field(default_factory=Issuers, kw_only=True)
+    """The bundle its launches issue by where their derivation priced another issuer's below their own."""
     keys: Keys = dataclasses.field(default_factory=Keys, kw_only=True)
     """The key block its launches of their own key block walk where a compile found them spilling with
     their producers' and residents' ladders run out (`template.Mosaic._narrowed`), every other one the
@@ -255,7 +272,8 @@ class Tiles:
         its lowering intact (`template.Mosaic.emitted`, `tuning.lowered_once`)."""
         tiles = self.product(training=not all(map(ran_alone, kernels)))
         return dataclasses.replace(tiles, producers=tiles.producers.only(kernels),
-                                   residents=tiles.residents.only(kernels), keys=tiles.keys.only(kernels))
+                                   residents=tiles.residents.only(kernels), keys=tiles.keys.only(kernels),
+                                   issuers=tiles.issuers.only(kernels))
 
 
 def per_key_refusal(dtype, *, rounded: bool) -> str | None:
@@ -574,6 +592,8 @@ class Call:
     """Its tiles' (`Tiles.residents`)."""
     keys: Keys = dataclasses.field(default_factory=Keys)
     """Its tiles' (`Tiles.keys`)."""
+    issuers: Issuers = dataclasses.field(default_factory=Issuers)
+    """Its tiles' (`Tiles.issuers`)."""
     rate_boundary: Literal['both', 'keys'] = 'both'
     """Its tiles' (`Tiles.rate_boundary`)."""
     decayed: bool = True
@@ -609,7 +629,8 @@ class Call:
         """What a launch building `kernels` is given of it: all of it but the other launches' producers and
         residents (`Tiles.at`)."""
         return dataclasses.replace(self, producers=self.producers.only(kernels),
-                                   residents=self.residents.only(kernels), keys=self.keys.only(kernels))
+                                   residents=self.residents.only(kernels), keys=self.keys.only(kernels),
+                                   issuers=self.issuers.only(kernels))
 
     def key_block(self, name: str) -> int:
         """The key block the launch `name` walks (`Tiles.keys`), the call's (`block`) where none narrowed
@@ -1689,6 +1710,14 @@ def widest_layout(call: Call) -> mosaic.Family:
     return max((call.family, *layouts), key=lambda layout: layout.programs(1))
 
 
+def issuing(call: Call, launching: Callable, default: mosaic.Family | None = None, *, name: str = '') -> Call:
+    """`call` on the bundle its tiles took for the kernel `launching` emits (`Tiles.issuers`; its launch's
+    `name` where it names one, `weighted_kernel`), else on `default` (the solve's `widest_layout`)."""
+    chosen = call.issuers.of(named(name or f"recurrence{launching.__name__}", call))
+    family = default if chosen is None else bundles.named(chosen, bundle_dtype(call.given.dtype), call.target)
+    return call if family is None or family == call.family else dataclasses.replace(call, family=family)
+
+
 def _solved_resources(call: Call, *, keeps: bool, applies: bool, narrow: bool) -> tuple:
     """`_solved`'s model FLOPs a tile, held tiles, staging tiles and landings: those of its keys' products
     and the inverse's doubling, and where it `applies` the inverse, of its application to each key and value
@@ -1751,7 +1780,7 @@ def _solved(k, v, prefix: tuple, beta, taken, call: Call, *, keeps: bool = True,
     reading = reads is not None
     # The system's rows and the weights' operand: the reads where the call takes them, else the keys.
     rows_of = "reads" if reading else "keys"
-    call = dataclasses.replace(call, family=widest_layout(call))
+    call = issuing(call, _solved, widest_layout(call))
     width, value_width, family = call.width, call.value_width, call.family
     # The values a tile narrower than a block (`Call.value_block`): their own staging and landing.
     narrow = applies and call.value_block != call.block
@@ -2088,6 +2117,12 @@ def _weighted_held(call: Call, block: int) -> Held:
            if call.delta else []),))
 
 
+def weighted_kernel(call: Call) -> str:
+    """`_weighted`'s kernel: without the delta rule the decayed keys alone, a kernel apart from the delta
+    rule's in a training call forming both, so the gate reads each module and its spill apart."""
+    return "recurrence_weighted" if call.delta else "recurrence_decayed_keys"
+
+
 @building(lambda launch: ("recurrence_weighted", "recurrence_decayed_keys"))
 def _weighted(k, v, a, prefix: tuple, beta, taken, call: Call):
     """`(w [R, HV * Dk], u [R, HV * Dv])` as `call.held` (`algebra.weighted`): the inverse against the decayed
@@ -2202,10 +2237,7 @@ def _weighted(k, v, a, prefix: tuple, beta, taken, call: Call):
                          stages=(1, 2) if call.per_key else 1, live=chunk_liveness(len(inputs) - 1),
                          steps=steps, model=model, held=_weighted_held(call, keyed),
                          staging=staging, landing=landing,
-                         # The decayed keys alone a kernel of their own, apart from the delta rule's in a
-                         # training call that forms both: under one name the gate reads two modules as one
-                         # and misses the one that spills.
-                         name=None if call.delta else "recurrence_decayed_keys",
+                         name=weighted_kernel(call),
                          # A key block's walk a program a tile: persistent, it overstates its model's FLOPs.
                          persistent=not call.per_key,
                          swizzles=_weighted_swizzles(call, keyed))(*inputs)

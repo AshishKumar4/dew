@@ -19,10 +19,10 @@ from dew.nn.conv import Conv
 from dew.nn.dense import Dense
 from dew.nn.flops import MissingFlopsCount, projection_flops
 from dew.nn.norms import GroupNorm
-from dew.nn.pass_rules import answers_refined
+from dew.nn.pass_rules import answers_refined, read_modules
 from dew.nn.precision import at_least_fp32, float32_dot_general
 
-from .decoder_counts import read_flops
+from .decoder_counts import first_read_flops, read_flops
 from .decoder_stack import (
     DecoderBank,
     Loop,
@@ -33,7 +33,7 @@ from .decoder_stack import (
     pipelines,
 )
 from .joint import embedding, embedding_flops
-from .looping import read_modules, refined, refuse_unexiting_reads, run_loop
+from .looping import refined, refuse_unexiting_reads, run_loop
 from .spatial import SpatialCount, SpatialForward, SpatialShape
 
 if TYPE_CHECKING:
@@ -104,7 +104,8 @@ class _SpatialAttention(nn.Module):
         total = 2 * projection_flops(lengths, width, width) + self.stage.depth * once
         loop = self.stage.loop
         if loop is not None:
-            total += (loop.steps - 1) * self.refined_flops(lengths, context_lengths, text_features)
+            total += (loop.steps - 1) * self.refined_flops(lengths, context_lengths, text_features) + (
+                first_read_flops(_LoopedLayers(self.stage, self.dtype, parent=None), lengths))
         return total
 
     @nn.nowrap
@@ -181,7 +182,7 @@ class _SpatialAttention(nn.Module):
 
 class _LoopedLayers(nn.Module):
     """A spatial attention block's transformers looped by residual reads (`UNetStage.loop`): `layer_<i>` as
-    the unlooped block stores them, and a read at each layer of the loop's block (`looping.read_modules`), run
+    the unlooped block stores them, and a read at each layer of the loop's block (`read_modules`), run
     by the loops' one driver (`looping.run_loop`) over the block's tokens, each pass reading the text."""
 
     stage: UNetStage

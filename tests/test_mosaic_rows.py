@@ -9,6 +9,7 @@ from kernel_compile import lowered_for
 
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
+from dew.nn.kernels.lowered import kernel_calls
 from dew.nn.kernels.templates import assembled, emission, outputs, report, rows
 
 pytestmark = [pytest.mark.kernel, COMPILES_ON_CPU]
@@ -24,7 +25,11 @@ def _check(call, args, expected, chip="sm90"):
         def lower():
             return lowered_for(lambda *xs: call(*xs, interpret=False), tuning.shapes(args), chip)
 
-        executable = report.compiled(lower(), relower=lower)
+        lowered = lower()
+        # Each Mosaic GPU launch states its cost to XLA's analysis (its `cost_estimate_json`).
+        assert all(call.flops is not None for call in kernel_calls(lowered, unrun=True)
+                   if call.kind == "mosaic_gpu")
+        executable = report.compiled(lowered, relower=lower)
         assert not report.misses()
         return assembled.binaries(executable)
 
@@ -94,6 +99,49 @@ def test_a_block_transform_bounds_each_matrix_before_packing(transpose, live):
 def _split(x, dy, *, interpret=False):
     return rows.pointwise((x, dy), lambda a, b, d: (a * d, b * d, a + b), parts=(2, 1),
                           output_parts=(2, 1), dtypes=(x.dtype, dy.dtype), name="split", interpret=interpret)
+
+
+def test_one_launch_maps_leaves_of_their_own_shapes_each_at_its_own_scalars():
+    """A step's optimizer leaves, of three shapes, mapped in one launch (`rows.leaves`): each leaf's own
+    scalar and the call's beside it, an integer position carried, the first output in its operand's
+    buffer, each leaf's sum of a term beside, a leaf's tail past its last whole chunk masked."""
+    shapes = [(3, 5), (rows.LEAF_CHUNK + 7,), (2, rows.LEAF_CHUNK)]
+    rng = np.random.default_rng(0)
+    args = [part for shape in shapes for part in (rng.integers(-8, 8, size=shape).astype(np.float32) / 4,
+                                                  rng.integers(0, 9, size=shape).astype(np.int32))]
+    rates = np.array([[0.5], [0.25], [2.0]], np.float32)
+
+    def call(*operands, interpret):
+        return rows.leaves([operands[at:at + 2] for at in range(0, len(operands), 2)],
+                           lambda x, n, rate, kept: (x * kept - rate * n.astype(jnp.float32), n + 1),
+                           dtypes=(jnp.float32, jnp.int32), name="leaves", interpret=interpret,
+                           aliases=((0, 0),), group_scalars=jnp.asarray(rates),
+                           call_scalars=(jnp.float32(0.75),),
+                           partial=lambda x, n, y, m: m.astype(jnp.float32))
+
+    mapped = [(x * np.float32(0.75) - rate * n.astype(np.float32), n + 1)
+              for (x, n), rate in zip(zip(args[::2], args[1::2], strict=True), rates[:, 0], strict=True)]
+    _check(call, args, (mapped, np.array([m.sum() for _, m in mapped], np.float32)))
+
+    def uniform(*operands, interpret):
+        return rows.leaves([operands[at:at + 2] for at in range(0, len(operands), 2)],
+                           lambda x, n, kept: (x * kept,), dtypes=(jnp.float32,), name="leaves",
+                           interpret=interpret, call_scalars=(jnp.float32(0.75),))
+
+    # Leaves of no scalars of their own, the call's alone.
+    _check(uniform, args, ([(x * np.float32(0.75),) for x in args[::2]], None))
+
+    def copied(*operands):
+        return rows.leaves([operands], lambda x: (x,), dtypes=(jnp.float32,), name="leaves", interpret=True)
+
+    # A stacked expert bank of 2^31 elements, whole chunks, is read a chunk a row; a leaf with a tail past
+    # 2^31 elements is refused, its map left its caller's.
+    bank = jax.ShapeDtypeStruct((8, 256, 2048, 512), jnp.float32)
+    with generation.assumed("sm90", interpreted=True):
+        (((held,),), _) = jax.eval_shape(copied, bank)
+        assert held.shape == bank.shape
+        with pytest.raises(ValueError):
+            jax.eval_shape(copied, jax.ShapeDtypeStruct((2**31 + 7,), jnp.float32))
 
 
 @pytest.mark.parametrize("width", [127, 256])
@@ -202,8 +250,6 @@ def _stores_across_a_pair(reduction, chip: str) -> bool:
     store across their pair (`across.total_across_pair`'s distributed shared memory)."""
     from jax.extend import core as jcore
 
-    from dew.nn.kernels.lowered import kernel_calls
-
     shape = jax.ShapeDtypeStruct((4, 65536), jnp.float32)
     with generation.assumed(chip):
         lowered = lowered_for(reduction, (shape,), chip)
@@ -253,8 +299,6 @@ def test_a_row_no_power_of_two_tile_divides_reduces_on_the_warpgroup(width):
     """A row of 2560 or 5120 columns, which no power-of-two tile of its width divides, walks whole warpgroup
     tiles that do (512 and 1024 wide, five a row): one Mosaic GPU launch, no masked Triton tile idling part of
     its lanes (row 16566 C1: Qwen's hidden widths on the row engine)."""
-    from dew.nn.kernels.lowered import kernel_calls
-
     with generation.assumed("sm90"):
         lowered = lowered_for(_totaled, (jax.ShapeDtypeStruct((8, width), jnp.bfloat16),), "sm90")
     assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
@@ -282,7 +326,6 @@ def test_an_ungated_norms_wide_rows_take_the_masked_launch_at_their_own_warps(st
     and eight at 4096, where four took the row engine's warpgroup walk, which ran slower on an H100 at both;
     256-wide heads, several rows a program, at four as they were."""
     from dew.nn.kernels import norm_swiglu
-    from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.norms import rms_normalized, stream_rms_normalized
 
     def step(x, branch, scale, cotangent):
@@ -297,28 +340,33 @@ def test_an_ungated_norms_wide_rows_take_the_masked_launch_at_their_own_warps(st
         outs, pull = jax.vjp(forward, x, branch, scale)
         return outs, *pull((cotangent,) * len(outs))
 
-    found = {}
+    found, reverses = {}, {}
     for width in (2560, 4096, 256):
         rows = jax.ShapeDtypeStruct((12288, width), jnp.bfloat16)
         with generation.assumed("sm90"), tuning.seen() as seen:
             scale = jax.ShapeDtypeStruct((width,), jnp.float32)
             lowered = lowered_for(step, (rows, rows, scale, rows), "sm90")
-        configs = (norm_swiglu.RowsConfig, norm_swiglu.ReverseConfig)
-        found[width] = (sorted({(type(each.op).__name__, each.config.warps) for each in seen
-                                if isinstance(each.config, configs)}),
+            count = generation.gpu_target().multiprocessors
+        configs = [each.config for each in seen]
+        found[width] = ({config.warps for config in configs if isinstance(config, norm_swiglu.RowsConfig)},
+                        {config.warps for config in configs if isinstance(config, norm_swiglu.ReverseConfig)},
                         [call.kind for call in kernel_calls(lowered, unrun=True)])
-    assert found[2560] == ([("RmsBackward", 2), ("RmsForward", 2)], ["triton"] * 2), found
-    assert found[4096] == ([("RmsBackward", 8), ("RmsForward", 8)], ["triton"] * 2), found
-    assert found[256] == ([("RmsBackward", 4), ("RmsForward", 4)], ["triton"] * 2), found
+        reverses[width] = {config.programs for config in configs
+                           if isinstance(config, norm_swiglu.ReverseConfig)}
+    assert found == {2560: ({2}, {2}, ["triton"] * 2), 4096: ({8}, {8}, ["triton"] * 2),
+                     256: ({4}, {4}, ["triton"] * 2)}, found
+    if not stream:
+        # A plain norm's one-row reverse: two programs a multiprocessor at 4096 wide, four at 2560.
+        assert (reverses[4096], reverses[2560]) == ({2 * count}, {4 * count}), reverses
 
 
 def test_an_ungated_norms_one_row_reverse_takes_the_programs_its_multiprocessors_hold():
-    """An ungated norm's one-row reverse on the masked launch over 12288 bf16 rows on an sm90: two programs a
-    multiprocessor at eight warps (4096 wide, and 4032, a width the warpgroup walk refuses) and four at two
-    (2560), where 1024 programs, each's fp32 partial row a sixth of the bytes its rows moved, ran 4-10%
-    slower on an H100; a weight a row of each 4 (a hyper-connection's streams' norm), whose launch runs a
-    residue's programs 4 times over, a quarter of them each; over 1024 rows, fewer than such a grid walks
-    twelve each, twelve rows a program as before."""
+    """An ungated norm's one-row reverse on the masked launch over 12288 bf16 rows on an sm90 (4096 and 2560
+    wide, the wide rows' test's, `test_an_ungated_norms_wide_rows_take_the_masked_launch_at_their_own_warps`):
+    two programs a multiprocessor at eight warps at 4032, a width the warpgroup walk refuses; a weight a row
+    of each 4 (a hyper-connection's streams' norm), whose launch runs a residue's programs 4 times over, a
+    quarter of them each; over 1024 rows, fewer than such a grid walks twelve each, twelve rows a program as
+    before."""
     from dew.nn.kernels import norm_swiglu
     from dew.nn.norms import rms_normalized
 
@@ -330,14 +378,12 @@ def test_an_ungated_norms_one_row_reverse_takes_the_programs_its_multiprocessors
         return jax.vjp(forward, x, scale)[1](cotangent)
 
     found, count = {}, 0
-    for shape, weight in (((12288, 4096), (4096,)), ((12288, 2560), (2560,)), ((1024, 4096), (4096,)),
-                          ((12288, 4032), (4032,)), ((3072, 4, 4096), (4, 4096))):
+    for shape, weight in (((1024, 4096), (4096,)), ((12288, 4032), (4032,)), ((3072, 4, 4096), (4, 4096))):
         x = jax.ShapeDtypeStruct(shape, jnp.bfloat16)
         with generation.assumed("sm90"), tuning.seen() as seen:
             lowered_for(step, (x, jax.ShapeDtypeStruct(weight, jnp.float32), x), "sm90")
             count = generation.gpu_target().multiprocessors
         [config] = {each.config for each in seen if isinstance(each.config, norm_swiglu.ReverseConfig)}
         found[shape] = (config.programs, config.warps)
-    expected = {(12288, 4096): (2 * count, 8), (12288, 2560): (4 * count, 2), (1024, 4096): (86, 8),
-                (12288, 4032): (2 * count, 8), (3072, 4, 4096): (2 * count // 4, 8)}
+    expected = {(1024, 4096): (86, 8), (12288, 4032): (2 * count, 8), (3072, 4, 4096): (2 * count // 4, 8)}
     assert found == expected, found

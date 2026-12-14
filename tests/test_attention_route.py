@@ -337,6 +337,42 @@ def test_packed_keys_bits_split_with_their_rows_over_a_sequence_exchange():
                           moves=("all-to-all",))
 
 
+@pytest.mark.mesh(devices=4)
+def test_packed_keys_bits_stripe_with_their_queries_over_a_sequence_gather():
+    """`key_runs` given packed (`KeyBits`) to a causal call whose three heads two sequence shards do not
+    divide, which takes the gather: each shard reads its striped queries' words beside every key
+    (`attention_parallel._striped_visibility`), on par with the call on one device (Check 1, measured from
+    the reference path's call of the runs they pack), and no dense `[B, 1, S, S]` mask stands in for the
+    bits, which would drop the call off the template's packed walk (row 16825)."""
+    from dew.nn import programs
+    from dew.nn.attention_masks import KeyBits
+    from dew.training import MeshSpec
+
+    rng = np.random.default_rng(16825)
+    rows, tokens, heads = 4, 64, 3
+    start = rng.integers(0, tokens, (rows, tokens, 6))
+    runs = jnp.asarray(np.stack([start, np.minimum(start + rng.integers(0, 9, start.shape), tokens)],
+                                axis=-1).astype(np.int32))
+    bits = KeyBits(template.key_bits(template.spans(tokens, tokens, rows, runs=runs), words=tokens // 32))
+
+    def attend(q, k, v):
+        return scaled_dot_product_attention(q, k, v, causal=True, key_runs=bits, implementation="template")
+
+    def truth(q, k, v):
+        return scaled_dot_product_attention(q, k, v, causal=True, key_runs=runs, implementation="reference")
+
+    draw = normal_draws((rows, tokens, heads, 16), 3)
+    mesh = MeshSpec(sequence=2).build(jax.devices()[:4])
+    with jax.set_mesh(mesh):
+        traced = jax.make_jaxpr(attend)(*draw(0))
+    dense = [var.aval for eq in programs.equations(traced.jaxpr) for var in eq.outvars
+             if getattr(var.aval, "shape", None) == (rows, 1, tokens, tokens)]
+    assert not dense, dense
+    assert_runs_per_shard(attend, draw, [PartitionSpec("data", "sequence")] * 3, mesh,
+                          "packed keys over a sequence gather", seeds=FEWEST_SEEDS, truth_fn=truth,
+                          moves=("all-gather", "all-to-all", "collective-permute"))
+
+
 @pytest.mark.parametrize("batch", [
     (("causal", jnp.bfloat16), ("key-lengths", jnp.bfloat16),
      ("block-causal-documents-window", jnp.bfloat16), ("valid-documents-window-places", jnp.bfloat16)),

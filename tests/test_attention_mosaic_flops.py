@@ -35,12 +35,14 @@ def _counted(fn, *arrays, generation_name: str = "sm90") -> tuple[float, float]:
     return _counted_lowered(_lowered(fn, *arrays, generation_name=generation_name))
 
 
-@pytest.mark.parametrize("causal, queries, keys, pairs", [
-    (True, 256, 128, 128 * 129 // 2 + 128 * 128),
-    (True, 64, 192, 64 * 65 // 2),
-    (False, 64, 192, 64 * 192),
+# `shared`: the fused backward's two consumers share dQ by its columns (`dq_shared`), its keys whole pairs of
+# their blocks; 192 keys bound them apart.
+@pytest.mark.parametrize("causal, queries, keys, pairs, shared", [
+    (True, 256, 128, 128 * 129 // 2 + 128 * 128, True),
+    (True, 64, 192, 64 * 65 // 2, False),
+    (False, 64, 192, 64 * 192, False),
 ], ids=["causal-more-queries", "causal-padded", "full-padded"])
-def test_the_mosaic_launches_state_the_models_attention_flops(causal, queries, keys, pairs):
+def test_the_mosaic_launches_state_the_models_attention_flops(causal, queries, keys, pairs, shared):
     """Plain, column-blocked, training, and backward Mosaic launches state exact model and hardware FLOPs."""
     from dew.telemetry.instrumentation import hlo_flops
 
@@ -52,11 +54,14 @@ def test_the_mosaic_launches_state_the_models_attention_flops(causal, queries, k
     padded = -(-queries // (consumers * block)) * consumers * block
     walked = sum(block * block for q0 in range(0, padded, block) for k0 in range(0, keys, block)
                  if not causal or k0 < q0 + block)
-    read = sum(block * block for q0 in range(0, queries, block) for k0 in range(0, keys, block)
-               if not causal or k0 < q0 + block)
-    issued, backward_issued = 2 * rows * heads * walked * (2 * width), 2 * rows * heads * read * (2 * width)
     pins = (attention_mosaic.Tiles(block, block, 2, consumers, family=WGMMA),
             attention_mosaic.BackwardTiles(block, block, 2, consumers, fused=True, family=WGMMA))
+    # Consumers sharing dQ exchange each step's dS: they walk their key blocks together, a block of keys no
+    # query of the tile sees beside its partner's.
+    stride = consumers * block if shared else block
+    read = sum(stride * block for q0 in range(0, queries, block) for k0 in range(0, keys, stride)
+               if not causal or k0 < q0 + block)
+    issued, backward_issued = 2 * rows * heads * walked * (2 * width), 2 * rows * heads * read * (2 * width)
     def trained(q, k, v):
         return attention_mosaic.forward(q, k, v, spans, residuals=template.Kept.SPLIT)
 

@@ -7,18 +7,20 @@ one tile. Adjacent packed inputs and outputs are addressed within their own rows
 
 import dataclasses
 import functools
+import itertools
 import math
 from collections.abc import Callable
 from typing import Any, Literal, overload
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as gpu, triton
 
 from dew.nn.kernels import generation, launches, targets
-from dew.nn.kernels.templates import across, bundles, mosaic, outputs, resources, rings, scan
+from dew.nn.kernels.templates import across, bundles, cost, mosaic, outputs, resources, rings, scan
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.sharding import varied_alike
 
@@ -67,9 +69,10 @@ def _warpgroup(entry, operands, out_type, *, name, grid, width, vectors, interpr
               *refs[boundary:])
 
     axes = ("rows", "columns")[:len(grid)]
+    # A program a step, its body counted (`emission.costed`): the cost XLA's analysis reads of the call.
     kernel = mosaic.kernel(issue, out_type=tuple(written), grid=grid, grid_names=axes, warpgroups=1,
                            interpret=interpret, family=family.name, compiled=compiled, scratch=scratch,
-                           name=name, cluster=cluster)
+                           name=name, cluster=cluster, cost=cost.Stated(math.prod(grid)))
     return structure.unflatten(kernel(*given))
 
 
@@ -326,6 +329,105 @@ def pointwise(operands: tuple, transform: Callable, *, name: str, parts: tuple[P
         return _warpgroup(entry, inputs, out_type, name=name, grid=grid, width=columns,
                           vectors=live, interpret=interpret)
     return _masked(entry, inputs, out_type, grid=grid, name=name, warps=threads, interpret=interpret)
+
+
+LEAF_CHUNK = 4096
+"""The elements of one leaf a `leaves` program maps: a step's optimizer leaves, from a norm's thousands to an
+expert bank's billions, each its own run of chunks in one launch."""
+
+
+def leaves(groups, transform: Callable, *, dtypes: tuple, name: str, interpret: bool,
+           aliases: tuple[tuple[int, int], ...] = (), group_scalars: jax.Array | None = None,
+           call_scalars: tuple = (), partial: Callable | None = None):
+    """One launch mapping each of `groups`, a leaf's operands of one shape each (its leaves' shapes their
+    own, each operand position one dtype across them, integers too), elementwise by one `transform`:
+    `transform(*tiles, *group_scalars, *call_scalars)` returns a tile of each of `dtypes`, its
+    group's shape. `group_scalars`, `[groups, s]` fp32, gives each group's `s` values (a leaf's own
+    learning rate or decay); `call_scalars`, values every group reads alike (a step's bias corrections). An
+    output `aliases` names, `(operand, output)` positions, takes its operand's buffer in place. With
+    `partial(*tiles, *outs)`, an fp32 tile, each group's sum of it beside (`[groups]`: a leaf's norm).
+    Each leaf is cut into `LEAF_CHUNK` elements, one program each, its leaf found by the programs each leaf
+    starts at (a table of a leaf a value, however many chunks): a step's 139 optimizer maps, a launch each,
+    one launch. A leaf of whole chunks is read a chunk a
+    row of its `[chunks, LEAF_CHUNK]` view, whose row strides the lowering widens past 32 bits (an expert
+    bank of 2^31 elements); one with a tail, at its 32-bit element offsets, its tail masked, refused
+    (`ValueError`, its map left its caller's) where they pass 2^31. `(outputs per group, partials or
+    None)`."""
+    groups = [tuple(group) for group in groups]
+    taken = [jnp.dtype(operand.dtype) for operand in groups[0]]
+    if any(len({operand.shape for operand in group}) != 1 for group in groups) or any(
+            [jnp.dtype(operand.dtype) for operand in group] != taken for group in groups):
+        raise ValueError("each leaf's operands one shape, each position one dtype across the leaves")
+    count, width = len(groups), len(taken)
+    sizes = [math.prod(group[0].shape) for group in groups]
+    whole = [size % LEAF_CHUNK == 0 for size in sizes]
+    if any(not chunked and size + LEAF_CHUNK > np.iinfo(np.int32).max
+           for size, chunked in zip(sizes, whole, strict=True)):
+        raise ValueError(f"a leaf with a tail past its {LEAF_CHUNK}-element chunks addresses at most 2^31 "
+                         "elements")
+    chunks = [pl.cdiv(size, LEAF_CHUNK) for size in sizes]
+    starts = np.concatenate([[0], np.cumsum(chunks)])
+    # The program each leaf starts at, padded past the last to a power of two with a start no program
+    # reaches: a program's leaf is the count of starts past the first at or before it.
+    table = jnp.asarray(np.pad(starts[1:], (0, pl.next_power_of_2(count) - count),
+                               constant_values=np.iinfo(np.int32).max), jnp.int32)
+    scalars = (jnp.zeros((count, 0), jnp.float32) if group_scalars is None
+               else jnp.asarray(group_scalars, jnp.float32).reshape(count, -1))
+    # The groups' own scalars an operand only where they have any: Triton's lowering divides by its size.
+    held = (scalars,) if scalars.size else ()
+    called = tuple(jnp.reshape(value, (1,)) for value in call_scalars)
+    flat = [operand.reshape((-1, LEAF_CHUNK) if chunked else (-1,))
+            for group, chunked in zip(groups, whole, strict=True) for operand in group]
+    out_type = [jax.ShapeDtypeStruct((size // LEAF_CHUNK, LEAF_CHUNK) if chunked else (size,), dtype)
+                for size, chunked in zip(sizes, whole, strict=True) for dtype in dtypes]
+    if partial is not None:
+        out_type.append(jax.ShapeDtypeStruct((sum(chunks),), jnp.float32))
+    before = 1 + len(held) + len(called)
+    aliased = {before + group * width + operand: group * len(dtypes) + output
+               for group in range(count) for operand, output in aliases}
+
+    def entry(table_ref, *refs):
+        scalars_refs, refs = refs[:len(held)], refs[len(held):]
+        call_refs, refs = refs[:len(called)], refs[len(called):]
+        given, written = refs[:count * width], refs[count * width:]
+        program = pl.program_id(0)
+        leaf = jnp.sum((table_ref[...] <= program).astype(jnp.int32))
+        chunk = program - jnp.where(leaf == 0, 0, table_ref[jnp.maximum(leaf - 1, 0)])
+
+        def mapped(group: int):
+            def run():
+                if whole[group]:
+                    mask, window = None, (chunk, pl.ds(0, LEAF_CHUNK))
+                else:
+                    start = chunk * LEAF_CHUNK
+                    mask = start + jnp.arange(LEAF_CHUNK) < sizes[group]
+                    window = (pl.ds(start, LEAF_CHUNK),)
+                tiles = [triton.load(ref.at[window], mask=mask, other=None if mask is None else 0)
+                         for ref in given[group * width:(group + 1) * width]]
+                own = [ref[group, at] for ref in scalars_refs for at in range(scalars.shape[1])]
+                outs = transform(*tiles, *own, *(ref[0] for ref in call_refs))
+                for ref, value in zip(written[group * len(dtypes):(group + 1) * len(dtypes)], outs,
+                                      strict=True):
+                    triton.store(ref.at[window], value.astype(ref.dtype), mask=mask)
+                if partial is not None:
+                    term = partial(*tiles, *outs).astype(jnp.float32)
+                    summed = jnp.sum(term if mask is None else jnp.where(mask, term, 0.0))
+                    written[-1][pl.ds(program, 1)] = summed[None]
+            return run
+
+        lax.switch(leaf, [mapped(group) for group in range(count)])
+
+    params = triton.CompilerParams(num_warps=_warps(), num_stages=1)
+    made = launches.pallas_call(entry, name=name, grid=(sum(chunks),), out_shape=tuple(out_type),
+                                interpret=interpret, compiler_params=params,
+                                input_output_aliases=aliased)(table, *held, *called, *flat)
+    mapped_out = [tuple(made[group * len(dtypes) + at].reshape(groups[group][0].shape)
+                        for at in range(len(dtypes))) for group in range(count)]
+    if partial is None:
+        return mapped_out, None
+    # Each leaf's partial its own chunks' sum.
+    return mapped_out, jnp.stack([made[-1][start:stop].sum()
+                                  for start, stop in itertools.pairwise(starts)])
 
 
 def _spread(array, size: int, width: int) -> tuple[int, bool]:

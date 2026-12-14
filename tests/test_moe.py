@@ -174,3 +174,32 @@ def _gated_case():
         return moe.expert_projection(hidden, moe.Layered(down, layer), sizes, x.dtype, "auto", None)
 
     return draw, gated, apart, (slots, depth, width)
+
+
+def test_a_routers_own_rows_route_each_token_as_its_rows_held_over_every_token_do():
+    """A looped router's change by pass (`Router.pass_delta`, `Loop.router_deltas`): its logits under each
+    token's own rows (`[..., rows]` weights, a refined query's times, a product of the changes), or each row's
+    over its tokens (`[B, 1, rows]`, a refined query's row times), are, token by token, its logits under that
+    token's rows held over every token (a walk's pass, one change of the kernel), exactly on integer
+    operands (row 16812)."""
+    from flax import linen as nn
+
+    from dew.nn.moe import Router, passed_with
+
+    rng = np.random.default_rng(0x16812)
+    router = Router(num_experts=4, in_features=8, top_k=2, pass_rows=3)
+    x = jnp.asarray(rng.integers(-2, 3, (2, 5, 8)), jnp.float32)
+    params = nn.unbox(router.init(jax.random.key(0), x))["params"]
+    params = {**params, "kernel": jnp.asarray(rng.integers(-2, 3, (8, 4)), jnp.float32),
+              "pass_delta": jnp.asarray(rng.integers(-2, 3, (3, 8, 4)), jnp.float32)}
+
+    def logits(weights):
+        with passed_with(weights):
+            return np.asarray(router.apply({"params": params}, x, method=Router.logits))
+
+    chosen, by_row = rng.integers(0, 3, (2, 5)), rng.integers(0, 3, (2,))
+    own, rowed = logits(jax.nn.one_hot(chosen, 3)), logits(jax.nn.one_hot(by_row, 3)[:, None])
+    for row in range(3):
+        held = logits(jax.nn.one_hot(row, 3))
+        np.testing.assert_array_equal(own[chosen == row], held[chosen == row])
+        np.testing.assert_array_equal(rowed[by_row == row], held[by_row == row])

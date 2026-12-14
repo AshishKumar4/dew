@@ -627,6 +627,28 @@ def test_a_kernel_derives_its_registers_and_stage_depth_on_its_target():
             assert generation.device_generation() == ambient
 
 
+@COMPILES_ON_CPU
+def test_a_call_plans_each_launch_once_however_many_derivations_ask():
+    """A kernel call's derivations plan each launch once however many of them ask it (a cold hybrid step's
+    grouped derivations planned 11,500 launches, 7 s of its trace), the plan the same."""
+    import collections
+
+    target, family = generation.gpu_target("sm90"), bundles.of("sm90", jnp.bfloat16)
+    scoped = collections.Counter()
+
+    def operand(depth):
+        scoped[depth] += 1
+        return resources.Scope(program=(plgpu.SMEM((depth, 128, 128), jnp.bfloat16),))
+
+    launch = resources.Launch(operand, consumers=1, registers=96, floor=1, most=8)
+    with generation.assumed("sm90"):
+        alone = resources.plan([launch], family, target)
+        scoped.clear()
+        thrice = tuning.one_call(lambda: [resources.plan([launch], family, target) for _ in range(3)])()
+    assert alone is not None and thrice == [alone] * 3, (alone, thrice)
+    assert max(scoped.values()) == 1, scoped
+
+
 def test_a_kernels_outputs_stated_as_its_operands_axes_are_stated_on_its_call(persistent_b200):
     """Both the result shape and its provenance in the operands survive lowering."""
     lowered, (x, w) = persistent_b200
@@ -2336,11 +2358,14 @@ def test_a_bodys_residues_walk_a_callee_shared_at_every_level_once_a_level():
     assert provenance.congruences(closed.jaxpr)[closed.jaxpr.outvars[0]] == (0, 2)
 
 
-def test_a_tcgen05_family_turned_to_a_count_is_one_family_a_count_and_refuses_row_tiled_scale_slots():
+def test_a_tcgen05_family_turned_to_a_count_is_one_family_and_lays_row_tiled_scale_slots_along_columns():
     """`Tcgen05Rings.turned`: one accumulator turn or two, each count one family however often asked (a cache
     keyed by a family hits), turned back to its own count the family itself, any other count none; a
-    block-scale slot of two tiles of rows (a 256-column pair product's matrix scales) takes more than all of
-    tensor memory, so no tile is derived whose scale slots its tensor-memory refs cannot slice."""
+    block-scale slot of two tiles of rows (a 256-column pair product's matrix scales, an MXFP8 step's four
+    scales a row) takes its two tiles' columns, twice a one-tile slot's, within tensor memory
+    (`stream_tensor_columns`, the slot a slice of whole tiles of rows); one two tiles of scale columns wide
+    too (an NVFP4 step's eight scales a row), which the pinned JAX's tensor-memory refs slice by rows no
+    more, more than all of tensor memory, so no tile is derived holding one."""
     from dew.nn.kernels.templates import mosaic_sm100
 
     pair = mosaic_sm100.PAIR
@@ -2350,8 +2375,10 @@ def test_a_tcgen05_family_turned_to_a_count_is_one_family_a_count_and_refuses_ro
     with generation.assumed("sm100"):
         columns = generation.gpu_target().tmem_columns
         scales = jnp.float8_e8m0fnu
-        assert one.stream_tensor_columns({"rows": ((1, 4, 32, 16), scales)}, 5) <= columns
-        assert one.stream_tensor_columns({"matrix": ((2, 4, 32, 16), scales)}, 5) > columns
+        single = one.stream_tensor_columns({"rows": ((1, 1, 32, 16), scales)}, 5)
+        double = one.stream_tensor_columns({"matrix": ((2, 1, 32, 16), scales)}, 5)
+        assert (double, double <= columns) == (2 * single, True), (single, double, columns)
+        assert one.stream_tensor_columns({"matrix": ((2, 2, 32, 16), scales)}, 5) > columns
 
 
 def test_a_persistent_tiles_finish_is_counted_once_whether_it_walks_the_tile_or_not():

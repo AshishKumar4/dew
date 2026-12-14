@@ -1187,17 +1187,20 @@ def resource_operands(name: str, dtype, rows: int, length: int) -> list[jax.Shap
 @COMPILES_ON_CPU
 @lowers('sm90')
 def test_the_resource_gate_reads_each_launch_of_one_kernel_apart():
-    """The 27B gated delta net's forward launched twice in one program on an H100, at the first two variants'
-    distinct forward tiles (`_ran`): a kernel's name compiled under both launches (`report.launching`) is
-    gated on each launch's evidence, the second's shared memory its own; one read by its name kept one's."""
+    """The 27B gated delta net's forward launched twice in one program on an H100, at the derived forward's
+    tiles (`_ran`) and the first variant's at another value block, which each of its kernels reads: a
+    kernel's name compiled under both launches (`report.launching`) is gated on each launch's evidence, the
+    second's shared memory its own; one read by its name kept one's. The first variant's distinct tiles at
+    the derived forward's block, the solve's issuer alone apart (`Tiles.issuers`), named every other kernel
+    as the derived forward did."""
     target = 'sm90'
     facts = generation.gpu_target(target)
     family = template.bundle(facts)
     args = resource_operands('qwen3.5-27b-gdn', jnp.bfloat16, 1, 256)
     bound = template.MOSAIC.bind(*args, None, max_segments=None, bound=1.0)
     with generation.assumed(facts):
-        forwards = dict.fromkeys(_ran(tiles, training=False) for tiles in template.MOSAIC.variants(bound))
-        derived, variant = list(forwards)[:2]
+        derived, *forwards = (_ran(tiles, training=False) for tiles in template.MOSAIC.variants(bound))
+        variant = next(tiles for tiles in forwards if tiles.block_v != derived.block_v)
 
     def call():
         def fn(*operands):
@@ -1312,7 +1315,9 @@ def test_a_compile_refusing_the_joined_tiles_steps_the_derivation_down(kernel):
     kernel spilled), its forward alone's output launch (`mainloop.named`), its training forward's states or
     its backward's: the derivation steps the refused tiles down, which the call takes (`fits`); a refusal of
     the joined tiles once matched none of the rules' candidates, and the call found none (`Unfitted`). The
-    forward alone's steps its own (`Tiles.forward`): named as the training forward's, it stepped both."""
+    forward alone's steps its own (`Tiles.forward`): named as the training forward's, it stepped both. The
+    refused product's own tiles step, not their issuers (`Tiles.issuers`): read at the tiles before their
+    derivation issued them, the refusal stepped nothing and the derivation dropped every launch's issuer."""
     args = resource_operands('qwen3.5-27b-gdn', jnp.bfloat16, 1, 4096)
     bound = template.MOSAIC.bind(*args, None, bound=1.0)
     with report.refusals(), generation.assumed('sm90'):
@@ -1322,8 +1327,10 @@ def test_a_compile_refusing_the_joined_tiles_steps_the_derivation_down(kernel):
         stepped = template.MOSAIC.derived(bound, target)
         taken = template.MOSAIC.fits(bound, target)
         legal = stepped is not None and template.MOSAIC.legal(bound, stepped, target)
-    # The call takes legal tiles other than the refused ones.
+    # The call takes legal tiles other than the refused ones, the refused product's stepped.
     assert legal and stepped != first and taken == (stepped,)
+    training = kernel != 'recurrence_alone_output'
+    assert template._unissued(stepped).product(training) != template._unissued(first).product(training)
     if kernel == 'recurrence_alone_output':
         trained = [template.MOSAIC.launches(bound, each, target, backward=True) for each in (first, stepped)]
         assert trained[0] == trained[1], (first, stepped)
@@ -1530,6 +1537,11 @@ NEIGHBOURS = 3
 """The most variants a call's derived tiles have beside them (`Mosaic.neighbours`: the value block either
 side of the derived one and its stages' other depth), the resource gate's variant groups (`GATE_GROUPS`)."""
 
+NEIGHBOURED = 'qwen3.5-27b-gdn'
+"""The geometry whose forward's variants the gate compiles (`NEIGHBOURS`): the opt-in tuner's neighbours are
+one rule (`Mosaic.neighbours`) whatever the form, compiled at the production gated delta net's; at every
+geometry they were ~60 s of the gate's compiles."""
+
 
 TWO_ROLES = 'two roles'
 """A training group's variant: its walks at two consumer roles a program (`Tiles.walkers`), compiled apart
@@ -1558,7 +1570,7 @@ def _groups():
                     if not packed:
                         if training:
                             yield name, dtype, training, packed, TWO_ROLES
-                        elif dtype == jnp.bfloat16:
+                        elif dtype == jnp.bfloat16 and name == NEIGHBOURED:
                             for variant in range(NEIGHBOURS):
                                 yield name, dtype, training, packed, variant
 
@@ -1754,7 +1766,8 @@ def _gated(target: str, group: tuple):
     return pytest.param(target, group, id=f"{target}-{group_name(group)}")
 
 
-@pytest.mark.parametrize('target, group', [_gated(target, group) for target in gate_generations(scoped=True)
+@pytest.mark.parametrize('target, group', [_gated(target, group)
+                                           for target in gate_generations(scoped=True, by_facts=True)
                                            for group in GATE_GROUPS
                                            if (target == 'sm90' or group == PACKED_GATED
                                                or (group[4] is None and not group[3]
@@ -1773,7 +1786,9 @@ def test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_de
     left a GPU's training cell compiling nothing). A GPU host's ptxas builds for its own GPU and those
     before it, not a newer one's (an A100's refuses sm_90a), so there the newer targets are the CPU suite's
     alone. A test a group of cases (`GATE_GROUPS`): every group on an H100, the production 16-bit unpacked
-    ones and a packed scalar decay's training (`PACKED_GATED`) on every other family."""
+    ones and a packed scalar decay's training (`PACKED_GATED`) on every other family, one architecture of
+    those whose launches take the same bundle at the same shared memory (`gate_generations`' `by_facts`: an
+    A10's and an L4's cp.async-fed mma.sync at 99 KB, a B200's and a B300's tcgen05 at 227 KB)."""
     if jax.default_backend() == 'gpu':
         local = targets.capability(generation.device_generation())
         if local is not None and local < targets.capability(target):

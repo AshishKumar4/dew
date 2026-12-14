@@ -58,7 +58,6 @@ from .attention_masks import (
 )
 from .attention_parallel import (
     check_rows,
-    exchanges_heads,
     four_dimensional,
     launched,
     on_attention_shards,
@@ -523,7 +522,7 @@ def template_attention(query, key, value, causal: bool, sliding_window, *, sinks
             params = (Side(rows_bias, template.Kind.QUERY),
                       Side(columns_bias, template.Kind.KEY))
         elif band_values is not None and band_origins is not None:
-            # A band read a tile at a time at its key tile's column (`band.band_tile`), its origins the
+            # A band read a tile at a time at its key tile's column (`band.band_column`), its origins the
             # side after it (`template.Kind.BAND`).
             params = (Side(band_values, template.Kind.BAND),
                       Side(band_origins[:, None, :], template.Kind.QUERY))
@@ -2010,11 +2009,7 @@ def _sequence_sharded(query, key, shards: int, *, causal, sliding_window, mask, 
     ids = {name: x for name, x in {"segment_ids": segment_ids, "key_value_seq_starts": starts,
                                    **spanned}.items() if x is not None}
     check_rows(query.shape[0], {**ids, "key_value_seq_lengths": lengths})
-    # Packed keys' bits (`KeyBits`) travel whole beside the all-to-all's whole sequences alone: the gather
-    # stripes its ids by their queries' axis, which bits lay last, so there they are the mask they mean.
-    striped = isinstance(spanned.get("key_runs"), KeyBits) and not exchanges_heads(query, key, shards,
-                                                                                    masked=True)
-    if ids and not striped and visibility_refused(query, key, shards, ids) is None:
+    if ids and visibility_refused(query, key, shards, ids) is None:
         return causal, sliding_window, mask, lengths, False, ids
     if any(x is not None for x in spanned.values()):
         mask = visibility_mask(queries, keys, causal, sliding_window, mask, segment_ids, lengths, starts,

@@ -74,7 +74,7 @@ from ..kv_cache import CacheSpec, KVCache, put_opened
 from ..mixers import AttentionMixer, MixerBase, MixerContext
 from ..ngpt import NGPT
 from ..norms import NormSite
-from ..pass_rules import PassRule
+from ..pass_rules import PassRule, read_modules
 from ..precision import at_least_fp32, float32_dot_general, l2norm
 from ..progress import Progress
 from ..protocols import (
@@ -83,6 +83,7 @@ from ..protocols import (
     IndexedMixer,
     OutputTable,
     ProjectionGroup,
+    ReadsReference,
     RecomputeStatement,
     declared_groups,
 )
@@ -123,7 +124,6 @@ from .looping import (
     gathered_reads,
     gathered_span,
     loop_gathers,
-    read_modules,
     refined,
     residual_reads,
     run_loop,
@@ -890,10 +890,11 @@ class CausalTransformer(LinearProducts):
                                                jnp.float32)
                               for name, held in declared.items()}
         if residual_reads(self.loop) is not None:
-            # A read at each layer of the block (`ResidualReads`), drawn at zero (`looping.read_modules`).
+            # A read at each layer of the block (`ResidualReads`), drawn at zero (`pass_rules.read_modules`).
             computed = jnp.dtype(self.dtype or jnp.float32)
             read_modules(self, self.num_layers, self.emb_features, self.norm_eps,
                          at_least_fp32(computed) if self.residual_in_fp32 else computed)
+            self._refuse_unreferenced()
         if self.loop is not None and self.loop.exit_gate:
             # Drawn at zero, every pass's hazard a half, where a loaded decoder gains the gate
             # (`Pretrained.with_model`); Ouro's release stores its own.
@@ -939,7 +940,8 @@ class CausalTransformer(LinearProducts):
                 attention_norm=index > 0 or self.first_attention_norm,
                 dex=None if self.dex is None else self.dex.layer(index),
                 streams=layer_streams(self.hyper_connections, index, self.num_layers, self.loop is not None),
-                messaged=self._messaged(index))
+                messaged=self._messaged(index), pass_rows=self._pass_rows(index),
+                differential=self._differential(index))
             for index, layer_type in enumerate(types))
 
     @nn.nowrap
@@ -951,6 +953,45 @@ class CausalTransformer(LinearProducts):
         return first <= index < end
 
     @nn.nowrap
+    def _refuse_unreferenced(self) -> None:
+        """Refuse a loop whose later passes difference their attention
+        (`ResidualReads.differential_attention`) over a block of no softmax attention (`ReadsReference`),
+        where it would read nothing, or under attention dropout, which would drop a head's weights and its
+        reference's apart, so they part at a zero departure: a hybrid's block differences its softmax
+        layers and runs its linear ones as they are."""
+        block = [index for index in range(self.num_layers) if self._differential(index)]
+        if block and not any(isinstance(self.mixer_of(index), ReadsReference) for index in block):
+            raise ValueError("a loop's differential attention (ResidualReads.differential_attention) "
+                             "differences its block's softmax attention, and this block holds none")
+        if block and self.attention_dropout_rate:
+            raise ValueError("a loop's differential attention (ResidualReads.differential_attention) "
+                             "reads each head beside its reference, which attention dropout would drop "
+                             f"apart: run it at attention_dropout_rate=0, not {self.attention_dropout_rate}")
+
+    @nn.nowrap
+    def _differential(self, index: int) -> bool:
+        """Whether layer `index` is in a looped block whose later passes difference their attention against
+        the stream before their reads (`ResidualReads.differential_attention`)."""
+        loop = self.loop
+        reads = residual_reads(loop)
+        if loop is None or reads is None or not reads.differential_attention:
+            return False
+        first, end = loop.span(self.num_layers)
+        return first <= index < end
+
+    @nn.nowrap
+    def _pass_rows(self, index: int) -> int:
+        """The rows of layer `index`'s router's change by pass (`Loop.router_deltas`): the loop's router rows
+        where the layer is in its block, none else."""
+        if self.loop is None or not self.loop.router_deltas:
+            return 0
+        if self.mixture is None or self.mixture.parallel:
+            raise ValueError("a loop's routers change by pass (router_deltas) in its block's sparse "
+                             "feed-forward layers (moe.SparseMLP): this decoder holds none")
+        first, end = self.loop.span(self.num_layers)
+        return self.loop.router_rows if first <= index < end else 0
+
+    @nn.nowrap
     def _block(self, specs: tuple[LayerSpec, ...], mixer_spec, factories, wiring: BlockWiring,
                index: int, name: str) -> DecoderBlock:
         """The decoder layer at `index`, named `name`: its mixer and its
@@ -959,13 +1000,16 @@ class CausalTransformer(LinearProducts):
         gated_mlp, routed, parallel = factories
         ple = self.per_layer_input_dim
         spec = specs[index]
+        # A routed layer's router, hash-routed or not, keeps its rows of change (`Loop.router_deltas`).
+        passed = {"pass_rows": spec.pass_rows} if spec.pass_rows else {}
         return DecoderBlock(
             mixer=(spec.kind.mixer or mixer_spec).build(self.mixer_context(
                 spec.kind, spec.layer_type, spec.kv_shared, spec.dex, self._dex_start(index), spec.routed)),
             feedforward=(
-                functools.partial(routed, expert_bias=False, media_bias=False, hash_vocab=self.vocab_size)
+                functools.partial(routed, expert_bias=False, media_bias=False, hash_vocab=self.vocab_size,
+                                  **passed)
                 if spec.hash_routed and routed is not None else
-                routed
+                functools.partial(routed, **passed)
                 if spec.routed and routed is not None else
                 None
                 if spec.width == 0 else
@@ -1004,6 +1048,7 @@ class CausalTransformer(LinearProducts):
             mixer_conv=spec.kind.mixer_conv,
             feedforward_conv=spec.kind.feedforward_conv,
             cross_pass=self.loop.messages if spec.messaged and self.loop is not None else None,
+            differential=spec.differential,
             dropout_rate=self.dropout_rate,
             remat=self.remat,
             dtype=self.dtype,

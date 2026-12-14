@@ -330,8 +330,12 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
                           column_share(query, share[1]))
     stats_shape = outputs.output(jnp.float32, rows_count, rows, heads_of, positions)
     out_type = (sums, sums, stats_shape) if walk.accurate else (sums, stats_shape)
+    # Its logits' and dP's products, then dQ's share of the keys' columns in each of its cotangents' parts
+    # (`algebra.formed_parts`) and an accurate walk's keyed sums' (`gradient.dq_issued`) against the same.
+    against_keys = algebra.formed_part_count(key.dtype, accurate=walk.accurate) + (1 if walk.accurate else 0)
     launch = walk.kernel(
         entry, query, out_type=out_type, grid=grid, grid_names=grid_names, name=name, widths=share[1],
+        issued=width + value_width + share[1] * against_keys,
         tile_walk=TileWalk((queries, key.shape[1]), (block_q, block_k), consumers,
                            common=family.feeds_itself))
     query, key, value, dout = (head_layout(family, arr) for arr in (query, key, value, dout))

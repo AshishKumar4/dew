@@ -57,6 +57,44 @@ def test_a_tight_start_compiles_second_a_place_that_fits(tmp_path, monkeypatch):
     assert "kept" not in jump and jump["rung"]["remat"] in (*REMAT_POLICIES, None), jump
 
 
+def test_a_tight_start_tiles_its_head_fused_before_it_tiles_the_heads_gradient_apart(tmp_path, monkeypatch):
+    """A tight start whose device holds its step with its head tiled, fused or its gradient taken apart in the
+    backward, recomputing nothing: its jump takes the fused tile, where the widest clearance took the unfused
+    one, which frees a little more and walks the head's gradient a chunk at a time in the backward (an H100
+    MoE step's 180 chunks, about 98 ms a step, for 0.12 GB)."""
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
+    unfused = decoder(ROOMY, tiled=True)
+    unfused.objective.unfuse_head()
+    whole, fused, apart = (need_ahead(trainer, TEXT)
+                           for trainer in (decoder(ROOMY), decoder(ROOMY, tiled=True), unfused))
+    # Each tile holds the step where the whole head does not, the one apart in no more room.
+    assert apart <= fused < whole, (whole, fused, apart)
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
+    plan = planned(decoder((fused + whole) // 2), TEXT)
+    assert plan["head_fused"] and plan["head_tile"] is not None, (whole, fused, apart, plan["probes"])
+
+
+def test_a_tight_start_keeps_its_compute_copies_where_a_head_route_with_them_clears_its_miss(
+        tmp_path, monkeypatch):
+    """A bf16 decoder over fp32 parameters a little short with its whole head and its compute copies, where
+    its head tiled with them clears the miss: its jump keeps the copies, where its copy-free places, read
+    first in the ladder, took a tile without them (an H100 MoE step's 1.18 GB miss dropped its copies and
+    fused head both, about 18 ms a step for the copies)."""
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
+
+    def narrow(limit: int) -> Trainer:
+        model = Sourced(vocab_size=VOCAB, emb_features=128, num_layers=4, num_heads=2, mlp_features=512,
+                        max_seq_len=SEQ, dtype="bfloat16")
+        return Trainer(LMObjective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
+                       mesh=MeshSpec().build(gpus("sm90", limit=limit)), split=1)
+
+    whole = need_ahead(narrow(ROOMY), TEXT)
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
+    plan = planned(narrow(whole - 2**26), TEXT)
+    assert not plan["probes"][0]["fits"] and plan["probes"][0]["narrow"], plan["probes"]
+    assert plan["narrow"] and plan["head_tile"] is not None, plan["probes"]
+
+
 def test_a_jump_priced_to_fit_at_more_microbatches_asks_no_fewer_past_its_fit(tmp_path, monkeypatch):
     """A start whose schedule reads its jump's place as fitting first at two microbatches or more, which fits
     there, compiles no coarser split of that place past its fit: the jump's pricing read each short (a 4B

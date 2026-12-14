@@ -687,6 +687,26 @@ def read_as_fact[Variable: contextvars.ContextVar](variable: Variable) -> Variab
     return variable
 
 
+DEFAULTED: dict[contextvars.ContextVar, object] = {}
+"""The context variables of Dew's whose default is the meaning of their being unset, each beside that default
+(`elided_at_default`): one holding its default keys a trace exactly as one unset
+(`dew.nn.kernels.options.trace_context`), compared by equality."""
+
+
+def elided_at_default[Variable: contextvars.ContextVar](variable: Variable) -> Variable:
+    """`variable`, a context variable of Dew's whose declared default is the meaning of its being unset (every
+    reader reads it with no fallback, `get()`): registered with that default (`DEFAULTED`), so a trace under a
+    block setting it to its default (`compiling.read_offline`'s no compile for devices) keys exactly as one
+    under no block. Only such a variable may register: a reader's own fallback (`get(fallback)`) tells its
+    being set from unset. Refused for a variable declaring no default, which holds no meaning of unset."""
+    try:
+        DEFAULTED[variable] = contextvars.Context().run(variable.get)
+    except LookupError as missing:
+        raise ValueError(f"context variable {variable.name!r} declares no default: no value of it means "
+                         f"unset, so none keys as unset") from missing
+    return variable
+
+
 @contextlib.contextmanager
 def unrecorded() -> Iterator[None]:
     """A block whose traces record no launches or routes (`KERNEL_SEEN`, `KERNEL_ROUTES`): a nested trace
@@ -714,6 +734,21 @@ KERNEL_JUDGED = _context(None)
 """The CUDA build and the judge certification remakes its launches' kernels by in this thread
 (`dew.nn.kernels.templates.report.judging`), keyed on as `KERNEL_TUNES` is, so a program traced under one
 build's verdicts traces again under another's."""
+
+KERNEL_TRIAL = _context(None, priced=False)
+"""`trial` within a trace no program emits as traced (`trial`), else None."""
+
+
+@contextlib.contextmanager
+def trial() -> Iterator[None]:
+    """A block whose traces are trials no program emits as traced (`dew.nn.kernels.templates.report`'s
+    `certified`): a pass weighing a region's forms (`dew.algebra.fusion`'s `weighed`), a recognizer's probe
+    of a call, a route asking whether a launch keeps its tile; their launches certify nothing, a program
+    tracing them for itself certifying each. Keyed on as `KERNEL_TUNES` is (`KERNEL_TRIAL`), so a program
+    never takes a trial's trace and its launches uncertified; no price's or kernel's name's."""
+    with KERNEL_TRIAL("trial"):
+        yield
+
 
 KERNEL_CHOICES = _context(())
 """The `(choice, kernel)` pairs `dew.nn.kernels.generation.chosen` holds in

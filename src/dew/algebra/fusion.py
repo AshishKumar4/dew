@@ -49,6 +49,7 @@ import collections
 import contextlib
 import contextvars
 import dataclasses
+import itertools
 import math
 import weakref
 from collections.abc import Callable, Collection, Hashable, Iterator, Mapping, Sequence
@@ -114,11 +115,16 @@ class Region(NamedTuple):
     form: Form
     prologue: tuple[int, ...] = ()
     laid: _Laid | None = None
+    narrowed: _Narrowing | None = None
+    """Where its epilogue ends in a sum over runs of its columns (`_narrowed`): the plan of its narrowed
+    read (`wide.Narrowed`), its matrix's runs side by side; None for any other region."""
 
     @property
     def replayed(self) -> tuple[int, ...]:
-        """The places the fused region computes, in the body's order: its prologue's and its own."""
-        return tuple(sorted({*self.prologue, *self.places}))
+        """The places the fused region computes, in the body's order: its prologue's, a narrowed read's sides'
+        layouts (`_Narrowing.laid`) and its own."""
+        laid = () if self.narrowed is None else self.narrowed.laid
+        return tuple(sorted({*self.prologue, *laid, *self.places}))
 
 
 def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None = None) -> jcore.Jaxpr:
@@ -222,11 +228,14 @@ def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> 
         # replacements that can affect whether this trial changes the program.
         if opened.isdisjoint(product.replayed):
             continue
-        selection = _taken(index, product, base)
-        if selection is None or opened.isdisjoint(selection[0].replayed):
-            continue
-        if _writes(region := _written_product(index, *selection), _held_trace(region, base)):
-            written.append(frozenset(selection[0].replayed))
+        # A question, on a trial program the final regions are formed apart from: its launches certify
+        # nothing (`_cache.trial`), the final splice tracing its own (`_spliced`).
+        with _cache.trial():
+            selection = _taken(index, product, base)
+            if selection is None or opened.isdisjoint(selection[0].replayed):
+                continue
+            if _writes(region := _written_product(index, *selection), _held_trace(region, base)):
+                written.append(frozenset(selection[0].replayed))
     kept = {place: meanings[place] for place, laid in owned.items()
             if _joined(trial, laid, written, launch=place in launches)}
     if len(kept) == len(meanings):
@@ -485,17 +494,23 @@ def _canonical(jaxpr: jcore.Jaxpr, made: Mapping[int, range], launches: Collecti
 
 class _Program:
     """An opened program's equations, rewritten in place by `_canonical`: each equation's owner (the place of
-    the opened call that made it, None for the program's own), and each value's readers, read afresh."""
+    the opened call that made it, None for the program's own), and each value's readers, read afresh. Each
+    equation is held by its order key (`order`): a given equation's its place, one written before or after
+    another its neighbour's key extended, so no rewrite shifts or scans the program (row 16828: a training
+    step's thousands of equations); the program is laid out in order once (`_ordered`)."""
 
     def __init__(self, jaxpr: jcore.Jaxpr, made: Mapping[int, range]):
         self.jaxpr = jaxpr
-        self.eqns = list(jaxpr.eqns)
-        self.owner: dict[int, int] = {id(self.eqns[at]): place for place, laid in made.items() for at in laid}
+        self.eqns: dict[int, jcore.JaxprEqn] = {id(equation): equation for equation in jaxpr.eqns}
+        self.order: dict[int, tuple] = {id(equation): (place, 0) for place, equation in enumerate(jaxpr.eqns)}
+        self.written_since = itertools.count(1)
+        self.owner: dict[int, int] = {id(jaxpr.eqns[at]): owner for owner, laid in made.items()
+                                      for at in laid}
         self.returned = {var for var in jaxpr.outvars if _variable(var)}
         # Each value's maker and readers, kept as equations move: a launch's moves read them, not the program.
         self.makers: dict[jcore.Var, jcore.JaxprEqn] = {}
         self.reading: dict[jcore.Var, list[jcore.JaxprEqn]] = collections.defaultdict(list)
-        for equation in self.eqns:
+        for equation in jaxpr.eqns:
             self._listed(equation)
         # Every equation rewritten away stays alive while its owner is read by identity.
         self.gone: list[jcore.JaxprEqn] = []
@@ -518,7 +533,7 @@ class _Program:
         """The equations the launches at `launches` made (of `primitive` where given), as the program
         holds them now."""
         held = frozenset(launches)
-        return [equation for equation in self.eqns if self.owner.get(id(equation)) in held
+        return [equation for equation in self._ordered() if self.owner.get(id(equation)) in held
                 and (primitive is None or equation.primitive is primitive)]
 
     def lone_reader(self, var) -> jcore.JaxprEqn | None:
@@ -528,21 +543,34 @@ class _Program:
         found = self.reading.get(var, ())
         return found[0] if len(found) == 1 else None
 
-    def at(self, equation: jcore.JaxprEqn) -> int:
-        return next(place for place, each in enumerate(self.eqns) if each is equation)
+    def _ordered(self) -> list[jcore.JaxprEqn]:
+        return sorted(self.eqns.values(), key=lambda equation: self.order[id(equation)])
 
-    def made_before(self, atom, place: int) -> bool:
+    def at(self, equation: jcore.JaxprEqn) -> tuple:
+        """`equation`'s order key."""
+        return self.order[id(equation)]
+
+    def before(self, equation: jcore.JaxprEqn) -> tuple:
+        """The key of a place right before `equation`, after any written there before it."""
+        return (*self.order[id(equation)][:-1], -1, next(self.written_since), 0)
+
+    def after(self, equation: jcore.JaxprEqn) -> tuple:
+        """The key of the place right after `equation`."""
+        return (*self.order[id(equation)][:-1], 1, -next(self.written_since), 0)
+
+    def made_before(self, atom, place: tuple) -> bool:
         """Whether `atom` is a literal, one of the program's binders or made by an equation before `place`."""
         maker = self.makers.get(atom) if _variable(atom) else None
         return maker is None or self.at(maker) < place
 
-    def put(self, place: int, equation: jcore.JaxprEqn, owner: int | None) -> None:
-        """`equation` written at `place`, owned by `owner` (None: the program's own)."""
+    def put(self, place: tuple, equation: jcore.JaxprEqn, owner: int | None) -> None:
+        """`equation` written at the order key `place`, owned by `owner` (None: the program's own)."""
         if owner is None:
             self.owner.pop(id(equation), None)
         else:
             self.owner[id(equation)] = owner
-        self.eqns.insert(place, equation)
+        self.eqns[id(equation)] = equation
+        self.order[id(equation)] = place
         self._listed(equation)
 
     def replace(self, old: jcore.JaxprEqn, new: jcore.JaxprEqn) -> None:
@@ -552,7 +580,8 @@ class _Program:
         self.put(place, new, self.owner.get(id(old)))
 
     def remove(self, old: jcore.JaxprEqn) -> None:
-        self.gone.append(self.eqns.pop(self.at(old)))
+        del self.eqns[id(old)], self.order[id(old)]
+        self.gone.append(old)
         self._listed(old, listed=False)
 
     def through(self, barrier: jcore.JaxprEqn) -> None:
@@ -574,7 +603,7 @@ class _Program:
             tied = barrier.replace(invars=[*barrier.invars[:index], rows, *barrier.invars[index + 1:]],
                                    outvars=[*barrier.outvars[:index], held, *barrier.outvars[index + 1:]])
             self.replace(barrier, tied)
-            self.put(self.at(tied) + 1, flattening.replace(invars=[held], outvars=[released]), None)
+            self.put(self.after(tied), flattening.replace(invars=[held], outvars=[released]), None)
             barrier = tied
         for index in range(len(barrier.outvars)):
             while (reader := self.lone_reader(barrier.outvars[index])) is not None:
@@ -594,7 +623,7 @@ class _Program:
                                        outvars=[*barrier.outvars[:index], made, *barrier.outvars[index + 1:]])
                 self.remove(reader)
                 self.replace(barrier, tied)
-                self.put(self.at(tied), moved, self.owner.get(id(reader)))
+                self.put(self.before(tied), moved, self.owner.get(id(reader)))
                 barrier = tied
 
     def untransposed(self, product: jcore.JaxprEqn) -> jcore.JaxprEqn:
@@ -676,12 +705,13 @@ class _Program:
     def written(self) -> tuple[jcore.Jaxpr, dict[int, frozenset[int]]]:
         """The program as rewritten (the given one where nothing changed) and each owner's places in it."""
         owned: dict[int, set[int]] = collections.defaultdict(set)
-        for place, equation in enumerate(self.eqns):
+        ordered = self._ordered()
+        for place, equation in enumerate(ordered):
             if (owner := self.owner.get(id(equation))) is not None:
                 owned[owner].add(place)
-        same = len(self.eqns) == len(self.jaxpr.eqns) and all(
-            mine is given for mine, given in zip(self.eqns, self.jaxpr.eqns, strict=True))
-        program = self.jaxpr if same else with_equations(self.jaxpr, self.eqns)
+        same = len(ordered) == len(self.jaxpr.eqns) and all(
+            mine is given for mine, given in zip(ordered, self.jaxpr.eqns, strict=True))
+        program = self.jaxpr if same else with_equations(self.jaxpr, ordered)
         return program, {owner: frozenset(places) for owner, places in owned.items()}
 
 
@@ -762,6 +792,8 @@ def _fewer(index: Index, region: Region, decision: RegionDecision) -> list[Regio
     XLA's with it may not be without it). Each where the region has the stage it drops."""
     jaxpr = index.jaxpr
     product = region.product
+    if region.narrowed is not None:
+        return [region.narrowed.plain]
     fewer = []
     if region.prologue and decision.launchable:
         places = tuple(place for place in region.places if place not in region.prologue)
@@ -796,6 +828,8 @@ def _fusing(jaxpr: jcore.Jaxpr, region: Region, fused_gemm, selected=None) -> Ca
     """A product region's call: `_replayed` directly where it needs no fuser pass (`_is_direct`), its bare
     product running the launch `selected` where given (`_written_product`), else `fused_gemm.fused` over the
     region as the program wrote it (`_replayed`)."""
+    if region.narrowed is not None:
+        return _narrowed_call(jaxpr, region)
     replay = _replayed(jaxpr, region, fused_gemm, selected)
     return _laid(region, replay if _is_direct(region) else (
         lambda *inputs: fused_gemm.fused(replay, *inputs)))
@@ -1317,8 +1351,9 @@ def decided(index: Index, region: Region, *, _base: tuple[Hashable, Hashable] | 
     def weighed() -> RegionDecision:
         from dew.algebra import fusion_prices
 
-        # Its probes' routes are no program's: a report collects the calls a program runs.
-        with generation.routes(alone=True):
+        # Its probes' routes and launches are no program's: a report collects the calls a program runs, and
+        # a program tracing a call for itself certifies its launches (`_cache.trial`).
+        with generation.routes(alone=True), _cache.trial():
             return fusion_prices.priced(index, region, identity, context, lambda: _takes(index, region))
 
     return _cache.holding(_held, (identity, prologue, context), weighed, DECISIONS_HELD)
@@ -1380,6 +1415,17 @@ def _regions(index: Index) -> list[Region]:
                 plan = _laid_plan(jaxpr, region, rows)
                 # A value its stages read both laid flat and as written: the product alone.
                 region = alone if plan is None else region._replace(laid=plan)
+            # A sum over runs of its columns after its stages (a gated read of streams): its narrowed read,
+            # which writes no value of its product's width (`_narrowed`), weighed first, the region as found
+            # among its fewer (`_fewer`). Its launch reads its rows as written: a prologue (a gate's
+            # activation) stays XLA's before it.
+            bare = (_epilogued_region(index, start, form, rows, (), shape, claimed, stop) if prologue
+                    else region)
+            narrowed = None if bare is None else _narrowed(index, bare, claimed, plain=region)
+            if narrowed is not None:
+                found.append(narrowed)
+                claimed.update(narrowed.places)
+                continue
             found.append(region)
             claimed.update(region.places)
     return found
@@ -1474,6 +1520,345 @@ def _alone(index: Index, prologue: Sequence[int], computed: set[int]) -> tuple[i
                 held.add(source)
                 kept.append(source)
     return tuple(place for place in prologue if place not in held)
+
+
+class _Narrowing(NamedTuple):
+    """A product region whose epilogue ends in a sum over runs of its columns (`_narrowed`): its stages split
+    the product's `ways * width` columns into `ways` streams of `width` (`split`, a reshape), read each
+    stream beside values of that split shape from outside (`sides`) and sum the streams (`total`), as a
+    gated read of a hyper-connection's streams does: written as one launch over its matrix's streams side
+    by side a run at a time, its epilogue the narrowed read (`wide.Narrowed`), no value of the product's
+    width written but its rounding where read past it."""
+
+    ways: int
+    width: int
+    rounding: jcore.Var
+    """The product as its epilogue reads it: its rounding (a narrowing convert right after it), or the
+    product itself where it is its own 16-bit value."""
+    chain: tuple[int, ...]
+    """The places of its stages between the rounding and the split that the split reads through, each
+    entrywise of the rounding alone: the epilogue's."""
+    split: int
+    tail: tuple[int, ...]
+    """The places of its stages from the split on: each stream's, the sum, and the sum's own."""
+    total: int
+    sides: tuple[jcore.Var, ...]
+    laid: tuple[int, ...]
+    """The places of the layouts (`CAPTURED`) that make its sides of other values (the streams' normed rows
+    reshaped to the split shape): bound again in the region before its launch (`Region.replayed`), each kept
+    in the program for its other readers."""
+    plain: Region
+    """The region without the sum (`_epilogued_region`'s), its fewer (`_fewer`)."""
+
+
+def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region) -> Region | None:
+    """`region` (`_epilogued_region`'s, ended at a reshape) with the stages after it where they split its
+    product's columns into whole runs of streams and sum the streams (`_Narrowing`): a dense product of one
+    dtype (`FORWARD`), its value read only through its rounding; between the rounding and the split, stages
+    entrywise of it alone; from the split, stages entrywise over the split shape whose operands from
+    outside are of that shape (`_Narrowing.sides`), then a sum over the streams' axis, then stages
+    entrywise over the sum's shape; read past it only its last value, and its rounding or a stage of the
+    chain, whose values the call forms again from the rounding it returns; `plain` the region weighed where
+    it is not taken (`_fewer`). None where any of that fails."""
+    from dew.nn.kernels.templates.gemm import wide
+
+    if region.form != FORWARD:
+        return None
+    jaxpr, inside = index.jaxpr, set(region.places)
+    made = {var for place in region.places for var in jaxpr.eqns[place].outvars}
+    # The first equation past the region reading its values: the split, where it is one.
+    at = min((reader for var in made for reader in index.readers.get(var, ()) if reader not in inside),
+             default=None)
+    if at is None or at in claimed:
+        return None
+    split = jaxpr.eqns[at]
+    source = split.invars[0]
+    if (split.primitive is not jax.lax.reshape_p or split.params.get("dimensions") is not None
+            or not isinstance(source, jcore.Var) or source not in made):
+        return None
+    before, shape = shape_of(source), shape_of(split.outvars[0])
+    if len(shape) != len(before) + 1 or shape[:-2] != before[:-1] or shape[-2] * shape[-1] != before[-1]:
+        return None
+    ways, width = shape[-2], shape[-1]
+    # The streams a wide matrix interleaves, whole runs of its columns each (`wide.run_columns`).
+    if ways not in (2, 4, 8) or width % wide.run_columns(ways):
+        return None
+    # The product as its epilogue reads it: a narrowing convert right after it, else its own 16-bit value.
+    product = jaxpr.eqns[region.product]
+    (value,) = product.outvars
+    chain = [place for place in region.places if place != region.product]
+    first = jaxpr.eqns[chain[0]] if chain else None
+    wide_dtype = forms.aval(value).dtype
+    narrow = None if first is None else forms.aval(first.outvars[0]).dtype
+    if (first is not None and narrow is not None and first.primitive is jax.lax.convert_element_type_p
+            and first.invars[0] is value and jnp.issubdtype(narrow, jnp.floating)
+            and narrow.itemsize < wide_dtype.itemsize):
+        rounding, rounds, chain = first.outvars[0], chain[:1], chain[1:]
+    elif wide_dtype.itemsize == 2:
+        rounding, rounds = value, []
+    else:
+        return None
+    # The stages the split reads through, the epilogue's; any other (a reverse's residual of the chain's
+    # values, a logistic's derivative) stays the program's, past the launch, reading what it returns.
+    made_at = {var: place for place in chain for var in jaxpr.eqns[place].outvars}
+    through, frontier = set(), [source]
+    while frontier:
+        place = made_at.get(frontier.pop())
+        if place is not None and place not in through:
+            through.add(place)
+            frontier += [var for var in jaxpr.eqns[place].invars if isinstance(var, jcore.Var)]
+    chain = [place for place in chain if place in through]
+    known = {rounding}
+    for place in chain:
+        equation = jaxpr.eqns[place]
+        if not all(not isinstance(var, jcore.Var) or var in known for var in equation.invars):
+            return None
+        known.update(equation.outvars)
+    if source not in known or (streamed := _narrowed_tail(index, at, shape, made, claimed)) is None:
+        return None
+    tail, sides, total = streamed
+    # A side the program lays out to the split shape from another value (the streams' normed rows, which a
+    # reverse reads too): laid again in the region from that value, the program's layout kept for its other
+    # readers, so the region is written where its rounding is first read whatever comes between.
+    places = sorted({region.product, *rounds, *chain, *tail})
+    # Only a layout of a value made outside the region: one of the region's own (a read gated by its own
+    # rounding) is read after the launch makes it, an input the region cannot take.
+    inside = {var for place in places for var in jaxpr.eqns[place].outvars}
+    laid = [index.producer[var] for var in sides
+            if var in index.producer and jaxpr.eqns[index.producer[var]].primitive in CAPTURED
+            and not any(atom in inside for atom in jaxpr.eqns[index.producer[var]].invars
+                        if isinstance(atom, jcore.Var))]
+    covered = set(places)
+
+    def read_past(var) -> bool:
+        return var in index.escaping or any(reader not in covered for reader in index.readers.get(var, ()))
+
+    final = jaxpr.eqns[tail[-1]].outvars
+    # The split's view of the chain's value, which a reverse reads too (the streams' product's cotangent), is
+    # formed again past the launch, as the chain's values are.
+    known.update(split.outvars)
+    if any(read_past(var) and var not in final and var not in split.outvars
+           for place in tail for var in jaxpr.eqns[place].outvars):
+        return None
+    # Read past the launch only what it forms again from its rounding (an unrounded product read past it is
+    # no region's).
+    kept = [var for place in (region.product, *rounds, *chain, at) for var in jaxpr.eqns[place].outvars
+            if read_past(var)]
+    if any(var not in known for var in kept) or not any(map(read_past, final)):
+        return None
+    outputs = (*kept, *final)
+    inputs = region_inputs(jaxpr, sorted({*places, *laid}))
+    readers = [reader for var in outputs for reader in index.readers.get(var, ()) if reader not in covered]
+    written = min([*readers, places[-1] + 1])
+    if any((made_at := index.producer.get(var)) is not None and made_at >= written for var in inputs):
+        return None
+    plan = _Narrowing(ways, width, rounding, tuple(chain), at, tuple(tail), total, tuple(sides), tuple(laid),
+                      plain)
+    return Region(tuple(places), inputs, outputs, written, region.product, region.form, narrowed=plan)
+
+
+def _narrowed_tail(index: Index, at: int, shape: tuple[int, ...], made: set[jcore.Var], claimed: set[int]
+                   ) -> tuple[list[int], list[jcore.Var], int] | None:
+    """The stages from the split at `at` (`_narrowed`): entrywise ones over its `shape` whose operands from
+    outside are of that shape and made outside the region (`made`), its sides; a sum over the streams' axis;
+    then entrywise ones over the sum's shape; the places (the split's first), the sides and the sum's place,
+    None where no sum follows."""
+    jaxpr = index.jaxpr
+    tail, sides, total, summed = [at], [], None, ()
+    reached = set(jaxpr.eqns[at].outvars)
+    for place in range(at + 1, len(jaxpr.eqns)):
+        equation = jaxpr.eqns[place]
+        if not any(isinstance(var, jcore.Var) and var in reached for var in equation.invars):
+            continue
+        outside = [var for var in equation.invars if isinstance(var, jcore.Var) and var not in reached]
+        if place in claimed or any(_bits(var) for var in (*equation.invars, *equation.outvars)):
+            break
+        if total is None and _elementwise(equation, shape) and all(
+                shape_of(var) == shape and var not in made for var in outside):
+            sides += [var for var in outside if var not in sides]
+        elif (total is None and equation.primitive is jax.lax.reduce_sum_p and not outside
+              and tuple(equation.params["axes"]) == (len(shape) - 2,)):
+            total, summed = place, shape_of(equation.outvars[0])
+        elif total is not None and not outside and _elementwise(equation, summed):
+            pass
+        else:
+            break
+        tail.append(place)
+        reached.update(equation.outvars)
+    return None if total is None else (tail, sides, total)
+
+
+def _stages_bound(equations: Sequence[jcore.JaxprEqn], values: dict, tile: tuple[int, ...] | None = None
+                  ) -> dict:
+    """`values` with each of `equations` bound in order over the values it reads (`bound`), a literal by its
+    own value: a narrowed read's stages, over a tile or a whole value alike. Over a launch's tiles of shape
+    `tile`, each states nothing of the whole value's shape: a call an epilogue opens (`_called_body`: Dew's
+    logistic) runs its body's equations so, a scalar's spread (`_spread_scalar`) lays it over the tile, and
+    no equation states a placement, which a tile has none of."""
+    for equation in equations:
+        operands = [atom.val if isinstance(atom, jcore.Literal) else values[atom] for atom in equation.invars]
+        if tile is None:
+            made = bound(equation, operands)
+        elif (body := _called_body(equation)) is not None:
+            inner = _stages_bound(body.eqns, dict(zip(body.invars, operands, strict=True)), tile)
+            made = [atom.val if isinstance(atom, jcore.Literal) else inner[atom] for atom in body.outvars]
+        elif _spread_scalar(equation):
+            made = [jnp.broadcast_to(operands[0], tile)]
+        else:
+            made = bound(equation, operands, {name: None if name == "sharding" else value
+                                              for name, value in equation.params.items()})
+        values.update(zip(equation.outvars, made, strict=True))
+    return values
+
+
+def _spread_scalar(equation: jcore.JaxprEqn) -> bool:
+    """Whether `equation` lays a scalar over an array's shape (`broadcast_in_dim` of a rank-0 value: a
+    learning rate over a leaf, a literal over a tile), which a map over tiles lays over each tile."""
+    return (equation.primitive is jax.lax.broadcast_in_dim_p and len(equation.invars) == 1
+            and not shape_of(equation.invars[0]))
+
+
+def _narrowed_epilogue(jaxpr: jcore.Jaxpr, region: Region, sides: Sequence, *, saved: bool, returned: bool):
+    """The narrowed read of `region` (`_Narrowing`) as its launch's epilogue (`wide.Narrowed`) over `sides`
+    (arrays or their types, each `[rows, ways, width]`, a `runs` side): each stream's stages over its part of
+    the rounding and its tile of each side, summed over the streams as the program's sum is, then the sum's
+    stages; the rounding `saved` for a reverse pass, `returned` where the program reads it past the
+    launch."""
+    from dew.nn.kernels.templates.axes import RUNS
+    from dew.nn.kernels.templates.gemm import wide
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    plan = region.narrowed
+    assert plan is not None
+    chain = [jaxpr.eqns[place] for place in plan.chain]
+    split = jaxpr.eqns[plan.split]
+    streams = [jaxpr.eqns[place] for place in plan.tail if plan.split < place < plan.total]
+    total = jaxpr.eqns[plan.total]
+    after = [jaxpr.eqns[place] for place in plan.tail if place > plan.total]
+    (final,) = jaxpr.eqns[plan.tail[-1]].outvars
+    ways, count = plan.ways, len(plan.sides)
+
+    def combine(*tiles):
+        parts, rows = tiles[:ways], tiles[ways:]
+
+        def read(way):
+            values = _stages_bound(chain, {plan.rounding: parts[way]}, parts[way].shape)
+            values[split.outvars[0]] = values[split.invars[0]]
+            # A runs side's tile of this stream, laid as the stream's part is (its run axis of one dropped).
+            values.update(zip(plan.sides, (rows[side * ways + way].reshape(parts[way].shape)
+                                           for side in range(count)), strict=True))
+            return _stages_bound(streams, values, parts[way].shape)[total.invars[0]]
+
+        # The streams summed in their order, as the program's sum adds them.
+        summed = read(0)
+        for way in range(1, ways):
+            summed = summed + read(way)
+        return _stages_bound(after, {total.outvars[0]: summed}, summed.shape)[final]
+
+    epilogue = wide.Narrowed(combine, ways, forms.aval(final).dtype, rounded=forms.aval(plan.rounding).dtype,
+                             saved=saved, returned=returned)
+    return Hook(epilogue, tuple(Side(side, ("rows", RUNS, "columns")) for side in sides))
+
+
+def _narrowed_call(jaxpr: jcore.Jaxpr, region: Region) -> Callable:
+    """`region`'s call where it ends in a narrowed read (`_Narrowing`): its product one launch over its
+    matrix's streams side by side a run at a time (`wide.interleaved`), its epilogue the read
+    (`_narrowed_epilogue`), its rows flattened; the rounding it returns where the program reads it past the
+    launch laid back in the matrix's own column order, and each stage to the split read past it formed again
+    from that rounding, as the program forms it (the chain's and the split's)."""
+    from dew.nn.kernels import gemm
+    from dew.nn.kernels.templates.gemm import wide
+
+    plan = region.narrowed
+    assert plan is not None
+    product = jaxpr.eqns[region.product]
+    (final,) = jaxpr.eqns[plan.tail[-1]].outvars
+    kept = [var for var in region.outputs if var is not final]
+    formed = [jaxpr.eqns[place] for place in (*plan.chain, plan.split)]
+    ways, width, run = plan.ways, plan.width, wide.run_columns(plan.ways)
+    rounded, out = forms.aval(plan.rounding).dtype, forms.aval(final).dtype
+
+    def call(*inputs):
+        values = dict(zip(region.inputs, inputs, strict=True))
+        lhs, matrix = (values[var] for var in product.invars[:2] if isinstance(var, jcore.Var))
+        rows = lhs.shape[:-1]
+        streams = wide.interleaved(*(matrix[:, way * width:(way + 1) * width] for way in range(ways)))
+        _stages_bound([jaxpr.eqns[place] for place in plan.laid], values)
+        sides = [values[var].reshape(-1, ways, width) for var in plan.sides]
+        hook = _narrowed_epilogue(jaxpr, region, sides, saved=True, returned=bool(kept))
+        assumed = generation.assumption()
+        made = gemm.gemm(lhs.reshape(-1, lhs.shape[-1]), streams, None, epilogue=hook,
+                         out_dtype=out, out_dtypes=(rounded, out), precision=product.params["precision"],
+                         interpret_on_cpu=assumed is not None and assumed.interpreted)
+        values[final] = made[-1].reshape(*rows, width)
+        if kept:
+            # The matrix's own column order: each stream's runs back in place.
+            rounding = made[0].reshape(-1, width // run, ways, run).transpose(0, 2, 1, 3)
+            values[plan.rounding] = rounding.reshape(*rows, ways * width)
+            _stages_bound(formed, values)
+        return tuple(values[var] for var in region.outputs)
+
+    return call
+
+
+def _narrowed_takes(index: Index, region: Region) -> RegionDecision:
+    """Whether `region`'s narrowed read (`_narrowed_call`) is taken (`_takes`): its launch the template's
+    (its selector's choice, nothing refused), and its price below the region apart (`fused_gemm.priced`): its
+    launch at the tile it derives through the read (`fused_gemm.launch_seconds`, the epilogue's work and its
+    sides' reads its own) against the product's plain launch and XLA's fusion of the stages after it, each
+    reading and writing what it does."""
+    from dew.nn.kernels import fused_gemm, gemm
+    from dew.nn.kernels.selection import KernelRefused
+
+    shapes = _shapes(region.inputs)
+    try:
+        with (weighed_widths(region), forms.meshed((*region.inputs, *region.outputs)),
+              generation.routes(alone=True) as found, gemm.unbuilt()):
+            jax.eval_shape(_narrowed_call(index.jaxpr, region), *shapes)
+    except KernelRefused as refusal:
+        refused = fused_gemm.Analysis(None, None, None, refused=str(refusal))
+        return RegionDecision(taken=False, launchable=False, launched=True, analysis=refused)
+    launch = next((route for route in reversed(found) if route.choice == "grouped_matmul"), None)
+    template = launch is not None and launch.refusal is None and launch.kernel != "xla"
+    fused, apart, cheaper = _narrowed_priced(index, region)
+    return RegionDecision(taken=template and cheaper, launchable=False, launched=True,
+                          analysis=fused_gemm.Analysis(None, None, launch, fused, apart, cheaper))
+
+
+def _narrowed_priced(index: Index, region: Region) -> tuple[float | None, float | None, bool]:
+    """`region`'s narrowed read priced both ways (`fused_gemm.priced`): fused, its launch's walk through the
+    read at the tile it derives (`fused_gemm.launch_seconds`); apart, the product's plain launch, then the
+    stages after it as XLA fuses them, writing the product's rounding and reading it back."""
+    from dew.nn.kernels import fused_gemm
+
+    jaxpr, plan = index.jaxpr, region.narrowed
+    assert plan is not None
+    target = generation.gpu_target()
+    product = jaxpr.eqns[region.product]
+    lhs, (value,) = product.invars[0], product.outvars
+    (rows, depth), width = (math.prod(shape_of(lhs)[:-1]), shape_of(lhs)[-1]), plan.ways * plan.width
+    dtype, precision = jnp.dtype(forms.aval(lhs).dtype), product.params["precision"]
+    (final,) = jaxpr.eqns[plan.tail[-1]].outvars
+    rounded, out = forms.aval(plan.rounding).dtype, forms.aval(final).dtype
+    kept = [var for var in region.outputs if var is not final]
+    sides = [jax.ShapeDtypeStruct((rows, plan.ways, plan.width), forms.aval(var).dtype)
+             for var in plan.sides]
+    # The launch a forward runs: its rounding stored only where the program reads it past the launch (a
+    # reverse's residual alone is no forward's store, `wide.Narrowed.unsaved`).
+    hook = _narrowed_epilogue(jaxpr, region, sides, saved=bool(kept), returned=bool(kept))
+    walks = (fused_gemm.launch_seconds(rows, depth, width, dtype, precision, paired=False, epilogue=hook,
+                                       out_dtypes=(rounded, out) if kept else (out,), target=target),
+             fused_gemm.launch_seconds(rows, depth, width, dtype, precision, paired=False, epilogue=None,
+                                       out_dtypes=(forms.aval(value).dtype,), target=target))
+    stages = [place for place in region.places if place != region.product]
+    consumers = window(jaxpr, (value, *plan.sides), stages, region.outputs)
+    nbytes = sum(math.prod(shape_of(var)) * forms.aval(var).dtype.itemsize for var in region.outputs)
+    side_bytes = sum(math.prod(side.shape) * side.dtype.itemsize for side in sides)
+    return fused_gemm.priced(fused_gemm.Region(
+        rows=rows, depth=depth, width=width, operands=dtype, result=forms.aval(value).dtype,
+        precision=precision,
+        operand_bytes=float((rows + width) * depth * dtype.itemsize), consumers=consumers,
+        captured_bytes=float(side_bytes), output_bytes=float(nbytes), launches=walks), target)
 
 
 def window(jaxpr: jcore.Jaxpr, inputs: Sequence, places: Sequence[int], outputs: Sequence) -> jcore.Jaxpr:
@@ -1732,16 +2117,18 @@ def choice_context(base: tuple[Hashable, Hashable] | None = None) -> tuple[Hasha
     """The context a kernel of Dew's is chosen in, which every held kernel decision of the algebra's keys
     (`_cache.holding`: a region's fusion, its written program, a recognition, an attention call's kernel):
     the derivation's (`setting.context`: the mesh, the target priced for, the numerics and precision) beside
-    the thread's trace context (`options.trace_context`), reusing a precomputed `base` where given. Individual
-    launch refusals are recorded and validated per entry by `_cache.holding` through `report.refusals_of`
-    (`_facts.traced_fact`), so a refusal on one launch invalidates only entries that read that launch's
-    refusals."""
+    the thread's trace context less the contexts a trace reads only as facts (`options.trace_context`'s
+    `facts_apart`: the device a launch is certified on), reusing a precomputed `base` where given. Those facts
+    and the individual launch refusals are recorded and validated per entry by `_cache.holding`
+    (`_facts.traced_fact`, `report.refusals_of`), so a refusal on one launch invalidates only entries that
+    read that launch's refusals, and a region traced inside a certifying block is the one traced outside it
+    where its facts answer alike (keyed on the device, a step's 41 written regions traced 119 times)."""
     if base is not None:
         return base
     from dew.algebra import setting
     from dew.nn.kernels.options import trace_context
 
-    return setting.context(), trace_context()
+    return setting.context(), trace_context(facts_apart=True)
 
 
 def _takes(index: Index, region: Region) -> RegionDecision:
@@ -1759,6 +2146,8 @@ def _takes(index: Index, region: Region) -> RegionDecision:
     most `BEHIND` behind XLA's dot (`r <= BEHIND`), its launch named the template's where it is written
     (`_fusing`): the whole step's A/B then confirms it. Further behind, it stays XLA's, a candidate for that
     A/B, its fusions counted."""
+    if region.narrowed is not None:
+        return _narrowed_takes(index, region)
     found = analyzed(index, region)
 
     def kernel(route) -> bool:
@@ -1847,7 +2236,7 @@ def _xla_whatever_its_prologue(launch) -> bool:
 
 class Recorded(NamedTuple):
     """What a trace of Dew's reported as it ran (`recorded`): the routes it took and the launches it made
-    (each its op and keyed arguments, and the config it took, `tuning.Seen.held`). A program written from
+    (each its op and keyed arguments, and the config it took, `tuning.Observed`). A program written from
     that trace again, never traced again, reports them again (`replay`), so a report around the program
     that writes it holds them as one around the trace did; the facts the trace read go with its held value
     (`_cache.holding`, their one owner)."""
@@ -1872,7 +2261,7 @@ def recorded[Made](make: Callable[[], Made]) -> tuple[Made, Recorded]:
 
     with generation.routes(alone=True) as routes, launched() as seen:
         made = make()
-    return made, Recorded(tuple(routes), seen.held())
+    return made, Recorded(tuple(routes), seen)
 
 
 class _Trace(NamedTuple):
@@ -1918,7 +2307,9 @@ def _held_trace(region: Written, _base: tuple[Hashable, Hashable] | None) -> _Tr
         (equation,) = traced.jaxpr.eqns
         return _Trace(equation, tuple(traced.jaxpr.invars), record)
 
-    return _cache.holding(_traces, (region.key, choice_context(_base)), traced_once, DECISIONS_HELD)
+    # A trial's trace held apart (`_cache.trial`): its launches certified nothing, which a program's must.
+    key = (region.key, choice_context(_base), _cache.KERNEL_TRIAL.value)
+    return _cache.holding(_traces, key, traced_once, DECISIONS_HELD)
 
 
 def _writes(region: Written, trace: _Trace) -> bool:

@@ -23,6 +23,7 @@ from dew.nn.kernels.templates.cost import Chain, Stated, Work
 from dew.nn.nested import nested
 
 _ROW = jax.ShapeDtypeStruct((128,), jnp.float32)
+_SWIZZLED = (plgpu.TilingTransform((8, 64)), plgpu.SwizzleTransform(128))
 
 
 def _operations(work: Work) -> float:
@@ -345,6 +346,63 @@ def test_an_mma_sync_product_issues_its_warps_instructions():
         return role.fixed.control
 
     assert issued(2) - issued(1) == 64 * 64 * 64 / (16 * 8 * 16) * 32
+
+
+def _chained_products(a, b):
+    """Two mma.sync products, the second reading the first's accumulator, its result stored: two waits."""
+    acc = plgpu.mma(jnp.zeros((64, 64), jnp.float32), a[...], b[...])
+    a[...] = plgpu.mma(acc, a[...], b[...]).astype(a.dtype)
+
+
+def _apart_products(a, b):
+    """Two mma.sync products of their own operands, read together: the later one's wait, the earlier
+    complete by then."""
+    first, second = (plgpu.mma(jnp.zeros((64, 64), jnp.float32), a[...], b[...]) for _ in range(2))
+    a[...] = (first + second).astype(a.dtype)
+
+
+def _restaged(a, b):
+    """Warpgroup products whose accumulator is restaged through shared memory as the next one's right
+    operand, fenced for it (`commit_smem`), the measured step: three products waited, two fences waited by
+    the products reading what they fenced, each of the 64 x 64 bf16 tile stored."""
+    def scope(acc):
+        for restaged in (True, True, False):
+            plgpu.wgmma(acc, a, b)
+            plgpu.wgmma_wait(0)
+            if restaged:
+                b[...] = acc[...].astype(b.dtype)
+                plgpu.commit_smem()
+
+    pl.run_scoped(scope, plgpu.ACC((64, 64), jnp.float32))
+
+
+def _epilogue(a, b):
+    """A product's result stored and fenced for a copy to global memory, which no product of the
+    warpgroup reads: its fence waits on none of the path."""
+    b[...] = plgpu.mma(jnp.zeros((64, 64), jnp.float32), a[...], b[...]).astype(b.dtype)
+    plgpu.commit_smem()
+
+
+@pytest.mark.parametrize("body, chain", [
+    (_chained_products, Chain(mma_products=2, mma_columns=128)),
+    (_apart_products, Chain(mma_products=1, mma_columns=64)),
+    (_restaged, Chain(products=3, columns=192, fences=2, fence_bytes=2 * 64 * 64 * 2)),
+    (_epilogue, Chain(mma_products=1, mma_columns=64)),
+], ids=["chained", "apart", "restaged", "epilogue"])
+def test_a_warpgroup_waits_each_synchronous_product_it_reads_and_each_fence_its_products_read(body, chain):
+    """An mma.sync product waits on no primitive of its own: the equation reading its result waits it
+    (`Chain.mma_products`, each 64 x 64 bf16 product 64 columns at a warp's 16 rows), the products before
+    it complete by then. A shared-memory fence waits on the bytes stored since the last where a warpgroup
+    product next reads them (`Chain.fences`, `fence_bytes`), not before a copy out. Uncounted, an H100's
+    solve on mma.sync priced its dependent merges at nothing, and on warpgroup MMA its restaged merges'
+    fences."""
+    def kernel(o_ref, a, b):
+        del o_ref
+        body(a, b)
+
+    # A warpgroup product's operands swizzled as it reads them; an mma.sync product's loaded plainly.
+    tile = plgpu.SMEM((64, 64), jnp.bfloat16, transforms=_SWIZZLED if body is _restaged else ())
+    assert _waits(kernel, tile, tile) == ((chain,),)
 
 
 def test_a_cp_async_wait_prices_the_groups_it_drains_and_a_partial_one_none():

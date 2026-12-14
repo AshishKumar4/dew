@@ -29,7 +29,7 @@ from jax.ad_checkpoint import checkpoint_name
 from jax.sharding import PartitionSpec as P
 
 from dew._cache import INTERCEPTED, QUANTIZED_TRACE
-from dew._records import RUNS
+from dew._records import ADDED, RUNS
 from dew.batch import Variables, merge, part, sows_appended
 from dew.mesh import STAGE_AXIS, LayoutRefused, row_axes
 from dew.nn.dense import NVFP4_AMAX
@@ -38,7 +38,15 @@ from dew.nn.protocols import StagedStacks, fixed_remat
 from dew.quantization import held_scales, holds_quantized
 
 from .. import in_backward
-from ..attention_residuals import PeriodReads, ReadBank, SpanCarry, SpanReads, shifted_input, unshifted_output
+from ..attention_residuals import (
+    PassRead,
+    PeriodReads,
+    ReadBank,
+    SpanCarry,
+    SpanReads,
+    shifted_input,
+    unshifted_output,
+)
 from ..cross_pass import CrossPass
 from ..derivatives import formed_together
 from ..host_memory import fetched, fetched_at, on_host
@@ -442,6 +450,35 @@ class Loop:
     """The evaluations a `spread` walk spaces its times over, its `steps` where None, held when a run sets
     another count (`dataclasses.replace`, `with_passes`), so a shorter walk is a prefix of the longest; None
     for a walk of one evaluation, which spaces none, until a run sets two or more."""
+    router_deltas: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Whether each looped MoE router adds a pass's own change of its kernel on later passes
+    (`moe.Router.pass_delta`, drawn at zero, so a pretrained router routes as before): a row a later pass
+    (`router_rows`), weighed by the pass's rows as a rule weighs them (`ResidualReads.row_weights`, a token's
+    own where its times differ by token), a one-hot of the pass else; the first pass reads the router as
+    stored."""
+    router_passes: int | None = dataclasses.field(default=None, repr=False, metadata={ADDED: True})
+    """A plain loop's later passes its routers keep a row of change for (`router_deltas`, `router_rows`): one
+    less than its count of passes where it is made (`horizon` where set), held when a run sets another count
+    (`dataclasses.replace`, `with_passes`), as its parameters are; None where its routers keep none or its
+    residual reads' rows weigh them."""
+
+    @property
+    def router_rows(self) -> int:
+        """The rows of a looped router's pass deltas (`router_deltas`): its rule's (`ResidualReads`' read
+        rows), else one a later pass of the count it is made at (`router_passes`, which a run's count of
+        passes holds); a later pass past them reads the last."""
+        if isinstance(self.rule, ResidualReads):
+            return self.rule.read_at.rows
+        return self.router_passes or 1
+
+    def router_weights(self, step) -> jax.Array | None:
+        """Later pass `step`'s (from 1, static or traced) weights over a plain loop's router rows
+        (`router_rows`): the one-hot of its row, the last for a pass past them; None where its routers keep no
+        change (`router_deltas`), or its residual reads' rows weigh them (`looping._read_pass`)."""
+        if not self.router_deltas or isinstance(self.rule, ResidualReads):
+            return None
+        return jax.nn.one_hot(jnp.minimum(jnp.asarray(step) - 1, self.router_rows - 1), self.router_rows,
+                              dtype=jnp.float32)
 
     PASSED: ClassVar[tuple[str, ...]] = ("steps", "backprop_steps", "remat", "implicit", "exit_threshold",
                                          "exits", "gathered", "sampler", "horizon")
@@ -546,6 +583,15 @@ class Loop:
                              f"passes no messages and takes no implicit step, cut or gathered copy, each of "
                              f"them one block's: got {sorted(name for name, on in held.items() if on)}")
 
+    def _hold_router_passes(self) -> None:
+        """Fix a plain loop's routers' rows at the count it is made at (`router_passes`), whatever count a run
+        later sets, refusing fewer than one."""
+        if self.router_deltas and not isinstance(self.rule, ResidualReads) and self.router_passes is None:
+            object.__setattr__(self, "router_passes", max(1, (self.horizon or self.steps) - 1))
+        if self.router_passes is not None and self.router_passes < 1:
+            raise ValueError("a loop's routers keep a row for at least one later pass, got "
+                             f"router_passes={self.router_passes}")
+
     def __post_init__(self):
         if self.steps < 1:
             raise ValueError(f"a loop runs its stack at least once, got steps={self.steps}")
@@ -558,6 +604,7 @@ class Loop:
             # The walk's times fixed at the count it is made at, whatever count a run later sets; a walk of
             # one evaluation spaces none, and the first count of two or more a run sets fixes them.
             object.__setattr__(self, "horizon", self.steps)
+        self._hold_router_passes()
         if isinstance(self.exits, (tuple, list)):
             self._check_exits(self.exits)
         if self.reinject and (not self.step_norm or self.exiting):
@@ -658,6 +705,9 @@ class Loop:
         if self.walk.integrates and self.exiting:
             raise ValueError(f"under the {self.sampler!r} sampler an evaluation is a step of an integration, "
                              "no estimate: only the last exits, so it takes no exits and no exit_gate")
+        if self.walk.integrates and isinstance(self.rule, ResidualReads) and self.rule.core_read:
+            raise ValueError(f"under the {self.sampler!r} sampler the coda reads the block's input plus the "
+                             "integration's endpoint, no pass's output: it takes no core read (core_read)")
 
 
 
@@ -845,7 +895,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
     tying, tied = tied_runs(groups), None
     for position, (run, (first, count), remat) in enumerate(zip(runs, groups, remats, strict=True)):
         if (prior_bank is not None and not decode
-                and not isinstance(prior_bank, ReadBank | PeriodReads | SpanReads)):
+                and not isinstance(prior_bank, ReadBank | PeriodReads | SpanReads | PassRead)):
             # `x`'s cotangent leaves each run only with the bank's formed (`formed_together`): the bank's
             # cotangent summed over the layers above in one accumulator before the layers below run, rather
             # than every merge site's `[B, S, blocks, D]` one held live to the pass's end (row 11713); every
@@ -883,8 +933,12 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             elif isinstance(bank, ReadBank) and isinstance(layer, PipelineStage):
                 bank = dataclasses.replace(bank, parameters=row, first=0)
             elif isinstance(bank, ReadBank | PeriodReads):
-                carry, applied = shifted_input(carry, bank.departure(carry, row))
-                bank = None
+                assert row is not None  # a read bank's run reads its rows (`read_rows`)
+                carry, applied = shifted_input(carry, bank.departure(carry, row.read))
+                # What the layer reads of its read beside its input (`PassRead`): its feed-forward's read
+                # where its sublayers read apart, the stream before it where its mixer differences against it.
+                bank = (PassRead(applied, None if row.mid is None else bank, row.mid, bank.differential)
+                        if row.mid is not None or bank.differential else None)
             banked = {} if bank is None else {'prior_bank': bank}
             out = layer(carry, train=train, decode=decode, kv_store=written,
                         per_layer_input=per_layer_input, attention_metadata=attention_metadata, **banked)

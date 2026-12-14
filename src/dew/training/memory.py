@@ -438,10 +438,12 @@ def admission(stats: CompiledMemory, held: int = 0, built: int = 0) -> tuple[int
 
 
 def placed_beside(stats: CompiledMemory, held: int) -> int:
-    """The bytes a step's fit check places beside its temporaries (`step_headroom`): its outputs that write
-    over no donated argument, and the `held` bytes the loop keeps outside the step (copies, accumulators, a
-    state the devices hold none of yet), what a refusal states beside them (`Probe.beside`)."""
-    return stats.output - stats.alias + held
+    """The bytes a step's fit check places beside its temporaries (`step_headroom`): the allocations of its
+    outputs that write over no donated argument, each in the allocator's granules (`CompiledMemory.placed`;
+    their bytes, XLA's output less its aliased bytes, where the executable states no assignment), and the
+    `held` bytes the loop keeps outside the step (copies, accumulators, a state the devices hold none of yet),
+    what a refusal states beside them (`Probe.beside`)."""
+    return (stats.output - stats.alias if stats.placed is None else stats.placed) + held
 
 
 MEMORY_STATS = ('bytes_limit', 'bytes_in_use', 'pool_bytes', 'largest_free_block_bytes', 'peak_bytes_in_use')

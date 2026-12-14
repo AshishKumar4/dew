@@ -93,26 +93,3 @@ def preconditioned_delta_rule(query, key, value, log_decay, beta, atk_decay, atk
     out, final = chunk(hooks, Chunk(query, written.astype(key.dtype), value, log_decay=log_decay, beta=beta,
                                     erase_read=key, state=state, starts=starts), chunk_size=chunk_size)
     return out.astype(value.dtype), (final, moment)
-
-
-def preconditioned_step(query, key, value, log_decay, beta, atk_decay, atk_beta, state, atk_state, *,
-                        center=None, scale: float | None = None, x: float = 1.5, eps: float = 1e-6):
-    """A decode token of the preconditioned rule (`preconditioned_delta_rule`'s, each operand without its
-    tokens' axis): ATK's moment `[rows, Hk, Dk]` decayed and written, its squashed keys the delta rule's
-    write along the read of the token's own (`recurrence.Hooks.erase` 'read', `recurrence.step`).
-    `(output [rows, Hv, Dv] in the values' dtype, (state', moment'))`."""
-    heads, width = key.shape[1], key.shape[-1]
-    center = jnp.full((heads,), CENTER, jnp.float32) if center is None else center
-    query, key = l2norm(query), l2norm(key)
-    work = at_least_fp32(key.dtype)
-    k = key.astype(work)
-    moment = (jnp.exp(atk_decay.astype(work))[..., None] * atk_state.astype(work)
-              + atk_beta.astype(work)[..., None] * k * k)
-    written = _squashed(k, moment, center, x, eps)
-    hooks = recurrence.Hooks(decay='vector' if log_decay.ndim == 3 else 'scalar', erase='read',
-                             scale=width ** -0.5 if scale is None else scale)
-    # The write keys in the keys' dtype, as the chunked rule's (`preconditioned_delta_rule`).
-    out, _, held = recurrence.step(hooks, recurrence.Step(state, query=query, key=written.astype(key.dtype),
-                                                          value=value, log_decay=log_decay, beta=beta,
-                                                          erase_read=key))
-    return out.astype(value.dtype), (held, moment)

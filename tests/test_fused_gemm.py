@@ -8,12 +8,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import INTERPRETS
+from generation_support import COMPILES_ON_CPU, INTERPRETS
 from jax.ad_checkpoint import checkpoint_name
+from jax.experimental import io_callback
 from reference_error import assert_as_exact
 
 from dew.nn import norms
-from dew.nn.kernels import formats, fused_gemm, generation
+from dew.nn.kernels import formats, fused_gemm, gemm, generation
 from dew.nn.numerics import ACCURATE
 
 
@@ -40,6 +41,21 @@ def test_a_regions_price_reads_its_declared_precision_and_every_bank_of_its_matr
         rate = generation.gpu_target().memory_rate
     assert thrice.fused_seconds > 2 * once.fused_seconds, (thrice, once)
     assert found.fused_seconds >= 4 * 4096 * 4096 * 2 / rate, found
+
+
+@COMPILES_ON_CPU
+def test_a_dense_launch_is_priced_and_routed_on_a_compile_only_gpu():
+    """`fused_gemm.launch_seconds` and `gemm.side_by_side` ask of a dense product's launch by its operands'
+    and its group sizes' shapes alone (`gemm_route.DENSE_SIZES`), so a process on a compile-only GPU (an
+    AOT plan's, a composed step's fit search) prices and routes it: its sizes had been an array, which a
+    compile-only client cannot make."""
+    bf16 = jnp.dtype(jnp.bfloat16)
+    shaped = functools.partial(jax.ShapeDtypeStruct, dtype=bf16)
+    with generation.assumed("sm90"), jax.default_device(generation.compile_only_gpus("sm90")[0]):
+        seconds = fused_gemm.launch_seconds(4096, 1024, 2048, bf16, None, paired=False, epilogue=None,
+                                            out_dtypes=(bf16,), target=generation.gpu_target())
+        gemm.side_by_side(shaped((4096, 1024)), (shaped((1024, 2048)),) * 2, bf16, None, whole=True)
+    assert seconds is not None and seconds > 0, seconds
 
 
 def test_a_regions_arms_are_priced_no_faster_than_their_launches_walks_at_their_derived_tiles():
@@ -121,6 +137,39 @@ def test_a_routed_pairs_launch_seconds_are_its_launchs_own():
         routed = walked(target=target, groups=experts, gathered=tokens)
         dense = walked(target=target)
     assert launched is not None and routed == launched != dense, (routed, launched, dense)
+
+
+def _residual_silu(rows, down):
+    """A low-rank gate's input formed in its up product's prologue: the down product's silu, scaled."""
+    return (rows + jax.nn.silu(down * 0.25)).astype(rows.dtype)
+
+
+def test_a_launchs_seconds_price_its_hooks_special_functions_its_prologues_once_a_column_tile():
+    """`fused_gemm.launch_seconds` of a gated residual's up product on an H100 (24,576 rows of 256 into
+    8192): a prologue forming its rows with a silu of a side is formed again by every column tile its launch
+    walks, so it adds at least an exponential a value of the rows for each of the fewest column tiles any
+    tile walks (256 columns a tile) at the device's special-function rate; a logistic epilogue at least one
+    a value it stores (`MosaicGmm._hook_seconds`). Priced at none, the fusion took the prologue in and the
+    launch ran 920 us, bound by its special functions."""
+    from dew.nn.kernels.templates import cost
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    rows, depth, width, bf16 = 24576, 256, 8192, jnp.dtype(jnp.bfloat16)
+    target = generation.gpu_target("NVIDIA H100 80GB HBM3")
+    down = jax.ShapeDtypeStruct((rows, depth), jnp.float32)
+    formed = Hook(_residual_silu, (Side(down, ("rows", "depth")),))
+
+    def seconds(**hooks):
+        found = fused_gemm.launch_seconds(rows, depth, width, bf16, None, paired=False, out_dtypes=(bf16,),
+                                          target=target, **{"epilogue": None, **hooks})
+        assert found is not None, hooks
+        return found
+
+    special = cost.rates(target, device=True).special
+    assert special is not None
+    bare = seconds()
+    assert seconds(prologue=formed) - bare >= rows * depth * (width // 256) / special, (bare, special)
+    assert seconds(epilogue=jax.nn.sigmoid) - bare >= rows * width / special, (bare, special)
 
 
 def test_a_scaled_routed_pairs_launch_seconds_take_its_prologue():
@@ -297,13 +346,14 @@ def test_a_product_quantized_after_its_epilogue_stores_the_quantizes_own_outputs
                         f"fused_gemm {recipe} quantizing epilogue", truth_fn=truth, seeds=8)
 
 
-def test_a_quantizing_stage_its_launch_would_compute_otherwise_is_refused():
-    """A quantizing epilogue the launch would compute otherwise than the region declares is the epilogue
-    route's refusal, the region run as written: an fp32 product above the default precision read only
-    through the quantize, over a walk of several depth steps (its exact sums no stored output's,
-    `product.declared`), and a bf16 one there whose named fp32 value, a launch's output, would promote its
-    sums; under x64 an fp64 product, or an fp32 one the consumer widens before it quantizes (the codec reads
-    fp32), its launch XLA's (no kernel takes x64)."""
+def test_a_quantizing_stage_sums_its_product_as_the_region_declares():
+    """A quantizing epilogue's launch sums the product as the region declares it, whatever its stores
+    (`gemm`'s `summed_as`, the product's own): an fp32 product above the default precision read only
+    through the quantize sums exactly, as the plain product does, and a bf16 one there whose named fp32
+    value is a launch's output does not; under x64 an fp64 product, or an fp32 one the consumer widens
+    before it quantizes (the codec reads fp32), its launch XLA's (no kernel takes x64)."""
+    from dew.nn.kernels import grouped_matmul, tuning
+
     rng = np.random.default_rng(1232)
     x = jnp.asarray(rng.standard_normal((128, 512)), jnp.bfloat16)
     w = jnp.asarray(rng.standard_normal((512, 256)) / 16, jnp.bfloat16)
@@ -333,8 +383,16 @@ def test_a_quantizing_stage_its_launch_would_compute_otherwise_is_refused():
             np.testing.assert_array_equal(np.atleast_1d(np.asarray(got)).view(np.uint8),
                                           np.atleast_1d(np.asarray(want)).view(np.uint8))
 
-    for region in (summed, named):
-        refused(region, "quantized_sums")
+    for region, product_dtype in ((summed, jnp.float32), (named, jnp.bfloat16)):
+        with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
+            found = fused_gemm.analysis(region, x, w)
+            jax.eval_shape(functools.partial(fused_gemm.fused, region), x, w)
+            plain = jax.eval_shape(lambda x, w, dtype=product_dtype: fused_gemm.product(
+                x, w, out_dtype=dtype, precision=jax.lax.Precision.HIGHEST), x, w)
+        sums = [each.arguments.arguments["exact_sums"] for each in seen
+                if isinstance(each.op, grouped_matmul.MosaicGmm)]
+        assert found.epilogue.kernel == "fused", found.epilogue.refusal
+        assert plain.dtype == product_dtype and sums == [product_dtype == jnp.float32] * 2, seen
     with jax.enable_x64(new_val=True):
         for region in (wide, widened):
             refused(region, "quantized_width", launch="xla")
@@ -359,6 +417,202 @@ def test_a_launch_quantizing_its_epilogue_stores_the_quantizes_bytes():
 
     for got, want in zip(run("fused", "mosaic"), run("xla", "xla"), strict=True):
         np.testing.assert_array_equal(np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8))
+
+
+def test_a_products_row_sum_after_its_epilogue_stores_its_blocks_partials():
+    """A region ending in a sum over the product's columns of its epilogue's value (`jnp.sum(..., axis=-1)`,
+    a hyper-connection write's or a norm's row reduction): its epilogue fused, the summed value stored as
+    each 64-column block's fp32 row sums (`fused_gemm.Summing`, `quantized.Form.summed`), their sum after the
+    launch the row's, on par with the region unfused (check 1) against float64, its gradients too (each
+    row's cotangent pulled back through the blocks' store); priced below it, the `[rows, width]` value never
+    stored; a grouped product's refused, its partials a dense launch's alone to store transposed; an integer
+    sum the consumer's own, exact past fp32's significand where fp32 partials would round it."""
+    def region(sizes=None, integer=False):
+        def run(x, w):
+            y = fused_gemm.product(x, w, sizes, out_dtype=jnp.float32)
+            return jnp.sum((y * 2 ** 26).astype(jnp.int32) if integer else jax.nn.silu(y), axis=-1)
+        return run
+
+    def draw(seed):
+        rng = np.random.default_rng(1240 + seed)
+        return (jnp.asarray(rng.standard_normal((256, 128)), jnp.bfloat16),
+                jnp.asarray(rng.standard_normal((128, 256)) / 8, jnp.bfloat16),
+                jnp.asarray(rng.standard_normal((256,)), jnp.float32))
+
+    def arm(stage):
+        # The launch's epilogue on XLA's route, which a CPU runs, its stores the template's forms
+        # (`gemm_xla`'s), the template's own interpreted in tests/test_gemm_template.py.
+        def run(x, w, dy):
+            with generation.assumed("sm90"), generation.chosen(gemm_epilogue=stage, grouped_matmul="xla"):
+                out, pull = jax.vjp(lambda *a: fused_gemm.fused(region(), *a), x, w)
+            return out, *pull(dy)
+        return jax.jit(run)
+
+    def counts(x, w):
+        with generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"):
+            return fused_gemm.fused(region(integer=True), x, w)
+
+    def summed(x, w):
+        return jnp.sum(jax.nn.silu(x @ w), axis=-1)
+
+    def truth(x, w, dy):
+        out, pull = jax.vjp(summed, *(a.astype(jnp.float64) for a in (x, w)))
+        return out, *pull(dy.astype(jnp.float64))
+
+    x, w, _ = draw(0)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        found = fused_gemm.analysis(region(), x, w)
+        grouped = fused_gemm.analysis(region(jnp.asarray([256], jnp.int32)), x, w[None])
+    assert (found.epilogue.kernel, found.launch.kernel, found.refused) == ("fused", "mosaic", None), found
+    assert found.fused_seconds < found.unfused_seconds, found
+    assert (grouped.epilogue.kernel, grouped.epilogue.refusal.code) == ("xla", "summed_grouped"), grouped
+    assert_as_exact(arm("fused"), arm("xla"), draw, "fused_gemm a row sum's partials", truth_fn=truth,
+                    seeds=8)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        counted = fused_gemm.analysis(region(integer=True), x, w)
+    assert (counted.epilogue.kernel, counted.epilogue.refusal.code) == ("xla", "summed_integer"), counted
+    np.testing.assert_array_equal(jax.jit(counts)(x, w), jax.jit(region(integer=True))(x, w))
+
+
+def test_a_16_bit_products_row_sum_sums_the_product_as_its_output_does():
+    """`fused_gemm.Summing` of a bf16 product asked above the default precision (a projection's bf16 output
+    through its bias and activation, summed over its columns in fp32): its launch's fp32 partials sum the
+    epilogue's value, not the product (`quantized.summing`), so the launch declares the product as its bf16
+    output does and the region fuses, not refused for summing it otherwise."""
+    def region(x, w, b):
+        y = fused_gemm.product(x, w, out_dtype=jnp.bfloat16, precision=jax.lax.Precision.HIGHEST)
+        return jnp.sum(jax.nn.relu(y + b).astype(jnp.float32), axis=-1)
+
+    rng = np.random.default_rng(16803)
+    x, w, b = (jnp.asarray(rng.standard_normal(shape), jnp.bfloat16)
+               for shape in ((256, 128), (128, 256), (256,)))
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        found = fused_gemm.analysis(region, x, w, b)
+    assert (found.epilogue.kernel, found.launch.kernel, found.refused) == ("fused", "mosaic", None), found
+
+
+def test_a_captured_scalar_is_its_epilogues_vector_of_columns():
+    """`fused_gemm._scalars_lifted`: a region reading a scalar it captured (a step's traced scale beside the
+    product; a manual body's literals, each cast along its axes under `check_vma`) fuses, each scalar read as
+    a vector of its value along the product's columns, a bias's side; its value and gradients on par with the
+    region unfused (check 1) against float64."""
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    def region(x, w, b, scale):
+        return jax.nn.relu(fused_gemm.product(x, w, out_dtype=jnp.float32) + b) * scale
+
+    def draw(seed):
+        rng = np.random.default_rng(1295 + seed)
+        return (jnp.asarray(rng.standard_normal((256, 128)), jnp.bfloat16),
+                jnp.asarray(rng.standard_normal((128, 256)) / 8, jnp.bfloat16),
+                jnp.asarray(rng.standard_normal((256,)), jnp.float32),
+                jnp.asarray(rng.uniform(0.5, 2.0), jnp.float32),
+                jnp.asarray(rng.standard_normal((256, 256)), jnp.float32))
+
+    def arm(stage):
+        def run(x, w, b, scale, dy):
+            with generation.assumed("sm90"), generation.chosen(gemm_epilogue=stage, grouped_matmul="xla"):
+                out, pull = jax.vjp(lambda *a: fused_gemm.fused(region, *a), x, w, b, scale)
+            return out, *pull(dy)
+        return jax.jit(run)
+
+    def truth(x, w, b, scale, dy):
+        wide = (a.astype(jnp.float64) for a in (x, w, b, scale))
+        out, pull = jax.vjp(lambda x, w, b, scale: jax.nn.relu(x @ w + b) * scale, *wide)
+        return out, *pull(dy.astype(jnp.float64))
+
+    x, w, b, scale, _ = draw(0)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        found = fused_gemm.analysis(region, x, w, b, scale)
+    assert (found.epilogue.kernel, found.launch.kernel, found.refused) == ("fused", "mosaic", None), (
+        found.epilogue.refusal)
+    assert_as_exact(arm("fused"), arm("xla"), draw, "fused_gemm a captured scalar", truth_fn=truth, seeds=8)
+
+    def body(x, w, b):
+        with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic", gemm_epilogue="fused"):
+            return fused_gemm.fused(lambda x, w, b: jax.nn.relu(fused_gemm.product(
+                x, w, out_dtype=jnp.float32) + b) * 2, x, w, b)
+
+    spec = jax.sharding.PartitionSpec()
+    with jax.set_mesh(jax.make_mesh((1,), ("data",))), tuning.seen() as launched:
+        jax.eval_shape(jax.shard_map(body, in_specs=(spec,) * 3, out_specs=spec, check_vma=True), x, w, b)
+    hooked = [each.arguments.arguments["hooks"].epilogue is not None for each in launched
+              if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert hooked == [True], launched
+
+
+@pytest.mark.parametrize("out_dtype", [jnp.float32, jnp.bfloat16], ids=["promoted", "bf16"])
+def test_a_16_bit_captured_scalars_gradient_sums_its_columns_before_its_rounding(out_dtype):
+    """`fused_gemm._scalars_lifted` holds a bf16 scalar's vector in fp32 (`_widened`), each entry read in bf16
+    past its broadcast, so its gradient sums the columns' cotangents in fp32 before its one rounding: columns
+    of 257 and -256 give 1, where a bf16 vector had rounded each column's first (257 to 256, the gradient 0);
+    lifted where the region promotes it (an fp32 product's, as the region's own gradient) and where a bf16
+    product multiplies it in bf16."""
+    def region(x, w, scale):
+        return fused_gemm.product(x, w, out_dtype=out_dtype) * scale
+
+    x, w = jnp.ones((128, 128), jnp.bfloat16), jnp.zeros((128, 256), jnp.bfloat16).at[0, :2].set(1)
+    scale = jnp.asarray(1, jnp.bfloat16)
+    dy = jnp.zeros((128, 256), out_dtype).at[:2, 0].set(jnp.asarray([128, 129], out_dtype)).at[0, 1].set(-256)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        found = fused_gemm.analysis(region, x, w, scale)
+    assert (found.epilogue.kernel, found.refused) == ("fused", None), found.epilogue.refusal
+
+    def pulled(stage):
+        with generation.assumed("sm90"), generation.chosen(gemm_epilogue=stage, grouped_matmul="xla"):
+            _, pull = jax.vjp(lambda scale: fused_gemm.fused(region, x, w, scale), scale)
+            return float(pull(dy)[0])
+    assert pulled("fused") == 1.0
+    if out_dtype == jnp.float32:
+        assert pulled("xla") == 1.0
+
+
+def test_a_scalar_its_region_branches_on_is_computed_before_the_launch():
+    """`fused_gemm._lifts`: a scalar the region computes from its captured one through a branch
+    (`lax.cond`'s programs, `programs.bodies`) is computed before the launch, its value read as a vector,
+    the region fused; its value and gradients on par with it unfused (check 1) against float64 (the branch's
+    programs had been read as a scalar's arithmetic, its index and operands broadcast to the columns)."""
+    def region(x, w, scale):
+        flipped = jax.lax.cond(scale > 1, lambda s: s, lambda s: -s, scale)
+        return fused_gemm.product(x, w, out_dtype=jnp.float32) * flipped
+
+    def draw(seed):
+        rng = np.random.default_rng(1297 + seed)
+        return (jnp.asarray(rng.standard_normal((256, 128)), jnp.bfloat16),
+                jnp.asarray(rng.standard_normal((128, 256)) / 8, jnp.bfloat16),
+                jnp.asarray(rng.uniform(0.5, 2.0), jnp.float32),
+                jnp.asarray(rng.standard_normal((256, 256)), jnp.float32))
+
+    def arm(stage):
+        def run(x, w, scale, dy):
+            with generation.assumed("sm90"), generation.chosen(gemm_epilogue=stage, grouped_matmul="xla"):
+                out, pull = jax.vjp(lambda *a: fused_gemm.fused(region, *a), x, w, scale)
+                return out, *pull(dy)
+        return jax.jit(run)
+
+    def truth(x, w, scale, dy):
+        wide = (a.astype(jnp.float64) for a in (x, w, scale))
+        out, pull = jax.vjp(lambda x, w, s: (x @ w) * jnp.where(s > 1, s, -s), *wide)
+        return out, *pull(dy.astype(jnp.float64))
+
+    x, w, scale, _ = draw(0)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        found = fused_gemm.analysis(region, x, w, scale)
+    assert (found.epilogue.kernel, found.refused) == ("fused", None), found.epilogue.refusal
+    assert_as_exact(arm("fused"), arm("xla"), draw, "fused_gemm a branch of a captured scalar",
+                    truth_fn=truth, seeds=8)
+
+
+def test_a_captured_scalars_effect_is_never_computed_before_the_launch():
+    """`fused_gemm._lifts` takes no equation carrying an effect among the scalars it computes before the
+    launch (an ordered callback of a captured scale): computed there, it would run again where the region
+    runs apart (an XLA epilogue, a tile's refusal), twice in all."""
+    def consumer(scale, acc):
+        io_callback(lambda value: None, None, scale, ordered=True)
+        return acc * scale
+
+    program = jax.make_jaxpr(consumer)(jnp.float32(1.5), jax.ShapeDtypeStruct((128, 256), jnp.float32)).jaxpr
+    assert fused_gemm._lifts(program, frozenset(program.invars[:1]), 256) is None
 
 
 def test_a_fused_norms_launch_is_its_products_prologue():

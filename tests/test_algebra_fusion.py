@@ -78,6 +78,15 @@ def gated(x, w, bias, other):
     return activations.logistic(product / jnp.float32(64)).astype(jnp.bfloat16)
 
 
+def self_gated_streams(x, w, bias, other):
+    """A product's four streams each gated by its own logistic, summed: the streams it reads beside the gates
+    are the product laid out again, the launch's own value, which no epilogue reads as a side, so the read is
+    no narrowed launch's (`fusion._narrowed`)."""
+    del bias, other
+    product = x @ w
+    return jnp.sum(jax.nn.sigmoid(product).reshape(256, 4, 64) * product.reshape(256, 4, 64), axis=1)
+
+
 def bare(x, w, bias, other):
     """A projection alone, nothing after it."""
     del bias, other
@@ -128,8 +137,8 @@ def formed_and_returned(x, w, bias, other):
     return (rows @ w) * bias[0], rows
 
 
-LAYERS = [biased, escaping, widened, chained, gated, bare, kernel_gradient, grouped, grouped_kernel_gradient,
-          scaled_by_its_first_bias, formed_and_added_back, formed_and_returned]
+LAYERS = [biased, escaping, widened, chained, gated, self_gated_streams, bare, kernel_gradient, grouped,
+          grouped_kernel_gradient, scaled_by_its_first_bias, formed_and_added_back, formed_and_returned]
 
 
 def _compare(layer, *operands, kernels=True):
@@ -206,6 +215,60 @@ def test_a_plain_programs_product_runs_the_template_its_call_names(layer, forms)
             jax.jit(algebra.rewritten(layer, kernels=True)).trace(*operands)
     assert not any(route.choice == "grouped_matmul" for route in written)
     assert any(route.choice == "grouped_matmul" and route.kernel == "mosaic" for route in passed)
+
+
+@lowers("sm90")
+def _chained_types(rows: int) -> list[jax.ShapeDtypeStruct]:
+    """`chained`'s operand types (`draw`'s) over `rows` rows: a region keyed apart from every other test's, so
+    a held-trace witness reads the traces its own blocks made whatever this process traced before."""
+    x, *rest = draw()
+    return [jax.ShapeDtypeStruct((rows, x.shape[1]), x.dtype),
+            *(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in rest)]
+
+
+def test_a_region_written_certifying_on_one_gpu_is_the_one_written_on_another_of_its_kind():
+    """A product region the pass writes with its consumers (`chained`'s, the template named on an assumed
+    H100) is traced once across blocks certifying launches on two compile-only H100s (`report.certifying`):
+    the trace the second block takes is the one the first held, as the device a block names is a context
+    its trace reads only as a fact, the device's kind (`report.certifying_kind`, asked again wherever the
+    held trace is taken), not a key of it; keyed on the device, a step's ladder of plans, each on its own
+    mesh's GPUs, traced its 41 written regions 119 times."""
+    from dew.algebra import fusion
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    operands = _chained_types(384)
+    first, second = compile_only_gpus("sm90", 2)
+    before = set(fusion._traces)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        with report.certifying(first):
+            jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
+        held = {key: trace for key, (trace, _) in fusion._traces.items() if key not in before}
+        with report.certifying(second):
+            jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
+    taken = {key: trace for key, (trace, _) in fusion._traces.items() if key not in before}
+    assert held and taken.keys() == held.keys(), (held, taken)
+    assert all(taken[key] is held[key] for key in held), (held, taken)
+
+
+def test_a_region_written_under_a_block_setting_a_context_to_its_default_is_the_one_written_under_none():
+    """A product region the pass writes with its consumers (`chained`'s, the template named on an assumed
+    H100) is traced once across a plain trace and one inside a block setting a context its trace keys on to
+    its default (`compiling.read_offline`: no compile for devices, which no block set reads alike), as a
+    variable holding its default is keyed as unset (`options.trace_context`); keyed on its being set, a
+    step's ladder of plans, some read offline, traced its 41 written regions 119 times."""
+    from dew.algebra import fusion
+    from dew.nn.kernels.templates import compiling
+
+    operands = _chained_types(640)
+    before = set(fusion._traces)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
+        held = {key: trace for key, (trace, _) in fusion._traces.items() if key not in before}
+        with compiling.read_offline():
+            jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
+    taken = {key: trace for key, (trace, _) in fusion._traces.items() if key not in before}
+    assert held and taken.keys() == held.keys(), (held, taken)
+    assert all(taken[key] is held[key] for key in held), (held, taken)
 
 
 def _batched(x):
