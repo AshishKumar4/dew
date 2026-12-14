@@ -1,0 +1,90 @@
+"""The identity each kernel's name states in this process (`report.named`): what the body a launch traced
+under that name is traced from, which keys the lowerings and counts a run keeps of it
+(`report.kernel_identity`, `report.named_here`), and the pricing traces whose names yield to a run's
+(`pricing`)."""
+
+import contextlib
+import contextvars
+import dataclasses
+import logging
+from typing import TYPE_CHECKING
+
+from dew import _cache, _records
+
+if TYPE_CHECKING:
+    from dew.nn.kernels.options import PriceContext
+
+_log = logging.getLogger("dew.kernels")
+
+_STATED: dict[str, tuple[str, frozenset[str] | None] | None] = {}
+"""Each kernel name `report.named` gave in this process, by that name: the full digest of all its body is
+traced from (its launch's identity, the part of its config its emission reads, its form, its own name and the
+portable state its launch was entered in, `report._Pending.context`) and the modules of Dew's whose code it
+runs (`report.Launch.provenance`). None for a name two kernels traced from other inputs took (the 40 bits of
+`report._digest` a name holds being shared), or one traced in a state no process can state: no lowering or
+count of a kernel of that name is served or kept (`report.kernel_identity`). Read and written under
+`report._GUARD`."""
+
+_PRICED: set[str] = set()
+"""The names of `_STATED` whose identity a pricing trace stated (`pricing`), which a run's naming replaces."""
+
+_PRICING: contextvars.ContextVar[bool] = _cache.untraced(
+    contextvars.ContextVar("launch_pricing", default=False))
+"""Whether the trace prices its launches (`pricing`): untraced, the program it makes the same either way."""
+
+_FIRST_CONTEXTS: "dict[str, PriceContext | None]" = {}
+"""Each kernel's name's first context, held where `_log` debugs alone (`_said_twice`)."""
+
+
+def pricing() -> contextlib.AbstractContextManager[None]:
+    """Within the block, a trace prices its launches (`launches.priced_trace`) and lowers none of their
+    kernels: a name it gives states its identity only where no run's has (`state`), and a run's naming
+    replaces it. A derivation pricing, meshless, the config a certification then named on its launch's mesh
+    named each kernel from two contexts, every one kept by none: the 4B gated delta net's training launch,
+    priced at its derived tiles, lowered all ten of its kernels unkeyed at each rung."""
+    return _records.scoped(_PRICING, value=True)
+
+
+def stated(name: str) -> tuple[str, frozenset[str] | None] | None:
+    """The identity `name` states (`_STATED`), None where none does. Read under `report._GUARD`."""
+    return _STATED.get(name)
+
+
+def state(took: str, identity: tuple[str, frozenset[str] | None] | None,
+          context: "PriceContext | None") -> None:
+    """`took`'s `identity` (`_STATED`; None where no process can state it), named in `context`: a pricing
+    trace's where no run's is (`pricing`), a run's replacing a pricing trace's; given from two contexts of
+    runs, or of pricing traces, kept by none (`_said_twice`). Written under `report._GUARD`."""
+    priced = _PRICING.get()
+    if took in _STATED and priced != (took in _PRICED):
+        if priced:
+            return
+        _PRICED.discard(took)
+        _FIRST_CONTEXTS.pop(took, None)
+        del _STATED[took]
+    if priced:
+        _PRICED.add(took)
+    if _STATED.get(took, identity) not in (identity, None):
+        _said_twice(took, context)
+    elif _log.isEnabledFor(logging.DEBUG):
+        _FIRST_CONTEXTS.setdefault(took, context)
+    _STATED[took] = identity if _STATED.get(took, identity) == identity else None
+
+
+def _said_twice(took: str, context: "PriceContext | None") -> None:
+    """A kernel's name its launch gave from a second context, which no store keys from here on (its
+    lowerings and counts made afresh at each call), logged with the parts of the two contexts that differ."""
+    if not _log.isEnabledFor(logging.DEBUG):
+        return
+    first = _FIRST_CONTEXTS.get(took)
+    if first is None or context is None:
+        _log.debug("kernel %s named from two contexts, one unstated: kept by none", took)
+        return
+    # Each JAX state by its place and name (several share one: every user context's is "user_context"),
+    # each other part whole: the first's and this one's, where they differ.
+    pairs = [*((f"{at}:{name}", (before, after)) for at, ((name, before), (_, after))
+               in enumerate(zip(first.jax_states, context.jax_states, strict=False))),
+             *((field.name, (getattr(first, field.name), getattr(context, field.name)))
+               for field in dataclasses.fields(context) if field.name != "jax_states")]
+    _log.debug("kernel %s named from two contexts, kept by none: %s", took,
+               {name: pair for name, pair in pairs if pair[0] != pair[1]})

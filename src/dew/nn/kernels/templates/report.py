@@ -32,7 +32,7 @@ from dew._devices import deterministic_ops_requested
 from dew.algebra import records
 from dew.algebra.records import RECORDS_HELD
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import assemblers, compiling, kept_lowerings, lowerings
+from dew.nn.kernels.templates import assemblers, compiling, kept_lowerings, kernel_names, lowerings
 from dew.nn.kernels.templates.assembled import (
     SERIALIZED,
     Binary,
@@ -230,14 +230,6 @@ def forming(form: Hashable, at: Hashable = None) -> Iterator[None]:
     with _records.scoped(_FORM, (form, at)):
         yield
 
-
-_KERNELS: dict[str, tuple[str, frozenset[str] | None] | None] = {}
-"""Each kernel name `named` gave in this process, by that name: the full digest of all its body is traced from
-(its launch's identity, the part of its config its emission reads, its form, its own name and the portable
-state its launch was entered in, `_Pending.context`) and the modules of Dew's whose code it runs
-(`Launch.provenance`). None for a name two kernels traced from other inputs took (the 40 bits of `_digest` a
-name holds being shared), or one traced in a state no process can state: no lowering or count of a kernel
-of that name is served or kept (`kernel_identity`)."""
 
 _LAUNCHED: dict[str, tuple[str, Hashable, bool] | None] = {}
 """Each launch digest `launch_digest` gave in this process, by it: the identity, config and mode of the launch
@@ -486,12 +478,12 @@ def called_name(name: str, equation) -> str:
     if not portable:
         _log.debug("kernel %s calls a hook of a local program: kept by none", took)
     with _GUARD:
-        first = _KERNELS.get(name)
+        first = kernel_names.stated(name)
         # An identity-only parameter cannot be kept across processes. Keep its canonical label
         # but let JAX lower it in the context where it was traced.
         held = None if first is None or not portable else (
             hashlib.sha256(f"{first[0]}|{program!r}".encode()).hexdigest(), first[1])
-        _KERNELS[took] = held if _KERNELS.get(took, held) == held else None
+        kernel_names.state(took, held, pending.context)
         _LAUNCHES.setdefault(final, _LAUNCHES[digest])
     return took
 
@@ -596,39 +588,12 @@ def _named(name: str | None, model: "RegisterModel | None", carried: bool) -> st
             launch.kernels[kernel] = model
         if pending.hooked:
             pending.provisional.add(took)
-        if _KERNELS.get(took, stated) not in (stated, None):
-            _said_twice(took, pending.context)
-        elif _log.isEnabledFor(logging.DEBUG):
-            _FIRST_CONTEXTS.setdefault(took, pending.context)
-        _KERNELS[took] = stated if _KERNELS.get(took, stated) == stated else None
+        kernel_names.state(took, stated, pending.context)
         # The kernel's identity names its launch too (`traced`), for a reader holding its name alone, in the
         # mode it traced in; a body's name its body (`held_body`), one identity whichever launch named it.
         _LAUNCHES.setdefault(own, dataclasses.replace(launch, reverse=pending.reverse,
                                                       identity=identity if body is None else body))
     return took
-
-
-_FIRST_CONTEXTS: "dict[str, PriceContext | None]" = {}
-"""Each kernel's name's first context (`_Pending.context`), held where `_log` debugs alone (`_said_twice`)."""
-
-
-def _said_twice(took: str, context: "PriceContext | None") -> None:
-    """A kernel's name its launch gave from a second context, which no store keys from here on (its
-    lowerings and counts made afresh at each call), logged with the parts of the two contexts that differ."""
-    if not _log.isEnabledFor(logging.DEBUG):
-        return
-    first = _FIRST_CONTEXTS.get(took)
-    if first is None or context is None:
-        _log.debug("kernel %s named from two contexts, one unstated: kept by none", took)
-        return
-    # Each JAX state by its place and name (several share one: every user context's is "user_context"),
-    # each other part whole: the first's and this one's, where they differ.
-    pairs = [*((f"{at}:{name}", (before, after)) for at, ((name, before), (_, after))
-               in enumerate(zip(first.jax_states, context.jax_states, strict=False))),
-             *((field.name, (getattr(first, field.name), getattr(context, field.name)))
-               for field in dataclasses.fields(context) if field.name != "jax_states")]
-    _log.debug("kernel %s named from two contexts, kept by none: %s", took,
-               {name: pair for name, pair in pairs if pair[0] != pair[1]})
 
 
 def counted(took: str, model: "RegisterModel") -> None:
@@ -644,19 +609,19 @@ def counted(took: str, model: "RegisterModel") -> None:
 
 def named_here(name: str) -> bool:
     """Whether `name` is a kernel's name `named` gave in this process to kernels traced from one identity
-    alone (`_KERNELS`): its launch's identity, the part of its config its kernel's emission reads, its form
-    and the state its trace read, which the kernel's body is traced from."""
+    alone (`kernel_names.stated`): its launch's identity, the part of its config its kernel's emission reads,
+    its form and the state its trace read, which the kernel's body is traced from."""
     with _GUARD:
-        return _KERNELS.get(name) is not None
+        return kernel_names.stated(name) is not None
 
 
 def kernel_identity(name: str) -> str | None:
     """What decides the body of the kernel this process named `name` (`named`), the same in every process:
-    the full digest of all it is traced from (`_KERNELS`) and of Dew's code it runs (`provenance_code`). None
-    for a name `named` gave no kernel, or gave kernels traced from other inputs, or in a state no process can
-    state: no store serves or keeps what a body of that name made."""
+    the full digest of all it is traced from (`kernel_names.stated`) and of Dew's code it runs
+    (`provenance_code`). None for a name `named` gave no kernel, or gave kernels traced from other inputs,
+    or in a state no process can state: no store serves or keeps what a body of that name made."""
     with _GUARD:
-        stated = _KERNELS.get(name)
+        stated = kernel_names.stated(name)
     if stated is None:
         return None
     traced, provenance = stated
