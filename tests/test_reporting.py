@@ -89,11 +89,13 @@ def test_a_resume_records_the_cache_it_found_before_compiling_and_says_an_empty_
 
     x = np.random.default_rng(0).normal(size=(16, FEATURES)).astype(np.float32)
 
-    def run(tracker=None):
-        trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), tracker=tracker,
-                          checkpoints=Checkpoints(str(tmp_path / "run")))
-        return trainer.fit(Pipeline(Memory({"x": x, "y": 2 * x[:, :2]})).read("streamed").batch(8),
-                           steps=1 if tracker is None else 2, checkpoint_every=1, log_every=1)
+    def trainer(tracker=None):
+        return Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), tracker=tracker,
+                       checkpoints=Checkpoints(str(tmp_path / "run")))
+
+    def run(trained: Trainer, steps: int):
+        return trained.fit(Pipeline(Memory({"x": x, "y": 2 * x[:, :2]})).read("streamed").batch(8),
+                           steps=steps, checkpoint_every=1, log_every=1)
 
     # Every compile kept, so a start that compiled before counting would count its own.
     names = ("jax_enable_compilation_cache", "jax_compilation_cache_dir",
@@ -104,15 +106,17 @@ def test_a_resume_records_the_cache_it_found_before_compiling_and_says_an_empty_
         for name, value in zip(names, (True, str(tmp_path / "first"), 0.0), strict=True):
             jax.config.update(name, value)
         compilation_cache.reset_cache()
-        run()
+        run(trainer(), 1)
         # The resume's process handed a cache directory its first's did not reach, as a fresh container is,
         # and holding none of its first's executables in memory: a resume traces its step as its save did
-        # (`Startup.beside`), which this process's own caches would otherwise serve uncompiled.
+        # (`Startup.beside`), which this process's own caches would otherwise serve uncompiled. Its trainer
+        # made first, whose key's own programs are no fit's.
+        resumed = trainer(tracker)
         jax.config.update("jax_compilation_cache_dir", str(fresh))
         compilation_cache.reset_cache()
         jax.clear_caches()
         with caplog.at_level(logging.WARNING, logger="dew._cache"):
-            run(tracker)
+            run(resumed, 2)
     finally:
         for name, value in zip(names, before, strict=True):
             jax.config.update(name, value)
