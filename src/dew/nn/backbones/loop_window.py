@@ -1,6 +1,6 @@
 """A count of passes given per call whose gradient a cut truncates (`Loop.backprop_steps`), run as two scans:
-the passes before the cut under one that differentiates nothing, every parameter it reads stopped, and the
-last `backprop_steps` passes under one of that many steps and no branch, from wherever the count puts the cut
+the passes before the cut under one that differentiates nothing, every value it reads stopped, and the last
+`backprop_steps` passes under one of that many steps and no branch, from wherever the count puts the cut
 (row 16817). A backward pass transposes no conditional and saves residuals for the window's passes alone,
 where one scan over every pass the loop allows switched each between skipped, held and run, and saved the run
 branch's residuals for every pass, a skipped one's written as zeros.
@@ -8,15 +8,22 @@ branch's residuals for every pass, a skipped one's written as zeros.
 What a held pass sows (its routers' loads, its attention's maxima) is kept as a constant: a router's balance
 loss differentiates through the window's passes alone. Its exit, read from its stopped state, still trains
 the coda, the norm and the gate: the held passes' entering states are kept, and their exits run after the
-held scan under one scan of their own, outside it, each row past the held ones dropped (`_masked`).
+held scan under one scan of their own, outside it. Each scan's sows are stitched into one row a later pass,
+in pass order, as one scan of every pass sows them (`_published`).
 """
 
 from __future__ import annotations
+
+from collections.abc import Mapping
 
 import jax
 import jax.numpy as jnp
 from flax import linen as nn
 
+from dew import _cache
+from dew.batch import sows_appended
+
+from ..dropout import adapter_dropout
 from ..pass_rules import exit_buffers, exits_filled
 from ..protocols import fixed_remat
 from .loop_stopping import sown_switch
@@ -36,42 +43,57 @@ def window_taken(looped, runs: list[tuple[range, bool]]) -> bool:
     """Whether `looped`'s (`looping._Passes`) count given per call runs its cut as held passes and a window
     (`cut_window`): a cut of fewer passes than its later ones (`Loop.backprop_steps`), its later passes one
     run alike in their exits (`runs`, `exit_runs`), in a call that writes no cache (whose entries a pass's
-    view names by its step), keeps no midpoint, shares no cache, drives no pass of its own and draws no
-    parameter."""
+    view names by its step), keeps no midpoint, shares no cache, drives no pass of its own, draws no
+    parameter and draws no stream a pass (`_draws_by_pass`)."""
     loop, model = looped.loop, looped.model
     window = loop.backprop_steps
     return (window is not None and window < loop.steps - 1 and len(runs) == 1 and looped.shared is None
             and looped.driven is None and looped.mid is None and not model.is_mutable_collection('cache')
-            and not model.is_initializing())
+            and not model.is_initializing() and not _draws_by_pass(looped))
+
+
+def _draws_by_pass(looped) -> bool:
+    """Whether a training step's passes draw from a stream each (their dropout masks, an adapter's, a
+    quantized product's stochastic rounding, `_Passes.fixed`): one scan of every pass splits the step's key
+    a pass (`_Passes.scan`), which two scans would split apart."""
+    trace = _cache.QUANTIZED_TRACE.value
+    return looped.train and (looped.model.drops_masks or bool(adapter_dropout())
+                             or (trace is not None and trace.rounds_stochastically))
 
 
 def cut_window(looped, x, bank, count, thetas, theta, *, exits: bool):
     """`looped`'s later passes of a count `count` given per call from `x` and `bank`: those before the cut
     held (`held_passes`), their exits read after them (`held_exits`), then the window of the last
-    `backprop_steps` (`window_passes`); `thetas` the passes' θ rows (`looping._theta`'s) or None, `theta`
-    the one every pass reads where they hold none. The state and bank the last pass left and the passes'
-    exits, a row a later pass (`pass_rules.exit_buffers`), as `looping._Passes.scanned` leaves them."""
+    `backprop_steps` (`window_passes`), each scan's sows published as one (`_published`); `thetas` the
+    passes' θ rows (`looping._theta`'s) or None, `theta` the one every pass reads where they hold none. The
+    state and bank the last pass left and the passes' exits, a row a later pass (`pass_rules.exit_buffers`),
+    as `looping._Passes.scanned` leaves them."""
     model, steps = looped.model, range(1, looped.loop.steps)
     cut = count - looped.loop.backprop_steps
     kept = tuple(exits and kept for kept in (looped.exit_states, looped.exit_outputs, looped.gates_block))
     buffers = exit_buffers(model, x, len(steps), *kept)
-    held, held_bank, entering = held_passes(looped, x, bank, cut, thetas, theta, keep=any(kept))
+    held, held_bank, entering, sown = held_passes(looped, x, bank, cut, thetas, theta, keep=any(kept))
     if entering is not None:
-        buffers = held_exits(looped, entering, cut, buffers)
+        buffers, coda = held_exits(looped, entering, cut, buffers)
+        sown = _merged(sown, coda)
     # Where no pass is held, the window starts from the first pass's state, whose gradient it reads where
     # the count leaves no cut.
     x, bank = jax.tree.map(lambda held, own: jnp.where(cut > 1, held, own), (held, held_bank), (x, bank))
-    return window_passes(looped, x, bank, cut, thetas, theta, buffers, exits=exits)
+    state, window = window_passes(looped, x, bank, cut, thetas, theta, buffers, exits=exits)
+    _published(looped, len(steps), cut, sown, window)
+    return state, None
 
 
 def held_passes(looped, x, bank, cut, thetas, theta, *, keep: bool):
     """The later passes before `cut` (a later pass's step, from 1) under one scan of every later pass the loop
     allows, each before the cut run from the state the one before left and every other skipped
-    (`sown_switch`), every parameter read stopped and the state handed in stopped, so no gradient reaches the
-    scan and a backward pass transposes none of it. The state and bank the last held pass left and, where
-    `keep`, each held pass's entering state, its row its step less one (the exit of the pass before it,
-    which `held_exits` reads)."""
+    (`sown_switch`), every value it reads stopped (its parameters, its state, its θ, the call's inputs, the
+    prelude's publications and the block's input), so no gradient reaches the scan and a backward pass
+    transposes none of it. The state and bank the last held pass left; where `keep`, each held pass's
+    entering state, its row its step less one (the exit of the pass before it, which `held_exits` reads);
+    and its sows, stopped, a row a later pass, a skipped one's zero."""
     steps = range(1, looped.loop.steps)
+    operands, theta = _stopped((looped.inputs, looped.prelude, looped.injected)), _stopped(theta)
 
     def later(module, carry, step_inputs):
         rows, step = step_inputs
@@ -81,7 +103,7 @@ def held_passes(looped, x, bank, cut, thetas, theta, *, keep: bool):
             if entering is not None:
                 entering = jax.lax.dynamic_update_index_in_dim(entering, x, step - 1, 0)
             (x, bank), _, _ = looped.stepped(module, (x, bank), theta if rows is None else rows, step=step,
-                                             block=looped.pass_block, exits=False)
+                                             operands=operands, block=looped.pass_block, exits=False)
             return x, bank, entering
 
         skipped = (lambda module, carry: carry, held)
@@ -90,41 +112,41 @@ def held_passes(looped, x, bank, cut, thetas, theta, *, keep: bool):
     reading = nn.map_variables(later, 'params', trans_in_fn=_stopped)
     entering = jnp.zeros((len(steps), *x.shape), x.dtype) if keep else None
     xs = (_stopped(thetas), jnp.arange(steps.start, steps.stop, dtype=jnp.int32))
-    (x, bank, entering), _ = looped.scan(reading, steps, _stopped((x, bank, entering)), xs)
-    return x, bank, entering
+    ((x, bank, entering), _), sown = _scanned(looped, reading, steps, _stopped((x, bank, entering)), xs)
+    return *_stopped((x, bank, entering)), _stopped(sown)
 
 
-def held_exits(looped, entering, cut, buffers: tuple) -> tuple:
+def held_exits(looped, entering, cut, buffers: tuple) -> tuple[tuple, dict]:
     """`buffers` (`exit_buffers`) with each held pass's exit (`looping._Passes.exit_of`) at its row: read from
     its entering states `entering` (`held_passes`), stopped, under one scan of a row a later pass, outside
     the held passes' scan, so its coda, norm and gate take their gradients; a row past the held ones is
-    dropped, its sows zero (`_masked`)."""
+    dropped, its sows zero (`_masked`). Beside them its sows, a row a later pass."""
     steps = range(1, looped.loop.steps)
 
     def later(module, carry, step_inputs):
         state, step = step_inputs
-        valid = step < cut
 
         def exited(module):
             selected, output, gated = looped.exit_of(module, state, None, stop=True)
             return (selected if looped.exit_states else None, output if looped.exit_outputs else None, gated)
 
-        return carry, _masked(looped, exited, valid)(module)
+        return carry, _masked(looped, exited, step < cut)(module)
 
     stepping = nn.remat(fixed_remat(later)) if looped.loop.remat else later
-    steps_in = jnp.arange(steps.start, steps.stop, dtype=jnp.int32)
-    _, rows = looped.scan(stepping, steps, (), (entering, steps_in))
-    held = (steps_in < cut).reshape(-1, *(1,) * (entering.ndim - 1))
-    return tuple(None if buffer is None else jnp.where(held, row.astype(buffer.dtype), buffer)
-                 for buffer, row in zip(buffers, rows, strict=True))
+    numbered = jnp.arange(steps.start, steps.stop, dtype=jnp.int32)
+    (_, rows), sown = _scanned(looped, stepping, steps, (), (entering, numbered))
+    held = numbered < cut
+    return tuple(None if buffer is None else jnp.where(held.reshape(-1, *(1,) * (buffer.ndim - 1)),
+                                                       row.astype(buffer.dtype), buffer)
+                 for buffer, row in zip(buffers, rows, strict=True)), sown
 
 
 def window_passes(looped, x, bank, cut, thetas, theta, buffers: tuple, *, exits: bool):
     """The last `backprop_steps` later passes, from `cut` on, under one scan of that many steps and no branch:
     at the cut its entering state and the exit of the pass before it stopped, as the cut stops them
-    (`counted_branch`); a step before the first later pass (a count within the window) run and
-    dropped, its state, exit row and sows those it was handed (`_masked`). Its state, bank and exits as
-    `cut_window` leaves them."""
+    (`counted_branch`); a step before the first later pass (a count within the window) run and dropped, its
+    state and exit row those it was handed and its sows unpublished (`_published`). Its state, bank and
+    exits as `cut_window` leaves them, and its sows, a row a window step."""
     window = looped.loop.backprop_steps
     steps = cut + jnp.arange(window, dtype=jnp.int32)
 
@@ -132,12 +154,9 @@ def window_passes(looped, x, bank, cut, thetas, theta, buffers: tuple, *, exits:
         rows, step = step_inputs
         x, bank, buffers = carry
         valid, at_cut = step >= 1, step == cut
-
-        def ran(module):
-            return looped.stepped(module, (x, bank), theta if rows is None else rows, step=step,
-                                  exit_stop=at_cut, enter_stop=at_cut, block=looped.pass_block, exits=exits)
-
-        state, exited, _ = _masked(looped, ran, valid)(module)
+        state, exited, _ = looped.stepped(module, (x, bank), theta if rows is None else rows, step=step,
+                                          exit_stop=at_cut, enter_stop=at_cut, block=looped.pass_block,
+                                          exits=exits)
         x, bank = jax.tree.map(lambda new, old: jnp.where(valid, new, old), state, (x, bank))
         index = jnp.maximum(step - 1, 0)
         exited = tuple(None if leaf is None else
@@ -149,8 +168,65 @@ def window_passes(looped, x, bank, cut, thetas, theta, buffers: tuple, *, exits:
     stepping = nn.remat(fixed_remat(later)) if looped.loop.remat else later
     rows = None if thetas is None else jax.tree.map(
         lambda leaf: jnp.take(leaf, jnp.maximum(steps - 1, 0), axis=0), thetas)
-    (x, bank, buffers), _ = looped.scan(stepping, range(1, window + 1), (x, bank, buffers), (rows, steps))
-    return (x, bank, buffers), None
+    (state, _), sown = _scanned(looped, stepping, range(1, window + 1), (x, bank, buffers), (rows, steps))
+    return state, sown
+
+
+def _scanned(looped, later, steps: range, carry, xs):
+    """`looped.scan` of `later` over `steps` whose sows stay out of the call's collections: its carry and
+    outputs, and its sows stacked a row a step, which `_published` stitches."""
+    stash: dict = {}
+
+    def kept(view, variables):
+        stash.update(variables)
+        return {collection: dict(tree) for collection, tree in view.held.items()}
+
+    return looped.scan(later, steps, carry, xs, kept=kept), stash
+
+
+def _published(looped, length: int, cut, held: dict, window: dict) -> None:
+    """The later passes' sows appended to the call's collections a pass at a time in pass order, as one scan
+    of every pass appends them (`looping.PassStack.outside`): `held`'s rows (a row a later pass, a pass
+    the held scan skipped zero) with the window's (`window`, a row a window step) at their passes' rows,
+    a window step before the first later pass dropped."""
+    rows = cut - 1 + jnp.arange(looped.loop.backprop_steps)
+    at = jnp.where(rows >= 0, rows, length)
+
+    def placed(base, own):
+        base = jnp.zeros((length, *own.shape[1:]), own.dtype) if base is None else base
+        return base.at[at].set(own.astype(base.dtype), mode='drop')
+
+    stitched = _merged(held, window, placed)
+    if not stitched:
+        return
+
+    def appended(variables):
+        out = {collection: dict(tree) for collection, tree in variables.items()}
+        for collection, tree in stitched.items():
+            kept = out.get(collection, {})
+            for index in range(length):
+                kept = sows_appended(kept, jax.tree.map(lambda leaf, index=index: leaf[index], tree))
+            out[collection] = kept
+        return out
+
+    nn.map_variables(lambda module: None, tuple(stitched), trans_out_fn=appended, mutable=True)(looped.model)
+
+
+def _merged(base, own, combine=None):
+    """`base`'s sows with `own`'s, key by key, each leaf both hold combined (`combine`, else summed: sows of
+    distinct sites never meet), one held alone kept, or `own`'s alone placed (`combine(None, leaf)`)."""
+    if isinstance(own, Mapping) or isinstance(base, Mapping):
+        base, own = base or {}, own or {}
+        return {name: _merged(base.get(name), own.get(name), combine) for name in {**base, **own}}
+    if isinstance(own, tuple) or isinstance(base, tuple):
+        base = base or (None,) * len(own)
+        own = own or (None,) * len(base)
+        return tuple(_merged(left, right, combine) for left, right in zip(base, own, strict=True))
+    if own is None:
+        return base
+    if combine is not None:
+        return combine(base, own)
+    return own if base is None else base + own
 
 
 def _masked(looped, function, valid):
@@ -168,4 +244,6 @@ def _masked(looped, function, valid):
 
 
 def _stopped(tree):
-    return jax.tree.map(jax.lax.stop_gradient, tree)
+    """`tree` with every float leaf cut from the gradient, every other leaf as it is."""
+    return jax.tree.map(lambda leaf: jax.lax.stop_gradient(leaf) if isinstance(leaf, jax.Array)
+                        and jnp.issubdtype(leaf.dtype, jnp.inexact) else leaf, tree)

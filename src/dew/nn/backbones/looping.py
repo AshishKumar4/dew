@@ -129,7 +129,6 @@ from ..sharding import (
 )
 from .decoder_stack import BY_CALL, WRITTEN, Loop, PassView, SharedPassView, banked_collections
 from .layer_names import group_layers
-from .loop_window import counted_branch, cut_window, window_taken
 from .loop_stopping import (
     NEVER_EXITS,
     PassExit,
@@ -141,6 +140,7 @@ from .loop_stopping import (
     sown_switch,
     stopped_on,
 )
+from .loop_window import counted_branch, cut_window, window_taken
 
 
 def _preamble(model, loop: Loop, x, injected, *, stop: bool, normed=None, theta=None):
@@ -2298,11 +2298,12 @@ class _Passes:
             self.exited.extend(_sown_exits(self.model, leavings, outputs, gated, ran, self.valid))
         return x, bank
 
-    def scan(self, later, steps: range, carry, xs, *, exits_after: bool = False):
+    def scan(self, later, steps: range, carry, xs, *, exits_after: bool = False, kept=None):
         """`later(module, carry, x)` over the later passes `steps` under one scan of their collections
         (`pass_stack`, stacked; the coda each exit runs after it with `exits_after`), each pass's `x` its row
         of `xs`, a shared cache carried from pass to pass: the scan every scanning driver runs (`scanned`,
-        `stop_scanned`). The carry the last pass left, and the passes' outputs stacked."""
+        `stop_scanned`). The carry the last pass left, and the passes' outputs stacked; with `kept(view,
+        variables)`, what they write is its to keep (`loop_window._scanned`), not appended (`PassStack`)."""
         view, mapped = self.pass_stack(steps, stacked=True, exits_after=exits_after)
         shared = self.shared is not None
         stacked = tuple(collection for collection in mapped if not shared or collection != 'cache')
@@ -2310,7 +2311,8 @@ class _Passes:
                        variable_broadcast=DenyList(mapped), split_rngs={'params': False, 'dropout': True},
                        length=len(steps), metadata_params={nn.PARTITION_NAME: None})
         return nn.map_variables(scan, mapped_collections=mapped, trans_in_fn=view.inside,
-                                trans_out_fn=view.outside, mutable=True)(self.model, carry, xs)
+                                trans_out_fn=view.outside if kept is None else functools.partial(kept, view),
+                                mutable=True)(self.model, carry, xs)
 
     def counted_step(self, module, carry, theta, step, passes, first: int = 1, *, exits: bool = True):
         """Run this pass below the count, its exit in row `step - first` of the carried exits, its parameters
