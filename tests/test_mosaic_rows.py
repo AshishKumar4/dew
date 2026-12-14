@@ -269,8 +269,9 @@ def test_a_plain_norms_wide_rows_take_the_masked_launch_at_their_own_warps_where
         rows = jax.ShapeDtypeStruct((12288, width), jnp.bfloat16)
         with generation.assumed("sm90"), tuning.seen() as seen:
             lowered = lowered_for(step, (rows, jax.ShapeDtypeStruct((width,), jnp.float32), rows), "sm90")
+        configs = (norm_swiglu.RowsConfig, norm_swiglu.ReverseConfig)
         found[width] = (sorted({(type(each.op).__name__, each.config.warps) for each in seen
-                                if isinstance(each.op, (norm_swiglu.RmsForward, norm_swiglu.RmsBackward))}),
+                                if isinstance(each.config, configs)}),
                         [call.kind for call in kernel_calls(lowered, unrun=True)])
     assert found[2560] == ([("RmsBackward", 2), ("RmsForward", 2)], ["triton"] * 2), found
     assert found[4096] == ([("RmsBackward", 8), ("RmsForward", 8)], ["triton"] * 2), found
