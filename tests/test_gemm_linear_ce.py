@@ -153,7 +153,8 @@ def test_a_bf16_heads_gradients_on_the_templates_products_hold_check_1(biased, t
     head's logits over drawn heads (check 1) against the float64 head whose logits round to bf16
     (`rounded_to`, its cotangent rounding with them). Which ran is the loss's routes': the plain tiled head
     launches its products on the template, the others none; its backward takes the fused choice its forward
-    takes, the biased one's its forward's alone. Operands of eighths, so every product's sum is exact in
+    takes, the biased one's its forward's alone; the plain whole head's forward is one launch storing its
+    logits (`linear_ce.head_terms`). Operands of eighths, so every product's sum is exact in
     any order."""
     tokens, features, vocab = 96, 64, 97
 
@@ -196,9 +197,9 @@ def test_a_bf16_heads_gradients_on_the_templates_products_hold_check_1(biased, t
 
     with generation.routes() as routes:
         jax.eval_shape(fused, *draw(0))
-    if tile is not None:
-        taken = [route.kernel for route in routes if route.choice == "linear_ce"]
-        assert taken == ["mosaic"] * (1 if biased else 2), taken
+    taken = [route.kernel for route in routes if route.choice == "linear_ce"]
+    # A plain whole head's forward is the one launch storing its logits as it takes its rows' terms.
+    assert taken == ["mosaic"] * ((0 if biased else 1) if tile is None else (1 if biased else 2)), taken
     products = {route.kernel for route in routes if route.choice == "grouped_matmul"}
     assert products == (set() if biased or tile is None else {"mosaic"}), products
     label = f"bf16 head{' biased' if biased else ''} {'whole' if tile is None else 'tiled'} fused"

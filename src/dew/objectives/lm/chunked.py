@@ -719,14 +719,21 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
                  live)
 
 
+def _plain_bf16_head(precision, softcap, excluded, temperature: float, columns: _Columns,
+                     picked: bool = False, group: tuple[str, ...] = ()) -> bool:
+    """Whether a head is the plain bf16 one the template's launches take (`linear_ce`): the bf16
+    product's logits (`BF16`) with no cap, exclusion, temperature, picked target, per-column terms or
+    vocabulary split."""
+    return (precision is BF16 and softcap is None and excluded is None and temperature == 1.0 and not picked
+            and not group and columns.scale is None and columns.bias is None)
+
+
 def _fused_gradients(states, table, labels, operands, excluded, softcap, columns: _Columns, precision,
                      temperature: float, picked: bool, group: tuple[str, ...]) -> bool:
     """Whether a head's gradients take the template's products a vocabulary tile at a time
-    (`linear_ce.head_tile_gradients`, `_bounded_head_bwd`): a plain bf16 head's (no cap, exclusion,
-    temperature, picked target, per-column terms or vocabulary split) wherever its fused loss takes it
-    (`linear_ce.takes_head_gradients`). Read once a call, as it traces."""
-    if (softcap is not None or excluded is not None or temperature != 1.0 or picked or group
-            or columns.scale is not None or columns.bias is not None):
+    (`linear_ce.head_tile_gradients`, `_bounded_head_bwd`): a plain bf16 head's (`_plain_bf16_head`)
+    wherever its fused loss takes it (`linear_ce.takes_head_gradients`). Read once a call, as it traces."""
+    if not _plain_bf16_head(precision, softcap, excluded, temperature, columns, picked, group):
         return False
     from dew.nn.kernels.templates.gemm import linear_ce
 
@@ -778,11 +785,16 @@ def _softmax_cotangent(logits, first, excluded, peaks, masses, rests, labels, d_
 
 
 def _whole_head_terms(hidden, table, targets, excluded, softcap, precision, predict, temperature,
-                      columns: _Columns, picked: bool):
+                      columns: _Columns, picked: bool, group: tuple[str, ...]):
     """The whole `[tokens, vocab]` product in at least fp32, each row's
     maximum, the sum of exponentials scaled to it and the rest of the row's
     sum scaled likewise (`_row_terms`), and what `_forward` returns of the
-    logits: losses, the top-1 column (None unless `predict`), log Z."""
+    logits: losses, the top-1 column (None unless `predict`), log Z. A plain
+    bf16 head's (`_plain_bf16_head`) come from the one launch that stores its
+    bf16 logits as it takes its rows' terms of them (`linear_ce.head_terms`),
+    where one is selected, so the logits are written once and never read back
+    whole for their terms (a reduction that took over half the product's time
+    on an H100 at a 248320-word head)."""
     operands = _operand_dtype(precision, at_least_fp32(hidden.dtype))
     flat = hidden.reshape(-1, table.shape[1]).astype(operands)
     labels = targets.reshape(-1)
@@ -790,6 +802,20 @@ def _whole_head_terms(hidden, table, targets, excluded, softcap, precision, pred
     # (`WHOLE_LOGITS`): what a tiled head holds a tile of alone, where the table's cast, its per-token
     # results and its gradients are its own as much as this head's.
     table = table.astype(operands)
+    stored = None
+    if _plain_bf16_head(precision, softcap, excluded, temperature, columns, picked, group):
+        from dew.nn.kernels.templates.gemm import linear_ce
+
+        with jax.named_scope(HEAD_SCOPE):
+            stored = linear_ce.head_terms(flat, table, labels)
+    if stored is not None:
+        loss, peak, mass, rest, held = stored
+        with jax.named_scope(HEAD_SCOPE):
+            raw = checkpoint_name(held, WHOLE_LOGITS)
+            # The first column holding each row's maximum, as `_row_terms` predicts.
+            best = jnp.argmax(raw, axis=-1).astype(jnp.int32).reshape(targets.shape) if predict else None
+        return raw, (peak, mass, rest), (loss.reshape(targets.shape), best,
+                                         (peak + jnp.log(mass)).reshape(targets.shape))
     with jax.named_scope(HEAD_SCOPE):
         raw = checkpoint_name(_whole_logits(flat, table, precision), WHOLE_LOGITS)
         logits = _without(capped_logits(columns.logits(_widened(raw)), softcap, temperature), 0, excluded)
@@ -827,7 +853,7 @@ def _whole_head_fwd(chunks, precision, predict, temperature, picked, group, hidd
                     softcap, columns):
     del chunks
     raw, normalizer, outputs = _whole_head_terms(hidden, table, targets, excluded, softcap, precision,
-                                                 predict, temperature, columns, picked)
+                                                 predict, temperature, columns, picked, group)
     outputs, normalizer = _shared_partition(outputs, normalizer, group)
     # The product before the per-column terms and the cap is kept (a bf16 head's as bf16, `_whole_logits`),
     # so the backward multiplies nothing it did not have to: the state and head products alone.
@@ -1042,8 +1068,7 @@ def _fused_terms(hidden, table, labels, weights, z_loss: float, cap, columns: _C
     matrix = rounded_operand(table.astype(work), operands)
     product_matrix = table.astype(jnp.bfloat16) if precision is BF16 else matrix
     # A plain bf16 head's chunk may take the template, which each chunk's launch selects on its own operands.
-    templated = (gradients and precision is BF16 and cap is None and excluded is None and temperature == 1.0
-                 and columns.scale is None and columns.bias is None)
+    templated = gradients and _plain_bf16_head(precision, cap, excluded, temperature, columns)
 
     def tokens(start, carry, size):
         outputs, d_table, d_columns = carry
