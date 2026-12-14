@@ -1188,9 +1188,8 @@ def _evaluated(program, consts, args, *, lifted: frozenset = frozenset()):
             # tile, `_tiled`, which carries no mesh's types and binds no manual axis): the value as it is.
             outvals = invals
         else:
-            # A call (a custom derivative's, a jit's) bound with its programs as JAX's own evaluation binds it.
-            subfuns, params = eqn.primitive.get_bind_params(eqn.params)
-            outvals = eqn.primitive.bind(*subfuns, *invals, **params)
+            # A call (a custom derivative's, a jit's) bound as JAX's own evaluation binds it.
+            outvals = eqn.primitive.bind(*invals, **eqn.primitive.get_bind_params(eqn.params))
             outvals = outvals if eqn.primitive.multiple_results else [outvals]
         env.update(zip(eqn.outvars, outvals, strict=True))
     return [read(var) for var in program.outvars]
