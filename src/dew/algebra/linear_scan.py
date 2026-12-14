@@ -710,7 +710,7 @@ class Chunk(Expr):
 
     @classmethod
     def prefix(cls) -> Chunk: ...
-    """The tokens' exponents' compensated prefix, which every decay is an exponential of
+    """The tokens' exponents' prefix and span sums, which every decay is an exponential of
     (`scan._decays_value`): one pass, shared by the decays a form reads."""
 
     @classmethod
@@ -722,8 +722,8 @@ class Chunk(Expr):
 
     @classmethod
     def across_prefix(cls) -> Chunk: ...
-    """The compensated prefix of the tokens' exponents along the state's values (`Parts.across`, the token
-    "E"), as `prefix` the keys'."""
+    """The prefix of the tokens' exponents along the state's values (`Parts.across`, the token "E"), as
+    `prefix` the keys'."""
 
     @classmethod
     def across(cls, part: StringLike, prefix: Chunk) -> Chunk: ...
@@ -1205,10 +1205,10 @@ def _work(node: Chunk, extents: Extents, shape_of, precision: jax.lax.PrecisionL
     # A decay's prefix and spans, along the keys (`decay_keys` wide) or the values (`across`, theirs).
     for prefix, decay, width in ((Chunk.prefix, Chunk.decay, d), (Chunk.across_prefix, Chunk.across, v)):
         if terms.args_of(node, prefix) is not None:
-            # The compensated prefix (`scan._decays_value`): one pass over the tokens' exponents, one kernel.
-            return Work(operations=12.0 * c * width, kernels=1.0, kept_bytes=kept(c * width))
+            # The prefix (`scan._decays_value`): one pass over the tokens' exponents, one kernel.
+            return Work(operations=c * width, kernels=1.0, kept_bytes=kept(c * width))
         if (args := terms.args_of(node, decay)) is not None:
-            # Its pairs' exponentials of the prefix's differences, fused with the prefix's pass, one each.
+            # Its pairs' exponentials of their spans' own sums, fused with the prefix's pass, one each.
             part = terms.text(args[0])
             if part.endswith("_readout"):
                 # A static slice of the chunk's own decays (`scan._evaluated`), priced beside them.

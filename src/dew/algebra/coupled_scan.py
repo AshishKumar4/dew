@@ -15,19 +15,21 @@ lower-triangular system
     h_C = A_C h_0 + b_C m_0 + (B o g(., C))^T W,    m_C = m(0, C) m_0 + (B o m(., C))^T W,
 
 with `A_t` the alphas' product to `t`, `m(s, t)` the mus' over `(s, t]`, `g(s, t) = sum_{s <= r <= t}
-a(r, t) lam_r m(s, r)` and `b_t` its sum from the entering momentum (`_decayed_sums`). A 2x2 product has no
-logarithm, so its sums are running products a token at a time, not differences of a compensated prefix as
-the single state's decays are, each a scaled value (`dew.algebra.scaled`) held at its own range: a decay
-past float32's least normal is kept, and no sum is divided by another's (`_exponential`). Each term a sum
-weighs is brought into it once, the memory's and the outputs' terms summed in scaled arithmetic and landed
-once (`_sum`, `_summed`): a term past float32's range where the result is not cancels before it is rounded,
-as the token walk's running state does, and a read of the entering pair (`_read`) a key at a time, weighed
-after; each result the float computation's where it is its own (`_landed`). The solve is one forward
-substitution in scaled arithmetic (`_substituted`), its system's weights and sides never landed, its step's
-(`Derived.step`'s `kept`), which the outputs read again. The chunk's adjoint is its token walk's (`replay`),
-differentiated, as the single state's is, its faint decays never landed alone (`_decayed`). A packed
-document's first token (`Scan.reset`) enters a zero pair: its decays and its correction zero, the walk's
-pair selected to zero.
+a(r, t) lam_r m(s, r)` and `b_t` its sum from the entering momentum (`_decayed_floats`). A 2x2 product has no
+logarithm, so its sums are running products a token at a time. In the run's fast forms (the default,
+`numerics.Numerics.forms`) each is a float, every product a matrix product and the solve one triangular solve
+(`_floats_stepped`): the references' arithmetic (fla's `chunk_momentum_delta_rule`, in float32) at
+their accuracy. In the accurate forms (`setting.accurate`) each sum is a scaled value (`dew.algebra.scaled`)
+held at its own range: a decay past float32's least normal is kept, and no sum is divided by another's
+(`_exponential`). Each term a sum weighs is brought into it once, the memory's and the outputs' terms summed
+in scaled arithmetic and landed once (`_sum`, `_summed`): a term past float32's range where the result is not
+cancels before it is rounded, as the token walk's running state does, and a read of the entering pair
+(`_read`) a key at a time, weighed after; each result the float computation's where it is its own (`_landed`).
+The solve there is one forward substitution in scaled arithmetic (`_substituted`), its system's weights and
+sides never landed, its step's (`Derived.step`'s `kept`), which the outputs read again. The chunk's adjoint is
+its token walk's (`replay`), differentiated, as the single state's is, its faint decays never landed alone
+(`_decayed`). A packed document's first token (`Scan.reset`) enters a zero pair: its decays and its correction
+zero, the walk's pair selected to zero.
 
 The declaration names ranges for the operands its decays and `lam` read (`Scan.ranges`), which bound the
 chunk's sums (`_bounds`); a pair whose decays or `lam` no declared range bounds, whose sums pass float32's
@@ -39,7 +41,9 @@ from __future__ import annotations
 
 import functools
 import math
-from collections.abc import Mapping, Sequence
+import operator
+import types
+from collections.abc import Callable, Mapping, Sequence
 from typing import NamedTuple
 
 import jax
@@ -47,10 +51,12 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 from jax.custom_batching import custom_vmap
+from typing_extensions import TypeIs
 
-from dew.algebra import engine, linear_scan, scaled, terms
+from dew.algebra import engine, linear_scan, scaled, setting, terms
 from dew.algebra.forms import Derived, Refused, scalar_case_batch
 from dew.algebra.scan import (
+    _back,
     _carry_type,
     _decomposed,
     _exp,
@@ -308,60 +314,75 @@ def _reached(product) -> jax.Array:
     return product > 0
 
 
-def _decayed_sums(alpha: scaled.Scaled, mu: scaled.Scaled, lam) -> tuple:
+def _decayed_floats(alpha, mu, lam) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """A chunk's sums from its decays `alpha` and `mu` and weights `lam` `[C]` as floats, a token at a time,
+    each a running product (its FMA-contracted rounding, as the token walk's): `g` `[C, C + 1]`, row t
+    `g(s, t)` at column `s + 1` for token `s` (none past `t`) and `b_t` at column zero; the last token's
+    `m(., C)` `[C + 1]` (`m(0, C)` at column zero), and `A` `[C]`. `m(s, t) = mu_t m(s, t - 1)`, one at
+    `s = t`; `g(s, t) = alpha_t g(s, t - 1) + lam_t m(s, t)`."""
+    tokens = lam.shape[-1]
+    own = jnp.eye(tokens + 1, dtype=jnp.bool_)[1:]
+
+    def token(carried, step):
+        g, m, kept = carried
+        a, u, weight, mine = step
+        m = jnp.where(mine, 1.0, m * u)
+        g = a * g + weight * m
+        kept = kept * a
+        return (g, m, kept), (g, kept)
+
+    zeros = jnp.zeros((tokens + 1,), lam.dtype)
+    carried = tuple(varying_like(x, alpha, mu, lam) for x in (zeros, zeros.at[0].set(1.0),
+                                                                  jnp.ones((), lam.dtype)))
+    (_, last, _), (g, kept) = lax.scan(token, carried, (alpha, mu, lam, own))
+    return g, last, kept
+
+
+def _decayed_sums(alpha: scaled.Scaled, mu: scaled.Scaled, lam
+                  ) -> tuple[scaled.Scaled, scaled.Scaled, scaled.Scaled]:
     """A chunk's sums from its decays `alpha` and `mu` (scaled values) and weights `lam` `[C]`, a token at a
     time, each a running product of scaled values (`dew.algebra.scaled`: a 2x2 product's sums reach past
-    float32's range where the terms they weigh do not) beside its float twin, the float's where it is
-    ordinary (`_ordinary`): `g` `[C, C + 1]`, row t `g(s, t)` at column `s + 1` for token `s` (none past `t`)
-    and `b_t` at column zero; the last token's `m(., C)` `[C + 1]` (`m(0, C)` at column zero), and `A` `[C]`.
-    `m(s, t) = mu_t m(s, t - 1)`, one at `s = t`; `g(s, t) = alpha_t g(s, t - 1) + lam_t m(s, t)`."""
+    float32's range where the terms they weigh do not) beside its float twin (`_decayed_floats`), the float's
+    where it is ordinary (`_ordinary`), in `_decayed_floats`' layout."""
     tokens = lam.shape[-1]
     # The sums in the widest of their factors' types (a float64 decay beside a float32 gate's, x64's).
     lam = lam.astype(jnp.result_type(alpha.significand, mu.significand, lam))
     own = jnp.eye(tokens + 1, dtype=jnp.bool_)[1:]
     weights = scaled.scaled(lam)
-    floats = (scaled.landed(alpha).astype(lam.dtype), scaled.landed(mu).astype(lam.dtype), lam)
+    floats = (scaled.landed(alpha).astype(lam.dtype), scaled.landed(mu).astype(lam.dtype))
     tiny = np.finfo(lam.dtype).tiny
     faint = jnp.any(jnp.stack([(jnp.abs(running) < tiny) & (twin.significand != 0)
                                for running, twin in ((floats[0], alpha), (floats[1], mu))]))
 
     def token(carried, step):
-        scaled_parts, float_parts = carried
-        g, m, kept = (scaled.Scaled(significand, exponent, SUMS_REACH)
-                      for significand, exponent in scaled_parts)
-        g_f, m_f, kept_f = float_parts
-        a, u, weight, mine, a_f, u_f, lam_f = step
+        g, m, kept = (scaled.Scaled(significand, exponent, SUMS_REACH) for significand, exponent in carried)
+        a, u, weight, mine = step
         one = scaled.one_like(m.significand)
         m = _floored(scaled.where(mine, one, scaled.mul(m, u)))
         g = _floored(scaled.add(scaled.mul(a, g), scaled.mul(weight, m)))
         kept = _floored(scaled.mul(kept, a))
-        m_f = jnp.where(mine, 1.0, m_f * u_f)
-        g_f = a_f * g_f + lam_f * m_f
-        kept_f = kept_f * a_f
         held = tuple((x.significand, x.exponent) for x in (g, m, kept))
-        return (held, (g_f, m_f, kept_f)), (held[0], held[2], g_f, kept_f)
+        return held, (held[0], held[2])
 
     # The carries typed as the tokens vary (a checked `shard_map`'s manual axes), as a step's outputs vary.
     def seeded(*parts):
         return tuple(varying_like(x, alpha.significand, mu.significand, lam) for x in parts)
 
     zeros, exponents = jnp.zeros((tokens + 1,), lam.dtype), jnp.zeros((tokens + 1,), jnp.int32)
-    first = zeros.at[0].set(1.0)
-    carried = ((seeded(zeros, exponents), seeded(first, exponents),
-                seeded(jnp.ones((), lam.dtype), jnp.zeros((), jnp.int32))),
-               seeded(zeros, first, jnp.ones((), lam.dtype)))
-    ((_, last, _), (_, last_f, _)), (g, kept, g_f, kept_f) = lax.scan(
-        token, carried, (alpha, mu, weights, own, *floats))
-    return tuple(_ordinary(running, scaled.Scaled(significand, exponent, SUMS_REACH), faint)
-                 for running, (significand, exponent) in ((g_f, g), (last_f, last), (kept_f, kept)))
+    carried = (seeded(zeros, exponents), seeded(zeros.at[0].set(1.0), exponents),
+               seeded(jnp.ones((), lam.dtype), jnp.zeros((), jnp.int32)))
+    (_, (last, last_exponent), _), ((g, g_exponent), (kept, kept_exponent)) = lax.scan(
+        token, carried, (alpha, mu, weights, own))
+    g_f, last_f, kept_f = _decayed_floats(*floats, lam)
+    return (_ordinary(g_f, scaled.Scaled(g, g_exponent, SUMS_REACH), faint),
+            _ordinary(last_f, scaled.Scaled(last, last_exponent, SUMS_REACH), faint),
+            _ordinary(kept_f, scaled.Scaled(kept, kept_exponent, SUMS_REACH), faint))
 
 
 def _shifted(value: scaled.Scaled, first: float) -> scaled.Scaled:
-    """`value` a token back along its first axis, the chunk's first token's `first` (zero or one)."""
-    def back(part, fill):
-        return jnp.concatenate([jnp.full_like(part[:1], fill), part[:-1]])
-
-    return scaled.Scaled(back(value.significand, first), back(value.exponent, 0), value.reach)
+    """`value` a token back along its first axis, the chunk's first token's `first` (zero or one), each part
+    shifted as a float is (`scan._back`)."""
+    return scaled.Scaled(_back(value.significand, first), _back(value.exponent, 0), value.reach)
 
 
 def _sliced(value: scaled.Scaled, index) -> scaled.Scaled:
@@ -374,54 +395,84 @@ LOCAL_REACH = SUMS_REACH + 2048
 (`SUMS_REACH`) beside a float64 product's range and the chunk's tokens."""
 
 
-class Chunked(NamedTuple):
-    """A chunk's values that read no state (`_prepared`), its decayed sums scaled values (`_decayed_sums`)
-    each brought into its term once, none divided by another's factor: the system's strictly lower part `L`
-    (`L_ts = g(s, t - 1) C_t . B_s`) scaled, never landed (`_substituted`), the tokens' inputs `U`
+class Chunked[F](NamedTuple):
+    """A chunk's values that read no state (`_prepared`), its decayed sums floats in the fast forms
+    (`_decayed_floats`), scaled values in the accurate ones (`_decayed_sums`), each brought into its term
+    once, none divided by another's factor: the system's strictly lower part `L` (`L_ts = g(s, t - 1) C_t .
+    B_s`), scaled never landed (`_substituted`) where its sums are, the tokens' inputs `U`
     and corrections `C`, the entering memory's and momentum's factors a token back (`A_{t-1}`, `b_{t-1}`),
     the queries' dots with the keys and their sums `g(s, t)`, the entering memory's factors to each token
     (`A_t`), the queries and the momentum's factors to each token (`b_t`), the free readouts, the keys and
     their sums to the chunk's end by the memory (`g(s, C)`) and the momentum (`m(s, C)`), and the entering
-    memory's, momentum's and momentum's own factors there (`A_C`, `b_C`, `m(0, C)`)."""
+    memory's, momentum's and momentum's own factors there (`A_C`, `b_C`, `m(0, C)`). Each decayed sum and each
+    value weighed by one (`F`) a float in the fast forms, a scaled value in the accurate ones."""
 
-    lower: scaled.Scaled
+    lower: F
     inputs: jax.Array
     corrections: jax.Array
-    kept_before: scaled.Scaled
-    momentum_before: scaled.Scaled
+    kept_before: F
+    momentum_before: F
     dots: jax.Array
-    sums: scaled.Scaled
-    kept_to: scaled.Scaled
+    sums: F
+    kept_to: F
     queries: jax.Array
-    momentum: scaled.Scaled
+    momentum: F
     free: jax.Array
     keys: jax.Array
-    memory_sums: scaled.Scaled
-    momentum_sums: scaled.Scaled
-    kept: scaled.Scaled
-    entering_momentum: scaled.Scaled
-    momentum_kept: scaled.Scaled
+    memory_sums: F
+    momentum_sums: F
+    kept: F
+    entering_momentum: F
+    momentum_kept: F
+
+
+Prepared = Chunked[scaled.Scaled] | Chunked[jax.Array]
+"""A chunk's prepared values (`_prepared`): scaled in the accurate forms, floats in the fast ones."""
+
+
+def _in_floats(chunk: Prepared) -> TypeIs[Chunked[jax.Array]]:
+    """Whether `chunk` holds floats (the fast forms'), not scaled values."""
+    return not isinstance(chunk.lower, scaled.Scaled)
+
+
+Index = int | slice | tuple[types.EllipsisType | int | slice, ...]
+"""An index of a chunk's sums (`_laid_out`'s `part`)."""
+
+
+def _laid_out[F](sums: tuple[F, F, F], overlaps: F, b, u, c, q, r, *, back: Callable[[F, float], F],
+                 part: Callable[[F, Index], F], times: Callable[[F, F], F]) -> Chunked[F]:
+    """`Chunked`'s layout of a chunk's sums `(g, last, kept)` (`_decayed_sums`' or `_decayed_floats`'), its
+    overlaps `C B^T` and its tokens' parts, read alike in either representation: `back` a token back, `part`
+    an index, `times` a weighing."""
+    g, last, kept = sums
+    before = back(g, 0.0)
+    ends = part(g, -1)
+    return Chunked(
+        lower=times(overlaps, part(before, (..., slice(1, None)))), inputs=u, corrections=c,
+        kept_before=back(kept, 1.0), momentum_before=part(before, (..., 0)), dots=q @ b.T,
+        sums=part(g, (..., slice(1, None))), kept_to=kept, queries=q, momentum=part(g, (..., 0)), free=r,
+        keys=b, memory_sums=part(ends, slice(1, None)), momentum_sums=part(last, slice(1, None)),
+        kept=part(kept, -1), entering_momentum=part(ends, 0), momentum_kept=part(last, 0))
 
 
 def _prepared(first, second, lam, b, u, c, q, r, cut, *, base2: bool,
-              reader_scale: float | np.floating) -> Chunked:
-    """A chunk's values that read no state (`Chunked`), from its tokens' parts (`_chunk_parts`)."""
-    alpha, mu = _exponential(first, base2, cut), _exponential(second, base2, cut)
-    g, last, kept = _decayed_sums(alpha, mu, lam)
-    before = _shifted(g, 0.0)
-    # Each overlap `C_t . B_s` a key at a time in scaled arithmetic, never rounded alone beneath the least
-    # normal before its weight (2^-150 over 2^100).
-    overlaps = _summed(_outer, (c.T, b.T), (c.shape[0], b.shape[0]))
-    lower = scaled.mul(overlaps, _sliced(before, (..., slice(1, None))))
-    ends = _sliced(g, -1)
+              reader_scale: float | np.floating) -> Prepared:
+    """A chunk's values that read no state (`Chunked`), from its tokens' parts (`_chunk_parts`): in the fast
+    forms (the default) floats, the decays the scan's own exponentials (`scan._exp`) zero where `cut`, their
+    sums the float running products (`_decayed_floats`) and every overlap a matrix product, the references'
+    arithmetic at their accuracy; in the accurate forms (`setting.accurate`) scaled values, each kept past
+    float32's range. One layout, its parts read alike in either (`_laid_out`)."""
     q = reader_scale * q
-    dots = q @ b.T
-    return Chunked(
-        lower=lower, inputs=u, corrections=c, kept_before=_shifted(kept, 1.0),
-        momentum_before=_sliced(before, (..., 0)), dots=dots, sums=_sliced(g, (..., slice(1, None))),
-        kept_to=kept, queries=q, momentum=_sliced(g, (..., 0)), free=r, keys=b,
-        memory_sums=_sliced(ends, slice(1, None)), momentum_sums=_sliced(last, slice(1, None)),
-        kept=_sliced(kept, -1), entering_momentum=_sliced(ends, 0), momentum_kept=_sliced(last, 0))
+    if setting.accurate():
+        alpha, mu = _exponential(first, base2, cut), _exponential(second, base2, cut)
+        # Each overlap `C_t . B_s` a key at a time in scaled arithmetic, never rounded alone beneath the least
+        # normal before its weight (2^-150 over 2^100).
+        overlaps = _summed(_outer, (c.T, b.T), (c.shape[0], b.shape[0]))
+        return _laid_out(_decayed_sums(alpha, mu, lam), overlaps, b, u, c, q, r, back=_shifted, part=_sliced,
+                         times=scaled.mul)
+    alpha, mu = (jnp.where(cut, 0.0, _exp(base2, x)) for x in (first, second))
+    sums = _decayed_floats(alpha, mu, lam.astype(jnp.result_type(alpha, mu, lam)))
+    return _laid_out(sums, c @ b.T, b, u, c, q, r, back=_back, part=operator.getitem, times=operator.mul)
 
 
 def _sum(first, *rest) -> scaled.Scaled:
@@ -516,7 +567,7 @@ def _substituted(lower: scaled.Scaled, sides: scaled.Scaled):
     return w
 
 
-def _inputs(chunk: Chunked, pair):
+def _inputs(chunk: Chunked[scaled.Scaled], pair):
     """A chunk's inputs `W` from the pair entering it: the system solved once in scaled arithmetic
     (`_substituted`) against each token's input and its correction's reads of the entering memory and
     momentum, each weighed by its factor, the sides never landed."""
@@ -536,13 +587,16 @@ def _leaving(entering_terms: tuple, keys, w, sums: scaled.Scaled):
     return _landed(running, twin, _reached((keys != 0).astype(w.dtype).T @ flushed))
 
 
-def _stepped(state, chunk: Chunked, issue=None):
+def _stepped(state, chunk: Prepared, issue=None):
     """The pair after a prepared chunk and the chunk's inputs it solved (`derive_coupled`'s `step`, kept
     for `_mapped`), its walk's decay as it was: the memory the entering memory decayed, the entering
     momentum weighed by its factor and the chunk's writes weighed by theirs; the momentum the entering one
-    decayed and the chunk's writes (`_leaving`)."""
+    decayed and the chunk's writes (`_leaving`; in floats where the chunk's values are, `_floats_stepped`)."""
     del issue
     decay, pair = state
+    if _in_floats(chunk):
+        leaving, w = _floats_stepped(chunk, pair)
+        return (decay, leaving), w
     w = _inputs(chunk, pair)
     memory = _leaving(((pair[0], chunk.kept), (pair[1], chunk.entering_momentum)), chunk.keys, w,
                       chunk.memory_sums)
@@ -578,13 +632,32 @@ def _scored(queries, keys, dots, values, weights):
 _scored.def_vmap(functools.partial(scalar_case_batch, _scored))
 
 
-def _mapped(chunk: Chunked, state, w, issue=None):
+def _floats_stepped(chunk: Chunked[jax.Array], pair) -> tuple:
+    """`_stepped`'s pair and inputs in floats: the system `(I - L) W` solved once by a triangular solve
+    against each token's input and its correction's reads of the entering pair weighed by their factors,
+    and the pair leaving the chunk."""
+    sides = (chunk.inputs + (chunk.corrections @ pair[0]) * chunk.kept_before[:, None]
+             + (chunk.corrections @ pair[1]) * chunk.momentum_before[:, None])
+    identity = jnp.eye(chunk.lower.shape[0], dtype=chunk.lower.dtype)
+    w = jax.scipy.linalg.solve_triangular(identity - chunk.lower, sides, lower=True, unit_diagonal=True)
+    memory = (pair[0] * chunk.kept + pair[1] * chunk.entering_momentum
+              + chunk.keys.T @ (w * chunk.memory_sums[:, None]))
+    momentum = pair[1] * chunk.momentum_kept + chunk.keys.T @ (w * chunk.momentum_sums[:, None])
+    return jnp.stack([memory, momentum]), w
+
+
+def _mapped(chunk: Prepared, state, w, issue=None):
     """A chunk's outputs from the pair entering it and the inputs its step solved (`derive_coupled`'s
     `mapped`): each token's query's reads of the entering memory and momentum weighed by their factors, its
     dots with the chunk's keys weighed by their sums against the chunk's inputs (`_summed`) and its free
-    readout, the float computation's where it is its own, else its scaled twin's (`_landed`)."""
+    readout, the float computation's where it is its own, else its scaled twin's (`_landed`); in floats
+    where the chunk's values are."""
     del issue
     pair = state[1]
+    if _in_floats(chunk):
+        return ((chunk.queries @ pair[0]) * chunk.kept_to[:, None]
+                + (chunk.queries @ pair[1]) * chunk.momentum[:, None] + (chunk.dots * chunk.sums) @ w
+                + chunk.free)
     weights = scaled.Scaled(chunk.sums.significand.T[..., None], chunk.sums.exponent.T[..., None],
                             chunk.sums.reach)
     memory = scaled.mul(_read(chunk.queries, pair[0]), _column(chunk.kept_to))

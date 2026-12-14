@@ -126,7 +126,7 @@ def rewritten(fn: Callable, *, saturation: engine.Saturation = engine.SATURATION
         # rewrite.
         if not ALGEBRA.value.on or jax_config.disable_jit.value:
             return fn(*args, **kwargs)
-        accurate = generation.numerics().forms == "accurate"
+        accurate = setting.accurate()
         statics = _statics(args, numbers)
         fixed = {name: value for name, value in kwargs.items() if name in names}
         dynamic, named = _dynamic(args, kwargs, numbers, names)
@@ -155,7 +155,7 @@ def rewritten_program(closed: jcore.Jaxpr, *,
     # Lowered as rewritten: no transformation differentiates past it (`fusion.LOWERED_AS_REWRITTEN`).
     token = fusion.LOWERED_AS_REWRITTEN.set(True)
     try:
-        return _passed(closed, generation.numerics().forms == "accurate", saturation, kernels=True)
+        return _passed(closed, setting.accurate(), saturation, kernels=True)
     finally:
         fusion.LOWERED_AS_REWRITTEN.reset(token)
 
