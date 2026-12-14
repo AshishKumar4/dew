@@ -355,10 +355,10 @@ def launch_seconds(rows: int, depth: int, width: int, dtype, precision: jax.lax.
     """The seconds the template's launch of a product takes on `target` at the tile it derives there
     (`grouped_mosaic._Mosaic.derived_seconds`, its priced walk): `rows` of `dtype` by a `[depth, width]`
     matrix, by a second one beside it where `paired`, through `epilogue` (side-free) into `out_dtypes`, as
-    `gemm` would call it; with `groups`, its rows those groups', each its own matrix, their sizes known as
-    the call runs (a mixture of experts' routed rows, priced as its walk prices an even routing; one local
-    expert's too, a grouped launch, as an exchange shard's is), None for a dense product; with
-    `gathered`, its rows read where they lie among that many tokens (`gemm`'s `gather`). None where the
+    `gemm` would call it; with `groups`, a grouped call's (one group too: an expert shard's one local
+    expert), its rows those groups', each its own matrix, their sizes known as the call runs (a mixture of
+    experts' routed rows, priced as its walk prices an even routing); with `gathered`, its rows read where
+    they lie among that many tokens (`gemm`'s `gather`); a dense product's where neither. None where the
     template derives no tile of it or `target` states no rate. A region's arm priced at its launch's own
     tile (`Region.launches`): a fused pair whose epilogue's registers hold narrower columns than the plain
     pair's walks more column tiles, each reading its rows again."""
