@@ -160,9 +160,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     def _merging_dense(self, ba) -> bool:
         """Whether `ba` is one product whose last wave a balanced tail may split (`pricing.merges`' `dense`):
         a dense call's, no second matrix paired with it or beside it, no scales its steps read."""
-        call = ba.arguments
-        return (bool(call.get('dense')) and call.get('paired') is None and not call.get('beside')
-                and not self._scaled)
+        return self._walks_alone(ba, chained=True) and not ba.arguments.get('beside')
 
     def _planned_tail(self, ba, config: tiling.Tiles, target) -> tail_of.Quote | None:
         """The balanced tail the launch at `config` takes, quoted (`_balancing`), whose saving its priced walk
@@ -621,10 +619,16 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             return None
         return derivation.Gathered.STEPS if self.STAGED_ROWS else derivation.Gathered.ROWS
 
-    def _walks_alone(self, ba) -> bool:
+    def _walks_alone(self, ba, *, chained: bool = False) -> bool:
         """Whether `ba` is one dense product walked alone (the walk `pricing.SplitWalk` prices): every row one
-        group's, no second matrix paired with it, beside it or chained to it, no scales its steps read."""
-        return self._merging_dense(ba) and not ba.arguments.get('chained')
+        group's, no second matrix paired with it or chained to it (taken where `chained`, as
+        `_merging_dense` takes them), no scales its steps read; matrices side by side one walk too
+        (`beside`: each column tile one matrix's product, their widths walked together, `_matrix_extents`),
+        whose tile its walk ranks as a plain product's of their columns (a 4B's gate and up on an H100
+        derived 128 x 256 beside, 128 x 192 as one matrix)."""
+        call = ba.arguments
+        return (bool(call.get('dense')) and call.get('paired') is None and not self._scaled
+                and (chained or not call.get('chained')))
 
     def _priced(self, ba, tile: tiling.Tiles, target):
         """The launch's walk of `ba` at `tile` (`pricing.Walk`, the one its kernel states) as its planner
