@@ -30,7 +30,7 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
 from dew import communicators
 from dew._coordination import from_every_process
-from dew._devices import device_memory, pool_share, pool_statement, stated_share
+from dew._devices import device_memory
 from dew._records import JSON
 from dew.algebra.records import Recorded, recording
 from dew.batch import FROZEN, Batch, at_path
@@ -79,16 +79,19 @@ from dew.training.memory import (
     offloads,
     placeable,
     placed_beside,
+    pool_record,
     recompute_more,
     recompute_record,
     remat_offloaded,
     remat_stated,
     remat_topmost,
     remat_topped,
+    rewrite_record,
     rung_record,
     step_fits,
     step_fits_admitted,
     temporaries_factor,
+    tiled_start,
     unlimited,
 )
 from dew.training.narrow import dict_keys, stored_root
@@ -178,8 +181,7 @@ class Candidate:
     head_product: jax.lax.PrecisionLike | None = None
     """The precision of the head's table product, when known and unique."""
     head_templated: bool = False
-    """Whether every head its trace scored whole would take the template's gradients tiled
-    (`chunked.head_products`), which a cold search starts the head tiled at (`FitSearch.started_tiled`)."""
+    """Whether every head its trace scored whole would take the template's gradients tiled (`tiled_start`)."""
     resident: Mapping[Hashable, int] = dataclasses.field(default_factory=dict)
     """Per-device argument bytes already resident, credited towards the compile limit."""
     arguments: Mapping[Hashable, int] = dataclasses.field(default_factory=dict)
@@ -838,37 +840,12 @@ def settled(planned: Planned, probes: Sequence[Probe], search: FitSearch,
             "autotuned": compiling.autotuned(local_devices(search.mesh)), **above}
 
 
-def pool_record(devices: Sequence) -> dict[str, JSON]:
-    """The allocator's limit a plan was made against, its tightest device's (`device_memory`), with the pool's
-    share and its source (`dew._devices.pool_statement`): a plan held to JAX's 75% of the device, its backend
-    opened before Dew sized the pool, is visible as such. Devices this process does not attach plan against
-    the memory stated for them (`compile_only`), at the share their loading run takes."""
-    limits = [limit for device in devices if (limit := device_memory(device).get("bytes_limit")) is not None]
-    attached = set(jax.local_devices())
-    # Devices this process does not attach plan at the share their loading run states (`stated_share`).
-    shares = [pool_share() if (share := stated_share(device)) is None else share
-              for device in devices if device not in attached]
-    stated = {"share": min(shares), "source": "compile_only"} if shares else pool_statement()
-    return {"limit": min(limits, default=None), **stated}
-
 
 def refusal_record(identity: str, config: Hashable, names: frozenset[str]) -> dict[str, JSON]:
     """A launch config refused for its kernels' spills (`report.refused_launches`), the config by its text."""
     kernels: list[JSON] = [*sorted(names)]
     return {"launch": identity, "config": repr(config), "kernels": kernels}
 
-
-def rewrite_record(made) -> dict[str, JSON]:
-    """A region the algebra pass rewrote as a compile traced its program (`dew.algebra.engine.AlgebraReport`,
-    `report.rewrites`): its equations, the sets admitted and the matches each fired, its iterations, nodes and
-    limits, its price before and after, its seconds, the roots its splice took, and whether an earlier window
-    of its structure derived it."""
-    fired: dict[str, JSON] = dict(made.fired)
-    limits: list[JSON] = list(made.limits)
-    admitted: list[JSON] = list(made.admitted)
-    return {"equations": made.equations, "admitted": admitted, "fired": fired, "iterations": made.iterations,
-            "nodes": made.nodes, "limits": limits, "limited": made.limited, "before": made.before,
-            "after": made.after, "seconds": made.seconds, "spliced": made.spliced, "reused": made.reused}
 
 
 def spill_record(miss: report.Miss) -> dict[str, JSON]:
@@ -1012,11 +989,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     start fit. Its plan records it (`settled`)."""
     chosen: jax.stages.CompilerOptions | None = None
     cold: bool = False
-    """Whether its start is no record's or checkpoint's (`admitted`'s `cold`): where alone its head may move
-    to its tile before its first compile (`started_tiled`)."""
+    """Whether its start is no record's or checkpoint's (`admitted`'s `cold`; `memory.tiled_start`)."""
     tiled_start: tuple[tuple[int, int] | None, bool] | None = None
-    """The head its start moved to, its tile and fusion (`started_tiled`), its compiler's base rung's from
-    then; None where it kept the start it was given."""
+    """The head its cold start moved to (`memory.tiled_start`), its compiler's base rung's from then."""
     fits_at: dict[str, tuple[int, tuple[Candidate, jax.stages.Compiled, jax.stages.CompilerOptions | None],
                              Companion | None, Companion | None]] = dataclasses.field(default_factory=dict)
     """Each rung a split fitted at, by its record (`rung`, as `misses` holds a rung: a rung's modules are Flax
@@ -1412,22 +1387,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         self._retain(key, compiled, fit=admission[0], cached=kept is not None)
         return (None if compiled is None else Companion(lowered, compiled)), admission
 
-    def started_tiled(self, candidate: Candidate) -> bool:
-        """Move a cold search's start to its head's tile (`Objective.tile_head`, fused where its loss fuses)
-        where the start's first lowering found the head it scores whole would take the template's gradients
-        tiled (`Candidate.head_templated`): the fused linear-CE tile, faster than the whole logits and holding
-        a tile of them, which the template's selector decides per head, operands and platform, not a rule
-        (row 16822). A head its run named stays (`Objective.tiles_first`); the search's base moves with it,
-        so its ladder climbs from the tile and its compiler's later layouts start there
-        (`StepCompiler._planned`)."""
-        if not (self.cold and not self.probes and candidate.head_templated and self.objective.tiles_first()):
-            return False
-        moved = self.objective.tile_head()
-        _log.info("starting at %s: the head's tiled gradients take the template", moved)
-        self.base = head_tile_of(self.objective)
-        self.tiled_start = (self.base, head_fused_of(self.objective))
-        return True
-
     def fits_here(self, split: int) -> bool:
         if self.ruled_out(split):
             # Its arguments alone are past the devices' room at every rung: no compile asks it again.
@@ -1455,8 +1414,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             if key not in self.lowered:
                 with handed(self.ahead):
                     self.lowered[key] = self.lowering(split)
-                if self.started_tiled(self.lowered[key]):
+                start = tiled_start(self.objective, self.lowered[key].head_templated,
+                                    cold=self.cold and not self.probes)
+                if start is not None:
                     # The whole head's lowering, dropped before any compile: the tile's is the start.
+                    (self.base, _), self.tiled_start = start, start
                     del self.lowered[key]
                     return self.fits_here(split)
             refused = len(self.refusals)

@@ -758,7 +758,7 @@ def _noted_template(hidden, table, targets, excluded, softcap, columns: _Columns
                     temperature: float, picked: bool, group: tuple[str, ...]) -> None:
     """Note, where a trace observes its heads (`head_products`), whether this head scored whole would take
     the template's gradients tiled (`_fused_gradients`, its tiled backward's own selector, on the operands
-    it reads here): what a fit search starts the head at (`FitSearch.started_tiled`)."""
+    it reads here): what a fit search starts the head at (`dew.training.memory.tiled_start`)."""
     if (held := _WHOLE_TEMPLATED.get()) is not None:
         operands = _operand_dtype(precision, at_least_fp32(hidden.dtype))
         held.append(_fused_gradients(hidden.reshape(-1, table.shape[1]), table, targets.reshape(-1),

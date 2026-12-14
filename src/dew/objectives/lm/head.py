@@ -11,7 +11,7 @@ moves a step from the whole logits to the fused tile to the tiled backward befor
 more (`dew.training.memory.recompute_more`), reading the head the objective reports
 (`Objective.program_key`), and a resumed run climbs to the rung it recorded. A cold search starts a head
 its run did not name at the fused tile where its tiled gradients take the template
-(`dew.training.planning.FitSearch.started_tiled`).
+(`dew.training.memory.tiled_start`).
 """
 
 from __future__ import annotations
@@ -190,10 +190,11 @@ class HeadedObjective(Objective[Loss, Effects]):
         self.head_fused = True
         return f"the head tiled {self.head_tile}"
 
-    def tiles_first(self) -> bool:
-        """Whether a fit search may start this head at its tile: its whole logits the class's default
-        (`keeps_whole_logits`), no head its run named, and none tiled yet."""
-        return self.head_tile is None and not self._head_named
+    def tiles_first(self, templated: bool) -> bool:
+        """Whether a cold fit search starts this head at its tile: where its whole head's tiled gradients take
+        the template (`templated`), its whole logits the class's default (`keeps_whole_logits`), no head its
+        run named, and none tiled yet."""
+        return templated and self.head_tile is None and not self._head_named
 
     def unfuse_head(self) -> str | None:
         """Move a tiled head to take its gradient in the backward, and report the move; None where

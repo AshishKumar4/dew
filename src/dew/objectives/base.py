@@ -1896,10 +1896,8 @@ class Objective(ABC, Generic[Loss, Effects]):
         """
         return None
 
-    def tiles_first(self) -> bool:
-        """Whether a cold fit search may start this objective's head at its tile (`tile_head`) where its
-        step's first trace finds the tiled head's gradients take the template (`FitSearch.started_tiled`):
-        a head whose whole logits are its default, not a choice its run named. None here: no such head."""
+    def tiles_first(self, templated: bool) -> bool:
+        """Whether a cold fit search starts its head at its tile (`memory.tiled_start`): none here."""
         return False
 
     def unfuse_head(self) -> str | None:
