@@ -1893,10 +1893,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             if (split := self.asked_jump(jump, candidates, named, ask) or parted(jump.rung)) is not None:
                 return split, jumped
             jumped.append(jump.rung)
-            # A release of the copies alone that freed nothing its miss needed gives them back: the next jump
-            # is priced from their source, where one from the release charged a remat place their bank.
-            if jump.rung != dataclasses.replace(source, narrow=False) or self.freed(
-                    named[self.asked.index(source)], named[self.asked.index(jump.rung)]):
+            # A release of the copies alone that missed gives them back: the next jump is priced from their
+            # source, where one from the release charged a place keeping them their whole bank, whatever less
+            # the release measured them to hold (a GPU's step casts its weights whole without them).
+            if jump.rung != dataclasses.replace(source, narrow=False):
                 source = jump.rung
         self.at(start)
         return self.floored(ask, start, resumed, candidates), jumped
