@@ -456,9 +456,9 @@ def test_a_generated_module_whose_tables_are_not_its_declarations_is_refused():
 
 
 def test_a_launch_called_with_a_tree_of_operands_is_declared_with_its_layout():
-    """A launch over a tuple of sides declares each span its reader replays as the meaning through its layout,
-    its value among them, and its rule's spans as none (row 13588); one closing over the enclosing trace's
-    value is declared as none."""
+    """A launch over a tuple of sides declares each span its reader replays as its statement through its
+    layout (row 13588): its value as the meaning, its pullback as the meaning's reverse mode (row 16710), each
+    under the launch's contract; one closing over the enclosing trace's value is declared as none."""
     from jax.core import ShapedArray
     from reference_error import equations
 
@@ -492,9 +492,10 @@ def test_a_launch_called_with_a_tree_of_operands_is_declared_with_its_layout():
 
     for span in spans:
         kind = span.params["kind"]
-        assert kind.declared is statement, kind
+        assert kind.declared.contract == statement.contract, kind
         replayed = jax.eval_shape(functools.partial(kind.layout, kind.declared.meaning), *typed(span.invars))
         assert jax.tree.leaves(replayed) == typed(span.outvars), (span, replayed)
+    assert any(span.params["kind"].declared is statement for span in spans), spans
     np.testing.assert_array_equal(np.asarray(spans[0].params["kind"].layout(meaning, side, factor, w)),
                                   np.asarray(launched((side, factor), w)))
 

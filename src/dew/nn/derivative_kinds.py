@@ -218,15 +218,17 @@ _calls_dropped = partial_eval.dce_rules[marked_call_p]
 
 def _dropped(used_outputs: list[bool], live_inputs: list[bool], equation):
     """JAX's dead-code elimination of a marked call (its call primitive's), a declared launch's span told
-    the places among its function's results of those it still returns (`KernelGlue.kept`)."""
+    the places among its function's results of those it still returns (`KernelGlue.kept`). A declared kind
+    on a call of other results than it counts is a transformation's of its span (a JVP's, a partial
+    evaluation's pieces, which JAX binds under the same kind), whose call states no statement: undeclared."""
     used_inputs, cleaned = _calls_dropped(used_outputs, live_inputs, equation)
     kind = equation.params["kind"]
     if (cleaned is None or not isinstance(kind, KernelGlue) or kind.declared is None
             or len(cleaned.outvars) == len(equation.outvars)):
         return used_inputs, cleaned
     places = range(len(used_outputs)) if kind.kept is None else kind.kept
-    told = dataclasses.replace(kind, kept=tuple(
-        place for place, used in zip(places, used_outputs, strict=True) if used))
+    told = (undeclared(kind) if len(places) != len(used_outputs) else dataclasses.replace(kind, kept=tuple(
+        place for place, used in zip(places, used_outputs, strict=True) if used)))
     return used_inputs, cleaned.replace(params={**cleaned.params, "kind": told})
 
 
