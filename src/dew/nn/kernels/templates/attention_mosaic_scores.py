@@ -139,8 +139,10 @@ class _Backward:
 
     def kernel(self, entry, query, *, out_type: tuple, grid: tuple, grid_names: tuple, name: str,
                tile_walk: TileWalk, widths: int, asymmetric: bool = False, group: int = 1,
-               reduced: int | None = None, reduces: bool = True, tmem: int = 0) -> Callable:
-        """Charge each launch for the products it owns and the tiles its programs walk."""
+               reduced: int | None = None, reduces: bool = True, tmem: int = 0,
+               common: bool = True) -> Callable:
+        """Charge each launch for the products it owns and the tiles its programs walk; the call's model
+        flops where `common` (a rare launch beside its common one states none)."""
         family = self.program.family
         batch, queries, heads, _ = query.shape
         # A walked placement's first compute warpgroup alone copies its resident tile and stores its sums
@@ -158,7 +160,8 @@ class _Backward:
             cluster=family.cluster if family.pairs_product else 1,
             interpret=self.interpret, approx_math=self.approx_math, tmem=tmem, reduces=reduces,
             reducing_warpgroups=reduced, registers=resources.Counted(self.registers(dq=not tile_walk.keyed)),
-            cost=cost, model_flops=modelled(self.spec, batch, heads, self.spec.queries or queries, widths))
+            cost=cost, model_flops=(modelled(self.spec, batch, heads, self.spec.queries or queries, widths)
+                                    if common else 0))
 
     def places_read(self, *, masked: bool | None = None) -> tuple[bool, bool]:
         return algebra.places_read(self.spec, masked=masked is not False, hooked=self.hooked,

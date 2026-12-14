@@ -537,7 +537,10 @@ def _fused_program(query, key, value, dout, spans: _Spans | None, drop: Dropout 
     summed = dq_summed(family, consumers)
     block_q, block_k = program.tiles.block_q, program.tiles.block_k
     pair, q_steps = consumers * block_k, queries // block_q
-    stages = min(program.tiles.stages, q_steps)
+    # The 4-statistic launch beside a folded one runs where a call's rows pass the fold's reach alone
+    # (`PAST_REACH`): its ring two stages at most, its registers the plain walk's at the tile's deepest.
+    rare = gated and not walk.folded
+    stages = min(program.tiles.stages, q_steps, *((2,) if rare else ()))
     # A score hook's warpgroups' scratch, or fp16's running scale's (`staged_parts`).
     reduced = reducing(family, consumers, walk.reduces, scaled=staged_parts(query.dtype) > 1)
     anchored = uses_anchor_key(family, walk.dropped)
@@ -637,7 +640,7 @@ def _fused_program(query, key, value, dout, spans: _Spans | None, drop: Dropout 
             run()
     launch, dq_shape, kv_type = fused_kernel(walk, entry, (query, key, value), reduced, grid=grid,
                                              grid_names=grid_names, grouped=grouped, typed=plan.typed,
-                                             shared=plan.shared, in_place=in_place)
+                                             shared=plan.shared, in_place=in_place, rare=rare)
     return _FusedProgram(launch, dq_shape, kv_type, plan.typed, shapes, groups)
 
 
@@ -707,10 +710,11 @@ class _Held(NamedTuple):
 
 def fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: int, *,
                  grid: tuple[int, int, int], grid_names: tuple[str, str, str],
-                 grouped: bool, typed: bool, shared: bool, tmem: int = 0, in_place: bool = False
-                 ) -> tuple[Callable, tuple, tuple]:
+                 grouped: bool, typed: bool, shared: bool, tmem: int = 0, in_place: bool = False,
+                 rare: bool = False) -> tuple[Callable, tuple, tuple]:
     """Build the fused or shared-keys kernel, its dQ shape and its ungrouped dK/dV outputs' types (refs it
-    writes in place, `in_place`, where it returns none)."""
+    writes in place, `in_place`, where it returns none); `rare`, the 4-statistic launch beside a folded one
+    (`PAST_REACH`), which states none of the call's model flops, the folded launch's."""
     query, key, value = operands
     batch, queries, heads, width = query.shape
     program, consumers = walk.program, walk.consumers
@@ -733,10 +737,10 @@ def fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: int
     launch = walk.kernel(
         entry, query, out_type=out_type, grid=grid, grid_names=grid_names, tmem=tmem,
         name=("attention_dkv_shared" if coop
-              else f"attention_dkv_fused{PAST_REACH}" if in_place and not walk.folded
+              else f"attention_dkv_fused{PAST_REACH}" if rare
               else "attention_dkv_fused"), reduced=reduced,
         reduces=fused_reduces(family, program.tiles, reduced), tile_walk=tile_walk,
-        asymmetric=shared or grouped, widths=2 * (width + value.shape[-1]))
+        asymmetric=shared or grouped, widths=2 * (width + value.shape[-1]), common=not rare)
     return launch, dq_shape, kv_type
 
 
