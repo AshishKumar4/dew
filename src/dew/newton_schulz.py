@@ -511,8 +511,9 @@ def newton_schulz(x: jax.Array, coeffs, steps: int, eps: float,
 
     # The two passes over a short-side square cost less than the one over the stack where it is the longer;
     # a dtype of fp32's exponent range alone holds a small matrix's unnormalized Gram and its scale's square
-    # (fp16's overflows at a norm of 0.004 and flushes a small Gram's entries).
-    folded = (max(rows, columns) > 2 * min(rows, columns)
+    # (fp16's overflows at a norm of 0.004 and flushes a small Gram's entries); and a first step must run,
+    # where the fold normalizes, or no step would.
+    folded = (max(rows, columns) > 2 * min(rows, columns) and steps > 0
               and jnp.finfo(x.dtype).maxexp >= jnp.finfo(jnp.float32).maxexp)
     firsts = {"frobenius": frobenius if folded else base, "spectral": base, "aol": aol, "schatten": schatten}
     if preconditioning not in firsts:
