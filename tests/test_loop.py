@@ -957,14 +957,16 @@ def test_a_gathered_loops_keys_and_core_read_are_read_whole_as_its_reads(exits):
     from token_support import repeated_token_batch
 
     from dew.distributed.batches import shard_batch
-    from dew.training import MeshSpec, Trainer
+    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 
     reads = ResidualReads(1, TimeReads(3), identity_keys=True, core_read=True)
     loop = Loop(3, layers=(1, 3), gathered=True, step_norm=False, exits=exits, rule=reads)
     objective = LMObjective(tiny(num_layers=4, loop=loop, dtype=jnp.bfloat16), 16,
                             **({"pass_weights": "mean"} if exits else {}))
     mesh = MeshSpec(fsdp=4, explicit=("fsdp",))
+    # Every leaf held whole but the block the loop gathers, as a refined gathered loop's test holds them.
     trainer = Trainer(objective, optax.adam(1e-3), split=1, key=jax.random.key(0), mesh=mesh,
+                      advanced=TrainerAdvanced(layout=Layout(min_shard=1_000_000, tolerance=1.0)),
                       checkpoints=None, tracker=None)
     trainer.device_mesh = mesh.build(jax.devices()[:4])
     state = trainer.place()[0]

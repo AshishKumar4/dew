@@ -210,7 +210,8 @@ class Unet(nn.Module):
             # A loop's later evaluations rerun its block's layers, each with its reads; its first pass reads
             # its core read alone.
             operations.flops += (self.loop.steps - 1) * self.refined_flops(
-                sample_shape, rows, context_lengths, text_features) + self.first_read_flops(sample_shape, rows)
+                sample_shape, rows, context_lengths, text_features)
+            operations.flops += self.first_read_flops(sample_shape, rows)
         return operations.flops
 
     @nn.nowrap

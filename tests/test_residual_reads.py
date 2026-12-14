@@ -585,8 +585,8 @@ def test_a_looped_stacks_count_holds_a_core_read_each_pass(looped):
     def counted(passes: int, core: bool) -> float:
         model = looped(Loop(passes, step_norm=False, rule=ResidualReads(1, TimeReads(3), core_read=core)))
         if isinstance(model, SimpleDiT):
-            return model.model_flops(model.image_lengths((8, 8), 2))
-        return model.spatial_flops((8, 8), 2)
+            return model.model_flops(model.image_lengths((8, 8, 4), 2))
+        return model.spatial_flops((8, 8, 4), 2)
 
     one, three = (counted(passes, True) - counted(passes, False) for passes in (1, 3))
     assert one > 0 and three == 3 * one, (one, three)
