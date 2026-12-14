@@ -185,18 +185,32 @@ def typed(atom, *, placed: bool = True, weak: bool = False) -> jax.ShapeDtypeStr
                                 sharding=held.sharding if placed else None)
 
 
-def meshes_named(atoms) -> set:
-    """The meshes of axes `atoms`' types name (an unplaced value's none)."""
-    return {mesh for atom in atoms if (mesh := aval(atom).sharding.mesh).axis_names}
+def meshes(atoms, *, unplaced: bool = False) -> set:
+    """The meshes the arrays among `atoms` are typed on (literals and values of no array type aside,
+    `is_array`): each naming axes, and with `unplaced` an unplaced value's too (the empty mesh, of none). The
+    one reading of a value's mesh the algebra's boundaries and its traces' meshes take (`one_mesh`,
+    `mesh_named`)."""
+    return {mesh for atom in atoms if not isinstance(atom, jcore.Literal) and is_array(atom)
+            and ((mesh := atom.aval.sharding.mesh).axis_names or unplaced)}
+
+
+def one_mesh(equation: jcore.JaxprEqn, *, unplaced: bool = False) -> bool:
+    """Whether every array `equation` reads and makes is typed on one mesh (`meshes`): an equation between
+    two (a reshard or a mesh cast between an Auto mesh and an Explicit one: a gathered loop's values made
+    Explicit, `sharding.explicit_over`, and placed back) is a boundary no region holds, whose replay binds
+    each of its stages under one context mesh. An unplaced value (a constant's, one made outside any mesh)
+    binds under every mesh, so it splits none; `unplaced` counts its empty mesh as one, the stricter rule
+    recognition takes for a value moved onto a mesh from none (`recognize._moved`)."""
+    return len(meshes((*equation.invars, *equation.outvars), unplaced=unplaced)) <= 1
 
 
 def mesh_named(atoms):
-    """The one mesh of axes `atoms`' types name (`meshes_named`), None where they name none; refused where
-    they name several."""
-    meshes = meshes_named(atoms)
-    if len(meshes) > 1:
-        raise Refused(f"a region's values typed under {len(meshes)} meshes")
-    return next(iter(meshes), None)
+    """The one mesh of axes `atoms`' types name (`meshes`), None where they name none; refused where they
+    name several."""
+    named = meshes(atoms)
+    if len(named) > 1:
+        raise Refused(f"a region's values typed under {len(named)} meshes")
+    return next(iter(named), None)
 
 
 def meshed(atoms) -> contextlib.AbstractContextManager:

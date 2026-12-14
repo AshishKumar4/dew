@@ -38,8 +38,8 @@ def context() -> tuple:
     options (`Passes.oracle`, the solver's versions fixed in a process), and the pass may leave out a
     registered set of rules (`Passes.without`, a receipt's arm, which shares no derivation or recognition
     with another arm).
-    Identity-keyed collections (`dew._cache.KERNEL_ROUTES`, `KERNEL_SEEN`) are not part of this key:
-    they are new in each lowering, which would derive again and grow the cache without end."""
+    The collections a trace records into (`dew._cache.RECORDING`'s, keyed on their identities) are not part
+    of this key: they are new in each lowering, which would derive again and grow the cache without end."""
     return (jax.sharding.get_abstract_mesh(), cost.pricing_key(target()), generation.numerics(),
             jax.config.jax_default_matmul_precision, jax.config.jax_enable_x64,
             jax.config.jax_numpy_rank_promotion, jax.config.jax_numpy_dtype_promotion, ALGEBRA.value.checked,
