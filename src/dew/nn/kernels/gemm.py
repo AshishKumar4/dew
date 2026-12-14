@@ -117,6 +117,13 @@ def unbuilt():
         _UNBUILT.reset(token)
 
 
+def _formed_alone(epilogue, out_dtypes, beside) -> bool:
+    """Whether a `gemm` asking for one output (no `out_dtypes`, nothing `beside`) runs as its tuple of one:
+    its epilogue states that output's form (`hooks.Formed`: `wide.Narrowed`'s narrowed product), which a
+    launch stores only as one of several outputs, its one output returned alone."""
+    return out_dtypes is None and not beside and stated_forms(epilogue) is not None
+
+
 def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
          group_sizes: jax.Array | np.ndarray | None = None, *,
          transpose_rhs: bool = False, prologue: Hook = NO_HOOK, epilogue: Hook = NO_HOOK, out_dtype,
@@ -181,10 +188,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     group_sizes, first = _grouped(lhs, rhs, group_sizes, layer)
     held = _held(group_sizes)
     dtypes = tuple(jnp.dtype(dtype) for dtype in (out_dtypes or (out_dtype,) * (1 + len(beside))))
-    # An epilogue stating its one output's form (`hooks.Formed`: `wide.Narrowed`'s narrowed product) stores
-    # it in that form whether its caller asks for one output or a tuple of one: the call runs as the tuple's.
-    formed_alone = out_dtypes is None and not beside and stated_forms(after) is not None
-    several = out_dtypes is not None or bool(beside) or formed_alone
+    several = (formed_alone := _formed_alone(after, out_dtypes, beside)) or out_dtypes is not None or beside
     plain = {'transpose_rhs': transpose_rhs, 'interpret_on_cpu': interpret_on_cpu, 'precision': precision,
              'dense': dense}
 
@@ -233,8 +237,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     primal = (functools.partial(selected_value, epilogue=after.unsaved(), dtypes=dtypes[residuals:])
               if isinstance(after, Residualized) and residuals else None)
     # Bound by its meaning, the portable program, its launch the realization stating its own pullback (the
-    # templates' products, `_pulled`) and the forward it saves from; a named residual is the forward's as it
-    # ran, a remat policy's to keep (`Realization.nested`).
+    # templates' products, `_pulled`) and its forward, a named residual the forward's (`Realization.nested`).
     differentiable = bind(Statement("test_a_grouped_gemm_holds_every_order", meaning=portable), Realization(
         selected_value, launch=True, forward=forward, pulled=_grouped_bound(backward), zero_cotangents=True,
         unread=(9,) if retained is None else (), nested=not any(named), primal=primal))
