@@ -487,10 +487,13 @@ def test_the_gemm_kernels_run_on_this_gpu(part):
         Cell("the shared GEMM mainloop runs on Blackwell's tcgen05",
              gemm_tcgen05.the_shared_mainloop_runs_exactly_on_blackwell, "sm100",
              native={"launch": "tcgen05 mainloop"}),
-        *(Cell(f"tcgen05's epilogues hold check 1: {case} at {tiles.family} {tiles.block_n}x{tiles.stages}",
+        *(Cell(f"tcgen05's epilogues hold check 1: {case} at {tiles.family} {tiles.block_n}x{tiles.stages}"
+               f"{', one turn' * (tiles.turns == 1)}",
                functools.partial(gemm_tcgen05.tcgen05s_epilogues_hold_check_1_on_blackwell, case, tiles),
-               "sm100", native={"launch": f"tcgen05 {tiles.family}", "epilogue": case})
-          for tiles in (*gemm_tcgen05.TILES, gemm_tcgen05.PAIRED) for case in gemm_tcgen05.EPILOGUES),
+               "sm100", native={"launch": f"tcgen05 {tiles.family}", "epilogue": case,
+                                "turns": str(gemm_tcgen05.held_turns(tiles))})
+          for tiles in (*gemm_tcgen05.TILES, gemm_tcgen05.ONE_TURN, gemm_tcgen05.PAIRED)
+          for case in gemm_tcgen05.EPILOGUES),
         *(Cell(f"a pair's dense kernel gradient holds check 1 into {name}, k_major={k_major}",
                functools.partial(gemm_tcgen05.pairs_dense_kernel_gradient_holds_check_1_on_blackwell, dtype,
                                  k_major),

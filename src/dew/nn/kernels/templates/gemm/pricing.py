@@ -30,10 +30,20 @@ from dew.nn.kernels.templates.gemm.tiling import Tiles, TilesTemplate as TilesTe
 
 def family_of(tiles: "Tiles", dtype, target: targets.GpuTarget | None = None) -> mosaic.Family:
     """The bundle a tile runs on: the one it names (`Tiles.family`, `bundles.named`) for `target` (the active
-    GPU `generation.gpu_target()` where None), specialized for a consumer's share of the tile's rows and the
-    columns its accumulators hold (`tile_columns`, `mosaic.Issuer.specialized`, rows 11885, 12011)."""
-    family = bundles.named(tiles.family, dtype, generation.gpu_target() if target is None else target)
+    GPU `generation.gpu_target()` where None), at the accumulator turns the tile holds (`Tiles.turns`,
+    `mosaic.Family.turned`), specialized for a consumer's share of the tile's rows and the columns its
+    accumulators hold (`tile_columns`, `mosaic.Issuer.specialized`, rows 11885, 12011)."""
+    family = turned(bundles.named(tiles.family, dtype, generation.gpu_target() if target is None else target),
+                    tiles)
+    if family is None:
+        raise ValueError(f"{tiles}: its bundle holds no {tiles.turns} accumulator turns")
     return family.specialized(tiles.share, tile_columns(tiles, family))
+
+
+def turned(family: mosaic.Family, tiles: "Tiles") -> mosaic.Family | None:
+    """`family`, a tile's bundle, at the accumulator turns the tile holds (`Tiles.turns`,
+    `mosaic.Family.turned`): itself where the tile states none; None where it takes no such count."""
+    return family if tiles.turns is None else family.turned(tiles.turns)
 
 
 def tile_columns(tiles: "Tiles", family: mosaic.Family) -> int:
@@ -210,8 +220,8 @@ def walk_turns(tiles: "Tiles", family: mosaic.Family) -> int:
     """The turns a walk at `tiles` takes a tile's accumulator in (`SplitWalk.turns`): two where its consumers
     alternate whole tiles (`Tiles.pingpong`, CUTLASS's sm90 ping-pong: each consumer's epilogue stores its
     tile while the other's products fill its own), as tcgen05's two accumulators in tensor memory do; else
-    its family's (`Family.turns`)."""
-    return 2 if tiles.pingpong else family.turns
+    the tile's own where it holds fewer (`Tiles.turns`), else its family's (`Family.turns`)."""
+    return 2 if tiles.pingpong else family.turns if tiles.turns is None else tiles.turns
 
 
 def tiled_walk(tiles: "Tiles", family: mosaic.Family, walked: int, steps: int) -> Walk:

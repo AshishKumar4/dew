@@ -30,6 +30,17 @@ TILES = (tiling.Tiles(128, 128, 64, 2, 1, family='tcgen05'),
 a B200's shared memory beside two outputs' staging (four stages asked past it, row 4449)."""
 
 
+ONE_TURN = dataclasses.replace(TILES[1], turns=1)
+"""The 256-column tile at one accumulator turn (`Tiles.turns`): its epilogue reads a tile out before the next
+tile's products issue."""
+
+
+def held_turns(tiles: tiling.Tiles) -> int:
+    """The accumulator turns a launch at `tiles` holds: its own (`Tiles.turns`), else its bundle's."""
+    from dew.nn.kernels.templates import bundles
+
+    return tiles.turns or bundles.named(tiles.family, jnp.bfloat16, None).turns
+
 PAIRED = tiling.Tiles(128, 128, 64, 4, 1, cluster=2, family='tcgen05.pair')
 """`mosaic_sm100.PAIR`'s tile, each CTA accumulating its 128 rows by the pair's 256 columns.
 Mosaic GPU's interpreter models no collective tcgen05 product; B200 or nvgpu-lean's simulator only."""
@@ -225,6 +236,63 @@ def test_an_mxfp8_projection_derives_the_pairs_tile(generation_name):
         assert op.legal(arguments, config, generation.gpu_target()), config
 
 
+def _exactly_summed():
+    """The 4B's up projection (12,288 rows of 2560 into 9216) summed exactly: an fp32 output above the default
+    precision (`product.declared`'s exact sums, each depth step's partial promoted apart, a running sum
+    in tensor memory beside the accumulator turns)."""
+    def product(x, w):
+        with generation.chosen(grouped_matmul="mosaic"):
+            return gemm.gemm(x, w, None, out_dtype=jnp.float32, precision=jax.lax.Precision.HIGHEST)
+
+    return product, (jax.ShapeDtypeStruct((12288, 2560), jnp.bfloat16),
+                     jax.ShapeDtypeStruct((2560, 9216), jnp.bfloat16))
+
+
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+def test_an_exactly_summed_product_takes_a_ctas_widest_tile_at_one_accumulator_turn(generation_name):
+    """An exactly summed product on a Blackwell (`_exactly_summed`): one CTA's tile 256 columns wide at one
+    accumulator turn (`Tiles.turns`), where two turns and their running sums of 256 columns outgrow tensor
+    memory and the 128-column tile at two reads its operands twice as often a product; its walk prices the
+    one turn's epilogue, which holds its products, below those reads. A bf16 product's pair, at its widest at
+    two turns, keeps them."""
+    from dew.nn.kernels.templates.gemm import pricing
+
+    product, shapes = _exactly_summed()
+
+    def bare(x, w):
+        with generation.chosen(grouped_matmul="mosaic"):
+            return gemm.gemm(x, w, None, out_dtype=jnp.bfloat16)
+
+    with generation.assumed(generation_name), tuning.seen() as launched:
+        jax.make_jaxpr(product)(*shapes)
+        [(op, config, arguments)] = [(each.op, each.config, each.arguments) for each in launched
+                                     if type(each.op) is grouped_matmul.MosaicGmm]
+        assert isinstance(config, tiling.Tiles), config
+        family = pricing.family_of(config, jnp.bfloat16)
+        assert (config.block_n, config.cluster, config.turns, family.turns) == (256, 1, 1, 1), config
+        assert op.legal(arguments, config, generation.gpu_target()), config
+        launched.clear()
+        jax.make_jaxpr(bare)(*shapes)
+        plain = [each.config for each in launched if type(each.op) is grouped_matmul.MosaicGmm
+                 and isinstance(each.config, tiling.Tiles)]
+        assert plain and all(each.turns is None for each in plain), plain
+
+
+@INTERPRETS
+def test_a_product_at_one_accumulator_turn_is_its_two_turn_tiles_product():
+    """The shared mainloop at one tcgen05 CTA's 256-column tile at one accumulator turn (`ONE_TURN`: its
+    epilogue reads a tile out before the next tile's products issue), interpreted as a B200's over grouped
+    rows, plain and reading a bias and a row scale beside its accumulators (side tiles its epilogue copies
+    and awaits): bitwise the same tile's at two turns."""
+    inputs = _draw(0)
+    with generation.assumed("sm100"):
+        for case in ("plain", "bias", "row scale"):
+            one, two = (jax.jit(_epilogued(case, tiles, interpret=True))(*inputs)
+                        for tiles in (ONE_TURN, TILES[1]))
+            for got, want in zip(one, two, strict=True):
+                np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
 def _rounded_gated(tile):
     from test_gemm_paired import swiglu
 
@@ -243,6 +311,8 @@ COMPILED = {
     "qkv side by side, pair": ("sm103", lambda: _side_by_side(PAIRED)),
     "mxfp8 grouped kernel gradient, B300": ("sm103", _mx_gradient),
     "mxfp8 projection, pair": ("sm100", _mxfp8_pair),
+    "exactly summed product at one turn, B200": ("sm100", _exactly_summed),
+    "exactly summed product at one turn, B300": ("sm103", _exactly_summed),
 }
 """tcgen05 on compile-only Blackwell: the paired gated MLP (once falling to mma.sync at 128 x 64);
 `pricing.hook_staging` (64 columns spilled under JAX 0.12.1.post4); `pricing.dense_tail` (M-HS-60);

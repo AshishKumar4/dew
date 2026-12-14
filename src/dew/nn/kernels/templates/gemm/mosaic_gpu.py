@@ -418,13 +418,16 @@ def _persisted(tiles: Tiles) -> dict:
 class _SideAwaits:
     """A gmm walk's epilogue side tiles copied before each tile's walk and awaited in its epilogue
     (`Family.loading`), their latency under its products, where `early`: a family whose tiles finish one
-    after another (one accumulator turn), whose last tile's finish has read a consumer's staging before the
-    next tile's copies refill it; tcgen05's two turns finish a tile while the next walks, and a balanced
-    tail's finish, which a fix-up may trace twice, loads its own, so neither issues early. Each tile's await
+    after another (one accumulator turn) in the consumer that issues their products
+    (`Family.issues_in_consumers`), whose last tile's finish has read a consumer's staging before the next
+    tile's copies refill it; tcgen05's product warp issues its tiles apart from the epilogue that finishes
+    them, at one turn as at two, and a balanced tail's finish, which a fix-up may trace twice, loads its own,
+    so neither issues early. Each tile's await
     passes from its `issue` to its `finish`: every family's walk traces a consumer's tile's finish right
     after its issue (`persistent.consumed`), so the await a finish takes is its own tile's."""
 
-    def __init__(self, family: mosaic.Family, sides: tuple, *, early: bool):
+    def __init__(self, family: mosaic.Family, sides: tuple, *, tailed: bool):
+        early = bool(sides) and not tailed and family.turns == 1 and family.issues_in_consumers
         self.family, self.sides, self.early, self.waits = family, sides, early, []
 
     def issue(self, tile, wg, *, active: bool, part, share_row, g) -> None:
@@ -506,7 +509,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
             held=prefetch_held(tiles, k, lhs.dtype, generation.gpu_target()))
         def scope(side_smems, side_barriers, fixed_smems, fixed_barriers, decoded, *, streams):
             sides = tuple(zip(side_gmems, epilogue_axes, side_smems, side_barriers, strict=True))
-            awaits = _SideAwaits(family, sides, early=bool(sides) and tail is None and family.turns == 1)
+            awaits = _SideAwaits(family, sides, tailed=tail is not None)
             def issue(wg, tile, walk, *, active):
                 group, row_start, *_ = tile
                 if tail is not None and not active:

@@ -719,6 +719,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         if walk is None and self._walks_alone(call):
             walk = functools.partial(self._walk_seconds, call, target=target)
         quoted = None if walk is None else (lambda tile: walk(formed(tile)))
+        # A call one product a step (a grouped or block-scaled one's too, whose tiles no walk ranks) compares
+        # its tile at one accumulator turn with its family's by its walk (`derivation._fewer_turns`).
+        single = (call.arguments.get('paired') is None and not call.arguments.get('beside')
+                  and not call.arguments.get('chained'))
+        turned = (lambda tile: self._walk_seconds(call, formed(tile), target)) if single else None
         # Each issuer's group in turn (`_groups`), a pair's layouts first where the rows hold its tile
         # (`derivation.paired_first`), each its own derivation, the first that holds a tile taken.
         for tried in (tried for layouts in self._groups(ba, target)
@@ -739,7 +744,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                       hooked=(hooks.column_local(ba.arguments['hooks'].epilogue)
                                               and not ba.arguments['hooks'].out_forms),
                                       operands=self._priced_operands(ba) if operands is None else operands,
-                                      walk=quoted, narrower=self._stages_narrower(ba, tried[0]))
+                                      walk=quoted, narrower=self._stages_narrower(ba, tried[0]),
+                                      turns_walk=turned)
             if tile is not None:
                 return formed(tile)
         return None
@@ -937,8 +943,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         spilling (`report.refused`), so the derivation takes the next tile by its own rule."""
         from .templates.axes import held as held_axes
         from .templates.gemm import mosaic_gpu, pricing, quantized
-        family = next((bundle for group in self._groups(ba, target) for bundle in group
-                       if bundle.name == config.family), None)
+        named = next((bundle for group in self._groups(ba, target) for bundle in group
+                      if bundle.name == config.family), None)
+        family = None if named is None else pricing.turned(named, config)
         if (family is None or config.cluster > family.cluster or not mosaic_gpu.pair_takes(config, family)
                 or (family.pairs_product and ba.arguments['interpret'])
                 or self._pair_refuses(ba, config, family) or self._pingpong_refuses(ba, config, family)

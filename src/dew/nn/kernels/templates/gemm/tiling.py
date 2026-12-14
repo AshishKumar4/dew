@@ -49,10 +49,13 @@ class Tiles:
     `Family.persist`'s `pingpong`; on a cluster too, its programs multicasting the blocks they read alike)
     rather than halving each tile's rows; and the registers its kernel's producer lowers to (`producers`,
     by kernel, `GMM` or `TGMM`; setmaxnreg's least where unraised), a rung its derivation raises a compile
-    found spilling at, each a certification's (`grouped_matmul._Mosaic.rungs`); and whether a persistent
+    found spilling at, each a certification's (`grouped_matmul._Mosaic.rungs`); whether a persistent
     launch claims its tiles as it runs (`claimed`, a program a tile, `mosaic.Family.claims_tiles`) rather than
     walk them in a fixed order over a wave of programs, which a static walk's programs drift apart from
-    (`mosaic_gpu.launched`)."""
+    (`mosaic_gpu.launched`); and the accumulator turns its launch holds where fewer than its family's
+    (`turns`, `mosaic.Family.turned`: tcgen05's one, a tile's epilogue reading the turn the next tile's
+    products then wait for, where tensor memory holds the tile's columns at one turn alone, as CUTLASS's
+    block-scaled 256-wide tiles take one accumulator stage; None, its family's)."""
     block_m: int
     block_n: int
     block_k: int
@@ -68,6 +71,7 @@ class Tiles:
     claimed: bool = False
     producers: resources.Producers = dataclasses.field(default_factory=resources.Producers)
     staging: tuple[int, int] | None = None
+    turns: int | None = None
 
     @property
     def sharing(self) -> int:
@@ -95,6 +99,9 @@ class Tiles:
                              "multiprocessors")
         if self.cluster > family.cluster:
             raise ValueError(f"{self}: a cluster of at most its bundle's (`mosaic.Family.cluster`)")
+        if self.turns is not None and (self.turns >= family.turns or family.turned(self.turns) is None):
+            raise ValueError(f"{self}: fewer accumulator turns than its bundle's, at a count it takes "
+                             "(`mosaic.Family.turned`)")
         wide = family.widest_product is not None and self.block_n > family.widest_product
         if self.warpgroups == 2 and (self.share % family.role_rows or wide):
             # Each consumer's share of the rows is whole roles, and its columns at most one product's
@@ -220,7 +227,8 @@ class TilesTemplate(base.Template[Tiles]):
         if report.refused(self, ba, config, target):
             return None
         groups = bundles.groups(target.generation, dtype, stated=True, tpu=targets.tpu(target))
-        family = next((each for group in groups for each in group if each.name == config.family), None)
+        named = next((each for group in groups for each in group if each.name == config.family), None)
+        family = None if named is None else pricing.turned(named, config)
         if (family is None or config.cluster > family.cluster or not mosaic_gpu.pair_takes(config, family)
                 or config.splits != 1 or config.pingpong or config.swapped or config.claimed
                 or (family.pairs_product and ba.arguments["interpret"])):

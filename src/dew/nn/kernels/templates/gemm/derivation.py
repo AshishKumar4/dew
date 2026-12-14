@@ -24,7 +24,7 @@ from collections.abc import Callable
 from jax import numpy as jnp
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import axes, mosaic, resources, stores, swizzling
+from dew.nn.kernels.templates import axes, bundles, mosaic, resources, stores, swizzling
 from dew.nn.kernels.templates.cost import stored_bytes
 from dew.nn.kernels.templates.gemm import pricing
 from dew.nn.kernels.templates.gemm.tiling import CONSUMERS, Tiles
@@ -35,7 +35,8 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
             units: tuple[int, int, int] = (1, 1, 1), dense: bool = False,
             programs: int | None = None, outputs: tuple = (), hooked: bool = False,
             operands: Callable | None = None, walked_rows: int | None = None,
-            walk: Callable | None = None, narrower: bool = False) -> Tiles | None:
+            walk: Callable | None = None, narrower: bool = False,
+            turns_walk: Callable | None = None) -> Tiles | None:
     """The one tile a GEMM mainloop runs on an instruction family's `layouts` (`bundles.layouts`, its bundles
     in preference order, which share its facts but their loaders and registers) for a call whose output has
     `rows` rows (a group's, on average, where `grouped`: a product's rows split among its groups) and `width`
@@ -55,7 +56,9 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     launch's operands' bytes and decoded forms its tiles are priced by (`_tile_cost`), else `dtype`'s;
     `walked_rows`, the rows its launch walks where fewer than `rows` (`linear_ce`'s), which its band reads;
     `walk(tile)`, a dense call's walk's seconds (`pricing.SplitWalk`), ranks a ping-pong family's tiles alone,
-    at staged widths too where the launch stages them whole (`narrower`, `_derived_columns`).
+    at staged widths too where the launch stages them whole (`narrower`, `_derived_columns`); `turns_walk`,
+    where no `walk` is given, the walk a call of one product a step compares its tiles' turns by (a grouped
+    or block-scaled call's, `_fewer_turns`).
 
     - Layout: at each shape and step, the first layout whose planner holds it (`resources.placed`): a
       producer's where its consumers' registers hold the tile, else one whose first consumer issues the
@@ -102,12 +105,32 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     - Band: the planar snake's column tiles a band (`resources.band`), the rows' and the columns' blocks
       balanced over a wave or, grouped, wider while a wave spans each group's row tiles whole, a
       cluster's tiles one program's.
+    - Turns: the tile at one accumulator turn too where the family takes fewer than its own (`_turned`), the
+      one whose walk prices less (`_fewer_turns`).
 
     None where no tile holds."""
+    # The call's one derivation on a set of layouts (`_derived_on`), its family's turns' and one turn's.
+    on = functools.partial(_derived_on, rows=rows, depth=depth, width=width, dtype=dtype,
+                           multiprocessors=multiprocessors, target=target, candidate=candidate,
+                           launch_of=launch_of, grouped=grouped, depths=depths, ragged=ragged, units=units,
+                           dense=dense, programs=programs, outputs=outputs, hooked=hooked, operands=operands,
+                           walked_rows=walked_rows, walk=walk, narrower=narrower)
+    held = on(layouts)
+    turned = None if held is not None and _widest(held, layouts[0]) else _turned(layouts)
+    return held if turned is None else _fewer_turns(held, on(turned), walk or turns_walk)
+
+
+def _derived_on(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, multiprocessors: int,
+                target, candidate, launch_of, grouped: bool, depths: tuple[int, ...] | None, ragged: bool,
+                units: tuple[int, int, int], dense: bool, programs: int | None, outputs: tuple, hooked: bool,
+                operands: Callable | None, walked_rows: int | None, walk: Callable | None,
+                narrower: bool) -> Tiles | None:
+    """Dew: `derived`'s tile on `layouts` at their accumulator turns."""
     # The facts the layouts share (their instruction family's); each layout's registers bound the shapes.
     family = layouts[0]
-    walk = walk if any(layout.takes_pingpong for layout in layouts) else None  # mma.sync's: row 15790
-    columns = _derived_columns(family, width, dtype, units[1], staged=walk is not None and narrower)
+    # The walk ranks a ping-pong family's tiles alone (mma.sync's: row 15790).
+    ranked = walk if any(layout.takes_pingpong for layout in layouts) else None
+    columns = _derived_columns(family, width, dtype, units[1], staged=ranked is not None and narrower)
     steps = _steps(family, depths, depth, dtype, units[2])
     if not steps:
         return None  # no step the call's depth takes, so no tile (a 64-deep NVFP4 product on tcgen05's 256)
@@ -115,7 +138,7 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     padded = grouped and not dense
     price_of = functools.cache(functools.partial(  # each tile priced once (`_best_width`, `_scheduled`)
         _tile_cost, family=family, target=target, dtype=dtype, rows=rows, width=width, padded=padded,
-        operands=operands, walk=walk))
+        operands=operands, walk=ranked))
 
     def tiled(consumers: int, programs: int, sharing: int, layouts: tuple) -> tuple[Tiles | None, bool]:
         """The tile `consumers` take at `programs` a multiprocessor on `layouts`, `sharing` of them splitting
@@ -137,9 +160,9 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
         side = _side(layouts, consumers, role, most_rows, columns, rows, target, dtype, steps, padded=padded,
                      operands=operands, sharing=sharing)
         widths = _held_widths(layouts, consumers, columns, role, most_rows, side, sharing=sharing)
-        return _best_width(widths, held_tile, side, price_of=price_of, walked=walk is not None)
+        return _best_width(widths, held_tile, side, price_of=price_of, walked=ranked is not None)
 
-    scheduled = functools.partial(_scheduled, tiled, layouts, priced=None if walk is None else price_of)
+    scheduled = functools.partial(_scheduled, tiled, layouts, priced=None if ranked is None else price_of)
     # whose groups average fewer rows than one role (a decode step's experts, a few routed rows each), whose
     # further consumers would compute padding alone; where groups average a role's rows, a routing's groups
     # past it keep the further consumers' rows real. Row 3622, H100: one consumer ran faster than the
@@ -150,6 +173,35 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     # faster on every H100 scoreboard row); where no tile of theirs holds, one. Each at the most programs
     with generation.as_target(target):
         return _first_held(scheduled, family, dict.fromkeys((most if whole else 1, 1)), programs)
+
+
+def _turned(layouts: tuple) -> tuple | None:
+    """Dew: `layouts` at one accumulator turn (`mosaic.Family.turned`) where their family holds its
+    accumulators in more (tcgen05's two turns in tensor memory, a tile's epilogue reading one while the next
+    tile's products fill the other) and every layout takes one, which `derived` derives on beside them: the
+    wider tile tensor memory holds at one turn alone (an MXFP8 pair's 256 columns beside its scale rings, as
+    CUTLASS's block-scaled 256-wide tiles take one accumulator stage), its epilogue then holding the
+    products; None elsewhere, or where the family's tile is already its widest product's."""
+    if layouts[0].turns <= 1:
+        return None
+    turned = tuple(layout.turned(1) for layout in layouts)
+    return None if any(layout is None for layout in turned) else turned
+
+
+def _widest(tile: Tiles, family: mosaic.Family) -> bool:
+    """Dew: whether `tile` is as wide as its family's one product (`Family.widest_product`, a CTA's columns
+    of a pair's), which no fewer turns widen."""
+    return tile.block_n == family.widest_product
+
+
+def _fewer_turns(held: Tiles | None, fewer: Tiles | None, walk: Callable | None) -> Tiles | None:
+    """Dew: `derived`'s tile of its family's accumulator turns (`held`) or of one turn (`fewer`, `_turned`):
+    the one either derives; of both, the one-turn tile where the launch prices its walk (`walk`, whose
+    one-turn tile's epilogue holds its products, `pricing.SplitWalk.turns`) and it prices less, else the
+    family's turns (a tie, or a call whose walk no launch prices: a paired or chained one's)."""
+    if held is None or fewer is None:
+        return held or fewer
+    return fewer if walk is not None and walk(fewer) < walk(held) else held
 
 
 def _first_held(tiled: Callable, family: mosaic.Family, consumers_tried,
@@ -240,7 +292,8 @@ def _derived_columns(family: mosaic.Family, width: int, dtype, unit_of_call: int
     odd = family.operands_in_registers and width % swizzled == 0 and width // swizzled % 2 == 1
     half = math.lcm(unit, swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES // 2))
     # A pair's block-scaled call stages narrower too: at 128 columns a CTA two accumulator turns of the pair's
-    # 256 fill tensor memory before its scale rings (64 a CTA of an MXFP8 matrix's rows).
+    # 256 fill tensor memory before its scale rings (64 a CTA of an MXFP8 matrix's rows), which one turn
+    # holds (`_turned`).
     scaled_pair = family.pairs_product and jnp.dtype(dtype) in family.block_formats
     narrower = family.staged_column_unit(dtype) if staged or scaled_pair else half if odd else swizzled
     if narrower < swizzled:
@@ -528,5 +581,7 @@ def _shaped(layout, block_m: int, block_n: int, step: int, *, consumers: int, pr
     tile_columns = pricing.cluster_columns(block_n, cluster, layout)
     band = resources.band(multiprocessors * programs, tile_rows, tile_columns, -(-width // tile_columns),
                           row_tiles=-(-(walked or rows) // tile_rows), grouped=grouped, cluster=cluster)
+    # Its turns where fewer than its bundle's (`_turned`'s layouts).
+    turns = None if layout.turns == bundles.named(layout.name, jnp.bfloat16, None).turns else layout.turns
     return Tiles(block_m, block_n, step, 2, band, warpgroups=consumers, cluster=cluster, family=layout.name,
-                 programs=programs, pingpong=pingpong)
+                 programs=programs, pingpong=pingpong, turns=turns)
