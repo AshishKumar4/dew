@@ -527,7 +527,8 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     return jax.tree.unflatten(out_treedef, consumed)[0]
 
 
-def _launched_epilogue(staged, written, program, values, axes: tuple, names: tuple, acc, last, given):
+def _launched_epilogue(staged, written, program, values, axes: tuple, names: tuple, acc, last,
+                       given) -> tuple[Callable, tuple, tuple, tuple | None, int, tuple, Any, Any]:
     """The consumer as the launch's epilogue (`_product`'s): its hook, side operands, outputs' dtypes and
     forms, the count of its outputs before the named values, the tensor scale it reads (NVFP4's quantizing
     stage; none else), the program its launch prices and states, and its outputs' tree. Its stage and
