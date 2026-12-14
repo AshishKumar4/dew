@@ -2339,9 +2339,11 @@ def test_a_bodys_residues_walk_a_callee_shared_at_every_level_once_a_level():
 def test_a_tcgen05_family_turned_to_a_count_is_one_family_and_lays_row_tiled_scale_slots_along_columns():
     """`Tcgen05Rings.turned`: one accumulator turn or two, each count one family however often asked (a cache
     keyed by a family hits), turned back to its own count the family itself, any other count none; a
-    block-scale slot of two tiles of rows (a 256-column pair product's matrix scales) takes its two tiles'
-    columns, twice a one-tile slot's, within tensor memory (`stream_tensor_columns`, the slot a slice of
-    whole tiles of rows)."""
+    block-scale slot of two tiles of rows (a 256-column pair product's matrix scales, an MXFP8 step's four
+    scales a row) takes its two tiles' columns, twice a one-tile slot's, within tensor memory
+    (`stream_tensor_columns`, the slot a slice of whole tiles of rows); one two tiles of scale columns wide
+    too (an NVFP4 step's eight scales a row), which the pinned JAX's tensor-memory refs slice by rows no
+    more, more than all of tensor memory, so no tile is derived holding one."""
     from dew.nn.kernels.templates import mosaic_sm100
 
     pair = mosaic_sm100.PAIR
@@ -2351,9 +2353,10 @@ def test_a_tcgen05_family_turned_to_a_count_is_one_family_and_lays_row_tiled_sca
     with generation.assumed("sm100"):
         columns = generation.gpu_target().tmem_columns
         scales = jnp.float8_e8m0fnu
-        single = one.stream_tensor_columns({"rows": ((1, 4, 32, 16), scales)}, 5)
-        double = one.stream_tensor_columns({"matrix": ((2, 4, 32, 16), scales)}, 5)
+        single = one.stream_tensor_columns({"rows": ((1, 1, 32, 16), scales)}, 5)
+        double = one.stream_tensor_columns({"matrix": ((2, 1, 32, 16), scales)}, 5)
         assert (double, double <= columns) == (2 * single, True), (single, double, columns)
+        assert one.stream_tensor_columns({"matrix": ((2, 2, 32, 16), scales)}, 5) > columns
 
 
 def test_a_persistent_tiles_finish_is_counted_once_whether_it_walks_the_tile_or_not():
