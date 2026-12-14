@@ -330,11 +330,17 @@ def unweighted_rmsnorm(x, eps: float, *, implementation: str = 'auto', axes: Log
     from .kernels import norm_swiglu
 
     if norm_swiglu.rms_kernel(implementation, x, None, x.dtype, fp32_statistics=True, axes=axes) == 'pallas':
-        def portable(x, scale):
-            return unweighted_rmsnorm(x, eps, implementation='xla')
+        # Its arithmetic as XLA's alone (`_unweighted_rms`): a portable path asking the selector again took
+        # the chosen kernel there too, and a derivative through it bound the launch inside itself (row 16791).
+        return norm_swiglu.rms_norm(x, None, eps, x.dtype, offset=False, after_cast=False,
+                                    portable=lambda x, scale: _unweighted_rms(x, eps), axes=axes,
+                                    inverse_rounded=True)
+    return _unweighted_rms(x, eps)
 
-        return norm_swiglu.rms_norm(x, None, eps, x.dtype, offset=False, after_cast=False, portable=portable,
-                                    axes=axes, inverse_rounded=True)
+
+def _unweighted_rms(x, eps: float):
+    """`unweighted_rmsnorm`'s arithmetic in XLA: `x`'s statistics in at least fp32, its inverse deviation
+    rounded to `x`'s dtype before it multiplies."""
     fp32 = x.astype(at_least_fp32(x.dtype))
     inverse = rms_statistics(fp32, eps)[1]
     return x * inverse.astype(x.dtype)

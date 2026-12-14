@@ -175,7 +175,7 @@ def test_a_gated_sites_norm_and_narrowed_read_launch_on_each_shards_rows():
 
     from dew.distributed.placement import Layout
     from dew.mesh import DEFAULT_RULES
-    from dew.nn.hyper_connections import GatedResidual
+    from dew.nn.hyper_connections import GatedRead, GatedResidual
     from dew.nn.kernels import generation
     from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.sharding import placing
@@ -186,9 +186,13 @@ def test_a_gated_sites_norm_and_narrowed_read_launch_on_each_shards_rows():
     streams = jax.ShapeDtypeStruct((2, 8, hc, width), jnp.bfloat16)
     variables = nn.unbox(jax.eval_shape(site.init, jax.random.key(0), streams))
 
+    def read(variables, streams):
+        gated = site.apply(variables, streams)
+        assert isinstance(gated, GatedRead)
+        return gated.read
+
     def step(variables, streams, cotangent):
-        return with_gradients(lambda variables, streams: site.apply(variables, streams).read)(
-            variables, streams, cotangent)
+        return with_gradients(read)(variables, streams, cotangent)
 
     specs = (variables, streams, jax.ShapeDtypeStruct((2, 8, width), jnp.bfloat16))
     rows = PartitionSpec("data")
@@ -203,6 +207,29 @@ def test_a_gated_sites_norm_and_narrowed_read_launch_on_each_shards_rows():
     whole = launches(None)
     assert {"rms_norm_forward", "rms_norm_backward", "dew_gmm"} <= set(whole), whole
     assert launches(Expected((("data", 2),), (None, rows, rows), frozenset())) == whole
+
+
+def test_a_sites_mixes_differentiate_forward_through_the_chosen_norm_kernel():
+    """Hyper-connections' mixes (`hyper_connections.stream_mixes`, their rows' unweighted RMS norm,
+    `norms.unweighted_rmsnorm`) differentiated forward and lowered for an H100 with the fused norm chosen:
+    the launch's portable path is XLA's arithmetic alone, so the tangent is formed beside the forward's launch
+    and the trace ends, where the portable path asked the selector again, took the chosen kernel and bound
+    its launch inside its own derivative (row 16791)."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.hyper_connections import stream_mixes
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import kernel_calls
+
+    streams = jax.ShapeDtypeStruct((2, 8, 4, 64), jnp.bfloat16)
+
+    def tangent(streams, fn, direction):
+        return jax.jvp(lambda streams: stream_mixes(streams, fn, 1e-6), (streams,), (direction,))
+
+    specs = (streams, jax.ShapeDtypeStruct((24, 4 * 64), jnp.float32), streams)
+    with generation.chosen(rms_norm="pallas"):
+        names = [call.name for call in kernel_calls(lowered_for(tangent, specs, "sm90"), unrun=True)]
+    assert any("rms_norm_forward" in name for name in names), names
 
 
 def test_a_gated_sites_projections_captured_are_each_their_own_call():
