@@ -64,6 +64,8 @@ REVIEWED = {
     "dew._devices:cublas_version:f'jax_{build}_plugin._versions'": "JAX's CUDA plugin's version reader",
     "dew.algebra.terms:_sort:declared.ident.module or 'egglog'":
         "the module of egglog's sort a term's argument declares, a library's",
+    "dew.nn.kernels.templates.kept_lowerings:install:module":
+        "JAX's Pallas lowering providers (`_PROVIDERS`: Mosaic GPU's and Triton's), a library's",
     "dew.nn.kernels.tuning:_module:module":
         "the module a kernel's stored picks name, an op's class or a hook: a launch's records key on the "
         "code of each (`report.launch_code`)",
