@@ -375,6 +375,35 @@ def the_template_takes_a_gpt_oss_width_as_exactly_as_xla():
                     seeds=SEEDS, truth_fn=projection("xla", jnp.float64))
 
 
+def test_a_gated_experts_pullback_is_a_blackwell_down_projections_epilogue():
+    """`gemm._prologue_pulled` (row 16796): a gated experts layer's down projection's input gradient (a step's
+    196608 routed rows over 256 experts of 2048 to 512) takes its gated product's pullback as its epilogue on
+    a B200 and a B300, its side tiles staged a read-out chunk at a time (`allocations.side_columns`), its
+    tile the plain product's; on an H100, whose sides it stages whole beside its walk, the 128 x 256 tile
+    falls to 128 x 128 and the pullback runs apart."""
+    from dew.nn import moe
+
+    rows, depth, width, experts = 196608, 2048, 512, 256
+    sizes = jnp.full((experts,), rows // experts, jnp.int32)
+
+    def loss(x, gate, up, down):
+        out = moe.gated_experts(x, gate, up, down, sizes, jnp.bfloat16, "auto", None, "swiglu", None)
+        return jnp.sum(out.astype(jnp.float32))
+
+    shapes = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+              *(jax.ShapeDtypeStruct((experts, depth, width), jnp.bfloat16),) * 2,
+              jax.ShapeDtypeStruct((experts, width, depth), jnp.bfloat16))
+    pulled = {}
+    for target in ("sm90", "sm100", "sm103"):
+        with generation.assumed(target), tuning.seen() as launched:
+            jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2, 3)), *shapes)
+        pulled[target] = [each.arguments.arguments["hooks"].epilogue is not None for each in launched
+                          if isinstance(each.op, grouped_matmul.MosaicGmm)
+                          and each.arguments.arguments["tokens"].shape == (rows, depth)
+                          and each.arguments.arguments["kernel"].shape == (experts, width, depth)]
+    assert pulled == {"sm90": [False], "sm100": [True], "sm103": [True]}, pulled
+
+
 def test_cutlass_eligibility_reads_the_wheels_dispatch_for_a_gpu_no_target_names():
     """CUTLASS's eligibility asks the installed wheel how it dispatches a GPU's own compute capability, so a
     GPU no target names (8.7, which the wheel runs as it runs every 8.x) takes the kernels a named GPU of its
