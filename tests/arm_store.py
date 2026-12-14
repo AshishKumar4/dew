@@ -267,7 +267,7 @@ def _arm_program(programs: dict, held: dict, role: str, fn, inputs, *, reference
         with generation.routes() as reported, tuning.seen() as launched:
             out = traced_fn.trace(*inputs).out_info
         held[name] = {"constants": [], "tree": jax.tree.structure(out), "routes": list(reported),
-                      "launches": launched.held(), "library_call": call}
+                      "launches": launched, "library_call": call}
         programs[name] = (Whole(traced_fn, held[name]), [*map(jax.typeof, leaves)])
         return out
     with generation.routes() as reported, tuning.seen() as launched:
@@ -293,13 +293,13 @@ def _arm_program(programs: dict, held: dict, role: str, fn, inputs, *, reference
         # The launches of the lowering compiled, which its run reports (`CompiledTruths.ran`): a relowering
         # past a spill takes another config than the first trace's.
         held[name]["constants"] = [*map(np.asarray, retraced.consts)]
-        held[name]["launches"] = relaunched.held()
+        held[name]["launches"] = relaunched
         return retraced
 
     # The routes its trace reported and the launches it took, which its run, calling the program and tracing
     # none, reports at each call (`truths_ahead.CompiledTruths.ran`), until a lowering of it takes its own
     # (`again`).
-    held_now = {"routes": list(reported), "launches": launched.held(), "library_call": call}
+    held_now = {"routes": list(reported), "launches": launched, "library_call": call}
     _hold(programs, held, name, closed, jax.tree.structure(shapes), inputs, again)
     with_own_options(programs[name][0], own)
     held[name].update(held_now)
@@ -329,7 +329,7 @@ class Whole:
 
         with tuning.seen() as found:
             lowered = self.fn.lower(*args, **options)
-        self.record["launches"] = found.held()
+        self.record["launches"] = found
         return lowered
 
 

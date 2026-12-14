@@ -1847,7 +1847,7 @@ def _xla_whatever_its_prologue(launch) -> bool:
 
 class Recorded(NamedTuple):
     """What a trace of Dew's reported as it ran (`recorded`): the routes it took and the launches it made
-    (each its op and keyed arguments, and the config it took, `tuning.Seen.held`). A program written from
+    (each its op and keyed arguments, and the config it took, `tuning.Observed`). A program written from
     that trace again, never traced again, reports them again (`replay`), so a report around the program
     that writes it holds them as one around the trace did; the facts the trace read go with its held value
     (`_cache.holding`, their one owner)."""
@@ -1872,7 +1872,7 @@ def recorded[Made](make: Callable[[], Made]) -> tuple[Made, Recorded]:
 
     with generation.routes(alone=True) as routes, launched() as seen:
         made = make()
-    return made, Recorded(tuple(routes), seen.held())
+    return made, Recorded(tuple(routes), seen)
 
 
 class _Trace(NamedTuple):

@@ -897,7 +897,7 @@ def _traced_launches(route, operands: tuple):
     store = COMPILED.get()
     with tuning.seen() as found, contextlib.nullcontext() if store is None else store.tracing():
         jax.eval_shape(route, *operands)
-    return found.held()
+    return found
 
 
 def declared_bound(g) -> float | None:
