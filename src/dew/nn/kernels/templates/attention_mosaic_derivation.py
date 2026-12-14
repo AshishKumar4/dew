@@ -395,7 +395,10 @@ def forward_price_work(
     and emits the kernel body once."""
     from dew.nn.kernels.options import abstract_signature
 
-    config = config.scheduled()
+    # A role-placed training walk finds its peaks at its relaunch's tiles (`peaks_tiles`), a launch its main
+    # one's trace takes: its relaunch kept, every other walk's dropped from the key prices share.
+    placed = residuals is Kept.SPLIT and bundle_of(config, operands[0].dtype, target=target).places_on_role
+    config = dataclasses.replace(config, mode=None) if placed else config.scheduled()
     sig = abstract_signature(operands)
     contexts = derivation_contexts()
     work_key = (hookless, sig, residuals, config, target, contexts)

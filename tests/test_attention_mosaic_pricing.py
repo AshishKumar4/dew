@@ -666,3 +666,26 @@ def test_a_blackwell_forward_a_compile_refuses_whole_takes_another_familys_whole
         taken = op.remaining(ba)
     assert isinstance(taken, attention_mosaic.Tiles)
     assert taken.columns is None and taken.family != "tcgen05.rows", taken
+
+
+def test_a_blackwell_training_forward_a_compile_refuses_steps_down_to_a_priced_offer():
+    """A B200's training forward (32 heads over 8 at width 64, causal, its residuals kept for the backward)
+    whose `tcgen05.rows` walk a compile refuses (its kernel spilling, `report.refuse_launch`, as an sm100's
+    ptxas may): its derivation prices the family's next offers, each traced with the peaks launch its walk
+    takes at its relaunch's tiles on another family (`peaks_tiles`), and steps down to one."""
+    from dew.nn.kernels.templates import report
+
+    q, k = _sd(1, 4096, 32, 64), _sd(1, 4096, 8, 64)
+    with generation.assumed("sm100"):
+        op, ba = attention_mosaic.bind_forward(q, k, k, template.spans(4096, 4096, 1, causal=True), None,
+                                               scale=None, natural=attention_mosaic.NATURAL,
+                                               residuals=template.Kept.SPLIT, scaled=False, in_key=False)
+        first = taken = op.remaining(ba)
+        assert isinstance(first, attention_mosaic.Tiles) and first.family == "tcgen05.rows", first
+        # The derivation's offer as it launches (its mode resolved) is what a compile refuses.
+        for _ in range(2):
+            report.refuse_launch(op, ba, taken, {"attention_forward"})
+            taken = op.remaining(ba)
+    assert isinstance(taken, attention_mosaic.Tiles), taken
+    assert taken.main_walk() != first.main_walk() and (
+        taken.family != "tcgen05.rows" or taken.relaunch_family is not None), taken
