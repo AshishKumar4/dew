@@ -233,6 +233,27 @@ def test_a_region_written_certifying_on_one_gpu_is_the_one_written_on_another_of
     assert all(taken[key] is held[key] for key in held), (held, taken)
 
 
+def test_a_region_written_under_a_block_setting_a_context_to_its_default_is_the_one_written_under_none():
+    """A product region the pass writes with its consumers (`chained`'s, the template named on an assumed
+    H100) is traced once across a plain trace and one inside a block setting a context its trace keys on to
+    its default (`compiling.read_offline`: no compile for devices, which no block set reads alike), as a
+    variable holding its default is keyed as unset (`options.trace_context`); keyed on its being set, a
+    step's ladder of plans, some read offline, traced its 41 written regions 119 times."""
+    from dew.algebra import fusion
+    from dew.nn.kernels.templates import compiling
+
+    operands = [jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in draw()]
+    before = set(fusion._traces)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
+        held = {key: trace for key, (trace, _) in fusion._traces.items() if key not in before}
+        with compiling.read_offline():
+            jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
+    taken = {key: trace for key, (trace, _) in fusion._traces.items() if key not in before}
+    assert held and taken.keys() == held.keys(), (held, taken)
+    assert all(taken[key] is held[key] for key in held), (held, taken)
+
+
 def _batched(x):
     """`x`'s 256 rows held in two axes, 2 x 128, as a model's `[batch, sequence, features]`."""
     return x.reshape(2, 128, x.shape[-1])

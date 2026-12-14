@@ -1559,6 +1559,26 @@ def _given_tuple(given) -> tuple:
 type TraceContext = tuple[tuple, jax.sharding.Mesh, tuple, tuple, tuple, tuple, bool]
 
 
+_NO_DEFAULT = object()
+
+
+@functools.cache
+def _default(variable: contextvars.ContextVar) -> object:
+    """`variable`'s default, what it holds where no block set it; `_NO_DEFAULT` for a variable of none."""
+    try:
+        return contextvars.Context().run(variable.get)
+    except LookupError:
+        return _NO_DEFAULT
+
+
+def _unset(variable: contextvars.ContextVar, held: Hashable) -> bool:
+    """Whether `variable`, holding `held` (`stated`), holds its default: what every reader of it reads where
+    no block set it, so a trace under a block that sets it so (`compiling.read_offline`'s False) is the trace
+    under none (a frontier's ladder of plans, some read offline, traced its 41 written regions 119 times)."""
+    default = _default(variable)
+    return default is not _NO_DEFAULT and stated(default) == held
+
+
 def trace_context(*, facts_apart: bool = False) -> TraceContext:
     """This thread's context a trace reads beside its function and argument types: the key of a trace kept
     outside the compile point. What JAX keys a trace on (its configuration's traced states, meshes and
@@ -1566,7 +1586,8 @@ def trace_context(*, facts_apart: bool = False) -> TraceContext:
     concrete mesh in place, read even in a trace, unlike `jax.sharding.get_mesh`; what a model reads from the
     step's own entry, by value (`dew.nn.sharding.trace_context`, not what the entry sets anew,
     `sharding.STATED`); every
-    other context variable set but those no trace reads (`_cache.untraced`); Flax's logical axis rules; Dew's
+    other context variable set but those no trace reads (`_cache.untraced`), one holding its default as one
+    unset (`_unset`); Flax's logical axis rules; Dew's
     environment variables that may change a computation, each by its contents (`dew._environment.KEYED`, no
     store's location); whether XLA's flags ask for deterministic
     operations (`_devices.deterministic_ops_requested`), which no `DEW_` variable holds and kernel selection
@@ -1590,8 +1611,10 @@ def trace_context(*, facts_apart: bool = False) -> TraceContext:
     with _cache.unrecorded():
         traced = jax_config.trace_context()
     apart = _cache.UNTRACED | sharding.STATED | (_cache.READ_AS_FACTS if facts_apart else set())
-    variables = sorted(((variable, stated(value)) for variable, value in contextvars.copy_context().items()
-                        if variable not in apart and not isinstance(value, decimal.Context)),
+    # A variable a block set to its default reads as one no block set (`_unset`).
+    variables = sorted(((variable, held) for variable, value in contextvars.copy_context().items()
+                        if variable not in apart and not isinstance(value, decimal.Context)
+                        and not _unset(variable, held := stated(value))),
                        key=lambda pair: (pair[0].name, id(pair[0])))
     entry = (sharding.trace_context(), tuple(sorted(sharding.current_boxes().items(), key=repr)),
              sharding.stage_sites())
