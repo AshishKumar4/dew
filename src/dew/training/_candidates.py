@@ -516,14 +516,14 @@ def forget_unplanned(lowerings: Sequence[jax.stages.Lowered],
     (`dew.training.planning.FitSearch.released_unplanned`), whose lowerings hold every kernel's module and key
     their executables while they live. Each one's trace is kept to lower it again (`_LOWERABLE`): a later fit
     in the process that asks for it, a refit or a resume after a refused plan, traces none of them again. The
-    plan's own step (`planned`) whose trace keeps none (`_bufferless`) stays whole, which a trainer built anew
-    would otherwise trace again."""
+    plan's own step (`planned`) whose trace none keeps (one holding a device buffer, `_bufferless`, or under a
+    key holding an object strongly, `owning`) stays whole, which a trainer built anew would trace again."""
     with _KEEPING:
         for lowered in lowerings:
             if (key := _BY_LOWERING.get(id(lowered))) is None:
                 continue
             held = _CANDIDATES.get(key)
-            if lowered is planned and held is not None and held.traced is None:
+            if lowered is planned and held is not None and (held.traced is None or owning(key)):
                 continue
             _dropped(key, lowerable=True)
 

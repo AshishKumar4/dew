@@ -1105,7 +1105,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         communication space before its first dispatch), and every candidate's lowering, the plan's too (it
         holds its program until admitted, `Planned.released`): each kept as its trace alone, which a trainer
         built anew lowers again (`forget_unplanned`), its module every kernel's, GBs a large step's; the
-        plan's whole where its trace keeps a device buffer, as a trainer built anew would trace it again."""
+        plan's whole where no trace of it is kept, as a trainer built anew would trace it again."""
         if self.provisional and not settled:
             return
         from dew.training._candidates import forget_unplanned
