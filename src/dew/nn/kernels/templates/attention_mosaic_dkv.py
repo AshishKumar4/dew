@@ -699,13 +699,14 @@ def _keys_last(arrays, kinds, *, transpose_kinds=TILED) -> tuple[jax.Array, ...]
                  for array, kind in zip(arrays, kinds, strict=True))
 
 def _dkv_kernel(walk: _Backward, entry, query, key, value, dout, shares: tuple, name: str, *,
-                grid: tuple[int, int, int], grid_names: tuple[str, str, str], group_dkv: bool = False):
+                grid: tuple[int, int, int], grid_names: tuple[str, str, str], by_key: bool = False,
+                asymmetric: bool = False):
     """Build the keys-first dK/dV `family.kernel` with `Counted` registers, cost, and model FLOPs."""
     _, queries, heads, width = query.shape
     keys_padded, kv_heads, value_width = key.shape[1], key.shape[2], value.shape[-1]
     family, consumers, tiles = walk.program.family, walk.consumers, walk.program.tiles
     rows, keys = outputs.axis(query, 0), outputs.axis(key, 1)
-    heads_of = outputs.axis(key, 2) if group_dkv else outputs.axis(query, 2)
+    heads_of = outputs.axis(key, 2) if by_key else outputs.axis(query, 2)
     dkv_shape = (rows, heads_of, keys) if head_first(family, jnp.float32) else (rows, keys, heads_of)
     dk, dv = (outputs.output(jnp.float32, *dkv_shape, column_share(array, share))
               for array, (_, share) in zip((key, value), shares, strict=True))
@@ -721,8 +722,8 @@ def _dkv_kernel(walk: _Backward, entry, query, key, value, dout, shares: tuple, 
               + (width if walk.fused else 0))
     return walk.kernel(entry, query, out_type=(dk, dv), grid=grid, grid_names=grid_names, name=name,
                        tile_walk=tile_walk, widths=widths, issued=issued,
-                       asymmetric=tiles.staged_logits or group_dkv,
-                       group=heads // kv_heads if group_dkv else 1)
+                       asymmetric=tiles.staged_logits or asymmetric,
+                       group=heads // kv_heads if by_key else 1)
 
 
 def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, spans: _Spans | None,
@@ -799,13 +800,38 @@ def _group_dkv_walk(walk: _Backward, streams, named: dict, score_refs, stat_refs
     return swizzling.run_scoped(accumulate, *(family.staged_memory(shape, jnp.float32) for shape in shapes))
 
 
+def _heads_walked(walk: _Backward, streams, views: tuple, step_of: Callable, heads: tuple, own: tuple,
+                  streamed: tuple, run, index, *, keys: int, shares: tuple) -> tuple[tuple, tuple]:
+    """A consumer's walk of its program's query heads (`heads`: the first's index and their count,
+    `walked_group`) in turn, each over every streamed step from where the last left its rings' turns, its
+    dK/dV carried from one into the next: its key sums and its dK and dV. `views` the first head's and the
+    views at any other (`_query_views`), `step_of` a head's step (`_consumer_step`)."""
+    family, program, block_k = walk.program.family, walk.program, walk.program.tiles.block_k
+    (first_views, viewed), (head, walked) = views, heads
+
+    def walked_at(at: int, held, at_views, sums: tuple | None) -> tuple[tuple, tuple]:
+        step = step_of(held)
+        return family.walk_own(
+            streams, at_views, own, streamed, index,
+            lambda streams, lo, hi, counted: walk_held(
+                family, streams, program.segmented(step, run, lo, hi),
+                tuple(family.zeros((block_k,)) for _ in range(keys)),
+                tuple((block_k, share) for _, share in shares), walk.interpret, first=counted, initial=sums),
+            counted=at * (streamed[1] - streamed[0]))
+
+    # Each head's walk unrolled: a loop over them held a width-128 walk's dK/dV past its registers.
+    key_sums, sums = walked_at(0, head * walked if walked > 1 else head, first_views, None)
+    for at in range(1, walked):
+        key_sums, sums = walked_at(at, head * walked + at, viewed(head * walked + at), sums)
+    return key_sums, sums
+
+
 @tuning.lowered_once(("walk", "shares", "name"))
 def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index, spans: _Spans | None,
                  score_params: tuple, drop: Dropout | None, scaled: jax.Array | None, *, walk: _Backward,
                  shares: tuple, name: str) -> tuple[jax.Array, ...]:
-    """Keys-first dK/dV launch over column `shares`: each consumer holds its `block_k` keys resident and
-    walks reading query tiles (`_dkv_step`), returning fp32 dK/dV (`[B, Kp, Hk, D]` when GQA heads sum
-    in-kernel on TPU, else `[B, Kp, H, D]`) plus key/tile hook gradients in `DKV_GRADS` order."""
+    """Keys-first dK/dV launch over column `shares`, its consumers' keys resident over their query tiles
+    (`_dkv_step`): fp32 dK/dV a key head's (`_group_dkv_walk`, `walked_group`) or a query head's; hooks'."""
     _, queries, heads, width = query.shape
     kv_heads, value_width = key.shape[2], value.shape[-1]
     program, consumers, kinds, family = walk.program, walk.consumers, walk.kinds, walk.program.family
@@ -818,14 +844,16 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
                                       query_first=query_first)
     # Call-wide `kinds` (not share-local `graded`) so multi-column shares agree on output head rank.
     group_dkv = (group > 1 and not family.budgets_registers and not walk.fused and Kind.KEY not in kinds)
+    grid_shape = query.shape[0], key.shape[1] // pair
+    walked = walked_group(family, walk, group, kinds, grid_shape[0] * kv_heads * grid_shape[1])
+    by_key = group_dkv or walked > 1
     scaled_in = None if program.tiles.staged_logits or scaled is None else head_layout(family, scaled)
     stored = _keys_last(score_params, kinds, transpose_kinds=keys_first_sides(family))
     leaves, treedef = jax.tree.flatten((spans, stored, drop, scaled_in))
     tiled = any(kind in TILED for kind in graded)
     working = k_working_bytes(queries, width, value_width, query.dtype, dout.dtype, fused=walk.fused)
-    grid, grid_names = launch_grid(family, kv_heads if group_dkv else heads, query.shape[0],
-                                   key.shape[1] // pair, "k_tiles", causal=walk.spec.form == "causal",
-                                   working_bytes=working)
+    grid, grid_names = launch_grid(family, kv_heads if by_key else heads, *grid_shape,
+                                   "k_tiles", causal=walk.spec.form == "causal", working_bytes=working)
     def body(*refs, streams, after=None):
         inputs, unflattened, outputs, held, (key_refs, tile_refs, band_refs) = _dkv_refs(
             refs, treedef, len(leaves), graded, groups, widths=value_width == width, split=split,
@@ -841,18 +869,19 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
         tile_stage, rest = (rest[-1], rest[:-1]) if tiled else (None, rest)
         fused_n = ((6 if family.pairs_product else 4) if placing else 2) if walk.fused else 0
         fused_stages, logits_stages = rest[:fused_n], rest[fused_n:]
-        row, head = batch_head(family, heads, grid, grid_names)
+        row, head = batch_head(family, kv_heads if by_key else heads, grid, grid_names)
         named = {"queries": q_ref, "douts": do_ref, **({} if l_ref is None else {"logits": l_ref})}
-        views, streams_opened = ({}, streams) if group_dkv else _query_streams(
-            family, streams, named, (score_refs, kinds), row, head, heads=heads, shares=shares,
-            statistics=tuple(stat_refs))
+        viewed = functools.partial(_query_views, family, named, (score_refs, kinds), row, heads=heads,
+                                   shares=shares, statistics=tuple(stat_refs))
+        views = {} if group_dkv else viewed(head * walked)
+        streams_opened = streams if group_dkv else family.opened(streams, views)
         pair_first = family.program_index("k_tiles") * pair
         # A pair's CTAs walk every tile either's keys read (`TileWalk.common`), its products over both's.
         streamed = _streamed([program.readers(pair_first + index * block_k, q_steps, spans_of, row)[:2]
                               for index in range(holders(family, consumers))], walked=family.pairs_product)
         ring = _PlacedDq(walk, dq_ref, tuple(fused_stages), (row, head)) if placing and walk.fused else None
         def consumer(index):
-            holder, kv_head = 0 if split or placing else index, head if group_dkv else lax.div(head, group)
+            holder, kv_head = 0 if split or placing else index, head if by_key else lax.div(head, group)
             # Its keys: a pair's CTA's own block of the pair's, the slot of `holder` (`_query_tile_loaded`).
             own = mosaic.cluster_index(family.cluster) if family.pairs_product else holder
             k_first, loads = pair_first + own * block_k, index == 0 if split or placing else True
@@ -874,15 +903,12 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
                     group=group, k_first=k_first, lo=lo, hi=hi, run=run, part=part, stage=stage,
                     shares=shares, query_first=query_first, relay=relay, refs=step_refs)
             else:
-                step = _consumer_step(_relayed(walk, relay, index), (row, head), k_first, index, holder, part,
-                                      stage, shares, query_first=query_first, refs=step_refs,
-                                      statistics=_stat_rows(family, stat_refs, row, head))
-                key_sums, (dk, dv) = family.walk_own(
-                    streams_opened, views, (lo, hi), streamed, index,
-                    lambda streams, lo, hi, counted: walk_held(
-                        family, streams, program.segmented(step, run, lo, hi),
-                        tuple(family.zeros((block_k,)) for _ in key_refs),
-                        tuple((block_k, share) for _, share in shares), walk.interpret, first=counted))
+                key_sums, (dk, dv) = _heads_walked(
+                    walk, streams_opened, (views, viewed), lambda at: _consumer_step(
+                        _relayed(walk, relay, index), (row, at), k_first, index, holder, part, stage, shares,
+                        query_first=query_first, refs=step_refs,
+                        statistics=_stat_rows(family, stat_refs, row, at)),
+                    (head, walked), (lo, hi), streamed, run, index, keys=len(key_refs), shares=shares)
             if ring is not None:
                 ring.drained(lo, hi, index)
             if stage is not None:
@@ -913,13 +939,14 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
             first = 9 + len(leaves) + walk.fused
             grads = stacked.views(refs[first:first + len(groups)], groups)
             outputs = refs[first + len(groups):first + len(groups) + 2]
-            _summed_stored(family, summed, _shared_views(family, outputs, grads, graded, block_k, heads=heads,
-                                                         grid=grid, grid_names=grid_names), consumers)
+            _summed_stored(family, summed, _shared_views(
+                family, outputs, grads, graded, block_k, heads=kv_heads if by_key else heads, grid=grid,
+                grid_names=grid_names), consumers)
     launch = _dkv_kernel(walk, entry, query, key, value, dout, shares, name, grid=grid, grid_names=grid_names,
-                         group_dkv=group_dkv)
+                         by_key=by_key, asymmetric=group_dkv)
     return _dkv_launched(walk, launch, (query, key, value, dout, peak, total, anchor, delta, key_index,
                                         *leaves), graded, buffers, groups, query_first=query_first,
-                         dq_shape=query.shape, dkv_heads=kv_heads if group_dkv else heads)
+                         dq_shape=query.shape, dkv_heads=kv_heads if by_key else heads)
 
 
 def _keys_first_issued(walk: _Backward, streams, streamed: tuple, walked: placed.Tcgen05Walked, *,
@@ -975,10 +1002,18 @@ def _pair_keys_loaded(family: mosaic.Family, k_ref, scoped: tuple, place: tuple,
 
 def _query_streams(family: mosaic.Family, streams, named: dict, score: tuple, row, head, *,
                    heads: int, shares: tuple, statistics: tuple = ()) -> tuple[dict, dict]:
-    """A dK/dV program's views of its query streams (`named`'s refs, `_views_of`; a pair's at its column
-    `shares`, `_paired_views`) beside those of its score hook's parameters that ride them (`score`, their refs
-    and kinds: `score_views`, at the program's key tile) and of its query tiles' `statistics` where it streams
-    them (`streams_statistics`, a step a tile of each), and its streams opened with them."""
+    """A dK/dV program's views of its query streams at `head` (`_query_views`) and its streams opened with
+    them."""
+    views = _query_views(family, named, score, row, head, heads=heads, shares=shares, statistics=statistics)
+    return views, family.opened(streams, views)
+
+
+def _query_views(family: mosaic.Family, named: dict, score: tuple, row, head, *, heads: int, shares: tuple,
+                 statistics: tuple = ()) -> dict:
+    """A dK/dV program's views of its query streams at `head` (`named`'s refs, `_views_of`; a pair's at its
+    column `shares`, `_paired_views`) beside those of its score hook's parameters that ride them (`score`,
+    their refs and kinds: `score_views`, at the program's key tile) and of its query tiles' `statistics`
+    where it streams them (`streams_statistics`, a step a tile of each)."""
     refs, kinds = score
     views = _views_of(family, named, row, head, heads=heads)
     if streams_statistics(family):
@@ -988,7 +1023,19 @@ def _query_streams(family: mosaic.Family, streams, named: dict, score: tuple, ro
         views = _paired_views(views, shares)
     if riding(family, kinds, "queries"):
         views |= score_views(family, refs, kinds, "queries", row, head, family.program_index("k_tiles"))
-    return views, family.opened(streams, views)
+    return views
+
+
+def walked_group(family: mosaic.Family, walk: _Backward, group: int, kinds: tuple, programs: int) -> int:
+    """The query heads a keys-first program walks in turn, one where it walks its own alone: a fused walk's
+    key head's `group` where its consumers feed their own rings (`split_queries`), its dK/dV summed across
+    them in its registers and stored once a key head, where each head's fp32 copy, summed by XLA past the
+    launch, read and wrote the group's (an H100's width-128 GQA step at H32/KV8, B2 S8192: 1.07 GB a
+    layer), and its key heads' `programs` alone fill the GPU's multiprocessors."""
+    target = generation.gpu_target()
+    takes = (walk.fused and family.budgets_registers and split_queries(family) and Kind.KEY not in kinds
+             and programs >= (target.multiprocessors or 0))
+    return group if group > 1 and takes else 1
 
 
 def _consumer_step(walk: _Backward, place: tuple, k_first, index: int, holder: int, part: tuple, stage,

@@ -1069,6 +1069,22 @@ def test_an_h100s_fused_backward_is_one_launch_weighing_each_score_by_one_fused_
         assert all(second == first + 1 for first, second in pairs), held
 
 
+def test_an_h100s_fused_backward_sums_each_key_heads_group_in_its_walk():
+    """An H100's fused keys-first backward of a GQA call (bf16, B2 S8192 H32/KV8, width 128) walks each key
+    head's group of query heads in turn, its dK and dV summed across them in its registers (`walked_group`):
+    the launch returns them a key head's, where it returned each query head's fp32 copy for XLA to sum."""
+    query, key = _sd(2, 8192, 32, 128), _sd(2, 8192, 8, 128)
+    step = _training_attention(template.spans(8192, 8192, 2, causal=True))
+    with generation.assumed("sm90"), report.refusals():
+        lowered = lowered_for(jax.jit(step), (query, key, key, query), "sm90")
+    from dew.nn.kernels.lowered import kernel_launches
+
+    returned = [shape for call, _ in kernel_launches(lowered)
+                if call.kind == "mosaic_gpu" and "attention_dkv" in call.name
+                for shape, _ in call.signature[1] if len(shape) == 4]
+    assert sorted(sorted(shape) for shape in returned) == [[2, 8, 128, 8192]] * 2, returned
+
+
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("width", [64, 128])
 def test_an_h100s_accurate_backward_derives_launches_its_assembler_takes_unspilled(width):
