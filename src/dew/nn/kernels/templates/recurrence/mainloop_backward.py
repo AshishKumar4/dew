@@ -1386,7 +1386,7 @@ def query_key_launch(call: Call, vq: int, vb: int) -> QueryKeyLaunch:
     (`laid_launch`): held at a program fewer, a small Mamba-2's walk on an H100 planned at two programs where
     it held three, its residency's ladder past its foot (row 6718's)."""
     family, splits = call.family, call.value_width // vq
-    tiles, once = _walked_once(call, _query_key_streams(call, vq))
+    tiles, once = _walked_once(call, _query_key_streams(call, vq), _query_key_shared(call))
     grid = (call.width // call.block, call.chunks, call.heads // call.group)
 
     def launch(*, holds: bool) -> QueryKeyLaunch:
@@ -1622,7 +1622,7 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, prefix: tuple, taken, beta, c
         views, once = _walked_once(call, _query_key_views(
             call, (q_ref, k_ref), (v_ref, do_ref, dv_ref), (h_ref, dh_ref), row=start,
             key_columns=key_columns, first=first, chunk=n, block=c, vq=vq, scores=(ds_ref, keyed),
-            split=program_split))
+            split=program_split), _query_key_shared(call))
 
         def step(index, slots, carry, accumulators, *, scores: bool = True):
             # A step a value head's split, its splits in turn (`_query_key_views`), or the program's split.
@@ -1853,13 +1853,17 @@ def _ranges_summed(call: Call, carry: tuple, terms: Sequence, last) -> tuple:
 
     return tuple(jnp.where(mosaic.laid(last, total), jnp.zeros_like(total), total) for total in totals)
 
-def _walked_once(call: Call, streams: dict) -> tuple[dict, dict]:
-    """`_query_key`'s `streams` (its views or its blocks, by part name) as those its steps stream and those
-    its walk loads once (`mosaic.Walk.once`, on a family whose walks load them, `Family.walks_once`, a
-    persistent tile's at its turn): the key head's queries and keys, which every value head's step reads
-    alike, and without the delta rule its scores' gradient too (under it each step's value head's own):
-    streamed, a step each of a group's value heads loaded them again, the 4B SSD's twelve where one serves."""
-    shared = ("queries", "keys") if call.delta else ("queries", "keys", "ds")
+def _query_key_shared(call: Call) -> tuple[str, ...]:
+    """`_query_key`'s streams every value head's step reads alike (`_walked_once`): the key head's queries
+    and keys, and without the delta rule its scores' gradient too (under it each step's value head's own)."""
+    return ("queries", "keys") if call.delta else ("queries", "keys", "ds")
+
+
+def _walked_once(call: Call, streams: dict, shared: tuple[str, ...]) -> tuple[dict, dict]:
+    """A walk's `streams` (its views or its blocks, by part name) as those its steps stream and those it
+    loads once (`mosaic.Walk.once`, on a family whose walks load them, `Family.walks_once`, a persistent
+    tile's at its turn): the `shared` ones every step reads alike (`_query_key_shared`, `_KEYED`). Streamed,
+    a step each of a group's value heads loaded them again, the 4B SSD's twelve where one serves."""
     once = shared if call.family.walks_once else ()
     held = {name: value for name, value in streams.items() if name.rstrip("0123456789") in once}
     return {name: value for name, value in streams.items() if name not in held}, held
@@ -2315,7 +2319,7 @@ def _keys_back(a, k, dw, dl, prefix: tuple, beta, taken, call: Call, summed, rea
                 *((terms, terms) * call.decayed))
     # A value head's key block's products through `w` and the system, and (where decayed) its keys' own pairs.
     model = 2 * chunk * chunk * ((3 + call.decayed) * block) * group
-    grid, (streamed, once) = (blocks, call.chunks, call.heads // group), _walked_keys(call, tiles)
+    grid, (streamed, once) = (blocks, call.chunks, call.heads // group), _walked_once(call, tiles, _KEYED)
     return launch_kernel(program, call, rows=1, out_type=out_type, grid=grid,
                          grid_names=("blocks", "chunks", "heads"), blocks=streamed, once=once or None,
                          stages=(1, min(2, group)), live=chunk_liveness(5 + len(prefix)), steps=group,
@@ -2332,15 +2336,7 @@ def _keys_back(a, k, dw, dl, prefix: tuple, beta, taken, call: Call, summed, rea
 _KEYED = ("keys", "reads", "summed")
 """`_keys_back`'s streams of its key head's key block, which every value head's step reads alike: its keys,
 its reads and the queries and keys launch's keys' gradient (`_keys_views`), loaded once a walk where its
-family walks them (`Family.walks_once`), else again a step."""
-
-
-def _walked_keys(call: Call, streams: dict) -> tuple[dict, dict]:
-    """`_keys_back`'s `streams` (its blocks, by part name) as those its steps stream and those its walk loads
-    once (`_KEYED`, `mosaic.Walk.once`)."""
-    once = _KEYED if call.family.walks_once else ()
-    held = {name: value for name, value in streams.items() if name.rstrip("0123456789") in once}
-    return {name: value for name, value in streams.items() if name not in held}, held
+family walks them (`_walked_once`), else again a step."""
 
 
 def _keys_views(call: Call, refs: tuple, *, row, first, column, key_column) -> tuple[dict, dict]:
@@ -2348,7 +2344,7 @@ def _keys_views(call: Call, refs: tuple, *, row, first, column, key_column) -> t
     key head's first value head `first`, its keys' and the summed gradient's columns from `column`: step `i`
     the key head's `i`-th value head's inverse, system gradient (a chunk's columns a head) and weights'
     gradient (a value head's key block, `key_column` into it), the key head's keys, reads and summed keys'
-    gradient alike each step (`_KEYED`), as those streamed and those loaded once (`_walked_keys`)."""
+    gradient alike each step (`_KEYED`), as those streamed and those loaded once (`_walked_once`)."""
     chunk, width, block, group = call.chunk, call.width, call.key_block("recurrence_keys_back"), call.group
     held, given = call.held, call.given
     a_ref, dl_ref, dw_ref, k_ref, reads_ref, summed_ref = refs
@@ -2363,7 +2359,7 @@ def _keys_views(call: Call, refs: tuple, *, row, first, column, key_column) -> t
                             summed=fp32_operand(call).views(summed_ref, row, chunk, column, block),
                             **({"reads": given.views(reads_ref, row, chunk, column, block)}
                                if reads_ref is not None else {}))}
-    return _walked_keys(call, views)
+    return _walked_once(call, views, _KEYED)
 
 
 def _keys_summed(call: Call, sums: dict, slots, outs: dict, row, column, block: int, landed) -> None:
