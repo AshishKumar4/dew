@@ -24,7 +24,7 @@ from test_attention_mosaic import (
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import assembled, attention as template, attention_mosaic, corrections
-from dew.nn.kernels.templates.hooks import Hook
+from dew.nn.kernels.templates.hooks import Hook, Side
 
 pytestmark = pytest.mark.kernel
 
@@ -83,6 +83,25 @@ def _consumer_q_smem(threads, consumers: int) -> dict[int, object]:
         assert len(loads) == 1, f"consumer {c} expected one Q load, got {loads}"
         found[c] = loads[0]
     return found
+
+
+def test_a_rows_forward_under_a_key_bias_holds_every_property_in_every_interleaving():
+    """A forward on tcgen05's rows under a key bias (a KEY side, an attention bias's over keys) walking four
+    key tiles, twice its stages: its consumer reads the bias where its step does, so no ring of it fills
+    past what any role empties, every walk ending."""
+    from ring_protocol import explore, programs
+
+    bias = Side(jnp.zeros((1, 1, 256), jnp.float32), template.Kind.KEY)
+    hooks = template.Hooks(score=Hook(lambda s, _q, _k, b: s + b.astype(s.dtype), (bias,)))
+    spans = template.spans(256, 256, 1)
+
+    def forward(query, key):
+        with generation.assumed("sm100"), _pinned(ROWS_TILES):
+            return attention_mosaic.forward(query, key, key, spans, hooks, interpret=False)
+
+    query = key = jnp.ones((1, 256, 1, 128), jnp.bfloat16)
+    # Its consumer, its correction warpgroup (`corrections.CORRECTION`) and its producer's and issuer's warps.
+    assert explore(*programs(forward, query, key, threads=ROWS_TILES.consumers + 2)) > 0
 
 
 def test_a_rows_forwards_tmem_store_and_load_wait_mutations_are_caught():

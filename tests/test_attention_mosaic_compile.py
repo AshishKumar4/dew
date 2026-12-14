@@ -736,6 +736,16 @@ def _runs_and_walked_rows() -> list[Row]:
         fwds = [c for c in record.get("certifications", []) if c["op"] == "MosaicForward"]
         assert fwds and not [k for c in fwds for k in c["kernels"].values() if k[1] or k[2]]
 
+    # A B200's rows forward under a key bias: its consumer reads the bias where its step does, no ring of it.
+    rows_bias = attention_mosaic.Tiles(128, 64, 2, 1, family="tcgen05.rows")
+
+    def biased(q, k, v, b):
+        with _pinned(forward=rows_bias):
+            return scaled_dot_product_attention(q, k, v, bias=b, implementation="template")
+
+    biased_ops = (_sd(1, 2048, 8, 128), _sd(1, 2048, 2, 128), _sd(1, 2048, 2, 128),
+                  _sd(1, 1, 1, 2048, dtype=jnp.float32))
+    found.append(_row("sm100", "rows-key-bias", lambda: (biased, biased_ops), _spill_free))
     found.append(_row("sm90", "3-runs", lambda: (
         lambda q, k, v, r: scaled_dot_product_attention(q, k, v, causal=True, key_runs=r,
                                                         implementation="template"),

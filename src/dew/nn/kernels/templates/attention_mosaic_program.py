@@ -982,10 +982,12 @@ def param_types(params: Iterable[Side]) -> tuple:
 def streams_operands(family: mosaic.Family) -> bool:
     """Whether a launch on `family` loads its score hook's operands on its streams (the spec's load contract,
     kernel-templates.md's hooks: a KEY's and a TILE's blocks ride the stream of keys): where a
-    producer role loads the streams (`Family.roles`: sm90's and sm100's rings). A family whose consumer
-    issues every load (mma.sync's pipeline, a TPU core's, consumer-fed rings) reads them where its step
-    does."""
-    return any(role.name == "producer" for role in family.roles(1).roles)
+    producer role loads the streams (`Family.roles`: sm90's and sm100's rings) and the consumer reading the
+    operands takes their slots. A family whose consumer issues every load (mma.sync's pipeline, a TPU
+    core's, consumer-fed rings) reads them where its step does, as does one placing its products on a role
+    of their own (`places_on_role`), whose consumer takes no ring slot (`placed._PlacedSlots`): its issuer
+    empties the keys' and values' alone, so a ring of the operands would fill until it hung."""
+    return not family.places_on_role and any(role.name == "producer" for role in family.roles(1).roles)
 
 
 def staged_parts(dtype) -> int:
