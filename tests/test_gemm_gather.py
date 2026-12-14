@@ -416,6 +416,31 @@ def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model():
         assert op.legal(ba, first, target), (needed, first.producers)
 
 
+def test_a_gathered_kernel_gradient_keeps_its_cluster_and_walks_a_column_tile_a_band():
+    """A kernel gradient whose tokens are gathered (`gemm_t`'s `gather`, a routed gate and up's) reads its
+    gathered rows as its steps, both programs of a pair alike, so it keeps its multicast pair (on an H100 at
+    64 experts one alone ran 40% slower) and walks one column tile a band down every row tile (at 256
+    experts 1978 us against 2615 at its two-tile band; at 64 and 128 within 1.3%)."""
+    bf16 = jnp.bfloat16
+    groups, routed, tokens, depth, width = 64, 49152, 12288, 4096, 1024
+    sizes = jnp.full((groups,), routed // groups, jnp.int32)
+    table = jnp.arange(routed, dtype=jnp.int32) % tokens
+
+    def gradient(x, cotangent):
+        return gemm.gemm_t(x, cotangent, sizes, out_dtype=bf16, gather=(table, None))
+
+    shapes = (jax.ShapeDtypeStruct((tokens, depth), bf16), jax.ShapeDtypeStruct((routed, width), bf16))
+    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
+          tuning.seen() as launches):
+        jax.make_jaxpr(gradient)(*shapes)
+        [ba] = [observed.arguments for observed in launches
+                if isinstance(observed.arguments.op, grouped_matmul.MosaicTgmm)]
+        op = ba.op
+        assert isinstance(op, grouped_matmul.MosaicTgmm), op
+        tile = op.derived(ba, generation.gpu_target())
+    assert tile is not None and (tile.cluster, tile.grid_block_n) == (2, 1), tile
+
+
 def _routed(rows, matrix, *, routes=2, **options):
     """`rows`' first token read by `routes` routes of one group of a gathered projection by `matrix`."""
     return gemm.gemm(rows, matrix, jnp.asarray([routes], jnp.int32),

@@ -25,7 +25,7 @@ from .templates.product_modes import eight
 
 if TYPE_CHECKING:
     from .templates import mosaic, resources, tail as tail_of
-    from .templates.gemm import allocations, pricing
+    from .templates.gemm import allocations, derivation, pricing
 
 
 def _stages_for(family: mosaic.Family, outputs: tuple, config: tiling.Tiles) -> bool:
@@ -611,6 +611,16 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return (steps * tile.block_m * pricing.tile_columns(unswapped, family) * tile.block_k,
                 steps * pricing.step_shared_bytes(unswapped, family, walk.itemsizes))
 
+    def _gathered(self, ba) -> derivation.Gathered | None:
+        """What rows the call reads at its tables (`gather`, `derivation.Gathered`): a product's own rows,
+        each program's apart, or a kernel gradient's steps, the contraction both programs of a pair read
+        alike; None where it reads none."""
+        from .templates.gemm import derivation
+
+        if not jax.tree.leaves(ba.arguments.get('gather')):
+            return None
+        return derivation.Gathered.STEPS if self.STAGED_ROWS else derivation.Gathered.ROWS
+
     def _walks_alone(self, ba) -> bool:
         """Whether `ba` is one dense product walked alone (the walk `pricing.SplitWalk` prices): every row one
         group's, no second matrix paired with it, beside it or chained to it, no scales its steps read."""
@@ -748,7 +758,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                       launch_of=lambda tile: self.launch_of(ba, formed(tile), target),
                                       grouped=depth is not None, depths=self._step_sizes(ba),
                                       dense=bool(ba.arguments.get('dense')),
-                                      gathered=bool(jax.tree.leaves(ba.arguments.get('gather'))),
+                                      gathered=self._gathered(ba),
                                       ragged=self._ragged(ba, tried[0]),
                                       units=self._vector_units(ba, tried[0]), programs=programs,
                                       outputs=_stored_dtypes(ba),

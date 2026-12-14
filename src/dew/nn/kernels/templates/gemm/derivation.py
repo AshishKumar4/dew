@@ -17,6 +17,7 @@ the instruction family's facts, the device's and the call's extents alone (docs/
 §7), for `mosaic_gpu.gmm` and `tgmm`."""
 
 import dataclasses
+import enum
 import functools
 import math
 from collections.abc import Callable
@@ -30,13 +31,22 @@ from dew.nn.kernels.templates.gemm import pricing
 from dew.nn.kernels.templates.gemm.tiling import CONSUMERS, Tiles
 
 
+class Gathered(enum.Enum):
+    """The rows a call reads at its tables (`gather`), as its tile's cluster and band take them."""
+
+    ROWS = enum.auto()
+    """A product's own rows, each program's apart: a pair of them multicasts nothing to them (`_shaped`)."""
+    STEPS = enum.auto()
+    """A kernel gradient's steps, the contraction's rows, which both programs of a pair read alike."""
+
+
 def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, multiprocessors: int, target,
             candidate, launch_of, grouped: bool, depths: tuple[int, ...] | None = None, ragged: bool = False,
             units: tuple[int, int, int] = (1, 1, 1), dense: bool = False,
             programs: int | None = None, outputs: tuple = (), hooked: bool = False,
             operands: Callable | None = None, walked_rows: int | None = None,
             walk: Callable | None = None, narrower: bool = False,
-            turns_walk: Callable | None = None, gathered: bool = False) -> Tiles | None:
+            turns_walk: Callable | None = None, gathered: Gathered | None = None) -> Tiles | None:
     """The one tile a GEMM mainloop runs on an instruction family's `layouts` (`bundles.layouts`, its bundles
     in preference order, which share its facts but their loaders and registers) for a call whose output has
     `rows` rows (a group's, on average, where `grouped`: a product's rows split among its groups) and `width`
@@ -99,14 +109,18 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     - Cluster: where the call's rows (a group's on average, a kernel gradient's output rows) hold a tile's
       on a family whose cluster takes a pair (`Family.cluster`), a pair of multiprocessors whose row tiles
       load the block they share once (a matrix, a kernel gradient's cotangent: cuBLASLt's cluster on the
-      4B's up dW read far less from device memory, its tensor pipe busier), unless its rows are
-      `gathered` (each program's read where they lie, none multicast: the pair's every step in lockstep
-      for nothing, an H100's routed gate and up 14% slower at 128 x 64 and their input gradient 6-9% at
-      128 x 256); each multiprocessor's tile as alone. On layouts whose products span a pair (tcgen05's
+      4B's up dW read far less from device memory, its tensor pipe busier), unless its own rows are
+      `gathered` (`Gathered.ROWS`: each program's read where they lie, none multicast, the pair's every
+      step in lockstep for nothing: an H100's routed gate and up 14% slower at 128 x 64 and their input
+      gradient 6-9% at 128 x 256; a kernel gradient's gathered steps, both programs' alike, keep it, its
+      cotangent multicast: at 64 experts' 4096 x 1024 one alone ran 40% slower); each multiprocessor's
+      tile as alone. On layouts whose products span a pair (tcgen05's
       2-SM MMA, tried first where the rows hold its two row tiles, `paired_first`), every tile the pair's.
     - Band: the planar snake's column tiles a band (`resources.band`), the rows' and the columns' blocks
       balanced over a wave or, grouped, wider while a wave spans each group's row tiles whole, a
-      cluster's tiles one program's.
+      cluster's tiles one program's; a kernel gradient's whose steps are gathered (`Gathered.STEPS`) one,
+      each column tile's band walked down every row tile (an H100's 256-expert gate and up gradient
+      1978 us at one against 2615 at two; at 128 and 64 experts within 1.3% either way).
     - Turns: the tile at one accumulator turn too where the family takes fewer than its own (`_turned`), the
       one whose walk prices less (`_fewer_turns`).
 
@@ -126,7 +140,7 @@ def _derived_on(layouts: tuple, *, rows: int, depth: int | None, width: int, dty
                 target, candidate, launch_of, grouped: bool, depths: tuple[int, ...] | None, ragged: bool,
                 units: tuple[int, int, int], dense: bool, programs: int | None, outputs: tuple, hooked: bool,
                 operands: Callable | None, walked_rows: int | None, walk: Callable | None,
-                narrower: bool, gathered: bool) -> Tiles | None:
+                narrower: bool, gathered: Gathered | None) -> Tiles | None:
     """Dew: `derived`'s tile on `layouts` at their accumulator turns."""
     # The facts the layouts share (their instruction family's); each layout's registers bound the shapes.
     family = layouts[0]
@@ -566,15 +580,16 @@ def _padded_side(layouts: tuple, consumers: int, role: int, most_rows: int, colu
 
 def _shaped(layout, block_m: int, block_n: int, step: int, *, consumers: int, programs: int, rows: int,
             width: int, multiprocessors: int, grouped: bool, walked: int | None = None,
-            pingpong: bool = False, gathered: bool = False) -> Tiles:
+            pingpong: bool = False, gathered: Gathered | None = None) -> Tiles:
     """`derived`'s tile of a shape and step on `layout`: a pair of multiprocessors a cluster runs two row
     tiles of one group where its layout's loads multicast and the call's rows (a group's on average, a
-    kernel gradient's output rows) hold a tile's, none `gathered` (each program's own, read where they lie),
-    which then read the block they share once (a product's matrix, a kernel gradient's cotangent); a pair is
-    two consumers' (`Tiles`), so a one-consumer tile, the fallback, runs alone; a layout whose products span
-    a pair (`mosaic.Transport.pairs_product`, tcgen05's 2-SM MMA) runs every tile on its pair; `pingpong`,
-    its consumers each taking tiles of their own."""
-    multicast = consumers > 1 and rows >= block_m and not gathered
+    kernel gradient's output rows) hold a tile's, not its own rows `gathered` (`Gathered.ROWS`: each
+    program's, read where they lie), which then read the block they share once (a product's matrix, a
+    kernel gradient's cotangent); a pair is two consumers' (`Tiles`), so a one-consumer tile, the fallback,
+    runs alone; a layout whose products span a pair (`mosaic.Transport.pairs_product`, tcgen05's 2-SM MMA)
+    runs every tile on its pair; `pingpong`, its consumers each taking tiles of their own; a kernel
+    gradient's gathered steps (`Gathered.STEPS`) walk one column tile a band."""
+    multicast = consumers > 1 and rows >= block_m and gathered is not Gathered.ROWS
     cluster = layout.cluster if layout.pairs_product or multicast else 1
     # The cluster tile's extents, the one statement the scheduler, its pricing and its launch read
     # (`pricing.cluster_rows`, `pricing.cluster_columns`: a pair's products both CTAs' columns): its band
@@ -582,8 +597,10 @@ def _shaped(layout, block_m: int, block_n: int, step: int, *, consumers: int, pr
     # launch walks (`walked`).
     tile_rows = pricing.cluster_rows(block_m, cluster)
     tile_columns = pricing.cluster_columns(block_n, cluster, layout)
-    band = resources.band(multiprocessors * programs, tile_rows, tile_columns, -(-width // tile_columns),
-                          row_tiles=-(-(walked or rows) // tile_rows), grouped=grouped, cluster=cluster)
+    column_tiles, row_tiles = -(-width // tile_columns), -(-(walked or rows) // tile_rows)
+    band = (1 if gathered is Gathered.STEPS
+            else resources.band(multiprocessors * programs, tile_rows, tile_columns, column_tiles,
+                                row_tiles=row_tiles, grouped=grouped, cluster=cluster))
     # Its turns where fewer than its bundle's (`_turned`'s layouts).
     turns = None if layout.turns == bundles.named(layout.name, jnp.bfloat16, None).turns else layout.turns
     return Tiles(block_m, block_n, step, 2, band, warpgroups=consumers, cluster=cluster, family=layout.name,
