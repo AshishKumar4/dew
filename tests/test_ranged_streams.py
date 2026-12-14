@@ -161,6 +161,77 @@ def test_a_gated_decoders_sites_each_read_their_normed_streams_in_one_product(on
     assert joined and (streams == 1 or not alone), (joined, alone)
 
 
+def test_a_gated_sites_norm_and_narrowed_read_launch_on_each_shards_rows():
+    """A bf16 Qwen4-Exp gated site (`hyper_connections.GatedResidual`) lowered for H100s under a trainer's
+    layout, forward and reverse, the fused norm chosen: on an automatic data axis splitting its rows it runs
+    the launches it runs on one device, each device's on its own rows, its streams' norm named its rows'
+    axes and its read its up projection's narrowed product (`hyper_connections._narrowed_placement`), where
+    on the data axis the chosen norm refused its unnamed placement and the product's launch its split
+    operands (row 16782)."""
+    from flax import linen as nn
+    from jax.sharding import PartitionSpec
+    from kernel_compile import Expected, lowered_for
+    from reference_error import with_gradients
+
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.hyper_connections import GatedRead, GatedResidual
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.sharding import placing
+
+    model = _loaded("qwen4-exp-tiny").model
+    hc, width = model.hyper_connections.hc_mult, model.emb_features
+    site = GatedResidual(model.hyper_connections, width, dtype=jnp.bfloat16)
+    streams = jax.ShapeDtypeStruct((2, 8, hc, width), jnp.bfloat16)
+    variables = nn.unbox(jax.eval_shape(site.init, jax.random.key(0), streams))
+
+    def read(variables, streams):
+        gated = site.apply(variables, streams)
+        assert isinstance(gated, GatedRead)
+        return gated.read
+
+    def step(variables, streams, cotangent):
+        return with_gradients(read)(variables, streams, cotangent)
+
+    specs = (variables, streams, jax.ShapeDtypeStruct((2, 8, width), jnp.bfloat16))
+    rows = PartitionSpec("data")
+
+    def launches(placed: Expected | None) -> list[str]:
+        # Each launch by its kernel's name, its digest (`__l...`, the launch's identity) dropped.
+        with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
+              generation.chosen(rms_norm="pallas")):
+            calls = kernel_calls(lowered_for(step, specs, "sm90", placed), unrun=True)
+        return sorted(call.name.split("__l")[0] for call in calls)
+
+    whole = launches(None)
+    assert {"rms_norm_forward", "rms_norm_backward", "dew_gmm"} <= set(whole), whole
+    assert launches(Expected((("data", 2),), (None, rows, rows), frozenset())) == whole
+
+
+def test_a_sites_mixes_differentiate_forward_through_the_chosen_norm_kernel():
+    """Hyper-connections' mixes (`hyper_connections.stream_mixes`, their rows' unweighted RMS norm,
+    `norms.unweighted_rmsnorm`) differentiated forward and lowered for an H100 with the fused norm chosen:
+    the launch's portable path is XLA's arithmetic alone, so the tangent is formed beside the forward's launch
+    and the trace ends, where the portable path asked the selector again, took the chosen kernel and bound
+    its launch inside its own derivative (row 16791)."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.hyper_connections import stream_mixes
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import kernel_calls
+
+    streams = jax.ShapeDtypeStruct((2, 8, 4, 64), jnp.bfloat16)
+
+    def tangent(streams, fn, direction):
+        return jax.jvp(lambda streams: stream_mixes(streams, fn, 1e-6), (streams,), (direction,))
+
+    specs = (streams, jax.ShapeDtypeStruct((24, 4 * 64), jnp.float32), streams)
+    with generation.chosen(rms_norm="pallas"):
+        names = [call.name for call in kernel_calls(lowered_for(tangent, specs, "sm90"), unrun=True)]
+    assert any("rms_norm_forward" in name for name in names), names
+
+
 def test_a_gated_sites_projections_captured_are_each_their_own_call():
     """A bf16 Qwen4-Exp decoder whose caller captures its gated sites' inject projections
     (`capture_intermediates`) runs each as its own call, so each site's output is captured, where the sites

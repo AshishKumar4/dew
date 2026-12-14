@@ -76,7 +76,7 @@ from dew.nn.joined import concatenated_dense, concatenates
 from .flops import projection_flops
 from .norms import Injected, RMSNorm, unweighted_rmsnorm
 from .precision import at_least_fp32, float32_dot_general, float32_einsum, float32_matmul
-from .sharding import RESIDUAL
+from .sharding import RESIDUAL, on_shards
 
 __all__ = ["HyperConnections"]
 
@@ -428,7 +428,8 @@ class GatedResidual(nn.Module):
         dense = functools.partial(Dense, use_bias=False, dtype=self.dtype, precision=self.precision,
                                   dot_general=float32_dot_general)
         summed, normed = RMSNorm(epsilon=self.norm_eps, scale_offset=True, groups=hc, dtype=streams.dtype,
-                                 name='hc_norm').seam(streams.reshape(batch, length, hc * width), branch)
+                                 name='hc_norm').seam(streams.reshape(batch, length, hc * width), branch,
+                                                      axes=RESIDUAL)
         down_proj = dense(self.projections()['input_mix_weight_down'][1], name='input_mix_weight_down')
         inject_proj = dense(hc, name='block_inject_weight') if self.injects else None
         if inject_proj is None:
@@ -441,8 +442,8 @@ class GatedResidual(nn.Module):
         else:
             down, injected = down_proj(normed), inject_proj(normed)
         up_proj, gates = dense(hc * width, name='input_mix_weight_up'), silu(down / hc)
-        if _reads_narrowed(up_proj, gates, hc, width):
-            read = _narrowed_read(up_proj, gates, normed, streams.shape)
+        if (placement := _narrowed_placement(up_proj, gates, hc, width)) is not None:
+            read = _narrowed_read(up_proj, gates, normed, streams.shape, placement)
         else:
             weights = logistic(up_proj(gates))
             read = jnp.mean(weights.reshape(streams.shape) * normed.reshape(streams.shape), axis=2)
@@ -450,51 +451,58 @@ class GatedResidual(nn.Module):
                          summed.reshape(streams.shape))
 
 
-def _reads_narrowed(up_proj: Dense, gates: jax.Array, hc: int, width: int) -> bool:
-    """Whether a gated site's read runs as its up projection's narrowed product (`_narrowed_read`): where
-    that projection's own call would be its plain 16-bit product (`joined.concatenates`, and no recipe of
-    it) and its streams' runs tile the width (`wide.run_columns`)."""
+def _narrowed_placement(up_proj: Dense, gates: jax.Array, hc: int,
+                        width: int) -> tuple[jax.sharding.PartitionSpec, dict] | tuple[()] | None:
+    """Where a gated site's read runs as its up projection's narrowed product (`_narrowed_read`), where that
+    projection's own call would be its plain 16-bit product (`joined.concatenates`, and no recipe of it) and
+    its streams' runs tile the width (`wide.run_columns`): per shard of its rows, the split and the kernel's
+    placement, where a mesh's automatic axes split the rows alone (`projections.shard_placement`, as a gated
+    MLP's product maps its rows), `()` where no axis splits its operands (`launched_whole`), and None
+    elsewhere, the read left to the projection's own call."""
+    from flax.core import meta
+
     from dew.nn.joined import projections_of
-    from dew.nn.kernels.templates.gemm import wide
+    from dew.nn.kernels import projections
+    from dew.nn.kernels.templates.gemm import launched_whole, wide
 
-    if hc not in (2, 4, 8) or width % wide.run_columns(hc):
-        return False
-    return concatenates((up_proj,), gates) and not projections_of((up_proj,)).recipe
+    if (hc not in (2, 4, 8) or width % wide.run_columns(hc) or not concatenates((up_proj,), gates)
+            or projections_of((up_proj,)).recipe):
+        return None
+    kernel = meta.unbox(up_proj.get_variable('params', 'kernel'))
+    if (placement := projections.shard_placement(gates, (kernel,), (projections.kernel_path(up_proj),))):
+        return placement[:2]
+    return () if launched_whole(gates, (kernel,)) else None
 
 
-def _narrowed_read(up_proj: Dense, gates: jax.Array, normed: jax.Array, shape: tuple) -> jax.Array:
-    """A gated site's read as one product (row 16709): its up projection's per-stream matrices side by side
-    a run at a time (`wide.interleaved`), the product's epilogue (`wide.Narrowed`) gating each stream's
-    normed row by the logistic of its product, rounded as the projection rounds it, and taking their mean
-    in fp32, the streams read in place (a `runs` side): no `[B, S, H*D]` weights are written, and the
-    rounded product only where a derivative is taken, its reverse's residual (`wide.Narrowed`'s `saved`),
-    which its reverse reads in place of the product formed again in fp32, its products the projection's
-    16-bit ones (row 16793: formed again, an H100 step's three sites' reverses took 13.8 ms more, their
-    products fp32 in XLA). The read is in the dtype the gating and the normed rows promote to, as the two
-    products' mean is: fp32 rows (a residual held in fp32) read in fp32."""
+def _narrowed_read(up_proj: Dense, gates: jax.Array, normed: jax.Array, shape: tuple,
+                   placement: tuple[jax.sharding.PartitionSpec, dict] | tuple[()]) -> jax.Array:
+    """A gated site's read where its rows are placed (`_narrowed_placement`), as the plain read states it:
+    each stream's normed rows gated by the logistic of its columns of the up projection, rounded as the
+    projection rounds it, their mean in fp32, which the algebra pass writes as one product whose epilogue
+    reads the streams in place (`fusion._narrowed`, `wide.Narrowed`: no `[B, S, H*D]` product or weights
+    written but the rounding a reverse reads), row 16709. The read is in the dtype the gating and the normed
+    rows promote to, as the two products' mean is: fp32 rows (a residual held in fp32) read in fp32. Where
+    its `placement` splits its rows, each shard reads its own rows and gathers the kernel (read as the
+    step's copy, `read_narrow`), whose gradient the gather's transpose reduces and scatters back (row
+    16782)."""
     from flax.core import meta
 
     from dew.nn.copies import read_narrow
-    from dew.nn.kernels import gemm
-    from dew.nn.kernels.templates.gemm import wide
-    from dew.nn.kernels.templates.hooks import Hook, Side
 
-    batch, length, hc, width = shape
+    hc, width = shape[2:]
     dtype = jnp.dtype(gates.dtype if up_proj.dtype is None else up_proj.dtype)
     kernel = read_narrow(up_proj, 'kernel', meta.unbox(up_proj.get_variable('params', 'kernel')), dtype)
-    matrix = wide.interleaved(*(kernel[:, stream * width:(stream + 1) * width] for stream in range(hc)))
 
-    def combine(*tiles):
-        parts, rows = tiles[:hc], tiles[hc:]
-        return sum((logistic(part.astype(dtype)) * row).astype(jnp.float32)
-                   for part, row in zip(parts, rows, strict=True)) / hc
+    def read(gates, kernel, normed):
+        up = jax.lax.dot_general(gates.astype(dtype), kernel, (((gates.ndim - 1,), (0,)), ((), ())),
+                                 precision=up_proj.precision, preferred_element_type=jnp.float32)
+        streams = (*gates.shape[:-1], hc, width)
+        return jnp.mean(logistic(up.astype(dtype)).reshape(streams) * normed.reshape(streams), axis=-2)
 
-    out_dtype = jnp.result_type(dtype, normed.dtype)
-    streams = Side(normed.reshape(-1, hc, width), ('rows', 'runs', 'columns'))
-    hook = Hook(wide.Narrowed(combine, hc, out_dtype, rounded=dtype, saved=True), (streams,))
-    read, = gemm.gemm(gates.reshape(-1, gates.shape[-1]).astype(dtype), matrix, None, epilogue=hook,
-                      out_dtype=out_dtype, out_dtypes=(dtype, out_dtype), precision=up_proj.precision)
-    return read.reshape(batch, length, width)
+    if not placement:
+        return read(gates, kernel, normed)
+    split, gathered = placement
+    return on_shards(read, split, (gates, kernel, normed), gathered=gathered)
 
 
 def gated_write(streams, injection, output):
