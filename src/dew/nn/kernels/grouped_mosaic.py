@@ -64,10 +64,10 @@ def _counted_hook_work(hooks: Hooks, name: str, family: mosaic.Family) -> cost.W
     from dew.nn import programs
 
     from .grouped_launch import epilogue_extent, hook_operands
-    from .templates.hooks import TRACED_TILE
     from .templates import cost, emission
     from .templates.gemm.hooks import hook_forms
     from .templates.gemm.locality import tile_callable
+    from .templates.hooks import TRACED_TILE
 
     if not tile_callable(getattr(hooks, name)):
         return None
