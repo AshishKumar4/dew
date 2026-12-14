@@ -775,7 +775,9 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
             store = stores.Stores(functools.partial(self._tile_stored, staging, copies, whole))
 
             def visit(turn, carry):
-                index = _unravel(program + turn * programs, tiles)
+                # Its tile visit marked (`persistent.tile_index`), so a count takes what a tile waits once a
+                # tile, not at each of its walk's steps (row 16684).
+                index = _unravel(program + persistent.tile_index(turn) * programs, tiles)
                 active, steps, views, tile, once_views = persistent.Scheduled(*schedule(index))
                 opened, _, _ = self.walked_once(streams, views, once, once_views)
                 coming = Ahead.read(ahead, functools.partial(
@@ -804,8 +806,10 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                 def run_tile(walk, *, active: bool):
                     finish(0, tile, issue(0, tile, walk, active=active), store, active=active)
 
-                pl.when(active)(lambda: run_tile(persistent.PersistentWalk(walked), active=True))
-                pl.when(~active)(lambda: run_tile(persistent.unwalked(self), active=False))
+                # One conditional of the two, so a count takes the costlier tile once (row 16685: two `when`s
+                # each stored a tile, its finish counted twice).
+                lax.cond(active, lambda: run_tile(persistent.PersistentWalk(walked), active=True),
+                         lambda: run_tile(persistent.unwalked(self), active=False))
                 if coming is not None:
                     coming.settle(opened)
                 return carry
