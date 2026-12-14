@@ -617,15 +617,14 @@ def test_an_anchored_departure_reads_its_formula(scaled, mixture):
 
 
 @pytest.mark.parametrize("reads", [ResidualReads(1, PassReads(3), previous_weight=0.5),
-                                   ResidualReads.loop_res(1, PassReads(3), previous_weight=0.5),
-                                   ResidualReads(1, PassReads(3), previous_weight=0.5,
-                                                 differential_attention=True)],
-                         ids=["anchored", "loop res", "differential"])
+                                   ResidualReads.loop_res(1, PassReads(3), previous_weight=0.5,
+                                                          differential_attention=True)],
+                         ids=["anchored", "loop res, differenced"])
 def test_a_residual_read_loops_cached_decode_is_its_prefills(reads):
     """A residual-read loop's cached decode, a token at a time after its prompt's prefill, scores each place
     as the prefill of its prefix does (check 1): anchored reads, and LoopRes's (`ResidualReads.loop_res`: its
-    layers' and feed-forwards' mixtures of their sources by their keys, and each pass's core read), and a
-    differential attention's (`differential_attention`), its reference's queries reading the one cache."""
+    layers' and feed-forwards' mixtures of their sources by their keys, and each pass's core read) beside a
+    differential attention (`differential_attention`), its reference's queries reading the one cache."""
     looped = decoder(Loop(3, step_norm=False, rule=reads))
     drawn = model_draw(looped, (2, 12), VOCAB)
     prompt = 8
