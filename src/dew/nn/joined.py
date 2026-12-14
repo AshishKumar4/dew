@@ -107,7 +107,7 @@ def projections_of(projections: Sequence[nn.Module], depth: int | None = None) -
         return Projections(dense=False, dot_general=False, intercepted=False, held=False, recipe=False,
                            observed=False)
     leaves = _leaves(projections, depth)
-    joins = None if leaves is None else recipe_joins([kernel.shape[-2:] for kernel in leaves.kernels])
+    joins = None if leaves is None else recipe_joins([kernel.shape for kernel in leaves.kernels])
     return Projections(
         dense=True,
         dot_general=all(projection.dot_general in (None, float32_dot_general)

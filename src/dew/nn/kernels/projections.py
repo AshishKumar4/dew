@@ -106,9 +106,9 @@ def recipe_takes(depth: int, width: int) -> bool:
     return recipe_refusal(depth, width) is None
 
 
-def recipe_joins(shapes: Sequence[tuple[int, int]]) -> bool | None:
+def recipe_joins(shapes: Sequence[tuple[int, ...]]) -> bool | None:
     """Whether one recipe product of projections' columns side by side (`joined_columns`) quantizes them as
-    each apart, by their matrices' `[depth, width]` `shapes`, under the run's recipe in the role traced
+    each apart, by their matrices' `[..., depth, width]` `shapes`, under the run's recipe in the role traced
     (`recipe_takes`, of each and of their join): None where it takes none of them, joined or apart (each
     its plain product); True where it takes each and their join and scales them by their blocks alone, or
     by each one's own tensor scale (NVFP4's, `joined_columns`); False where it takes them unalike (train 928
@@ -118,8 +118,8 @@ def recipe_joins(shapes: Sequence[tuple[int, int]]) -> bool | None:
     expert MLP's gate and up (`recipe_joined`) read."""
     from dew.nn.numerics import recipe_role
 
-    joined = (shapes[0][0], sum(width for _, width in shapes))
-    takes = [recipe_takes(*shape) for shape in (*shapes, joined)]
+    joined = (shapes[0][-2], sum(shape[-1] for shape in shapes))
+    takes = [recipe_takes(*shape[-2:]) for shape in (*shapes, joined)]
     if not any(takes):
         return None
     held = recipe_role()
@@ -174,7 +174,7 @@ def recipe_joined(rows: jax.Array, matrices: tuple[jax.Array, ...], group_sizes:
     rows are laid in whole blocks and quantized once for them all, as are their kernel gradients' rows, and
     one launch takes each product: an expert MLP's gate and up projections. Each matrix's output apart; None
     where the one product would not quantize them as apart (`recipe_joins`), each its own then."""
-    if not recipe_joins([matrix.shape[-2:] for matrix in matrices]):
+    if not recipe_joins([matrix.shape for matrix in matrices]):
         return None
     widths = [matrix.shape[-1] for matrix in matrices]
     with joined_columns(widths):
