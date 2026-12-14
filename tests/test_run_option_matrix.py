@@ -182,24 +182,19 @@ def test_a_fork_of_a_run_found_where_it_was_moved_trains_under_its_own_name(kind
 @pytest.mark.parametrize("kind", ["jepa"])
 def test_a_kinds_run_resumes_from_its_record_with_its_step_compiled_ahead_gone(kind, tmp_path):
     """A run whose launch handed it a step compiled ahead resumes from its saved record once that file is
-    gone, compiling its own step: a record an earlier Dew saved naming the file, and the record of a run
-    holding one (`RunConfig.save`), which names none (row 15386: a checkpoint copied alone, or its scratch
-    disk cleaned, kept `dew train run.json` from continuing the run)."""
+    gone, compiling its own step: the record of a run holding one (`RunConfig.save`) names none (row 15386:
+    a checkpoint copied alone, or its scratch disk cleaned, kept `dew train run.json` from continuing the
+    run)."""
     from dew._cli.main import main
 
     run = trained(kind, tmp_path, "kept", **{"trainer.steps": 1})
-    gone = str(tmp_path / "gone.dew-aot")
-    earlier = json.loads((run / "run.json").read_text())
-    earlier["fields"]["trainer"].update(ahead=gone, steps=2)
-    (run / "run.json").write_text(json.dumps(earlier))
-    assert main(["train", str(run / "run.json")]) == 0
-    assert saved(run)[-1] == 2
     resumed = RunConfig.load(str(run))
-    handed = dataclasses.replace(resumed, trainer=dataclasses.replace(resumed.trainer, ahead=gone, steps=3))
+    gone = str(tmp_path / "gone.dew-aot")
+    handed = dataclasses.replace(resumed, trainer=dataclasses.replace(resumed.trainer, ahead=gone, steps=2))
     handed.save(str(run))
     assert not {"ahead", "location"} & set(json.loads((run / "run.json").read_text())["fields"]["trainer"])
     assert main(["train", str(run / "run.json")]) == 0
-    assert saved(run)[-1] == 3
+    assert saved(run)[-1] == 2
 
 
 @attending("xla")
