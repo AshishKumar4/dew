@@ -696,7 +696,9 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
     before = bind('prologue', ba['tokens'].shape[-1], ba['tokens'].dtype, 1, 1)
     after, handed = hooks.epilogue, hooks.handed
     if after is not None and (bool(ba.get('dense')) if epilogue is None else epilogue):
-        width = ba['kernel'].shape[-2 if ba.get('trans_rhs') else -1]
+        # A product's output columns its matrix's; a kernel gradient's (`gemm.gemm_t`'s) its cotangent's.
+        width = (ba['kernel'].shape[-2 if ba.get('trans_rhs') else -1] if 'kernel' in ba
+                 else ba['cotangent'].shape[-1])
         forms = forms_of(hooks.out_forms, hooks.out_dtypes or ())
         unit = math.lcm(*(form.unit for form in forms if form is not None))
         after = bind('epilogue', width, jnp.float32, hooks.accumulators, unit)
