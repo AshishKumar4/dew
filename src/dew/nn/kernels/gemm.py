@@ -1915,8 +1915,8 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
 
 def _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
                epilogue_axes, dtypes, *, several: bool, transpose_rhs: bool, interpret: bool,
-               precision: PrecisionLike, dense: bool, paired, first, gather, scatter, summed_as: tuple,
-               joined=None, beside: tuple = (), chained: tuple = ()):
+               precision: jax.lax.PrecisionLike, dense: bool, paired, first, gather, scatter,
+               summed_as: tuple, joined=None, beside: tuple = (), chained: tuple = ()):
     """`_gemm`'s grouped call of its operands (`grouped_matmul.gmm_call`'s launches, arguments and options)
     and the product it declares: one construction for the launch it runs and for a reverse pass's question
     of which launch a call would run (`_keeps_launch`), its operands arrays or, a question's, abstract
