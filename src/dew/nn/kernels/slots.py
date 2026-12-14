@@ -51,13 +51,6 @@ def additive_gate(x: jax.Array, entering: tuple[jax.Array, jax.Array] | None = N
     return weights, log_decay, (largest[:, -1], mass[:, -1])
 
 
-def log_normalizer(normalizer: tuple[jax.Array, jax.Array]) -> jax.Array:
-    """A normalizer's (`additive_gate`'s) log in absolute scale, `largest + mass`: a diagnostic, not the
-    state a call continues from (rounded where the writes are large)."""
-    largest, mass = normalizer
-    return jnp.where(largest != -jnp.inf, largest + mass, -jnp.inf)
-
-
 def _mass(a: tuple, b: tuple) -> tuple:
     """Two prefixes' writes combined, each `(largest, log mass relative to it)`: the larger largest and the
     log of both masses relative to it (`jnp.logaddexp`'s `log1p`, its increment kept); both absent (`-inf`),
