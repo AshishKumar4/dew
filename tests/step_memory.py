@@ -67,6 +67,7 @@ def step_bytes(kind: str, layers: int, feature: str = "plain", copies: bool = Tr
                       split=1)
     with generation.chosen(**({} if copies else {"narrow_copies": "off"})):
         ahead = compile_ahead(trainer, token_rows(512, MIXER_ROWS, MIXER_LENGTH + 1))
+    widened = widened_alone(trainer.executable) if copies else []
     tokens = jnp.zeros((MIXER_ROWS, MIXER_LENGTH), jnp.int32)
     # The model's tree as the trainer's start drew it (`Objective.drawn_shapes`, recorded by its trace), not
     # traced again (13 s of a 4-block sparse decoder's case, rows 6766 on).
@@ -103,7 +104,19 @@ def step_bytes(kind: str, layers: int, feature: str = "plain", copies: bool = Tr
     unreduced = sum(leaf.size * jnp.dtype(leaf.dtype).itemsize for leaf in jax.tree.leaves(layer))
     return {"live": ahead.live_bytes - ahead.argument_bytes, "temp": ahead.temp_bytes,
             "argument": ahead.argument_bytes, "output": ahead.output_bytes, "alias": ahead.alias_bytes,
-            "saved": saved // devices, "gradients": gradients, "unreduced": unreduced}
+            "saved": saved // devices, "gradients": gradients, "unreduced": unreduced, "widened": widened}
+
+
+def widened_alone(executable) -> list[str]:
+    """The kernels of `executable`'s backward that widen a value to fp32 and do nothing else: a gradient's
+    widening its update would read fused (`dew.nn.copies.compute_read`'s, a copied matrix's cotangent), run
+    as a pass of its own over the matrix, its fp32 result written whole and read back."""
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    return sorted(name for name, instruction in hlo_instructions(executable).items()
+                  if instruction.op == "fusion" and instruction.element == "f32"
+                  and instruction.fused <= {"convert", "parameter", "bitcast"}
+                  and any("transpose(" in traced.op_name for traced in instruction.traced))
 
 
 FEATURES = ("plain", "sinks", "biases", "ngpt", "experts")
@@ -137,6 +150,8 @@ def holds(kind: str, feature: str, copies: bool, *, start: int = 2) -> None:
     """The extra blocks may retain their inputs and parameter gradients. A pipelined backward
     can hold one further layer's unreduced gradients at four layers, but no more at six."""
     shallow, deep = (step_bytes(kind, layers, feature, copies) for layers in (start, start + 2))
+    # The update reads each copied matrix's gradient as its read formed it, widening it as it reads it.
+    assert not shallow.pop("widened") and not deep.pop("widened"), (shallow, deep)
     grown = {key: deep[key] - shallow[key] for key in shallow}
     allowance = deep["unreduced"] if start == 2 else 0
     assert grown["live"] <= grown["saved"] + grown["gradients"] + allowance, grown
