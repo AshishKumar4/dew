@@ -86,6 +86,15 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
             yield first, (values if columns is None else tuple(plgpu.layout_cast(value, self.layout)
                                                                 for value in values))
 
+    def side_tile(self, ref, held_axes: tuple):
+        # A side's tile in the accumulator's layout: read back unannotated, Mosaic GPU's layout inference
+        # found none for a run's tile beside the accumulator's runs split where their registers lie (a
+        # hyper-connection read's streams, `wide.split`: 62 constraints unreduced), as on mma.sync
+        # (`mosaic_sm80`). A side vector's its use infers.
+        if len(ref.shape) > 1:
+            return plgpu.load(ref, (), layout=self.layout)
+        return super().side_tile(ref, held_axes)
+
     def entry_floor(self, tiles) -> int:
         widest = max((columns for _, columns, dtype in tiles if jnp.dtype(dtype) == jnp.float32), default=0)
         accumulator = min(widest, self.widest_product or widest) * self.rows // resources.THREADS

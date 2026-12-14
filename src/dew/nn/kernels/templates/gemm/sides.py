@@ -92,20 +92,16 @@ def runs_refusal(axes_of: tuple, pieces: tuple[int, ...], family) -> str | None:
     """Why a launch on `family` whose epilogue reads `runs` sides (`axes.run_axis`, sides on `axes_of`)
     reads none at tiles whose columns are read out in `pieces` (its tile's, each piece its issuer reads out
     at once, its staged chunk): each piece whole `wide.UNIT`s, each holding every run's same columns, which
-    the hook splits (`wide.split`) and each run's tile meets at its own; on an mma.sync issuer, whose warps
-    may split a share's columns 16 or 32 at a time (`mosaic_sm80.MmaIssuer.specialized`), no more than two
-    runs, each `wide.GROUP`; none on warpgroup MMA, whose epilogue's register load of a run's tile, a
-    `runs`-th of the accumulator's columns, Mosaic's layout inference finds no layout for (an H100's two-
-    and four-run reads at 128 and 256 columns, where a side of the accumulator's own columns lowered;
-    tcgen05's lowers, row 16710). None where it reads none."""
-    from dew.nn.kernels.templates import mosaic_sm80, mosaic_sm90
+    the hook splits (`wide.split`) and each run's tile meets at its own, in the accumulator's layout (a
+    warpgroup MMA's read so, `mosaic_sm90.WgmmaIssuer.side_tile`); on an mma.sync issuer, whose warps may
+    split a share's columns 16 or 32 at a time (`mosaic_sm80.MmaIssuer.specialized`), no more than two
+    runs, each `wide.GROUP`. None where it reads none."""
+    from dew.nn.kernels.templates import mosaic_sm80
     from dew.nn.kernels.templates.gemm import wide
 
     ways = max(map(side_axes_of.runs_in, axes_of), default=1)
     if ways == 1:
         return None
-    if isinstance(family, mosaic_sm90.WgmmaIssuer):
-        return "a warpgroup MMA epilogue's register load of a run's narrowed side tile finds no layout"
     if ways > 2 and isinstance(family, mosaic_sm80.MmaIssuer):
         return f"an mma.sync tile's warps may split the {wide.run_columns(ways)}-column runs of {ways} sides"
     if any(piece % wide.UNIT for piece in pieces):

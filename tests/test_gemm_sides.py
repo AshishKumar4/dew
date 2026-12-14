@@ -165,3 +165,21 @@ def test_an_epilogue_of_a_custom_derivative_on_its_accumulator_differentiates_bo
     want = jax.vjp(plain, x, w, bias)[1](dy)
     for each, expected in zip(got, want, strict=True):
         np.testing.assert_array_equal(np.asarray(each), np.asarray(expected))
+
+
+@pytest.mark.parametrize("width", [2048, 128])
+def test_a_hoppers_hyper_connection_read_runs_one_launch_reading_each_stream_where_it_lies(width):
+    """A four-stream hyper-connection's read (`test_gemm_tcgen05._streams_read`, row 16710) lowered for an
+    H100: one Mosaic GPU launch, its epilogue reading each stream's tile in the accumulator's layout beside
+    the gates' runs split where their registers lie (`wide.split`), where Mosaic's layout inference found
+    none and the read ran XLA's program, its gates' `[rows, 4 * width]` product written and read back; at
+    a 4B's width and at one tile's."""
+    from kernel_compile import lowered_for
+    from test_gemm_tcgen05 import _streams_read
+
+    from dew.nn.kernels.lowered import kernel_calls
+
+    product, shapes = _streams_read(rows=4096, width=width)
+    with generation.assumed("sm90"):
+        lowered = lowered_for(product, shapes, "sm90")
+    assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
