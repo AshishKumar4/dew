@@ -49,7 +49,7 @@ from dew.mesh import (
     spec_axes,
 )
 from dew.nn import categorical
-from dew.nn.copies import read_narrow
+from dew.nn.copies import compute_read, read_narrow
 from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
@@ -1875,6 +1875,7 @@ def _exchange_shard[Parameters](
     counts = jax.lax.all_gather(jnp.bincount(experts, length=num_experts + 1)[:num_experts].astype(jnp.int32),
                                 EXPERT_AXIS, tiled=False)
     rounds = -(-jnp.max(counts.reshape(shards, shards, per_shard).sum(-1)) // share)
+    read = _read_wide(parameters)
 
     def exchanged(start: int | jax.Array, returned: jax.Array | None) -> Projected:
         """One round: each sender's next `share` rows of its run to every shard, from `start` into it,
@@ -1884,7 +1885,7 @@ def _exchange_shard[Parameters](
         received = _exchanged(send, jnp.zeros((shards * share, tokens.shape[-1]), send.dtype), landed.sent,
                               landed.received, updates=updates)
         grouped = landed.grouped.astype(experts.dtype)
-        computed, observed = project(received, landed.groups, grouped, parameters)
+        computed, observed = project(received, landed.groups, grouped, read())
         if returned is None:
             returned = jnp.zeros((slots, computed.shape[-1]), output_dtype)
         # Each piece back where it was sent from; the padding past the groups is sent nowhere.
@@ -1907,6 +1908,24 @@ def _exchange_shard[Parameters](
         returned, observed = jax.lax.fori_loop(1, -(-most // share), round_of, (returned, observed))
     # The rows in slot order; a dropped slot's, sent nowhere, stays zero.
     return _permute(returned, inverse, order).reshape(*indices.shape, returned.shape[-1]), observed
+
+
+def _read_wide[Parameters](parameters: Parameters) -> Callable[[], Parameters]:
+    """`parameters` as each round of an exchange reads them (`_exchange_shard`): every 16-bit matrix through
+    its value widened once before the rounds (`copies.compute_read`), its bits its own and each round's
+    cotangent widened to fp32 at that round's read, so the rounds' gradients sum in fp32 and round once to the
+    matrix's dtype, where summed as the matrix every round past the second rounded the sum again. Its
+    forward reads the matrix alone: the widened value's one reader is the reverse's. A bank read in place
+    (`Layered`), a packed one and any other leaf are read as they are."""
+    leaves, tree = jax.tree.flatten(parameters,
+                                    is_leaf=lambda value: isinstance(value, Layered | formats.NvFp4))
+    wide = [leaf.astype(jnp.float32) if isinstance(leaf, jax.Array) and leaf.dtype.itemsize == 2
+            and jnp.issubdtype(leaf.dtype, jnp.floating) else None for leaf in leaves]
+
+    def read() -> Parameters:
+        return jax.tree.unflatten(tree, [leaf if held is None else compute_read(held, leaf)
+                                         for leaf, held in zip(leaves, wide, strict=True)])
+    return read
 
 
 EXPERT_AXES: Mapping[str, LogicalAxes] = {

@@ -266,6 +266,40 @@ def test_an_exchange_takes_the_rounds_its_routing_needs_and_lands_every_slot(rou
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=name)
 
 
+@pytest.mark.mesh(devices=4)
+def test_an_exchanges_rounds_sum_a_16_bit_matrixs_gradient_wide_and_round_it_once():
+    """Every device's six slots to shard 1, three rounds of two a device (`exchange_share`), its expert
+    scaling bf16 rows feature by feature by a bf16 scale, its product summing in fp32 and rounding once to
+    bf16: the scale's gradient is one rounding of its terms' sum, as one product of every slot rounds it. Each
+    round's sum of eight products of small integers is a bf16's, and the rounds' sums are summed in fp32 and
+    rounded once (`moe._exchange_shard`'s each round reading the scale through `copies.compute_read`), where
+    summed in bf16 the third round's rounded the first two's sum again."""
+    from jax.sharding import PartitionSpec as P
+
+    mesh = _exchange_mesh()
+    rng = np.random.default_rng(16708)
+    x, cotangent = (jnp.asarray(rng.integers(4, 6, shape), jnp.bfloat16) for shape in ((32, 8), (32, 1, 8)))
+    scales = jnp.asarray(rng.integers(1, 4, (4, 8)), jnp.bfloat16)
+    indices = jnp.asarray(np.tile([1, 1, 1, 1, 1, 1, 0, 2], 4).reshape(32, 1), jnp.int32)
+
+    def project(rows, sizes, ids, scales):
+        scaled = jnp.einsum("rf,f->rf", rows, scales[0], preferred_element_type=jnp.float32)
+        return scaled.astype(rows.dtype), ()
+
+    placed = jax.sharding.NamedSharding(mesh, P("expert"))
+    mapped = jax.jit(jax.shard_map(_exchange_shard_of(project), mesh=mesh, in_specs=P("expert"),
+                                   out_specs=P("expert")))
+    weights = jnp.ones((32, 1), jnp.bfloat16)
+    given = [jax.device_put(value, placed) for value in (x, indices, scales, weights)]
+    _, pulled = jax.vjp(lambda scales: mapped(given[0], given[1], scales, given[3]), given[2])
+    (found,) = pulled(jax.device_put(cotangent, placed))
+    summed = np.zeros((4, 8))
+    terms = np.asarray(x, np.float64) * np.asarray(cotangent[:, 0], np.float64)
+    np.add.at(summed, np.asarray(indices).ravel(), terms)
+    rounded = np.asarray(jnp.asarray(summed, jnp.bfloat16), np.float64)
+    np.testing.assert_array_equal(np.asarray(found, np.float64), rounded)
+
+
 def test_an_exchanges_step_lowered_for_gpus_moves_its_rows_over_their_own_runs():
     """`moe._exchange_shard` over bf16 tokens lowered for four H100s. Its forward gathers the tokens' rows as
     they are, no fp32 copy of them (`rows_gathered_wide`), and reorders rows twice, the slots sorted by
