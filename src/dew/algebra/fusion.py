@@ -438,8 +438,7 @@ def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, tuple[jcore.Jaxpr, list]]
     made: dict[int, range] = {}
 
     def read(atom):
-        held = isinstance(atom, jcore.Var) and not isinstance(atom, jcore.Literal)
-        return renamed.get(atom, atom) if held else atom
+        return renamed.get(atom, atom) if _held(atom) else atom
 
     for place, equation in enumerate(jaxpr.eqns):
         equation = equation.replace(invars=[read(atom) for atom in equation.invars])
@@ -482,32 +481,46 @@ class _Program:
         self.jaxpr = jaxpr
         self.eqns = list(jaxpr.eqns)
         self.owner: dict[int, int] = {id(self.eqns[at]): place for place, laid in made.items() for at in laid}
-        self.returned = {var for var in jaxpr.outvars if isinstance(var, jcore.Var)}
+        self.returned = {var for var in jaxpr.outvars if _held(var)}
+        # Each value's maker and readers, kept as equations move: a launch's moves read them, not the program.
+        self.makers: dict[jcore.Var, jcore.JaxprEqn] = {}
+        self.reading: dict[jcore.Var, list[jcore.JaxprEqn]] = collections.defaultdict(list)
+        for equation in self.eqns:
+            self._listed(equation)
         # Every equation rewritten away stays alive while its owner is read by identity.
         self.gone: list[jcore.JaxprEqn] = []
+
+    def _listed(self, equation: jcore.JaxprEqn, *, listed: bool = True) -> None:
+        """`equation` entered (or, not `listed`, taken out of) its values' makers and readers."""
+        for var in equation.outvars:
+            if listed:
+                self.makers[var] = equation
+            elif self.makers.get(var) is equation:
+                del self.makers[var]
+        for var in {id(atom): atom for atom in equation.invars if _held(atom)}.values():
+            if listed:
+                self.reading[var].append(equation)
+            else:
+                self.reading[var] = [each for each in self.reading[var] if each is not equation]
 
     def owned(self, owner: int, primitive: jcore.Primitive | None = None) -> list[jcore.JaxprEqn]:
         return [equation for equation in self.eqns if self.owner.get(id(equation)) == owner
                 and (primitive is None or equation.primitive is primitive)]
 
-    def readers(self, var: jcore.Var) -> list[jcore.JaxprEqn] | None:
-        """The equations reading `var`, None where the program returns it."""
-        if var in self.returned:
+    def lone_reader(self, var) -> jcore.JaxprEqn | None:
+        """The one equation reading `var`, None where others do too, none does, or the program returns it."""
+        if not _held(var) or var in self.returned:
             return None
-        return [equation for equation in self.eqns if any(atom is var for atom in equation.invars)]
-
-    def lone_reader(self, var: jcore.Var) -> jcore.JaxprEqn | None:
-        found = self.readers(var)
-        return found[0] if found is not None and len(found) == 1 else None
+        found = self.reading.get(var, ())
+        return found[0] if len(found) == 1 else None
 
     def at(self, equation: jcore.JaxprEqn) -> int:
         return next(place for place, each in enumerate(self.eqns) if each is equation)
 
     def made_before(self, atom, place: int) -> bool:
         """Whether `atom` is a literal, one of the program's binders or made by an equation before `place`."""
-        if not isinstance(atom, jcore.Var) or isinstance(atom, jcore.Literal):
-            return True
-        return not any(atom in equation.outvars for equation in self.eqns[place:])
+        maker = self.makers.get(atom) if _held(atom) else None
+        return maker is None or self.at(maker) < place
 
     def put(self, place: int, equation: jcore.JaxprEqn, owner: int | None) -> None:
         """`equation` written at `place`, owned by `owner` (None: the program's own)."""
@@ -516,6 +529,7 @@ class _Program:
         else:
             self.owner[id(equation)] = owner
         self.eqns.insert(place, equation)
+        self._listed(equation)
 
     def replace(self, old: jcore.JaxprEqn, new: jcore.JaxprEqn) -> None:
         """`old` rewritten as `new` in its place, owned as `old` was."""
@@ -525,6 +539,7 @@ class _Program:
 
     def remove(self, old: jcore.JaxprEqn) -> None:
         self.gone.append(self.eqns.pop(self.at(old)))
+        self._listed(old, listed=False)
 
     def through(self, barrier: jcore.JaxprEqn) -> None:
         """A launch's `barrier` taking its neighbours' value-wise work on what it holds (`_canonical`): each
@@ -555,9 +570,9 @@ class _Program:
                 # A neighbour's work alone: the launch's own reads what its barrier releases as it does.
                 valuewise = id(reader) not in self.owner and (
                     (entrywise(reader.primitive) and not reader.effects) or _row_layout(reader))
+                place = self.at(barrier)
                 if len(reader.outvars) != 1 or not valuewise or not all(
-                        self.made_before(atom, self.at(barrier)) for atom in reader.invars
-                        if atom is not released):
+                        self.made_before(atom, place) for atom in reader.invars if atom is not released):
                     break
                 (made,) = reader.outvars
                 formed = jcore.Var(made.aval)
@@ -616,9 +631,7 @@ class _Program:
     def _flattening(self, var) -> jcore.JaxprEqn | None:
         """The reshape that makes `var`, the `[rows, features]` matrix of a value holding its rows in several
         axes (`[batch, sequence, features]`), None for any other value."""
-        if not isinstance(var, jcore.Var) or isinstance(var, jcore.Literal):
-            return None
-        maker = next((equation for equation in self.eqns if var in equation.outvars), None)
+        maker = self.makers.get(var) if _held(var) else None
         if maker is None or maker.primitive is not jax.lax.reshape_p or maker.params.get("dimensions"):
             return None
         (source,) = maker.invars
@@ -636,6 +649,11 @@ class _Program:
             mine is given for mine, given in zip(self.eqns, self.jaxpr.eqns, strict=True))
         program = self.jaxpr if same else with_equations(self.jaxpr, self.eqns)
         return program, {owner: frozenset(places) for owner, places in owned.items()}
+
+
+def _held(atom) -> bool:
+    """Whether `atom` is a program's value (a variable), not a literal."""
+    return isinstance(atom, jcore.Var) and not isinstance(atom, jcore.Literal)
 
 
 def _row_layout(equation: jcore.JaxprEqn) -> bool:
