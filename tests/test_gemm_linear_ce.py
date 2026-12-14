@@ -437,7 +437,8 @@ def test_a_fused_bf16_heads_gradients_taken_in_its_forward_on_the_templates_prod
         with generation.routes() as routes:
             jax.eval_shape(fused, *draw(0, biased))
         taken = [route.kernel for route in routes if route.choice == "linear_ce"]
-        assert taken == ([] if biased else ["mosaic"]), (biased, taken)
+        # A plain head's chunks each select the launch storing their logits (96 tokens, chunks of 64).
+        assert taken == ([] if biased else ["mosaic"] * 2), (biased, taken)
         products = {route.kernel for route in routes if route.choice == "grouped_matmul"}
         assert products == launched, (biased, products)
     assert_as_exact(jax.jit(fused), jax.jit(functools.partial(fused, kernel="xla")), draw, "fused bf16 head",
