@@ -1769,13 +1769,16 @@ def _gated_values_stored(call: Call, slots, columns, out, dv, refs, h, span, sli
     return dv
 
 def _score_grads(call: Call) -> Operand:
-    """The form the scores' gradient passes from `_scores_back` to `_query_key` in: the held operand's, each
-    value head's, for the delta rule (fla's dqkwg rounds it so); without it the operands', a key head's summed
-    over its value heads in fp32 first, as mamba_ssm sums its `dCB` over a group's heads before its products
-    round it to bf16 (`_chunk_scan_bwd_dcb`, `_bmm_chunk_bwd`'s `dot_dtype`). Each value head's rounded on
+    """The form the scores' gradient passes from `_scores_back` to `_query_key` in: the held operand's
+    (`Call.held`), each value head's for the delta rule (fla's dqkwg rounds it so); without it a key head's,
+    summed over its value heads in fp32 first, as mamba_ssm sums its `dCB` over a group's heads before its
+    products round it (`_chunk_scan_bwd_dcb`, `_bmm_chunk_bwd`'s `dot_dtype`). Each value head's rounded on
     its own, even in two bf16 parts, a one-token document's C row, far smaller than the rest, lay past
-    mamba_ssm's allowed distance from float64."""
-    return call.held if call.delta else call.given
+    mamba_ssm's allowed distance from float64. Under the run's fast forms (`Call.rounded`) the held form is
+    the operands' 16-bit one, mamba_ssm's rounding; under the accurate forms fp32's three parts, as the
+    portable math holds it: rounded to bf16 there, a query row whose terms cancel under aligned keys lay at
+    0.94 of its size against the recurrence's 3.3e-3 in fp32 (row 16686)."""
+    return call.held
 
 
 def _head_grads(call: Call) -> Operand:
