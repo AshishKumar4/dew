@@ -431,8 +431,8 @@ def _rendered(tokenizer: PreTrainedTokenizerBase, rows, tools: Sequence[Mapping[
             tokenizer.apply_chat_template, rows, tools=[dict(tool) for tool in tools] or None,
             tokenize=tokenize, return_dict=False, add_generation_prompt=generation_prompt,
             **({} if chat_template is None else {"chat_template": chat_template}),
-            **template_options(options or {}, where=where,
-                               renderer=inspect.signature(tokenizer.apply_chat_template)))
+            **({} if not options else template_options(
+                options, where=where, renderer=inspect.signature(tokenizer.apply_chat_template))))
         return render() if thinking is None else render(enable_thinking=thinking)
     except (TemplateError, TypeError) as exc:
         raise ValueError(f"{where}: the chat template refused the conversation: {exc}") from exc
@@ -630,8 +630,9 @@ class _Tokenized:
     each piece between them on its own. So a render that agrees with `text` through one of those tokens
     tokenizes as `ids` up to it, then as the rest of its own text from that token on (`ids_of`), where
     the token is matched whole, unstripped and unnormalized, and no other added token holds its text:
-    then no match the render's later text makes reaches back over it. A tokenizer that splits its
-    special tokens as text anchors nothing, and each render is tokenized whole."""
+    then no match the render's later text makes reaches back over it, and a render that is `text` up to
+    one of those tokens, or whole, is `ids` up to it. A tokenizer that splits its special tokens as text
+    anchors nothing, and each render is tokenized whole."""
 
     def __init__(self, tokenizer: PreTrainedTokenizerBase, text: str):
         self.tokenizer, self.text = tokenizer, text
@@ -646,16 +647,21 @@ class _Tokenized:
             whole = {index: token.content for index, token in added.items() if index in seen and not (
                 token.lstrip or token.rstrip or token.normalized or token.single_word
                 or sum(token.content in other for other in contents) > 1)}
-            self.anchors = [(begin, end, position) for position, (token, (begin, end))
-                            in enumerate(zip(self.ids, encoded["offset_mapping"], strict=True))
-                            if token in whole and text[begin:end] == whole[token]]
+            offsets = encoded["offset_mapping"]
+            self.anchors = [(begin, end, int(position))
+                            for position in np.flatnonzero(np.isin(self.ids, list(whole)))
+                            for begin, end in [offsets[position]]
+                            if text[begin:end] == whole[self.ids[position]]]
         self.ends = [end for _, end, _ in self.anchors]
+        self.begun = {begin: position for begin, _, position in self.anchors} | {len(text): len(self.ids)}
 
     def ids_of(self, text: str) -> _Ids:
         """The ids `text`, another render of the conversation, tokenizes to, as the tokenizer's own
         tokenization of it gives them: this render's up to the last anchor both share whole, then
         `text`'s own from that token on."""
         agreed = len(text) if self.text.startswith(text) else _shared_text(text, self.text)
+        if agreed == len(text) and agreed in self.begun:
+            return _Ids(self.begun[agreed], [])
         last = bisect.bisect_right(self.ends, agreed) - 1
         if last >= 0:
             begin, _, position = self.anchors[last]
