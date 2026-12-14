@@ -197,8 +197,8 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
               **(_scale_tiles(block_m, part[1], block_k, dtype) if block_scaled else {}),
               **{f'side_{i}': (axes.named(axes.held(prologue_axes[i]), extent), prologue_dtypes[i])
                  for i in stepped}}
-    sides = family.staging('side', [(axes.named(axes.held(side_axes), {'rows': part[0], 'columns': part[1]}),
-                                     typed(side))
+    sides = family.staging('side', [(axes.named(axes.held(side_axes), axes.run_columns(
+                                         {'rows': part[0], 'columns': part[1]}, side_axes)), typed(side))
                                     for side_axes, side in zip(epilogue_axes, epilogue_dtypes, strict=True)])
     held = family.staging('fixed', [(axes.named(axes.held(prologue_axes[i]), extent),
                                      typed(prologue_dtypes[i])) for i in fixed])
