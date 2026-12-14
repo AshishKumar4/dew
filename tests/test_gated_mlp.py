@@ -455,7 +455,7 @@ def test_a_scaled_mixtures_price_walks_the_paired_launch_its_rows_run(tokens_dty
         launched = own.op.derived_seconds(own.arguments, target)
     ((args, kwargs, seconds),) = [each for each in walked if each[1]["epilogue"] is None]
     read = own.arguments.arguments
-    assert ((kwargs["gathered"] is None, kwargs["prologue"] is None) ==
+    assert ((kwargs.get("gathered") is None, kwargs.get("prologue") is None) ==
             (read.get("gather") is None, _hookless(read["hooks"].prologue))), (kwargs, read)
     assert seconds == launched, (seconds, launched)
 
