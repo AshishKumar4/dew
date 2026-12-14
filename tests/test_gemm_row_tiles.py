@@ -3,9 +3,11 @@
 
 from collections import Counter
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.extend import core as jcore
 
 from dew.nn.kernels.templates.gemm import row_tiles
 
@@ -54,3 +56,29 @@ def test_no_row_tile_reads_past_its_operands_allocation(sizes, row_tile, first):
         assert reads > -(-rows // row_tile) * row_tile  # past the row-tile padding that held before
 
 
+
+
+def _shapes(jaxpr) -> set[tuple[int, ...]]:
+    """The shapes of every value `jaxpr` and the programs within it make."""
+    found = set()
+    for eqn in jaxpr.eqns:
+        found |= {tuple(var.aval.shape) for var in eqn.outvars}
+        for param in eqn.params.values():
+            for inner in param if isinstance(param, (tuple, list)) else (param,):
+                if isinstance(inner, jcore.ClosedJaxpr):
+                    found |= _shapes(inner.jaxpr)
+                elif isinstance(inner, jcore.Jaxpr):
+                    found |= _shapes(inner)
+    return found
+
+
+def test_a_traced_table_searches_its_groups_rather_than_holding_each_tile_by_each_group():
+    """`row_tiles.grouped_table` of traced sizes (a routed layer's 256 experts over 65536 rows) finds each
+    slot's group by a search of the groups' last slots: no value of its program holds every tile by every
+    group (`[tiles, 5, groups]`, which a 256-expert layer's tables built each launch)."""
+    groups, rows, row_tile = 256, 65536, 128
+    program = jax.make_jaxpr(lambda sizes: row_tiles.grouped_table(sizes, rows, row_tile, None))(
+        jax.ShapeDtypeStruct((groups,), jnp.int32))
+    tiles = program.out_avals[0].shape[0]
+    held = {shape for shape in _shapes(program.jaxpr) if tiles in shape and groups + 1 in shape}
+    assert not held, held

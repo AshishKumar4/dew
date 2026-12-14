@@ -159,8 +159,8 @@ def _packed(sizes: tables.Column, m: int, tile: int, tiles: int, unit: int, firs
             xp=jnp) -> tables.Column:
     """`grouped_table`'s in general, `[tiles, 5]`: the groups' ends one prefix sum (`prefix_sums`); each
     group's tiles' count and the slots it starts and ends at two more over its tiles; each slot's entry its
-    owning group's, summed over the groups (none owning it: zeros). The groups past `sizes` one more, the
-    rows to `m` past the routed ones; in `xp`, NumPy's on the host (`grouped_table`)."""
+    owning group's (`_owned`; none owning it: zeros). The groups past `sizes` one more, the rows to `m`
+    past the routed ones; in `xp`, NumPy's on the host (`grouped_table`)."""
     routed = prefix_sums(sizes)
     total = routed[-1:] if sizes.shape[0] else xp.zeros((1,), np.int32)
     lengths = xp.concatenate([sizes, xp.maximum(m - total, 0)]).astype(np.int32)
@@ -173,43 +173,28 @@ def _packed(sizes: tables.Column, m: int, tile: int, tiles: int, unit: int, firs
     through = prefix_sums(counts)
     before = through - counts
     matrix = xp.minimum(group, lengths.shape[0] - 2) + first
-    if xp is np:
-        groups = TileGroup(group, first_rows, starts, ends, matrix)
-        return _owned(np.asarray(through), np.asarray(before), groups, tile, tiles)
-    slot = jnp.arange(tiles, dtype=np.int32)[:, None, None]
-    owns = (before[None, None, :] <= slot) & (slot < through[None, None, :])
-    column = jnp.arange(len(TileGroup._fields), dtype=np.int32)[None, :, None]
-    entry = _columned(column, TileGroup(
-        group=group[None, None, :],
-        block_start=first_rows[None, None, :] + (slot - before[None, None, :]) * tile,
-        group_start=starts[None, None, :], group_end=ends[None, None, :], matrix=matrix[None, None, :]))
-    return jnp.sum(jnp.where(owns, entry, 0), axis=2, dtype=jnp.int32)
+    return _owned(through, before, TileGroup(group, first_rows, starts, ends, matrix), tile, tiles, xp)
 
 
-def _owned(through: np.ndarray, before: np.ndarray, groups: TileGroup, tile: int, tiles: int) -> np.ndarray:
-    """`_packed`'s table on the host: each slot's owning group by a search of the groups' last slots
-    (`through`, its first past the slot's), its entry gathered from `groups`' (each group's first row's
-    tile) and its block's first row that tile's on by the slot's place past the group's first (`before`);
-    zeros where no group owns it. A tile a slot by a group each, as the traced form's sum over the groups
-    would hold: 32768 equal groups' tiles, a batched product's, made a 40 GiB host array of it."""
-    slot = np.arange(tiles, dtype=np.int32)
-    owner = np.searchsorted(through, slot, side='right')
-    held = np.minimum(owner, through.shape[0] - 1)
+def _owned(through: tables.Column, before: tables.Column, groups: TileGroup, tile: int, tiles: int,
+           xp=jnp) -> tables.Column:
+    """`_packed`'s table: each slot's owning group by a search of the groups' last slots (`through`, its
+    first past the slot's), its entry gathered from `groups`' (each group's first row's tile) and its
+    block's first row that tile's on by the slot's place past the group's first (`before`); zeros where no
+    group owns it. A slot's search a binary one, its steps unrolled (`jnp.searchsorted`'s
+    `scan_unrolled`, which XLA fuses with the gathers into the table's kernel), where a sum over every
+    group of each slot's entry held a `[tiles, 5, groups]` array: a 256-expert layer's tables took a
+    fifth of a millisecond each; on the host NumPy's, where it made a 40 GiB array of a batched product's
+    32768 equal groups' tiles."""
+    slot = xp.arange(tiles, dtype=np.int32)
+    owner = (np.searchsorted(through, slot, side='right') if xp is np
+             else jnp.searchsorted(through, slot, side='right', method='scan_unrolled'))
+    held = xp.minimum(owner, through.shape[0] - 1)
     entries = TileGroup(group=groups.group[held],
                         block_start=groups.block_start[held] + (slot - before[held]) * tile,
                         group_start=groups.group_start[held], group_end=groups.group_end[held],
                         matrix=groups.matrix[held])
-    return np.where((owner < through.shape[0])[:, None], tables.packed(entries, np), 0).astype(np.int32)
-
-
-def _columned(column: jax.Array, values: TileGroup) -> tables.Column:
-    """Each of `values`' columns where `column` (an iota over `TileGroup`'s columns) is its own: selections by
-    comparison alone, which XLA fuses into the sum reading them (`jnp.select` picks by an argmax over its
-    conditions, a reduction and a selection of its own: two more kernels, row 14177's census)."""
-    *rest, last = values
-    for at in range(len(rest) - 1, -1, -1):
-        last = jnp.where(column == at, rest[at], last)
-    return last
+    return xp.where((owner < through.shape[0])[:, None], tables.packed(entries, xp), 0).astype(np.int32)
 
 
 def _ceil_divided(values: jax.Array | np.ndarray, divisor: int) -> jax.Array | np.ndarray:
