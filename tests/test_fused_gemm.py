@@ -390,11 +390,9 @@ def test_a_products_row_sum_after_its_epilogue_stores_its_blocks_partials():
             return out, *pull(dy)
         return jax.jit(run)
 
-    def integer(fused):
-        def run(x, w):
-            with generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"):
-                return fused_gemm.fused(region(integer=True), x, w) if fused else region(integer=True)(x, w)
-        return jax.jit(run)
+    def counts(x, w):
+        with generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"):
+            return fused_gemm.fused(region(integer=True), x, w)
 
     def summed(x, w):
         return jnp.sum(jax.nn.silu(x @ w), axis=-1)
@@ -415,7 +413,7 @@ def test_a_products_row_sum_after_its_epilogue_stores_its_blocks_partials():
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
         counted = fused_gemm.analysis(region(integer=True), x, w)
     assert (counted.epilogue.kernel, counted.epilogue.refusal.code) == ("xla", "summed_integer"), counted
-    np.testing.assert_array_equal(integer(True)(x, w), integer(False)(x, w))
+    np.testing.assert_array_equal(jax.jit(counts)(x, w), jax.jit(region(integer=True))(x, w))
 
 
 def test_a_fused_norms_launch_is_its_products_prologue():
