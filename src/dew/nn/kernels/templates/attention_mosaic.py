@@ -815,7 +815,8 @@ class MosaicForward(_Mainloop[Tiles]):
         return config
 
     def _price_inputs(self, ba: tokamax.BoundArguments):
-        """Price the walk without hook code or hook operands, keeping the launch signature."""
+        """Price the walk without hook code or hook operands, keeping the launch signature: the hookless op
+        bound to its own arguments, so what its launch reads of them (`report.staged`) sees its own hooks."""
         # A score modifier disables the raw split store. Removing its arithmetic for
         # pricing must leave the proxy's output pitch intact.
         op = self._hookless(output_kinds=(), output_dtypes=(), query_kinds=(), query_dtypes=(),
@@ -823,7 +824,7 @@ class MosaicForward(_Mainloop[Tiles]):
                                 self.splits == 1 or self.score_mod is None))
         plain = tokamax.BoundArguments(op, {**ba.arguments, "score_params": (), "output_params": (),
                                             "query_params": ()})
-        return op, ba, tuning.shapes(plain.args), ba.arguments["residuals"]
+        return op, plain, tuning.shapes(plain.args), ba.arguments["residuals"]
 
     def price_config(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                      issued: bool = False) -> float | None:
