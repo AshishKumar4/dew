@@ -209,6 +209,14 @@ def test_a_plain_programs_product_runs_the_template_its_call_names(layer, forms)
 
 
 @lowers("sm90")
+def _chained_types(rows: int) -> list[jax.ShapeDtypeStruct]:
+    """`chained`'s operand types (`draw`'s) over `rows` rows: a region keyed apart from every other test's, so
+    a held-trace witness reads the traces its own blocks made whatever this process traced before."""
+    x, *rest = draw()
+    return [jax.ShapeDtypeStruct((rows, x.shape[1]), x.dtype),
+            *(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in rest)]
+
+
 def test_a_region_written_certifying_on_one_gpu_is_the_one_written_on_another_of_its_kind():
     """A product region the pass writes with its consumers (`chained`'s, the template named on an assumed
     H100) is traced once across blocks certifying launches on two compile-only H100s (`report.certifying`):
@@ -219,7 +227,7 @@ def test_a_region_written_certifying_on_one_gpu_is_the_one_written_on_another_of
     from dew.algebra import fusion
     from dew.nn.kernels.generation import compile_only_gpus
 
-    operands = [jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in draw()]
+    operands = _chained_types(384)
     first, second = compile_only_gpus("sm90", 2)
     before = set(fusion._traces)
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
@@ -242,7 +250,7 @@ def test_a_region_written_under_a_block_setting_a_context_to_its_default_is_the_
     from dew.algebra import fusion
     from dew.nn.kernels.templates import compiling
 
-    operands = [jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in draw()]
+    operands = _chained_types(640)
     before = set(fusion._traces)
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
         jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)

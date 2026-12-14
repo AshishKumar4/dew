@@ -687,6 +687,22 @@ def read_as_fact[Variable: contextvars.ContextVar](variable: Variable) -> Variab
     return variable
 
 
+DEFAULTED: dict[contextvars.ContextVar, object] = {}
+"""The context variables of Dew's whose every reader reads them with no fallback (`get()`), each beside its
+default (`elided_at_default`): one a block set to its default is no state a reader tells from one no block
+set, which the key of a trace kept outside the compile point keys alike
+(`dew.nn.kernels.options.trace_context`)."""
+
+
+def elided_at_default[Variable: contextvars.ContextVar](variable: Variable) -> Variable:
+    """`variable`, a context variable of Dew's declaring a default and read only with no fallback (`get()`),
+    so a block setting it to its default (`compiling.read_offline`'s no compile for devices) reads as none:
+    registered with that default so the key of a trace holding it there leaves it out (`DEFAULTED`). A
+    reader's own fallback (`get(fallback)`) reads its being set, which such a variable has none of."""
+    DEFAULTED[variable] = contextvars.Context().run(variable.get)
+    return variable
+
+
 @contextlib.contextmanager
 def unrecorded() -> Iterator[None]:
     """A block whose traces record no launches or routes (`KERNEL_SEEN`, `KERNEL_ROUTES`): a nested trace
