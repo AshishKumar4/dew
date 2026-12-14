@@ -323,7 +323,7 @@ def joined_in_place(pairs: list[tuple[jax.Array, jax.Array]], *, group_sizes=Non
     sizes_spec = jax.ShapeDtypeStruct((1,) if group_sizes is None else group_sizes.shape, jnp.int32)
     options = {'interpret_on_cpu': interpret_on_cpu, 'precision': precision, 'transpose_rhs': transpose_rhs,
                'dense': dense, 'first': None, 'gather': None}
-    route = launch_route(r0_spec, m0_spec, {'chained': rest_spec}, sizes_spec, out_d, None, options,
+    route = launch_route(r0_spec, m0_spec, {'chained': rest_spec}, sizes_spec, out_d, options,
                          whole=launched_whole(pairs, group_sizes))
     if not route:
         return None

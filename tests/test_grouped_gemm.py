@@ -375,6 +375,34 @@ def the_template_takes_a_gpt_oss_width_as_exactly_as_xla():
                     seeds=SEEDS, truth_fn=projection("xla", jnp.float64))
 
 
+@INTERPRETS
+def test_products_joined_along_their_depths_walk_in_place_on_par_with_float64():
+    """`gemm.joined_depths`: a base product and its adapter's (a LoRA projection's) summed in one launch
+    walking each in place (`chained.joined_in_place`, its route asked as `_launch_route` asks it), on par with
+    their depths joined into XLA's product (check 1) against float64 (row 1304)."""
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        return (jnp.asarray(rng.normal(size=(256, 128)), jnp.bfloat16),
+                jnp.asarray(rng.normal(size=(128, 256)) / 8, jnp.bfloat16),
+                jnp.asarray(rng.normal(size=(256, 64)), jnp.bfloat16),
+                jnp.asarray(rng.normal(size=(64, 256)) / 8, jnp.bfloat16))
+
+    def joined(kernel, dtype=jnp.bfloat16):
+        def run(x, w, a, b):
+            products = [(x.astype(dtype), w.astype(dtype)), (a.astype(dtype), b.astype(dtype))]
+            with generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel):
+                return gemm.joined_depths(products, out_dtype=dtype, interpret_on_cpu=True)
+        return run
+
+    with tuning.seen() as launched:
+        jax.eval_shape(joined("mosaic"), *draw(0))
+    walks = [bool(each.arguments.arguments["chained"]) for each in launched
+             if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert walks == [True], launched
+    assert_as_exact(jax.jit(joined("mosaic")), jax.jit(joined("xla")), draw, "products joined in place",
+                    seeds=SEEDS, truth_fn=joined("xla", jnp.float64))
+
+
 def test_cutlass_eligibility_reads_the_wheels_dispatch_for_a_gpu_no_target_names():
     """CUTLASS's eligibility asks the installed wheel how it dispatches a GPU's own compute capability, so a
     GPU no target names (8.7, which the wheel runs as it runs every 8.x) takes the kernels a named GPU of its
