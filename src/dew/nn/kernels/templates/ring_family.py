@@ -652,23 +652,26 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
 
         return left, merged
 
-    def added(self, value: jax.Array, view, interpret: bool, *, smem, pending: int = 0) -> None:
+    def added(self, value: jax.Array, view, interpret: bool, *, smem, pending: int = 0,
+              drained: bool = False) -> None:
         if interpret:
             # Mosaic GPU's interpreter (jax 0.11.2) takes no TMA reduction.
             view[...] = view[...] + value
             return
         # A TMA reduce from `smem` a chunk of its columns at a time (`chunked`), rank-2 as the one-buffer
-        # case of a rank-3 `(buffers, rows, cols)` stage (`stores.buffer_waits`, row 5272), with `pending`
-        # earlier adds reading their own buffers folded into chunk 0's wait. A chunk's wait no group in
-        # flight can exceed is none: the groups in flight are at most the last wait's count and the chunks
-        # committed since (`in_flight`), so a wait counting that many retires nothing its last did not (a
-        # chunk past the first writing a buffer whose reader chunk 0's wait retired). A buffer's store takes
-        # none of the auto barriers around it: the wait that retired its reader and the commit after it each
-        # end on a warpgroup barrier of their own.
-        buffers = tuple(smem.at[i] for i in range(smem.shape[0])) if smem.ndim == 3 else (smem,)
+        # case of a rank-3 `(buffers, rows, cols)` stage or a tuple of buffers (`stores.buffer_waits`, row
+        # 5272), with `pending` earlier adds reading their own buffers folded into chunk 0's wait. A chunk's
+        # wait no group in flight can exceed is none: the groups in flight are at most the last wait's count
+        # and the chunks committed since (`in_flight`), so a wait counting that many retires nothing its last
+        # did not (a chunk past the first writing a buffer whose reader chunk 0's wait retired); `drained`,
+        # none is in flight before the first, so a chunk writing its buffer first, its count at least the
+        # chunks before it, waits on none. A buffer's store takes none of the auto barriers around it: the
+        # wait that retired its reader and the commit after it each end on a warpgroup barrier of their own.
+        buffers = (smem if isinstance(smem, tuple)
+                   else tuple(smem.at[i] for i in range(smem.shape[0])) if smem.ndim == 3 else (smem,))
         chunks = chunked(value, view, buffers[0])
         waits = stores.buffer_waits(len(chunks), len(buffers))
-        in_flight = None
+        in_flight: int | None = 0 if drained else None
         for index, ((piece, place), wait) in enumerate(zip(chunks, waits, strict=True)):
             buf = buffers[index % len(buffers)]
             count = wait + pending if index == 0 else wait

@@ -1024,10 +1024,11 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         del interpret
         self.stored(parts, views, smem=smem)
 
-    def added(self, value: jax.Array, view, interpret: bool, *, smem, pending: int = 0) -> None:
+    def added(self, value: jax.Array, view, interpret: bool, *, smem, pending: int = 0,
+              drained: bool = False) -> None:
         # No atomic into HBM: the view read into VMEM, added to and written back, the launch's programs in
         # turn (`kernel`'s "arbitrary" grid), so no other program's add falls between.
-        del interpret, smem, pending
+        del interpret, smem, pending, drained
         _refused_in_flight("adds into")
 
         def add(held):

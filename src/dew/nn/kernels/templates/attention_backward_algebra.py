@@ -6,12 +6,14 @@ each mainloop's backward launch's, and the whole backward's gradients walked ove
 
 import functools
 
+import jax
 import jax.numpy as jnp
 
 from dew.algebra import SATURATION, derive, softmax_law, walks
 from dew.algebra.forms import Derived
+from dew.nn.float_bits import stored_zero
 from dew.nn.kernels.templates import attention_algebra as algebra, attention_gradient as gradient
-from dew.nn.kernels.templates.attention import REFERENCE_PRECISION
+from dew.nn.kernels.templates.attention import LOG2E, REFERENCE_PRECISION
 from dew.nn.precision import float32_einsum
 
 
@@ -40,6 +42,44 @@ def softmax_weights(logits, peak, total, *, keys_first: bool = False,
     e, weights, _ = _softmax_weights(logits, peak, total, keys_first=keys_first, how=how,
                                      accurate=accurate, inverted=inverted)
     return e, weights
+
+
+def folded_rows(peak, total, anchor, delta, *, peak_scale: float) -> tuple[jax.Array, jax.Array]:
+    """Each query's two statistics in the folded fast form (`folded_weights`, `folded_cotangents`), from the
+    forward's four: its log2 normalizer `L = m a log2(e) + log2(T)` (`a`, `peak_scale`, the peak's scale
+    into the scaled products' units; +inf where the query saw nothing, `gradient.safe_peak`, so its weights
+    are 0) and its centre `D = c + (D - c)` about its anchor `c`, summed once a row."""
+    safe_total = jnp.where(stored_zero(total), jnp.float32(1.0), total)
+    normalizer = gradient.safe_peak(peak) * jnp.float32(peak_scale * LOG2E) + jnp.log2(safe_total)
+    return normalizer, anchor + delta
+
+
+def beyond_fold(peak, total, *, peak_scale: float) -> jax.Array:
+    """Whether any query that saw a key holds a log2 normalizer `folded_rows` leaves past the fold's exact
+    reach, `|m a log2(e)| + log2(T)` at `FOLD_REACH` or past it (or not finite): there its rounding, half an
+    ulp of a normalizer past 2^16 at least 2^-8, can lift `s k - L` above 0 by more than a weight's error,
+    and past 2^24 overflow its exponential, so the call's backward takes the 4-statistic form."""
+    seen = ~stored_zero(total)
+    reach = (jnp.abs(peak * jnp.float32(peak_scale * LOG2E))
+             + jnp.log2(jnp.where(seen, total, jnp.float32(1.0))))
+    return jnp.any(seen & ~(reach < algebra.FOLD_REACH))
+
+
+def folded_weights(products, normalizer, seen=None, *, multiplier: float, keys_first: bool = False):
+    """The folded fast form's normalized weights (`folded_rows`), FlashAttention's: `exp2(s k - L)` from the
+    tile's raw products `s`, `k` the call's scale times `log2(e)` and `L` each query's log2 normalizer, 0
+    where `seen` masks the tile; one fused multiply-add and an exponential an element, the mask past the
+    multiply-add so nothing falls between its product and its sum. The 4-statistic form
+    (`softmax_weights`: the accurate form's and a hooked call's) keeps an exact largest weight of 1; this
+    rounds `s k - L` once."""
+    exponent = products * jnp.float32(multiplier) - _per_query(normalizer, keys_first)
+    return jnp.exp2(gradient.where_seen(seen, exponent, -jnp.inf))
+
+
+def folded_cotangents(weights, products, centre, seen=None, *, keys_first: bool = False):
+    """The folded fast form's score cotangents (`folded_rows`), FlashAttention's: `P (dP - D)` about each
+    query's centre `D` (its anchor and the anchor's residual summed once a row), zero where unseen."""
+    return gradient.where_seen(seen, weights * (products - _per_query(centre, keys_first)), 0.0)
 
 
 def softmax_from_weights(weights, products, anchor, delta, seen=None, at_anchor=None, *,

@@ -60,7 +60,8 @@ _MEMORY = frozenset({"memref.load", "memref.store", "vector.load", "vector.store
 _FREE_PREFIXES = ("llvm.mlir.", "builtin.unrealized_conversion_cast", "gpu.thread_id",
                   "gpu.block_id", "gpu.block_dim", "gpu.grid_dim", "nvvm.read.ptx.sreg", "nvvm.barrier",
                   "nvvm.bar.", "nvvm.fence", "nvvm.elect.sync", "nvvm.mbarrier",
-                  "nvvm.cp.async.commit", "nvvm.cp.async.wait", "nvvm.cp.async.mbarrier")
+                  "nvvm.cp.async.commit", "nvvm.cp.async.wait", "nvvm.cp.async.mbarrier",
+                  "nvvm.cp.async.bulk.commit.group", "nvvm.cp.async.bulk.wait_group")
 """Ops that move a value between registers or name a thread's place (a barrier's wait), which compute
 nothing a unit's rate prices: register moves, addresses (`llvm.getelementptr`'s arithmetic), a thread's
 indices and synchronization. A shuffle (`nvvm.shfl.sync`) issues on every lane of its warps
@@ -662,6 +663,16 @@ def _assembly(text: str, active: np.ndarray, operand: Callable, aligned: bool = 
             continue
         if guard is not None and words[0].startswith(("ld.", "st.", "atom.", "red.", "cp.async.")):
             raise Uncounted(f"a memory instruction under a guard of unknown lanes ({guard}): {words[0]}")
+        if words[0].startswith("cp.reduce.async.bulk.global.shared::cta."):
+            # A linear bulk reduce of a shared buffer into device memory (`flat_adds`): its stated bytes once,
+            # where any lane reaches it (an elected lane issues it), read from shared memory and reduced into
+            # L2 whole sectors at a time, as a TMA reduction's are (`Work.bulk_reductions`).
+            size = lanes_of(words[-1].rstrip(";"))
+            if size is None:
+                raise Uncounted(f"a bulk reduce of bytes the count does not read: {' '.join(words)}")
+            moved = float(size.max()) * bool(moving)
+            work = work + Work(control=issued, device_bytes=moved, shared_bytes=moved, bulk_reductions=moved)
+            continue
         if words[0].startswith(("atom.", "red.")) and ".global" in words[0]:
             address = next((word for word in words[1:] if word.startswith("[")), "")
             work = work + _reduced(words[0], places_of(address), running, issued, aligned)

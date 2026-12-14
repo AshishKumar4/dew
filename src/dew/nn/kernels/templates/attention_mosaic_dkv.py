@@ -245,7 +245,7 @@ def _dkv_step(walk: _Backward, resident: tuple, rows_of, coords_of, params_of, s
             (shape, shape), (lambda acc: family.products(acc, k_smem, logits_slot.transpose((1, 0))),
                              lambda acc: family.products(acc, v_smem, do_slot.transpose((1, 0)))),
             then=(between, None)))
-        cotangents = _score_cotangents(coords, weights, dp, rows[2], rows[3], seen)
+        cotangents = _score_cotangents(coords, weights, dp, rows[2], rows[3], seen, folded=walk.folded)
         scored = (weights, weights, cotangents, slopes, seen)
     else:
         s, dp = (read() for read in family.summed_together(

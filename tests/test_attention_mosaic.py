@@ -511,15 +511,58 @@ def test_the_backward_is_on_par_at_head_widths_interpreted(widths):
 
 
 @INTERPRETS
+def test_a_fast_fused_backward_past_the_folds_reach_is_the_four_statistic_forms_interpreted():
+    """Logits of 11 * 2^31 (each query's first column 11/8 * 2^18, each key's 2^19, the call's scale 1/8),
+    alike over 128 keys: the folded form's normalizer rounds `s k - L` by up to 2^10, an overflowing or
+    vanishing weight, so the fast fused backward takes the 4-statistic launch (`beyond_fold`), whose weights
+    are exactly 2^-7: dV of V = 0 under a cotangent of ones is exactly 2, a key's weight summed over 128
+    queries of each of the two query heads its key head serves."""
+    tokens = 128
+    q = jnp.zeros((1, tokens, 2, 64), jnp.bfloat16).at[..., 0].set(11 / 8 * 2.0 ** 18)
+    k = jnp.zeros((1, tokens, 1, 64), jnp.bfloat16).at[..., 0].set(2.0 ** 19)
+    dout = jnp.ones_like(q)
+    spans = template.spans(tokens, tokens, 1)
+    pin = attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family=WGMMA)
+    with generation.assumed("sm90", interpreted=True), _pinned(backward=pin):
+        _, *saved = attention_mosaic.forward(q, k, k * 0, spans, None, residuals=template.Kept.SPLIT,
+                                             interpret=True)
+        grads = attention_mosaic.backward(q, k, k * 0, spans, None, dout, residuals=tuple(saved),
+                                          accurate=False, interpret=True)
+    value = np.asarray(grads.value, np.float32)
+    assert (value == 2).all(), value[0, :, 0, 0]
+
+
+@INTERPRETS
+def test_an_mha_fused_pairs_fp32_gradients_are_its_typed_ones_interpreted():
+    """An MHA's fused pair (the folded launch beside the 4-statistic one) storing dK/dV in fp32
+    (`rounded=False`), its interpreted dQ a copy a consumer as many as dK/dV's pair: its dK/dV rounded to bf16
+    are the typed call's exactly, each the same sums rounded once."""
+    keys = jax.random.split(jax.random.key(0), 4)
+    q, k, v, dout = (0.5 * jax.random.normal(key, (1, 128, 2, 64), jnp.bfloat16) for key in keys)
+    spans = template.spans(128, 128, 1, causal=True)
+    pin = attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family=WGMMA)
+    with generation.assumed("sm90", interpreted=True), _pinned(backward=pin):
+        _, *saved = attention_mosaic.forward(q, k, v, spans, None, residuals=template.Kept.SPLIT,
+                                             interpret=True)
+        wide, typed = (attention_mosaic.backward(q, k, v, spans, None, dout, residuals=tuple(saved),
+                                                 accurate=False, interpret=True, rounded=rounded)
+                       for rounded in (False, True))
+    assert wide.key.dtype == jnp.float32
+    for name in ("key", "value"):
+        assert jnp.array_equal(getattr(wide, name).astype(jnp.bfloat16), getattr(typed, name)), name
+
+
+@INTERPRETS
 def test_fast_fused_backward_prescaling_and_sm80_sm120_protocols_interpreted():
-    """Prescaled fast fused backward, sm90/sm80 shared-keys & strip-width parity, sm120 single TMA issuer,
-    and row 15721 one-slot cp.async refill ordering."""
+    """Fast fused backward's queries (no kernel multiplies them; the fused pair's launches read them as the
+    call took them, no pass over them ahead), sm90/sm80 shared-keys & strip-width parity, sm120 single TMA
+    issuer, and row 15721 one-slot cp.async refill ordering."""
     from jax._src.pallas.mosaic_gpu import primitives as mgpu_prims
     from reference_error import equations
     from ring_protocol import programs as ring_programs
 
     spans = template.spans(4096, 4096, 1, causal=True)
-    for width, scale, expect_mul in ((256, None, False), (128, None, False), (128, 2.0 ** -16, True)):
+    for width, scale in ((256, None), (128, None), (128, 2.0 ** -16)):
         q, k = _sd(1, 4096, 16, width), _sd(1, 4096, 4, width)
         kept = _abstract_residuals(q.shape)
         with generation.assumed("sm90"):
@@ -536,7 +579,19 @@ def test_fast_fused_backward_prescaling_and_sm80_sm120_protocols_interpreted():
         assert kernels
         bf16_muls = [inner for kernel in kernels for inner in equations(kernel.params)
                      if inner.primitive.name == "mul" and inner.outvars[0].aval.dtype == jnp.bfloat16]
-        assert bool(bf16_muls) is expect_mul
+        assert not bf16_muls
+    # The fused pair (the folded launch beside the 4-statistic one) reads the queries as the call took them.
+    q, k = _sd(1, 4096, 16, 64), _sd(1, 4096, 4, 64)
+    kept = _abstract_residuals(q.shape)
+    for scale in (None, 2.0 ** -16):
+        with generation.assumed("sm90"), _pinned(
+                backward=attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family=WGMMA)):
+            jaxpr = jax.make_jaxpr(
+                lambda q_, k_, v_, do_, r_, s_=scale: attention_mosaic.backward(
+                    q_, k_, v_, spans, None, do_, residuals=r_, scale=s_, accurate=False))(
+                q, k, k, q, kept).jaxpr
+        assert not [e for e in equations(jaxpr) if e.primitive.name == "mul"
+                    and e.outvars[0].aval.shape == q.shape and e.outvars[0].aval.dtype == jnp.bfloat16]
 
     # sm120 single TMA issuer for shared-keys resident K/V loads.
     sm120_shared = attention_mosaic.BackwardTiles(
@@ -759,6 +814,12 @@ def test_the_backward_is_on_par_interpreted():
     _check_backward("full", SHAPES["interpreted"], (("sm90", "default"), ("sm80", "default")), interpret=True)
     _check_backward("causal", SHAPES["interpreted"], (("sm90", "fused-keys-first"),),
                          interpret=True, width=64)
+    # Each key head its own query head's on the fused launches (the folded form's beside the 4-statistic
+    # form's): dQ's interpreted copies as many as dK/dV's pair, and a step whose 4-statistic launch would
+    # type dK/dV where the folded one's could not.
+    for tokens, block_q in ((128, 64), (256, 128)):
+        cfg = attention_mosaic.BackwardTiles(block_q, 64, 2, 2, fused=True, family=WGMMA)
+        _check_backward("causal", (1, tokens, 2, 2), (("sm90", cfg),), interpret=True, width=64)
     # Multi-consumer dK/dV over partial key block (192 keys).
     cfg = attention_mosaic.BackwardTiles(64, 64, 2, 1, dkv_family=WGMMA, dkv_consumers=2, family=WGMMA)
     _check_backward("full", (1, 192, 2, 1), (("sm90", cfg),), interpret=True, width=64)

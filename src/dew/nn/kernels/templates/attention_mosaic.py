@@ -153,7 +153,7 @@ from dew.nn.kernels.templates.attention_mosaic_registers import (
     prologue_columns,
     staged_prologue_for,
 )
-from dew.nn.kernels.templates.attention_mosaic_scores import step_live_tiles, uses_anchor_key
+from dew.nn.kernels.templates.attention_mosaic_scores import splits_scores, step_live_tiles, uses_anchor_key
 from dew.nn.kernels.templates.attention_mosaic_trig import holds_prologue, prologue_out_widths
 from dew.nn.kernels.templates.attention_program import forward_options, score_options
 from dew.nn.kernels.templates.base import DERIVATIONS_HELD, Template, derivation_contexts
@@ -2067,6 +2067,9 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         dropped = ba.arguments["drop"] is not None
         grouped = query.shape[2] != key.shape[2]
         gpu = family.budgets_registers and dkv_family.budgets_registers
+        # The fused launch's lending as its walk takes it (`_fused_launch`); its folded form's launch, where
+        # it takes one, beside the 4-statistic form's, which streams more and whose scope bounds both.
+        lends = splits_scores(family, accurate=self.accurate, dropped=dropped, hooked=bool(self.score_kinds))
 
         spec = None if gpu else self._spec(
             query.shape[1], key.shape[1], ids=ba.arguments.get("query_ids") is not None,
@@ -2091,7 +2094,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                         family, config, width, dtype, q_stages, head=query.shape[-1], reduced=reduced,
                         grouped=grouped, rounded=self.rounded,
                         anchored=uses_anchor_key(family, dropped), target=target,
-                        keys=bounding_keys(self.form, self.keys))
+                        keys=bounding_keys(self.form, self.keys), lends=lends)
                     streamed, allocs = plan.streamed, plan.allocations
                 reduces = fused_reduces(family, config, reduced)
                 launches = [(False, family, config, allocs, ())]
@@ -2152,7 +2155,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         tpu_key = None if gpu else (spec, self.accurate, dropped, runs)
         if queries_first:
             mode_key = (("coop", q_stages) if config.shared_keys else (
-                "fused", q_stages, grouped, self.rounded, dropped, bounding_keys(self.form, self.keys)))
+                "fused", q_stages, grouped, self.rounded, dropped, bounding_keys(self.form, self.keys),
+                lends))
         else:
             mode_key = ("split", 0 if self.query_only else dkv_stages, 0 if config.fused else dq_stages,
                         () if self.query_only else self.score_kinds,

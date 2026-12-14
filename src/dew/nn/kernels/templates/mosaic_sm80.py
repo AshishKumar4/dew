@@ -1668,14 +1668,15 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
         else:
             plgpu.store(smem, value.astype(smem.dtype), optimized=False)
 
-    def added(self, value: jax.Array, view, interpret: bool, *, smem, pending: int = 0) -> None:
+    def added(self, value: jax.Array, view, interpret: bool, *, smem, pending: int = 0,
+              drained: bool = False) -> None:
         # Element-wise atomic adds into global memory (`red.global`; no TMA reduction before Hopper), so
         # every other role's and program's adds into the view stay whole. Through `smem` where it holds
         # the value's rows in its dtype, a chunk of its columns at a time (`stores.chunked`): each chunk
         # staged from the accumulator's fragments and reread a row's consecutive floats a warp
         # (`_added_layout`), each warp's add 4 whole 32-byte sectors, where the fragments' own layout, 8 rows
         # of a warp's 4 lanes' adjacent pairs, half-fills 8 sectors a warp's add.
-        del pending
+        del pending, drained
         if interpret:
             view[...] = view[...] + value
             return
