@@ -412,6 +412,53 @@ def test_a_dense_mlps_price_walks_the_paired_launch_a_policy_keeping_its_gated_p
     assert priced is not None and priced[0] in launched, (priced, launched)
 
 
+def _hookless(hook) -> bool:
+    """Whether a launch's hook site holds no hook: none, or `hooks.NO_HOOK` (a prepared hook,
+    `tuning.Prepared`, is one)."""
+    return hook is None or getattr(hook, "fn", True) is None
+
+
+@lowers("sm90")
+@pytest.mark.parametrize("tokens_dtype", [jnp.bfloat16, jnp.float32])
+def test_a_scaled_mixtures_price_walks_the_paired_launch_its_rows_run(tokens_dtype):
+    """A mixture scaling its rows by their routes' weights (`moe.ExpertMLP(scale_inputs=True)`) on an H100:
+    its selector prices the pair by the walks of the operands its paired launch reads (`moe._streamed`),
+    bf16 tokens through the gather table and the prologue scaling the rows it gathers, f32 ones gathered and
+    scaled ahead and read whole: the walks those operands price (`paired_walks`) are the ones its trace held,
+    where it walked the layer's tokens with their gather and no prologue either way (row 16773)."""
+    from dew.nn import gated_mlp, moe
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    tokens, hidden, experts, expert, top, bf16 = 4096, 1024, 64, 256, 4, jnp.dtype(jnp.bfloat16)
+    x = jax.ShapeDtypeStruct((tokens, hidden), tokens_dtype)
+    weights = jax.ShapeDtypeStruct((tokens, top), jnp.float32)
+    indices = jax.ShapeDtypeStruct((tokens, top), jnp.int32)
+    module = moe.ExpertMLP(num_experts=experts, hidden_features=expert, out_features=hidden, dtype=bf16,
+                           scale_inputs=True)
+    params = jax.eval_shape(module.init, jax.random.key(0), x, weights, indices)
+    streamed = jnp.dtype(tokens_dtype) == bf16
+    rows = jax.ShapeDtypeStruct((tokens if streamed else tokens * top, hidden), bf16)
+    gather = jax.ShapeDtypeStruct((tokens * top,), jnp.int32) if streamed else None
+    prologue = (Hook(moe._scaled, (Side(jax.ShapeDtypeStruct((tokens * top,), bf16), ("rows",)),))
+                if streamed else None)
+    kernels = (jax.ShapeDtypeStruct((experts, hidden, expert), bf16),
+               jax.ShapeDtypeStruct((experts, expert, hidden), bf16))
+    gated_mlp._paired_cheaper.cache_clear()
+    gated_mlp._paired_walks.cache_clear()
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
+        jax.eval_shape(lambda params, *operands: module.apply(params, *operands), params, x, weights, indices)
+        held = gated_mlp._paired_walks.cache_info().currsize
+        gated_mlp.paired_walks(gated_mlp.grouped_case(rows, kernels, None, ("swiglu", None), gather=gather,
+                                                      prologue=prologue))
+    walks = gated_mlp._paired_walks.cache_info()
+    pairs = [each.arguments.arguments for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)
+             and each.arguments.arguments.get("paired") is not None]
+    assert pairs and {(read.get("gather") is None, _hookless(read["hooks"].prologue)) for read in pairs} == {
+        (gather is None, prologue is None)}, pairs
+    assert held and walks.hits == 1 and walks.currsize == held, (held, walks)
+
+
 @lowers("sm90")
 def test_a_fused_expert_mlps_paired_launch_takes_the_tile_the_pair_apart_takes():
     """A fused expert MLP's paired gate and up launch (a 256-expert bank of 2048 to 512 experts over a step's
