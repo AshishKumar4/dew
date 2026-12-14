@@ -10,6 +10,14 @@ import pytest
 from step_memory import cases, holds
 
 
+@pytest.fixture(autouse=True)
+def exact_oracle():
+    """The step's memory alone, its kernels' derivations extracted greedily as a run's are: the template
+    tests that derive them hold each to the exact optimum (conftest's `exact_oracle`), which solved here
+    again took most of a cold case's seconds."""
+    yield
+
+
 @pytest.mark.parametrize(("kind", "feature"), [pytest.param(kind, feature, id=f"{kind}-{feature}")
                                                for kind, feature in cases()])
 def test_a_trainer_steps_backward_holds_no_layers_cotangents_past_its_layer(kind, feature):
