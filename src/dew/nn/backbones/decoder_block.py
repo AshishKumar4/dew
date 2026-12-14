@@ -204,10 +204,10 @@ def prenormed(normed: jax.Array) -> jax.Array:
 
 
 def _read_prenormed(norm: nn.Module, read: jax.Array) -> jax.Array:
-    """`read` through its pre-norm `norm` as its sublayer reads it (`prenormed`): an RMS norm's fused kernel
-    placed by the residual's logical axes (`residual_axes`), on a mesh as on one device; a layer norm takes
-    no launch to place."""
-    axes = {"axes": residual_axes(read)} if isinstance(norm, RMSNorm | GatedRMSNorm) else {}
+    """`read` through its pre-norm `norm` as its sublayer reads it (`prenormed`): a norm whose fused kernel
+    is placed by its input's logical axes (`RMSNorm.placed`) told the residual's (`residual_axes`), on a mesh
+    as on one device; a layer norm takes no launch to place."""
+    axes = {"axes": residual_axes(read)} if getattr(norm, "placed", False) else {}
     return prenormed(norm(read, **axes))
 
 

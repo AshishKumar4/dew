@@ -12,7 +12,7 @@ import enum
 import functools
 import math
 from collections.abc import Callable
-from typing import NamedTuple
+from typing import ClassVar, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -429,6 +429,8 @@ class RMSNorm(nn.Module):
     parts of the axis, under one weight over the whole axis, as
     `K2HorizonRMSNorm` does (modeling_k2_horizon.py:613-636).
     """
+    placed: ClassVar[bool] = True
+    """Its call takes its input's logical axes (`axes`), which place its fused kernel on a mesh."""
     epsilon: float | None = 1e-5
     """Llama 2's and 3's and Mistral's published `rms_norm_eps`, the decoders Dew's defaults follow
     (`CausalTransformer.norm_eps`), where Flax's RMSNorm takes 1e-6, Qwen's, which its configs set. None
@@ -564,6 +566,8 @@ class GatedRMSNorm(nn.Module):
     Megatron's GatedNormWrapper). `norm` is the `RMSNorm` it gates, built under the name `norm`; the gate
     is `NormGate` under `mlp`, as the checkpoint names them."""
 
+    placed: ClassVar[bool] = True
+    """Its call takes its input's logical axes (`axes`), as its norm's (`RMSNorm.placed`)."""
     rank: int
     norm: Callable[..., RMSNorm]
     dtype: Dtype | None = None
