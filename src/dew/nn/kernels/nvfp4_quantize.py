@@ -97,11 +97,12 @@ def _paired(values: jax.Array, converts: bool) -> jax.Array:
     words = jax.lax.bitcast_convert_type(values, jnp.uint32).reshape(across, along // 2, 2)
     place = jax.lax.broadcasted_iota(jnp.uint32, words.shape, 2)
     even, odd = (jnp.sum(jnp.where(place == at, words, jnp.uint32(0)), axis=2) for at in (0, 1))
-    # The pair's odd value in the byte's upper nibble, `cvt`'s first operand; the byte the word's low one.
+    # The pair's odd value in the byte's upper nibble, `cvt`'s first operand; the byte the word's low one, a
+    # signless word (Triton's integers have no sign).
     [pairs] = pltriton.elementwise_inline_asm(
         "{ .reg .b8 p; cvt.rn.satfinite.e2m1x2.f32 p, $2, $1; mov.b32 $0, {p, p, p, p}; }",
         args=[even, odd], constraints="=r,r,r", pack=1,
-        result_shape_dtypes=[jax.ShapeDtypeStruct(even.shape, jnp.uint32)])
+        result_shape_dtypes=[jax.ShapeDtypeStruct(even.shape, jnp.int32)])
     return pairs.astype(jnp.uint8)
 
 
