@@ -187,9 +187,12 @@ def _launches(fn, *operands) -> set[str]:
 
 
 def test_qsa_only_ranks_keys_when_a_complete_block_can_be_omitted():
-    """A short packed batch takes ordinary attention. A longer call can discard a key block."""
+    """A short packed batch takes ordinary attention. A longer call can discard a key block, and a rematted
+    layer's backward reads the selection its forward kept (`residuals.SELECTION`): its gradient ranks as
+    often as its forward, replaying no indexer."""
     from test_mixers import KIND_FIELDS, packed_row, tiny
 
+    from dew.nn.backbones.decoder_block import RematPolicy
     from dew.registry import mixers
 
     fields, _ = KIND_FIELDS["qsa_attention"]
@@ -198,15 +201,93 @@ def test_qsa_only_ranks_keys_when_a_complete_block_can_be_omitted():
     ids = jnp.arange(budget + ratio, dtype=jnp.int32)[None]
     params = jax.eval_shape(model.init, jax.random.key(0), ids[:, :budget])
 
+    def ranked(traced) -> int:
+        return sum(eq.primitive is jax.lax.top_k_p for eq in equations(traced.jaxpr))
+
     def ranks(row, **kwargs):
-        traced = jax.make_jaxpr(lambda p, x: model.apply(p, x, train=True, **kwargs))(params, row)
-        return any(eq.primitive is jax.lax.top_k_p for eq in equations(traced.jaxpr))
+        return ranked(jax.make_jaxpr(lambda p, x: model.apply(p, x, train=True, **kwargs))(params, row)) > 0
 
     row, at = packed_row(ids[:, :2], (1, 1))
     assert not ranks(row, coordinates=at)
     assert not ranks(ids[:, :-1])
     with generation.chosen(attention="template"):
         assert ranks(ids)
+        rematted = model.with_remat(RematPolicy())
+
+        def loss(p, x):
+            return jnp.sum(jnp.asarray(rematted.apply(p, x, train=True), jnp.float32))
+
+        forward = ranked(jax.make_jaxpr(lambda p, x: rematted.apply(p, x, train=True))(params, ids))
+        assert forward and ranked(jax.make_jaxpr(jax.grad(loss))(params, ids)) == forward
+
+
+def test_a_calls_keys_given_as_bits_attend_as_the_runs_they_pack_on_every_route():
+    """`key_runs` given packed (`KeyBits`, a selection's) attend as the runs they pack, forward and backward,
+    under causality, documents and valid keys: on the template's route (off a GPU its plain-JAX mainloop,
+    reading a tile's words of them) as the reference path's runs do (Check 1), and on the reference path's
+    mask bit for bit."""
+    from dew.nn.attention_masks import KeyBits
+
+    rng = np.random.default_rng(16707)
+    rows, tokens = 2, 160
+    start = rng.integers(0, tokens, (rows, tokens, 40))
+    runs = jnp.asarray(np.stack([start, np.minimum(start + rng.integers(0, 6, start.shape), tokens)],
+                                axis=-1).astype(np.int32))
+    words = template.key_bits(template.spans(tokens, tokens, rows, runs=runs), words=tokens // 32)
+    documents = jnp.asarray(np.repeat(np.arange(1, 5), tokens // 4)[None].repeat(rows, 0), jnp.int32)
+    valid = jnp.asarray(rng.random((rows, tokens)) < 0.9)
+
+    def pulled_by(implementation, given):
+        def pulled(q, k, v, dout):
+            out, pull = jax.vjp(lambda q, k, v: scaled_dot_product_attention(
+                q, k, v, causal=True, segment_ids=documents, key_valid=valid, key_runs=given,
+                implementation=implementation), q, k, v)
+            return out, *pull(dout)
+        return jax.jit(pulled)
+
+    def draw(seed):
+        normal = np.random.default_rng(seed).standard_normal
+        return tuple(jnp.asarray(normal((rows, tokens, 2, 32)), jnp.float32) for _ in range(4))
+
+    assert_as_exact(pulled_by("template", KeyBits(words)), pulled_by("reference", runs), draw,
+                    "packed keys on the template's route", seeds=FEWEST_SEEDS)
+    # The reference path's mask of the bits is the runs', so its every result theirs bit for bit.
+    packed, unpacked = (pulled_by("reference", given)(*draw(0)) for given in (KeyBits(words), runs))
+    for got, want in zip(packed, unpacked, strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+@pytest.mark.mesh(devices=4)
+def test_packed_keys_bits_split_with_their_rows_over_a_sequence_exchange():
+    """`key_runs` given packed (`KeyBits`) to a causal call on a mesh splitting its rows (`data`) and its
+    sequence (`sequence`), which takes the all-to-all exchange: each shard reads its own rows' words beside
+    its whole sequences (`attention_parallel.check_rows`, the exchange's specs), on par with the call on one
+    device (Check 1, measured from the reference path's call of the runs they pack), moving its operands by
+    the exchange's all-to-all alone."""
+    from dew.nn.attention_masks import KeyBits
+    from dew.training import MeshSpec
+
+    rng = np.random.default_rng(16707)
+    rows, tokens, heads = 4, 64, 8
+    start = rng.integers(0, tokens, (rows, tokens, 6))
+    runs = jnp.asarray(np.stack([start, np.minimum(start + rng.integers(0, 9, start.shape), tokens)],
+                                axis=-1).astype(np.int32))
+    bits = KeyBits(template.key_bits(template.spans(tokens, tokens, rows, runs=runs), words=tokens // 32))
+
+    def attend(q, k, v):
+        return scaled_dot_product_attention(q, k, v, causal=True, key_runs=bits, implementation="template")
+
+    def truth(q, k, v):
+        return scaled_dot_product_attention(q, k, v, causal=True, key_runs=runs, implementation="reference")
+
+    def draw(seed):
+        normal = np.random.default_rng(seed).standard_normal
+        return tuple(jnp.asarray(normal((rows, tokens, heads, 16)), jnp.float32) for _ in range(3))
+
+    mesh = MeshSpec(sequence=2).build(jax.devices()[:4])
+    assert_runs_per_shard(attend, draw, [PartitionSpec("data", "sequence")] * 3, mesh,
+                          "packed keys over a sequence exchange", seeds=FEWEST_SEEDS, truth_fn=truth,
+                          moves=("all-to-all",))
 
 
 @pytest.mark.parametrize("batch", [

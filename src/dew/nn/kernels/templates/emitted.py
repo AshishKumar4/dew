@@ -327,14 +327,19 @@ class Loop:
     """Whether `marks` are the steps every trip marks, not an estimate: no loop within it whose trips the
     count does not run one by one (a while's, one trip counted), no arms or warps marking apart (the most
     taken)."""
+    tiled: Work = dataclasses.field(default_factory=Work)
+    """A trip's TPU copies' waits outside the walk it marks where it visits a tile (`_Counting.flush`): one
+    tile's, on the tile's path at its tiles, not its walk's at its steps (row 16684)."""
 
     def merged(self, children: Sequence["Loop"], *, alternatives: Callable | None = None) -> None:
         """Warp work sums in order. Conditional arms use their envelope. Both use the largest
         step count, but a warp with no steps contributes no competing count."""
         if alternatives is None:
             self.work = sum((child.work for child in children), self.work)
+            self.tiled = sum((child.tiled for child in children), self.tiled)
         else:
             self.work = self.work + alternatives([child.work for child in children])
+            self.tiled = self.tiled + alternatives([child.tiled for child in children])
         marks = {child.marks for child in children}
         self.marks += max(marks, default=0)
         self.tiles += max((child.tiles for child in children), default=0)

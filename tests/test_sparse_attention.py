@@ -16,12 +16,14 @@ whole FP8 step at an element, so check 1's control did not resolve within
 cotangents' too, first.
 """
 
+import contextlib
 from functools import partial
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from generation_support import COMPILES_ON_CPU
 from model_support import attending
 from reference_error import as_given, assert_as_exact, dew_path, widened
 
@@ -225,6 +227,74 @@ def test_a_querys_empty_selection_slots_leave_the_next_querys_keys_alone():
     expected = np.asarray([[1, 0, 0, 0], [0, 1, 0, 0], [0, 1, 1, 0], [0, 1, 1, 0]], bool)
     np.testing.assert_array_equal(np.asarray(jax.jit(selection_mask, static_argnums=1)(indices, 4))[0],
                                   expected)
+
+
+@pytest.mark.parametrize("kernel", ["xla", "mosaic"])
+def test_a_top_k_mask_found_with_no_sort_is_its_selection_and_its_keys_bits_are_its_runs(kernel):
+    """`top_k_keys`, its k-th key found with no sort (a warpgroup a row on the Mosaic GPU row template,
+    `mosaic`, interpreted off a GPU as an H100's; XLA's top-k of its order keys, `xla`), is
+    `top_k_selection`'s mask bit for bit over scores tied in runs, a row allowing fewer entries than k and
+    one allowing none; it takes -0 as 0, ties to the lower entry, and a NaN above every number, each route
+    alike; and a window selection's keys' bits (`selected_bits`, QSA's) hold exactly the keys its runs
+    (`selected_runs`) and each query's own run do."""
+    from dew.nn.attention_masks import KeyBits
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import attention as template
+    from dew.nn.sparse_selection import selected_bits, selected_runs, top_k_keys
+
+    rng = np.random.default_rng(16707)
+    rows, queries, windows, picks, ratio = 3, 7, 160, 24, 4
+    scores = rng.integers(-3, 4, (rows, queries, windows)).astype(np.float32) / 2
+    complete = rng.random((rows, queries, windows)) < 0.6
+    complete[1, 0] = np.arange(windows) % 16 == 0
+    complete[1, 1] = False
+    signed = np.asarray([[[-0.0, 0.0, 1.0, np.nan, -0.0, 0.0] + [-1.0] * 122]], np.float32)
+    assumed = generation.assumed("sm90", interpreted=True) if kernel == "mosaic" else contextlib.nullcontext()
+    with assumed, generation.chosen(top_k=kernel):
+        mask = top_k_keys(jnp.asarray(scores), jnp.asarray(complete), picks)
+        edges = top_k_keys(jnp.asarray(signed), jnp.ones(signed.shape, bool), 3)
+    expected = selection_mask(top_k_selection(jnp.asarray(scores), jnp.asarray(complete), picks), windows)
+    np.testing.assert_array_equal(np.asarray(mask), np.asarray(expected))
+    np.testing.assert_array_equal(np.asarray(edges)[0, 0, :6], [True, False, True, True, False, False])
+
+    bounds = np.stack([np.arange(windows) * ratio, np.arange(windows) * ratio + ratio], axis=-1)
+    keys = windows * ratio
+    start = np.where(complete, bounds[:, 1], 0).max(axis=-1)
+    own = jnp.asarray(np.stack([start, np.minimum(start + rng.integers(0, 9, start.shape), keys)],
+                               axis=-1).astype(np.int32))
+    groups = jnp.asarray(np.broadcast_to(np.arange(keys) // ratio, (rows, keys)).astype(np.int32))
+    bits = selected_bits(mask, groups, own)
+    runs = selected_runs(top_k_selection(jnp.asarray(scores), jnp.asarray(complete), picks),
+                         jnp.asarray(bounds.astype(np.int32)), own=own, causal=False)
+    assert isinstance(bits, KeyBits) and bits.words.shape == (rows, keys // 32, queries)
+    np.testing.assert_array_equal(np.asarray(template.dense(template.spans(queries, keys, rows, runs=bits))),
+                                  np.asarray(template.dense(template.spans(queries, keys, rows, runs=runs))))
+
+
+@COMPILES_ON_CPU
+def test_a_top_k_mask_compiles_for_an_h100_as_one_launch_without_a_spill():
+    """`top_k_keys` of a QSA layer's window scores (`[2, 512, 1024]`, its top 256) compiled for a
+    compile-only H100 (`kernel_compile.lowered_for`): its one Mosaic launch (`top_k_mask`) spilling nothing,
+    and no sort in the program."""
+    from kernel_compile import lowered_for
+
+    from dew.nn import programs
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import assembled
+    from dew.nn.sparse_selection import top_k_keys
+
+    def chosen(s, k):
+        return top_k_keys(s, k, 256)
+
+    scores = jax.ShapeDtypeStruct((2, 512, 1024), jnp.float32)
+    keep = jax.ShapeDtypeStruct((2, 512, 1024), jnp.bool_)
+    with generation.assumed("sm90"):
+        equations = list(programs.equations(jax.make_jaxpr(chosen)(scores, keep).jaxpr))
+    assert [eq.params.get("name") for eq in equations if eq.primitive in programs.NATIVE_KERNELS] == [
+        "top_k_mask"] and not any(eq.primitive is jax.lax.sort_p for eq in equations), equations
+    compiled = lowered_for(chosen, (scores, keep), "sm90").compile()
+    found = [binary for binary in assembled.binaries(compiled) if "top_k_mask" in binary.kernel]
+    assert found and all(binary.spills == 0 for binary in found), found
 
 
 @pytest.mark.mesh(devices=2)

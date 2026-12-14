@@ -75,6 +75,7 @@ class Kernels:
     ssd: Literal['mosaic_gpu', 'pallas', 'tpu', 'xla'] | None = None
     swiglu: Literal['pallas', 'xla'] | None = None
     syrk: Literal['mosaic', 'xla'] | None = None
+    top_k: Literal['mosaic', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     wkv4: Literal['mosaic_gpu', 'xla'] | None = None
     # End of the kernel choices.
 

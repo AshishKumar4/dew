@@ -790,9 +790,15 @@ class _Counting:
             self.waits += copy_exposed(held[0], self.ran - held[1], self.shared.target)
 
     def flush(self) -> None:
-        # Its TPU copies' waits (`dma`) on its path after its work, a conditional's arms' the longest's.
+        # Its TPU copies' waits (`dma`) on its path after its work, a conditional's arms' the longest's; a
+        # tile's trip walking a while's steps (one trip of it counted, its own waits on its path) its waits
+        # outside it, its tile's (`Loop.tiled`, row 16684), not its steps' at every step.
         if self.waits:
-            self.add(Work(chains=(Chain(exposed=self.waits),)))
+            waited, trip = Work(chains=(Chain(exposed=self.waits),)), self.loops[-1] if self.loops else None
+            if trip is not None and trip.tiles and trip.marks and not trip.exact:
+                trip.tiled = trip.tiled.then(waited)
+            else:
+                self.add(waited)
             self.waits = 0.0
 
     def prologued(self, waited: set) -> None:
@@ -1498,13 +1504,13 @@ class _Counting:
         self.walks.extend(_unread(walk) if consulted or not runs else walk for walk in steady.walks)
         self.proven.extend([None] * len(steady.walks))
         work = dataclasses.replace(mean([steady.loops[-1].work, odd.loops[-1].work]), device_reads=reads)
-        found = Loop(work, steady.loops[-1].marks, steady.loops[-1].tiles, steady.loops[-1].streams)
+        found = Loop(work, steady.loops[-1].marks, steady.loops[-1].tiles, steady.loops[-1].streams,
+                     tiled=mean([steady.loops[-1].tiled, odd.loops[-1].tiled]))
         # Its steps a program where every trip is its steady one, marking alike (`_proven`).
         uniform = ("at" not in consulted and steady.loops[-1].exact and odd.loops[-1].exact
                    and odd.loops[-1].marks == steady.loops[-1].marks)
         proven = _proven(params, ranged, steady.loops[-1].marks) if uniform else None
-        # Issued past the groups in flight before it, a trip's work at the least (`tailed`).
-        self.tailed(found.work)
+        self.tailed(found.work)  # Issued past the groups in flight before it, a trip's at the least.
         self.ended(found, walks=True, proven=proven)
         if corrected:
             # Each end's trip in place of a steady one's, apart from the work outside its walks: a program's
@@ -1615,9 +1621,15 @@ class _Counting:
             self.loops[-1].marks += found.marks
             self.loops[-1].tiles += found.tiles
             self.loops[-1].streams += found.streams
+            if found.tiled.chains:
+                self.loops[-1].tiled = self.loops[-1].tiled + found.tiled
             # A while's marks one trip's (`walks`), not its every trip's.
             self.loops[-1].exact &= found.exact and not (walks and found.marks)
-        elif walks and found.marks:
+            return
+        if found.tiled.chains:
+            # Its tiles' waits outside its walk (`Loop.tiled`), a tile's each.
+            self.tiled = self.tiled + repeated(found.tiled, 1 / found.tiles)
+        if walks and found.marks:
             self.walks.append(repeated(found.work, 1 / found.marks))
             self.proven.append(proven)
         elif walks and found.tiles:

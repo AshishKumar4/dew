@@ -96,10 +96,10 @@ def _mask_places(family: mosaic.Family, block_q: int, block_k: int) -> list:
     return [] if family.folds_indices(block_k) else [(block_q, block_k, jnp.int32)] * 3
 
 
-def _runs_bounds(family: mosaic.Family, block_q: int, block_k: int, runs: int) -> int:
+def _runs_bounds(family: mosaic.Family, block_q: int, block_k: int, runs: int, bits: bool = False) -> int:
     """Streamed lists keep only the current interval's two vectors live, or a tile's words of the keys' bits
-    (`attention_mosaic_program.reads_bits`), one vector to 32 keys."""
-    held = max(2, -(-block_k // 32)) if streamed_runs(family, runs) else 2 * runs
+    (`attention_mosaic_program.reads_bits`, a call's packed keys', `bits`), one vector to 32 keys."""
+    held = max(2, -(-block_k // 32)) if bits or streamed_runs(family, runs) else 2 * runs
     return held * family.row_registers(block_q, jnp.int32)
 
 
@@ -127,7 +127,7 @@ def _epilogue_registers(family: mosaic.Family, carried: list, block_q: int, valu
 
 def _placed_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dtype, residuals: bool, *,
                       natural: bool, params: tuple, runs: int, started: bool, block_plan: BlockPlan | None,
-                      span_mask: list) -> int:
+                      span_mask: list, bits: bool = False) -> int:
     """`forward_registers`' proposal for a role-placed family's consumer (`tcgen05.rows`): its step's logits
     and weights beside a score hook's tiles, and its store's blocks as they leave tensor memory beside an
     output hook's tiles at each."""
@@ -147,7 +147,7 @@ def _placed_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
         phases.append([logits] * 2 + [(block_q, block_k, jnp.int32)])
     held = (_held_registers(family, block_q, params, residuals=residuals, natural=natural)
             + (2 * family.row_registers(block_q, jnp.float32) if started else 0)
-            + _runs_bounds(family, block_q, block_k, runs))
+            + _runs_bounds(family, block_q, block_k, runs, bits))
     return resources.live_registers(family, [(block_q, 1, jnp.float32)] * 2, *phases) + held + vectors
 
 
@@ -156,25 +156,27 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
                       scaled: bool = False, codes: bool = False, positions: int = 0, per_span: int = 1,
                       runs: int = 0, merged: bool = False, started: bool = False, dropped: bool = False,
                       weight_parts: int = 1, scaled_products: bool = False,
-                      block_plan: BlockPlan | None = None, masked: bool = False, ahead: bool = False) -> int:
+                      block_plan: BlockPlan | None = None, masked: bool = False, ahead: bool = False,
+                      bits: bool = False) -> int:
     """Structural register proposal for forward tile selection, residency, and register-move planning
-    (`resources.Counted` records emission's count at launch; ptxas certifies)."""
+    (`resources.Counted` records emission's count at launch; ptxas certifies); `bits`, a call of packed
+    keys (`KeySpans.bits`), whose union a tile reads as a streamed one's."""
     block_q, block_k = tiles.block_q, tiles.block_k
     logits, weights = (block_q, block_k, jnp.float32), (block_q, block_k, dtype)
-    bits = (block_q, block_k, jnp.int32)
+    indices = (block_q, block_k, jnp.int32)
     # The unrolled union counts predicates. A streamed union carries just its boolean mask.
     predicate = (block_q, block_k, jnp.int8)
     span_mask = [predicate] if runs else []
-    if runs > 1:
-        span_mask.append(predicate if streamed_runs(family, runs) else bits)
+    if runs > 1 or bits:
+        span_mask.append(predicate if bits or streamed_runs(family, runs) else indices)
     if family.places_on_role:
         # A role-placed walk starts from an initial state's rows (`_started`), a merged one's too.
         walked = _placed_registers(family, tiles, value_width, dtype, residuals, natural=natural,
                                    params=params, runs=runs, started=started or merged, block_plan=block_plan,
-                                   span_mask=span_mask)
+                                   span_mask=span_mask, bits=bits)
     else:
         hooked, vectors = _hook_live(family, block_q, block_k, params, held=True)
-        drop_tiles = ([bits, logits] if weight_parts > 1 else [bits]) if dropped else []
+        drop_tiles = ([indices, logits] if weight_parts > 1 else [indices]) if dropped else []
         masks = _mask_places(family, block_q, block_k) + span_mask
         # Register-operand inference narrows weights one fragment depth at a time beside the logits.
         sliced = (family.operands_in_registers and not (residuals or scaled or dropped)
@@ -208,9 +210,9 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
             phases.append([logits, held if sliced else (block_q, block_k * family.lhs_copies, dtype)])
         if natural:
             nat_logits = 2 if family.operands_in_registers else 3
-            phases.append([logits] * nat_logits + [bits] + ([*core, *scaled_terms] if scaled else []))
+            phases.append([logits] * nat_logits + [indices] + ([*core, *scaled_terms] if scaled else []))
             if residuals:
-                phases.append([logits, weights, weights, bits, bits, *drop_tiles])
+                phases.append([logits, weights, weights, indices, indices, *drop_tiles])
         kept = residuals and family.keeps_sums(value_width)
         if scoped:
             phases = _scoped_phases(
@@ -246,7 +248,7 @@ def forward_registers(family: mosaic.Family, tiles: Tiles, value_width: int, dty
         held_regs = (_held_registers(family, block_q, params, residuals=residuals,
                                      natural=natural and (residuals or not scoped or raw))
                      + (2 * family.row_registers(block_q, jnp.float32) if started else 0)
-                     + _runs_bounds(family, block_q, block_k, runs))
+                     + _runs_bounds(family, block_q, block_k, runs, bits))
         walked = max(max(resources.live_registers(family, carried, *phases, *products), scored) + held_regs,
                      epilogue)
     if not positions:
@@ -318,6 +320,7 @@ class ForwardRegisters:
     positions: int = 0
     per_span: int = 1
     runs: int = 0
+    bits: bool = False
     merged: bool = False
     started: bool = False
     dropped: bool = False
@@ -369,7 +372,7 @@ class ForwardRegisters:
             family, tiles, value_width, self.dtype, self.residuals, ahead=ahead,
             natural=tiles.natural_form or self.natural, params=self.params, width=width, parts=self.parts,
             scaled=self.scaled, codes=self.codes, positions=self.positions, per_span=self.per_span,
-            runs=self.runs, merged=self.merged, started=self.started, dropped=self.dropped,
+            runs=self.runs, bits=self.bits, merged=self.merged, started=self.started, dropped=self.dropped,
             weight_parts=self.weight_parts, scaled_products=self.scaled_products, block_plan=plan,
             masked=masked))
 

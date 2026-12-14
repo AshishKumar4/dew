@@ -85,6 +85,7 @@ from ..pass_rules import (
     over_streams,
     plan_steps,
     refuse_refined,
+    state_times,
     theta_moved,
     walk,
     walked_moved,
@@ -1651,8 +1652,11 @@ class _Passes:
             keep("estimates", estimates)
             keep("lanes_history", bank_lanes(history))
         if self.mid is not None:
+            # The midpoint's time is where the walk stands with it (`state_times`), from which a shortcut's
+            # second half steps (`objectives.refinement._shortcut`): read as the time of the evaluation that
+            # made it, both halves of a four-pass spread walk took time 0.
             plan = evaluation_plan(self.loop.sampler, self.loop.steps, self.loop.horizon)
-            times = jnp.asarray([0.0, *(row.tau for row in plan)], jnp.float32)
+            times = jnp.asarray(state_times(plan), jnp.float32)
             keep("mid", bank_point(self.mid))
             keep("lanes_mid", bank_lanes(self.mid))
             keep("mid_time", times[self.mid_step])

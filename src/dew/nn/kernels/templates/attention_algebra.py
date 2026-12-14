@@ -92,6 +92,9 @@ class Forward:
     narrowed: DTypeLike | None = None
     registered: bool = False
     excluded: bool = True
+    rescued: bool = True
+    """Whether a row whose folded logits pass `FOLD_REACH` rewalks in natural form (`reaches`): the accurate
+    forms' and fp32's walks; a fast form's 16-bit walk takes none, FlashAttention's way."""
     kept_rows: bool = False
     """Whether its rows' maximum and denominator are kept past the walk (a training forward's residuals, which
     a backward and the template's contract read as the row's own maximum and its sum): its maximum lags
@@ -124,10 +127,11 @@ class Forward:
 
     @property
     def reaches(self) -> bool:
-        """Whether folded logits can exceed `FOLD_REACH` and require a natural rewalk."""
+        """Whether folded logits can exceed `FOLD_REACH` and require a natural rewalk: none where its walk
+        rescues none (`rescued`)."""
         cap = _built_in_capped(self.score_mod)
         bounded = cap is not None and abs(float(cap.softcap)) * LOG2E < FOLD_REACH
-        return self.base2 and not self.raw and not bounded
+        return self.rescued and self.base2 and not self.raw and not bounded
 
     @property
     def base2(self) -> bool:
@@ -224,12 +228,21 @@ class RunStream(NamedTuple):
     read: Callable[[jax.Array], tuple[jax.Array, jax.Array]]
 
 
-class KeyBits(NamedTuple):
-    """A tile's keys each query sees, as bits (`attention.key_bits`): `words[j]` a query vector whose bit b
-    holds key `32 (first + j) + b`, the tile's keys from its `first` word on."""
+class TileBits(NamedTuple):
+    """A tile's keys each query sees, as bits (`attention.key_bits`, `attention.KeyBits`): `words[j]` a query
+    vector whose bit b holds key `32 (first + j) + b`, the tile's keys from its `first` word on."""
 
     first: jax.Array
     words: tuple[jax.Array, ...]
+
+
+def tile_bits(word: Callable[[jax.Array], jax.Array], k_first, keys: int) -> TileBits:
+    """The words a tile of `keys` keys from `k_first` (a multiple of their count) reads of its queries' bits,
+    `word(w)` a query vector of word `w`: those from its own word to the last its keys reach, which a count
+    past a multiple of 32 starts at most `32 - gcd` into."""
+    first = jax.lax.div(k_first, 32)
+    reach = keys + (32 - math.gcd(keys, 32)) % 32
+    return TileBits(first, tuple(word(first + index) for index in range(-(-reach // 32))))
 
 
 class Coords(NamedTuple):
@@ -237,7 +250,7 @@ class Coords(NamedTuple):
 
     q_pos: jax.Array
     k_pos: jax.Array
-    spans: tuple[tuple[jax.Array, jax.Array], ...] | RunStream | KeyBits | None = None
+    spans: tuple[tuple[jax.Array, jax.Array], ...] | RunStream | TileBits | None = None
     ids: tuple[jax.Array, jax.Array] | None = None
     drop: Draw | None = None
     keys_first: bool = False
@@ -704,7 +717,7 @@ def seen(spec: Forward, coords: Coords, like: jax.Array) -> jax.Array | None:
             start, end = bounds
             return within(coords.k_pos, coords.queries(start, like), coords.queries(end, like), ids)
 
-        if isinstance(coords.spans, KeyBits):
+        if isinstance(coords.spans, TileBits):
             visible = _bits_seen(coords, coords.spans, like)
             visible = visible if ids is None else visible & (ids[0] == ids[1])
         elif isinstance(coords.spans, RunStream):
@@ -726,8 +739,8 @@ def seen(spec: Forward, coords: Coords, like: jax.Array) -> jax.Array | None:
     return visible
 
 
-def _bits_seen(coords: Coords, bits: KeyBits, like: jax.Array) -> jax.Array:
-    """Whether each place's key is set in its query's words (`KeyBits`): the word its offset past the tile's
+def _bits_seen(coords: Coords, bits: TileBits, like: jax.Array) -> jax.Array:
+    """Whether each place's key is set in its query's words (`TileBits`): the word its offset past the tile's
     first word's key falls in, a select a word past the first, then its bit (the lowest after a shift, which
     an arithmetic one leaves as a logical one does)."""
     offset = coords.k_pos - 32 * bits.first

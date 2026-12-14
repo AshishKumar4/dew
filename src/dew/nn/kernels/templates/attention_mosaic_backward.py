@@ -25,7 +25,7 @@ from dew.nn.kernels.templates.attention import (
     by_power,
     interpreted_rows,
 )
-from dew.nn.kernels.templates.attention_backward_algebra import beyond_fold, folded_rows
+from dew.nn.kernels.templates.attention_backward_algebra import folded_rows
 from dew.nn.kernels.templates.attention_mosaic_coop import _coop_launch
 from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_launch
 from dew.nn.kernels.templates.attention_mosaic_dq import _dq_launch, dq_sums
@@ -78,17 +78,15 @@ def _row_stats(walk: _Backward, peak, total):
     return *_prepared_rows(peak, total, accurate=walk.accurate), dataclasses.replace(walk, inverted=True)
 
 
-def _folded_rows(walk: _Backward, dtype, peak, total, anchor, delta
-                 ) -> tuple[jax.Array, jax.Array, jax.Array] | None:
-    """A fused launch's folded fast form's rows `(normalizer, centre, far)` (`folded_rows`, `beyond_fold`)
-    where its walk takes the form (`folds`), else None."""
+def _folded_rows(walk: _Backward, dtype, peak, total, anchor, delta) -> tuple[jax.Array, jax.Array] | None:
+    """A fused launch's folded fast form's rows `(normalizer, centre)` (`folded_rows`) where its walk takes
+    the form (`folds`), else None."""
     if not folds(walk.program.family, dtype, accurate=walk.accurate, dropped=walk.dropped,
                  hooked=bool(walk.kinds) or walk.spec.score_mod is not None):
         return None
     factor = walk.how.factor
     peak_scale = 1.0 if factor is None else factor
-    normalizer, centre = folded_rows(peak, total, anchor, delta, peak_scale=peak_scale)
-    return normalizer, centre, beyond_fold(peak, total, peak_scale=peak_scale)
+    return folded_rows(peak, total, anchor, delta, peak_scale=peak_scale)
 
 
 def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, score_params, peak0, total0,
@@ -97,9 +95,10 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
                      prescale: float, spec: algebra.Forward, accurate: bool, tiles: BackwardTiles,
                      family: mosaic.Family, interpret: bool, drop: Dropout | None = None,
                      rounded: bool = True, registered: BackwardRegisters | None = None,
-                     certify: bool = False, query_only: bool = False):
+                     certify: bool = False, query_only: bool = False, bits: jax.Array | None = None):
     """Run fused (`_coop_launch`/`_fused_launch`/`_dkv_launch`) or split (`_dq_launch` + `dq_finish` +
-    `_dkv_launch`) Mosaic backward launches and return the gradient tuple for `attention.gradients`."""
+    `_dkv_launch`) Mosaic backward launches and return the gradient tuple for `attention.gradients`; `bits`
+    a call's packed keys (`KeySpans.bits`, padded as its queries are)."""
     spec = dataclasses.replace(spec, scale=scale, prescale=prescale)
     width, value_width = query.shape[-1], value.shape[-1]
     queried, offset, restore_unit, restore_row = attention_program.unit_scaled_dq(
@@ -124,7 +123,8 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
     walk = _Backward(program, spec, accurate, tiles.consumers, interpret, tiles.fused, score_kinds,
                      approx_math, score_places(hooks), drop is not None, hook_reduces(hooks), rounded,
                      registered, query_only=query_only)
-    padded = PaddedCall(query, key, value, start, end, query_ids, key_ids, (), (), query.shape[1], spec.keys)
+    padded = PaddedCall(query, key, value, start, end, query_ids, key_ids, (), (), query.shape[1], spec.keys,
+                        bits=bits)
     spans = _spans_of(spec, padded, tiles.block_q, tiles.block_k, family, readers=not query_only,
                       pair=tiles.consumers * tiles.block_q)
     def key_gradient_walk():
@@ -146,8 +146,8 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
                                      dkv_spans, score_params, drop, by_power(query, prescale), walk=dkv_walk)
         else:
             row_peak, inv_total, fused_walk = _row_stats(walk, maximum, forward_total)
-            # The folded fast form where its walk takes it, the 4-statistic form's launch past its reach;
-            # both on the queries as the call took them, the power in each score's scaling.
+            # The folded fast form where its walk takes it, on the queries as the call took them, the power in
+            # each score's scaling.
             folded = (None if tiles.shared_keys
                       else _folded_rows(fused_walk, query.dtype, maximum, forward_total, anchor, delta))
             prescaled_q = folded is None and not accurate and MIN_FUSED_PRESCALE <= prescale < 1.0

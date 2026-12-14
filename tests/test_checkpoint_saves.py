@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from affine_run import Counting, dataset, val_batches
+from affine_run import Counting, Regression, dataset, val_batches
 from test_trainer import PoisonedThird, local_trainer, make_trainer
 
 from dew.checkpoints import Checkpoints, Ranking
@@ -120,6 +120,72 @@ def test_a_run_resumed_from_its_local_copy_alone_saves_its_end_persistently(tmp_
     durable = Checkpoints(str(tmp_path / "run"))
     assert durable.committed() == [2]
     assert local_trainer(tmp_path).checkpoints.control(2) == durable.control(2)
+
+
+def test_a_cooldown_cut_short_at_a_save_inside_an_update_runs_once_its_resume_replays_to_that_step(
+        tmp_path, monkeypatch):
+    """A run whose updates pool two steps under a dynamic loss scale, its first step overflowing, stands at a
+    cooldown's step (2) inside an update; a preemption inside that cooldown saves the step as the update
+    began, the branch pending. Its resume replays the update to step 2 before it runs the branch, from the
+    state and data position the replay rebuilt: the branch is scored at step 2 as the run nobody stopped
+    scores it, and the run lands where that one does (row 16688: the branch ran from the update's start,
+    on the batches the replay then read again, its score under step 1)."""
+    import signal
+
+    from recording import RecordingTracker
+
+    import dew.training.trainer as fitting
+    from dew.checkpoints._step_records import WINDOW_FROM
+    from dew.training import Cooldowns
+    from dew.training.runtime import Preempted, PreemptionNotice
+
+    class Overflowing(Counting):
+        def __next__(self):
+            batch = super().__next__()
+            return {**batch, "x": batch["x"] * 1e30} if batch["index"][0] == 0 else batch
+
+    class Live(Regression):
+        # Scored on the parameters it trains, which a branch's batches move, with no average beside them.
+        def __init__(self):
+            super().__init__()
+            self.ema = None
+
+    asked = [0]
+
+    class Noticed(PreemptionNotice):
+        def reached(self) -> bool:
+            # Its first check is step 1's; its second, the cooldown branch's after its first step at step 2.
+            asked[0] += 1
+            if asked[0] == 2:
+                signal.raise_signal(signal.SIGTERM)
+            return super().reached()
+
+    def run(name: str, tracker: RecordingTracker):
+        # A cooldown scales the rate its optimizer's state holds.
+        rated = optax.inject_hyperparams(optax.sgd)(learning_rate=0.1)
+        trainer = make_trainer(tmp_path / name, objective=Live(), optimizer=rated, accumulation=2,
+                               tracker=tracker, advanced=TrainerAdvanced(dynamic_scale=True))
+        return trainer.fit(dataset(Overflowing, val_batches()), steps=4, log_every=100, checkpoint_every=1,
+                           eval_every=100, cooldowns=Cooldowns(at=(2,), length=2))
+
+    def cooled(tracker: RecordingTracker):
+        # The branch's scores (`cooldown/<split>/<name>`) by the step they are logged at.
+        scored = [(step, {name: float(score) for name, score in scalars.items()
+                          if name.startswith("cooldown/")}) for step, scalars in tracker.scalars]
+        return [(step, scores) for step, scores in scored if scores]
+
+    whole_tracker, resumed_tracker = RecordingTracker(), RecordingTracker()
+    whole = run("whole", whole_tracker)
+    with monkeypatch.context() as patched, pytest.raises(Preempted):
+        patched.setattr(fitting, "PreemptionNotice", Noticed)
+        run("cut", RecordingTracker())
+    cut = Checkpoints(str(tmp_path / "cut" / "run"))
+    assert cut.latest == 2 and cut.control(2)[WINDOW_FROM] is not None, cut.control(2)
+    assert cut.cooldown(2) is not None
+    resumed = run("cut", resumed_tracker)
+    assert cooled(whole_tracker) and cooled(resumed_tracker) == cooled(whole_tracker), (
+        cooled(resumed_tracker), cooled(whole_tracker))
+    jax.tree.map(np.testing.assert_array_equal, resumed.variables, whole.variables)
 
 
 def test_a_save_inside_an_update_holds_the_state_the_update_began_with_and_its_resume_replays_it(tmp_path):

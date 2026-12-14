@@ -197,15 +197,18 @@ def _kernel_names(jaxpr) -> list[str]:
 
 
 def _assert_common_walk_only(op, ba, cfg) -> None:
+    """`op`'s launch at `cfg` and the walk certifying it launch its attention forward alone, no scaled op: a
+    rescued call's certified walk (`certified_walk`) beside its guarded launch, an unrescued one's (a fast
+    form's 16-bit call, `attention_mosaic.rescues`) its launch, which guards none, alone."""
     from dew.nn import programs
 
     fn, specs = op.lowering(ba, cfg)
     walk = op.certified_walk(ba, cfg)
-    assert walk is not None
+    assert (walk is None) is not op.rescued, (walk, op.rescued)
     arrays, fill = programs.holes((ba.args, ba.kwargs),
                                   lambda leaf: hasattr(leaf, "shape") and hasattr(leaf, "dtype"))
-    for jaxpr in (jax.make_jaxpr(fn)(*specs).jaxpr,
-                  jax.make_jaxpr(lambda *vs: walk(*fill(vs)))(*arrays).jaxpr):
+    walks = () if walk is None else (jax.make_jaxpr(lambda *vs: walk(*fill(vs)))(*arrays).jaxpr,)
+    for jaxpr in (jax.make_jaxpr(fn)(*specs).jaxpr, *walks):
         names = _kernel_names(jaxpr)
         assert any("attention_forward" in n for n in names) and all("scaled" not in n for n in names), names
 
@@ -1035,10 +1038,9 @@ def test_an_h100s_fused_backward_awaits_no_reduce_between_a_steps_dq_chunks():
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("width", [64, 128])
 def test_an_h100s_fused_backward_weighs_each_score_by_one_fused_multiply_add(width):
-    """An H100's derived fused dK/dV (bf16, B2 S8192 H8 causal training) takes the folded fast form beside
-    the 4-statistic form's launch for rows past its reach: each score's weight `exp2(s k - L)` an FFMA before
-    its exponential (the call's scale and `log2(e)` in `k`, the row's normalizer `L`), where the 4-statistic
-    form's subtract, multiply and reciprocal took none."""
+    """An H100's derived fused dK/dV (bf16, B2 S8192 H8 causal training) is the folded fast form's one launch:
+    each score's weight `exp2(s k - L)` an FFMA before its exponential (the call's scale and `log2(e)` in `k`,
+    the row's normalizer `L`), where the 4-statistic form's subtract, multiply and reciprocal took none."""
     shape = _sd(2, 8192, 8, width)
     step = _training_attention(template.spans(8192, 8192, 2, causal=True))
     with generation.assumed("sm90"), report.refusals():
@@ -1046,7 +1048,7 @@ def test_an_h100s_fused_backward_weighs_each_score_by_one_fused_multiply_add(wid
     kernels = [binary.kernel.split("__")[0] for binary, _ in
                assembled.carried_entries(assembled.executable_thunks(compiled))]
     assert sorted(name for name in kernels if name.startswith("attention_d")) == [
-        "attention_dkv_fused", "attention_dkv_fused_past_reach"], kernels
+        "attention_dkv_fused"], kernels
     listings = [sass.sass_listing(elf) or "" for binary, elf in
                 assembled.carried_entries(assembled.executable_thunks(compiled))
                 if binary.kernel.split("__")[0] == "attention_dkv_fused"]

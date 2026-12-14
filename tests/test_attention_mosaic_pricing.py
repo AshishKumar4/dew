@@ -14,6 +14,7 @@ from test_attention_mosaic import WGMMA, _abstract_residuals, _bound_backward, _
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import attention as template, attention_mosaic
+from dew.nn.numerics import Numerics
 
 pytestmark = pytest.mark.kernel
 
@@ -55,7 +56,8 @@ def _call_pinned(config, q, k, v, spans, natural, bounded):
 
 @COMPILES_ON_CPU
 def test_rewalk_grids_shared_memory_and_key_alignment():
-    """Split decode grid sizing, rewalk parent padding/shared memory, and uncopied aligned keys."""
+    """Split decode grid sizing, rewalk parent padding/shared memory, and uncopied aligned keys, under the
+    accurate forms, whose 16-bit walks rewalk (`attention_mosaic.rescues`)."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels
 
@@ -66,7 +68,8 @@ def test_rewalk_grids_shared_memory_and_key_alignment():
     def forward_grids(config, queries: int, keys: int, **call) -> dict[str, int]:
         rows, key = _sd(1, queries, 4, 64, dtype=jnp.float16), _sd(1, keys, 2, 64, dtype=jnp.float16)
         sp = template.spans(queries, keys, 1)
-        with generation.assumed("sm90"), _pinned(config):
+        with (generation.assumed("sm90"), generation.run_precision(Numerics(forms="accurate")),
+              _pinned(config)):
             traced = jax.make_jaxpr(
                 lambda q, k, v: attention_mosaic.forward(q, k, v, sp, bounded=True, **call))(rows, key, key)
         return {"natural" if "natural" in str(eq.params.get("name")) else "main": emission.launch_programs(eq)
@@ -83,7 +86,7 @@ def test_rewalk_grids_shared_memory_and_key_alignment():
     rgrids = forward_grids(cfg_rew, 129, 192, natural=False)
     assert rgrids["natural"] == 2 * rgrids["main"]
     q, k = jnp.zeros((1, 129, 4, 64), jnp.float16), jnp.zeros((1, 192, 2, 64), jnp.float16)
-    with generation.assumed("sm90"):
+    with generation.assumed("sm90"), generation.run_precision(Numerics(forms="accurate")):
         op, ba = _bound_forward(q, k, template.spans(129, 192, 1), natural=False)
         assert op.padded(ba, cfg_rew.relaunch) == op.padded(ba, cfg_rew) == 1 - 129 * 192 / (256 * 256)
         cfg_smem = attention_mosaic.Tiles(64, 128, 4, 2, family="wgmma", relaunch_k=64)
@@ -290,6 +293,34 @@ def test_split_forward_pricing_traces_once():
                                      walk="plain", require_decides=True) is None
         work, *_ = attention_decode.planned(qb, kb, kb, spb, template.Hooks())
         assert work is not None and set(work) == {"scaled", "bounded"}
+
+
+def test_a_fused_backwards_scope_is_its_own_forms_whether_or_not_it_folds():
+    """An H100's fused bf16 backward of a softcapped call (its four statistics streamed) and of a plain one
+    (the folded fast form's two, `folds`) at one fused tile share shape, tiles, lending and reductions: each
+    stages its own scope (`_BACKWARD_SCOPES` keyed by the form), the second priced as it would be first."""
+    from dew.nn.kernels.templates.hooks import Hook
+
+    spans = template.spans(1024, 1024, 1, causal=True)
+    q, k = _sd(1, 1024, 8, 128, dtype=jnp.bfloat16), _sd(1, 1024, 2, 128, dtype=jnp.bfloat16)
+    capped = template.Hooks(score=Hook(template.Capped(30.0)))
+    with generation.assumed("sm90"):
+        target = generation.gpu_target()
+        bound = [_bound_backward(q, k, spans, hooks=hooks) for hooks in (None, capped)]
+        cfg = next(cfg for cfg in bound[0][0].candidates(bound[0][1], target)
+                   if cfg.fused and cfg.queries_first and not cfg.shared_keys)
+
+        def staged(op, ba):
+            return [(entry.dq, entry.tiles, entry.shared, entry.streamed, repr(entry.scope))
+                    for entry in op._scopes_with_bytes(ba, cfg, target)]
+
+        fresh = []
+        for op, ba in bound:
+            attention_mosaic._BACKWARD_SCOPES.clear()
+            fresh.append(staged(op, ba))
+        attention_mosaic._BACKWARD_SCOPES.clear()
+        held = [staged(op, ba) for op, ba in bound]
+    assert fresh[0] != fresh[1] and held == fresh, cfg
 
 
 def test_backward_and_liveness_caches_match_fresh():

@@ -163,9 +163,18 @@ def test_a_residual_read_loop_of_one_pass_is_its_decoder_whatever_its_reads():
         return many.apply(variables, tokens, loop_passes=count, mutable=[REFINEMENT])[1][REFINEMENT]
 
     with jax.enable_x64(new_val=True):
-        initial, middle, end = (counted(moved, tokens, jnp.int32(k)) for k in (1, 3, 5))
+        initial, middle, four, end = (counted(moved, tokens, jnp.int32(k)) for k in (1, 3, 4, 5))
     np.testing.assert_array_equal(initial["first"][0], initial["last"][0])
-    assert end["mid_time"][0] == np.float32(1 / 3) and not {"estimates", "lanes_history"} & end.keys()
+    # The midpoint's time is where the walk stands with it (row 16703): of a spread walk's times 0, 1/3, 2/3
+    # and 1, at four passes the time the pass after it reads it at, never the first's 0; and a three-pass
+    # Heun walk's midpoint, after its first stage, which moves no state, the state's own 0, never the 1
+    # its trial point is read at.
+    assert (four["mid_time"][0], end["mid_time"][0]) == (np.float32(1 / 3), np.float32(2 / 3))
+    assert not {"estimates", "lanes_history"} & end.keys()
+    three = looped.with_passes(3)
+    heun = three.clone(loop=dataclasses.replace(three.loop, sampler="heun", horizon=None))
+    stepped = heun.apply(moved, tokens, mutable=[REFINEMENT])[1][REFINEMENT]
+    assert (stepped["mid_step"][0], stepped["mid_time"][0]) == (1, np.float32(0))
     fixed = many.apply(moved, tokens, mutable=[REFINEMENT])[1][REFINEMENT]
     np.testing.assert_array_equal(fixed["lanes_mid"][0], fixed["lanes_history"][0][1])
     np.testing.assert_array_equal(end["mid"][0], middle["last"][0])

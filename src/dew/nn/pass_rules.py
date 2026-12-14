@@ -489,6 +489,18 @@ class Evaluation:
     step: float = 0.0
 
 
+def state_times(plan: tuple[Evaluation, ...]) -> tuple[float, ...]:
+    """The time a walk under `plan` (`evaluation_plan`) stands at after each of its evaluations, its first
+    pass's first: the time the evaluation after it reads its estimate or state at, the last 1; a Heun step's
+    first stage moves no state, which keeps its own time where the second stage reads a trial point beside
+    it. A shortcut's second half steps from the walk's midpoint at its time (`objectives.refinement`)."""
+    reads = (*(row.tau for row in plan), 1.0)
+    times = [reads[0]]
+    for at, row in enumerate(plan, start=1):
+        times.append(times[-1] if row.moves == "first_stage" else reads[at])
+    return tuple(times)
+
+
 class Steps(NamedTuple):
     """A plan's evaluations (`evaluation_plan`) as NumPy arrays over them, which a scan of the evaluations
     steps through a row at a time (`plan_steps`): each one's time `tau` (float32, as its reads take it), the

@@ -153,7 +153,12 @@ from dew.nn.kernels.templates.attention_mosaic_registers import (
     prologue_columns,
     staged_prologue_for,
 )
-from dew.nn.kernels.templates.attention_mosaic_scores import splits_scores, step_live_tiles, uses_anchor_key
+from dew.nn.kernels.templates.attention_mosaic_scores import (
+    folds,
+    splits_scores,
+    step_live_tiles,
+    uses_anchor_key,
+)
 from dew.nn.kernels.templates.attention_mosaic_trig import holds_prologue, prologue_out_widths
 from dew.nn.kernels.templates.attention_program import forward_options, score_options
 from dew.nn.kernels.templates.base import DERIVATIONS_HELD, Template, derivation_contexts
@@ -195,8 +200,17 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
             self, **dict.fromkeys(self.HOOKS), score_kinds=(), score_dtypes=(), score_reduces=False,
             **({"form": "full"} if self.form == "spans" else {}), **extra)
 
-    def spans(self, start, end, query_ids, key_ids) -> KeySpans:
-        return KeySpans(start, end, query_ids, key_ids, self.keys, self.form, self.per_span, self.excluded)
+    def spans(self, start, end, query_ids, key_ids, bits=None) -> KeySpans:
+        return KeySpans(start, end, query_ids, key_ids, self.keys, self.form, self.per_span, self.excluded,
+                        bits)
+
+    def packed_refusal(self, ba: tokamax.BoundArguments, family: mosaic.Family) -> Refusal | None:
+        """A call of packed keys (`KeySpans.bits`) on a family whose walks read no bits: a TPU core's, whose
+        walks read runs alone."""
+        if ba.arguments.get("bits") is not None and not family.budgets_registers:
+            return Refusal('spans', f"{family.name}'s walks read a call's runs, never its packed keys' bits "
+                           "(`KeyBits`), which the GPU's walks and the plain-JAX mainloop read")
+        return None
 
     UNBUNDLED: ClassVar[str] = "the Mosaic mainloop has no bundle for {name} yet"
 
@@ -337,6 +351,16 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
         return max(1, resources.register_model(family, config.consumers, regs,
                                                shared=staged, target=target, tmem=tmem, joined=joined).most)
 
+def rescues(dtype, accurate: bool | None = None) -> bool:
+    """Whether a forward of `dtype` operands rescues sums or folded logits past fp32's range
+    (`MosaicForward.rescued`): in the accurate form, the call's `accurate` where it states one (an
+    explicit flag `attention_route.run_forms` resolved), else the run's (`generation.numerics`), or of fp32
+    operands."""
+    if accurate is None:
+        accurate = generation.numerics().forms == "accurate"
+    return accurate or jnp.dtype(dtype).itemsize > 2
+
+
 @dataclasses.dataclass(frozen=True)
 class MosaicForward(_Mainloop[Tiles]):
     """Mosaic forward attention template over dense, paged, row-indexed, or quantized operands."""
@@ -364,6 +388,10 @@ class MosaicForward(_Mainloop[Tiles]):
     scaled: bool = False
     bounded: bool = False
     in_key: bool = False
+    rescued: bool = True
+    """Whether a walk whose sums or folded logits could pass fp32's range rewalks them (the scaled op over
+    `algebra.may_scale`'s values, the natural rewalk past a fold's reach): the accurate forms' and fp32's
+    (`rescues`); a fast form's 16-bit call takes none, FlashAttention's way, such values ±2^100 and past."""
 
     def _decides_and_registers(self, ba: tokamax.BoundArguments, config: Tiles,
                                target: targets.GpuTarget | None = None, *, peaks: bool = False,
@@ -376,7 +404,7 @@ class MosaicForward(_Mainloop[Tiles]):
             arguments["query"], arguments["value"], arguments["score_params"],
             arguments.get("residuals"), config, arguments.get("table"),
             arguments.get("sources"), arguments.get("scales"),
-            arguments.get("initial"), arguments.get("drop"), arguments.get("start"),
+            arguments.get("initial"), arguments.get("drop"), arguments.get("start"), arguments.get("bits"),
             peaks=peaks, columns=columns, decides=decides, priced=priced, masked=masked, target=target)
 
     def deciding(self, ba: tokamax.BoundArguments, config: Tiles,
@@ -391,7 +419,8 @@ class MosaicForward(_Mainloop[Tiles]):
         return staged, regs
 
     def _decided_model(self, query, value, score_params, residuals: Kept | None, config: Tiles,
-                       table=None, sources=None, scales=None, initial=None, drop=None, start=None, *,
+                       table=None, sources=None, scales=None, initial=None, drop=None, start=None,
+                       bits=None, *,
                        peaks: bool = False, columns: int | None = None, decides: bool | None = None,
                        priced: bool = True, masked: bool = False,
                        target: targets.GpuTarget | None = None,
@@ -402,7 +431,7 @@ class MosaicForward(_Mainloop[Tiles]):
         resolved = self.launch_target() if target is None else target
         family = bundle_of(config, query.dtype, target=resolved)
         base = self.registered(query, value, score_params, residuals, table, sources, scales, initial, drop,
-                               start)
+                               start, bits)
         if decides is None and config.mode is not None:
             decides = config.mode[0]
         if decides is not None:
@@ -433,7 +462,7 @@ class MosaicForward(_Mainloop[Tiles]):
                      query=Hook(self.query_mod, tuple(map(Side, query_params, self.query_kinds))))
 
     def _dispatched(self, query, key, value, start, end, query_ids, key_ids, score_params, output_params,
-                    initial, drop=None, table=None, sources=None, scales=None, query_params=(), *,
+                    initial, drop=None, table=None, sources=None, scales=None, query_params=(), bits=None, *,
                     residuals: Kept, interpret: bool, config: Tiles, pricing: bool = False):
         """Prepare a single walk shared by certification, pricing and execution.
 
@@ -441,25 +470,25 @@ class MosaicForward(_Mainloop[Tiles]):
         A scaled rewalk can take over the raw buffers before the call finishes them.
         """
         hooks = self._hooks(score_params, output_params, initial, drop, query_params)
-        spans = self.spans(start, end, query_ids, key_ids)
+        spans = self.spans(start, end, query_ids, key_ids, bits)
         target = self.launch_target()
         decides, registered, _ = self._decided_model(query, value, score_params, residuals, config, table,
-                                                     sources, scales, initial, drop, start, priced=False,
-                                                     target=target)
+                                                     sources, scales, initial, drop, start, bits,
+                                                     priced=False, target=target)
         family = bundle_of(config, query.dtype, target=target)
         products = None
         if family.places_on_role and residuals is not Kept.SPLIT and self.parts == 1:
             ba = self.bind(query, key, value, start, end, query_ids, key_ids, score_params, output_params,
-                           initial, drop, table, sources, scales, query_params, residuals=residuals,
+                           initial, drop, table, sources, scales, query_params, bits, residuals=residuals,
                            interpret=interpret)
             full_v = _width(value.shape[-1], family, query.dtype)
             widths = [width for _, width in column_slices(full_v, config.columns)]
             by_width = {w: self._products(ba, dataclasses.replace(config, columns=w), target)
                         for w in dict.fromkeys(widths)}
             products = tuple(by_width[w] for w in widths)
-        form = {"scale": self.scale, "natural": self.natural, "tiles": config, "interpret": interpret,
-                "counts": True if pricing else not self.scaled, "registered": registered,
-                "tmem_columns": target.tmem_columns}
+        form = {"scale": self.scale, "natural": self.natural, "rescued": self.rescued, "tiles": config,
+                "interpret": interpret, "counts": True if pricing else not self.scaled,
+                "registered": registered, "tmem_columns": target.tmem_columns}
         scaled = (self.scaled or (self.cached(table, sources, scales) and not self.bounded)) and not decides
         if not pricing and (reason := refused(query.dtype, query.shape[3], value.shape[3], hooks,
                                              backward=False, family=family)):
@@ -493,7 +522,7 @@ class MosaicForward(_Mainloop[Tiles]):
         """Common walk alone when the call also guards a nested `scaled_op`, so certifying the common launch
         never compiles or blames it for the nested scaled launch."""
         if (self.scales_in_kernel(ba) or self.bounded or self.rounds is not None
-                or not isinstance(config, Tiles)
+                or not isinstance(config, Tiles) or not self.rescued
                 or not algebra.headroom(ba.arguments["value"].dtype)
                 or self.deciding(ba, config, target=self.launch_target())):
             return None
@@ -508,26 +537,28 @@ class MosaicForward(_Mainloop[Tiles]):
         return walk_only
 
     def _fwd(self, query, key, value, start, end, query_ids, key_ids, score_params, output_params, initial,
-             drop=None, table=None, sources=None, scales=None, query_params=(), *, residuals: Kept,
+             drop=None, table=None, sources=None, scales=None, query_params=(), bits=None, *, residuals: Kept,
              interpret: bool, config: Tiles, return_residuals: bool = False,
              into_raw: tuple[jax.Array, ...] | None = None, active: jax.Array | None = None):
         hooks, decides, family, scaled, dispatched = self._dispatched(
             query, key, value, start, end, query_ids, key_ids, score_params, output_params, initial, drop,
-            table, sources, scales, query_params, residuals=residuals, interpret=interpret, config=config)
+            table, sources, scales, query_params, bits, residuals=residuals, interpret=interpret,
+            config=config)
 
-        if scaled or decides or self.bounded or hooks.rounds is not None or not algebra.headroom(value.dtype):
+        if (scaled or decides or self.bounded or hooks.rounds is not None or not algebra.headroom(value.dtype)
+                or not self.rescued):
             return dispatched(into=into_raw, active=active), None
         may = algebra.may_scale(product.joined(value, self.parts), keys_axis=1,
                                 initial=None if initial is None else initial.acc,
                                 amplified=1.0 if drop is None else drop.reach)
         arguments = (query, key, value, start, end, query_ids, key_ids, score_params, output_params, initial,
-                     drop, table, sources, scales, query_params)
+                     drop, table, sources, scales, query_params, bits)
         eligible = self._scaled_in_place(residuals, table)
         eager_scaled = not eligible and self.query_mod is not None
         scaled_op = (dataclasses.replace(self, scaled=True, query_mod=None, query_kinds=(),
                                          query_dtypes=(), query_widths=(), query_trig=())
                      if eager_scaled else dataclasses.replace(self, scaled=True))
-        scaled_args = (*arguments[:-1], ()) if eager_scaled else arguments
+        scaled_args = (*arguments[:-2], (), bits) if eager_scaled else arguments
         scaled_ba = scaled_op.bind(*scaled_args, residuals=residuals, interpret=interpret)
         return scaled_forward(
             scaled_op, scaled_ba, scaled_args, residuals=residuals, interpret=interpret, may=may,
@@ -643,7 +674,7 @@ class MosaicForward(_Mainloop[Tiles]):
         args = ba.arguments
         hooks = self._hooks(args["score_params"], args["output_params"], args["initial"], args["drop"],
                             args.get("query_params", ()))
-        spans = self.spans(args["start"], args["end"], args["query_ids"], args["key_ids"])
+        spans = self.spans(args["start"], args["end"], args["query_ids"], args["key_ids"], args.get("bits"))
         return scales_into(self, config, args["query"], args["key"], args["value"], spans, hooks,
                            args.get("scales"), into_raw, rows=args.get("residuals") is Kept.OUTPUT,
                            target=target)
@@ -1140,7 +1171,7 @@ class MosaicForward(_Mainloop[Tiles]):
         subtracted = self.subtracted and residuals is not Kept.SPLIT
         return folded_form(self.form, self.keys, ids=False, dtype=query.dtype, width=query.shape[-1],
                            scale=self.scale, natural=self.natural, score_mod=self.score_mod,
-                           subtracted=subtracted)
+                           subtracted=subtracted, rescued=self.rescued)
 
     def staged_bytes(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                      decides: bool | None = None) -> int:
@@ -1296,8 +1327,9 @@ class MosaicForward(_Mainloop[Tiles]):
                                            decides=decides, masked=masked)[2]
 
     def registered(self, query, value, score_params, residuals, table=None, sources=None,
-                   scales=None, initial=None, drop=None, start=None) -> ForwardRegisters:
-        """Build `ForwardRegisters` facts for this forward call."""
+                   scales=None, initial=None, drop=None, start=None, bits=None) -> ForwardRegisters:
+        """Build `ForwardRegisters` facts for this forward call: a call of packed keys (`bits`) reads a
+        tile's words of them a step, as a call of runs past its walk's registers does."""
         params = tuple(zip(self.score_kinds, (kept_dtype(param.dtype) for param in score_params),
                            strict=True))
         computed = query.dtype if scales is not None else value.dtype
@@ -1308,7 +1340,7 @@ class MosaicForward(_Mainloop[Tiles]):
                                 positions=math.ceil(query.shape[1] / self.per_span)
                                 if self.form == "spans" and self.per_span > 1 else 0, per_span=self.per_span,
                                 runs=(start.shape[-1] if start.ndim == 3 else 1)
-                                if self.form == "spans" and start is not None else 0,
+                                if self.form == "spans" and start is not None else 0, bits=bits is not None,
                                 merged=initial is not None and residuals is not Kept.SPLIT,
                                 started=initial is not None and residuals is Kept.SPLIT,
                                 dropped=drop is not None,
@@ -1324,6 +1356,8 @@ class MosaicForward(_Mainloop[Tiles]):
         query, value = ba.arguments["query"], ba.arguments["value"]
         hooks = self._hooks(ba.arguments["score_params"], ba.arguments["output_params"],
                             ba.arguments["initial"], ba.arguments["drop"])
+        if (packed := self.packed_refusal(ba, family)) is not None:
+            return packed
         if self.rounds is not None and (self.parts > 1 or ba.arguments["residuals"] is not Kept.SPLIT
                                         or ba.arguments["table"] is not None):
             # A quantized model's weights round at the row's maximum, which the anchored walk alone knows.
@@ -1406,7 +1440,7 @@ def forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
             masked: bool = False, splits: int = 1, table: jax.Array | None = None,
             sources: jax.Array | None = None, subtracted: bool = False,
             scales: tuple[jax.Array, jax.Array] | None = None, scaled: bool = False,
-            bounded: bool = False, in_key: bool = False) -> jax.Array:
+            bounded: bool = False, in_key: bool = False, accurate: bool | None = None) -> jax.Array:
     ...
 
 
@@ -1417,7 +1451,8 @@ def forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
             out_dtype=None, masked: bool = False, splits: int = 1, table: jax.Array | None = None,
             sources: jax.Array | None = None, subtracted: bool = False,
             scales: tuple[jax.Array, jax.Array] | None = None, scaled: bool = False, bounded: bool = False,
-            in_key: bool = False) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, Split] | SplitOutput:
+            in_key: bool = False, accurate: bool | None = None
+            ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, Split] | SplitOutput:
     ...
 
 
@@ -1427,13 +1462,14 @@ def forward(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
             interpret: bool = False, out_dtype=None, masked: bool = False, splits: int = 1,
             table: jax.Array | None = None, sources: jax.Array | None = None, subtracted: bool = False,
             scales: tuple[jax.Array, jax.Array] | None = None, scaled: bool = False, bounded: bool = False,
-            in_key: bool = False):
+            in_key: bool = False, accurate: bool | None = None):
     """Run Mosaic forward attention over `spans` and `hooks` (dense, paged `table`, indexed `sources`,
-    quantized `scales`, split-KV `splits`, or `in_key` values), returning outputs and optional residuals."""
+    quantized `scales`, split-KV `splits`, or `in_key` values), returning outputs and optional residuals;
+    `accurate` the call's form where it states one (`rescues`)."""
     op, ba = bind_forward(query, key, value, spans, hooks, scale=scale, natural=natural, residuals=residuals,
                           in_key=in_key, interpret=interpret, table=table, scales=scales, out_dtype=out_dtype,
                           masked=masked, splits=splits, sources=sources, subtracted=subtracted, scaled=scaled,
-                          bounded=bounded)
+                          bounded=bounded, accurate=accurate)
     return op.run_bound(ba)
 
 
@@ -1473,12 +1509,15 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
                   splits: int = 1, table: jax.Array | None = None, sources: jax.Array | None = None,
                   subtracted: bool = False, scales: tuple[jax.Array, jax.Array] | None = None,
                   scaled: bool = False, bounded: bool = False, residuals: Kept = Kept.NONE,
-                  in_key: bool = False) -> tuple[MosaicForward, tuple]:
-    """Construct `(MosaicForward, args)`, lowering unsupported query prologues eagerly in XLA."""
+                  in_key: bool = False, accurate: bool | None = None) -> tuple[MosaicForward, tuple]:
+    """Construct `(MosaicForward, args)`, lowering unsupported query prologues eagerly in XLA; `accurate`, the
+    call's resolved form where it states one, decides its rescue (`rescues`)."""
     hooks = Hooks() if hooks is None else hooks
     walked_initial(hooks.initial)
     fp32 = all(jnp.dtype(x.dtype) == jnp.dtype(jnp.float32) for x in (query, key, value))
     parts = product.bf16_part_count(accurate=True) if fp32 else 1
+    # Its operands' own dtype decides its rescue, an fp32 call's before its parts stack as bf16.
+    rescued = rescues(query.dtype, accurate)
     if hooks.query.fn is not None and (parts > 1 or head_width(query.shape[3]) != query.shape[3]):
         # A query prologue its consumers cannot take where they load the query: an fp32 call's query enters as
         # program before the launch takes it.
@@ -1498,14 +1537,14 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
                                          head_width(value.shape[3])),
                        score_reduces=hook_reduces(hooks), masked=masked, splits=splits,
                        subtracted=subtracted, per_span=spans.per_span, parts=parts, rounds=hooks.rounds,
-                       scaled=scaled, bounded=bounded, in_key=in_key,
+                       scaled=scaled, bounded=bounded, in_key=in_key, rescued=rescued,
                        query_mod=hooks.query.fn, query_kinds=query_kinds, query_dtypes=query_dtypes,
                        query_widths=query_widths, query_width=query.shape[3],
                        query_dtype=jnp.dtype(query.dtype).name)
     args = (query, key, value, spans.start, spans.end, spans.query_ids, spans.key_ids,
             tuple(param.value for param in hooks.score.sides),
             tuple(param.value for param in hooks.output.sides), hooks.initial, hooks.drop,
-            table, sources, scales, tuple(param.value for param in hooks.query.sides))
+            table, sources, scales, tuple(param.value for param in hooks.query.sides), spans.bits)
     if op.query_mod is not None:
         proved = holds_prologue(op, args, residuals, max_position=query.shape[1] + 1023,
                                 sides=hooks.query.sides, target=generation.gpu_target(),
@@ -1517,7 +1556,7 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
                                  taken, scale=scale, natural=natural, out_dtype=out_dtype, masked=masked,
                                  splits=splits, table=table, sources=sources, subtracted=subtracted,
                                  scales=scales, scaled=scaled, bounded=bounded, residuals=residuals,
-                                 in_key=in_key)
+                                 in_key=in_key, accurate=accurate)
         if proved:
             op = dataclasses.replace(op, query_trig=proved)
     return op, args
@@ -1589,18 +1628,18 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return config
 
     def _fwd(self, query, key, value, dout, start, end, query_ids, key_ids, score_params, initial, residuals,
-             drop=None, offset=None, *, interpret: bool, config: BackwardTiles,
+             drop=None, offset=None, bits=None, *, interpret: bool, config: BackwardTiles,
              return_residuals: bool = False):
         finish = query_gradient if self.query_only else functools.partial(gradients, rounded=self.rounded)
         cotangents = self._gradient_call(finish, query, key, value, dout, start, end, query_ids, key_ids,
-                                         score_params, initial, residuals, drop, offset,
+                                         score_params, initial, residuals, drop, offset, bits,
                                          interpret=interpret, config=config)
         return cotangents, None
 
     def _gradient_call[Result](self, finish: Callable[..., Result], query, key, value, dout, start, end,
                                query_ids, key_ids, score_params, initial, residuals, drop=None, offset=None,
-                               *, interpret, config, certify=False) -> Result:
-        spans = self.spans(start, end, query_ids, key_ids)
+                               bits=None, *, interpret, config, certify=False) -> Result:
+        spans = self.spans(start, end, query_ids, key_ids, bits)
         hooks = Hooks(score=self._score_hook(score_params), initial=initial, drop=drop)
         spec = self._spec(start.shape[1], key.shape[1], ids=query_ids is not None,
                           initial=initial is not None, config=config)
@@ -2079,9 +2118,11 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         dropped = ba.arguments["drop"] is not None
         grouped = query.shape[2] != key.shape[2]
         gpu = family.budgets_registers and dkv_family.budgets_registers
-        # The fused launch's lending as its walk takes it (`_fused_launch`); its folded form's launch, where
-        # it takes one, beside the 4-statistic form's, which streams more and whose scope bounds both.
+        # The fused launch's lending and form as its walk takes them (`_fused_launch`): the folded form's
+        # where it folds (`folds`), which streams two statistics of the four.
+        hooked = bool(self.score_kinds) or self.score_mod is not None
         lends = splits_scores(family, accurate=self.accurate, dropped=dropped, hooked=bool(self.score_kinds))
+        folded = folds(family, dtype, accurate=self.accurate, dropped=dropped, hooked=hooked)
 
         spec = None if gpu else self._spec(
             query.shape[1], key.shape[1], ids=ba.arguments.get("query_ids") is not None,
@@ -2106,7 +2147,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                         family, config, width, dtype, q_stages, head=query.shape[-1], reduced=reduced,
                         grouped=grouped, rounded=self.rounded,
                         anchored=uses_anchor_key(family, dropped), target=target,
-                        keys=bounding_keys(self.form, self.keys), lends=lends)
+                        keys=bounding_keys(self.form, self.keys), lends=lends, folded=folded)
                     streamed, allocs = plan.streamed, plan.allocations
                 reduces = fused_reduces(family, config, reduced)
                 launches = [(False, family, config, allocs, ())]
@@ -2168,7 +2209,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         if queries_first:
             mode_key = (("coop", q_stages) if config.shared_keys else (
                 "fused", q_stages, grouped, self.rounded, dropped, bounding_keys(self.form, self.keys),
-                lends))
+                lends, folded))
         else:
             mode_key = ("split", 0 if self.query_only else dkv_stages, 0 if config.fused else dq_stages,
                         () if self.query_only else self.score_kinds,
@@ -2222,6 +2263,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         query, value = ba.arguments["query"], ba.arguments["value"]
         hooks = Hooks(score=self._score_hook(ba.arguments["score_params"]),
                       initial=ba.arguments["initial"], drop=ba.arguments["drop"])
+        if (packed := self.packed_refusal(ba, family)) is not None:
+            return packed
         if split_queries(family) and not fuses(self.accurate, bool(self.score_kinds)):
             # A device whose backward bundle's consumers feed their own rings (a B200's, consumer
             # Blackwell's) runs the one launch alone, which this form does not take (`fuses`).
@@ -2294,7 +2337,7 @@ def _backward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Ke
         score_slopes=varying_slopes(hooks))
     return op, (query, key, value, dout, spans.start, spans.end, spans.query_ids, spans.key_ids,
                 tuple(param.value for param in hooks.score.sides), hooks.initial, residuals, hooks.drop,
-                offset)
+                offset, spans.bits)
 
 
 def certified(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None,
@@ -2315,7 +2358,8 @@ def certified(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
                          f"the call derives {family.name}, whose sums its issuer keeps in tensor memory")
     arguments = ba.arguments
     registered = op.registered(arguments["query"], arguments["value"], arguments["score_params"], Kept.NONE,
-                               drop=arguments.get("drop"), start=arguments.get("start"))
+                               drop=arguments.get("drop"), start=arguments.get("start"),
+                               bits=arguments.get("bits"))
     if hooks.query.fn is not None and op.query_mod is None:
         # A query prologue the launch does not take where it loads the query (`_forward_call`), taken here.
         query = prologued(query, hooks.query.fn, hooks.query.sides)

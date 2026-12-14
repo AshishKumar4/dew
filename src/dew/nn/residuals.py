@@ -90,6 +90,13 @@ remat policy names it: a step saves it only where its plan keeps gathered weight
 forward's copy read by the backward's recompute and products at the cost of holding every layer's across the
 step; otherwise the recompute gathers it again."""
 
+SELECTION = 'selection'
+"""A sparse attention's selection as its kernel reads it (QSA's keys' bits, `dew.nn.qsa.qsa_bits`), named on
+it: integers no derivative reads, a bit a query and key at most, whose replay in a backward runs the whole
+indexer again (its projection, scores and top-k). No `Residual`, so no rung picks it: every remat saves it
+(`with_gathered`)."""
+
+
 @contextlib.contextmanager
 def keeping_gathered(kept: bool = True):
     """Trace the step inside with each layer's gathered weights kept for its backward or not
@@ -107,9 +114,9 @@ def keeps_gathered() -> bool:
 
 
 def with_gathered(names) -> tuple[str, ...]:
-    """`names` a remat saves, with the gathered weights' where the step traced keeps them
-    (`keeps_gathered`)."""
-    return (*names, GATHERED_WEIGHTS) if keeps_gathered() else tuple(names)
+    """`names` a remat saves, with every layer's selection (`SELECTION`) and the gathered weights' where the
+    step traced keeps them (`keeps_gathered`)."""
+    return (*names, SELECTION, GATHERED_WEIGHTS) if keeps_gathered() else (*names, SELECTION)
 
 
 ATTENTION_CONTEXT_RESIDUALS = (*ATTENTION_RESIDUALS, Residual.CONTEXT)

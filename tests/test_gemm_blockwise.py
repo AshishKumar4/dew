@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from blockwise_matrix import CUBLASLT_PRECISION, cublaslt_shares
+from generation_support import INTERPRETS
 from low_precision_support import routed
 from reference_error import assert_as_exact, with_gradients
 
@@ -408,3 +409,46 @@ def test_a_dense_step_scaled_kernel_gradient_reads_no_group_sizes():
                for kernels, derived in unnamed[:2]]
     placed = [({("mosaic", None)}, True), ({("xla", "placement")}, False)]
     assert weighed == [True, True] and unnamed[2:] == placed, unnamed
+
+
+@INTERPRETS
+def test_a_blockwise_recipe_on_blackwell_runs_its_block_scaled_products_as_its_own():
+    """The blockwise FP8 recipe's projection of grouped rows (`projections.blockwise_fp8_projection`: its
+    forward, input and kernel gradients) interpreted as a B200's: each product Blackwell's block-scaled one
+    (`MosaicMxGmm`, `MosaicMxTgmm`; `projections.as_mx`: each 1 x 128 or 128 x 128 power-of-two scale its
+    four 32-deep E8M0 blocks'), routed and pinned as the recipe's own (`gemm.BLOCKWISE_MX`), bitwise its XLA
+    route's (the recipe pinned there: each block's scaled partial summed). Values signed powers of two over a
+    few binades, so each block takes its own scale and every sum is exact; one group empty. Named on an H100,
+    the recipe's chain its step-scaled walk's still."""
+    from dew.nn.kernels import tuning
+
+    rng = np.random.default_rng(16706)
+    blocks = jnp.asarray([1, 0, 2], jnp.int32)
+
+    def values(shape):
+        return jnp.asarray(rng.integers(-1, 2, shape) * np.exp2(rng.integers(-3, 4, shape)), jnp.float32)
+
+    x, w, cotangent = values((384, 256)), values((3, 256, 256)), values((384, 256))
+
+    def step(kernel):
+        def loss(x, w):
+            out = projections.blockwise_fp8_projection(x, w, blocks, out_dtype=jnp.float32,
+                                                       interpret_on_cpu=True)
+            return jnp.sum(out * cotangent), out
+
+        with (generation.assumed("sm100"), generation.chosen(blockwise_fp8=kernel), tuning.seen() as seen,
+              generation.routes() as routes):
+            (_, out), grads = jax.jit(jax.value_and_grad(loss, argnums=(0, 1), has_aux=True))(x, w)
+        taken = {(route.choice, route.kernel) for route in routes if route.choice in (
+            generation.Choice.BLOCKWISE_FP8, generation.Choice.MXFP8)}
+        return [np.asarray(each) for each in (out, *grads)], {type(each.op).__name__ for each in seen}, taken
+
+    (native, launched, native_routes), (blockwise, pinned, xla_routes) = step("mosaic"), step("xla")
+    assert {"MosaicMxGmm", "MosaicMxTgmm"} <= launched and not pinned & {"MosaicMxGmm", "MosaicMxTgmm"}
+    assert native_routes == {(generation.Choice.BLOCKWISE_FP8, "mosaic")}, native_routes
+    assert xla_routes == {(generation.Choice.BLOCKWISE_FP8, "xla")}, xla_routes
+    # Named on an H100, whose warpgroup MMA takes no block scales: the recipe's step-scaled walk, its chain's
+    # too, the Blackwell form's unplanned tile handing the call on (`gemm.BLOCKWISE_MX`).
+    a_blockwise_chain_is_its_two_projections_apart(384, interpret=True)
+    for got, want in zip(native, blockwise, strict=True):
+        np.testing.assert_array_equal(got, want)

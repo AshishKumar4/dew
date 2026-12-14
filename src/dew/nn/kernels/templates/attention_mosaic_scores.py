@@ -55,7 +55,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     tile_values,
 )
 from dew.nn.kernels.templates.attention_mosaic_registers import BackwardRegisters
-from dew.nn.kernels.templates.cost import Stated
 from dew.nn.precision import scalar_power2
 
 KEY_ROWS = MappingProxyType({Kind.KEY: lambda entries: entries.sum(axis=-1)})
@@ -140,17 +139,15 @@ class _Backward:
 
     def kernel(self, entry, query, *, out_type: tuple, grid: tuple, grid_names: tuple, name: str,
                tile_walk: TileWalk, widths: int, asymmetric: bool = False, group: int = 1,
-               reduced: int | None = None, reduces: bool = True, tmem: int = 0,
-               common: bool = True) -> Callable:
-        """Charge each launch for the products it owns and the tiles its programs walk, where `common`: a
-        rare launch beside its common one, which walks the call in its place, states no step of it."""
+               reduced: int | None = None, reduces: bool = True, tmem: int = 0) -> Callable:
+        """Charge each launch for the products it owns and the tiles its programs walk."""
         family = self.program.family
         batch, queries, heads, _ = query.shape
         # A walked placement's first compute warpgroup alone copies its resident tile and stores its sums
         # (`placed.Tcgen05Walked`): its warpgroups no class.
         alike = alike_places(family, self.consumers, asymmetric=asymmetric or family.places_on_role)
-        cost = (stated(self.spec, batch, heads, tile_walk=tile_walk, alike=alike,
-                       on_role=family.places_on_role) if common else Stated(0.0))
+        cost = stated(self.spec, batch, heads, tile_walk=tile_walk, alike=alike,
+                      on_role=family.places_on_role)
         # Grouped dK/dV walks query heads serially. Their total step count stays the same.
         if group > 1 and cost is not None and cost.longest is not None:
             cost = dataclasses.replace(cost, longest=cost.longest * group)
@@ -161,8 +158,7 @@ class _Backward:
             cluster=family.cluster if family.pairs_product else 1,
             interpret=self.interpret, approx_math=self.approx_math, tmem=tmem, reduces=reduces,
             reducing_warpgroups=reduced, registers=resources.Counted(self.registers(dq=not tile_walk.keyed)),
-            cost=cost, model_flops=(modelled(self.spec, batch, heads, self.spec.queries or queries, widths)
-                                    if common else 0))
+            cost=cost, model_flops=modelled(self.spec, batch, heads, self.spec.queries or queries, widths))
 
     def places_read(self, *, masked: bool | None = None) -> tuple[bool, bool]:
         return algebra.places_read(self.spec, masked=masked is not False, hooked=self.hooked,

@@ -47,6 +47,7 @@ from .attention_kernels import (
     unlowered,
 )
 from .attention_masks import (
+    KeyBits,
     combined_attention_mask,
     key_spans,
     repeat_kv_heads,
@@ -57,6 +58,7 @@ from .attention_masks import (
 )
 from .attention_parallel import (
     check_rows,
+    exchanges_heads,
     four_dimensional,
     launched,
     on_attention_shards,
@@ -1136,8 +1138,8 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
     `block_groups` and `image_groups` `[B, K]` number the keys' blocks, -1
     outside any: under causality a block's query also sees its block whole,
     an image's its later keys within the window (`template.spans`).
-    `key_valid` `[B, K]` marks the real keys, `key_runs` `[B, Q, R, 2]` each
-    query's key intervals, whose union it may see, `places` `[B, S]` the places a
+    `key_valid` `[B, K]` marks the real keys, `key_runs` `[B, Q, R, 2]` each query's key intervals, whose
+    union it may see (or that union packed 32 keys a word, `KeyBits`), `places` `[B, S]` the places a
     window counts (`counted_places`), and `query_slots` `[B, S]` a cached call's queries'
     own keys (the slots its cache stores them at, -1 for padding), whose blocks they read
     whole. The template reads these as its spans (`key_spans`); every other path takes
@@ -1160,6 +1162,7 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
     query, key, prologues, in_key = _prologues_kept(
         query, key, (query_prologue, key_prologue), keep=shards == 1, in_key=in_key)
     mask_fill = _fill_of(mask_fill, shards)
+    mask, key_runs = _filled_bits(mask, key_runs, mask_fill, query.shape[-3], key.shape[-3])
     words = _dropping(dropout_rate, deterministic, dropout_rng)
     segment_ids = _documents_of(segment_ids, key_segment_ids)
     if not causal and key_runs is None:
@@ -1233,6 +1236,16 @@ def _value_of(key: jax.Array, value) -> tuple[jax.Array, bool]:
         raise ValueError(f"a value of the keys' leading {value.width} columns is within the keys' "
                          f"{key.shape[-1]}")
     return key[..., :value.width], True
+
+
+def _filled_bits(mask, key_runs, fill: float | None, queries: int, keys: int):
+    """A filled call's (`mask_fill`) mask and runs: a fill weighs each run's hidden keys (`template.Filled`),
+    which packed keys' bits (`KeyBits`) state none of, so such a call's bits join its mask as the keys they
+    mean."""
+    if fill is None or not isinstance(key_runs, KeyBits):
+        return mask, key_runs
+    packed = visibility_mask(queries, keys, causal=False, sliding_window=None, key_runs=key_runs)
+    return (packed if mask is None else jnp.logical_and(mask, packed)), None
 
 
 def _fill_of(mask_fill, shards: int) -> float | None:
@@ -1768,7 +1781,8 @@ def _attention_kernel(query, key, value, *, bias, sinks, implementation, dtype, 
 
         q_len, kv_len = query.shape[-3], key.shape[-3]
         span_inputs = (lengths, starts, block_groups, image_groups, key_valid, key_runs, places, query_slots)
-        if (implementation == 'tpu' and bias is None and not aligned
+        # Splash's descriptor reads concrete runs; packed keys' bits it reads none, as their mask.
+        if (implementation == 'tpu' and bias is None and not aligned and not isinstance(key_runs, KeyBits)
                 and not (q_len % SPLASH_LANES or kv_len % SPLASH_LANES)
                 and (segment_ids is None or (block_groups is None and image_groups is None))
                 and not any(isinstance(x, Tracer) for x in span_inputs)):
@@ -1995,7 +2009,11 @@ def _sequence_sharded(query, key, shards: int, *, causal, sliding_window, mask, 
     ids = {name: x for name, x in {"segment_ids": segment_ids, "key_value_seq_starts": starts,
                                    **spanned}.items() if x is not None}
     check_rows(query.shape[0], {**ids, "key_value_seq_lengths": lengths})
-    if ids and visibility_refused(query, key, shards, ids) is None:
+    # Packed keys' bits (`KeyBits`) travel whole beside the all-to-all's whole sequences alone: the gather
+    # stripes its ids by their queries' axis, which bits lay last, so there they are the mask they mean.
+    striped = isinstance(spanned.get("key_runs"), KeyBits) and not exchanges_heads(query, key, shards,
+                                                                                    masked=True)
+    if ids and not striped and visibility_refused(query, key, shards, ids) is None:
         return causal, sliding_window, mask, lengths, False, ids
     if any(x is not None for x in spanned.values()):
         mask = visibility_mask(queries, keys, causal, sliding_window, mask, segment_ids, lengths, starts,

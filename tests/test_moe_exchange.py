@@ -276,11 +276,11 @@ def test_an_exchanges_step_lowered_for_gpus_moves_its_rows_over_their_own_runs()
     one sort orders the slots by expert under an unsigned key (`moe.expert_order`); and every reordering of
     the rows reverses by its inverse's gather (`moe._permute`): its one scatter of float rows sums each
     token's routes into its row in fp32, none a permutation's atomic adds (rows 16616, 16639)."""
-    from jax.extend.mlir import ir
     from jax.sharding import PartitionSpec as P
     from kernel_compile import Expected, lowered_for
+    from moe_support import exchange_read
 
-    from dew.nn.kernels.lowered import read_operations
+    from dew.nn.kernels.lowered import read_operations, typed
 
     mapped = jax.shard_map(_exchange_shard_of(_exchange_project()), in_specs=P("expert"),
                            out_specs=P("expert"))
@@ -294,35 +294,25 @@ def test_an_exchanges_step_lowered_for_gpus_moves_its_rows_over_their_own_runs()
     placed = Expected((("expert", 4),), (P("expert"),) * 4, frozenset())
 
     def read(operation):
-        # Each exchange's offsets, one an update; an all-to-all; a sort's key; a scatter or a gather of
-        # float rows; a bf16 array widened.
-        if operation.name == "stablehlo.custom_call":
-            target = ir.StringAttr(operation.attributes["call_target_name"]).value
-            return ("exchange", ir.RankedTensorType(operation.operands[2].type).shape[0]
-                    ) if target == "ragged_all_to_all" else None
-        if operation.name == "stablehlo.all_to_all":
-            return "all-to-all", None
-        if operation.name == "stablehlo.sort":
-            return "sort", str(ir.RankedTensorType(operation.operands[0].type).element_type)
-        typed = [ir.RankedTensorType(value.type) for value in (*operation.operands, *operation.results)]
-        if operation.name in ("stablehlo.scatter", "stablehlo.gather"):
-            float_rows = isinstance(typed[-1].element_type, ir.FloatType) and typed[-1].rank == 2
-            kind = "float scatter" if operation.name == "stablehlo.scatter" else "rows gathered"
-            return (kind, tuple(typed[-1].shape)) if float_rows else None
-        widened = [str(each.element_type) for each in typed] == ["bf16", "f32"]
-        if operation.name == "stablehlo.convert" and widened:
-            return "widened", tuple(typed[0].shape)
+        # The exchange's operations (`exchange_read`), and a bf16 array widened to fp32.
+        if (found := exchange_read(operation)) is not None:
+            return found
+        arrays = typed([*operation.operands, *operation.results])
+        if operation.name == "stablehlo.convert" and [kind for _, kind in arrays] == ["bf16", "f32"]:
+            return "widened", arrays[0][0]
         return None
 
     forward = read_operations(lowered_for(mapped, shapes, "sm90", placed), read)
     assert ("widened", (16, 16)) not in forward, forward
-    regathered = [shape for kind, shape in forward if kind == "rows gathered"]
-    assert regathered == [(32, 16)] * 2, forward
+    regathered = [rows for kind, *rows in forward if kind == "rows gathered"]
+    assert regathered == [[(32, 16)]] * 2, forward
     found = read_operations(lowered_for(jax.grad(loss, argnums=(0, 2, 3)), shapes, "sm90", placed), read)
-    updates = [count for kind, count in found if kind == "exchange"]
+    updates = [count for kind, count, *_ in found if kind == "exchange"]
     assert updates and all(count > 4 for count in updates), found
-    assert [each for each in found if each[0] in ("sort", "all-to-all", "float scatter")] == [
-        ("sort", "ui16"), ("float scatter", (16, 16))], found
+    # One sort, of an unsigned key; one scatter of float rows, onto each token's row; no all-to-all.
+    assert [key for kind, *key in found if kind == "sort"] == [["ui16"]], found
+    assert [entry[1] for entry in found if entry[0] == "float scatter"] == [(16, 16)], found
+    assert not [entry for entry in found if entry[0] == "all-to-all"], found
 
 
 def test_a_routers_int16_experts_sort_as_one_radix_sort_on_a_gpu():
