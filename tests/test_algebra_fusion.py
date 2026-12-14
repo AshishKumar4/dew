@@ -209,31 +209,28 @@ def test_a_plain_programs_product_runs_the_template_its_call_names(layer, forms)
 
 
 @lowers("sm90")
-def test_a_region_written_inside_a_certifying_block_is_the_one_written_outside_it(monkeypatch):
+def test_a_region_written_certifying_on_one_gpu_is_the_one_written_on_another_of_its_kind():
     """A product region the pass writes with its consumers (`chained`'s, the template named on an assumed
-    H100) is traced once: its trace inside a block certifying launches on a compile-only GPU
-    (`report.certifying`) is the one held outside it, as the certifying device is a fact its trace reads
-    (`_cache.read_as_fact`), asked again wherever the held trace is taken, not a key of it; keyed on it, a
-    step's ladder of plans traced its 41 written regions 119 times."""
+    H100) is traced once across blocks certifying launches on two compile-only H100s (`report.certifying`):
+    the trace the second block takes is the one the first held, as the device a block names is a context
+    its trace reads only as a fact, the device's kind (`report.certifying_kind`, asked again wherever the
+    held trace is taken), not a key of it; keyed on the device, a step's ladder of plans, each on its own
+    mesh's GPUs, traced its 41 written regions 119 times."""
     from dew.algebra import fusion
     from dew.nn.kernels.generation import compile_only_gpus
 
-    traced = []
-    nested = fusion.nested
-
-    def counted(call):
-        traced.append(call)
-        return nested(call)
-
-    monkeypatch.setattr(fusion, "nested", counted)
     operands = [jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in draw()]
-    (device,) = compile_only_gpus("sm90", 1)
+    first, second = compile_only_gpus("sm90", 2)
+    before = set(fusion._traces)
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
-        outside = len(traced)
-        with report.certifying(device):
+        with report.certifying(first):
             jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
-    assert outside and len(traced) == outside, (outside, len(traced))
+        held = {key: trace for key, (trace, _) in fusion._traces.items() if key not in before}
+        with report.certifying(second):
+            jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
+    taken = {key: trace for key, (trace, _) in fusion._traces.items() if key not in before}
+    assert held and taken.keys() == held.keys(), (held, taken)
+    assert all(taken[key] is held[key] for key in held), (held, taken)
 
 
 def _batched(x):
