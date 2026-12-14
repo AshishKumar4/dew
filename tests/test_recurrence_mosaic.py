@@ -2346,3 +2346,27 @@ def _ladder(bound, tiles, launch: str, facts) -> list:
         rung = template._limited(rung, producers=up, residents=rung.residents, keys=rung.keys)
         rungs.append(rung)
     return rungs
+
+
+@pytest.mark.parametrize("generation_name", ["sm90", "sm100"])
+def test_a_forward_alone_runs_the_training_calls_block_at_its_own_states_ring(generation_name):
+    """Nemotron-H 4B's SSD (96 heads 80 wide over 4,096 tokens): its forward alone, its states launch past one
+    wave at its own tiles and the training call's, runs the training call's block and chunk at the ring its
+    own stage rule takes (`Mosaic._ringed`), in fewer waves than at the training call's: at the training
+    call's four stages an H100 held three of its 960 programs a multiprocessor in three waves, 157 us, where
+    two stages held four in two, 138 us (REC-states-ab3-h100-e81d55e9)."""
+    q = k = jax.ShapeDtypeStruct((1, 4096, 8, 128), jnp.bfloat16)
+    v = jax.ShapeDtypeStruct((1, 4096, 96, 80), jnp.bfloat16)
+    g = beta = jax.ShapeDtypeStruct((1, 4096, 96), jnp.float32)
+    bound = template.MOSAIC.bind(q, k, v, g, beta, delta=False, rounded=True)
+    with generation.assumed(generation_name):
+        target = generation.gpu_target()
+        tiles = template.MOSAIC.derived(bound, target)
+
+        def waves(at: mainloop.Tiles) -> int:
+            launches = template.MOSAIC._product_launches(bound, at, target, training=False)
+            return template._waves(template._states_launch(launches), target)
+
+        alone = tiles.product(training=False)
+        assert (alone.block_v, alone.chunk) == (tiles.block_v, tiles.chunk)
+        assert waves(alone) < waves(dataclasses.replace(tiles, forward=None))

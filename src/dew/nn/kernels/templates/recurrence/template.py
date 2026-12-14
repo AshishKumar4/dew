@@ -774,7 +774,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
           `resources.hidden`).
         - a forward without a gradient: the same rules without the fast backward's (`Tiles.forward`), where
           they run the states launch in one wave and the training call's do not; past one wave either way
-          the training call's; at a longer chunk of its own where its launches there price less (`_chunked`).
+          the training call's at its own states ring (`_ringed`); at a longer chunk of its own where its
+          launches there price less (`_chunked`).
         None where no block is legal: the launch refuses the call.
 
         A compile that refused the joined tiles (`report.refused_at`: kernels of the launch spilled) refuses
@@ -841,15 +842,15 @@ class Mosaic(base.Template[mainloop.Tiles]):
             # The training call's tiles serve a forward alone only where no compile refused them for it.
             serves = (trained not in refused[False]
                       and self._product_holds(ba, trained, target, training=False))
-            # The forward alone runs at `chunk` on its own tiles, else on the training call's where they serve
-            # it: where none of its own hold, or where its own run the states launch past one wave and the
-            # training call's run theirs in one (or both past it).
+            # The forward alone runs at `chunk` on its own tiles, else on the training call's block where they
+            # serve it: where none of its own hold, or where its own run the states launch past one wave and
+            # the training call's run theirs in one (or both past it), at its own states ring (`_ringed`).
             unavailable = frozenset(refused[False])
             here = derive(chunk, training=False, refused=unavailable)
             if here is None or (target.multiprocessors is not None and not narrower and serves and (
                     not self._one_wave(ba, here, target)
                     or self._one_wave(ba, trained, target, training=True))):
-                here = trained if serves else None
+                here = self._ringed(ba, trained, target, unavailable) if serves else None
             # Its own longer chunks up to the first whose resources hold none (a longer one stages more).
             longer, size = [], 2 * chunk
             while size <= alone_chunk:
@@ -892,6 +893,24 @@ class Mosaic(base.Template[mainloop.Tiles]):
             assert ran, f"the spilled kernels {refused_here} are none of the call's launches"
             for tiles_refused, tiles in ran:
                 tiles_refused.add(tiles)
+
+    def _ringed(self, ba: tokamax.BoundArguments, trained: mainloop.Tiles, target: targets.GpuTarget,
+                refused: Set[mainloop.Tiles]) -> mainloop.Tiles:
+        """The training call's tiles `trained` as a forward alone runs them: at its own states launch's ring
+        where its stage rule (`_staged`, a forward alone's) takes another depth at their block, chunk and
+        walk roles and that ring holds it, else as they are. A forward alone's states launch is a launch of
+        its own, its programs and a step's bytes its own, so the depth the training call's rule took for its
+        states launch can cost the forward's a wave: the 4B SSD's forward ran its 960 programs at the
+        training call's four stages three a multiprocessor, three waves, on an H100, 157 us, where two stages
+        held four, two waves, 138 us (REC-states-ab3-h100-e81d55e9); on a B200 its 576 one a multiprocessor,
+        four waves, where three stages hold two, two waves."""
+        staged = self._staged(ba, trained.block_v, target, trained.chunk, walkers=trained.walkers,
+                              wide=trained.block_o or trained.block_v, refused=refused)
+        if staged is None or staged.stages == trained.stages:
+            return trained
+        ringed = dataclasses.replace(trained, stages=staged.stages)
+        held = ringed not in refused and self._product_holds(ba, ringed, target, training=False)
+        return ringed if held else trained
 
     def _settled(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget
                  ) -> mainloop.Tiles:
