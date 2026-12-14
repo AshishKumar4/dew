@@ -23,12 +23,6 @@ from dew.nn.activations import exact_gelu, gated_product
 from dew.nn.aligned import aligned_sum
 
 
-def joined(seam):
-    """`seam`'s two outputs, the stream and its norm, side by side along the features: one output a contract
-    pulls back."""
-    return lambda *inputs: jnp.concatenate(seam(*inputs), axis=-1)
-
-
 def test_an_exact_gelu_holds_every_order():
     """`activations.exact_gelu` (rounded once to its dtype in both directions): every order finite wherever
     float64 is a normal float32 and the plain formula, x (1 + erf(x / sqrt 2)) / 2, is."""
@@ -638,12 +632,12 @@ def test_a_surrogate_holds_every_order():
 
 
 def test_the_fused_norms_and_products_hold_every_order():
-    """`norm_swiglu`'s fused pre-norm seam, RMS norm, RMS norm with an activation after it (its tangent on
-    the tile declared), gated norm, SiLU product and packed SiLU product (each through
-    `derivatives.linear_tangent`), interpreted on a CPU as the norm tests call them, each launched as its
-    selector's choice launches it, on the logical axes production names (`RESIDUAL` a norm's rows,
-    `MLP_HIDDEN` a product's), so a mesh runs it per shard: every order finite wherever float64 is a normal
-    float32 and the plain formula, the norm and the product as written, is."""
+    """`norm_swiglu`'s fused pre-norm seam, a hyper-connection's injected grouped seam, RMS norm, RMS norm
+    with an activation after it (its tangent on the tile declared), gated norm, SiLU product and packed SiLU
+    product (each through `derivatives.linear_tangent`), interpreted on a CPU as the norm tests call them,
+    each launched as its selector's choice launches it, on the logical axes production names (`RESIDUAL` a
+    norm's rows, `MLP_HIDDEN` a product's), so a mesh runs it per shard: every order finite wherever float64
+    is a normal float32 and the plain formula, the norm and the product as written, is."""
     import test_norm_swiglu as norms
 
     from dew.nn.sharding import MLP_HIDDEN, RESIDUAL
@@ -654,6 +648,11 @@ def test_the_fused_norms_and_products_hold_every_order():
     dx, dbranch, dgate, dup = normal_draw(2663, rows, rows, rows, rows)
     (dscale,) = normal_draw(2664, (16,))
     (cotangent,) = normal_draw(2665, rows)
+    # A token's four streams, the branch its write joins them, an injection a stream, a weight a row a stream.
+    streams, dstreams = normal_draw(2666, (2, 3, 4, 16), (2, 3, 4, 16))
+    token, dtoken = normal_draw(2667, (2, 3, 16), (2, 3, 16))
+    injection, dinjection = normal_draw(2668, (2, 3, 4), (2, 3, 4))
+    weights, dweights = normal_draw(2669, (4, 16), (4, 16))
     # A hyper-connection's mixing logits, four streams a token.
     mixing, dmixing = normal_draw(2697, (2, 3, 4, 4), (2, 3, 4, 4))
     (mixed,) = normal_draw(2698, (2, 3, 4, 4))
@@ -664,11 +663,15 @@ def test_the_fused_norms_and_products_hold_every_order():
     total, dtotal = normal_draw(2702, (2, 3, 16), (2, 3, 16))
     (blended,) = normal_draw(2703, (4, 2, 3, 16))
     sites = {
-        "a pre-norm seam": (joined(norms.fused_seam(1e-6, jnp.float32, offset=False, after_cast=False,
-                                                    axes=RESIDUAL)),
-                            joined(lambda x, branch, scale: (x + branch, plain_rms(x + branch) * scale)),
-                            (x, branch, scale), (dx, dbranch, dscale),
-                            jnp.concatenate([cotangent, cotangent], axis=-1)),
+        "a pre-norm seam": (
+            norms.joined(norms.fused_seam(1e-6, jnp.float32, offset=False, after_cast=False, axes=RESIDUAL)),
+            norms.joined(lambda x, branch, scale: (x + branch, plain_rms(x + branch) * scale)),
+            (x, branch, scale), (dx, dbranch, dscale), jnp.concatenate([cotangent, cotangent], axis=-1)),
+        "an injected grouped seam": (
+            norms.joined(norms.fused_injected(1e-6, jnp.float32, axes=(*RESIDUAL[:-1], None, RESIDUAL[-1]))),
+            norms.joined(plain_injected), (streams, token, injection, weights),
+            (dstreams, dtoken, dinjection, dweights),
+            jnp.concatenate([dstreams, dstreams], axis=-1)),
         "a Sinkhorn-normalized softmax": (norms.fused_sinkhorn(axes=(*RESIDUAL[:-1], None, None)),
                                           plain_sinkhorn, (mixing,), (dmixing,), mixed),
         "a memory's blend": (norms.fused_blend(axes=RESIDUAL), plain_blend, (lanes, blend, rate, total),
@@ -692,11 +695,20 @@ def test_the_fused_norms_and_products_hold_every_order():
         assert_contract(fn, primals, direction, pulled_back, name, truth_fn=plain, plain_fn=plain)
 
 
+def plain_injected(streams, branch, inject, scale):
+    """A hyper-connection's write and its streams' norms as written: the streams plus each one's injection
+    times the token's branch, and each stream over its root mean square times `1 + w`, its row of the
+    weight."""
+    stream = streams + inject[..., None] * branch[..., None, :]
+    return stream, plain_rms(stream) * (1 + scale)
+
+
 def plain_blend(lanes, mixing, rate, total):
     """A memory's blend as written: each lane the matrix's mix of the lanes, toward the total at its rate."""
     mixed = jnp.einsum('...ij,j...d->i...d', mixing, lanes)
     beta = jnp.moveaxis(rate, -1, 0)[..., None]
     return (1 - beta) * mixed + beta * total[None]
+
 
 def plain_sinkhorn(logits):
     """A softmax normalized by Sinkhorn's alternating sums as written: each row's softmax plus the epsilon,
@@ -708,6 +720,7 @@ def plain_sinkhorn(logits):
         comb = comb / (jnp.sum(comb, axis=-1, keepdims=True) + eps)
         comb = comb / (jnp.sum(comb, axis=-2, keepdims=True) + eps)
     return comb
+
 
 def plain_l2norm(x):
     """A unit norm as its formula reads (`precision.l2norm` before its own derivative, row 12771): the rows
