@@ -34,6 +34,7 @@ import re
 import subprocess
 import sys
 import sysconfig
+import time
 import tomllib
 import types
 from collections.abc import Iterable, Mapping
@@ -278,9 +279,15 @@ def made(requirements: list[str]) -> Path:
     paths = []
     for source in filter(None, map(SOURCE.match, requirements)):
         checkout = where / "sources" / source["name"]
+        # Its Python alone, as pyright reads no other file: a sparse checkout of a blobless fetch, so a
+        # repository of large files fetches what it types (2026-12-13: FlaxDiff's 146 MB tree, its Python
+        # 0.9 MB, took 56 to 102 s an environment of a CI shard).
         subprocess.run(["git", "init", "--quiet", str(checkout)], check=True)
-        subprocess.run(["git", "-C", str(checkout), "fetch", "--quiet", "--depth=1", source["url"],
-                        source["sha"]], check=True)
+        subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin", source["url"]], check=True)
+        subprocess.run(["git", "-C", str(checkout), "sparse-checkout", "set", "--no-cone", "*.py", "*.pyi",
+                        "py.typed"], check=True)
+        subprocess.run(["git", "-C", str(checkout), "fetch", "--quiet", "--depth=1", "--filter=blob:none",
+                        "origin", source["sha"]], check=True)
         subprocess.run(["git", "-C", str(checkout), "checkout", "--quiet", "FETCH_HEAD"], check=True)
         paths.append(checkout / "src" if (checkout / "src").is_dir() else checkout)
     paths.append(beneath(Path(site), where / "beneath"))
@@ -425,13 +432,19 @@ def main() -> int:
         print(f"{name}: {len(paths)} tools, {len(paths) - len(wanted)} green before", flush=True)
         if not wanted:
             continue
+        began = time.monotonic()
         try:
             environment = made(list(requirements)).parents[1] if requirements else Path(sys.prefix)
         except (OSError, subprocess.CalledProcessError) as failed:
             print(f"infra: {name}'s environment was not made: {failed}", flush=True)
             infrastructure = True
             continue
-        for path, errors in checked(environment, wanted).items():
+        made_at = time.monotonic()
+        found = checked(environment, wanted)
+        # Each environment's seconds, made and checked, which the gate's shards are balanced by (`sharded`).
+        print(f"{name}: made in {made_at - began:.0f} s, checked in {time.monotonic() - made_at:.0f} s",
+              flush=True)
+        for path, errors in found.items():
             if errors:
                 red += 1
                 print("\n".join(errors))

@@ -183,3 +183,34 @@ def test_a_run_parses_each_shared_dependency_once(gate, tmp_path, monkeypatch) -
     monkeypatch.setattr(sys, "base_prefix", "/usr")
     assert gate.main() == 0
     assert parses == 1
+
+
+def test_a_source_pins_checkout_holds_its_python_alone(gate, tmp_path, monkeypatch) -> None:
+    """A repository pin's checkout (`made`) holds what pyright reads, its modules, stubs and py.typed, and
+    none of its other files: a reference whose tree is mostly weights and notebooks fetches its Python alone,
+    importable from the environment as before."""
+    upstream = tmp_path / "upstream"
+    for name, text in {"pkg/__init__.py": "VALUE = 7\n", "pkg/types.pyi": "VALUE: int\n", "pkg/py.typed": "",
+                       "weights.bin": "w" * 4096, "notebook.ipynb": "{}\n"}.items():
+        (upstream / name).parent.mkdir(parents=True, exist_ok=True)
+        (upstream / name).write_text(text)
+    git = ["git", "-C", str(upstream), "-c", "user.name=t", "-c", "user.email=t@t"]
+    gate.subprocess.run(["git", "init", "--quiet", str(upstream)], check=True)
+    gate.subprocess.run([*git, "add", "-A"], check=True)
+    gate.subprocess.run([*git, "commit", "--quiet", "-m", "pin"], check=True)
+    for setting in ("uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"):
+        gate.subprocess.run([*git, "config", setting, "true"], check=True)
+    sha = gate.subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    monkeypatch.setattr(gate, "SOURCE", gate.re.compile(
+        r"^(?P<name>[\w.-]+) @ git\+(?P<url>file://\S+)@(?P<sha>[0-9a-f]{40})$"))
+    site = tmp_path / "base-site"
+    site.mkdir()
+    monkeypatch.setattr(gate.sysconfig, "get_paths", lambda: {"purelib": str(site)})
+    monkeypatch.setattr(gate, "PYTHON", sys.executable)
+    python = gate.made([f"pkg @ git+file://{upstream}@{sha}"])
+    checkout = python.parents[1] / "sources" / "pkg"
+    held = {str(path.relative_to(checkout)) for path in checkout.rglob("*") if path.is_file()
+            and ".git" not in path.relative_to(checkout).parts}
+    assert held == {"pkg/__init__.py", "pkg/types.pyi", "pkg/py.typed"}
+    imported = gate.subprocess.check_output([str(python), "-c", "import pkg; print(pkg.VALUE)"], text=True)
+    assert imported == "7\n"
