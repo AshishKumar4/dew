@@ -649,7 +649,7 @@ class _Tokenized:
     anchors nothing, and each render is tokenized whole."""
 
     def __init__(self, tokenizer: PreTrainedTokenizerBase, text: str):
-        self.tokenizer, self.text = tokenizer, text
+        self.tokenizer, self.text, self.read = tokenizer, text, {}
         encoded = _encoding(tokenizer, text, offsets=True)
         self.ids: list[int] = list(encoded["input_ids"])
         self.anchors: list[tuple[int, int, int]] = []
@@ -685,7 +685,10 @@ class _Tokenized:
         return _Ids(0, self.encoded(text))
 
     def encoded(self, text: str) -> list[int]:
-        return list(_encoding(self.tokenizer, text)["input_ids"])
+        # Each text once: every assistant turn's header, its generation prompt, is one text a conversation.
+        if text not in self.read:
+            self.read[text] = list(_encoding(self.tokenizer, text)["input_ids"])
+        return self.read[text]
 
 
 def _templated(tokenizer: PreTrainedTokenizerBase) -> bool:
