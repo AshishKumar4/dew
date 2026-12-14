@@ -455,7 +455,7 @@ def _forward(hidden, table, targets, excluded, chunks: int, tile: tuple[int, int
         ran = linear_ce.mosaic_linear_ce(
             flat.astype(operands), table, labels, bias=columns.bias, precision=precision)
         if ran is not None:
-            loss, peak, mass, rests = ran
+            loss, peak, mass, rests, _ = ran
             log_z = peak + jnp.log(mass)
             return ((loss.reshape(targets.shape), None, log_z.reshape(targets.shape)),
                     (peak.reshape(targets.shape), mass.reshape(targets.shape),
@@ -809,11 +809,12 @@ def _whole_head_terms(hidden, table, targets, excluded, softcap, precision, pred
         with jax.named_scope(HEAD_SCOPE):
             stored = linear_ce.head_terms(flat, table, labels)
     if stored is not None:
-        loss, peak, mass, rest, held = stored
+        loss, peak, mass, rest, first, held = stored
         with jax.named_scope(HEAD_SCOPE):
             raw = checkpoint_name(held, WHOLE_LOGITS)
-            # The first column holding each row's maximum, as `_row_terms` predicts.
-            best = jnp.argmax(raw, axis=-1).astype(jnp.int32).reshape(targets.shape) if predict else None
+        # The first column holding each row's maximum, as `_row_terms` predicts: the launch's own, which no
+        # reduction reads the stored logits back for.
+        best = first.reshape(targets.shape) if predict else None
         return raw, (peak, mass, rest), (loss.reshape(targets.shape), best,
                                          (peak + jnp.log(mass)).reshape(targets.shape))
     with jax.named_scope(HEAD_SCOPE):
@@ -1082,10 +1083,12 @@ def _fused_terms(hidden, table, labels, weights, z_loss: float, cap, columns: _C
             # The chunk's bf16 logits stored by the launch that takes its rows' terms of them, where one runs.
             stored = linear_ce.head_terms(given, product_matrix, targets)
         if stored is not None:
-            loss, peaks, masses, rests, held = stored
+            loss, peaks, masses, rests, first, held = stored
             log_z = peaks + jnp.log(masses)
-            # The first column holding each row's maximum, as `_row_terms` predicts.
-            top = (peaks, jnp.argmax(held, axis=-1).astype(jnp.int32)) if predict else None
+            # The first column holding each row's maximum, as `_row_terms` predicts: the launch's own, which
+            # no reduction reads the stored logits back for (beside the cotangent's, 2 ms of an H100's
+            # 2048-token chunk of a 248320-word head).
+            top = (peaks, first) if predict else None
             # Its cotangent formed once from the stored logits and read by XLA's products: a prologue forming
             # it in each product forms it again for every tile of the product's columns.
             logits, pullback = _capped(_widened(held), None, columns, 1.0)

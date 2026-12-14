@@ -253,7 +253,7 @@ def test_a_bf16_heads_terms_and_stored_logits_from_one_launch_hold_check_1(vocab
         with generation.assumed("sm90"), generation.chosen(linear_ce="mosaic"):
             terms = linear_ce.head_terms(states, table, targets)
         assert terms is not None
-        loss, peak, mass, rest, logits = terms
+        loss, peak, mass, rest, _, logits = terms
         return logits.astype(jnp.float32), loss, peak + jnp.log(mass), rest / mass
 
     def terms(logits, targets):
@@ -277,7 +277,7 @@ def test_a_bf16_heads_terms_and_stored_logits_from_one_launch_hold_check_1(vocab
 
 
 def test_a_heads_row_summaries_scale_with_its_rows_in_a_steps_memory_plan():
-    """`MOSAIC_LINEAR_CE`'s four fp32 row summaries a column tile, beside a whole head's stored logits
+    """`MOSAIC_LINEAR_CE`'s five row summaries a column tile, beside a whole head's stored logits
     (`head_terms`'), descend from its rows' axis in a step's memory plan (`live_buffers.provenance` of the
     module XLA compiles for an H100, its custom call's `OUTPUT_DIMS`), as the logits do: a batch-sized plan
     scales them with the batch, where a constant extent held 74 MiB of a 4B head's at 8192 rows fixed."""
@@ -295,11 +295,11 @@ def test_a_heads_row_summaries_scale_with_its_rows_in_a_steps_memory_plan():
     found = descended(module)
     calls = instruction_ids(module_bytes(module)).items()
     [launch] = [found[name] for name, each in calls if each.opcode == "custom-call"
-                and isinstance(found.get(name), list) and len(found[name]) >= 5]
+                and isinstance(found.get(name), list) and len(found[name]) >= 6]
     # The summaries `[column tiles, rows]`, then the logits `[rows, columns]`: each one's rows the rows'
     # (argument 0, axis 0), its column tiles the head's, of no argument's batch.
-    rows = [summary[1] for summary in launch[:4]] + [launch[4][0]]
-    assert rows == [frozenset({(0, 0)})] * 5, launch
+    rows = [summary[1] for summary in launch[:5]] + [launch[5][0]]
+    assert rows == [frozenset({(0, 0)})] * 6, launch
 
 
 def test_a_4b_heads_terms_compile_with_their_stored_logits_on_sm90():
@@ -313,7 +313,7 @@ def test_a_4b_heads_terms_compile_with_their_stored_logits_on_sm90():
 
     with generation.assumed("sm90"), generation.chosen(linear_ce="mosaic"), tuning.seen() as derived:
         shapes = jax.eval_shape(linear_ce.head_terms, states, table, targets)
-    assert shapes is not None and [each.shape for each in shapes] == [(2048,)] * 4 + [(2048, 151936)], shapes
+    assert shapes is not None and [each.shape for each in shapes] == [(2048,)] * 5 + [(2048, 151936)], shapes
     assert all(isinstance(each.config, Tiles) and each.config.family == "wgmma" for each in derived), derived
     with generation.assumed("sm90"), generation.chosen(linear_ce="mosaic"):
         records = compile_mosaic_kernels([KernelCase("4b head terms", lambda: (linear_ce.head_terms,
@@ -380,19 +380,62 @@ def test_a_fused_bf16_heads_gradients_taken_in_its_forward_on_the_templates_prod
                     seeds=32, truth_fn=as_given(truth))
 
 
-def _padded(jaxpr, shape: tuple[int, ...]) -> list:
-    """The `pad` equations of `jaxpr` and every program within it whose operand is of `shape`."""
+def test_a_fused_heads_predictions_are_its_launchs_none_read_back_from_its_stored_logits():
+    """`fused_head_loss`'s predictions of a plain bf16 head, its gradients taken in its forward on the
+    launch that stores each chunk's logits (`linear_ce.head_terms`, an sm90's launch interpreted): each
+    row's first column at its maximum, XLA's head's to the column, over a vocabulary of three column tiles
+    the last one padded, the launch's own (each tile's first column at its row's maximum beside its other
+    terms), so no argmax reads a chunk's stored logits back (an H100's step read a 248320-word head's for
+    it, 2 ms a 2048-token chunk). Operands of eighths, whose bf16 logits tie often."""
+    tokens, features, vocab = 96, 64, 300
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 3)
+        hidden, table = (jnp.round(jax.random.normal(key, shape, jnp.float32) * 8) / 8
+                         for key, shape in ((keys[0], (tokens, features)), (keys[1], (vocab, features))))
+        return (hidden.astype(jnp.bfloat16), table.astype(jnp.bfloat16),
+                jax.random.randint(keys[2], (tokens,), 0, vocab))
+
+    def predicted(hidden, table, targets, kernel="mosaic"):
+        def loss(hidden, table):
+            head = OutputTable(table, vocab_major=True, precision=chunked.BF16)
+            total, (_, best, _) = chunked.fused_head_loss(hidden, head, targets, jnp.ones(targets.shape),
+                                                          tile=(64, 64), predict=True)
+            return total, best
+
+        with generation.assumed("sm90"), generation.chosen(linear_ce=kernel, grouped_matmul=kernel):
+            *_, best = with_gradients(loss, has_aux=True)(hidden, table, jnp.ones(()))
+        return best
+
+    with generation.routes() as routes:
+        program = jax.make_jaxpr(predicted)(*draw(0))
+    assert [route.kernel for route in routes if route.choice == "linear_ce"] == ["mosaic"] * 2, routes
+    read = [eqn for eqn in _equations(program.jaxpr, "argmax") if eqn.invars[0].aval.shape[-1] == vocab]
+    assert not read, read
+    for seed in range(4):
+        args = draw(seed)
+        np.testing.assert_array_equal(jax.jit(predicted)(*args),
+                                      jax.jit(functools.partial(predicted, kernel="xla"))(*args))
+
+
+def _equations(jaxpr, primitive: str) -> list:
+    """The `primitive` equations of `jaxpr` and of every program within it."""
     found = []
     for eqn in jaxpr.eqns:
-        if eqn.primitive.name == "pad" and tuple(eqn.invars[0].aval.shape) == shape:
+        if eqn.primitive.name == primitive:
             found.append(eqn)
         for param in eqn.params.values():
             for inner in param if isinstance(param, (tuple, list)) else (param,):
                 if isinstance(inner, jcore.ClosedJaxpr):
-                    found += _padded(inner.jaxpr, shape)
+                    found += _equations(inner.jaxpr, primitive)
                 elif isinstance(inner, jcore.Jaxpr):
-                    found += _padded(inner, shape)
+                    found += _equations(inner, primitive)
     return found
+
+
+def _padded(jaxpr, shape: tuple[int, ...]) -> list:
+    """The `pad` equations of `jaxpr` and every program within it whose operand is of `shape`."""
+    return [eqn for eqn in _equations(jaxpr, "pad") if tuple(eqn.invars[0].aval.shape) == shape]
 
 
 def test_a_4b_heads_fused_loss_takes_whole_products_over_its_unpadded_head_on_sm90():
