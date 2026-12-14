@@ -105,9 +105,12 @@ def test_a_resume_records_the_cache_it_found_before_compiling_and_says_an_empty_
             jax.config.update(name, value)
         compilation_cache.reset_cache()
         run()
-        # The resume's process handed a cache directory its first's did not reach, as a fresh container is.
+        # The resume's process handed a cache directory its first's did not reach, as a fresh container is,
+        # and holding none of its first's executables in memory: a resume traces its step as its save did
+        # (`Startup.beside`), which this process's own caches would otherwise serve uncompiled.
         jax.config.update("jax_compilation_cache_dir", str(fresh))
         compilation_cache.reset_cache()
+        jax.clear_caches()
         with caplog.at_level(logging.WARNING, logger="dew._cache"):
             run(tracker)
     finally:
