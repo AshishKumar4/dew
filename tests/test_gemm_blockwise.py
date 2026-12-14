@@ -220,6 +220,34 @@ def a_blockwise_kernel_gradient_is_on_par(interpret: bool = False):
                         truth_fn=_gradient_truth)
     assert ("blockwise_fp8", "mosaic") in {(route.choice, route.kernel) for route in routes}
 
+def a_blockwise_recipe_on_blackwell_holds_check_1() -> None:
+    """The blockwise FP8 recipe's training step on a B200 or a B300 itself (tests/test_gpu_gemm.py's cell):
+    its forward, input and kernel gradients Blackwell's block-scaled products (`gemm.BLOCKWISE_MX`, the
+    scales restated `projections.as_mx`) against the recipe pinned to XLA's blockwise sums, check 1 from the
+    recipe's float64 truth (`blockwise_matrix.recipe_truth`) at a mixture's widths: 4096 routed rows over
+    three experts, one empty, 2048 deep and 1024 wide."""
+    blocks = jnp.asarray([8, 0, 24], jnp.int32)
+    rows, depth, width = 4096, 2048, 1024
+
+    def projection(kernel):
+        def run(x, w):
+            with generation.chosen(blockwise_fp8=kernel):
+                return projections.blockwise_fp8_projection(x, w, blocks, out_dtype=jnp.float32)
+        return run
+
+    def draw(seed):
+        rng = np.random.default_rng(16706 + seed)
+        return (jnp.asarray(rng.normal(size=(rows, depth)), jnp.bfloat16),
+                jnp.asarray(rng.normal(size=(3, depth, width)) / np.sqrt(depth), jnp.bfloat16),
+                jnp.asarray(rng.normal(size=(rows, width)), jnp.float32))
+
+    with generation.routes() as routes:
+        native, portable = (jax.jit(with_gradients(projection(kernel))) for kernel in ("mosaic", "xla"))
+        assert_as_exact(native, portable, draw, "blockwise recipe on Blackwell", seeds=blockwise_matrix.SEEDS,
+                        truth_fn=with_gradients(blockwise_matrix.recipe_truth(blocks)))
+    assert ("blockwise_fp8", "mosaic") in {(route.choice, route.kernel) for route in routes}, routes
+
+
 def a_blockwise_kernel_gradients_portable_arm_sums_exactly():
     """`blockwise_fp8` chosen `xla`, `gemm._blocks_summed`: each block's products exact, summed into fp32.
     XLA folded the widened codes' dot into a cuBLASLt FP8 GEMM, error orders of magnitude off on GH200."""
