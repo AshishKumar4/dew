@@ -39,7 +39,7 @@ from dew.quantization import held_scales, holds_quantized
 
 from .. import in_backward
 from ..attention_residuals import (
-    MidRead,
+    PassRead,
     PeriodReads,
     ReadBank,
     SpanCarry,
@@ -880,7 +880,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
     tying, tied = tied_runs(groups), None
     for position, (run, (first, count), remat) in enumerate(zip(runs, groups, remats, strict=True)):
         if (prior_bank is not None and not decode
-                and not isinstance(prior_bank, ReadBank | PeriodReads | SpanReads | MidRead)):
+                and not isinstance(prior_bank, ReadBank | PeriodReads | SpanReads | PassRead)):
             # `x`'s cotangent leaves each run only with the bank's formed (`formed_together`): the bank's
             # cotangent summed over the layers above in one accumulator before the layers below run, rather
             # than every merge site's `[B, S, blocks, D]` one held live to the pass's end (row 11713); every
@@ -920,8 +920,10 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             elif isinstance(bank, ReadBank | PeriodReads):
                 assert row is not None  # a read bank's run reads its rows (`read_rows`)
                 carry, applied = shifted_input(carry, bank.departure(carry, row.read))
-                # Its feed-forward's read, where it reads apart, the layer's to take past its mixer.
-                bank = None if row.mid is None else MidRead(bank, row.mid, applied)
+                # What the layer reads of its read beside its input (`PassRead`): its feed-forward's read
+                # where its sublayers read apart, the stream before it where its mixer differences against it.
+                bank = (PassRead(applied, None if row.mid is None else bank, row.mid, bank.differential)
+                        if row.mid is not None or bank.differential else None)
             banked = {} if bank is None else {'prior_bank': bank}
             out = layer(carry, train=train, decode=decode, kv_store=written,
                         per_layer_input=per_layer_input, attention_metadata=attention_metadata, **banked)

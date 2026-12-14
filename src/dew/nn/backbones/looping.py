@@ -60,7 +60,7 @@ from dew.nn.dense import captures_any_method, watched_or_owned
 from .. import programs
 from ..attention_residuals import (
     LayerRows,
-    MidRead,
+    PassRead,
     ReadBank,
     SpanReads,
     SpanState,
@@ -574,7 +574,8 @@ def _span_reads(module, reads: ResidualReads, span: tuple[int, int], fixed: tupl
     finished, written = _span_buffer(entered, blocks, entered.dtype), _span_buffer(entered, blocks, wide)
     state = SpanState(entered, finished, written, jnp.zeros((), jnp.int32))
     eps = module.loop_reads[0].norm_eps
-    return SpanReads(fixed, weights, parameters, state, first, reads.block_size, eps, reads.scaled)
+    return SpanReads(fixed, weights, parameters, state, first, reads.block_size, eps, reads.scaled,
+                     reads.differential_attention)
 
 
 def _scan_reads(module) -> bool:
@@ -628,32 +629,37 @@ def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[i
             keys = loop_keys(module, reads, reads.source_slots(span, layer))
             departed = layers[layer - first](values, weights, keys)
             shifted, applied = shifted_input(state, departed)
-            mid = _mid_read(module, reads, span, layer, (sources, opened, weights), applied)
-            state = unshifted_output(stack(shifted, span=(layer, layer + 1), prior_bank=mid), applied)
+            passed = _pass_read(module, reads, span, layer, (sources, opened, weights), applied)
+            state = unshifted_output(stack(shifted, span=(layer, layer + 1), prior_bank=passed), applied)
         if grouped:
             sites = layers[start + 1 - first:end - first]
             keys = loop_keys(module, reads, reads.source_slots(span, start + 1))
             bank = ReadBank.over(sources, opened, weights, start + 1, sites, keys,
-                                 module.loop_mid_reads[start + 1 - first:end - first])
+                                 module.loop_mid_reads[start + 1 - first:end - first],
+                                 differential=reads.differential_attention)
             state = stack(state, span=(start + 1, end), prior_bank=bank)
         finished.append(state - opened)
         written.append(_offset(state, opened))
     return _write_offsets(module, reads, point, lanes, anchor, entered, state, jnp.stack(written), weights)
 
 
-def _mid_read(module, reads: ResidualReads, span: tuple[int, int], layer: int, read, applied
-              ) -> MidRead | None:
-    """`layer`'s feed-forward's read (`ResidualReads.sublayers`) of `read`'s sources and its sub-block's
-    partial offset from the stream it opened at, under its row weights, as a read bank's layers take theirs
-    (`ReadBank`), in place of the layer's read's shift `applied`; None where its sublayers read once."""
-    if not reads.sublayers:
+def _pass_read(module, reads: ResidualReads, span: tuple[int, int], layer: int, read, applied
+               ) -> PassRead | None:
+    """What `layer` reads of its read beside its shifted input (`PassRead`): the shift `applied`, its
+    feed-forward's read (`ResidualReads.sublayers`) of `read`'s sources and its sub-block's partial offset
+    from the stream it opened at, under its row weights, as a read bank's layers take theirs (`ReadBank`),
+    and whether its mixer differences against the stream before it (`differential_attention`); None where
+    it reads none of it."""
+    if not (reads.sublayers or reads.differential_attention):
         return None
+    if not reads.sublayers:
+        return PassRead(applied, differential=True)
     sources, opened, weights = read
     site = module.loop_mid_reads[layer - span[0]]
     tables = site.read_parameters(loop_keys(module, reads, reads.source_slots(span, layer, mid=True)))
     bank = ReadBank(sources, opened, jnp.asarray(weights, jnp.float32), LayerRows(tables), layer,
                     site.anchored, site.norm_eps, site.scaled)
-    return MidRead(bank, tables, applied)
+    return PassRead(applied, bank, tables, reads.differential_attention)
 
 
 def _write_offsets(module, reads, point, lanes, anchor, entered, state, offsets, weights):
@@ -764,15 +770,16 @@ def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, 
 def refuse_unexiting_reads(loop: Loop, owner: str) -> None:
     """Refuse a loop `owner` does not run: its stack loops by residual reads alone (`ResidualReads`), exits
     at its last pass alone, reads its layers where they lie (no exits, exit gate or gathering) and reads its
-    sources once a layer (no sublayers)."""
+    sources once a layer, which their attention reads as it is (no sublayers or differential attention)."""
     reads = residual_reads(loop)
     if reads is None:
         raise ValueError(f"{owner} loops its layers by residual reads (Loop(rule=ResidualReads(...)))")
     if loop.exiting or loop.gathered is True:
         raise ValueError(f"{owner}'s loop exits at its last pass alone and reads its layers where they lie: "
                          "no exits, exit_gate or gathered")
-    if reads.sublayers:
-        raise ValueError(f"{owner}'s blocks read their loop's sources once a layer: no sublayers")
+    if reads.sublayers or reads.differential_attention:
+        raise ValueError(f"{owner}'s blocks read their loop's sources once a layer, which their attention "
+                         "reads as it is: no sublayers or differential_attention")
 
 
 def _exit_state(model, x, step: int, *, train: bool, decode: bool, store=None, **inputs):

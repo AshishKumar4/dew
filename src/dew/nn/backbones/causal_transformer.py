@@ -83,6 +83,7 @@ from ..protocols import (
     IndexedMixer,
     OutputTable,
     ProjectionGroup,
+    ReadsReference,
     RecomputeStatement,
     declared_groups,
 )
@@ -893,6 +894,7 @@ class CausalTransformer(LinearProducts):
             computed = jnp.dtype(self.dtype or jnp.float32)
             read_modules(self, self.num_layers, self.emb_features, self.norm_eps,
                          at_least_fp32(computed) if self.residual_in_fp32 else computed)
+            self._refuse_unreferenced()
         if self.loop is not None and self.loop.exit_gate:
             # Drawn at zero, every pass's hazard a half, where a loaded decoder gains the gate
             # (`Pretrained.with_model`); Ouro's release stores its own.
@@ -938,7 +940,8 @@ class CausalTransformer(LinearProducts):
                 attention_norm=index > 0 or self.first_attention_norm,
                 dex=None if self.dex is None else self.dex.layer(index),
                 streams=layer_streams(self.hyper_connections, index, self.num_layers, self.loop is not None),
-                messaged=self._messaged(index), pass_rows=self._pass_rows(index))
+                messaged=self._messaged(index), pass_rows=self._pass_rows(index),
+                differential=self._differential(index))
             for index, layer_type in enumerate(types))
 
     @nn.nowrap
@@ -947,6 +950,28 @@ class CausalTransformer(LinearProducts):
         if self.loop is None or self.loop.messages is None:
             return False
         first, end = self.loop.span(self.num_layers)
+        return first <= index < end
+
+    @nn.nowrap
+    def _refuse_unreferenced(self) -> None:
+        """Refuse a loop whose later passes difference their attention
+        (`ResidualReads.differential_attention`) over a block of no softmax attention (`ReadsReference`),
+        where it would read nothing: a hybrid's block differences its softmax layers and runs its linear
+        ones as they are."""
+        block = [index for index in range(self.num_layers) if self._differential(index)]
+        if block and not any(isinstance(self.mixer_of(index), ReadsReference) for index in block):
+            raise ValueError("a loop's differential attention (ResidualReads.differential_attention) "
+                             "differences its block's softmax attention, and this block holds none")
+
+    @nn.nowrap
+    def _differential(self, index: int) -> bool:
+        """Whether layer `index` is in a looped block whose later passes difference their attention against
+        the stream before their reads (`ResidualReads.differential_attention`)."""
+        loop = self.loop
+        reads = residual_reads(loop)
+        if loop is None or reads is None or not reads.differential_attention:
+            return False
+        first, end = loop.span(self.num_layers)
         return first <= index < end
 
     @nn.nowrap
@@ -1015,6 +1040,7 @@ class CausalTransformer(LinearProducts):
             mixer_conv=spec.kind.mixer_conv,
             feedforward_conv=spec.kind.feedforward_conv,
             cross_pass=self.loop.messages if spec.messaged and self.loop is not None else None,
+            differential=spec.differential,
             dropout_rate=self.dropout_rate,
             remat=self.remat,
             dtype=self.dtype,

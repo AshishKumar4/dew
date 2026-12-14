@@ -415,9 +415,12 @@ class ReadBank:
     starts: tuple[float, ...] = struct.field(pytree_node=False)
     eps: float = struct.field(pytree_node=False)
     scaled: bool = struct.field(pytree_node=False, default=True)
+    differential: bool = struct.field(pytree_node=False, default=False)
+    """Whether its layers' mixers difference their attention against the stream before their reads
+    (`ResidualReads.differential_attention`, `PassRead`)."""
 
     @classmethod
-    def over(cls, sources, opened, weights, first, sites, keys=None, mid_sites=()):
+    def over(cls, sources, opened, weights, first, sites, keys=None, mid_sites=(), *, differential=False):
         """Stack the sub-block after its first read, which has no partial offset yet; `keys`, the loop's of
         the sources its layers read, where they read them (`DepthAttention.identity_keys`); `mid_sites`, its
         layers' feed-forwards' reads where they read apart (`ResidualReads.sublayers`), as many sources as
@@ -428,7 +431,7 @@ class ReadBank:
 
         rows = LayerRows(stacked(sites), stacked(mid_sites) if mid_sites else None)
         return cls(sources, opened, jnp.asarray(weights, jnp.float32), rows, first,
-                   sites[0].anchored, sites[0].norm_eps, sites[0].scaled)
+                   sites[0].anchored, sites[0].norm_eps, sites[0].scaled, differential)
 
     def rows(self, first: int, count: int):
         return _layer_rows(self.parameters, first - self.first, count)
@@ -439,22 +442,35 @@ class ReadBank:
 
 
 @struct.dataclass
-class MidRead:
-    """A layer's feed-forward's read (`ResidualReads.sublayers`), handed to the layer (`DecoderBlock`): its
-    run's `bank` (`ReadBank`, `PeriodReads`), whose departure it takes at the stream past the layer's
-    mixer, by its own row `parameters` (`LayerRows.mid`); `applied`, the shift the layer's own read left in
-    the stream it was handed (`shifted_input`), which the feed-forward's read takes the place of."""
+class PassRead:
+    """A later pass's layer's read, handed to the layer (`DecoderBlock`) where it reads more of it than its
+    shifted input: the shift its read left in the stream it was handed (`applied`, `shifted_input`), the
+    stream before which its mixer's differential reads (`differential`,
+    `ResidualReads.differential_attention`), and its feed-forward's read where its sublayers read apart
+    (`ResidualReads.sublayers`): its run's `bank` (`ReadBank`, `PeriodReads`), whose departure it takes at
+    the stream past the layer's mixer by its own row `parameters` (`LayerRows.mid`), None where its layer
+    reads once."""
 
-    bank: ReadBank | PeriodReads
-    parameters: Any
     applied: jax.Array
+    bank: ReadBank | PeriodReads | None = None
+    parameters: Any = None
+    differential: bool = struct.field(pytree_node=False, default=False)
+
+    @property
+    def apart(self) -> bool:
+        """Whether its layer's feed-forward reads apart (`ResidualReads.sublayers`)."""
+        return self.bank is not None
+
+    def stream(self, state):
+        """`state`, a stream with the layer's read's shift in it, without the shift."""
+        return unshifted_output(state, self.applied)
 
     def departure(self, state):
         """The shift moving `state`, the stream past the mixer with the layer's read's shift in it, to the
         stream plus the feed-forward's read's departure: the read taken at the stream itself (its partial
         offset the mixer's update among it), less the layer's read's shift."""
-        stream = unshifted_output(state, self.applied)
-        return self.bank.departure(stream, self.parameters) - self.applied
+        assert self.bank is not None, "a layer whose sublayers read once takes no feed-forward's read"
+        return self.bank.departure(self.stream(state), self.parameters) - self.applied
 
 
 @struct.dataclass
@@ -508,6 +524,9 @@ class SpanReads:
     period: int = struct.field(pytree_node=False)
     eps: float = struct.field(pytree_node=False, default=0.0)
     scaled: bool = struct.field(pytree_node=False, default=True)
+    differential: bool = struct.field(pytree_node=False, default=False)
+    """Whether its layers' mixers difference their attention against the stream before their reads
+    (`ResidualReads.differential_attention`, `PassRead`)."""
 
     def rows(self, first: int, count: int):
         assert self.parameters is not None, "a first pass's sub-blocks read nothing"
@@ -524,7 +543,7 @@ class SpanReads:
         valid = jnp.concatenate([jnp.ones((len(self.fixed),), jnp.float32),
                                  (jnp.arange(slots) < state.index).astype(jnp.float32)])
         return PeriodReads(sources, state.opened, jnp.asarray(self.weights, jnp.float32), valid, parameters,
-                           0, self.eps, self.scaled)
+                           0, self.eps, self.scaled, self.differential)
 
 
 @struct.dataclass
@@ -543,6 +562,9 @@ class PeriodReads:
     first: int = struct.field(pytree_node=False)
     eps: float = struct.field(pytree_node=False)
     scaled: bool = struct.field(pytree_node=False, default=True)
+    differential: bool = struct.field(pytree_node=False, default=False)
+    """Whether its layers' mixers difference their attention against the stream before their reads
+    (`ResidualReads.differential_attention`, `PassRead`)."""
 
     def rows(self, first: int, count: int):
         return _layer_rows(self.parameters, first - self.first, count)

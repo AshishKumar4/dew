@@ -15,6 +15,7 @@ from ..gemma3n import AltUpLayer
 from ..hyper_connections import stream_head
 from ..norms import NormSite
 from ..pass_rules import ResidualReads
+from ..protocols import ReadsReference
 from .decoder_block import gate_flops
 from .layer_names import group_layers, layer_index
 
@@ -118,7 +119,7 @@ def refined_flops(decoder: CausalTransformer, lengths) -> float:
     first, end = decoder.loop.span(decoder.num_layers)
     return (sum(layer_counts(decoder.clone(loop=None), lengths, counted_flops)[first:end])
             + read_flops(decoder, lengths, 1, streams=block_streams(decoder))
-            + _router_changes(decoder, lengths))
+            + _router_changes(decoder, lengths) + differential_flops(decoder, lengths))
 
 
 def _router_changes(decoder: CausalTransformer, lengths) -> float:
@@ -136,12 +137,30 @@ def _router_changes(decoder: CausalTransformer, lengths) -> float:
 
 def _walked_reads(decoder: CausalTransformer, lengths, *, trained=False) -> float:
     """A residual-read loop's later evaluations' reads in its walk, every evaluation past the first pass, and
-    the first pass's core read where it holds one (`core_flops`)."""
+    their differential attention's (`differential_flops`), and the first pass's core read where it holds one
+    (`core_flops`)."""
     if decoder.loop is None:
         return 0.0
     streams = block_streams(decoder)
-    return first_read_flops(decoder, lengths, streams=streams) + read_flops(
-        decoder, lengths, decoder.loop.steps - 1, trained=trained, streams=streams)
+    later = decoder.loop.steps - 1
+    return (first_read_flops(decoder, lengths, streams=streams)
+            + read_flops(decoder, lengths, later, trained=trained, streams=streams)
+            + later * differential_flops(decoder, lengths, trained=trained))
+
+
+def differential_flops(decoder: CausalTransformer, lengths, *, trained: bool = False) -> float:
+    """A later evaluation's differential attention (`ResidualReads.differential_attention`): each of its
+    block's softmax layers' reference's queries and their products (`ReadsReference.reference_flops`, their
+    projection alone where `trained`), and its strength's projection of the stream, a column a head."""
+    loop = decoder.loop
+    if loop is None or not isinstance(loop.rule, ResidualReads) or not loop.rule.differential_attention:
+        return 0.0
+    count = 0.0
+    for index in range(*loop.span(decoder.num_layers)):
+        if isinstance(mixer := decoder.mixer_of(index), ReadsReference):
+            count += (mixer.reference_flops(lengths, trained=trained)
+                      + projection_flops(lengths, decoder.emb_features, mixer.reference_heads))
+    return count
 
 
 def _message_flops(decoder: CausalTransformer, lengths, *, trained: bool) -> float:

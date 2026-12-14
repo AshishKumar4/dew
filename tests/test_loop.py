@@ -995,7 +995,8 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
     step runs its first pass's sub-block as one scan of its four layers, as its later passes run the three
     past their first (row 16546), its carry entering as its first layer promotes it: over a bf16 embedding
     table and fp32 layers of no dtype of their own, fp32 from the first layer on; its feed-forwards reading
-    apart (`ResidualReads.sublayers`), their reads' rows beside its layers' (`LayerRows`)."""
+    apart (`ResidualReads.sublayers`), their reads' rows beside its layers' (`LayerRows`), its attention
+    differenced against the stream before its reads (`differential_attention`)."""
     from model_support import scanning
     from test_residual_reads import moved_reads
 
@@ -1004,7 +1005,8 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
     from dew.telemetry.instrumentation import hlo_instructions
 
     reads, mixed = form.startswith("residual reads"), form.endswith("mixed storage")
-    rule = ResidualReads(4, TimeReads(3), sublayers=form.endswith("by sublayer"))
+    apart = form.endswith("by sublayer")
+    rule = ResidualReads(4, TimeReads(3), sublayers=apart, differential_attention=apart)
     loop = (Loop(3, step_norm=False, rule=rule, sampler="spread")
             if reads else Loop(3, layers=(1, 3)))
     plain = tiny(num_layers=4, loop=loop, dtype=None if mixed else "float32")
@@ -1139,14 +1141,15 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_com
     alone (row 16551: a 40-layer hybrid's looped core traced every sub-block of every pass), and its logits
     and gradients are what its passes compute with every sub-block traced apart (an inference pass's) as
     close as float64 reads them; its feed-forwards reading apart (`ResidualReads.sublayers`) alike, their
-    reads' rows padded and masked beside its layers'."""
+    reads' rows padded and masked beside its layers', and its softmax layers' attention differenced against
+    the stream before their reads (`differential_attention`), its linear layers' read as they are."""
     from test_residual_reads import moved_reads
 
     from dew.nn.kernels import generation
     from dew.nn.programs import equations
 
     reads = ResidualReads(4, TimeReads(3, anchor_shift=True, shortcut=True), previous_weight=0.5,
-                          adapter_rank=2, sublayers=sublayers)
+                          adapter_rank=2, sublayers=sublayers, differential_attention=sublayers)
 
     def model(blocks: int, dtype="float32"):
         layers = 4 * (blocks + 1)

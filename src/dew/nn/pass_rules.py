@@ -443,6 +443,14 @@ class ResidualReads:
     (`loop_read_mlp_<layer>`), between the mixer's write and the feed-forward, over the same sources with its
     sub-block's partial offset holding the mixer's update (one source more at a sub-block's first layer,
     `sources`' `mid`), its shift taken back off the feed-forward's output as the layer's is."""
+    differential_attention: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Whether a later evaluation's softmax-attention layers difference their attention against the stream
+    before their reads (`dew.nn.protocols.ReadsReference`): each head's output `M` less `λ` times its
+    reference's `R`, the reference's queries the layer's own projection of that stream over the same keys and
+    values (one attention, no cache of its own), `(M - λ R) / (1 - λ₀)` with `λ` each token's and head's
+    sigmoid of the stream's normalized rows, starting at `λ₀` (`dew.nn.inputs.REFERENCE_START`) so the pass
+    is its own where its reads depart from nothing; a block's other mixers (a linear attention's) read
+    none. The first pass is the decoder's own."""
 
     @classmethod
     def loop_res(cls, block_size: int, read_at: PassReads | TimeReads, **overrides) -> ResidualReads:
@@ -466,7 +474,8 @@ class ResidualReads:
             if type(size) is not int or size < 0:
                 raise ValueError(f"{name} must be a nonnegative integer, got {size!r}")
         switches = {"step_gate": self.step_gate, "identity_keys": self.identity_keys, "scaled": self.scaled,
-                    "anchored": self.anchored, "core_read": self.core_read, "sublayers": self.sublayers}
+                    "anchored": self.anchored, "core_read": self.core_read, "sublayers": self.sublayers,
+                    "differential_attention": self.differential_attention}
         for name, chosen in switches.items():
             if not isinstance(chosen, bool):
                 raise TypeError(f"{name} must be a boolean")

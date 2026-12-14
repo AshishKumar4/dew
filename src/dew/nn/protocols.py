@@ -122,6 +122,7 @@ __all__ = [
     "ProjectsParameters",
     "QuantizesInputs",
     "ReadsClips",
+    "ReadsReference",
     "ReadsTrain",
     "Recomputing",
     "RematChoosing",
@@ -364,6 +365,20 @@ class InputSites(Protocol):
 
     @property
     def input_sites(self) -> tuple[str, ...]: ...
+
+
+@runtime_checkable
+class ReadsReference(Protocol):
+    """A token mixer that differences its attention against a looped pass's reference
+    (`dew.nn.inputs.MixerCall.reference`, `ResidualReads.differential_attention`): the reference's queries
+    taken beside its own over its keys and values, each of its `reference_heads` heads less `λ` times its
+    reference's, the reference's work beside its own its `reference_flops`. A mixer that is not one (a linear
+    or recurrent mixer) is called with none."""
+
+    @property
+    def reference_heads(self) -> int: ...
+
+    def reference_flops(self, lengths, *, trained: bool = False) -> float: ...
 
 
 @runtime_checkable

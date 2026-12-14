@@ -54,8 +54,10 @@ from dew.nn.documents import CrossDocuments
 from dew.nn.flops import attention_flops, cross_attention_flops, projection_flops
 from dew.nn.inputs import (
     PLAIN_CALL,
+    REFERENCE_START,
     AttentionMetadata,
     MixerCall,
+    Reference,
     coordinates_of,
     counted_places,
     document_reach,
@@ -137,6 +139,33 @@ def exclusive_self_attention(attention: jax.Array, value: jax.Array) -> jax.Arra
     norm = jnp.sum(value * value, axis=-1, keepdims=True)
     along = jnp.sum(work * value, axis=-1, keepdims=True) / jnp.where(norm > 0, norm, 1)
     return (work - jnp.where(norm > 0, along, 0) * value).astype(attention.dtype)
+
+
+def paired_heads(own: jax.Array, reference: jax.Array, kv_heads: int, *, axis: int = -2) -> jax.Array:
+    """`own`'s heads on `axis` and `reference`'s (each `H`, in the order grouped-query attention reads them,
+    head `h` its key/value head `h // (H / kv_heads)`'s) as one `2H` of them: each key/value head's group its
+    own heads, then its reference's, so one attention reads both over the same keys and values, each pair
+    of heads at one key/value head (`ReadsReference`, `differenced` taking them apart)."""
+    axis %= own.ndim
+    shape = own.shape
+    grouped = (*shape[:axis], kv_heads, shape[axis] // kv_heads, *shape[axis + 1:])
+    paired = jnp.concatenate([own.reshape(grouped), reference.reshape(grouped)], axis=axis + 1)
+    return paired.reshape(*shape[:axis], 2 * shape[axis], *shape[axis + 1:])
+
+
+def differenced(attention: jax.Array, strength: jax.Array, kv_heads: int) -> jax.Array:
+    """`attention` `[B, S, 2H, Dv]` of paired heads (`paired_heads`) as each of its own heads `M` less `λ`
+    (`strength` `[B, S, H]`) times its reference's `R`, over `1 - λ₀` (`REFERENCE_START`), in at least fp32,
+    rounded once: `M + (λ₀ M - λ R) / (1 - λ₀)`, its own heads exactly where the reference reads as they do
+    and `λ` is `λ₀`."""
+    batch, length, heads, width = attention.shape
+    grouped = attention.reshape(batch, length, kv_heads, 2, heads // (2 * kv_heads), width)
+    wide = at_least_fp32(attention.dtype)
+    own, reference = (grouped[:, :, :, half].reshape(batch, length, heads // 2, width).astype(wide)
+                      for half in (0, 1))
+    start = jnp.asarray(REFERENCE_START, wide)
+    moved = (start * own - strength.astype(wide)[..., None] * reference) / (1 - start)
+    return (own + moved).astype(attention.dtype)
 
 
 def held_reads(index: jax.Array, positions: jax.Array) -> jax.Array:
@@ -500,6 +529,43 @@ class CausalSelfAttention(nn.Module):
     def reads_train(self) -> bool:
         return bool(self.ctx.attention_dropout_rate)
 
+    @property
+    def reference_heads(self) -> int:
+        """The heads its differential against a looped pass's reference differences (`ReadsReference`)."""
+        return self.ctx.num_heads
+
+    @nn.nowrap
+    def reference_flops(self, lengths, *, trained: bool = False) -> float:
+        """A reference's work beside the call's own (`ReadsReference`): its queries' projection and, but where
+        `trained` counts learned matrices' work alone, their products with the keys and values, as many as
+        the call's own."""
+        query = projection_flops(lengths, *self.projections()['q_proj'])
+        if trained:
+            return query
+        window = self.ctx.sliding_window if self.ctx.causal or self.ctx.bidirectional_window else None
+        return query + attention_flops(lengths, self.ctx.num_heads, self.ctx.head_dim, self.value_dim,
+                                       causal=self.ctx.causal, window=window, chunk=self.ctx.attention_chunk)
+
+    def _refuse_reference(self, metadata: AttentionMetadata | None, decode: bool) -> None:
+        """Refuse a reference (`ReadsReference`) where a term of the attention reads its heads apart from
+        their queries, which the reference's pairs double: ALiBi's slopes, a relative bias, a caller's
+        position bias, QSA's selection, nGPT's gains, QK-Clip's sown maxima and a serving step's mixed
+        decode."""
+        held = metadata if metadata is not None else AttentionMetadata()
+        terms = {"alibi": self.alibi, "relative_bias": self.relative_bias is not None,
+                 "position_bias": held.position_bias is not None, "qsa": self.qsa is not None,
+                 "ngpt": self.ctx.ngpt is not None, "admitted": decode and held.admitted is not None,
+                 "qk_clip": self._sows}
+        if read := sorted(name for name, given in terms.items() if given):
+            raise ValueError(f"{self.name}: a looped pass's differential attention pairs its heads with its "
+                             f"reference's, which {', '.join(read)} read apart: run it without them")
+
+    def _referenced(self, attention: jax.Array, reference: Reference | None) -> jax.Array:
+        """The call's heads less their reference's (`differenced`) where it reads one, as they are else."""
+        if reference is None:
+            return attention
+        return differenced(attention, reference.strength, self.ctx.num_kv_heads)
+
     def _packed(self) -> bool:
         return self.packed or self.has_variable('params', 'qkv_proj')
 
@@ -797,6 +863,13 @@ class CausalSelfAttention(nn.Module):
                  and not (self.ctx.attention_dropout_rate and train))
         deferred = self._defers(decode, kv_store, local)
         query, gate, projected_kv = self._query(x, sites=call.site_inputs, normed=not deferred)
+        reference = call.reference
+        if reference is not None:
+            # The reference's queries, through the same projection, norms and rotation, paired with the call's
+            # own by key/value head, so one attention reads both (`ReadsReference`).
+            self._refuse_reference(attention_metadata, decode)
+            referenced, _, _ = self._query(reference.x, keys=False, normed=not deferred)
+            query = constrain(paired_heads(query, referenced, self.ctx.num_kv_heads), HEADS)
         held = None
         if self.ctx.kv_shared:
             if kv_store is None or self.ctx.kv_store_key not in kv_store:
@@ -832,6 +905,8 @@ class CausalSelfAttention(nn.Module):
             attention = self._mixed_attended(query, key, value, positions, attention_metadata)
             return self._output(attention, gate, B, S, own_value, progress)
         sinks = self.sink_proj(x).astype(at_least_fp32(x.dtype)) if self.projected_sinks else self.sinks
+        if reference is not None and sinks is not None:
+            sinks = paired_heads(sinks, sinks, self.ctx.num_kv_heads, axis=-1)
         if local:
             attention = checkpoint_name(local_attention(
                 query, key, value, window=self.ctx.sliding_window, chunk=self.ctx.attention_chunk,
@@ -844,7 +919,7 @@ class CausalSelfAttention(nn.Module):
                 force_fp32_for_softmax=self.ctx.force_fp32_for_softmax,
                 sinks=sinks,
                 softcap=self.ctx.attn_logit_softcap), Residual.CONTEXT)
-            return self._output(attention, gate, B, S, own_value, progress)
+            return self._output(self._referenced(attention, reference), gate, B, S, own_value, progress)
         if refused := self._unhonoured(attention_metadata, "general"):
             raise ValueError(f"{self.name}: only a serving step's decode reads {', '.join(refused)}")
         masking = self._masking(query, key, value, positions, counted, held, rotary_positions, append,
@@ -852,11 +927,15 @@ class CausalSelfAttention(nn.Module):
         if self.qsa is not None:
             masking = self._selected(masking, x, rotary_positions, counted, append, decode)
         bias = self._logit_bias(x, masking, positions, places, counted, attention_metadata, decode, indexed)
+        # A gate the attention's epilogue applies per head reads its own heads, which a reference's pairs
+        # double: it is applied past their difference (`_referenced`).
+        apart = self.exclusive_self_attention and own_value is not None
         taken = (gate if (gate is not None and self.ctx.dex is None and self.ctx.ngpt is None
-                          and not (self.exclusive_self_attention and own_value is not None)) else None)
+                          and reference is None and not apart) else None)
         attention = self._attended(masking, positions, append, sinks, train, bias=bias,
                                    prologues=prologues, gate=taken)
-        return self._output(attention, None if taken is not None else gate, B, S, own_value, progress)
+        return self._output(self._referenced(attention, reference), None if taken is not None else gate, B, S,
+                            own_value, progress)
 
     def _placed_heads(self, query, key, value, positions, places, rotary_positions, tokens, deferred: bool,
                       decode: bool, kv_store) -> tuple[jax.Array, jax.Array, tuple[Hook, Hook] | None]:

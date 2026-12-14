@@ -498,6 +498,59 @@ def test_a_loops_feed_forwards_read_its_sources_apart_from_its_layers():
         parallel.init(jax.random.key(0), tokens)
 
 
+@pytest.mark.parametrize("kv_heads", [4, 2], ids=["heads of their own", "grouped query"])
+def test_a_loops_differential_attention_is_its_pass_until_its_reads_move_and_trains_its_strength(kv_heads):
+    """A residual-read loop whose later passes difference their attention against the stream before their
+    reads (`ResidualReads.differential_attention`), its heads each a key/value head's own or two to one
+    (grouped-query attention, each head's reference read at its own key/value head, `paired_heads`):
+    every read at its drawn parameters, the reference reads as the pass does and the strength starts at
+    `λ₀`, so its logits are the loop's without it, bit for bit, at two passes and one; its reads moved, its
+    reference reads otherwise and moves them; a step's gradient reaches the strength's parameters
+    (`differential_strength`, `differential_bias`). A loop over a block of no softmax attention refuses it."""
+    from test_loop import DELTA_NETS
+
+    tokens = ids()
+    reads = ResidualReads(1, TimeReads(3))
+    loop = Loop(2, step_norm=False, rule=reads)
+
+    def model(rule):
+        return CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False,
+                                    "num_kv_heads": kv_heads, "loop": dataclasses.replace(loop, rule=rule)})
+
+    plain, differenced = model(reads), model(dataclasses.replace(reads, differential_attention=True))
+    variables = differenced.init(jax.random.key(0), tokens)
+    held = {**variables, "params": _dropped(variables["params"], ("differential_",))}
+    for passes in (2, 1):
+        np.testing.assert_array_equal(differenced.with_passes(passes).apply(variables, tokens),
+                                      plain.with_passes(passes).apply(held, tokens))
+    moved = moved_reads(variables, 3)
+    unmoved = {**moved, "params": _dropped(moved["params"], ("differential_",))}
+    assert np.any(np.asarray(differenced.apply(moved, tokens)) != np.asarray(plain.apply(unmoved, tokens)))
+    for name in ("differential_strength", "differential_bias"):
+        assert reached(differenced, moved, moved["params"], tokens, name), name
+    linear = CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False,
+                                  "layer_types": ("linear_attention",) * 2, "kinds": DELTA_NETS,
+                                  "loop": differenced.loop})
+    with pytest.raises(ValueError):
+        linear.init(jax.random.key(0), tokens)
+
+
+def test_a_looped_decoders_count_holds_its_differential_attention_each_later_pass():
+    """A residual-read decoder's count (`model_flops`) holds its differential attention
+    (`ResidualReads.differential_attention`: each softmax layer's reference queries and their products, and
+    its strength's projection) once each later pass: over three passes the count with it less the count
+    without is twice what it is over two."""
+    lengths = np.array([12, 12])
+
+    def counted(passes: int, *, differential: bool) -> float:
+        reads = ResidualReads(1, TimeReads(3), differential_attention=differential)
+        return decoder(Loop(passes, step_norm=False, rule=reads)).model_flops(lengths)
+
+    two, three = (counted(passes, differential=True) - counted(passes, differential=False)
+                  for passes in (2, 3))
+    assert two > 0 and three == 2 * two, (two, three)
+
+
 DEPARTURE_SEEDS = 16
 """Check 1's declared draws of the anchored departure against a NumPy reading of its formula."""
 
@@ -564,12 +617,15 @@ def test_an_anchored_departure_reads_its_formula(scaled, mixture):
 
 
 @pytest.mark.parametrize("reads", [ResidualReads(1, PassReads(3), previous_weight=0.5),
-                                   ResidualReads.loop_res(1, PassReads(3), previous_weight=0.5)],
-                         ids=["anchored", "loop res"])
+                                   ResidualReads.loop_res(1, PassReads(3), previous_weight=0.5),
+                                   ResidualReads(1, PassReads(3), previous_weight=0.5,
+                                                 differential_attention=True)],
+                         ids=["anchored", "loop res", "differential"])
 def test_a_residual_read_loops_cached_decode_is_its_prefills(reads):
     """A residual-read loop's cached decode, a token at a time after its prompt's prefill, scores each place
     as the prefill of its prefix does (check 1): anchored reads, and LoopRes's (`ResidualReads.loop_res`: its
-    layers' and feed-forwards' mixtures of their sources by their keys, and each pass's core read)."""
+    layers' and feed-forwards' mixtures of their sources by their keys, and each pass's core read), and a
+    differential attention's (`differential_attention`), its reference's queries reading the one cache."""
     looped = decoder(Loop(3, step_norm=False, rule=reads))
     drawn = model_draw(looped, (2, 12), VOCAB)
     prompt = 8
