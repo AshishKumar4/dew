@@ -202,3 +202,73 @@ def test_a_served_looped_readout_reports_the_pass_each_answer_cue_exited_at(head
     for response in (*served(gated, strict=True), *served(looped)):
         assert "exit_pass" not in response["answers"]["team"]
     assert served(gated, strict=True) == without_exits(reporting)
+
+
+def test_an_accumulated_decision_loop_on_two_fsdp_shards_steps_as_one_device_does():
+    """Two accumulated batches of a decision run through a gathered loop on two FSDP shards step as one
+    device's update does (check 1), each shard holding its gathered copy and partial gradient of every
+    backbone leaf; a saved unstacked sum finishes on the new layout without discarding its first batch; and
+    a run whose label exits read the coda and embedding beside a causal term trains. A layout's step is
+    compiled once and each draw is its seed's start, which is all a draw changes."""
+    import contextlib
+
+    import optax
+    from decision_support import TICKETS, decision_rows
+    from placement_parity import layouts_agree, widened_start, x64
+
+    from dew.batch import leaves_by_path
+    from dew.data.dataset import DataPartition
+    from dew.distributed.batches import shard_batch
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.protocols import GATHERED_COPY
+    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+
+    def objective(wide=False, **terms):
+        dtype = jnp.float64 if wide else jnp.float32
+        decoder = backbone().clone(loop=Loop(2, layers=(0, 2), gathered=True), dtype=dtype)
+        head = SlotReadout(32, tuple(row[0] for row in ids()), head_dim=8, dtype=dtype)
+        return DecisionObjective(decoder, tokenizer=TOKENIZER, specials=SPECIALS, layout=LAYOUT, head=head,
+                                 **terms)
+
+    data = decision_rows(TICKETS * 4, 4, objective=objective().data())
+    with contextlib.closing(data.train(DataPartition())) as reader:
+        batches = [next(reader), next(reader)]
+
+    def train(devices, seed=0, wide=False, **terms):
+        mesh = MeshSpec(fsdp=devices).build(jax.devices()[:devices])
+        return Trainer(objective(wide, **terms), optax.sgd(.01), mesh=mesh, key=int(seed), accumulation=2,
+                       split=1, advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.),
+                                                       param_dtype="float64" if wide else None))
+
+    steps = {}
+
+    def run(devices, seed):
+        # The float32 run's own start, widened where the truth runs; the step of its layout and width.
+        state = widened_start(train(devices, seed))
+        if (devices, x64()) not in steps:
+            trainer = train(devices, seed, x64())
+            first = shard_batch(trainer.device_mesh, batches[0])
+            steps[devices, x64()] = trainer, trainer.compile(state, first)
+        trainer, step = steps[devices, x64()]
+        first, last = (shard_batch(trainer.device_mesh, batch) for batch in batches)
+        pending, loss, *_ = step(state, first)
+        if devices > 1:
+            copies = pending.compute[GATHERED_COPY]
+            assert set(copies) == {"backbone"}
+            partials = leaves_by_path(pending.window.gradient)
+            params = leaves_by_path(pending.variables["params"])
+            for path, copy in leaves_by_path(copies).items():
+                assert copy.shape == partials[path].shape == (devices, *params[path].shape)
+        state, final, *_ = step(pending, last)
+        return state.variables["params"], loss, final, state.updates
+
+    layouts_agree(run, lambda seed: (np.int32(seed),), "accumulated decision loop", 2, 1)
+    one, restored = train(1), train(2)
+    initial = one.place()[0]
+    first = shard_batch(one.device_mesh, batches[0])
+    held = one.compile(initial, first)(initial, first)[0]
+    held = jax.device_put(held, restored.shardings(held))
+    last = shard_batch(restored.device_mesh, batches[1])
+    assert int(restored.compile(held, last)(held, last)[0].updates) == 1
+    mixed = train(2, input_lm=.1, pass_weights="mean")
+    assert int(mixed.fit(data, steps=2).updates) == 1
