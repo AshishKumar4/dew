@@ -372,7 +372,7 @@ def _packed_launches(matrix, spec, sizes, pins=None, *, interpret: bool = True) 
           tuning.seen() as launched):
         jax.eval_shape(lambda x: gemm.nvfp4_product(x, matrix, sizes, out_dtype=jnp.float32,
                                                     interpret_on_cpu=interpret), spec)
-    return [(observed.config, observed.arguments) for observed in launched.held()
+    return [(observed.config, observed.arguments) for observed in launched
             if isinstance(observed.arguments.op, grouped_quantized.MosaicPackedGmm)]
 
 
@@ -521,7 +521,7 @@ def test_a_packed_nvfp4_prefill_finishing_its_scale_lowers_for_cuda(gpu):
     spec, matrix, sizes = _columned_case(256, grouped=True)
     with generation.chosen(nvfp4="packed"), tuning.seen() as launched:
         lowered_for(lambda x: gemm.nvfp4_product(x, matrix, sizes, out_dtype=jnp.float32), (spec,), gpu)
-    finished = _finished((None, observed.arguments) for observed in launched.held()
+    finished = _finished((None, observed.arguments) for observed in launched
                          if isinstance(observed.arguments.op, grouped_quantized.MosaicPackedGmm))
     assert finished and all(finished), finished
 

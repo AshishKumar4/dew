@@ -1863,7 +1863,7 @@ def ahead_arm(fn: Callable, label: str, *, host: bool = False, launched: bool = 
 
         with tuning.seen() as found:
             outputs = called(*inputs)
-        return outputs, found.held()
+        return outputs, found
 
     return with_launches
 

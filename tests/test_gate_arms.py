@@ -110,7 +110,7 @@ def test_the_arms_arithmetic_is_that_of_where_their_calls_are_placed():
 
 def test_an_arm_whose_launch_takes_a_local_hook_runs_from_its_store(tmp_path):
     """An arm whose launch takes a hook no module holds (a lambda epilogue of the fused norm, which the launch
-    its prepare's trace took holds, `tuning.Seen.held`) prepares into its store and runs from it, computing
+    its prepare's trace took holds, `tuning.shaped`) prepares into its store and runs from it, computing
     what it does outside a part, nothing unprepared: its held record keeps the hook by its name
     (`truths_ahead.HeldName`), which its run never calls (rows 9584, 9600: a held launch refused the store,
     its arms compiled nothing ahead)."""
