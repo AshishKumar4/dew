@@ -141,16 +141,18 @@ def test_a_4b_heads_fused_loss_keeps_its_derived_warpgroup_tile_on_sm90():
     assert all(isinstance(config, Tiles) and config.family == "wgmma" for config in taken), taken
 
 
+@pytest.mark.parametrize("tile", [(64, 64), None], ids=["tiled", "whole"])
 @pytest.mark.parametrize("biased", [False, True], ids=["plain", "biased"])
-def test_a_bf16_heads_gradients_on_the_templates_products_hold_check_1(biased):
+def test_a_bf16_heads_gradients_on_the_templates_products_hold_check_1(biased, tile):
     """`chunked_cross_entropy`'s gradients of a bf16 head on its fused loss (`linear_ce='mosaic'`, an sm90's
-    launches interpreted, its grouped products' too): a plain head's tiles on the template's products
-    (`linear_ce.head_tile_gradients`, its logits' cotangent formed in the first's epilogue), a biased one's
-    on XLA's token-tiled body, each on par with the whole head's logits over drawn heads (check 1) against
-    the float64 head whose logits round to bf16 (`rounded_to`, its cotangent rounding with them). Which ran
-    is the loss's routes': the plain head's backward takes the fused choice its forward takes and launches
-    its products on the template, the biased one's takes its forward's alone and launches none. Operands of
-    eighths, so every product's sum is exact in any order."""
+    launches interpreted, its grouped products' too): a plain tiled head's tiles on the template's products
+    (`linear_ce.head_tile_gradients`, its logits' cotangent formed in the first's epilogue), a plain head
+    that keeps its whole logits on the two products whose prologues form that cotangent from them
+    (`linear_ce.head_chunk_gradients`), a biased one's on XLA's, each on par with the whole head's logits
+    over drawn heads (check 1) against the float64 head whose logits round to bf16 (`rounded_to`, its
+    cotangent rounding with them). Which ran is the loss's routes': a plain head launches its products on
+    the template, a biased one none; the tiled head's backward takes the fused choice its forward takes, the
+    biased one's its forward's alone. Operands of eighths, so every product's sum is exact in any order."""
     tokens, features, vocab = 96, 64, 97
 
     def draw(seed):
@@ -167,7 +169,7 @@ def test_a_bf16_heads_gradients_on_the_templates_products_hold_check_1(biased):
 
     def fused(hidden, table, bias, targets, cotangent):
         def loss(hidden, table):
-            return chunked.chunked_cross_entropy(hidden, head(table, bias), targets, 2, tile=(64, 64),
+            return chunked.chunked_cross_entropy(hidden, head(table, bias), targets, 2, tile=tile,
                                                  predict=False)[0]
 
         with generation.assumed("sm90"), generation.chosen(linear_ce="mosaic", grouped_matmul="mosaic"):
@@ -192,12 +194,13 @@ def test_a_bf16_heads_gradients_on_the_templates_products_hold_check_1(biased):
 
     with generation.routes() as routes:
         jax.eval_shape(fused, *draw(0))
-    taken = [route.kernel for route in routes if route.choice == "linear_ce"]
-    assert taken == ["mosaic"] * (1 if biased else 2), taken
+    if tile is not None:
+        taken = [route.kernel for route in routes if route.choice == "linear_ce"]
+        assert taken == ["mosaic"] * (1 if biased else 2), taken
     products = {route.kernel for route in routes if route.choice == "grouped_matmul"}
     assert products == (set() if biased else {"mosaic"}), products
-    assert_as_exact(jax.jit(fused), jax.jit(whole), draw, f"bf16 head{' biased' if biased else ''} fused",
-                    seeds=32, truth_fn=as_given(truth))
+    label = f"bf16 head{' biased' if biased else ''} {'whole' if tile is None else 'tiled'} fused"
+    assert_as_exact(jax.jit(fused), jax.jit(whole), draw, label, seeds=32, truth_fn=as_given(truth))
 
 
 def test_a_named_fused_heads_gradients_run_interpreted_on_a_host_of_no_gpu():
@@ -425,60 +428,4 @@ def test_a_fused_bf16_heads_gradients_taken_in_its_forward_on_the_templates_prod
         products = {route.kernel for route in routes if route.choice == "grouped_matmul"}
         assert products == launched, (biased, products)
     assert_as_exact(jax.jit(fused), jax.jit(functools.partial(fused, kernel="xla")), draw, "fused bf16 head",
-                    seeds=32, truth_fn=as_given(truth))
-
-
-@pytest.mark.parametrize("biased", [False, True], ids=["plain", "biased"])
-def test_a_whole_bf16_heads_gradients_from_its_kept_logits_on_the_templates_products_hold_check_1(biased):
-    """`chunked_cross_entropy`'s gradients of a bf16 head that keeps its whole logits (`tile=None`,
-    `linear_ce='mosaic'`, an sm90's launches interpreted, its grouped products' too): a plain head's two
-    products forming the logits' cotangent from the kept bf16 logits as they read them
-    (`linear_ce.head_chunk_gradients`), a biased one's from XLA's whole cotangent, each on par with the whole
-    head's logits over drawn heads (check 1) against the float64 head whose logits round to bf16
-    (`rounded_to`). Which ran is the products' routes: the plain head's launch on the template, the biased
-    one's none. Operands of eighths, so every product's sum is exact in any order."""
-    tokens, features, vocab = 96, 64, 97
-
-    def draw(seed):
-        keys = jax.random.split(jax.random.key(seed), 4)
-        hidden, table = (jnp.round(jax.random.normal(key, shape, jnp.float32) * 8) / 8
-                         for key, shape in ((keys[0], (tokens, features)), (keys[1], (vocab, features))))
-        bias = jax.random.normal(keys[2], (vocab,), jnp.float32) / 17 if biased else None
-        targets = jax.random.randint(keys[3], (tokens,), 0, vocab)
-        cotangent = jax.random.normal(jax.random.fold_in(keys[3], 1), (tokens,), jnp.float32)
-        return hidden.astype(jnp.bfloat16), table.astype(jnp.bfloat16), bias, targets, cotangent
-
-    def head(table, bias):
-        return OutputTable(table, vocab_major=True, bias=bias, precision=chunked.BF16)
-
-    def kept(hidden, table, bias, targets, cotangent):
-        def loss(hidden, table):
-            return chunked.chunked_cross_entropy(hidden, head(table, bias), targets, 2, tile=None,
-                                                 predict=False)[0]
-
-        with generation.assumed("sm90"), generation.chosen(linear_ce="mosaic", grouped_matmul="mosaic"):
-            return with_gradients(loss)(hidden, table, cotangent)
-
-    def whole(hidden, table, bias, targets, cotangent):
-        def loss(hidden, table):
-            logits = head(table, bias).logits(hidden)
-            picked = jnp.take_along_axis(logits, targets[:, None], axis=-1)[:, 0]
-            return jax.nn.logsumexp(logits, axis=-1) - picked
-
-        return with_gradients(loss)(hidden, table, cotangent)
-
-    def truth(hidden, table, bias, targets, cotangent):
-        def loss(hidden, table):
-            product = jnp.einsum("td,vd->tv", hidden.astype(jnp.float64), table.astype(jnp.float64))
-            logits = rounded_to(product, jnp.bfloat16) + (0.0 if bias is None else bias.astype(jnp.float64))
-            picked = jnp.take_along_axis(logits, targets[:, None], axis=-1)[:, 0]
-            return jax.nn.logsumexp(logits, axis=-1) - picked
-
-        return with_gradients(loss)(hidden, table, cotangent)
-
-    with generation.routes() as routes:
-        jax.eval_shape(kept, *draw(0))
-    products = {route.kernel for route in routes if route.choice == "grouped_matmul"}
-    assert products == (set() if biased else {"mosaic"}), products
-    assert_as_exact(jax.jit(kept), jax.jit(whole), draw, f"whole bf16 head{' biased' if biased else ''} kept",
                     seeds=32, truth_fn=as_given(truth))
