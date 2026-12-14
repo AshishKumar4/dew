@@ -513,6 +513,17 @@ def _abstract_key(value: ShapedArray, sized: bool = True) -> Hashable:
             parameter_key((manual.varying, manual.unreduced, manual.reduced, manual.unreduced_kind)))
 
 
+@functools.lru_cache(maxsize=1 << 16)
+def _abstract_spelled(value: ShapedArray, sized: bool) -> bytes | None:
+    """`_abstract_key(value, sized)` spelled (`_spelled`), once each abstract value as its key is, where the
+    key holds no opaque part, which a body's key spells at each use in fresh slots; None where it holds one.
+    Every body's digest reads its values' keys spelled: once a process, where each body spelled its own."""
+    key = _abstract_key(value, sized)
+    held: list[Hashable] = []
+    _collect_opaque(key, held)
+    return None if held else _spelled(key)
+
+
 def _cycle_guard(value, kind: type, seen: set[int], *, reject_device: bool,
                  build: Callable[[], Hashable], opaques: list[Hashable] | None = None) -> Hashable:
     """Run `build()` with `id(value)` on active ancestor stack `seen`; on a cycle raise `_Unshareable` when
@@ -558,14 +569,20 @@ def _container_param_key(value, kind: type, recurse: Callable, seen: set[int], *
     # Sort by the keys themselves, before assigning their positions in the opaque table.
     if isinstance(value, (set, frozenset)):
         key = _cycle_guard(value, kind, seen, reject_device=reject_device, build=lambda: (
-            "set", tuple(sorted((recurse(part, None) for part in value), key=repr))))
+            "set", _ordered(recurse(part, None) for part in value)))
     elif isinstance(value, Mapping):
         key = _cycle_guard(value, kind, seen, reject_device=reject_device, build=lambda: (
-            "mapping", tuple(sorted(((recurse(k, None), recurse(v, None)) for k, v in value.items()),
-                                    key=repr))))
+            "mapping", _ordered((recurse(k, None), recurse(v, None)) for k, v in value.items())))
     else:
         return None
     return key if opaques is None else _collect_opaque(key, opaques)
+
+
+def _ordered(keys: Iterable[Hashable]) -> tuple:
+    """An unordered container's keys in the order of their spellings (`repr`), which orders them alike in
+    every process; one key, or none, spelled by no `repr` (an equation's effects, most often one)."""
+    held = tuple(keys)
+    return held if len(held) < 2 else tuple(sorted(held, key=repr))
 
 
 def parameter_key(value) -> Hashable:
@@ -774,14 +791,12 @@ def _extended_dtype(dtype) -> Hashable | None:
 
 class _FitKeys:
     """What a fit's keys share while it lowers alternative rungs of its original trace (`fitting`): each
-    reboxed typed body's live owner (`fit_body_owner`), whose structural digest its reboxings read, and the
-    plain abstract value descriptors already encoded (`fit_aval_encodings`)."""
+    reboxed typed body's live owner (`fit_body_owner`), whose structural digest its reboxings read."""
 
     def __init__(self):
         self.wrapped: weakref.WeakValueDictionary[tuple, jcore.Jaxpr] = weakref.WeakValueDictionary()
         self.aliases: weakref.WeakKeyDictionary[jcore.Jaxpr, weakref.ReferenceType[jcore.Jaxpr]] = (
             weakref.WeakKeyDictionary())
-        self.aval_encodings: dict[int, tuple[Hashable, bytes]] = {}
 
     def owner(self, body: jcore.Jaxpr) -> jcore.Jaxpr:
         if (alias := self.aliases.get(body)) is not None and (owner := alias()) is not None:
@@ -799,8 +814,8 @@ _FIT_KEYS = _cache.untraced(contextvars.ContextVar[_FitKeys | None]("fit_keys", 
 
 @contextlib.contextmanager
 def fitting() -> Iterator[None]:
-    """Within the block, a fit's keys share its bodies' owners and encoded descriptors (`_FitKeys`), as it
-    lowers alternative rungs of its original trace (`dew.algebra.fusion.fit_analysis`)."""
+    """Within the block, a fit's keys share its bodies' owners (`_FitKeys`), as it lowers alternative rungs
+    of its original trace (`dew.algebra.fusion.fit_analysis`)."""
     token = _FIT_KEYS.set(_FitKeys())
     try:
         yield
@@ -812,12 +827,6 @@ def fit_body_owner(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
     """Live owner of a reboxed typed body's structural digest; never used to run the body."""
     scope = _FIT_KEYS.get()
     return jaxpr if scope is None else scope.owner(jaxpr)
-
-
-def fit_aval_encodings() -> dict[int, tuple[Hashable, bytes]] | None:
-    """The current fit's already encoded plain abstract value descriptors, by exact normalized key."""
-    scope = _FIT_KEYS.get()
-    return None if scope is None else scope.aval_encodings
 
 
 def _in_process_digest(jaxpr: jcore.Jaxpr) -> _SubKey:
@@ -834,14 +843,6 @@ def _in_process_digest(jaxpr: jcore.Jaxpr) -> _SubKey:
     sub = _SubKey(*_body_digest(inner, in_process=True, reject_device=False))
     _IN_PROCESS_DIGESTS[inner] = sub
     return sub
-
-
-def _plain_descriptor(part) -> bool:
-    """An encoded aval cannot extend the life of an identity-bearing caller object."""
-    kind = type(part)
-    if kind is tuple:
-        return all(map(_plain_descriptor, part))
-    return kind in (str, int, float, bool, bytes, type(None))
 
 
 def _body_key_of(jaxpr: jcore.Jaxpr, *, cached_only: bool = False) -> _SubKey | None:
@@ -983,45 +984,108 @@ def _digest_parameters(equation: jcore.JaxprEqn, opaques: list[Hashable],
                  for name, part in ordered)
 
 
-def _body_aval_key(emit: Callable[[Hashable], None], opaques: list[Hashable], *, in_process: bool):
-    """Spell each abstract descriptor once per fit and number it in this exact body."""
+_BLOCK = 1 << 16
+"""The bytes of a digest's stream held before they are fed to its hasher (`_Stream`)."""
+
+_PIECE = 2047
+"""The most bytes a digest's hasher is fed at once (`_Stream`): CPython's hasher releases the GIL for an
+update of 2 KiB or more (`HASHLIB_GIL_MINSIZE`), and from then on for every update of it however small."""
+
+
+class _Stream:
+    """A digest's byte stream (`_body_digest`, `provenance_key`, `opaque`'s), held and fed to its hasher a
+    block at a time, in pieces under the size its hasher releases the GIL for (`_PIECE`): a thread that
+    releases the GIL waits to take it again behind the process's other threads (a compile's certifications,
+    a GIL switch interval each), so a body digested a part at a time, each part's update releasing it, waited
+    at every part, and a stream fed whole once at every digest."""
+
+    __slots__ = ("_hasher", "_held")
+
+    def __init__(self):
+        self._hasher, self._held = hashlib.blake2b(digest_size=20), bytearray()
+
+    def feed(self, spelled: bytes) -> None:
+        held = self._held
+        held += spelled
+        if len(held) >= _BLOCK:
+            self._fed()
+
+    def _fed(self) -> None:
+        update = self._hasher.update
+        with memoryview(self._held) as held:
+            for start in range(0, len(held), _PIECE):
+                update(held[start:start + _PIECE])
+        self._held.clear()
+
+    def hexdigest(self) -> str:
+        self._fed()
+        return self._hasher.hexdigest()
+
+
+def _spelled(part: Hashable) -> bytes:
+    """A part of a digest's stream as the stream holds it: its `repr`, encoded."""
+    return repr(part).encode()
+
+
+def _tupled(parts: Sequence[bytes]) -> bytes:
+    """`_spelled` of a tuple whose items are spelled `parts`: `repr`'s form of a tuple, composed of its items'
+    spellings, so an item repeating through a body is spelled once."""
+    return b"(" + parts[0] + b",)" if len(parts) == 1 else b"(" + b", ".join(parts) + b")"
+
+
+def _body_aval_key(emit: Callable[[Hashable], None], opaques: list[Hashable], *,
+                   in_process: bool) -> Callable[[jax_core.AbstractValue], bytes]:
+    """Each abstract value's key in this exact body, spelled (`_spelled`): a plain one's as the process
+    spelled it (`_abstract_spelled`) and, in process, numbered by its descriptor; one with opaque parts keyed
+    once a body and spelled at each use, as its parts take fresh slots."""
+    # A body's binders hold its avals live.
+    spellings: dict[int, bytes] = {}
+    keys: dict[int, Hashable] = {}
+
+    def keyed(given) -> Hashable:
+        if (key := keys.get(id(given))) is None:
+            key = keys[id(given)] = parameter_key(given)
+        return key
+
     if not in_process:
-        return lambda given: _collect_opaque(parameter_key(given), opaques)
+        def portable_key(given) -> bytes:
+            if (ready := spellings.get(id(given))) is not None:
+                return ready
+            # Its key `parameter_key`'s, `_abstract_key` at the scope's sizing.
+            plain = _abstract_spelled(given, sized=_SIZED.get()) if isinstance(given, ShapedArray) else None
+            if plain is not None:
+                spellings[id(given)] = plain
+                return plain
+            return _spelled(_collect_opaque(keyed(given), opaques))
 
-    encodings = fit_aval_encodings()
-    plain_types: dict[int, int] = {}
-    descriptors: dict[bytes, int] = {}
+        return portable_key
 
-    def descriptor(encoded: bytes) -> int:
+    descriptors: dict[bytes, bytes] = {}
+
+    def descriptor(encoded: bytes) -> bytes:
         # Ordinals follow the exact encoding, not equality of an arbitrary parameter.
         ordinal = descriptors.get(encoded)
         if ordinal is None:
-            ordinal = len(descriptors)
-            descriptors[encoded] = ordinal
+            ordinal = descriptors[encoded] = b"%d" % len(descriptors)
             emit(("abstract_descriptor", encoded))
         return ordinal
 
-    def aval_key(given) -> Hashable:
+    def aval_key(given) -> bytes:
         if not isinstance(given, ShapedArray):
-            return _collect_opaque(parameter_key(given), opaques)
-        # A body's binders hold these avals live; a key with opaque parts gets fresh slots.
-        identity = id(given)
-        if (ready := plain_types.get(identity)) is not None:
+            return _spelled(_collect_opaque(keyed(given), opaques))
+        if (ready := spellings.get(id(given))) is not None:
             return ready
-        shape = _abstract_key(given)
         extended = _extended_dtype(given.dtype)
-        shared = encodings if extended is None else None
-        if shared is not None and (encoded := shared.get(id(shape))) is not None:
-            plain_types[identity] = ordinal = descriptor(encoded[1])
-            return ordinal
-        before = len(opaques)
-        key = _collect_opaque((shape, extended), opaques)
-        if len(opaques) != before:
-            return key
-        spelled = repr(key).encode()
-        if shared is not None and _plain_descriptor(shape):
-            shared[id(shape)] = shape, spelled
-        plain_types[identity] = ordinal = descriptor(spelled)
+        if extended is None and (plain := _abstract_spelled(given, sized=True)) is not None:
+            # `_spelled((_abstract_key(given), None))`.
+            encoded = b"(%b, None)" % plain
+        else:
+            before = len(opaques)
+            key = _collect_opaque((_abstract_key(given), extended), opaques)
+            if len(opaques) != before:
+                return _spelled(key)
+            encoded = _spelled(key)
+        spellings[id(given)] = ordinal = descriptor(encoded)
         return ordinal
 
     return aval_key
@@ -1032,83 +1096,84 @@ def _body_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = True,
     """Compute `(blake2b_hex, opaques)` for `jaxpr`. With `in_process=True`, executable callables,
     primitive objects, and extended dtypes stay by exact identity in `opaques`; with `reject_device=True`,
     any `jax.Array` literal/parameter or nested `consts` raises `_Unshareable` without touching device
-    buffers."""
-    hasher = hashlib.blake2b(digest_size=20)
+    buffers.
+
+    The digest is of one stream (`_Stream`): each part spelled (`_spelled`) with a NUL after it, a literal's
+    bytes after its part, and each variable read by its binder's. An equation's part is spelled of its items'
+    spellings (`_tupled`), each of its primitive, context and plain abstract values spelled once a body."""
+    stream = _Stream()
+    feed = stream.feed
     opaques: list[Hashable] = []
-    ctx_keys: dict[int, Hashable] = {}
-    primitive_keys: dict[int, Hashable] = {}
+    contexts: dict[int, bytes] = {}
+    primitives: dict[int, bytes] = {}
     binders: dict[jcore.Var, bytes] = {}
 
-    def feed(part: Hashable) -> None:
-        hasher.update(repr(part).encode())
-        hasher.update(b"\0")
+    def feed_part(part: Hashable) -> None:
+        feed(_spelled(part) + b"\0")
 
-    aval_key = _body_aval_key(feed, opaques, in_process=in_process)
+    aval_key = _body_aval_key(feed_part, opaques, in_process=in_process)
 
     def bind(variables: Sequence[jcore.Var]) -> None:
         # Encode each ordinal once. Preserve both the in-process tag and persistent textual format.
         for var in variables:
             at = len(binders)
-            binders[var] = (((at << 8) | 1).to_bytes(9, "little") if in_process
-                            else repr(("var", at)).encode() + b"\0")
+            binders[var] = ((at << 8) | 1).to_bytes(9, "little") if in_process else b"('var', %d)\0" % at
 
     def feed_atom(atom) -> None:
         if isinstance(atom, jcore.Literal):
             if isinstance(atom.val, jax.Array) and not isinstance(atom.val, jax_core.Tracer):
                 if reject_device:
                     raise _Unshareable
-                feed(("lit_device", _collect_opaque(("object", "jax.Array", _Identity(atom.val)), opaques),
-                      aval_key(atom.aval)))
+                held = _collect_opaque(("object", "jax.Array", _Identity(atom.val)), opaques)
+                feed(b"('lit_device', %b, %b)\0" % (_spelled(held), aval_key(atom.aval)))
                 return
             dtype, value = held_bits(atom.val)
             raw = value.tobytes()
             ext = _collect_opaque(_extended_dtype(dtype), opaques) if in_process else None
-            feed(("lit", str(dtype), ext, value.shape, len(raw), aval_key(atom.aval)))
-            hasher.update(raw)
-            hasher.update(b"\0")
+            feed(b"('lit', %b, %b, %b, %d, %b)\0%b\0" % (_spelled(str(dtype)), _spelled(ext),
+                                                         _spelled(value.shape), len(raw), aval_key(atom.aval),
+                                                         raw))
         else:
-            hasher.update(binders[atom])
+            feed(binders[atom])
 
-    def var_key(var: jcore.Var) -> Hashable:
-        return isinstance(var, jcore.DropVar), aval_key(var.aval)
+    def var_key(var: jcore.Var) -> bytes:
+        return b"(%b, %b)" % (b"True" if isinstance(var, jcore.DropVar) else b"False", aval_key(var.aval))
 
-    feed(("constvars", tuple(var_key(var) for var in jaxpr.constvars)))
-    feed(("invars", tuple(var_key(var) for var in jaxpr.invars)))
+    feed(b"('constvars', %b)\0" % _tupled([var_key(var) for var in jaxpr.constvars]))
+    feed(b"('invars', %b)\0" % _tupled([var_key(var) for var in jaxpr.invars]))
     bind(jaxpr.constvars)
     bind(jaxpr.invars)
-    feed(("eqns", len(jaxpr.eqns)))
+    feed(b"('eqns', %d)\0" % len(jaxpr.eqns))
     for equation in jaxpr.eqns:
         ctx = equation.ctx
-        if (ctx_key := ctx_keys.get(id(ctx))) is None:
+        if (context := contexts.get(id(ctx))) is None:
             if in_process:
                 # JAX interns `JaxprEqnContext` by all fields (`no_collectives` and `cur_abstract_mesh`
                 # included), so keying the interned object preserves every equation-local policy in O(1).
                 ctx_key = _collect_opaque(("object", "eqn_ctx", ctx), opaques)
             else:
                 ctx_key = _collect_opaque(parameter_key(context_key(ctx)), opaques)
-            ctx_keys[id(ctx)] = ctx_key
-        params_key = (_digest_parameters(equation, opaques, in_process, reject_device)
-                      if equation.params else ())
-        effects_key = _collect_opaque(parameter_key(equation.effects), opaques) if equation.effects else ()
+            context = contexts[id(ctx)] = _spelled(ctx_key)
+        params = (_spelled(_digest_parameters(equation, opaques, in_process, reject_device))
+                  if equation.params else b"()")
+        effects = (_spelled(_collect_opaque(parameter_key(equation.effects), opaques))
+                   if equation.effects else b"()")
         primitive = equation.primitive
-        if in_process:
-            identity = id(primitive)
-            if (prim_key := primitive_keys.get(identity)) is None:
-                # Like interned equation contexts, the primitive object is held by every equation.
-                prim_key = _collect_opaque(("object", "primitive", primitive), opaques)
-                primitive_keys[identity] = prim_key
-        else:
-            prim_key = (_named(type(primitive)), primitive.name)
-        feed((prim_key, params_key, ctx_key, effects_key, len(equation.invars),
-              tuple(var_key(var) for var in equation.outvars)))
+        if (called := primitives.get(id(primitive))) is None:
+            # Like interned equation contexts, the primitive object is held by every equation.
+            called = primitives[id(primitive)] = _spelled(
+                _collect_opaque(("object", "primitive", primitive), opaques) if in_process
+                else (_named(type(primitive)), primitive.name))
+        feed(b"(%b, %b, %b, %b, %d, %b)\0" % (called, params, context, effects, len(equation.invars),
+                                               _tupled([var_key(var) for var in equation.outvars])))
         for atom in equation.invars:
             feed_atom(atom)
         bind(equation.outvars)
-    feed(("outvars", len(jaxpr.outvars)))
+    feed(b"('outvars', %d)\0" % len(jaxpr.outvars))
     for atom in jaxpr.outvars:
         feed_atom(atom)
-    feed(("effects", _collect_opaque(parameter_key(jaxpr.effects), opaques) if jaxpr.effects else ()))
-    return hasher.hexdigest(), tuple(opaques)
+    feed_part(("effects", _collect_opaque(parameter_key(jaxpr.effects), opaques) if jaxpr.effects else ()))
+    return stream.hexdigest(), tuple(opaques)
 
 
 def jaxpr_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = False) -> tuple[str, tuple[Hashable, ...]]:
@@ -1172,11 +1237,10 @@ def provenance_key(closed: jcore.Jaxpr) -> str:
     inner = closed.jaxpr
     if (cached := _PROVENANCE_KEYS.get(inner)) is not None:
         return cached
-    hasher = hashlib.blake2b(digest_size=20)
+    stream = _Stream()
 
     def feed(part) -> None:
-        hasher.update(repr(part).encode())
-        hasher.update(b"\0")
+        stream.feed(_spelled(part) + b"\0")
 
     di = inner.debug_info
     if di is None:
@@ -1197,16 +1261,14 @@ def provenance_key(closed: jcore.Jaxpr) -> str:
                 codes, lastis = tb.raw_frames()
                 frames = tuple((code.co_filename, code.co_qualname, code.co_firstlineno, lasti)
                                for code, lasti in zip(codes, lastis, strict=True))
-            encoded = repr(("eqn", names, frames)).encode()
-            source_encodings[source] = encoded
-        hasher.update(encoded)
-        hasher.update(b"\0")
+            encoded = source_encodings[source] = _spelled(("eqn", names, frames)) + b"\0"
+        stream.feed(encoded)
         if equation.params:
             nested: list[str] = []
             _walk_sub_provenance(equation.params, nested, set())
             if nested:
                 feed(("nested", tuple(nested)))
-    digest = hasher.hexdigest()
+    digest = stream.hexdigest()
     _PROVENANCE_KEYS[inner] = digest
     return digest
 
@@ -1226,12 +1288,20 @@ class _Identity:
         return isinstance(other, _Identity) and other.held is self.held
 
 
-_RESOLVED: contextvars.ContextVar[dict[tuple[int, Callable], tuple[tuple, str]] | None] = (
-    contextvars.ContextVar("resolved", default=None))
-"""Each nested program's resolved opaques' digest (`opaque`), by the identity of its opaques (the tuple
-`jaxpr_digest` holds for its body, which every key of that body shares; held beside its digest, so its
-identity names it while the call lasts) and the resolver, within one outermost resolving call and the calls
-its `resolve` makes."""
+class _Resolving(NamedTuple):
+    """What one outermost resolving call (`opaque`) and the calls its `resolve` makes have resolved, each
+    held beside the object whose identity names it, so no other object takes that identity while the call
+    lasts: each nested program's resolved opaques' digest, by the identity of its opaques (the tuple
+    `jaxpr_digest` holds for its body, which every key of that body shares) and the resolver (`bodies`); each
+    opaque value's resolved part, spelled (`_spelled`), by its name, the identity of its value and the
+    resolver (`parts`: a kernel's bodies hold one abstract ref at many parts)."""
+
+    bodies: dict[tuple[int, Callable], tuple[tuple, str]]
+    parts: dict[tuple[str, int, Callable], tuple[object, bytes]]
+
+
+_RESOLVED: contextvars.ContextVar[_Resolving | None] = contextvars.ContextVar("resolved", default=None)
+"""What the outermost resolving call running has resolved (`_Resolving`); None outside one."""
 
 
 def opaque(key, *, resolve: Callable[..., Hashable] | None = None) -> Hashable:
@@ -1242,32 +1312,46 @@ def opaque(key, *, resolve: Callable[..., Hashable] | None = None) -> Hashable:
     its structural digest beside the digest of its resolved opaques: written out at every call of it, a
     kernel body's nested calls grew its description exponentially in their depth. The resolved digest is
     held by the opaques' identity, never by `_SubKey` equality, which is weaker than what `resolve` reads
-    (a JAX abstract ref compares equal across kinds `resolve` tells apart)."""
+    (a JAX abstract ref compares equal across kinds `resolve` tells apart); an opaque value is resolved once
+    a call, by its identity, however many nested programs hold it."""
     if resolve is None:
-        return _opaque(key, None, {})
+        return _opaque(key, None, _Resolving({}, {}))
     if (held := _RESOLVED.get()) is not None:
         return _opaque(key, resolve, held)
-    resolving: dict[tuple[int, Callable], tuple[tuple, str]] = {}
+    resolving = _Resolving({}, {})
     with _records.scoped(_RESOLVED, resolving):
         return _opaque(key, resolve, resolving)
 
 
-def _opaque(key, resolve: Callable[..., Hashable] | None,
-            resolved: dict[tuple[int, Callable], tuple[tuple, str]]) -> Hashable:
+def _opaque(key, resolve: Callable[..., Hashable] | None, resolving: _Resolving) -> Hashable:
     if isinstance(key, tuple) and len(key) == 3 and key[0] == "object":
         if resolve is None:
             return key[:2]
         value = key[2]
         if isinstance(value, _SubKey):
             named = (id(value.opaques), resolve)
-            if (found := resolved.get(named)) is None:
-                parts = repr(_opaque(value.opaques, resolve, resolved)).encode()
-                found = resolved[named] = (value.opaques, hashlib.blake2b(parts, digest_size=20).hexdigest())
+            if (found := resolving.bodies.get(named)) is None:
+                parts = _Stream()
+                parts.feed(_tupled([_resolved_part(part, resolve, resolving) for part in value.opaques]))
+                found = resolving.bodies[named] = (value.opaques, parts.hexdigest())
             return (*key[:2], value.digest, found[1])
         return (*key[:2], resolve(value.held if isinstance(value, _Identity) else value))
     if isinstance(key, tuple):
-        return tuple(_opaque(part, resolve, resolved) for part in key)
+        return tuple(_opaque(part, resolve, resolving) for part in key)
     return key
+
+
+def _resolved_part(part: Hashable, resolve: Callable[..., Hashable], resolving: _Resolving) -> bytes:
+    """A nested program's opaque `part` resolved (`_opaque`), spelled (`_spelled`): an opaque value's once a
+    resolving call (`_Resolving.parts`)."""
+    if not (isinstance(part, tuple) and len(part) == 3 and part[0] == "object"
+            and not isinstance(part[2], _SubKey)):
+        return _spelled(_opaque(part, resolve, resolving))
+    value = part[2].held if isinstance(part[2], _Identity) else part[2]
+    named = (part[1], id(value), resolve)
+    if (found := resolving.parts.get(named)) is None:
+        found = resolving.parts[named] = value, _spelled((*part[:2], resolve(value)))
+    return found[1]
 
 
 def _named(kind: type) -> str:
