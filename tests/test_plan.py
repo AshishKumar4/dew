@@ -1184,7 +1184,7 @@ class _TemplatedHead(LMObjective):
     (`chunked.head_products`), which no CPU's selector takes."""
 
     def tiles_first(self, templated: bool) -> bool:
-        return super().tiles_first(True)
+        return super().tiles_first(templated=True)
 
 
 @pytest.mark.parametrize(("objective", "tiled", "ahead"), [
