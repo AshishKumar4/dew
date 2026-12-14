@@ -786,10 +786,11 @@ def fused_called(launch: Callable, operands: tuple, grads: tuple, *, copies: int
     """Run `launch` on `operands` into a call's outputs, its own zeros: consumers writing disjoint dQ
     columns need no copy axis; grouped dK/dV a stacked ref every query head adds into (`stacked`)."""
     shape = dq_shape if copies is None else (copies, *dq_shape)
-    dq = jax.new_ref(launches.filled(shape, jnp.float32, *operands[:4]))
+    # Each buffer's rows the queries' or keys' (a call's row first), past any copies.
+    dq = launches.filled_ref(shape, jnp.float32, *operands[:4], rows=0 if copies is None else 1)
     if grouped:
         shapes, groups = grads
-        dkv = stacked.zeros(shapes, groups, *operands[:4])
+        dkv = stacked.zeros(shapes, groups, *operands[:4], rows=0)
         launch(*operands, dq, *dkv)
         dk, dv = stacked.read(dkv, groups)
     else:
