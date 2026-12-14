@@ -692,7 +692,7 @@ into a floating dtype from a floating or signed one, or between signed integers 
 
 A quotient, a root, a logarithm and a power are bounded where the operand they need away from zero is held
 there (`terms.Apart`). Beside each value's bound the region's trace carries four facts (read as it is built,
-`terms._region`; the region keeps the bounds), each proven from the program's
+`terms.region`; the region keeps the bounds), each proven from the program's
 inputs taken as finite reals within their declared ranges: a floor `2**l <= |x|`, the side of zero `x` lies
 on, that `x` is no NaN, and that it is finite. They come from a constant's elements, a declared interval that
 holds no zero, and each equation's own (`terms._apart`): a sum of values on one side of zero keeps the largest
@@ -751,7 +751,7 @@ held too, as it rounds what it factors before the product: float32's `a x + a y`
 `x = 1`, `y = 3 2**-24` rounds to the largest, where `a (x + y)` rounds `x + y` to `1 + 2**-22` and overflows,
 so distributivity is admitted only where `a`'s bound and the sum's, `max(x, y) + 1`, add to at most the reach
 (a row scalar out of a sum, a scale lifted out of a product and the carried set's distributed sum alike). A
-window reads the bounds the program proves of the values it takes from outside it (`program._held`, its
+window reads the bounds the program proves of the values it takes from outside it (`program._declared`, its
 inputs' declared ranges): a rule's operand made more than `WINDOW` equations below its head is bounded as the
 program bounds it. Each rule computes its new
 intermediates' bounds from its operands' (`rules.log2_bound`) and states them for the rules after it
@@ -914,17 +914,17 @@ actual capacity still governs which compiler and training plans fit; it is not c
   never fitted to them; a form whose price and profile disagree is a finding against the cost model.
 - One cost vocabulary, two schedules. Every price is told in one vocabulary, the toolkit's `templates.cost.Work`,
   whose units kernel-templates.md §6 states. A term's arithmetic is priced by the rule the kernels' counter
-  prices a kernel body's equation by (`emission.operation_work`, row 5901), its primitive's over its operands'
-  shapes: a product's FLOPs in the mode and passes it multiplies in on the price's target
-  (`product.product_mode`, from its operands' dtypes and its precision as the product declaration reads them, a
-  dot algorithm's passes counted, a TPU's fp32 product its bfloat16 passes); a reduction's operations; a special
-  function's exponentials, a conversion's conversions, any other elementwise operation's operations (a clamp's
-  two), a layout change nothing; and a primitive no rule prices (an atan2, an erf_inv) its elements as work no
-  rate prices (`Work.unpriced_operations`), so no form is cheaper for taking more of it. `cost.work` adds XLA's
-  fusion's own accounting beside it: a leaf's bytes, read once, a product's staged operand bytes, each
-  reduction's and product's kernel and what its result keeps on chip, a contracted multiply nothing. A template
-  kernel's issued work is read from its body into the same record (docs/design/kernel-templates.md §6; today
-  stated by hand, row 5895). The one other per-operation price, a bit form's own, is kernel-templates.md §6's gap (row 5386).
+  prices a kernel body's equation by (`templates.operation_work.operation_work`, row 5901), its primitive's
+  over its operands' shapes: a product's FLOPs in the mode and passes it multiplies in on the price's target
+  (`templates.product_modes.product_mode`, from its operands' dtypes and its precision as the product
+  declaration reads them, a dot algorithm's passes counted, a TPU's fp32 product its bfloat16 passes); a
+  reduction's operations; a special function's exponentials, a conversion's conversions, any other
+  elementwise operation's operations (a clamp's two), a layout change nothing; and a primitive no rule
+  prices (an atan2, an erf_inv) its elements as work no rate prices (`Work.unpriced_operations`), so no
+  form is cheaper for taking more of it. `cost.work` adds XLA's fusion's own accounting beside it: a leaf's
+  bytes, read once, a product's staged operand bytes, each reduction's and product's kernel and what its
+  result keeps on chip, a contracted multiply nothing. A template kernel's issued work is read from its body
+  into the same record (docs/design/kernel-templates.md §6; today stated by hand, row 5895). The one other per-operation price, a bit form's own, is kernel-templates.md §6's gap (row 5386).
 - A schedule turns summed work into seconds over `GpuTarget`'s facts, the one source of device facts, each
   unit's rate from them (`templates.cost.rates`); a unit a target states no rate of (a TPU's vector and
   transcendental units, which no primary source states) is priced by none, and a form is cheaper only where it
@@ -1256,11 +1256,11 @@ derived one replaced is deleted with it, check 1 holding the derived forms to XL
   (`recurrence_chunk.xla_mainloop`), differentiated at every order through `derivatives.linear_tangent` by the
   token update's replay (reverse mode the forms' `backward`, forward mode and every higher order their
   `replay`, below; never the forms' own derivative), its
-  carries typed as every operand varies, its decays' prefix restarting at a token whose decay vanishes in
-  its dtype (`dew.nn.precision.vanishing`, a segmented compensated scan: a span through it is zero, and no later span's sum
-  holds its exponent: a prefix of -2**127 twice is -inf, one of -2**70 loses a later -1), a pair no decay
-  joins selected away before its decay multiplies it. The Mosaic mainloop derives its tile maps from
-  `recurrence_algebra.tile_declaration`. A scalar decay gates pairs and scores after the dot product.
+  carries typed as every operand varies, each span's decay sum its own within a segment that ends at a token
+  whose decay vanishes in its dtype (`dew.nn.precision.vanishing`, `scan.vanished`: a span through it is zero,
+  and no later span's sum holds its exponent: a sum of -2**127 twice is -inf, one of -2**70 loses a later -1),
+  a pair no decay joins selected away before its decay multiplies it. The Mosaic mainloop derives its tile
+  maps from `recurrence_algebra.tile_declaration`. A scalar decay gates pairs and scores after the dot product.
   A per-key decay gates the operands on either side of a shared prefix. The transpose gates the returning
   gradients by the same factors. Inside a sub-chunk the diagonal band multiplies row and key before decay,
   except where both are bounded by one and the key can take the decay once. The native word loop emits
@@ -1291,12 +1291,16 @@ a derived form replaces a hand-written one only where it states the walk, passes
   control flow the template's. Error-aware
   extraction (§1.5) waits for a cell whose cheapest form fails check 1 where an equal one passes: row 3310's
   was the test's schedule, not a form.
-- The chunk's decays (`scan._decays_of`: the compensated prefix and its exponentials) and a gram's evaluation
-  by decay kind (`scan._paired`) are written, not extracted. The compensated prefix is the declaration's
-  numerics, not a candidate: a plain prefix loses about 1e-6 of a deep decay, which no price weighs. Its
-  span sums are one linear map (`scan._spans`) whose transpose is its compensated adjoint, each token's
-  cotangent the sum of the spans covering it, so every derivative of the decays is JAX's through it; a
-  broadcast summed back is the same kind of map (`precision.broadcast_summed`).
+- The chunk's decays (`scan._decays_value`: each span's sum and its exponential) and a gram's evaluation by
+  decay kind (`scan._paired`) are written, not extracted. Each span's sum is its own float32 sum
+  (`scan._spans`: one masked cumsum of the span's terms, as transformers' Mamba-2 `segment_sum` takes them),
+  never a difference of two prefixes, in both forms. That is the declaration's numerics, not a candidate: a
+  difference of plain prefixes (fla's arithmetic) loses a span's sum to its prefixes' magnitude, about 1e-6
+  of a deep decay, which no price weighs (Mamba-2 3.0x past transformers' bar, a 256-token chunk 8.7x,
+  Mamba-3, Gated Oja and the packed delta rule 1.6-2.3x), and the per-span sums hold every bar a compensated
+  prefix held at its accuracy and speed. Every derivative of the decays is JAX's through them, a reverse
+  cumsum of the spans' cotangents; a broadcast summed back is the same kind of map
+  (`precision.broadcast_summed`).
 - A Mosaic launch built from the derived chunk forms' terms is the generator's work (§6.11). Until then the
   Mosaic recurrence takes derived tile algebra inside its own launches.
 - The derived forms run at trace time. A template derivation's forms at one tile (`derive._derived`) are
@@ -1433,8 +1437,11 @@ def derive_scan(declaration: Scan, *, saturation: Saturation, splits_held: int =
 - A generated form replaces the hand-written one when it meets both bars of §4, its efficiency and its
   accuracy. Its internals need not decompose into the hand-written functions. The replacement deletes
   what it replaces in the same change: no switch keeps a hand form beside its derived one.
-- The coupled walk keeps its ordinary local dot when finite. If that dot exceeds the format, its
-  scaled readout carries the score's exponent through the chunk weight and corrected value before landing.
+- A coupled pair's fast forms (the default) hold a chunk's values as floats (`coupled_scan._prepared`):
+  running products, matrix products and one triangular solve, as fla's `chunk_momentum_delta_rule` computes
+  them. Its accurate forms (`setting.accurate`) keep them scaled, past float32's range: there the coupled
+  walk keeps its ordinary local dot when finite, and where that dot exceeds the format, its scaled readout
+  carries the score's exponent through the chunk weight and corrected value before landing.
   A static reader scale multiplies the reader before its reads, a subnormal one as a reference's does.
 - Scaled sums align broadcast operands through `dew.nn.sharding.placed_alike` on Explicit meshes. Independent
   splits on different dimensions survive together; without an Explicit split, the decay keeps its own
@@ -1816,8 +1823,8 @@ Its terms:
   straight into it; on sm100 the tcgen05 and tensor-memory layouts. A thread's input is the packed words it
   loads: a 32-bit word holds 8 E2M1 codes. A declaration names it for each consumer by the consumer's name,
   the MMA that issues its registers (`BitTransform.fragments`: `NVFP4_BFLOAT16`'s `{"wgmma": "wgmma"}`, which
-  the packed GEMM reads as `packed.CONSUMER`, whatever family feeds it), a missing entry refused; a new
-  consumer's fragment is a new entry, no second declaration.
+  the packed GEMM reads by its family's register prefix, `packed.rows_supported`), a missing entry refused;
+  a new consumer's fragment is a new entry, no second declaration.
 - Block scales (NVFP4's 1×16, MX's 1×32) are a separate transform of a fixed layout, which feeds the
   template's promotion and epilogue: a form may re-encode the codes, never the scales. NVFP4's E4M3 scale is
   `bits.E4M3_SCALE`, its fields placed at a float32's own (the code's value times 2^-120,
