@@ -68,7 +68,6 @@ from dew.nn.kernels.templates.attention import (
     padded_call,
     padded_side,
     shared_place,
-    walk_table,
 )
 from dew.nn.kernels.templates.cost import SegmentSteps, Stated
 from dew.nn.kernels.templates.hooks import Side
@@ -1203,7 +1202,8 @@ class _Spans(NamedTuple):
     key_ids: jax.Array | None = None
     query_doc: jax.Array | None = None
     key_doc: jax.Array | None = None
-    walk_tiles: jax.Array | None = None
+    walk_lo: jax.Array | None = None
+    walk_offset: jax.Array | None = None
     walk_count: jax.Array | None = None
     bits: jax.Array | None = None
 
@@ -1217,16 +1217,19 @@ def indexed_views(views: dict, tile: Callable | None) -> dict:
     return {name: (ref, lambda step, index=index: index(found(step))) for name, (ref, index) in views.items()}
 
 
-def indexed_walk(spans: KeySpans, pair: int, block_k: int) -> tuple[jax.Array, jax.Array]:
+def indexed_walk(spans: KeySpans, pair: int, block_k: int) -> tuple[jax.Array, ...]:
     """A call of runs' walks over the key tiles its query blocks of `pair` queries select (the indexed form,
-    docs/design/kernel-templates.md §5): each block's tiles its ranges hold (`BlockMap.ranges`, merged,
-    sorted) laid in order, and each block's step count (`attention.walk_table`): its walk steps those alone,
-    the tiles between its ranges none of its queries reads."""
-    blocks = block_map(spans, pair, block_k)
-    assert blocks.ranges is not None, "a call's indexed walk reads its runs"
-    tiles = jnp.arange(-(-spans.keys // block_k), dtype=jnp.int32)
-    lo, hi = blocks.ranges[..., 0, None], blocks.ranges[..., 1, None]
-    return walk_table(jnp.any((lo <= tiles) & (tiles < hi), axis=-2))
+    docs/design/kernel-templates.md §5): each block's ranges of tiles (`BlockMap.ranges`, merged, sorted),
+    flattened `[B, Qp // pair * R]`, their first tiles (`walk_lo`) and each range's first step among the
+    block's (`walk_offset`, its ranges' lengths before it), and each block's step count (`walk_count`,
+    `[B, Qp // pair]`): its walk steps those alone, the tiles between its ranges none of its queries reads."""
+    ranges = block_map(spans, pair, block_k).ranges
+    assert ranges is not None, "a call's indexed walk reads its runs"
+    lo, hi = ranges[..., 0], ranges[..., 1]
+    lengths = hi - lo
+    offsets = jnp.cumsum(lengths, axis=-1) - lengths
+    rows = lo.shape[0]
+    return lo.reshape(rows, -1), offsets.reshape(rows, -1), jnp.sum(lengths, axis=-1)
 
 
 def reached(spec: algebra.Forward, queries: int) -> int | None:
@@ -1430,16 +1433,19 @@ def _spans_of(spec: algebra.Forward, call: PaddedCall, block_q: int, block_k: in
     if bits is not None and block_k % 32 == 0:
         # Its tiles and walks read off the bits it reads, whole words a tile (`bits_block_map`).
         blocks = bits_block_map(bits, call.query_ids, call.key_ids, block_q=block_q, block_k=block_k)
-        walk_tiles, walk_count = (None, None) if pair is None else bits_walk(bits, pair=pair, block_k=block_k)
+        # Its walk's tiles a table, its offsets none (`bits_walk`): the bits' own size over a tile's.
+        walk_lo, walk_count = (None, None) if pair is None else bits_walk(bits, pair=pair, block_k=block_k)
+        walk_offset = None
     else:
         blocks = block_map(key_spans, block_q, block_k)
-        walk_tiles, walk_count = (None, None) if pair is None else indexed_walk(key_spans, pair, block_k)
+        walk_lo, walk_offset, walk_count = ((None, None, None) if pair is None
+                                            else indexed_walk(key_spans, pair, block_k))
     if bits is None:
         start, end = (jnp.moveaxis(bound, 2, 1) if bound.ndim == 3 else bound
                       for bound in (call.start, call.end))
     return _Spans(start, end, blocks.lo, blocks.hi, blocks.full_lo, blocks.full_hi,
                   blocks.q_lo if readers else None, blocks.q_hi if readers else None,
-                  call.query_ids, call.key_ids, blocks.query_doc, blocks.key_doc, walk_tiles,
+                  call.query_ids, call.key_ids, blocks.query_doc, blocks.key_doc, walk_lo, walk_offset,
                   walk_count, bits)
 
 
@@ -1565,14 +1571,32 @@ class _Program[T: (Tiles, BackwardTiles)]:
     def tile_of(self, first, spans: _Spans | None, row) -> Callable | None:
         """The key tile a walk's step `index` reads for the query block from `first` (batch row `row`): None
         where it is the step's own index, but where the call's runs select its pair's tiles
-        (`indexed_walk`, `attention.bits_walk`), the step's entry of its pair's tiles laid in order."""
+        (`indexed_walk`), the step's tile among its pair's ranges, found by a search of their first steps
+        (log2 R reads a step, R the ranges a pair holds; held across the walk, 2R scalars would hold 128
+        registers at R 64), or where it reads its keys' bits, its entry of its pair's tiles laid in order
+        (`attention.bits_walk`)."""
         if spans is None or spans.walk_count is None:
             return None
-        walk_tiles = spans.walk_tiles
-        assert walk_tiles is not None
-        tiles = walk_tiles.shape[1] // spans.walk_count.shape[1]
-        base = lax.div(first, self.tiles.consumers * self.tiles.block_q) * tiles
-        return lambda index: self._entry(walk_tiles, base + index, row=row)
+        walk_lo, walk_offset = spans.walk_lo, spans.walk_offset
+        assert walk_lo is not None
+        ranges = walk_lo.shape[1] // spans.walk_count.shape[1]
+        base = lax.div(first, self.tiles.consumers * self.tiles.block_q) * ranges
+        at = functools.partial(self._entry, row=row)
+        if walk_offset is None:
+            # Its pair's tiles laid in order, one a step (`attention.bits_walk`): the step's tile read.
+            return lambda index: at(walk_lo, base + index)
+
+        def tile(index):
+            # The last range whose first step is at or before the step's (an empty range's first step its
+            # successor's: the search lands on the latest of equal ones, which holds the step).
+            low, span = jnp.int32(0), ranges
+            while span > 1:
+                half = span // 2
+                low = jnp.where(at(walk_offset, base + low + half) <= index, low + half, low)
+                span -= half
+            return at(walk_lo, base + low) + index - at(walk_offset, base + low)
+
+        return tile
 
     def _positions(self, first, spans: _Spans, row, step, carry):
         """`carry` through `step(carry, position, start, end, holds)` over the positions a query block from

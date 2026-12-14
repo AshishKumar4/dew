@@ -683,10 +683,11 @@ def _row_bits_map(bits: jax.Array, block_q: int, block_k: int) -> BlockMap:
 bits_block_map = nested(_bits_block_map, static_argnames=("block_q", "block_k"))
 
 
-def walk_table(read: jax.Array) -> tuple[jax.Array, jax.Array]:
+def _walk_table(read: jax.Array) -> tuple[jax.Array, jax.Array]:
     """The walk over the key tiles each query block reads (`read` `[B, Qb, Kb]`): each block's tiles in order,
     laid `[B, Qb * Kb]` (a step's tile at its block's first place and the step's index, none past its count),
-    which a walk reads a step's tile off, and each block's count, `[B, Qb]`."""
+    which a walk reads a step's tile off, and each block's count, `[B, Qb]`: a tile's share of the keys'
+    bits it is read off (`bits_walk`), never a sparse call's whole (its ranges', `indexed_walk`)."""
     rows, blocks, tiles = read.shape
     count = jnp.sum(read, axis=-1, dtype=jnp.int32)
     step = jnp.where(read, jnp.cumsum(read, axis=-1, dtype=jnp.int32) - 1, tiles)
@@ -696,14 +697,14 @@ def walk_table(read: jax.Array) -> tuple[jax.Array, jax.Array]:
 
 
 def _bits_walk(bits: jax.Array, pair: int, block_k: int) -> tuple[jax.Array, jax.Array]:
-    """A call of runs' walks over the key tiles its query blocks of `pair` queries read (`walk_table`), off
+    """A call of runs' walks over the key tiles its query blocks of `pair` queries read (`_walk_table`), off
     its keys' bits (`key_bits`); each row by its own (`row_shards`)."""
     return row_shards(functools.partial(_row_bits_walk, pair=pair, block_k=block_k), bits)
 
 
 def _row_bits_walk(bits: jax.Array, pair: int, block_k: int) -> tuple[jax.Array, jax.Array]:
     seen, _ = _bits_tiles(bits, block_k)
-    return walk_table(jnp.any(_blocked(seen, pair, fill=False), axis=2))
+    return _walk_table(jnp.any(_blocked(seen, pair, fill=False), axis=2))
 
 
 bits_walk = nested(_bits_walk, static_argnames=("pair", "block_k"))

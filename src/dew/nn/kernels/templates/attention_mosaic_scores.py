@@ -490,7 +490,8 @@ def _query_program(program: _Program, streams, k_ref, v_ref, spans, *, score: tu
         views |= score_views(family, refs, kinds, "keys", row, head, program.query_tile(queries // pair),
                              band=(pair, program.tiles.block_k))
     if spans is not None and spans.walk_count is not None:
-        # Each step's key tile, its pair's entry for the step where its walk is indexed (`_Program.tile_of`).
+        # Each step's key tiles, read through its pair's ranges where its walk is indexed
+        # (`_Program.tile_of`).
         views = indexed_views(views, program.tile_of(program.query_tile(queries // pair) * pair, spans, row))
     streams = family.opened(streams, views)
     pair_first = program.query_tile(queries // pair) * pair
