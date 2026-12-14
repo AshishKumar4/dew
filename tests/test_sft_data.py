@@ -242,8 +242,8 @@ def test_a_system_turn_before_any_user_query_spans_its_own_block(tools):
 def test_a_long_conversation_tokenizes_about_its_own_text_once(tokenizer, monkeypatch):
     """A conversation of forty exchanges tokenizes less than twice its whole render's text, where
     tokenizing every prefix's render whole reads its text about sixty times over, in a call for the whole
-    and one for each assistant turn's header beside it: a prefix that ends where the whole's next special
-    token begins is the whole's ids up to it."""
+    and one for the header every assistant turn opens on beside it: a prefix that ends where the whole's
+    next special token begins is the whole's ids up to it."""
     conversation = [{"role": "system", "content": SYSTEM}, *(turn for at in range(40) for turn in (
         {"role": "user", "content": f"What is {at} plus {at}?"},
         {"role": "assistant", "content": f"{at} plus {at} is {2 * at}."}))]
@@ -256,4 +256,4 @@ def test_a_long_conversation_tokenizes_about_its_own_text_once(tokenizer, monkey
 
     monkeypatch.setattr(type(tokenizer), "__call__", counted)
     render(tokenizer, conversation)
-    assert sum(read) < 2 * len(whole) and len(read) <= 1 + 40, (sum(read), len(whole), len(read))
+    assert sum(read) < 2 * len(whole) and len(read) <= 2, (sum(read), len(whole), len(read))
