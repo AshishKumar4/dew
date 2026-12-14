@@ -262,7 +262,7 @@ class Decoded(NamedTuple):
 
 
 def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
-                 decoded: tuple = (None, None), *, issued) -> float | None:
+                 decoded: tuple = (None, None), *, issued, terms: int = 1) -> float | None:
     """One step of `tiles` on one multiprocessor, in seconds, the unit a launch's walk
     (`Walk.priced`) and a balanced tail (`handoff_steps`) price their walks in: the longer of its products'
     FLOPs at the multiprocessor's tensor rate for the dtype its MMA issues (`issued`, its caller's: an FP8
@@ -272,7 +272,8 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
     units overlapped, `cost.units`), a step's `step_shared_bytes` of operands of `itemsizes` (the left's
     and the right's) in their `decoded` forms, and those forms' decodes on their busiest unit
     (`decode_seconds`); None where the target states no tensor rate. A pair's step is a CTA's: its rows by
-    the pair's columns (`tile_columns`)."""
+    the pair's columns (`tile_columns`). `terms`, the products a step issues (an fp32 product's parts', each
+    pair `product.terms` gives, `mosaic_gpu.formed_count`)."""
     rates = unit_cost.rates(target, device=False)
     tensor = _tensor_rate(rates, issued, tiles.block_k)
     shared = rates.shared
@@ -280,7 +281,7 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
         return None
     family = family_of(tiles, jnp.bfloat16, target)
     columns = tile_columns(tiles, family)
-    products = 2 * tiles.block_m * columns * tiles.block_k / tensor
+    products = terms * 2 * tiles.block_m * columns * tiles.block_k / tensor
     moved = step_shared_bytes(tiles, family, itemsizes, decoded)
     if targets.tpu(target):
         # A TPU core (`multiprocessors == 1`, no inter-SM L2) DMAs each step's operand blocks from HBM into

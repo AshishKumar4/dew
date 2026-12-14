@@ -33,6 +33,13 @@ MATRIX_TAIL = 'matrix_tail'
 staged at its own swizzle beside the rest (`matrix`), its products into an accumulator of its own."""
 
 
+def formed_streams(count: int | None) -> tuple[str, ...]:
+    """Dew: the streams of an fp32 product's matrix's bf16 parts past its first (`mosaic_gpu.formed_count`,
+    `count` of them; none where None), each step's block of each staged beside `matrix`'s, its products
+    summed with the first's into its one accumulator."""
+    return tuple(f'matrix_{part}' for part in range(1, count or 1))
+
+
 @dataclasses.dataclass(frozen=True)
 class Allocations:
     """Dew: a GEMM launch's shared memory at its tile, as its kernel scopes it (`gmm_allocations`,
@@ -150,7 +157,7 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
                     packed_rows: bool = False, joined: bool = False,
                     packed_format: str | None = None, forms: tuple = (), products: int | None = None,
                     whole: bool = False, parts: tuple[int, int] | None = None,
-                    read: int | None = None) -> Allocations:
+                    read: int | None = None, formed: int | None = None) -> Allocations:
     """Dew: `gmm`'s allocations at `tiles` (`Allocations`), for rows of `dtype` and a matrix of `rhs_dtype`
     (two with `paired`), its side operands' axes and dtypes and its outputs' dtypes: a stream for the rows,
     each matrix and each prologue side operand that follows the steps (`stepped_sides`), each epilogue side
@@ -167,7 +174,9 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
     (`chained.guarded_walk`); `whole`, whether every store is a whole tile (`stores_whole`). `parts`, its
     matrix's columns in parts (`parts_staged`): a block (`MATRIX_TAIL` the rest's) and an accumulator each.
     `read`, the columns its epilogue reads out at a time (`hooks.read_out`), which its side tiles' staging
-    follows where its family loads them as it finishes (`side_columns`)."""
+    follows where its family loads them as it finishes (`side_columns`). `formed`, an fp32 product's bf16
+    parts (`mosaic_gpu.formed_count`): its rows staged fp32, `rhs_dtype` its matrix's parts', a stream each
+    (`formed_streams`)."""
     block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
     # A consumer's accumulators: its share of the rows by the tile's columns, a pair's both where its products
     # span it (`tile_columns`); each stream's slot a multiprocessor's block.
@@ -192,6 +201,7 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
     matrix = words(block_n) if is_packed and not packed_rows else {'matrix': (rhs_block, rhs_dtype)}
     blocks = {**(words(block_m) if packed_rows else {'rows': (lhs_block, dtype)}), **matrix,
               **({'paired': (rhs_block, rhs_dtype)} if paired else {}),
+              **dict.fromkeys(formed_streams(formed), (rhs_block, rhs_dtype)),
               **({JOINED: (lhs_block, dtype)} if joined else {}),
               **(scales_of.blocks(block_m, block_n) if step_scaled else {}),
               # A block-scaled product's rows' and matrix's scales, a step's tiles of each (`gmm`'s
@@ -224,7 +234,8 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
     return Allocations(blocks, (sides['side_smems'], sides['side_barriers'], held['fixed_smems'],
                                 held['fixed_barriers'], decoded),
                        quantized.outputs(part, dtypes, forms), accumulators,
-                       tuple(name for name in ('matrix', MATRIX_TAIL, 'paired') if name in blocks),
+                       tuple(name for name in ('matrix', MATRIX_TAIL, 'paired', *formed_streams(formed))
+                             if name in blocks),
                        GATHERED_STREAMS if gathered and not interpret else (),
                        copied=tuple(((block_m, block_k), dtype)
                                     for name in ('rows', JOINED) if name in blocks), whole=whole,
@@ -298,7 +309,8 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
                      prologue_axes: tuple, prologue_dtypes: tuple, out_dtype, k_major: bool = False,
                      step_scaled: bool = False, block_scaled: bool = False, unstaged: bool = False,
                      gathered: tuple[bool, ...] = (False, False), interpret: bool = False,
-                     whole: bool = False, parts: tuple[int, int] | None = None) -> Allocations:
+                     whole: bool = False, parts: tuple[int, int] | None = None,
+                     formed: int | None = None) -> Allocations:
     """Dew: `tgmm`'s allocations at `tiles` (`Allocations`): a ring for the rows, the cotangent and each
     prologue side operand with rows that follows the steps (`stepped_sides`), each side operand without rows'
     staging, the consumers' meeting where they prepare their stages (not `unstaged`, `rows_unstaged`), and
@@ -309,7 +321,9 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
     are rewritten (`unstaged` false, `Allocations.apart`), and `whole`, whether every store is a whole tile
     (`stores_whole`). `parts`, its cotangent's columns in parts (`column_parts`): a block and an
     accumulator each. `step_scaled`, a step's row of scales streamed beside its rings; `block_scaled`, both
-    operands' block-scale tiles (a rows-contiguous call's, `_scale_tiles`)."""
+    operands' block-scale tiles (a rows-contiguous call's, `_scale_tiles`). `formed`, an fp32 product's bf16
+    parts (`mosaic_gpu.formed_count`), which each consumer forms of its depth share of the rows' stage and of
+    the cotangent's whole, staged in buffers of its own (`mosaic_tgmm._formed_stages`)."""
     block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
     stepped, _, fixed = stepped_sides(family, prologue_axes, 'rows')
     extent = {'rows': block_k, 'depth': block_m}
@@ -333,7 +347,10 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
         blocks = {**blocks, 'ring_1': ((block_k, parts[0]), rhs_dtype),
                   TAIL: ((block_k, parts[1]), rhs_dtype)}
     shared = () if gathered[1] else ('ring_1',) if parts is None else ('ring_1', TAIL)
-    return Allocations(blocks, (held['fixed_smems'], held['fixed_barriers'], *meeting),
+    parted = () if formed is None else tuple(
+        family.staged_memory((tiles.warpgroups, formed, block_k, columns), jnp.bfloat16)
+        for columns in (tiles.share, block_n))
+    return Allocations(blocks, (held['fixed_smems'], held['fixed_barriers'], list(parted), *meeting),
                        ((part, jnp.dtype(out_dtype)),),
                        tuple(((tiles.share, width), jnp.float32) for width in columns),
                        shared, () if interpret else gathered_rings(gathered),
