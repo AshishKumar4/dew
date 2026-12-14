@@ -226,16 +226,17 @@ def test_a_conversations_speakers_are_the_spans_each_prefixs_render_gives_them(n
 
 
 @pytest.mark.parametrize("tools", [None, [ADD]], ids=["plain", "tools"])
-def test_a_system_turn_before_any_user_query_spans_what_it_adds_to_the_rest(tools):
+def test_a_system_turn_before_any_user_query_spans_its_own_block(tools):
     """Under a template that refuses a conversation naming no user query yet (Qwen 3.8's), one opening on a
-    system message renders: its system tokens lead, and every later token is the id and speaker the same
-    conversation without the system message renders, its tools block the system's."""
+    system message renders: the system's tokens are its block (the template's instructions and the tools
+    in it), and the user's are its turn from the token that opens it."""
     qwen = AutoTokenizer.from_pretrained(TOKENIZERS.parent / "hf" / "qwen38-dense-tiny")
+    whole = qwen.apply_chat_template(MEDIUM, tools=tools, tokenize=False)
     ids, roles = render_conversation(qwen, Conversation.parse(MEDIUM, tools), "qwen38")
-    rest_ids, rest_roles = render_conversation(qwen, Conversation.parse(MEDIUM[1:]), "qwen38")
-    opened = len(ids) - len(rest_ids)
-    assert opened > 0 and set(roles[:opened].tolist()) == {Role.SYSTEM.value}
-    assert ids[opened:].tolist() == rest_ids.tolist() and roles[opened:].tolist() == rest_roles.tolist()
+    opened, answered = whole.index("<|im_start|>user"), whole.index("<|im_start|>assistant")
+    assert ids.tolist() == qwen(whole, add_special_tokens=False)["input_ids"]
+    assert {role: qwen.decode(ids[roles == role.value]) for role in (Role.SYSTEM, Role.USER)} == {
+        Role.SYSTEM: whole[:opened], Role.USER: whole[opened:answered]}
 
 
 def test_a_long_conversation_tokenizes_about_its_own_text_once(tokenizer, monkeypatch):
