@@ -85,7 +85,13 @@ traces each surrogate's written bodies, not its pilot's generated functions.
   - `Surrogate`: a declared surrogate gradient's forward or backward body (§1.3). Rules rewrite inside it, and no
     rule relates it to anything outside it.
   - `KernelGlue`: the XLA glue of a kernel's custom derivative around its Pallas launches, which rules rewrite as
-    any other math; the launches stay opaque leaves.
+    any other math; the launches stay opaque leaves. A launch the binder binds with a meaning
+    (`Realization.launch`) declares its value's, its primal's, its forward's and its pullback's spans with a
+    statement (`KernelGlue.declared`, the pullback's its meaning's reverse mode, whatever pullback the launch
+    runs), the types of the arrays it was bound over and, where it returns fewer, the places of the results
+    it returns among its function's (`KernelGlue.kept`: a saving forward forwards its operands, dead-code
+    elimination drops what no one reads), so the fusion search reads the launch as its statement states it,
+    whatever kernel its body runs, where a region reaches across it (§2 "Fusion").
   - `Activation`: an activation's gated or ungated product (the fusion seam its epilogue reads), which rules
     rewrite within, as a `Surrogate` span's body.
   - `Algebra`: a derivative written only to restructure algebra (§1.3), which the pass rewrites freely: a span
@@ -366,7 +372,16 @@ fitted to them, and a rule set ships only with measured receipts.
   product a plain dot (row 8996); so a plain JAX program compiled through Dew runs the templates its products
   match (row 3450). A product of rows held in several axes (a model's `[batch, sequence, features]`
   projections and their gradients, as Dew's own layers trace them) is the template's over its rows
-  flattened, its region the product alone. A search that weighs a region's variants itself (row 9038's
+  flattened, its region the product alone. A product a model launched itself (a projection's, a norm's
+  arithmetic, as Dew's modules bind their launches) is one of these: the search reads each bound launch by
+  its statement (`fusion._launched_meaning`: a training step's forward, its pullback, an undifferentiated
+  primal), and opens it where a region it takes reaches across it, its every product written and a neighbour
+  joined (`fusion._joined`), never a launch of several products a region would split; opened, its products
+  read the rows a model holds in several axes as it holds them and its reverse mode's barrier keeps the
+  values its neighbours make of what it releases (`fusion._canonical`), so a projection's casts, scales,
+  residual adds and Dew's activations are its epilogue, a norm launch's normalization a projection's
+  prologue, and the sum of two input gradients one launch's epilogue (row 16710: before it, a step's pass
+  formed no region around a model's own projection). A search that weighs a region's variants itself (row 9038's
   whole-layer search) reads them,
   over one `fusion.Index` a body, through `fusion.regions` (each product region as the pass finds it, before `fused_program` sets aside those an
   attention or recurrence region holds; `fusion.eligible`, those it weighs beside the calls that excluded the
