@@ -552,8 +552,11 @@ def render_conversation(tokenizer: PreTrainedTokenizerBase, conversation: Conver
     rows = conversation.text_rows(where)
     tools = conversation.tools
 
-    def text(count: int, *, prompt: bool) -> str:
-        rendered = _rendered(tokenizer, rows[:count], tools, generation_prompt=prompt,
+    def text(count: int, *, prompt: bool, stood: int | None = None) -> str:
+        # The first `count` messages' render, message `stood`'s content stood in for (`CONTENT`).
+        messages = rows[:count] if stood is None else [
+            *rows[:stood], {**rows[stood], "content": CONTENT}, *rows[stood + 1:count]]
+        rendered = _rendered(tokenizer, messages, tools, generation_prompt=prompt,
                              where=where, thinking=thinking, tokenize=False)
         if not isinstance(rendered, str):
             raise ValueError(f"tokenizer {where!r} answered the chat template with "
@@ -571,28 +574,19 @@ def render_conversation(tokenizer: PreTrainedTokenizerBase, conversation: Conver
         # The first `index + 1` messages' render, or the whole's up to where the next message's opens.
         try:
             return ids_of(index + 1, prompt=False)
-        except ValueError:
+        except ValueError as refused:
             if whole is None or conversation.messages[index].role is Role.ASSISTANT or index + 1 == len(rows):
                 raise
-            own, following = stood(index), stood(index + 1)
-            if own is None or following is None:
-                raise
+            try:
+                own, following = (text(len(rows), prompt=False, stood=at) for at in (index, index + 1))
+            except ValueError as stand_in:
+                raise refused from stand_in
             ended = len(whole.text) - _shared_text(own[::-1], whole.text[::-1])
             between = [begin for begin, _, _ in whole.anchors
                        if ended <= begin < _shared_text(following, whole.text)]
             if len(between) < 2:
                 raise
             return whole.ids_of(whole.text[:between[1]])
-
-    def stood(index: int) -> str | None:
-        # The whole conversation rendered with message `index`'s content stood in for, None where refused.
-        changed = [*rows[:index], {**rows[index], "content": CONTENT}, *rows[index + 1:]]
-        try:
-            rendered = _rendered(tokenizer, changed, tools, generation_prompt=False, where=where,
-                                 thinking=thinking, tokenize=False)
-        except ValueError:
-            return None
-        return rendered if isinstance(rendered, str) else None
 
     whole = _Tokenized(tokenizer, text(len(rows), prompt=False)) if _templated(tokenizer) else None
     full = ids_of(len(rows), prompt=False).tail if whole is None else whole.ids
