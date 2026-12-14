@@ -83,14 +83,11 @@ from ..residuals import (
     recomputing,
     with_gathered,
 )
-from ..sharding import RESIDUAL, constrain, declared
+from ..sharding import RESIDUAL, STREAMS, constrain, declared
 from ..short_conv_site import ShortConvSite
 
 if TYPE_CHECKING:
     from .causal_transformer import CausalTransformer
-
-STREAMS = ("activation_batch", "activation_length", None, "activation_embed")
-"""Manifold-constrained hyper-connections' `[B, S, hc_mult, D]` residual streams."""
 
 
 @dataclasses.dataclass(frozen=True)

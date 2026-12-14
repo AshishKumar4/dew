@@ -279,11 +279,15 @@ def _stepped(model):
     return run
 
 
-def test_a_streamed_memory_loops_step_runs_its_sinkhorns_and_blend_as_their_launches_where_chosen():
-    """The streamed memory loop's step (`_streamed_memory_loop`), lowered for an H100 with the fused
-    launches chosen (`FUSED_MIXES`), runs each comb and lane mixing as the Sinkhorn launch and each pass's
-    lanes' blend as the blend's, forward and reverse: the sites ask their selectors."""
-    from kernel_compile import lowered_for
+@pytest.mark.parametrize("rows", [1, 2], ids=["one device", "rows split by a data axis"])
+def test_a_streamed_memory_loops_step_runs_its_sinkhorns_and_blend_as_their_launches_where_chosen(rows):
+    """The streamed memory loop's step (`_streamed_memory_loop`), lowered for H100s with the fused launches
+    chosen (`FUSED_MIXES`), on one device and on an automatic data axis splitting its rows, runs each comb and
+    lane mixing as the Sinkhorn launch and each pass's lanes' blend as the blend's, forward and reverse: the
+    sites ask their selectors with their logits' and totals' logical axes, by which each launch runs on its
+    shard's rows, where the selectors refused an unnamed placement on the data axis (row 16776)."""
+    from jax.sharding import PartitionSpec
+    from kernel_compile import Expected, lowered_for
 
     from dew.nn.kernels import generation
     from dew.nn.kernels.lowered import kernel_calls
@@ -292,8 +296,11 @@ def test_a_streamed_memory_loops_step_runs_its_sinkhorns_and_blend_as_their_laun
     variables = jax.eval_shape(looped.init, jax.random.key(0), tokens)
     specs = (variables, jax.ShapeDtypeStruct(tokens.shape, tokens.dtype),
              jax.ShapeDtypeStruct((*tokens.shape, VOCAB), jnp.float32))
+    placed = None if rows == 1 else Expected((("data", rows),), (None, PartitionSpec("data"),
+                                                                 PartitionSpec("data")), frozenset())
     with generation.assumed("sm90"), generation.chosen(**FUSED_MIXES):
-        names = [call.name for call in kernel_calls(lowered_for(_stepped(looped), specs, "sm90"), unrun=True)]
+        lowered = lowered_for(_stepped(looped), specs, "sm90", placed)
+        names = [call.name for call in kernel_calls(lowered, unrun=True)]
     launches = ("sinkhorn_forward", "sinkhorn_backward", "memory_blend_forward", "memory_blend_backward")
     assert all(any(launch in name for name in names) for launch in launches), names
 
