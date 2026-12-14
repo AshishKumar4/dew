@@ -287,3 +287,15 @@ def test_each_matrix_of_a_stack_newton_schulz_orthogonalizes_is_as_near_float64_
 
     assert_as_exact(lambda stack: newton_schulz(stack, NEWTON_SCHULZ, 5, 1e-8), optax_stack, draw,
                     f"a {'x'.join(map(str, shape))} stack's Newton-Schulz", seeds=NEWTON_SCHULZ_SEEDS)
+
+
+def test_a_muon_step_on_fp16_operands_of_a_small_update_is_finite():
+    """A Muon step whose Newton-Schulz runs on fp16 operands (`ns_precision='F16_F16_F32'`) over a long
+    matrix of a small norm (one entry of 0.002) is finite: its Frobenius scale divides the matrix before
+    its Gram, where folded into the Gram the scale's square passed fp16's range and turned its zeros NaN."""
+    from dew.optim import scale_by_muon
+
+    update = {"w": jnp.zeros((256, 1024), jnp.float32).at[3, 5].set(0.002)}
+    transform = scale_by_muon(nesterov=False, ns_precision="F16_F16_F32")
+    stepped, _ = transform.update(update, transform.init(update), update)
+    assert bool(jnp.all(jnp.isfinite(stepped["w"]))), stepped["w"]
