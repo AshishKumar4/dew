@@ -268,7 +268,9 @@ def _tgmm_split(lhs, rhs, group_sizes, shape: tuple, *, tiles: Tiles, out_dtype,
         gather=gather, whole_steps=dense, registers=registers, shared=shared, runs=tiles.splits)
     assert not isinstance(partials, tuple)  # one gradient, no cotangents side by side
     summed = partials.reshape(g, tiles.splits, m, n).sum(axis=1)
-    return (summed if epilogue is None else epilogue(summed)).astype(out_dtype)
+    # The epilogue on its groups' rows one tile of the output's columns, as a launch's tiles run it.
+    stored = summed if epilogue is None else epilogue(summed.reshape(g * m, n)).reshape(g, m, n)
+    return stored.astype(out_dtype)
 
 
 def tgmm_row_multiple(tiles: Tiles, family: mosaic.Family, *, unstaged: bool, interpret: bool) -> int:
