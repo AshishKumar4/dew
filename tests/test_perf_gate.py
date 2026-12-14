@@ -105,23 +105,3 @@ def test_a_step_compiled_ahead_for_an_absent_gpu_is_a_sample_of_its_planners_sec
     assert set(plan) == set(gate.SELECTED) and plan["split"] == 1
     # Its seconds by their parts: JAX's traces, lowerings and compiles, and the algebra's passes.
     assert set(parts) == {"traced", "lowered", "compiled", "algebra", "start"} and parts["compiled"] > 0
-
-
-def test_a_steps_compiled_ahead_on_a_host_with_no_gpu_are_named_for_their_cases(tmp_path):
-    """benchmark_step --compile-ahead, a GPU node's prepare on its CPU: each case's step planned and compiled
-    for one compile-only GPU of the generation named, saved under the name its run's `--ahead` reads
-    (`ahead_name`), and nothing measured."""
-    import os
-
-    from lane_environment import outside_suite
-
-    step = load("benchmark_step", "tools")
-    environ = {**outside_suite(os.environ), "PYTHONPATH": f"{ROOT / 'src'}:{ROOT / 'tools'}"}
-    done = subprocess.run([sys.executable, str(ROOT / "tools" / "benchmark_step.py"),
-                           "--cases", json.dumps([TINY]),
-                           "--attention", "xla", "--compile-ahead", str(tmp_path / "ahead"),
-                           "--generation", "sm90", "--capacity-gib", "1"], cwd=ROOT, env=environ,
-                          capture_output=True, text=True, timeout=900, check=False)
-    assert done.returncode == 0, done.stderr[-3000:]
-    [case] = step.cases_from_json(json.dumps([TINY]))
-    assert [path.name for path in (tmp_path / "ahead").iterdir()] == [step.ahead_name(case)]

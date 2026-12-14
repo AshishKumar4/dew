@@ -8,12 +8,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import INTERPRETS
+from generation_support import COMPILES_ON_CPU, INTERPRETS
 from jax.ad_checkpoint import checkpoint_name
 from reference_error import assert_as_exact
 
 from dew.nn import norms
-from dew.nn.kernels import formats, fused_gemm, generation
+from dew.nn.kernels import formats, fused_gemm, gemm, generation
 from dew.nn.numerics import ACCURATE
 
 
@@ -40,6 +40,21 @@ def test_a_regions_price_reads_its_declared_precision_and_every_bank_of_its_matr
         rate = generation.gpu_target().memory_rate
     assert thrice.fused_seconds > 2 * once.fused_seconds, (thrice, once)
     assert found.fused_seconds >= 4 * 4096 * 4096 * 2 / rate, found
+
+
+@COMPILES_ON_CPU
+def test_a_dense_launch_is_priced_and_routed_on_a_compile_only_gpu():
+    """`fused_gemm.launch_seconds` and `gemm.side_by_side` ask of a dense product's launch by its operands'
+    and its group sizes' shapes alone (`gemm_route.DENSE_SIZES`), so a process on a compile-only GPU (an
+    AOT plan's, a composed step's fit search) prices and routes it: its sizes had been an array, which a
+    compile-only client cannot make."""
+    bf16 = jnp.dtype(jnp.bfloat16)
+    shaped = functools.partial(jax.ShapeDtypeStruct, dtype=bf16)
+    with generation.assumed("sm90"), jax.default_device(generation.compile_only_gpus("sm90")[0]):
+        seconds = fused_gemm.launch_seconds(4096, 1024, 2048, bf16, None, paired=False, epilogue=None,
+                                            out_dtypes=(bf16,), target=generation.gpu_target())
+        gemm.side_by_side(shaped((4096, 1024)), (shaped((1024, 2048)),) * 2, bf16, None, whole=True)
+    assert seconds is not None and seconds > 0, seconds
 
 
 def test_a_regions_arms_are_priced_no_faster_than_their_launches_walks_at_their_derived_tiles():
@@ -121,6 +136,39 @@ def test_a_routed_pairs_launch_seconds_are_its_launchs_own():
         routed = walked(target=target, groups=experts, gathered=tokens)
         dense = walked(target=target)
     assert launched is not None and routed == launched != dense, (routed, launched, dense)
+
+
+def _residual_silu(rows, down):
+    """A low-rank gate's input formed in its up product's prologue: the down product's silu, scaled."""
+    return (rows + jax.nn.silu(down * 0.25)).astype(rows.dtype)
+
+
+def test_a_launchs_seconds_price_its_hooks_special_functions_its_prologues_once_a_column_tile():
+    """`fused_gemm.launch_seconds` of a gated residual's up product on an H100 (24,576 rows of 256 into
+    8192): a prologue forming its rows with a silu of a side is formed again by every column tile its launch
+    walks, so it adds at least an exponential a value of the rows for each of the fewest column tiles any
+    tile walks (256 columns a tile) at the device's special-function rate; a logistic epilogue at least one
+    a value it stores (`MosaicGmm._hook_seconds`). Priced at none, the fusion took the prologue in and the
+    launch ran 920 us, bound by its special functions."""
+    from dew.nn.kernels.templates import cost
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    rows, depth, width, bf16 = 24576, 256, 8192, jnp.dtype(jnp.bfloat16)
+    target = generation.gpu_target("NVIDIA H100 80GB HBM3")
+    down = jax.ShapeDtypeStruct((rows, depth), jnp.float32)
+    formed = Hook(_residual_silu, (Side(down, ("rows", "depth")),))
+
+    def seconds(**hooks):
+        found = fused_gemm.launch_seconds(rows, depth, width, bf16, None, paired=False, out_dtypes=(bf16,),
+                                          target=target, **{"epilogue": None, **hooks})
+        assert found is not None, hooks
+        return found
+
+    special = cost.rates(target, device=True).special
+    assert special is not None
+    bare = seconds()
+    assert seconds(prologue=formed) - bare >= rows * depth * (width // 256) / special, (bare, special)
+    assert seconds(epilogue=jax.nn.sigmoid) - bare >= rows * width / special, (bare, special)
 
 
 def test_a_scaled_routed_pairs_launch_seconds_take_its_prologue():

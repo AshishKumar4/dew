@@ -24,7 +24,7 @@ from .templates.gemm.hooks import NO_HOOKS, Hooks
 from .templates.product_modes import eight
 
 if TYPE_CHECKING:
-    from .templates import mosaic, resources, tail as tail_of
+    from .templates import cost, mosaic, resources, tail as tail_of
     from .templates.gemm import allocations, derivation, pricing
 
 
@@ -42,6 +42,50 @@ def _stages_for(family: mosaic.Family, outputs: tuple, config: tiling.Tiles) -> 
 def _stored_dtypes(ba) -> tuple:
     """The dtypes a bound product call stores: its epilogue's outputs', else its one output's."""
     return ba.arguments['hooks'].out_dtypes or (ba.arguments['out_dtype'],)
+
+
+def _hook_work(hooks: Hooks, name: str, family: mosaic.Family) -> cost.Work | None:
+    """One value's work of `hooks`' prologue or epilogue (`name`) as a kernel on `family` runs it: its program
+    traced at the tile its launch's key traces it at (`grouped_launch.hook_operands`: `TRACED_TILE`, an
+    epilogue's widened to whole runs of a narrowed output, `epilogue_extent`) counted as a kernel body's is
+    (`emission.emitted`, its special functions in the family's forms, `hooks.hook_forms`), over the tile's
+    values; None where it has none or none a tile calls (a grouped epilogue its route has not bound). Counted
+    once a kernel call's making (`tuning.once_a_call`), the hooks held no longer: a bound prologue's meaning
+    holds its trace's values (`gemm._PROLOGUE_MEANINGS`), which a table past the call would keep."""
+    if getattr(hooks, name) is None:
+        return None
+    return tuning.once_a_call(hooks, ('hook work', name, family),
+                              lambda: _counted_hook_work(hooks, name, family))
+
+
+def _counted_hook_work(hooks: Hooks, name: str, family: mosaic.Family) -> cost.Work | None:
+    """`_hook_work`'s count."""
+    from dew.nn import programs
+
+    from .grouped_launch import epilogue_extent, hook_operands
+    from .templates import cost, emission
+    from .templates.gemm.hooks import hook_forms
+    from .templates.gemm.locality import tile_callable
+    from .templates.hooks import TRACED_TILE
+
+    if not tile_callable(getattr(hooks, name)):
+        return None
+    epilogue = name == 'epilogue'
+    hook = hooks.after() if epilogue else hooks.before()
+    assert callable(hook), name
+    operands = hook_operands(hook, hooks.epilogue_axes if epilogue else hooks.prologue_axes,
+                             hooks.epilogue_dtypes if epilogue else hooks.prologue_dtypes,
+                             hooks.accumulators if epilogue else 1,
+                             epilogue_extent(hooks) if epilogue else TRACED_TILE)
+    # Traced in no mesh, as a launch's key traces it (`tuning.program`): a hook computes tile by tile.
+    with programs.meshless():
+        jaxpr = jax.make_jaxpr(lambda *values: hook(*values))(*operands).jaxpr
+    rows, columns = operands[0].shape
+    if not rows * columns:
+        return None  # a dense hook's tile of a call of no rows (`dense_hook_shape`): no value's work
+    work = emission.emitted(jaxpr, 1, None, forms=hook_forms(family)).fixed
+    return cost.repeated(work, 1 / (rows * columns))
+
 
 
 def _stored_bytes(ba, rows: int, width: int) -> float:
@@ -1617,16 +1661,42 @@ class MosaicGmm(_Mosaic):
                 # A decode step's partials hold its rows, a TMA descriptor's whole 8s of them.
                 held = axes.whole(rows, row_tiles.TMA_ROWS)
             out_width = width
+        step = pricing.step_seconds(unswapped, target, itemsizes, decoded,
+                                    issued=ba.arguments['tokens'].dtype)
+        formed, finishing = self._hook_seconds(ba, unswapped, family, target, step,
+                                               outputs=held * out_width)
+        summed = pricing.summed_seconds(unswapped, target) if ba.arguments.get('exact_sums') else 0.0
         return walk.priced(operand_bytes=operand_bytes, held=held, width=out_width,
                            uniform_depth=bool(ba.arguments.get('dense')),
                            stored=_stored_bytes(ba, rows, width), itemsizes=itemsizes,
-                           multiprocessors=_multiprocessors(target),
-                           step_seconds=pricing.step_seconds(unswapped, target, itemsizes, decoded,
-                                                             issued=ba.arguments['tokens'].dtype),
+                           multiprocessors=_multiprocessors(target), step_seconds=step,
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
-                           partial_bytes=self._slice_bytes(ba, tile, target),
-                           serial=pricing.summed_seconds(unswapped, target) if ba.arguments.get('exact_sums')
-                           else 0.0, tail=self._planned_tail(ba, tile, target))
+                           partial_bytes=self._slice_bytes(ba, tile, target), serial=summed + formed,
+                           tail=self._planned_tail(ba, tile, target), finishing=finishing)
+
+    def _hook_seconds(self, ba, tile: tiling.Tiles, family: mosaic.Family, target, step: float | None, *,
+                      outputs: int) -> tuple[float, float]:
+        """The seconds the launch's hooks' own work takes beside its products at `tile` on `family`
+        (`_hook_work`): its prologue's on each step's block of rows (`block_m x block_k` values, at one
+        multiprocessor's rates), which every program forms again for each column tile it walks of them, as
+        each step's wait past its products (`SplitWalk.serial`; where a rewriting warpgroup forms it beside
+        the products, `rewritten`, its excess over a step's alone), and its epilogue's over the `outputs`
+        values of its product it reads out, at the device's rates (`SplitWalk.stored`'s `finishing`). A
+        gated residual's up product (a low-rank gate's 256 columns), its silu formed in a prologue, formed it
+        again for each of its 128 column tiles at 64 columns a tile: bound by its special functions, 920 us a
+        launch on an H100, where the walk priced none of them."""
+        from .templates import cost
+        from .templates.gemm.locality import effective_hooks
+
+        hooks = effective_hooks(ba)
+        prologue, epilogue = _hook_work(hooks, 'prologue', family), _hook_work(hooks, 'epilogue', family)
+        block = tile.block_m * tile.block_k
+        formed = 0.0 if prologue is None else cost.walked(cost.repeated(prologue, block), target)
+        if self._prologue_rewritten(ba, family):
+            formed = max(0.0, formed - (step or 0.0))
+        finishing = 0.0 if epilogue is None else cost.overlapped(
+            cost.units(cost.repeated(epilogue, outputs), cost.rates(target, device=True))[0], target)
+        return formed, finishing
 
     def _slice_bytes(self, ba, config: tiling.Tiles, target) -> int:
         """One depth slice's fp32 partials as a split launch at `config` declares them

@@ -476,46 +476,33 @@ def _narrowed_placement(up_proj: Dense, gates: jax.Array, hc: int,
 
 def _narrowed_read(up_proj: Dense, gates: jax.Array, normed: jax.Array, shape: tuple,
                    placement: tuple[jax.sharding.PartitionSpec, dict] | tuple[()]) -> jax.Array:
-    """A gated site's read as one product (row 16709): its up projection's per-stream matrices side by side
-    a run at a time (`wide.interleaved`), the product's epilogue (`wide.Narrowed`) gating each stream's
-    normed row by the logistic of its product, rounded as the projection rounds it, and taking their mean
-    in fp32, the streams read in place (a `runs` side): no `[B, S, H*D]` weights are written, and the
-    rounded product only where a derivative is taken, its reverse's residual (`wide.Narrowed`'s `saved`),
-    which its reverse reads in place of the product formed again in fp32, its products the projection's
-    16-bit ones (row 16793: formed again, an H100 step's three sites' reverses took 13.8 ms more, their
-    products fp32 in XLA). The read is in the dtype the gating and the normed rows promote to, as the two
-    products' mean is: fp32 rows (a residual held in fp32) read in fp32. Where its `placement` splits its
-    rows (`_narrowed_placement`), each shard reads its own rows and gathers the kernel, whose gradient the
-    gather's transpose reduces and scatters back (row 16782)."""
+    """A gated site's read where its rows are placed (`_narrowed_placement`), as the plain read states it:
+    each stream's normed rows gated by the logistic of its columns of the up projection, rounded as the
+    projection rounds it, their mean in fp32, which the algebra pass writes as one product whose epilogue
+    reads the streams in place (`fusion._narrowed`, `wide.Narrowed`: no `[B, S, H*D]` product or weights
+    written but the rounding a reverse reads), row 16709. The read is in the dtype the gating and the normed
+    rows promote to, as the two products' mean is: fp32 rows (a residual held in fp32) read in fp32. Where
+    its `placement` splits its rows, each shard reads its own rows and gathers the kernel (read as the
+    step's copy, `read_narrow`), whose gradient the gather's transpose reduces and scatters back (row
+    16782)."""
     from flax.core import meta
 
     from dew.nn.copies import read_narrow
-    from dew.nn.kernels import gemm
-    from dew.nn.kernels.templates.gemm import wide
-    from dew.nn.kernels.templates.hooks import Hook, Side
 
     hc, width = shape[2:]
     dtype = jnp.dtype(gates.dtype if up_proj.dtype is None else up_proj.dtype)
     kernel = read_narrow(up_proj, 'kernel', meta.unbox(up_proj.get_variable('params', 'kernel')), dtype)
-    out_dtype = jnp.result_type(dtype, normed.dtype)
 
-    def combine(*tiles):
-        parts, rows = tiles[:hc], tiles[hc:]
-        return sum((logistic(part.astype(dtype)) * row).astype(jnp.float32)
-                   for part, row in zip(parts, rows, strict=True)) / hc
-
-    def product(gates, kernel, normed):
-        matrix = wide.interleaved(*(kernel[:, stream * width:(stream + 1) * width] for stream in range(hc)))
-        streams = Side(normed.reshape(-1, hc, width), ('rows', 'runs', 'columns'))
-        hook = Hook(wide.Narrowed(combine, hc, out_dtype, rounded=dtype, saved=True), (streams,))
-        read, = gemm.gemm(gates.reshape(-1, gates.shape[-1]).astype(dtype), matrix, None, epilogue=hook,
-                          out_dtype=out_dtype, out_dtypes=(dtype, out_dtype), precision=up_proj.precision)
-        return read.reshape(*gates.shape[:-1], width)
+    def read(gates, kernel, normed):
+        up = jax.lax.dot_general(gates.astype(dtype), kernel, (((gates.ndim - 1,), (0,)), ((), ())),
+                                 precision=up_proj.precision, preferred_element_type=jnp.float32)
+        streams = (*gates.shape[:-1], hc, width)
+        return jnp.mean(logistic(up.astype(dtype)).reshape(streams) * normed.reshape(streams), axis=-2)
 
     if not placement:
-        return product(gates, kernel, normed)
+        return read(gates, kernel, normed)
     split, gathered = placement
-    return on_shards(product, split, (gates, kernel, normed), gathered=gathered)
+    return on_shards(read, split, (gates, kernel, normed), gathered=gathered)
 
 
 def gated_write(streams, injection, output):

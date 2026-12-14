@@ -847,12 +847,18 @@ def hidden(family: "Family", consumers: int) -> Callable[[int, int], tuple[int, 
 
 
 def plan(launches, family: "Family", target, *, programs: int | None = None) -> tuple[LaunchPlan, ...] | None:
-    """Each launch must fit at some residency. Use the named target for both registers and staging."""
+    """Each launch must fit at some residency. Use the named target for both registers and staging. Each
+    launch planned once a kernel call's making (`tuning.once_a_call`), however many of its derivations ask:
+    a cold hybrid step's grouped derivations planned 11,500 launches, 7 s of its trace."""
+    from dew.nn.kernels import tuning
+
     plans = []
     with generation.as_target(target):
         block = targets.shared_budget(target)
         for launch in launches:
-            if (chosen := _plan(launch, family, block, programs)) is None:
+            chosen = tuning.once_a_call(launch, ("planned", family, target, programs),
+                                        lambda launch=launch: _plan(launch, family, block, programs))
+            if chosen is None:
                 return None
             plans.append(chosen)
     return tuple(plans)

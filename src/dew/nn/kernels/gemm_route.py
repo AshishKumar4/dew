@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 from typing import Literal
 
+import jax
 import jax.numpy as jnp
 
 from dew import _cache
@@ -53,11 +54,17 @@ def _one_launch(reached: list, group_sizes, dtype, prologue, options: dict, *, w
     return None
 
 
+DENSE_SIZES = jax.ShapeDtypeStruct((1,), jnp.int32)
+"""A dense call's one group's size as a route's question binds it (`_launch_route`, `_keeps_launch`,
+`gemm.side_by_side`, `fused_gemm.launch_seconds`): abstract, as its operands are, no array made (a
+compile-only GPU's client makes none: a composed step's fit search priced a dense launch)."""
+
+
 def _launch_route(d, matrix, form: dict, group_sizes, dtype, prologue, options: dict, whole: bool):
     """The route Mosaic GPU's launch takes `d @ matrix` in `form` (`_one_launch`'s) by, as `_gemm` binds it
     (`_mosaic_route`), else False."""
     interpret = xla_products.interpreted(options['interpret_on_cpu'])
-    sizes = jnp.full((1,), d.shape[0], jnp.int32) if group_sizes is None else group_sizes
+    sizes = DENSE_SIZES if group_sizes is None else group_sizes
     out = at_least_fp32(dtype) if prologue is not None else jnp.dtype(dtype)
     call, product = _gemm_call(d, matrix, sizes, None, (), (), None, (), (), (out,), several=False,
                                transpose_rhs=options['transpose_rhs'], interpret=interpret,
@@ -111,7 +118,7 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
     # (`_cache.trial`), the call `_gemm` makes after it certifying its own.
     with _cache.trial():
         interpret = xla_products.interpreted(options['interpret_on_cpu'])
-        group_sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if group_sizes is None else group_sizes
+        group_sizes = DENSE_SIZES if group_sizes is None else group_sizes
         if part_counts(lhs.dtype, rhs.dtype, options['precision']) is not None:
             lhs, rhs = lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16)
         cases = []
@@ -211,7 +218,7 @@ def _prologue_keeps_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, pro
     XLA's program of the whole product."""
     interpret = xla_products.interpreted(options['interpret_on_cpu'])
     dense = group_sizes is None
-    sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(jnp.int32)
+    sizes = DENSE_SIZES if dense else group_sizes.astype(jnp.int32)
     product = declared(lhs.dtype, options['precision'], outputs=(out_dtype,), operands=(lhs.dtype, rhs.dtype))
     sides, axes, broadcast = hook_sides.launchable(prologue_arrays, prologue_axes)
     kernels, cases = [], []

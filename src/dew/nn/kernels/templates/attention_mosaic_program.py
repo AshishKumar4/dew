@@ -19,6 +19,7 @@ import numpy as np
 from jax import lax
 from jax.core import ShapedArray, Tracer
 from jax.experimental import pallas as pl
+from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew import _cache
 from dew.nn import programs
@@ -30,6 +31,7 @@ from dew.nn.kernels.templates import (
     axes,
     band,
     bundles,
+    cost,
     handoffs,
     layout,
     mosaic,
@@ -73,6 +75,7 @@ from dew.nn.kernels.templates.attention import (
 from dew.nn.kernels.templates.cost import SegmentSteps, Stated
 from dew.nn.kernels.templates.hooks import Side
 from dew.nn.programs import branches, called, equations, is_inlined_call, live, on_tile
+from dew.telemetry.instrumentation import UNSIZED
 
 
 def few_rows(family: mosaic.Family, rows: int | None) -> bool:
@@ -1015,9 +1018,11 @@ def bounded_by_keys(config: "Tiles | BackwardTiles", keys: int | None) -> bool:
 
 def dq_shared(family: mosaic.Family, config: "BackwardTiles", width: int, dtype, *, head: int | None,
               keys: int | None = None) -> bool:
-    """Whether Hopper WGMMA fused d128 consumers exchange dS to split dQ by columns."""
+    """Whether Hopper WGMMA fused d64 and d128 consumers exchange dS to split dQ by columns: each adds its
+    share of a query tile's dQ over every consumer's keys once, where each consumer apart adds a whole tile
+    over its own keys, twice the stores and reductions a step."""
     consumers = config.consumers
-    if head != 128 or family.name != "wgmma" or bounded_by_keys(config, keys):
+    if head not in (64, 128) or family.name != "wgmma" or bounded_by_keys(config, keys):
         return False
     if (consumers < 2 or not config.queries_first or config.shared_keys
             or not (family.adds_through_shared and streams_operands(family))
@@ -1394,6 +1399,33 @@ def stated(spec: algebra.Forward, batch: int, heads: int, *, tile_walk: TileWalk
         visits[index % programs] += order[index // width]
     return Stated(steps, longest=max(visits), tiles=len(order) * width, segments=segments, alike=alike,
                   streamed=streamed)
+
+
+def dense_estimate(batch: int, heads: int, tile_walk: TileWalk, issued: int, operands: Sequence,
+                   out_type) -> pl.CostEstimate:
+    """A spans call's cost as XLA's cost analysis reads it (the custom call's `cost_estimate`, which
+    `emission.built_with` passes through): every tile of its walk's padded extents taken whole, the `issued`
+    product columns its launch computes a logit (recomputed products included) and one exponential, and its
+    `operands` (a gradient's buffer among them, filled in place) and outputs (`out_type`) moved once. Never a
+    statement (`cost.Stated`): a spans walk's tiles are its data's (`walks` None), so it registers no launch
+    the derivation prices, and its launch's count is unsized (`estimated`)."""
+    (queries, keys), (block_q, block_k) = tile_walk.extents, tile_walk.blocks
+    logits = batch * heads * -(-queries // block_q) * block_q * -(-keys // block_k) * block_k
+    return cost.estimate(2 * logits * issued, *operands, *jax.tree.leaves(outputs.structs(out_type)),
+                         transcendentals=logits)
+
+
+def estimated(launch: Callable) -> Callable:
+    """`launch`, a spans call's (its cost XLA's `dense_estimate`), each call declared unsized to Dew's FLOP
+    count (`instrumentation.UNSIZED`, as a launch stating its common walk alone is): the estimate counts
+    every pair its tiles cover and every product it recomputes, never the call's work."""
+
+    @functools.wraps(launch)
+    def declared(*operands):
+        with set_xla_metadata(**{UNSIZED: "1"}):
+            return launch(*operands)
+
+    return declared
 
 
 def modelled(spec: algebra.Forward, batch: int, heads: int, queries: int, widths: int) -> int | None:

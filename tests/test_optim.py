@@ -261,3 +261,41 @@ def test_a_scheduled_rate_is_as_near_float64_as_optaxs(name):
 
     assert_as_exact(as_given(dew), as_given(optax_rates), draw, f"the {name} rate", seeds=RATE_SEEDS,
                     truth_fn=truth)
+
+
+NEWTON_SCHULZ_SEEDS = 8
+"""Check 1's declared seeds for a stack's Newton-Schulz against optax's of each of its matrices, sized paired
+by `seeds_for` on armada: 8 for each of its three shapes."""
+
+
+@pytest.mark.parametrize("shape", [(3, 96, 16), (3, 16, 96), (2, 24, 24)], ids=["tall", "wide", "square"])
+def test_each_matrix_of_a_stack_newton_schulz_orthogonalizes_is_as_near_float64_as_optaxs(shape):
+    """A stack's Newton-Schulz (`dew.newton_schulz.newton_schulz`), its Frobenius scale folded into the first
+    step where the stack is more than twice as long as it is short, is as near its float64 iteration as
+    optax's orthogonalization of each of its matrices."""
+    from optax.contrib._muon import orthogonalize_via_newton_schulz
+
+    from dew.newton_schulz import NEWTON_SCHULZ, newton_schulz
+
+    def draw(seed):
+        return (np.random.default_rng(seed).standard_normal(shape).astype(np.float32),)
+
+    def optax_stack(stack):
+        coefficients = jnp.asarray(NEWTON_SCHULZ, stack.dtype)
+        return jnp.stack([orthogonalize_via_newton_schulz(matrix, coefficients, 5, eps=1e-8)
+                          for matrix in stack])
+
+    assert_as_exact(lambda stack: newton_schulz(stack, NEWTON_SCHULZ, 5, 1e-8), optax_stack, draw,
+                    f"a {'x'.join(map(str, shape))} stack's Newton-Schulz", seeds=NEWTON_SCHULZ_SEEDS)
+
+
+def test_a_muon_step_on_fp16_operands_of_a_small_update_is_finite():
+    """A Muon step whose Newton-Schulz runs on fp16 operands (`ns_precision='F16_F16_F32'`) over a long
+    matrix of a small norm (one entry of 0.002) is finite: its Frobenius scale divides the matrix before
+    its Gram, where folded into the Gram the scale's square passed fp16's range and turned its zeros NaN."""
+    from dew.optim import scale_by_muon
+
+    update = {"w": jnp.zeros((256, 1024), jnp.float32).at[3, 5].set(0.002)}
+    transform = scale_by_muon(nesterov=False, ns_precision="F16_F16_F32")
+    stepped, _ = transform.update(update, transform.init(update), update)
+    assert bool(jnp.all(jnp.isfinite(stepped["w"]))), stepped["w"]

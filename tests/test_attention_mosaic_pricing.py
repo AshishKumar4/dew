@@ -632,6 +632,65 @@ def test_counted_registers_and_sass_disassembly_contracts(monkeypatch):
     assert sass.sass_findings_of(retired) == ()
 
 
+def test_a_blackwell_forward_a_compile_refuses_whole_takes_another_familys_whole_walk():
+    """A B200's gated inference of a 9B-shaped layer's packed batch (16 heads over 4 at width 256, 12288
+    tokens in six documents) whose `tcgen05.rows` walk a compile refuses whole (its kernel spilling,
+    `report.refuse_launch`, as an sm100's ptxas does): its derivation weighs each family's offer by price
+    (`MosaicForward._tiles`), so it takes another family's whole walk, one launch, over a column split of
+    rows, a launch a column block, each walking every score again."""
+    from dew.nn.kernels.templates import attention_route, report
+    from dew.nn.kernels.templates.hooks import Hook, Side
+    from dew.nn.mixers.attention import gated
+
+    lengths = (2016, 1568, 3040, 1056, 2592, 2016)
+    documents = np.concatenate([np.full(n, i + 1, np.int32) for i, n in enumerate(lengths)])[None]
+    spans = template.spans(12288, 12288, 1, causal=True, segment_ids=jnp.asarray(documents))
+
+    # The mixer's declared gate (an epilogue hook, `attention_route.epilogue_hook`), as its layer states it.
+    gate = attention_route.epilogue_hook(lambda o, g: gated(o, g, "sigmoid"))
+
+    def forward(q, k, v, g):
+        with generation.chosen(attention_mainloop="mosaic"):
+            return attention_route.attend(q, k, v, spans, template.Hooks(
+                output=Hook(gate, (Side(g, template.Kind.OUTPUT),))))
+
+    shapes = (_sd(1, 12288, 16, 256), _sd(1, 12288, 4, 256), _sd(1, 12288, 4, 256), _sd(1, 12288, 16, 256))
+    with generation.assumed("sm100"), tuning.seen() as seen:
+        jax.make_jaxpr(forward)(*shapes)
+        (observed,) = [o for o in seen if isinstance(o.op, attention_mosaic.MosaicForward)]
+        op, ba = observed.op, observed.arguments
+        whole = op.remaining(ba)
+        assert isinstance(whole, attention_mosaic.Tiles)
+        assert whole.family == "tcgen05.rows" and whole.columns is None, whole
+        report.refuse_launch(op, ba, whole, {"attention_forward"})
+        taken = op.remaining(ba)
+    assert isinstance(taken, attention_mosaic.Tiles)
+    assert taken.columns is None and taken.family != "tcgen05.rows", taken
+
+
+def test_a_blackwell_training_forward_a_compile_refuses_steps_down_to_a_priced_offer():
+    """A B200's training forward (32 heads over 8 at width 64, causal, its residuals kept for the backward)
+    whose `tcgen05.rows` walk a compile refuses (its kernel spilling, `report.refuse_launch`, as an sm100's
+    ptxas may): its derivation prices the family's next offers, each traced with the peaks launch its walk
+    takes at its relaunch's tiles on another family (`peaks_tiles`), and steps down to one."""
+    from dew.nn.kernels.templates import report
+
+    q, k = _sd(1, 4096, 32, 64), _sd(1, 4096, 8, 64)
+    with generation.assumed("sm100"):
+        op, ba = attention_mosaic.bind_forward(q, k, k, template.spans(4096, 4096, 1, causal=True), None,
+                                               scale=None, natural=attention_mosaic.NATURAL,
+                                               residuals=template.Kept.SPLIT, scaled=False, in_key=False)
+        first = taken = op.remaining(ba)
+        assert isinstance(first, attention_mosaic.Tiles) and first.family == "tcgen05.rows", first
+        # The derivation's offer as it launches (its mode resolved) is what a compile refuses.
+        for _ in range(2):
+            report.refuse_launch(op, ba, taken, {"attention_forward"})
+            taken = op.remaining(ba)
+    assert isinstance(taken, attention_mosaic.Tiles), taken
+    assert taken.main_walk() != first.main_walk() and (
+        taken.family != "tcgen05.rows" or taken.relaunch_family is not None), taken
+
+
 @pytest.mark.parametrize("causal", [True, False], ids=["causal", "full"])
 def test_three_consumers_issuing_their_logits_ahead_price_below_two_as_an_h100_measured(causal):
     """An H100's d64 forward at B2 S8192 32/8 heads ran three consumers issuing their logits ahead (64 x 128
@@ -650,3 +709,110 @@ def test_three_consumers_issuing_their_logits_ahead_price_below_two_as_an_h100_m
             "two": tiles(64, 256, 3, 2, family="wgmma"), "three": tiles(64, 128, 3, 3, family="wgmma"),
             "three ahead": tiles(64, 128, 3, 3, family="wgmma", ahead=True)}.items()}
     assert price["three ahead"] < min(price["two"], price["three"]), price
+
+
+def test_a_serial_launch_hides_logits_only_where_it_is_the_walk_issuing_them_ahead():
+    """An H100's training forward at three consumers issuing logits ahead (64 x 128, d64) prices each of its
+    launches by what that launch issues (`launch_serial`, read off each launch's name, `Named`): its peaks
+    pass, which issues none ahead, hides nothing, as it is whether or not its config states `ahead`; its walk
+    hides its logits' share, in its natural form too; a launch of a column block of the values, its logits'
+    share of its own columns. A split decode step's launches are named too (`Named.split`)."""
+    import dataclasses
+
+    from dew.nn.kernels.templates import attention_decode, attention_mosaic_derivation
+    from dew.nn.kernels.templates.attention_mosaic_launch import Named
+
+    q, kv = _sd(2, 8192, 32, 64), _sd(2, 8192, 8, 64)
+    spans = template.spans(8192, 8192, 2, causal=True)
+    with generation.assumed("sm90"):
+        op, ba = attention_mosaic.bind_forward(q, kv, kv, spans, None, residuals=template.Kept.SPLIT,
+                                               in_key=False, scale=None, natural=False)
+        target = generation.gpu_target()
+        found = attention_mosaic_derivation.forward_price_work(
+            *op._price_inputs(ba), attention_mosaic.Tiles(64, 128, 3, 3, family="wgmma", ahead=True), target)
+    assert found is not None
+    shares = {named.kind: attention_mosaic.launch_serial(named, consumers=3, ahead=True, query_width=64,
+                                                         value_width=64).ahead for *_, named in found}
+    assert shares == {"peaks": 0.0, "training": 0.5}, shares
+    block = attention_mosaic.launch_serial(Named("forward", natural=False, scaled=False, columns=32),
+                                           consumers=3, ahead=True, query_width=64, value_width=64)
+    assert block.ahead == 64 / 96, block
+    natural = attention_mosaic.launch_serial(Named("forward", natural=True, scaled=False), consumers=3,
+                                             ahead=True, query_width=64, value_width=64)
+    assert natural.ahead == 0.5, natural
+    spans = dataclasses.replace(template.spans(1, 4096, 8, lengths=jnp.full((8,), 4096, jnp.int32)),
+                                per_span=4, form="spans")
+    with generation.assumed("sm90"):
+        op, ba = attention_decode._stream_op(jnp.zeros((8, 4, 8, 64), jnp.bfloat16), _sd(8, 4096, 8, 64),
+                                             _sd(8, 4096, 8, 64), spans, None, scale=None, table=None,
+                                             sources=None, partial=True, splits=2)
+        split = attention_mosaic_derivation.forward_price_work(*op._price_inputs(ba), op.derived(ba, target),
+                                                               target)
+    assert split and all(named is not None and named.split for *_, named in split), split
+
+
+@COMPILES_ON_CPU
+def test_a_document_packed_calls_launches_each_state_xla_their_walks_dense_cost():
+    """An H100's document-packed grouped training step (spans: its walked tiles are its documents', which
+    price no launch, `attention_mosaic_program.walks`) states XLA's cost analysis a cost on each of its
+    launches: every tile of its walk dense, each logit an exponential and the products the launch computes
+    (the backward's recomputed scores and cotangents among them), every array it moves once (the gradients
+    the fused backward adds into its operands' buffers included); and declares that estimate no count of its
+    work to Dew's FLOP count (`instrumentation.UNSIZED`)."""
+    from dew.nn.attention import scaled_dot_product_attention
+    from dew.telemetry.instrumentation import UNSIZED
+
+    documents = jnp.repeat(jnp.asarray([[1, 2]], jnp.int32), 512, axis=1)
+
+    def loss(q, k, v):
+        return scaled_dot_product_attention(q, k, v, causal=True, segment_ids=documents,
+                                            implementation="template").astype(jnp.float32).sum()
+
+    q, kv = _sd(1, 1024, 4, 64), _sd(1, 1024, 2, 64)
+    with generation.assumed("sm90"):
+        traced = jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2)))(q, kv, kv)
+    launches = {}
+    for equation in programs.equations(traced.jaxpr):
+        if equation.primitive in programs.NATIVE_KERNELS:
+            meshes = equation.params.get("meshes") or (None,)
+            name = getattr(meshes[0], "kernel_name", None) or equation.params.get("name")
+            launches[str(name)] = (equation.params.get("cost_estimate"),
+                                   (equation.ctx.xla_metadata or {}).get(UNSIZED))
+    logits = 1024 * 1024 * 4
+    # Queries, keys, values and the output's cotangent in bf16, and the fp32 gradients of all three.
+    moved = 2 * (2 * q.size + 2 * kv.size) + 4 * (q.size + 2 * kv.size)
+    forwards = [estimate for name, (estimate, _) in launches.items() if "forward" in name]
+    backwards = [estimate for name, (estimate, _) in launches.items() if "attention_d" in name]
+    assert forwards and backwards and all(
+        estimate is not None and estimate.transcendentals >= logits and unsized == "1"
+        for estimate, unsized in launches.values()), launches
+    assert all(estimate.flops >= 2 * logits * (64 + 64) for estimate in forwards), forwards
+    assert all(estimate.flops >= 2 * logits * (3 * 64 + 2 * 64) and estimate.bytes_accessed >= moved
+               for estimate in backwards), backwards
+
+
+def test_a_placed_training_walks_peaks_pass_is_priced_on_its_own_family():
+    """A B200's training forward on `tcgen05.rows` (32 heads over 8 at width 64, causal, its residuals kept)
+    runs its peaks pass at its relaunch's tiles on another family (`peaks_tiles`), whose products each
+    complete before its softmax: that pass costs what the same pass of that family's walk at those tiles
+    costs, never priced on the rows walk's overlapping schedule."""
+    from dew.nn.kernels.templates.attention_mosaic_program import bundle_of, peaks_tiles
+
+    q, k = _sd(1, 4096, 32, 64), _sd(1, 4096, 8, 64)
+    with generation.assumed("sm100"):
+        target = generation.gpu_target()
+        op, ba = attention_mosaic.bind_forward(q, k, k, template.spans(4096, 4096, 1, causal=True), None,
+                                               scale=None, natural=attention_mosaic.NATURAL,
+                                               residuals=template.Kept.SPLIT, scaled=False, in_key=False)
+        rows = op.remaining(ba)
+        assert isinstance(rows, attention_mosaic.Tiles) and rows.family == "tcgen05.rows", rows
+        peaks = peaks_tiles(bundle_of(rows, q.dtype, target=target), rows)
+        assert peaks.family != "tcgen05.rows", peaks
+
+        def pass_price(config):
+            prices = op.launch_prices(ba, config, target)
+            assert prices is not None, config
+            (price,) = [seconds for named, seconds in prices if named is not None and named.kind == "peaks"]
+            return price
+
+        assert pass_price(rows) == pass_price(peaks)

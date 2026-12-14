@@ -465,7 +465,11 @@ def newton_schulz(x: jax.Array, coeffs, steps: int, eps: float,
     state's), which a product's scaling may fold into (with them read from the state at run time, the
     scalings ran as passes of their own, row 5669). A step is one product applied,
     `(a I + b A + c A²) X`: the iterate's own term added to the polynomial on the Gram side, the short one,
-    where `a X + B X` summed after the product read and wrote the whole stack once more (row 5669)."""
+    where `a X + B X` summed after the product read and wrote the whole stack once more (row 5669). A
+    Frobenius first step of a stack more than twice as long as it is short, in a dtype of fp32's exponent
+    range, never writes `X / (||X|| + eps)`: the scaled iterate's Gram is X's times the scale's square and its
+    step X's product times the scale, both taken on the Gram's side, where the division read and wrote the
+    whole stack once more."""
     # The kernels' products load where an update orthogonalizes, not with the optimizer (row 5556).
     from dew.nn.kernels.gemm import batched_product
     from dew.nn.kernels.symmetric import symmetric_gram, symmetric_polynomial
@@ -500,10 +504,20 @@ def newton_schulz(x: jax.Array, coeffs, steps: int, eps: float,
         scale = jax.lax.rsqrt(jnp.clip(jnp.linalg.norm(a, axis=(-2, -1), keepdims=True), min=_FIRST_STEP_EPS))
         return stepped(matrices * scale, a * scale ** 2, triple)
 
-    firsts = {"frobenius": base, "spectral": base, "aol": aol, "schatten": schatten}
+    def frobenius(matrices: jax.Array, triple: jax.Array) -> jax.Array:
+        scale = 1 / (jnp.linalg.norm(matrices, axis=(-2, -1), keepdims=True) + eps)
+        polynomial = symmetric_polynomial(gram(matrices) * scale ** 2, triple, symmetric=True)
+        return applied(polynomial * scale, matrices)
+
+    # The two passes over a short-side square cost less than the one over the stack where it is the longer;
+    # a dtype of fp32's exponent range alone holds a small matrix's unnormalized Gram and its scale's square
+    # (fp16's overflows at a norm of 0.004 and flushes a small Gram's entries).
+    folded = (max(rows, columns) > 2 * min(rows, columns)
+              and jnp.finfo(x.dtype).maxexp >= jnp.finfo(jnp.float32).maxexp)
+    firsts = {"frobenius": frobenius if folded else base, "spectral": base, "aol": aol, "schatten": schatten}
     if preconditioning not in firsts:
         raise ValueError(f"Muon's preconditioning is one of {sorted(firsts)}, got {preconditioning!r}")
-    if preconditioning == "frobenius":
+    if preconditioning == "frobenius" and not folded:
         x = x / (jnp.linalg.norm(x, axis=(-2, -1), keepdims=True) + eps)
     elif preconditioning == "spectral":
         x = x / (jnp.linalg.norm(x, ord=2, axis=(-2, -1), keepdims=True) + eps)

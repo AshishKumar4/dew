@@ -693,7 +693,8 @@ def fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: int
         entry, query, out_type=kv_type, grid=grid, grid_names=grid_names, tmem=tmem,
         name="attention_dkv_shared" if coop else "attention_dkv_fused", reduced=reduced,
         reduces=fused_reduces(family, program.tiles, reduced), tile_walk=tile_walk,
-        asymmetric=shared or grouped, widths=2 * (width + value.shape[-1]))
+        asymmetric=shared or grouped, widths=2 * (width + value.shape[-1]),
+        issued=3 * width + 2 * value.shape[-1])
     return launch, dq_shape
 
 
