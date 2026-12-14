@@ -613,8 +613,13 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
     def _walks_alone(self, ba) -> bool:
         """Whether `ba` is one dense product walked alone (the walk `pricing.SplitWalk` prices): every row one
-        group's, no second matrix paired with it, beside it or chained to it, no scales its steps read."""
-        return self._merging_dense(ba) and not ba.arguments.get('chained')
+        group's, no second matrix paired with it or chained to it, no scales its steps read; matrices side by
+        side one walk too (`beside`: each column tile one matrix's product, their widths walked together,
+        `_matrix_extents`), whose tile its walk ranks as a plain product's of their columns (a 4B's gate and
+        up on an H100 derived 128 x 256 beside, 128 x 192 as one matrix)."""
+        call = ba.arguments
+        return (bool(call.get('dense')) and call.get('paired') is None and not call.get('chained')
+                and not self._scaled)
 
     def _priced(self, ba, tile: tiling.Tiles, target):
         """The launch's walk of `ba` at `tile` (`pricing.Walk`, the one its kernel states) as its planner
