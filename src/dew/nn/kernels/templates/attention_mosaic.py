@@ -607,9 +607,11 @@ class MosaicForward(_Mainloop[Tiles]):
         return dataclasses.replace(config, mode=(self.deciding(ba, config, target=target), in_place))
 
     def _deferring(self, ba, family: mosaic.Family, config: Tiles, target: targets.GpuTarget) -> Tiles:
-        """Enable deferred PV when the ring holds two slots and the carried weights fit."""
+        """Enable deferred PV when the ring holds two slots and the carried weights fit, unless a compile
+        serialized a deferred walk of the call's launch (`_serializes_deferred`)."""
         if (config.ahead is not None or config.natural_form or scopes_products(family)
-                or ba.arguments.get("drop") is not None or self.reads_key_slot(family)):
+                or ba.arguments.get("drop") is not None or self.reads_key_slot(family)
+                or self._serializes_deferred(ba, target)):
             return config
         if ring_stages(family, config, self.keys) < 2:
             # A deferring walk holds two ring slots (the previous step's values beside the next step's keys):
@@ -623,6 +625,15 @@ class MosaicForward(_Mainloop[Tiles]):
         registers = self.registers(ba, deferring, target=target) if ahead else None
         fits = registers is not None and registers <= self.register_budget(config, target)
         return deferring if fits else config
+
+    def _serializes_deferred(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
+        """Whether a compile refused a deferred walk (`Tiles.ahead`) of the call's launch for its warpgroup
+        MMAs serialized alone, no kernel of it spilling (`report.Refused`'s `()` roles): what serializes them
+        is what the walk runs between a step's products (a training walk's score hook), not its tile, so the
+        launch's next tiles walk undeferred rather than each compiled deferred and refused in turn."""
+        return any(isinstance(config, Tiles) and config.ahead and kernels
+                   and all(roles == () for _, roles in kernels)
+                   for config, kernels in report.refusals_at(self, ba, target))
 
     def _scales_into(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> bool:
         """Whether `config` can overwrite `ba`'s `into_raw` buffers in place (`scales_into`); True when
