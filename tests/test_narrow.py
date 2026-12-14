@@ -398,6 +398,31 @@ def test_a_fit_over_a_state_holding_a_packed_collection_of_attribute_leaves_step
     assert not np.array_equal(np.asarray(reached.values), before), reached
 
 
+def test_a_step_over_a_state_holding_a_frozen_collection_reads_copies_of_the_parameters_it_trains():
+    """A run whose decoder's first layer is frozen (`freeze`: a frozen table or encoder beside the parameters
+    it trains), its narrow copies on, steps through copies of the parameters it trains: the step builds them
+    under `params` alone, none of the frozen collection, which it holds as it was (row 16704: a state
+    holding a frozen collection took no copy of any parameter)."""
+    from dew.batch import FROZEN, freeze
+    from dew.objectives.lm import LMObjective
+    from dew.training import Layout, MeshSpec, Trainer
+    from dew.training.narrow import held_copies
+
+    plain, batch = _decoder()
+    variables = freeze(dict(plain.init(jax.random.key(0))), lambda path: "layers_0" not in path)
+    objective = LMObjective(plain.model, seq_len=8, pad_id=0, variables=variables)
+    with chosen(narrow_copies="on"):
+        trainer = Trainer(objective, optax.adam(1e-3), key=jax.random.key(0), mesh=MeshSpec(),
+                          advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+        state = trainer.initial_state()
+        frozen = jax.tree.map(np.asarray, state.variables[FROZEN])
+        stepped, *_ = trainer.compile(state, batch)(state, batch)
+    copied = {path[0].key for path, _ in jax.tree_util.tree_flatten_with_path(stepped.compute or {})[0]}
+    assert copied == {"params"}, copied
+    assert held_copies(stepped.compute)
+    jax.tree.map(np.testing.assert_array_equal, jax.tree.map(np.asarray, stepped.variables[FROZEN]), frozen)
+
+
 def test_a_weight_a_stack_ties_at_a_layer_boundary_keeps_its_narrow_copy():
     """A weight passed through a stack's layer-boundary tie (`formed_together`, `layer_boundary`) before its
     one cast is read as the value the tie returns, its narrow copy kept (row 15471: the tie made the weight's

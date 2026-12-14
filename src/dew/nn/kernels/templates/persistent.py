@@ -287,8 +287,9 @@ def consumed(family: Family, tiles: tuple[int, ...], schedule: Callable, issue: 
             finish(index, tile, issue(index, tile, walk, active=active), store, active=active)
 
         if turns is None:
-            pl.when(active)(lambda: run(walk, active=True))
-            pl.when(~active)(lambda: run(unwalked(family), active=False))
+            # One conditional of its two tiles, so a count takes the costlier tile once (`emission`'s
+            # conditional; two `when`s each finished a tile, its stores counted twice: row 16687).
+            jax.lax.cond(active, lambda: run(walk, active=True), lambda: run(unwalked(family), active=False))
             return
         mine, paired = done % 2 == index, turns
 
@@ -298,8 +299,7 @@ def consumed(family: Family, tiles: tuple[int, ...], schedule: Callable, issue: 
             paired.give()
             finish(index, tile, accumulators, store, active=True)
 
-        pl.when(active & mine)(owned)
-        pl.when(~active & mine)(lambda: run(unwalked(family), active=False))
+        pl.when(mine)(lambda: jax.lax.cond(active, owned, lambda: run(unwalked(family), active=False)))
 
     counter, done = Order(tiles, schedule, axis, claims).walked(visit)
     if turns is not None:

@@ -990,7 +990,7 @@ class DecoderBlock(nn.Module):
         if self._leaving_head:
             # The range's last layer collapses the streams by the head the stack's end would.
             self.hc_head = stream_head(spec, self.emb_features, self._stated_eps("mHC's collapse head"),
-                                       name='hc_head')
+                                       dtype=self.dtype, precision=self.precision, name='hc_head')
 
     @property
     def _leaving_head(self) -> bool:

@@ -53,6 +53,8 @@ from dew.nn.kernels.templates.attention import (
     Kind,
     PaddedCall,
     band_origins_of,
+    bits_block_map,
+    bits_walk,
     block_map,
     differentiable,
     drops_in_place,
@@ -1421,15 +1423,23 @@ def _spans_of(spec: algebra.Forward, call: PaddedCall, block_q: int, block_k: in
         # and form their tiles' bounds themselves (`_Program.reach`, `_Program.bounds`), no block map in XLA.
         return _Spans(call.start, call.end, None, None, None, None, None, None)
     key_spans = KeySpans(call.start, call.end, call.query_ids, call.key_ids, call.key_rows)
-    blocks = block_map(key_spans, block_q, block_k)
-    walk_lo, walk_offset, walk_count = (indexed_walk(key_spans, pair, block_k)
-                                        if pair is not None and call.start.ndim == 3 else (None, None, None))
     # The bits cover every key tile's words, the last tile's past the call's keys (none set) too; a call
     # reading them passes its walks no bounds.
     batch, queries, runs = call.start.shape if call.start.ndim == 3 else (*call.start.shape, 1)
     words = -(-call.key_rows // block_k) * block_k // 32 + 1
     bits = (key_bits(key_spans, words=words) if reads_bits(family, runs, words, batch * queries) else None)
+    pair = pair if call.start.ndim == 3 else None
     start = end = None
+    if bits is not None and block_k % 32 == 0:
+        # Its tiles and walks read off the bits it reads, whole words a tile (`bits_block_map`).
+        blocks = bits_block_map(bits, call.query_ids, call.key_ids, block_q=block_q, block_k=block_k)
+        # Its walk's tiles a table, its offsets none (`bits_walk`): the bits' own size over a tile's.
+        walk_lo, walk_count = (None, None) if pair is None else bits_walk(bits, pair=pair, block_k=block_k)
+        walk_offset = None
+    else:
+        blocks = block_map(key_spans, block_q, block_k)
+        walk_lo, walk_offset, walk_count = ((None, None, None) if pair is None
+                                            else indexed_walk(key_spans, pair, block_k))
     if bits is None:
         start, end = (jnp.moveaxis(bound, 2, 1) if bound.ndim == 3 else bound
                       for bound in (call.start, call.end))
@@ -1563,14 +1573,18 @@ class _Program[T: (Tiles, BackwardTiles)]:
         where it is the step's own index, but where the call's runs select its pair's tiles
         (`indexed_walk`), the step's tile among its pair's ranges, found by a search of their first steps
         (log2 R reads a step, R the ranges a pair holds; held across the walk, 2R scalars would hold 128
-        registers at R 64)."""
+        registers at R 64), or where it reads its keys' bits, its entry of its pair's tiles laid in order
+        (`attention.bits_walk`)."""
         if spans is None or spans.walk_count is None:
             return None
         walk_lo, walk_offset = spans.walk_lo, spans.walk_offset
-        assert walk_lo is not None and walk_offset is not None
+        assert walk_lo is not None
         ranges = walk_lo.shape[1] // spans.walk_count.shape[1]
         base = lax.div(first, self.tiles.consumers * self.tiles.block_q) * ranges
         at = functools.partial(self._entry, row=row)
+        if walk_offset is None:
+            # Its pair's tiles laid in order, one a step (`attention.bits_walk`): the step's tile read.
+            return lambda index: at(walk_lo, base + index)
 
         def tile(index):
             # The last range whose first step is at or before the step's (an empty range's first step its

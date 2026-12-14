@@ -1065,8 +1065,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
             del counter
             active, steps, tile = scheduled.active, scheduled.steps, scheduled.tile
 
-            @pl.when(active)
-            def _():
+            def walked() -> None:
                 into, turn = self._awaited(tensor, held, running, done_turns, steps, summed)
 
                 def walk(step, start, shapes, *, initial=None):
@@ -1083,8 +1082,9 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                 else:
                     plgpu.wait_load_tmem()
 
-            pl.when(~active)(lambda: finish(index, tile, issue(index, tile, persistent.unwalked(self),
-                                                               active=False), store, active=False))
+            # One conditional of its two tiles, so a count takes the costlier tile once (row 16687).
+            lax.cond(active, walked, lambda: finish(index, tile, issue(index, tile, persistent.unwalked(self),
+                                                                        active=False), store, active=False))
 
         return visit
 

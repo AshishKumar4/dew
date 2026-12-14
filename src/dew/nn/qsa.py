@@ -41,7 +41,7 @@ from .flops import real_lengths
 from .norms import RMSNorm
 from .precision import float32_dot_general
 from .sharding import HEADS, RESIDUAL
-from .sparse_selection import index_agreements, selected_runs, top_k_keys, top_k_selection
+from .sparse_selection import index_agreements, ordered_runs, top_k_keys, top_k_selection
 
 
 @dataclasses.dataclass(frozen=True)
@@ -140,7 +140,7 @@ def qsa_runs(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     # The tail starts after the last complete window, even when that window was discarded.
     start = jnp.max(jnp.where(complete, stop, 0), axis=-1)
     own = jnp.stack((start, jnp.broadcast_to(slots[..., 0] + 1, start.shape)), axis=-1)
-    return selected_runs(selected, bounds, own=own, causal=False)
+    return ordered_runs(selected, bounds, own)
 
 
 def qsa_selection(spec: QSA, query, keys, visible, turn, indexer: QSAIndexer):

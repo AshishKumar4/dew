@@ -54,6 +54,7 @@ from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
 from dew.nn.kernels.templates.gemm import launched_whole, rows_gathered_wide
 from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.programs import narrower
 from dew.nn.residuals import RECOMPUTED, RETAINED, Residual, recomputing
 
 from .activations import (
@@ -1167,11 +1168,36 @@ def _apart(x: jax.Array | Gathered, kernels: tuple, group_sizes: jax.Array, comp
            implementation: str, precision: PrecisionLike,
            scales: tuple[jax.Array | None, ...] | None = None) -> tuple[jax.Array, ...]:
     """`expert_projection` of `x` through each of `kernels` on its own, at its delayed-scaling NVFP4 tensor
-    scale of `scales` where given, each output the compute dtype's."""
+    scale of `scales` where given, each output the compute dtype's; under a run's recipe that takes them all
+    with no delayed scale, one recipe product of their columns side by side (`_recipe_joined`)."""
     scales = scales or (None,) * len(kernels)
+    if all(scale is None for scale in scales) and (
+            joined := _recipe_joined(x, kernels, group_sizes, compute)) is not None:
+        return joined
     return tuple(_computed(expert_projection(x, kernel, group_sizes, compute, implementation, precision,
                                              tensor_scale=scale), compute)
                  for kernel, scale in zip(kernels, scales, strict=True))
+
+
+def _recipe_joined(x: jax.Array | Gathered, kernels: tuple, group_sizes: jax.Array,
+                   compute: Dtype) -> tuple[jax.Array, ...] | None:
+    """`expert_projection`'s recipe product of `x` through every one of `kernels` as one product of their
+    columns side by side (`projections.recipe_joined`): the rows gathered, laid in whole blocks and quantized
+    once for them all (an expert MLP's gate and up), where the run's recipe takes them; None elsewhere (no
+    recipe, one it leaves, a packed bank's own product), each then its own projection."""
+    if recipe_role() is None:
+        return None
+    matrices = []
+    for kernel in kernels:
+        stack = kernel.stack if isinstance(kernel, Layered) else kernel
+        if isinstance(stack, formats.NvFp4):
+            return None
+        layer = stack[kernel.layer] if isinstance(kernel, Layered) else stack
+        matrices.append(rounded_operand(layer, compute))
+    with projection_role("experts"):
+        joined = projections.recipe_joined(jnp.asarray(gathered(x), compute), tuple(matrices), group_sizes,
+                                           out_dtype=compute)
+    return None if joined is None else tuple(_computed(each, compute) for each in joined)
 
 
 def _paired_call(paired: tuple, group_sizes: jax.Array, compute: Dtype, implementation: str,
@@ -1223,6 +1249,19 @@ def _one_layer(kernels: tuple) -> tuple:
         return kernels
     layer = kernels[0].layer
     return tuple(Layered(kernel.stack, layer) for kernel in kernels)
+
+
+def _narrowed_before_dispatch(kernel: jax.Array | formats.NvFp4 | Layered, compute: Dtype) -> bool:
+    """Whether an `ExpertMLP`'s stored matrix is cast to `compute` before its dispatch reads it: where its
+    float dtype is wider (`programs.narrower`, the rule narrow copies and gathers read), outside the
+    dispatch's custom derivative (`_stored_primal`), as a dense projection's kernel is cast before its
+    product. A cast inside, each product's (`gemm.gemm`'s), ran once in the forward and again in the
+    backward and its recompute, every step, and no narrow copy could take its place: a custom
+    derivative's operand keeps its own dtype (`dew.nn.programs.narrow_reads`). A bank read in place
+    (`Layered`, whose layer the product reads where it lies), a packed bank and a matrix a run's
+    low-precision recipe takes (`_recipe_takes_experts`, its gradient the master's) are read as stored."""
+    return (isinstance(kernel, jax.Array) and narrower(jnp.dtype(compute), kernel.dtype)
+            and not _recipe_takes_experts(kernel))
 
 
 def _recipe_takes_experts(matrix: jax.Array) -> bool:
@@ -1791,6 +1830,12 @@ class ExpertMLP(nn.Module):
     weights in fp32 (`maxtext layers/moe.py:940` `permute`, `:1101`
     `unpermute`). `dispatch` and `capacity_factor` are `expert_dispatch`'s;
     `expert_projection` holds one precision contract under both dispatches.
+    Each stored expert matrix wider than the compute dtype is cast to it
+    before the dispatch, as a dense projection casts its kernel before its
+    product (`_narrowed_before_dispatch`): its gradient is the cast's, summed
+    across devices in fp32, rounded once to the compute dtype and widened to
+    the master's, so a trainer's narrow copy takes the cast's place
+    (`dew.training.narrow`) and its step casts no expert matrix.
 
     `relu2` is Nemotron-H's ungated expert: up_proj, squared ReLU, down_proj.
     It allocates no gate and uses two grouped matmuls. Other activations
@@ -1920,6 +1965,8 @@ class ExpertMLP(nn.Module):
         # inferred inside the dispatch, where the parameters may be widened.
         compute = expert_compute_dtype(x, *(kernel.stack if isinstance(kernel, Layered) else kernel
                                             for kernel in kernels), dtype=self.dtype)
+        kernels = tuple(kernel.astype(compute) if _narrowed_before_dispatch(kernel, compute) else kernel
+                        for kernel in kernels)
         project = functools.partial(self._project, dtype=compute)
         # Each leaf's axes: a packed bank's four its own (`quantization.expert_leaf_axes`).
         axes = tuple(leaf for kernel, name in zip(kernels, names, strict=True)

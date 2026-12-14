@@ -9,6 +9,7 @@ fixture's whole-stack decoder is the reference arm, check 1 against it in float6
 """
 
 import dataclasses
+import functools
 from pathlib import Path
 
 import jax
@@ -66,6 +67,16 @@ def _read(model):
     return jax.jit(run)
 
 
+def _head_moved(model, variables):
+    """`variables` with the stack's head's weights (`hc_head`) moved to `model`'s last layer, which leaves
+    the streams itself under a loop over a range ending there."""
+    params = dict(variables["params"])
+    if "hc_head" in params:
+        last = f"layers_{model.num_layers - 1}"
+        params[last] = {**params[last], "hc_head": params.pop("hc_head")}
+    return {**variables, "params": params}
+
+
 @attending("reference")
 @pytest.mark.parametrize("name", SPANNING)
 def test_streams_over_a_range_spanning_the_stack_compute_the_whole_stacks(name):
@@ -92,14 +103,8 @@ def test_a_range_its_last_layer_leaves_collapses_as_the_stacks_head_does(name):
     are refused under a loop."""
     loaded = _loaded(name)
     whole = loaded.model.clone(dspark=None)
-    last = f"layers_{whole.num_layers - 1}"
     looped = _spanning(whole).clone(loop=Loop(1, step_norm=False))
-
-    def moved(variables):
-        params = dict(variables["params"])
-        if "hc_head" in params:
-            params[last] = {**params[last], "hc_head": params.pop("hc_head")}
-        return {**variables, "params": params}
+    moved = functools.partial(_head_moved, whole)
 
     def logits(model, held=lambda variables: variables):
         return jax.jit(lambda variables, ids: model.apply(held(variables), ids))
@@ -109,3 +114,42 @@ def test_a_range_its_last_layer_leaves_collapses_as_the_stacks_head_does(name):
                     truth_fn=logits(whole.clone(dtype=jnp.float64)))
 
 
+
+
+def test_a_bf16_decoders_gated_head_reads_in_bf16_as_its_layers_sites_do():
+    """Qwen4-Exp's gated head (`hyper_connections.stream_head`'s `GatedResidual`) of a decoder computing in
+    bf16 over fp32 weights, as a run trains it, at the stack's end and left by a range's last layer under a
+    loop, reads the streams in bf16, its decoder's compute dtype, as its layers' gated sites do: handed no
+    dtype, its products promoted the bf16 streams to its fp32 weights, every array of its 4D-wide read and
+    of its gradient fp32."""
+    from flax import linen as nn
+
+    from dew.nn.hyper_connections import GatedResidual
+
+    loaded = Pretrained.load(FIXTURES / "qwen4-exp-tiny", dtype="bfloat16")
+    whole = loaded.model.clone(dspark=None)
+    looped = _spanning(whole).clone(loop=Loop(1, step_norm=False))
+
+    def master(leaf):
+        # Each float weight held in fp32, as a run's masters are, the decoder computing in bf16 over them.
+        held = jnp.asarray(leaf)
+        return held.astype(jnp.float32) if jnp.issubdtype(held.dtype, jnp.floating) else held
+
+    masters = jax.tree.map(master, loaded.variables)
+    ids = np.zeros((2, 16), np.int32)
+    def read_dtypes(model, variables) -> dict[str, set]:
+        # The dtype each gated site's read takes, the head's apart from the layers'.
+        sites: dict[str, set] = {"head": set(), "layers": set()}
+
+        def read(next_fun, args, kwargs, context):
+            out = next_fun(*args, **kwargs)
+            if isinstance(context.module, GatedResidual) and context.method_name == "__call__":
+                sites["head" if context.module.name == "hc_head" else "layers"].add(str(out[0].dtype))
+            return out
+
+        with nn.intercept_methods(read):
+            jax.eval_shape(model.apply, variables, ids)
+        return sites
+
+    for model, variables in ((whole, masters), (looped, _head_moved(whole, masters))):
+        assert read_dtypes(model, variables) == {"head": {"bfloat16"}, "layers": {"bfloat16"}}

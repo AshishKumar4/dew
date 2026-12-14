@@ -227,6 +227,27 @@ def test_a_querys_empty_selection_slots_leave_the_next_querys_keys_alone():
                                   expected)
 
 
+def test_a_window_selections_ordered_runs_are_its_selected_runs():
+    """`ordered_runs`, one 16-bit sort a query, of a top-k selection of a row's windows (runs in key order
+    as their indices, apart: QSA's, `qsa_runs`) beside each query's own run past them, empty for some, are
+    the general `selected_runs` of it bit for bit: its windows' runs sorted, its own next, its empty slots
+    after."""
+    from dew.nn.sparse_selection import ordered_runs, selected_runs
+
+    rng = np.random.default_rng(16707)
+    rows, queries, windows, picks, ratio = 3, 7, 9, 4, 4
+    bounds = np.stack([np.arange(windows) * ratio, np.arange(windows) * ratio + ratio], axis=-1)
+    scores = rng.standard_normal((rows, queries, windows)).astype(np.float32)
+    complete = rng.random((rows, queries, windows)) < 0.6
+    selected = top_k_selection(jnp.asarray(scores), jnp.asarray(complete), picks)
+    start = np.where(complete, bounds[:, 1], 0).max(axis=-1)
+    stop = start + rng.integers(0, 3, start.shape)
+    own = jnp.asarray(np.stack([start, stop], axis=-1).astype(np.int32))
+    bounds = jnp.asarray(np.broadcast_to(bounds, (rows, windows, 2)).astype(np.int32))
+    np.testing.assert_array_equal(np.asarray(ordered_runs(selected, bounds, own)),
+                                  np.asarray(selected_runs(selected, bounds, own=own, causal=False)))
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_selections_key_runs_are_each_rows_own_where_an_explicit_axis_splits_its_rows():
     """`selected_runs` of a selection whose rows an Explicit axis splits (a gathered loop's step, row 16548),

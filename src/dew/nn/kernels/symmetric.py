@@ -22,6 +22,13 @@ from dew.nn.sharding import explicit_spec
 
 SYRK_ROW = 'ledger 11941'
 
+CHUNKED_FROM = 1 << 26
+"""The bytes of a narrow polynomial's wide square (its batch's, `_syrk_portable`) from which XLA's program
+forms it a part at a time, so its wide temporaries stay within the narrow batch. Below, they are immaterial
+beside any device's memory and the parts' loops are not: Muon's Newton-Schulz over a two-layer model's
+stacks of 5 x 256 x 256 and smaller each mapped a matrix at a time, cut into row strips, 25 while loops and
+some 200 product launches an H100 step (row 16711), for a square of 1.3 MB."""
+
 
 @dataclasses.dataclass(frozen=True)
 class SyrkCase:
@@ -72,9 +79,10 @@ def _syrk_portable(operand: jax.Array, poly: jax.Array | None, *, transpose: boo
                    precision: PrecisionLike, out_dtype) -> jax.Array:
     """Portable XLA Gram (`x @ x^H` / `x^H @ x` / `x @ x^T` / `x^T @ x`) or symmetric polynomial
     `c0 * I + c1 * a + c2 * (a @ a)`. Polynomials accumulate in `at_least_fp32` and round once to
-    `out_dtype`, matching native SYRK (row 12025; bit-equal for fp32/complex64). Narrow batched outputs
-    chunk the fp32 square over the batch axis so widening keeps peak temporary memory within the narrow
-    batch (Muon's grouped Newton-Schulz, `test_plan.py`)."""
+    `out_dtype`, matching native SYRK (row 12025; bit-equal for fp32/complex64). A narrow output whose
+    batch's wide square reaches `CHUNKED_FROM` forms it in parts, over the batch axis or a matrix's rows,
+    so widening keeps peak temporary memory within the narrow batch (Muon's grouped Newton-Schulz,
+    `test_plan.py`); a smaller one is one batched product."""
     out_dtype = jnp.dtype(out_dtype)
     last = operand.ndim - 1
     batch = tuple(range(operand.ndim - 2))
@@ -112,7 +120,7 @@ def _syrk_portable(operand: jax.Array, poly: jax.Array | None, *, transpose: boo
         rows = max(1, side * out_dtype.itemsize // (2 * wide.itemsize))
         b_placed = explicit_spec(block)
         row_sharded = b_placed is not None and b_row < len(b_placed.spec) and b_placed.spec[b_row] is not None
-        if out_dtype.itemsize >= wide.itemsize or rows >= side or row_sharded:
+        if rows >= side or row_sharded:
             return _poly_whole(block)
         parts = []
         for start in range(0, side, rows):
@@ -125,9 +133,11 @@ def _syrk_portable(operand: jax.Array, poly: jax.Array | None, *, transpose: boo
         return jnp.concatenate(parts, axis=b_row)
 
     count = int(np.prod(operand.shape[:-2], dtype=np.int64)) if batch else 1
+    if out_dtype.itemsize >= wide.itemsize or count * side * side * wide.itemsize < CHUNKED_FROM:
+        return _poly_whole(operand)
     placed = explicit_spec(operand)
     batch_sharded = placed is not None and any(entry is not None for entry in placed.spec[:len(batch)])
-    if out_dtype.itemsize < wide.itemsize and count > 1 and not batch_sharded:
+    if count > 1 and not batch_sharded:
         batch_size = max(1, count * out_dtype.itemsize // (2 * wide.itemsize))
         step_fn = _poly_rows if batch_size == 1 else _poly_whole
         return jax.lax.map(
