@@ -1,10 +1,10 @@
 """Dew: an NVFP4 operand quantized in one launch (`launch`) at a supplied tensor scale (a delayed recipe's):
 each 16 values' E4M3 scale and their E2M1 codes, two a byte, the blocks along the source's last axis or, for a
 product that contracts the source's rows (a kernel gradient's tokens, a bank read transposed), along its rows
-with the codes written transposed, by `bits.nvfp4_blocks`' own rule on each tile, whose division is
-`bits.nvfp4_quotient`'s (the kernel's own fast fp32 division by default, PTX's `div.rn.f32` under the
-accurate forms), and whose
-E4M3 candidate is the CUDA convert's. A tensor scale of the source's own is XLA's whole-tensor reduction
+with the codes written transposed, by `bits.nvfp4_blocks`' own rule on each tile: under the run's fast forms
+(the default) Transformer Engine's arithmetic, XLA's bytes, its codes a pair an instruction on Blackwell;
+under the accurate forms the exact rule, its division `div.rn.f32`; its E4M3 candidate the CUDA convert's
+either way. A tensor scale of the source's own is XLA's whole-tensor reduction
 first, so its quantization stays XLA's (`formats.NvFp4Block.quantized`). Its selector (`QUANTIZE`) takes the
 launch where the products it feeds run block-scaled (`mx_quantize.takes_launch`), else XLA's arithmetic."""
 
@@ -50,28 +50,66 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool,
     """The launch over `x` (`[..., rows, depth]`) at the fp32 scalar `tensor`, `tile` and `warps`: codes two
     a byte (uint8, the even depth's in the low nibble) and E4M3 scales, `[..., depth / 2]` and
     `[..., depth / 16]`, or with `transpose` blocked along its rows, `[..., depth, rows / 2]` and
-    `[..., depth, rows / 16]`; interpreted by Pallas where `interpret`. `over`, the per-element quotient
-    (`bits.nvfp4_blocks`' hook): the run's (`bits.nvfp4_quotient`) where None, or a check's own. `live`, an
-    int32 scalar: each matrix's rows (the last axis but one) from it on read as zeros, every row read where
-    None."""
+    `[..., depth, rows / 16]`; interpreted by Pallas where `interpret`. Under the run's fast forms
+    (`bits.nvfp4_fast`) Transformer Engine's arithmetic (`bits.nvfp4_fast_scaled`, at the encode scale XLA
+    takes here), its codes rounded a pair an instruction where the GPU converts them (`_paired`); under the
+    accurate forms `bits.nvfp4_blocks`' exact rule, `over` its per-element quotient (the run's,
+    `bits.nvfp4_quotient`, where None, or a check's own). `live`, an int32 scalar: each matrix's rows (the
+    last axis but one) from it on read as zeros, every row read where None."""
     from dew.nn.kernels.templates import rows
 
+    fast = bits.nvfp4_fast(jnp.float32)
     over = over or bits.nvfp4_quotient(jnp.float32)
+    # A GPU whose tensor instructions read block-scaled operands (`takes_launch`, Blackwell's) converts FP4
+    # a pair an instruction (PTX's `cvt.rn.satfinite.e2m1x2.f32`, sm_100a's and sm_120a's).
+    converts = not interpret and takes_launch(generation.device_generation())
 
-    def coded(values, tensor):
-        # The blocks along the laid rows' last axis: their scales and codes by `bits.nvfp4_blocks`' rule, the
-        # codes paired into bytes, the even one in the low nibble.
+    def coded(values, scale):
+        # The blocks along the laid rows' last axis: their scales and codes, two codes a byte, the even one in
+        # the low nibble.
         across, along = values.shape
-        codes, scales, _ = bits.nvfp4_blocks(values.reshape(across, along // NVFP4.depth, NVFP4.depth), 2,
-                                             tensor, encoded=True, over=over, candidate=_e4m3)
-        shifts = jax.lax.broadcasted_iota(jnp.uint32, (across, along // 2, 2), 2) * jnp.uint32(4)
-        pairs = jnp.sum(codes.reshape(across, along // 2, 2) << shifts, axis=2).astype(jnp.uint8)
+        blocks = values.reshape(across, along // NVFP4.depth, NVFP4.depth)
+        if fast:
+            scaled, scales = bits.nvfp4_fast_scaled(blocks, 2, scale, candidate=_e4m3)
+            pairs = _paired(scaled.reshape(across, along), converts)
+        else:
+            codes, scales, _ = bits.nvfp4_blocks(blocks, 2, scale, encoded=True, over=over, candidate=_e4m3)
+            pairs = _packed(codes.reshape(across, along))
         return pairs, jax.lax.bitcast_convert_type(scales, jnp.uint8)
 
     codes, scales = rows.map_blocks(x, coded, block=NVFP4.depth, name="nvfp4_quantize", transpose=transpose,
-                                    interpret=interpret, code_dtype=jnp.uint8, pack=2, tensor=tensor,
+                                    interpret=interpret, code_dtype=jnp.uint8, pack=2,
+                                    tensor=bits.nvfp4_encode_scale(tensor) if fast else tensor,
                                     live=live, tile=tile, warps=warps)
     return codes, jax.lax.bitcast_convert_type(scales, NVFP4.scale)
+
+
+def _paired(values: jax.Array, converts: bool) -> jax.Array:
+    """fp32 `values` (`[rows, columns]`) as E2M1 codes two a byte (uint8, the even column's in the low
+    nibble), rounded to nearest, ties to even, saturating finite: by PTX's `cvt.rn.satfinite.e2m1x2.f32` a
+    pair where the launch `converts`, else by `bits.e2m1_codes`' integer rounding, the same codes. A pair's
+    words are its columns' bits, read apart by an integer sum (a float one rounds a negative zero away)."""
+    if not converts:
+        return _packed(bits.e2m1_codes(values))
+    from jax.experimental.pallas import triton as pltriton
+
+    across, along = values.shape
+    words = jax.lax.bitcast_convert_type(values, jnp.uint32).reshape(across, along // 2, 2)
+    place = jax.lax.broadcasted_iota(jnp.uint32, words.shape, 2)
+    even, odd = (jnp.sum(jnp.where(place == at, words, jnp.uint32(0)), axis=2) for at in (0, 1))
+    # The pair's odd value in the byte's upper nibble, `cvt`'s first operand; the byte the word's low one.
+    [pairs] = pltriton.elementwise_inline_asm(
+        "{ .reg .b8 p; cvt.rn.satfinite.e2m1x2.f32 p, $2, $1; mov.b32 $0, {p, p, p, p}; }",
+        args=[even, odd], constraints="=r,r,r", pack=1,
+        result_shape_dtypes=[jax.ShapeDtypeStruct(even.shape, jnp.uint32)])
+    return pairs.astype(jnp.uint8)
+
+
+def _packed(codes: jax.Array) -> jax.Array:
+    """E2M1 `codes` (uint32 a code, `[rows, columns]`) two a byte, the even column's in the low nibble."""
+    across, along = codes.shape
+    shifts = jax.lax.broadcasted_iota(jnp.uint32, (across, along // 2, 2), 2) * jnp.uint32(4)
+    return jnp.sum(codes.reshape(across, along // 2, 2) << shifts, axis=2).astype(jnp.uint8)
 
 
 def _e4m3(ratio: jax.Array) -> jax.Array:

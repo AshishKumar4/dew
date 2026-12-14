@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax.typing import PrecisionLike
 
 from dew.algebra import bits
@@ -145,13 +146,16 @@ def _nvfp4_quantize_epilogue(acc: jax.Array, tensor_scale: jax.Array) -> tuple[j
     E2M1 nibbles and E4M3 block scales (broadcast over each 16-column block), each code its byte (uint8,
     `encode_tile`; the caller's view `float8_e4m3fn`, `gemm_quantized`) via
     `bits.encode_form` inline PTX and IEEE division (`_divided`), bitwise matching
-    `formats.NvFp4Block.quantized` at `tensor_scale` (rows 8547, 12037)."""
+    `formats.NvFp4Block.quantized` at `tensor_scale` (rows 8547, 12037): under the run's fast forms
+    Transformer Engine's arithmetic (`_nvfp4_fast_epilogue`), else the exact rule."""
     from dew.nn.fake_quant import E2M1_MAX
 
     block_max = _block_max(acc, product_formats.NVFP4.depth)
     ts_in = tensor_scale.astype(jnp.float32)
     ts = (jax.lax.broadcast_in_dim(ts_in, acc.shape, (0,)) if ts_in.ndim == 1
           else jnp.broadcast_to(ts_in, acc.shape))
+    if bits.nvfp4_fast(jnp.float32):
+        return _nvfp4_fast_epilogue(acc, block_max, ts)
     ratio = _divided(_divided(block_max, ts), float(E2M1_MAX))
     nearest = encode_tile(ratio, bits.E4M3).astype(jnp.uint32)
     scale_u32 = bits.scales_rounded_up(nearest, ratio)
@@ -159,6 +163,28 @@ def _nvfp4_quantize_epilogue(acc: jax.Array, tensor_scale: jax.Array) -> tuple[j
     pos = each > jnp.float32(0.0)
     safe_each = jnp.where(pos, each, jnp.float32(1.0))
     scaled = jnp.where(pos, _divided(_divided(acc, ts), safe_each), jnp.float32(0.0))
+    return encode_tile(scaled, bits.E2M1), scale_u32.astype(jnp.uint8)
+
+
+def _nvfp4_fast_epilogue(acc: jax.Array, block_max: jax.Array, ts: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """`_nvfp4_quantize_epilogue` under the fast forms: `bits.nvfp4_fast_scaled`'s arithmetic on the tile,
+    its block's largest magnitude `block_max` and tensor scale `ts` (each broadcast over the tile), each
+    correctly rounded operation the rule's (its quotients `_divided`'s), so the bytes are its."""
+    from dew.nn.fake_quant import E2M1_MAX
+
+    word = jnp.uint32
+    infinity = word(0x7F800000)
+    encode = _divided(jnp.ones_like(acc), ts)
+    stated = jax.lax.bitcast_convert_type(encode, word)
+    peak = jax.lax.bitcast_convert_type(block_max, word)
+    invalid = (stated > infinity) | (peak > infinity) | ((peak == 0) & (stated == infinity))
+    held = jnp.minimum(encode, np.float32(np.finfo(np.float32).max))
+    ratio = block_max * (held * np.float32(1 / E2M1_MAX))
+    scale_u32 = jnp.where(invalid, word(bits.E4M3.nan), encode_tile(ratio, bits.E4M3).astype(word))
+    each = bits.scales_decoded(scale_u32)
+    pos = each > jnp.float32(0.0)
+    inverse = _divided(held, jnp.where(pos, each, jnp.float32(1.0)))
+    scaled = jnp.where(pos, acc * inverse, jnp.float32(0.0))
     return encode_tile(scaled, bits.E2M1), scale_u32.astype(jnp.uint8)
 
 

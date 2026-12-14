@@ -1059,12 +1059,18 @@ def nvfp4_blocks(blocks: jax.Array, axis: int, tensor: jax.Array | None, *, enco
     times an E4M3 value; `candidate(x)`, the E4M3FN code of
     `x` that `fake_quant.fp8_codes`' CUDA arm gives (float8_e4m3fn), clipped to +-448 then
     rounded to nearest even. `_scale_ceiling` corrects a candidate one step low alone; a NaN never
-    reaches it (the peak masks it), and an infinite peak clips to 448, never to NaN."""
+    reaches it (the peak masks it), and an infinite peak clips to 448, never to NaN. Under the run's fast
+    forms an fp32 block's codes and scales are Transformer Engine's instead (`nvfp4_fast`,
+    `nvfp4_fast_scaled`), their codes `encoded`'s rounding of the scaled values."""
     quotient = nvfp4_quotient(blocks.dtype)
     # The scalar scale correctly rounded at fp32 (`nvfp4_tensor_scale`'s), a float64 truth's at its own width.
     wider = quotient if blocks.dtype == jnp.float64 else None
     tensor = (nvfp4_tensor_scale(largest_peak(None, blocks), wider) if tensor is None
               else nvfp4_given_scale(tensor))
+    if nvfp4_fast(blocks.dtype):
+        values, scales = nvfp4_fast_scaled(blocks, axis, nvfp4_encode_scale(tensor), candidate=candidate)
+        codes = e2m1_codes(values)
+        return (codes if encoded else decoded(codes, E2M1)), scales, tensor
     quotients = quotient(blocks, tensor) if over is None else over(blocks, tensor)
     # Keep subnormal maxima on flushing backends. A finite value yielding NaN does
     # not set a block peak (zero over zero beside a nonzero value, for example).
@@ -1093,6 +1099,60 @@ def nvfp4_blocks(blocks: jax.Array, axis: int, tensor: jax.Array | None, *, enco
     values = jnp.where(positive, jnp.where(magnitude > infinity, jnp.inf, quotients), 0)
     codes = e2m1_quotient(values, jnp.where(positive, each, 1), encoded=encoded)
     return codes, scales, tensor
+
+
+def nvfp4_fast(dtype) -> bool:
+    """Whether NVFP4's rule quantizes values of `dtype` as Transformer Engine's quantizer does
+    (`nvfp4_fast_scaled`): fp32 ones under the run's fast forms (`generation.numerics`, the default), which
+    pay no speed for accuracy past that reference's (BIBLE 6); the accurate forms', and a float64 truth's,
+    the least E4M3 scale and the exact quotient's E2M1 rounding (`nvfp4_blocks`). JAX keys its traces on the
+    run's numerics (`_cache.NUMERICS`), so no program traced under one forms is another's."""
+    from dew.nn.kernels.generation import numerics
+
+    return jnp.dtype(dtype) == jnp.float32 and numerics().forms != "accurate"
+
+
+def nvfp4_encode_scale(tensor: jax.Array) -> jax.Array:
+    """NVFP4's encode scale at the fp32 `tensor` scale (Transformer Engine's `S_enc`, `nvfp4_fast_scaled`'s):
+    its IEEE reciprocal, which a launch's caller takes in XLA and hands its program (`nvfp4_quantize`)."""
+    return correctly_rounded_divide(np.float32(1), tensor)
+
+
+def nvfp4_fast_scaled(blocks: jax.Array, axis: int, encode: jax.Array,
+                      candidate: Callable[[jax.Array], jax.Array] | None = None
+                      ) -> tuple[jax.Array, jax.Array]:
+    """Transformer Engine's NVFP4 quantization of fp32 `blocks` (each sixteen along `axis`) at the `encode`
+    scale (`nvfp4_encode_scale`), short of its codes' rounding: the values its E2M1 conversion rounds
+    (`e2m1_codes`; PTX's `cvt.rn.satfinite.e2m1x2.f32` in a launch) and each block's E4M3 scale. A block's
+    scale is its largest magnitude times the encode scale over six, rounded to E4M3's nearest (`candidate`,
+    as `nvfp4_blocks`', or `fake_quant.fp8_codes`), saturating at 448; its values are times the encode scale
+    over its scale, that quotient IEEE division's once a block. Every operation is correctly rounded, so a
+    launch's bytes are XLA's. The encode scale is held at fp32's largest finite value (a subnormal or zero
+    tensor scale's), so a block's zeros stay zeros. A block of no positive scale (its ratio under E4M3's
+    least) holds zeros; one holding a NaN, at a NaN or negative tensor scale, or a zero one at an encode
+    scale past fp32's, a NaN scale (whatever `candidate` makes of a NaN) and zeros."""
+    word = jnp.uint32
+    infinity = word(0x7F800000)
+    magnitude = jax.lax.bitcast_convert_type(blocks, word) & word(0x7FFFFFFF)
+    # A block's largest magnitude by its words: a NaN's past every finite one, an infinity's its own.
+    peak = jnp.max(magnitude, axis=axis)
+    stated = jax.lax.bitcast_convert_type(encode, word)
+    invalid = (stated > infinity) | (peak > infinity) | ((peak == 0) & (stated == infinity))
+    held = jnp.minimum(encode, np.float32(np.finfo(np.float32).max))
+    ratio = jax.lax.bitcast_convert_type(peak, jnp.float32) * (held * np.float32(1 / E2M1_MAX))
+    code = fp8_codes(ratio, stored=True) if candidate is None else candidate(ratio)
+    stored = jnp.where(invalid, word(E4M3.nan), jax.lax.bitcast_convert_type(code, jnp.uint8).astype(word))
+    scales = jax.lax.bitcast_convert_type(stored.astype(jnp.uint8), jnp.float8_e4m3fn)
+    each = jnp.expand_dims(scales.astype(jnp.float32), axis)
+    positive = each > 0
+    inverse = correctly_rounded_divide(held, jnp.where(positive, each, np.float32(1)))
+    return jnp.where(positive, blocks * inverse, np.float32(0)), scales
+
+
+def e2m1_codes(values: jax.Array) -> jax.Array:
+    """fp32 `values`' E2M1 codes (uint32 a code, its sign bit 3): rounded to nearest, ties to even, saturating
+    finite at 6, as PTX's `cvt.rn.satfinite.e2m1x2.f32` gives them a pair (`encoded`'s integer rounding)."""
+    return encoded(jax.lax.bitcast_convert_type(values, jnp.uint32), E2M1)
 
 
 def scales_rounded_up(nearest: jax.Array, ratio: jax.Array) -> jax.Array:
