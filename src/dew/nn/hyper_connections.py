@@ -442,11 +442,16 @@ def gated_write(streams, injection, output):
     return streams + gated_branch(streams, injection, output)
 
 
-def stream_head(spec: HyperConnections, emb_features: int, norm_eps: float, **module):
+def stream_head(spec: HyperConnections, emb_features: int, norm_eps: float, *, dtype: Dtype | None = None,
+                precision: PrecisionLike = None, **module):
     """The module that collapses the streams before the final norm under `spec.head`: V4's learned
-    collapse (`HyperHead`), or Qwen4-Exp's gated read without its inject (`GatedResidual`)."""
+    collapse (`HyperHead`, in fp32 as its reference takes it), or Qwen4-Exp's gated read without its inject
+    (`GatedResidual`), in the model's compute `dtype` at its `precision` as its layers' sites read: left
+    unstated, its products promoted the bf16 streams to its fp32 weights, every 4D-wide array of the head's
+    read and its gradient fp32."""
     if spec.head == 'gated':
-        return GatedResidual(spec, emb_features, norm_eps, injects=False, **module)
+        return GatedResidual(spec, emb_features, norm_eps, injects=False, dtype=dtype, precision=precision,
+                             **module)
     return HyperHead(spec, emb_features, norm_eps, **module)
 
 
