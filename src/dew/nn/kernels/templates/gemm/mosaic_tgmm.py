@@ -490,7 +490,7 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
                 staged_at = functools.partial(
                     _tgmm_staged, family=family, stages=names, start=start, group=group, halves=halves,
                     mine=(mine_depth, mine_columns), staging=(rewritten, k_major, unstaged), hook_of=hook_of,
-                    formed=tuple(buffer.at[wg] for buffer in parted) or None, interpret=bool(interpret))
+                    formed=tuple(buffer.at[wg] for buffer in parted), interpret=bool(interpret))
                 scaling = scales_of.scaling(step_scales is not None, 1, block_n, 0, mine_depth)
                 return _walked_gradient(family, walk, staged_at, allocations.held, exact_sums,
                                         bool(interpret), scaling, family.summed_window(tiles.block_k),
@@ -678,14 +678,14 @@ def _sides_loaded(family: mosaic.Family, side_gmems: list, prologue_axes: tuple,
 
 
 def _tgmm_staged(index, slots, *, family: mosaic.Family, stages: tuple, start, group: tuple, mine: tuple,
-                 staging: tuple[bool, bool, bool], hook_of: Callable, halves, formed: tuple | None = None,
+                 staging: tuple[bool, bool, bool], hook_of: Callable, halves, formed: tuple = (),
                  interpret: bool = False) -> tuple:
     """Dew: a streamed kernel gradient step's operands (`_walked_gradient`'s `staged`), its step its group's
     the program walks from its first (`start`): its stages whole where rewritten or K-major (`staging`'s
     first two), its rows' stage transposed beside the cotangent's where unstaged, else this consumer's
     halves of its `stages` prepared (`_staged_halves`), the prologue's hook at the step as `hook_of` states
-    it, `mine` the consumer's depth and columns; with `formed`, this consumer's part buffers, the prepared
-    stages' bf16 parts (`_formed_stages`)."""
+    it, `mine` the consumer's depth and columns; where `formed` holds this consumer's part buffers, the
+    prepared stages' bf16 parts (`_formed_stages`)."""
     rewritten, k_major, unstaged = staging
     step = index + start
     if rewritten or k_major:
@@ -696,7 +696,7 @@ def _tgmm_staged(index, slots, *, family: mosaic.Family, stages: tuple, start, g
         return slots['ring_0'].at[:, mine[0]].transpose((1, 0)), cotangent
     staged = _staged_halves(family, [slots[name] for name in stages], (step, *group), mine, hook_of(step),
                             halves)
-    if formed is None:
+    if not formed:
         return staged
     return _formed_stages(family, (slots[stages[0]].at[:, mine[0]], slots[stages[1]]), formed, interpret)
 
