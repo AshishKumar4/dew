@@ -317,23 +317,24 @@ def cosine(a: jax.Array, b: jax.Array, eps: float = 1e-12) -> jax.Array:
     return jnp.sum(l2_normalized(a.astype(wide), eps) * l2_normalized(b.astype(wide), eps), axis=-1)
 
 
-def unweighted_rmsnorm(x, eps: float, *, implementation: str = 'auto'):
+def unweighted_rmsnorm(x, eps: float, *, implementation: str = 'auto', axes: LogicalAxes | None = None):
     """Normalize the last axis by its root mean square, with no learned weight.
 
     The reduction runs in fp32 and the inverse deviation is cast back
     before it multiplies, which is what `DeepseekV4UnweightedRMSNorm`
     (modeling_deepseek_v4.py:66-72) and its GLM twin do; the fused RMSNorm
     takes it where the target's row names it, rounding the inverse as they do
-    (`norm_swiglu.rms_norm`'s `inverse_rounded`).
+    (`norm_swiglu.rms_norm`'s `inverse_rounded`). `axes`, `x`'s logical axes,
+    place the kernel's rows on a mesh of automatic axes.
     """
     from .kernels import norm_swiglu
 
-    if norm_swiglu.rms_kernel(implementation, x, None, x.dtype, fp32_statistics=True) == 'pallas':
+    if norm_swiglu.rms_kernel(implementation, x, None, x.dtype, fp32_statistics=True, axes=axes) == 'pallas':
         def portable(x, scale):
             return unweighted_rmsnorm(x, eps, implementation='xla')
 
         return norm_swiglu.rms_norm(x, None, eps, x.dtype, offset=False, after_cast=False, portable=portable,
-                                    inverse_rounded=True)
+                                    axes=axes, inverse_rounded=True)
     fp32 = x.astype(at_least_fp32(x.dtype))
     inverse = rms_statistics(fp32, eps)[1]
     return x * inverse.astype(x.dtype)
