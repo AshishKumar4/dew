@@ -456,15 +456,20 @@ class Loop:
     (`router_rows`), weighed by the pass's rows as a rule weighs them (`ResidualReads.row_weights`, a token's
     own where its times differ by token), a one-hot of the pass else; the first pass reads the router as
     stored."""
+    router_passes: int | None = dataclasses.field(default=None, repr=False, metadata={ADDED: True})
+    """A plain loop's later passes its routers keep a row of change for (`router_deltas`, `router_rows`): one
+    less than its count of passes where it is made (`horizon` where set), held when a run sets another count
+    (`dataclasses.replace`, `with_passes`), as its parameters are; None where its routers keep none or its
+    residual reads' rows weigh them."""
 
     @property
     def router_rows(self) -> int:
         """The rows of a looped router's pass deltas (`router_deltas`): its rule's (`ResidualReads`' read
-        rows), else one a later pass of the loop's own count (`horizon` where set, which a run's count of
-        passes holds, else `steps`); a later pass past them reads the last."""
+        rows), else one a later pass of the count it is made at (`router_passes`, which a run's count of
+        passes holds); a later pass past them reads the last."""
         if isinstance(self.rule, ResidualReads):
             return self.rule.read_at.rows
-        return max(1, (self.horizon or self.steps) - 1)
+        return self.router_passes or 1
 
     def router_weights(self, step) -> jax.Array | None:
         """Later pass `step`'s (from 1, static or traced) weights over a plain loop's router rows
@@ -590,6 +595,12 @@ class Loop:
             # The walk's times fixed at the count it is made at, whatever count a run later sets; a walk of
             # one evaluation spaces none, and the first count of two or more a run sets fixes them.
             object.__setattr__(self, "horizon", self.steps)
+        if self.router_deltas and not isinstance(self.rule, ResidualReads) and self.router_passes is None:
+            # Its routers' rows fixed at the count it is made at, whatever count a run later sets.
+            object.__setattr__(self, "router_passes", max(1, (self.horizon or self.steps) - 1))
+        if self.router_passes is not None and self.router_passes < 1:
+            raise ValueError("a loop's routers keep a row for at least one later pass, got "
+                             f"router_passes={self.router_passes}")
         if isinstance(self.exits, (tuple, list)):
             self._check_exits(self.exits)
         if self.reinject and (not self.step_norm or self.exiting):

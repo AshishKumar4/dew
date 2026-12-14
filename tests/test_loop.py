@@ -944,24 +944,35 @@ def test_a_refined_gathered_loops_query_reads_its_blocks_copies_stacked_as_its_m
     assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(loss)), loss
 
 
-@pytest.mark.parametrize("rule", [None, ResidualReads(1, TimeReads(3))], ids=["plain loop", "residual reads"])
-def test_a_loops_routers_change_by_pass_from_their_stored_routing(rule):
+@pytest.mark.parametrize(("rule", "hashed"),
+                         [(None, False), (ResidualReads(1, TimeReads(3)), False), (None, True)],
+                         ids=["plain loop", "residual reads", "hash-routed"])
+def test_a_loops_routers_change_by_pass_from_their_stored_routing(rule, hashed):
     """A looped MoE decoder whose routers change by pass (`Loop.router_deltas`, `moe.Router.pass_delta`,
     drawn at zero) routes as the loop without them does, its logits bit for bit, at its drawn parameters,
     under a plain loop and under residual reads; its changes, moved off zero, move its later passes' routing
-    and its logits, and a step's gradient reaches them, its first pass reading the routers as stored."""
+    and its logits, and a step's gradient reaches them, its first pass reading the routers as stored; a
+    hash-routed layer's router alike, which chooses a token's experts by its row of a table and weighs them
+    by its logits (row 16812)."""
     from test_residual_reads import reached
 
     from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.moe import EXPERT_BIAS_COLLECTION
 
     ids = tokens(jax.random.key(1))
 
     def model(*, deltas: bool):
         loop = Loop(3, layers=(1, 3), step_norm=False, router_deltas=deltas, rule=rule)
-        return tiny(num_layers=4, loop=loop, mixture=Mixture(experts=4, top_k=2, layers=(1, 2)))
+        return tiny(num_layers=4, loop=loop, mixture=Mixture(experts=4, top_k=2, layers=(1, 2),
+                                                             hash_layers=(1, 2) if hashed else None))
 
     changing, plain = model(deltas=True), model(deltas=False)
     variables = nn.unbox(changing.init(jax.random.key(0), ids))
+    if hashed:
+        # Each token's two experts apart, so its weights are its logits' to move.
+        variables = {**variables, EXPERT_BIAS_COLLECTION: jax.tree.map(
+            lambda table: jnp.broadcast_to(jnp.arange(2, dtype=table.dtype), table.shape),
+            variables[EXPERT_BIAS_COLLECTION])}
 
     def without(tree):
         return ({name: without(value) for name, value in tree.items() if name != "pass_delta"}
@@ -981,6 +992,23 @@ def test_a_loops_routers_change_by_pass_from_their_stored_routing(rule):
     params = moved(variables["params"], jax.random.key(2))
     assert np.any(np.asarray(changing.apply({**variables, "params": params}, ids)) != np.asarray(logits))
     assert reached(changing, variables, variables["params"], ids, "pass_delta")
+
+
+def test_a_loop_whose_routers_change_by_pass_runs_any_count_over_the_rows_it_was_made_with():
+    """A plain loop's routers keep a row of change for each later pass of the count it is made at
+    (`Loop.router_passes`), held when a run sets another (`with_passes`, `Loop.PASSED`): a phase of one, two
+    or four passes runs over the three-pass loop's parameters, a pass past its rows reading the last, and one
+    of three is the loop it was made as (row 16812)."""
+    from dew.nn.backbones.decoder_block import Mixture
+
+    ids = tokens(jax.random.key(1))
+    model = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), step_norm=False, router_deltas=True),
+                 mixture=Mixture(experts=4, top_k=2, layers=(1, 2)))
+    variables = nn.unbox(model.init(jax.random.key(0), ids))
+    for count in (1, 2, 4):
+        assert np.isfinite(np.asarray(model.with_passes(count).apply(variables, ids))).all(), count
+    np.testing.assert_array_equal(model.with_passes(1).with_passes(3).apply(variables, ids),
+                                  model.apply(variables, ids))
 
 
 UNROLLED_SEEDS = 8

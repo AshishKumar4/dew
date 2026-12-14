@@ -962,9 +962,11 @@ class Router(nn.Module):
             kernel = kernel + jnp.einsum('r,rde->de', weights, self.pass_delta)
         logits = float32_einsum('...d,de->...e', wide, kernel, precision=precision)
         if weights is not None and weights.ndim > 1:
-            # A token's own rows (its time's, `ResidualReads.row_weights`): each row's change of its logits.
+            # A token's own rows (its time's, `ResidualReads.row_weights`), or its row's over each of its
+            # tokens (`[B, 1, rows]`, a refined query's row times): each row's change of its logits.
             changes = float32_einsum('...d,rde->...re', wide, self.pass_delta, precision=precision)
-            logits = logits + jnp.einsum('...r,...re->...e', weights.reshape(*logits.shape[:-1], -1), changes)
+            rows = jnp.broadcast_to(weights, (*logits.shape[:-1], weights.shape[-1]))
+            logits = logits + jnp.einsum('...r,...re->...e', rows, changes)
         return capped_logits(logits, self.logit_softcap)
 
     def _activated(self, logits):

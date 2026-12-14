@@ -492,8 +492,7 @@ def _read_pass(module, x, bank, *, block: tuple[int, int] | None, train: bool, d
         bank = initial_bank(reads, point, _stream_dtype(module, x))
         return first_core_read(module, reads, x, point, state), bank, store
     point, weights = bank
-    with passed_with(weights if module.loop.router_deltas else None):
-        state, offsets = _evaluated(module, reads, x, point, weights, span, stack)
+    state, offsets = _evaluated(module, reads, x, point, weights, span, stack)
     return state, offsets, store
 
 
@@ -596,7 +595,14 @@ def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[i
     and each layer runs on it plus its read's departure (`DepthAttention.anchored`) over its sources, the
     shift it was handed, as its input's dtype kept it, taken back off its output, so the stream keeps the
     layer's own update. Its state, `a` plus every layer's update, and its sub-blocks' offsets in at least
-    float32."""
+    float32. Its routers read the reads' row weights on their rows of change (`Loop.router_deltas`),
+    whoever evaluates it: a pass, a refined query."""
+    with passed_with(weights if module.loop.router_deltas else None):
+        return _evaluation(module, reads, a, incoming, weights, span, stack)
+
+
+def _evaluation(module, reads: ResidualReads, a, incoming, weights, span: tuple[int, int], stack):
+    """`_evaluated`'s evaluation, under its routers' weights."""
     first, _ = span
     stream = _stream_dtype(module, a)
     point, lanes = bank_point(incoming), bank_lanes(incoming)
