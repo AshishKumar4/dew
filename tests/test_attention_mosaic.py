@@ -27,6 +27,7 @@ from test_attention_triton import (
     score_reference,
 )
 
+from dew.nn.attention_masks import KeyBits
 from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import (
     assembled,
@@ -37,6 +38,7 @@ from dew.nn.kernels.templates import (
     mosaic_sm90,
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
+from dew.nn.numerics import Numerics
 
 pytestmark = pytest.mark.kernel
 
@@ -428,8 +430,9 @@ def test_runs_past_a_walks_registers_are_read_as_their_keys_bits_interpreted():
     bits (`attention.key_bits`) hold exactly the keys the runs do, none past them; the tiles read off them
     (`bits_block_map`, `bits_walk`) are those a query of a block sees a key of, its whole stretch the
     longest every query sees whole, each key tile's readers the blocks reading it, each pair's walk its
-    read tiles in order; and the forward and backward reading them are on par with the reference (check 1)
-    on sm90 and sm103."""
+    read tiles in order; the same keys given packed (`KeyBits`, a selection's) are every route's mask and
+    rows seeing a key, their map at a tile of no whole word (48 keys) the dense one's; and the forward and
+    backward reading them are on par with the reference (check 1) on sm90 and sm103."""
     spans = template.spans(256, 256, 1, causal=True, runs=jnp.asarray(scattered_runs(256, 72)))
     places = jnp.arange(9 * 32)
     words = template.key_bits(spans, words=9)
@@ -439,10 +442,20 @@ def test_runs_past_a_walks_registers_are_read_as_their_keys_bits_interpreted():
     np.testing.assert_array_equal(np.asarray(bits[:, 256:]), 0)
     tiles = dense[0].reshape(4, 64, 4, 64)
     read, whole = tiles.any(axis=(1, 3)), tiles.all(axis=(1, 3))
-    blocks = template.bits_block_map(words, None, None, block_q=64, block_k=64)
-    first_and_past = [(np.flatnonzero(row)[0], np.flatnonzero(row)[-1] + 1) if row.any() else (0, 0)
-                      for row in read]
-    assert list(zip(np.asarray(blocks.lo[0]), np.asarray(blocks.hi[0]), strict=True)) == first_and_past
+    blocks = template.bits_block_map(words, None, None, block_q=64, block_k=64, keys=256)
+
+    def first_and_past(read):
+        return [(np.flatnonzero(row)[0], np.flatnonzero(row)[-1] + 1) if row.any() else (0, 0)
+                for row in read]
+
+    assert list(zip(np.asarray(blocks.lo[0]), np.asarray(blocks.hi[0]), strict=True)) == first_and_past(read)
+    packed = template.spans(256, 256, 1, causal=True, runs=KeyBits(words))
+    np.testing.assert_array_equal(np.asarray(template.dense(packed)), dense)
+    np.testing.assert_array_equal(np.asarray(template.reads(packed)), dense.any(axis=-1))
+    narrow = template.block_map(packed, 64, 48)
+    read48 = np.pad(dense[0], ((0, 0), (0, 32))).reshape(4, 64, 6, 48).any(axis=(1, 3))
+    narrowed = list(zip(np.asarray(narrow.lo[0]), np.asarray(narrow.hi[0]), strict=True))
+    assert narrowed == first_and_past(read48)
     readers = [(np.flatnonzero(col)[0], np.flatnonzero(col)[-1] + 1) if col.any() else (0, 0)
                for col in read.T]
     assert list(zip(np.asarray(blocks.q_lo[0]), np.asarray(blocks.q_hi[0]), strict=True)) == readers
@@ -452,7 +465,7 @@ def test_runs_past_a_walks_registers_are_read_as_their_keys_bits_interpreted():
         marks = "".join("1" if seen else "0" for seen in whole[block])
         longest = max(len(stretch) for stretch in marks.split("0"))
         assert hi - lo == longest
-    table, count = template.bits_walk(words, pair=128, block_k=64)
+    table, count = template.bits_walk(words, pair=128, block_k=64, keys=256)
     pairs = dense[0].reshape(2, 128, 4, 64).any(axis=(1, 3))
     for pair, held in enumerate(pairs):
         steps = np.asarray(table[0, pair * 4:pair * 4 + int(count[0, pair])])
@@ -535,51 +548,9 @@ def test_the_backward_is_on_par_at_head_widths_interpreted(widths):
 
 
 @INTERPRETS
-def test_a_fast_fused_backward_past_the_folds_reach_is_the_four_statistic_forms_interpreted():
-    """Logits of 11 * 2^31 (each query's first column 11/8 * 2^18, each key's 2^19, the call's scale 1/8),
-    alike over 128 keys: the folded form's normalizer rounds `s k - L` by up to 2^10, an overflowing or
-    vanishing weight, so the fast fused backward takes the 4-statistic launch (`beyond_fold`), whose weights
-    are exactly 2^-7: dV of V = 0 under a cotangent of ones is exactly 2, a key's weight summed over 128
-    queries of each of the two query heads its key head serves."""
-    tokens = 128
-    q = jnp.zeros((1, tokens, 2, 64), jnp.bfloat16).at[..., 0].set(11 / 8 * 2.0 ** 18)
-    k = jnp.zeros((1, tokens, 1, 64), jnp.bfloat16).at[..., 0].set(2.0 ** 19)
-    dout = jnp.ones_like(q)
-    spans = template.spans(tokens, tokens, 1)
-    pin = attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family=WGMMA)
-    with generation.assumed("sm90", interpreted=True), _pinned(backward=pin):
-        _, *saved = attention_mosaic.forward(q, k, k * 0, spans, None, residuals=template.Kept.SPLIT,
-                                             interpret=True)
-        grads = attention_mosaic.backward(q, k, k * 0, spans, None, dout, residuals=tuple(saved),
-                                          accurate=False, interpret=True)
-    value = np.asarray(grads.value, np.float32)
-    assert (value == 2).all(), value[0, :, 0, 0]
-
-
-@INTERPRETS
-def test_an_mha_fused_pairs_fp32_gradients_are_its_typed_ones_interpreted():
-    """An MHA's fused pair (the folded launch beside the 4-statistic one) storing dK/dV in fp32
-    (`rounded=False`), its interpreted dQ a copy a consumer as many as dK/dV's pair: its dK/dV rounded to bf16
-    are the typed call's exactly, each the same sums rounded once."""
-    keys = jax.random.split(jax.random.key(0), 4)
-    q, k, v, dout = (0.5 * jax.random.normal(key, (1, 128, 2, 64), jnp.bfloat16) for key in keys)
-    spans = template.spans(128, 128, 1, causal=True)
-    pin = attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family=WGMMA)
-    with generation.assumed("sm90", interpreted=True), _pinned(backward=pin):
-        _, *saved = attention_mosaic.forward(q, k, v, spans, None, residuals=template.Kept.SPLIT,
-                                             interpret=True)
-        wide, typed = (attention_mosaic.backward(q, k, v, spans, None, dout, residuals=tuple(saved),
-                                                 accurate=False, interpret=True, rounded=rounded)
-                       for rounded in (False, True))
-    assert wide.key.dtype == jnp.float32
-    for name in ("key", "value"):
-        assert jnp.array_equal(getattr(wide, name).astype(jnp.bfloat16), getattr(typed, name)), name
-
-
-@INTERPRETS
 def test_fast_fused_backward_prescaling_and_sm80_sm120_protocols_interpreted():
-    """Fast fused backward's queries (no kernel multiplies them; the fused pair's launches read them as the
-    call took them, no pass over them ahead), sm90/sm80 shared-keys & strip-width parity, sm120 single TMA
+    """Fast fused backward's queries (no kernel multiplies them; the fused launch reads them as the call
+    took them, no pass over them ahead), sm90/sm80 shared-keys & strip-width parity, sm120 single TMA
     issuer, and row 15721 one-slot cp.async refill ordering."""
     from jax._src.pallas.mosaic_gpu import primitives as mgpu_prims
     from reference_error import equations
@@ -604,7 +575,7 @@ def test_fast_fused_backward_prescaling_and_sm80_sm120_protocols_interpreted():
         bf16_muls = [inner for kernel in kernels for inner in equations(kernel.params)
                      if inner.primitive.name == "mul" and inner.outvars[0].aval.dtype == jnp.bfloat16]
         assert not bf16_muls
-    # The fused pair (the folded launch beside the 4-statistic one) reads the queries as the call took them.
+    # The fused launch (the folded form's) reads the queries as the call took them.
     q, k = _sd(1, 4096, 16, 64), _sd(1, 4096, 4, 64)
     kept = _abstract_residuals(q.shape)
     for scale in (None, 2.0 ** -16):
@@ -838,9 +809,8 @@ def test_the_backward_is_on_par_interpreted():
     _check_backward("full", SHAPES["interpreted"], (("sm90", "default"), ("sm80", "default")), interpret=True)
     _check_backward("causal", SHAPES["interpreted"], (("sm90", "fused-keys-first"),),
                          interpret=True, width=64)
-    # Each key head its own query head's on the fused launches (the folded form's beside the 4-statistic
-    # form's): dQ's interpreted copies as many as dK/dV's pair, and a step whose 4-statistic launch would
-    # type dK/dV where the folded one's could not.
+    # Each key head its own query head's on the fused launch (the folded form's): dQ's interpreted copies as
+    # many as dK/dV's pair.
     for tokens, block_q in ((128, 64), (256, 128)):
         cfg = attention_mosaic.BackwardTiles(block_q, 64, 2, 2, fused=True, family=WGMMA)
         _check_backward("causal", (1, tokens, 2, 2), (("sm90", cfg),), interpret=True, width=64)
@@ -857,8 +827,10 @@ def test_the_backward_is_on_par_interpreted():
     pytest.param(True, marks=INTERPRETS, id="interpreted"),
     pytest.param(False, marks=pytest.mark.gpu(reason="native indexed attention"), id="native")])
 def test_qsa_selected_windows_and_unfinished_tail(interpret):
-    """Compare selected runs to explicit ranking, then differentiate the indexed walk."""
-    from dew.nn.qsa import QSA, QSAIndexer, qsa_runs, qsa_selection
+    """QSA's keys' bits (`qsa_bits`: its sort-free top-k, each key off its own window) are its explicit
+    ranking's mask, and the walks reading them as given (`KeySpans.bits`) are on par with the reference
+    forward and backward."""
+    from dew.nn.qsa import QSA, QSAIndexer, qsa_bits, qsa_selection
 
     spec = QSA(2, 16, 256, 4)
     docs = jnp.where(jnp.arange(512)[None] < 101, 1, 2).astype(jnp.int32)
@@ -870,12 +842,12 @@ def test_qsa_selected_windows_and_unfinished_tail(interpret):
             return keys
 
         visible = template.dense(template.spans(512, 512, 1, causal=True, segment_ids=docs))
-        return (qsa_runs(spec, qi, ki, docs, None, turn, indexer),
+        return (qsa_bits(spec, qi, ki, docs, None, turn, indexer, kept=x.size * x.dtype.itemsize),
                 qsa_selection(spec, qi, ki, visible, turn, indexer))
 
     x = jax.random.normal(jax.random.key(22), (1, 512, 64))
-    (runs, expected), _ = QSAIndexer(spec).init_with_output(jax.random.key(9), x, method=choose)
-    selected = template.spans(512, 512, 1, causal=True, segment_ids=docs, runs=runs)
+    (bits, expected), _ = QSAIndexer(spec).init_with_output(jax.random.key(9), x, method=choose)
+    selected = template.spans(512, 512, 1, causal=True, segment_ids=docs, runs=bits)
     np.testing.assert_array_equal(template.dense(selected), expected)
     targets_ = ("sm90", "sm103") if interpret else (here(),)
     _check_spans("selected windows", selected, (1, 512, 2, 1), [(gen, None) for gen in targets_],
@@ -1096,7 +1068,10 @@ def test_derivation_staging_scaled_and_walked_depth_contracts():
     `tuning.lowered_once`/`prepared` reuse, reference contraction pruning, and walked-depth extents."""
     from reference_error import equations
 
-    _check_hopper_staging_and_walked_depth()
+    # Its rewalks named and completed the accurate forms', whose 16-bit walks rewalk
+    # (`attention_mosaic.rescues`).
+    with generation.run_precision(Numerics(forms="accurate")):
+        _check_hopper_staging_and_walked_depth()
 
     for gen, width, hooks, queries in (
             ("sm90", 64, ("softcap",), 512), ("sm90", 128, ("alibi",), 512), ("sm100", 128, (), 512),
@@ -1191,10 +1166,27 @@ def _check_mixed_width_and_into_raw_scaled_guards():
                                    and op_sc.tuning_config(c.main_walk()) == exact_cfg for c in scaled_seen)
 
 
+def test_a_call_stating_the_accurate_form_rescues_its_16_bit_forward_under_a_fast_run():
+    """An H100's 16-bit Mosaic forward rescues its sums and folded logits past fp32's range where its call's
+    form is the accurate one (`attention_mosaic.rescues`): stated on the call (`attention_route.attend`'s
+    `accurate`) under the run's fast forms as under the run's accurate ones; a fast call takes none."""
+    q = _sd(1, 512, 2, 64)
+    spans = template.spans(512, 512, 1, causal=True)
+    with generation.assumed("sm90"):
+        for accurate in (False, True):
+            with tuning.seen() as seen:
+                jax.eval_shape(lambda q_, form=accurate: attention_route.attend(
+                    q_, q_, q_, spans, natural=form, accurate=form), q)
+            rescued = {found.op.rescued for found in seen
+                       if isinstance(found.op, attention_mosaic.MosaicForward)}
+            assert rescued == {accurate}, (accurate, rescued)
+
+
 @INTERPRETS
 def test_lowered_once_holds_no_call_arrays_and_in_place_scaled_guards_interpreted():
     """Rows 2440/2808/15740/15938: `lowered_once` drops call arrays, in-place scaled guard emits no host
-    sync `cond`, declines mixed-width/incompatible raw storage, and matches ordinary & extreme values."""
+    sync `cond`, declines mixed-width/incompatible raw storage, and matches ordinary & extreme values; the
+    guard the accurate forms', whose 16-bit walks rescue (`attention_mosaic.rescues`)."""
     shape = SHAPES["interpreted"]
     sp_gc = template.spans(shape[1], shape[1], shape[0], causal=True)
     for gen in INTERPRETED_ON:
@@ -1216,7 +1208,7 @@ def test_lowered_once_holds_no_call_arrays_and_in_place_scaled_guards_interprete
         b, t, h, kv, d = shp
         sp = template.spans(t, t, b, causal=window is None, sliding_window=window)
         q_a, k_a = _sd(b, t, h, d), _sd(b, t, kv, d)
-        with generation.assumed(gen):
+        with generation.assumed(gen), generation.run_precision(Numerics(forms="accurate")):
             tgt = generation.gpu_target()
             assert not attention_mosaic.streams(q_a, tgt)
             traced = jax.make_jaxpr(lambda q, k, v, g, sp_=sp, r_=kept, gt=gated: attention_mosaic.forward(
@@ -1228,7 +1220,8 @@ def test_lowered_once_holds_no_call_arrays_and_in_place_scaled_guards_interprete
                     if e.primitive is jax.lax.select_n_p
                     and getattr(e.outvars[0].aval, "size", 0) >= b * t * h * d]
 
-    _check_mixed_width_and_into_raw_scaled_guards()
+    with generation.run_precision(Numerics(forms="accurate")):
+        _check_mixed_width_and_into_raw_scaled_guards()
 
 
 @INTERPRETS

@@ -178,6 +178,7 @@ class Choice(enum.StrEnum):
     SSD = 'ssd'
     SWIGLU = 'swiglu'
     SYRK = 'syrk'
+    TOP_K = 'top_k'
     WKV4 = 'wkv4'
 
 

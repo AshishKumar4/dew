@@ -68,6 +68,7 @@ from dew.nn.kernels.templates.attention import (
     padded_call,
     padded_side,
     shared_place,
+    worded,
 )
 from dew.nn.kernels.templates.cost import SegmentSteps, Stated
 from dew.nn.kernels.templates.hooks import Side
@@ -1412,10 +1413,11 @@ def _spans_of(spec: algebra.Forward, call: PaddedCall, block_q: int, block_k: in
     where a launch walks key blocks (`readers`: the backward's; skipped by forwards to avoid unused
     reductions). A call's runs (`KeySpans`) lie run by
     run, `[B, R, Qp]`, so a program reads each run's bounds as a row (`_coords`), or, where they outgrow the
-    registers of a walk on `family` (`reads_bits`), its tile's words of the keys' bits; its blocks walk
-    their runs' envelopes (`attention.block_map`), each tile masked by the union of its queries' runs
-    (`algebra.seen`), or where a launch walks query blocks of `pair` queries the tiles their runs select
-    alone (`indexed_walk`)."""
+    registers of a walk on `family` (`reads_bits`), its tile's words of the keys' bits, a call of packed keys
+    its own (`KeySpans.bits`); its blocks walk their runs' envelopes (`attention.block_map`), each tile
+    masked by the union of its queries' runs (`algebra.seen`), or where a launch walks query blocks of `pair`
+    queries the tiles their runs select alone (`indexed_walk`), a call read by its bits the tiles they hold
+    a key of (`bits_block_map`, `bits_walk`)."""
     if spec.form != "spans":
         return None
     if call.per_span > 1:
@@ -1427,14 +1429,19 @@ def _spans_of(spec: algebra.Forward, call: PaddedCall, block_q: int, block_k: in
     # reading them passes its walks no bounds.
     batch, queries, runs = call.start.shape if call.start.ndim == 3 else (*call.start.shape, 1)
     words = -(-call.key_rows // block_k) * block_k // 32 + 1
-    bits = (key_bits(key_spans, words=words) if reads_bits(family, runs, words, batch * queries) else None)
-    pair = pair if call.start.ndim == 3 else None
+    if call.bits is not None:
+        bits = worded(call.bits, words)
+    else:
+        bits = key_bits(key_spans, words=words) if reads_bits(family, runs, words, batch * queries) else None
+    pair = pair if call.start.ndim == 3 or call.bits is not None else None
     start = end = None
-    if bits is not None and block_k % 32 == 0:
-        # Its tiles and walks read off the bits it reads, whole words a tile (`bits_block_map`).
-        blocks = bits_block_map(bits, call.query_ids, call.key_ids, block_q=block_q, block_k=block_k)
+    if bits is not None and (block_k % 32 == 0 or call.bits is not None):
+        # Its tiles and walks read off the bits it reads (`bits_block_map`).
+        blocks = bits_block_map(bits, call.query_ids, call.key_ids, block_q=block_q, block_k=block_k,
+                                keys=call.key_rows)
         # Its walk's tiles a table, its offsets none (`bits_walk`): the bits' own size over a tile's.
-        walk_lo, walk_count = (None, None) if pair is None else bits_walk(bits, pair=pair, block_k=block_k)
+        walk_lo, walk_count = (None, None) if pair is None else bits_walk(bits, pair=pair, block_k=block_k,
+                                                                          keys=call.key_rows)
         walk_offset = None
     else:
         blocks = block_map(key_spans, block_q, block_k)
@@ -1872,12 +1879,9 @@ class _BitsRead(NamedTuple):
 
     word: Callable[[jax.Array], jax.Array]
 
-    def at(self, k_first, keys: int) -> algebra.KeyBits:
-        """The words of the `keys` keys from `k_first`, a multiple of their count: those from its own word
-        to the last its keys reach, which a count past a multiple of 32 starts at most `32 - gcd` into."""
-        first = lax.div(k_first, 32)
-        reach = keys + (32 - math.gcd(keys, 32)) % 32
-        return algebra.KeyBits(first, tuple(self.word(first + index) for index in range(-(-reach // 32))))
+    def at(self, k_first, keys: int) -> algebra.TileBits:
+        """The words of the `keys` keys from `k_first` (`algebra.tile_bits`)."""
+        return algebra.tile_bits(self.word, k_first, keys)
 
 
 def _query_bounds(family: mosaic.Family, spans: _Spans, row, first, count: int, *, keys_first: bool = False
@@ -2210,11 +2214,6 @@ def value_columns(padded: int, columns: int | None) -> int:
     capped at `padded` so slicing, resource planning and register sizing agree on oversized pins."""
     return min(columns, padded) if columns else padded
 
-
-PAST_REACH = "_past_reach"
-"""The suffix of a launch's name that runs only where its call's rows pass the folded form's reach
-(`attention_mosaic_fused._fused_launch`'s 4-statistic launch beside the folded one): a rare launch, which a
-price of the call's launches leaves out (`attention_mosaic_derivation.backward_price_work`)."""
 
 STATISTICS = MappingProxyType({"peak": jnp.float32, "total": jnp.float32, "anchor": jnp.float32,
                                "delta": jnp.float32, "chosen": jnp.int32})

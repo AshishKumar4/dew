@@ -42,7 +42,9 @@ from dew.nn.kernels.templates.attention import (
     ranges_walk,
     shared_place,
     sums_units,
+    unpacked,
     within,
+    worded,
 )
 
 
@@ -85,6 +87,9 @@ def _forward(spec: algebra.Forward, call: PaddedCall, hooks: Hooks, *, block_q: 
     """Run one program per query tile. Quantized weights require an anchor even for inference."""
     query, key, value = call.query, call.key, call.value
     start, end, query_ids, key_ids = call.start, call.end, call.query_ids, call.key_ids
+    # A call of packed keys' bits (`KeySpans.bits`), within each query's interval already: a tile's words of
+    # them its keys' visibility (`algebra.tile_bits`), every tile's word held (`worded`).
+    bits = None if call.bits is None else worded(call.bits, -(-key.shape[1] // 32) + 1)
     score_kinds = kinds_of(hooks.score.sides)
     initial = call.initial(hooks.initial, algebra.LEAST)
     training = residuals or spec.rounds is not None
@@ -92,7 +97,7 @@ def _forward(spec: algebra.Forward, call: PaddedCall, hooks: Hooks, *, block_q: 
     keys, kv_heads, value_width = key.shape[1], key.shape[2], value.shape[-1]
     group = heads // kv_heads
     blocks = queries // block_q
-    blocks_map = (block_map(KeySpans(start, end, query_ids, key_ids, keys), block_q, block_k)
+    blocks_map = (block_map(KeySpans(start, end, query_ids, key_ids, keys, bits=bits), block_q, block_k)
                   if spec.form == "spans" else None)
     ids = None if query_ids is None or key_ids is None else (query_ids, key_ids)
     stored = jnp.promote_types(query.dtype, jnp.float32) if spec.narrowed is None else spec.narrowed
@@ -111,8 +116,11 @@ def _forward(spec: algebra.Forward, call: PaddedCall, hooks: Hooks, *, block_q: 
         def keys_at(form: algebra.Forward, step) -> algebra.Keys:
             j = step if tile_of is None else tile_of(step)
             columns = j * block_k + jnp.arange(block_k)
-            coords = algebra.Coords(q_pos, columns[None, :],
-                                    None if spans is None else algebra.intervals(*spans),
+            visible = None if spans is None else algebra.intervals(*spans)
+            if bits is not None:
+                held = bits
+                visible = algebra.tile_bits(lambda word: held[row, word, rows], j * block_k, block_k)
+            coords = algebra.Coords(q_pos, columns[None, :], visible,
                                     None if row_ids is None else (row_ids[0], row_ids[1][columns]), draw)
             params = _tile_params(call.score_params, score_kinds, row, head, rows, columns)
             k_tile = _head_slice(key, row, kv_head, j * block_k, block_k)
@@ -210,13 +218,14 @@ def _key_range(bounds: BlockMap, row, i):
     return 0, hi, tile_of
 
 
-def _seen(spans: tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None], row, rows: jax.Array,
-          columns: jax.Array) -> jax.Array:
-    """The entries `[len(rows), len(columns)]` of batch row `row` its spans let each query see."""
-    start, end, query_ids, key_ids = spans
+def _seen(spans: tuple, row, rows: jax.Array, columns: jax.Array) -> jax.Array:
+    """The entries `[len(rows), len(columns)]` of batch row `row` its spans (`start, end, query_ids,
+    key_ids, bits`, the last a call's packed keys', `KeySpans.bits`) let each query see."""
+    start, end, query_ids, key_ids, bits = spans
     ids = (None if query_ids is None or key_ids is None
            else (query_ids[row, rows][:, None], key_ids[row, columns][None, :]))
-    return within(columns[None, :], start[row, rows][:, None], end[row, rows][:, None], ids)
+    seen = within(columns[None, :], start[row, rows][:, None], end[row, rows][:, None], ids)
+    return seen if bits is None else seen & unpacked(bits[row][None][..., rows], columns)[0]
 
 
 def _dq_launch(query, key, value, dout, peak, total, initial_term, maximum, key_index, anchor_value, shift,
@@ -380,10 +389,11 @@ def _launch(query, key, value, dout, start, end, query_ids, key_ids, score_param
             initial_term, maximum, key_index, anchor_value, shift, others, own, others_total, forward_total,
             offset, *, score_mod, score_kinds: tuple[Kind, ...], score_dtypes: tuple[str, ...], scale: float,
             prescale: float, block_q: int, block_k: int, split: bool, natural: bool, accurate: bool,
-            initial: bool, drop=None):
-    """Run plain-JAX backward launches (single fused pass when eligible, else dQ then dK/dV)."""
+            initial: bool, drop=None, bits=None):
+    """Run plain-JAX backward launches (single fused pass when eligible, else dQ then dK/dV); `bits` a call's
+    packed keys (`KeySpans.bits`)."""
     del score_dtypes
-    spans = start, end, query_ids, key_ids
+    spans = start, end, query_ids, key_ids, bits
     how = attention_program.recompute_for(scale, score_mod, natural=natural, initial=initial,
                                           prescale=prescale)
     shared = {"score_mod": score_mod, "score_kinds": score_kinds, "scale": scale, "prescale": prescale,
@@ -394,16 +404,17 @@ def _launch(query, key, value, dout, start, end, query_ids, key_ids, score_param
             forward_total, offset, rows=interpreted_rows)
         dq, dk, dv = _dkv_launch(query, key, value, dout, maximum, forward_total, anchor, delta, chosen,
                                  spans, score_params, fused=True, grad_scale=scale * prescale,
-                                 blocks=block_map(KeySpans(*spans, key.shape[1]), block_q, block_k), **shared)
+                                 blocks=block_map(KeySpans(start, end, query_ids, key_ids, key.shape[1],
+                                                           bits=bits), block_q, block_k), **shared)
         mass = gradient.split_mass(own, others_total, forward_total, shift)
         return (dq, delta, anchor, maximum, forward_total, mass, jnp.zeros_like(mass), chosen, dk, dv)
     # Portable can recompute D while retaining normalized rows' saved denominator.
     return attention_program.backward_program(
-        query, key, value, dout, *spans, score_params, peak, total, initial_term, maximum, key_index,
-        anchor_value, shift, others, own, others_total, forward_total, offset, **shared,
+        query, key, value, dout, start, end, query_ids, key_ids, score_params, peak, total, initial_term,
+        maximum, key_index, anchor_value, shift, others, own, others_total, forward_total, offset, **shared,
         dq=functools.partial(_dq_launch, split=split, drop=drop),
         dkv=functools.partial(_dkv_launch, drop=drop),
-        keep_sums=True, reach=1.0 if drop is None else drop.reach)
+        keep_sums=True, reach=1.0 if drop is None else drop.reach, bits=bits)
 
 
 def backward(config: Tiles, query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,

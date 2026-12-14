@@ -14,13 +14,14 @@ the keys its attention reads among those it sees:
    a block, it reads whatever their score.
 
 A block scores zero where its every head's agreement is negative; which of several such blocks a query
-keeps is the lower one's (`top_k_selection`), an order transformers' `topk` leaves unspecified.
+keeps is the lower one's (`top_k_keys`), an order transformers' `topk` leaves unspecified.
 
 The attention is Qwen3.5's gated attention under that selection, in place of the keys it sees
 (`CausalSelfAttention.qsa`). The blocks of a key are the same for every query that sees it, a causal
 layer's visibility running in order over each document's real keys, so each block pools once
-(`qsa_selection`). The indexer's raw keys and their places wait in the `cache` collection beside the
-layer's keys, at the same slots, as `index_keys` and `index_places`.
+(`qsa_selection`); a training call reads its selection as its keys' bits (`qsa_bits`). The indexer's raw
+keys and their places wait in the `cache` collection beside the layer's keys, at the same slots, as
+`index_keys` and `index_places`.
 """
 
 from __future__ import annotations
@@ -33,15 +34,18 @@ import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
+from jax.ad_checkpoint import checkpoint_name
 
 from dew.nn.dense import Dense
 
+from .attention_masks import KeyBits
 from .documents import document_windows
 from .flops import real_lengths
 from .norms import RMSNorm
 from .precision import float32_dot_general
-from .sharding import HEADS, RESIDUAL
-from .sparse_selection import index_agreements, ordered_runs, top_k_keys, top_k_selection
+from .residuals import SELECTION
+from .sharding import HEADS, RESIDUAL, row_shards
+from .sparse_selection import index_agreements, selected_bits, top_k_keys
 
 
 @dataclasses.dataclass(frozen=True)
@@ -118,10 +122,16 @@ def _scores(spec, query, mean, first, turn, indexer):
     return jnp.sum(jnp.maximum(agreements, 0), axis=-2) * spec.indexer_head_dim ** -0.5
 
 
-def qsa_runs(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer):
-    """Complete windows selected in document order, followed by the unfinished prefix.
-    The ordinary attention spans still apply document IDs and key validity.
-    """
+def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer, *, kept: int) -> KeyBits:
+    """Each query's selected keys packed as bits (`KeyBits`, `scaled_dot_product_attention`'s `key_runs`):
+    the complete windows of its document it keeps (the module doc), by their scores' sort-free top-k mask
+    (`top_k_keys`), and its unfinished prefix, the keys after the last complete window it sees (whether kept
+    or not); each key read off its own window's choice (`document_windows`' sources, exact however the
+    documents lie), no run list between them (`selected_bits`). The attention's ordinary bounds still apply
+    documents and key validity. Named for every rung to keep (`dew.nn.residuals.SELECTION`) while they hold
+    at most `kept` bytes (its caller's layer input, which every rung saves): integers no derivative reads,
+    so a backward replays none of the indexer; past them (a long context's words grow as its length
+    squared, 2 GiB a row at 131K keys) a rung keeps none and forms them again."""
     from .block_sparse import window_runs
 
     batch, length = query.shape[:2]
@@ -132,15 +142,26 @@ def qsa_runs(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     windows = document_windows(docs, real, spec.indexer_compress_ratio)
     mean = windows.gathered(keys.astype(jnp.promote_types(keys.dtype, jnp.float32))).mean(axis=2)
     scores = _scores(spec, query, mean.astype(keys.dtype), windows.sources[..., 0], turn, indexer)
-    bounds = window_runs(windows)
-    stop = bounds[:, None, :, 1]
+    stop = window_runs(windows)[:, None, :, 1]
     slots = jnp.arange(length, dtype=jnp.int32)[None, :, None]
     complete = windows.live[:, None] & (stop <= slots + 1) & (windows.document[:, None] == docs[..., None])
-    selected = top_k_selection(scores, complete, spec.blocks)
+    chosen = top_k_keys(scores, complete, spec.blocks)
     # The tail starts after the last complete window, even when that window was discarded.
     start = jnp.max(jnp.where(complete, stop, 0), axis=-1)
     own = jnp.stack((start, jnp.broadcast_to(slots[..., 0] + 1, start.shape)), axis=-1)
-    return ordered_runs(selected, bounds, own)
+    groups = row_shards(functools.partial(_window_keys, length=length), windows.sources, windows.live)
+    words = selected_bits(chosen, groups, own).words
+    return KeyBits(checkpoint_name(words, SELECTION) if words.size * words.dtype.itemsize <= kept else words)
+
+
+def _window_keys(sources, live, *, length: int):
+    """Each key's complete window `[B, S]` by the windows' `sources` `[B, T, ratio]` where `live`, -1 a key of
+    none: a live window's keys its own alone, a window past the live ones naming none."""
+    batch, count, _ = sources.shape
+    named = jnp.where(live, jnp.arange(count, dtype=jnp.int32), -1)
+    rows = jnp.arange(batch)[:, None, None]
+    return jnp.full((batch, length), -1, jnp.int32).at[rows, sources].max(
+        jnp.broadcast_to(named[..., None], sources.shape))
 
 
 def qsa_selection(spec: QSA, query, keys, visible, turn, indexer: QSAIndexer):

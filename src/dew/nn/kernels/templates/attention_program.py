@@ -130,12 +130,13 @@ def backward_program(query, key, value, dout, start, end, query_ids, key_ids, sc
                      initial_term, maximum, key_index, anchor_value, shift, others, own, others_total,
                      forward_total, offset, *, block_q: int, block_k: int, score_mod, score_kinds: tuple,
                      scale: float, prescale: float, how: algebra.Recompute, accurate: bool, keep_sums: bool,
-                     dq: Callable, dkv: Callable, reach: float = 1.0):
+                     dq: Callable, dkv: Callable, reach: float = 1.0, bits: jax.Array | None = None):
     """One block map drives both walks. Compute dQ in its safe units and restore its
-    contributions before the key walk reads the corrected row statistics.
+    contributions before the key walk reads the corrected row statistics; `bits` a call's packed keys
+    (`KeySpans.bits`), the walks' spans' fifth.
     """
-    spans = start, end, query_ids, key_ids
-    blocks = block_map(KeySpans(*spans, key.shape[1]), block_q, block_k)
+    spans = start, end, query_ids, key_ids, bits
+    blocks = block_map(KeySpans(start, end, query_ids, key_ids, key.shape[1], bits=bits), block_q, block_k)
     options = {"blocks": blocks, "score_mod": score_mod, "score_kinds": score_kinds, "scale": scale,
                "prescale": prescale, "grad_scale": scale * prescale, "how": how, "block_q": block_q,
                "block_k": block_k, "accurate": accurate}

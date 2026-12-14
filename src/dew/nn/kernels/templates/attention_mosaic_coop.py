@@ -301,8 +301,8 @@ def _coop_launch(query, key, value, dout, peak, total, anchor, delta, key_index,
     def entry(*refs):
         family.scoped(functools.partial(body, *refs), *scoped, streams=rings, products=products)
 
-    launch, dq_shape, _ = fused_kernel(walk, entry, (query, key, value), reduced, grid=grid,
-                                       grid_names=grid_names, grouped=True, typed=False, shared=True,
-                                       tmem=tmem)
+    launch, dq_shape = fused_kernel(walk, entry, (query, key, value), reduced, grid=grid,
+                                    grid_names=grid_names,
+                                    grouped=True, typed=False, shared=True, tmem=tmem)
     operands = (query, key, value, dout, peak, total, anchor, delta, key_index, *leaves)
-    return fused_called(((launch, operands),), (shapes, groups), copies=None, grouped=True, dq_shape=dq_shape)
+    return fused_called(launch, operands, (shapes, groups), copies=None, grouped=True, dq_shape=dq_shape)

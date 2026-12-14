@@ -29,6 +29,7 @@ from dew.nn.attention import (
 )
 from dew.nn.attention_kernels import ATTENTION
 from dew.nn.attention_masks import (
+    KeyBits,
     alibi_bias,
     causal_attention_mask,
     chunk_mask,
@@ -96,7 +97,7 @@ from dew.nn.ngpt import NGPT, gain
 from dew.nn.norms import RMSNorm
 from dew.nn.precision import at_least_fp32, float32_dot_general, l2norm, rounded_to, scaled
 from dew.nn.protocols import ProjectionGroup
-from dew.nn.qsa import QSA, QSAIndexer, qsa_runs, qsa_selection
+from dew.nn.qsa import QSA, QSAIndexer, qsa_bits, qsa_selection
 from dew.nn.residuals import QKV_RESIDUALS, Residual
 from dew.nn.rope import LongRopeScaling, axis_halves, axis_tables, rotary_freqs, rotate, rotation_prologue
 from dew.nn.sharding import HEADS, KV_HEADS, LogicalAxes, constrain, declared
@@ -299,7 +300,7 @@ class _Masking(NamedTuple):
     key_places: jax.Array
     groups: _Groups
     valid: jax.Array | None
-    runs: jax.Array | None
+    runs: jax.Array | KeyBits | None
     query_places: jax.Array | None
     query_slots: jax.Array | None = None
 
@@ -1242,7 +1243,7 @@ class CausalSelfAttention(nn.Module):
         return query, key, value, history, key_places, mask, starts, cursor, documents, causal, window
 
     def _selected(self, masking: _Masking, x, rotary_positions, places, append, decode: bool) -> _Masking:
-        """Read QSA's selected windows as key runs on causal training calls.
+        """Read QSA's selected windows as its keys' bits on causal training calls (`qsa_bits`).
         A cache keeps raw keys and their rotary places and selects among its visible slots.
         """
         B, S = x.shape[:2]
@@ -1285,8 +1286,9 @@ class CausalSelfAttention(nn.Module):
 
         if (not decode and append is None and not traced and masking.causal and masking.mask is None
                 and masking.runs is None and masking.implementation in ("auto", "template")):
-            runs = qsa_runs(self.qsa, query, keys, masking.documents, masking.valid, turn, self.indexer)
-            return masking._replace(runs=runs)
+            bits = qsa_bits(self.qsa, query, keys, masking.documents, masking.valid, turn, self.indexer,
+                            kept=x.size * x.dtype.itemsize)
+            return masking._replace(runs=bits)
 
         groups = masking.groups
         visible = dense_visibility(masking.mask, masking.documents, masking.causal, masking.window,

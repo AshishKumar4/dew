@@ -144,6 +144,9 @@ def _paired(queries: Sequence[jax.Array], keys: Sequence[jax.Array]) -> int:
 def _banded_spans(spans: KeySpans, combine: Banded, places: jax.Array | None) -> KeySpans:
     """`spans` over the keys' copies (`selected`): each query's runs of copy `p` its spans' keys within band
     `p` of its place, offset by `p` copies' keys, side by side in their copies' order."""
+    if spans.bits is not None:
+        raise ValueError("a banded call's products band each run of its keys; packed keys' bits "
+                         "(`KeyBits`) state none")
     spans = spans.per_query()
     count, bands = spans.keys, combine.bands
     start, end = ((spans.start, spans.end) if spans.start.ndim == 3

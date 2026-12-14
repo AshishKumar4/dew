@@ -12,7 +12,7 @@ from jax.sharding import PartitionSpec as P
 
 from dew.mesh import SEQUENCE_AXIS, LayoutRefused, logical_spec, mesh_axes
 
-from .attention_masks import repeat_kv_heads, structural_mask
+from .attention_masks import KeyBits, repeat_kv_heads, structural_mask
 from .sharding import HEADS, KV_HEADS, SCORES, manual_map
 
 
@@ -123,10 +123,16 @@ every other id `[B, S]`, `[B, Q]` or `[B, K]` (2); one of another rank is shared
 validity, `[Q, R, 2]` runs), as `dew.nn.attention_masks.key_spans` reads them."""
 
 
-def _row_leading(name: str, leaf, rows: int) -> bool:
-    """Whether visibility id `name`'s array `leaf` leads with the batch's `rows`: its batched rank
-    (`BATCHED_RANKS`) and their count, never a shared id's length that equals it."""
-    return jnp.ndim(leaf) == BATCHED_RANKS.get(name, 2) and leaf.shape[0] == rows
+def _batched_rank(name: str, held) -> int:
+    """The rank at which visibility id `name`'s value `held` holds a row apiece (`BATCHED_RANKS`): packed
+    keys' bits (`KeyBits`) their words' `[B, W, Q]`, which a shared run list's rank shares."""
+    return 3 if isinstance(held, KeyBits) else BATCHED_RANKS.get(name, 2)
+
+
+def _row_leading(rank: int, leaf, rows: int) -> bool:
+    """Whether a visibility id's array `leaf` leads with the batch's `rows`: the id's batched `rank`
+    (`_batched_rank`) and their count, never a shared id's length that equals it."""
+    return jnp.ndim(leaf) == rank and leaf.shape[0] == rows
 
 
 def check_rows(rows: int, ids: dict) -> None:
@@ -136,8 +142,9 @@ def check_rows(rows: int, ids: dict) -> None:
     another's (e.g. `[2, Q, R, 2]` runs or two rows' documents or lengths beside four). Once, before any fold
     or exchange: `dew.nn.attention._sequence_sharded` and `sequence_parallel_attention`."""
     for name, held in ids.items():
+        rank = _batched_rank(name, held)
         for leaf in jax.tree.leaves(held):
-            if jnp.ndim(leaf) == BATCHED_RANKS.get(name, 2) and leaf.shape[0] not in (1, rows):
+            if jnp.ndim(leaf) == rank and leaf.shape[0] not in (1, rows):
                 raise ValueError(f"{name} of shape {leaf.shape} leads with {leaf.shape[0]} rows beside the "
                                  f"call's {rows}")
 
@@ -154,7 +161,7 @@ def _striped_visibility(visibility: dict, shards: int, length: int, queries, row
     def split(name: str, leaf, query_axis: int | None):
         """`leaf`'s spec: its rows as the queries' where it leads with them, its `query_axis` as theirs."""
         axis = None if query_axis is None else query_axis % jnp.ndim(leaf)
-        return P(*(_entry(queries, 0) if at == 0 and _row_leading(name, leaf, rows)
+        return P(*(_entry(queries, 0) if at == 0 and _row_leading(_batched_rank(name, leaf), leaf, rows)
                    else _entry(queries, 1) if at == axis else None for at in range(jnp.ndim(leaf))))
 
     def query_side(name: str, leaf, axis: int):
@@ -416,8 +423,9 @@ def exchanged_heads_attention(kernel, query, key, value, shards: int, *, causal,
         # Whole along the sequence beside the whole sequences the exchange gives, a leaf's batch rows split
         # as the query's own where its contract leads with them (`_row_leading`), any other whole: a
         # shared `[K]` validity of the batch's length is the keys', not the rows'.
+        rank = _batched_rank(name, ids)
         extras[name] = (ids, jax.tree.map(
-            lambda leaf, name=name: P(_entry(queries, 0) if _row_leading(name, leaf, query.shape[0])
+            lambda leaf, rank=rank: P(_entry(queries, 0) if _row_leading(rank, leaf, query.shape[0])
                                       else None), ids))
     if dropout_seed is not None:
         # Each shard's global rows and heads, split as its query rows and the exchanged heads.
