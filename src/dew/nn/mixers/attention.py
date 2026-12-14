@@ -141,28 +141,26 @@ def exclusive_self_attention(attention: jax.Array, value: jax.Array) -> jax.Arra
     return (work - jnp.where(norm > 0, along, 0) * value).astype(attention.dtype)
 
 
-def paired_heads(own: jax.Array, reference: jax.Array, kv_heads: int, *, axis: int = -2) -> jax.Array:
-    """`own`'s heads on `axis` and `reference`'s (each `H`, in the order grouped-query attention reads them,
-    head `h` its key/value head `h // (H / kv_heads)`'s) as one `2H` of them: each key/value head's group its
-    own heads, then its reference's, so one attention reads both over the same keys and values, each pair
-    of heads at one key/value head (`ReadsReference`, `differenced` taking them apart)."""
+def paired_heads(own: jax.Array, reference: jax.Array, *, axis: int = -2) -> jax.Array:
+    """`own`'s heads on `axis` and `reference`'s (each `H`) as one `2H` of them, each own head `h` beside its
+    reference's (`2h`, `2h + 1`), so one attention reads both: grouped-query attention reads a pair at its
+    head's key/value head (`2h + s` of `2H / kv_heads` a group, `h` of `H / kv_heads`), and heads split over
+    devices (an explicit tensor axis, whatever their key/value heads) keep each pair on its head's device
+    (`ReadsReference`, `differenced` taking them apart)."""
     axis %= own.ndim
-    shape = own.shape
-    grouped = (*shape[:axis], kv_heads, shape[axis] // kv_heads, *shape[axis + 1:])
-    paired = jnp.concatenate([own.reshape(grouped), reference.reshape(grouped)], axis=axis + 1)
-    return paired.reshape(*shape[:axis], 2 * shape[axis], *shape[axis + 1:])
+    paired = jnp.stack([own, reference], axis=axis + 1)
+    return paired.reshape(*own.shape[:axis], 2 * own.shape[axis], *own.shape[axis + 1:])
 
 
-def differenced(attention: jax.Array, strength: jax.Array, kv_heads: int) -> jax.Array:
+def differenced(attention: jax.Array, strength: jax.Array) -> jax.Array:
     """`attention` `[B, S, 2H, Dv]` of paired heads (`paired_heads`) as each of its own heads `M` less `λ`
     (`strength` `[B, S, H]`) times its reference's `R`, over `1 - λ₀` (`REFERENCE_START`), in at least fp32,
     rounded once: `M + (λ₀ M - λ R) / (1 - λ₀)`, its own heads exactly where the reference reads as they do
-    and `λ` is `λ₀`."""
+    and `λ` is `λ₀`; split over devices as its heads are."""
     batch, length, heads, width = attention.shape
-    grouped = attention.reshape(batch, length, kv_heads, 2, heads // (2 * kv_heads), width)
+    pairs = attention.reshape(batch, length, heads // 2, 2, width)
     wide = at_least_fp32(attention.dtype)
-    own, reference = (grouped[:, :, :, half].reshape(batch, length, heads // 2, width).astype(wide)
-                      for half in (0, 1))
+    own, reference = (pairs[:, :, :, half].astype(wide) for half in (0, 1))
     start = jnp.asarray(REFERENCE_START, wide)
     moved = (start * own - strength.astype(wide)[..., None] * reference) / (1 - start)
     return (own + moved).astype(attention.dtype)
@@ -564,7 +562,7 @@ class CausalSelfAttention(nn.Module):
         """The call's heads less their reference's (`differenced`) where it reads one, as they are else."""
         if reference is None:
             return attention
-        return differenced(attention, reference.strength, self.ctx.num_kv_heads)
+        return differenced(attention, reference.strength)
 
     def _packed(self) -> bool:
         return self.packed or self.has_variable('params', 'qkv_proj')
@@ -865,11 +863,11 @@ class CausalSelfAttention(nn.Module):
         query, gate, projected_kv = self._query(x, sites=call.site_inputs, normed=not deferred)
         reference = call.reference
         if reference is not None:
-            # The reference's queries, through the same projection, norms and rotation, paired with the call's
-            # own by key/value head, so one attention reads both (`ReadsReference`).
+            # The reference's queries, through the same projection, norms and rotation, each beside the call's
+            # own head, so one attention reads both (`ReadsReference`).
             self._refuse_reference(attention_metadata, decode)
             referenced, _, _ = self._query(reference.x, keys=False, normed=not deferred)
-            query = constrain(paired_heads(query, referenced, self.ctx.num_kv_heads), HEADS)
+            query = constrain(paired_heads(query, referenced), HEADS)
         held = None
         if self.ctx.kv_shared:
             if kv_store is None or self.ctx.kv_store_key not in kv_store:
@@ -906,7 +904,7 @@ class CausalSelfAttention(nn.Module):
             return self._output(attention, gate, B, S, own_value, progress)
         sinks = self.sink_proj(x).astype(at_least_fp32(x.dtype)) if self.projected_sinks else self.sinks
         if reference is not None and sinks is not None:
-            sinks = paired_heads(sinks, sinks, self.ctx.num_kv_heads, axis=-1)
+            sinks = paired_heads(sinks, sinks, axis=-1)
         if local:
             attention = checkpoint_name(local_attention(
                 query, key, value, window=self.ctx.sliding_window, chunk=self.ctx.attention_chunk,

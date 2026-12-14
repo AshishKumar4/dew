@@ -956,12 +956,17 @@ class CausalTransformer(LinearProducts):
     def _refuse_unreferenced(self) -> None:
         """Refuse a loop whose later passes difference their attention
         (`ResidualReads.differential_attention`) over a block of no softmax attention (`ReadsReference`),
-        where it would read nothing: a hybrid's block differences its softmax layers and runs its linear
-        ones as they are."""
+        where it would read nothing, or under attention dropout, which would drop a head's weights and its
+        reference's apart, so they part at a zero departure: a hybrid's block differences its softmax
+        layers and runs its linear ones as they are."""
         block = [index for index in range(self.num_layers) if self._differential(index)]
         if block and not any(isinstance(self.mixer_of(index), ReadsReference) for index in block):
             raise ValueError("a loop's differential attention (ResidualReads.differential_attention) "
                              "differences its block's softmax attention, and this block holds none")
+        if block and self.attention_dropout_rate:
+            raise ValueError("a loop's differential attention (ResidualReads.differential_attention) "
+                             "reads each head beside its reference, which attention dropout would drop "
+                             f"apart: run it at attention_dropout_rate=0, not {self.attention_dropout_rate}")
 
     @nn.nowrap
     def _differential(self, index: int) -> bool:

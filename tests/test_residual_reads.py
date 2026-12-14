@@ -506,7 +506,8 @@ def test_a_loops_differential_attention_is_its_pass_until_its_reads_move_and_tra
     every read at its drawn parameters, the reference reads as the pass does and the strength starts at
     `λ₀`, so its logits are the loop's without it, bit for bit, at two passes and one; its reads moved, its
     reference reads otherwise and moves them; a step's gradient reaches the strength's parameters
-    (`differential_strength`, `differential_bias`). A loop over a block of no softmax attention refuses it."""
+    (`differential_strength`, `differential_bias`). A loop over a block of no softmax attention refuses it,
+    as one under attention dropout does, which would drop a head and its reference apart (row 16815)."""
     from test_loop import DELTA_NETS
 
     tokens = ids()
@@ -533,6 +534,38 @@ def test_a_loops_differential_attention_is_its_pass_until_its_reads_move_and_tra
                                   "loop": differenced.loop})
     with pytest.raises(ValueError):
         linear.init(jax.random.key(0), tokens)
+    with pytest.raises(ValueError):
+        differenced.clone(attention_dropout_rate=0.1).init(jax.random.key(0), tokens)
+
+
+def test_differential_attentions_pairs_stay_with_their_heads_split_wider_than_their_key_value_heads():
+    """Differential attention's pairs (`paired_heads`) and their difference (`differenced`), each own head
+    beside its reference's: 32 query heads over 4 key/value heads, split over an explicit tensor axis of
+    eight devices, pair and difference on the devices holding them, the difference split as the heads
+    were, where pairing by key/value head split eight ways over four groups (row 16815); head by head, the
+    difference is `M + (λ₀ M - λ R) / (1 - λ₀)` of its own head `M` and its reference's `R`."""
+    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.inputs import REFERENCE_START
+    from dew.nn.mixers.attention import differenced, paired_heads
+
+    def difference(own, reference, strength):
+        return differenced(paired_heads(own, reference), strength)
+
+    mesh = AbstractMesh((8,), ("tensor",), axis_types=(AxisType.Explicit,))
+    split = PartitionSpec(None, None, "tensor", None)
+    heads = jax.ShapeDtypeStruct((2, 3, 32, 4), jnp.float32, sharding=NamedSharding(mesh, split))
+    strength = jax.ShapeDtypeStruct((2, 3, 32), jnp.float32,
+                                    sharding=NamedSharding(mesh, PartitionSpec(None, None, "tensor")))
+    with jax.sharding.use_abstract_mesh(mesh):
+        out = jax.eval_shape(difference, heads, heads, strength)
+    assert out.shape == heads.shape and out.sharding.spec == split, out
+    rng = np.random.default_rng(16815)
+    own, reference = (jnp.asarray(rng.standard_normal((2, 3, 32, 4)), jnp.float32) for _ in range(2))
+    lam = jnp.asarray(rng.uniform(0, 1, (2, 3, 32)), jnp.float32)
+    start = jnp.float32(REFERENCE_START)
+    np.testing.assert_array_equal(difference(own, reference, lam),
+                                  own + (start * own - lam[..., None] * reference) / (1 - start))
 
 
 def test_a_looped_decoders_count_holds_its_differential_attention_each_later_pass():
