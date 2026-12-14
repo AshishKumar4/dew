@@ -121,31 +121,31 @@ def widened_alone(executable) -> list[str]:
                           for traced in instruction.traced))
 
 
-FEATURES = ("plain", "sinks", "biases", "ngpt", "experts")
-"""The parameters a block holds beside its mixer's and its MLP's, each through a custom reverse mode of its
-own: none, an attention's sinks (gpt-oss's: `attention_sinks`), its projections' biases stored fp32 (the
-once-rounded biased product's tangent, `dense._widened`), nGPT's rates and gains (`ngpt`) and a mixture of
-experts' expert projections (`moe.expert_projection`)."""
+FEATURES = ("biased", "ngpt", "experts")
+"""The parameters an attention block holds beside its mixer's and its MLP's, each through a custom reverse
+mode of its own, as many together as one block holds: an attention's sinks (gpt-oss's: `attention_sinks`)
+beside its projections' biases stored fp32 (the once-rounded biased product's tangent, `dense._widened`);
+nGPT's rates and gains (`ngpt`); and a mixture of experts' expert projections (`moe.expert_projection`),
+which take no bias."""
 
 
 def features() -> dict[str, dict]:
-    """Each of `FEATURES`' decoder fields."""
+    """Each of `FEATURES`' decoder fields, and a plain block's (none)."""
     from dew.nn.backbones.decoder_block import Mixture
     from dew.nn.ngpt import NGPT
 
-    return {"plain": {}, "sinks": {"attention_sinks": True},
-            "biases": {"attention_bias": True, "mlp_bias": True},
+    return {"plain": {}, "biased": {"attention_sinks": True, "attention_bias": True, "mlp_bias": True},
             "ngpt": {"ngpt": NGPT(std=0.02, alpha=0.05), "pre_norms": False, "qk_norm": False},
             "experts": {"mixture": Mixture(experts=4, top_k=2)}}
 
 
 def cases() -> list[tuple[str, str]]:
-    """Every registered mixer's plain blocks, and the attention mixer's blocks of each of `FEATURES`'
-    parameters."""
+    """Every registered mixer's plain blocks, the attention mixer's among them as its blocks of each of
+    `FEATURES`' parameters hold it."""
     from dew.registry import mixers
 
-    return ([(kind, "plain") for kind in sorted(mixers.paths)]
-            + [("attention", feature) for feature in FEATURES[1:]])
+    return ([(kind, "plain") for kind in sorted(mixers.paths) if kind != "attention"]
+            + [("attention", feature) for feature in FEATURES])
 
 
 def holds(kind: str, feature: str, copies: bool, *, start: int = 2) -> None:
