@@ -1619,9 +1619,13 @@ def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region)
         return var in index.escaping or any(reader not in covered for reader in index.readers.get(var, ()))
 
     final = jaxpr.eqns[tail[-1]].outvars
-    if any(read_past(var) and var not in final for place in tail for var in jaxpr.eqns[place].outvars):
+    # The split's view of the chain's value, which a reverse reads too (the streams' product's cotangent), is
+    # formed again past the launch, as the chain's values are.
+    known.update(split.outvars)
+    if any(read_past(var) and var not in final and var not in split.outvars
+           for place in tail for var in jaxpr.eqns[place].outvars):
         return None
-    kept = [var for place in region.places for var in jaxpr.eqns[place].outvars if read_past(var)]
+    kept = [var for place in (*region.places, at) for var in jaxpr.eqns[place].outvars if read_past(var)]
     if any(var not in known for var in kept) or not any(map(read_past, final)):
         return None
     outputs = (*kept, *final)
@@ -1685,8 +1689,8 @@ def _narrowed_call(jaxpr: jcore.Jaxpr, region: Region) -> Callable:
     """`region`'s call where it ends in a narrowed read (`_Narrowing`): its product one launch over its
     matrix's streams side by side a run at a time (`wide.interleaved`), its epilogue the read
     (`_narrowed_epilogue`), its rows flattened; the rounding it returns where the program reads it past the
-    launch laid back in the matrix's own column order, and each stage before the split read past it formed
-    again from that rounding, as the program forms it (the chain's and `_Narrowing.formed`'s)."""
+    launch laid back in the matrix's own column order, and each stage to the split read past it formed again
+    from that rounding, as the program forms it (the chain's, `_Narrowing.formed`'s and the split's)."""
     from dew.nn.kernels import gemm
     from dew.nn.kernels.templates.gemm import wide
 
@@ -1695,7 +1699,7 @@ def _narrowed_call(jaxpr: jcore.Jaxpr, region: Region) -> Callable:
     product = jaxpr.eqns[region.product]
     (final,) = jaxpr.eqns[plan.tail[-1]].outvars
     kept = [var for var in region.outputs if var is not final]
-    formed = [jaxpr.eqns[place] for place in sorted((*plan.chain, *plan.formed))]
+    formed = [jaxpr.eqns[place] for place in sorted((*plan.chain, *plan.formed, plan.split))]
     ways, width, run = plan.ways, plan.width, wide.run_columns(plan.ways)
     rounded, out = forms.aval(plan.rounding).dtype, forms.aval(final).dtype
 
