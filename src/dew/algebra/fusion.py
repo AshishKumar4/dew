@@ -557,11 +557,11 @@ class _Program:
         """A launch's `barrier` taking its neighbours' value-wise work on what it holds (`_canonical`): each
         operand that flattens the rows of a model's `[batch, sequence, ...]` value (`_flattening`) held as
         those rows, flattened again after the barrier (any other reader reads the flattening as it did); and
-        each value it releases that one entrywise equation or row layout alone reads (`_row_layout`), its
-        other operands made before the barrier, released as that equation's value, the equation before it: a
-        barrier is the identity, so each value is the program's own, and what it ties (a cotangent to the
-        gradients a reverse mode forms) leaves it together still. Each equation moved or made stays the
-        program's own, never the launch's."""
+        each value it releases that one entrywise equation or the laying back of its rows alone reads
+        (`_rows_laid_back`), its other operands made before the barrier, released as that equation's value,
+        the equation before it: a barrier is the identity, so each value is the program's own, and what it
+        ties (a cotangent to the gradients a reverse mode forms) leaves it together still. Each equation moved
+        or made stays the program's own, never the launch's."""
         for index, operand in enumerate(barrier.invars):
             flattening = self._flattening(operand)
             if flattening is None or id(flattening) in self.owner:
@@ -579,7 +579,7 @@ class _Program:
                 released = barrier.outvars[index]
                 # A neighbour's work alone: the launch's own reads what its barrier releases as it does.
                 valuewise = id(reader) not in self.owner and (
-                    (entrywise(reader.primitive) and not reader.effects) or _row_layout(reader))
+                    (entrywise(reader.primitive) and not reader.effects) or _rows_laid_back(reader))
                 place = self.at(barrier)
                 if len(reader.outvars) != 1 or not valuewise or not all(
                         self.made_before(atom, place) for atom in reader.invars if atom is not released):
@@ -619,8 +619,8 @@ class _Program:
     def folded(self, product: jcore.JaxprEqn) -> None:
         """`product`, a launch's `x @ W` or `dy @ Wᵀ` over rows a model's `[batch, sequence, ...]` value holds
         flattened (`_flattening`), whose value one chain of entrywise equations of one operand leads to its
-        rows laid back (`_row_layout`) alone: the product over the value's own rows, as a model's projection
-        traces (`product_form`), the chain after it at those rows, the laying back gone."""
+        rows laid back alone: the product over the value's own rows, as a model's projection traces
+        (`product_form`), the chain after it at those rows, the laying back gone."""
         form = product_form(product)
         if (form is None or form.grouped or form.transpose_lhs
                 or product.params.get("out_sharding") is not None):
@@ -687,13 +687,14 @@ def _variable(atom: jcore.Var | jcore.Literal | None) -> TypeGuard[jcore.Var]:
     return isinstance(atom, jcore.Var) and not isinstance(atom, jcore.Literal)
 
 
-def _row_layout(equation: jcore.JaxprEqn) -> bool:
-    """Whether `equation` lays its one operand's rows out in other axes alone, its last axis kept (a model's
-    `[rows, features]` laid back as `[batch, sequence, features]`, or flattened)."""
+def _rows_laid_back(equation: jcore.JaxprEqn) -> bool:
+    """Whether `equation` lays its one operand's rows back out in more axes alone, its last axis kept (a
+    model's `[rows, features]` laid back as `[batch, sequence, features]`), never flattening them."""
     if equation.primitive is not jax.lax.reshape_p or equation.params.get("dimensions"):
         return False
     (source,), (made,) = equation.invars, equation.outvars
     return (isinstance(source, jcore.Var) and shape_of(source)[-1:] == shape_of(made)[-1:]
+            and len(shape_of(made)) > len(shape_of(source))
             and math.prod(shape_of(source)) == math.prod(shape_of(made)))
 
 
