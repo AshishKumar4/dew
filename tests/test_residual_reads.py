@@ -461,6 +461,44 @@ def test_a_reads_identity_keys_and_core_read_start_silent(fields):
         assert reached and any(np.any(np.asarray(leaf) != 0) for leaf in reached), name
 
 
+def test_a_loops_feed_forwards_read_its_sources_apart_from_its_layers():
+    """A residual-read loop whose sublayers read apart (`ResidualReads.sublayers`): every read at its drawn
+    parameters leaves its logits as the loop reading once a layer gives them, bit for bit, at two passes and
+    one; its feed-forwards' reads (`loop_read_mlp_`) moved alone move them; its layers' reads moved alone
+    move them apart from the loop reading once a layer's, its feed-forwards reading the stream past the
+    mixer in place of the layer's read's shift; a step's gradient reaches the feed-forwards' reads. A
+    decoder whose feed-forward reads no stream its mixer wrote (a parallel residual) refuses them."""
+    tokens = ids()
+    reads = ResidualReads(1, TimeReads(3))
+    once = decoder(Loop(2, step_norm=False, rule=reads))
+    apart = decoder(Loop(2, step_norm=False, rule=dataclasses.replace(reads, sublayers=True)))
+    variables = apart.init(jax.random.key(0), tokens)
+    held = {**variables, "params": _dropped(variables["params"], ("loop_read_mlp_",))}
+    for passes in (2, 1):
+        np.testing.assert_array_equal(apart.with_passes(passes).apply(variables, tokens),
+                                      once.with_passes(passes).apply(held, tokens))
+    moved = moved_reads(variables, 3)["params"]
+    logits = apart.apply(variables, tokens)
+    mids = {**variables, "params": _zeroed(moved, ("loop_read_0", "loop_read_1"))}
+    assert np.any(np.asarray(apart.apply(mids, tokens)) != np.asarray(logits))
+    layers = {**variables, "params": _zeroed(moved, ("loop_read_mlp_",))}
+    held = {**variables, "params": _dropped(layers["params"], ("loop_read_mlp_",))}
+    assert np.any(np.asarray(apart.apply(layers, tokens)) != np.asarray(once.apply(held, tokens)))
+
+    def loss(params):
+        logits = jnp.asarray(apart.apply({**variables, "params": params}, tokens), jnp.float32)
+        return jnp.sum(jnp.square(logits))
+
+    grads = jax.tree_util.tree_flatten_with_path(jax.grad(loss)(moved))[0]
+    reached = [leaf for path, leaf in grads
+               if any(str(getattr(key, "key", "")).startswith("loop_read_mlp_") for key in path)]
+    assert reached and any(np.any(np.asarray(leaf) != 0) for leaf in reached)
+    parallel = CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False,
+                                    "parallel_residual": True, "loop": apart.loop})
+    with pytest.raises(ValueError, match="sublayers"):
+        parallel.init(jax.random.key(0), tokens)
+
+
 DEPARTURE_SEEDS = 16
 """Check 1's declared draws of the anchored departure against a NumPy reading of its formula."""
 
@@ -526,8 +564,14 @@ def test_an_anchored_departure_reads_its_formula(scaled, mixture):
                     truth_fn=formula(np.float64))
 
 
-def test_a_residual_read_loops_cached_decode_is_its_prefills():
-    looped = decoder(Loop(3, step_norm=False, rule=ResidualReads(1, PassReads(3), previous_weight=0.5)))
+@pytest.mark.parametrize("reads", [ResidualReads(1, PassReads(3), previous_weight=0.5),
+                                   ResidualReads.loop_res(1, PassReads(3), previous_weight=0.5)],
+                         ids=["anchored", "loop res"])
+def test_a_residual_read_loops_cached_decode_is_its_prefills(reads):
+    """A residual-read loop's cached decode, a token at a time after its prompt's prefill, scores each place
+    as the prefill of its prefix does (check 1): anchored reads, and LoopRes's (`ResidualReads.loop_res`: its
+    layers' and feed-forwards' mixtures of their sources by their keys, and each pass's core read)."""
+    looped = decoder(Loop(3, step_norm=False, rule=reads))
     drawn = model_draw(looped, (2, 12), VOCAB)
     prompt = 8
 
@@ -590,6 +634,39 @@ def test_a_looped_stacks_count_holds_a_core_read_each_pass(looped):
 
     one, three = (counted(passes, core=True) - counted(passes, core=False) for passes in (1, 3))
     assert one > 0 and three == 3 * one, (one, three)
+
+
+def test_a_looped_decoders_count_holds_its_feed_forwards_reads_each_later_pass():
+    """A residual-read decoder's count (`model_flops`) holds its feed-forwards' reads
+    (`ResidualReads.sublayers`) once each later pass: over three passes the count with them less the count
+    without is twice what it is over two."""
+    lengths = np.array([12, 12])
+
+    def counted(passes: int, *, sublayers: bool) -> float:
+        reads = ResidualReads(1, TimeReads(3), identity_keys=True, sublayers=sublayers)
+        return decoder(Loop(passes, step_norm=False, rule=reads)).model_flops(lengths)
+
+    two, three = (counted(passes, sublayers=True) - counted(passes, sublayers=False) for passes in (2, 3))
+    assert two > 0 and three == 2 * two, (two, three)
+
+
+def test_a_refined_evaluations_count_holds_its_routers_changes_by_pass():
+    """A refined evaluation's count (`refined_flops`) of a looped MoE decoder whose routers change by pass
+    (`Loop.router_deltas`) holds each token's product of its routers' rows of change, which it reads at its
+    own time: with them less without, it grows with the rows its reads hold, five knots' five thirds of
+    three's."""
+    from dew.nn.backbones.decoder_block import Mixture
+
+    lengths = np.array([12, 12])
+
+    def counted(knots: int, *, deltas: bool) -> float:
+        loop = Loop(2, step_norm=False, router_deltas=deltas, rule=ResidualReads(1, TimeReads(knots)))
+        model = CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False,
+                                     "loop": loop, "mixture": Mixture(experts=4, top_k=2)})
+        return model.refined_flops(lengths)
+
+    three, five = (counted(knots, deltas=True) - counted(knots, deltas=False) for knots in (3, 5))
+    assert three > 0 and 3 * five == 5 * three, (three, five)
 
 
 def _unet(loop: Loop | None) -> UNet2DCondition:

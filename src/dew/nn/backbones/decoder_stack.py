@@ -38,7 +38,15 @@ from dew.nn.protocols import StagedStacks, fixed_remat
 from dew.quantization import held_scales, holds_quantized
 
 from .. import in_backward
-from ..attention_residuals import PeriodReads, ReadBank, SpanCarry, SpanReads, shifted_input, unshifted_output
+from ..attention_residuals import (
+    MidRead,
+    PeriodReads,
+    ReadBank,
+    SpanCarry,
+    SpanReads,
+    shifted_input,
+    unshifted_output,
+)
 from ..cross_pass import CrossPass
 from ..derivatives import formed_together
 from ..host_memory import fetched, fetched_at, on_host
@@ -852,7 +860,8 @@ def _stepped_tied(step: Callable, held: Mapping[str, object] | None, run: nn.Mod
 def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[LayerSpec], x: jax.Array, *,
                   fetching: bool, train: bool, decode: bool, kv_store, per_layer_input, attention_metadata,
                   remats: Sequence[RematPolicy | None],
-                  prior_bank: jax.Array | ReadBank | PeriodReads | SpanReads | None = None) -> jax.Array:
+                  prior_bank: jax.Array | ReadBank | PeriodReads | SpanReads | MidRead | None = None
+                  ) -> jax.Array:
     """`run_stack` without the inference prefetch: each run of one layer
     called as the plain loop calls it, and each longer run under flax's
     scan, a periodic run's (a `PipelineStage` of its period) over its repeats. Training, or a
@@ -872,7 +881,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
     tying, tied = tied_runs(groups), None
     for position, (run, (first, count), remat) in enumerate(zip(runs, groups, remats, strict=True)):
         if (prior_bank is not None and not decode
-                and not isinstance(prior_bank, ReadBank | PeriodReads | SpanReads)):
+                and not isinstance(prior_bank, ReadBank | PeriodReads | SpanReads | MidRead)):
             # `x`'s cotangent leaves each run only with the bank's formed (`formed_together`): the bank's
             # cotangent summed over the layers above in one accumulator before the layers below run, rather
             # than every merge site's `[B, S, blocks, D]` one held live to the pass's end (row 11713); every
@@ -910,8 +919,9 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             elif isinstance(bank, ReadBank) and isinstance(layer, PipelineStage):
                 bank = dataclasses.replace(bank, parameters=row, first=0)
             elif isinstance(bank, ReadBank | PeriodReads):
-                carry, applied = shifted_input(carry, bank.departure(carry, row))
-                bank = None
+                carry, applied = shifted_input(carry, bank.departure(carry, row.read))
+                # Its feed-forward's read, where it reads apart, the layer's to take past its mixer.
+                bank = None if row.mid is None else MidRead(bank, row.mid, applied)
             banked = {} if bank is None else {'prior_bank': bank}
             out = layer(carry, train=train, decode=decode, kv_store=written,
                         per_layer_input=per_layer_input, attention_metadata=attention_metadata, **banked)

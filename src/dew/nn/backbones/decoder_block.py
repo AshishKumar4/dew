@@ -25,7 +25,16 @@ from dew.nn.dense import Dense
 from dew.nn.dropout import Dropout
 
 from ..activations import GatedActivation, gated_product
-from ..attention_residuals import DepthAttention, ResidualSite, closed, sources, zero_read_eps
+from ..attention_residuals import (
+    DepthAttention,
+    MidRead,
+    ResidualSite,
+    closed,
+    shifted_input,
+    sources,
+    unshifted_output,
+    zero_read_eps,
+)
 from ..cross_attention import NAME as CROSS_ATTENTION, AttendsContext, LayerReads
 from ..cross_pass import MERGE_PREFIX, CrossPass, CrossPassMerge, merged_sites
 from ..engram import Engram
@@ -753,6 +762,21 @@ class _Plain(NamedTuple):
     predictions: jax.Array | None
 
 
+def _shifted_by(state, mid: MidRead | None):
+    """`state` (a `_Plain`) its stream plus its feed-forward's read's departure (`DecoderBlock._mid_read`),
+    and the shift the stream retained (`shifted_input`); as it is, and None, without one."""
+    if mid is None:
+        return state, None
+    shifted, applied = shifted_input(state.x, mid.departure(state.x))
+    return state._replace(x=shifted), applied
+
+
+def _unshifted_by(state, applied):
+    """`state` its feed-forward's read's shift `applied` (`_shifted_by`) taken back off its stream, so the
+    stream keeps the feed-forward's own update; as it is where none was applied."""
+    return state if applied is None else state._replace(x=unshifted_output(state.x, applied))
+
+
 class _Streams(NamedTuple):
     """mHC's streams `[B, S, hc_mult, D]` inside a block, and under Single-Pass
     the fp32 `pre` the next site collapses them by. `written` is a gated
@@ -1291,7 +1315,8 @@ class DecoderBlock(nn.Module):
         sites = self._mixer_sites()
         site_reads = taken if isinstance(taken, dict) else None
         read = taken[sites[0]] if isinstance(taken, dict) else taken
-        bank = prior_bank if self.cross_pass is not None else None
+        mid = self._mid_read(prior_bank, state)
+        bank = prior_bank if self.cross_pass is not None and mid is None else None
         if self.cross_pass is not None and bank is None and self.is_initializing():
             # A first pass reads no bank; its merges' parameters are declared all the same, so a decoder
             # initialized at one pass resumes at more.
@@ -1328,8 +1353,9 @@ class DecoderBlock(nn.Module):
         if self.wiring.output_norms:
             mixed = residual_normed(self.attention_output_norm, mixed)
         attention_branch = self._branch(mixed, train, "attention")
-        # The MLP's merged input is normed apart from the stream (`bank`), which a seam norm would join.
-        joined = None if bank is not None else self._joined(state)
+        # The MLP's merged input is normed apart from the stream (`bank`), which a seam norm would join, as is
+        # the stream a feed-forward's read shifts (`mid`).
+        joined = None if bank is not None or mid is not None else self._joined(state)
         if not (self.wiring.parallel_residual or joined):
             state = self._write(state, "attention", attention_branch, site)
         if self.laurel_rank is not None:
@@ -1339,6 +1365,8 @@ class DecoderBlock(nn.Module):
                 x=(state.x + self.laurel(normed)) * jnp.asarray(1 / math.sqrt(2), state.x.dtype)
             )
         if self.feedforward is not None:
+            # The feed-forward runs on the stream plus its read's departure (`mid`), taken back off below.
+            state, applied = _shifted_by(state, mid)
             if joined is not None:
                 state, mlp_input = self._stream_normed(*joined, attention_branch)
                 state, read, site = self._read(state, "mlp")
@@ -1376,6 +1404,7 @@ class DecoderBlock(nn.Module):
                 # both norms read the block's original stream.
                 mlp_branch = mlp_branch + attention_branch
             state = self._write(state, "mlp", mlp_branch, site)
+            state = _unshifted_by(state, applied)
         return self._leave(state, train, per_layer_input)
 
     def _crossed(self, state: _BlockState, context, decode: bool, train: bool,
@@ -1503,6 +1532,18 @@ class DecoderBlock(nn.Module):
         # each sublayer: fsdp gathers weights rather than sum partial
         # products, and a row-parallel projection's sum scatters back.
         return _Plain(constrain(x, RESIDUAL), predictions)
+
+    def _mid_read(self, prior_bank, state: _BlockState) -> MidRead | None:
+        """A residual-read loop's feed-forward's read (`MidRead`, `ResidualReads.sublayers`) among the call's
+        `prior_bank`, refused where the feed-forward reads no stream its mixer wrote: a parallel, normed or
+        multi-stream residual."""
+        if not isinstance(prior_bank, MidRead):
+            return None
+        if self.wiring.parallel_residual or self.wiring.normed_residual or not isinstance(state, _Plain):
+            raise ValueError("a feed-forward reads its loop's sources apart (ResidualReads.sublayers) past "
+                             "its mixer's write to the one residual stream: no parallel, normed or "
+                             "multi-stream residual")
+        return prior_bank
 
     def _read(self, state: _BlockState, site: Literal["attention", "mlp"]):
         """What the sublayer at `site` reads, as `(state, input, mapping)`;

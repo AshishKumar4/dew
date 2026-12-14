@@ -52,9 +52,11 @@ def read_flops(model, lengths, evaluations: int, features: int | None = None, *,
         return 0.0
     span, width = loop.span(model.num_layers), model.emb_features if features is None else features
     reads = loop.rule
-    # Each layer's read as its site counts it, its sources' scores and its adapter's projections.
+    # Each read as its site counts it (a layer's, and its feed-forward's under `sublayers`), its sources'
+    # scores and its adapter's projections.
     site = DepthAttention(width, rows=reads.read_at.rows, adapter_rank=reads.adapter_rank, parent=None)
-    columns = sum(site.read_columns(reads.sources(span, layer)) for layer in range(*span))
+    counts = reads.read_sources(span)
+    columns = sum(site.read_columns(count) for count in counts)
     lanes = reads.memory_lanes
     mixed = lanes > 1  # one lane is read whole and mixes with no other: its write rate alone
     # The loop's own, once a pass: input and update gate, then lane readout, write rates and mixing logits.
@@ -64,8 +66,7 @@ def read_flops(model, lengths, evaluations: int, features: int | None = None, *,
     flops = projection_flops(lengths, width, columns) + core_flops(reads, span, lengths, width)
     if reads.identity_keys:
         # Each read's identity scores: its token's rows weighing each row's scores of its sources' keys.
-        flops += projection_flops(lengths, reads.read_at.rows,
-                                  sum(reads.sources(span, layer) for layer in range(*span)))
+        flops += projection_flops(lengths, reads.read_at.rows, sum(counts))
     return evaluations * streams * flops
 
 
@@ -115,8 +116,22 @@ def refined_flops(decoder: CausalTransformer, lengths) -> float:
     and their reads', the prelude and the coda none of it."""
     assert decoder.loop is not None
     first, end = decoder.loop.span(decoder.num_layers)
-    return sum(layer_counts(decoder.clone(loop=None), lengths, counted_flops)[first:end]) + read_flops(
-        decoder, lengths, 1, streams=block_streams(decoder))
+    return (sum(layer_counts(decoder.clone(loop=None), lengths, counted_flops)[first:end])
+            + read_flops(decoder, lengths, 1, streams=block_streams(decoder))
+            + _router_changes(decoder, lengths))
+
+
+def _router_changes(decoder: CausalTransformer, lengths) -> float:
+    """A refined evaluation's routers' changes by pass (`Loop.router_deltas`): each of the block's sparse
+    layers' tokens scores its rows of the router's changes (`moe.Router.pass_delta`), each token reading
+    its own time's rows; a walk's pass reads its rows alike over its tokens, one change of the router's
+    kernel and no product of its own."""
+    loop, mixture = decoder.loop, decoder.mixture
+    if loop is None or mixture is None or not loop.router_deltas:
+        return 0.0
+    first, end = loop.span(decoder.num_layers)
+    routed = sum(first <= index < end for index in decoder.sparse_layers)
+    return routed * projection_flops(lengths, decoder.emb_features, loop.router_rows * mixture.experts)
 
 
 def _walked_reads(decoder: CausalTransformer, lengths, *, trained=False) -> float:

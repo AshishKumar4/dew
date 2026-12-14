@@ -74,7 +74,7 @@ from ..kv_cache import CacheSpec, KVCache, put_opened
 from ..mixers import AttentionMixer, MixerBase, MixerContext
 from ..ngpt import NGPT
 from ..norms import NormSite
-from ..pass_rules import PassRule
+from ..pass_rules import PassRule, read_modules
 from ..precision import at_least_fp32, float32_dot_general, l2norm
 from ..progress import Progress
 from ..protocols import (
@@ -123,7 +123,6 @@ from .looping import (
     gathered_reads,
     gathered_span,
     loop_gathers,
-    read_modules,
     refined,
     residual_reads,
     run_loop,
@@ -890,7 +889,7 @@ class CausalTransformer(LinearProducts):
                                                jnp.float32)
                               for name, held in declared.items()}
         if residual_reads(self.loop) is not None:
-            # A read at each layer of the block (`ResidualReads`), drawn at zero (`looping.read_modules`).
+            # A read at each layer of the block (`ResidualReads`), drawn at zero (`pass_rules.read_modules`).
             computed = jnp.dtype(self.dtype or jnp.float32)
             read_modules(self, self.num_layers, self.emb_features, self.norm_eps,
                          at_least_fp32(computed) if self.residual_in_fp32 else computed)
