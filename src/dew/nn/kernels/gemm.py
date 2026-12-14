@@ -162,8 +162,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     `beside` puts matrices of the same groups and depth side by side in a launch, each with its own output and
     kernel gradient; the input gradient sums in one accumulator (row 6794). `selected` runs the route the
     caller found (`side_by_side`)."""
-    refused = (transpose_rhs, prologue.fn, prologue.sides, paired, prologue_meaning, out_dtypes, applied,
-               beside, selected)
+    refused = ((transpose_rhs, prologue.fn, prologue.sides, paired, prologue_meaning, out_dtypes, applied,
+                beside, selected) if isinstance(rhs, PACKED_FORMATS) else ())
     rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,), (*refused, gather, layer))
     if isinstance(rhs, PACKED_FORMATS):
         return _packed_gemm(lhs, rhs, group_sizes, refused, epilogue=epilogue, out_dtype=out_dtype,
@@ -476,8 +476,7 @@ def _packed_gemm(lhs, matrix: NvFp4 | TernaryWeights | Bf16Window, group_sizes, 
         summed = nvfp4_product(lhs, matrix, group_sizes, gather=gather, layer=layer, out_dtype=jnp.float32,
                                interpret_on_cpu=interpret_on_cpu)
     elif isinstance(matrix, Bf16Window):
-        if gather is not None or layer is not None:
-            raise ValueError("a bfloat16 window's product in gemm does not take gather or layer")
+        # A window reaches here only where it takes the call, gather and layer none (`_window_served`).
         summed = window_product(lhs, matrix, group_sizes, out_dtype=jnp.float32,
                                 interpret_on_cpu=interpret_on_cpu)
     else:
