@@ -181,7 +181,10 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     group_sizes, first = _grouped(lhs, rhs, group_sizes, layer)
     held = _held(group_sizes)
     dtypes = tuple(jnp.dtype(dtype) for dtype in (out_dtypes or (out_dtype,) * (1 + len(beside))))
-    several = out_dtypes is not None or bool(beside)
+    # An epilogue stating its one output's form (`hooks.Formed`: `wide.Narrowed`'s narrowed product) stores
+    # it in that form whether its caller asks for one output or a tuple of one: the call runs as the tuple's.
+    formed_alone = out_dtypes is None and not beside and stated_forms(after) is not None
+    several = out_dtypes is not None or bool(beside) or formed_alone
     plain = {'transpose_rhs': transpose_rhs, 'interpret_on_cpu': interpret_on_cpu, 'precision': precision,
              'dense': dense}
 
@@ -235,8 +238,9 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     differentiable = bind(Statement("test_a_grouped_gemm_holds_every_order", meaning=portable), Realization(
         selected_value, launch=True, forward=forward, pulled=_grouped_bound(backward), zero_cotangents=True,
         unread=(9,) if retained is None else (), nested=not any(named), primal=primal))
-    return differentiable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
+    outs = differentiable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                           scatter, _held_applied(applied, retained), beside)
+    return outs[0] if formed_alone else outs
 
 
 _EPILOGUE_CAPABLE: collections.OrderedDict[Hashable, Held[bool]] = collections.OrderedDict()

@@ -309,12 +309,12 @@ def _streams_mean(*parts):
 
 
 def _streams_read(tile=None, *, rows: int = 4096, width: int = 2048, interpret: bool = False,
-                  kernel: str = "mosaic"):
+                  kernel: str = "mosaic", single: bool = True):
     """A four-stream hyper-connection's read (row 16710) as one product: `rows` of 256 by its gates' wide
     matrix (four `[256, width]` matrices interleaved, `wide.interleaved`), each output column the mean of
     the four streams (`[rows, 4, width]`, a `runs` side, read in its own layout) each gated by its product's
     sigmoid, bf16, narrowed to `width` (`wide.Narrowed`); pinned at `tile` where given, on `kernel`'s
-    route."""
+    route; its one output asked for as one (`single`, its form the epilogue's) or as a tuple of one."""
     from dew.nn.kernels.templates.gemm.wide import Narrowed
     from dew.nn.kernels.templates.hooks import Side
 
@@ -323,6 +323,9 @@ def _streams_read(tile=None, *, rows: int = 4096, width: int = 2048, interpret: 
         hook = Hook(Narrowed(_streams_mean, 4, jnp.dtype(jnp.bfloat16)),
                     (Side(streams, ('rows', 'runs', 'columns')),))
         with generation.chosen(grouped_matmul=kernel), tuning.pinned(pinned):
+            if single:
+                return gemm.gemm(x, wide, None, epilogue=hook, out_dtype=jnp.bfloat16,
+                                 interpret_on_cpu=interpret)
             return gemm.gemm(x, wide, None, epilogue=hook, out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16,),
                              interpret_on_cpu=interpret)[0]
 
@@ -707,8 +710,8 @@ def test_a_narrowed_products_epilogue_reads_each_run_of_its_side_at_its_own_colu
     operands = (x, wide.interleaved(*gates), streams)
     cotangent = jnp.asarray(rng.normal(size=(256, 128)), jnp.float32)
 
-    def run(tile, kernel):
-        product, _ = _streams_read(tile, rows=256, width=128, interpret=True, kernel=kernel)
+    def run(tile, kernel, single=True):
+        product, _ = _streams_read(tile, rows=256, width=128, interpret=True, kernel=kernel, single=single)
 
         def loss(*operands):
             out = product(*operands)
@@ -720,8 +723,10 @@ def test_a_narrowed_products_epilogue_reads_each_run_of_its_side_at_its_own_colu
         return [np.asarray(each, np.float32) for each in (out, *grads)], launched
 
     want, _ = run(None, "xla")
-    for tile in (TILE, None):
-        got, launched = run(tile, "mosaic")
+    # Its one output asked for as a tuple of one at the pinned tile, as one at the derived (`gemm.gemm`'s
+    # `formed_alone`: the epilogue's form either way).
+    for tile, single in ((TILE, False), (None, True)):
+        got, launched = run(tile, "mosaic", single)
         assert launched, tile
         for each, expected in zip(got, want, strict=True):
             assert_within_roundings(each, expected, roundings=2, dtype=jnp.bfloat16)
