@@ -62,7 +62,7 @@ def _shapes(jaxpr) -> set[tuple[int, ...]]:
     """The shapes of every value `jaxpr` and the programs within it make."""
     found = set()
     for eqn in jaxpr.eqns:
-        found |= {tuple(var.aval.shape) for var in eqn.outvars}
+        found |= {tuple(getattr(var.aval, "shape", ())) for var in eqn.outvars}
         for param in eqn.params.values():
             for inner in param if isinstance(param, (tuple, list)) else (param,):
                 if isinstance(inner, jcore.ClosedJaxpr):
@@ -77,8 +77,12 @@ def test_a_traced_table_searches_its_groups_rather_than_holding_each_tile_by_eac
     slot's group by a search of the groups' last slots: no value of its program holds every tile by every
     group (`[tiles, 5, groups]`, which a 256-expert layer's tables built each launch)."""
     groups, rows, row_tile = 256, 65536, 128
-    program = jax.make_jaxpr(lambda sizes: row_tiles.grouped_table(sizes, rows, row_tile, None))(
-        jax.ShapeDtypeStruct((groups,), jnp.int32))
-    tiles = program.out_avals[0].shape[0]
+
+    def table(sizes):
+        return row_tiles.grouped_table(sizes, rows, row_tile, None)
+
+    sizes = jax.ShapeDtypeStruct((groups,), jnp.int32)
+    tiles = jax.eval_shape(table, sizes).shape[0]
+    program = jax.make_jaxpr(table)(sizes)
     held = {shape for shape in _shapes(program.jaxpr) if tiles in shape and groups + 1 in shape}
     assert not held, held
