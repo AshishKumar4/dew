@@ -68,8 +68,9 @@ def adapted(case: str):
                      layouts=decoder.layouts), reference
 
 
-PEFT_SEEDS = {"rslora": 64, "dropout": 256}
-"""Each case's declared seeds, sized by `seeds_for` paired (armada, 11-06)."""
+PEFT_SEEDS = {"rslora": 512, "dropout": 256}
+"""Each case's declared seeds, sized by `seeds_for` paired (armada, 11-06; rslora's again 12-14, its 64 left
+its training step's verdict inconclusive on a fleet host)."""
 
 
 @functools.cache
