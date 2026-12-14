@@ -426,7 +426,8 @@ def test_a_scaled_mixtures_price_walks_the_paired_launch_its_rows_prologue_runs(
     gated_mlp._paired_cheaper.cache_clear()
     tokens, hidden, experts, expert, top, bf16 = 4096, 1024, 64, 256, 4, jnp.dtype(jnp.bfloat16)
     operands = (jax.ShapeDtypeStruct((tokens, hidden), bf16),
-                jax.ShapeDtypeStruct((tokens, top), jnp.float32), jax.ShapeDtypeStruct((tokens, top), jnp.int32))
+                jax.ShapeDtypeStruct((tokens, top), jnp.float32),
+                jax.ShapeDtypeStruct((tokens, top), jnp.int32))
     module = moe.ExpertMLP(num_experts=experts, hidden_features=expert, out_features=hidden, dtype=bf16,
                            scale_inputs=True)
     params = jax.eval_shape(module.init, jax.random.key(0), *operands)
