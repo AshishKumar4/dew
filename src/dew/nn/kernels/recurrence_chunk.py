@@ -450,9 +450,11 @@ def _read_entering(hooks, given, laid, forked, *, scale, chunk_size, work, max_s
     # The skip and bonus use the original value at the query.
     core = dataclasses.replace(hooks, reads='after', skip=False, own_weight=False, output=None)
     wide = hooks.skip or hooks.own_weight or hooks.output is not None
+    # A 16-bit RWKV6 at fla's rounding, its bar fla's `chunk_rwkv6` (its fp32 call the portable math's).
+    released = rwkv6(hooks) and jnp.result_type(query, key, value).itemsize == 2
     out, final = _on_kernels(core, given, delayed, forked, erase=(None, None), max_segments=max_segments,
                              scale=scale, chunk_size=chunk_size, work=work, dtype=work if wide else dtype,
-                             readout=True, apart=0, normed=None, only=only)
+                             readout=True, apart=0, normed=None, only=only, released=released)
     out = take_tokens(out, slots) if slots is not None else out[:, :-1]
     values = read["value"][0]
     if hooks.own_weight:
@@ -464,7 +466,7 @@ def _read_entering(hooks, given, laid, forked, *, scale, chunk_size, work, max_s
 
 
 def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, erase: tuple, max_segments,
-                scale, chunk_size: int, work, dtype, readout: bool, apart: int,
+                scale, chunk_size: int, work, dtype, readout: bool, apart: int, released: bool = False,
                 normed: norms.OutputNorm | None, stride: int = 1, only: str | None = None):
     """`chunk`'s recurrence on the kernel the delta rule's selector gives each product (`GATED_DELTA`), over
     its `laid` operands `(query, key, value, g, beta, state, starts, firsts)`: the forms its kernels do not
@@ -494,7 +496,7 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
     # The least log decay a token the layer proves, which a decay a key dimension's prefix reads
     # (`mainloop.Call.prefix_limbs`); a head's takes its compensated pair whatever it is.
     decay_bound = hooks.decay_bound if hooks.decay == 'vector' else None
-    rounded = chunk_rounding(hooks.delta, operand, released=values_gated)
+    rounded = chunk_rounding(hooks.delta, operand, released=values_gated or released)
     skip = given['skip'] if hooks.skip else None
     # Without the delta rule the template takes the skip, its output wide where an epilogue or the caller
     # reads it so (`chunk_forward.forward`).
@@ -767,6 +769,8 @@ class PortCase:
 
 _VARYING = ("a shard_map that checks varying axes holds the operands, and a Pallas call states no varying "
             "type for its results")
+_TRITON = ("no CUDA GPU Dew's Triton kernels run on (sm80 or later): off one the port's kernels "
+           "interpret, as the CPU suite runs them where a call names the port")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -886,10 +890,7 @@ PORT_SUPPORTS: tuple[Requirement[PortCase], ...] = (
     Requirement('key_width', lambda case: case.key_width <= case.widest,
                 lambda case: f"keys {case.key_width} wide; the port takes at most {case.widest} in "
                              f"{case.dtype.name}", row=INHERENT),
-    Requirement('triton', lambda case: cuda_at_least(8, 0),
-                "no CUDA GPU Dew's Triton kernels run on (sm80 or later): off one the port's kernels "
-                "interpret, as the CPU suite runs them where a call names the port", row=INHERENT,
-                kind='measured'),
+    Requirement('triton', lambda case: cuda_at_least(8, 0), _TRITON, row=INHERENT, kind='measured'),
     Requirement('precision', _port_precision, _PORT_PRECISION, row=INHERENT, kind='handoff'),
     Requirement('forked', lambda case: not case.forked, PORT_FORKED.detail, row=INHERENT),
     Requirement('readout', lambda case: case.readout, READOUT_HANDOFF, row=INHERENT, kind='handoff'),
@@ -1029,9 +1030,9 @@ TEMPLATE_SUPPORTS: tuple[Requirement[Templated], ...] = (
     Requirement('backward', lambda case: case.product != 'training' or _trains(case.call),
                 "a gradient the template's fast backward does not take (`mainloop_backward."
                 "fast_backward_form`): an fp32 decay a key dimension in three bf16 parts, an fp16 call "
-                "without the delta rule, a decay a key dimension without it, or a bf16 unrounded call with "
-                "a wide fp32 output; or launches past the device's registers or shared memory at the "
-                "call's tiles (`template.backward_holds`)", row='ledger 1294'),
+                "without the delta rule, a decay a key dimension without it (but RWKV6's, `chunk_forward."
+                "erased`), or a bf16 unrounded call with a wide fp32 output; or launches past the device's "
+                "registers or shared memory at its tiles (`template.backward_holds`)", row='ledger 1294'),
     Requirement('precision', lambda case: exact_products(None, case.dtype),
                 "a dot algorithm the run declares that narrows the operands' products (TF32's, bf16 parts of "
                 "an fp32 product), which the template's whole products (its accurate parts, or a 16-bit "
@@ -2158,10 +2159,7 @@ SSD_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
     Requirement('widths', lambda case: all(width >= 16 and width & (width - 1) == 0 for width in case.widths),
                 lambda case: "head width {}, state {} and chunk {}; the port takes powers of two of at least "
                              "16".format(*case.widths), row=INHERENT),
-    Requirement('triton', lambda case: cuda_at_least(8, 0),
-                "no CUDA GPU Dew's Triton kernels run on (sm80 or later): off one the port's kernels "
-                "interpret, as the CPU suite runs them where a call names the port", row=INHERENT,
-                kind='measured'),
+    Requirement('triton', lambda case: cuda_at_least(8, 0), _TRITON, row=INHERENT, kind='measured'),
     Requirement('precision', _port_precision, _PORT_PRECISION, row=INHERENT, kind='handoff'),
     Requirement('forked', lambda case: not case.forked, SSD_PORT_FORKED.detail, row=INHERENT),
 )
@@ -2244,6 +2242,13 @@ def simple_gla(hooks: recurrence.Hooks) -> bool:
     which its `chunk_lightning_attn` calls at a fixed decay, ops/lightning_attn/chunk.py:73-84)."""
     return hooks.decay == 'scalar' and not (hooks.delta or hooks.write_gate or hooks.rated or hooks.gates
                                             or hooks.skip or hooks.output)
+
+
+def rwkv6(hooks: recurrence.Hooks) -> bool:
+    """Whether a form is fla's RWKV6 (`chunk_rwkv6`): a decay a key dimension read before its update, its own
+    write weighed, without the delta rule, a write gate, gates or a rated decay."""
+    return (hooks.decay == 'vector' and hooks.reads == 'before' and hooks.own_weight
+            and not (hooks.delta or hooks.write_gate or hooks.gates or hooks.rated))
 
 
 def chunk_rounding(delta: bool, dtype, *, released: bool = False) -> bool:
