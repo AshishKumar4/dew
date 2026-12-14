@@ -371,9 +371,9 @@ def test_keeps_tile_counts_grouped_waves_and_honors_legal_pins():
 @lowers("sm90")
 def test_a_dense_mlps_price_walks_the_paired_launch_a_policy_keeping_its_gated_product_runs(monkeypatch):
     """A dense bf16 SwiGLU MLP on an H100 under a remat policy that keeps its gated product (its pair's
-    roundings kept as residuals, `_RetainedPair`): the fused arm of its price walks the paired launch the
-    fused MLP runs there, its derived seconds that launch's own, where the price walked the bare rounded
-    epilogue, a launch the MLP never runs (row 16772)."""
+    roundings kept as residuals, `_RetainedPair`): the fused arm of its price walks a paired launch the fused
+    MLP's training step runs there, its derived seconds that launch's own, where the price walked the bare
+    rounded epilogue, a launch the step never runs (row 16772)."""
     from dew.nn import gated_mlp
     from dew.nn.kernels import fused_gemm, grouped_matmul, tuning
     from dew.nn.mlp import GatedMLP
@@ -391,16 +391,19 @@ def test_a_dense_mlps_price_walks_the_paired_launch_a_policy_keeping_its_gated_p
     layer = GatedMLP(hidden_features=512, out_features=2048, activation="swiglu", dtype=jnp.bfloat16)
     x = jax.ShapeDtypeStruct((4096, 2048), jnp.bfloat16)
     params = jax.eval_shape(layer.init, jax.random.key(0), x)
+    def step(params, x):
+        return jax.grad(lambda params: jnp.sum(layer.apply(params, x).astype(jnp.float32)))(params)
+
     with generation.assumed("sm90"), recomputing((), retained=(Residual.GATED_PRODUCT,)):
         jax.eval_shape(layer.apply, params, x)
         with generation.chosen(gated_mlp="fused", grouped_matmul="mosaic"), tuning.seen() as seen:
-            jax.eval_shape(layer.apply, params, x)
+            jax.eval_shape(step, params, x)
         target = generation.gpu_target()
-        own = next(each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)
-                   and each.arguments.arguments.get("paired") is not None)
-        launched = own.op.derived_seconds(own.arguments, target)
+        launched = {each.op.derived_seconds(each.arguments, target) for each in seen
+                    if isinstance(each.op, grouped_matmul.MosaicGmm)
+                    and each.arguments.arguments.get("paired") is not None}
     priced = [seconds for epilogue, seconds in walked if epilogue is not None]
-    assert launched is not None and priced == [launched], (priced, launched)
+    assert len(priced) == 1 and priced[0] in launched, (priced, launched)
 
 
 @lowers("sm90")
