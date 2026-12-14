@@ -413,8 +413,8 @@ def test_a_products_row_sum_after_its_epilogue_stores_its_blocks_partials():
     assert_as_exact(arm("fused"), arm("xla"), draw, "fused_gemm a row sum's partials", truth_fn=truth,
                     seeds=8)
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        integer = fused_gemm.analysis(region(integer=True), x, w)
-    assert (integer.epilogue.kernel, integer.epilogue.refusal.code) == ("xla", "summed_integer"), integer
+        counted = fused_gemm.analysis(region(integer=True), x, w)
+    assert (counted.epilogue.kernel, counted.epilogue.refusal.code) == ("xla", "summed_integer"), counted
     np.testing.assert_array_equal(integer(True)(x, w), integer(False)(x, w))
 
 
