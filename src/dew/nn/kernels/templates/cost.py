@@ -775,8 +775,30 @@ def streamed(per_program_bytes: float, busiest: int, bandwidth: float, multiproc
     return busiest * per_program_bytes * multiprocessors / bandwidth
 
 
+@dataclasses.dataclass(frozen=True)
+class Serial:
+    """A serial launch's chain (`launch_seconds`): its issued instructions wait on its products and its
+    products on them, a step at a time, in each of its `consumers` warpgroups; `ahead`, the share of its
+    tensor seconds a consumer issues a step ahead of the issue work that waits on them (an attention walk's
+    logits product, issued before the softmax of the tile before it, `Tiles.ahead`), none where it issues
+    none ahead."""
+
+    consumers: int = 1
+    ahead: float = 0.0
+
+    def hidden(self, tensor: float, issue: float) -> float:
+        """The seconds of its chain the launch hides: the products it issues ahead, past its issue work, run
+        under another consumer's issue where a third or more keeps the tensor pipe fed while two issue
+        (`(consumers - 2) / (consumers - 1)` of them); with two, the other's products already keep it busy
+        and nothing more hides (an H100's d64 forward: two consumers ahead or not alike, three ahead 0.83 of
+        three not, ATTN-h100-c3-cal)."""
+        if self.consumers < 3:
+            return 0.0
+        return min(tensor * self.ahead, issue) * (self.consumers - 2) / (self.consumers - 1)
+
+
 def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
-                   resident: int = 1, warps: float = 0.0, serial: bool = False) -> float:
+                   resident: int = 1, warps: float = 0.0, serial: Serial | None = None) -> float:
     """One kernel launch's seconds on `target` for `programs` programs at `resident` programs per
     multiprocessor, each issuing over `warps` warps (`emission.warps_of`; 0 where unknown): the longer of
     the busiest multiprocessor's throughput work (`ceil(n / SMs)` programs sharing one multiprocessor's
@@ -788,7 +810,8 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
     instructions (`latency_bound`: rows 5274, 4123): a program's own warps and each other resident program's
     at the share its programs' warps hide each other's intervals by (`Multiprocessor.resident_issue_share`).
     A `serial` launch's issued instructions wait on its products and its products on them, a step at a time,
-    so its tensor cores' seconds and its issue slots' add where another launch's take the longer: a GH200
+    so its tensor cores' seconds and its issue slots' add, less what its consumers hide (`Serial.hidden`),
+    where another launch's take the longer: a GH200
     ran the attention forward at B2 S8192 32/8 d128 causal at 1.930 ms on 64 x 128 tiles of two consumers,
     2.143 on 64 x 64 of two and 2.311 on 64 x 64 of three (M-NA-41d), the order its longer-of price
     inverted (NA41). On a die whose serial programs' turns are measured (`Clocked.copy`, an A100's), programs
@@ -803,11 +826,13 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
     waves = spread(count, wave(target.multiprocessors, resident))
     at = core_rates(target)
     on_units = units(per_program, at)[0]
-    turns = serial and target.clocks.copy is not None
+    turns = serial is not None and target.clocks.copy is not None
     exposed = waited_whole(per_program, target) if turns else 0.0
     # A TPU core's copies its program waits on with nothing beside them (`Chain.exposed`, `copy_exposed`).
     taken = overlapped(on_units, target, waited_whole(per_program, target) if targets.tpu(target) else 0.0)
-    throughput = max(taken, on_units.tensor + on_units.issue if serial else 0.0)
+    chain = (0.0 if serial is None
+             else on_units.tensor + on_units.issue - serial.hidden(on_units.tensor, on_units.issue))
+    throughput = max(taken, chain)
 
     multiprocessor = target.architecture.multiprocessor
     share = 1.0 if multiprocessor is None else multiprocessor.resident_issue_share
@@ -824,7 +849,7 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
         bound = latency_bound(per_program, at, target, held=(1 + share * (held - 1)) * warps)
         if not turns:
             return held * max(throughput, bound)
-        alone = on_units.tensor + on_units.issue + (exposed if held == 1 else 0.0)
+        alone = chain + (exposed if held == 1 else 0.0)
         return max(held * max(taken, bound), alone)
 
     # Its full waves at the residency it holds, then its last at the programs left (the review of
