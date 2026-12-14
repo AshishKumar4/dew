@@ -775,12 +775,15 @@ def _softmax_cotangent(logits, first, excluded, peaks, masses, rests, labels, d_
     d_first * label_entry`, where the loss's cotangents `d_first =
     -d_partition` leave the label entry alone and the partition's alone leaves
     its share. A target outside the tile one-hots to zero rather than to a
-    wrapped column."""
+    wrapped column. The target's entry is taken of its row's one exponential, not of the whole tile's."""
     exponentials = jnp.exp(_without(logits, first, excluded) - peaks[:, None])
     # A target at the excluded column scores a constant +inf, which no logit moves.
     selected = _without(jax.nn.one_hot(labels - first, logits.shape[-1], dtype=bool), first,
                         excluded, value=False)
-    share, target = logits_cotangent(exponentials, masses, rests, d_first, d_partition, picked=picked)
+    share, _ = logits_cotangent(exponentials, masses, rests, d_first, d_partition, picked=picked)
+    at = jnp.clip(labels - first, 0, logits.shape[-1] - 1)[:, None]
+    _, target = logits_cotangent(jnp.take_along_axis(exponentials, at, axis=-1), masses, rests, d_first,
+                                 d_partition, picked=picked)
     return jnp.where(selected, target, share)
 
 
