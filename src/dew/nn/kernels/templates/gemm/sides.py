@@ -6,6 +6,7 @@ from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from dew.nn.kernels.templates import axes as side_axes_of
 from dew.nn.kernels.templates.axes import GROUPS
@@ -24,7 +25,8 @@ def in_launch_order(axes: tuple, hook: str) -> bool:
     return named == sorted(named, key=LAUNCH_AXES[hook].index)
 
 
-def split(sides: tuple[Side, ...], hook: str, group_sizes: jax.Array | None) -> tuple[tuple, tuple]:
+def split(sides: tuple[Side, ...], hook: str,
+          group_sizes: jax.Array | np.ndarray | None) -> tuple[tuple, tuple]:
     """A hook's side operands' arrays and their axes (`hooks.Side`), each checked: one axis per dimension,
     each a launch axis the hook's operands follow, `groups` beside no rows (one value a group of the call's,
     a dense product's one group: `axes.GROUPS`) or None for a dimension of one, at least one a launch

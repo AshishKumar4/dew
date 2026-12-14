@@ -124,59 +124,82 @@ class GroupInfo:
                    matrix=jnp.int32(0))
 
 
-def grouped_table(group_sizes: jax.Array, m: int, row_tile: int, first: jax.Array | None,
-                  unit: int = TMA_ROWS) -> jax.Array:
+def grouped_table(group_sizes: tables.Column, m: int, row_tile: int, first: tables.Column | None,
+                  unit: int = TMA_ROWS) -> tables.Column:
     """A grouped call's tile table (`TileGroup`'s columns, int32 `[cdiv(m, row_tile) + groups, 5]`) over its
     `m` padded rows at `row_tile`-row tiles. A group's tiles start at its first row (rounded down to the
     `unit` rows its family's copies start at, `row_unit`), whole tiles after it, so that a group fitting
     one tile reads its matrix once. When every routed row fits one tile, each group's slot is fixed:
     its bounds come from a single running sum of the sizes (`_one_tile`). Otherwise the tiles are
     packed in group order, the slots starting at a prefix sum of the tiles before them (`_packed`).
-    The last group's interval covers any remaining rows to `m`: these tiles multiply nothing."""
-    sizes = group_sizes.astype(jnp.int32)
-    matrix = jnp.int32(0) if first is None else jnp.asarray(first, jnp.int32)
+    The last group's interval covers any remaining rows to `m`: these tiles multiply nothing. On the host
+    where the sizes are known as the call traces (`static`) and its first matrix is (none, or a constant),
+    a constant of the launch."""
+    sizes = group_sizes.astype(np.int32)
+    xp = np if static(sizes) and (first is None or static(first)) else jnp
+    matrix = xp.asarray(0 if first is None else first, np.int32)
     if m <= row_tile and sizes.shape[0]:
-        return _one_tile(sizes, m, matrix)
-    return _packed(sizes, m, row_tile, pl.cdiv(m, row_tile) + sizes.shape[0], unit, matrix)
+        return _one_tile(sizes, m, matrix, xp)
+    return _packed(sizes, m, row_tile, pl.cdiv(m, row_tile) + sizes.shape[0], unit, matrix, xp)
 
 
-def _one_tile(sizes: jax.Array, m: int, first: jax.Array) -> jax.Array:
+def _one_tile(sizes: tables.Column, m: int, first: tables.Column, xp=jnp) -> tables.Column:
     """One slot per group plus the tail. Empty group slots stay zero, but the final slot always
     describes the tail, even if the groups cover all rows and its interval is empty."""
-    through = lax.cumsum(sizes)
-    starts = jnp.concatenate((jnp.zeros((1,), sizes.dtype), through))
-    ends = jnp.concatenate((through, jnp.asarray([m], sizes.dtype)))
-    slots = jnp.arange(sizes.shape[0] + 1, dtype=jnp.int32)
-    active = jnp.concatenate((sizes > 0, jnp.ones((1,), jnp.bool_)))
-    entries = TileGroup(slots, starts, starts, ends, first + jnp.minimum(slots, sizes.shape[0] - 1))
-    return jnp.where(active[:, None], tables.packed(entries), 0)
+    through = np.cumsum(sizes, dtype=np.int32) if xp is np else lax.cumsum(jnp.asarray(sizes))
+    starts = xp.concatenate((xp.zeros((1,), sizes.dtype), through))
+    ends = xp.concatenate((through, xp.asarray([m], sizes.dtype)))
+    slots = xp.arange(sizes.shape[0] + 1, dtype=np.int32)
+    active = xp.concatenate((sizes > 0, xp.ones((1,), np.bool_)))
+    entries = TileGroup(slots, starts, starts, ends, first + xp.minimum(slots, sizes.shape[0] - 1))
+    return xp.where(active[:, None], tables.packed(entries, xp), 0)
 
 
-def _packed(sizes: jax.Array, m: int, tile: int, tiles: int, unit: int, first: jax.Array) -> jax.Array:
+def _packed(sizes: tables.Column, m: int, tile: int, tiles: int, unit: int, first: tables.Column,
+            xp=jnp) -> tables.Column:
     """`grouped_table`'s in general, `[tiles, 5]`: the groups' ends one prefix sum (`prefix_sums`); each
     group's tiles' count and the slots it starts and ends at two more over its tiles; each slot's entry its
     owning group's, summed over the groups (none owning it: zeros). The groups past `sizes` one more, the
-    rows to `m` past the routed ones."""
+    rows to `m` past the routed ones; in `xp`, NumPy's on the host (`grouped_table`)."""
     routed = prefix_sums(sizes)
-    total = routed[-1:] if sizes.shape[0] else jnp.zeros((1,), jnp.int32)
-    lengths = jnp.concatenate([sizes, jnp.maximum(m - total, 0)])
-    ends = jnp.concatenate([routed, jnp.maximum(m, total)])
+    total = routed[-1:] if sizes.shape[0] else xp.zeros((1,), np.int32)
+    lengths = xp.concatenate([sizes, xp.maximum(m - total, 0)]).astype(np.int32)
+    ends = xp.concatenate([routed, xp.maximum(m, total)]).astype(np.int32)
     starts = ends - lengths
-    first_rows = lax.bitwise_and(starts, jnp.int32(-unit))
+    first_rows = (starts & -unit) if xp is np else lax.bitwise_and(starts, jnp.int32(-unit))
     counts = _ceil_divided(ends - first_rows, tile) * (lengths > 0)
-    group = jnp.arange(lengths.shape[0], dtype=jnp.int32)
+    group = xp.arange(lengths.shape[0], dtype=np.int32)
     # Each group's last slot's next and its first: the tiles through it, and before it.
     through = prefix_sums(counts)
     before = through - counts
-    slot = jnp.arange(tiles, dtype=jnp.int32)[:, None, None]
+    matrix = xp.minimum(group, lengths.shape[0] - 2) + first
+    if xp is np:
+        groups = TileGroup(group, first_rows, starts, ends, matrix)
+        return _owned(np.asarray(through), np.asarray(before), groups, tile, tiles)
+    slot = jnp.arange(tiles, dtype=np.int32)[:, None, None]
     owns = (before[None, None, :] <= slot) & (slot < through[None, None, :])
-    column = jnp.arange(len(TileGroup._fields), dtype=jnp.int32)[None, :, None]
+    column = jnp.arange(len(TileGroup._fields), dtype=np.int32)[None, :, None]
     entry = _columned(column, TileGroup(
         group=group[None, None, :],
         block_start=first_rows[None, None, :] + (slot - before[None, None, :]) * tile,
-        group_start=starts[None, None, :], group_end=ends[None, None, :],
-        matrix=jnp.minimum(group, lengths.shape[0] - 2)[None, None, :] + first))
+        group_start=starts[None, None, :], group_end=ends[None, None, :], matrix=matrix[None, None, :]))
     return jnp.sum(jnp.where(owns, entry, 0), axis=2, dtype=jnp.int32)
+
+
+def _owned(through: np.ndarray, before: np.ndarray, groups: TileGroup, tile: int, tiles: int) -> np.ndarray:
+    """`_packed`'s table on the host: each slot's owning group by a search of the groups' last slots
+    (`through`, its first past the slot's), its entry gathered from `groups`' (each group's first row's
+    tile) and its block's first row that tile's on by the slot's place past the group's first (`before`);
+    zeros where no group owns it. A tile a slot by a group each, as the traced form's sum over the groups
+    would hold: 32768 equal groups' tiles, a batched product's, made a 40 GiB host array of it."""
+    slot = np.arange(tiles, dtype=np.int32)
+    owner = np.searchsorted(through, slot, side='right')
+    held = np.minimum(owner, through.shape[0] - 1)
+    entries = TileGroup(group=groups.group[held],
+                        block_start=groups.block_start[held] + (slot - before[held]) * tile,
+                        group_start=groups.group_start[held], group_end=groups.group_end[held],
+                        matrix=groups.matrix[held])
+    return np.where((owner < through.shape[0])[:, None], tables.packed(entries, np), 0).astype(np.int32)
 
 
 def _columned(column: jax.Array, values: TileGroup) -> tables.Column:
