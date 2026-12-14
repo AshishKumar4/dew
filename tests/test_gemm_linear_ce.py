@@ -241,8 +241,9 @@ def test_a_bf16_heads_chunk_gradients_on_the_templates_prologued_products_hold_c
     (`linear_ce.head_chunk_gradients`, the logits' cotangent formed in each product's prologue), an sm90's
     launches interpreted, on par with XLA's bf16 head (check 1) against the float64 head whose logits round
     to bf16 (`rounded_to`): each token's loss weighted and its log partition's z-loss term, the row terms
-    the caller's own of the stored logits. Its three products the template's launches (the routes'), each
-    prologue in its launch. Operands of eighths, so every product's sum is exact in any order."""
+    the caller's own of the stored logits. Its logits the fused loss's launch's and its two products the
+    template's (the routes' and the launches'), each prologue in its launch. Operands of eighths, so every
+    product's sum is exact in any order."""
     tokens, features, vocab = 96, 64, 97
 
     def draw(seed):
@@ -283,9 +284,11 @@ def test_a_bf16_heads_chunk_gradients_on_the_templates_prologued_products_hold_c
         return head(states, table), *jax.grad(lambda states, table: loss(
             head(states, table), targets, d_loss, d_partition), argnums=(0, 1))(states, table)
 
-    with generation.routes() as routes:
+    with generation.routes() as routes, tuning.seen() as launched:
         jax.eval_shape(fused, *draw(0))
-    assert [route.kernel for route in routes if route.choice == "grouped_matmul"] == ["mosaic"] * 3, routes
+    assert [route.kernel for route in routes if route.choice == "grouped_matmul"] == ["mosaic"] * 2, routes
+    assert {type(each.op).__name__ for each in launched} == {"MosaicLinearCE", "MosaicGmm", "MosaicTgmm"}, (
+        launched)
     assert_as_exact(jax.jit(fused), jax.jit(whole), draw, "bf16 head's chunk on the template", seeds=32,
                     truth_fn=as_given(truth))
 
@@ -309,7 +312,7 @@ def test_a_4b_heads_chunk_gradients_compile_with_their_prologues_on_sm90():
     with generation.assumed("sm90"), generation.routes() as routes, tuning.seen() as compiled:
         records = compile_mosaic_kernels([KernelCase("4b head chunk", lambda: (fn, operands))], "sm90")
     assert not (failed := mosaic_failures(records)), "\n".join(failed)
-    assert [route.kernel for route in routes if route.choice == "grouped_matmul"] == ["mosaic"] * 3, routes
+    assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"mosaic"}, routes
     assert all(isinstance(each.config, Tiles) and each.config.family.startswith("wgmma")
                for each in compiled), [each.config for each in compiled]
 

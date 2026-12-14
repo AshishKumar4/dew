@@ -625,9 +625,9 @@ def head_terms(states: jax.Array, matrix: jax.Array, targets: jax.Array) -> tupl
     """A bf16 head's logits over a chunk of tokens and its rows' terms from the one launch that stores them
     (`linear_ce`'s `logits`): `(loss, peak, mass, rest, logits)`, each row's loss, maximum, exponentials'
     sum against it and that sum without the target's column (fp32 `[tokens]`), and the `[tokens, columns]`
-    logits, a bf16 head's values (`precision.bf16_product`), the terms taken of them as stored. `states` `[tokens, features]` and
-    the head's `matrix` rows `[columns, features]` bf16, `targets` each row's target column. Interpreted
-    where the call's fused loss is (`head_tile_gradients`)."""
+    logits, a bf16 head's values (`precision.bf16_product`), the terms taken of them as stored. `states`
+    `[tokens, features]` and the head's `matrix` rows `[columns, features]` bf16, `targets` each row's target
+    column. Interpreted where the call's fused loss is (`head_tile_gradients`)."""
     with xla_products.interpreted_context(interpret_on_cpu=True):
         return MOSAIC_LINEAR_CE(states, matrix, targets, None, transpose_rhs=True, round_logits=True,
                                 interpret=xla_products.interpreted(interpret_on_cpu=True), logits=True)
