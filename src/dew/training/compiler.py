@@ -43,7 +43,16 @@ from dew.nn.kernels.templates import compiling
 from dew.nn.protocols import GATHERED_COPY
 from dew.nn.sharding import Link, Schedule
 from dew.objectives.base import Objective
-from dew.state import Accumulation, TrainState, WindowCount, apart, kept_window, occupied, together
+from dew.state import (
+    Accumulation,
+    TrainState,
+    WindowCount,
+    apart,
+    kept_window,
+    occupied,
+    replays_window,
+    together,
+)
 from dew.telemetry.compiles import Compiles, Ledger, Program, Span, owning
 from dew.telemetry.instrumentation import StepFlops, compiled_memory
 from dew.training._candidates import (
@@ -1608,7 +1617,8 @@ class StepCompiler[L, E](Ladder[L, E]):
             _, shapes, records = stepping.loss_shape(state, micro, window, split)
             stepping.staging.refuse_unpipelined(schedule, self.objective)
             prepared = window_shapes(state, micro, shapes, records, window=window, split=split,
-                                     objective=self.objective, sampled=stepping.sampled_passes)
+                                     objective=self.objective, sampled=stepping.sampled_passes,
+                                     replayed=replays_window(state))
             placement = stepping.shardings(prepared)
             frozen = tuple(path for path, _, _ in frozen_trees(state.variables, sites))
             # Its step's body, and where the run inspects, a sampled step's (`Trainer.inspection`): the

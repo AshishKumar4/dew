@@ -49,7 +49,7 @@ from dew.nn.residuals import keeping_gathered
 from dew.nn.sharding import Link, Schedule, splits_beside, spread_axes, spread_over, stacked_axes, stored_at
 from dew.objectives.drawn import owner_kept, owning
 from dew.objectives.lm.chunked import head_products
-from dew.state import TrainState, apart, taken, together
+from dew.state import TrainState, apart, replays_window, taken, together
 from dew.telemetry.instrumentation import Origins, entry_weights
 from dew.training._lowering import Routed, kernel_report, routed
 from dew.training._windows import window_shapes
@@ -665,7 +665,8 @@ def prepared_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Tr
         prepared = dataclasses.replace(state, compute=compute)
         single = view if state.inner is not None else prepared
         held = window_shapes(single, rows, shapes, records, window=window, split=split,
-                             objective=settings.objective, sampled=stepping.sampled_passes)
+                             objective=settings.objective, sampled=stepping.sampled_passes,
+                             replayed=replays_window(state))
     if state.inner is None:
         prepared = held
     elif held.window is not view.window:

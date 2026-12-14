@@ -36,8 +36,9 @@ _WINDOWS: collections.OrderedDict = collections.OrderedDict()
 
 
 def window_shapes[L, E](state: TrainState, batch: Batch, shapes, records: Batch, *, window: int,
-                        split: int, objective: Objective[L, E], sampled: bool) -> TrainState:
-    """Pool the loss's statistics and its prepared records on one replica. No device buffers are built."""
+                        split: int, objective: Objective[L, E], sampled: bool, replayed: bool) -> TrainState:
+    """Pool the loss's statistics and its prepared records on one replica. No device buffers are built. Its
+    start where a save inside the window writes it (`replayed`, `dew.state.replays_window`), else none."""
     if window == 1:
         return state.with_window(None) if state.window is not None else state
     stats, aux = shapes
@@ -84,7 +85,8 @@ def window_shapes[L, E](state: TrainState, batch: Batch, shapes, records: Batch,
     # Only statistics need a trace. All replay trees reserve one slot for each prior microbatch.
     stats_window = jax.eval_shape(statistics)
     # The state as the window's first microbatch finds it, which a save inside the window writes.
-    started = jax.tree.map(lambda leaf: shape(leaf.shape, leaf.dtype), started_fields(state, aux.variables))
+    started = jax.tree.map(lambda leaf: shape(leaf.shape, leaf.dtype),
+                           started_fields(state, aux.variables)) if replayed else None
     pending = stats_window.replace(
         gradient=gradient, variables=buffer(mutable), batches=None if shared else buffer(records),
         replayed_statistics=None if shared else buffer(stats_window.batch_statistics), started=started)

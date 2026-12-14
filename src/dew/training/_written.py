@@ -26,8 +26,7 @@ from dew.checkpoints._step_records import (
     WINDOW_ROWS,
 )
 from dew.data.dataset import DataPartition
-from dew.held_updates import holds_back
-from dew.state import TrainState, local_count, occupied
+from dew.state import TrainState, local_count, occupied, replays_window
 from dew.telemetry.profile import region
 from dew.telemetry.records import CheckpointRequested, FitEnded
 from dew.training._fit import FitRun, _rollout_saved
@@ -141,7 +140,7 @@ def window_started(run: FitRun, state: TrainState, position: _position.Place, in
     holding updates back (its sum in its own state), a stream that states no position or an update begun
     before the fit (no place noted)."""
     window, clocks = state.window, interval.token_control
-    if (window is None or window.started is None or state.inner is not None or holds_back(state.opt_state)
+    if (window is None or window.started is None or not replays_window(state)
             or not occupied(window, phase="checkpoint window")):
         return state, position, clocks
     began = window.started
