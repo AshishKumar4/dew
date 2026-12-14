@@ -770,6 +770,28 @@ def test_a_skipped_drawn_pass_writes_no_parameters_zero_in_its_step(name):
     assert skips and not filled, filled
 
 
+@pytest.mark.parametrize("name", [name for name in sorted(COUNTED) if "trained" in name])
+def test_a_cut_drawn_counts_backward_transposes_no_switch_and_saves_its_windows_passes_alone(name):
+    """A count of passes given per call under a cut (`Loop.backprop_steps`) runs the passes before the cut
+    under one scan that differentiates nothing and the passes after it under one of no branch
+    (`loop_window`): its step holds one switch, the held scan's, which no backward transposes (row 16817:
+    a loop holding a conditional keeps its all-reduces in its body), and its compiled temporaries grow by
+    the held passes' rows alone as its cap grows, where a branch of every pass saved its residuals."""
+    capped, counted = _capped(name)
+    tree, *rest = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C0)(0)
+    switches = list(_skips(jax.make_jaxpr(counted)(tree, *rest, jnp.int32(2)).jaxpr))
+    assert len(switches) == 1, len(switches)
+
+    def temporaries(cap: int) -> int:
+        model = tiny(num_layers=4, loop=Loop(cap, **COUNTED[name]), dtype="float32")
+        given = with_logit_cotangent(drawn(model, *COUNTED_TOKENS), VOCAB, 0x7C0)(0)
+        compiled = jax.jit(_scored(model, counted=True)).lower(*given, jnp.int32(cap // 2)).compile()
+        return compiled.memory_analysis().temp_size_in_bytes
+
+    four, eight = temporaries(COUNTED_CAP), temporaries(2 * COUNTED_CAP)
+    assert eight < 1.25 * four, (four, eight)
+
+
 def test_a_loop_whose_every_pass_exits_runs_under_a_capture_of_every_method():
     """A capture of every method works for unrolled passes but cannot stack non-arrays under a scan."""
     looped = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), exit_gate=True), dtype="float32")

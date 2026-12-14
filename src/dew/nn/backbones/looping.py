@@ -129,6 +129,7 @@ from ..sharding import (
 )
 from .decoder_stack import BY_CALL, WRITTEN, Loop, PassView, SharedPassView, banked_collections
 from .layer_names import group_layers
+from .loop_window import counted_branch, cut_window, window_taken
 from .loop_stopping import (
     NEVER_EXITS,
     PassExit,
@@ -1666,10 +1667,18 @@ class _Passes:
         else:
             # A count given per call runs every later pass the loop's `steps` allow under one scan, each where
             # its step is below the count (`counted_step`): one program for every count, a scan a run of
-            # passes alike in whether the pass before each exits (`exit_runs`).
-            for steps, exits in self.exit_runs(range(1, loop.steps)):
-                x, bank = self.scanned(x, bank, steps, exit_stop=False, enter_stop=False, passes=passes,
-                                       exits=exits)
+            # passes alike in whether the pass before each exits (`exit_runs`); under a cut, its held passes
+            # and the window it trains apart (`loop_window`).
+            runs = self.exit_runs(range(1, loop.steps))
+            if window_taken(self, runs):
+                thetas = _theta(module, loop, runs[0][0], rows=True)
+                shared = None if thetas is not None else _theta(module, loop, range(1, 2))
+                state, _ = cut_window(self, x, bank, passes, thetas, shared, exits=runs[0][1])
+                x, bank = self.left_exits(state, None, runs[0][0], passes, runs[0][1])
+            else:
+                for steps, exits in runs:
+                    x, bank = self.scanned(x, bank, steps, exit_stop=False, enter_stop=False, passes=passes,
+                                           exits=exits)
         if sows and bank is not None:
             self.sow_walk(module, bank, passes)
         if self.refining is not None and not module.is_initializing():
@@ -2277,10 +2286,16 @@ class _Passes:
                 self.estimates.append(estimates)
         else:
             state, exited = self.scan(later, steps, carry, xs)
+        return self.left_exits(state, exited, steps, passes, exits)
+
+    def left_exits(self, state, exited, steps: range, passes, exits: bool):
+        """The state and bank a scan of the later passes `steps` left (`scanned`, `loop_window.cut_window`),
+        their exits sown where `exits` reads them (`_sown_exits`), each beside whether it ran under a count
+        `passes` given per call."""
         (x, bank), (leavings, outputs, gated) = scan_left(state, exited)
         if exits and (self.exit_outputs or gated is not None):
             ran = None if passes is None else jnp.arange(steps.start, steps.stop) < passes
-            self.exited.extend(_sown_exits(model, leavings, outputs, gated, ran, self.valid))
+            self.exited.extend(_sown_exits(self.model, leavings, outputs, gated, ran, self.valid))
         return x, bank
 
     def scan(self, later, steps: range, carry, xs, *, exits_after: bool = False):
@@ -2325,16 +2340,6 @@ class _Passes:
 
         stepping = nn.remat(fixed_remat(branched)) if self.loop.remat else branched
         return stepping(module, carry, step, passes)
-
-
-def counted_branch(step, passes, backprop_steps: int | None) -> jax.Array:
-    """The branch later pass `step` of a count `passes` given per call takes (`_Passes.counted_step`, and
-    tier 3's, `torchax_fallback._Seam.replayed`): 0, skipped, at or past `passes`; without
-    `backprop_steps`, 1, run; with it, 1, run passing no gradient back, before the last `backprop_steps`
-    passes the count allows, else 2, run."""
-    if backprop_steps is None:
-        return (step < passes).astype(jnp.int32)
-    return jnp.where(step >= passes, 0, jnp.where(step < passes - backprop_steps, 1, 2)).astype(jnp.int32)
 
 
 def _draws(module: nn.Module) -> int:
