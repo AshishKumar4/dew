@@ -297,13 +297,14 @@ def test_a_product_quantized_after_its_epilogue_stores_the_quantizes_own_outputs
                         f"fused_gemm {recipe} quantizing epilogue", truth_fn=truth, seeds=8)
 
 
-def test_a_quantizing_stage_its_launch_would_compute_otherwise_is_refused():
-    """A quantizing epilogue the launch would compute otherwise than the region declares is the epilogue
-    route's refusal, the region run as written: an fp32 product above the default precision read only
-    through the quantize, over a walk of several depth steps (its exact sums no stored output's,
-    `product.declared`), and a bf16 one there whose named fp32 value, a launch's output, would promote its
-    sums; under x64 an fp64 product, or an fp32 one the consumer widens before it quantizes (the codec reads
-    fp32), its launch XLA's (no kernel takes x64)."""
+def test_a_quantizing_stage_sums_its_product_as_the_region_declares():
+    """A quantizing epilogue's launch sums the product as the region declares it, whatever its stores
+    (`gemm`'s `summed_as`, the product's own): an fp32 product above the default precision read only
+    through the quantize sums exactly, as the plain product does, and a bf16 one there whose named fp32
+    value is a launch's output does not; under x64 an fp64 product, or an fp32 one the consumer widens
+    before it quantizes (the codec reads fp32), its launch XLA's (no kernel takes x64)."""
+    from dew.nn.kernels import grouped_matmul, tuning
+
     rng = np.random.default_rng(1232)
     x = jnp.asarray(rng.standard_normal((128, 512)), jnp.bfloat16)
     w = jnp.asarray(rng.standard_normal((512, 256)) / 16, jnp.bfloat16)
@@ -333,8 +334,16 @@ def test_a_quantizing_stage_its_launch_would_compute_otherwise_is_refused():
             np.testing.assert_array_equal(np.atleast_1d(np.asarray(got)).view(np.uint8),
                                           np.atleast_1d(np.asarray(want)).view(np.uint8))
 
-    for region in (summed, named):
-        refused(region, "quantized_sums")
+    for region, product_dtype in ((summed, jnp.float32), (named, jnp.bfloat16)):
+        with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
+            found = fused_gemm.analysis(region, x, w)
+            jax.eval_shape(functools.partial(fused_gemm.fused, region), x, w)
+            plain = jax.eval_shape(lambda x, w, dtype=product_dtype: fused_gemm.product(
+                x, w, out_dtype=dtype, precision=jax.lax.Precision.HIGHEST), x, w)
+        sums = [each.arguments.arguments["exact_sums"] for each in seen
+                if isinstance(each.op, grouped_matmul.MosaicGmm)]
+        assert found.epilogue.kernel == "fused", found.epilogue.refusal
+        assert plain.dtype == product_dtype and sums == [product_dtype == jnp.float32] * 2, seen
     with jax.enable_x64(new_val=True):
         for region in (wide, widened):
             refused(region, "quantized_width", launch="xla")

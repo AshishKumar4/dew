@@ -72,7 +72,6 @@ from dew.nn.kernels.templates.gemm.hooks import (
     stated_forms,
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
-from dew.nn.kernels.templates.product import declared as declared_product
 from dew.nn.sharding import computed_from
 
 if TYPE_CHECKING:
@@ -471,12 +470,6 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     # A consumer ending in a stated block-scaled quantize (`_quantizing`) or a row sum (`_summing`): the
     # epilogue its program before that stage, which the launch's stores take, over the values it reads.
     traced = jax.make_jaxpr(consumer, return_shape=True)(given, acc)
-
-    def summed(outputs: tuple) -> bool:
-        # Whether the product sums exactly when its launch's outputs are `outputs` (`product.declared`).
-        operands = (lhs.dtype, rhs.dtype)
-        return declared_product(lhs.dtype, precision, outputs=outputs, operands=operands).promoted
-
     whole = dense and gather is None and scatter is None
     last = None if prefetch else _quantizing(*traced, acc, dense=whole)
     last = _summing(*traced, acc, dense=whole) if last is None and not prefetch else last
@@ -484,7 +477,6 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
                               if isinstance(last, LastStage) else (consumer, given, traced))
     # The program's names lifted first (`_named`): the algebra's rewriting reads a name as an identity.
     staged, names = _named(staged, values, acc, traced)
-    last = _summed_alike(last, staged, values, acc, summed)
     written, staged, program = _rewritten_consumer(staged, values, acc)
     axes = _stage(EPILOGUE, Refusal('scalar_prefetch', "the consumer reads scalar prefetch") if prefetch
                   else last if isinstance(last, Refusal) else _axes(staged, values, acc))
@@ -500,8 +492,9 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         sides = _indexed_rows(sides, scatter)
 
     def hooked():
+        # A last stage's stores (its codes, its partials) no product's: the launch sums as the product does.
         return gemm.gemm(lhs, rhs, group_sizes, transpose_rhs=transpose_rhs, epilogue=Hook(epilogue, sides),
-                         out_dtype=dtypes[0],
+                         out_dtype=dtypes[0], summed_as=(out_dtype,) if isinstance(last, LastStage) else (),
                          out_dtypes=dtypes if several else None, precision=precision,
                          gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu,
                          named=(None,) * outputs + names, **prologue)
@@ -782,22 +775,6 @@ def _split_before(closed, place: int) -> tuple[Callable, tuple[int, ...], tuple[
             places.append(at)
             at += 1
     return functools.partial(_head, head), reads, tuple(places)
-
-
-def _summed_alike(last, staged, values, acc, summed: Callable[[tuple], bool]):
-    """A last stage (`LastStage`) whose launch's outputs, the names' values among them (`staged`'s,
-    `_named`), sum the product as its declared dtype does (`summed` of their dtypes but a summed value's
-    partials, `quantized.summing`, `product.declared`'s exact sums), as it is; its refusal where they would
-    sum it otherwise (an fp32 product above the default precision read only through the quantize; a 16-bit
-    one an fp32 named value would promote); any other stage as given."""
-    if not isinstance(last, LastStage):
-        return last
-    launched = last.stored(tuple(leaf.dtype for leaf in jax.tree.leaves(jax.eval_shape(staged, values, acc))))
-    # A summed value's fp32 partials sum the epilogue's value, not the product (`quantized.summing`).
-    if summed((acc.dtype,)) == summed(quantized.summing(launched, last.forms(len(launched)))):
-        return last
-    return Refusal('quantized_sums' if isinstance(last, Quantizing) else 'summed_sums',
-                   "the launch's outputs would sum the product otherwise than its declared dtype does")
 
 
 def _head(closed, values: tuple, acc):

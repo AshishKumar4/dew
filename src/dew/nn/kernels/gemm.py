@@ -132,7 +132,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
          prologue_meaning: Callable | None = None, prologue_tiling: Tiling | None = None, compute=None,
          layer: jax.Array | None = None, paired: jax.Array | None = None, gather: jax.Array | None = None,
          scatter: jax.Array | None = None, applied: jax.Array | None = None, applied_name: str | None = None,
-         named: tuple = (), beside: tuple = (), selected: generation.Route | None = None):
+         named: tuple = (), beside: tuple = (), selected: generation.Route | None = None,
+         summed_as: tuple = ()):
     """Each group's rows of `lhs` times its matrix of `rhs`, through the hooks (the module's docstring):
     `[rows, width]` in `out_dtype`, or a tuple in `out_dtypes`. A `precision` above the default (explicitly or
     through `jax_default_matmul_precision`) sums an fp32 output in IEEE fp32, in XLA as in the kernels: the
@@ -168,9 +169,10 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     remat policy may keep; a saved rounding can stand in for its accumulator in the epilogue's VJP (row 7131).
     `beside` puts matrices of the same groups and depth side by side in a launch, each with its own output and
     kernel gradient; the input gradient sums in one accumulator (row 6794). `selected` runs the route the
-    caller found (`side_by_side`)."""
+    caller found (`side_by_side`). `summed_as`, the dtypes its products sum as where its outputs are no
+    product's own (`_gemm`'s): a fused region's last stage's, its product's (`fused_gemm.LastStage`)."""
     refused = ((transpose_rhs, prologue.fn, prologue.sides, paired, prologue_meaning, out_dtypes, applied,
-                beside, selected) if isinstance(rhs, PACKED_FORMATS) else ())
+                beside, selected, summed_as) if isinstance(rhs, PACKED_FORMATS) else ())
     rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,), (*refused, gather, layer))
     if isinstance(rhs, PACKED_FORMATS):
         return _packed_gemm(lhs, rhs, group_sizes, refused, epilogue=epilogue, out_dtype=out_dtype,
@@ -191,6 +193,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     several = bool((formed_alone := _formed_alone(after, out_dtypes, beside)) or out_dtypes or beside)
     plain = {'transpose_rhs': transpose_rhs, 'interpret_on_cpu': interpret_on_cpu, 'precision': precision,
              'dense': dense}
+    summed = tuple(jnp.dtype(dtype) for dtype in summed_as)
 
     # An epilogue's residual outputs (`Residualized`) written where a derivative is taken alone.
     residuals = after.residuals if isinstance(after, Residualized) else 0
@@ -201,11 +204,11 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
         if applied is not None:
             return _gemm(applied, rhs, held(group_sizes), None, (), (), epilogue, epilogue_arrays,
                          epilogue_axes, dtypes, several=several, paired=paired, first=first, scatter=scatter,
-                         visible_epilogue=not dense and epilogue is not None, **plain)
+                         summed_as=summed, visible_epilogue=not dense and epilogue is not None, **plain)
         return _gemm(lhs.astype(compute), rhs, held(group_sizes), before, prologue_arrays, prologue_axes,
                      epilogue, epilogue_arrays, epilogue_axes, dtypes, several=several, paired=paired,
                      first=first, gather=gather, scatter=scatter, beside=beside, selected=selected,
-                     visible_epilogue=not dense and epilogue is not None, **plain)
+                     summed_as=summed, visible_epilogue=not dense and epilogue is not None, **plain)
 
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                  applied, beside):
@@ -1914,8 +1917,7 @@ def _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, 
     hooks = Hooks(prologue, before_axes, epilogue, after_axes, stated,
                   prologue_broadcast=before_broadcast, epilogue_broadcast=after_broadcast,
                   out_forms=stated_forms(epilogue) if stated else None)
-    product = declared(lhs.dtype, precision, outputs=summed_as or quantized.summing(dtypes, hooks.out_forms),
-                       operands=(lhs.dtype, rhs.dtype))
+    product = declared(lhs.dtype, precision, outputs=summed_as or dtypes, operands=(lhs.dtype, rhs.dtype))
     def cast(matrix):
         # A matrix in the rows' dtype, as the product multiplies it; an abstract one's statement.
         if isinstance(matrix, jax.ShapeDtypeStruct):
