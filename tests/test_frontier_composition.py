@@ -6,8 +6,8 @@ picks, its feed-forwards routed experts, an engram lookup at its third layer, fo
 trained under Muon. Each feature is tested alone elsewhere; this file holds them together where their seams
 meet: the trainer's lifecycle on fully sharded and expert-parallel meshes (`test_a_frontier_decoder_...`),
 its step lowered for GPUs free of the performance cliffs a whole-model profile found
-(`test_a_frontier_step_lowered_...`), and every mixer, expert dispatch and attention arm traced inside a
-gathered loop's Explicit region (`test_each_...`)."""
+(`test_a_frontier_step_lowered_...`, `test_a_qsa_decoder_...`), and every mixer, expert dispatch and
+attention arm traced inside a gathered loop's Explicit region (`test_each_...`)."""
 
 import contextlib
 
@@ -133,6 +133,42 @@ def test_a_frontier_decoder_trains_evaluates_saves_resumes_and_scores_on_its_mes
     assert all(jax.tree.leaves(same))
 
 
+def lowered_step(model, target: str, devices: int, mesh, length: int = SEQ) -> jax.stages.Lowered:
+    """`model`'s training step, its loss's value and gradient over four rows of `length` tokens, lowered for
+    `devices` GPUs of `target` split as `mesh` splits them, as their programs are compiled, its parameters
+    placed as a run's layout places them (`test_each_..._explicit_region`'s contexts), under
+    'tensorfloat32'."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from kernel_compile import compiling_for
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.sharding import boxed, boxed_axes, placing
+    from dew.training import Layout
+
+    built = mesh.build(compile_only_gpus(target, devices))
+    whole = NamedSharding(built, P())
+    ids = jax.ShapeDtypeStruct((4, length), jnp.int32, sharding=whole)
+    drawn = jax.eval_shape(model.init, jax.random.key(0), ids)
+    tree = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=whole),
+                        nn.unbox(drawn))
+    rest = {name: value for name, value in tree.items() if name != "params"}
+
+    def loss(params, rest, ids):
+        return jnp.mean(jnp.asarray(model.apply({**rest, "params": params}, ids, train=True), jnp.float32))
+
+    with (compiling_for(target, built), nn.logical_axis_rules(DEFAULT_RULES), boxed(boxed_axes(drawn)),
+          placing(Layout(min_shard=1)), jax.default_matmul_precision("tensorfloat32")):
+        return jax.jit(jax.value_and_grad(loss)).trace(tree["params"], rest, ids).lower()
+
+
+def tensor_types(values) -> tuple:
+    """Each of a lowered operation's operands or results `values` as its MLIR tensor type."""
+    from jax.extend.mlir import ir
+
+    return tuple(ir.RankedTensorType(value.type) for value in values)
+
+
 def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     """A bf16 frontier decoder's training step under 'tensorfloat32', lowered for four H100s split by experts
     and weights, as their programs are compiled, holds none of the performance cliffs a whole-model profile
@@ -143,53 +179,30 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     scatter onto as many rows as it scatters (row 16616); and the slots sort by expert under an unsigned key,
     a radix sort's, never a signed 16-bit one's bitonic network (row 16639)."""
     from jax.extend.mlir import ir
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    from kernel_compile import compiling_for
 
-    from dew.mesh import DEFAULT_RULES
-    from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.lowered import read_operations
-    from dew.nn.sharding import boxed, boxed_axes, placing
-    from dew.training import Layout, MeshSpec
+    from dew.training import MeshSpec
 
-    model = frontier(1, 1, 1, dtype="bfloat16")
-    mesh = MeshSpec(expert=2, fsdp=2).build(compile_only_gpus("sm90", 4))
-    whole = NamedSharding(mesh, P())
-    ids = jax.ShapeDtypeStruct((4, SEQ), jnp.int32, sharding=whole)
-    drawn = jax.eval_shape(model.init, jax.random.key(0), ids)
-    tree = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=whole),
-                        nn.unbox(drawn))
-    rest = {name: value for name, value in tree.items() if name != "params"}
-
-    def loss(params, rest, ids):
-        return jnp.mean(jnp.asarray(model.apply({**rest, "params": params}, ids, train=True), jnp.float32))
-
-    # Its parameters placed as a run's layout places them (`test_each_..._explicit_region`'s contexts).
-    with (compiling_for("sm90", mesh), nn.logical_axis_rules(DEFAULT_RULES), boxed(boxed_axes(drawn)),
-          placing(Layout(min_shard=1)), jax.default_matmul_precision("tensorfloat32")):
-        lowered = jax.jit(jax.value_and_grad(loss)).trace(tree["params"], rest, ids).lower()
-
-    def types(values) -> tuple:
-        return tuple(ir.RankedTensorType(value.type) for value in values)
+    lowered = lowered_step(frontier(1, 1, 1, dtype="bfloat16"), "sm90", 4, MeshSpec(expert=2, fsdp=2))
 
     def read(operation):
         # A product of the vocabulary head's table or forming its gradient, an exchange's offsets (one an
         # update), an all-to-all, and a scatter of floats onto as many rows as it scatters.
         name = operation.name
         if name == "stablehlo.dot_general":
-            shaped = types([*operation.operands, *operation.results])
+            shaped = tensor_types([*operation.operands, *operation.results])
             if any(tuple(typed.shape) in ((VOCAB, WIDTH), (WIDTH, VOCAB)) for typed in shaped):
                 return "head", tuple(str(typed.element_type) for typed in shaped[:2]), tuple(
                     tuple(typed.shape) for typed in shaped)
         if name == "stablehlo.custom_call" and ir.StringAttr(
                 operation.attributes["call_target_name"]).value == "ragged_all_to_all":
-            return "exchange", types(operation.operands)[2].shape[0], None
+            return "exchange", tensor_types(operation.operands)[2].shape[0], None
         if name == "stablehlo.all_to_all":
             return "all-to-all", None, None
         if name == "stablehlo.sort":
-            return "sort", str(types(operation.operands)[0].element_type), None
+            return "sort", str(tensor_types(operation.operands)[0].element_type), None
         if name == "stablehlo.scatter" and not ir.BoolAttr(operation.attributes["unique_indices"]).value:
-            target, *_, updates = types(operation.operands)
+            target, *_, updates = tensor_types(operation.operands)
             if isinstance(target.element_type, ir.FloatType) and target.shape == updates.shape:
                 return "permuted back", tuple(updates.shape), None
         return None
@@ -202,6 +215,40 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     assert not [each for each in found if each[0] in ("all-to-all", "permuted back")], found
     keys = {key for kind, key, _ in found if kind == "sort"}
     assert "ui16" in keys and "i16" not in keys, keys
+
+
+RUNS = 72
+"""Runs a query past what a GPU walk holds in registers (`attention_mosaic_program.streamed_runs`): a QSA
+query's 71 windows and its own run."""
+
+
+def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_their_keys_bits():
+    """A bf16 decoder of one QSA attention layer that keeps 71 windows a query, 72 runs with the query's own,
+    more than a GPU walk holds in registers: its training step lowered for an H100 builds the runs' keys'
+    bits under a bitwise-or scatter (`attention.key_bits`) and hands its attention kernels those bits, never
+    the runs' bounds, which a walk would stream from memory every step, forward and back (row 16618)."""
+    from dew.nn.kernels.lowered import kernel_calls, read_operations
+    from dew.training import MeshSpec
+
+    keys = 256
+    selecting = {**QSA, "indexer_budget": QSA["indexer_compress_ratio"] * (RUNS - 1)}
+    attention = {"full_attention": {"mixer": {"class": "qsa_attention", "fields": selecting}}}
+    model = CausalTransformer(**{**SHAPE, "max_seq_len": keys, "dtype": "bfloat16"}, num_layers=1,
+                              layer_types=("full_attention",), kinds=attention)
+    lowered = lowered_step(model, "sm90", 1, MeshSpec(), keys)
+
+    def ored(operation):
+        # A scatter of unsigned words whose update ors each into its place.
+        if operation.name != "stablehlo.scatter":
+            return None
+        update = [inner.operation.name for block in operation.regions[0].blocks for inner in block.operations]
+        return str(tensor_types(operation.operands)[0].element_type), "stablehlo.or" in update
+
+    assert ("ui32", True) in read_operations(lowered, ored), read_operations(lowered, ored)
+    kernels = [call for call in kernel_calls(lowered) if call.kind == "mosaic_gpu"]
+    bounded = [(call.name, shape) for call in kernels for shape, kind in call.signature[0]
+               if kind == "i32" and RUNS in shape]
+    assert kernels and not bounded, (len(kernels), bounded)
 
 
 def explicit_cases() -> dict[str, dict]:
