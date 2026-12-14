@@ -30,7 +30,13 @@ from dew.nn.kernels.templates import (
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import derivation, launched_whole
 from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, typed
-from dew.nn.kernels.templates.gemm.mosaic_gpu import APPROX_MATH, MOVES, _oriented, _walked_products
+from dew.nn.kernels.templates.gemm.mosaic_gpu import (
+    APPROX_MATH,
+    MOVES,
+    _oriented,
+    _walked_products,
+    partial_runs,
+)
 from dew.nn.kernels.templates.gemm.pricing import (
     TilesTemplate,
     epilogue_registers,
@@ -210,7 +216,9 @@ def linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, *, tiles: Til
               shared: int | None = None, logits: bool = False) -> tuple[jax.Array, ...]:
     """GEMM-fused linear cross-entropy forward returning `(loss, peak, l, rest)` each `[M]` fp32 without
     materializing `[M, V]` logits in global memory (row 6103); with `logits`, the `[M, V]` logits too, in
-    `x`'s dtype, each the product's fp32 sum rounded once, stored from the same tiles."""
+    `x`'s dtype, each the product's fp32 sum rounded once, stored from the same tiles. A vocabulary its
+    tile's columns do not divide runs its last column tile partial where the launch's loads past the matrix
+    read zeros and its stores past the logits are dropped (`_width_partial`), its matrix unpadded."""
     if x.ndim != 2 or weight.ndim != 2 or targets.ndim != 1:
         raise ValueError(f"linear_ce expects 2D x/weight and 1D targets, got "
                          f"{x.shape}, {weight.shape}, {targets.shape}")
@@ -232,10 +240,13 @@ def linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, *, tiles: Til
     m_pad = whole(m, m_unit)
     v_pad = whole(v, n_unit)
     k_pad = whole(k, k_unit)
+    # The matrix's columns as the launch reads them: its own where its last tile runs partial.
+    v_held = v if _width_partial(tiles, x.dtype, v, interpret, transpose_rhs=transpose_rhs,
+                                 has_bias=bias is not None) else v_pad
     if m_pad != m or k_pad != k:
         x = jnp.pad(x, ((0, m_pad - m), (0, k_pad - k)))
-    if v_pad != v or k_pad != k:
-        w_pad = ((0, v_pad - v), (0, k_pad - k)) if transpose_rhs else ((0, k_pad - k), (0, v_pad - v))
+    if v_held != v or k_pad != k:
+        w_pad = ((0, v_held - v), (0, k_pad - k)) if transpose_rhs else ((0, k_pad - k), (0, v_held - v))
         weight = jnp.pad(weight, w_pad)
     targets_i32 = targets.astype(jnp.int32)
     if m_pad != m:
@@ -254,6 +265,21 @@ def linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, *, tiles: Til
     # The logits' padded rows and columns, where the launch's operands were padded, left out.
     held: list[jax.Array] = [each if each.shape == (m, v) else each[:m, :v] for each in stored]
     return (*summaries, *held)
+
+
+
+def _width_partial(tiles: Tiles, dtype, vocab: int, interpret, *, transpose_rhs: bool,
+                   has_bias: bool) -> bool:
+    """Whether `linear_ce` at `tiles` runs a vocabulary its tile's columns do not divide with its last column
+    tile partial, its matrix and logits unpadded (row 5299's, `mosaic_gpu.partial_runs`): a compiled launch
+    whose loads past the matrix read zeros and whose stores past the logits are dropped (a TMA descriptor's
+    bounds), its matrix's and logits' rows whole 16 bytes, as its descriptors' strides must be, and at least
+    one tile of columns; with no bias, whose column side's copy is no tile of the partial extent."""
+    from dew.nn.kernels.templates import copies
+
+    return (not has_bias and tile_columns(tiles, family_of(tiles, dtype)) <= vocab
+            and copies.whole_rows(vocab, dtype)
+            and partial_runs(tiles, dtype, interpret, transpose_rhs=transpose_rhs)[1])
 
 
 @tuning.lowered_once(("shape", "tiles", "transpose_rhs", "round_logits", "multiprocessors",
@@ -324,7 +350,7 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
             family.persist(streams, (total_tiles,), schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=allocations.outputs, interpret=bool(interpret),
                            in_flight=family.in_flight, unrolled=True, accumulators=allocations.held,
-                           producer=tiles.producers.of(LINEAR_CE), pingpong=tiles.pingpong)
+                           producer=tiles.producers.of(LINEAR_CE))
 
         side_specs = [((tiles.share,), targets_gmem)]
         if bias_gmem is not None:
@@ -355,9 +381,8 @@ def _walk_seconds(tiles: Tiles, *, shape: tuple[int, int, int], dtype, target, l
     """`linear_ce`'s walk of a `[rows, vocabulary, depth]` head at `tiles` on `target` as the planner prices
     it (`pricing.Walk.priced`), its operands each read once: every tile's products, and its epilogue's
     reduction of every logit (`FINISH_OPERATIONS` and an exponential each, on the CUDA cores and the
-    special-function units at once) with the logits' store where it stores them, which a cooperative tile
-    takes after its products with its tensor cores idle and a ping-pong tile's other consumer takes under
-    them (`Tiles.pingpong`, `pricing.walk_turns`). Infinite where the target states no rate."""
+    special-function units at once) with the logits' store where it stores them, after its products where
+    a tile takes one accumulator turn (`pricing.walk_turns`). Infinite where the target states no rate."""
     m, v, k = shape
     family = family_of(tiles, dtype, target)
     itemsize = jnp.dtype(dtype).itemsize
@@ -400,7 +425,12 @@ def derive_linear_ce(shape: tuple[int, int, int], dtype, target, *, transpose_rh
         col_unit = family0.column_unit(dtype) * (family0.cluster if family0.pairs_product else 1)
         step_unit = family0.depths(dtype)[-1]
         aligned_m = whole(m, row_unit)
-        aligned_v = whole(v, col_unit)
+        # Where the launch may run its last column tile partial (`_width_partial`'s bounded loads), every
+        # width its family's one product spans is weighed, the vocabulary unpadded whichever it takes (a
+        # 4B's 151936 words, 593.5 tiles of 256, took 128 where its walk priced 256 a tenth faster).
+        ragged = (not interpret and not has_bias and family0.bounded_loads
+                  and not family0.operands_in_registers)
+        aligned_v = whole(v, math.lcm(col_unit, family0.widest_product or col_unit) if ragged else col_unit)
         aligned_k = whole(k, step_unit)
 
         def candidate(tile: Tiles) -> bool:
