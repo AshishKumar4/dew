@@ -8,14 +8,15 @@ the cell's own kernel; or mamba_ssm's scan (`recurrence_matrix.UPSTREAMS`, `ssd_
 of draws a call), sized on the recording alone where the cell's kernel is a TPU's, which no GPU runs (row
 12126).
 
-    PYTHONPATH=src:tests:tools python tools/matrix_reference.py <upstream> <python> <case>...
+    PYTHONPATH=src:tests:tools python tools/matrix_reference.py [--add] <upstream> <python> <case>...
 
 `<upstream>` `fla` or `mamba_ssm`, each case its axis values joined by `-`
 (`recurrence_matrix._on_par_recorded`'s site), on a GPU, `<python>` the upstream's cohort's interpreter
 (tools/reference_releases.py, `COHORTS`), serving the tier's release (`recurrence_matrix.tier_release`),
 refused otherwise. What lands is the upstream's file (`recurrence_matrix.RECORDED`, `DESTINATIONS`), or past
 `fetched_fixtures.IN_GIT` its pin beside the store's copy (tests/fixtures/fetched/), uploaded by
-`fetched_fixtures.upload`.
+`fetched_fixtures.upload`: the cases named alone, or with `--add` beside the file's other cells as they were
+(`kept`), recorded by the same release, each added run's device and cases in its provenance.
 """
 
 import dataclasses
@@ -162,9 +163,31 @@ class BlockAnswers:
         return self.blocks(inputs)
 
 
+def kept(path, labels: list[str], version: str) -> tuple[dict, dict | None]:
+    """The cells of the recording at `path` but `labels`' (recorded again), each array by name, and its
+    provenance (None where no recording is there yet), where the same release recorded them (`version`): a
+    run `--add` leads keeps the file's other cells as they were, its provenance naming each added run's
+    device and cases (`main`'s `added`); another release's cells would mix two releases in one file."""
+    import json
+
+    import numpy as np
+    from fetched_fixtures import local
+
+    found = local(path)
+    if not found.is_file():
+        return {}, None
+    with np.load(found, allow_pickle=False) as stored:
+        held = dict(stored)
+    was = json.loads(str(held.pop("provenance")))
+    if was["revision"] != version:
+        raise SystemExit(f"{path} holds {was['revision']}, this run {version}: record every cell again, "
+                         "without --add")
+    return {name: value for name, value in held.items() if name.split(".", 1)[0] not in labels}, was
+
+
 def main() -> None:
     """`--serve <source>`: fla's torch side. Else the recording of each named cell of the upstream named,
-    saved as its fixture (`recurrence_matrix.RECORDED`)."""
+    saved as its fixture (`recurrence_matrix.RECORDED`), beside its other cells where `--add` leads."""
     if sys.argv[1] == "--serve":
         serve(sys.argv[2])
         return
@@ -177,7 +200,8 @@ def main() -> None:
     from reference_worker import session
     from ssd_support import mamba_release
 
-    upstream, python, *labels = sys.argv[1:]
+    adding = sys.argv[1] == "--add"
+    upstream, python, *labels = sys.argv[1 + adding:]
     stored = {}
     if upstream == "fla":
         with tempfile.TemporaryDirectory() as root:
@@ -208,10 +232,20 @@ def main() -> None:
         reference, license = f"mamba_ssm {version}", "Apache-2.0"
     else:
         raise SystemExit(f"an upstream {sorted(COHORTS)} names, not {upstream!r}")
+    device = device.strip()
+    details: dict[str, object] = {"truth": "Dew's token recurrence in float64 on the GPU"}
+    if adding:
+        held, was = kept(RECORDED[upstream], labels, version)
+        stored = held | stored
+        if was is not None:
+            # The file's own device stays its provenance's; each added run's device and cases beside it.
+            details["added"] = [*was.get("added", []), {"device": device, "cases": labels}]
+            device = was["device"]
+    flag = "--add " if adding else ""
     stored["provenance"] = provenance(
-        upstream, version, device.strip(),
-        f"PYTHONPATH=src:tests:tools python tools/matrix_reference.py {upstream} <python> <case>...",
-        truth="Dew's token recurrence in float64 on the GPU")
+        upstream, version, device,
+        f"PYTHONPATH=src:tests:tools python tools/matrix_reference.py {flag}{upstream} <python> <case>...",
+        **details)
     written = save(RECORDED[upstream], stored, reference=reference,
                    license=license)
     print(f"wrote {written}", flush=True)

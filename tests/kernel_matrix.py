@@ -139,8 +139,8 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "recurrence_tpu": {
         "generation": ("v6e", "v5e"),
-        "form": ("rated scan",),
-        "kernel": ("tpu",),
+        "form": ("gated delta net", "kimi delta attention", "rated scan"),
+        "kernel": ("tpu", "mosaic_gpu"),
         "dtype": ("bfloat16", "float32"),
         "documents": ("one", "packed"),
     },
@@ -223,7 +223,8 @@ recurrence's (the choices `gated_delta_rule` and `ssd`): the GPU; the form
 (tests/recurrence_matrix.py's `FORMS`); the kernel under test (the template and the portable math, its
 plain-JAX mainloop, each held to its form's port; each port held to the portable math); the operands' dtype;
 one sequence or packed documents; on the TPU tier (`recurrence_tpu`) the TPU, the rated scan on its TPU
-kernel. The short conv's: the GPU; a gated delta net's training shapes (Qwen3.5-0.8B's or 9B's); the operands'
+kernel and the gated delta rule's forms on the template, its TPU core's bundle (row 16012). The short conv's:
+the GPU; a gated delta net's training shapes (Qwen3.5-0.8B's or 9B's); the operands'
 dtype; whole rows or packed documents. The selective scan's: the GPU; the recorded mamba_ssm case
 (tests/selective_support.py's `SEEDED_CASES`). The recurrent decode's: the GPU; the layer (a gated delta net,
 Kimi delta attention, Mamba-2); the fused step or the step alone; the dtype its recurrent state is held in.
