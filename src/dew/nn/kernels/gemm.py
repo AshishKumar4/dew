@@ -1503,7 +1503,8 @@ class Taken[P](NamedTuple):
 
 
 def mxfp8_takes(lhs: Laid, matrices: Laid, group_blocks: jax.Array, *, out_dtype, whole: bool,
-                interpret_on_cpu: bool = False, op: selection.Op[ScaledCase] = MXFP8) -> Taken[_Scaled] | None:
+                interpret_on_cpu: bool = False, op: selection.Op[ScaledCase] = MXFP8
+                ) -> Taken[_Scaled] | None:
     """`mxfp8_product` into `out_dtype` on operands laid as `lhs` and `matrices` (their codes and scales
     abstract, `MxFp8.laid`), placed `whole` (`launched_whole` of their sources), as its selector `op`
     decides it (`MXFP8`; the blockwise FP8 recipe's `BLOCKWISE_MX`), published nowhere: the decision
