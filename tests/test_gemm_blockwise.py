@@ -418,7 +418,8 @@ def test_a_blockwise_recipe_on_blackwell_runs_its_block_scaled_products_as_its_o
     (`MosaicMxGmm`, `MosaicMxTgmm`; `projections.as_mx`: each 1 x 128 or 128 x 128 power-of-two scale its
     four 32-deep E8M0 blocks'), routed and pinned as the recipe's own (`gemm.BLOCKWISE_MX`), bitwise its XLA
     route's (the recipe pinned there: each block's scaled partial summed). Values signed powers of two over a
-    few binades, so each block takes its own scale and every sum is exact; one group empty."""
+    few binades, so each block takes its own scale and every sum is exact; one group empty. Named on an H100,
+    the recipe's chain its step-scaled walk's still."""
     from dew.nn.kernels import tuning
 
     rng = np.random.default_rng(16706)
@@ -446,5 +447,8 @@ def test_a_blockwise_recipe_on_blackwell_runs_its_block_scaled_products_as_its_o
     assert {"MosaicMxGmm", "MosaicMxTgmm"} <= launched and not pinned & {"MosaicMxGmm", "MosaicMxTgmm"}
     assert native_routes == {(generation.Choice.BLOCKWISE_FP8, "mosaic")}, native_routes
     assert xla_routes == {(generation.Choice.BLOCKWISE_FP8, "xla")}, xla_routes
+    # Named on an H100, whose warpgroup MMA takes no block scales: the recipe's step-scaled walk, its chain's
+    # too, the Blackwell form's unplanned tile handing the call on (`gemm.BLOCKWISE_MX`).
+    a_blockwise_chain_is_its_two_projections_apart(384, interpret=True)
     for got, want in zip(native, blockwise, strict=True):
         np.testing.assert_array_equal(got, want)
