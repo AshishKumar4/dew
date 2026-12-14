@@ -239,8 +239,9 @@ class ReadTables(NamedTuple):
 
     queries: jax.Array
     """Each row's content query `[rows, D]`, which scores each source's normalized rows."""
-    bias: jax.Array
-    """Each row's bias `β` `[rows, n, D]` of each source's weight (`anchored_departure`)."""
+    bias: jax.Array | None
+    """Each row's bias `β` `[rows, n, D]` of each source's weight (`anchored_departure`); None for a mixture
+    read, whose softmax mixture of its sources replaces the stream (`DepthAttention.mixture`)."""
     adapter_a: jax.Array | None = None
     """Each row's low-rank map into the read's adapter `[rows, D, r]`, where it adapts."""
     adapter_b: jax.Array | None = None
@@ -289,6 +290,9 @@ class DepthAttention(nn.Module):
     identity_keys: bool = False
     """Whether an anchored site's rows each hold an identity query (`identity_query_<r>`, drawn at zero),
     which scores the loop's key of each source (`ReadTables.keys`) beside its content."""
+    mixture: bool = False
+    """Whether an anchored site's read is the softmax mixture of its sources, which replaces the stream
+    (`ResidualReads.anchored` False), rather than its biased departure from it: no `bias`."""
 
     def setup(self):
         if self.anchored is not None:
@@ -297,8 +301,8 @@ class DepthAttention(nn.Module):
                                  f"{len(self.anchored)} weights")
             self.queries = tuple(self.param(f'query_{row}', nn.initializers.zeros, (self.emb_features,),
                                             jnp.float32) for row in range(self.rows))
-            self.bias = self.param('bias', nn.initializers.zeros,
-                                   (self.rows, self.sources, self.emb_features), jnp.float32)
+            self.bias = None if self.mixture else self.param(
+                'bias', nn.initializers.zeros, (self.rows, self.sources, self.emb_features), jnp.float32)
             if self.adapter_rank:
                 # Each row is a separate matrix for matrix optimizers. A zero output
                 # factor leaves the initial trajectory unchanged.
@@ -642,27 +646,32 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     the `tables`' bias `[rows, n, D]` weighed by `at` `[..., rows]`. The softmax is taken over exactly its `n`
     sources, as each one's exponent over their mean (one at equal scores, exactly, where `n` times a softmax
     would round), less their stopped maximum. At a zero query, identity query and bias every share is one and
-    the departure exactly zero. `valid` `[n]`, where given, one at each source it reads among `values` (a
-    sub-block's read in a scan over its pass's sub-blocks, `PeriodReads`, its sources padded to the last
-    sub-block's count, each one it does not read zero and weighed zero): one it does not read takes no share
-    and is no term of the softmax, its mean over the ones it reads."""
+    the departure exactly zero. A read of no bias is a mixture (`ResidualReads.anchored` False, LoopRes's):
+    the softmax mixture of its sources replaces the stream, `D = Σ_s (softmax_s(score_s) - ω_s) v_s`. `valid`
+    `[n]`, where given, one at each source it reads among `values` (a sub-block's read in a scan over its
+    pass's sub-blocks, `PeriodReads`, its sources padded to the last sub-block's count, each one it does not
+    read zero and weighed zero): one it does not read takes no share and is no term of the softmax, its mean
+    over the ones it reads."""
     from .pass_rules import over_streams
 
     wide = at_least_fp32(values[0].dtype)
     scores = source_scores(values, at, tables, norm_eps=norm_eps, scaled=scaled, valid=valid)
     at = over_streams(at, values[0].ndim).astype(wide)
     shares = jnp.exp(scores - jax.lax.stop_gradient(jnp.max(scores, axis=-1, keepdims=True)))
-    if valid is None:
+    if tables.bias is None:
+        shares = shares / jnp.sum(shares, axis=-1, keepdims=True)
+    elif valid is None:
         shares = shares / jnp.mean(shares, axis=-1, keepdims=True)
     else:
         read = jnp.sum(valid.astype(wide))
         shares = shares / (jnp.sum(shares, axis=-1, keepdims=True) / read)
     departed = jnp.zeros(values[0].shape, wide)
     for index, (value, start) in enumerate(zip(values, starts, strict=True)):
-        bias = tables.bias[:, index].astype(wide)
-        weight = jnp.asarray(start, wide) + jnp.einsum('...r,rd->...d', at, bias)
-        moved = weight * shares[..., index, None] - jnp.asarray(start, wide)
-        departed = departed + moved * value.astype(wide)
+        share = shares[..., index, None]
+        if tables.bias is not None:
+            share = share * (jnp.asarray(start, wide)
+                             + jnp.einsum('...r,rd->...d', at, tables.bias[:, index].astype(wide)))
+        departed = departed + (share - jnp.asarray(start, wide)) * value.astype(wide)
     if tables.adapter_a is not None and tables.adapter_b is not None:
         # Interpolate the low-rank maps' results. Multiplying interpolated factors
         # instead would introduce cross terms between neighbouring rows.

@@ -420,6 +420,11 @@ class ResidualReads:
     scaled: bool = dataclasses.field(default=True, repr=False, metadata={ADDED: True})
     """Whether a read's content score is over the root of the width; unscaled, a unit-RMS source's score is
     its query's dot with it, as a softmax over normalized sources reads it."""
+    anchored: bool = dataclasses.field(default=True, repr=False, metadata={ADDED: True})
+    """Whether each read departs from the stream by its sources' biased shares (`anchored_departure`, zero at
+    its drawn parameters, so a pretrained decoder's pass is its own); else each layer reads the softmax
+    mixture of its sources, which replaces the stream (`x = Σ_s softmax_s(score_s) v_s`, LoopRes's), and adds
+    its update to its sub-block's partial offset."""
 
     def __post_init__(self):
         if isinstance(self.block_size, bool) or not isinstance(self.block_size, int) or self.block_size < 1:
@@ -432,7 +437,7 @@ class ResidualReads:
             if type(size) is not int or size < 0:
                 raise ValueError(f"{name} must be a nonnegative integer, got {size!r}")
         for name, flag in (("step_gate", self.step_gate), ("identity_keys", self.identity_keys),
-                           ("scaled", self.scaled)):
+                           ("scaled", self.scaled), ("anchored", self.anchored)):
             if not isinstance(flag, bool):
                 raise TypeError(f"{name} must be a boolean")
         if not math.isfinite(self.previous_weight):

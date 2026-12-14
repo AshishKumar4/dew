@@ -550,12 +550,13 @@ def _span_reads(module, reads: ResidualReads, span: tuple[int, int], fixed: tupl
         # Every slot's key, as every source's bias below is padded to every slot.
         tables = site.read_parameters(loop_keys(module))
         slots = list(reads.source_slots(span, layer))
-        bias = tables.bias
-        padded = jnp.zeros((bias.shape[0], count, bias.shape[2]), bias.dtype).at[:, slots].set(bias)
+        if (bias := tables.bias) is not None:
+            tables = tables._replace(
+                bias=jnp.zeros((bias.shape[0], count, bias.shape[2]), bias.dtype).at[:, slots].set(bias))
         starts = np.zeros(count, np.float64)
         starts[slots] = site.anchored
         partial = jnp.asarray(float((layer - first) % reads.block_size > 0), wide)
-        rows.append((tables._replace(bias=padded), jnp.asarray(starts, wide), partial))
+        rows.append((tables, jnp.asarray(starts, wide), partial))
     parameters = jax.tree.map(lambda *each: jnp.stack(each), *rows)
     finished, written = _span_buffer(entered, blocks, entered.dtype), _span_buffer(entered, blocks, wide)
     state = SpanState(entered, finished, written, jnp.zeros((), jnp.int32))
@@ -760,7 +761,7 @@ def read_modules(model, num_layers: int, features: int, norm_eps: float, stream)
         DepthAttention(emb_features=features, norm_eps=norm_eps, sources=reads.sources(span, layer),
                        rows=rows, name=f'loop_read_{layer}', adapter_rank=reads.adapter_rank,
                        anchored=tuple(float(np.asarray(w, stream)) for w in reads.starts(span, layer)),
-                       scaled=reads.scaled, identity_keys=reads.identity_keys)
+                       scaled=reads.scaled, identity_keys=reads.identity_keys, mixture=not reads.anchored)
         for layer in range(*span)]
     if reads.identity_keys:
         # A key a source slot, drawn apart (N(0, I)), which each read's identity query, drawn at zero, scores.

@@ -61,7 +61,12 @@ def read_flops(model, lengths, evaluations: int, features: int | None = None, *,
     columns += 2 * reads.step_gate + lanes * (1 + mixed * (1 + lanes))
     if not trained and mixed:
         columns += lanes * (1 + lanes)  # read and mix values using the computed weights
-    return evaluations * streams * projection_flops(lengths, width, columns)
+    flops = projection_flops(lengths, width, columns)
+    if reads.identity_keys:
+        # Each read's identity scores: its token's rows weighing each row's scores of its sources' keys.
+        flops += projection_flops(lengths, reads.read_at.rows,
+                                  sum(reads.sources(span, layer) for layer in range(*span)))
+    return evaluations * streams * flops
 
 
 def block_streams(decoder: CausalTransformer) -> int:
