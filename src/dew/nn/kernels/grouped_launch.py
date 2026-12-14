@@ -76,6 +76,22 @@ def tgmm_gather(gather: tuple | None) -> tuple | None:
     return None if all(table is None for table in gather) else tuple(gather)
 
 
+def hook_operands(hook, axes_of: tuple, dtypes: tuple, tiles: int = 1,
+                  extent: int = TRACED_TILE) -> tuple[jax.ShapeDtypeStruct, ...]:
+    """The operands a kernel traces `hook` on at an `extent` square tile (`_GroupedLaunch.traced`'s, a
+    launch's walk's pricing of its hooks): its `tiles` tiles of `dtypes`' first, then each side tile as its
+    axes (`axes_of`) lay it out there, of the dtypes after."""
+    from .templates.gemm.hooks import side_shape
+    from .templates.gemm.locality import dense_hook_shape
+
+    tile, *sides = dtypes
+    rows, columns = dense_hook_shape(hook, (extent, extent))
+    sizes = {'rows': rows, 'groups': rows, 'depth': columns, 'columns': columns}
+    return ((jax.ShapeDtypeStruct((rows, columns), tile),) * tiles
+            + tuple(jax.ShapeDtypeStruct(side_shape(axes, sizes), dtype)
+                    for axes, dtype in zip(axes_of, sides, strict=True)))
+
+
 class _GroupedLaunch[Config: Hashable](base.Template[Config]):
     """A grouped launch: its config the one it derives (`base.Template.derived`), its group sizes drawn as a
     step routes them."""
@@ -214,8 +230,8 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
             return value if isinstance(value, str) else None
 
         from .templates.gemm import quantized
-        from .templates.gemm.hooks import column_local, side_shape
-        from .templates.gemm.locality import dense_hook_shape, tile_callable
+        from .templates.gemm.hooks import column_local
+        from .templates.gemm.locality import tile_callable
 
         traced = math.lcm(TRACED_TILE, *(form.unit for form in quantized.forms_of(
             value.out_forms, value.out_dtypes or ()) if form is not None and form.narrowed))
@@ -229,13 +245,7 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
                 # is never called at a tile's shape (row 15228), nor keyed by its code: an unbound hook
                 # keys alike, its sides' axes and dtypes beside; its restriction keys the launch it emits.
                 return 'unbound hook'
-
-            tile, *sides = dtypes
-            rows, columns = dense_hook_shape(hook, (extent, extent))
-            sizes = {'rows': rows, 'groups': rows, 'depth': columns, 'columns': columns}
-            return tuning.program(hook, *(jax.ShapeDtypeStruct((rows, columns), tile),) * tiles,
-                                  *(jax.ShapeDtypeStruct(side_shape(axes, sizes), dtype)
-                                    for axes, dtype in zip(axes_of, sides, strict=True)))
+            return tuning.program(hook, *hook_operands(hook, axes_of, dtypes, tiles, extent))
 
         # A column-local epilogue (`hooks.ColumnLocal`) is read out a chunk at a time, another kernel than
         # the same hook read out whole: keyed apart, every other hook's key as it was.
