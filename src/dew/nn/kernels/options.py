@@ -1559,24 +1559,22 @@ def _given_tuple(given) -> tuple:
 type TraceContext = tuple[tuple, jax.sharding.Mesh, tuple, tuple, tuple, tuple, bool]
 
 
-_NO_DEFAULT = object()
-
-
 @functools.cache
-def _default(variable: contextvars.ContextVar) -> object:
-    """`variable`'s default, what it holds where no block set it; `_NO_DEFAULT` for a variable of none."""
+def _default(variable: contextvars.ContextVar) -> tuple[Hashable] | None:
+    """`variable`'s default as `stated` holds it, what it holds where no block set it, alone in a tuple; None
+    for a variable of none."""
     try:
-        return contextvars.Context().run(variable.get)
+        return (stated(contextvars.Context().run(variable.get)),)
     except LookupError:
-        return _NO_DEFAULT
+        return None
 
 
 def _unset(variable: contextvars.ContextVar, held: Hashable) -> bool:
     """Whether `variable`, holding `held` (`stated`), holds its default: what every reader of it reads where
     no block set it, so a trace under a block that sets it so (`compiling.read_offline`'s False) is the trace
-    under none (a frontier's ladder of plans, some read offline, traced its 41 written regions 119 times)."""
-    default = _default(variable)
-    return default is not _NO_DEFAULT and stated(default) == held
+    under none (a frontier's ladder of plans, some read offline, traced its 41 written regions 119 times). A
+    variable of no default is never unset: a reader's fallback (`get(fallback)`) reads its being set."""
+    return _default(variable) == (held,)
 
 
 def trace_context(*, facts_apart: bool = False) -> TraceContext:
