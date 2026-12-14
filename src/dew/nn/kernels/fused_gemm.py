@@ -351,20 +351,21 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
 
 def launch_seconds(rows: int, depth: int, width: int, dtype, precision: jax.lax.PrecisionLike, *,
                    paired: bool, epilogue: Callable | None, out_dtypes: tuple, target: targets.GpuTarget,
-                   groups: int = 1, gathered: int | None = None) -> float | None:
+                   groups: int | None = None, gathered: int | None = None) -> float | None:
     """The seconds the template's launch of a product takes on `target` at the tile it derives there
     (`grouped_mosaic._Mosaic.derived_seconds`, its priced walk): `rows` of `dtype` by a `[depth, width]`
     matrix, by a second one beside it where `paired`, through `epilogue` (side-free) into `out_dtypes`, as
-    `gemm` would call it; with `groups`, its rows those groups', each its own matrix, their sizes known as
-    the call runs (a mixture of experts' routed rows, priced as its walk prices an even routing); with
-    `gathered`, its rows read where they lie among that many tokens (`gemm`'s `gather`). None where the
+    `gemm` would call it; with `groups`, a grouped call's (one group too: an expert shard's one local
+    expert), its rows those groups', each its own matrix, their sizes known as the call runs (a mixture of
+    experts' routed rows, priced as its walk prices an even routing); with `gathered`, its rows read where
+    they lie among that many tokens (`gemm`'s `gather`); a dense product's where neither. None where the
     template derives no tile of it or `target` states no rate. A region's arm priced at its launch's own
     tile (`Region.launches`): a fused pair whose epilogue's registers hold narrower columns than the plain
     pair's walks more column tiles, each reading its rows again."""
-    dense = groups == 1 and gathered is None
+    dense = groups is None and gathered is None
     lhs = jax.ShapeDtypeStruct((rows if gathered is None else gathered, depth), dtype)
-    matrix = jax.ShapeDtypeStruct((groups, depth, width), dtype)
-    sizes = jnp.full((1,), rows, jnp.int32) if dense else jax.ShapeDtypeStruct((groups,), jnp.int32)
+    matrix = jax.ShapeDtypeStruct((groups or 1, depth, width), dtype)
+    sizes = jnp.full((1,), rows, jnp.int32) if dense else jax.ShapeDtypeStruct((groups or 1,), jnp.int32)
     table = None if gathered is None else jax.ShapeDtypeStruct((rows,), jnp.int32)
     dtypes = tuple(jnp.dtype(each) for each in out_dtypes)
     # Several where an epilogue states its outputs' forms, one of them too (`wide.Gated`'s narrowed product):

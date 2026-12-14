@@ -368,6 +368,32 @@ def test_keeps_tile_counts_grouped_waves_and_honors_legal_pins():
                 lhs_d, rhs_d, sizes_d, pulled, (gate_d, up_d), (bf16, bf16), (), dense_opts)
 
 
+@lowers("sm90")
+def test_a_fused_expert_mlps_paired_launch_takes_the_tile_the_pair_apart_takes():
+    """A fused expert MLP's paired gate and up launch (a 256-expert bank of 2048 to 512 experts over a step's
+    top-8 routed tokens, on an H100) reads its three outputs out a chunk of columns at a time, so it takes the
+    tile the pair apart takes: read out whole, a consumer's registers held 64 of apart's 128 columns, which
+    gathered the rows twice as often and trained the fused chain slower than apart (row 16713)."""
+    from dew.nn import moe
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.templates.gemm import tiling
+
+    module = moe.ExpertMLP(num_experts=256, hidden_features=512, out_features=2048, dtype=jnp.bfloat16)
+    shapes = (jax.ShapeDtypeStruct((24576, 2048), jnp.bfloat16),
+              jax.ShapeDtypeStruct((24576, 8), jnp.float32), jax.ShapeDtypeStruct((24576, 8), jnp.int32))
+    params = jax.eval_shape(module.init, jax.random.key(0), *shapes)
+
+    def paired_columns(named: str) -> list[int]:
+        with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic", gated_mlp=named),
+              tuning.seen() as seen):
+            jax.eval_shape(module.apply, params, *shapes)
+        tiles = [each.config for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)
+                 and each.arguments.arguments.get("paired") is not None]
+        return [tile.block_n for tile in tiles if isinstance(tile, tiling.Tiles)]
+
+    assert paired_columns("fused") == paired_columns("apart") == [128]
+
+
 @pytest.mark.parametrize("generation_name", generations("sm80", "sm90"))
 def test_a_fused_mlp_over_named_xla_products_hands_off_for_that_naming(generation_name):
     """A fused gated MLP asked for (`gated_mlp="fused"`) where the run names XLA for grouped products
@@ -379,63 +405,72 @@ def test_a_fused_mlp_over_named_xla_products_hands_off_for_that_naming(generatio
     rows = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16)
     gate = jax.ShapeDtypeStruct((4, 128, 256), jnp.bfloat16)
     down = jax.ShapeDtypeStruct((4, 256, 128), jnp.bfloat16)
-    hook = activations.gated_hook("swiglu")
     with (generation.assumed(generation_name), generation.chosen(gated_mlp="fused", grouped_matmul="xla"),
           generation.routes() as found):
-        assert not gated_mlp.fuses_grouped(rows, (gate, down), None, hook)
+        assert not gated_mlp.fuses_grouped(rows, (gate, down), None, ("swiglu", None))
     [route] = [route for route in found if route.choice == "gated_mlp"]
     assert (route.kernel, route.refusal.code) == ("apart", "named")
     assert "xla" in route.refusal.detail
 
 
-@pytest.mark.parametrize("generation_name", generations("sm90", "sm100"))
-def test_grouped_gated_experts_selector_defaults_apart_and_honors_named_and_handoff_gates(generation_name):
-    """Grouped expert MLPs default apart (row 12847), run fused when named on supported 3D expert kernels, and
-    hand off apart when any fused piece fails, a launch the template refuses under the template's row."""
+@pytest.mark.parametrize("generation_name", generations("sm90", "sm103"))
+def test_a_grouped_gated_expert_mlp_is_priced_fused_and_honors_named_and_handoff_gates(generation_name):
+    """A grouped expert MLP (row 12847) is weighed by its price as its launches run it, its routed rows
+    gathered and every expert's matrices read: a 256-expert bank of 2048 to 512 experts over a step's top-8
+    routed tokens runs fused by default, its preference priced, never refused unweighed (row 16713). Named
+    apart it runs apart; a fused piece the template refuses hands it off apart, under the template's row."""
     from dew.nn import gated_mlp
 
+    swiglu = ("swiglu", None)
+    tokens = jax.ShapeDtypeStruct((24576, 2048), jnp.bfloat16)
+    routed = jax.ShapeDtypeStruct((8 * 24576,), jnp.int32)
+    experts = (jax.ShapeDtypeStruct((256, 2048, 512), jnp.bfloat16),
+               jax.ShapeDtypeStruct((256, 512, 2048), jnp.bfloat16))
+    counts = jax.ShapeDtypeStruct((256,), jnp.int32)
     rows = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16)
     gate = jax.ShapeDtypeStruct((4, 128, 256), jnp.bfloat16)
     down = jax.ShapeDtypeStruct((4, 256, 128), jnp.bfloat16)
-    hook = activations.gated_hook("swiglu")
     with generation.assumed(generation_name):
         with generation.routes() as default_routes:
-            assert not gated_mlp.fuses_grouped(rows, (gate, down), None, hook)
-        assert [route.kernel for route in default_routes if route.choice == "gated_mlp"] == ["apart"]
+            assert gated_mlp.fuses_grouped(tokens, experts, None, swiglu, group_sizes=counts, gather=routed)
+        assert [(route.kernel, route.preferred) for route in default_routes
+                if route.choice == "gated_mlp"] == [("fused", "fused")]
+        with generation.chosen(gated_mlp="apart"):
+            assert not gated_mlp.fuses_grouped(tokens, experts, None, swiglu, group_sizes=counts,
+                                               gather=routed)
         with generation.chosen(gated_mlp="fused"):
             with generation.routes() as named_routes:
-                assert gated_mlp.fuses_grouped(rows, (gate, down), None, hook)
+                assert gated_mlp.fuses_grouped(rows, (gate, down), None, swiglu)
             assert [route.kernel for route in named_routes if route.choice == "gated_mlp"] == ["fused"]
-            assert not gated_mlp.fuses_grouped(rows, (gate, down), None, hook, paired=False)
-            assert not gated_mlp.fuses_grouped(rows, (gate, down), None, hook, down_prologue=False)
+            assert not gated_mlp.fuses_grouped(rows, (gate, down), None, swiglu, paired=False)
+            assert not gated_mlp.fuses_grouped(rows, (gate, down), None, swiglu, down_prologue=False)
             assert not gated_mlp.fuses_grouped(rows, (gate, down), None, None)
-            assert not gated_mlp.fuses_grouped(rows, None, None, hook)
-            assert not gated_mlp.fuses_grouped(
-                rows, (gate, down), None, activations.gated_hook("geglu_exact"))
-            assert not gated_mlp.fuses_grouped(rows, (gate, down), None, hook, whole=False)
+            assert not gated_mlp.fuses_grouped(rows, None, None, swiglu)
+            assert not gated_mlp.fuses_grouped(rows, (gate, down), None, ("geglu_exact", None))
+            assert not gated_mlp.fuses_grouped(rows, (gate, down), None, swiglu, whole=False)
             # The template's own refusal of a launch, under the GEMM row that tracks lifting it.
             split = gated_mlp.FUSED.refused(
-                gated_mlp.grouped_case(rows, (gate, down), None, hook, whole=False))
+                gated_mlp.grouped_case(rows, (gate, down), None, swiglu, whole=False))
             assert split.code != "launched" and split.row != generation.INHERENT
             with jax.enable_x64():
                 wide_rows = jax.ShapeDtypeStruct((256, 128), jnp.float64)
-                assert not gated_mlp.fuses_grouped(wide_rows, (gate, down), None, hook)
+                assert not gated_mlp.fuses_grouped(wide_rows, (gate, down), None, swiglu)
         # Named CUTLASS refuses paired epilogue / down prologue hooks and must hand off to `apart`.
         with generation.chosen(grouped_matmul="cutlass", gated_mlp="fused"):
-            assert not gated_mlp.fuses_grouped(rows, (gate, down), None, hook)
+            assert not gated_mlp.fuses_grouped(rows, (gate, down), None, swiglu)
         with generation.chosen(grouped_matmul="mosaic", gated_mlp="fused"):
-            assert gated_mlp.fuses_grouped(rows, (gate, down), None, hook)
+            assert gated_mlp.fuses_grouped(rows, (gate, down), None, swiglu)
             # Explicit group_sizes, gather/scatter tables, and stacked 4D layer banks pass through cleanly.
             sizes = jax.ShapeDtypeStruct((4,), jnp.int32)
             table = jax.ShapeDtypeStruct((256,), jnp.int32)
             gate_4d = jax.ShapeDtypeStruct((2, 4, 128, 256), jnp.bfloat16)
             down_4d = jax.ShapeDtypeStruct((2, 4, 256, 128), jnp.bfloat16)
-            assert gated_mlp.fuses_grouped(rows, (gate_4d, down_4d), None, hook,
+            assert gated_mlp.fuses_grouped(rows, (gate_4d, down_4d), None, swiglu,
                                            group_sizes=sizes, gather=table, scatter=table, layer=0)
             # Forced grouped Mosaic never escapes `KernelRefused` before GATED_MLP's handoff.
-            assert not gated_mlp.fuses_grouped(rows, (gate, down), None, hook, whole=False)
+            assert not gated_mlp.fuses_grouped(rows, (gate, down), None, swiglu, whole=False)
             with jax.enable_x64():
                 wide_rows = jax.ShapeDtypeStruct((256, 128), jnp.float64)
-                assert not gated_mlp.fuses_grouped(wide_rows, (gate, down), None, hook)
+                assert not gated_mlp.fuses_grouped(wide_rows, (gate, down), None, swiglu)
 
 

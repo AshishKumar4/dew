@@ -1100,7 +1100,8 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
     float64 and bitwise the unfused hook's; a dense layer's standalone `norm_swiglu` launch multiplies by
     the unrounded fp32 activation, a bf16 ulp apart where they differ. It runs so where the gated MLP's
     selector chooses its fused kernel for the grouped call (`gated_mlp.fuses_grouped`, row 12847): where
-    the block names it (`generation.chosen(gated_mlp='fused')`) and its requirements hold. Where the
+    its price on the target takes it (`gated_mlp.priced`) or the block names it
+    (`generation.chosen(gated_mlp='fused')`), and its requirements hold. Where the
     selector takes it apart, or a requirement hands it off (the pair runs apart, `paired_projections`; the
     down projection takes no prologue, a packed bank's NVFP4 product or a run's recipe that takes the
     experts, `expert_projection`;
@@ -1130,11 +1131,11 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
             jax.ShapeDtypeStruct(tokens.shape, compute),
             None if packed else (jax.ShapeDtypeStruct(gate_stack.shape, compute),
                                  jax.ShapeDtypeStruct(down_stack.shape, compute)),
-            precision, hook, paired=paired is not None and down_layer is paired[-1],
+            precision, None if isinstance(activation, Situ) else (activation, limit),
+            paired=paired is not None and down_layer is paired[-1],
             down_prologue=not isinstance(down_stack, formats.NvFp4) and not _recipe_takes_experts(down_stack),
             whole=launched_whole(paired, down_stack, group_sizes, scatter), group_sizes=group_sizes,
-            gather=x.rows if isinstance(x, Gathered) else None, scatter=scatter, layer=down_layer,
-            unclamped_swiglu=activation == 'swiglu' and limit is None)
+            gather=x.rows if isinstance(x, Gathered) else None, scatter=scatter, layer=down_layer)
     # The selector fuses a pair alone, of a gated product with a hook (its `paired` and `hook` requirements).
     if paired is None or hook is None or not fused:
         gate_scale, up_scale, down_scale = scales or (None, None, None)
