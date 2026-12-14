@@ -195,11 +195,14 @@ def one_step(spec):
 
 @pytest.mark.parametrize(("axes", "experts", "split"), [
     ({"fsdp": 8}, 8, ("fsdp", None, None)), ({"fsdp": 8}, 4, (None, "fsdp", None)),
-    ({"expert": 2, "fsdp": 4}, 8, ("expert", "fsdp", None))], ids=["fsdp", "fsdp-undivided", "expert-fsdp"])
+    ({"expert": 2, "fsdp": 4}, 8, (("expert", "fsdp"), None, None)),
+    ({"expert": 2, "fsdp": 4}, 4, ("expert", "fsdp", None))],
+    ids=["fsdp", "fsdp-undivided", "expert-fsdp", "expert-fsdp-undivided"])
 def test_an_expert_bank_splits_its_experts_over_fsdp_where_no_expert_axis_does(axes, experts, split):
-    """A mixture's expert bank (`[experts, embed, mlp]`) is split over its experts: by the expert axis where
-    one splits it, else by fsdp, each device holding its experts whole (Muon then iterates each where it
-    lies), and over its width where fsdp does not divide the experts (`DEFAULT_RULES`)."""
+    """A mixture's expert bank (`[experts, embed, mlp]`) is split over its experts: by the expert axis and
+    fsdp together where they divide them, else by either, each device holding its experts whole (Muon then
+    iterates each where it lies, and a gather over fsdp gathers the leading dimension), and over its width
+    where fsdp does not divide the experts (`DEFAULT_RULES`)."""
     from dew.mesh import logical_spec
 
     mesh = jax.sharding.AbstractMesh(tuple(axes.values()), tuple(axes))
