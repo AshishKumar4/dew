@@ -1055,6 +1055,36 @@ def test_an_h100s_fused_backward_is_one_launch_weighing_each_score_by_one_fused_
         assert all(second == first + 1 for first, second in pairs), held
 
 
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("width", [64, 128])
+def test_an_h100s_accurate_backward_derives_launches_its_assembler_takes_unspilled(width):
+    """An H100's accurate pullback (bf16, causal) runs two launches, its dQ one carrying the keyed sums beside
+    dQ's: it derives the first config each launch's register model holds, which ptxas assembles unspilled,
+    so its certification takes it first, where the ranking's widest (128 x 64 at width 128) spilled 11456 B
+    and the certification stepped through four refused configs to the fifth."""
+    queries = 512
+    spans = template.spans(queries, queries, 1, causal=True)
+    q, k = _sd(1, queries, 4, width), _sd(1, queries, 2, width)
+    shapes = _abstract_residuals(q.shape)
+    with generation.assumed("sm90"), report.refusals():
+        op, ba = _bound_backward(q, k, spans, shapes, accurate=True)
+        config = op.derived(ba, generation.gpu_target())
+    assert config is not None and not config.fused
+
+    def call():
+        def backward(q_, k_, v_, do, saved):
+            with _pinned(backward=config):
+                grads = attention_mosaic.backward(q_, k_, v_, spans, None, do, residuals=saved, accurate=True)
+            return grads.query, grads.key, grads.value
+        return backward, (q, k, k, q, shapes)
+
+    with generation.assumed("sm90"):
+        records = compile_mosaic_kernels([KernelCase(f"accurate-backward-{width}", call)], "sm90")
+    kernels = {entry.get("kernel"): entry.get("spilled") for run in runs(records)
+               for entry in run.get("binaries", ()) if str(entry.get("kernel")).startswith("attention_d")}
+    assert not mosaic_failures(records) and kernels and not any(kernels.values()), (config, kernels, records)
+
+
 @lowers("sm90")
 def test_row_indexed_training_and_g4_padded_backward_lower(without_deterministic_ops):
     """Rows 5279, 14034: row-indexed split training lowers on sm90; padded full/causal fused backward lowers

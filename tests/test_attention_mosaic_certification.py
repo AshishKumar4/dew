@@ -378,7 +378,9 @@ def test_a_refusal_read_back_from_a_warm_store_and_ladder_caps(tmp_path):
     assert cold["stored"] and not any(cold["stored"]) and all(warm["stored"])
     assert cold["misses"] and warm["misses"] == cold["misses"]
 
-    op, ba, derived = _gated_backward("sm90", 64, accurate=True, hooks="alibi")
+    # The fast form's two launches (a hook of parameters fuses none), whose 64-row dQ holds within its entry
+    # share where its 128-row one moves registers.
+    op, ba, derived = _gated_backward("sm90", 64, accurate=False, hooks="alibi")
     assert isinstance(derived, attention_mosaic.BackwardTiles)
     with generation.assumed("sm90"):
         config = dataclasses.replace(derived, block_q=128)

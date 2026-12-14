@@ -5,7 +5,7 @@ import collections
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Hashable, Mapping, Sequence, Set
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence, Set
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, overload
 
 import jax
@@ -1653,6 +1653,12 @@ def producer_raised(family: mosaic.Family, target: targets.GpuTarget) -> bool:
         return family.registers(family.consumers) > resources.entry_registers(held)
 
 
+def _over_cap(launches: Iterable[tuple[BackwardTiles, int, resources.RegisterModel]]) -> bool:
+    """Whether a launch of `launches` (`MosaicBackward._launch_models`) holds more registers than its model's
+    cap (`RegisterModel.cap`): a candidate `price_config` leaves unpriced."""
+    return any(registers > model.cap(1) for _, registers, model in launches)
+
+
 class _LaunchScope(NamedTuple):
     """One backward launch's role (`dq` vs `dkv`), layout, effective tiles, and shared-memory scope."""
 
@@ -2045,7 +2051,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 return None
             budgeted = bundle_of(config, ba.arguments["query"].dtype, target=target).budgets_registers
             launches = self._launch_models(ba, config, target) if budgeted else ()
-            unpriced = any(registers > model.cap(1) for _, registers, model in launches)
+            unpriced = _over_cap(launches)
             residency = ({dq: max(1, launches[0 if dq else -1][2].most) for dq in (True, False)}
                          if launches else dict.fromkeys((True, False), self.resident(ba, config, target)))
             rates = [cost.rates(target, device=device) for device in (False, True)]
@@ -2150,13 +2156,19 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         if dq is None:
             return None
         want_residing = not dq.products_overlap and (dq.budgets_registers or dq.programs(1) >= 2)
+        # The accurate form's dQ launch carries its keyed sums beside dQ's, the ranking's widest tiles past
+        # its cap by kilobytes of spill each compile refuses (an H100's width 128 at 128 x 64: 11456 B, then
+        # 3376 B a column share), so it walks to the first config its launches' models hold (`_over_cap`),
+        # its first legal one where none does; the fast form ranks alone (`ranks_alone`).
+        want_held = self.accurate and dq.budgets_registers
         first_fit: BackwardTiles | None = None
 
         def wanted(config: BackwardTiles) -> bool:
             nonlocal first_fit
             if not fits(config):
                 return False
-            if not want_residing or self.resident(ba, config, target) >= 2:
+            if ((not want_residing or self.resident(ba, config, target) >= 2)
+                    and not (want_held and _over_cap(self._launch_models(ba, config, target)))):
                 return True
             if first_fit is None:
                 first_fit = config
@@ -2339,7 +2351,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
 
     def ranks_alone(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
         # Backward takes its ranking's first legal config and lets the assembler refuse spills or serialized
-        # warpgroup MMAs (`assembled.Binary.refused`).
+        # warpgroup MMAs (`assembled.Binary.refused`); the accurate form's two launches walk to the first
+        # their models hold (`_two_launches`).
         del ba, target
         return True
 
