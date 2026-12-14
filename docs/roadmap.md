@@ -14,7 +14,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - The kernel challenge's lessons in the templates. [5271]
 - Carried JAX fixes upstream. [5486, 10742, 16682]
 - Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16500, 16506, 16511, 16564, 16566]
-- P0 findings. [16706]
+- P0 findings. [16706, 16797, 16801, 16802]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518]
 - Performance measurements. [569, 1378]
@@ -24,6 +24,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
 - The recurrence suite's wall: every case within CI's group target. [15232, 15261]
 - The full November-December audit's findings, each fixed at its cause. [16597, 16612]
+- P1 findings. [16798, 16818, 16821]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
 - Native TPU GEMM dispatch. [14327, 1560]
 - Exact on every path, every edge and every derivative order. [6267, 2656]
@@ -32,6 +33,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093]
 - kernel-templates.md's attention as built. [14191]
 - Hand the frameworks what they do well: JAX, Flax, XLA, Optax, Orbax, Grain, cuDNN and cuBLAS. [15448, 15464]
+- P2 findings. [16795, 16796, 16806, 16807]
 - MoE transport, role-aware low precision and observability. [4515]
 - Carried upstream fixes, deleted with their releases. [15044, 15062, 15083]
 
@@ -40,6 +42,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Every recurrence transition and state family. [1300, 1450, 1451, 1452, 1456, 1457, 1459, 1460, 1646]
 - The suite's wall. [5478, 15245, 15248, 15253, 15254]
 - Stacks, scans and looped models. [15351]
+- Generalized residual-write loop refinement and continuous endpoint fields across backbones and objectives. [16804, 16805, 16810, 16812]
 - Formats read and written. [871, 2548, 2534, 2535, 13744]
 - The remaining releases' media towers. [851, 879]
 - Looped residuals: InfiLoop on Dory. [1314]
@@ -49,13 +52,16 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
 - Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16062, 16011, 16107, 16109, 16222, 16230, 16551]
+- P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
+- P1 findings. [16822]
 - Distributed and memory training modes. [6638, 6646, 6698, 8792, 156, 873, 1306, 617]
 - The first compile fits. [4090]
 - Diffusion solvers on par with their sources under check 1. [13657]
 
 ## Data
 
+- P0 findings. [16800]
 - P1 findings. [16021]
 - Training and serving efficiency. [5292]
 - The shared-prefix fork as the GPU default, priced where it enters a recurrence. [5476, 5353]
@@ -69,6 +75,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Algebra
 
+- P0 findings. [16803]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - algebra.md and the engine agree. [15694]
@@ -86,7 +93,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## CI and tooling
 
 - The JAX fork, releases and installs. [15335, 15342, 15343, 15345, 15346, 3569, 4092, 16578, 16580]
-- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 16549]
+- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 16549, 16811]
 - XLA:CPU edges. [14456, 14606]
 - dew-ops: the land queue, the GPU fleet and its tier. [15773, 15400, 15403, 15404, 15406]
 - P0 findings. [16588]
