@@ -72,20 +72,31 @@ def launchable(arrays: tuple, axes_of: tuple) -> tuple[tuple, tuple, tuple]:
     """The side operands and axes a launch takes, each dimension of one squeezed out, and each one's
     positions of them, which the launch gives the hook back (`Hooks`); a `runs` side its runs flattened
     (`[rows, runs * columns]`, a view), one of the launch's sides a run along the run's own column axis
-    (`axes.run_axis`), each reading the one array, as XLA's program reads each run (`rows`)."""
+    (`axes.run_axis`), each reading the one array, as XLA's program reads each run (`rows`); an abstract
+    operand's (`jax.ShapeDtypeStruct`, a pricing's stand-in) its shape so laid."""
     expanded = []
     for array, axes in zip(arrays, axes_of, strict=True):
         if RUNS not in axes:
             expanded.append((array, axes))
             continue
         rows, runs, columns = array.shape
-        flat = array.reshape(rows, runs * columns)
+        flat = (jax.ShapeDtypeStruct((rows, runs * columns), array.dtype)
+                if isinstance(array, jax.ShapeDtypeStruct) else array.reshape(rows, runs * columns))
         expanded.extend((flat, ('rows', side_axes_of.run_axis(run, runs))) for run in range(runs))
     positions = tuple(tuple(i for i, axis in enumerate(axes) if axis is None) for _, axes in expanded)
-    squeezed = tuple(jnp.squeeze(array, where) if where else array
-                     for (array, _), where in zip(expanded, positions, strict=True))
+    squeezed = tuple(_squeezed(array, where) for (array, _), where in zip(expanded, positions, strict=True))
     named = tuple(tuple(axis for axis in axes if axis is not None) for _, axes in expanded)
     return squeezed, named, positions if any(positions) else ()
+
+
+def _squeezed(array, where: tuple[int, ...]):
+    """`array` without its dimensions of one at `where`; an abstract one's shape alone."""
+    if not where:
+        return array
+    if isinstance(array, jax.ShapeDtypeStruct):
+        kept = tuple(extent for at, extent in enumerate(array.shape) if at not in where)
+        return jax.ShapeDtypeStruct(kept, array.dtype)
+    return jnp.squeeze(array, where)
 
 
 def runs_refusal(axes_of: tuple, pieces: tuple[int, ...], family) -> str | None:
