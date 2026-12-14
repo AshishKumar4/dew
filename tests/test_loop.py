@@ -1145,13 +1145,13 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_com
     from dew.nn.programs import equations
 
     reads = ResidualReads(4, TimeReads(3, anchor_shift=True, shortcut=True), previous_weight=0.5,
-                          adapter_rank=2, sublayers=True)
+                          adapter_rank=2)
 
-    def model(blocks: int, dtype="float32"):
+    def model(blocks: int, dtype="float32", rule=reads):
         layers = 4 * (blocks + 1)
         return tiny(num_layers=layers, dtype=dtype, kinds=DELTA_NETS,
                     layer_types=(("linear_attention",) * 3 + ("full_attention",)) * (blocks + 1),
-                    loop=Loop(3, layers=(4, layers), step_norm=False, rule=reads))
+                    loop=Loop(3, layers=(4, layers), step_norm=False, rule=rule))
 
     def size(blocks: int, scan: str | None = None) -> int:
         decoder = model(blocks)
@@ -1167,7 +1167,10 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_com
     two, four = size(2), size(4)
     apart = size(4, "plain") - size(2, "plain")
     assert four - two < apart / 10, (two, four, apart)
-    looped = model(3)
+    # The parity with each feed-forward reading apart too (`ResidualReads.sublayers`), whose reads add their
+    # padded sources beside the layers'.
+    apart_reads = dataclasses.replace(reads, sublayers=True)
+    looped = model(3, rule=apart_reads)
     given = with_logit_cotangent(drawn(looped, 8, 2), VOCAB, 0x200)
 
     def draw(seed):
@@ -1176,7 +1179,7 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_com
 
     assert_as_exact(_logits_and_gradients(looped), dew_path(_logits_and_gradients(looped, train=False)), draw,
                     "a residual-read pass's sub-blocks scanned and traced apart", seeds=UNROLLED_SEEDS,
-                    truth_fn=_logits_and_gradients(model(3, jnp.float64)))
+                    truth_fn=_logits_and_gradients(model(3, jnp.float64, apart_reads)))
 
 
 @pytest.mark.parametrize("form", ["plain", "adapted", "watched"])
