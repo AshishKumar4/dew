@@ -224,7 +224,7 @@ def outcome(current: TrainState, advanced: TrainState, loss: jax.Array, aux: Aux
 
 
 class Read:
-    """`read` (`Transaction.read`: the narrow copies merged, the parameters projected) as a host step reads
+    """`read` (`Transaction.read`: the compute copies beside the parameters, projected) as a host step reads
     its variables, tracing and compiling nothing at a step: its first call, over the variables' shapes (a
     run's startup pass, `options.collecting`), traces it once and keeps which of its results are its inputs as
     given (a leaf no projection changes), the program computing the others alone from that one trace
@@ -604,7 +604,7 @@ def _state_path(path: tuple[str, ...]) -> tuple[str, ...]:
 @struct.dataclass
 class Applied:
     """What the runs that updated in their backward (`dew.nn.in_backward`) leave for a step's commit:
-    their new parameters (the masters where the step keeps narrow copies) and the new copies of them in
+    their new parameters and the new copies of them in
     the optimizer's state (`_param_copies`), each a tree of the runs alone under their paths, and their
     gradients' sum of squares and non-finite count, which the step's norm and finiteness read."""
 
@@ -706,8 +706,7 @@ def _pooled_leaf(fill, old_weight, new_weight, old, new):
 class _Planned:
     """A step's plan for the runs that update or accumulate in their backward (`Transaction.planned`) and
     the collections it adds to what the forward reads: the optimizer's copies of the parameters, the
-    masters (or accumulated gradient) where written separately from the forward's weights, and each run's
-    norms (`dew.nn.in_backward`)."""
+    window's accumulated gradient where the runs pool into it, and each run's norms (`dew.nn.in_backward`)."""
 
     plan: in_backward.InBackward
     read: dict[str, Variables]
@@ -1015,8 +1014,8 @@ def batch_statistics_shapes[LossT, EffectsT](
     def traced(variables, compute, ema, micro_batch, step_count, microstep, key, updates):
         current = dataclasses.replace(state, step=step_count, microstep=microstep, key=key,
                                       updates=updates)
-        read = with_projected(forward_variables(variables, compute),
-                              functools.partial(objective.projected, updated=False))
+        projected = with_projected(variables, functools.partial(objective.projected, updated=False))
+        read = forward_variables(projected, compute)
 
         def part_at(index: jax.Array) -> tuple[Batch, Step]:
             step = attempt_step(current, variables, ema, micro_batch, split=split, slots=window,
@@ -1375,13 +1374,12 @@ class Transaction:
                               part)
 
     def read(self, variables, compute):
-        """The variables a step's forward reads: the narrow copies in place of
-        their parameters (`forward_variables`), projected as the step's update
-        reads them (`Objective.projected`), whether or not the objective's
-        forward trains the model, so the loss and its gradient are taken where
-        the update applies. The projection is not differentiated."""
-        return with_projected(forward_variables(variables, compute),
-                              functools.partial(self.objective.projected, updated=False))
+        """The variables a step's forward reads: the parameters beside their compute copies
+        (`forward_variables`), projected as the step's update reads them (`Objective.projected`),
+        whether or not the objective's forward trains the model, so the loss and its gradient are taken
+        where the update applies. The projection is not differentiated."""
+        projected = with_projected(variables, functools.partial(self.objective.projected, updated=False))
+        return forward_variables(projected, compute)
 
     @staticmethod
     def unscaled(gradient, factor):
@@ -1908,9 +1906,6 @@ class Transaction:
                                                                                    strict=True)}
 
         read = {**dict(zip(names, copies, strict=True)), in_backward.NORMS: self._run_norms(params, runs)}
-        if state.compute is not None:
-            # The masters the step's update applies to, as its constraint projects them (`Transaction.read`).
-            read[in_backward.MASTERS] = self.objective.projected(params, updated=False)
         return _Planned(in_backward.InBackward(update=update, moments=names), read, runs=tuple(runs))
 
     def realize_planned(self, planned: _Planned) -> Callable[[Variables, Batch, Step], Realization]:
@@ -1924,18 +1919,17 @@ class Transaction:
         return realize
 
     @staticmethod
-    def split_planned(planned: _Planned, cotangents, masters: bool) -> tuple[Variables, Applied | None]:
+    def split_planned(planned: _Planned, cotangents) -> tuple[Variables, Applied | None]:
         """The step's gradient and what the runs that updated in their backward left (`Applied`), from the
         cotangents of `realize_planned`: those runs' gradient zeros, their new state read off the
-        cotangents of the parameters (or their `masters`) and moments."""
+        cotangents of the parameters and moments."""
         gradient = cotangents["params"]
         handled = [_state_path(path) for path in planned.plan.handled]
         if not handled:
             return gradient, None
-        source = cotangents[in_backward.MASTERS] if masters else gradient
         norms = cotangents[in_backward.NORMS]
         applied = Applied(
-            params=functools.reduce(merge, [_nested(path, _at(source, path)) for path in handled], {}),
+            params=functools.reduce(merge, [_nested(path, _at(gradient, path)) for path in handled], {}),
             moments=tuple(functools.reduce(merge, [_nested(path, _at(cotangents[name], path))
                                                    for path in handled], {})
                           for name in planned.plan.moments),
@@ -2041,7 +2035,7 @@ class Transaction:
         return set(reached) == set(handled)
 
     def _pulled(self, state: TrainState, realized: Realization, cotangent, planned: _Planned | None,
-                factor, *, whole: bool, masters: bool, lean: bool = False
+                factor, *, whole: bool, lean: bool = False
                 ) -> tuple[Variables, Variables | None, Applied | None, tuple[tuple[str, ...], ...]]:
         """The microbatch's gradient, its probes' where it summarizes them from the same backward (`whole`),
         what its runs that updated in their backward left (`split_planned`), and the run paths already
@@ -2077,7 +2071,7 @@ class Transaction:
             finite = (jnp.isfinite(loss) & all_finite((realized.stats, realized.aux.variables))
                       if self.skip else None)
             with in_backward.gated(active, finite):
-                gradient, applied = self.split_planned(planned, realized.pullback(cotangent), masters)
+                gradient, applied = self.split_planned(planned, realized.pullback(cotangent))
             return gradient, None, applied, ()
         if realized.probed is None or not whole:
             return realized.pullback(cotangent), None, None, ()
@@ -2177,14 +2171,13 @@ class Transaction:
             probing = realized.probed
             whole = probing is not None and self.size == 1
             gradient, probed, applied, pooled_paths = self._pulled(
-                state, realized, cotangent, planned, factor, whole=whole, masters=state.compute is not None,
+                state, realized, cotangent, planned, factor, whole=whole,
                 lean=(lean := self._lean(state, planned, probing, host=host)))
             if state.compute is None or self.size > 1:
                 gradient = _unscaled_beside(gradient, factor, pooled_paths) if pooled_paths else unscale(
                     gradient, factor)
-            # Otherwise no loss scale divides it (`dew.training._candidates.prepared_for`), and a copied
-            # parameter's gradient stays bf16 until the update widens it as it reads it. A window of several
-            # microbatches widens it as it pools it, so the window sums in fp32.
+            # Otherwise no loss scale divides it (`dew.training._candidates.prepared_for`): a step holding
+            # compute copies takes none.
             pending = prepare(state, realized.stats, realized.aux, loss, gradient, closing,
                               *((pooled_paths,) if pooled_paths else ())).replace(applied=applied)
             if probing is not None and not whole:

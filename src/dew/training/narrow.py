@@ -1,38 +1,40 @@
-"""The narrow copies of the parameters the forward reads.
+"""The compute copies of the parameters the forward reads narrower than it stores them.
 
 A model that computes in bf16 over fp32 parameters casts each weight to
-bf16 in the forward, every step: on CUDA a kernel of its own per weight
-that reads four bytes and writes two, and in the backward a second that
-widens the weight's bf16 gradient to fp32 before the optimizer reads it.
-Instead the update writes each such weight's bf16 copy (`TrainState.compute`)
-from the new fp32 value, the forward reads the copy, and the gradient
-reaches the update in bf16, which widens it as it reads it. The copy is the
-cast the forward made, so the forward and the gradient are bitwise the
-same; the update's fused arithmetic rounds otherwise (an fp32 multiply-add
-contracted or not), every accumulation still fp32.
+bf16 where it reads it, every step: on CUDA a kernel of its own per read
+that reads four bytes and writes two. Instead the update writes each such
+weight's bf16 copy once, as it commits (`TrainState.compute`), and the
+forward is handed the copies beside the parameters (`COPIES`, a tree of the
+parameters' paths): each read the model makes through its narrowing cast
+(`dew.nn.copies.compute_read`, under `NARROW_READ`) takes the copy's value
+and the cast's derivative. So the step differentiates the fp32 masters
+alone, as it does without copies, and its arithmetic is the cast's bit for
+bit: each read's cotangent crosses devices in the compute dtype (the gathered
+copy's reduce-scatter) and is widened where it is read, and every sum of
+them, over a weight's several reads (a tied table's lookup and head), a
+loop's passes, a window's microbatches and the commit, is fp32.
 
-Which weights: the parameters whose one use in the loss is that cast
-(`program_reads`' `casts`: `dew.nn.programs.narrow_reads`, read `alone`). A
-weight used twice, as a tied embedding's table is, sums its cotangents where
-it is used; read through a bf16 copy those sums would be bf16 where they are
-fp32 now, so such a weight keeps its fp32 read. A call the loss passes the
-weight into unchanged (`pjit`, a rematerialized region, a scan over stacked
-layers) is followed, and so is the stack a scanned run builds of its layers'
-weights, whose cast is the stack of their casts; any other use, a custom
-VJP's primal included, keeps it.
+Which weights: the trainable parameters some of whose reads in the loss are
+that cast, all to one dtype (`program_reads`' `casts`,
+`dew.nn.programs.narrow_reads`), followed through calls, loops, branches,
+per-shard maps and custom derivatives' primals (an expert bank's dispatch);
+their other reads read the master as they do without copies (a tied table's
+lookup gathers its fp32 rows, their cotangents summed in fp32). A parameter its
+forward reads as stored alone (a norm's scale, a bias, a router's gate, a
+Mamba layer's `A_log`, `dt_bias` and convolution) has none. The plan decides
+what is held, never what is computed: a read with no copy beside it casts as
+before.
 
-A step that pools several microbatches into one update, by accumulation or
-a batch read in parts, reads one set of copies through its window and
-rewrites them as it commits. Each microbatch's gradient is widened as it is
-pooled, so the window sums in fp32 as it does without copies.
+A looped block's matrices a window hands whole to each device
+(`HandedCopies`) are handed as their copies, stacked, at their paths in
+`COPIES`, and differentiated at a port of the master's dtype beside them
+(`GATHERED_COPY`), whose cotangent is each device's fp32 partial sum the
+commit reduces once.
 
 Where: on every GPU, where XLA runs each such cast as a kernel of its own
 apart from the matmul; `chosen(narrow_copies='off')` turns them off for a
 run that measures them costing more than they save (docs/performance.md).
 A TPU fuses the cast into the matmul, so the copy there only adds writes.
-The gradients are the cast's on split meshes as partitioned for the CPU
-(tests/test_narrow.py); a multi-GPU run over NCCL has not been measured, so
-its first should compare a few steps against copies off.
 """
 
 from typing import NamedTuple, Self
@@ -45,15 +47,15 @@ from jax.extend import core
 from dew.batch import FROZEN, Variables, merge, select, under_roots
 from dew.nn.kernels.options import OuterProgram, owned_program
 from dew.nn.programs import mixed_reads, narrow_reads, readers
-from dew.nn.protocols import COPIES_SCOPE, GATHERED_COPY
+from dew.nn.protocols import COPIES, COPIES_SCOPE, GATHERED_COPY, NARROW_READ
 
 
 class Reads(NamedTuple):
     """How a program reads the leaves of a tree it takes first (`program_reads`), each by its path: those
-    whose one use is a cast to a narrower float dtype, with that dtype (`casts`), every one it reads at
-    all (`read`), and, where asked, those a value of its other inputs meets outside a product (`mixed`,
-    `programs.mixed_reads`: a Mamba layer's `A_log` decaying each step of its rows), in its live equations
-    alone."""
+    some of whose reads are a model's narrowing reads (`read_through`), all to one narrower float dtype,
+    with that dtype (`casts`), every one it reads at all (`read`), and, where asked, those a value of its
+    other inputs meets outside a product (`mixed`, `programs.mixed_reads`: a Mamba layer's `A_log` decaying
+    each step of its rows), in its live equations alone."""
 
     casts: dict[tuple[str, ...], jnp.dtype]
     read: frozenset[tuple[str, ...]]
@@ -72,12 +74,19 @@ def program_reads(closed: core.Jaxpr, tree: Variables, within: tuple[str, ...] =
             if under_roots(path, (within,))
             and all(isinstance(key, jax.tree_util.DictKey) for key in path)]
     matrices = [var for _, _, var in held]
-    dtypes = narrow_reads(live, matrices, alone=True)
+    dtypes = narrow_reads(live, matrices, taken=read_through)
     casts = {path: dtype for (path, _, _), dtype in zip(held, dtypes, strict=True) if dtype is not None}
     used = readers(live)
     met = mixed_reads(live, matrices, live.invars[len(leaves):]) if mixed else [False] * len(held)
     return Reads(casts, frozenset(path for path, _, var in held if var in used),
                  frozenset(path for (path, _, _), mixes in zip(held, met, strict=True) if mixes))
+
+
+def read_through(cast: core.JaxprEqn) -> bool:
+    """Whether `cast`, a narrowing conversion of a parameter, is a model's narrowing read of it, the one
+    place that read takes a compute copy where the forward is handed one (`dew.nn.copies.read_narrow`,
+    under `NARROW_READ`): a cast anywhere else takes none, so no copy is held that no read takes."""
+    return NARROW_READ in str(cast.source_info.name_stack)
 
 
 def narrowed(variables: Variables, paths: dict[tuple[str, ...], jnp.dtype]) -> Variables:
@@ -99,18 +108,34 @@ class HandedCopies(NamedTuple):
     axes: tuple[str, ...]
     mesh: jax.sharding.Mesh
 
-    def apart(self, mixed: frozenset[tuple[str, ...]]) -> Self | None:
-        """The copies but those of `mixed`, matrices the loss reads beside its rows outside a product
-        (`Reads.mixed`: a Mamba layer's `A_log`), which a handed copy, typed reduced, cannot meet: the
-        gathered region reads them whole, as it reads every matrix where none is handed. None where none
-        is left."""
-        paths = tuple(path for path in self.paths if path not in mixed)
+    def apart(self, whole: frozenset[tuple[str, ...]]) -> Self | None:
+        """The copies but those of `whole`, matrices no handed copy can serve: those the loss reads beside
+        its rows outside a product (`Reads.mixed`: a Mamba layer's `A_log`), which a handed copy, typed
+        reduced, cannot meet, and those the step's projection computes anew (`projected_anew`), of whose
+        stored value a stack would be: the gathered region reads them whole, as it reads every matrix
+        where none is handed. None where none is left."""
+        paths = tuple(path for path in self.paths if path not in whole)
         return self._replace(paths=paths) if paths else None
 
 
 def dict_keys(path) -> tuple[str, ...]:
     """A tree path's dictionary keys, a box's attribute among them dropped: a leaf's path under `params`."""
     return tuple(str(key.key) for key in path if isinstance(key, jax.tree_util.DictKey))
+
+
+def projected_anew(objective, params: Variables) -> frozenset[tuple[str, ...]]:
+    """The trained parameters a step's projection computes anew before its forward reads them
+    (`Objective.projected`, `updated=False`: an AltUp layer's clamped prediction coefficients, an
+    objective's own constraint), by path under `params`, read off its trace: a copy of the stored value,
+    or a window's stack of it, would hand the forward the unprojected one, so they are planned none, and
+    each read casts the projected value."""
+    closed, out = jax.make_jaxpr(lambda params: objective.projected(params, updated=False),
+                                 return_shape=True)(params)
+    given = dict(zip((dict_keys(path) for path, _ in jax.tree_util.tree_leaves_with_path(params)),
+                     closed.jaxpr.invars, strict=True))
+    made = zip((dict_keys(path) for path, _ in jax.tree_util.tree_leaves_with_path(out)),
+               closed.jaxpr.outvars, strict=True)
+    return frozenset(path for path, var in made if var is not given.get(path))
 
 
 def stored_root(variables: Variables, within: Variables) -> tuple[str, ...] | None:
@@ -145,36 +170,56 @@ def handed_in(placement: Variables | None) -> HandedCopies | None:
 
 def forward_copies(variables: Variables, copies: dict[tuple[str, ...], jnp.dtype],
                    handed: HandedCopies | None) -> Variables:
-    """What a state holds beside its parameters for its forward (its `compute`): the narrow copies
-    `copies` plans (`narrowed`) and, where a window hands its looped block's matrices (`handed`), each one's
-    stacked copy as the step reads it (its narrow copy where it holds one), `GATHERED_COPY`'s, at its path
+    """What a state holds beside its parameters for its forward (its `compute`): the copies `copies` plans
+    (`narrowed`) and, where a window hands its looped block's matrices (`handed`), each one's stacked copy
+    as the step reads it (its compute copy where it holds one), `GATHERED_COPY`'s, at its path
     (`looping.handed_copy`)."""
     from dew.nn.backbones.looping import handed_copies
 
-    narrow = narrowed(variables, copies) if copies else {}
+    paths = frozenset(() if handed is None else handed.paths)
+    # A handed matrix's forward reads its stack alone (`forward_variables`), made from its copy, which the
+    # state holds no longer: each is held once, as the step reads it.
+    own = {path: dtype for path, dtype in copies.items() if path not in paths}
+    narrow = narrowed(variables, own) if own else {}
     if handed is None:
         return narrow
-    paths = frozenset(handed.paths)
-    params = forward_variables(variables, narrow)["params"]
+    cast = {path: dtype for path, dtype in copies.items() if path in paths}
+    params = merge(variables["params"], narrowed(variables, cast)["params"]) if cast else variables["params"]
     block = handed_copies(params, handed.axes, handed.mesh, lambda path, _: path in paths)
     return {**narrow, GATHERED_COPY: block}
 
 
 def forward_variables(variables: Variables, compute: Variables | None) -> Variables:
-    """The variables the forward reads: the narrow copies in place of their parameters."""
-    return variables if compute is None else merge(variables, compute)
+    """The variables the forward reads: the parameters as they are, beside their compute copies at their
+    paths (`COPIES`), each read through `compute_read`; where a window hands its looped block's matrices,
+    their stacked copies at those paths in place of the parameters' own, and the port each is differentiated
+    at (`GATHERED_COPY`): the handed copy in its master's dtype, whose value no read takes (each takes its
+    copy's) and whose cotangent is each device's partial sum of the block's reads, in fp32. A parameter the
+    step's projection computes anew holds no copy (`projected_anew`), so the projected value is read."""
+    if compute is None:
+        return variables
+    copies, handed = compute.get("params", {}), compute.get(GATHERED_COPY)
+    if not handed:
+        return {**variables, COPIES: copies}
+    masters = _by_path(variables["params"])
+    port = jax.tree_util.tree_map_with_path(lambda path, copy: copy.astype(masters[dict_keys(path)].dtype),
+                                            handed)
+    return {**variables, COPIES: merge(copies, handed), GATHERED_COPY: port}
+
+
+def _by_path(tree: Variables) -> dict[tuple[str, ...], jax.Array]:
+    """`tree`'s leaves by their dictionary keys (`dict_keys`)."""
+    return {dict_keys(path): leaf for path, leaf in jax.tree_util.tree_leaves_with_path(tree)}
 
 
 def narrow_copies(state) -> bool:
-    """Whether a step the trainer composes over `state` reads narrow copies, of the parameters whose one use
-    is a narrowing cast (`Reads.casts`): on every GPU but one whose row measured them off, for a state that
-    trains parameters, a frozen collection beside them read as it is (row 16704: a frozen table or encoder
-    took every parameter's copies away). They are read off the loss its first attempt reads as the trainer
-    traced it for its shapes (`state_reads`; `dew.training.transaction.traced_loss`: its update a window of
-    microbatches, each step read in its split, its committed updates among its inputs, the state's
-    variables its first inputs), in place of a trace of its own, so a parameter the step computes on before
-    its cast (a DEX lambda's anneal) is not copied: a trace of a Qwen3.5-4B step's loss is seconds of its
-    compile (row 4260)."""
+    """Whether a step the trainer composes over `state` holds compute copies, of the parameters each of whose
+    reads is a narrowing one (`Reads.casts`): on every GPU but one whose row measured them off, for a state
+    that trains parameters. They are read off the loss its first attempt reads as the trainer traced it for
+    its shapes (`state_reads`; `dew.training.transaction.traced_loss`: its update a window of microbatches,
+    each step read in its split, its committed updates among its inputs, the state's variables its first
+    inputs), in place of a trace of its own: a trace of a Qwen3.5-4B step's loss is seconds of its compile
+    (row 4260). A frozen collection beside the parameters takes none and keeps none from them (row 16704)."""
     from dew.nn.kernels.generation import Choice, backend, chosen_kernel
 
     return (chosen_kernel(Choice.NARROW_COPIES, 'on' if backend() == 'gpu' else 'off') == 'on'
@@ -209,8 +254,11 @@ def holds_copies(compute: Variables | None, copies: dict[tuple[str, ...], jnp.dt
         return {dict_keys(path): (tuple(leaf.shape), jnp.dtype(leaf.dtype))
                 for path, leaf in jax.tree_util.tree_leaves_with_path(tree or {})}
 
-    return (held_copies(compute) == {path: jnp.dtype(dtype) for path, dtype in copies.items()}
-            and laid((compute or {}).get(GATHERED_COPY)) == laid(handed))
+    # A handed matrix's copy is its stack alone (`forward_copies`).
+    stacked = laid(handed)
+    return (held_copies(compute) == {path: jnp.dtype(dtype) for path, dtype in copies.items()
+                                     if path not in stacked}
+            and laid((compute or {}).get(GATHERED_COPY)) == stacked)
 
 
 def narrowing(copies: dict[tuple[str, ...], jnp.dtype], out_shardings, handed: HandedCopies | None = None

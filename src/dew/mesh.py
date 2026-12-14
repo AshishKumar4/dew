@@ -122,6 +122,10 @@ DEFAULT_RULES: LogicalAxisRules = (
     ("qlora", FSDP_AXIS),
     ("output", FSDP_AXIS),
     ("exp", EXPERT_AXIS),
+    # A bank's experts over fsdp where no expert axis splits them: each device holds its experts whole,
+    # leading as fsdp's other splits lead, so Muon iterates each expert's matrices where they lie, where the
+    # bank's width over fsdp moved them in and out of each update's Newton-Schulz (an all-to-all each way).
+    ("exp", FSDP_AXIS),
     # A projection from the residual width to the heads, q_proj's shape: the
     # rule above gave 'embed' fsdp, so the heads take the tensor axis by
     # itself rather than fall back to replication.

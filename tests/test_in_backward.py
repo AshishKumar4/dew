@@ -15,6 +15,7 @@ from model_support import TINY_DECODER, scanning, stacked_as, under_kernels, unr
 from reference_error import assert_as_exact, dew_path, widened
 from token_support import token_rows
 
+from dew.batch import merge
 from dew.distributed.batches import shard_batch
 from dew.nn.backbones.layer_names import group_layers
 from dew.nn.kernels.generation import compile_only_gpus
@@ -25,7 +26,6 @@ from dew.optim import AdamW, OptimConfig, ParamGroup
 from dew.registry import models
 from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 from dew.training.ahead import compile_ahead
-from dew.training.narrow import forward_variables
 
 VOCAB, SEQ, BATCH = 128, 8, 8
 """The decoder's vocabulary, each row's length and the step's rows."""
@@ -166,7 +166,8 @@ def test_a_scanned_step_holds_no_more_than_a_layer_at_a_time(generation, dtype, 
     executable = run.executable
     assert executable is not None
     (state, *_), _ = executable.args_info
-    gradient = held(layer_leaves(forward_variables(state.variables, state.compute)["params"]))
+    # Each layer's gradient as its backward forms it: in its compute copy's dtype where the step reads one.
+    gradient = held(layer_leaves(merge(state.variables["params"], (state.compute or {}).get("params", {}))))
     rows = (held(layer_leaves(state.variables["params"])) + held(layer_leaves(state.opt_state))) // LAYERS
     assert updating <= clipped - gradient + rows, (updating, clipped, gradient, rows)
 

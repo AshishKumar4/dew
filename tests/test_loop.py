@@ -1496,11 +1496,13 @@ def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
     if axes.get("fsdp", 1) == 1:
         return
     # Three banks, the layer of experts', each a step's whole once and its gradient reduce-scattered along
-    # each axis that splits it once, whole or as a device's own experts' shard.
+    # each axis that splits it once, whole or as a device's own experts' shard: the expert axis splits a
+    # bank's experts where the mesh has one, else fsdp does (`mesh.DEFAULT_RULES`).
     whole, split = {(experts, 32, 64), (experts, 64, 32)}, 1 + ("expert" in axes)
+    shard = experts // axes.get("expert", axes.get("fsdp", 1))
 
     def banks(moved):
-        return [each for each in moved if len(each[1]) == 3 and each[1][0] in (experts, experts // split)]
+        return [each for each in moved if len(each[1]) == 3 and each[1][0] in (experts, shard)]
 
     # What the step moves, as it traced it: a bank's shards and a dense kernel's in bf16, its gradient in
     # fp32, the router's fp32 kernel in fp32. A CPU's compiler moves bf16 in fp32 (its float normalization);

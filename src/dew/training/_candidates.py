@@ -65,6 +65,7 @@ from dew.training.narrow import (
     handed_in,
     holds_copies,
     narrow_copies,
+    projected_anew,
     state_reads,
     stored_root,
 )
@@ -658,8 +659,10 @@ def prepared_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Tr
             # How the loss reads the state's parameters, read once off its trace: its narrow copies, and
             # where a window may hand its looped block's matrices, those it reads beside its rows.
             reads = state_reads(state, traced, mixed=handed is not None)
-            copies = reads.casts if narrowing else {}
-            handed = None if handed is None else handed.apart(reads.mixed)
+            # None of a parameter the step's projection computes anew (`projected_anew`).
+            anew = projected_anew(settings.objective, state.variables["params"])
+            copies = {path: dtype for path, dtype in reads.casts.items() if narrowing and path not in anew}
+            handed = None if handed is None else handed.apart(reads.mixed | anew)
         compute = jax.eval_shape(lambda variables: forward_copies(variables, copies, handed),
                                  state.variables) if copies or handed is not None else None
         prepared = dataclasses.replace(state, compute=compute)

@@ -67,7 +67,7 @@ from dew.data.dataset import rows_of
 from dew.nn.derivatives import contracted, surrogate
 from dew.nn.kernels.generation import linear_map
 from dew.nn.precision import at_least_fp32, float32_einsum
-from dew.nn.protocols import OutputTable, RematChoosing, head_table
+from dew.nn.protocols import COPIES, GATHERED_COPY, OutputTable, RematChoosing, head_table
 from dew.objectives.base import Aux, Objective, Step, _has_aux
 
 NOISE = jnp.float32
@@ -447,8 +447,11 @@ class NodePerturbation[LossT, EffectsT](Objective[LossT, EffectsT]):
                 return output.with_matrix(output.matrix + jnp.asarray(sign * self.weight_sigma,
                                                                        drawn.dtype) * drawn)
 
+            # The moved point's forward reads its own parameters: no compute copy of the clean ones, which a
+            # step hands beside them (`COPIES`, a window's `GATHERED_COPY`), is the moved values' cast.
+            clean = {name: tree for name, tree in variables.items() if name not in (COPIES, GATHERED_COPY)}
             with nn.intercept_methods(_outermost(jitter)):
-                return estimating._statistics_and_shares({**variables, "params": params}, batch, step)
+                return estimating._statistics_and_shares({**clean, "params": params}, batch, step)
 
         def draw(sums, index):
             whole, _, _ = self._rewards(moved(1.0, index), moved(-1.0, index), cotangent)

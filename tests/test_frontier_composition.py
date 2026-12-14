@@ -133,6 +133,49 @@ def test_a_frontier_decoder_trains_evaluates_saves_resumes_and_scores_on_its_mes
     assert all(jax.tree.leaves(same))
 
 
+@pytest.mark.mesh(devices=8)
+@pytest.mark.parametrize("accumulation", [1, 2], ids=["gathered", "handed"])
+def test_a_bf16_frontier_steps_through_a_compute_copy_of_each_matrix_it_reads_narrow(accumulation,
+                                                                                    monkeypatch):
+    """A bf16 frontier decoder over fp32 masters, its weights split eight ways and its loop gathered, its
+    copies on, steps through a compute copy of each matrix it reads narrow, wherever it reads it: its
+    experts' banks, which their dispatch reads in a per-shard map behind its own derivative, and its looped
+    block's matrices, which each pass reads again, gathered once a step or handed once a window of two
+    microbatches (its stacked copies then in the compute dtype); none of what its forward reads as stored (a
+    norm's scale, a delta net's `A_log`, `dt_bias` and convolution). Its loss is finite (row 16708: the loop's
+    and the dispatch's matrices took no copy, cast at every read, every step). It takes the library's CPU
+    arithmetic, as the lifecycle's gathered run does, for the reason that test states."""
+    from dew.nn.kernels.generation import chosen
+    from dew.nn.protocols import GATHERED_COPY
+    from dew.training import MeshSpec
+    from dew.training.narrow import held_copies
+
+    monkeypatch.setenv(precision.WIDE_CPU_ARITHMETIC, "0")
+    model = frontier(1, 1, 1, gathered=True, dtype="bfloat16")
+    batch = token_rows(VOCAB, ROWS, SEQ + 1)
+    with chosen(narrow_copies="on"):
+        trainer = trainer_of(model, MeshSpec(fsdp=8), steps=1, accumulation=accumulation)
+        state = trainer.initial_state()
+        stepped, loss, *_ = trainer.compile(state, batch)(state, batch)
+    assert np.isfinite(np.asarray(loss)), loss
+    copies = held_copies(stepped.compute)
+    handed = {tuple(key.key for key in path): leaf.dtype for path, leaf in
+              jax.tree_util.tree_flatten_with_path(stepped.compute.get(GATHERED_COPY, {}))[0]}
+    leaves = {tuple(key.key for key in path): leaf
+              for path, leaf in jax.tree_util.tree_flatten_with_path(stepped.variables["params"])[0]}
+    banks = [path for path, leaf in leaves.items() if "experts" in path and leaf.ndim == 3]
+    block = [path for path in leaves if path[0] in {f"layers_{index}" for index in range(4, 8)}
+             and path[-2] in ("q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "out_proj")]
+    assert banks and block, sorted(leaves)
+    # Each read through a copy, a handed matrix's its stack alone (`forward_copies`), held once.
+    uncopied = [path for path in (*banks, *block) if handed.get(path, copies.get(path)) != jnp.bfloat16]
+    assert not uncopied, uncopied
+    assert not set(handed) & set(copies), sorted(set(handed) & set(copies))
+    stored = [path for path in copies if path[-1] in ("scale", "A_log", "dt_bias") or "conv1d" in path]
+    assert not stored, stored
+    assert (accumulation > 1) == bool(set(block) & set(handed)), sorted(handed)
+
+
 def lowered_step(model, target: str, devices: int, mesh, length: int = SEQ) -> jax.stages.Lowered:
     """`model`'s training step, its loss's value and gradient over four rows of `length` tokens, lowered for
     `devices` GPUs of `target` split as `mesh` splits them, as their programs are compiled, its parameters
