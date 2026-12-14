@@ -359,8 +359,7 @@ def test_a_file_is_cut_by_its_measured_groups_its_record_or_its_whole_runs_pace(
 def test_a_site_whose_last_run_drew_warm_is_cut_by_the_slower_of_its_runs_rates(ci):
     """Units are priced at the slower of their span's rate, one run's, and the site's (`Cost.unit_at`): a cut
     by the last run's warm spans drew test_algebra_laws' units 27 to 67 cold at 949 s, past the cap."""
-    from costs import Cost, Mark
-
+    Cost, Mark = ci.costs.Cost, ci.costs.Mark
     planned = Cost(17.27, 19.77, ((0, 28, 23.61), (28, 56, 16.58), (56, 82, 15.33), (82, 106, 24.62),
                                   (106, 120, 19.77)))
     cold = Cost(19.09, 19.77, ((0, 27, 16.59), (27, 67, 22.89), (67, 99, 17.17), (99, 120, 18.49)))
