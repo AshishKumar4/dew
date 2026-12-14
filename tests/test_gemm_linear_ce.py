@@ -258,8 +258,10 @@ def test_a_bf16_heads_chunk_gradients_on_the_templates_prologued_products_hold_c
         return states.astype(jnp.bfloat16), table.astype(jnp.bfloat16), targets, d_loss, d_partition
 
     def fused(states, table, targets, d_loss, d_partition):
-        with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-            logits = linear_ce.head_terms(states, table, targets)[-1]
+        with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic", linear_ce="mosaic"):
+            terms = linear_ce.head_terms(states, table, targets)
+            assert terms is not None
+            logits = terms[-1]
             d_states, d_table = linear_ce.head_chunk_gradients(
                 logits, table, states, targets, *_chunk_terms(logits, targets), d_loss, d_partition)
         return logits.astype(jnp.float32), d_states, d_table
@@ -306,12 +308,14 @@ def test_a_4b_heads_chunk_gradients_compile_with_their_prologues_on_sm90():
     targets = jax.ShapeDtypeStruct((2048,), jnp.int32)
 
     def fn(states, table, targets, peaks, masses, rests, d_loss, d_partition):
-        logits = linear_ce.head_terms(states, table, targets)[-1]
-        return linear_ce.head_chunk_gradients(logits, table, states, targets, peaks, masses, rests, d_loss,
+        terms = linear_ce.head_terms(states, table, targets)
+        assert terms is not None
+        return linear_ce.head_chunk_gradients(terms[-1], table, states, targets, peaks, masses, rests, d_loss,
                                               d_partition)
 
     operands = (states, table, targets, *(rows,) * 5)
-    with generation.assumed("sm90"), generation.routes() as routes, tuning.seen() as compiled:
+    with (generation.assumed("sm90"), generation.chosen(linear_ce="mosaic"), generation.routes() as routes,
+          tuning.seen() as compiled):
         records = compile_mosaic_kernels([KernelCase("4b head chunk", lambda: (fn, operands))], "sm90")
     assert not (failed := mosaic_failures(records)), "\n".join(failed)
     assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"mosaic"}, routes
@@ -337,8 +341,10 @@ def test_a_bf16_heads_terms_and_stored_logits_from_one_launch_hold_check_1(vocab
                 jax.random.randint(keys[2], (tokens,), 0, vocab))
 
     def fused(states, table, targets):
-        with generation.assumed("sm90"):
-            loss, peak, mass, rest, logits = linear_ce.head_terms(states, table, targets)
+        with generation.assumed("sm90"), generation.chosen(linear_ce="mosaic"):
+            terms = linear_ce.head_terms(states, table, targets)
+        assert terms is not None
+        loss, peak, mass, rest, logits = terms
         return logits.astype(jnp.float32), loss, peak + jnp.log(mass), rest / mass
 
     def terms(logits, targets):
@@ -369,11 +375,11 @@ def test_a_4b_heads_terms_compile_with_their_stored_logits_on_sm90():
     table = jax.ShapeDtypeStruct((151936, 2560), jnp.bfloat16)
     targets = jax.ShapeDtypeStruct((2048,), jnp.int32)
 
-    with generation.assumed("sm90"), tuning.seen() as derived:
+    with generation.assumed("sm90"), generation.chosen(linear_ce="mosaic"), tuning.seen() as derived:
         shapes = jax.eval_shape(linear_ce.head_terms, states, table, targets)
-    assert [each.shape for each in shapes] == [(2048,)] * 4 + [(2048, 151936)], shapes
+    assert shapes is not None and [each.shape for each in shapes] == [(2048,)] * 4 + [(2048, 151936)], shapes
     assert all(isinstance(each.config, Tiles) and each.config.family == "wgmma" for each in derived), derived
-    with generation.assumed("sm90"):
+    with generation.assumed("sm90"), generation.chosen(linear_ce="mosaic"):
         records = compile_mosaic_kernels([KernelCase("4b head terms", lambda: (linear_ce.head_terms,
                                                                                (states, table, targets)))],
                                          "sm90")
@@ -475,3 +481,40 @@ def test_a_4b_heads_fused_loss_takes_whole_products_over_its_unpadded_head_on_sm
     with generation.assumed("sm90"):
         records = compile_mosaic_kernels([KernelCase("4b head", lambda: (fn, (x, w, t)))], "sm90")
     assert not (failed := mosaic_failures(records)), "\n".join(failed)
+
+
+def test_a_target_past_the_vocabulary_scores_its_partition_on_the_fused_loss():
+    """A bf16 head's fused loss (`linear_ce='mosaic'`, an sm90's launch interpreted) over 97 words, a padded
+    vocabulary, with some targets the padding id 97: each such token's loss its log partition, its target's
+    logit zero (`categorical.label_logit`), not an infinite loss from the padded column past the vocabulary;
+    on par with XLA's chunked loss (check 1) against the float64 head whose logits round to bf16. Operands
+    of eighths, so every product's sum is exact in any order."""
+    tokens, features, vocab = 96, 64, 97
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 3)
+        hidden, table = (jnp.round(jax.random.normal(key, shape, jnp.float32) * 8) / 8
+                         for key, shape in ((keys[0], (tokens, features)), (keys[1], (vocab, features))))
+        targets = jax.random.randint(keys[2], (tokens,), 0, vocab).at[::7].set(vocab)
+        return hidden.astype(jnp.bfloat16), table.astype(jnp.bfloat16), targets
+
+    def loss(kernel):
+        def run(hidden, table, targets):
+            head = OutputTable(table, vocab_major=True, precision=chunked.BF16)
+            with generation.assumed("sm90"), generation.chosen(linear_ce=kernel):
+                losses = chunked.chunked_cross_entropy(hidden, head, targets, 2, tile=(64, 64), predict=False)
+            return losses[0]
+
+        return run
+
+    def truth(hidden, table, targets):
+        product = jnp.einsum("td,vd->tv", hidden.astype(jnp.float64), table.astype(jnp.float64))
+        logits = rounded_to(product, jnp.bfloat16)
+        picked = jnp.take_along_axis(logits, jnp.minimum(targets, vocab - 1)[:, None], axis=-1)[:, 0]
+        return jax.nn.logsumexp(logits, axis=-1) - jnp.where(targets < vocab, picked, 0.0)
+
+    with generation.routes() as routes:
+        jax.eval_shape(loss("mosaic"), *draw(0))
+    assert [route.kernel for route in routes if route.choice == "linear_ce"] == ["mosaic"], routes
+    assert_as_exact(jax.jit(loss("mosaic")), jax.jit(loss("xla")), draw, "bf16 head past its vocabulary",
+                    seeds=32, truth_fn=as_given(truth))

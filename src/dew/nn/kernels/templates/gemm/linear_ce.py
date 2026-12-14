@@ -172,14 +172,17 @@ def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smem
         m_chunk = jnp.max(z, axis=1)
         peak_chunk = jnp.where(jnp.isfinite(m_chunk), m_chunk, jnp.float32(0.0))
         exp_z = jnp.exp(z - jax.lax.broadcast_in_dim(peak_chunk, z.shape, (0,)))
-        # Each row's target's place in the chunk, a row's own (a padded row's -1 none of its columns).
+        # Each row's target's place in the chunk where the chunk holds it, else none of its columns': a target
+        # past the vocabulary (a padding id, `categorical.label_logit`'s zero logit) matches no padded column,
+        # a padded row's -1 none.
         target_in = targets_row - (col_tile + start)
-        hit = columns_in == jax.lax.broadcast_in_dim(target_in, z.shape, (0,))
+        held = ((targets_row >= 0) & (targets_row < vocab) & (target_in >= 0)
+                & (target_in < z.shape[1]))
+        hit = columns_in == jax.lax.broadcast_in_dim(jnp.where(held, target_in, -1), z.shape, (0,))
         t_chunk = jnp.sum(jnp.where(hit, z, jnp.float32(0.0)), axis=1)
         r_chunk = jnp.sum(jnp.where(hit, jnp.float32(0.0), exp_z), axis=1)
         # The row's sum, its rest and its target's exponential, a row's one where the chunk holds it: the
         # exponential its column took, of the same logit and peak.
-        held = (target_in >= 0) & (target_in < z.shape[1])
         l_chunk = r_chunk + jnp.where(held, jnp.exp(t_chunk - peak_chunk), jnp.float32(0.0))
         if m_acc is None:
             m_acc, l_acc, t_acc, r_acc = m_chunk, l_chunk, t_chunk, r_chunk
@@ -570,10 +573,11 @@ named `mosaic` forces the fused kernel, whose refusals (precision, launch) are t
 
 def mosaic_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array,
                      bias: jax.Array | None = None, *, transpose_rhs: bool = True,
-                     precision: jax.lax.PrecisionLike = None
-                     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None:
+                     precision: jax.lax.PrecisionLike = None, logits: bool = False
+                     ) -> tuple[jax.Array, ...] | None:
     """Run `MOSAIC_LINEAR_CE` when `LINEAR_CE_OP` selects `'mosaic'` (returning `(loss, peak, mass,
-    rest)`), else `None` so `dew.objectives.lm.chunked._forward` runs its portable chunked XLA path
+    rest)`, with `logits` the logits it stores too, the launch it plans and certifies the one it runs),
+    else `None` so `dew.objectives.lm.chunked._forward` runs its portable chunked XLA path
     untouched (rows 6103, 12136). A bf16 head (`precision` the `BF16_BF16_F32` algorithm) rounds each logit
     to bf16 before its bias and softmax, as `chunked._tile_logits` does forward and backward."""
     with xla_products.committed_context((x, weight, targets)):
@@ -583,10 +587,11 @@ def mosaic_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array,
             interpreting = xla_products.interpreted(interpret_on_cpu=True)
             if not _fused(x, weight, targets, bias, transpose_rhs=transpose_rhs, precision=precision,
                           on_gpu=on_gpu, interpreting=interpreting,
-                          whole=launched_whole(x, weight, targets, bias)):
+                          whole=launched_whole(x, weight, targets, bias), logits=logits):
                 return None
             return MOSAIC_LINEAR_CE(x, weight, targets, bias, transpose_rhs=transpose_rhs,
-                                    round_logits=precision is BF16_HEAD, interpret=interpreting)
+                                    round_logits=precision is BF16_HEAD, interpret=interpreting,
+                                    logits=logits)
 
 
 BF16_HEAD = jax.lax.DotAlgorithmPreset.BF16_BF16_F32
@@ -594,11 +599,11 @@ BF16_HEAD = jax.lax.DotAlgorithmPreset.BF16_BF16_F32
 
 
 def _fused(x, weight, targets, bias, *, transpose_rhs: bool, precision: jax.lax.PrecisionLike, on_gpu: bool,
-           interpreting: bool, whole: bool) -> bool:
+           interpreting: bool, whole: bool, logits: bool = False) -> bool:
     """Whether `LINEAR_CE_OP` takes the head's fused loss (`mosaic_linear_ce`), read within the operands'
     committed and interpreted contexts: `on_gpu` the call's own platform's, `interpreting` its launch's
     (a host's, named), `whole` whether it reads its operands whole (`launched_whole`); `x` and `weight` as
-    the products read them (arrays or stand-ins)."""
+    the products read them (arrays or stand-ins); its launch planned storing its logits where `logits`."""
     from dew.nn.kernels import gemm
 
     dtype_ok = supports_dtype(x.dtype) and jnp.dtype(x.dtype) == jnp.dtype(weight.dtype)
@@ -609,11 +614,11 @@ def _fused(x, weight, targets, bias, *, transpose_rhs: bool, precision: jax.lax.
             return derive_linear_ce(
                 (x.shape[0], weight.shape[0] if transpose_rhs else weight.shape[1], x.shape[1]),
                 x.dtype, generation.interpreted_target(), transpose_rhs=transpose_rhs,
-                has_bias=bias is not None, interpret=True)
+                has_bias=bias is not None, interpret=True, logits=logits)
         return gemm._planned(MOSAIC_LINEAR_CE, MOSAIC_LINEAR_CE.bind(
             *gemm._abstract(x, weight), jax.ShapeDtypeStruct(targets.shape, jnp.int32),
             *gemm._abstract(bias), transpose_rhs=transpose_rhs, round_logits=precision is BF16_HEAD,
-            interpret=False))
+            interpret=False, logits=logits))
 
     case = LinearCECase(whole, exact, dtype_ok, plan, on_gpu)
     return selection.select(LINEAR_CE_OP, case).kernel == "mosaic"
@@ -697,16 +702,15 @@ def head_tile_gradients(states: jax.Array, matrix: jax.Array, targets: jax.Array
     return d_states, d_matrix
 
 
-def head_terms(states: jax.Array, matrix: jax.Array, targets: jax.Array) -> tuple[jax.Array, ...]:
+def head_terms(states: jax.Array, matrix: jax.Array, targets: jax.Array) -> tuple[jax.Array, ...] | None:
     """A bf16 head's logits over a chunk of tokens and its rows' terms from the one launch that stores them
     (`linear_ce`'s `logits`): `(loss, peak, mass, rest, logits)`, each row's loss, maximum, exponentials'
     sum against it and that sum without the target's column (fp32 `[tokens]`), and the `[tokens, columns]`
     logits, a bf16 head's values (`precision.bf16_product`), the terms taken of them as stored. `states`
     `[tokens, features]` and the head's `matrix` rows `[columns, features]` bf16, `targets` each row's target
-    column. Interpreted where the call's fused loss is (`head_tile_gradients`)."""
-    with xla_products.interpreted_context(interpret_on_cpu=True):
-        return MOSAIC_LINEAR_CE(states, matrix, targets, None, transpose_rhs=True, round_logits=True,
-                                interpret=xla_products.interpreted(interpret_on_cpu=True), logits=True)
+    column. Selected on these operands as the launch that runs (`mosaic_linear_ce`'s `logits`): None where
+    `LINEAR_CE_OP` takes none, the caller's own program then the chunk's."""
+    return mosaic_linear_ce(states, matrix, targets, precision=BF16_HEAD, logits=True)
 
 
 def head_chunk_gradients(logits: jax.Array, matrix: jax.Array, states: jax.Array, targets: jax.Array,
