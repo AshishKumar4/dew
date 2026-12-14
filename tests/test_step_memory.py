@@ -12,10 +12,16 @@ from step_memory import cases, holds
 
 @pytest.fixture(autouse=True)
 def exact_oracle():
-    """The step's memory alone, its kernels' derivations extracted greedily as a run's are: the template
-    tests that derive them hold each to the exact optimum (conftest's `exact_oracle`), which solved here
-    again took most of a cold case's seconds."""
-    yield
+    """The step's memory alone, its kernels' derivations extracted greedily as a run's are
+    (`Passes.checked` off): those derivations are the templates' own, which the template tests hold to the
+    exact optimum (conftest's `exact_oracle`); solved here again, the oracle took most of a cold case's
+    seconds."""
+    import dataclasses
+
+    from dew._cache import ALGEBRA
+
+    with ALGEBRA(dataclasses.replace(ALGEBRA.value, checked=False)):
+        yield
 
 
 @pytest.mark.parametrize(("kind", "feature"), [pytest.param(kind, feature, id=f"{kind}-{feature}")
