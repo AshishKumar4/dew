@@ -24,7 +24,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
 - The recurrence suite's wall: every case within CI's group target. [15232, 15261]
 - The full November-December audit's findings, each fixed at its cause. [16597, 16612]
-- P1 findings. [16798, 16818, 16821, 16840]
+- P1 findings. [16798, 16818]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
 - Native TPU GEMM dispatch. [14327, 1560]
 - Exact on every path, every edge and every derivative order. [6267, 2656]
@@ -33,10 +33,10 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093]
 - kernel-templates.md's attention as built. [14191]
 - Hand the frameworks what they do well: JAX, Flax, XLA, Optax, Orbax, Grain, cuDNN and cuBLAS. [15448, 15464]
-- P2 findings. [16795, 16796, 16806, 16807]
+- P2 findings. [16795, 16796, 16806]
 - MoE transport, role-aware low precision and observability. [4515]
 - Carried upstream fixes, deleted with their releases. [15044, 15062, 15083]
-- Other findings. [16839]
+- Other findings. [16839, 16843]
 
 ## Models and interop
 
