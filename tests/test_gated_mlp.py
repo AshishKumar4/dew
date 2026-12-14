@@ -406,13 +406,20 @@ def test_a_dense_mlps_price_walks_the_paired_launch_a_policy_keeping_its_gated_p
     assert len(priced) == 1 and priced[0] in launched, (priced, launched)
 
 
+def _hookless(hook) -> bool:
+    """Whether a launch's hook site holds no hook (`hooks.NO_HOOK`, or none)."""
+    return hook is None or hook.fn is None
+
+
 @lowers("sm90")
-def test_a_scaled_mixtures_price_walks_the_paired_launch_its_rows_run(monkeypatch):
+@pytest.mark.parametrize("tokens_dtype", [jnp.bfloat16, jnp.float32])
+def test_a_scaled_mixtures_price_walks_the_paired_launch_its_rows_run(tokens_dtype, monkeypatch):
     """A mixture whose experts' rows are scaled by their routes' weights (`moe.ExpertMLP(scale_inputs=True)`)
-    from float32 tokens into bf16 experts, on an H100: the rows are gathered and scaled ahead of the pair,
-    in the tokens' dtype (`moe._streamed`), which reads them whole; its price walks that pair, its plain
-    arm's derived seconds the paired launch's own the mixture runs apart, where the price walked the tokens
-    through a gather table, a launch no arm runs (row 16773)."""
+    into bf16 experts, on an H100: its price walks the pair its launch runs (`moe._streamed`), bf16 tokens'
+    rows gathered where they lie through the prologue that scales them, float32 tokens' gathered and scaled
+    ahead of the pair, which reads them whole; the walk given the rows, gather and prologue of the paired
+    launch the mixture runs apart, at that launch's derived seconds, where the price walked the tokens through
+    a gather table and no prologue whatever the launch read (row 16773)."""
     from dew.nn import gated_mlp, moe
     from dew.nn.kernels import fused_gemm, grouped_matmul, tuning
 
@@ -420,13 +427,13 @@ def test_a_scaled_mixtures_price_walks_the_paired_launch_its_rows_run(monkeypatc
     walk = fused_gemm.launch_seconds
 
     def recorded(*args, **kwargs):
-        walked.append((kwargs["epilogue"], walk(*args, **kwargs)))
-        return walked[-1][1]
+        walked.append((args, kwargs, walk(*args, **kwargs)))
+        return walked[-1][2]
 
     monkeypatch.setattr(fused_gemm, "launch_seconds", recorded)
     gated_mlp._paired_cheaper.cache_clear()
     tokens, hidden, experts, expert, top, bf16 = 4096, 1024, 64, 256, 4, jnp.dtype(jnp.bfloat16)
-    operands = (jax.ShapeDtypeStruct((tokens, hidden), jnp.float32),
+    operands = (jax.ShapeDtypeStruct((tokens, hidden), tokens_dtype),
                 jax.ShapeDtypeStruct((tokens, top), jnp.float32),
                 jax.ShapeDtypeStruct((tokens, top), jnp.int32))
     module = moe.ExpertMLP(num_experts=experts, hidden_features=expert, out_features=hidden, dtype=bf16,
@@ -441,11 +448,15 @@ def test_a_scaled_mixtures_price_walks_the_paired_launch_its_rows_run(monkeypatc
         with generation.chosen(gated_mlp="apart"), tuning.seen() as launches:
             jax.eval_shape(apply, params, *operands)
         target = generation.gpu_target()
-        launched = {each.op.derived_seconds(each.arguments, target) for each in launches
-                    if isinstance(each.op, grouped_matmul.MosaicGmm)
-                    and each.arguments.arguments.get("paired") is not None}
-    plain = [seconds for epilogue, seconds in walked if epilogue is None]
-    assert len(plain) == 1 and plain[0] in launched, (plain, launched)
+        (own,) = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)
+                  and each.arguments.arguments.get("paired") is not None
+                  and _hookless(each.arguments.arguments["hooks"].epilogue)]
+        launched = own.op.derived_seconds(own.arguments, target)
+    ((args, kwargs, seconds),) = [each for each in walked if each[1]["epilogue"] is None]
+    read = own.arguments.arguments
+    assert ((kwargs["gathered"] is None, kwargs["prologue"] is None) ==
+            (read.get("gather") is None, _hookless(read["hooks"].prologue))), (kwargs, read)
+    assert seconds == launched, (seconds, launched)
 
 
 @lowers("sm90")
