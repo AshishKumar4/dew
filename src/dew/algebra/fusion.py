@@ -555,26 +555,24 @@ class _Program:
 
     def through(self, barrier: jcore.JaxprEqn) -> None:
         """A launch's `barrier` taking its neighbours' value-wise work on what it holds (`_canonical`): each
-        operand the rows' flattening of a model's `[batch, sequence, ...]` value alone reads taken as that
-        value, the flattening after the barrier; and each value it releases that one entrywise equation or
-        row layout alone reads (`_row_layout`), its other operands made before the barrier, released as that
-        equation's value, the equation before it: a barrier is the identity, so each value is the program's
-        own, and what it ties (a cotangent to the gradients a reverse mode forms) leaves it together still.
-        Each equation moved stays the program's own, never the launch's."""
+        operand that flattens the rows of a model's `[batch, sequence, ...]` value (`_flattening`) held as
+        those rows, flattened again after the barrier (any other reader reads the flattening as it did); and
+        each value it releases that one entrywise equation or row layout alone reads (`_row_layout`), its
+        other operands made before the barrier, released as that equation's value, the equation before it: a
+        barrier is the identity, so each value is the program's own, and what it ties (a cotangent to the
+        gradients a reverse mode forms) leaves it together still. Each equation moved or made stays the
+        program's own, never the launch's."""
         for index, operand in enumerate(barrier.invars):
             flattening = self._flattening(operand)
-            if (flattening is None or id(flattening) in self.owner
-                    or self.lone_reader(operand) is not barrier):
+            if flattening is None or id(flattening) in self.owner:
                 continue
             (rows,) = flattening.invars
             held = jcore.Var(rows.aval)
             released = barrier.outvars[index]
             tied = barrier.replace(invars=[*barrier.invars[:index], rows, *barrier.invars[index + 1:]],
                                    outvars=[*barrier.outvars[:index], held, *barrier.outvars[index + 1:]])
-            self.remove(flattening)
             self.replace(barrier, tied)
-            self.put(self.at(tied) + 1, flattening.replace(invars=[held], outvars=[released]),
-                     self.owner.get(id(flattening)))
+            self.put(self.at(tied) + 1, flattening.replace(invars=[held], outvars=[released]), None)
             barrier = tied
         for index in range(len(barrier.outvars)):
             while (reader := self.lone_reader(barrier.outvars[index])) is not None:
