@@ -411,26 +411,28 @@ def priced(case: GatedCase) -> str:
         return 'apart'
     (rows, depth), hidden = case.rows.shape, case.kernels[0].shape[-1]
     # A grouped launch multiplies the rows it gathers from its tokens (each token once a routed expert),
-    # reading every bank of its `[..., experts, depth, hidden]` stack; a dense one its rows and one matrix.
+    # reading every bank of its `[..., experts, depth, hidden]` stack, one local expert's too (a grouped
+    # launch's walk); a dense one its rows and one matrix.
     gathered = None
     if case.grouped and case.gather is not None:
         gathered, rows = rows, case.gather.shape[0]
-    banks = case.kernels[0].shape[-3] if case.grouped else 1
+    groups = case.kernels[0].shape[-3] if case.grouped else None
     precision = precision_values.effective_precision(case.precision)
     # The epilogue and outputs the call declares under its remat policy, priced as it runs.
     epilogue, outputs = _paired_epilogue(case.hook, case.dtype, dense=not case.grouped,
                                          unclamped_swiglu=case.unclamped_swiglu)
     form = (epilogue is not None, isinstance(epilogue, _RetainedPair), len(outputs))
-    return 'fused' if _paired_cheaper(case.gated, form, rows, depth, hidden, banks, gathered, case.dtype,
+    return 'fused' if _paired_cheaper(case.gated, form, rows, depth, hidden, groups, gathered, case.dtype,
                                       precision, pricing_key(gpu_target())) else 'apart'
 
 
 @functools.lru_cache(maxsize=256)
 def _paired_cheaper(gated: tuple[str, float | None], form: tuple[bool, bool, int], rows: int, depth: int,
-                    hidden: int, banks: int, gathered: int | None, dtype: jnp.dtype,
+                    hidden: int, groups: int | None, gathered: int | None, dtype: jnp.dtype,
                     precision: jax.lax.PrecisionLike, target: GpuTarget) -> bool:
-    """Whether the paired product of `rows` over `banks` pairs of `[depth, hidden]` kernels (one for a dense
-    MLP, each expert's for a grouped one, its rows gathered from `gathered` tokens where it gathers them)
+    """Whether the paired product of `rows` over pairs of `[depth, hidden]` kernels (one for a dense MLP,
+    `groups` None; each of `groups` experts' for a grouped one, its rows gathered from `gathered` tokens
+    where it gathers them)
     prices below the products apart on `target` (`priced`) in its executed `form`: whether its epilogue
     forms `gated`'s product (the rounded pair's, `activations.rounded_gated`; none where the gated product
     runs after it), whether that epilogue keeps the pair as residuals, and how many outputs it writes; each
@@ -454,14 +456,15 @@ def _paired_cheaper(gated: tuple[str, float | None], form: tuple[bool, bool, int
         # An arm's launch at the tile it derives (`fused_gemm.launch_seconds`).
         return fused_gemm.launch_seconds(rows, depth, hidden, dtype, precision, paired=True,
                                          epilogue=epilogue, out_dtypes=(dtype,) * count, target=target,
-                                         groups=banks, gathered=gathered)
+                                         groups=groups, gathered=gathered)
 
     # The pair through its epilogue into its outputs, and the plain pair into its two.
     launches = (walked(rounded, outputs), walked(None, 2))
     region = fused_gemm.Region(
         rows=rows, depth=depth, width=2 * hidden, operands=dtype, result=dtype, precision=precision,
-        operand_bytes=float((rows + banks * 2 * hidden) * depth * dtype.itemsize), consumers=consumers,
-        captured_bytes=0.0, output_bytes=float(outputs * rows * hidden * dtype.itemsize), launches=launches)
+        operand_bytes=float((rows + (groups or 1) * 2 * hidden) * depth * dtype.itemsize),
+        consumers=consumers, captured_bytes=0.0, output_bytes=float(outputs * rows * hidden * dtype.itemsize),
+        launches=launches)
     return fused_gemm.priced(region, target)[2]
 
 
