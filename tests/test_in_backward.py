@@ -181,13 +181,13 @@ PLANNED_SEEDS = 256
 sized by `seeds_for` paired on armada (256 for each update): the two arms share every draw's state and
 batch. Each update a site of its own, drawn in armada's map tasks of 64 (`check1_shards`, its count this
 one): each cell took 466 to 595 s whole (CI 11-14), and one site over the three 173 s a task of 32, each
-task compiling every cell's arms."""
+task compiling every cell's arms. AdamW's ungrouped state steps in the frozen scalar's cell, every layer
+weight's slice of it updated as a plain AdamW cell's was (595 s a cell, CI 1799)."""
 
 
 @pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize(("optimizer", "fields"), [
-    pytest.param(ADAMW, {}, id="adamw", marks=pytest.mark.check1_shards(seeds=256, per_task=64)),
     pytest.param(GROUPED, {}, id="groups", marks=pytest.mark.check1_shards(seeds=256, per_task=64)),
     pytest.param(ADAMW, {"layer_scalar": "frozen"}, id="frozen-scalar",
                  marks=pytest.mark.check1_shards(seeds=256, per_task=64)),
