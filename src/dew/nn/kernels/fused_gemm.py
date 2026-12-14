@@ -494,7 +494,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         return _rewritten_consumer(consumer, given, acc)[0](given, plain())
     epilogue, sides, dtypes, out_forms, outputs, scale, program, out_treedef = _launched_epilogue(
         staged, written, program, values, axes, names, acc, last, given)
-    several = out_forms is not None or len(dtypes) > 1
+    several = any((out_forms is not None, len(dtypes) > 1))
     if scatter is not None:
         # Epilogue runs before scatter: align post-scatter `'rows'` sides to pre-scatter row order.
         sides = _indexed_rows(sides, scatter)
