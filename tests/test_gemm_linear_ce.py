@@ -276,6 +276,32 @@ def test_a_bf16_heads_terms_and_stored_logits_from_one_launch_hold_check_1(vocab
                     truth_fn=as_given(truth))
 
 
+def test_a_heads_row_summaries_scale_with_its_rows_in_a_steps_memory_plan():
+    """`MOSAIC_LINEAR_CE`'s four fp32 row summaries a column tile, beside a whole head's stored logits
+    (`head_terms`'), descend from its rows' axis in a step's memory plan (`live_buffers.provenance` of the
+    module XLA compiles for an H100, its custom call's `OUTPUT_DIMS`), as the logits do: a batch-sized plan
+    scales them with the batch, where a constant extent held 74 MiB of a 4B head's at 8192 rows fixed."""
+    from live_buffers_support import descended, instruction_ids, module_bytes
+
+    x = jax.ShapeDtypeStruct((256, 64), jnp.bfloat16)
+    w = jax.ShapeDtypeStruct((512, 64), jnp.bfloat16)
+    t = jax.ShapeDtypeStruct((256,), jnp.int32)
+
+    def fn(x, w, t):
+        return linear_ce.MOSAIC_LINEAR_CE(x, w, t, None, transpose_rhs=True, interpret=False, logits=True)
+
+    with generation.assumed("sm90"):
+        module = jax.jit(fn).trace(x, w, t).lower(lowering_platforms=("cuda",)).as_text(dialect="hlo")
+    found = descended(module)
+    calls = instruction_ids(module_bytes(module)).items()
+    [launch] = [found[name] for name, each in calls if each.opcode == "custom-call"
+                and isinstance(found.get(name), list) and len(found[name]) >= 5]
+    # The summaries `[column tiles, rows]`, then the logits `[rows, columns]`: each one's rows the rows'
+    # (argument 0, axis 0), its column tiles the head's, of no argument's batch.
+    rows = [summary[1] for summary in launch[:4]] + [launch[4][0]]
+    assert rows == [frozenset({(0, 0)})] * 5, launch
+
+
 def test_a_4b_heads_terms_compile_with_their_stored_logits_on_sm90():
     """`linear_ce.head_terms` at a 4B model's head (a 2048-token chunk of 2560 features into 151936 words,
     bf16) for a compile-only sm90: its one launch stores the chunk's logits at their own shape beside its
