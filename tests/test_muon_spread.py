@@ -226,6 +226,32 @@ def test_an_expert_parallel_muon_update_moves_no_bank_and_gathers_the_rest_once(
     assert held == 0, held
 
 
+def test_on_one_h100_a_bank_iterates_where_it_lies_and_only_the_small_stacks_join():
+    """On one H100, a Muon update of two layers' 256-expert banks and two shared experts of their matrix
+    shape joins the shared experts into one stack and iterates each bank alone: copying a bank into the join
+    costs more than the launches its own iteration adds (`newton_schulz._joins`, the H100's measured stream
+    rate and launch seconds), where it copied both banks whole every step."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    import optax
+
+    from dew.newton_schulz import NEWTON_SCHULZ, joined_bytes, joined_held, ns_operands, orthogonalized
+    from dew.nn.kernels import generation
+
+    bank = optax.contrib.MuonDimensionNumbers(reduction_axis=1, output_axis=2)
+    plain = optax.contrib.MuonDimensionNumbers(reduction_axis=0, output_axis=1)
+    shapes = {"bank0": (256, 512, 2048), "bank1": (256, 512, 2048), "shared0": (512, 2048),
+              "shared1": (512, 2048)}
+    updates = {name: jax.ShapeDtypeStruct(shape, jnp.bfloat16) for name, shape in shapes.items()}
+    numbers = {name: bank if len(shape) == 3 else plain for name, shape in shapes.items()}
+    with generation.assumed("sm90"):
+        _, held = joined_held(lambda: jax.make_jaxpr(lambda update: orthogonalized(
+            update, numbers, np.asarray(NEWTON_SCHULZ), 5, 1e-8))(updates))
+    shared = [jax.ShapeDtypeStruct((1, 512, 2048), jnp.bfloat16)] * 2
+    assert held == joined_bytes(shared, 1, ns_operands(jnp.bfloat16)), held
+
+
 @pytest.mark.mesh(devices=8)
 def test_an_expert_parallel_muon_update_is_one_devices_bit_for_bit():
     """The update `test_an_expert_parallel_muon_update_moves_no_bank_and_gathers_the_rest_once` compiles,
