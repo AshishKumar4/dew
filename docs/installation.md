@@ -101,18 +101,18 @@ A run applies it too: on a machine with an NVIDIA GPU, `prepare_process`, or the
 ### Dew's JAX build
 
 <!-- BEGIN JAX requirement (site/scripts/gen_install.py) -->
-Dew requires `jax>=0.12.2.post21,<0.12.3`.
+Dew requires `jax>=0.12.2.post22,<0.12.3`.
 <!-- END JAX requirement -->
 
 It is upstream JAX's 0.12.2, which no JAX release has yet, with fixes no release has either, built from [AshishKumar4/jax](https://github.com/AshishKumar4/jax) and served by Dew's package index, the one every install above names, which serves Dew's JAX build, dewml's releases and the forks Dew carries, Qwix's build among them (the `quantization` extra). The CUDA plugins the `cuda12` and `cuda13` extras install (`jax-cuda12-plugin`, `jax-cuda13-plugin`) and their PJRT plugins (`jax-cuda12-pjrt`, `jax-cuda13-pjrt`, where Mosaic GPU compiles a kernel's PTX) are Dew's builds of its native code, carrying the Mosaic GPU fixes below that live in them, and the index serves them too.
 
 <!-- BEGIN Dew's JAX builds (site/scripts/gen_install.py) -->
-Dew's CUDA and PJRT plugins are post21's on x86_64 and aarch64 (a GH200's Grace) alike, and the `kernel-compile` extra's (x86_64 only) are post21's. jaxlib is Dew's build too, `jaxlib==0.12.2.post21` on every machine. These pins cover Linux x86_64 and aarch64, macOS arm64 and Windows x86_64. No JAX release has that version: the plugin client reads its native metadata, and libtpu 0.0.53 loads into it as into the stock one.
+Dew's CUDA and PJRT plugins are post22's on x86_64 and post21's on aarch64 (a GH200's Grace), and the `kernel-compile` extra's (x86_64 only) are post22's. jaxlib is Dew's build too, post22's on Linux x86_64 and post21's on every other machine. These pins cover Linux x86_64 and aarch64, macOS arm64 and Windows x86_64. No JAX release has that version: the plugin client reads its native metadata, and libtpu 0.0.53 loads into it as into the stock one.
 <!-- END Dew's JAX builds -->
 
 Each GPU lock (`locks/cuda12.txt`, `locks/cuda13.txt`) carries each machine's pins under its markers, so a GH200 installs the same file. Every other package comes from PyPI.
 
-The build is upstream jax main of 2026-12-09 (11e69865ff, version 0.12.2, its XLA 2c6e89b287) and 44 commits over it (0.12.2.post21), oldest first:
+The build is upstream jax main of 2026-12-09 (11e69865ff, version 0.12.2, its XLA 2c6e89b287) and 57 commits over it (0.12.2.post22), oldest first:
 
 - Pallas Triton, which upstream deleted, carried while Dew's kernels use it.
 - XLA: optimizer, precision and numerical correctness (an operation labeled `xla_no_contract` rounds on its own; a strength-reduced dot multiplies in its accumulator's type).
@@ -128,8 +128,9 @@ The build is upstream jax main of 2026-12-09 (11e69865ff, version 0.12.2, its XL
 - 0.12.2.post19's own, Python alone over post18's native release: a staged `custom_vjp` whose forward states another residual tree at another pattern of perturbed inputs differentiates there again; a Mosaic GPU partial predicate reduction across warps lowers again.
 - 0.12.2.post20's own, native, its Python post19's but for its version: a cuDNN convolution compiled without its GPU keeps no algorithm, which its execution resolves on the first deterministic engine cuDNN gives it that takes no workspace (post18 aborted a compile ahead of one with no GPU attached), and the native emitter configures fusions alone; XLA's strength reduction's tests state what it does. Linux x86_64 and aarch64 take it.
 - 0.12.2.post21's own, native and Python: a ragged all-to-all barriers on a signal window and counter of its own, a captured loop waits for its streams' open asynchronous work, and control flow around a ragged all-to-all is decided on the host (an expert-parallel step no longer deadlocks at its first exchange); multi-output fusion keeps its reachability map in order as it fuses rather than building it again after each fusion (a long unrolled step's fusion pass took over an hour); a profile past 2 GiB reads each event's metadata once; a checkpoint name's key is one XLA's HLO parser reads back; interpreted warpgroups build their threads once a process; a lowered or compiled program's inputs skip every input ahead of its arguments, and lowering refuses a tracer that escaped its trace; `vmap` maps an input whose sharding names reduced axes; and the fork's dead version gates and compatibility reads of its own natives are gone. Every machine takes it: Linux x86_64 and aarch64, macOS arm64 and Windows x86_64.
+- 0.12.2.post22's own, native and Python: five upstream XLA fixes carried until a rebase holds them (a ragged all-to-all stripes each update's copy across blocks, so one large update a peer no longer copies on one block; the GPU TopK kernel merges after every warp has written and addresses rows past 2^32 elements, and its passes keep bounded-dynamic shapes; a division is reassociated under fast math only; an unevenly sharded scatter's padded indices are no longer marked sorted); multi-phase fusion keeps a reachability map linear in the computation, in order as it fuses (a large unrolled step's fusion no longer takes tens of GB); a GPU executable holds each kernel its thunks carry once, and the optimized program each backend config once, and any serialized executable or optimized program splits into records under 1 GiB (an unrolled step's executable is cached, and `hlo_modules()` reads one past 2 GiB); a Mosaic GPU kernel a lowering provider keeps is named by the bytes its call carries; TMEM block scales slice along rows in whole tiles; an unreduced dot's expansion binds its local dot at the recorded type. Linux x86_64 takes its natives; every other machine keeps post21's under post22's Python until its build is verified.
 
-Each commit on the fork's release branch (`release/0.12.2.post21`) states its fixes and why Dew needs them. A fix goes from the build once a JAX release has it, and Dew then returns to that release.
+Each commit on the fork's release branch (`release/0.12.2.post22`) states its fixes and why Dew needs them. A fix goes from the build once a JAX release has it, and Dew then returns to that release.
 
 ## Optional extras
 
