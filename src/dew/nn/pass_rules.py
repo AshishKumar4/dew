@@ -719,3 +719,111 @@ def core_read(module, reads: ResidualReads, anchor, point, offsets, state, weigh
     keys = (constrained(module.loop_core_keys, jax.sharding.PartitionSpec()) if reads.identity_keys
             else None)
     return shifted_input(state, module.loop_core_read(values, weights, keys, valid=valid))[0]
+
+
+def exit_buffers(model, x, count: int, states: bool, outputs: bool, gated: bool) -> tuple:
+    """A drawn count's passes' exits carried across its scan (`looping._Passes.counted_step`), each zero for
+    each of `count` passes, a row a pass: the exit state (`states`, shaped as the pass's input `x`), its
+    normed output (`outputs`) and the state its gate reads (`gated`, `model.exit_states`'), None where a
+    pass leaves none. A pass that runs writes its row (`exits_filled`); a skipped pass hands the carry on
+    as it came, so neither its branch nor its transpose writes zeros of its own, each a copy of one."""
+    zero = jnp.zeros_like(x)
+    normed = model.exit_states(zero) if outputs or gated else None
+    exits = (zero if states else None, normed if outputs else None, normed if gated else None)
+    return tuple(None if leaf is None else jnp.zeros((count, *leaf.shape), leaf.dtype) for leaf in exits)
+
+
+def exits_filled(buffers: tuple, exits: tuple, index) -> tuple:
+    """`buffers` (`exit_buffers`) with a pass's `exits` written at its row `index`."""
+    return tuple(None if buffer is None
+                 else jax.lax.dynamic_update_index_in_dim(buffer, leaf.astype(buffer.dtype), index, 0)
+                 for buffer, leaf in zip(buffers, exits, strict=True))
+
+
+
+@jax.custom_jvp
+def _tap(value: jax.Array) -> jax.Array:
+    """A zero shaped as `value`, its tangent `value`'s: where a parameter's gradient gathers
+    (`gradient_taps`)."""
+    return jnp.zeros_like(value)
+
+
+_tap.defjvps(lambda tangent, out, value: tangent)
+
+
+@jax.custom_jvp
+def _tapped(value: jax.Array, tap: jax.Array) -> jax.Array:
+    """`value`, its tangent `tap`'s alone: a parameter read through its tap (`taps_read`)."""
+    return value
+
+
+@_tapped.defjvp
+def _tapped_jvp(primals, tangents):
+    # The value handed back as it came, so a switch reading it saves the parameter it was given for its
+    # backward, no output of its own.
+    return primals[0], tangents[1]
+
+
+@jax.custom_jvp
+def _relayed(tap: jax.Array) -> jax.Array:
+    """`tap`, its tangent a value of its own: a pass that runs hands its taps on so (`taps_relayed`)."""
+    return tap
+
+
+@_relayed.defjvp
+def _relayed_jvp(primals, tangents):
+    # A tangent that is not the one given: JAX drops an output every branch of a switch forwards, and with it
+    # the skipped branch's identity, its transpose then a zero gradient written for each tap.
+    return primals[0], tangents[0] * 1
+
+
+def gradient_taps(model: nn.Module, views: Sequence) -> dict | None:
+    """The parameters of `model` a drawn count's passes read (`looping._Passes.counted_step`), each a zero
+    whose gradient is the parameter's (`_tap`), carried across the passes' scan: a pass that runs reads each
+    through its tap (`taps_read`), the parameters' own values stopped where the switch reads them
+    (`taps_stopped`), and a skipped pass hands the taps on as they came. The skipped branch's transpose is
+    then the identity and the run's adds its gradients to the carry in place, where a switch reading the
+    parameters wrote a zero cotangent of each that a skipped pass does not read, every one a copy (an sm103
+    looped step's hundreds). The entries of the layers `views` run (a pass's block and, exiting, its coda)
+    and of no layer, floating throughout; None while the parameters are made."""
+    from .backbones.layer_names import group_layers
+
+    if model.is_initializing() or model.is_mutable_collection('params'):
+        return None
+    parts = [part for view in views
+             for part in ((view.block, view.coda) if hasattr(view, 'coda') else (view,))]
+    read = {layer for part in parts for layer in range(part.first, part.first + part.count)}
+    return {name: jax.tree.map(_tap, tree) for name, tree in model.variables.get('params', {}).items()
+            if ((run := group_layers(name)) is None or not read.isdisjoint(run))
+            and all(jnp.issubdtype(leaf.dtype, jnp.inexact) for leaf in jax.tree.leaves(tree))}
+
+
+def taps_stopped(function: Callable, taps: dict | None) -> Callable:
+    """`function(module, *args)` reading the tapped parameters (`gradient_taps`) stopped: their gradient
+    flows through their taps alone, none from where a switch reads them."""
+    if taps is None:
+        return function
+
+    def stopped(variables):
+        params = variables['params']
+        stopped = {name: jax.lax.stop_gradient(params[name]) for name in taps}
+        return {**variables, 'params': {**params, **stopped}}
+    return nn.map_variables(function, 'params', trans_in_fn=stopped)
+
+
+def taps_relayed(taps: dict | None) -> dict | None:
+    """The taps (`gradient_taps`) a pass that runs hands on (`_relayed`)."""
+    return None if taps is None else jax.tree.map(_relayed, taps)
+
+
+def taps_read(function: Callable, taps: dict | None) -> Callable:
+    """`function(module, *args)` reading each tapped parameter through its tap (`gradient_taps`,
+    `_tapped`)."""
+    if taps is None:
+        return function
+
+    def read(variables):
+        params = variables['params']
+        return {**variables, 'params': {
+            **params, **{name: jax.tree.map(_tapped, params[name], tap) for name, tap in taps.items()}}}
+    return nn.map_variables(function, 'params', trans_in_fn=read)
