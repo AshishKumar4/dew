@@ -369,6 +369,41 @@ def test_keeps_tile_counts_grouped_waves_and_honors_legal_pins():
 
 
 @lowers("sm90")
+def test_a_dense_mlps_price_walks_the_paired_launch_a_policy_keeping_its_gated_product_runs(monkeypatch):
+    """A dense bf16 SwiGLU MLP on an H100 under a remat policy that keeps its gated product (its pair's
+    roundings kept as residuals, `_RetainedPair`): the fused arm of its price walks the paired launch the
+    fused MLP runs there, its derived seconds that launch's own, where the price walked the bare rounded
+    epilogue, a launch the MLP never runs (row 16772)."""
+    from dew.nn import gated_mlp
+    from dew.nn.kernels import fused_gemm, grouped_matmul, tuning
+    from dew.nn.mlp import GatedMLP
+    from dew.nn.residuals import Residual, recomputing
+
+    walked = []
+    walk = fused_gemm.launch_seconds
+
+    def recorded(*args, **kwargs):
+        walked.append((kwargs["epilogue"], walk(*args, **kwargs)))
+        return walked[-1][1]
+
+    monkeypatch.setattr(fused_gemm, "launch_seconds", recorded)
+    gated_mlp._paired_cheaper.cache_clear()
+    layer = GatedMLP(hidden_features=512, out_features=2048, activation="swiglu", dtype=jnp.bfloat16)
+    x = jax.ShapeDtypeStruct((4096, 2048), jnp.bfloat16)
+    params = jax.eval_shape(layer.init, jax.random.key(0), x)
+    with generation.assumed("sm90"), recomputing((), retained=(Residual.GATED_PRODUCT,)):
+        jax.eval_shape(layer.apply, params, x)
+        with generation.chosen(gated_mlp="fused", grouped_matmul="mosaic"), tuning.seen() as seen:
+            jax.eval_shape(layer.apply, params, x)
+        target = generation.gpu_target()
+        own = next(each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)
+                   and each.arguments.arguments.get("paired") is not None)
+        launched = own.op.derived_seconds(own.arguments, target)
+    priced = [seconds for epilogue, seconds in walked if epilogue is not None]
+    assert launched is not None and priced == [launched], (priced, launched)
+
+
+@lowers("sm90")
 def test_a_fused_expert_mlps_paired_launch_takes_the_tile_the_pair_apart_takes():
     """A fused expert MLP's paired gate and up launch (a 256-expert bank of 2048 to 512 experts over a step's
     top-8 routed tokens, on an H100) reads its three outputs out a chunk of columns at a time, so it takes the

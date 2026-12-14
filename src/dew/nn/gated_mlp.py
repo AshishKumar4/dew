@@ -448,22 +448,25 @@ def _paired_cheaper(gated: tuple[str, float | None], form: tuple[bool, bool, int
 
     if cost.rates(target, device=True).tensor is None:
         return False
-    hooked, _, outputs = form
-    consumers = rounded = None
+    hooked, retained, outputs = form
+    consumers = rounded = epilogue = None
     if hooked:
         rounded = activations.rounded_gated(activations.gated_hook(*gated), dtype)
+        # The epilogue the launch runs (`_paired_epilogue`): the retained pair's, which keeps the pair as
+        # residuals, where the form keeps them.
+        epilogue = _RetainedPair(rounded) if retained else rounded
         paired = jax.ShapeDtypeStruct((rows, 2 * hidden), dtype)
         consumers = jax.make_jaxpr(lambda product: rounded(product[:, :hidden], product[:, hidden:]))(
             paired).jaxpr
 
-    def walked(epilogue, count: int) -> float | None:
+    def walked(after, count: int) -> float | None:
         # An arm's launch at the tile it derives (`fused_gemm.launch_seconds`).
         return fused_gemm.launch_seconds(rows, depth, hidden, dtype, precision, paired=True,
-                                         epilogue=epilogue, out_dtypes=(dtype,) * count, target=target,
+                                         epilogue=after, out_dtypes=(dtype,) * count, target=target,
                                          groups=groups, gathered=gathered)
 
     # The pair through its epilogue into its outputs, and the plain pair into its two.
-    launches = (walked(rounded, outputs), walked(None, 2))
+    launches = (walked(epilogue, outputs), walked(None, 2))
     region = fused_gemm.Region(
         rows=rows, depth=depth, width=2 * hidden, operands=dtype, result=dtype, precision=precision,
         operand_bytes=float((rows + (groups or 1) * 2 * hidden) * depth * dtype.itemsize),
