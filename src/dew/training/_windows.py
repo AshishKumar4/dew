@@ -36,8 +36,9 @@ _WINDOWS: collections.OrderedDict = collections.OrderedDict()
 
 
 def window_shapes[L, E](state: TrainState, batch: Batch, shapes, records: Batch, *, window: int,
-                        split: int, objective: Objective[L, E], sampled: bool) -> TrainState:
-    """Pool the loss's statistics and its prepared records on one replica. No device buffers are built."""
+                        split: int, objective: Objective[L, E], sampled: bool, replayed: bool) -> TrainState:
+    """Pool the loss's statistics and its prepared records on one replica. No device buffers are built. Its
+    start where a save inside the window writes it (`replayed`, `dew.state.replays_window`), else none."""
     if window == 1:
         return state.with_window(None) if state.window is not None else state
     stats, aux = shapes
@@ -84,7 +85,8 @@ def window_shapes[L, E](state: TrainState, batch: Batch, shapes, records: Batch,
     # Only statistics need a trace. All replay trees reserve one slot for each prior microbatch.
     stats_window = jax.eval_shape(statistics)
     # The state as the window's first microbatch finds it, which a save inside the window writes.
-    started = jax.tree.map(lambda leaf: shape(leaf.shape, leaf.dtype), started_fields(state, aux.variables))
+    started = jax.tree.map(lambda leaf: shape(leaf.shape, leaf.dtype),
+                           started_fields(state, aux.variables)) if replayed else None
     pending = stats_window.replace(
         gradient=gradient, variables=buffer(mutable), batches=None if shared else buffer(records),
         replayed_statistics=None if shared else buffer(stats_window.batch_statistics), started=started)
@@ -93,8 +95,8 @@ def window_shapes[L, E](state: TrainState, batch: Batch, shapes, records: Batch,
     held = state.accumulation
     assert held is not None
     # A window a checkpoint held, laid out as the step's but holding no start, read with the step's
-    # (`dew.training.compiler.unknown_start` makes it).
-    return state if held.started is not None else state.with_window(
+    # (`dew.training.compiler.unknown_start` makes it); as it is where the step's holds none either.
+    return state if held.started is not None or started is None else state.with_window(
         dataclasses.replace(held, started=started))
 
 
