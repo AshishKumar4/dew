@@ -378,8 +378,8 @@ def launched_twice(x, w, v, other):
 def test_a_models_launched_projections_take_their_neighbours_forward_and_in_reverse():
     """A model's projections, each a bound launch of the template (row 16710: a training step's pass formed no
     region around one), take their neighbours on an H100 naming the template: differentiated, each forward's
-    consumers are its launch's epilogue and the sum of the rows' two input gradients one launch's, no sum of
-    them left to XLA apart; the step holds check 1, its gradients too."""
+    consumers are its launch's epilogue and the sum of the rows' two input gradients one launch's, no sum
+    left to XLA apart; the step holds check 1, its gradients too."""
     from contract_support import normal_drawn
     from reference_error import assert_as_exact, with_gradients
 
@@ -393,10 +393,9 @@ def test_a_models_launched_projections_take_their_neighbours_forward_and_in_reve
 
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
         rewritten = algebra.rewritten(stepped, kernels=True)
-        with generation.routes() as found:
-            program = jax.make_jaxpr(rewritten)(*shapes)
-        assert [r for r in found if r.choice == "gemm_epilogue" and r.kernel == "fused"], found
-        assert not [e for e in program.jaxpr.eqns if str(e.primitive) == "add_any"], program
+        program = jax.make_jaxpr(rewritten)(*shapes)
+        # Each sum the step writes (the forward's two, the rows' cotangent) runs in a launch's epilogue.
+        assert not [e for e in program.jaxpr.eqns if str(e.primitive) in ("add", "add_any")], program
         assert_as_exact(jax.jit(rewritten), jax.jit(stepped), operands, "launched projections under the pass",
                         seeds=8, truth_fn=wide)
 
