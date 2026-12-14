@@ -352,6 +352,48 @@ def test_a_refused_gathered_tile_leaves_its_launch_a_config_it_takes(depth):
         assert offered is not None and offered not in refused and op.legal(ba, offered, target), offered
 
 
+def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model():
+    """`producers.rungs` of a gathered warpgroup MMA tile a compile refused at its producer's least, its
+    consumers' model past the program's entry share (a fused gated paired launch at 128 x 128, its pair read
+    a chunk of columns at a time, `ColumnLocal`): its first rung the producer's cap leaving the consumers
+    their model's registers (`resources.stated_producer`), which the launch takes (`legal`), so a compile
+    holding it keeps the tile. Its top first, the consumers' entry share below their model, an H100's every
+    rung spilled to 128 and the one that held, at 120, was past the model's, the call stepped down."""
+    import dataclasses
+
+    from dew.nn.activations import gated_hook, rounded_gated
+    from dew.nn.kernels.templates import report, resources
+    from dew.nn.kernels.templates.gemm import producers
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+
+    bf16 = jnp.bfloat16
+    sizes = jnp.asarray([512, 512], jnp.int32)
+    table = jnp.arange(1024, dtype=jnp.int32) % 512
+    epilogue = Hook(ColumnLocal(rounded_gated(gated_hook("swiglu"), bf16), rows_local=True))
+
+    def paired(tokens, first, second):
+        return gemm.gemm(tokens, first, sizes, compute=bf16, out_dtype=bf16, out_dtypes=(bf16,) * 3,
+                         paired=second, gather=table, epilogue=epilogue)
+
+    shapes = (jax.ShapeDtypeStruct((512, 2048), bf16), jax.ShapeDtypeStruct((2, 2048, 512), bf16),
+              jax.ShapeDtypeStruct((2, 2048, 512), bf16))
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
+        jax.make_jaxpr(paired)(*shapes)
+    [ba] = [observed.arguments for observed in launches
+            if observed.arguments.arguments.get("paired") is not None
+            and not observed.arguments.arguments.get("trans_rhs")]
+    op = ba.op
+    with generation.assumed("sm90"), report.refusals():
+        target = generation.gpu_target()
+        tile = dataclasses.replace(op.derived(ba, target), block_n=128, stages=3, grid_block_n=4,
+                                   producers=resources.Producers())
+        needed = op.registers(ba, tile, target)
+        assert needed > resources.entry_registers(3), needed
+        report.refuse([(report._identity(op, ba, target), tile, frozenset({op.KERNEL}))])
+        first = next(producers.rungs(op, ba, tile, target))
+        assert op.legal(ba, first, target), (needed, first.producers)
+
+
 def _routed(rows, matrix, *, routes=2, **options):
     """`rows`' first token read by `routes` routes of one group of a gathered projection by `matrix`."""
     return gemm.gemm(rows, matrix, jnp.asarray([routes], jnp.int32),
