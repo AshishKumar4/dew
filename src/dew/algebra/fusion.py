@@ -1588,31 +1588,9 @@ def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region)
         if not all(not isinstance(var, jcore.Var) or var in known for var in equation.invars):
             return None
         known.update(equation.outvars)
-    if source not in known:
+    if source not in known or (streamed := _narrowed_tail(index, at, shape, made, claimed)) is None:
         return None
-    tail, sides, total, summed = [at], [], None, ()
-    reached = set(split.outvars)
-    for place in range(at + 1, len(jaxpr.eqns)):
-        equation = jaxpr.eqns[place]
-        if not any(isinstance(var, jcore.Var) and var in reached for var in equation.invars):
-            continue
-        outside = [var for var in equation.invars if isinstance(var, jcore.Var) and var not in reached]
-        if place in claimed or any(_bits(var) for var in (*equation.invars, *equation.outvars)):
-            break
-        if total is None and _elementwise(equation, shape) and all(
-                shape_of(var) == shape and var not in made for var in outside):
-            sides += [var for var in outside if var not in sides]
-        elif (total is None and equation.primitive is jax.lax.reduce_sum_p and not outside
-              and tuple(equation.params["axes"]) == (len(shape) - 2,)):
-            total, summed = place, shape_of(equation.outvars[0])
-        elif total is not None and not outside and _elementwise(equation, summed):
-            pass
-        else:
-            break
-        tail.append(place)
-        reached.update(equation.outvars)
-    if total is None:
-        return None
+    tail, sides, total = streamed
     # A side the program lays out to the split shape from another value (the streams' normed rows, which a
     # reverse reads too): laid again in the region from that value, the program's layout kept for its other
     # readers, so the region is written where its rounding is first read whatever comes between.
@@ -1646,6 +1624,37 @@ def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region)
     plan = _Narrowing(ways, width, rounding, tuple(chain), at, tuple(tail), total, tuple(sides), tuple(laid),
                       plain)
     return Region(tuple(places), inputs, outputs, written, region.product, region.form, narrowed=plan)
+
+
+def _narrowed_tail(index: Index, at: int, shape: tuple[int, ...], made: set[jcore.Var], claimed: set[int]
+                   ) -> tuple[list[int], list[jcore.Var], int] | None:
+    """The stages from the split at `at` (`_narrowed`): entrywise ones over its `shape` whose operands from
+    outside are of that shape and made outside the region (`made`), its sides; a sum over the streams' axis;
+    then entrywise ones over the sum's shape; the places (the split's first), the sides and the sum's place,
+    None where no sum follows."""
+    jaxpr = index.jaxpr
+    tail, sides, total, summed = [at], [], None, ()
+    reached = set(jaxpr.eqns[at].outvars)
+    for place in range(at + 1, len(jaxpr.eqns)):
+        equation = jaxpr.eqns[place]
+        if not any(isinstance(var, jcore.Var) and var in reached for var in equation.invars):
+            continue
+        outside = [var for var in equation.invars if isinstance(var, jcore.Var) and var not in reached]
+        if place in claimed or any(_bits(var) for var in (*equation.invars, *equation.outvars)):
+            break
+        if total is None and _elementwise(equation, shape) and all(
+                shape_of(var) == shape and var not in made for var in outside):
+            sides += [var for var in outside if var not in sides]
+        elif (total is None and equation.primitive is jax.lax.reduce_sum_p and not outside
+              and tuple(equation.params["axes"]) == (len(shape) - 2,)):
+            total, summed = place, shape_of(equation.outvars[0])
+        elif total is not None and not outside and _elementwise(equation, summed):
+            pass
+        else:
+            break
+        tail.append(place)
+        reached.update(equation.outvars)
+    return None if total is None else (tail, sides, total)
 
 
 def _stages_bound(equations: Sequence[jcore.JaxprEqn], values: dict, tile: tuple[int, ...] | None = None
