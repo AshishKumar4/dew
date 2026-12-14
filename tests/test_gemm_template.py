@@ -303,10 +303,8 @@ def test_every_variant_of_the_mosaic_launches_holds_check_1(generation_name):
                                     truth_fn=functools.partial(plain, wide=jnp.float64, out=jnp.float64))
 
 
-ROW_PARTIALS = (None, quantized.Form(32, transposed=True, summed=True))
-"""A product's outputs' forms where its second is its rows' partial sums: each 32-column block's, two a
-64-column chunk (a transposed form's buffer two rows at least where the tile's columns hold them,
-`pricing.read_holds`)."""
+ROW_PARTIALS = (None, quantized.Form(64, transposed=True, summed=True))
+"""A product's outputs' forms where its second is its rows' partial sums: each 64-column block's."""
 
 
 def silu_summed(acc):
@@ -322,12 +320,13 @@ ROW_SUMMED = hooks.StatedEpilogue(silu_summed, (), out_forms=ROW_PARTIALS)
 @pytest.mark.parametrize("kernel", ["mosaic", "xla"])
 def test_a_dense_products_row_sums_stored_as_its_blocks_partials_hold_check_1(kernel):
     """A dense product whose epilogue's second output is stored summed (`quantized.Form.summed`): each
-    32-column block's row sums of the epilogue's own values, `[width // 32, rows]` fp32, which a sum over the
+    64-column block's row sums of the epilogue's own values, `[width // 64, rows]` fp32, which a sum over the
     blocks past the launch makes each row's sum over its columns, so no `[rows, width]` value is stored for
     a row reduction after a product (the algebra pass's); an sm90's launch interpreted, and XLA's program,
-    on par with the product summed whole (check 1) against float64. A grouped call's refused: a transposed
-    store takes a share's whole rows."""
-    rows, depth, width = 136, 128, 256
+    on par with the product summed whole (check 1) against float64, its rows whole 128-row shares (a
+    transposed chunk of one stored column runs a share past the rows' end into its next column,
+    `stores.into_next_column`). A grouped call's refused: a transposed store takes a share's whole rows."""
+    rows, depth, width = 256, 128, 256
 
     def draw(seed):
         rng = np.random.default_rng(seed)
@@ -338,7 +337,7 @@ def test_a_dense_products_row_sums_stored_as_its_blocks_partials_hold_check_1(ke
         with generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel):
             product, partials = gemm.gemm(x, w, None, epilogue=Hook(ROW_SUMMED), out_dtype=jnp.bfloat16,
                                           out_dtypes=(jnp.bfloat16, jnp.float32), interpret_on_cpu=True)
-        assert partials.shape == (width // 32, rows), partials.shape
+        assert partials.shape == (width // 64, rows), partials.shape
         return product, partials.sum(axis=0)
 
     def whole(x, w, wide=jnp.float32, out=jnp.bfloat16):

@@ -336,8 +336,8 @@ def _streams_read(tile=None, *, rows: int = 4096, width: int = 2048, interpret: 
 
 
 def _row_partials(rows: int = 4096, depth: int = 2048, width: int = 4096):
-    """A dense product beside its rows' partial sums of its SiLU, each 32-column block's (`ROW_SUMMED`,
-    `quantized.Form.summed`), `[width // 32, rows]` fp32, at its derived tile."""
+    """A dense product beside its rows' partial sums of its SiLU, each 64-column block's (`ROW_SUMMED`,
+    `quantized.Form.summed`), `[width // 64, rows]` fp32, at its derived tile."""
     def product(x, w):
         with generation.chosen(grouped_matmul="mosaic"):
             return gemm.gemm(x, w, None, epilogue=Hook(ROW_SUMMED), out_dtype=jnp.bfloat16,
