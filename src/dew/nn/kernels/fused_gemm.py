@@ -69,6 +69,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
     consumer_form,
     hook_forms,
     prologue_form,
+    stated_forms,
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.kernels.templates.product import declared as declared_product
@@ -359,10 +360,13 @@ def launch_seconds(rows: int, depth: int, width: int, dtype, precision: Precisio
     lhs = jax.ShapeDtypeStruct((rows, depth), dtype)
     matrix = jax.ShapeDtypeStruct((1, depth, width), dtype)
     dtypes = tuple(jnp.dtype(each) for each in out_dtypes)
+    # Several where an epilogue states its outputs' forms, one of them too (`wide.Gated`'s narrowed product):
+    # `gemm` stores a formed output as one of several, its stores and staging the form's.
+    several = len(dtypes) > 1 or stated_forms(epilogue) is not None
     with generation.as_target(target):
         (launched, arguments, options), _ = gemm._gemm_call(
             lhs, matrix, jnp.full((1,), rows, jnp.int32), None, (), (), epilogue, (), (), dtypes,
-            several=len(dtypes) > 1, transpose_rhs=False, interpret=False, precision=precision, dense=True,
+            several=several, transpose_rhs=False, interpret=False, precision=precision, dense=True,
             paired=matrix if paired else None, first=None, gather=None, scatter=None, summed_as=())
         mosaic = next(each for each in launched if isinstance(each, grouped_matmul.MosaicGmm))
         return mosaic.derived_seconds(mosaic.bind(*arguments, **options), target)

@@ -70,6 +70,30 @@ def test_a_regions_arms_are_priced_no_faster_than_their_launches_walks_at_their_
     assert walked is not None and walked >= fused, (walked, fused)
 
 
+def test_a_formed_single_outputs_launch_seconds_are_its_launchs_own():
+    """`fused_gemm.launch_seconds` of a wide gated product (`wide.gated_product`: one output, the narrowed
+    gated product its epilogue's form states) at the walk its own launch takes on an H100: its output stored
+    a narrowed column a wide pair, as `gemm` stores a formed output, one of several."""
+    from dew.nn.activations import gated_hook
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.templates.gemm import wide
+
+    rows, depth, hidden, bf16 = 8192, 2048, 4096, jnp.dtype(jnp.bfloat16)
+    hook = gated_hook("swiglu")
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
+        jax.eval_shape(functools.partial(wide.gated_product, hook=hook, out_dtype=bf16),
+                       jax.ShapeDtypeStruct((rows, depth), bf16),
+                       jax.ShapeDtypeStruct((depth, 2 * hidden), bf16))
+        target = generation.gpu_target()
+        own = next(each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm))
+        assert isinstance(own.op, grouped_matmul.MosaicGmm)
+        launched = own.op.derived_seconds(own.arguments, target)
+        priced = fused_gemm.launch_seconds(rows, depth, 2 * hidden, bf16, None, paired=False,
+                                           epilogue=wide.Gated(hook, bf16, False), out_dtypes=(bf16,),
+                                           target=target)
+    assert launched is not None and priced == launched, (priced, launched)
+
+
 @pytest.mark.check1_shards(seeds=32, per_task=8)
 def test_fused_product_fuses_its_epilogue_with_gather_and_scatter():
     """`fused_gemm.product`: the token-order producer runs in XLA, so its derivative sums each token's
