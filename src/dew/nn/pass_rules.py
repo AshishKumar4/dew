@@ -485,6 +485,16 @@ class ResidualReads:
         partial = (self.source_count(span) - 1,) if place else ()
         return (*range(self.fixed_sources(span) + block), *partial)
 
+    @classmethod
+    def loop_res(cls, block_size: int, read_at: PassReads | TimeReads, **overrides) -> ResidualReads:
+        """Residual reads as LoopRes reads its looped layers (arXiv 2611.31094, its Eq. 3): each layer's input
+        the softmax mixture of its sources (`anchored` False), each scored by its unscaled content query
+        against the source's normalized rows plus its identity query against the source's key
+        (`identity_keys`, `scaled` False), and each pass's output read once more before the coda
+        (`core_read`); `overrides` any field's own value."""
+        fields = {"identity_keys": True, "scaled": False, "anchored": False, "core_read": True}
+        return cls(block_size, read_at, **{**fields, **overrides})
+
     def core_starts(self, span: tuple[int, int]) -> tuple[float, ...]:
         """The weight `ω` a pass's output gives each of its core read's sources (`core_read`): one on the
         anchor and its own sub-blocks, zero on the previous pass's, which it holds none of."""
