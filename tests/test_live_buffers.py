@@ -340,7 +340,7 @@ def test_a_steps_fit_places_each_of_its_outputs_in_a_granule_of_its_own():
     """A step's fit check places each output it writes over no donated argument in its allocator's granules
     (`CompiledMemory.placed`, read off its buffer assignment): a step of many scalar outputs holds a granule a
     scalar beside its temporaries, where XLA's output bytes count each scalar's four (row 8792)."""
-    from dew.telemetry.instrumentation import GRANULE, compiled_memory
+    from dew.telemetry.instrumentation import compiled_memory
     from dew.training.memory import placed_beside
 
     count = 64
@@ -348,4 +348,5 @@ def test_a_steps_fit_places_each_of_its_outputs_in_a_granule_of_its_own():
         compiled = jax.jit(lambda x: tuple(x[index] * 2 for index in range(count))).lower(
             jax.ShapeDtypeStruct((count,), jnp.float32)).compile()
     stats = compiled_memory(compiled)
-    assert stats is not None and placed_beside(stats, 0) >= count * GRANULE, stats
+    # A GPU allocator's granule, 256 bytes (`instrumentation.GRANULE`).
+    assert stats is not None and placed_beside(stats, 0) >= count * 256, stats
