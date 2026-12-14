@@ -4,6 +4,7 @@
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 from generation_support import lowers
 
@@ -69,8 +70,7 @@ def test_a_blackwells_whole_tile_grams_take_the_syrk_a_receipt_timed_ahead_short
     bf16 Gram and polynomial it timed, a wave's or fewer (a 1024 x 2560 Gram's 20 multiprocessors of 148 at
     0.81x its time), the unnamed selector takes the kernel at a 2560 x 9216 Gram (110 of 148) and a
     1024 x 2560 one, and keeps XLA's at a hybrid step's two 640-wide Grams, no whole number of its tiles,
-    which the receipt timed behind, and at an empty contraction, whose launch would walk no step
-    (`syrk.measured`, `syrk.SHORT_OF_A_WAVE`)."""
+    which the receipt timed behind (`syrk.measured`, `syrk.SHORT_OF_A_WAVE`)."""
     def routes(shape, *, transpose: bool):
         with generation.assumed("sm100"), generation.routes() as found:
             jax.eval_shape(lambda a: symmetric_gram(a, transpose=transpose),
@@ -80,4 +80,13 @@ def test_a_blackwells_whole_tile_grams_take_the_syrk_a_receipt_timed_ahead_short
     assert routes((2560, 9216), transpose=False) == ["mosaic"]
     assert routes((1024, 2560), transpose=False) == ["mosaic"]
     assert routes((2, 2048, 640), transpose=True) == ["xla"]
-    assert routes((1024, 0), transpose=False) == ["xla"]
+
+
+@pytest.mark.parametrize("named", [{}, {"syrk": "mosaic"}])
+def test_an_empty_symmetric_product_is_xlas_zeros_named_or_not(named):
+    """A Gram of no depth, unnamed or naming the kernel (`generation.chosen`), hands off to XLA's zeros
+    (`symmetric.SYRK`'s `extent`): a launch of no steps would store its accumulators unwritten."""
+    with generation.assumed("sm100"), generation.chosen(**named), generation.routes() as found:
+        gram = symmetric_gram(jnp.ones((8, 0), jnp.bfloat16))
+    assert [route.kernel for route in found if route.choice == "syrk"] == ["xla"]
+    np.testing.assert_array_equal(np.asarray(gram, np.float32), np.zeros((8, 8), np.float32))
