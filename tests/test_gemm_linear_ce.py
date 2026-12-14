@@ -309,13 +309,15 @@ def test_a_4b_heads_chunk_gradients_compile_with_their_prologues_on_sm90():
                for each in compiled), [each.config for each in compiled]
 
 
-def test_a_bf16_heads_terms_and_stored_logits_from_one_launch_hold_check_1():
+@pytest.mark.parametrize("vocab", [97, 256], ids=["padded", "whole"])
+def test_a_bf16_heads_terms_and_stored_logits_from_one_launch_hold_check_1(vocab):
     """A bf16 head's logits over a chunk of tokens and its rows' terms from the one launch that stores them
     (`linear_ce.head_terms`, `MOSAIC_LINEAR_CE`'s `logits`), an sm90's launch interpreted, on par with XLA's
     bf16 head (check 1) against the float64 head whose logits round to bf16 (`rounded_to`): the logits as
-    stored, each token's loss and log partition, and the share of its row's mass off its target. Operands
-    of eighths, so every product's sum is exact in any order."""
-    tokens, features, vocab = 96, 64, 97
+    stored, each token's loss and log partition, and the share of its row's mass off its target, over a
+    vocabulary its tiles pad and one they hold whole. Operands of eighths, so every product's sum is exact in
+    any order."""
+    tokens, features = 96, 64
 
     def draw(seed):
         keys = jax.random.split(jax.random.key(seed), 3)

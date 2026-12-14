@@ -47,11 +47,12 @@ from dew.nn.precision import exact_products
 LINEAR_CE = "dew_linear_ce"
 """Kernel name for GEMM-fused linear cross-entropy launches."""
 
-FINISH_OPERATIONS = 15
+FINISH_OPERATIONS = 9
 """The vector operations `_linear_ce_finish_tile` spends on a logit beside its one exponential: its rounding
-to bf16 and back, its column's place and the vocabulary's mask, its share of the row's maximum and its shift
-by it, and the sum's, the target's and the rest's compares, selects and adds. What its walk's price takes
-its epilogue's work at (`_walk_seconds`): on an H100's CUDA cores, 0.6 ms of a 4B head's 8192-token loss."""
+to bf16 and back, its share of the row's maximum and its shift by it, its compare with the row's target and
+the target's and the rest's selects and adds (a padded vocabulary's last tile's mask apart). What its walk's
+price takes its epilogue's work at (`_walk_seconds`): on an H100's CUDA cores, 0.4 ms of a 4B head's
+8192-token loss."""
 
 
 def supports_dtype(dtype) -> bool:
@@ -123,13 +124,14 @@ def linear_ce_launch_of(tiles: Tiles, shape: tuple[int, int, int], dtype, *, tra
 def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smems, side_barriers,
                            out_m, out_l, out_t, out_r, vocab: int, columns: int,
                            family: mosaic.Family, tiles: Tiles, round_logits: bool = False,
-                           logits: tuple | None = None) -> None:
+                           logits: tuple | None = None, masked: bool = True) -> None:
     """Reduce one `[share, columns]` fp32 logit tile into per-row `(m, l, target_logit, rest)` summaries
     through the toolkit's native side-operand staging (`family.loaded`/`side_tile`), each written from its
     registers (`family.vector_written`/`as_row`); with `round_logits` each logit rounds to bf16 before its
     bias and softmax, as a bf16 head's product does (`precision.bf16_product`). With `logits`, `(store,
     out)`, the persistent launch's store and the logits' output, each chunk of the tile is stored there in
-    the output's dtype as it is reduced, by the family's staged store (`Family.persist`'s)."""
+    the output's dtype as it is reduced, by the family's staged store (`Family.persist`'s). `masked`, where
+    the vocabulary is padded to whole tiles, its columns past `vocab` left out of the row's sums."""
     row_start, ni, col_tile = tile
     part_row = row_start + tiles.share_row(wg)
     row_slice = pl.ds(part_row, tiles.share)
@@ -152,16 +154,22 @@ def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smem
             bias_col = family.side_tile(side_smems[1].at[wg].at[slice(start, start + z.shape[1])],
                                         ("columns",)).astype(jnp.float32)
             z = z + jax.lax.broadcast_in_dim(bias_col, z.shape, (1,))
-        col_global = col_tile + start + family.iota(z.shape, 1)
-        in_vocab = col_global < vocab
-        z_masked = jnp.where(in_vocab, z, jnp.float32(-jnp.inf))
-        m_chunk = jnp.max(z_masked, axis=1)
+        columns_in = family.iota(z.shape, 1)
+        if masked:
+            # Only a padded vocabulary's last tile holds columns past it, none a row's target.
+            z = jnp.where(col_tile + start + columns_in < vocab, z, jnp.float32(-jnp.inf))
+        m_chunk = jnp.max(z, axis=1)
         peak_chunk = jnp.where(jnp.isfinite(m_chunk), m_chunk, jnp.float32(0.0))
-        exp_z = jnp.exp(z_masked - jax.lax.broadcast_in_dim(peak_chunk, z.shape, (0,)))
-        l_chunk = jnp.sum(exp_z, axis=1)
-        hit = in_vocab & (col_global == jax.lax.broadcast_in_dim(targets_row, z.shape, (0,)))
+        exp_z = jnp.exp(z - jax.lax.broadcast_in_dim(peak_chunk, z.shape, (0,)))
+        # Each row's target's place in the chunk, a row's own (a padded row's -1 none of its columns).
+        target_in = targets_row - (col_tile + start)
+        hit = columns_in == jax.lax.broadcast_in_dim(target_in, z.shape, (0,))
         t_chunk = jnp.sum(jnp.where(hit, z, jnp.float32(0.0)), axis=1)
         r_chunk = jnp.sum(jnp.where(hit, jnp.float32(0.0), exp_z), axis=1)
+        # The row's sum, its rest and its target's exponential, a row's one where the chunk holds it: the
+        # exponential its column took, of the same logit and peak.
+        held = (target_in >= 0) & (target_in < z.shape[1])
+        l_chunk = r_chunk + jnp.where(held, jnp.exp(t_chunk - peak_chunk), jnp.float32(0.0))
         if m_acc is None:
             m_acc, l_acc, t_acc, r_acc = m_chunk, l_chunk, t_chunk, r_chunk
         else:
@@ -312,7 +320,7 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
                     side_smems=side_smems, side_barriers=side_barriers,
                     out_m=out_m, out_l=out_l, out_t=out_t, out_r=out_r, vocab=vocab,
                     columns=block_n, family=family, tiles=tiles, round_logits=round_logits,
-                    logits=(store, out_logits[0]) if out_logits else None)
+                    logits=(store, out_logits[0]) if out_logits else None, masked=v_pad != vocab)
             family.persist(streams, (total_tiles,), schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=allocations.outputs, interpret=bool(interpret),
                            in_flight=family.in_flight, unrolled=True, accumulators=allocations.held,
