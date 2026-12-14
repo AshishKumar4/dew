@@ -1664,10 +1664,10 @@ class MosaicGmm(_Mosaic):
         multiprocessor's rates), which every program forms again for each column tile it walks of them, as
         each step's wait past its products (`SplitWalk.serial`; where a rewriting warpgroup forms it beside
         the products, `rewritten`, its excess over a step's alone), and its epilogue's over the `outputs`
-        values of its product it reads out, at the device's rates (`SplitWalk.stored`'s `finishing`). A gated residual's up
-        product (a low-rank gate's 256 columns), its silu formed in a prologue, formed it again for each of
-        its 128 column tiles at 64 columns a tile: bound by its special functions, 920 us a launch on an
-        H100, where the walk priced none of them."""
+        values of its product it reads out, at the device's rates (`SplitWalk.stored`'s `finishing`). A
+        gated residual's up product (a low-rank gate's 256 columns), its silu formed in a prologue, formed it
+        again for each of its 128 column tiles at 64 columns a tile: bound by its special functions, 920 us a
+        launch on an H100, where the walk priced none of them."""
         from .templates import cost
         from .templates.gemm.locality import effective_hooks
 
