@@ -79,7 +79,8 @@ class RefinementLoss:
         if self.target_passes is not None and (type(self.target_passes) is not int or self.target_passes < 2):
             raise ValueError("a refinement target needs at least two passes")
         if type(self.extra_target_passes) is not int or self.extra_target_passes < 0:
-            raise ValueError(f"a refinement target's extra passes are a count, not {self.extra_target_passes!r}")
+            raise ValueError("a refinement target's extra passes are a count, not "
+                             f"{self.extra_target_passes!r}")
         if self.target_passes is not None and self.extra_target_passes:
             raise ValueError("a refinement target continues to target_passes or by extra_target_passes, "
                              "not both")
@@ -372,6 +373,7 @@ def _chosen_endpoint(chosen: jax.Array, owned: jax.Array, walk: Ends, first: Fie
                      *, endpoints: bool) -> tuple[FieldPoint, jax.Array]:
     """Select a document's complete state; the last exit takes the continued teacher, as does filler, and so
     does a walk of one pass, whose first pass is its last."""
+    assert walk.total_passes is not None
     halted = (owned >= 0) & (chosen == 0) & (walk.total_passes > 1)
     goal = jax.tree.map(lambda x, y: jnp.where(_over(halted, x), x, y), first, end)
     if endpoints:
@@ -464,8 +466,8 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
             first = initial_bank(reads, walk.first, walk.lanes_last.dtype)
             end = MemoryBank(walk.last, walk.lanes_last)
         if term is not None and (continued := term.continued(site_model)):
-            assert query is not None
-            loop = site_model.loop
+            loop = site_model.loop if isinstance(site_model, _LoopSite) else None
+            assert query is not None and loop is not None and walk.total_passes is not None
             # Each later pass's time, past the walk's own count to its continuation's last: the passes the
             # walk ran (drawn or stated, `total_passes`) are the first its continuation follows.
             later = jnp.asarray(later_times(loop, range(1, loop.steps + continued)), jnp.float32)
