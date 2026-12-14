@@ -115,8 +115,10 @@ def test_cotangents_side_by_side_derive_and_pin_no_depth_split():
                              (spec((131072, 128)),), out_dtype="float32", interpret=False, dense=True)
         tile = launch.derived(beside, target)
         assert tile is not None and tile.splits == 1, tile
-        # A split is its consumers' shared tile's (no ping-pong's: `Tiles`), which the beside call refuses.
-        assert not launch.legal(beside, dataclasses.replace(tile, splits=2, pingpong=False), target)
+        # The plain call's split tile, at the cotangents' columns, held beside but for its split.
+        split = dataclasses.replace(launch.derived(plain, target), block_n=128)
+        assert launch.legal(beside, dataclasses.replace(split, splits=1), target), split
+        assert not launch.legal(beside, split, target), split
     # A GH200's Qwen3.5-4B key kernel gradient (12,288 rows, 2560 x 1024): its pair tile's last wave short,
     # balanced, its swapped tile (`MosaicTgmm._swapped`, nvjet's 128 x 160 over the 1024 x 2560 swapped, one
     # wave, its cotangent in parts) weighed beside it and priced below it; refused on the call, another; a
