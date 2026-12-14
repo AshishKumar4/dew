@@ -29,13 +29,7 @@ from dew.nn.kernels.templates import (
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import derivation, launched_whole
 from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, typed
-from dew.nn.kernels.templates.gemm.mosaic_gpu import (
-    APPROX_MATH,
-    MOVES,
-    _oriented,
-    _walked_products,
-    partial_runs,
-)
+from dew.nn.kernels.templates.gemm.mosaic_gpu import APPROX_MATH, MOVES, _oriented, _walked_products
 from dew.nn.kernels.templates.gemm.pricing import (
     TilesTemplate,
     epilogue_registers,
@@ -200,9 +194,7 @@ def linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, *, tiles: Til
               shared: int | None = None, logits: bool = False) -> tuple[jax.Array, ...]:
     """GEMM-fused linear cross-entropy forward returning `(loss, peak, l, rest)` each `[M]` fp32 without
     materializing `[M, V]` logits in global memory (row 6103); with `logits`, the `[M, V]` logits too, in
-    `x`'s dtype, each the product's fp32 sum rounded once, stored from the same tiles. A vocabulary its tile's
-    columns do not divide runs its last column tile partial where the launch's loads past the matrix read
-    zeros and its stores past the logits are dropped (`_width_partial`), its matrix unpadded."""
+    `x`'s dtype, each the product's fp32 sum rounded once, stored from the same tiles."""
     if x.ndim != 2 or weight.ndim != 2 or targets.ndim != 1:
         raise ValueError(f"linear_ce expects 2D x/weight and 1D targets, got "
                          f"{x.shape}, {weight.shape}, {targets.shape}")
@@ -224,13 +216,10 @@ def linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, *, tiles: Til
     m_pad = whole(m, m_unit)
     v_pad = whole(v, n_unit)
     k_pad = whole(k, k_unit)
-    # The matrix's columns as the launch reads them: its own where its last tile runs partial.
-    v_held = v if _width_partial(tiles, x.dtype, v, interpret, transpose_rhs=transpose_rhs,
-                                 has_bias=bias is not None) else v_pad
     if m_pad != m or k_pad != k:
         x = jnp.pad(x, ((0, m_pad - m), (0, k_pad - k)))
-    if v_held != v or k_pad != k:
-        w_pad = ((0, v_held - v), (0, k_pad - k)) if transpose_rhs else ((0, k_pad - k), (0, v_held - v))
+    if v_pad != v or k_pad != k:
+        w_pad = ((0, v_pad - v), (0, k_pad - k)) if transpose_rhs else ((0, k_pad - k), (0, v_pad - v))
         weight = jnp.pad(weight, w_pad)
     targets_i32 = targets.astype(jnp.int32)
     if m_pad != m:
@@ -248,20 +237,6 @@ def linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, *, tiles: Til
     summaries = _merge_summaries(out_m, out_l, out_t, out_r)
     # The logits' padded rows and columns, where the launch's operands were padded, left out.
     return (*summaries, *(each[:m, :v] if each.shape != (m, v) else each for each in stored))
-
-
-def _width_partial(tiles: Tiles, dtype, vocab: int, interpret, *, transpose_rhs: bool,
-                   has_bias: bool) -> bool:
-    """Whether `linear_ce` at `tiles` runs a vocabulary its tile's columns do not divide with its last column
-    tile partial, its matrix and logits unpadded (row 5299's, `mosaic_gpu.partial_runs`): a compiled launch
-    whose loads past the matrix read zeros and whose stores past the logits are dropped (a TMA descriptor's
-    bounds), its matrix's and logits' rows whole 16 bytes, as its descriptors' strides must be, and at least
-    one tile of columns; with no bias, whose column side's copy is no tile of the partial extent."""
-    from dew.nn.kernels.templates import copies
-
-    return (not has_bias and tile_columns(tiles, family_of(tiles, dtype)) <= vocab
-            and copies.whole_rows(vocab, dtype)
-            and partial_runs(tiles, dtype, interpret, transpose_rhs=transpose_rhs)[1])
 
 
 @tuning.lowered_once(("shape", "tiles", "transpose_rhs", "round_logits", "multiprocessors",
@@ -343,7 +318,6 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
                                              multicast=multicast(tiles, family, allocations.shared)))
 
     summary_type = (outputs.output(jnp.float32, grid[1], m),) * 4
-    # The logits at the matrix's own columns (`linear_ce`'s `_width_partial`), its stores past them dropped.
     columns = outputs.axis(weight, 0 if transpose_rhs else 1)
     logits_type = (outputs.output(x.dtype, outputs.axis(x, 0), columns),) if logits else ()
     out_type = (*summary_type, *logits_type)

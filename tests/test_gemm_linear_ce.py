@@ -9,13 +9,11 @@ import numpy as np
 import pytest
 from fla_gdn_support import KernelCase
 from generation_support import lowers
-from jax.extend import core as jcore
 from kernel_compile import compile_mosaic_kernels, mosaic_failures
 from reference_error import as_given, assert_as_exact, with_gradients
 
 from dew.nn.kernels import generation, selection, tuning
 from dew.nn.kernels.templates.gemm import linear_ce
-from dew.nn.kernels.templates.gemm.pricing import family_of, tile_columns
 from dew.nn.kernels.templates.gemm.tiling import Tiles
 from dew.nn.precision import rounded_to
 from dew.nn.protocols import OutputTable
@@ -348,43 +346,6 @@ def test_a_bf16_heads_terms_and_stored_logits_from_one_launch_hold_check_1():
     assert {type(each.op).__name__ for each in launched} == {"MosaicLinearCE"}, launched
     assert_as_exact(jax.jit(fused), jax.jit(whole), draw, "bf16 head's terms and stored logits", seeds=32,
                     truth_fn=as_given(truth))
-
-
-def _padded(jaxpr, shape: tuple[int, ...]) -> list:
-    """The `pad` equations of `jaxpr` and every program within it whose operand is of `shape`."""
-    found = []
-    for eqn in jaxpr.eqns:
-        if eqn.primitive.name == "pad" and tuple(eqn.invars[0].aval.shape) == shape:
-            found.append(eqn)
-        for param in eqn.params.values():
-            for inner in param if isinstance(param, (tuple, list)) else (param,):
-                if isinstance(inner, jcore.ClosedJaxpr):
-                    found += _padded(inner.jaxpr, shape)
-                elif isinstance(inner, jcore.Jaxpr):
-                    found += _padded(inner, shape)
-    return found
-
-
-def test_a_phi3_heads_fused_loss_reads_its_head_unpadded_on_sm90():
-    """`MOSAIC_LINEAR_CE` at Phi-3-mini's head (2048 tokens of 3072 features into 32064 words, bf16, no whole
-    number of its tile's columns) for a compile-only sm90: its launch reads the head's matrix as it is, its
-    last column tile partial (`linear_ce._width_partial`), where a padded copy of the whole head was made
-    for every call; no compile refusing it (spilling, or its warpgroup MMAs serialized: `report.refused`)."""
-    x = jax.ShapeDtypeStruct((2048, 3072), jnp.bfloat16)
-    w = jax.ShapeDtypeStruct((32064, 3072), jnp.bfloat16)
-    t = jax.ShapeDtypeStruct((2048,), jnp.int32)
-
-    def fn(x, w, t):
-        return linear_ce.MOSAIC_LINEAR_CE(x, w, t, None, transpose_rhs=True, interpret=False)[0]
-
-    with generation.assumed("sm90"), tuning.seen() as derived:
-        program = jax.make_jaxpr(fn)(x, w, t)
-    widths = {tile_columns(each.config, family_of(each.config, jnp.bfloat16)) for each in derived}
-    assert widths and all(32064 % width for width in widths), widths
-    assert not _padded(program.jaxpr, w.shape), "the head's matrix padded"
-    with generation.assumed("sm90"):
-        records = compile_mosaic_kernels([KernelCase("phi3 head", lambda: (fn, (x, w, t)))], "sm90")
-    assert not (failed := mosaic_failures(records)), "\n".join(failed)
 
 
 def test_a_4b_heads_terms_compile_with_their_stored_logits_on_sm90():
