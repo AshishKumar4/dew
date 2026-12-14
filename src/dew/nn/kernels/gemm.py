@@ -2043,9 +2043,10 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     rows landed). Where the prologue is entrywise (`_entrywise`), its VJP is the last product's epilogue
     (`_prologue_pulled`, kernel-templates Appendix C row 17), so the operand's cotangent is never written,
     the operand is written beside the cotangents unless the kernel gradient already holds it: returned third,
-    where the prologue's VJP ran apart. With `wide_rows`, `lhs`'s cotangent is left wide (fp32 or wider),
-    through a prologue's VJP taken wide too: a gathered call's, whose routes `_pulled` sums before it rounds
-    once (row 12396)."""
+    where the prologue's VJP ran apart, which reads the operand's cotangent rounded to `compute`
+    (`_prologue_cotangents`), so its product stores it so. With `wide_rows`, `lhs`'s cotangent is left wide
+    (fp32 or wider), through a prologue's VJP taken wide too: a gathered call's, whose routes `_pulled` sums
+    before it rounds once (row 12396)."""
     from dew.nn.kernels.gemm_route import _keeps_launch, _one_launch
 
     options = {'interpret_on_cpu': plain['interpret_on_cpu'], 'precision': plain['precision'],
@@ -2059,9 +2060,10 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     wide = at_least_fp32(jnp.result_type(lhs.dtype, operand_dtype,
                                          *(d.dtype for d, _ in reached if wide_rows)))
     rounded, d_operand = wide if wide_rows else operand_dtype, None
+    stored = rounded if prologue is None else operand_dtype  # the last product's, as its reader rounds it
     whole = launched_whole(lhs, reached, group_sizes, prologue_arrays, options['first'], options['gather'])
     taken = (None if entrywise
-             else _one_launch(reached, group_sizes, operand_dtype, prologue, options, whole=whole))
+             else _one_launch(reached, group_sizes, operand_dtype, options, whole=whole))
     if taken is not None:
         # The cotangents through their matrices, one product over their joined depths (`_one_launch`'s
         # form): one launch, one accumulator, rounded once (row 6783: lm-moe's start certified and built a
@@ -2069,8 +2071,7 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
         # fp32 sum), a chain's overflowing tiles summed
         # again bounded (`mosaic_gpu.guarded_walk`).
         d, matrix, form, route = taken
-        out = wide if prologue is not None else rounded
-        d_operand = jnp.asarray(_gemm(d, matrix, group_sizes, None, (), (), None, (), (), (out,),
+        d_operand = jnp.asarray(_gemm(d, matrix, group_sizes, None, (), (), None, (), (), (stored,),
                                       several=False, summed_as=(operand_dtype,), selected=route, **form,
                                       **options))
         reached = []
@@ -2088,7 +2089,7 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
                                       compute, options, emit_operand=emit_operand)
             if pulled is not None:
                 return pulled
-        out = wide if (not last or prologue is not None) else rounded
+        out = stored if last else wide
         if d_operand is not None and _keeps_launch(d, matrix, group_sizes, _added, (d_operand,), (out,),
                                                    (operand_dtype,), options):
             d_operand = jnp.asarray(_gemm(d, matrix, group_sizes, None, (), (), _added, (d_operand,),
@@ -2190,9 +2191,9 @@ def side_by_side(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *,
     automatic mesh axis splits them; a device's own rows where the caller maps them per shard): a layer's
     choice of the side-by-side product over its projections apart (`dew.nn.joined.side_by_side`)."""
     from dew.nn.kernels import grouped_matmul
-    from dew.nn.kernels.gemm_route import _one_launch, _pin_refuses
+    from dew.nn.kernels.gemm_route import DENSE_SIZES, _one_launch, _pin_refuses
 
-    sizes = jnp.full((1,), rows.shape[0], jnp.int32)
+    sizes = DENSE_SIZES
     grouped = tuple(jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype) for matrix in matrices)
     dtypes = (jnp.dtype(out_dtype),) * len(matrices)
     call, product = _gemm_call(rows, grouped[0], sizes, None, (), (), None, (), (), dtypes, several=True,
@@ -2209,7 +2210,7 @@ def side_by_side(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *,
                for matrix in grouped]
     options = {'interpret_on_cpu': False, 'precision': precision, 'transpose_rhs': True, 'dense': True,
                'first': None, 'gather': None}
-    return None if _one_launch(reached, None, rows.dtype, None, options, whole=whole) is None else forward
+    return None if _one_launch(reached, None, rows.dtype, options, whole=whole) is None else forward
 
 
 def _kernel_gradient(*args, **kwargs):
@@ -2268,8 +2269,7 @@ def _in_parts(product, lhs, rhs, counts: tuple[int, int], epilogue, epilogue_arr
     smallest first, those under fp32's significand), each exact, the earlier ones' fp32 sum added in the
     next one's epilogue (`_added`), the last one's epilogue `epilogue` on the whole sum; as exact as the fp32
     product whole, its sums fp32's (an exactly split operand's parts sum to it, row 5405). Where `depth_axis`
-    names the matrix's depth (a product's, not a kernel gradient's) and its bytes pay, one product of the
-    terms joined end to end along it: one walk sums them, one store, `epilogue` its own (row 16795)."""
+    names a product's matrix's depth and its bytes pay, one walk of its terms joined along it (row 16795)."""
     left, right = _bf16_parts(lhs, counts[0]), _bf16_parts(rhs, counts[1])
     pairs = terms(*counts)
     # Joined, a part is written and read once a term takes it; a launch a term writes its `outputs` entries'
