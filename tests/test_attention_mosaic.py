@@ -1210,7 +1210,8 @@ def test_lowered_once_holds_no_call_arrays_and_in_place_scaled_guards_interprete
                     if e.primitive is jax.lax.select_n_p
                     and getattr(e.outvars[0].aval, "size", 0) >= b * t * h * d]
 
-    _check_mixed_width_and_into_raw_scaled_guards()
+    with generation.run_precision(Numerics(forms="accurate")):
+        _check_mixed_width_and_into_raw_scaled_guards()
 
 
 @INTERPRETS
