@@ -374,19 +374,23 @@ def launched_twice(x, w, v, other):
     return product(rows, w, numbers) * jnp.bfloat16(2) + (product(rows, v, numbers) + _batched(other))
 
 
-@lowers("sm90")
-def test_a_models_launched_projections_take_their_neighbours_forward_and_in_reverse():
-    """A model's projections, each a bound launch of the template (row 16710: a training step's pass formed no
-    region around one), take their neighbours on an H100 naming the template: differentiated, each forward's
-    consumers are its launch's epilogue and the sum of the rows' two input gradients one launch's, no sum
-    left to XLA apart; the step holds check 1, its gradients too."""
+def launched_permuted(x, w, other):
+    """A model's projection (`dense.plain_product`'s bound launch) over rows flattened from two axes, its
+    product laid out by a permuting reshape (`dimensions`) before a sum: no laying back of its rows, whose
+    order the permutation changes."""
+    from dew.nn.dense import plain_product
+
+    made = plain_product()(_batched(x).reshape(256, 512), w, (((1,), (0,)), ((), ())))
+    return jax.lax.reshape(made, (2, 128, 256), dimensions=(1, 0)) + _batched(other)
+
+
+def _stepped(layer, sizes, salt: int):
+    """`layer`'s training step (its value and its operands' gradients) under the pass on an H100 naming the
+    template, the program it writes, once the step holds check 1 against it as written, gradients too."""
     from contract_support import normal_drawn
     from reference_error import assert_as_exact, with_gradients
 
-    sizes = (256, 512), (512, 256), (512, 256), (256, 256), (2, 128, 256)
-    shapes = tuple(jax.ShapeDtypeStruct(s, jnp.bfloat16) for s in sizes)
-    operands = normal_drawn(16710, *sizes, dtype=jnp.bfloat16)
-    stepped = with_gradients(launched_twice)
+    stepped = with_gradients(layer)
 
     def wide(*arguments):
         # The truth in float64, which no template launch takes: XLA's products.
@@ -395,11 +399,27 @@ def test_a_models_launched_projections_take_their_neighbours_forward_and_in_reve
 
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
         rewritten = algebra.rewritten(stepped, kernels=True)
-        program = jax.make_jaxpr(rewritten)(*shapes)
-        # Each sum the step writes (the forward's two, the rows' cotangent) runs in a launch's epilogue.
-        assert not [e for e in program.jaxpr.eqns if str(e.primitive) in ("add", "add_any")], program
-        assert_as_exact(jax.jit(rewritten), jax.jit(stepped), operands, "launched projections under the pass",
-                        seeds=8, truth_fn=wide)
+        assert_as_exact(jax.jit(rewritten), jax.jit(stepped), normal_drawn(salt, *sizes, dtype=jnp.bfloat16),
+                        f"{layer.__name__} under the pass", seeds=8, truth_fn=wide)
+        return jax.make_jaxpr(rewritten)(*(jax.ShapeDtypeStruct(size, jnp.bfloat16) for size in sizes))
+
+
+@lowers("sm90")
+def test_a_models_launched_projections_take_their_neighbours_forward_and_in_reverse():
+    """A model's projections, each a bound launch of the template (row 16710: a training step's pass formed no
+    region around one), take their neighbours on an H100 naming the template: differentiated, each forward's
+    consumers are its launch's epilogue and the sum of the rows' two input gradients one launch's, no sum
+    left to XLA apart; the step holds check 1, its gradients too."""
+    program = _stepped(launched_twice, ((256, 512), (512, 256), (512, 256), (256, 256), (2, 128, 256)), 16710)
+    # Each sum the step writes (the forward's two, the rows' cotangent) runs in a launch's epilogue.
+    assert not [e for e in program.jaxpr.eqns if str(e.primitive) in ("add", "add_any")], program
+
+
+@lowers("sm90")
+def test_a_launched_products_permuted_rows_stay_in_their_order():
+    """A launched projection's product a permuting reshape lays out (`launched_permuted`) is no laying back of
+    its rows: the pass reads it as written, and the step holds check 1, its gradients too."""
+    _stepped(launched_permuted, ((256, 512), (512, 256), (256, 256), (2, 128, 256)), 16711)
 
 
 def named_gate(x, w, up):

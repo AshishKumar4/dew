@@ -476,12 +476,10 @@ def _canonical(jaxpr: jcore.Jaxpr, made: Mapping[int, range], launches: Collecti
     a product of `[batch, sequence, features]` traces; and each opened
     call's places in the result, every equation it made or reads within it, its neighbours' none."""
     program = _Program(jaxpr, made)
-    for owner in launches:
-        for equation in program.owned(owner, jax.lax.optimization_barrier_p):
-            program.through(equation)
-    for owner in launches:
-        for equation in program.owned(owner):
-            program.folded(program.untransposed(equation))
+    for equation in program.launched(launches, jax.lax.optimization_barrier_p):
+        program.through(equation)
+    for equation in program.launched(launches):
+        program.folded(program.untransposed(equation))
     return program.written()
 
 
@@ -515,8 +513,12 @@ class _Program:
             else:
                 self.reading[var] = [each for each in self.reading[var] if each is not equation]
 
-    def owned(self, owner: int, primitive: jcore.Primitive | None = None) -> list[jcore.JaxprEqn]:
-        return [equation for equation in self.eqns if self.owner.get(id(equation)) == owner
+    def launched(self, launches: Collection[int], primitive: jcore.Primitive | None = None
+                 ) -> list[jcore.JaxprEqn]:
+        """The equations the launches at `launches` made (of `primitive` where given), as the program
+        holds them now."""
+        held = frozenset(launches)
+        return [equation for equation in self.eqns if self.owner.get(id(equation)) in held
                 and (primitive is None or equation.primitive is primitive)]
 
     def lone_reader(self, var) -> jcore.JaxprEqn | None:
@@ -631,7 +633,8 @@ class _Program:
         (rows,) = flattening.invars
         chain, value = [], product.outvars[0]
         while (reader := self.lone_reader(value)) is not None and len(reader.outvars) == 1:
-            if reader.primitive is jax.lax.reshape_p and shape_of(reader.outvars[0]) == (
+            # The rows laid back as the flattening took them, in order: never a permuting reshape.
+            if _rows_laid_back(reader) and shape_of(reader.outvars[0]) == (
                     *shape_of(rows)[:-1], shape_of(value)[-1]):
                 break
             # A cast placing its value (`sharding`) states the matrix's placement, which no row axes take.
