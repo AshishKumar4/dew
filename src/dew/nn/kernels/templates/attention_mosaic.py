@@ -888,11 +888,15 @@ class MosaicForward(_Mainloop[Tiles]):
             return None
         # Softmax waits on logits and PV waits on softmax (`serial`) on shared-memory `WgmmaIssuer`, and
         # non-overlapping families (`not products_overlap`, `mma.sync`) complete each product serially before
-        # softmax so co-resident programs overlap turns when `clocks.copy` is stated (`MosaicBackward`).
-        query = ba.arguments["query"]
+        # softmax so co-resident programs overlap turns when `clocks.copy` is stated (`MosaicBackward`). A
+        # walk issuing its logits ahead (`_ahead`) states their share of its products, the query's width of
+        # the two products' widths, which its consumers may hide (`cost.Serial`).
+        query, value = ba.arguments["query"], ba.arguments["value"]
         family = self._named(target.generation, query.dtype, query.shape[1]).get(config.family)
-        serial = (isinstance(family, mosaic_sm90.WgmmaIssuer)
-                  or (family is not None and not family.products_overlap))
+        logits = query.shape[-1] / (query.shape[-1] + value.shape[-1])
+        serial = (cost.Serial(config.consumers, logits if self._ahead(ba, proxy, target) else 0.0)
+                  if isinstance(family, mosaic_sm90.WgmmaIssuer)
+                  or (family is not None and not family.products_overlap) else None)
         # Clamp planned residency to what the compiled kernel can hold (`emission.resident_at`).
         planned = self.resident(ba, proxy, target)
         return sum(cost.launch_seconds(work, programs, target,
@@ -1980,8 +1984,9 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             residency = ({dq: max(1, launches[0 if dq else -1][2].most) for dq in (True, False)}
                          if launches else dict.fromkeys((True, False), self.resident(ba, config, target)))
             rates = [cost.rates(target, device=device) for device in (False, True)]
-            serial = {dq: not bundle_of(config if dq else config.dkv, ba.arguments["query"].dtype,
-                                        target=target).products_overlap for dq in (True, False)}
+            serial = {dq: None if bundle_of(config if dq else config.dkv, ba.arguments["query"].dtype,
+                                            target=target).products_overlap else cost.Serial()
+                      for dq in (True, False)}
             latency = cost.step_latency(target, device=False)
             total = 0.0
             for dq, work, programs, held, warps in found:

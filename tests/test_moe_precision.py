@@ -365,6 +365,49 @@ def test_a_scanned_layer_reading_a_matrix_twice_sums_its_copys_reads_as_its_cast
     jax.tree.map(np.testing.assert_array_equal, handed, cast)
 
 
+@pytest.mark.parametrize("read", ["call", "scored columns", "output table", "output table, copied"])
+def test_an_untied_heads_table_gradient_is_its_products_fp32_sum_however_the_head_is_read(read):
+    """A bf16 decoder's untied fp32 vocabulary head read by its call (`lm_head`), by its scored columns alone
+    (`output_vocab`) and through its output table (`output_table`, a chunked or fused loss's product), its
+    compute copy handed (`COPIES`) or not: the table's gradient is its bf16 products' fp32 sum, the master's
+    own, in every read. Over eighths, whose products sum exactly in fp32 in any order, it is that sum bit for
+    bit, past the scored columns zero; the output table's narrowed read rounded it to bf16 at the read, where
+    the call and the scored columns kept fp32 (row 16777)."""
+    from flax import linen as nn
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.protocols import COPIES, OutputTable
+
+    vocab, width, features, tokens = 64, 60 if read == "scored columns" else 64, 32, (2, 32)
+    model = CausalTransformer(vocab_size=vocab, emb_features=features, num_layers=1, num_heads=2,
+                              num_kv_heads=1, mlp_features=64, max_seq_len=tokens[1], dtype=jnp.bfloat16,
+                              tie_embeddings=False, output_vocab=None if width == vocab else width)
+    rng = np.random.default_rng(16777)
+    params = nn.unbox(model.init(jax.random.key(0), jnp.ones(tokens, jnp.int32)))["params"]
+    hidden = jnp.asarray(rng.integers(-32, 33, (*tokens, features)) / 8, jnp.bfloat16)
+    cotangent = jnp.asarray(rng.integers(-32, 33, (*tokens, width)) / 8, jnp.float32)
+    copies = ({COPIES: {"lm_head": {"kernel": params["lm_head"]["kernel"].astype(jnp.bfloat16)}}}
+              if read.endswith("copied") else {})
+
+    def logits(params):
+        variables = {"params": params, **copies}
+        if read.startswith("output table"):
+            table = model.apply(variables, method="output_table")
+            assert isinstance(table, OutputTable)
+            return table.logits(hidden)
+        return model.apply(variables, hidden, method="head_logits")
+
+    def loss(params):
+        return jnp.sum(jnp.asarray(logits(params), jnp.float32) * cotangent)
+
+    # A user's default precision, at which a bf16 head multiplies bf16 operands (`precision.rounds_to_bf16`).
+    with jax.default_matmul_precision("default"):
+        gradient = jax.grad(loss)(params)
+    summed = np.einsum("btd,btv->dv", np.asarray(hidden, np.float64), np.asarray(cotangent, np.float64))
+    expected = np.pad(summed, ((0, 0), (0, vocab - width))).astype(np.float32)
+    np.testing.assert_array_equal(np.asarray(gradient["lm_head"]["kernel"]), expected)
+
+
 def test_an_expert_layer_over_no_tokens_steps_to_no_rows():
     """An expert layer handed no tokens (an empty row of a batch) combines its slots on its own device as
     over any: no rows out, and a gradient of every parameter, each zero."""

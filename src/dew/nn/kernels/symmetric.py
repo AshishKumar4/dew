@@ -44,9 +44,15 @@ class SyrkCase:
     no_x64: bool = True
     no_auto: bool = True
     precision_ok: bool = True
+    empty: bool = False
+    """Whether the product's batch, side or depth is empty: XLA's zeros, its launch walking no step."""
 
 SYRK: selection.Op[SyrkCase] = selection.Op(generation.Choice.SYRK, (
     selection.Kernel('mosaic', (
+        selection.Requirement(
+            'extent', lambda case: not case.empty,
+            "an empty symmetric product is XLA's zeros: a launch of no steps would store its accumulators "
+            "unwritten", SYRK_ROW, kind='handoff'),
         selection.Requirement(
             'dtype', lambda case: case.dtype in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16)),
             lambda case: f"a symmetric product of {case.dtype} operands, where Mosaic SYRK takes 16-bit "
@@ -183,7 +189,8 @@ def _syrk_select(operand: jax.Array, coeffs: jax.Array | None = None, *, transpo
             return syrk_mod.MOSAIC_SYRK.holding(bound, target, plan()) is not None
 
         case = SyrkCase(op_dtype, out_dtype, measured, certified, no_x64=not jax.config.jax_enable_x64,
-                        no_auto=launched_whole(*launched), precision_ok=exact_products(precision, op_dtype))
+                        no_auto=launched_whole(*launched), precision_ok=exact_products(precision, op_dtype),
+                        empty=0 in operand.shape)
         return selection.select(SYRK, case).kernel == 'mosaic'
 
 

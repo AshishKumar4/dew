@@ -24,8 +24,8 @@ from .templates.gemm.hooks import NO_HOOKS, Hooks
 from .templates.product_modes import eight
 
 if TYPE_CHECKING:
-    from .templates import mosaic, resources, tail as tail_of
-    from .templates.gemm import allocations, pricing
+    from .templates import cost, mosaic, resources, tail as tail_of
+    from .templates.gemm import allocations, derivation, pricing
 
 
 def _stages_for(family: mosaic.Family, outputs: tuple, config: tiling.Tiles) -> bool:
@@ -42,6 +42,51 @@ def _stages_for(family: mosaic.Family, outputs: tuple, config: tiling.Tiles) -> 
 def _stored_dtypes(ba) -> tuple:
     """The dtypes a bound product call stores: its epilogue's outputs', else its one output's."""
     return ba.arguments['hooks'].out_dtypes or (ba.arguments['out_dtype'],)
+
+
+def _hook_work(hooks: Hooks, name: str, family: mosaic.Family) -> cost.Work | None:
+    """One value's work of `hooks`' prologue or epilogue (`name`) as a kernel on `family` runs it: its program
+    traced at the tile its launch's key traces it at (`grouped_launch.hook_operands`: `TRACED_TILE`, an
+    epilogue's widened to whole runs of a narrowed output, `epilogue_extent`) counted as a kernel body's is
+    (`emission.emitted`, its special functions in the family's forms, `hooks.hook_forms`), over the tile's
+    values; None where it has none or none a tile calls (a grouped epilogue its route has not bound). Held
+    per hook while it lives; a hook no key holds (an array in its closure), counted for its call."""
+    if getattr(hooks, name) is None:
+        return None
+    try:
+        return _held_hook_work(hooks, name, family)
+    except TypeError:
+        return _counted_hook_work(hooks, name, family)
+
+
+def _counted_hook_work(hooks: Hooks, name: str, family: mosaic.Family) -> cost.Work | None:
+    """`_hook_work`'s count."""
+    from dew.nn import programs
+
+    from .grouped_launch import epilogue_extent, hook_operands
+    from .templates.hooks import TRACED_TILE
+    from .templates import cost, emission
+    from .templates.gemm.hooks import hook_forms
+    from .templates.gemm.locality import tile_callable
+
+    if not tile_callable(getattr(hooks, name)):
+        return None
+    epilogue = name == 'epilogue'
+    hook = hooks.after() if epilogue else hooks.before()
+    assert callable(hook), name
+    operands = hook_operands(hook, hooks.epilogue_axes if epilogue else hooks.prologue_axes,
+                             hooks.epilogue_dtypes if epilogue else hooks.prologue_dtypes,
+                             hooks.accumulators if epilogue else 1,
+                             epilogue_extent(hooks) if epilogue else TRACED_TILE)
+    # Traced in no mesh, as a launch's key traces it (`tuning.program`): a hook computes tile by tile.
+    with programs.meshless():
+        jaxpr = jax.make_jaxpr(lambda *values: hook(*values))(*operands).jaxpr
+    rows, columns = operands[0].shape
+    work = emission.emitted(jaxpr, 1, None, forms=hook_forms(family)).fixed
+    return cost.repeated(work, 1 / (rows * columns))
+
+
+_held_hook_work = functools.lru_cache(maxsize=256)(_counted_hook_work)
 
 
 def _stored_bytes(ba, rows: int, width: int) -> float:
@@ -160,9 +205,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     def _merging_dense(self, ba) -> bool:
         """Whether `ba` is one product whose last wave a balanced tail may split (`pricing.merges`' `dense`):
         a dense call's, no second matrix paired with it or beside it, no scales its steps read."""
-        call = ba.arguments
-        return (bool(call.get('dense')) and call.get('paired') is None and not call.get('beside')
-                and not self._scaled)
+        return self._walks_alone(ba, chained=True) and not ba.arguments.get('beside')
 
     def _planned_tail(self, ba, config: tiling.Tiles, target) -> tail_of.Quote | None:
         """The balanced tail the launch at `config` takes, quoted (`_balancing`), whose saving its priced walk
@@ -611,10 +654,26 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return (steps * tile.block_m * pricing.tile_columns(unswapped, family) * tile.block_k,
                 steps * pricing.step_shared_bytes(unswapped, family, walk.itemsizes))
 
-    def _walks_alone(self, ba) -> bool:
+    def _gathered(self, ba) -> derivation.Gathered | None:
+        """What rows the call reads at its tables (`gather`, `derivation.Gathered`): a product's own rows,
+        each program's apart, or a kernel gradient's steps, the contraction both programs of a pair read
+        alike; None where it reads none."""
+        from .templates.gemm import derivation
+
+        if not jax.tree.leaves(ba.arguments.get('gather')):
+            return None
+        return derivation.Gathered.STEPS if self.STAGED_ROWS else derivation.Gathered.ROWS
+
+    def _walks_alone(self, ba, *, chained: bool = False) -> bool:
         """Whether `ba` is one dense product walked alone (the walk `pricing.SplitWalk` prices): every row one
-        group's, no second matrix paired with it, beside it or chained to it, no scales its steps read."""
-        return self._merging_dense(ba) and not ba.arguments.get('chained')
+        group's, no second matrix paired with it or chained to it (taken where `chained`, as
+        `_merging_dense` takes them), no scales its steps read; matrices side by side one walk too
+        (`beside`: each column tile one matrix's product, their widths walked together, `_matrix_extents`),
+        whose tile its walk ranks as a plain product's of their columns (a 4B's gate and up on an H100
+        derived 128 x 256 beside, 128 x 192 as one matrix)."""
+        call = ba.arguments
+        return (bool(call.get('dense')) and call.get('paired') is None and not self._scaled
+                and (chained or not call.get('chained')))
 
     def _priced(self, ba, tile: tiling.Tiles, target):
         """The launch's walk of `ba` at `tile` (`pricing.Walk`, the one its kernel states) as its planner
@@ -748,6 +807,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                       launch_of=lambda tile: self.launch_of(ba, formed(tile), target),
                                       grouped=depth is not None, depths=self._step_sizes(ba),
                                       dense=bool(ba.arguments.get('dense')),
+                                      gathered=self._gathered(ba),
                                       ragged=self._ragged(ba, tried[0]),
                                       units=self._vector_units(ba, tried[0]), programs=programs,
                                       outputs=_stored_dtypes(ba),
@@ -1317,12 +1377,14 @@ class MosaicGmm(_Mosaic):
 
     def _generated_extents(self, ba) -> tuple[int, int | None, int]:
         # A group's rows on average over the call's groups, which a stack read from its `first` matrix
-        # holds fewer of than matrices.
-        tokens = ba.arguments['tokens']
+        # holds fewer of than matrices: the rows it walks (`walked_rows`), a gathered call's its table's,
+        # its routes', not its source tokens' (a top-8 routing's gate and up derived at an eighth of their
+        # rows took no cluster: row 16713's H100 pair ran 4.5% slower at one).
+        walked = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=False)
         depth, width = _matrix_extents(ba)
         # Chained products' depths joined end to end: one contraction the launch walks (`gmm`'s `chained`).
         depth += sum(rows.shape[1] for rows, _ in ba.arguments.get('chained') or ())
-        return -(-tokens.shape[0] // max(ba.arguments['sizes'].shape[0], 1)), depth, width
+        return -(-walked // max(ba.arguments['sizes'].shape[0], 1)), depth, width
 
     def _divides(self, ba, config: tiling.Tiles, target) -> bool:
         # A depth or width the tile does not divide where its last step or column tile runs partial
@@ -1550,13 +1612,13 @@ class MosaicGmm(_Mosaic):
 
         _, depth, width = self._generated_extents(ba)
         assert depth is not None, "a product's steps run over its depth"
-        chained, gather = ba.arguments.get('chained'), ba.arguments.get('gather')
+        chained = ba.arguments.get('chained')
         if layouts := self._families(ba, target):
             _, whole = self._whole_extents(ba, layouts[0])
             # A chained call's depth its products' together, as its launch walks them (`Chained.depth`).
             depth, width = depth if chained else whole.get('depth', depth), whole.get('width', width)
         # The rows its launch walks (`mosaic_gpu.gmm`'s): a gathered call's table's.
-        rows = (ba.arguments['tokens'] if gather is None else gather).shape[0]
+        rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=False)
         groups = ba.arguments['sizes'].shape[0]
         unswapped = dataclasses.replace(tile, swapped=False)
         family = pricing.family_of(unswapped, jnp.bfloat16, target)
@@ -1582,16 +1644,42 @@ class MosaicGmm(_Mosaic):
                 # A decode step's partials hold its rows, a TMA descriptor's whole 8s of them.
                 held = axes.whole(rows, row_tiles.TMA_ROWS)
             out_width = width
+        step = pricing.step_seconds(unswapped, target, itemsizes, decoded,
+                                    issued=ba.arguments['tokens'].dtype)
+        formed, finishing = self._hook_seconds(ba, unswapped, family, target, step,
+                                               outputs=held * out_width)
+        summed = pricing.summed_seconds(unswapped, target) if ba.arguments.get('exact_sums') else 0.0
         return walk.priced(operand_bytes=operand_bytes, held=held, width=out_width,
                            uniform_depth=bool(ba.arguments.get('dense')),
                            stored=_stored_bytes(ba, rows, width), itemsizes=itemsizes,
-                           multiprocessors=_multiprocessors(target),
-                           step_seconds=pricing.step_seconds(unswapped, target, itemsizes, decoded,
-                                                             issued=ba.arguments['tokens'].dtype),
+                           multiprocessors=_multiprocessors(target), step_seconds=step,
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
-                           partial_bytes=self._slice_bytes(ba, tile, target),
-                           serial=pricing.summed_seconds(unswapped, target) if ba.arguments.get('exact_sums')
-                           else 0.0, tail=self._planned_tail(ba, tile, target))
+                           partial_bytes=self._slice_bytes(ba, tile, target), serial=summed + formed,
+                           tail=self._planned_tail(ba, tile, target), finishing=finishing)
+
+    def _hook_seconds(self, ba, tile: tiling.Tiles, family: mosaic.Family, target, step: float | None, *,
+                      outputs: int) -> tuple[float, float]:
+        """The seconds the launch's hooks' own work takes beside its products at `tile` on `family`
+        (`_hook_work`): its prologue's on each step's block of rows (`block_m x block_k` values, at one
+        multiprocessor's rates), which every program forms again for each column tile it walks of them, as
+        each step's wait past its products (`SplitWalk.serial`; where a rewriting warpgroup forms it beside
+        the products, `rewritten`, its excess over a step's alone), and its epilogue's over the `outputs`
+        values of its product it reads out, at the device's rates (`SplitWalk.stored`'s `finishing`). A gated residual's up
+        product (a low-rank gate's 256 columns), its silu formed in a prologue, formed it again for each of
+        its 128 column tiles at 64 columns a tile: bound by its special functions, 920 us a launch on an
+        H100, where the walk priced none of them."""
+        from .templates import cost
+        from .templates.gemm.locality import effective_hooks
+
+        hooks = effective_hooks(ba)
+        prologue, epilogue = _hook_work(hooks, 'prologue', family), _hook_work(hooks, 'epilogue', family)
+        block = tile.block_m * tile.block_k
+        formed = 0.0 if prologue is None else cost.walked(cost.repeated(prologue, block), target)
+        if self._prologue_rewritten(ba, family):
+            formed = max(0.0, formed - (step or 0.0))
+        finishing = 0.0 if epilogue is None else cost.overlapped(
+            cost.units(cost.repeated(epilogue, outputs), cost.rates(target, device=True))[0], target)
+        return formed, finishing
 
     def _slice_bytes(self, ba, config: tiling.Tiles, target) -> int:
         """One depth slice's fp32 partials as a split launch at `config` declares them
@@ -1602,8 +1690,7 @@ class MosaicGmm(_Mosaic):
         from .templates.gemm import pricing, row_tiles
 
         dtype = ba.arguments['tokens'].dtype
-        gather = ba.arguments.get('gather')
-        rows = ba.arguments['tokens'].shape[0] if gather is None else gather.shape[0]
+        rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=False)
         width = _matrix_extents(ba)[1]
         if layouts := self._families(ba, target):
             launched = self._aligned_extents(ba, layouts[0], target, config=config)[1]
@@ -1642,7 +1729,7 @@ class MosaicGmm(_Mosaic):
                 or pricing.family_of(tile, ba.arguments['tokens'].dtype, target).pairs_product):
             return tile
         dense = bool(ba.arguments.get('dense'))
-        if not dense and ba.arguments['tokens'].shape[0] > ba.arguments['sizes'].shape[0] * tile.block_m:
+        if not dense and self._generated_extents(ba)[0] > tile.block_m:
             return tile
         if dense and self.balanced(ba, tile, target):
             return tile

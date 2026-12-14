@@ -224,8 +224,8 @@ def head_table(decoder: CausalTransformer) -> OutputTable:
         decoder.applied_kernel("project_out"), decoder.precision, compute=decoder.dtype,
         input_quantizer=quantizer(decoder, decoder.project_out),
         path=projections.kernel_path(decoder.project_out))
-    held = (decoder.embed_tokens, 'embedding') if decoder.tie_embeddings else (decoder.lm_head, 'kernel')
-    copy = None if decoder.dtype is None else copied(*held, matrix, decoder.dtype)
+    held = _narrowed(decoder)
+    copy = None if held is None or decoder.dtype is None else copied(*held, matrix, decoder.dtype)
     return OutputTable(matrix, decoder.tie_embeddings,
                        _scored(decoder.head_bias_value if decoder.head_bias else None, width),
                        decoder.final_logit_softcap, decoder.precision, compute=decoder.dtype,
@@ -233,7 +233,18 @@ def head_table(decoder: CausalTransformer) -> OutputTable:
                                         else quantizer(decoder, decoder.lm_head)),
                        scale=_scored(token_gains(decoder), width), projection=projection,
                        scored=None if width == stored else width, copy=copy,
-                       stored=is_stored(*held, matrix))
+                       stored=held is not None and is_stored(*held, matrix))
+
+
+def _narrowed(decoder: CausalTransformer) -> tuple[nn.Module, str] | None:
+    """The module and name of the head's matrix where its output table's product reads it narrowed to its
+    bf16 operands (`copies.read_narrow`: the step's copy where it holds one, else its cast under
+    `NARROW_READ`, its gradient rounded at the read as the cast's), as the scores read it (`_scored_logits`):
+    the tied embeddings', read in the decoder's compute dtype. None for an untied head, whose layer computes
+    in at least fp32 (`build`): its product rounds its fp32 table to bf16 operands itself and sums the
+    table's gradient at fp32 (`precision.bf16_dot_general`), the master's own with a copy or without, in its
+    call (`lm_head`), its scored columns' product and a chunked or fused loss's table alike (row 16777)."""
+    return (decoder.embed_tokens, 'embedding') if decoder.tie_embeddings else None
 
 
 def _scored(per_token: jax.Array | None, width: int) -> jax.Array | None:
