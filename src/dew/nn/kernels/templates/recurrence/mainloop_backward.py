@@ -16,7 +16,7 @@ from jax.experimental import pallas as pl
 
 from dew.nn.kernels import recurrence_algebra as algebra, tables
 from dew.nn.kernels.chunked_launch import zero_padded
-from dew.nn.kernels.templates import cost, mosaic, operands, product, resources
+from dew.nn.kernels.templates import cost, mosaic, operands, product, resources, stores
 from dew.nn.kernels.templates.operands import Issuer, Parts
 from dew.nn.kernels.templates.recurrence import key_backward
 from dew.nn.kernels.templates.recurrence.chunk_forward import ForkedTable, _Run, erased_form, prepared
@@ -2369,13 +2369,21 @@ def _keys_summed(call: Call, sums: dict, slots, outs: dict, row, column, block: 
     the keys' with the queries and keys launch's keys' gradient added (the walk's `summed` slot), each stored
     once to `outs[kind]` in its finished form (`finished_form`), through `landed` in turn (`Family.stored`
     waits out the last one's read of it), or where None through its sum's own tile: a landing tile beside the
-    sums' passed an fp32 call's keys launch's addresses past a thread's registers on an H100."""
+    sums' passed an fp32 call's keys launch's addresses past a thread's registers on an H100. A sum's own
+    tile lies plainly (`plain_memory`), its parts written back as they lie, as the walk adds into it
+    (`_summed_into`): no optimized transfer takes the warpgroup's layout into an unswizzled tile, and an
+    fp32 call's keys launch did not lower on an H100."""
     family, finished = call.family, finished_form(call, once=True)
     added = {"keys": stream_tile(slots, "summed", fp32_operand(call)).value()}
     for kind, tile in sums.items():
         value = family.tile_of(tile) + added[kind] if kind in added else family.tile_of(tile)
-        finished.store(outs[kind], value, row, call.chunk, column, block, family=family,
-                       smem=tile if landed is None else landed)
+        views = finished.views(outs[kind], row, call.chunk, column, block)
+        if landed is None:
+            written = [functools.partial(family.written, value=piece, optimized=False)
+                       for piece in finished.pieces(value)]
+            family.stored([stores.StagedWriter(write) for write in written], views, smem=tile)
+        else:
+            family.stored(finished.pieces(value), views, smem=landed)
 
 
 def _keys_back_held(call: Call, block: int, reading: bool) -> Held:
