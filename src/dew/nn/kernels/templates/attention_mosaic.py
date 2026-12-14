@@ -6,7 +6,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Hashable, Mapping, Sequence, Set
-from typing import ClassVar, Literal, NamedTuple, overload
+from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -166,10 +166,19 @@ from dew.nn.kernels.templates.base import DERIVATIONS_HELD, Template, derivation
 from dew.nn.kernels.templates.hooks import NO_HOOK, TRACED_TILE, Hook, Side
 from dew.nn.precision_values import asks_default_precision
 
+if TYPE_CHECKING:
+    from dew.nn.kernels.templates.attention_mosaic_launch import Named
+
 
 def _allows_single_stage(family: mosaic.Family) -> bool:
     """Whether `family` permits single-stage (non-double-buffered) rings."""
     return family.operands_in_registers and not family.in_flight and not family.places_on_role
+
+
+def _ids(arguments: Mapping) -> bool:
+    """Whether a bound call's spans hold documents (`KeySpans.query_ids` and `key_ids`), whose ids its walks
+    read beside their logits (`attention_mosaic_registers._ids_registers`)."""
+    return arguments.get("query_ids") is not None and arguments.get("key_ids") is not None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -417,7 +426,8 @@ class MosaicForward(_Mainloop[Tiles]):
             arguments.get("residuals"), config, arguments.get("table"),
             arguments.get("sources"), arguments.get("scales"),
             arguments.get("initial"), arguments.get("drop"), arguments.get("start"), arguments.get("bits"),
-            peaks=peaks, columns=columns, decides=decides, priced=priced, masked=masked, target=target)
+            ids=_ids(arguments), peaks=peaks, columns=columns, decides=decides, priced=priced, masked=masked,
+            target=target)
 
     def deciding(self, ba: tokamax.BoundArguments, config: Tiles,
                  target: targets.GpuTarget | None = None) -> bool:
@@ -432,7 +442,7 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def _decided_model(self, query, value, score_params, residuals: Kept | None, config: Tiles,
                        table=None, sources=None, scales=None, initial=None, drop=None, start=None,
-                       bits=None, *,
+                       bits=None, *, ids: bool = False,
                        peaks: bool = False, columns: int | None = None, decides: bool | None = None,
                        priced: bool = True, masked: bool = False,
                        target: targets.GpuTarget | None = None,
@@ -443,7 +453,7 @@ class MosaicForward(_Mainloop[Tiles]):
         resolved = self.launch_target() if target is None else target
         family = bundle_of(config, query.dtype, target=resolved)
         base = self.registered(query, value, score_params, residuals, table, sources, scales, initial, drop,
-                               start, bits)
+                               start, bits, ids=ids)
         if decides is None and config.mode is not None:
             decides = config.mode[0]
         if decides is not None:
@@ -486,6 +496,7 @@ class MosaicForward(_Mainloop[Tiles]):
         target = self.launch_target()
         decides, registered, _ = self._decided_model(query, value, score_params, residuals, config, table,
                                                      sources, scales, initial, drop, start, bits,
+                                                     ids=query_ids is not None and key_ids is not None,
                                                      priced=False, target=target)
         family = bundle_of(config, query.dtype, target=target)
         products = None
@@ -900,7 +911,15 @@ class MosaicForward(_Mainloop[Tiles]):
         through `tuning.lowered_once` under `report.launching`; with `issued`, include warp issue-interval
         hiding (`emission.warps_of`, `Multiprocessor.issue_interval`, returning None if the target states no
         issue interval). Priced hookless so fingerprint-keyed calls (`KernelOp.keyed`) price identically to
-        live calls, and spans calls price as full calls of the same shapes (`MosaicBackward.price_config`)."""
+        live calls, and spans calls price as full calls of the same shapes (`MosaicBackward.price_config`):
+        the sum of its launches' prices (`launch_prices`)."""
+        prices = self.launch_prices(ba, config, target, issued=issued)
+        return None if prices is None else sum(seconds for _, seconds in prices)
+
+    def launch_prices(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
+                      issued: bool = False) -> tuple[tuple["Named | None", float], ...] | None:
+        """Each launch `config` runs, by its name (`attention_mosaic_launch.Named`), with its price on
+        `target` at its own tiles (`price_config`'s, whose sum it is); None where it prices none."""
         multiprocessor = target.architecture.multiprocessor
         if issued and (multiprocessor is None or multiprocessor.issue_interval is None):
             return None
@@ -911,20 +930,34 @@ class MosaicForward(_Mainloop[Tiles]):
         # non-overlapping families (`not products_overlap`, `mma.sync`) complete each product serially before
         # softmax so co-resident programs overlap turns when `clocks.copy` is stated (`MosaicBackward`). A
         # walk issuing its logits ahead (`_ahead`) states their share of each launch's products, which its
-        # consumers may hide (`launch_serial`).
+        # consumers may hide (`launch_serial`). Each launch is priced at its own tiles: a training walk's
+        # peaks pass at its peaks launch's (`peaks_tiles`: a role-placed walk's relaunch family), with that
+        # family's schedule, consumers, issue and residency.
         query, value = ba.arguments["query"], ba.arguments["value"]
-        family = self._named(target.generation, query.dtype, query.shape[1]).get(config.family)
-        serials = (isinstance(family, mosaic_sm90.WgmmaIssuer)
-                   or (family is not None and not family.products_overlap))
-        ahead = serials and self._ahead(ba, proxy, target)
-        # Clamp planned residency to what the compiled kernel can hold (`emission.resident_at`).
-        planned = self.resident(ba, proxy, target)
-        return sum(cost.launch_seconds(
-            work, programs, target, resident=planned if held is None else max(1, min(planned, held)),
-            warps=warps if issued else 0.0,
-            serial=launch_serial(named, consumers=config.consumers, ahead=ahead, query_width=query.shape[-1],
-                                 value_width=value.shape[-1]) if serials else None)
-            for work, programs, held, warps, named in found)
+        named_families = self._named(target.generation, query.dtype, query.shape[1])
+        main = named_families.get(config.family)
+        peaks = proxy if main is None else peaks_tiles(main, proxy)
+
+        def priced(work, programs, held, warps, named) -> float:
+            tiles = peaks if named is not None and named.kind == "peaks" else proxy
+            family = main if tiles is proxy else named_families.get(tiles.family)
+            serials = (isinstance(family, mosaic_sm90.WgmmaIssuer)
+                       or (family is not None and not family.products_overlap))
+            # The caller's issue policy is the walk's; another family's launch takes its own.
+            hides = (issued if tiles is proxy else multiprocessor is not None
+                     and multiprocessor.issue_interval is not None and family is not None
+                     and not family.products_overlap)
+            # Clamp planned residency to what the compiled kernel can hold (`emission.resident_at`).
+            planned = self.resident(ba, tiles, target)
+            return cost.launch_seconds(
+                work, programs, target, resident=planned if held is None else max(1, min(planned, held)),
+                warps=warps if hides else 0.0,
+                serial=launch_serial(named, consumers=tiles.consumers,
+                                     ahead=serials and tiles is proxy and self._ahead(ba, proxy, target),
+                                     query_width=query.shape[-1], value_width=value.shape[-1])
+                if serials else None)
+
+        return tuple((each[-1], priced(*each)) for each in found)
 
     def _choose_consumers(self, ba: tokamax.BoundArguments, candidates: list[Tiles], *,
                           target: targets.GpuTarget, launch: Callable[[Tiles], Tiles | None] | None = None
@@ -1358,9 +1391,11 @@ class MosaicForward(_Mainloop[Tiles]):
                                            decides=decides, masked=masked)[2]
 
     def registered(self, query, value, score_params, residuals, table=None, sources=None,
-                   scales=None, initial=None, drop=None, start=None, bits=None) -> ForwardRegisters:
+                   scales=None, initial=None, drop=None, start=None, bits=None, *,
+                   ids: bool = False) -> ForwardRegisters:
         """Build `ForwardRegisters` facts for this forward call: a call of packed keys (`bits`) reads a
-        tile's words of them a step, as a call of runs past its walk's registers does."""
+        tile's words of them a step, as a call of runs past its walk's registers does, and a call of
+        documents (`ids`) its tile's ids."""
         params = tuple(zip(self.score_kinds, (kept_dtype(param.dtype) for param in score_params),
                            strict=True))
         computed = query.dtype if scales is not None else value.dtype
@@ -1381,7 +1416,7 @@ class MosaicForward(_Mainloop[Tiles]):
                                     self.query_mod, self.query_kinds, self.query_dtypes, self.query_widths,
                                     self.query_trig)),
                                 prescaled=spec.prescale != 1.0, rewalk_prescaled=taken != 1.0,
-                                out_dtype=self.out_dtype, output=self._output)
+                                out_dtype=self.out_dtype, output=self._output, ids=ids)
 
     def refusal(self, ba: tokamax.BoundArguments, family: mosaic.Family) -> Refusal | None:
         query, value = ba.arguments["query"], ba.arguments["value"]
@@ -1682,7 +1717,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         hooks = Hooks(score=self._score_hook(score_params), initial=initial, drop=drop)
         spec = self._spec(start.shape[1], key.shape[1], ids=query_ids is not None,
                           initial=initial is not None, config=config)
-        registered = self.registered(query, value, score_params, drop, config)
+        registered = self.registered(query, value, score_params, drop, config,
+                                     ids=query_ids is not None and key_ids is not None)
         return launch_gradients(finish, query, key, value, dout, spans, hooks, residuals, interpret=interpret,
                                 config=config, spec=spec, registered=registered, accurate=self.accurate,
                                 rounded=self.rounded, query_only=self.query_only, certify=certify,
@@ -2280,17 +2316,19 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         (`split_queries`), not the fused launch queries first on that layout (`_fused_launch`)."""
         arguments = ba.arguments
         registered = self.registered(arguments["query"], arguments["value"], arguments["score_params"],
-                                     arguments["drop"], config)
+                                     arguments["drop"], config, ids=_ids(arguments))
         return (registered.at(config, dq=True, target=target),
                 0 if self.query_only else registered.at(config.dkv, dq=False, target=target))
 
-    def registered(self, query, value, score_params, drop, config: BackwardTiles) -> BackwardRegisters:
-        """The call's facts its launches' registers read at `config` (`BackwardRegisters`)."""
+    def registered(self, query, value, score_params, drop, config: BackwardTiles, *,
+                   ids: bool = False) -> BackwardRegisters:
+        """The call's facts its launches' registers read at `config` (`BackwardRegisters`), a call of
+        documents' (`ids`) its tiles' ids."""
         params = tuple(zip(self.score_kinds, (kept_dtype(param.dtype) for param in score_params),
                            strict=True))
         return BackwardRegisters(query.dtype, query.shape[-1], value.shape[-1], self.accurate, params,
                                  self.score_slopes, drop is not None, config.queries_first,
-                                 self.score_reads, bounding_keys(self.form, self.keys))
+                                 self.score_reads, bounding_keys(self.form, self.keys), ids)
 
     def ranks_alone(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
         # Backward takes its ranking's first legal config and lets the assembler refuse spills or serialized
@@ -2399,7 +2437,7 @@ def certified(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpan
     arguments = ba.arguments
     registered = op.registered(arguments["query"], arguments["value"], arguments["score_params"], Kept.NONE,
                                drop=arguments.get("drop"), start=arguments.get("start"),
-                               bits=arguments.get("bits"))
+                               bits=arguments.get("bits"), ids=_ids(arguments))
     if hooks.query.fn is not None and op.query_mod is None:
         # A query prologue the launch does not take where it loads the query (`_forward_call`), taken here.
         query = prologued(query, hooks.query.fn, hooks.query.sides)

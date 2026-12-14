@@ -749,3 +749,70 @@ def test_a_serial_launch_hides_logits_only_where_it_is_the_walk_issuing_them_ahe
         split = attention_mosaic_derivation.forward_price_work(*op._price_inputs(ba), op.derived(ba, target),
                                                                target)
     assert split and all(named is not None and named.split for *_, named in split), split
+
+
+@COMPILES_ON_CPU
+def test_a_document_packed_calls_launches_each_state_xla_their_walks_dense_cost():
+    """An H100's document-packed grouped training step (spans: its walked tiles are its documents', which
+    price no launch, `attention_mosaic_program.walks`) states XLA's cost analysis a cost on each of its
+    launches: every tile of its walk dense, each logit an exponential and the products the launch computes
+    (the backward's recomputed scores and cotangents among them), every array it moves once (the gradients
+    the fused backward adds into its operands' buffers included); and declares that estimate no count of its
+    work to Dew's FLOP count (`instrumentation.UNSIZED`)."""
+    from dew.nn.attention import scaled_dot_product_attention
+    from dew.telemetry.instrumentation import UNSIZED
+
+    documents = jnp.repeat(jnp.asarray([[1, 2]], jnp.int32), 512, axis=1)
+
+    def loss(q, k, v):
+        return scaled_dot_product_attention(q, k, v, causal=True, segment_ids=documents,
+                                            implementation="template").astype(jnp.float32).sum()
+
+    q, kv = _sd(1, 1024, 4, 64), _sd(1, 1024, 2, 64)
+    with generation.assumed("sm90"):
+        traced = jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2)))(q, kv, kv)
+    launches = {}
+    for equation in programs.equations(traced.jaxpr):
+        if equation.primitive in programs.NATIVE_KERNELS:
+            meshes = equation.params.get("meshes") or (None,)
+            name = getattr(meshes[0], "kernel_name", None) or equation.params.get("name")
+            launches[str(name)] = (equation.params.get("cost_estimate"),
+                                   (equation.ctx.xla_metadata or {}).get(UNSIZED))
+    logits = 1024 * 1024 * 4
+    # Queries, keys, values and the output's cotangent in bf16, and the fp32 gradients of all three.
+    moved = 2 * (2 * q.size + 2 * kv.size) + 4 * (q.size + 2 * kv.size)
+    forwards = [estimate for name, (estimate, _) in launches.items() if "forward" in name]
+    backwards = [estimate for name, (estimate, _) in launches.items() if "attention_d" in name]
+    assert forwards and backwards and all(
+        estimate is not None and estimate.transcendentals >= logits and unsized == "1"
+        for estimate, unsized in launches.values()), launches
+    assert all(estimate.flops >= 2 * logits * (64 + 64) for estimate in forwards), forwards
+    assert all(estimate.flops >= 2 * logits * (3 * 64 + 2 * 64) and estimate.bytes_accessed >= moved
+               for estimate in backwards), backwards
+
+
+def test_a_placed_training_walks_peaks_pass_is_priced_on_its_own_family():
+    """A B200's training forward on `tcgen05.rows` (32 heads over 8 at width 64, causal, its residuals kept)
+    runs its peaks pass at its relaunch's tiles on another family (`peaks_tiles`), whose products each
+    complete before its softmax: that pass costs what the same pass of that family's walk at those tiles
+    costs, never priced on the rows walk's overlapping schedule."""
+    from dew.nn.kernels.templates.attention_mosaic_program import bundle_of, peaks_tiles
+
+    q, k = _sd(1, 4096, 32, 64), _sd(1, 4096, 8, 64)
+    with generation.assumed("sm100"):
+        target = generation.gpu_target()
+        op, ba = attention_mosaic.bind_forward(q, k, k, template.spans(4096, 4096, 1, causal=True), None,
+                                               scale=None, natural=attention_mosaic.NATURAL,
+                                               residuals=template.Kept.SPLIT, scaled=False, in_key=False)
+        rows = op.remaining(ba)
+        assert isinstance(rows, attention_mosaic.Tiles) and rows.family == "tcgen05.rows", rows
+        peaks = peaks_tiles(bundle_of(rows, q.dtype, target=target), rows)
+        assert peaks.family != "tcgen05.rows", peaks
+
+        def pass_price(config):
+            prices = op.launch_prices(ba, config, target)
+            assert prices is not None, config
+            (price,) = [seconds for named, seconds in prices if named is not None and named.kind == "peaks"]
+            return price
+
+        assert pass_price(rows) == pass_price(peaks)

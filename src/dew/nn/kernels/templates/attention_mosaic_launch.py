@@ -40,6 +40,8 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     _views_of,
     alike_places,
     approximate,
+    dense_estimate,
+    estimated,
     forward_block_plan,
     forward_reduces,
     head_first,
@@ -489,13 +491,12 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
     # Whole tiles segment apart from masked ones on plain causal inference; persistent launches state visits.
     alike = alike_places(family, consumers, asymmetric=decides or bool(joined),
                          turning=turns or (fwd.pairs_turns(family, tiles) and program.deferred))
-    cost, model = _launch_flops(spec, family, query, keys_count, value_width, tiles, peaks=peaks,
-                                training=training, counted=counted, shared_by=shared_by, splits=splits,
-                                segmented=(segmented and not (training or peaks or decides or certified
-                                                              or programs is not None)
-                                           and not program.ahead and spec.form == "causal"), parts=parts,
-                                programs=grid[0] if programs is not None else None, queries=queries,
-                                alike=alike)
+    cost, model, unsized = _launch_flops(
+        spec, family, query, keys_count, value_width, tiles, peaks=peaks, training=training, counted=counted,
+        shared_by=shared_by, splits=splits, moved=((query_in, key, value, *leaves), out_type),
+        segmented=(segmented and not (training or peaks or decides or certified or programs is not None)
+                   and not program.ahead and spec.form == "causal"), parts=parts,
+        programs=grid[0] if programs is not None else None, queries=queries, alike=alike)
     reduced = reducing(family, consumers, hook_reduces(hooks) or hooks.output.fn is not None,
                        magnitudes=(spec.headroom or decides) and not peaks and read.hooked.magnitudes is None,
                        joined=joined)
@@ -506,12 +507,12 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
               if family.budgets_registers else None)
     if page is None:
         key, value = head_layout(family, key), head_layout(family, value)
-    return family.kernel(entry, out_type=out_type, grid=grid, grid_names=grid_names, consumers=consumers,
-                         interpret=interpret, approx_math=spec.approximate, name=name, cost=cost,
-                         model_flops=model, registers=resources.Counted(registers), shared=shared, tmem=tmem,
-                         reducing_warpgroups=reduced, reduces=reduces, joined=joined,
-                         emulated=emulated_unit(spec, family, query.dtype, parts, alike))(
-                             query_in, key, value, *leaves)
+    launch = family.kernel(entry, out_type=out_type, grid=grid, grid_names=grid_names, consumers=consumers,
+                           interpret=interpret, approx_math=spec.approximate, name=name, cost=cost,
+                           model_flops=model, registers=resources.Counted(registers), shared=shared,
+                           tmem=tmem, reducing_warpgroups=reduced, reduces=reduces, joined=joined,
+                           emulated=emulated_unit(spec, family, query.dtype, parts, alike))
+    return (estimated(launch) if unsized else launch)(query_in, key, value, *leaves)
 
 
 EMULATED_UNIT = 16
@@ -690,21 +691,25 @@ def _program_views(program: _Program, refs, read: fwd._Read, *, peaks: bool, kv_
 def _launch_flops(spec: algebra.Forward, family: mosaic.Family, query, keys_count: int, value_width: int,
                   tiles: Tiles, *, peaks: bool, training: bool, counted: bool, shared_by: int,
                   splits: int = 1, segmented: bool = False, parts: int = 1, programs: int | None = None,
-                  queries: int | None = None,
-                  alike: tuple[tuple[int, ...], ...] | None = None) -> tuple:
-    """Forward launch cost statement (`stated`) and owned model FLOPs (`modelled`)."""
+                  queries: int | None = None, alike: tuple[tuple[int, ...], ...] | None = None,
+                  moved: tuple = ((), ())) -> tuple:
+    """Forward launch cost statement (`stated`; a spans call's dense estimate, `dense_estimate`, of the
+    operands and outputs it `moved`, its count unsized), owned model FLOPs (`modelled`) and whether its
+    count is unsized."""
     packed, raw_queries, heads, width = query.shape
     queries = raw_queries if queries is None else queries
     batch = packed // parts
     owned_value = 0 if peaks else value_width
     owned_query = 0 if training and not peaks else width
-    cost = (stated(spec, batch, heads,
-                   tile_walk=TileWalk((queries, keys_count), (tiles.block_q, tiles.block_k), tiles.consumers,
-                                      common=family.feeds_itself, splits=splits), segmented=segmented,
-                   programs=programs, alike=alike, on_role=family.places_on_role)
-            if counted else estimate(0))
+    tile_walk = TileWalk((queries, keys_count), (tiles.block_q, tiles.block_k), tiles.consumers,
+                         common=family.feeds_itself, splits=splits)
+    cost = (stated(spec, batch, heads, tile_walk=tile_walk, segmented=segmented, programs=programs,
+                   alike=alike, on_role=family.places_on_role) if counted else estimate(0))
+    unsized = cost is None
+    if unsized:
+        cost = dense_estimate(batch, heads, tile_walk, width + (0 if peaks else value_width), *moved)
     query_share = modelled(spec, batch, heads, spec.queries or queries, owned_query)
     value_share = modelled(spec, batch, heads, spec.queries or queries, owned_value)
     model = (0 if not counted else None if query_share is None or value_share is None
              else query_share // shared_by + value_share)
-    return cost, model
+    return cost, model, unsized

@@ -656,19 +656,25 @@ def _prologue_and_ultra_rows() -> list[Row]:
     sp4k = template.spans(4096, 4096, 1, causal=True)
     q16_256, k4_256 = _sd(1, 4096, 16, 256), _sd(1, 4096, 4, 256)
     docs = jnp.concatenate([jnp.ones((1, 2048), jnp.int32), jnp.full((1, 2048), 2, jnp.int32)], axis=1)
-    forms = {"causal": sp4k, "spans": template.spans(4096, 4096, 1, causal=True, segment_ids=docs)}
-    for form_name, sp in forms.items():
-        def ultra_derived(form_name=form_name, sp=sp):
+    packed = template.spans(4096, 4096, 1, causal=True, segment_ids=docs)
+    # A packed call's fp32 output (a gated model's, its gate past the launch) reads its tile's key ids a row a
+    # thread on tcgen05's rows: its walk moves registers to its consumer, which held at the 168 a thread
+    # launches with spilled and stepped down to another family.
+    forms = {"causal": (sp4k, None), "spans": (packed, None), "spans-fp32": (packed, "float32")}
+    for form_name, (sp, out_dtype) in forms.items():
+        def ultra_derived(form_name=form_name, sp=sp, out_dtype=out_dtype):
             target = generation.gpu_target()
-            op, ba = _bound_forward(q16_256, k4_256, sp, natural=False)
+            op, ba = _bound_forward(q16_256, k4_256, sp, natural=False, out_dtype=out_dtype)
             cfg = op.derived(ba, target)
             assert cfg and cfg.family == "tcgen05.rows"
             assert all((r := op.registers(ba, e, target=target)) is not None and r > 168
                        for e in (cfg, cfg.relaunch))
             _assert_common_walk_only(op, ba, cfg)
             return KernelCase(f"sm103-d256-{form_name}", lambda: (
-                lambda q, k, v: attention_mosaic.forward(q, k, v, sp, None, residuals=template.Kept.NONE),
-                (q16_256, k4_256, k4_256))), _spill_free_binaries
+                lambda q, k, v: attention_mosaic.forward(q, k, v, sp, None, residuals=template.Kept.NONE,
+                                                         out_dtype=out_dtype),
+                (q16_256, k4_256, k4_256))), functools.partial(
+                    _spill_free_binaries, primary="attention_forward", certified="MosaicForward")
 
         found.append(Row("sm103", f"d256-{form_name}", ultra_derived))
     for consumers, cols, rewalk in ((1, None, 1), (1, None, 2), (2, 32, 2)):
@@ -1014,48 +1020,36 @@ def test_an_output_hook_taking_erf_lowers(backend, target):
 
 
 @COMPILES_ON_CPU
-def test_an_h100s_fused_backward_awaits_no_reduce_between_a_steps_dq_chunks():
-    """An H100's derived fused dK/dV at d64 (bf16, B2 S8192 H8 causal training) adds each step's dQ in two
-    32-column chunks, the second through the weights' stage dV has read (`FusedStaging.lent`): no bulk-copy
-    wait (`DEPBAR.LE SB0`) between a step's two TMA reduces, where one stage buffer waited on the first."""
-    shape = _sd(2, 8192, 8, 64)
-    step = _training_attention(template.spans(8192, 8192, 2, causal=True))
+@pytest.mark.parametrize("width", [64, 128])
+def test_an_h100s_fused_backward_is_one_launch_weighing_each_score_by_one_fused_multiply_add(width):
+    """An H100's derived fused dK/dV (bf16, B2 H8 causal training) is the folded fast form's one launch: each
+    score's weight `exp2(s k - L)` an FFMA before its exponential (the call's scale and `log2(e)` in `k`, the
+    row's normalizer `L`), where the 4-statistic form's subtract, multiply and reciprocal took none. Over keys
+    no tile divides (8160 at width 64), whose consumers share no dQ by columns (`dq_shared`), a step's dQ adds
+    in two chunks, the second through the weights' stage dV has read (`FusedStaging.lent`): no bulk-copy wait
+    (`DEPBAR.LE SB0`) between its two TMA reduces, where one stage buffer waited on the first."""
+    length = 8160 if width == 64 else 8192
+    shape = _sd(2, length, 8, width)
+    step = _training_attention(template.spans(length, length, 2, causal=True))
     with generation.assumed("sm90"), report.refusals():
         compiled = compiling.xla_compiled(lowered_for(jax.jit(step), (shape,) * 4, "sm90"), None)
-    listings = [sass.sass_listing(elf) or "" for binary, elf in
-                assembled.carried_entries(assembled.executable_thunks(compiled))
-                if binary.kernel.startswith("attention_dkv_fused")]
+    entries = [(binary.kernel.split("__")[0], elf)
+               for binary, elf in assembled.carried_entries(assembled.executable_thunks(compiled))]
+    assert sorted(name for name, _ in entries if name.startswith("attention_d")) == ["attention_dkv_fused"], [
+        name for name, _ in entries]
+    listings = [sass.sass_listing(elf) or "" for name, elf in entries if name == "attention_dkv_fused"]
     assert listings
     for listing in listings:
+        exponentials = listing.count("MUFU.EX2")
+        assert exponentials and listing.count(" FFMA") >= exponentials, (exponentials, listing.count(" FFMA"))
+        if width != 64:
+            continue
         held = [line.strip() for line in listing.splitlines()
                 if "UTMAREDG" in line or "DEPBAR.LE SB0" in line]
         reduces = [index for index, line in enumerate(held) if "UTMAREDG" in line]
         assert reduces and len(reduces) % 2 == 0, held
         pairs = zip(reduces[::2], reduces[1::2], strict=True)
         assert all(second == first + 1 for first, second in pairs), held
-
-
-@COMPILES_ON_CPU
-@pytest.mark.parametrize("width", [64, 128])
-def test_an_h100s_fused_backward_weighs_each_score_by_one_fused_multiply_add(width):
-    """An H100's derived fused dK/dV (bf16, B2 S8192 H8 causal training) is the folded fast form's one launch:
-    each score's weight `exp2(s k - L)` an FFMA before its exponential (the call's scale and `log2(e)` in `k`,
-    the row's normalizer `L`), where the 4-statistic form's subtract, multiply and reciprocal took none."""
-    shape = _sd(2, 8192, 8, width)
-    step = _training_attention(template.spans(8192, 8192, 2, causal=True))
-    with generation.assumed("sm90"), report.refusals():
-        compiled = compiling.xla_compiled(lowered_for(jax.jit(step), (shape,) * 4, "sm90"), None)
-    kernels = [binary.kernel.split("__")[0] for binary, _ in
-               assembled.carried_entries(assembled.executable_thunks(compiled))]
-    assert sorted(name for name in kernels if name.startswith("attention_d")) == [
-        "attention_dkv_fused"], kernels
-    listings = [sass.sass_listing(elf) or "" for binary, elf in
-                assembled.carried_entries(assembled.executable_thunks(compiled))
-                if binary.kernel.split("__")[0] == "attention_dkv_fused"]
-    assert listings
-    for listing in listings:
-        exponentials = listing.count("MUFU.EX2")
-        assert exponentials and listing.count(" FFMA") >= exponentials, (exponentials, listing.count(" FFMA"))
 
 
 @lowers("sm90")
