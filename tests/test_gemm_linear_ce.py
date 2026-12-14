@@ -13,7 +13,7 @@ from fla_gdn_support import KernelCase
 from generation_support import lowers
 from jax.extend import core as jcore
 from kernel_compile import compile_mosaic_kernels, mosaic_failures
-from reference_error import as_given, assert_as_exact, equations, with_gradients
+from reference_error import as_given, assert_as_exact, with_gradients
 
 from dew.nn.kernels import generation, grouped_matmul, selection, tuning
 from dew.nn.kernels.templates.gemm import linear_ce
@@ -276,16 +276,12 @@ def test_a_bf16_heads_terms_and_stored_logits_from_one_launch_hold_check_1(vocab
                     truth_fn=as_given(truth))
 
 
-def test_a_heads_row_summaries_state_their_rows_as_its_rows():
+def test_a_heads_row_summaries_scale_with_its_rows_in_a_steps_memory_plan():
     """`MOSAIC_LINEAR_CE`'s four fp32 row summaries a column tile, beside a whole head's stored logits
-    (`head_terms`'), state their rows as its rows' axis (`outputs.axis`, its custom call's `OUTPUT_DIMS`): a
-    step's memory planner (`live_buffers`) scales them with the batch as it does the logits, where a constant
-    extent held 74 MiB of a 4B head's at 8192 rows fixed."""
-    import json
-
-    from jax._src.pallas.mpmd import mpmd_map_p
-
-    from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
+    (`head_terms`'), descend from its rows' axis in a step's memory plan (`live_buffers.provenance` of the
+    module XLA compiles for an H100, its custom call's `OUTPUT_DIMS`), as the logits do: a batch-sized plan
+    scales them with the batch, where a constant extent held 74 MiB of a 4B head's at 8192 rows fixed."""
+    from live_buffers_support import descended
 
     x = jax.ShapeDtypeStruct((256, 64), jnp.bfloat16)
     w = jax.ShapeDtypeStruct((512, 64), jnp.bfloat16)
@@ -295,11 +291,12 @@ def test_a_heads_row_summaries_state_their_rows_as_its_rows():
         return linear_ce.MOSAIC_LINEAR_CE(x, w, t, None, transpose_rhs=True, interpret=False, logits=True)
 
     with generation.assumed("sm90"):
-        program = jax.make_jaxpr(fn)(x, w, t)
-    [launch] = [eqn for eqn in equations(program.jaxpr) if eqn.primitive is mpmd_map_p and eqn.outvars]
-    stated = json.loads(launch.ctx.xla_metadata[OUTPUT_DIMS])
-    # The summaries `[column tiles, rows]`, then the logits `[rows, columns]`: each one's rows its rows'.
-    assert [dims[1] for dims in stated[:4]] + [stated[4][0]] == [[[0, 0]]] * 5, stated
+        module = jax.jit(fn).trace(x, w, t).lower(lowering_platforms=("cuda",)).as_text(dialect="hlo")
+    [launch] = [dims for name, dims in descended(module).items() if name.startswith("custom-call")]
+    # The summaries `[column tiles, rows]`, then the logits `[rows, columns]`: each one's rows the rows'
+    # (argument 0, axis 0), its column tiles the head's, of no argument's batch.
+    rows = [summary[1] for summary in launch[:4]] + [launch[4][0]]
+    assert rows == [frozenset({(0, 0)})] * 5, launch
 
 
 def test_a_4b_heads_terms_compile_with_their_stored_logits_on_sm90():
