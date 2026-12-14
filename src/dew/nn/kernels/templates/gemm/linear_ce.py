@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import math
 from collections.abc import Callable
 from typing import ClassVar
 
@@ -29,20 +30,35 @@ from dew.nn.kernels.templates import (
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import derivation, launched_whole
 from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, typed
-from dew.nn.kernels.templates.gemm.mosaic_gpu import APPROX_MATH, MOVES, _oriented, _walked_products
+from dew.nn.kernels.templates.gemm.mosaic_gpu import (
+    APPROX_MATH,
+    MOVES,
+    _oriented,
+    _walked_products,
+    partial_runs,
+)
 from dew.nn.kernels.templates.gemm.pricing import (
     TilesTemplate,
     epilogue_registers,
     family_of,
+    step_seconds,
     tile_columns,
     tile_rows,
     tiled_walk,
 )
+from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS
 from dew.nn.kernels.templates.gemm.tiling import CONSUMERS, Tiles
 from dew.nn.precision import exact_products
 
 LINEAR_CE = "dew_linear_ce"
 """Kernel name for GEMM-fused linear cross-entropy launches."""
+
+FINISH_OPERATIONS = 9
+"""The vector operations `_linear_ce_finish_tile` spends on a logit beside its one exponential: its rounding
+to bf16 and back, its share of the row's maximum and its shift by it, its compare with the row's target and
+the target's and the rest's selects and adds (a padded vocabulary's last tile's mask apart). What its walk's
+price takes its epilogue's work at (`_walk_seconds`): on an H100's CUDA cores, 0.4 ms of a 4B head's
+8192-token loss."""
 
 
 def supports_dtype(dtype) -> bool:
@@ -51,10 +67,12 @@ def supports_dtype(dtype) -> bool:
 
 
 def linear_ce_allocations(tiles: Tiles, family: mosaic.Family, *, dtype, transpose_rhs: bool,
-                          has_bias: bool = False, interpret: bool = False) -> Allocations:
+                          has_bias: bool = False, interpret: bool = False, logits: bool = False
+                          ) -> Allocations:
     """Operand ring and side-vector staging allocations for `linear_ce`: rows `[block_m, block_k]`, vocab
     weights `[block_n, block_k]` (transposed) or `[block_k, block_n]`, and staged `targets` / optional
-    `bias`; its per-row summaries are written from registers (`_linear_ce_finish_tile`), staged nowhere."""
+    `bias`; its per-row summaries are written from registers (`_linear_ce_finish_tile`), staged nowhere;
+    with `logits`, its logits' tile in the operands' dtype, the one output the launch stages."""
     del interpret
     block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
     columns = tile_columns(tiles, family)
@@ -64,7 +82,8 @@ def linear_ce_allocations(tiles: Tiles, family: mosaic.Family, *, dtype, transpo
     if has_bias:
         side_specs.append(((columns,), typed(jnp.float32)))
     sides = family.staging("side", side_specs)
-    return Allocations(blocks, (sides["side_smems"], sides["side_barriers"]), (),
+    stored = (((tiles.share, columns), dtype),) if logits else ()
+    return Allocations(blocks, (sides["side_smems"], sides["side_barriers"]), stored,
                        (((tiles.share, columns), jnp.float32),), ("matrix",), (), copied=('rows',))
 
 
@@ -81,13 +100,19 @@ def linear_ce_registers(tiles: Tiles, dtype, *, has_bias: bool, target) -> int |
     vectors = 5 * family.row_registers(tiles.share, jnp.float32)
     if has_bias:
         vectors += family.column_registers(columns, jnp.float32)
+    # Beside a warpgroup MMA's accumulators, the finish's exponentials, fp32, half its tile's live at once as
+    # its row sums take them (a compile-only sm90's 4B head: 256 x 128 and 128 x 256 held within its raised
+    # registers, a consumer's 128 x 128 and 64 x 256 accumulators; 256 x 192, priced without them, spilled).
+    warpgroup = family.widest_product is not None
     epilogue = epilogue_registers(family, tiles.share, columns, (jnp.float32,), vectors=vectors,
-                                  has_hook=True)
+                                  tiles=(jnp.float32,) if warpgroup else (), has_hook=True,
+                                  hooked=columns // 2 if warpgroup else None)
     return plain + epilogue
 
 
 def linear_ce_launch_of(tiles: Tiles, shape: tuple[int, int, int], dtype, *, transpose_rhs: bool,
-                        has_bias: bool, target, interpret: bool = False) -> resources.Launch:
+                        has_bias: bool, target, interpret: bool = False, logits: bool = False
+                        ) -> resources.Launch:
     """Resource planner `Launch` for `linear_ce` at `tiles` on `target` (`resources.plan`)."""
     _, _, k = shape
     family = family_of(tiles, dtype, target)
@@ -97,7 +122,7 @@ def linear_ce_launch_of(tiles: Tiles, shape: tuple[int, int, int], dtype, *, tra
         staged = dataclasses.replace(tiles, stages=stages)
         return linear_ce_allocations(
             staged, family, dtype=dtype, transpose_rhs=transpose_rhs, has_bias=has_bias,
-            interpret=interpret).scope(family, staged, steps, reduces=True,
+            interpret=interpret, logits=logits).scope(family, staged, steps, reduces=True,
                                        reducing_warpgroups=tiles.warpgroups)
 
     shared = resources.program_shared(targets.shared_budget(target), tiles.programs)
@@ -109,11 +134,15 @@ def linear_ce_launch_of(tiles: Tiles, shape: tuple[int, int, int], dtype, *, tra
 
 def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smems, side_barriers,
                            out_m, out_l, out_t, out_r, vocab: int, columns: int,
-                           family: mosaic.Family, tiles: Tiles, round_logits: bool = False) -> None:
+                           family: mosaic.Family, tiles: Tiles, round_logits: bool = False,
+                           logits: tuple | None = None, masked: bool = True) -> None:
     """Reduce one `[share, columns]` fp32 logit tile into per-row `(m, l, target_logit, rest)` summaries
     through the toolkit's native side-operand staging (`family.loaded`/`side_tile`), each written from its
     registers (`family.vector_written`/`as_row`); with `round_logits` each logit rounds to bf16 before its
-    bias and softmax, as a bf16 head's product does (`precision.bf16_product`)."""
+    bias and softmax, as a bf16 head's product does (`precision.bf16_product`). With `logits`, `(store,
+    out)`, the persistent launch's store and the logits' output, each chunk of the tile is stored there in
+    the output's dtype as it is reduced, by the family's staged store (`Family.persist`'s). `masked`, where
+    the vocabulary is padded to whole tiles, its columns past `vocab` left out of the row's sums."""
     row_start, ni, col_tile = tile
     part_row = row_start + tiles.share_row(wg)
     row_slice = pl.ds(part_row, tiles.share)
@@ -127,21 +156,34 @@ def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smem
 
     m_acc = l_acc = t_acc = r_acc = None
     for start, (chunk,) in family.chunks(accs):
+        if logits is not None:
+            store, out = logits
+            store(0, chunk.astype(out.dtype), out, (part_row, 0, tiles.share, col_tile + start, tiles.share,
+                                                    TMA_ROWS), within=(start, columns))
         z = chunk.astype(jnp.bfloat16).astype(jnp.float32) if round_logits else chunk
         if bias_gmem is not None:
             bias_col = family.side_tile(side_smems[1].at[wg].at[slice(start, start + z.shape[1])],
                                         ("columns",)).astype(jnp.float32)
             z = z + jax.lax.broadcast_in_dim(bias_col, z.shape, (1,))
-        col_global = col_tile + start + family.iota(z.shape, 1)
-        in_vocab = col_global < vocab
-        z_masked = jnp.where(in_vocab, z, jnp.float32(-jnp.inf))
-        m_chunk = jnp.max(z_masked, axis=1)
+        columns_in = family.iota(z.shape, 1)
+        if masked:
+            # Only a padded vocabulary's last tile holds columns past it, none a row's target.
+            z = jnp.where(col_tile + start + columns_in < vocab, z, jnp.float32(-jnp.inf))
+        m_chunk = jnp.max(z, axis=1)
         peak_chunk = jnp.where(jnp.isfinite(m_chunk), m_chunk, jnp.float32(0.0))
-        exp_z = jnp.exp(z_masked - jax.lax.broadcast_in_dim(peak_chunk, z.shape, (0,)))
-        l_chunk = jnp.sum(exp_z, axis=1)
-        hit = in_vocab & (col_global == jax.lax.broadcast_in_dim(targets_row, z.shape, (0,)))
+        exp_z = jnp.exp(z - jax.lax.broadcast_in_dim(peak_chunk, z.shape, (0,)))
+        # Each row's target's place in the chunk where the chunk holds it, else none of its columns': a target
+        # past the vocabulary (a padding id, `categorical.label_logit`'s zero logit) matches no padded column,
+        # a padded row's -1 none.
+        target_in = targets_row - (col_tile + start)
+        held = ((targets_row >= 0) & (targets_row < vocab) & (target_in >= 0)
+                & (target_in < z.shape[1]))
+        hit = columns_in == jax.lax.broadcast_in_dim(jnp.where(held, target_in, -1), z.shape, (0,))
         t_chunk = jnp.sum(jnp.where(hit, z, jnp.float32(0.0)), axis=1)
         r_chunk = jnp.sum(jnp.where(hit, jnp.float32(0.0), exp_z), axis=1)
+        # The row's sum, its rest and its target's exponential, a row's one where the chunk holds it: the
+        # exponential its column took, of the same logit and peak.
+        l_chunk = r_chunk + jnp.where(held, jnp.exp(t_chunk - peak_chunk), jnp.float32(0.0))
         if m_acc is None:
             m_acc, l_acc, t_acc, r_acc = m_chunk, l_chunk, t_chunk, r_chunk
         else:
@@ -179,9 +221,12 @@ def linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, *, tiles: Til
               transpose_rhs: bool = True, bias: jax.Array | None = None,
               round_logits: bool = False, multiprocessors: int,
               interpret: bool | plgpu.InterpretGPUParams = False, registers: int | None = None,
-              shared: int | None = None) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+              shared: int | None = None, logits: bool = False) -> tuple[jax.Array, ...]:
     """GEMM-fused linear cross-entropy forward returning `(loss, peak, l, rest)` each `[M]` fp32 without
-    materializing `[M, V]` logits in global memory (row 6103)."""
+    materializing `[M, V]` logits in global memory (row 6103); with `logits`, the `[M, V]` logits too, in
+    `x`'s dtype, each the product's fp32 sum rounded once, stored from the same tiles. A vocabulary its
+    tile's columns do not divide runs its last column tile partial where the launch's loads past the matrix
+    read zeros and its stores past the logits are dropped (`_width_partial`), its matrix unpadded."""
     if x.ndim != 2 or weight.ndim != 2 or targets.ndim != 1:
         raise ValueError(f"linear_ce expects 2D x/weight and 1D targets, got "
                          f"{x.shape}, {weight.shape}, {targets.shape}")
@@ -203,10 +248,13 @@ def linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, *, tiles: Til
     m_pad = whole(m, m_unit)
     v_pad = whole(v, n_unit)
     k_pad = whole(k, k_unit)
+    # The matrix's columns as the launch reads them: its own where its last tile runs partial.
+    v_held = v if _width_partial(tiles, x.dtype, v, interpret, transpose_rhs=transpose_rhs,
+                                 has_bias=bias is not None) else v_pad
     if m_pad != m or k_pad != k:
         x = jnp.pad(x, ((0, m_pad - m), (0, k_pad - k)))
-    if v_pad != v or k_pad != k:
-        w_pad = ((0, v_pad - v), (0, k_pad - k)) if transpose_rhs else ((0, k_pad - k), (0, v_pad - v))
+    if v_held != v or k_pad != k:
+        w_pad = ((0, v_held - v), (0, k_pad - k)) if transpose_rhs else ((0, k_pad - k), (0, v_held - v))
         weight = jnp.pad(weight, w_pad)
     targets_i32 = targets.astype(jnp.int32)
     if m_pad != m:
@@ -214,24 +262,43 @@ def linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, *, tiles: Til
     bias_f32 = None if bias is None else bias.astype(jnp.float32)
     if bias_f32 is not None and v_pad != v:
         bias_f32 = jnp.pad(bias_f32, ((0, v_pad - v),))
-    out_m, out_l, out_t, out_r = _linear_ce_mainloop(
+    out_m, out_l, out_t, out_r, *stored = _linear_ce_mainloop(
         x, weight, targets_i32, bias_f32, (m_pad, v_pad, k_pad, v), tiles=tiles,
         transpose_rhs=transpose_rhs, round_logits=round_logits,
         multiprocessors=multiprocessors, interpret=interpret, has_bias=bias_f32 is not None,
-        registers=registers, shared=shared)
+        registers=registers, shared=shared, logits=logits)
     if m_pad != m:
         out_m, out_l, out_t, out_r = out_m[:, :m], out_l[:, :m], out_t[:, :m], out_r[:, :m]
-    return _merge_summaries(out_m, out_l, out_t, out_r)
+    summaries = _merge_summaries(out_m, out_l, out_t, out_r)
+    # The logits' padded rows and columns, where the launch's operands were padded, left out.
+    held: list[jax.Array] = [each if each.shape == (m, v) else each[:m, :v] for each in stored]
+    return (*summaries, *held)
+
+
+
+def _width_partial(tiles: Tiles, dtype, vocab: int, interpret, *, transpose_rhs: bool,
+                   has_bias: bool) -> bool:
+    """Whether `linear_ce` at `tiles` runs a vocabulary its tile's columns do not divide with its last column
+    tile partial, its matrix and logits unpadded (row 5299's, `mosaic_gpu.partial_runs`): a compiled launch
+    whose loads past the matrix read zeros and whose stores past the logits are dropped (a TMA descriptor's
+    bounds), its matrix's and logits' rows whole 16 bytes, as its descriptors' strides must be, and at least
+    one tile of columns; with no bias, whose column side's copy is no tile of the partial extent."""
+    from dew.nn.kernels.templates import copies
+
+    return (not has_bias and tile_columns(tiles, family_of(tiles, dtype)) <= vocab
+            and copies.whole_rows(vocab, dtype)
+            and partial_runs(tiles, dtype, interpret, transpose_rhs=transpose_rhs)[1])
 
 
 @tuning.lowered_once(("shape", "tiles", "transpose_rhs", "round_logits", "multiprocessors",
-                      "interpret", "has_bias", "registers", "shared"))
+                      "interpret", "has_bias", "registers", "shared", "logits"))
 def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bias: jax.Array | None,
                         shape: tuple[int, int, int, int], *, tiles: Tiles, transpose_rhs: bool,
                         round_logits: bool = False, multiprocessors: int, interpret,
-                        has_bias: bool = False, registers: int | None = None, shared: int | None = None
-                        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Compiled/interpreted persistent Mosaic GEMM + online-softmax summary mainloop."""
+                        has_bias: bool = False, registers: int | None = None, shared: int | None = None,
+                        logits: bool = False) -> tuple[jax.Array, ...]:
+    """Compiled/interpreted persistent Mosaic GEMM + online-softmax summary mainloop; with `logits`, the
+    logits `[rows, the matrix's columns]` in `x`'s dtype stored beside the summaries."""
     m, v_pad, k, vocab = shape
     family = family_of(tiles, x.dtype)
     block_m, block_n, block_k = tiles.block_m, tile_columns(tiles, family), tiles.block_k
@@ -240,14 +307,12 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
     grid = (m // (block_m * pair), v_pad // block_n)
     total_tiles = grid[0] * grid[1]
     allocations = linear_ce_allocations(tiles, family, dtype=x.dtype, transpose_rhs=transpose_rhs,
-                                        has_bias=has_bias, interpret=bool(interpret))
+                                        has_bias=has_bias, interpret=bool(interpret), logits=logits)
 
     def body(*gmems):
-        if bias is not None:
-            x_gmem, w_gmem, targets_gmem, bias_gmem, out_m, out_l, out_t, out_r = gmems
-        else:
-            x_gmem, w_gmem, targets_gmem, out_m, out_l, out_t, out_r = gmems
-            bias_gmem = None
+        x_gmem, w_gmem, targets_gmem, *rest = gmems
+        bias_gmem = rest.pop(0) if bias is not None else None
+        out_m, out_l, out_t, out_r, *out_logits = rest
 
         def schedule(index):
             mi, ni = tail_of.planar_snake(index[0], grid, 1, tiles.grid_block_n)
@@ -283,12 +348,13 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
                     return carry, (family.products(accs[0], lhs_ref, oriented["matrix"]),)
                 return _walked_products(family, walk, step, allocations.held, exact_sums=False, prefetch=None)
             def finish(wg, tile, accs, store, *, active):
-                del store, active
+                del active
                 _linear_ce_finish_tile(
                     wg, tile, accs, targets_gmem=targets_gmem, bias_gmem=bias_gmem,
                     side_smems=side_smems, side_barriers=side_barriers,
                     out_m=out_m, out_l=out_l, out_t=out_t, out_r=out_r, vocab=vocab,
-                    columns=block_n, family=family, tiles=tiles, round_logits=round_logits)
+                    columns=block_n, family=family, tiles=tiles, round_logits=round_logits,
+                    logits=(store, out_logits[0]) if out_logits else None, masked=v_pad != vocab)
             family.persist(streams, (total_tiles,), schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=allocations.outputs, interpret=bool(interpret),
                            in_flight=family.in_flight, unrolled=True, accumulators=allocations.held,
@@ -303,25 +369,50 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
                                              multicast=multicast(tiles, family, allocations.shared)))
 
     summary_type = (outputs.output(jnp.float32, grid[1], m),) * 4
+    columns = outputs.axis(weight, 0 if transpose_rhs else 1)
+    logits_type = (outputs.output(x.dtype, outputs.axis(x, 0), columns),) if logits else ()
+    out_type = (*summary_type, *logits_type)
     operands = (x, weight, targets, bias) if bias is not None else (x, weight, targets)
     programs = max(total_tiles * pair, pair) if family.walks_scoped and not interpret else multiprocessors
     flops = 2 * m * v_pad * k
-    kernel = family.kernel(body, out_type=summary_type, grid=(programs // pair,), grid_names=("programs",),
+    kernel = family.kernel(body, out_type=out_type, grid=(programs // pair,), grid_names=("programs",),
                            consumers=consumers, interpret=interpret, approx_math=APPROX_MATH, name=LINEAR_CE,
                            cluster=pair, resident=tiles.programs, scalars=0, registers=registers,
                            reduces=True, reducing_warpgroups=consumers,
                            producer=tiles.producers.of(LINEAR_CE), shared=shared, moves=MOVES,
                            model_flops=flops,
-                           cost=tiled_walk(tiles, family, total_tiles, steps).stated(*operands,
-                                                                                     *summary_type))
+                           cost=tiled_walk(tiles, family, total_tiles, steps).stated(*operands, *out_type))
     return kernel(*operands)
+
+
+def _walk_seconds(tiles: Tiles, *, shape: tuple[int, int, int], dtype, target, logits: bool) -> float:
+    """`linear_ce`'s walk of a `[rows, vocabulary, depth]` head at `tiles` on `target` as the planner prices
+    it (`pricing.Walk.priced`), its operands each read once: every tile's products, and its epilogue's
+    reduction of every logit (`FINISH_OPERATIONS` and an exponential each, on the CUDA cores and the
+    special-function units at once) with the logits' store where it stores them, after its products where
+    a tile takes one accumulator turn (`pricing.walk_turns`). Infinite where the target states no rate."""
+    m, v, k = shape
+    family = family_of(tiles, dtype, target)
+    itemsize = jnp.dtype(dtype).itemsize
+    walked = -(-m // tile_rows(tiles, family)) * -(-v // tile_columns(tiles, family))
+    rates = unit_cost.rates(target, device=True)
+    finishing = (0.0 if rates.cuda is None or rates.special is None
+                 else m * v * max(FINISH_OPERATIONS / rates.cuda, 1 / rates.special))
+    walk = tiled_walk(tiles, family, walked, -(-k // tiles.block_k)).priced(
+        operand_bytes=k * (m + v) * itemsize, held=m, width=v, stored=itemsize if logits else 0.0,
+        uniform_depth=True, itemsizes=(itemsize, itemsize), multiprocessors=target.multiprocessors or 1,
+        step_seconds=step_seconds(tiles, target, (itemsize, itemsize), issued=dtype),
+        bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
+        finishing=finishing)
+    return math.inf if walk is None else walk.seconds(1)
 
 
 def derive_linear_ce(shape: tuple[int, int, int], dtype, target, *, transpose_rhs: bool = True,
                      has_bias: bool = False, interpret: bool = False,
-                     refused: Callable[[Tiles], bool] | None = None, ba=None) -> Tiles | None:
+                     refused: Callable[[Tiles], bool] | None = None, ba=None, logits: bool = False
+                     ) -> Tiles | None:
     """Derive a legal `Tiles` for `linear_ce` on `target` via shared `derivation.derived` and
-    `MOSAIC_LINEAR_CE.candidate`."""
+    `MOSAIC_LINEAR_CE.candidate`; with `logits`, a launch staging its logits' tiles too."""
     if not supports_dtype(dtype):
         return None
     m, v, k = shape
@@ -334,7 +425,7 @@ def derive_linear_ce(shape: tuple[int, int, int], dtype, target, *, transpose_rh
         ba = MOSAIC_LINEAR_CE.bind(jax.ShapeDtypeStruct((m, k), dtype),
                                    jax.ShapeDtypeStruct(w_shape, dtype),
                                    jax.ShapeDtypeStruct((m,), jnp.int32), bias_spec,
-                                   transpose_rhs=transpose_rhs, interpret=interpret)
+                                   transpose_rhs=transpose_rhs, interpret=interpret, logits=logits)
     multiprocessors = target.multiprocessors or 1
     for tried in (tried for layouts in groups for tried in derivation.paired_first(layouts, m)):
         family0 = tried[0]
@@ -342,7 +433,12 @@ def derive_linear_ce(shape: tuple[int, int, int], dtype, target, *, transpose_rh
         col_unit = family0.column_unit(dtype) * (family0.cluster if family0.pairs_product else 1)
         step_unit = family0.depths(dtype)[-1]
         aligned_m = whole(m, row_unit)
-        aligned_v = whole(v, col_unit)
+        # Where the launch may run its last column tile partial (`_width_partial`'s bounded loads), every
+        # width its family's one product spans is weighed, the vocabulary unpadded whichever it takes (a
+        # 4B's 151936 words, 593.5 tiles of 256, took 128 where its walk priced 256 a tenth faster).
+        ragged = (not interpret and not has_bias and family0.bounded_loads
+                  and not family0.operands_in_registers)
+        aligned_v = whole(v, math.lcm(col_unit, family0.widest_product or col_unit) if ragged else col_unit)
         aligned_k = whole(k, step_unit)
 
         def candidate(tile: Tiles) -> bool:
@@ -353,11 +449,13 @@ def derive_linear_ce(shape: tuple[int, int, int], dtype, target, *, transpose_rh
         def launch_of(tile: Tiles, *, rm: int = aligned_m, rv: int = aligned_v,
                       rk: int = aligned_k) -> resources.Launch:
             return linear_ce_launch_of(tile, (rm, rv, rk), dtype, transpose_rhs=transpose_rhs,
-                                       has_bias=has_bias, target=target, interpret=interpret)
+                                       has_bias=has_bias, target=target, interpret=interpret, logits=logits)
 
         tile = derivation.derived(tried, rows=aligned_m, depth=aligned_k, width=aligned_v, dtype=dtype,
                                   multiprocessors=multiprocessors, target=target, candidate=candidate,
-                                  launch_of=launch_of, grouped=False, dense=True, ragged=True, walked_rows=m)
+                                  launch_of=launch_of, grouped=False, dense=True, ragged=True, walked_rows=m,
+                                  walk=functools.partial(_walk_seconds, shape=(m, v, k), dtype=dtype,
+                                                         target=target, logits=logits))
         if tile is not None:
             return tile
     return None
@@ -384,7 +482,7 @@ class MosaicLinearCE(TilesTemplate):
         return linear_ce_launch_of(config, self._shape(ba), ba.arguments["x"].dtype,
                                    transpose_rhs=ba.arguments["transpose_rhs"],
                                    has_bias=ba.arguments["bias"] is not None, target=target,
-                                   interpret=ba.arguments["interpret"])
+                                   interpret=ba.arguments["interpret"], logits=ba.arguments["logits"])
 
     def registers(self, ba, config: Tiles, target=None) -> int | None:
         target = generation.gpu_target() if target is None else target
@@ -396,36 +494,35 @@ class MosaicLinearCE(TilesTemplate):
         return (supports_dtype(x.dtype) and jnp.dtype(x.dtype) == jnp.dtype(weight.dtype)
                 and self._plain_family(ba, config, target, lambda family: linear_ce_allocations(
                     config, family, dtype=x.dtype, transpose_rhs=ba.arguments["transpose_rhs"],
-                    has_bias=ba.arguments["bias"] is not None, interpret=ba.arguments["interpret"]).blocks)
+                    has_bias=ba.arguments["bias"] is not None, interpret=ba.arguments["interpret"],
+                    logits=ba.arguments["logits"]).blocks)
                 is not None)
 
     def derived(self, ba, target) -> Tiles | None:
         return derive_linear_ce(self._shape(ba), ba.arguments["x"].dtype, target,
                                 transpose_rhs=ba.arguments["transpose_rhs"],
                                 has_bias=ba.arguments["bias"] is not None,
-                                interpret=ba.arguments["interpret"], ba=ba)
+                                interpret=ba.arguments["interpret"], ba=ba, logits=ba.arguments["logits"])
 
     def _fwd(self, x: jax.Array, weight: jax.Array, targets: jax.Array, bias: jax.Array | None = None, *,
              transpose_rhs: bool = True, round_logits: bool = False,
-             interpret: bool = False, config: Tiles, return_residuals: bool = False):
+             interpret: bool = False, logits: bool = False, config: Tiles, return_residuals: bool = False):
         del return_residuals
         target = generation.gpu_target()
         bound = self.bind(x, weight, targets, bias, transpose_rhs=transpose_rhs, round_logits=round_logits,
-                          interpret=interpret)
+                          interpret=interpret, logits=logits)
         mp = config.cluster if interpret else unit_cost.wave(target.multiprocessors, config.programs)
         regs = self.registers(bound, config, target)
         shared = regs and self.staged_bytes(bound, config, target)
         out = linear_ce(x, weight, targets, tiles=config, transpose_rhs=transpose_rhs, bias=bias,
                         round_logits=round_logits, multiprocessors=mp,
                         interpret=grouped_launch.INTERPRETED if interpret else False,
-                        registers=regs, shared=shared)
+                        registers=regs, shared=shared, logits=logits)
         return out, None
 
 
 MOSAIC_LINEAR_CE = MosaicLinearCE()
 """The singleton Mosaic GEMM-fused linear cross-entropy launch on `TilesTemplate`/`KernelOp`."""
-
-LINEAR_CE_ROW = "ledger 6103"
 
 @dataclasses.dataclass(eq=False)
 class LinearCECase:
@@ -450,20 +547,20 @@ LINEAR_CE_OP: selection.Op[LinearCECase] = selection.Op(generation.Choice.LINEAR
     selection.Kernel("mosaic", (
         selection.Requirement(
             "dtype", lambda case: case.dtype_ok,
-            "Mosaic linear-CE requires matching bfloat16/float16 operand dtypes", LINEAR_CE_ROW),
+            "Mosaic linear-CE requires matching bfloat16/float16 operand dtypes", generation.INHERENT),
         selection.Requirement(
             "sharding", lambda case: case.whole,
-            "automatic mesh axes keep chunked XLA outside per-shard launch", LINEAR_CE_ROW),
+            "automatic mesh axes keep chunked XLA outside per-shard launch", "ledger 1306"),
         selection.Requirement(
             "precision", lambda case: case.exact_products,
-            "precision does not match bf16/fp16 exact fp32 accumulation", LINEAR_CE_ROW),
+            "precision does not match bf16/fp16 exact fp32 accumulation", generation.INHERENT),
         selection.Requirement(
             "host", lambda case: case.on_gpu,
-            "a host's: the fused loss runs interpreted there, far behind chunked XLA", LINEAR_CE_ROW,
+            "a host's: the fused loss runs interpreted there, far behind chunked XLA", generation.INHERENT,
             kind="measured"),
         selection.Requirement(
             "launch", lambda case: case.tile is not None,
-            "no legal Mosaic linear-CE tile holds this shape/dtype on the target", LINEAR_CE_ROW),
+            "no legal Mosaic linear-CE tile holds this shape/dtype on the target", generation.INHERENT),
     )),
     selection.Kernel("xla", (), generic=True),
 ))
@@ -474,10 +571,11 @@ named `mosaic` forces the fused kernel, whose refusals (precision, launch) are t
 
 def mosaic_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array,
                      bias: jax.Array | None = None, *, transpose_rhs: bool = True,
-                     precision: jax.lax.PrecisionLike = None
-                     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None:
+                     precision: jax.lax.PrecisionLike = None, logits: bool = False
+                     ) -> tuple[jax.Array, ...] | None:
     """Run `MOSAIC_LINEAR_CE` when `LINEAR_CE_OP` selects `'mosaic'` (returning `(loss, peak, mass,
-    rest)`), else `None` so `dew.objectives.lm.chunked._forward` runs its portable chunked XLA path
+    rest)`, with `logits` the logits it stores too, the launch it plans and certifies the one it runs),
+    else `None` so `dew.objectives.lm.chunked._forward` runs its portable chunked XLA path
     untouched (rows 6103, 12136). A bf16 head (`precision` the `BF16_BF16_F32` algorithm) rounds each logit
     to bf16 before its bias and softmax, as `chunked._tile_logits` does forward and backward."""
     with xla_products.committed_context((x, weight, targets)):
@@ -487,10 +585,11 @@ def mosaic_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array,
             interpreting = xla_products.interpreted(interpret_on_cpu=True)
             if not _fused(x, weight, targets, bias, transpose_rhs=transpose_rhs, precision=precision,
                           on_gpu=on_gpu, interpreting=interpreting,
-                          whole=launched_whole(x, weight, targets, bias)):
+                          whole=launched_whole(x, weight, targets, bias), logits=logits):
                 return None
             return MOSAIC_LINEAR_CE(x, weight, targets, bias, transpose_rhs=transpose_rhs,
-                                    round_logits=precision is BF16_HEAD, interpret=interpreting)
+                                    round_logits=precision is BF16_HEAD, interpret=interpreting,
+                                    logits=logits)
 
 
 BF16_HEAD = jax.lax.DotAlgorithmPreset.BF16_BF16_F32
@@ -498,11 +597,11 @@ BF16_HEAD = jax.lax.DotAlgorithmPreset.BF16_BF16_F32
 
 
 def _fused(x, weight, targets, bias, *, transpose_rhs: bool, precision: jax.lax.PrecisionLike, on_gpu: bool,
-           interpreting: bool, whole: bool) -> bool:
+           interpreting: bool, whole: bool, logits: bool = False) -> bool:
     """Whether `LINEAR_CE_OP` takes the head's fused loss (`mosaic_linear_ce`), read within the operands'
     committed and interpreted contexts: `on_gpu` the call's own platform's, `interpreting` its launch's
     (a host's, named), `whole` whether it reads its operands whole (`launched_whole`); `x` and `weight` as
-    the products read them (arrays or stand-ins)."""
+    the products read them (arrays or stand-ins); its launch planned storing its logits where `logits`."""
     from dew.nn.kernels import gemm
 
     dtype_ok = supports_dtype(x.dtype) and jnp.dtype(x.dtype) == jnp.dtype(weight.dtype)
@@ -513,11 +612,11 @@ def _fused(x, weight, targets, bias, *, transpose_rhs: bool, precision: jax.lax.
             return derive_linear_ce(
                 (x.shape[0], weight.shape[0] if transpose_rhs else weight.shape[1], x.shape[1]),
                 x.dtype, generation.interpreted_target(), transpose_rhs=transpose_rhs,
-                has_bias=bias is not None, interpret=True)
+                has_bias=bias is not None, interpret=True, logits=logits)
         return gemm._planned(MOSAIC_LINEAR_CE, MOSAIC_LINEAR_CE.bind(
             *gemm._abstract(x, weight), jax.ShapeDtypeStruct(targets.shape, jnp.int32),
             *gemm._abstract(bias), transpose_rhs=transpose_rhs, round_logits=precision is BF16_HEAD,
-            interpret=False))
+            interpret=False, logits=logits))
 
     case = LinearCECase(whole, exact, dtype_ok, plan, on_gpu)
     return selection.select(LINEAR_CE_OP, case).kernel == "mosaic"
@@ -577,3 +676,14 @@ def head_tile_gradients(states: jax.Array, matrix: jax.Array, targets: jax.Array
         d_states = gemm.gemm(d_logits, matrix, None, out_dtype=jnp.float32, interpret_on_cpu=True)
         d_matrix = gemm.gemm_t(d_logits, states, None, out_dtype=jnp.float32, interpret_on_cpu=True)[0]
     return d_states, d_matrix
+
+
+def head_terms(states: jax.Array, matrix: jax.Array, targets: jax.Array) -> tuple[jax.Array, ...] | None:
+    """A bf16 head's logits over a chunk of tokens and its rows' terms from the one launch that stores them
+    (`linear_ce`'s `logits`): `(loss, peak, mass, rest, logits)`, each row's loss, maximum, exponentials'
+    sum against it and that sum without the target's column (fp32 `[tokens]`), and the `[tokens, columns]`
+    logits, a bf16 head's values (`precision.bf16_product`), the terms taken of them as stored. `states`
+    `[tokens, features]` and the head's `matrix` rows `[columns, features]` bf16, `targets` each row's target
+    column. Selected on these operands as the launch that runs (`mosaic_linear_ce`'s `logits`): None where
+    `LINEAR_CE_OP` takes none, the caller's own program then the chunk's."""
+    return mosaic_linear_ce(states, matrix, targets, precision=BF16_HEAD, logits=True)
