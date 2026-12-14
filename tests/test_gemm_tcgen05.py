@@ -236,6 +236,23 @@ def test_an_mxfp8_projection_derives_the_pairs_tile(generation_name):
         assert op.legal(arguments, config, generation.gpu_target()), config
 
 
+def test_an_mxfp8_projection_on_a_b200_derives_the_pairs_256_column_tile_at_one_turn():
+    """The 4B's MXFP8 up projection on sm100 derives the pair's widest tile at one accumulator turn: each CTA
+    128 of a 256-column product (CUTLASS's block-scaled 256-wide tile, one accumulator stage), its matrix's
+    scales a slot of two tiles of rows that its tensor memory slices whole (`stream_tensor_columns`), where a
+    slot of them was refused and the pair ran 64 columns a CTA (a B200's products 2.5x CUTLASS's time); its
+    walk priced below the family's two turns at 128 columns (`derivation._fewer_turns`)."""
+    from dew.nn.kernels import grouped_quantized
+    from dew.nn.kernels.templates.gemm import pricing
+
+    product, shapes = _mxfp8_pair()
+    with generation.assumed("sm100"), tuning.seen() as launched:
+        jax.make_jaxpr(product)(*shapes)
+        [config] = [each.config for each in launched if isinstance(each.op, grouped_quantized.MosaicMxGmm)]
+        family = pricing.family_of(config, jnp.float8_e4m3fn)
+    assert (pricing.tile_columns(config, family), config.turns) == (256, 1), config
+
+
 def _exactly_summed():
     """The 4B's up projection (12,288 rows of 2560 into 9216) summed exactly: an fp32 output above the default
     precision (`product.declared`'s exact sums, each depth step's partial promoted apart, a running sum
@@ -488,17 +505,22 @@ def pairs_dense_kernel_gradient_holds_check_1_on_blackwell(out_dtype, k_major):
                     truth_fn=functools.partial(plain, wide=jnp.float64))
 
 
-def mxfp8_pair_holds_check_1_on_blackwell():
-    """An MXFP8 product pinned on the pair (each CTA 128 rows and 64 of the pair's 128 columns) against its
-    decoded operands' product (tests/test_gpu_gemm.py's cell): the rows' 128-row blocks drawn at magnitudes
-    that differ between the pair's two CTAs, and the matrix's columns at magnitudes that differ between the
-    halves each CTA stages, so every CTA's own rows' scales and the matrix's scales it holds whole each count
+MX_PAIRS = {"128 x 64, two turns": dataclasses.replace(PAIRED, block_n=64, block_k=128),
+            "128 x 128, one turn": dataclasses.replace(PAIRED, block_n=128, block_k=128, turns=1)}
+"""The pair's block-scaled tiles: each CTA 64 of a 128-column product at the family's two accumulator turns,
+or 128 of a 256-column product at one, its matrix's scales a slot of two tiles of rows (`ScaleRing`)."""
+
+
+def mxfp8_pair_holds_check_1_on_blackwell(tile: tiling.Tiles = MX_PAIRS["128 x 64, two turns"]):
+    """An MXFP8 product pinned on the pair at `tile` (`MX_PAIRS`) against its decoded operands' product
+    (tests/test_gpu_gemm.py's cell): the rows' 128-row blocks drawn at magnitudes that differ between the
+    pair's two CTAs, and the matrix's columns at magnitudes that differ every 64 columns, so every CTA's own
+    rows' scales and each tile of rows of the matrix's scales it holds whole count
     (`mosaic_sm100.PairedScaleRing`, row 16506)."""
     from dew.nn.kernels import formats, grouped_quantized
 
     rows, depth, width = 1024, 512, 512
     blocks = np.asarray([rows // 128], np.int32)  # formed on no device: a GPU tier prepare computes on none
-    tile = dataclasses.replace(PAIRED, block_n=64, block_k=128)
 
     def draw(seed):
         rng = np.random.default_rng(seed)
