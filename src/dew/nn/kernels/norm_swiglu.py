@@ -728,14 +728,17 @@ def _input_cotangent(m, x, multiplier, inverse, mean_square, reduced, narrow, wi
 
 @tuning.lowered_once(('row_block', 'programs', 'warps', 'offset', 'stored', 'after_cast', 'inverse_rounded',
                       'activation', 'weight_first', 'epilogue', 'interpret', 'gate_first', 'rounded'))
-def _reverse_rows(x, scale, gate, mean_square, dy, ds, *, row_block: int, programs: int, warps: int,
-                  offset: bool, stored, after_cast: bool, inverse_rounded: bool, activation: str,
+def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, *, row_block: int, programs: int,
+                  warps: int, offset: bool, stored, after_cast: bool, inverse_rounded: bool, activation: str,
                   weight_first: bool, epilogue, interpret: bool, gate_first: bool = False,
                   rounded: bool = False) -> tuple:
     """The norm's reverse over `[rows, width]` as one row reduction (`rows.reduce_rows`, at the forward's
     mean squares): each row's reduction for its input's cotangent, then the input's cotangent with the
     stream's own `ds` added in fp32, the gate's, and each program's partial sums of the weight's (a periodic
-    weight's program its residue's rows), plain fp32 sums. Lowered once a configuration, as the forward."""
+    weight's program its residue's rows), plain fp32 sums. With `branch`, an injected branch a row of each
+    group of rows (`[rows // n, width]`), each row's injection's cotangent too: its input's cotangent times
+    the branch summed along it in fp32, as the map forms it (`reduce_rows`' `along`), None without. Lowered
+    once a configuration, as the forward."""
     from dew.nn.kernels.templates import rows
 
     width, narrow = x.shape[1], dy.dtype
@@ -744,7 +747,7 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, *, row_block: int, progra
                                 weight_first=weight_first, epilogue=epilogue, weighted=scale is not None,
                                 interpret=interpret, rounded=rounded)
 
-    def terms(x, gate, dy, ds, *, weight, statistic, mask):
+    def terms(x, gate, dy, ds, branch, *, weight, statistic, mask):
         if weight is None:
             weight = jnp.ones(x.shape[-1:], jnp.float32)
         else:
@@ -761,10 +764,10 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, *, row_block: int, progra
         # The input cotangent's row reduction, a product a lane (`_input_cotangent`): `m * x` rounded where
         # `inverse_rounded`, else `m * x * inverse` (normalized, so no product overflows: ledger 2692).
         summands = (_round(m * x, narrow, interpret) if inverse_rounded else m * (x * inverse[:, None]))
-        return summands, (x, ds, statistic, inverse, multiplier, normalized, m, dy, dgate, first)
+        return summands, (x, ds, statistic, inverse, multiplier, normalized, m, dy, dgate, first, branch)
 
     def finish(carry, total):
-        x, ds, mean_square, inverse, multiplier, normalized, m, dy, dgate, first = carry
+        x, ds, mean_square, inverse, multiplier, normalized, m, dy, dgate, first, branch = carry
         dx = _input_cotangent(m, x, multiplier, inverse, mean_square, total, narrow, width, inverse_rounded,
                               interpret)
         if first is not None:
@@ -775,14 +778,17 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, *, row_block: int, progra
         if ds is not None:
             # The stream's own cotangent joins in fp32, one rounding for the sum.
             dx = dx + ds
-        return (dx, dgate), dy * normalized
+        if branch is None:
+            return (dx, dgate), dy * normalized
+        # The injection's cotangent's summands: the input's, unrounded, times the branch it was written with.
+        return (dx, dgate), dy * normalized, (dx * branch,)
 
-    dx, dgate, partial = rows.reduce_rows(
-        (x, gate, dy, ds), terms, finish, name="rms_norm_backward",
+    dx, dgate, *injected, partial = rows.reduce_rows(
+        (x, gate, dy, ds, branch), terms, finish, name="rms_norm_backward",
         dtypes=(x.dtype, None if gate is None else gate.dtype), interpret=interpret, weight=scale,
         statistics=mean_square, row_block=row_block, warps=warps, programs=programs,
-        mosaic=_warpgroup_lowers(epilogue, reverse=True, interpret=interpret))
-    return dx, dgate, partial
+        mosaic=_warpgroup_lowers(epilogue, reverse=True, interpret=interpret), along=int(branch is not None))
+    return dx, dgate, (injected or [None])[0], partial
 
 
 def _typed(backward, parameters: int = 0):
@@ -923,7 +929,7 @@ class RmsBackward(_Relieved):
 
     config_cls: ClassVar[type[ReverseConfig]] = ReverseConfig
 
-    ROWS: ClassVar[tuple[str, ...]] = ('x', 'gate', 'mean_square', 'dy', 'ds')
+    ROWS: ClassVar[tuple[str, ...]] = ('x', 'gate', 'mean_square', 'dy', 'ds', 'branch')
 
     HOOKS: ClassVar[tuple[str, ...]] = ('epilogue',)
 
@@ -931,12 +937,13 @@ class RmsBackward(_Relieved):
         return _traced_epilogue(value)
 
     def _fwd(self, x: jax.Array, scale: jax.Array | None, gate: jax.Array | None, mean_square: jax.Array,
-             dy: jax.Array, ds: jax.Array | None, *, offset: bool, stored: str, after_cast: bool,
-             inverse_rounded: bool, activation: str, interpret: bool, config: ReverseConfig,
+             dy: jax.Array, ds: jax.Array | None, branch: jax.Array | None = None, *, offset: bool,
+             stored: str, after_cast: bool, inverse_rounded: bool, activation: str, interpret: bool,
+             config: ReverseConfig,
              weight_first: bool = False, epilogue=None, gate_first: bool = False, rounded: bool = False,
              return_residuals: bool = False):
         return _reverse_rows(
-            x, scale, gate, mean_square, dy, ds, row_block=config.rows, programs=config.programs,
+            x, scale, gate, mean_square, dy, ds, branch, row_block=config.rows, programs=config.programs,
             warps=config.warps, offset=offset, stored=jnp.dtype(stored), after_cast=after_cast,
             inverse_rounded=inverse_rounded, activation=activation, weight_first=weight_first,
             epilogue=epilogue, interpret=interpret, gate_first=gate_first, rounded=rounded), None
@@ -1016,20 +1023,26 @@ def _rms_with_mean_square(x, branch, scale, gate, norm: _Norm, inject=None):
     return (x if branch is None else stream.reshape(x.shape), y.reshape(x.shape)), mean_square
 
 
-def _rms_backward_call(stream, scale, gate, mean_square, dy, ds, norm: _Norm):
-    """The stream's cotangent (the norm's plus `ds`, None for none), the
-    gate's and the weight's."""
+def _rms_backward_call(stream, scale, gate, mean_square, dy, ds, norm: _Norm, branch=None):
+    """The stream's cotangent (the norm's plus `ds`, None for none), the gate's and the weight's, and with an
+    injected `branch` (`[..., features]`, a row of each token's groups) each group's injection's (`[...,
+    groups]`, fp32), its stream's cotangent times the branch summed along it in the launch; None without."""
     if dy is None:
         zeros = [None if value is None else jnp.zeros_like(value) for value in (gate, scale)]
-        return (jnp.zeros_like(stream) if ds is None else ds), *zeros
-    dx, dgate, partial = _RMS_BACKWARD(
-        _by_rows(stream), scale, _by_rows(gate), mean_square, _by_rows(dy), _by_rows(ds), offset=norm.offset,
-        stored=norm.stored, after_cast=norm.after_cast, inverse_rounded=norm.inverse_rounded,
-        activation=norm.activation, interpret=norm.interpret, weight_first=norm.weight_first,
-        epilogue=_logical(norm, stream.shape).epilogue, gate_first=norm.gate_first, rounded=norm.rounded)
+        dx = jnp.zeros_like(stream) if ds is None else ds
+        injected = None if branch is None else jnp.sum(
+            dx.astype(jnp.float32) * branch.astype(jnp.float32)[..., None, :], axis=-1)
+        return dx, *zeros, injected
+    dx, dgate, injected, partial = _RMS_BACKWARD(
+        _by_rows(stream), scale, _by_rows(gate), mean_square, _by_rows(dy), _by_rows(ds), _by_rows(branch),
+        offset=norm.offset, stored=norm.stored, after_cast=norm.after_cast,
+        inverse_rounded=norm.inverse_rounded, activation=norm.activation, interpret=norm.interpret,
+        weight_first=norm.weight_first, epilogue=_logical(norm, stream.shape).epilogue,
+        gate_first=norm.gate_first, rounded=norm.rounded)
     # The programs' sums summed over programs, a periodic weight's each of its rows'.
     dscale = None if scale is None else jnp.sum(partial.reshape(-1, *scale.shape), axis=0)
-    return dx.reshape(stream.shape), None if gate is None else dgate.reshape(gate.shape), dscale
+    return (dx.reshape(stream.shape), None if gate is None else dgate.reshape(gate.shape), dscale,
+            None if injected is None else injected.reshape(stream.shape[:-1]))
 
 
 def _cotangent(value):
@@ -1125,8 +1138,8 @@ def stream_rms_norm(x, branch, scale, epsilon: float, dtype, offset: bool, after
     def backward(saved, operands, cotangents):
         stream, mean_square = saved
         ds, dy = map(_cotangent, cotangents)
-        dstream, _, dscale = _rms_backward_call(stream, operands[2], None, mean_square, dy, ds,
-                                                norm)
+        dstream, _, dscale, _ = _rms_backward_call(stream, operands[2], None, mean_square, dy, ds,
+                                                   norm)
         # The sum's two addends share its cotangent: one buffer, read by both, a narrower branch's in its
         # own dtype.
         return dstream, dstream.astype(operands[1].dtype), dscale
@@ -1160,14 +1173,14 @@ def injected_stream_rms_norm(x, branch, inject, scale, epsilon: float, dtype, of
         stream, mean_square = saved
         _, branch, inject, scale = operands
         ds, dy = map(_cotangent, cotangents)
-        dstream, _, dscale = _rms_backward_call(stream, scale, None, mean_square, dy, ds, norm)
-        # The write's rounding passes its cotangent on unchanged: the branch's is the streams' times each
-        # group's injection summed over the groups, the injection's the streams' times the branch summed over
-        # the features, both in fp32 from the one cotangent of the streams, rounded to their operands' dtypes
-        # once any shards' partials are summed (`_typed`).
-        wide = dstream.astype(jnp.float32)
-        dbranch = jnp.sum(wide * inject.astype(jnp.float32)[..., None], axis=-2)
-        dinject = jnp.sum(wide * branch.astype(jnp.float32)[..., None, :], axis=-1)
+        # The write's rounding passes its cotangent on unchanged: the injection's is the streams' times the
+        # branch summed over the features, in the norm's reverse launch as it forms the streams' (`branch`),
+        # never read back; the branch's the streams' times each group's injection summed over the groups, in
+        # fp32 from the streams' cotangent. Each rounded to its operand's dtype once any shards' partials are
+        # summed (`_typed`).
+        dstream, _, dscale, dinject = _rms_backward_call(stream, scale, None, mean_square, dy, ds, norm,
+                                                         branch=branch)
+        dbranch = jnp.sum(dstream.astype(jnp.float32) * inject.astype(jnp.float32)[..., None], axis=-2)
         return dstream, dbranch, dinject, dscale
 
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
@@ -1221,7 +1234,7 @@ def _normed(norm: _Norm, portable, axes, x, gate, scale):
 
     def backward(mean_square, operands, dy):
         x, gate, scale = held(operands)
-        dx, dgate, dscale = _rms_backward_call(x, scale, gate, mean_square, dy, None, norm)
+        dx, dgate, dscale, _ = _rms_backward_call(x, scale, gate, mean_square, dy, None, norm)
         return (dx, dscale) if gate is None else (dx, dgate, dscale)
 
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",

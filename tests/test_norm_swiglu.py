@@ -489,6 +489,32 @@ def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way
     assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["triton"] * 2
 
 
+def test_a_hyper_connections_reverse_sums_its_injections_cotangent_in_the_norms_launch():
+    """The injected seam's reverse at a hyper-connected 4-stream model's width, lowered for an H100: the
+    injection's cotangent is the norm's reverse launch's own output, its rows' cotangents times the branch
+    summed as the launch writes them (`rows.reduce_rows`' `along`), so the program reduces the streams'
+    cotangent once (over the groups, the branch's), where it read it back a second time to sum it over the
+    features for the injection's."""
+    from kernel_compile import lowered_for
+    from test_lowering import _operations
+
+    fused = fused_injected(1e-6, jnp.bfloat16)
+
+    def step(x, branch, inject, scale, cotangent):
+        _, pull = jax.vjp(fused, x, branch, inject, scale)
+        return pull((cotangent, cotangent))
+
+    streams = jax.ShapeDtypeStruct((8192, 4, 2048), jnp.bfloat16)
+    specs = (streams, jax.ShapeDtypeStruct((8192, 2048), jnp.bfloat16),
+             jax.ShapeDtypeStruct((8192, 4), jnp.bfloat16), jax.ShapeDtypeStruct((4, 2048), jnp.float32),
+             streams)
+    with generation.assumed("sm90"):
+        lowered = lowered_for(step, specs, "sm90")
+    summed = [operation for operation in _operations(lowered)
+              if operation[0] == "stablehlo.reduce" and operation[2][0][0] == streams.shape]
+    assert len(summed) == 1, summed
+
+
 def test_an_injected_seam_refuses_a_mesh_that_splits_its_streams_groups():
     """The injected seam's kernel runs on shards that hold each token's groups whole: a mesh splitting the
     streams' group axis would hand each shard part of the groups and the whole branch row, laid as its
