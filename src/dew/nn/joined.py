@@ -1,16 +1,19 @@
-"""Projections of one input run as one GEMM, their kernels joined per call.
+"""Projections of one input run as one GEMM.
 
 A layer's projections that read one input stay separate parameters, as its
 checkpoints store them. Where the join's requirements hold (`JOINS`), a call
 stacks their kernels and runs one
 product: one wide GEMM fills the device where narrower ones over the same
 rows do not, and reads the input once. Stacking copies the kernels once a
-call, small beside the activations, and their gradients unstack the same way.
+call and their gradients unstack the same way, small beside the activations
+alone where the kernels are (a gated delta net's b and a gates).
 
-Projections of unequal widths (a layer's query, key and value) run side by
-side (`beside_dense`): one launch over their columns, each its own output,
-and their input gradient chained in one accumulator (`gemm.gemm`'s
-`beside`), where a launch takes that product (`side_by_side`).
+A layer's query, key and value, and a gated MLP's gate and up, run side by
+side (`beside_dense`): one launch over their columns, each kernel read where
+it lies and each its own output, and their input gradient chained in one
+accumulator (`gemm.gemm`'s `beside`), where a launch takes that product
+(`side_by_side`, `BESIDES`): no kernel stacked, no gradient unstacked, no
+input gradients summed apart.
 
 A caller that reads a projection's own call (any Flax method interceptor: a
 watch, node perturbation; Flax's captured intermediates) keeps it apart, as a
@@ -251,15 +254,19 @@ def _stored_dtypes(projection: nn.Module) -> tuple:
 
 def _join(choice: Choice) -> Op[JoinCase]:
     """The join's selector for `choice` (`CHOICES`): the projections joined wherever the join's
-    requirements hold, else apart. Each join measured faster joined or on par on every generation timed
-    (a small model's gate and up projections and a gated delta net's b and a, over a packed step's tokens,
-    on an A100 and an H100), so it is the default on any generation, one no receipt timed among them."""
+    requirements hold, else apart. A gated delta net's b and a gates measured faster joined on every
+    generation timed (over a packed step's tokens, on an A100 and an H100; 0.43 to 0.51 of apart on a B200,
+    their kernels a few heads wide), so it is the default on any generation, one no receipt timed among
+    them."""
     return Op(choice, (Kernel[JoinCase]('joined', JOIN_SUPPORTS), Kernel('apart', (), generic=True)),
               lambda case: 'joined')
 
 
-CHOICES = (Choice.GATE_UP, Choice.DELTA_GATES)
-"""The joins layers ask for (`joins`)."""
+CHOICES = (Choice.DELTA_GATES,)
+"""The joins layers ask for (`joins`): a gated MLP's gate and up run side by side (`BESIDES`), their kernels
+as wide as the activations, whose stacking and unstacking a step paid once each (a B200's train step at
+Qwen3.5-4B's widths, 0.51 ms unstacking the kernels' gradient beside 0.26 ms summing apart's input
+gradients)."""
 
 JOINS = {choice: _join(choice) for choice in CHOICES}
 """The join's selector of each choice a layer joins projections for."""
@@ -442,8 +449,9 @@ class BesidePlan:
     placement: tuple[jax.sharding.PartitionSpec, dict, jax.ShapeDtypeStruct] | None
     precision: PrecisionLike
     named: bool = False
-    """Whether the call names the side-by-side product (`qkv` `joined`): its launches the template's where
-    legal, whatever a receipt measured (`_launching`; base review 760be77fe F2)."""
+    """Whether the call names the side-by-side product (its choice `joined`, `qkv`'s or `gate_up`'s): its
+    launches the template's where legal, whatever a receipt measured (`_launching`; base review 760be77fe
+    F2)."""
     forward: generation.Route | None = None
     """The forward's route the selector admitted them by (`gemm.side_by_side`'s, `BesideCase.route`), which
     their product runs and reports (`gemm`'s `selected`; base review b68fc2382 F5)."""
@@ -473,8 +481,8 @@ class BesideCase:
     side by side (`route`: `gemm.side_by_side`'s forward route, of a device's own rows where a mesh splits
     them alone, `plan`), its forward and its input gradient independent choices (`gemm.side_by_side`)."""
 
-    def __init__(self, projections: Sequence[Dense], x: jax.Array):
-        self.projections, self.x = projections, x
+    def __init__(self, projections: Sequence[Dense], x: jax.Array, choice: Choice):
+        self.projections, self.x, self.choice = projections, x, choice
         self.refused: KernelRefused | None = None
         """Why a kernel the call names refuses their forward side by side (`route`), where one does."""
 
@@ -494,7 +502,7 @@ class BesideCase:
         operands = prepared(self.x, self.projections, leaves)
         paths = tuple(map(kernel_path, self.projections))
         placement = shard_placement(operands.inputs[0], operands.kernels, paths)
-        named = forced(Choice.QKV) == 'joined'
+        named = forced(self.choice) == 'joined'
         return BesidePlan(operands, placement, self.projections[0].precision, named)
 
     @functools.cached_property
@@ -557,8 +565,9 @@ BESIDE_SUPPORTS: tuple[Requirement[BesideCase], ...] = (
     Requirement('grouped',
                 lambda case: (case.found.recipe or not case.plan.named
                               or forced(Choice.GROUPED_MATMUL) in (None, 'mosaic')),
-                lambda case: (f"grouped_matmul {forced(Choice.GROUPED_MATMUL)!r} is named beside qkv "
-                              "'joined', whose product runs the grouped GEMM template's launches"),
+                lambda case: (f"grouped_matmul {forced(Choice.GROUPED_MATMUL)!r} is named beside "
+                              f"{case.choice.value} 'joined', whose product runs the grouped GEMM template's "
+                              "launches"),
                 row=INHERENT),
     Requirement('launched', lambda case: case.found.recipe or case.route is not None,
                 lambda case: ("no launch takes the projections' product side by side, its forward or its "
@@ -569,22 +578,25 @@ BESIDE_SUPPORTS: tuple[Requirement[BesideCase], ...] = (
 (`projection_requirements`), what its columns share, and, last, a launch that takes it (head review of
 4d6c7a69c F4: the launch asked before the structural refusals), or the run's recipe that takes them alike."""
 
-BESIDE = Op(Choice.QKV, (Kernel[BesideCase]('joined', BESIDE_SUPPORTS), Kernel('apart', (), generic=True)))
-"""The side-by-side product's selector: the projections side by side where every requirement holds (a launch
-taking that product, or one recipe product of them), else each its own call."""
+BESIDES = {choice: Op(choice, (Kernel[BesideCase]('joined', BESIDE_SUPPORTS),
+                               Kernel[BesideCase]('apart', (), generic=True)))
+           for choice in (Choice.QKV, Choice.GATE_UP)}
+"""The side-by-side product's selector of each choice a layer runs projections side by side for (an attention
+layer's query, key and value; a gated MLP's gate and up): the projections side by side where every
+requirement holds (a launch taking that product, or one recipe product of them), else each its own call."""
 
 
-def side_by_side(projections: Sequence[nn.Module], x: jax.Array
+def side_by_side(projections: Sequence[nn.Module], x: jax.Array, choice: Choice = Choice.QKV
                  ) -> BesidePlan | Callable[[], tuple[jax.Array, ...]] | None:
-    """Several projections of `x` side by side as `BESIDE` admits them (`BesidePlan`: called, their
-    outputs), else None, each its own call: one projection, or initialization, which creates each one's
-    parameters through its own call, takes none. Where the run's low-precision recipe takes them alike, one
-    recipe product of their kernels side by side (`concatenated_dense`), their input quantized once where
-    each call apart quantized it again."""
+    """Several projections of `x` side by side as `choice`'s selector admits them (`BESIDES`, `BesidePlan`:
+    called, their outputs), else None, each its own call: one projection, or initialization, which creates
+    each one's parameters through its own call, takes none. Where the run's low-precision recipe takes them
+    alike, one recipe product of their kernels side by side (`concatenated_dense`), their input quantized once
+    where each call apart quantized it again."""
     if len(projections) < 2 or projections[0].is_initializing() or not plain_denses(projections):
         return None
-    case = BesideCase(projections, x)
-    if select(BESIDE, case).kernel != 'joined':
+    case = BesideCase(projections, x, choice)
+    if select(BESIDES[choice], case).kernel != 'joined':
         return None
     if case.found.recipe:
         return functools.partial(concatenated_dense, x, projections)
@@ -594,8 +606,8 @@ def side_by_side(projections: Sequence[nn.Module], x: jax.Array
 def beside_dense(plan: BesidePlan) -> tuple[jax.Array, ...]:
     """The projections' outputs `plan` admitted, each its own, from one `gemm` of their columns side by side
     (`gemm.gemm`'s `beside`): its forward one launch where the grouped selector took it so as it admitted
-    them (`plan.forward`, run as decided), else each product its own call (Hopper's measured route: the
-    forward apart, the input gradient one chained launch, `grouped_matmul._grouped_preferred`); each bias
+    them (`plan.forward`, run as decided), else each product its own call (a declared cell's route, the
+    grouped selector's `DECLARED`: the forward apart, the input gradient one chained launch); each bias
     added past its product as a Dense adds it (`precision.biased`). Where a mesh splits the rows alone, each
     device's rows are their own call (`_mapped`, `plan.placement`), as the selector asked of them. A named
     side-by-side product runs the template's launches, its pullback too (`_launching`, `GROUPED.bound`)."""

@@ -1,19 +1,19 @@
 """The joined projections' check-1 matrix (tests/kernel_matrix.py): a layer's training step with two of its
 projections of one input run as one GEMM on par with the same layer's projections apart.
 
-Each cell runs a layer as a model's block does, the forward and its reverse mode in one program: a gated MLP,
-whose gate and up projections the join `gate_up` runs as one, a gated delta net, whose b and a projections the
-join `delta_gates` does (`dew.nn.joined.JOINS`, one mechanism, one selector each), or an attention layer,
-whose query, key and value projections of unequal widths `qkv` runs side by side (`dew.nn.joined.BESIDE`: one
-`gemm` of their columns, its forward one launch or each product its own as the grouped selector takes it, its
-input gradient one chained launch, the template named). The
+Each cell runs a layer as a model's block does, the forward and its reverse mode in one program: a gated
+delta net, whose b and a projections the join `delta_gates` runs as one (`dew.nn.joined.JOINS`), or a gated
+MLP or an attention layer, whose gate and up projections `gate_up` and whose query, key and value
+projections of unequal widths `qkv` run side by side (`dew.nn.joined.BESIDES`: one `gemm` of their columns,
+its forward one launch or each product its own as the grouped selector takes it, its input gradient one
+chained launch, the template named). The
 output and the gradients of its input and every parameter (`reference_error.with_gradients`, a drawn
 cotangent) are held to the layer with the join named apart (`generation.chosen`, check 1) from the layer in
 float64 with them apart, as tests/test_joined.py holds a join.
 
 The kernels under test are the joins', named `joined` where the cells run them (the selector's own pick
-wherever the join's requirements hold, `dew.nn.joined.JOINS`): the cells' `CHOICES` are `gate_up`,
-`delta_gates` and `qkv`, a cell running its own. Every other choice a layer
+wherever the join's requirements hold, `dew.nn.joined.JOINS` and `BESIDES`): the cells' `CHOICES` are
+`gate_up`, `delta_gates` and `qkv`, a cell running its own. Every other choice a layer
 reports (the products' `grouped_matmul`, the gated product's `swiglu`, the delta net's `rms_norm`,
 `short_conv` and `gated_delta_rule`, the attention layer's `attention`) runs at XLA, and the fused MLP's
 `gated_mlp` apart, each named in the cell (`UNFUSED`), so the layer's other kernels leave the join's check as
@@ -62,11 +62,15 @@ UNFUSED = {**dict.fromkeys(("grouped_matmul", "swiglu", "rms_norm", "short_conv"
 apart."""
 
 
+SIDE_BY_SIDE = frozenset({"gate_up", "qkv"})
+"""The joins that run their projections side by side (`dew.nn.joined.BESIDES`)."""
+
+
 def _unfused(join: str) -> dict[str, str]:
-    """`join`'s cells' other choices (`UNFUSED`): the side-by-side join's products the GEMM template's
+    """`join`'s cells' other choices (`UNFUSED`): a side-by-side join's products the GEMM template's
     (`grouped_matmul` named `mosaic`), so its cells run the side-by-side forward and the chained input
     gradient natively where XLA's products would stand for them (head review of 4d6c7a69c)."""
-    return {**UNFUSED, "grouped_matmul": "mosaic"} if join == "qkv" else UNFUSED
+    return {**UNFUSED, "grouped_matmul": "mosaic"} if join in SIDE_BY_SIDE else UNFUSED
 
 
 def _applies(case: dict[str, str]) -> bool:
@@ -128,15 +132,15 @@ def supported(case: dict[str, str]) -> bool:
 
 CASES = (
     ('sm90', 'gate_up', 'swiglu', 'none', 'plain', 'bfloat16'),
-    ('sm80', 'gate_up', 'geglu', 'bias', 'scaled', 'float16'),
-    ('sm90', 'qkv', 'none', 'bias', 'plain', 'float16'),
-    ('sm80', 'delta_gates', 'none', 'none', 'plain', 'bfloat16'),
+    ('sm90', 'gate_up', 'geglu', 'bias', 'scaled', 'float16'),
+    ('sm80', 'delta_gates', 'none', 'none', 'plain', 'float16'),
+    ('sm90', 'qkv', 'none', 'bias', 'plain', 'bfloat16'),
     ('sm90', 'gate_up', 'geglu', 'none', 'scaled', 'bfloat16'),
-    ('sm80', 'gate_up', 'swiglu', 'none', 'scaled', 'float16'),
-    ('sm90', 'gate_up', 'swiglu', 'bias', 'plain', 'bfloat16'),
-    ('sm90', 'delta_gates', 'none', 'none', 'plain', 'float16'),
-    ('sm90', 'qkv', 'none', 'none', 'plain', 'bfloat16'),
+    ('sm90', 'gate_up', 'swiglu', 'bias', 'scaled', 'float16'),
+    ('sm90', 'delta_gates', 'none', 'none', 'plain', 'bfloat16'),
+    ('sm90', 'qkv', 'none', 'none', 'plain', 'float16'),
     ('sm90', 'gate_up', 'geglu', 'none', 'plain', 'bfloat16'),
+    ('sm80', 'delta_gates', 'none', 'none', 'plain', 'bfloat16'),
 )
 """The cells' cases, each its axis values in `AXES`' order: every pair of axis values the route serves
 (`kernel_matrix.covering("join")`, regenerated where the axes or the route's support change)."""
@@ -181,12 +185,13 @@ def a_joined_layers_training_step_is_on_par(case: tuple[str, ...]) -> None:
     unnamed = sorted(pair for pair in recorded
                      if pair[0] not in CHOICES and pair[1] != unfused.get(pair[0], "xla"))
     assert (combination["join"], "joined") in recorded and not unnamed, (sorted(recorded), unnamed)
-    if combination["join"] == "qkv":
+    if combination["join"] in SIDE_BY_SIDE:
         # Joined, its step binds the side-by-side forward and the chained input gradient; apart, neither
         # (head review of 0099a4701 F4: the cell checked the route alone).
         operands = jax.eval_shape(draw, 0)
         for joins, forms in ((True, {"beside", "chained"}), (False, set())):
-            with generation.chosen(**unfused), row_joins("qkv", joins=joins), tuning.seen() as launches:
+            with (generation.chosen(**unfused), row_joins(combination["join"], joins=joins),
+                  tuning.seen() as launches):
                 jax.eval_shape(with_gradients(layer.apply), *operands)
             bound = {form for observed in launches for form in ("beside", "chained")
                      if observed.arguments.arguments.get(form)}
