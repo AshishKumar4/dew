@@ -425,6 +425,11 @@ class ResidualReads:
     its drawn parameters, so a pretrained decoder's pass is its own); else each layer reads the softmax
     mixture of its sources, which replaces the stream (`x = Σ_s softmax_s(score_s) v_s`, LoopRes's), and adds
     its update to its sub-block's partial offset."""
+    core_read: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Whether each pass's output is read once more as it leaves the block (to its coda, or an exit): the
+    anchor, the previous pass's sub-blocks and its own by one read of the loop's (`loop_core_read`),
+    weighed as the stream weighs them (`core_starts`), so its departure is zero at its
+    drawn parameters; a first pass has no previous sub-blocks, which its core read masks."""
 
     def __post_init__(self):
         if isinstance(self.block_size, bool) or not isinstance(self.block_size, int) or self.block_size < 1:
@@ -436,8 +441,9 @@ class ResidualReads:
         for name, size in (("adapter_rank", self.adapter_rank), ("memory_lanes", self.memory_lanes)):
             if type(size) is not int or size < 0:
                 raise ValueError(f"{name} must be a nonnegative integer, got {size!r}")
-        for name, flag in (("step_gate", self.step_gate), ("identity_keys", self.identity_keys),
-                           ("scaled", self.scaled), ("anchored", self.anchored)):
+        flags = {"step_gate": self.step_gate, "identity_keys": self.identity_keys, "scaled": self.scaled,
+                 "anchored": self.anchored, "core_read": self.core_read}
+        for name, flag in flags.items():
             if not isinstance(flag, bool):
                 raise TypeError(f"{name} must be a boolean")
         if not math.isfinite(self.previous_weight):
@@ -478,6 +484,12 @@ class ResidualReads:
         block, place = divmod(layer - first, self.block_size)
         partial = (self.source_count(span) - 1,) if place else ()
         return (*range(self.fixed_sources(span) + block), *partial)
+
+    def core_starts(self, span: tuple[int, int]) -> tuple[float, ...]:
+        """The weight `ω` a pass's output gives each of its core read's sources (`core_read`): one on the
+        anchor and its own sub-blocks, zero on the previous pass's, which it holds none of."""
+        blocks = len(self.sub_blocks(span))
+        return (1.0, *(0.0,) * blocks, *(1.0,) * blocks)
 
     def starts(self, span: tuple[int, int], layer: int) -> tuple[float, ...]:
         """The weight `ω` the stream gives each of `layer`'s sources (`sources`), in their order."""

@@ -362,16 +362,17 @@ class DepthAttention(nn.Module):
         tables = ReadTables(jnp.stack(self.queries), self.bias, *adapters, identities, keys)
         return jax.tree.map(lambda table: constrained(table, jax.sharding.PartitionSpec()), tables)
 
-    def __call__(self, values, at=None, keys=None):
+    def __call__(self, values, at=None, keys=None, valid=None):
         # The values' cotangent leaves only with the query's scale and kernel gradients formed, the
         # mixture recomputed from its operands in the reverse mode (a launch of its meaning, `bind`): XLA
         # otherwise puts those reductions over every token off to the step's end, holding the fp32 keys and
         # values live across layers and an exit-gated loop's unrolled passes (row 11713). A call a
         # quantization may own or a caller watches runs as it is (`watched_or_owned`). An anchored site's
         # sources are a tuple of `[B, S, D]` arrays, exactly as many as it reads, its rows' weights `at` and,
-        # where it reads them, the loop's `keys` of those sources (`identity_keys`).
+        # where it reads them, the loop's `keys` of those sources (`identity_keys`), and those it reads where
+        # not all (`valid`, `anchored_departure`'s).
         if self.anchored is not None:
-            operands = (tuple(values), jnp.asarray(at, jnp.float32), self.read_parameters(keys))
+            operands = (tuple(values), jnp.asarray(at, jnp.float32), self.read_parameters(keys), valid)
             attended = functools.partial(_anchored, starts=self.anchored, eps=self.norm_eps,
                                          scaled=self.scaled)
         else:
@@ -420,7 +421,7 @@ class ReadBank:
 
     def departure(self, state, parameters):
         read = functools.partial(_anchored, starts=self.starts, eps=self.eps, scaled=self.scaled)
-        return _bound_read(read, ((*self.sources, state - self.opened), self.weights, parameters))
+        return _bound_read(read, ((*self.sources, state - self.opened), self.weights, parameters, None))
 
 
 @struct.dataclass
@@ -585,9 +586,9 @@ def depth_mixed(keys: jax.Array, queries: jax.Array, values: jax.Array, *, scale
     return computed_einsum('bsnq,bsnd->bsqd', weights, values, dtype=compute)
 
 
-def _anchored(values, at, tables, *, starts, eps, scaled):
+def _anchored(values, at, tables, valid, *, starts, eps, scaled):
     """An anchored site's read (`DepthAttention.__call__`) of its operands."""
-    return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled)
+    return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled, valid=valid)
 
 
 def _masked(values, at, tables, starts, valid, *, eps, scaled):
