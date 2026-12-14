@@ -541,17 +541,41 @@ def takes_head_gradients(states: jax.Array, table: jax.Array, targets: jax.Array
                           whole=launched_whole(states, table, targets))
 
 
-def _logits_cotangent(acc, targets, peaks, masses, rests, d_loss, d_partition, columns) -> jax.Array:
-    """A tile of a bf16 head's logits' cotangent from its product's fp32 sums `acc` (`head_tile_gradients`'
-    epilogue): each logit the product rounded to bf16 as the head's (`chunked._tile_logits`), its
+def _tile_cotangent(logits, targets, peaks, masses, rests, d_loss, d_partition, columns) -> jax.Array:
+    """A tile of a bf16 head's logits' cotangent, fp32, from its fp32 `logits` (bf16's values): each logit's
     exponential against the row's maximum (`peaks`), then the categorical's one rule
     (`categorical.logits_cotangent`) of the row's sum and rest (`masses`, `rests`) and its loss's and
-    partition's cotangents. A row's target, `targets`, and each column's place, `columns`, count from the
-    tile's first column (fp32, exact below 2**24)."""
-    logits = acc.astype(jnp.bfloat16).astype(jnp.float32)
+    partition's cotangents, the target's entry where a column is the row's target. A row's target,
+    `targets`, and each column's place, `columns`, count from the tile's first column (fp32, exact below
+    2**24)."""
     exponentials = jnp.exp(logits - peaks[:, None])
     share, target = categorical.logits_cotangent(exponentials, masses, rests, d_loss, d_partition)
     return jnp.where(columns[None, :] == targets[:, None], target, share)
+
+
+def _logits_cotangent(acc, targets, peaks, masses, rests, d_loss, d_partition, columns) -> jax.Array:
+    """`_tile_cotangent` of a product's fp32 sums `acc` (`head_tile_gradients`' epilogue), each logit the
+    sum rounded to bf16 as the head's (`chunked._tile_logits`)."""
+    logits = acc.astype(jnp.bfloat16).astype(jnp.float32)
+    return _tile_cotangent(logits, targets, peaks, masses, rests, d_loss, d_partition, columns)
+
+
+def _stored_cotangent(logits, targets, peaks, masses, rests, d_loss, d_partition, columns) -> jax.Array:
+    """`_tile_cotangent` of a tile of the head's stored bf16 `logits` (`head_chunk_gradients`' prologue),
+    rounded to their dtype once, as both of its products read it."""
+    return _tile_cotangent(logits.astype(jnp.float32), targets, peaks, masses, rests, d_loss, d_partition,
+                           columns).astype(logits.dtype)
+
+
+def _cotangent_hook(form: Callable, axis: str, width: int, rows: tuple[jax.Array, ...]):
+    """The hook forming a head's logits' cotangent in a product (`form`, `_logits_cotangent` or
+    `_stored_cotangent`): its six row vectors (`targets`, `peaks`, `masses`, `rests`, `d_loss`,
+    `d_partition`) side operands along the rows, and each of its `width` columns' place along `axis`, the
+    product's columns (an epilogue's) or its depth (a prologue's)."""
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    return Hook(form, (*(Side(vector.astype(jnp.float32), ("rows",)) for vector in rows),
+                       Side(jnp.arange(width, dtype=jnp.float32), (axis,))))
 
 
 def head_tile_gradients(states: jax.Array, matrix: jax.Array, targets: jax.Array, peaks: jax.Array,
@@ -564,16 +588,49 @@ def head_tile_gradients(states: jax.Array, matrix: jax.Array, targets: jax.Array
     fp32 logits held. `states` and `matrix` (the tile's `[columns, features]` rows of the head) bf16,
     `targets` each row's target counted from the tile's first column."""
     from dew.nn.kernels import gemm
-    from dew.nn.kernels.templates.hooks import Hook, Side
 
-    rows = tuple(Side(vector.astype(jnp.float32), ("rows",))
-                 for vector in (targets, peaks, masses, rests, d_loss, d_partition))
-    columns = Side(jnp.arange(matrix.shape[0], dtype=jnp.float32), ("columns",))
+    hook = _cotangent_hook(_logits_cotangent, "columns", matrix.shape[0],
+                           (targets, peaks, masses, rests, d_loss, d_partition))
     # Interpreted where the call's fused loss is (a host's, named; `mosaic_linear_ce`), its target the
     # interpreted GPU's, as its launches.
     with xla_products.interpreted_context(interpret_on_cpu=True):
-        d_logits = gemm.gemm(states, matrix, None, transpose_rhs=True, out_dtype=jnp.bfloat16,
-                             epilogue=Hook(_logits_cotangent, (*rows, columns)), interpret_on_cpu=True)
+        d_logits = gemm.gemm(states, matrix, None, transpose_rhs=True, out_dtype=jnp.bfloat16, epilogue=hook,
+                             interpret_on_cpu=True)
         d_states = gemm.gemm(d_logits, matrix, None, out_dtype=jnp.float32, interpret_on_cpu=True)
         d_matrix = gemm.gemm_t(d_logits, states, None, out_dtype=jnp.float32, interpret_on_cpu=True)[0]
+    return d_states, d_matrix
+
+
+def head_logits(states: jax.Array, matrix: jax.Array) -> jax.Array:
+    """A bf16 head's logits over a chunk of tokens, `[tokens, columns]` bf16: the template's product of the
+    bf16 `states` `[tokens, features]` and the head's `matrix` rows `[columns, features]`, its fp32 sums
+    rounded to bf16 once, a bf16 head's values (`precision.bf16_product`), as the fused head reads them
+    (`head_chunk_gradients`, a caller's row terms). Interpreted where the call's fused loss is
+    (`head_tile_gradients`)."""
+    from dew.nn.kernels import gemm
+
+    with xla_products.interpreted_context(interpret_on_cpu=True):
+        return gemm.gemm(states, matrix, None, transpose_rhs=True, out_dtype=jnp.bfloat16,
+                         interpret_on_cpu=True)
+
+
+def head_chunk_gradients(logits: jax.Array, matrix: jax.Array, states: jax.Array, targets: jax.Array,
+                         peaks: jax.Array, masses: jax.Array, rests: jax.Array, d_loss: jax.Array,
+                         d_partition: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """A bf16 head's gradients over a chunk of tokens from its stored bf16 `logits` (`head_logits`'): the
+    states' `[tokens, features]` and the head's `[columns, features]`, both fp32, each a product of the
+    template whose prologue forms the logits' cotangent from the logits it reads (`_stored_cotangent`,
+    rounded to bf16 once, alike for both), so no cotangent is stored: `logits @ matrix` and `logits.T @
+    states`. The rows' `peaks`, `masses` and `rests` are the caller's row terms of the same logits, `targets`
+    each row's target column, `d_loss` and `d_partition` each row's loss and partition cotangents.
+    Interpreted where the call's fused loss is (`head_tile_gradients`)."""
+    from dew.nn.kernels import gemm
+
+    hook = _cotangent_hook(_stored_cotangent, "depth", logits.shape[1],
+                           (targets, peaks, masses, rests, d_loss, d_partition))
+    with xla_products.interpreted_context(interpret_on_cpu=True):
+        d_states = gemm.gemm(logits, matrix, None, prologue=hook, out_dtype=jnp.float32,
+                             interpret_on_cpu=True)
+        d_matrix = gemm.gemm_t(logits, states, None, prologue=hook, out_dtype=jnp.float32,
+                               interpret_on_cpu=True)[0]
     return d_states, d_matrix
