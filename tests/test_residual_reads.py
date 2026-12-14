@@ -412,11 +412,58 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
         params, forward=forward)))(variables["params"]) for forward in (True, False)))
 
 
+def _zeroed(tree, names):
+    """`tree` with every leaf under a key starting with one of `names` zero."""
+    if not isinstance(tree, dict):
+        return tree
+    return {name: jax.tree.map(jnp.zeros_like, value) if name.startswith(names) else _zeroed(value, names)
+            for name, value in tree.items()}
+
+
+def _dropped(tree, names):
+    """`tree` without the keys starting with one of `names`."""
+    if not isinstance(tree, dict):
+        return tree
+    return {name: _dropped(value, names) for name, value in tree.items() if not name.startswith(names)}
+
+
+@pytest.mark.parametrize("fields", [{"identity_keys": True}, {"core_read": True},
+                                    {"identity_keys": True, "core_read": True}],
+                         ids=["identity keys", "core read", "both"])
+def test_a_reads_identity_keys_and_core_read_start_silent(fields):
+    """A residual-read loop's identity keys (`ResidualReads.identity_keys`) and core read (`core_read`) leave
+    its logits as the loop without them gives them, bit for bit, its reads moved off zero, at their drawn
+    parameters: the identity queries zero, and the core read's departure zero, its weights `ω` the pass's
+    output's own; a one-pass call's core read, its previous pass's sub-blocks masked, alike. A step's
+    gradient reaches the identity queries and the core read's queries, which it trains from there."""
+    tokens = ids()
+    plain = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
+    added = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3), **fields)))
+    silent = ("identity_query_", "loop_core_read")
+    variables = added.init(jax.random.key(0), tokens)
+    variables = {**variables, "params": _zeroed(moved_reads(variables, 3)["params"], silent)}
+    held = {**variables, "params": _dropped(variables["params"], (*silent, "loop_keys", "loop_core_keys"))}
+    for passes in (2, 1):
+        np.testing.assert_array_equal(added.with_passes(passes).apply(variables, tokens),
+                                      plain.with_passes(passes).apply(held, tokens))
+
+    def loss(params):
+        return jnp.sum(jnp.square(added.apply({**variables, "params": params}, tokens).astype(jnp.float32)))
+
+    grads = jax.tree_util.tree_flatten_with_path(jax.grad(loss)(variables["params"]))[0]
+    for name in (("identity_query_",) if fields.get("identity_keys") else ()) + (
+            ("loop_core_read",) if fields.get("core_read") else ()):
+        reached = [leaf for path, leaf in grads if any(str(getattr(key, "key", "")).startswith(name)
+                                                       for key in path)]
+        assert reached and any(np.any(np.asarray(leaf) != 0) for leaf in reached), name
+
+
 DEPARTURE_SEEDS = 16
 """Check 1's declared draws of the anchored departure against a NumPy reading of its formula."""
 
 
-def _numpy_departure(values, at, queries, bias, identities, keys, starts, dtype, *, scaled: bool):
+def _numpy_departure(values, at, queries, bias, identities, keys, starts, dtype, *, scaled: bool,
+                     mixture: bool):
     values = [np.asarray(value, dtype) for value in values]
     at = np.asarray(at, dtype)
     query = at @ np.asarray(queries, dtype)
@@ -427,20 +474,27 @@ def _numpy_departure(values, at, queries, bias, identities, keys, starts, dtype,
         scores = scores / np.sqrt(dtype(query.shape[-1]))
     scores = scores + (at @ np.asarray(identities, dtype)) @ np.asarray(keys, dtype).T
     shares = np.exp(scores - scores.max(axis=-1, keepdims=True))
-    shares = len(values) * shares / shares.sum(axis=-1, keepdims=True)
+    shares = shares / shares.sum(axis=-1, keepdims=True)
+    if mixture:
+        # The softmax mixture of the sources less the stream they sum to.
+        return sum((shares[..., index, None] - dtype(start)) * value
+                   for index, (value, start) in enumerate(zip(values, starts, strict=True)))
+    shares = len(values) * shares
     weights = at @ np.asarray(bias, dtype).reshape(bias.shape[0], -1)
     weights = weights.reshape(*np.shape(at)[:-1], len(values), -1)
     return sum(((dtype(start) + weights[..., index, :]) * shares[..., index, None] - dtype(start)) * value
                for index, (value, start) in enumerate(zip(values, starts, strict=True)))
 
 
-@pytest.mark.parametrize("scaled", [True, False], ids=["scaled", "unscaled"])
-def test_an_anchored_departure_reads_its_formula(scaled):
+@pytest.mark.parametrize("scaled, mixture", [(True, False), (False, False), (False, True)],
+                         ids=["scaled", "unscaled", "unscaled mixture"])
+def test_an_anchored_departure_reads_its_formula(scaled, mixture):
     """An anchored site's departure (`attention_residuals.anchored_departure`) of drawn sources, queries,
     identity queries, keys and biases on par with a NumPy reading of its formula (check 1): each source's
     score its content query's dot with its normalized rows, over the root of the width where `scaled`, plus
-    its identity query's dot with the source's key (`source_scores`); and a rank-one adapter's maps mixed
-    by their outputs, not their factors."""
+    its identity query's dot with the source's key (`source_scores`); of no bias, the softmax mixture of
+    the sources less the stream they sum to (`ResidualReads.anchored` False); and a rank-one adapter's maps
+    mixed by their outputs, not their factors."""
     # Orthogonal rank-one maps distinguish mixing their outputs from mixing their factors.
     a, b = jnp.eye(2)[..., None], jnp.eye(2)[:, None]
     tables = ReadTables(jnp.zeros((2, 2)), jnp.zeros((2, 1, 2)), a, b)
@@ -458,11 +512,12 @@ def test_an_anchored_departure_reads_its_formula(scaled):
         return values, at, queries, bias, identities, keys
 
     def departed(values, at, queries, bias, identities, keys):
-        tables = ReadTables(queries, bias, identities=identities, keys=keys)
+        tables = ReadTables(queries, None if mixture else bias, identities=identities, keys=keys)
         return anchored_departure(values, starts, at, tables, norm_eps=1e-6, scaled=scaled)
 
     def formula(dtype):
-        return as_given(lambda *drawn: _numpy_departure(*drawn, starts, dtype, scaled=scaled))
+        form = {"scaled": scaled, "mixture": mixture}
+        return as_given(lambda *drawn: _numpy_departure(*drawn, starts, dtype, **form))
 
     assert_as_exact(departed, formula(np.float32), draw, "an anchored departure", seeds=DEPARTURE_SEEDS,
                     truth_fn=formula(np.float64))
