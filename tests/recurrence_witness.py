@@ -1113,7 +1113,7 @@ def recorded(q, k, v, g, beta, h0, *, starts=None, max_segments: int | None = No
                       tf32_conversion(solving)),
                rounded_prefix=mainloop.prefix_limbs(np.ndim(g) == 4, decay_bound, chunk, dtype,
                                                     rounded=rounded, slope=np.ndim(g) == 1) == 1,
-               clamped=mainloop.clamps(np.ndim(g) == 4, decay_bound, chunk, dtype),
+               clamped=mainloop.clamps(np.ndim(g) == 4, decay_bound, chunk, dtype, rounded=rounded),
                plain_decays=mainloop.plain_decays(dtype, rounded=rounded, slope=np.ndim(g) == 1,
                                                   per_key=np.ndim(g) == 4, alone=not keeps),
                c=chunked(c, value_width), o=output.transpose(0, 2, 1, 3), carries=np.stack(carries),

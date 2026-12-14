@@ -423,16 +423,16 @@ def prefix_limbs(per_key: bool, decay_bound: float | None, chunk: int, dtype, *,
                  slope: bool = False) -> int:
     """The fp32 arrays a decay's prefix within a chunk of `chunk` tokens takes (`intra._prefix`,
     `algebra.prefix`): a decay a key dimension's rounded sum alone, as fla_kda's one fp32 cumsum, where its
-    layer bounds its decays a token by `decay_bound` so a chunk's prefix stays within `ROUNDED_PREFIX_REACH`
-    (Kimi delta attention's -5 a token: 461), or where its call's operands are 16-bit (`dtype`), its decays
-    clamped at `LOG2_DECAY_FLOOR` (`Call.clamped`); else the compensated pair's two (an fp32 call's
-    unbounded decays: its rounding past an fp32 one's). A decay a head's one sum where its call is
-    `rounded`, as fla's chunk_local_cumsum and mamba_ssm's _chunk_cumsum sum it
-    (`chunk_forward._scalar_prefix`), but a `slope`'s (its exact count's product, `algebra.constant_prefix`);
-    else the compensated pair's two."""
+    call is `rounded` (the run's fast forms), where its layer bounds its decays a token by `decay_bound` so a
+    chunk's prefix stays within `ROUNDED_PREFIX_REACH` (Kimi delta attention's -5 a token: 461), or where its
+    call's operands are 16-bit (`dtype`), its decays clamped at `LOG2_DECAY_FLOOR` where no bound holds them
+    (`Call.clamped`); else the compensated pair's two (an fp32 call's unbounded decays under the accurate
+    forms: its rounding past an fp32 one's). A decay a head's one sum where its call is `rounded`, as fla's
+    chunk_local_cumsum and mamba_ssm's _chunk_cumsum sum it (`chunk_forward._scalar_prefix`), but a `slope`'s
+    (its exact count's product, `algebra.constant_prefix`); else the compensated pair's two."""
     if not per_key:
         return 1 if rounded and not slope else 2
-    if bounded_prefix(decay_bound, chunk):
+    if rounded or bounded_prefix(decay_bound, chunk):
         return 1
     return 1 if jnp.dtype(dtype).itemsize == 2 else 2
 
@@ -449,10 +449,12 @@ def plain_decays(dtype, *, rounded: bool, slope: bool, per_key: bool, alone: boo
     return rounded or ((slope or per_key) and alone and jnp.dtype(dtype).itemsize == 2)
 
 
-def clamps(per_key: bool, decay_bound: float | None, chunk: int, dtype) -> bool:
+def clamps(per_key: bool, decay_bound: float | None, chunk: int, dtype, *, rounded: bool = False) -> bool:
     """Whether a call's log decays are clamped at `LOG2_DECAY_FLOOR` before their prefix is summed: a decay a
-    key dimension's rounded prefix (`prefix_limbs`) that no bound holds within `ROUNDED_PREFIX_REACH`."""
-    return prefix_limbs(per_key, decay_bound, chunk, dtype) == 1 and not bounded_prefix(decay_bound, chunk)
+    key dimension's rounded prefix (`prefix_limbs`, a `rounded` call's among them) that no bound holds within
+    `ROUNDED_PREFIX_REACH`."""
+    return (per_key and prefix_limbs(per_key, decay_bound, chunk, dtype, rounded=rounded) == 1
+            and not bounded_prefix(decay_bound, chunk))
 
 
 DECAY_FLOOR = LOG2_DECAY_FLOOR / algebra.LOG2_E
@@ -594,8 +596,8 @@ class Call:
     """Whether its walks walk a packed row's runs (`chunk_forward._aligned_runs`), its rows their own chunks:
     a walk stores nothing at a run's chunk the run beside it stores (`Walked.quiet_first`, `quiet_last`)."""
     rounded: bool = False
-    """Whether it takes the run's fast forms' numbers (`chunk_forward.forward`'s `rounded`): a decay a head's
-    prefix then one fp32 sum (`prefix_limbs`)."""
+    """Whether it takes the run's fast forms' numbers (`chunk_forward.forward`'s `rounded`): a decay's prefix
+    then one fp32 sum, a head's plain, a key dimension's its compensated sum rounded (`prefix_limbs`)."""
 
     def producer(self, launching: Callable) -> int | None:
         """The registers the producer of the launch `launching` makes (`launch_kernel`'s, named for it)
@@ -750,7 +752,7 @@ class Call:
     def clamped(self) -> bool:
         """Whether its log decays are clamped at `LOG2_DECAY_FLOOR` before their prefix is summed: a decay a
         key dimension's rounded prefix that no bound holds within `ROUNDED_PREFIX_REACH`."""
-        return clamps(self.per_key, self.decay_bound, self.chunk, self.given.dtype)
+        return clamps(self.per_key, self.decay_bound, self.chunk, self.given.dtype, rounded=self.rounded)
 
     @property
     def memories(self) -> Operand:

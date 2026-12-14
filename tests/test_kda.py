@@ -75,9 +75,10 @@ def test_an_unbounded_steep_decay_keeps_the_mild_pairs_after_it_interpreted():
     fla's one fp32 cumulative sum rounds the mild decays after it away). Its prefix is its rounded sum
     alone, its decays clamped where every pair across a token decays to zero (`mainloop.LOG2_DECAY_FLOOR`).
     Unclamped, the rounded prefix put -2^26 and a later -1 at one fp32 value, that pair's decay one where it
-    is exp(-1) (row 12067). An fp32 call keeps the compensated pair (`mainloop.prefix_limbs`), whose fast
-    forms' reference is recorded fla-core (`fla_sites`): fla's port interpreted holds IEEE fp32, 50 to 85
-    times tighter than either's TF32 (jsf-kdaplus3)."""
+    is exp(-1) (row 12067). An fp32 call under the fast forms keeps the same rounded sum, clamped; under
+    the accurate forms the compensated pair (`mainloop.prefix_limbs`). Its fast forms' reference is recorded
+    fla-core (`fla_sites`): fla's port interpreted holds IEEE fp32, 50 to 85 times tighter than either's TF32
+    (jsf-kdaplus3)."""
     from test_recurrence_chunk import chunk_on, formed, token_by_token
 
     from dew.nn.kernels import recurrence
