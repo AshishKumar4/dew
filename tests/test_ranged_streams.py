@@ -260,3 +260,38 @@ def test_a_gated_sites_narrowed_read_is_as_exact_as_its_projections_own_calls(re
     assert_as_exact(logits(model, capture=False), logits(model, capture=True), _drawn(loaded),
                     "a gated site's narrowed read", seeds=8,
                     truth_fn=logits(loaded.model.clone(dtype=jnp.float64), capture=False))
+
+
+def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_template():
+    """A bf16 gated site's training step on an H100, no kernel named (`hyper_connections._narrowed_read`): its
+    reverse reads the rounded product its forward saved (`wide.Narrowed`'s `saved`), so the up projection's
+    product runs once, in its forward, and every product of its reverse is the 16-bit call's, each on the
+    template; formed again in fp32, the reverse's products were fp32 and ran XLA's (`FP32_ALONE`), an H100
+    step's three sites 13.8 ms longer (row 16793)."""
+    from dew.nn import hyper_connections
+    from dew.nn.kernels import generation, grouped_matmul, tuning
+
+    hc, width, rank, bf16 = 4, 512, 256, jnp.bfloat16
+    site = hyper_connections.GatedResidual(hyper_connections.HyperConnections(hc_mult=hc, hc_lowrank=rank),
+                                           width, dtype=bf16)
+    streams = jax.ShapeDtypeStruct((2, 128, hc, width), bf16)
+    variables = jax.eval_shape(site.init, jax.random.key(0), streams)
+
+    def step(variables, streams):
+        def read(variables, streams):
+            return site.apply(variables, streams).read
+
+        out, pull = jax.vjp(read, variables, streams)
+        return pull(out)
+
+    with generation.assumed("sm90"), tuning.seen() as seen, generation.routes() as routes:
+        jax.eval_shape(step, variables, streams)
+    products = [each for each in seen
+                if isinstance(each.op, (grouped_matmul.MosaicGmm, grouped_matmul.MosaicTgmm))]
+    up = [each for each in products if each.arguments.arguments.get("kernel") is not None
+          and each.arguments.arguments["kernel"].shape[-1] == hc * width]
+    assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"mosaic"}, routes
+    assert all(str(value.dtype) == "bfloat16" for each in products
+               for name, value in each.arguments.arguments.items()
+               if name in ("tokens", "kernel", "cotangent")), products
+    assert len(up) == 1, up
