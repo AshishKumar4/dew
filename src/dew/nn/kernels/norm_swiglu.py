@@ -124,16 +124,17 @@ WARPS = (1, 8)
 """The warps a program's variants range over: at least one, at most eight."""
 
 ROW_SHARE = 40
-"""The most of a row's elements each thread of a plain norm's one-row program holds on its masked launch
+"""The most of a row's elements each thread of an ungated norm's one-row program holds on its masked launch
 (`_row_warps`): on an H100, 2560-wide bf16 rows ran fastest forward and reverse at two warps, forty elements a
 thread, and 4096-wide ones at eight, where two, sixty-four a thread, ran a third slower in reverse; the row
-engine's warpgroup walk at four ran slower than both at 2560 and 4096."""
+engine's warpgroup walk at four ran slower than both at 2560 and 4096, a plain norm's and a stream's seam's
+alike (the seam's training step 0.287 to 0.231 ms at 2560 wide, against QuACK's prenorm 0.307)."""
 
 
 def _row_warps(width: int) -> int:
-    """A plain norm's one-row program's warps on its masked launch: the fewer of two and `WARPS`' most (four
-    are the row engine's warpgroup walk, `rows.reduce_rows`) whose threads, a warp's 32 each, hold at most
-    `ROW_SHARE` of the row's elements apiece."""
+    """An ungated norm's one-row program's warps on its masked launch: the fewer of two and `WARPS`' most
+    (four are the row engine's warpgroup walk, `rows.reduce_rows`) whose threads, a warp's 32 each, hold at
+    most `ROW_SHARE` of the row's elements apiece."""
     least = 2
     return least if width <= ROW_SHARE * least * 32 else WARPS[1]
 
@@ -866,13 +867,13 @@ class RmsForward(_Relieved):
 
         width, interpret = ba.arguments['x'].shape[1], ba.arguments['interpret']
         rows = _row_block(width)
-        # A plain norm's (no stream joined, no gate) one wide row a program on the masked launch at its own
-        # warps (`_row_warps`) where four would take the row engine's warpgroup walk (`rows.reduce_rows`),
-        # which ran slower on an H100 at every wide row timed. A stream's seam, which the walk stages and
-        # reads once, keeps it.
+        # An ungated norm's (a plain one or a stream's seam) one wide row a program on the masked launch at
+        # its own warps (`_row_warps`) where four would take the row engine's warpgroup walk
+        # (`rows.reduce_rows`), which ran slower on an H100 at every wide row timed, the seam's too though
+        # it stages its two sources.
         target = generation.interpreted_target() if interpret else generation.gpu_target()
-        plain = ba.arguments['branch'] is None and ba.arguments['gate'] is None
-        walked = plain and rows == 1 and row_engine.warpgroups(target, _warpgroup_lowers(
+        ungated = ba.arguments['gate'] is None
+        walked = ungated and rows == 1 and row_engine.warpgroups(target, _warpgroup_lowers(
             ba.arguments.get('epilogue'), reverse=False, interpret=interpret))
         return RowsConfig(rows, _row_warps(width) if walked else 4)
 
@@ -925,10 +926,10 @@ class RmsBackward(_Relieved):
             whole = row_engine.whole_programs(target, rows, width, period, programs, mosaic=True)
             if whole is not None and _warpgroup_lowers(ba.arguments.get('epilogue'), reverse=True,
                                                        interpret=interpret):
-                # A plain norm's reverse (no stream's own cotangent, no gate) on the masked launch at its own
+                # An ungated norm's reverse (a stream's own cotangent too) on the masked launch at its own
                 # warps (`_row_warps`), as its forward: the walk ran slower on an H100 at 2560 and 4096 wide,
-                # and spilled at 2048.
-                if ba.arguments['ds'] is None and ba.arguments['gate'] is None:
+                # a stream seam's by a quarter, and spilled at 2048.
+                if ba.arguments['gate'] is None:
                     return ReverseConfig(1, programs, _row_warps(width))
                 return ReverseConfig(1, whole, 4)
         # Else Triton's masked launch: four warps a `ROW_ELEMENTS` of a program's row elements, the nearest
