@@ -726,8 +726,8 @@ def _summing(closed, shapes, acc, *, dense: bool) -> Summing | Refusal | None:
                                        f"{SUMMED.divisor}-column blocks")
     summed = jnp.dtype(programs.dtype_of(jaxpr.eqns[place].invars[0]))
     if not jnp.issubdtype(summed, jnp.floating):
-        return Refusal('summed_integer', "an integer sum is exact past fp32's significand, which fp32 partials "
-                                         "round: the consumer's own, after the product")
+        return Refusal('summed_integer', "an integer sum is exact past fp32's significand, which fp32 "
+                                         "partials round: the consumer's own, after the product")
     if summed.itemsize > 4:
         return Refusal('summed_width', "the launch sums fp32 at most")
     if _read_past(jaxpr, place):
