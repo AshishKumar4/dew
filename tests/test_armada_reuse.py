@@ -281,87 +281,75 @@ def flaky_row(root: Path) -> tuple[Path, str]:
     return root / "tests/test_a.py", flaky
 
 
-def test_a_red_run_of_a_row_revokes_its_earlier_green_runs_by_any_set_token_or_tree(
-        ci, tmp_path, monkeypatch, cache_worker):
-    """A red run of a row (a flaky one on the very inputs a green run recorded) revokes every green run of it
-    recorded before it, on that class and those shared inputs: a plan finds none by any executed set, a task
-    handed a plan's kept token from before the red runs the row, and a green run of another tree after the red
-    brings back none of this tree's earlier green runs (review, 2026-11-12: a red that executed another set
-    revoked nothing by its own key)."""
-    verdict, planned = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
-    test_a, flaky = flaky_row(tmp_path)
-    armada_task(ci, monkeypatch, verdict)
-    entries = [entry for entry in ci.plan(300.0, {}) if entry["python"] == "3.12"]
-    assert planned() == ["tests/test_a.py tests/test_b.py tests/test_c.py"] and len(entries) == 1
-    # The flaky red, on these very inputs.
-    monkeypatch.setenv("FAIL", "1")
-    assert [row["exitCode"] for row in armada_task(ci, monkeypatch, verdict, policy="off")] == [1, 0, 0]
-    monkeypatch.delenv("FAIL")
-    assert planned() == ["tests/test_a.py", "tests/test_b.py tests/test_c.py"]
-    # Another tree's green run after the red, then this tree again: it brings back none of this tree's green
-    # runs from before the red.
-    test_a.write_text(flaky + "\nOTHER_TREE = 1\n")
-    armada_task(ci, monkeypatch, verdict)
-    test_a.write_text(flaky)
-    assert planned() == ["tests/test_a.py", "tests/test_b.py tests/test_c.py"]
-    # The kept token the plan made before the red, handed to its task now: the row runs, and its green run,
-    # after the red, is reused from then on.
-    monkeypatch.setattr(sys, "argv", task_argv(entries[0], verdict))
-    before = len((tmp_path / "runs-a").read_text())
-    assert ci.main() == 0
-    assert len((tmp_path / "runs-a").read_text()) == before + 1
-    assert planned() == ["tests/test_a.py tests/test_b.py tests/test_c.py"]
-
-
-def test_a_green_outlasts_a_red_of_another_trees_change_and_falls_to_one_on_its_own_inputs(
+def test_a_red_on_a_rows_own_inputs_revokes_its_earlier_greens_and_a_red_of_another_trees_change_does_not(
         ci, tmp_path, monkeypatch, cache_worker):
     """A red of a row on another tree, whose change it executed (a train's breaking head), leaves this tree's
     earlier green standing: every input that red ran on is kept with it (`records.red_key`), and here one of
-    them differs. A red on these very inputs revokes it, though it took another path (a flaky early exit), as
-    does a red that kept no evidence, or kept no digest of an input to tell them apart."""
+    them differs; a red that kept no evidence, or no digest of an input to tell them apart, revokes, and the
+    last green named by its key alone is read where every green is. A red on these very inputs (a flaky one)
+    revokes every green run of it recorded before it, on that class and those shared inputs: a plan finds none
+    by any executed set, a green run of another tree after the red brings back none of this tree's earlier
+    green runs, and a task handed a plan's kept token from before the red runs the row (review, 2026-11-12: a
+    red that executed another set revoked nothing by its own key)."""
     _, stored, _ = cache_worker
     verdict, planned = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
-    flaky_row(tmp_path)
+    test_a, flaky = flaky_row(tmp_path)
     module = tmp_path / "src/flaky.py"
     here = module.read_text()
     armada_task(ci, monkeypatch, verdict)
-    assert planned() == ["tests/test_a.py tests/test_b.py tests/test_c.py"]
+    entries = [entry for entry in ci.plan(300.0, {}) if entry["python"] == "3.12"]
+    whole, revoked = ["tests/test_a.py tests/test_b.py tests/test_c.py"], ["tests/test_a.py",
+                                                                         "tests/test_b.py tests/test_c.py"]
+    assert planned() == whole and len(entries) == 1
     # Another tree, its change in the module the red executes: red there, this tree's green stands here.
     monkeypatch.setenv("FAIL", "1")
     module.write_text(here + "BROKEN = 1\n")
     assert [row["exitCode"] for row in armada_task(ci, monkeypatch, verdict, policy="off")] == [1, 0, 0]
     module.write_text(here)
     monkeypatch.delenv("FAIL")
-    assert planned() == ["tests/test_a.py tests/test_b.py tests/test_c.py"]
+    assert planned() == whole
     # The same red with its evidence gone: it revokes.
     evidence = {key: body for key, body in stored.items() if "-reds/" in key}
     assert evidence
     for key in evidence:
         del stored[key]
-    assert planned() == ["tests/test_a.py", "tests/test_b.py tests/test_c.py"]
+    assert planned() == revoked
     # Its evidence kept with no digests: nothing proves it ran on other inputs, and it revokes.
     for key, body in evidence.items():
         stored[key] = json.dumps({**json.loads(body), "parts": {}}).encode()
-    assert planned() == ["tests/test_a.py", "tests/test_b.py tests/test_c.py"]
+    assert planned() == revoked
     stored.update(evidence)
-    assert planned() == ["tests/test_a.py tests/test_b.py tests/test_c.py"]
+    assert planned() == whole
     # The last green, named by its key alone, is read where every green is: gone from there, or of
     # another row there, nothing stands in for it.
     [hint] = [json.loads(body) for key, body in stored.items()
               if "-last-green/" in key and "test_a.py" in key]
     [green] = [key for key in stored if "-last-green/" not in key and key.endswith("/" + hint["key"])]
     kept = stored.pop(green)
-    assert planned() == ["tests/test_a.py", "tests/test_b.py tests/test_c.py"]
+    assert planned() == revoked
     stored[green] = json.dumps({**json.loads(kept),
                                 "row": {**json.loads(kept)["row"], "name": "3.12:tests/test_b.py"}}).encode()
-    assert planned() == ["tests/test_a.py", "tests/test_b.py tests/test_c.py"]
+    assert planned() == revoked
     stored[green] = kept
-    assert planned() == ["tests/test_a.py tests/test_b.py tests/test_c.py"]
-    # A red on these very inputs, by its own path: it revokes.
+    assert planned() == whole
+    # The flaky red, on these very inputs: it revokes.
     monkeypatch.setenv("FAIL", "1")
     assert [row["exitCode"] for row in armada_task(ci, monkeypatch, verdict, policy="off")] == [1, 0, 0]
     monkeypatch.delenv("FAIL")
-    assert planned() == ["tests/test_a.py", "tests/test_b.py tests/test_c.py"]
+    assert planned() == revoked
+    # Another tree's green run after the red, then this tree again: it brings back none of this tree's green
+    # runs from before the red.
+    test_a.write_text(flaky + "\nOTHER_TREE = 1\n")
+    armada_task(ci, monkeypatch, verdict)
+    test_a.write_text(flaky)
+    assert planned() == revoked
+    # The kept token the plan made before the red, handed to its task now: the row runs, and its green run,
+    # after the red, is reused from then on.
+    monkeypatch.setattr(sys, "argv", task_argv(entries[0], verdict))
+    before = len((tmp_path / "runs-a").read_text())
+    assert ci.main() == 0
+    assert len((tmp_path / "runs-a").read_text()) == before + 1
+    assert planned() == whole
 
 
 def test_a_red_differing_only_in_a_limit_the_planner_cannot_know_revokes_unplaced(
