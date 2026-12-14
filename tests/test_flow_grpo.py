@@ -316,9 +316,12 @@ def test_multihost_flow_rollout_reassembles_owned_groups(tmp_path):
                               coordinator if processes > 1 else "unused", str(out)], 1,
                              environment={"JAX_ENABLE_X64": "0"})
 
-    # Compare two real ranks with a concurrent single-process reference over the same rows.
+    # Compare two real ranks with a concurrent single-process reference over the same rows. Cold, the three
+    # compile every program they run beside each other on one host's cores, and a rank whose peer still lowers
+    # a program waits in the cache's agreement on it, marking nothing: the watchdog is those cold compiles'
+    # bound, not a warm run's (a CI run's rank 0 lowered its preview past two minutes while rank 1 waited).
     reports, [baseline] = run_pools(("flow", tmp_path / "pool", 2, {}), ("flow", tmp_path / "single", 1, {}),
-                                    timeout=120, start=started)
+                                    timeout=300, start=started)
     # Where run_pool has each rank write its report, its parameters beside it.
     outputs = [tmp_path / "pool" / f"process{rank}.json" for rank in range(2)]
     baseline_path = tmp_path / "single" / "process0.json"
