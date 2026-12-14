@@ -40,9 +40,13 @@ def step_origin(family: mosaic.Family, unit: int, block_k: int, *, whole: bool, 
 
 def stepped_rows(first, step, block_k: int, origin: int):
     """The rows of a walk's `step` from its first step's first row `first` (a multiple of `origin`), whole
-    steps of `block_k` on: an element slice of them (`axes.blocked`'s), its start stated a multiple of
-    `origin` for its copies."""
-    return pl.ds(pl.multiple_of(first + step * block_k, origin), block_k)
+    steps of `block_k` on: an element slice of them (`axes.blocked`'s), its start a multiple of `origin` by
+    its own arithmetic (`first`'s quotient by it times it), which a lowering's divisibility analysis reads
+    where no stated assumption reaches it (Mosaic GPU's lane lowering drops `pl.multiple_of`): a 4-bit
+    operand's copy needs its minor-most start proven even, as a grouped NVFP4 kernel gradient's rows, each
+    group's first row a table's, are."""
+    quotient = first // origin if isinstance(first, int) else lax.div(first, jnp.int32(origin))
+    return pl.ds(pl.multiple_of(quotient * origin + step * block_k, origin), block_k)
 
 
 def zeroed_atoms(family: mosaic.Family, dtype, block_n: int, consumers: int) -> tuple[int, int]:

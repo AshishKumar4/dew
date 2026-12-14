@@ -496,6 +496,23 @@ def test_the_mainloops_nvfp4_decode_lowers_for_cuda(family, decoded):
     lowered_for(decoding, (rows, words, scales, table), "sm90" if family == "wgmma" else "sm80")
 
 
+def test_a_grouped_nvfp4_kernel_gradient_lowers_for_a_b200():
+    """`gemm.block_scaled_gradient` of NVFP4 operands over several groups (an expert projection's kernel
+    gradient under the NVFP4 recipe) lowered for a compile-only sm100: each group's first row is a table's,
+    and its 4-bit rows' copies start where their arithmetic proves them even (`boundaries.stepped_rows`)."""
+    rows, depth, width, groups = 1024, 256, 256, 4
+
+    def gradient(x, cotangent):
+        with generation.chosen(nvfp4_block="mosaic"):
+            return gemm.block_scaled_gradient(
+                formats.NvFp4Block.quantized(x, transpose=True),
+                formats.NvFp4Block.quantized(cotangent, transpose=True),
+                jnp.asarray([rows // groups // 128] * groups, jnp.int32), gemm.NVFP4_BLOCK_OP)
+
+    lowered_for(gradient, (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+                           jax.ShapeDtypeStruct((rows, width), jnp.bfloat16)), "sm100")
+
+
 @pytest.mark.parametrize("gpu", [pytest.param("sm80", marks=lowers("sm80")),
                                  pytest.param("sm90", marks=lowers("sm90"))])
 def test_a_packed_nvfp4_prefill_finishing_its_scale_lowers_for_cuda(gpu):
