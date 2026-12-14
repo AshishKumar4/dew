@@ -245,3 +245,26 @@ def test_a_norms_reverse_finds_the_programs_its_rows_walk_on_the_warpgroup():
                  rows.whole_programs(target, 4096, 151, 1, 342, mosaic=True),
                  rows.whole_programs(target, 4096, 8192, 1, 342, mosaic=False))
     assert found == (256, None, None, None)
+
+
+def test_a_wide_rows_norm_forward_takes_eight_masked_warps_where_the_walk_would_run():
+    """A norm's forward of 4096-wide bf16 rows on an sm90, one row a program (`RmsForward`'s heuristic): eight
+    warps of Triton's masked launch, where four took the row engine's warpgroup walk, which ran slower on an
+    H100 at every wide row timed; its 256-wide heads, several rows a program, at four as they were."""
+    from dew.nn.kernels import norm_swiglu
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.norms import rms_normalized
+
+    def forward(x, scale):
+        return rms_normalized(x, scale, 1e-6, jnp.bfloat16, False, False, True, implementation="pallas")
+
+    found = {}
+    for width in (4096, 256):
+        operands = (jax.ShapeDtypeStruct((12288, width), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((width,), jnp.float32))
+        with generation.assumed("sm90"), tuning.seen() as seen:
+            lowered = lowered_for(forward, operands, "sm90")
+        found[width] = ({each.config for each in seen if isinstance(each.op, norm_swiglu.RmsForward)},
+                        [call.kind for call in kernel_calls(lowered, unrun=True)])
+    assert found[4096] == ({norm_swiglu.RowsConfig(1, 8)}, ["triton"]), found
+    assert found[256] == ({norm_swiglu.RowsConfig(8, 4)}, ["triton"]), found

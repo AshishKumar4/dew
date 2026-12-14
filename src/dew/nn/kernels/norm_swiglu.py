@@ -848,7 +848,16 @@ class RmsForward(_Relieved):
             gate_first=gate_first, rounded=rounded), None
 
     def _get_heuristics_config(self, ba) -> RowsConfig:
-        return RowsConfig(_row_block(ba.arguments['x'].shape[1]), 4)
+        from dew.nn.kernels.templates import rows as row_engine
+
+        rows, interpret = _row_block(ba.arguments['x'].shape[1]), ba.arguments['interpret']
+        # A program's one wide row at eight warps of the masked launch where four would take the row engine's
+        # warpgroup walk (`rows.reduce_rows`): on an H100 the masked launch at eight ran faster than the walk
+        # at every width timed from 2048 to 4096, by a third at 4096, on par with QuACK's norm there.
+        target = generation.interpreted_target() if interpret else generation.gpu_target()
+        walked = rows == 1 and row_engine.warpgroups(target, _warpgroup_lowers(
+            ba.arguments.get('epilogue'), reverse=False, interpret=interpret))
+        return RowsConfig(rows, WARPS[1] if walked else 4)
 
     def variants(self, ba) -> tuple[RowsConfig, ...]:
         # A program's rows within twice the heuristic's register tile.
