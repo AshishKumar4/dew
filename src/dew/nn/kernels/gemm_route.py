@@ -228,19 +228,24 @@ def _prologue_keeps_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, pro
 
 
 def _formed_once(case, kernel: str, width: int) -> bool:
-    """Whether a kernel gradient's launch `kernel` of `case` forms its prologue's rows once: its tile
-    (`eligible_tile`, a templated launch's) one column tile of the gradient's `width`. Each column tile forms
-    the rows it multiplies again, reading the prologue's sides each time, where XLA forms them once and the
-    plain launch reads them: an H100's mixture's down projection's kernel gradient, 2048 columns over
-    256-column tiles, its SwiGLU formed in its prologue from the gate's and up's products, ran 1752 us,
-    the plain launch of the rows XLA formed 1079. XLA's own program forms them as its fusion does."""
-    from dew.nn.kernels.templates.gemm.tiling import TilesTemplate
+    """Whether a kernel gradient's launch `kernel` of `case` forms its prologue's rows once: the tile it runs
+    at (`taken`: a legal pin's, a measured pick's, else its derived one, as `_keeps_tile` resolves it; none
+    where a pin is refused) one column tile of the gradient's `width`. Each column tile forms the rows it
+    multiplies again, reading the prologue's sides each time, where XLA forms them once and the plain launch
+    reads them: an H100's mixture's down projection's kernel gradient, 2048 columns over 256-column tiles,
+    its SwiGLU formed in its prologue from the gate's and up's products, ran 1752 us, the plain launch of
+    the rows XLA formed 1079. XLA's own program forms them as its fusion does."""
+    from dew.nn.kernels.templates.gemm.tiling import Tiles, TilesTemplate
 
     implementation, bound = case.call.bound.get(kernel, (None, None))
     if not isinstance(implementation, TilesTemplate):
         return True
-    tile = implementation.eligible_tile(bound, case.call.target)
-    return tile is None or width <= tile.block_n
+    with generation.as_target(case.call.target):
+        try:
+            tile = implementation.taken(bound)
+        except tuning.Unpinnable:
+            return False
+    return isinstance(tile, Tiles) and width <= tile.block_n
 
 
 def part_counts(lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:
