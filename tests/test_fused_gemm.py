@@ -13,7 +13,7 @@ from jax.ad_checkpoint import checkpoint_name
 from reference_error import assert_as_exact
 
 from dew.nn import norms
-from dew.nn.kernels import formats, fused_gemm, generation
+from dew.nn.kernels import formats, fused_gemm, generation, tuning
 from dew.nn.numerics import ACCURATE
 
 
@@ -359,6 +359,49 @@ def test_a_launch_quantizing_its_epilogue_stores_the_quantizes_bytes():
 
     for got, want in zip(run("fused", "mosaic"), run("xla", "xla"), strict=True):
         np.testing.assert_array_equal(np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8))
+
+
+def test_a_products_row_sum_after_its_epilogue_stores_its_blocks_partials():
+    """A region ending in a sum over the product's columns of its epilogue's value (`jnp.sum(..., axis=-1)`,
+    a hyper-connection write's or a norm's row reduction): its epilogue fused, the summed value stored as
+    each 64-column block's fp32 row sums (`fused_gemm.Summing`, `quantized.Form.summed`), their sum after the
+    launch the row's, on par with the region unfused (check 1) against float64; priced below it, the
+    `[rows, width]` value never stored; a grouped product's refused, its partials a dense launch's alone to
+    store transposed."""
+    def region(sizes=None):
+        def run(x, w):
+            y = fused_gemm.product(x, w, sizes, out_dtype=jnp.float32)
+            return jnp.sum(jax.nn.silu(y), axis=-1)
+        return run
+
+    def draw(seed):
+        rng = np.random.default_rng(1240 + seed)
+        return (jnp.asarray(rng.standard_normal((256, 128)), jnp.bfloat16),
+                jnp.asarray(rng.standard_normal((128, 256)) / 8, jnp.bfloat16))
+
+    def arm(stage):
+        def run(x, w):
+            with (generation.assumed("sm90", interpreted=True),
+                  generation.chosen(gemm_epilogue=stage, grouped_matmul="mosaic")):
+                return fused_gemm.fused(region(), x, w)
+        return jax.jit(run)
+
+    def truth(x, w):
+        return jnp.sum(jax.nn.silu(x.astype(jnp.float64) @ w.astype(jnp.float64)), axis=-1)
+
+    x, w = draw(0)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        found = fused_gemm.analysis(region(), x, w)
+        grouped = fused_gemm.analysis(region(jnp.asarray([256], jnp.int32)), x, w[None])
+    assert (found.epilogue.kernel, found.launch.kernel, found.refused) == ("fused", "mosaic", None), found
+    assert found.fused_seconds < found.unfused_seconds, found
+    assert (grouped.epilogue.kernel, grouped.epilogue.refusal.code) == ("xla", "summed_grouped"), grouped
+    with tuning.seen() as launched:
+        jax.eval_shape(arm("fused"), x, w)
+    assert [each.arguments.arguments["hooks"].out_forms for each in launched] == [
+        (fused_gemm.SUMMED,)], launched
+    assert_as_exact(arm("fused"), arm("xla"), draw, "fused_gemm a row sum's partials", truth_fn=truth,
+                    seeds=8)
 
 
 def test_a_fused_norms_launch_is_its_products_prologue():

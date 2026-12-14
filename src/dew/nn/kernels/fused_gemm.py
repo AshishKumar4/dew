@@ -256,6 +256,10 @@ class Region:
     arrays to its rows' order before its launch (`_indexed_rows`): an XLA gather reading and writing each
     once and reading the scatter table once for each, which its unfused arm, reading them where they lie
     after the scatter, does not run."""
+    finished_bytes: float = 0.0
+    """The device bytes XLA's finishing sum of a summing consumer's partials reads after its fused arm's
+    launch (`Summing`, `SUMMED`), which its unfused arm, summing the value whole in its consumers' fusion,
+    does not run."""
     launches: tuple[float | None, float | None] = (None, None)
     """Its fused and its unfused arm's launch seconds at the tile each derives (`launch_seconds`), each arm's
     launch priced no faster than its walk there; None for an arm whose walk is unpriced."""
@@ -334,10 +338,11 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
     launch_unfused = product + cost.Work(device_bytes=operands + written)
     walked_fused, walked_unfused = region.launches
     fused_seconds = sides + max(cost.seconds(launch_fused, target), walked_fused or 0.0)
-    if region.permuted_bytes:
-        permuted = cost.Work(device_bytes=region.permuted_bytes, kernels=1.0)
-        fused_seconds += xla(permuted)
-        fused_work = fused_work + permuted
+    for apart in (region.permuted_bytes, region.finished_bytes):
+        if apart:
+            passed = cost.Work(device_bytes=apart, kernels=1.0)
+            fused_seconds += xla(passed)
+            fused_work = fused_work + passed
     unfused_seconds = forming + max(cost.seconds(launch_unfused, target), walked_unfused or 0.0)
     fused_work, unfused_work = fused_work + launch_fused, unfused_work + launch_unfused
     if region.consumers is not None:
@@ -464,7 +469,8 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         return plain()
     consumer, given, prefetch = fuser.get_fusion_values(out_fusion, acc)
     # A consumer ending in a stated block-scaled quantize (`_quantizing`): the epilogue its program before
-    # the quantize, the stage's codec after it, over the captured values that program reads.
+    # the quantize, the stage's codec after it, over the captured values that program reads; one ending in a
+    # sum over the product's columns (`_summing`): the summed value stored summed, its partials summed after.
     traced = jax.make_jaxpr(consumer, return_shape=True)(given, acc)
 
     def summed(outputs: tuple) -> bool:
@@ -472,23 +478,26 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         operands = (lhs.dtype, rhs.dtype)
         return declared_product(lhs.dtype, precision, outputs=outputs, operands=operands).promoted
 
-    quantizing = None if prefetch else _quantizing(
-        *traced, acc, dense=dense and gather is None and scatter is None)
-    staged, values, traced = ((quantizing.head, quantizing.read(given), None)
-                              if isinstance(quantizing, Quantizing) else (consumer, given, traced))
+    whole = dense and gather is None and scatter is None
+    last = None if prefetch else _quantizing(*traced, acc, dense=whole)
+    last = _summing(*traced, acc, dense=whole) if last is None and not prefetch else last
+    staged, values, traced = ((last.head, last.read(given), None)
+                              if isinstance(last, LastStage) else (consumer, given, traced))
     # The program's names lifted first (`_named`): the algebra's rewriting reads a name as an identity.
     staged, names = _named(staged, values, acc, traced)
-    quantizing = _summed_alike(quantizing, staged, values, acc, summed)
+    last = _summed_alike(last, staged, values, acc, summed)
     written, staged, program = _rewritten_consumer(staged, values, acc)
     axes = _stage(EPILOGUE, Refusal('scalar_prefetch', "the consumer reads scalar prefetch") if prefetch
-                  else quantizing if isinstance(quantizing, Refusal) else _axes(staged, values, acc))
+                  else last if isinstance(last, Refusal) else _axes(staged, values, acc))
     if axes is None:
         # A consumer the launch takes not runs after the plain product, XLA's, unpriced, the program's
         # names where it wrote them.
         return _rewritten_consumer(consumer, given, acc)[0](given, plain())
     epilogue, sides, dtypes, out_forms, outputs, scale, program, out_treedef = _launched_epilogue(
-        staged, written, program, values, axes, names, acc, quantizing, given)
-    several = len(dtypes) > 1
+        staged, written, program, values, axes, names, acc, last, given)
+    # An output a form stores asked for as one of several, as every route stores its form only so
+    # (`gemm_xla`'s `stored_all`): a summed value's partials whatever route runs it.
+    several = len(dtypes) > 1 or out_forms is not None
     if scatter is not None:
         # Epilogue runs before scatter: align post-scatter `'rows'` sides to pre-scatter row order.
         sides = _indexed_rows(sides, scatter)
@@ -512,21 +521,24 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
             float(math.prod(acc.shape) * quantized.stored_bytes(dtypes, out_forms)), formed, forms=forms,
             resident=resident, permuted_bytes=0.0 if scatter is None else float(sum(
                 2 * side.value.size * side.value.dtype.itemsize + scatter.size * scatter.dtype.itemsize
-                for side in sides if 'rows' in side.axes))))
+                for side in sides if 'rows' in side.axes)),
+            finished_bytes=float(math.prod(acc.shape) * quantized.stored_bytes((jnp.float32,), (SUMMED,)))
+            if isinstance(last, Summing) else 0.0))
     consumed = tuple(consumed) if isinstance(consumed, tuple) else (consumed,)
-    if isinstance(quantizing, Quantizing):
-        return quantizing.assembled(consumed[:outputs], *scale)
+    if isinstance(last, LastStage):
+        return last.assembled(consumed[:outputs], *scale)
     return jax.tree.unflatten(out_treedef, consumed)[0]
 
 
-def _launched_epilogue(staged, written, program, values, axes: tuple, names: tuple, acc, quantizing, given):
+def _launched_epilogue(staged, written, program, values, axes: tuple, names: tuple, acc, last, given):
     """The consumer as the launch's epilogue (`_product`'s): its hook, side operands, outputs' dtypes and
     forms, the count of its outputs before the named values, the tensor scale it reads (NVFP4's quantizing
     stage; none else), the program its launch prices and states, and its outputs' tree. Its stage and
     declared derivative from the consumer's program the algebra pass rewrote (`_rewritten_consumer`), the
     launch takes as they are (`tuning.prepared_as`), stating what it computes (`hooks.consumer_form`), which a
     receipt keys the product's cell by; a quantizing one's (`Quantizing`) with the stage's codec after it
-    (`QuantizeStage.rows`), its outputs stored in the stage's forms."""
+    (`QuantizeStage.rows`), its outputs stored in the stage's forms; a summing one's (`Summing`) its summed
+    value stored summed (`SUMMED`), fp32."""
     leaves, treedef = jax.tree.flatten(values)
     out_leaves, out_treedef = jax.tree.flatten(jax.eval_shape(staged, values, acc))
     value_types = tuple(jax.typeof(leaf) for leaf in leaves)
@@ -542,15 +554,18 @@ def _launched_epilogue(staged, written, program, values, axes: tuple, names: tup
     declared = _declared(functools.partial(_tiled, staged, treedef, value_types, kept, out_treedef, acc),
                          written, treedef, out_treedef, acc, value_types, kept)
     out_forms, scale = None, ()
-    if isinstance(quantizing, Quantizing):
+    if isinstance(last, Summing):
+        dtypes = last.stored(dtypes)
+        out_forms = (None,) * last.held + (SUMMED,) + (None,) * len(names)
+    if isinstance(last, Quantizing):
         # The quantize's values, the consumer's outputs' last, its codes and block scales in its forms;
         # NVFP4's supplied tensor scale a side one a row (`quantized.QuantizedRows`').
-        stage, held = quantizing.stage, quantizing.held
-        dtypes = quantizing.stored(dtypes)
+        stage, held = last.stage, last.held
+        dtypes = last.stored(dtypes)
         out_forms = (None,) * held + stage.forms + (None,) * len(names)
         outputs += 1
-        if quantizing.scale is not None:
-            scale = (bits.nvfp4_given_scale(quantizing.scale(given)),)
+        if last.scale is not None:
+            scale = (bits.nvfp4_given_scale(last.scale(given)),)
             sides = (*sides, Side(jnp.broadcast_to(scale[0], (acc.shape[0],)), ('rows',)))
         program = _quantized_program(stage.rows(functools.partial(_head_outputs, staged, treedef), held,
                                                 acc.dtype), leaves, scale, acc)
@@ -564,38 +579,79 @@ def _launched_epilogue(staged, written, program, values, axes: tuple, names: tup
 
 
 @dataclasses.dataclass(frozen=True)
-class Quantizing:
-    """A consumer whose last stage is a stated block-scaled quantize of a value it computes from the product
-    (`quantized.quantize_stage`: `formats.MxFp8.quantized`'s, `NvFp4Block.quantized`'s at a supplied tensor
-    scale), which the launch's epilogue takes whole (`_quantizing`): `head`, the consumer's program before
-    the quantize over the captured values it reads (`read`), its outputs the consumer's others (`held` of
-    them) then the quantize's values; the stage's codec after it in the launch (`QuantizeStage.rows`), its
-    codes and block scales stored in the stage's forms and read back as the quantize's own outputs
-    (`QuantizeStage.outputs`); `scale`, its tensor scale of the captured values (NVFP4's; None for none);
-    `places`, each of the consumer's outputs' place among the head's, or `-1 - k` for the quantize's `k`th;
-    `structure`, the consumer's outputs' tree."""
+class LastStage:
+    """A consumer split before a last stage the launch's stores take (`_split_before`): `head`, the
+    consumer's program before it over the captured values it reads (`read`), its outputs the consumer's others
+    (`held` of them) then the stage's operand; `places`, each of the consumer's outputs' place among the
+    head's, or `-1 - k` for the stage's `k`th; `structure`, the consumer's outputs' tree."""
 
-    stage: quantized.QuantizeStage
     head: Callable
     reads: tuple[int, ...]
-    scale: Callable | None
     places: tuple[int, ...]
     structure: Any
 
     @property
     def held(self) -> int:
-        """The head's outputs before the quantize's values: the consumer's others."""
+        """The head's outputs before the stage's operand: the consumer's others."""
         return sum(place >= 0 for place in self.places)
-
-    def stored(self, dtypes: tuple) -> tuple:
-        """The launch's outputs' dtypes from the head's (`dtypes`, the names' values past them, `_named`):
-        the quantize's value's place its codes' and its block scales' bytes."""
-        return (*dtypes[:self.held], jnp.dtype(jnp.uint8), jnp.dtype(jnp.uint8), *dtypes[self.held + 1:])
 
     def read(self, values) -> tuple:
         """The captured values the head reads, of the consumer's (`fuser.get_fusion_values`')."""
         leaves = jax.tree.leaves(values)
         return tuple(leaves[at] for at in self.reads)
+
+    def stored(self, dtypes: tuple) -> tuple:
+        """The launch's outputs' dtypes from the head's."""
+        raise NotImplementedError
+
+    def assembled(self, stored: Sequence[jax.Array], *scale: jax.Array):
+        """The consumer's outputs from the launch's (`stored`)."""
+        raise NotImplementedError
+
+
+SUMMED = quantized.Form(64, transposed=True, summed=True)
+"""A summing consumer's summed value as its launch stores it (`Summing`): each 64-column block's fp32 row
+sums, `[columns // 64, rows]`, which tcgen05's 64-column read-out and a warpgroup tile's chunks hold whole."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Summing(LastStage):
+    """A consumer whose last stage sums a value it computes from the product over the product's columns (a
+    row reduction, `_summing`), which the launch's epilogue takes whole: its value stored summed (`SUMMED`),
+    the partials' sum over the blocks after the launch the row's own, in the sum's `dtype`; so no `[rows,
+    columns]` value is stored for it (`LastStage`'s head the value's program)."""
+
+    dtype: jnp.dtype
+
+    def stored(self, dtypes: tuple) -> tuple:
+        """The launch's outputs' dtypes from the head's: the summed value's fp32 partials in its place."""
+        return (*dtypes[:self.held], jnp.dtype(jnp.float32), *dtypes[self.held + 1:])
+
+    def assembled(self, stored: Sequence[jax.Array], *scale: jax.Array):
+        """The consumer's outputs from the launch's: the partials (`stored`'s last) summed over the blocks."""
+        del scale  # a sum reads no tensor scale
+        rows = stored[-1].sum(axis=0).astype(self.dtype)
+        return jax.tree.unflatten(self.structure, [stored[place] if place >= 0 else rows
+                                                   for place in self.places])
+
+
+@dataclasses.dataclass(frozen=True)
+class Quantizing(LastStage):
+    """A consumer whose last stage is a stated block-scaled quantize of a value it computes from the product
+    (`quantized.quantize_stage`: `formats.MxFp8.quantized`'s, `NvFp4Block.quantized`'s at a supplied tensor
+    scale), which the launch's epilogue takes whole (`_quantizing`; `LastStage`'s head and places, the
+    quantize's values its stage's): the stage's codec after the head in the launch
+    (`QuantizeStage.rows`), its codes and block scales stored in the stage's forms and read back as the
+    quantize's own outputs (`QuantizeStage.outputs`); `scale`, its tensor scale of the captured values
+    (NVFP4's; None for none)."""
+
+    stage: quantized.QuantizeStage
+    scale: Callable | None
+
+    def stored(self, dtypes: tuple) -> tuple:
+        """The launch's outputs' dtypes from the head's (`dtypes`, the names' values past them, `_named`):
+        the quantize's value's place its codes' and its block scales' bytes."""
+        return (*dtypes[:self.held], jnp.dtype(jnp.uint8), jnp.dtype(jnp.uint8), *dtypes[self.held + 1:])
 
     def assembled(self, stored: Sequence[jax.Array], *scale: jax.Array):
         """The consumer's outputs from the launch's (`stored`: the head's others, then the codes and block
@@ -624,7 +680,6 @@ def _quantizing(closed, shapes, acc, *, dense: bool) -> Quantizing | Refusal | N
         return Refusal('quantized_twice', "the consumer quantizes the product more than once")
     [(place, stage)] = found
     quantize = jaxpr.eqns[place]
-    made = set(quantize.outvars)
     if max(jnp.dtype(acc.dtype).itemsize, jnp.dtype(programs.dtype_of(quantize.invars[0])).itemsize) > 4:
         return Refusal('quantized_width', "the codec reads fp32 at most, not the product or the value it "
                                           "quantizes")
@@ -634,49 +689,98 @@ def _quantizing(closed, shapes, acc, *, dense: bool) -> Quantizing | Refusal | N
     if product in programs.read_by(jaxpr, quantize.invars[1:]):
         return Refusal('quantized_scale',
                        "the quantize's tensor scale reads the product, whole before a tile")
-    if any(var in made for equation in jaxpr.eqns[place + 1:] for var in equation.invars
-           if programs.computed(var)):
+    if _read_past(jaxpr, place):
         return Refusal('quantized_read', "the consumer reads the quantize's outputs past it")
-    returned = [var for var in jaxpr.outvars if not (programs.computed(var) and var in made)]
-    outvars = [*returned, quantize.invars[0]]
-    rest = programs.live([equation for at, equation in enumerate(jaxpr.eqns) if at != place], outvars)
-    needed = programs.read_by(jaxpr.replace(eqns=rest), outvars)
-    reads = tuple(at for at, var in enumerate(jaxpr.invars[:-1]) if var in needed)
-    debug = jax_core.DebugInfo("gemm_epilogue", "a quantizing consumer's stage", None, None)
-    head = jax_core.Jaxpr(programs.with_equations(jax_core.Jaxpr(
-        jaxpr.constvars, [*(jaxpr.invars[at] for at in reads), product], outvars, [], debug_info=debug),
-        rest), closed.consts)
     scale = None
     if stage.scaled:
         given = quantize.invars[1]
+        debug = jax_core.DebugInfo("gemm_epilogue", "a quantizing consumer's stage", None, None)
         scaled = jax_core.Jaxpr(jaxpr.constvars, jaxpr.invars[:-1], [given], [], debug_info=debug)
         scale = functools.partial(_scaled, jax_core.Jaxpr(
             programs.with_equations(scaled, programs.live(jaxpr.eqns[:place], [given])), closed.consts))
+    return Quantizing(*_split_before(closed, place), jax.tree.structure(shapes), stage=stage, scale=scale)
+
+
+def _summing(closed, shapes, acc, *, dense: bool) -> Summing | Refusal | None:
+    """A consumer (`closed`, its program over its captured values then the product, `shapes` its outputs')
+    as a summing epilogue (`Summing`) where its program's last stage is one sum over the product's columns
+    (a `reduce_sum` over its last axis) of a value it computes from the product, returned and read no
+    further; the refusal where the launch takes no such stage (a grouped product's, whose partials no
+    transposed store takes; columns of no whole `SUMMED` blocks; a value wider than fp32; the sum read past
+    it, or a second); None where it has none."""
+    jaxpr = closed.jaxpr
+    product = jaxpr.invars[-1]
+    found = [place for place, equation in enumerate(jaxpr.eqns)
+             if equation.primitive is jax.lax.reduce_sum_p
+             and tuple(equation.params['axes']) == (len(acc.shape) - 1,)
+             and getattr(equation.invars[0], 'aval', None) is not None
+             and tuple(equation.invars[0].aval.shape) == tuple(acc.shape)
+             and product in programs.read_by(jaxpr, equation.invars[:1])]
+    if not found:
+        return None
+    if len(found) > 1:
+        return Refusal('summed_twice', "the consumer sums the product's columns more than once")
+    [place] = found
+    if not dense:
+        return Refusal('summed_grouped', "a summed output's partials store transposed, as a dense product's "
+                                         "launch alone does")
+    if acc.shape[-1] % SUMMED.divisor:
+        return Refusal('summed_width', f"the product's {acc.shape[-1]} columns hold no whole "
+                                       f"{SUMMED.divisor}-column blocks")
+    if jnp.dtype(programs.dtype_of(jaxpr.eqns[place].invars[0])).itemsize > 4:
+        return Refusal('summed_width', "the launch sums fp32 at most")
+    if _read_past(jaxpr, place):
+        return Refusal('summed_read', "the consumer reads its sum past it")
+    return Summing(*_split_before(closed, place), jax.tree.structure(shapes),
+                   dtype=jnp.dtype(programs.dtype_of(jaxpr.eqns[place].outvars[0])))
+
+
+def _read_past(jaxpr, place: int) -> bool:
+    """Whether `jaxpr` reads its equation `place`'s outputs past it."""
+    made = set(jaxpr.eqns[place].outvars)
+    return any(var in made for equation in jaxpr.eqns[place + 1:] for var in equation.invars
+               if programs.computed(var))
+
+
+def _split_before(closed, place: int) -> tuple[Callable, tuple[int, ...], tuple[int, ...]]:
+    """A consumer's program (`closed`) split before its equation `place` (`LastStage`'s): the head over the
+    captured values it reads (their places among the consumer's), its outputs the consumer's others then the
+    equation's operand; each consumer output's place among them, or `-1 - k` for the equation's `k`th."""
+    jaxpr = closed.jaxpr
+    stage = jaxpr.eqns[place]
+    made = set(stage.outvars)
+    returned = [var for var in jaxpr.outvars if not (programs.computed(var) and var in made)]
+    outvars = [*returned, stage.invars[0]]
+    rest = programs.live([equation for at, equation in enumerate(jaxpr.eqns) if at != place], outvars)
+    needed = programs.read_by(jaxpr.replace(eqns=rest), outvars)
+    reads = tuple(at for at, var in enumerate(jaxpr.invars[:-1]) if var in needed)
+    debug = jax_core.DebugInfo("gemm_epilogue", "a consumer's stage before its last", None, None)
+    head = jax_core.Jaxpr(programs.with_equations(jax_core.Jaxpr(
+        jaxpr.constvars, [*(jaxpr.invars[at] for at in reads), jaxpr.invars[-1]], outvars, [],
+        debug_info=debug), rest), closed.consts)
     places, at = [], 0
     for var in jaxpr.outvars:
         if programs.computed(var) and var in made:
-            places.append(-1 - quantize.outvars.index(var))
+            places.append(-1 - stage.outvars.index(var))
         else:
             places.append(at)
             at += 1
-    return Quantizing(stage, functools.partial(_head, head), reads, scale, tuple(places),
-                      jax.tree.structure(shapes))
+    return functools.partial(_head, head), reads, tuple(places)
 
 
-def _summed_alike(quantizing, staged, values, acc, summed: Callable[[tuple], bool]):
-    """A quantizing stage (`Quantizing`) whose launch's outputs, the names' values among them (`staged`'s,
+def _summed_alike(last, staged, values, acc, summed: Callable[[tuple], bool]):
+    """A last stage (`LastStage`) whose launch's outputs, the names' values among them (`staged`'s,
     `_named`), sum the product as its declared dtype does (`summed` of their dtypes, `product.declared`'s
     exact sums), as it is; its refusal where they would sum it otherwise (an fp32 product above the default
     precision read only through the quantize; a 16-bit one an fp32 named value would promote); any other
     stage as given."""
-    if not isinstance(quantizing, Quantizing):
-        return quantizing
-    launched = quantizing.stored(tuple(leaf.dtype for leaf in jax.tree.leaves(jax.eval_shape(staged, values,
-                                                                                              acc))))
+    if not isinstance(last, LastStage):
+        return last
+    launched = last.stored(tuple(leaf.dtype for leaf in jax.tree.leaves(jax.eval_shape(staged, values, acc))))
     if summed((acc.dtype,)) == summed(launched):
-        return quantizing
-    return Refusal('quantized_sums', "the launch's outputs would sum the product otherwise than its declared "
-                                     "dtype does")
+        return last
+    return Refusal('quantized_sums' if isinstance(last, Quantizing) else 'summed_sums',
+                   "the launch's outputs would sum the product otherwise than its declared dtype does")
 
 
 def _head(closed, values: tuple, acc):
