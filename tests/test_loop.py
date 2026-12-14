@@ -988,14 +988,15 @@ UNROLLED_SEEDS = 8
 
 
 @attending("reference")
-@pytest.mark.parametrize("form", ["plain", "adapted", "residual reads by sublayer",
-                                  "residual reads over mixed storage"])
+@pytest.mark.parametrize("form", ["plain", "adapted", "residual reads", "residual reads over mixed storage",
+                                  "residual reads by sublayer"])
 def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_scan_computed(form):
     """Check memory and gradient parity for the unrolled and scanned passes. A residual-read loop's scanned
     step runs its first pass's sub-block as one scan of its four layers, as its later passes run the three
     past their first (row 16546), its carry entering as its first layer promotes it: over a bf16 embedding
-    table and fp32 layers of no dtype of their own, fp32 from the first layer on; its feed-forwards reading
-    apart (`ResidualReads.sublayers`), their reads' rows beside its layers' (`LayerRows`)."""
+    table and fp32 layers of no dtype of their own, fp32 from the first layer on; and over six layers read
+    by sub-blocks of three whose feed-forwards read apart (`ResidualReads.sublayers`), each pass's sub-blocks
+    one scan of their period (`SpanReads`), their feed-forwards' rows beside their layers' (`LayerRows`)."""
     from model_support import scanning
     from test_residual_reads import moved_reads
 
@@ -1004,10 +1005,11 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
     from dew.telemetry.instrumentation import hlo_instructions
 
     reads, mixed = form.startswith("residual reads"), form.endswith("mixed storage")
-    rule = ResidualReads(4, TimeReads(3), sublayers=form.endswith("by sublayer"))
+    apart = form.endswith("by sublayer")
+    rule = ResidualReads(3 if apart else 4, TimeReads(3), sublayers=apart)
     loop = (Loop(3, step_norm=False, rule=rule, sampler="spread")
             if reads else Loop(3, layers=(1, 3)))
-    plain = tiny(num_layers=4, loop=loop, dtype=None if mixed else "float32")
+    plain = tiny(num_layers=6 if apart else 4, loop=loop, dtype=None if mixed else "float32")
     if form == "adapted":
         plain = LoRA(rank=2, modules=("q_proj",)).apply(
             plain, plain.init(jax.random.key(0), jnp.zeros((8, 16), jnp.int32)), key=0).model
@@ -1034,7 +1036,8 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
         program = jax.make_jaxpr(evaluated)(*draw(0)).jaxpr
         lengths = {equation.params["length"] for equation in equations(program)
                    if equation.primitive is jax.lax.scan_p}
-        assert {3, 4} <= lengths, lengths
+        # A pass's sub-blocks scanned: four layers' one and their three past the first, or two of three.
+        assert ({2} if apart else {3, 4}) <= lengths, lengths
     assert_as_exact(evaluated, dew_path(_logits_and_gradients(plain, train=False)), draw,
                     f"training and inference passes, {form}",
                     seeds=UNROLLED_SEEDS, truth_fn=_logits_and_gradients(plain.clone(dtype=jnp.float64)))
@@ -1137,8 +1140,7 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_com
     program by a tenth of what they grow it traced apart (`layer_scan='plain'`), its reads' added sources
     alone (row 16551: a 40-layer hybrid's looped core traced every sub-block of every pass), and its logits
     and gradients are what its passes compute with every sub-block traced apart (an inference pass's) as
-    close as float64 reads them; its feed-forwards reading apart (`ResidualReads.sublayers`) alike, their
-    reads' rows padded and masked beside its layers'."""
+    close as float64 reads them."""
     from test_residual_reads import moved_reads
 
     from dew.nn.kernels import generation
@@ -1147,11 +1149,11 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_com
     reads = ResidualReads(4, TimeReads(3, anchor_shift=True, shortcut=True), previous_weight=0.5,
                           adapter_rank=2)
 
-    def model(blocks: int, dtype="float32", rule=reads):
+    def model(blocks: int, dtype="float32"):
         layers = 4 * (blocks + 1)
         return tiny(num_layers=layers, dtype=dtype, kinds=DELTA_NETS,
                     layer_types=(("linear_attention",) * 3 + ("full_attention",)) * (blocks + 1),
-                    loop=Loop(3, layers=(4, layers), step_norm=False, rule=rule))
+                    loop=Loop(3, layers=(4, layers), step_norm=False, rule=reads))
 
     def size(blocks: int, scan: str | None = None) -> int:
         decoder = model(blocks)
@@ -1167,10 +1169,7 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_com
     two, four = size(2), size(4)
     apart = size(4, "plain") - size(2, "plain")
     assert four - two < apart / 10, (two, four, apart)
-    # The parity with each feed-forward reading apart too (`ResidualReads.sublayers`), whose reads add their
-    # padded sources beside the layers'.
-    apart_reads = dataclasses.replace(reads, sublayers=True)
-    looped = model(3, rule=apart_reads)
+    looped = model(3)
     given = with_logit_cotangent(drawn(looped, 8, 2), VOCAB, 0x200)
 
     def draw(seed):
@@ -1179,7 +1178,7 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_com
 
     assert_as_exact(_logits_and_gradients(looped), dew_path(_logits_and_gradients(looped, train=False)), draw,
                     "a residual-read pass's sub-blocks scanned and traced apart", seeds=UNROLLED_SEEDS,
-                    truth_fn=_logits_and_gradients(model(3, jnp.float64, apart_reads)))
+                    truth_fn=_logits_and_gradients(model(3, jnp.float64)))
 
 
 @pytest.mark.parametrize("form", ["plain", "adapted", "watched"])
