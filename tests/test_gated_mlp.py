@@ -585,15 +585,39 @@ def test_keeps_tile_counts_grouped_waves_and_honors_legal_pins():
                 lhs_d, rhs_d, sizes_d, pulled, (gate_d, up_d), (bf16, bf16), (), dense_opts)
 
 
+@lowers("sm90")
+def test_a_fused_expert_mlps_paired_launch_takes_the_tile_the_pair_apart_takes():
+    """A fused expert MLP's paired gate and up launch (a 256-expert bank of 2048 to 512 experts over a step's
+    top-8 routed tokens, on an H100) reads its three outputs out a chunk of columns at a time, so it takes the
+    tile the pair apart takes: read out whole, a consumer's registers held 64 of apart's 128 columns, which
+    gathered the rows twice as often and trained the fused chain slower than apart (row 16713)."""
+    from dew.nn import moe
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.templates.gemm import tiling
+
+    module = moe.ExpertMLP(num_experts=256, hidden_features=512, out_features=2048, dtype=jnp.bfloat16)
+    shapes = (jax.ShapeDtypeStruct((24576, 2048), jnp.bfloat16),
+              jax.ShapeDtypeStruct((24576, 8), jnp.float32), jax.ShapeDtypeStruct((24576, 8), jnp.int32))
+    params = jax.eval_shape(module.init, jax.random.key(0), *shapes)
+
+    def paired_columns(named: str) -> list[int]:
+        with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic", gated_mlp=named),
+              tuning.seen() as seen):
+            jax.eval_shape(module.apply, params, *shapes)
+        tiles = [each.config for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)
+                 and each.arguments.arguments.get("paired") is not None]
+        return [tile.block_n for tile in tiles if isinstance(tile, tiling.Tiles)]
+
+    assert paired_columns("fused") == paired_columns("apart") == [128]
+
+
 @pytest.mark.parametrize("generation_name", generations("sm90", "sm103"))
 def test_a_grouped_gated_expert_mlp_is_priced_fused_and_honors_named_and_handoff_gates(generation_name):
     """A grouped expert MLP (row 12847) is weighed by its price as its launches run it, its routed rows
     gathered and every expert's matrices read: a 256-expert bank of 2048 to 512 experts over a step's top-8
     routed tokens runs fused by default, its preference priced, never refused unweighed (row 16713). Named
     apart it runs apart; a fused piece the template refuses hands it off apart, under the template's row."""
-    from dew.nn import gated_mlp, moe
-    from dew.nn.kernels import grouped_matmul, tuning
-    from dew.nn.kernels.templates.gemm import tiling
+    from dew.nn import gated_mlp
 
     swiglu = ("swiglu", None)
     tokens = jax.ShapeDtypeStruct((24576, 2048), jnp.bfloat16)
@@ -609,22 +633,6 @@ def test_a_grouped_gated_expert_mlp_is_priced_fused_and_honors_named_and_handoff
             assert gated_mlp.fuses_grouped(tokens, experts, None, swiglu, group_sizes=counts, gather=routed)
         assert [(route.kernel, route.preferred) for route in default_routes
                 if route.choice == "gated_mlp"] == [("fused", "fused")]
-        # Its paired launch reads its three outputs out a chunk of columns at a time, so it takes the tile
-        # the pair apart takes (read out whole, an H100 consumer's registers held 64 of apart's 128 columns,
-        # which gathered the rows twice as often).
-        module = moe.ExpertMLP(num_experts=256, hidden_features=512, out_features=2048, dtype=jnp.bfloat16)
-        shapes = (tokens, jax.ShapeDtypeStruct((24576, 8), jnp.float32),
-                  jax.ShapeDtypeStruct((24576, 8), jnp.int32))
-        params = jax.eval_shape(module.init, jax.random.key(0), *shapes)
-
-        def paired_columns(named: str) -> list[int]:
-            with generation.chosen(grouped_matmul="mosaic", gated_mlp=named), tuning.seen() as seen:
-                jax.eval_shape(module.apply, params, *shapes)
-            tiles = [each.config for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)
-                     and each.arguments.arguments.get("paired") is not None]
-            return [tile.block_n for tile in tiles if isinstance(tile, tiling.Tiles)]
-
-        assert paired_columns("fused") == paired_columns("apart") != []
         with generation.chosen(gated_mlp="apart"):
             assert not gated_mlp.fuses_grouped(tokens, experts, None, swiglu, group_sizes=counts,
                                                gather=routed)
