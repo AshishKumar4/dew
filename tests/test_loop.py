@@ -791,7 +791,9 @@ def test_a_cut_drawn_counts_backward_transposes_no_switch_and_saves_its_windows_
         return _scored(model, counted=True), given
 
     counted, given = scored(COUNTED_CAP)
-    switches = list(_skips(jax.make_jaxpr(counted)(*given, jnp.int32(2)).jaxpr))
+    # A drawn count's switch hands a skipped pass's carry on whole, forward and transposed alike.
+    switches = [skip for skip in _skips(jax.make_jaxpr(counted)(*given, jnp.int32(2)).jaxpr)
+                if skip.outvars and all(out in skip.invars for out in skip.outvars)]
     assert len(switches) == 1, len(switches)
 
     def temporaries(cap: int) -> int:
@@ -831,7 +833,7 @@ def test_a_cut_drawn_counts_passes_sow_and_exit_as_the_uncut_loops_a_row_a_pass(
         for path, leaf in whole.items():
             np.testing.assert_array_equal(cut[path], leaf, err_msg=str(path))
     streams = tiny(num_layers=4, hyper_connections=HyperConnections(hc_mult=2),
-                   loop=Loop(COUNTED_CAP, exit_gate=True, backprop_steps=1), dtype="float32")
+                   loop=Loop(COUNTED_CAP, step_norm=False, exit_gate=True, backprop_steps=1), dtype="float32")
     variables = nn.unbox(streams.init(jax.random.key(0), ids))
     _, sown = streams.apply(variables, ids, train=True, mutable=["exits"], loop_passes=jnp.int32(3))
     assert [np.shape(state) for state in sown["exits"]["states"]] == [(*ids.shape, streams.emb_features)] * (

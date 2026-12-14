@@ -15,6 +15,7 @@ in pass order, as one scan of every pass sows them (`_published`).
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -212,7 +213,7 @@ def _published(looped, length: int, cut, held: dict, window: dict) -> None:
     nn.map_variables(lambda module: None, tuple(stitched), trans_out_fn=appended, mutable=True)(looped.model)
 
 
-def _merged(base, own, combine=None):
+def _merged(base, own, combine=None) -> Any:
     """`base`'s sows with `own`'s, key by key, each leaf both hold combined (`combine`, else summed: sows of
     distinct sites never meet), one held alone kept, or `own`'s alone placed (`combine(None, leaf)`)."""
     if isinstance(own, Mapping) or isinstance(base, Mapping):
