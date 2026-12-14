@@ -251,7 +251,7 @@ def test_a_bf16_heads_terms_and_stored_logits_from_one_launch_hold_check_1(vocab
 
     def fused(states, table, targets):
         with generation.assumed("sm90"), generation.chosen(linear_ce="mosaic"):
-            terms = linear_ce.head_terms(states, table, targets)
+            terms = linear_ce.head_terms(states, table, targets, best=False)
         assert terms is not None
         loss, peak, mass, rest, _, logits = terms
         return logits.astype(jnp.float32), loss, peak + jnp.log(mass), rest / mass
@@ -277,8 +277,9 @@ def test_a_bf16_heads_terms_and_stored_logits_from_one_launch_hold_check_1(vocab
 
 
 def test_a_heads_row_summaries_scale_with_its_rows_in_a_steps_memory_plan():
-    """`MOSAIC_LINEAR_CE`'s five row summaries a column tile, beside a whole head's stored logits
-    (`head_terms`'), descend from its rows' axis in a step's memory plan (`live_buffers.provenance` of the
+    """`MOSAIC_LINEAR_CE`'s row summaries a column tile (its rows' first columns at their maxima among them,
+    `best`), beside a whole head's stored logits (`head_terms`'), descend from its rows' axis in a step's
+    memory plan (`live_buffers.provenance` of the
     module XLA compiles for an H100, its custom call's `OUTPUT_DIMS`), as the logits do: a batch-sized plan
     scales them with the batch, where a constant extent held 74 MiB of a 4B head's at 8192 rows fixed."""
     from live_buffers_support import descended, instruction_ids, module_bytes
@@ -288,7 +289,8 @@ def test_a_heads_row_summaries_scale_with_its_rows_in_a_steps_memory_plan():
     t = jax.ShapeDtypeStruct((256,), jnp.int32)
 
     def fn(x, w, t):
-        return linear_ce.MOSAIC_LINEAR_CE(x, w, t, None, transpose_rhs=True, interpret=False, logits=True)
+        return linear_ce.MOSAIC_LINEAR_CE(x, w, t, None, transpose_rhs=True, interpret=False, logits=True,
+                                          best=True)
 
     with generation.assumed("sm90"):
         module = jax.jit(fn).trace(x, w, t).lower(lowering_platforms=("cuda",)).as_text(dialect="hlo")
@@ -304,21 +306,21 @@ def test_a_heads_row_summaries_scale_with_its_rows_in_a_steps_memory_plan():
 
 def test_a_4b_heads_terms_compile_with_their_stored_logits_on_sm90():
     """`linear_ce.head_terms` at a 4B model's head (a 2048-token chunk of 2560 features into 151936 words,
-    bf16) for a compile-only sm90: its one launch stores the chunk's logits at their own shape beside its
-    row terms, a wgmma tile its derivation's, no compile refusing it (spilling, or its warpgroup MMAs
-    serialized: `report.refused`)."""
+    bf16) for a compile-only sm90, its rows' predictions formed too: its one launch stores the chunk's
+    logits at their own shape beside its row terms, a wgmma tile its derivation's, no compile refusing it
+    (spilling, or its warpgroup MMAs serialized: `report.refused`)."""
+    terms = functools.partial(linear_ce.head_terms, best=True)
     states = jax.ShapeDtypeStruct((2048, 2560), jnp.bfloat16)
     table = jax.ShapeDtypeStruct((151936, 2560), jnp.bfloat16)
     targets = jax.ShapeDtypeStruct((2048,), jnp.int32)
 
     with generation.assumed("sm90"), generation.chosen(linear_ce="mosaic"), tuning.seen() as derived:
-        shapes = jax.eval_shape(linear_ce.head_terms, states, table, targets)
+        shapes = jax.eval_shape(terms, states, table, targets)
     assert shapes is not None and [each.shape for each in shapes] == [(2048,)] * 5 + [(2048, 151936)], shapes
     assert all(isinstance(each.config, Tiles) and each.config.family == "wgmma" for each in derived), derived
     with generation.assumed("sm90"), generation.chosen(linear_ce="mosaic"):
-        records = compile_mosaic_kernels([KernelCase("4b head terms", lambda: (linear_ce.head_terms,
-                                                                               (states, table, targets)))],
-                                         "sm90")
+        case = KernelCase("4b head terms", lambda: (terms, (states, table, targets)))
+        records = compile_mosaic_kernels([case], "sm90")
     assert not (failed := mosaic_failures(records)), "\n".join(failed)
 
 
