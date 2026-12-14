@@ -262,8 +262,7 @@ def test_a_refit_lowers_again_the_steps_its_first_fit_let_go_tracing_none(tmp_pa
     run = run_kinds.lm(tmp_path, drawn=False)
     first = run_kinds.trained(run, tmp_path, "first")[0]
     # Every step the first fit kept let go of its lowering, as a search lets go of its losing rungs'.
-    _candidates.forget_unplanned([held.candidate.lowered for held in list(_candidates._CANDIDATES.values())],
-                                 None)
+    _candidates.forget_unplanned([held.candidate.lowered for held in list(_candidates._CANDIDATES.values())])
     with Compiles("step") as compiles:
         again = run_kinds.trained(run, tmp_path, "again")[0]
     # A compile of the step lowered from its kept trace, and no trace of it.
@@ -374,7 +373,7 @@ def test_a_refit_by_an_optimizer_given_built_reads_its_step_and_keeps_none_of_it
         with Compiles("step") as compiles:
             state = trainer.fit(data, steps=1)
         kept = [held.candidate.lowered for held in list(_candidates._CANDIDATES.values())]
-        _candidates.forget_unplanned(kept, None)
+        _candidates.forget_unplanned(kept)
         return state, sum(program.kind == "traced" for program in compiles.programs)
 
     class Rated(optax.GradientTransformation):
