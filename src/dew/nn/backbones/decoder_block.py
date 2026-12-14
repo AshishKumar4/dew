@@ -61,7 +61,16 @@ from ..kv_cache import CacheSpec, cache_of
 from ..mlp import GatedMLP
 from ..moe import EXPERT_DISPATCHES, GROUPED_MATMULS, WEIGHT_SUM_EPSILON, SparseMLP, resolved_dispatch
 from ..ngpt import NGPT, stepped
-from ..norms import GatedRMSNorm, Injected, LayerNorm, NormSite, OffsetLayerNorm, RMSNorm
+from ..norms import (
+    DecoderNorm,
+    GatedRMSNorm,
+    Injected,
+    LayerNorm,
+    NormSite,
+    OffsetLayerNorm,
+    RMSNorm,
+    places_kernel,
+)
 from ..numerics import projection_role, recipe_role
 from ..precision import float32_dot_general, scaled
 from ..protocols import (
@@ -127,10 +136,6 @@ def gate_flops(specs: Mapping[str, NormSpec] | None, sites, width: int, lengths,
     held = specs or {}
     return sum(2 * projection_flops(lengths, width, held[site].gate_rank or 0)
                for site in sites if site in held and norm_gated(held[site], site, routed))
-
-
-DecoderNorm = RMSNorm | GatedRMSNorm | LayerNorm | OffsetLayerNorm
-"""A decoder layer's norm, as `decoder_norm` builds it."""
 
 
 def decoder_norm(kind: Literal['rms', 'layer'], *, epsilon: float | None,
@@ -211,8 +216,7 @@ def _read_prenormed(norm: DecoderNorm, read: jax.Array) -> jax.Array:
     """`read` through its pre-norm `norm` (`decoder_norm`'s) as its sublayer reads it (`prenormed`): a norm
     whose fused kernel is placed by its input's logical axes (`RMSNorm.placed`) told the residual's
     (`residual_axes`), on a mesh as on one device; a layer norm takes no launch to place."""
-    axes = {"axes": residual_axes(read)} if norm.placed else {}
-    return prenormed(norm(read, **axes))
+    return prenormed(norm(read, axes=residual_axes(read)) if places_kernel(norm) else norm(read))
 
 
 @runtime_checkable
@@ -1125,7 +1129,7 @@ class DecoderBlock(nn.Module):
             self.mlp_conv = ShortConvSite(self.emb_features, self.feedforward_conv, dtype=self.dtype,
                                           name='mlp_conv')
 
-    def _depth_reads(self, residual_site: ResidualSite, norm: Callable[..., nn.Module]):
+    def _depth_reads(self, residual_site: ResidualSite, norm: Callable[..., DecoderNorm]):
         """The layer's depth mixtures over Kimi K3's blocks (`residual_site`): its attention's, each of its
         mixer's input sites' under `depth_sites` with its own norm, and its feed-forward's."""
         if (not self.wiring.pre_norms or self.wiring.output_norms or self.wiring.layer_scalar

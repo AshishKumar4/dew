@@ -12,7 +12,7 @@ import enum
 import functools
 import math
 from collections.abc import Callable
-from typing import ClassVar, NamedTuple
+from typing import ClassVar, NamedTuple, TypeIs
 
 import jax
 import jax.numpy as jnp
@@ -696,6 +696,16 @@ class OffsetLayerNorm(nn.Module):
         """Its derivative bounds over `width` features (`NormBounds`), its weight |1 + w| read from the
         bound norm."""
         return NormBounds(_gain_of(self, offset=True), self.epsilon, width)
+
+
+DecoderNorm = RMSNorm | GatedRMSNorm | LayerNorm | OffsetLayerNorm
+"""A decoder layer's norm (`dew.nn.backbones.decoder_block.decoder_norm`'s)."""
+
+
+def places_kernel(norm: DecoderNorm) -> TypeIs[RMSNorm | GatedRMSNorm]:
+    """Whether `norm`'s call takes its input's logical axes (`axes`), which place its fused kernel on a mesh
+    (`placed`); a layer norm has no kernel to place."""
+    return norm.placed
 
 
 class GroupNorm(nn.Module):
