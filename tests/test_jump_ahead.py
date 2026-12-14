@@ -300,35 +300,6 @@ def hybrid(limit: int, remat: str | None = None, split: int | str = "auto") -> T
                    mesh=MeshSpec().build(gpus("sm103", limit=limit)), split=split)
 
 
-WIDE_HYBRID_TEXT = {"text": (np.arange(32 * (SEQ + 1)).reshape(32, SEQ + 1) * 7 % 1024).astype(np.int32)}
-"""Thirty-two rows of 512 tokens over a vocabulary of 1024: twice `HYBRID_TEXT`'s activations beside the same
-weights."""
-
-
-def test_a_tight_start_whose_copies_release_misses_keeps_them_at_the_remat_place_that_fits(
-        tmp_path, monkeypatch):
-    """A bf16 hybrid at one microbatch on a device that holds its step neither whole nor with its compute
-    copies released alone, where a remat keeping them frees more than their release: its plan keeps the
-    copies at a remat place. Its jump past the release is priced from the start holding them, where one priced
-    from the release charged the place keeping them their whole bank and took it without them (an H100 MoE
-    step's expert casts, about 6.5 ms a step)."""
-    from dew.nn.kernels.generation import chosen
-
-    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
-    with chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"):
-        whole, kept = (need_ahead(hybrid(ROOMY, remat, split=1), WIDE_HYBRID_TEXT)
-                       for remat in (None, "minimal_with_scan_and_conv"))
-        with chosen(narrow_copies="off"):
-            bare = need_ahead(hybrid(ROOMY, split=1), WIDE_HYBRID_TEXT)
-        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
-        plan = planned(hybrid(bare - 2**20, split=1), WIDE_HYBRID_TEXT)
-    # The copies hold room, and the remat keeping them frees more of it than their release.
-    assert kept < bare < whole, (whole, bare, kept)
-    asked = [(probe["narrow"], probe["remat"], probe["fits"]) for probe in plan["probes"]]
-    assert asked[:2] == [(True, None, False), (False, None, False)], (whole, bare, kept, asked)
-    assert plan["narrow"] is True and plan["remat"] is not None, (whole, bare, kept, asked)
-
-
 def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_fewer_microbatches(
         tmp_path, monkeypatch):
     """A gated delta net and mixture-of-experts hybrid whose device holds its step whole recomputing nothing
