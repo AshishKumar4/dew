@@ -1510,10 +1510,6 @@ class _Narrowing(NamedTuple):
     chain: tuple[int, ...]
     """The places of its stages between the rounding and the split that the split reads through, each
     entrywise of the rounding alone: the epilogue's."""
-    formed: tuple[int, ...]
-    """The places of its other stages before the split, each entrywise of the chain's values and values from
-    outside (a logistic's derivative a reverse reads, `1 - s` of an outside one): read past the launch, each
-    formed again from the rounding it returns (`_narrowed_call`)."""
     split: int
     tail: tuple[int, ...]
     """The places of its stages from the split on: each stream's, the sum, and the sum's own."""
@@ -1565,12 +1561,13 @@ def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region)
     if (first is not None and narrow is not None and first.primitive is jax.lax.convert_element_type_p
             and first.invars[0] is value and jnp.issubdtype(narrow, jnp.floating)
             and narrow.itemsize < wide_dtype.itemsize):
-        rounding, chain = first.outvars[0], chain[1:]
+        rounding, rounds, chain = first.outvars[0], chain[:1], chain[1:]
     elif wide_dtype.itemsize == 2:
-        rounding = value
+        rounding, rounds = value, []
     else:
         return None
-    # The stages the split reads through, the epilogue's; every other one is formed again past the launch.
+    # The stages the split reads through, the epilogue's; any other (a reverse's residual of the chain's
+    # values, a logistic's derivative) stays the program's, past the launch, reading what it returns.
     made_at = {var: place for place in chain for var in jaxpr.eqns[place].outvars}
     through, frontier = set(), [source]
     while frontier:
@@ -1578,7 +1575,6 @@ def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region)
         if place is not None and place not in through:
             through.add(place)
             frontier += [var for var in jaxpr.eqns[place].invars if isinstance(var, jcore.Var)]
-    formed = [place for place in chain if place not in through]
     chain = [place for place in chain if place in through]
     known = {rounding}
     for place in chain:
@@ -1588,7 +1584,6 @@ def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region)
         known.update(equation.outvars)
     if source not in known:
         return None
-    known.update(var for place in formed for var in jaxpr.eqns[place].outvars)
     tail, sides, total, summed = [at], [], None, ()
     reached = set(split.outvars)
     for place in range(at + 1, len(jaxpr.eqns)):
@@ -1612,7 +1607,7 @@ def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region)
         reached.update(equation.outvars)
     if total is None:
         return None
-    places = sorted({*region.places, *tail})
+    places = sorted({region.product, *rounds, *chain, *tail})
     covered = set(places)
 
     def read_past(var) -> bool:
@@ -1625,7 +1620,10 @@ def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region)
     if any(read_past(var) and var not in final and var not in split.outvars
            for place in tail for var in jaxpr.eqns[place].outvars):
         return None
-    kept = [var for place in (*region.places, at) for var in jaxpr.eqns[place].outvars if read_past(var)]
+    # Read past the launch only what it forms again from its rounding (an unrounded product read past it is
+    # no region's).
+    kept = [var for place in (region.product, *rounds, *chain, at) for var in jaxpr.eqns[place].outvars
+            if read_past(var)]
     if any(var not in known for var in kept) or not any(map(read_past, final)):
         return None
     outputs = (*kept, *final)
@@ -1634,8 +1632,7 @@ def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region)
     written = min([*readers, places[-1] + 1])
     if any((made_at := index.producer.get(var)) is not None and made_at >= written for var in inputs):
         return None
-    plan = _Narrowing(ways, width, rounding, tuple(chain), tuple(formed), at, tuple(tail), total,
-                      tuple(sides), plain)
+    plan = _Narrowing(ways, width, rounding, tuple(chain), at, tuple(tail), total, tuple(sides), plain)
     return Region(tuple(places), inputs, outputs, written, region.product, region.form, narrowed=plan)
 
 
@@ -1713,7 +1710,7 @@ def _narrowed_call(jaxpr: jcore.Jaxpr, region: Region) -> Callable:
     matrix's streams side by side a run at a time (`wide.interleaved`), its epilogue the read
     (`_narrowed_epilogue`), its rows flattened; the rounding it returns where the program reads it past the
     launch laid back in the matrix's own column order, and each stage to the split read past it formed again
-    from that rounding, as the program forms it (the chain's, `_Narrowing.formed`'s and the split's)."""
+    from that rounding, as the program forms it (the chain's and the split's)."""
     from dew.nn.kernels import gemm
     from dew.nn.kernels.templates.gemm import wide
 
@@ -1722,7 +1719,7 @@ def _narrowed_call(jaxpr: jcore.Jaxpr, region: Region) -> Callable:
     product = jaxpr.eqns[region.product]
     (final,) = jaxpr.eqns[plan.tail[-1]].outvars
     kept = [var for var in region.outputs if var is not final]
-    formed = [jaxpr.eqns[place] for place in sorted((*plan.chain, *plan.formed, plan.split))]
+    formed = [jaxpr.eqns[place] for place in (*plan.chain, plan.split)]
     ways, width, run = plan.ways, plan.width, wide.run_columns(plan.ways)
     rounded, out = forms.aval(plan.rounding).dtype, forms.aval(final).dtype
 
