@@ -209,6 +209,7 @@ def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smem
         else:
             assert l_acc is not None and t_acc is not None and r_acc is not None
             if b_chunk is not None:
+                assert b_acc is not None
                 # A later chunk's columns follow: it takes the first column only past the maximum so far.
                 b_acc = jnp.where(m_chunk > m_acc, b_chunk, b_acc)
             merged_m = jnp.maximum(m_acc, m_chunk)
@@ -224,8 +225,11 @@ def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smem
     # From registers, not by a staged bulk copy: a copy's alignment check (a `trap` under a branch) between
     # a persistent launch's tiles put ptxas's warpgroup arrive in a divergent path, serializing every
     # wgmma of an sm90 launch (C7520) and stepping its derivation down to a spilling mma.sync tile.
-    written = ((m_acc, out_m), (l_acc, out_l), (t_acc, out_t), (r_acc, out_r))
-    for summary, out in (*written, *(((b_acc, out_b),) if out_b is not None else ())):
+    written = [(m_acc, out_m), (l_acc, out_l), (t_acc, out_t), (r_acc, out_r)]
+    if out_b is not None:
+        assert b_acc is not None
+        written.append((b_acc, out_b))
+    for summary, out in written:
         family.vector_written(out.at[ni, row_slice], family.as_row(summary))
 
 
