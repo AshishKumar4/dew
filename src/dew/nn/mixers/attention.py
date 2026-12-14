@@ -48,7 +48,7 @@ from dew.nn.attention_terms import (
 )
 from dew.nn.blocks import normal_kernel
 from dew.nn.cross_attention import sow_context_logits, with_context_logits
-from dew.nn.dense import Dense, intercepting, observed
+from dew.nn.dense import Dense, column_product, intercepting, observed
 from dew.nn.dex import DEX_COLLECTION, DexStart, LayerDex, annealed, differential
 from dew.nn.documents import CrossDocuments
 from dew.nn.flops import attention_flops, cross_attention_flops, projection_flops
@@ -1017,13 +1017,20 @@ class CausalSelfAttention(nn.Module):
         projected_kv = None
         group = self._group()
         if group is not None and self._packed():
-            if sites is None:
-                projected, key, value = group.split(self.qkv_proj(x))
+            if not keys:
+                # The query's columns alone (`column_product`), where no keys or values are read of `x` (a
+                # reference's, `ReadsReference`, a context's query): the packed call's whole product where
+                # those are no call's.
+                query = column_product(self.qkv_proj, x, [(0, group.widths[0])])
+                projected = group.split(self.qkv_proj(x))[0] if query is None else query
             else:
-                # The query's input, then the keys' and values' sites in the group's member order.
-                projected, key, value = members_apart(self.qkv_proj, group,
-                                                      (x, *(sites[site] for site in ('k', 'v'))))
-            projected_kv = (key, value)
+                if sites is None:
+                    projected, key, value = group.split(self.qkv_proj(x))
+                else:
+                    # The query's input, then the keys' and values' sites in the group's member order.
+                    projected, key, value = members_apart(self.qkv_proj, group,
+                                                          (x, *(sites[site] for site in ('k', 'v'))))
+                projected_kv = (key, value)
         elif sites is not None:
             # The keys and values project their own sites' inputs in `_projected_kv`.
             projected = self.q_proj(x)
