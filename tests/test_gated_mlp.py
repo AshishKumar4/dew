@@ -407,8 +407,9 @@ def test_a_dense_mlps_price_walks_the_paired_launch_a_policy_keeping_its_gated_p
 
 
 def _hookless(hook) -> bool:
-    """Whether a launch's hook site holds no hook (`hooks.NO_HOOK`, or none)."""
-    return hook is None or hook.fn is None
+    """Whether a launch's hook site holds no hook: none, or `hooks.NO_HOOK` (a prepared hook,
+    `tuning.Prepared`, is one)."""
+    return hook is None or getattr(hook, "fn", True) is None
 
 
 @lowers("sm90")
