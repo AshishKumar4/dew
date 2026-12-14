@@ -358,13 +358,14 @@ def test_a_refused_gathered_tile_leaves_its_launch_a_config_it_takes(depth):
         assert offered is not None and offered not in refused and op.legal(ba, offered, target), offered
 
 
-def test_a_gathered_products_tile_is_derived_at_the_rows_it_walks():
+def test_a_gathered_products_tile_is_derived_at_the_rows_it_walks_on_no_cluster():
     """A gathered product's tile derived at the rows it walks, its table's (`walked_rows`), as the product of
-    those rows ungathered: on an H100 each group's matrix multicast to a cluster of two where its routed rows
-    hold a tile's (a top-8 routing's gate and up, derived at an eighth of their rows, took no cluster and ran
-    4.5% slower than at one)."""
+    those rows ungathered is, but on no cluster: each program reads its own rows where they lie, so a pair
+    multicasts nothing to them and steps in lockstep for nothing (an H100's routed gate and up ran 14%
+    slower at 128 x 64 on a pair, their input gradient 6-9% at 128 x 256). Routed rows averaging 1024 a
+    group of 32 tokens' each: derived at the tokens', a group held fewer rows than a consumer's."""
     bf16 = jnp.bfloat16
-    groups, routed, tokens, depth, width = 8, 8192, 512, 512, 512
+    groups, routed, tokens, depth, width = 8, 8192, 256, 512, 512
     sizes = jnp.full((groups,), routed // groups, jnp.int32)
 
     def derived(rows: int, gather):
@@ -384,8 +385,8 @@ def test_a_gathered_products_tile_is_derived_at_the_rows_it_walks():
         assert tile is not None
         return tile.block_m, tile.block_n, tile.warpgroups, tile.cluster
 
-    gathered = derived(tokens, jnp.arange(routed, dtype=jnp.int32) % tokens)
-    assert gathered == derived(routed, None) and gathered[-1] == 2, gathered
+    gathered, plain = derived(tokens, jnp.arange(routed, dtype=jnp.int32) % tokens), derived(routed, None)
+    assert gathered[:3] == plain[:3] and (gathered[3], plain[3]) == (1, 2), (gathered, plain)
 
 
 def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model():
