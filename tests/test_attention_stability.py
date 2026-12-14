@@ -32,7 +32,6 @@ from dew.nn.kernels.templates import (
 )
 from dew.nn.kernels.templates.hooks import Hook
 from dew.nn.kernels.templates.narrowing import narrowing_settled
-from dew.nn.numerics import Numerics
 
 PINS = {
     attention_triton.TritonForward: attention_triton.Tiles(32, 32, 4, 2),
@@ -933,17 +932,14 @@ def _check_mosaic_fp32_limit(*, interpreted: bool) -> None:
     seeds, family = SEEDS[name], FAMILIES[name]
     spans_key, ref_key = _structure_key(name)
 
-    # Values at fp32's largest an accurate form's promise: a fast 16-bit walk rescues none
-    # (`attention_mosaic.rescues`).
     def forward(query, key, value, extra):
         del extra
         spans = _spans_from_key(spans_key, query, key)
-        with generation.run_precision(Numerics(forms="accurate")):
-            if interpreted:
-                with generation.assumed("sm90"), jax.default_matmul_precision("default"):
-                    return attention_mosaic.forward(query, key, value, spans, None, interpret=True)
-            with generation.chosen(attention_mainloop="mosaic"), jax.default_matmul_precision("default"):
-                return attention_route.attend(query, key, value, spans, None)
+        if interpreted:
+            with generation.assumed("sm90"), jax.default_matmul_precision("default"):
+                return attention_mosaic.forward(query, key, value, spans, None, interpret=True)
+        with generation.chosen(attention_mainloop="mosaic"), jax.default_matmul_precision("default"):
+            return attention_route.attend(query, key, value, spans, None)
 
     with generation.routes() as routes:
         assert_as_exact(jax.jit(forward), _jitted_reference(*ref_key, gradients=False),

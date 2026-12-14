@@ -1490,6 +1490,8 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
     walked_initial(hooks.initial)
     fp32 = all(jnp.dtype(x.dtype) == jnp.dtype(jnp.float32) for x in (query, key, value))
     parts = product.bf16_part_count(accurate=True) if fp32 else 1
+    # Its operands' own dtype decides its rescue, an fp32 call's before its parts stack as bf16.
+    rescued = rescues(query.dtype)
     if hooks.query.fn is not None and (parts > 1 or head_width(query.shape[3]) != query.shape[3]):
         # A query prologue its consumers cannot take where they load the query: an fp32 call's query enters as
         # program before the launch takes it.
@@ -1509,7 +1511,7 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
                                          head_width(value.shape[3])),
                        score_reduces=hook_reduces(hooks), masked=masked, splits=splits,
                        subtracted=subtracted, per_span=spans.per_span, parts=parts, rounds=hooks.rounds,
-                       scaled=scaled, bounded=bounded, in_key=in_key, rescued=rescues(query.dtype),
+                       scaled=scaled, bounded=bounded, in_key=in_key, rescued=rescued,
                        query_mod=hooks.query.fn, query_kinds=query_kinds, query_dtypes=query_dtypes,
                        query_widths=query_widths, query_width=query.shape[3],
                        query_dtype=jnp.dtype(query.dtype).name)
