@@ -71,9 +71,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Free runner disk space
+      - name: Free runner disk space where it is short
         shell: bash
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+        # A runner commonly holds ample free space, and clearing its preinstalled SDKs costs one to three
+        # minutes a job: cleared only where under 40 GB is free.
+        run: |
+          [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -ge 40 ] ||
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
@@ -158,15 +163,24 @@ jobs:
           if unknown:
               raise SystemExit(f"unknown check_gates entries: {unknown}")
 
-          dedicated = {"collect-3.12", "collect-3.14", "pyright", "duplicate-structure"}
-          shards = []
+          # Each collection on its own Python and fixtures; the other slow gates grouped, so the lint's jobs stay
+          # few beside the test shards under GitHub's cap on concurrent jobs (each job pays minutes of setup
+          # before its gates): tools/ type checks in two shards, pyright with duplicate-structure, the rest fast.
+          tool_types = [gate for gate in requested if re.fullmatch(r"tool-types-[0-9]+", gate)]
+          grouped = {"collect-3.12": "collect-3.12", "collect-3.14": "collect-3.14", "pyright": "pyright",
+                     "duplicate-structure": "pyright",
+                     **{gate: f"tool-types-{'ab'[2 * index // len(tool_types)]}"
+                        for index, gate in enumerate(tool_types)}}
+          held = {}
           fast = []
           for gate in requested:
-              if gate in dedicated or re.fullmatch(r"tool-types-[0-9]+", gate):
-                  py = "3.14" if gate == "collect-3.14" else ""
-                  shards.append({"name": gate, "gates": [gate], "python": py, "fixtures": gate.startswith("collect-")})
-              else:
+              if gate not in grouped:
                   fast.append(gate)
+                  continue
+              name = grouped[gate]
+              held.setdefault(name, {"name": name, "gates": [], "python": "3.14" if name == "collect-3.14" else "",
+                                     "fixtures": name.startswith("collect-")})["gates"].append(gate)
+          shards = list(held.values())
           if fast:
               shards.insert(0, {"name": "fast", "gates": fast, "python": "", "fixtures": False})
 
@@ -186,10 +200,13 @@ jobs:
       matrix:
         shard: ${{ fromJson(needs.lint-plan.outputs.shards) }}
     steps:
-      - name: Free runner disk space
+      - name: Free runner disk space where it is short
         shell: bash
+        # A runner commonly holds ample free space, and clearing its preinstalled SDKs costs one to three
+        # minutes a job: cleared only where under 40 GB is free.
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -ge 40 ] ||
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
       - uses: actions/checkout@v4
         with:
@@ -392,10 +409,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Free runner disk space
+      - name: Free runner disk space where it is short
         shell: bash
+        # A runner commonly holds ample free space, and clearing its preinstalled SDKs costs one to three
+        # minutes a job: cleared only where under 40 GB is free.
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -ge 40 ] ||
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
       - uses: actions/checkout@v4
         with:
@@ -548,10 +568,13 @@ jobs:
       matrix:
         shard_id: ${{ fromJson(needs.shards-plan.outputs.shard_ids) }}
     steps:
-      - name: Free runner disk space
+      - name: Free runner disk space where it is short
         shell: bash
+        # A runner commonly holds ample free space, and clearing its preinstalled SDKs costs one to three
+        # minutes a job: cleared only where under 40 GB is free.
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -ge 40 ] ||
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
       - uses: actions/checkout@v4
         with:
