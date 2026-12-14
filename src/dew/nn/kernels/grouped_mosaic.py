@@ -81,6 +81,8 @@ def _counted_hook_work(hooks: Hooks, name: str, family: mosaic.Family) -> cost.W
     with programs.meshless():
         jaxpr = jax.make_jaxpr(lambda *values: hook(*values))(*operands).jaxpr
     rows, columns = operands[0].shape
+    if not rows * columns:
+        return None  # a dense hook's tile of a call of no rows (`dense_hook_shape`): no value's work
     work = emission.emitted(jaxpr, 1, None, forms=hook_forms(family)).fixed
     return cost.repeated(work, 1 / (rows * columns))
 
