@@ -583,6 +583,15 @@ class Loop:
                              f"passes no messages and takes no implicit step, cut or gathered copy, each of "
                              f"them one block's: got {sorted(name for name, on in held.items() if on)}")
 
+    def _hold_router_passes(self) -> None:
+        """Fix a plain loop's routers' rows at the count it is made at (`router_passes`), whatever count a run
+        later sets, refusing fewer than one."""
+        if self.router_deltas and not isinstance(self.rule, ResidualReads) and self.router_passes is None:
+            object.__setattr__(self, "router_passes", max(1, (self.horizon or self.steps) - 1))
+        if self.router_passes is not None and self.router_passes < 1:
+            raise ValueError("a loop's routers keep a row for at least one later pass, got "
+                             f"router_passes={self.router_passes}")
+
     def __post_init__(self):
         if self.steps < 1:
             raise ValueError(f"a loop runs its stack at least once, got steps={self.steps}")
@@ -595,12 +604,7 @@ class Loop:
             # The walk's times fixed at the count it is made at, whatever count a run later sets; a walk of
             # one evaluation spaces none, and the first count of two or more a run sets fixes them.
             object.__setattr__(self, "horizon", self.steps)
-        if self.router_deltas and not isinstance(self.rule, ResidualReads) and self.router_passes is None:
-            # Its routers' rows fixed at the count it is made at, whatever count a run later sets.
-            object.__setattr__(self, "router_passes", max(1, (self.horizon or self.steps) - 1))
-        if self.router_passes is not None and self.router_passes < 1:
-            raise ValueError("a loop's routers keep a row for at least one later pass, got "
-                             f"router_passes={self.router_passes}")
+        self._hold_router_passes()
         if isinstance(self.exits, (tuple, list)):
             self._check_exits(self.exits)
         if self.reinject and (not self.step_norm or self.exiting):
