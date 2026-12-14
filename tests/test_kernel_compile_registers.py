@@ -196,7 +196,7 @@ def test_a_judged_hooked_launchs_kernels_are_kept_for_every_process():
     from dew.nn.kernels import generation
 
     row = next(row for row in COMPILE_ROWS
-               if row.generation == "sm90" and row.label == "forward-128-SPLIT-bfloat16-band-bias")
+               if row.generation == "sm90" and row.label == "forward-128-SPLIT-bfloat16-tile-bias")
     with generation.assumed("sm90"), lowering_events() as (_, _, events):
         case, _ = row.build()
         records = kc.compile_mosaic_kernels([case], "sm90")
