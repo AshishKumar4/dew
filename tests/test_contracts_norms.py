@@ -654,12 +654,25 @@ def test_the_fused_norms_and_products_hold_every_order():
     dx, dbranch, dgate, dup = normal_draw(2663, rows, rows, rows, rows)
     (dscale,) = normal_draw(2664, (16,))
     (cotangent,) = normal_draw(2665, rows)
+    # A hyper-connection's mixing logits, four streams a token.
+    mixing, dmixing = normal_draw(2697, (2, 3, 4, 4), (2, 3, 4, 4))
+    (mixed,) = normal_draw(2698, (2, 3, 4, 4))
+    # A memory's four lanes over a token's features, its mixing matrix and rates, and the pass's total.
+    lanes, dlanes = normal_draw(2699, (4, 2, 3, 16), (4, 2, 3, 16))
+    blend, dblend = normal_draw(2700, (2, 3, 4, 4), (2, 3, 4, 4))
+    rate, drate = normal_draw(2701, (2, 3, 4), (2, 3, 4))
+    total, dtotal = normal_draw(2702, (2, 3, 16), (2, 3, 16))
+    (blended,) = normal_draw(2703, (4, 2, 3, 16))
     sites = {
         "a pre-norm seam": (joined(norms.fused_seam(1e-6, jnp.float32, offset=False, after_cast=False,
                                                     axes=RESIDUAL)),
                             joined(lambda x, branch, scale: (x + branch, plain_rms(x + branch) * scale)),
                             (x, branch, scale), (dx, dbranch, dscale),
                             jnp.concatenate([cotangent, cotangent], axis=-1)),
+        "a Sinkhorn-normalized softmax": (norms.fused_sinkhorn(axes=(*RESIDUAL[:-1], None, None)),
+                                          plain_sinkhorn, (mixing,), (dmixing,), mixed),
+        "a memory's blend": (norms.fused_blend(axes=RESIDUAL), plain_blend, (lanes, blend, rate, total),
+                             (dlanes, dblend, drate, dtotal), blended),
         "an unweighted RMS norm": (norms.fused_unweighted(1e-6, axes=RESIDUAL), plain_rms, (x,), (dx,),
                                    cotangent),
         "an RMS norm with an activation": (norms.fused_activated(1e-6, jax.nn.swish, axes=RESIDUAL),
@@ -678,6 +691,23 @@ def test_the_fused_norms_and_products_hold_every_order():
     for name, (fn, plain, primals, direction, pulled_back) in sites.items():
         assert_contract(fn, primals, direction, pulled_back, name, truth_fn=plain, plain_fn=plain)
 
+
+def plain_blend(lanes, mixing, rate, total):
+    """A memory's blend as written: each lane the matrix's mix of the lanes, toward the total at its rate."""
+    mixed = jnp.einsum('...ij,j...d->i...d', mixing, lanes)
+    beta = jnp.moveaxis(rate, -1, 0)[..., None]
+    return (1 - beta) * mixed + beta * total[None]
+
+def plain_sinkhorn(logits):
+    """A softmax normalized by Sinkhorn's alternating sums as written: each row's softmax plus the epsilon,
+    its columns then rows and columns ten times over each line's sum plus it."""
+    eps = 1e-6
+    comb = jax.nn.softmax(logits) + eps
+    comb = comb / (jnp.sum(comb, axis=-2, keepdims=True) + eps)
+    for _ in range(9):
+        comb = comb / (jnp.sum(comb, axis=-1, keepdims=True) + eps)
+        comb = comb / (jnp.sum(comb, axis=-2, keepdims=True) + eps)
+    return comb
 
 def plain_l2norm(x):
     """A unit norm as its formula reads (`precision.l2norm` before its own derivative, row 12771): the rows
