@@ -29,6 +29,17 @@ PORTED, TEMPLATE = {('fla', True)}, {('mosaic_gpu', False)}
 """A call's routes where its receipt's cell runs it on the port (measured), and where the template does."""
 
 
+def _delta_rule(product: str):
+    """The chunked delta rule's `product` over its operands (`chunk_gated_delta_rule`; `starts` its last where
+    given): its output, or a training step's gradient of its queries, keys and values."""
+    def forward(query, key, value, g, beta, *starts):
+        given = starts[0] if starts else None
+        return recurrence_chunk.chunk_gated_delta_rule(query, key, value, g, beta, starts=given)[0]
+
+    return forward if product == 'forward' else jax.grad(
+        lambda *operands: forward(*operands).astype(jnp.float32).sum(), argnums=(0, 1, 2))
+
+
 @pytest.mark.parametrize(('device', 'rows', 'tokens', 'product', 'packed', 'mesh', 'routes'), [
     ('sm100', 1, 4096, 'forward', False, None, PORTED),
     ('sm100', 1, 4096, 'training', False, None, PORTED | TEMPLATE),
@@ -57,16 +68,23 @@ def test_a_b200s_port_cell_overrides_only_the_extent_its_receipt_timed(device, r
              jax.ShapeDtypeStruct((rows, tokens, 48), jnp.bfloat16))
     shapes = [jax.ShapeDtypeStruct((rows, tokens, heads, 128), jnp.bfloat16) for heads in (16, 16, 48)]
     starts = [jax.ShapeDtypeStruct((rows, tokens), jnp.bool_)] if packed else []
-
-    def forward(query, key, value, g, beta, *starts):
-        given = starts[0] if starts else None
-        return recurrence_chunk.chunk_gated_delta_rule(query, key, value, g, beta, starts=given)[0]
-
-    run = forward if product == 'forward' else jax.grad(lambda *o: forward(*o).astype(jnp.float32).sum(),
-                                                        argnums=(0, 1, 2))
-    found = _measured_routes(recurrence_chunk.GATED_DELTA.choice, device, run, *shapes, *gates, *starts,
-                             mesh=mesh)
+    found = _measured_routes(recurrence_chunk.GATED_DELTA.choice, device, _delta_rule(product), *shapes,
+                             *gates, *starts, mesh=mesh)
     assert set(found) == routes, found
+
+
+@pytest.mark.parametrize('product', ['forward', 'training'])
+def test_kimi_delta_attention_on_a_b200_takes_the_template(product):
+    """Kimi Linear's delta attention (32 heads of 128, a decay a key dimension) at one bf16 row of 4096
+    tokens on a B200, a cell a receipt once routed to fla's port: the template, whose forward and training
+    ran there in 0.61 and 2.31 ms against the port's 1.10 and 4.84 (REC-b200-port-cells-162e05ab), no
+    declared cell overriding its kernels' order (`recurrence_chunk.PORT_CELLS`)."""
+    shapes = [jax.ShapeDtypeStruct((1, 4096, 32, 128), jnp.bfloat16) for _ in range(3)]
+    gates = (jax.ShapeDtypeStruct((1, 4096, 32, 128), jnp.float32),
+             jax.ShapeDtypeStruct((1, 4096, 32), jnp.bfloat16))
+    found = _measured_routes(recurrence_chunk.GATED_DELTA.choice, 'sm100', _delta_rule(product), *shapes,
+                             *gates)
+    assert set(found) == TEMPLATE, found
 
 
 
