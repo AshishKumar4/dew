@@ -31,17 +31,20 @@ REDUCE = "cp.reduce.async.bulk.global.shared::cta.bulk_group.add.f32 [$0], [$1],
 """A linear bulk reduce of a shared-memory buffer's floats into device memory, a bulk group's copy."""
 
 
-def quads(columns: int) -> int:
-    """A thread's quads of a `ROWS`-row WGMMA fp32 tile of `columns` columns: one a column group of 8."""
-    return columns // 8
+def quads(rows: int, columns: int) -> int:
+    """A thread's quads of a WGMMA fp32 tile of `rows` (whole `ROWS`-row blocks) and `columns` columns: one a
+    block's column group of 8."""
+    return rows // ROWS * (columns // 8)
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class FlatAdd:
-    """`flat_added`'s body (`plgpu.inline_mgpu`'s): `value`, a `[ROWS, N]` fp32 tile in the WGMMA layout,
-    stored a quad an instruction into its buffers in turn (`parts` quads each, quad-major, thread-minor),
+    """`flat_added`'s body (`plgpu.inline_mgpu`'s): `value`, a `[M ROWS, N]` fp32 tile in the WGMMA layout
+    (its registers a row block's column groups' in turn, each group's two row halves), stored a quad an
+    instruction into its buffers in turn (`parts` quads each, quad-major, thread-minor),
     committed to the async proxy under the warpgroup's barrier, then each buffer reduced into its span of the
-    block (the tile's permuted span of the device accumulator) by one thread's linear bulk reduce, a bulk
+    blocks (the tile's `M` permuted blocks of the device accumulator, contiguous) by one thread's linear
+    bulk reduce, a bulk
     group a buffer as a TMA store's is (`plgpu.wait_smem_to_gmem` counts them). Equal only to itself, as an
     inlined body's counted work is keyed by the body (`inline_work.body_work`)."""
 
@@ -53,7 +56,7 @@ class FlatAdd:
         i32 = ir.IntegerType.get_signless(32)
         f32 = ir.F32Type.get()
         word_type = ir.VectorType.get((QUAD,), f32)
-        # Registers in the layout's order: a column group's two row halves, then the next group's.
+        # Registers in the layout's order: a row block's column groups in turn, each its two row halves.
         registers = list(value.registers.flat)
         thread = arith.remui(mgpu_utils.thread_idx(), mgpu_utils.c(resources.THREADS, i32))
         first = 0
@@ -78,20 +81,22 @@ class FlatAdd:
             first += count
 
 
-def flat_added(value: jax.Array, buffers: tuple, block, *, parts: tuple[int, ...]) -> None:
-    """`value` (`[ROWS, N]` fp32 in the WGMMA layout) added into `block`, its permuted span of a device
-    accumulator, through `buffers` (fp32 shared memory at `STAGED`, `parts` quads each, every quad of the
-    tile in one of them), each buffer's earlier readers retired by the caller (`FlatAdd`)."""
-    if sum(parts) != quads(value.shape[1]):
-        raise ValueError(f"{parts} quads of buffers for a tile of {quads(value.shape[1])}")
+def flat_added(value: jax.Array, buffers: tuple, blocks, *, parts: tuple[int, ...]) -> None:
+    """`value` (`[M ROWS, N]` fp32 in the WGMMA layout) added into `blocks`, its `M` permuted blocks of a
+    device accumulator (contiguous), through `buffers` (fp32 shared memory at `STAGED`, `parts` quads each,
+    every quad of the tile in one of them), each buffer's earlier readers retired by the caller
+    (`FlatAdd`)."""
+    if value.shape[0] % ROWS or sum(parts) != quads(*value.shape):
+        raise ValueError(f"{parts} quads of buffers for a {value.shape} tile")
     staged = plgpu.RefType(swizzling.swizzle_transforms(jnp.float32, STAGED))
     arg_types = (plgpu.Layout.WGMMA, *(staged for _ in buffers), plgpu.RefType())
-    plgpu.inline_mgpu(arg_types=arg_types)(FlatAdd(parts))(value, *buffers, block)
+    plgpu.inline_mgpu(arg_types=arg_types)(FlatAdd(parts))(value, *buffers, blocks)
 
 
 def permuted_shape(queries: int, columns: int) -> tuple[int, ...]:
-    """A query head's accumulator blocks for `queries` rows of `columns` columns: a block a `ROWS`-row tile
-    (the last whole, its rows past `queries` unread), its floats as `FlatAdd` reduces them (`unpermuted`)."""
+    """A query head's accumulator blocks for `queries` rows (its steps' whole, those past its own rows
+    unread) of `columns` columns: a block a `ROWS`-row tile, its floats as `FlatAdd` reduces them
+    (`unpermuted`)."""
     return (-(-queries // ROWS), ROWS * columns)
 
 
@@ -100,7 +105,7 @@ def unpermuted(blocks: jax.Array, columns: int) -> jax.Array:
     block's float (quad k, warp w, lane `4 a + b`, row half h, column e) is row `16 w + 8 h + a` and column
     `8 k + 2 b + e` of its tile (the WGMMA layout's)."""
     *lead, tiles, _ = blocks.shape
-    split = blocks.reshape(*lead, tiles, quads(columns), 4, 8, 4, 2, 2)
+    split = blocks.reshape(*lead, tiles, quads(ROWS, columns), 4, 8, 4, 2, 2)
     n = len(lead)
     k, w, a, b, h, e = (n + 1 + i for i in range(6))
     order = (*range(n), n, w, h, a, k, b, e)

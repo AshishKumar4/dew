@@ -745,7 +745,9 @@ def fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: int
     kv_type = () if grouped else (grad_out(key), grad_out(value))
     out_type = () if in_place else kv_type
     coop = program.tiles.shared_keys
-    dq_shape = (query.shape if coop else (batch, heads, *flat_adds.permuted_shape(queries, width)) if flat
+    # A flat add's blocks every step's rows, its last tile's whole (`flat_adds.permuted_shape`).
+    stepped = -(-queries // block_q) * block_q
+    dq_shape = (query.shape if coop else (batch, heads, *flat_adds.permuted_shape(stepped, width)) if flat
                 else (*head_slice(family, batch, heads, queries, jnp.float32), width))
     tile_walk = TileWalk((queries, keys_padded), (block_q, block_k), keyed=True,
                          holders=1 if coop else consumers, sharing=consumers if coop else 1,

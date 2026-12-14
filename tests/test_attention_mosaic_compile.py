@@ -989,14 +989,18 @@ def test_an_output_hook_taking_erf_lowers(backend, target):
 
 
 @COMPILES_ON_CPU
-def test_an_h100s_fused_backward_adds_dq_a_threads_quads_at_a_time():
-    """An H100's derived fused dK/dV at d64 (bf16, B2 S8192 H8 causal training) adds each step's dQ through
-    its stage and the weights' stage dV has read (`FusedStaging.lent`) a thread's four floats an instruction
-    (`flat_adds`: 128-bit shared stores, none narrower), each buffer into the permuted accumulator by one
-    linear bulk reduce (no tensor map's), the two with no wait between them."""
+@pytest.mark.parametrize(
+    "pin", [None, attention_mosaic.BackwardTiles(128, 64, 2, 1, fused=True, family="wgmma")],
+    ids=["derived", "rows-128"])
+def test_an_h100s_fused_backward_adds_dq_a_threads_quads_at_a_time(pin):
+    """An H100's fused dK/dV at d64 (bf16, B2 S8192 H8 causal training; derived, and a consumer's 128-row
+    tile of two row blocks) adds each step's dQ through its stage and the weights' stage dV has read
+    (`FusedStaging.lent`) a thread's four floats an instruction (`flat_adds`: 128-bit shared stores, none
+    narrower), each buffer into the permuted accumulator by one linear bulk reduce (no tensor map's), the two
+    with no wait between them."""
     shape = _sd(2, 8192, 8, 64)
     step = _training_attention(template.spans(8192, 8192, 2, causal=True))
-    with generation.assumed("sm90"), report.refusals():
+    with generation.assumed("sm90"), report.refusals(), _pinned(backward=pin):
         compiled = compiling.xla_compiled(lowered_for(jax.jit(step), (shape,) * 4, "sm90"), None)
     listings = [sass.sass_listing(elf) or "" for binary, elf in
                 assembled.carried_entries(assembled.executable_thunks(compiled))

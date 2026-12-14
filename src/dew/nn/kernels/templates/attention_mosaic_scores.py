@@ -447,9 +447,10 @@ def _dq_added(walk: _Backward, dq_ref, out_smem, place: tuple, index, q_first, d
     row, head = place
     rows = dq.shape[0]
     if flat:
-        half = flat_adds.quads(dq.shape[1]) // 2
-        flat_adds.flat_added(dq, (out_smem.at[index, pl.ds(0, rows)], lent),
-                             dq_ref.at[0, row, head, lax.div(q_first, flat_adds.ROWS)], parts=(half, half))
+        # The tile's row blocks' permuted spans, contiguous, its quads half in its slot and half lent.
+        half = flat_adds.quads(*dq.shape) // 2
+        blocks = dq_ref.at[0, row, head, pl.ds(lax.div(q_first, flat_adds.ROWS), rows // flat_adds.ROWS)]
+        flat_adds.flat_added(dq, (out_smem.at[index, pl.ds(0, rows)], lent), blocks, parts=(half, half))
         return
     # Its share of the head's columns where its program's consumers share dQ (`columns`: the share and the
     # head's width).
