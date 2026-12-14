@@ -38,7 +38,7 @@ def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_rout
     """Price the actual product dtype and retained outputs. The unbiased H100 layer
     and ordinary Blackwell training fuse. Bias or an explicit separate route keeps them apart."""
     from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.nn.gated_mlp import _paired_cheaper, gated_case
+    from dew.nn.gated_mlp import _paired_price, gated_case
     from dew.nn.mlp import GatedMLP
     from dew.nn.residuals import recomputing
     from tools.timing_cases import DENSE, TOKENS
@@ -61,15 +61,15 @@ def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_rout
     hidden, depth = DENSE["qwen3.5-4b down"]
     step = GatedMLP(hidden_features=hidden, out_features=depth, dtype=jnp.bfloat16)
     rows = jax.ShapeDtypeStruct((TOKENS, depth), jnp.bfloat16)
-    _paired_cheaper.cache_clear()
+    _paired_price.cache_clear()
     with jax.default_matmul_precision("default"):
         routed = [routes_of(layer, rows, choice="gated_mlp")
                   for layer in (step, step, step.clone(use_bias=True))]
     assert routed == [[("gated_mlp", "fused")]] * 2 + [[("gated_mlp", "apart")]], routed
-    assert _paired_cheaper.cache_info().misses == 1
+    assert _paired_price.cache_info().misses == 1
     with jax.default_matmul_precision("highest"):
         routes_of(step, rows, choice="gated_mlp")
-    assert _paired_cheaper.cache_info().misses == 2
+    assert _paired_price.cache_info().misses == 2
     # A plain recompute context supplies no retained product. Training a decoder without
     # a checkpoint keeps the down projection's input, so its producer can write it.
     with jax.default_matmul_precision("default"), recomputing(()):
@@ -366,6 +366,96 @@ def test_keeps_tile_counts_grouped_waves_and_honors_legal_pins():
         with tuning.pinned({grouped_matmul.MosaicGmm: shared_tile}):
             assert gemm_route._keeps_launch(
                 lhs_d, rhs_d, sizes_d, pulled, (gate_d, up_d), (bf16, bf16), (), dense_opts)
+
+
+def _paired_launches(seen, target) -> set:
+    """The derived seconds (`derived_seconds`) of each paired Mosaic GEMM launch `seen` holds, on `target`."""
+    from dew.nn.kernels import grouped_matmul
+
+    launched = set()
+    for each in seen:
+        op = each.op
+        if isinstance(op, grouped_matmul.MosaicGmm) and each.arguments.arguments.get("paired") is not None:
+            launched.add(op.derived_seconds(each.arguments, target))
+    return launched
+
+
+@lowers("sm90")
+def test_a_dense_mlps_price_walks_the_paired_launch_a_policy_keeping_its_gated_product_runs():
+    """A dense bf16 SwiGLU MLP on an H100 under a remat policy that keeps its gated product (its pair's
+    roundings kept as residuals, `_RetainedPair`): the fused arm its price weighs (`paired_walks`) is a paired
+    launch the fused MLP's training step runs there, at that launch's derived seconds, where the price walked
+    the bare rounded epilogue, a launch the step never runs (row 16772)."""
+    from flax import linen as nn
+
+    from dew.nn import gated_mlp
+    from dew.nn.kernels import tuning
+    from dew.nn.mlp import GatedMLP
+    from dew.nn.residuals import Residual, recomputing
+
+    layer = GatedMLP(hidden_features=512, out_features=2048, activation="swiglu", dtype=jnp.bfloat16)
+    x = jax.ShapeDtypeStruct((4096, 2048), jnp.bfloat16)
+    params = jax.eval_shape(layer.init, jax.random.key(0), x)
+
+    def walks(module, x):
+        return gated_mlp.paired_walks(gated_mlp.gated_case(
+            x, (module.gate_proj, module.up_proj, module.down_proj), "swiglu"))
+
+    def step(params, x):
+        return jax.grad(lambda params: jnp.sum(jnp.asarray(layer.apply(params, x), jnp.float32)))(params)
+
+    with generation.assumed("sm90"), recomputing((), retained=(Residual.GATED_PRODUCT,)):
+        priced = nn.apply(walks, layer)(params, x)
+        with generation.chosen(gated_mlp="fused", grouped_matmul="mosaic"), tuning.seen() as seen:
+            jax.eval_shape(step, params, x)
+        launched = _paired_launches(seen, generation.gpu_target())
+    assert priced is not None and priced[0] in launched, (priced, launched)
+
+
+def _hookless(hook) -> bool:
+    """Whether a launch's hook site holds no hook: none, or `hooks.NO_HOOK` (a prepared hook,
+    `tuning.Prepared`, is one)."""
+    return hook is None or getattr(hook, "fn", True) is None
+
+
+@lowers("sm90")
+@pytest.mark.parametrize("tokens_dtype", [jnp.bfloat16, jnp.float32])
+def test_a_scaled_mixtures_price_walks_the_paired_launch_its_rows_run(tokens_dtype):
+    """A mixture scaling its rows by their routes' weights (`moe.ExpertMLP(scale_inputs=True)`) on an H100:
+    its selector prices the pair by the walks of the operands its paired launch reads (`moe._streamed`),
+    bf16 tokens through the gather table and the prologue scaling the rows it gathers, f32 ones gathered and
+    scaled ahead and read whole: the walks those operands price (`paired_walks`) are the ones its trace held,
+    where it walked the layer's tokens with their gather and no prologue either way (row 16773)."""
+    from dew.nn import gated_mlp, moe
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    tokens, hidden, experts, expert, top, bf16 = 4096, 1024, 64, 256, 4, jnp.dtype(jnp.bfloat16)
+    x = jax.ShapeDtypeStruct((tokens, hidden), tokens_dtype)
+    weights = jax.ShapeDtypeStruct((tokens, top), jnp.float32)
+    indices = jax.ShapeDtypeStruct((tokens, top), jnp.int32)
+    module = moe.ExpertMLP(num_experts=experts, hidden_features=expert, out_features=hidden, dtype=bf16,
+                           scale_inputs=True)
+    params = jax.eval_shape(module.init, jax.random.key(0), x, weights, indices)
+    streamed = jnp.dtype(tokens_dtype) == bf16
+    rows = jax.ShapeDtypeStruct((tokens if streamed else tokens * top, hidden), bf16)
+    gather = jax.ShapeDtypeStruct((tokens * top,), jnp.int32) if streamed else None
+    prologue = (Hook(moe._scaled, (Side(jax.ShapeDtypeStruct((tokens * top,), bf16), ("rows",)),))
+                if streamed else None)
+    kernels = (jax.ShapeDtypeStruct((experts, hidden, expert), bf16),
+               jax.ShapeDtypeStruct((experts, expert, hidden), bf16))
+    gated_mlp._paired_price.cache_clear()
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
+        jax.eval_shape(lambda params, *operands: module.apply(params, *operands), params, x, weights, indices)
+        held = gated_mlp._paired_price.cache_info().currsize
+        gated_mlp.paired_walks(gated_mlp.grouped_case(rows, kernels, None, ("swiglu", None), gather=gather,
+                                                      prologue=prologue))
+    walks = gated_mlp._paired_price.cache_info()
+    pairs = [each.arguments.arguments for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)
+             and each.arguments.arguments.get("paired") is not None]
+    assert pairs and {(read.get("gather") is None, _hookless(read["hooks"].prologue)) for read in pairs} == {
+        (gather is None, prologue is None)}, pairs
+    assert held and walks.hits == 1 and walks.currsize == held, (held, walks)
 
 
 @lowers("sm90")

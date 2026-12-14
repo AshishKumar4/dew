@@ -1216,7 +1216,11 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
         # down projection's scatter and the layer of a stack of layers (`_paired_call`'s); whole where those
         # launches read every operand whole as placed (`launched_whole`), which their shapes cannot say: the
         # pair's streamed rows, scales and stacks (`_paired`), the down stack, the sizes and the scatter.
-        tokens = x.tokens if isinstance(x, Gathered) else x
+        # The pair's own operands where it pairs (`_streamed`'s: rows gathered and scaled ahead of it read
+        # whole, else its tokens, the rows it gathers and the prologue scaling them), as its launch reads
+        # them.
+        tokens, rows, prologue = (paired[:3] if paired is not None else
+                                  (x.tokens, x.rows, {}) if isinstance(x, Gathered) else (x, None, {}))
         fused = fuses_grouped(
             jax.ShapeDtypeStruct(tokens.shape, compute),
             None if packed else (jax.ShapeDtypeStruct(gate_stack.shape, compute),
@@ -1225,7 +1229,7 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
             paired=paired is not None and down_layer is paired[-1],
             down_prologue=not isinstance(down_stack, formats.NvFp4) and not _recipe_takes_experts(down_stack),
             whole=launched_whole(paired, down_stack, group_sizes, scatter), group_sizes=group_sizes,
-            gather=x.rows if isinstance(x, Gathered) else None, scatter=scatter, layer=down_layer)
+            gather=rows, scatter=scatter, layer=down_layer, prologue=prologue.get('prologue'))
     # The selector fuses a pair alone, of a gated product with a hook (its `paired` and `hook` requirements).
     if paired is None or hook is None or not fused:
         gate_scale, up_scale, down_scale = scales or (None, None, None)
