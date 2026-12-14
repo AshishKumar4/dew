@@ -609,18 +609,22 @@ def test_a_grouped_gated_expert_mlp_is_priced_fused_and_honors_named_and_handoff
             assert gated_mlp.fuses_grouped(tokens, experts, None, swiglu, group_sizes=counts, gather=routed)
         assert [(route.kernel, route.preferred) for route in default_routes
                 if route.choice == "gated_mlp"] == [("fused", "fused")]
-        # Its paired launch reads its three outputs out a chunk of columns at a time, so it takes the
-        # 128-column tile the pair apart takes (read out whole, an H100 consumer's registers held 64 columns
-        # alone, which gathered the rows twice as often).
+        # Its paired launch reads its three outputs out a chunk of columns at a time, so it takes the tile
+        # the pair apart takes (read out whole, an H100 consumer's registers held 64 of apart's 128 columns,
+        # which gathered the rows twice as often).
         module = moe.ExpertMLP(num_experts=256, hidden_features=512, out_features=2048, dtype=jnp.bfloat16)
         shapes = (tokens, jax.ShapeDtypeStruct((24576, 8), jnp.float32),
                   jax.ShapeDtypeStruct((24576, 8), jnp.int32))
         params = jax.eval_shape(module.init, jax.random.key(0), *shapes)
-        with generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
-            jax.eval_shape(module.apply, params, *shapes)
-        paired = [each.config for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)
-                  and each.arguments.arguments.get("paired") is not None]
-        assert [tile.block_n for tile in paired if isinstance(tile, tiling.Tiles)] == [128], paired
+
+        def paired_columns(named: str) -> list[int]:
+            with generation.chosen(grouped_matmul="mosaic", gated_mlp=named), tuning.seen() as seen:
+                jax.eval_shape(module.apply, params, *shapes)
+            tiles = [each.config for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)
+                     and each.arguments.arguments.get("paired") is not None]
+            return [tile.block_n for tile in tiles if isinstance(tile, tiling.Tiles)]
+
+        assert paired_columns("fused") == paired_columns("apart") != []
         with generation.chosen(gated_mlp="apart"):
             assert not gated_mlp.fuses_grouped(tokens, experts, None, swiglu, group_sizes=counts,
                                                gather=routed)
