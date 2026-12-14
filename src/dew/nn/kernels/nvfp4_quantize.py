@@ -70,9 +70,10 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool,
         across, along = values.shape
         blocks = values.reshape(across, along // NVFP4.depth, NVFP4.depth)
         if fast:
-            # The encode scale divided out once a program, in its program: XLA's scalar division took four
-            # launches of its own beside it on a B200.
-            encode = bits.nvfp4_encode_scale(scale)
+            # The encode scale divided out once a program, in its program (XLA's scalar division took four
+            # launches of its own beside it on a B200), on a one-entry tensor: Triton's inline PTX takes no
+            # scalar operand.
+            encode = jnp.max(bits.nvfp4_encode_scale(jnp.full((1,), scale, jnp.float32)))
             scaled, scales = bits.nvfp4_fast_scaled(blocks, 2, encode, candidate=_e4m3)
             pairs = _paired(scaled.reshape(across, along), converts)
         else:
