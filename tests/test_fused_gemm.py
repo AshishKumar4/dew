@@ -562,8 +562,9 @@ def test_a_captured_scalars_effect_runs_once_where_its_region_runs_apart():
     seen = []
 
     def region(x, w, scale):
+        out = fused_gemm.product(x, w, out_dtype=jnp.float32) * scale
         io_callback(lambda value: seen.append(float(value)), None, scale, ordered=True)
-        return fused_gemm.product(x, w, out_dtype=jnp.float32) * scale
+        return out
 
     x, w = jnp.ones((128, 128), jnp.bfloat16), jnp.ones((128, 256), jnp.bfloat16)
     with generation.assumed("sm90"), generation.chosen(gemm_epilogue="xla", grouped_matmul="xla"):
