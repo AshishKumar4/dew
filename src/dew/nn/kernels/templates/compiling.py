@@ -25,7 +25,7 @@ from jax._src import util as jax_util
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
-from dew import _records, communicators
+from dew import _cache, _records, communicators
 from dew._devices import deviceless, xla_flag
 from dew.nn.kernels import generation, targets
 from dew.telemetry import hlo
@@ -482,7 +482,9 @@ AUTOTUNE_CACHE_READ = 2
 autotune cache beside the persistent cache (`--xla_gpu_per_fusion_autotune_cache_dir`), which device compiles
 write (the mode's default, UPDATE)."""
 
-_FOR_DEVICES: contextvars.ContextVar[bool] = contextvars.ContextVar("dew_for_devices", default=False)
+# Read only as `get()`: unset and set to False (`read_offline`) are one state, keyed alike.
+_FOR_DEVICES: contextvars.ContextVar[bool] = _cache.elided_at_default(
+    contextvars.ContextVar("dew_for_devices", default=False))
 
 
 @contextlib.contextmanager

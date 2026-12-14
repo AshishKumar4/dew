@@ -1732,16 +1732,18 @@ def choice_context(base: tuple[Hashable, Hashable] | None = None) -> tuple[Hasha
     """The context a kernel of Dew's is chosen in, which every held kernel decision of the algebra's keys
     (`_cache.holding`: a region's fusion, its written program, a recognition, an attention call's kernel):
     the derivation's (`setting.context`: the mesh, the target priced for, the numerics and precision) beside
-    the thread's trace context (`options.trace_context`), reusing a precomputed `base` where given. Individual
-    launch refusals are recorded and validated per entry by `_cache.holding` through `report.refusals_of`
-    (`_facts.traced_fact`), so a refusal on one launch invalidates only entries that read that launch's
-    refusals."""
+    the thread's trace context less the contexts a trace reads only as facts (`options.trace_context`'s
+    `facts_apart`: the device a launch is certified on), reusing a precomputed `base` where given. Those facts
+    and the individual launch refusals are recorded and validated per entry by `_cache.holding`
+    (`_facts.traced_fact`, `report.refusals_of`), so a refusal on one launch invalidates only entries that
+    read that launch's refusals, and a region traced inside a certifying block is the one traced outside it
+    where its facts answer alike (keyed on the device, a step's 41 written regions traced 119 times)."""
     if base is not None:
         return base
     from dew.algebra import setting
     from dew.nn.kernels.options import trace_context
 
-    return setting.context(), trace_context()
+    return setting.context(), trace_context(facts_apart=True)
 
 
 def _takes(index: Index, region: Region) -> RegionDecision:

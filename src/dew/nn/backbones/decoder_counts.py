@@ -56,11 +56,37 @@ def read_flops(model, lengths, evaluations: int, features: int | None = None, *,
     site = DepthAttention(width, rows=reads.read_at.rows, adapter_rank=reads.adapter_rank, parent=None)
     columns = sum(site.read_columns(reads.sources(span, layer)) for layer in range(*span))
     lanes = reads.memory_lanes
+    mixed = lanes > 1  # one lane is read whole and mixes with no other: its write rate alone
     # The loop's own, once a pass: input and update gate, then lane readout, write rates and mixing logits.
-    columns += 2 * reads.step_gate + lanes * (2 + lanes)
-    if not trained:
+    columns += 2 * reads.step_gate + lanes * (1 + mixed * (1 + lanes))
+    if not trained and mixed:
         columns += lanes * (1 + lanes)  # read and mix values using the computed weights
-    return evaluations * streams * projection_flops(lengths, width, columns)
+    flops = projection_flops(lengths, width, columns) + core_flops(reads, span, lengths, width)
+    if reads.identity_keys:
+        # Each read's identity scores: its token's rows weighing each row's scores of its sources' keys.
+        flops += projection_flops(lengths, reads.read_at.rows,
+                                  sum(reads.sources(span, layer) for layer in range(*span)))
+    return evaluations * streams * flops
+
+
+def first_read_flops(model, lengths, features: int | None = None, *, streams: int = 1) -> float:
+    """A looped `model`'s first pass's reads (`read_flops`' arguments): its core read where its residual
+    reads hold one (`core_flops`), the first pass reading nothing else."""
+    loop = model.loop
+    if loop is None or not isinstance(loop.rule, ResidualReads):
+        return 0.0
+    width = model.emb_features if features is None else features
+    return streams * core_flops(loop.rule, loop.span(model.num_layers), lengths, width)
+
+
+def core_flops(reads: ResidualReads, span: tuple[int, int], lengths, width: int) -> float:
+    """A pass's core read's work (`ResidualReads.core_read`, none without it): its scores of its sources, and
+    of their keys where its reads hold keys; its weighted sum is elementwise."""
+    if not reads.core_read:
+        return 0.0
+    sources = len(reads.core_starts(span))
+    keyed = projection_flops(lengths, reads.read_at.rows, sources) if reads.identity_keys else 0.0
+    return projection_flops(lengths, width, sources) + keyed
 
 
 def block_streams(decoder: CausalTransformer) -> int:
@@ -94,9 +120,13 @@ def refined_flops(decoder: CausalTransformer, lengths) -> float:
 
 
 def _walked_reads(decoder: CausalTransformer, lengths, *, trained=False) -> float:
-    """A residual-read loop's later evaluations' reads in its walk, every evaluation past the first pass."""
-    return (0.0 if decoder.loop is None else read_flops(
-        decoder, lengths, decoder.loop.steps - 1, trained=trained, streams=block_streams(decoder)))
+    """A residual-read loop's later evaluations' reads in its walk, every evaluation past the first pass, and
+    the first pass's core read where it holds one (`core_flops`)."""
+    if decoder.loop is None:
+        return 0.0
+    streams = block_streams(decoder)
+    return first_read_flops(decoder, lengths, streams=streams) + read_flops(
+        decoder, lengths, decoder.loop.steps - 1, trained=trained, streams=streams)
 
 
 def _message_flops(decoder: CausalTransformer, lengths, *, trained: bool) -> float:
