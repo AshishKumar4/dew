@@ -36,9 +36,11 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     _solves_apart,
     _weighted,
     family_of,
+    issuing,
     multiplies,
     padded_widths,
     per_key_refusal,
+    weighted_kernel,
 )
 from dew.nn.kernels.templates.recurrence.output import Normed, output_launch
 from dew.nn.kernels.templates.recurrence.states import _states
@@ -588,11 +590,14 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
     if delta and kept is None and w is None:
         # The system erases along the reads. The memory always writes along the keys.
         rows_of = k if reads is None else reads
-        w, u, *gated = _weighted(rows_of, v, a, prefix, beta, taken, call)
+        w, u, *gated = _weighted(rows_of, v, a, prefix, beta, taken,
+                                 issuing(call, _weighted, name=weighted_kernel(call)))
         if gated and reads is None:
             keys, = gated
     if per_key and (not delta or kept is not None or reads is not None):
-        keys, = _weighted(k, v, None, prefix, beta, taken, dataclasses.replace(call, delta=False))
+        decaying = dataclasses.replace(call, delta=False)
+        keys, = _weighted(k, v, None, prefix, beta, taken,
+                          issuing(decaying, _weighted, name=weighted_kernel(decaying)))
     h0 = h0.reshape(-1, columns)
     run = _Run(call, tiles, dtype, scale, key_width, value_width, batch, q, k, v, prefix, beta, a,
                w, keys, scores, None, None, None, taken, sequences, laid, unlaid, u=u, h0=h0,

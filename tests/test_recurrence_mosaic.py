@@ -68,7 +68,7 @@ from dew.nn.kda import KimiDeltaAttention
 from dew.nn.kernels import generation, recurrence, recurrence_chunk, targets
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk, chunk_rounding, fast_rounding, simple_gla
 from dew.nn.kernels.selection import KernelRefused
-from dew.nn.kernels.templates import mosaic, product, report, resources
+from dew.nn.kernels.templates import bundles, mosaic, product, report, resources
 from dew.nn.kernels.templates.base import Unfitted
 from dew.nn.kernels.templates.recurrence import chunk_forward, intra, mainloop, mainloop_backward, template
 from dew.nn.kernels.templates.recurrence.template import mosaic_rule
@@ -2444,3 +2444,24 @@ def test_a_forward_alones_issuers_are_held_to_its_own_tiles():
         assert not template.MOSAIC._product_holds(bound, alone, target, training=False)
         issued = _Halved()._issued(bound, dataclasses.replace(tiles, forward=alone), target)
     assert issued.forward == alone
+
+
+def test_a_decayed_keys_launch_takes_the_issuer_chosen_for_its_own_kernel():
+    """Kimi delta attention's training on an H100: its backward rebuilds its decayed keys by the weighted
+    launch without the delta rule, a kernel of its own (`recurrence_decayed_keys`, `weighted_kernel`), which
+    issues by the bundle its tiles chose for that kernel (`mainloop.issuing`'s `name`), not the delta rule's
+    weighted launch's: by its function's name it read the other kernel's choice."""
+    name, dtype = 'kimi-linear-kda', jnp.bfloat16
+    bound = template.MOSAIC.bind(*resource_operands(name, dtype, 1, 256), None, max_segments=None, bound=1.0,
+                                 **_form(name, dtype))
+    synchronous = bundles.groups('sm90', dtype, scoped=True)[1][0].name
+    with generation.assumed('sm90'):
+        target = generation.gpu_target()
+        tiles = template.MOSAIC.derived(bound, target)
+        assert tiles is not None
+        chosen = dataclasses.replace(tiles, forward=None, issuers=mainloop.Issuers(
+            (('recurrence_decayed_keys', synchronous),)))
+        launches = template.MOSAIC.launches(bound, chosen, target, backward=True)
+    families = {launch.name: launch.family.name for launch in launches if launch.family is not None}
+    assert families.get('recurrence_decayed_keys') == synchronous, families
+    assert families.get('recurrence_weighted') != synchronous, families

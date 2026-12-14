@@ -188,9 +188,8 @@ class Keys(resources.ByLaunch):
 
 @dataclasses.dataclass(frozen=True)
 class Issuers:
-    """The bundle each of a config's launches issues by (`bundles.named`), by launch (a kernel's name),
-    where its derivation priced another issuer's bundle below its own (`template.Mosaic._issued`); every
-    other launch on its own rule's (`issuing`), or on `every` where given (a derivation's trial of one)."""
+    """The bundle each of a config's launches issues by (`bundles.named`), by kernel, where its derivation
+    priced another issuer's below its own (`template.Mosaic._issued`); else its own rule's, or `every`'s."""
 
     chosen: tuple[tuple[str, str], ...] = ()
     every: str | None = None
@@ -199,8 +198,7 @@ class Issuers:
         return dict(self.chosen).get(launch, self.every)
 
     def only(self, launches: Collection[str]) -> "Issuers":
-        return Issuers(tuple((launch, issuer) for launch, issuer in self.chosen if launch in launches),
-                       self.every)
+        return Issuers(tuple(pair for pair in self.chosen if pair[0] in launches), self.every)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1712,10 +1710,10 @@ def widest_layout(call: Call) -> mosaic.Family:
     return max((call.family, *layouts), key=lambda layout: layout.programs(1))
 
 
-def issuing(call: Call, launching: Callable, default: mosaic.Family | None = None) -> Call:
-    """`call` on the bundle its tiles took for the launch `launching` makes (`Tiles.issuers`, by its kernel's
-    name as `launch_kernel` names it), else on `default` (its own rule's: the solve's `widest_layout`)."""
-    chosen = call.issuers.of(named(f"recurrence{launching.__name__}", call))
+def issuing(call: Call, launching: Callable, default: mosaic.Family | None = None, *, name: str = '') -> Call:
+    """`call` on the bundle its tiles took for the kernel `launching` emits (`Tiles.issuers`; its launch's
+    `name` where it names one, `weighted_kernel`), else on `default` (the solve's `widest_layout`)."""
+    chosen = call.issuers.of(named(name or f"recurrence{launching.__name__}", call))
     family = default if chosen is None else bundles.named(chosen, bundle_dtype(call.given.dtype), call.target)
     return call if family is None or family == call.family else dataclasses.replace(call, family=family)
 
@@ -2119,6 +2117,12 @@ def _weighted_held(call: Call, block: int) -> Held:
            if call.delta else []),))
 
 
+def weighted_kernel(call: Call) -> str:
+    """`_weighted`'s kernel: without the delta rule the decayed keys alone, a kernel apart from the delta
+    rule's in a training call forming both, so the gate reads each module and its spill apart."""
+    return "recurrence_weighted" if call.delta else "recurrence_decayed_keys"
+
+
 @building(lambda launch: ("recurrence_weighted", "recurrence_decayed_keys"))
 def _weighted(k, v, a, prefix: tuple, beta, taken, call: Call):
     """`(w [R, HV * Dk], u [R, HV * Dv])` as `call.held` (`algebra.weighted`): the inverse against the decayed
@@ -2233,10 +2237,7 @@ def _weighted(k, v, a, prefix: tuple, beta, taken, call: Call):
                          stages=(1, 2) if call.per_key else 1, live=chunk_liveness(len(inputs) - 1),
                          steps=steps, model=model, held=_weighted_held(call, keyed),
                          staging=staging, landing=landing,
-                         # The decayed keys alone a kernel of their own, apart from the delta rule's in a
-                         # training call that forms both: under one name the gate reads two modules as one
-                         # and misses the one that spills.
-                         name=None if call.delta else "recurrence_decayed_keys",
+                         name=weighted_kernel(call),
                          # A key block's walk a program a tile: persistent, it overstates its model's FLOPs.
                          persistent=not call.per_key,
                          swizzles=_weighted_swizzles(call, keyed))(*inputs)

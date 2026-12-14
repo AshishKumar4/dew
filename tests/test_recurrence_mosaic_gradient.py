@@ -238,29 +238,29 @@ def test_a_query_key_walk_over_its_value_heads_splits_trains_as_whole_rows_do_in
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=4)
-def test_a_solve_and_query_key_issued_by_mma_sync_train_as_on_wgmma_throughout_interpreted():
-    """The gated delta rule's forward and fast backward on an H100's bundle (wgmma), its solve and its query
-    and key gradients issuing by mma.sync's (`Tiles.issuers`, `mainloop.issuing`) beside launches on
-    warpgroup MMA, interpreted: on par from float64 with every launch on warpgroup MMA (check 1, the truth
-    the recurrence a token at a time in float64). The launches pass their operands in the forms the call's
-    bundle laid, whichever issuer reads them."""
+def test_each_launch_issued_by_mma_sync_trains_as_on_wgmma_throughout_interpreted():
+    """The gated delta rule's forward and fast backward on an H100's bundle (wgmma), every launch taking its
+    bundle from its tiles (`Tiles.issuers`, `mainloop.issuing`: the solve, the weighted keys and values, the
+    query, key, system, score and local gradients) issuing by mma.sync's beside the walks on warpgroup MMA,
+    interpreted: on par from float64 with every launch on warpgroup MMA (check 1, the truth the recurrence a
+    token at a time in float64). The launches pass their operands in the forms the call's bundle laid,
+    whichever issuer reads them."""
     case = 'one sequence'
     hooks, dtype = case_hooks(case), jnp.bfloat16
     (sample, _) = drawn(dtype, 0, **geometry(case))
     tiles = template.MOSAIC.derived(template_call(sample, hooks), generation.gpu_target('sm90'))
     assert tiles is not None
+    own = dataclasses.replace(tiles, forward=None, issuers=mainloop.Issuers())
     synchronous = bundles.groups('sm90', dtype, scoped=True)[1][0].name
-    issued = dataclasses.replace(tiles, forward=None, issuers=mainloop.Issuers(
-        (('recurrence_query_key', synchronous), ('recurrence_solved', synchronous))))
+    issued = dataclasses.replace(own, issuers=mainloop.Issuers(every=synchronous))
 
     def on(at):
         common = {'tiles': at, 'family': bundles.of('sm90', dtype), 'interpret': True, 'delta': hooks.delta,
                   'rounded': True}
         return _training_launches(common, 'sm90')
 
-    assert_as_exact(on(issued), on(dataclasses.replace(tiles, forward=None)),
-                    functools.partial(drawn, dtype, **geometry(case)),
-                    f'a solve and query/key gradients on mma.sync, {case}', seeds=8,
+    assert_as_exact(on(issued), on(own), functools.partial(drawn, dtype, **geometry(case)),
+                    f'each launch on mma.sync, {case}', seeds=8,
                     truth_fn=jax.jit(with_gradients(functools.partial(token_by_token, hooks))))
 
 

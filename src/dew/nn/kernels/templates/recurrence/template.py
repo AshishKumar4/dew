@@ -911,8 +911,10 @@ class Mosaic(base.Template[mainloop.Tiles]):
 
     def _issued(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget
                 ) -> mainloop.Tiles:
-        """`tiles` with each launch taking its bundle from its tiles (`mainloop.issuing`: the solve's, the
-        query and key gradients') on the device's other issuers' first bundle (`bundles.groups`) where its
+        """`tiles` with each launch taking its bundle from its tiles (`mainloop.issuing`: the solve, the
+        weighted keys and values, the query, key, system, score and local gradients, every launch but the
+        walks, whose rings and roles the call's bundle derives) on the device's other issuers' first bundle
+        (`bundles.groups`) where its
         launch prices less there (`launch_prices`), each product's at its own tiles (`Tiles.product`): where
         the operands' parts are the same on both (an fp32 call's TF32 on mma.sync one part, two or three on
         a warpgroup MMA), the product holds the call's resources at its own tiles and at the trial (a training
