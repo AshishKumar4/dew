@@ -668,6 +668,36 @@ def test_a_refined_evaluations_count_holds_its_routers_changes_by_pass():
     assert three > 0 and 3 * five == 5 * three, (three, five)
 
 
+def test_a_refined_query_reads_its_routers_changes_by_pass_as_its_walks_pass_did():
+    """A looped MoE decoder whose routers change by pass (`Loop.router_deltas`), its changes moved off zero:
+    its refined query from the walk's first estimate at its later pass's time is that pass's estimate, its
+    routers reading the rows the pass read, and one at each row's own time (`[B]`, weights `[B, 1, rows]`)
+    reads them over each row's tokens (row 16812)."""
+    from flax.traverse_util import flatten_dict, unflatten_dict
+
+    from dew.nn.backbones.decoder_block import Mixture
+
+    loop = Loop(2, step_norm=False, router_deltas=True, rule=ResidualReads(1, TimeReads(3)))
+    looped = CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False, "loop": loop,
+                                  "mixture": Mixture(experts=4, top_k=2)})
+    tokens = ids()
+    variables = nn.unbox(looped.init(jax.random.key(0), tokens))
+    flat = flatten_dict(variables["params"])
+    deltas = [path for path in flat if path[-1] == "pass_delta"]
+    assert deltas, sorted(flat)
+    key = jax.random.key(16812)
+    moved = {path: jax.random.normal(jax.random.fold_in(key, index), flat[path].shape)
+             for index, path in enumerate(deltas)}
+    variables = {**variables, "params": unflatten_dict({**flat, **moved})}
+    _, state = looped.apply(variables, tokens, mutable=[REFINEMENT])
+    anchor, first, last = (jnp.asarray(state[REFINEMENT][name][0]) for name in ("anchor", "first", "last"))
+    queried = looped.apply(variables, anchor, first, 0.0, tokens, method="refined")
+    np.testing.assert_array_equal(queried, last)
+    # A row's own time, its rows of change read over each of its tokens (`moe.Router.logits`).
+    by_row = looped.apply(variables, anchor, first, jnp.zeros(tokens.shape[0]), tokens, method="refined")
+    assert by_row.shape == last.shape and np.isfinite(np.asarray(by_row)).all()
+
+
 def _unet(loop: Loop | None) -> UNet2DCondition:
     return UNet2DCondition(stages=(UNetStage(32, 2, depth=2, loop=loop),), blocks_per_level=1, norm_groups=8)
 

@@ -970,13 +970,16 @@ class CausalTransformer(LinearProducts):
         gated_mlp, routed, parallel = factories
         ple = self.per_layer_input_dim
         spec = specs[index]
+        # A routed layer's router, hash-routed or not, keeps its rows of change (`Loop.router_deltas`).
+        passed = {"pass_rows": spec.pass_rows} if spec.pass_rows else {}
         return DecoderBlock(
             mixer=(spec.kind.mixer or mixer_spec).build(self.mixer_context(
                 spec.kind, spec.layer_type, spec.kv_shared, spec.dex, self._dex_start(index), spec.routed)),
             feedforward=(
-                functools.partial(routed, expert_bias=False, media_bias=False, hash_vocab=self.vocab_size)
+                functools.partial(routed, expert_bias=False, media_bias=False, hash_vocab=self.vocab_size,
+                                  **passed)
                 if spec.hash_routed and routed is not None else
-                (functools.partial(routed, pass_rows=spec.pass_rows) if spec.pass_rows else routed)
+                functools.partial(routed, **passed)
                 if spec.routed and routed is not None else
                 None
                 if spec.width == 0 else
