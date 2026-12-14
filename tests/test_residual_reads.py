@@ -336,7 +336,7 @@ def test_a_streamed_memory_loops_fused_sinkhorns_and_blend_are_as_exact_as_xlas(
 def test_a_one_lane_memory_is_a_gated_running_mean():
     """A loop memory of one lane (`ResidualReads.memory_lanes`, `pass_rules.CrossPassMemory`) reads its lane
     whole and moves it toward a pass's total at its learned rate, with no other lane to mix: a lane already at
-    the total stays there to float32's rounding, where a Sinkhorn of its one-entry mixing, each of its 21
+    the total stays there, where a Sinkhorn of its one-entry mixing, each of its 21
     divisions carrying its `eps`, shrank the lane's kept share by about 2e-5 a pass. It holds its rate's
     parameters alone."""
     from dew.nn.pass_rules import CrossPassMemory
@@ -348,8 +348,9 @@ def test_a_one_lane_memory_is_a_gated_running_mean():
     assert set(variables["params"]) == {"q_beta_0", "beta_bias_0"}
     read = memory.apply(variables, lanes, weights, method=CrossPassMemory.read)
     np.testing.assert_array_equal(read, lanes[0])
+    # Its rate at its drawn parameters is a half, so a lane at the total keeps every bit.
     written = memory.apply(variables, lanes, lanes[0], weights, method=CrossPassMemory.update)
-    np.testing.assert_allclose(written, lanes, rtol=1e-6)
+    np.testing.assert_array_equal(written, lanes)
 
 
 WALK_SEEDS = 8
