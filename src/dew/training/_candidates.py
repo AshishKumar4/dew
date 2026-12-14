@@ -47,7 +47,7 @@ from dew.nn.programs import calls_the_host
 from dew.nn.protocols import GATHERED_COPY
 from dew.nn.residuals import keeping_gathered
 from dew.nn.sharding import Link, Schedule, splits_beside, spread_axes, spread_over, stacked_axes, stored_at
-from dew.objectives.drawn import owning
+from dew.objectives.drawn import owner_kept, owning
 from dew.objectives.lm.chunked import head_products
 from dew.state import TrainState, apart, taken, together
 from dew.telemetry.instrumentation import Origins, entry_weights
@@ -517,14 +517,14 @@ def forget_unplanned(lowerings: Sequence[jax.stages.Lowered],
     their executables while they live. Each one's trace is kept to lower it again (`_LOWERABLE`): a later fit
     in the process that asks for it, a refit or a resume after a refused plan, traces none of them again. The
     plan's own step (`planned`) whose trace keeps a device buffer (`_bufferless`) stays whole, which a trainer
-    built anew would trace again; never one under a key holding an object strongly (`owning`), which it would
-    keep alive past its trainer (row 16003)."""
+    built anew would trace again; never one under a key holding a transformation given built (`owner_kept`),
+    which it would keep alive past its trainer, no new one reaching its identity (row 16003)."""
     with _KEEPING:
         for lowered in lowerings:
             if (key := _BY_LOWERING.get(id(lowered))) is None:
                 continue
             held = _CANDIDATES.get(key)
-            if lowered is planned and held is not None and held.traced is None and not owning(key):
+            if lowered is planned and held is not None and held.traced is None and not owner_kept(key):
                 continue
             _dropped(key, lowerable=True)
 
