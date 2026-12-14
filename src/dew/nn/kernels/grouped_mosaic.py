@@ -770,14 +770,13 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                  programs: int | None = None, operands: Callable | None = None, walk: Callable | None = None,
                  candidate=None) -> tiling.Tiles | None:
         """The derivation's tile of `ba` on `target` (`derivation.derived`), each candidate also one `admits`
-        takes where given (a swapped call's own rule, `MosaicGmm._left_fits`) and of a shape `fits` takes (its
-        rows and columns alone: a smaller tile filling a wave's, `_filling`), on the call padded to whole
-        tiles (`_aligned` given no tile): the tile a launch runs whether its depth and width are padded or
-        run partial (`_partial_axes`); its tiles priced by `operands` where given (a swapped binding's by
-        the call's own swapped walk: `MosaicGmm._tile`), else `ba`'s (`_priced_operands`), and ranked by
-        `walk` where given, else, for one dense product walked alone (`_walks_alone`: the walk its launch
-        prices, no second product a step), its own (`_walk_seconds`: its waves and epilogue,
-        `derivation.derived`'s `walk`)."""
+        takes where given (a swapped call's own rule, `MosaicGmm._left_fits`), of a shape `fits` takes (a
+        tile filling a wave's, `_filling`), on the call padded to whole tiles (`_aligned` given no tile): the
+        tile a launch runs whether its depth and width are padded or run partial (`_partial_axes`); its tiles
+        priced by `operands` where given (a swapped binding's by the call's own swapped walk:
+        `MosaicGmm._tile`), else `ba`'s (`_priced_operands`), and ranked by `walk` where given, else, for one
+        dense product walked alone (`_walks_alone`: the walk its launch prices, no second product a step), its
+        own (`_walk_seconds`: its waves and epilogue, `derivation.derived`'s `walk`)."""
         from .templates import report
         from .templates.gemm import derivation, hooks
 
@@ -790,12 +789,10 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         # Formed once a tile, the one tile its legality, its planned resources, its walk's price and the
         # launch read.
         formed = functools.cache(functools.partial(self._staged, ba, target=target))
-        # Each tile's verdict and launch once a call (`tuning.once_a_call`), however many derivations of it
-        # weigh the tile (its filling areas', its program counts', its splits': a cold hybrid step's 448
-        # weighed 64,000 tiles), where no compile refused the call: a refusal reads the tile's ladder afresh.
+        # Each tile's verdict and launch, and each row its derivations of the call's own tile place however
+        # `fits` bounds them (`derivation.derived`'s `placed`), once a call (`tuning.once_a_call`), where no
+        # compile refused the call: a refusal reads the tile's ladder afresh.
         held = not report.refusals_at(self, call, target) and not report.refusals_at(self, ba, target)
-        # So too each row of tiles it places (`derivation.derived`'s `placed`), its derivations of the call's
-        # own tile (no rule, operands' bytes or walk of a caller's) however each bounds its shapes (`fits`).
         placed = (tuning.once_a_call(call, ("placed", candidate, target), dict)
                   if held and admits is None and operands is None and walk is None else None)
 
@@ -1018,7 +1015,6 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         role_rows = family.rewriting.role_rows if self._prologue_rewritten(ba, family) else config.share
         before = (config.block_k, config.share) if self.STAGED_ROWS else (role_rows, config.block_k)
         return dense_fits(hooks, before, (config.share, read))
-
 
     def candidate(self, ba, config: tiling.Tiles, target) -> bool:
         """Whether `config` is a tile of the call on `target` apart from its resources: of the launch's
@@ -1575,7 +1571,6 @@ class MosaicGmm(_Mosaic):
         return dims
 
     BLOCKS: ClassVar[dict[str, str]] = {'rows': 'block_m', 'depth': 'block_k', 'columns': 'block_n'}
-
 
     def _swapped_tile(self, ba, target) -> tiling.Tiles | None:
         """The tile `ba` runs swapped (`_swapped`), derived as the swapped call's own and priced as its walk
@@ -2406,7 +2401,6 @@ class MosaicTgmm(_Mosaic):
         return beside.refusal(config, family, widths, parts=parts) is None
 
     BLOCKS: ClassVar[dict[str, str]] = {'rows': 'block_k', 'depth': 'block_m'}
-
 
     def _fwd(self, tokens: jax.Array, cotangent: jax.Array, sizes: jax.Array,
              prologue_operands: tuple = (), gather: tuple | None = None, beside: tuple = (), *,
