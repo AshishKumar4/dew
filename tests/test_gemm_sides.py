@@ -170,10 +170,11 @@ def test_an_epilogue_of_a_custom_derivative_on_its_accumulator_differentiates_bo
 @pytest.mark.parametrize("width", [2048, 128])
 def test_a_hoppers_hyper_connection_read_runs_one_launch_reading_each_stream_where_it_lies(width):
     """A four-stream hyper-connection's read (`test_gemm_tcgen05._streams_read`, row 16710) lowered for an
-    H100: one Mosaic GPU launch, its epilogue reading each stream's tile in the accumulator's layout beside
-    the gates' runs split where their registers lie (`wide.split`), where Mosaic's layout inference found
-    none and the read ran XLA's program, its gates' `[rows, 4 * width]` product written and read back; at
-    a 4B's width and at one tile's."""
+    H100: one Mosaic GPU launch, its epilogue reading each stream's tile beside the gates' runs split where
+    their registers lie (`wide.split`), each tile's copy at an origin stated a multiple of its width
+    (`axes.run_columns`), where Mosaic's layout inference found no layout for a copy of unknown alignment
+    and the read ran XLA's program, its gates' `[rows, 4 * width]` product written and read back; at a
+    4B's width and at one tile's."""
     from kernel_compile import lowered_for
     from test_gemm_tcgen05 import _streams_read
 

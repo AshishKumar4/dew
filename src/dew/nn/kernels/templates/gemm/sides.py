@@ -92,10 +92,11 @@ def runs_refusal(axes_of: tuple, pieces: tuple[int, ...], family) -> str | None:
     """Why a launch on `family` whose epilogue reads `runs` sides (`axes.run_axis`, sides on `axes_of`)
     reads none at tiles whose columns are read out in `pieces` (its tile's, each piece its issuer reads out
     at once, its staged chunk): each piece whole `wide.UNIT`s, each holding every run's same columns, which
-    the hook splits (`wide.split`) and each run's tile meets at its own, in the accumulator's layout (a
-    warpgroup MMA's read so, `mosaic_sm90.WgmmaIssuer.side_tile`); on an mma.sync issuer, whose warps may
-    split a share's columns 16 or 32 at a time (`mosaic_sm80.MmaIssuer.specialized`), no more than two
-    runs, each `wide.GROUP`. None where it reads none."""
+    the hook splits (`wide.split`) and each run's tile meets at its own (a run's copy at an origin stated
+    a multiple of its width, `axes.run_columns`, which a warpgroup MMA's register load of it takes); on an
+    mma.sync issuer, whose warps may split a share's columns 16 or 32 at a time
+    (`mosaic_sm80.MmaIssuer.specialized`), no more than two runs, each `wide.GROUP`. None where it reads
+    none."""
     from dew.nn.kernels.templates import mosaic_sm80
     from dew.nn.kernels.templates.gemm import wide
 
