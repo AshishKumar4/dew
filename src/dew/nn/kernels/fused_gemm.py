@@ -409,8 +409,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     """The fusible product: its operands from their fusions, its consumers (`fusions`' last) as the
     template's epilogue where the kernels take them tile by tile, after its product in XLA otherwise,
     reading it as `declared` (its precision and result dtype, `product`)."""
-    precision, out_dtype = declared
-    *operand_fusions, out_fusion = fusions
+    (precision, out_dtype), (*operand_fusions, out_fusion) = declared, fusions
     lhs_fusion, *rest_fusions = operand_fusions
     lhs, prologue, formed = _prologue(lhs_fusion, gathered=has_gather)
     rhs, *rest = (fusion() for fusion in rest_fusions)
@@ -477,6 +476,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
                               if isinstance(last, LastStage) else (consumer, given, traced))
     # The program's names lifted first (`_named`): the algebra's rewriting reads a name as an identity.
     staged, names = _named(staged, values, acc, traced)
+    staged, values = _scalars_lifted(staged, values, acc)
     written, staged, program = _rewritten_consumer(staged, values, acc)
     axes = _stage(EPILOGUE, Refusal('scalar_prefetch', "the consumer reads scalar prefetch") if prefetch
                   else last if isinstance(last, Refusal) else _axes(staged, values, acc))
@@ -1146,26 +1146,111 @@ def _opened(equation, *, operand: tuple | None) -> tuple | None:
     return inner, tuple(inner.consts if consts is None else consts), list(equation.invars), None
 
 
-def _evaluated(program, consts, args):
+def _evaluated(program, consts, args, *, lifted: frozenset = frozenset()):
     """`program` evaluated over `args` and its constants `consts`, each equation bound as it is but a recorded
     cast along manual axes where nothing checks them; a program whose calls run in it (`_inlined`) reads
-    each through."""
+    each through. `lifted`, rank-0 inputs given as vectors of their values (`_scalars_lifted`): each
+    equation of scalars alone a vector's, its scalars broadcast to it; a broadcast along no axis one along the
+    last; an operand of an equation into an array, its vector broadcast along that array's last axis."""
     env = dict(zip(program.invars, args, strict=True)) | dict(zip(program.constvars, consts, strict=True))
+    vectors = set(lifted)
 
     def read(var):
         return var.val if isinstance(var, jax_core.Literal) else env[var]
 
     for eqn in program.eqns:
         invals = [read(var) for var in eqn.invars]
+        reached = [not isinstance(var, jax_core.Literal) and var in vectors for var in eqn.invars]
+        if any(reached) and eqn.primitive is jax.lax.broadcast_in_dim_p:
+            shape = eqn.params['shape']
+            along = {**eqn.params, 'broadcast_dimensions': (len(shape) - 1,)}
+            env.update(zip(eqn.outvars, [eqn.primitive.bind(invals[0], **along)], strict=True))
+            continue
+        if any(reached) and jnp.shape(eqn.outvars[0].aval):
+            # An array's entrywise arithmetic with the scalar: its vector along the array's last axis.
+            shape = eqn.outvars[0].aval.shape
+            invals = [jax.lax.broadcast_in_dim(value, shape, (len(shape) - 1,)) if vector else value
+                      for value, vector in zip(invals, reached, strict=True)]
+        elif any(reached):
+            width = next(jnp.shape(value)[0] for value, vector in zip(invals, reached, strict=True) if vector)
+            invals = [value if vector else jnp.broadcast_to(value, (width,))
+                      for value, vector in zip(invals, reached, strict=True)]
+            vectors.update(eqn.outvars)
         if eqn.primitive in _MANUAL_CASTS and not jax_config._check_vma.value:
             # A recorded cast of a value's type along manual axes, where nothing checks them (a kernel's
             # tile, `_tiled`, which carries no mesh's types and binds no manual axis): the value as it is.
             outvals = invals
         else:
-            outvals = eqn.primitive.bind(*invals, **eqn.params)
+            # A call (a custom derivative's, a jit's) bound as JAX's own evaluation binds it.
+            outvals = eqn.primitive.bind(*invals, **eqn.primitive.get_bind_params(eqn.params))
             outvals = outvals if eqn.primitive.multiple_results else [outvals]
         env.update(zip(eqn.outvars, outvals, strict=True))
     return [read(var) for var in program.outvars]
+
+
+def _scalars_lifted(staged, values, acc) -> tuple:
+    """The consumer `staged` (of the captured `values`, then the product `acc`) with each captured scalar
+    read as a vector of its value along the product's columns, `[columns]`, a bias's form, which every
+    launch's epilogue takes as a side (`_axes`): a manual body's literals, each a cast along its axes
+    (`pvary`, under `check_vma`), and a step's traced scalars alike; the values with each scalar so
+    broadcast. Each as it was where a scalar reaches more than arithmetic of scalars and a broadcast whose
+    last axis is the product's columns (`_lifts`), which the consumer's analysis then refuses (`_axes`)."""
+    leaves, treedef = jax.tree.flatten(values)
+    at = frozenset(place for place, leaf in enumerate(leaves) if not jnp.shape(leaf))
+    if not at:
+        return staged, values
+    width = acc.shape[-1]
+    closed, shapes = jax.make_jaxpr(lambda leaves, acc: staged(jax.tree.unflatten(treedef, leaves), acc),
+                                    return_shape=True)(leaves, acc)
+    scalars = frozenset(closed.jaxpr.invars[place] for place in at)
+    if not _lifts(closed.jaxpr, scalars, width, nested=(jax_core.Jaxpr, type(closed))):
+        return staged, values
+    structure = jax.tree.structure(shapes)
+
+    def lifted(values, acc):
+        return jax.tree.unflatten(structure, _evaluated(closed.jaxpr, closed.consts,
+                                                        [*jax.tree.leaves(values), acc], lifted=scalars))
+
+    return lifted, jax.tree.unflatten(treedef, [jnp.broadcast_to(leaf, (width,)) if place in at else leaf
+                                                for place, leaf in enumerate(leaves)])
+
+
+def _lifts(program, scalars: frozenset, width: int, *, nested: tuple) -> bool:
+    """Whether the values of `scalars` (rank-0 inputs of `program`) reach only what `_scalars_lifted` reads as
+    a `[width]` vector: an equation of scalars alone into a scalar (their arithmetic, a cast; no program of
+    its own, `nested`'s types), a broadcast of one along no axis into a shape whose last axis is `width`, or
+    an array's entrywise arithmetic with one (`_lifted_operand`); and no output of `program`."""
+    reached = set(scalars)
+    for eqn in program.eqns:
+        if not any(var in reached for var in eqn.invars if not isinstance(var, jax_core.Literal)):
+            continue
+        if _lifted_broadcast(eqn, width) or _lifted_operand(eqn, width, nested):
+            continue
+        if (all(not jnp.shape(var.aval) for var in (*eqn.invars, *eqn.outvars))
+                and not any(isinstance(param, nested) for param in eqn.params.values())):
+            reached.update(eqn.outvars)
+            continue
+        return False
+    return not any(var in reached for var in program.outvars if not isinstance(var, jax_core.Literal))
+
+
+def _lifted_operand(eqn, width: int, nested: tuple) -> bool:
+    """Whether `eqn` is entrywise arithmetic of an array whose last axis is `width` (a product's columns) with
+    scalars, its one output of that array's shape (a lax binary op's scalar operand), which reads a `[width]`
+    vector of a scalar broadcast along that axis (`_scalars_lifted`)."""
+    if len(eqn.outvars) != 1 or any(isinstance(param, nested) for param in eqn.params.values()):
+        return False
+    shape = eqn.outvars[0].aval.shape
+    return (len(shape) > 0 and shape[-1] == width
+            and all(jnp.shape(var.aval) in ((), shape) for var in eqn.invars))
+
+
+def _lifted_broadcast(eqn, width: int) -> bool:
+    """Whether `eqn` broadcasts a scalar along no axis into a shape whose last axis is `width` (a product's
+    columns), which a `[width]` vector of its value broadcasts into along that axis (`_scalars_lifted`)."""
+    shape = eqn.params.get('shape', ())
+    return (eqn.primitive is jax.lax.broadcast_in_dim_p and eqn.params['broadcast_dimensions'] == ()
+            and len(shape) > 0 and shape[-1] == width)
 
 
 def _staged(closed, *arrays):

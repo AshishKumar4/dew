@@ -442,6 +442,56 @@ def test_a_16_bit_products_row_sum_sums_the_product_as_its_output_does():
     assert (found.epilogue.kernel, found.launch.kernel, found.refused) == ("fused", "mosaic", None), found
 
 
+def test_a_captured_scalar_is_its_epilogues_vector_of_columns():
+    """`fused_gemm._scalars_lifted`: a region reading a scalar it captured (a step's traced scale beside the
+    product; a manual body's literals, each cast along its axes under `check_vma`) fuses, each scalar read as
+    a vector of its value along the product's columns, a bias's side; its value and gradients on par with the
+    region unfused (check 1) against float64."""
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    def region(x, w, b, scale):
+        return jax.nn.relu(fused_gemm.product(x, w, out_dtype=jnp.float32) + b) * scale
+
+    def draw(seed):
+        rng = np.random.default_rng(1295 + seed)
+        return (jnp.asarray(rng.standard_normal((256, 128)), jnp.bfloat16),
+                jnp.asarray(rng.standard_normal((128, 256)) / 8, jnp.bfloat16),
+                jnp.asarray(rng.standard_normal((256,)), jnp.float32),
+                jnp.asarray(rng.uniform(0.5, 2.0), jnp.float32),
+                jnp.asarray(rng.standard_normal((256, 256)), jnp.float32))
+
+    def arm(stage):
+        def run(x, w, b, scale, dy):
+            with generation.assumed("sm90"), generation.chosen(gemm_epilogue=stage, grouped_matmul="xla"):
+                out, pull = jax.vjp(lambda *a: fused_gemm.fused(region, *a), x, w, b, scale)
+            return out, *pull(dy)
+        return jax.jit(run)
+
+    def truth(x, w, b, scale, dy):
+        wide = (a.astype(jnp.float64) for a in (x, w, b, scale))
+        out, pull = jax.vjp(lambda x, w, b, scale: jax.nn.relu(x @ w + b) * scale, *wide)
+        return out, *pull(dy.astype(jnp.float64))
+
+    x, w, b, scale, _ = draw(0)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        found = fused_gemm.analysis(region, x, w, b, scale)
+    assert (found.epilogue.kernel, found.launch.kernel, found.refused) == ("fused", "mosaic", None), (
+        found.epilogue.refusal)
+    assert_as_exact(arm("fused"), arm("xla"), draw, "fused_gemm a captured scalar", truth_fn=truth, seeds=8)
+
+    def body(x, w, b):
+        with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic", gemm_epilogue="fused"):
+            return fused_gemm.fused(lambda x, w, b: jax.nn.relu(fused_gemm.product(
+                x, w, out_dtype=jnp.float32) + b) * 2, x, w, b)
+
+    spec = jax.sharding.PartitionSpec()
+    with jax.set_mesh(jax.make_mesh((1,), ("data",))), tuning.seen() as launched:
+        jax.eval_shape(jax.shard_map(body, in_specs=(spec,) * 3, out_specs=spec, check_vma=True), x, w, b)
+    hooked = [each.arguments.arguments["hooks"].epilogue is not None for each in launched
+              if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert hooked == [True], launched
+
+
 def test_a_fused_norms_launch_is_its_products_prologue():
     """An RMS norm's fused launch (`norms.rms_normalized`'s Pallas kernel) before a product: its meaning
     split as a written norm's (`norm_swiglu.norm_stage`), the rows' statistic in XLA and their scaling the
