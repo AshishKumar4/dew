@@ -863,15 +863,17 @@ def test_a_cut_drawn_count_whose_passes_draw_masks_keeps_one_scan_of_every_pass(
     assert [len(eqn.params["branches"]) for eqn in switches] == [3 if dropped else 2], switches
 
 
-def test_a_cut_drawn_count_captures_each_passs_calls_in_the_order_the_uncut_loop_does():
-    """A cut count (`loop_window`) under a capture of each module's call (`capture_intermediates`) captures,
-    a later pass at a time, each call its passes make, in their order: a module both a pass's exit and its
-    step norm read (the stack's final norm) twice, as the loop that cuts no pass does, where the held
-    passes' exits and blocks captured it apart (row 16817)."""
+@pytest.mark.parametrize("layers", [(1, 3), None], ids=["a block before its coda", "the whole stack"])
+def test_a_cut_drawn_count_captures_each_passs_calls_in_the_order_the_uncut_loop_does(layers):
+    """A cut count under a capture of each module's call (`capture_intermediates`) captures, a later pass at
+    a time, each call its passes make, in their order, as the loop that cuts no pass does: a module both
+    a pass's exit and its step read (the stack's final norm) twice before a coda, once over the whole
+    stack, whose exit's norm is its step norm (`loop_window.window_taken`: one scan of every pass; row
+    16817)."""
     ids = tokens(jax.random.key(1))
 
     def captured(cut: int | None):
-        model = tiny(num_layers=4, loop=Loop(COUNTED_CAP, layers=(1, 3), exit_gate=True, backprop_steps=cut),
+        model = tiny(num_layers=4, loop=Loop(COUNTED_CAP, layers=layers, exit_gate=True, backprop_steps=cut),
                      dtype="float32")
         variables = nn.unbox(model.init(jax.random.key(0), ids))
         _, sown = model.apply(variables, ids, train=True, capture_intermediates=True,

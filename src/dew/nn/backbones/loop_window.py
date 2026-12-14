@@ -43,12 +43,14 @@ def window_taken(looped, runs: list[tuple[range, bool]]) -> bool:
     """Whether `looped`'s (`looping._Passes`) count given per call runs its cut as held passes and a window
     (`cut_window`): a cut of fewer passes than its later ones (`Loop.backprop_steps`), its later passes one
     run alike in their exits (`runs`, `exit_runs`), in a call that writes no cache (whose entries a pass's
-    view names by its step), keeps no midpoint, shares no cache, drives no pass of its own, draws no
-    parameter and draws no stream a pass (`_draws_by_pass`)."""
+    view names by its step) and captures no call (each a pass's own, a whole stack's exit norm its step
+    norm, which one scan of every pass calls once a pass), keeps no midpoint, shares no cache, drives no pass
+    of its own, draws no parameter and draws no stream a pass (`_draws_by_pass`)."""
     loop, model = looped.loop, looped.model
     window = loop.backprop_steps
     return (window is not None and window < loop.steps - 1 and len(runs) == 1 and looped.shared is None
             and looped.driven is None and looped.mid is None and not model.is_mutable_collection('cache')
+            and not model.is_mutable_collection('intermediates')
             and not model.is_initializing() and not _draws_by_pass(looped))
 
 
