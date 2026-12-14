@@ -593,6 +593,7 @@ def test_a_grouped_gated_expert_mlp_is_priced_fused_and_honors_named_and_handoff
     apart it runs apart; a fused piece the template refuses hands it off apart, under the template's row."""
     from dew.nn import gated_mlp, moe
     from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.templates.gemm import tiling
 
     swiglu = ("swiglu", None)
     tokens = jax.ShapeDtypeStruct((24576, 2048), jnp.bfloat16)
@@ -617,8 +618,9 @@ def test_a_grouped_gated_expert_mlp_is_priced_fused_and_honors_named_and_handoff
         params = jax.eval_shape(module.init, jax.random.key(0), *shapes)
         with generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
             jax.eval_shape(module.apply, params, *shapes)
-        assert [each.config.block_n for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)
-                and each.arguments.arguments.get("paired") is not None] == [128], seen
+        paired = [each.config for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)
+                  and each.arguments.arguments.get("paired") is not None]
+        assert [tile.block_n for tile in paired if isinstance(tile, tiling.Tiles)] == [128], paired
         with generation.chosen(gated_mlp="apart"):
             assert not gated_mlp.fuses_grouped(tokens, experts, None, swiglu, group_sizes=counts,
                                                gather=routed)
