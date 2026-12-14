@@ -807,13 +807,14 @@ def _whole_head_terms(hidden, table, targets, excluded, softcap, precision, pred
         from dew.nn.kernels.templates.gemm import linear_ce
 
         with jax.named_scope(HEAD_SCOPE):
-            stored = linear_ce.head_terms(flat, table, labels)
+            stored = linear_ce.head_terms(flat, table, labels, best=predict)
     if stored is not None:
-        loss, peak, mass, rest, held = stored
+        loss, peak, mass, rest, first, held = stored
         with jax.named_scope(HEAD_SCOPE):
             raw = checkpoint_name(held, WHOLE_LOGITS)
-            # The first column holding each row's maximum, as `_row_terms` predicts.
-            best = jnp.argmax(raw, axis=-1).astype(jnp.int32).reshape(targets.shape) if predict else None
+        # The first column holding each row's maximum, as `_row_terms` predicts: the launch's own, which no
+        # reduction reads the stored logits back for.
+        best = None if first is None else first.reshape(targets.shape)
         return raw, (peak, mass, rest), (loss.reshape(targets.shape), best,
                                          (peak + jnp.log(mass)).reshape(targets.shape))
     with jax.named_scope(HEAD_SCOPE):
@@ -1080,12 +1081,14 @@ def _fused_terms(hidden, table, labels, weights, z_loss: float, cap, columns: _C
             from dew.nn.kernels.templates.gemm import linear_ce
 
             # The chunk's bf16 logits stored by the launch that takes its rows' terms of them, where one runs.
-            stored = linear_ce.head_terms(given, product_matrix, targets)
+            stored = linear_ce.head_terms(given, product_matrix, targets, best=predict)
         if stored is not None:
-            loss, peaks, masses, rests, held = stored
+            loss, peaks, masses, rests, first, held = stored
             log_z = peaks + jnp.log(masses)
-            # The first column holding each row's maximum, as `_row_terms` predicts.
-            top = (peaks, jnp.argmax(held, axis=-1).astype(jnp.int32)) if predict else None
+            # The first column holding each row's maximum, as `_row_terms` predicts: the launch's own, which
+            # no reduction reads the stored logits back for (beside the cotangent's, 2 ms of an H100's
+            # 2048-token chunk of a 248320-word head).
+            top = None if first is None else (peaks, first)
             # Its cotangent formed once from the stored logits and read by XLA's products: a prologue forming
             # it in each product forms it again for every tile of the product's columns.
             logits, pullback = _capped(_widened(held), None, columns, 1.0)
