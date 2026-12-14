@@ -117,11 +117,13 @@ def test_a_range_its_last_layer_leaves_collapses_as_the_stacks_head_does(name):
 
 
 
-def test_a_gated_decoders_sites_each_read_their_normed_streams_in_one_product():
+@pytest.mark.parametrize("one_stream", [False, True], ids=["fixture", "one stream"])
+def test_a_gated_decoders_sites_each_read_their_normed_streams_in_one_product(one_stream):
     """A bf16 Qwen4-Exp decoder's gated sites each read their normed streams, `[B, S, H·D]` rows, in one
     product, their down and inject maps' kernels side by side (`joined.concatenated_dense`): no product of
     them writes an inject's `H` columns alone, so the rows are read once where two products read them, and in
-    reverse one product's cotangent of them is formed where two were summed (row 16709)."""
+    reverse one product's cotangent of them is formed where two were summed (row 16709). One stream's write
+    joins its feed-forward's norm seam as several streams' does, a group of one (`norms.Injected`)."""
     from jax.core import ShapedArray
 
     from dew.nn import programs
@@ -130,9 +132,13 @@ def test_a_gated_decoders_sites_each_read_their_normed_streams_in_one_product():
     loaded = _loaded("qwen4-exp-tiny")
     model = loaded.model.clone(dtype=jnp.bfloat16)
     ids = np.random.default_rng(16709).integers(0, model.vocab_size, (2, 16)).astype(np.int32)
+    variables = loaded.variables
+    if one_stream:
+        model = model.clone(hyper_connections=dataclasses.replace(model.hyper_connections, hc_mult=1))
+        variables = jax.eval_shape(model.init, jax.random.key(0), ids)
     streams = model.hyper_connections.hc_mult
     with kernel_choices(layer_scan="plain"):
-        closed = jax.make_jaxpr(lambda variables: model.apply(variables, ids))(loaded.variables)
+        closed = jax.make_jaxpr(lambda variables: model.apply(variables, ids))(variables)
 
     def shape(var) -> tuple[int, ...]:
         aval = var.aval
@@ -146,8 +152,13 @@ def test_a_gated_decoders_sites_each_read_their_normed_streams_in_one_product():
     products = [shape(equation.outvars[0]) for equation in programs.equations(closed.jaxpr)
                 if equation.primitive.name == "dot_general"
                 and contracted(equation) == streams * model.emb_features]
+    rank = model.hyper_connections.hc_lowrank
+    assert rank is not None, "a gated decoder's sites read through a low-rank down projection"
+    joined = [written for written in products if written[-1:] == (rank + streams,)]
     alone = [written for written in products if written[-1:] == (streams,)]
-    assert products and not alone, alone
+    # One stream's inject is one column, as other products of one column are (a shared expert's gate): its
+    # join is read in their place.
+    assert joined and (streams == 1 or not alone), (joined, alone)
 
 
 def test_a_gated_sites_projections_captured_are_each_their_own_call():
@@ -205,13 +216,18 @@ def test_a_bf16_decoders_gated_head_reads_in_bf16_as_its_layers_sites_do():
 
 
 @attending("reference")
-def test_a_gated_sites_narrowed_read_is_as_exact_as_its_projections_own_calls():
+@pytest.mark.parametrize("residual_in_fp32", [False, True], ids=["bf16 residual", "fp32 residual"])
+def test_a_gated_sites_narrowed_read_is_as_exact_as_its_projections_own_calls(residual_in_fp32):
     """A bf16 Qwen4-Exp decoder's gated sites read their streams as their up projections' narrowed products
     (`hyper_connections._narrowed_read`: the gating and the mean over the streams the product's epilogue, no
     `[B, S, H·D]` product written); its logits are as exact as the up projections' own calls give them, a
-    capture of their outputs holding those calls (check 1, against the float64 decoder; row 16709)."""
+    capture of their outputs holding those calls (check 1, against the float64 decoder; row 16709). Each
+    site's read takes the dtype those calls give it: fp32 where the residual, and so the normed rows, are."""
+    from dew.nn.dense import pre_call_capture
+    from dew.nn.hyper_connections import GatedRead, GatedResidual
+
     loaded = _loaded("qwen4-exp-tiny")
-    model = loaded.model.clone(dtype=jnp.bfloat16)
+    model = loaded.model.clone(dtype=jnp.bfloat16, residual_in_fp32=residual_in_fp32)
 
     def captured(module, method) -> bool:
         return module.name == "input_mix_weight_up" and method == "__call__"
@@ -224,6 +240,23 @@ def test_a_gated_sites_narrowed_read_is_as_exact_as_its_projections_own_calls():
                                           capture_intermediates=captured)[0]}
         return jax.jit(run)
 
+    def read_dtypes(capture: bool) -> set[str]:
+        # The sites' reads kept by a filter deciding on a module's kind and method before its call
+        # (`dense.pre_call_capture`), which leaves an up projection it keeps not to its own call alone.
+        @pre_call_capture
+        def kept(module, method) -> bool:
+            site = isinstance(module, GatedResidual) and method == "__call__"
+            return site or (capture and captured(module, method))
+
+        def run(variables, ids):
+            return model.apply(variables, ids, mutable=["intermediates"], capture_intermediates=kept)[1]
+
+        reads = jax.tree.leaves(jax.eval_shape(run, *_drawn(loaded)(0)),
+                                is_leaf=lambda leaf: isinstance(leaf, GatedRead))
+        return {str(leaf.read.dtype) for leaf in reads if isinstance(leaf, GatedRead)}
+
+    narrowed = read_dtypes(capture=False)
+    assert narrowed == read_dtypes(capture=True) == {"float32" if residual_in_fp32 else "bfloat16"}, narrowed
     assert_as_exact(logits(model, capture=False), logits(model, capture=True), _drawn(loaded),
                     "a gated site's narrowed read", seeds=8,
                     truth_fn=logits(loaded.model.clone(dtype=jnp.float64), capture=False))

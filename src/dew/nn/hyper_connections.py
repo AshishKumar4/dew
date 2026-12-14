@@ -449,7 +449,9 @@ def _narrowed_read(up_proj: Dense, gates: jax.Array, normed: jax.Array, shape: t
     """A gated site's read as one product (row 16709): its up projection's per-stream matrices side by side
     a run at a time (`wide.interleaved`), the product's epilogue (`wide.Narrowed`) gating each stream's
     normed row by the logistic of its product, rounded as the projection rounds it, and taking their mean
-    in fp32, the streams read in place (a `runs` side): no `[B, S, H*D]` product or weights are written."""
+    in fp32, the streams read in place (a `runs` side): no `[B, S, H*D]` product or weights are written.
+    The read is in the dtype the gating and the normed rows promote to, as the two products' mean is: fp32
+    rows (a residual held in fp32) read in fp32."""
     from flax.core import meta
 
     from dew.nn.copies import read_narrow
@@ -467,18 +469,20 @@ def _narrowed_read(up_proj: Dense, gates: jax.Array, normed: jax.Array, shape: t
         return sum((logistic(part.astype(dtype)) * row).astype(jnp.float32)
                    for part, row in zip(parts, rows, strict=True)) / hc
 
+    out_dtype = jnp.result_type(dtype, normed.dtype)
     streams = Side(normed.reshape(-1, hc, width), ('rows', 'runs', 'columns'))
-    hook = Hook(wide.Narrowed(combine, hc, dtype), (streams,))
+    hook = Hook(wide.Narrowed(combine, hc, out_dtype), (streams,))
     read = gemm.gemm(gates.reshape(-1, gates.shape[-1]).astype(dtype), matrix, None, epilogue=hook,
-                     out_dtype=dtype, precision=up_proj.precision)
+                     out_dtype=out_dtype, precision=up_proj.precision)
     return read.reshape(batch, length, width)
 
 
 def gated_write(streams, injection, output):
     """Each stream plus the sublayer's `output` `[B, S, D]` at its own weight `injection` `[B, S, H]`
-    (`GatedResidual`), in the streams' dtype (modeling_qwen4_exp.py:1236-1237), as a site taking the write in
-    its norm's seam adds it (`norms.Injected`)."""
-    return streams + (output[:, :, None, :] * injection[..., None]).astype(streams.dtype)
+    (`GatedResidual`, modeling_qwen4_exp.py:1236-1237), their product formed in the streams' dtype as a site
+    taking the write in its norm's seam forms it (`norms.Injected`)."""
+    dtype = streams.dtype
+    return streams + output[:, :, None, :].astype(dtype) * injection[..., None].astype(dtype)
 
 
 def stream_head(spec: HyperConnections, emb_features: int, norm_eps: float, *, dtype: Dtype | None = None,

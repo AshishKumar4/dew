@@ -180,9 +180,10 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
 
 class Injected(NamedTuple):
     """A grouped seam's branch written into each of its groups (`RMSNorm.seam`): `output` `[..., features]`,
-    a row of each group, times each group's `injection` `[..., groups]`, their product rounded to the
-    stream's dtype before it adds, as a hyper-connection's write rounds it
-    (`dew.nn.hyper_connections.gated_write`)."""
+    a row of each group, times each group's `injection` `[..., groups]`, their product formed in the stream's
+    dtype, each widened to it first, as the fused launch forms it (in fp32, rounded to the stream's) and a
+    hyper-connection's write forms it (`dew.nn.hyper_connections.gated_write`): fp32 streams take a 16-bit
+    write's product unrounded."""
 
     output: jax.Array
     injection: jax.Array
@@ -202,7 +203,7 @@ def injected_rms_normalized(x, branch: Injected, scale, epsilon: float, dtype, s
                                     inject=branch.injection, axes=axes, epilogue=activation)
 
     def portable(x, output, injection, scale):
-        stream = x + (injection[..., None] * output[..., None, :]).astype(x.dtype)
+        stream = x + injection[..., None].astype(x.dtype) * output[..., None, :].astype(x.dtype)
         # No weight folded into the inverse: the seam's write and norm as `stream_rms_normalized`'s portable.
         weight_first = False
         return stream, _xla_rms_normalized(stream, scale, epsilon, dtype, scale_offset, scale_after_cast,
@@ -500,7 +501,7 @@ class RMSNorm(nn.Module):
         owns the add and the stream's cotangent (`stream_rms_normalized`); a
         grouped norm's `Injected` branch written into each group
         (`injected_rms_normalized`)."""
-        # An injected write rounds to the stream's dtype before it adds (`Injected`).
+        # An injected write is formed in the stream's dtype (`Injected`).
         stream_dtype = (x.dtype if branch is None or isinstance(branch, Injected)
                         else jnp.result_type(x, branch))
         epsilon = (float(jnp.finfo(at_least_fp32(stream_dtype)).eps) if self.epsilon is None
@@ -508,7 +509,7 @@ class RMSNorm(nn.Module):
         scale = self.weight(x.shape[-1])
         dtype = (self.dtype if self.dtype is not None
                  else scale.dtype if self.weight_dtype_reads and scale is not None else x.dtype)
-        if self.groups == 1:
+        if self.groups == 1 and not isinstance(branch, Injected):
             return stream_rms_normalized(x, branch, scale, epsilon, dtype, self.scale_offset,
                                          self.scale_after_cast, self.fp32_statistics,
                                          implementation=self.implementation, axes=axes,
