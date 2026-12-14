@@ -70,6 +70,7 @@ from dew.nn.precision import (
     vanishing,
 )
 from dew.nn.programs import read_by
+from dew.nn.sharding import placed_like
 
 Axes = tuple[str, ...]
 
@@ -1616,6 +1617,11 @@ def compensated(values, *, low=None, axis: int = 0, reverse: bool = False, resta
     scan reads each at every level (Mamba-3's frames took a step past its kernels on a GH200 so, row
     7402): prefixes alone, a reverse scan's none."""
     low = jnp.zeros_like(values) if low is None else low
+    # The segmentation broadcast to the values and placed as they are (`placed_like`): every selection
+    # between sums reads flags placed as its sums are, where flags typed whole (a document's starts, Mamba-3's
+    # frames') met sums an Explicit axis splits (a gathered loop's rows) and the selection refused them.
+    if restarts is not None:
+        restarts = placed_like(jnp.broadcast_to(jnp.asarray(restarts, bool), jnp.shape(values)), values)
     # Each value read as one where it is made (`uncontracted`, or its additions marked to round alone), once:
     # the scan's partial sums are its additions', which its combine reads unfenced (`renormalized_add`), where
     # a fence at every level split its fusions (row 8498). A wrapped sum is no addition's, so a scan that
@@ -1659,9 +1665,11 @@ def _chunk_walked(values, low, axis: int, restarts, joined: Callable,
     """`compensated`'s prefixes walked in chunks of `chunk` elements along `axis`, each pair `joined` to the
     next: each chunk's own a walk of its elements, each chunk's entering the walk of the chunks' ends, a
     segment's first (`restarts`) starting its sums from zero within its chunk and the chunks' walk from its
-    chunk's end."""
-    restarts = (jnp.zeros(jnp.shape(values), bool) if restarts is None
-                else jnp.broadcast_to(jnp.asarray(restarts, bool), jnp.shape(values)))
+    chunk's end. Each sum the walks carry starts from zeros made like the values they sum (`zeros_like`), and
+    an absent segmentation is false like them too (a given one placed as they are, `compensated`): a carry
+    typed as its terms where they lie split (rows an Explicit mesh axis places), where fresh zeros typed
+    whole met a step's sum typed as its terms and the scan refused them."""
+    restarts = jnp.zeros_like(values, dtype=bool) if restarts is None else restarts
     values, low, restarts = (jnp.moveaxis(x, axis, 0) for x in (values, low, restarts))
     length, rest = values.shape[0], values.shape[1:]
     if length == 0:
@@ -1679,9 +1687,9 @@ def _chunk_walked(values, low, axis: int, restarts, joined: Callable,
         total = joined(total, (value, part))
         return total, total
 
-    zero = jnp.zeros((chunks, *rest), values.dtype)
-    flags = laid(restarts)
-    _, local = lax.scan(within, (zero, zero), (laid(values), laid(low), flags))
+    tokens, flags = laid(values), laid(restarts)
+    zero = jnp.zeros_like(tokens[0])
+    _, local = lax.scan(within, (zero, zero), (tokens, laid(low), flags))
 
     def across(entering, end):
         sums, broke = end
@@ -1689,7 +1697,8 @@ def _chunk_walked(values, low, axis: int, restarts, joined: Callable,
         return tuple(jnp.where(broke, e, part) for e, part in zip(sums, leaving, strict=True)), entering
 
     ends = tuple(part[-1] for part in local)
-    _, offsets = lax.scan(across, (zero[0], zero[0]), (ends, jnp.any(flags, axis=0)))
+    entering = jnp.zeros_like(ends[0][0])
+    _, offsets = lax.scan(across, (entering, entering), (ends, jnp.any(flags, axis=0)))
     seen = jnp.cumsum(flags.astype(jnp.int32), axis=0) > 0
     summed = joined(local, tuple(part[None] for part in offsets))
     high, low = (jnp.where(seen, part, whole) for part, whole in zip(local, summed, strict=True))
