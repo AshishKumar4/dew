@@ -40,7 +40,7 @@ from dew.nn.kernels.options import (
 )
 from dew.nn.kernels.targets import GpuTarget
 from dew.nn.kernels.templates import compiling
-from dew.nn.protocols import GATHERED_COPY
+from dew.nn.protocols import GATHERED_COPY, Looped
 from dew.nn.sharding import Link, Schedule
 from dew.objectives.base import Objective
 from dew.state import (
@@ -837,6 +837,19 @@ class StepCompiler[L, E](Ladder[L, E]):
         self._resumed_links = {} if rung is None else resumed_link_figures(rung)
         self._plans.update({key: Plan(shape) for key, shape in admitted.items()})
 
+    def stated_gathering(self, stepping: Stepping, variables) -> bool:
+        """Whether the step reads its looped block gathered once as the rung it stands on says
+        (`loop_gathered`): never where its state holds its runs stacked (`StageLocal`), nor where its loop
+        states its own reading (`Loop.gathered`, gathered or "sharded"), which its passes read as stated
+        whatever a checkpoint's or a saved plan's rung recorded; the plan chooses only for a loop that
+        leaves it the choice (`FitSearch.gathered_copy`)."""
+        if not self.loop_gathered or stepping.staging.sites:
+            return False
+        looped = self.objective.looped(variables)
+        decoder = None if looped is None else looped[0]
+        return (isinstance(decoder, Looped) and decoder.loop is not None
+                and decoder.loop.gathered is False)
+
     def at_base_rung(self, batch: Batch) -> JSON:
         """Start each new layout at its own saved rung or the run's original settings.
         Otherwise a short bucket inherits recomputation needed only by earlier long buckets."""
@@ -949,7 +962,7 @@ class StepCompiler[L, E](Ladder[L, E]):
             # its looped block read as that rung reads it.
             self.unsearched_rung(self.objective)
             stepping = dataclasses.replace(stepping, settings=dataclasses.replace(
-                settings, loop_gathered=self.loop_gathered and not stepping.staging.sites))
+                settings, loop_gathered=self.stated_gathering(stepping, state.variables)))
             (lowered, options), routes = routed(
                 lambda: lowered_for(stepping, self.objective, state, batch, target, self.narrow,
                                     self.xla_defaults))
@@ -1379,8 +1392,9 @@ class StepCompiler[L, E](Ladder[L, E]):
         stated = self.remat_stated
         recorded = self._replayable(recorded, str(source), staged=bool(stepping.staging.sites))
         self.climb_to(recorded)
-        # A checkpoint's gathered block, which a state holding its runs stacked reads none of (`StageLocal`).
-        self.loop_gathered = self.loop_gathered and not stepping.staging.sites
+        # A checkpoint's or a saved plan's gathered block, which a state holding its runs stacked or a loop
+        # stating its own reading reads none of.
+        self.loop_gathered = self.stated_gathering(stepping, state.variables)
         self._resumed_rung = None
         if self.current() != before:
             _log.warning("taking the saved plan, from %s", source)
