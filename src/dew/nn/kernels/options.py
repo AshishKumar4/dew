@@ -1560,13 +1560,13 @@ type TraceContext = tuple[tuple, jax.sharding.Mesh, tuple, tuple, tuple, tuple, 
 
 
 @functools.cache
-def _default(variable: contextvars.ContextVar) -> tuple[Hashable] | None:
-    """`variable`'s default as `stated` holds it, what it holds where no block set it, alone in a tuple; None
-    for a variable of none."""
+def _default(variable: contextvars.ContextVar) -> tuple[Hashable, ...]:
+    """`variable`'s default as `stated` holds it, what it holds where no block set it, alone in a tuple; the
+    empty tuple for a variable declaring none (its `get` in a context of none raises `LookupError`)."""
     try:
         return (stated(contextvars.Context().run(variable.get)),)
     except LookupError:
-        return None
+        return ()
 
 
 def _unset(variable: contextvars.ContextVar, held: Hashable) -> bool:
