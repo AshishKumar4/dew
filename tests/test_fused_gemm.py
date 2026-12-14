@@ -555,21 +555,16 @@ def test_a_scalar_its_region_branches_on_is_computed_before_the_launch():
                     truth_fn=truth, seeds=8)
 
 
-def test_a_captured_scalars_effect_runs_once_where_its_region_runs_apart():
-    """`fused_gemm._lifts` computes no effect before the launch: a region's ordered callback of its captured
-    scalar runs once, as the region states it, where its consumer runs in XLA (`gemm_epilogue="xla"`; an
-    effect computed before the launch had run there too, twice in all)."""
-    seen = []
+def test_a_captured_scalars_effect_is_never_computed_before_the_launch():
+    """`fused_gemm._lifts` takes no equation carrying an effect among the scalars it computes before the
+    launch (an ordered callback of a captured scale): computed there, it would run again where the region
+    runs apart (an XLA epilogue, a tile's refusal), twice in all."""
+    def consumer(scale, acc):
+        io_callback(lambda value: None, None, scale, ordered=True)
+        return acc * scale
 
-    def region(x, w, scale):
-        out = fused_gemm.product(x, w, out_dtype=jnp.float32) * scale
-        io_callback(lambda value: seen.append(float(value)), None, scale, ordered=True)
-        return out
-
-    x, w = jnp.ones((128, 128), jnp.bfloat16), jnp.ones((128, 256), jnp.bfloat16)
-    with generation.assumed("sm90"), generation.chosen(gemm_epilogue="xla", grouped_matmul="xla"):
-        jax.block_until_ready(jax.jit(lambda *a: fused_gemm.fused(region, *a))(x, w, jnp.float32(1.5)))
-    assert seen == [1.5], seen
+    program = jax.make_jaxpr(consumer)(jnp.float32(1.5), jax.ShapeDtypeStruct((128, 256), jnp.float32)).jaxpr
+    assert fused_gemm._lifts(program, frozenset(program.invars[:1]), 256) is None
 
 
 def test_a_fused_norms_launch_is_its_products_prologue():
