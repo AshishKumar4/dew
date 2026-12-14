@@ -1550,11 +1550,11 @@ def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
     stepping = gathered_steps(model, axes, devices, f"a gathered loop's experts over {axes}")
     if axes.get("fsdp", 1) == 1:
         return
-    # Three banks, the layer of experts', each a step's whole once and its gradient reduce-scattered along
-    # each axis that splits it once, whole or as a device's own experts' shard: the expert axis splits a
-    # bank's experts where the mesh has one, else fsdp does (`mesh.DEFAULT_RULES`).
-    whole, split = {(experts, 32, 64), (experts, 64, 32)}, 1 + ("expert" in axes)
-    shard = experts // axes.get("expert", axes.get("fsdp", 1))
+    # Three banks, the layer of experts', each a step's whole once and its gradient reduce-scattered once
+    # to a device's own experts: the expert axis and fsdp together split a bank's experts, fsdp alone where
+    # the mesh has no expert axis (`mesh.DEFAULT_RULES`).
+    whole = {(experts, 32, 64), (experts, 64, 32)}
+    shard = experts // (axes.get("expert", 1) * axes.get("fsdp", 1))
 
     def banks(moved):
         return [each for each in moved if len(each[1]) == 3 and each[1][0] in (experts, shard)]
@@ -1571,7 +1571,7 @@ def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
     assert all(dtype == (jnp.bfloat16 if name == "all_gather" else jnp.float32)
                for name, _, dtype in held), held
     assert sum(name == "all_gather" and shape in whole for name, shape, _ in held) == 3, held
-    assert sum(name == "reduce_scatter" for name, *_ in held) == 3 * split, held
+    assert sum(name == "reduce_scatter" for name, *_ in held) == 3, held
     router = {dtype for name, shape, dtype in traced if name == "all_gather" and shape == (32, experts)}
     assert router == {jnp.dtype(jnp.float32)}, traced
     # Every other matrix the block reads, its layers' attention kernels and the dense layer's feed-forward
@@ -1585,7 +1585,7 @@ def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
                  if (kind := collective(op.op)) and not op.op.endswith("-start")
                  for shape, element in zip(op.shapes, op.arrays, strict=True)])
     assert sum(runs for kind, shape, _, runs in ran if kind == "all-gather" and shape in whole) == 3, ran
-    assert sum(runs for kind, *_, runs in ran if kind == "reduce-scatter") == 3 * split, ran
+    assert sum(runs for kind, *_, runs in ran if kind == "reduce-scatter") == 3, ran
     if jax.default_backend() == "gpu":
         assert {element for kind, _, element, _ in ran if kind == "all-gather"} == {"bf16"}, ran
 

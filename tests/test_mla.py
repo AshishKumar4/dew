@@ -402,9 +402,10 @@ def test_the_deepseek_stack_fits_on_the_mesh(fsdp, expert):
     balancing bias moves, and the layout check passes: every rank two or
     more parameter of the mixer, the indexer and the experts is placed by
     its declaration, so nothing above the shard threshold stays replicated.
-    The expert axis splits the experts apart and stores the dense weights in
-    shares with fsdp (`placement.STATE_AXES`); with no expert axis, fsdp splits
-    the experts apart, each device holding its experts whole (`mesh.DEFAULT_RULES`)."""
+    The expert axis and fsdp together split the experts apart, each device holding
+    its experts whole, and the expert axis stores the dense weights in shares with
+    fsdp (`placement.STATE_AXES`); with no expert axis, fsdp splits the experts
+    apart alone (`mesh.DEFAULT_RULES`)."""
     model = deepseek_stack()
     tracker = RecordingTracker()
     trainer = Trainer(
@@ -428,7 +429,7 @@ def test_the_deepseek_stack_fits_on_the_mesh(fsdp, expert):
     stored = ("expert", "fsdp") if expert > 1 else "fsdp"
     assert attention["kv_b_proj"]["kernel"].sharding.spec == P(stored)
     assert attention["indexer"]["wq_b"]["kernel"].sharding.spec == P(stored)
-    assert experts["gate_proj"]["kernel"].sharding.spec == (P("expert", "fsdp") if expert > 1 else P("fsdp"))
+    assert experts["gate_proj"]["kernel"].sharding.spec == P(stored)
     abstract = nn.unbox(jax.eval_shape(
         model.init, jax.random.key(0), jnp.ones((1, 16), jnp.int32)))
     shardings = trainer.layout.shardings(trainer.device_mesh, abstract)
