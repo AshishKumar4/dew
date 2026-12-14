@@ -949,10 +949,6 @@ PORT_CELLS: dict[tuple[str | None, PortCell], tuple[Kernel[PortCase], str]] = {
     ('sm100', PortCell('bfloat16', 'forward', per_key=True, keys=(32, 128), values=(32, 128),
                          extent=TIMED)): (
         FLA_PORT, f"{B200}, the port's forward faster than the template's on Kimi Linear's delta attention"),
-    ('sm100', PortCell('bfloat16', 'training', per_key=False, keys=(16, 128), values=(48, 128),
-                         extent=TIMED)): (
-        FLA_PORT, f"{B200}, the port's forward and gradient faster than the template's on Qwen3.5-27B's "
-                  "gated delta net"),
     ('sm100', PortCell('bfloat16', 'training', per_key=True, keys=(32, 128), values=(32, 128),
                          extent=TIMED)): (
         FLA_PORT, f"{B200}, the port's forward and gradient faster than the template's on Kimi Linear's "
@@ -965,15 +961,16 @@ and that receipt; every comparison below sets the template against that port, no
 own kernels or FlashQLA's (tools/benchmark_recurrence.py's `fla` and `flashqla` arms): the delta rule's
 selector runs the port on them where it takes the call (`Op.declared`); the list shrinks as the template
 wins its cells, and no cell is picked or ranked at run time. A Blackwell's forward at each timed shape is
-the port's; its training the port's at Qwen3.5-27B's gated delta net and Kimi Linear's delta attention, the
-template's at Qwen3-Next's gated delta net. Every other cell is the template's, each timed faster than the
-port: warpgroup MMA's forward and training of Kimi delta attention on an H100 and a GH200 (exclusive, two
-rounds alternating the arms), an A100's forward and training of Kimi delta attention, a gated delta net's
-training on an H100 and an A100 (its keys launch a key block a program and its query/key launch's memory
-sum a product), an A100's forward (its walks' 16-bit stores coalesced, `swizzling.coalesced`, each in a
-process of its own, three rounds) and an H100's (its solve launch two programs a multiprocessor on
-warpgroup MMA's layout without a producer, `mainloop.widest_layout`) on Qwen3.5-27B's and Qwen3-Next's gated
-delta nets."""
+the port's; its training the port's at Kimi Linear's delta attention, the template's at Qwen3-Next's gated
+delta net and at Qwen3.5-27B's, whose port's dq/dk/dw/dg launch asked 960 columns of a B200's 512 of
+tensor memory and failed to run (the recurrence's B200 timing of attempt 4). Every other cell is the
+template's, each timed faster than the port: warpgroup MMA's forward and training of Kimi delta attention
+on an H100 and a GH200 (exclusive, two rounds alternating the arms), an A100's forward and training of
+Kimi delta attention, a gated delta net's training on an H100 and an A100 (its keys launch a key block a
+program and its query/key launch's memory sum a product), an A100's forward (its walks' 16-bit stores
+coalesced, `swizzling.coalesced`, each in a process of its own, three rounds) and an H100's (its solve
+launch two programs a multiprocessor on warpgroup MMA's layout without a producer,
+`mainloop.widest_layout`) on Qwen3.5-27B's and Qwen3-Next's gated delta nets."""
 
 def _trains(call: base.Call | None) -> bool:
     """Whether the recurrence template's gradient runs the call (`Mosaic.trains`)."""
