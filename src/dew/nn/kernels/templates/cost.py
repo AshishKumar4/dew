@@ -123,22 +123,28 @@ class Stated:
 class Chain:
     """One dependent path through a tile walk, counted, its latencies a part's (`chained`): its dependent
     reductions (`span`, each `GpuTarget.kernel_step_seconds`), the warpgroup products it waits on (`products`)
-    and their columns (`columns`, each a 16-bit step of 64 of their depth), its warpgroups' barrier round
-    trips (`barriers`), the tile copies it waits on (`copies`, their `copy_bytes`) through a ring of
-    `stages`, two or more, whose S - 1 steps ahead hide what of a copy a step outlasts, and those it waits on
-    whole (`whole_copies`, their `whole_copy_bytes`: a copy no slot ahead hides, landing on a barrier of its
-    own or waited at once, `emission._Counting.waited`), and the seconds it waits on copies past the work
-    they ran under (`exposed`: a one-slot ring's copy issued before its step's last products, priced at the
-    part it is counted for, `emission._Counting.exposed`); and `seconds` already priced, paths of launches
-    one after another each priced at its own rings (`path`), whatever events they were. A walk of K such steps
-    counts K times each and keeps its stages. A ring's copies at one stage are refused (`ValueError`): a
-    path of them followed by a walk's ring read that ring at one stage (row 14308: a GH200 forward's queries'
-    copy read its walk's copies through its three-stage ring as waited whole, its 64-key tiles priced far
-    past their time)."""
+    and their columns (`columns`, each a 16-bit step of 64 of their depth), the synchronous warp products it
+    waits on, each reading the last's accumulator (`mma_products`, `mma_columns`, at `GpuTarget.mma_latency`),
+    the shared-memory fences it waits on and the bytes stored since each (`fences`, `fence_bytes`, at
+    `GpuTarget.fence_latency`), its warpgroups' barrier round trips (`barriers`), the tile copies it waits on
+    (`copies`, their `copy_bytes`) through a ring of `stages`, two or more, whose S - 1 steps ahead hide what
+    of a copy a step outlasts, and those it waits on whole (`whole_copies`, their `whole_copy_bytes`: a copy
+    no slot ahead hides, landing on a barrier of its own or waited at once, `emission._Counting.waited`), and
+    the seconds it waits on copies past the work they ran under (`exposed`: a one-slot ring's copy issued
+    before its step's last products, priced at the part it is counted for, `emission._Counting.exposed`); and
+    `seconds` already priced, paths of launches one after another each priced at its own rings (`path`),
+    whatever events they were. A walk of K such steps counts K times each and keeps its stages. A ring's
+    copies at one stage are refused (`ValueError`): a path of them followed by a walk's ring read that ring at
+    one stage (row 14308: a GH200 forward's queries' copy read its walk's copies through its three-stage ring
+    as waited whole, its 64-key tiles priced far past their time)."""
 
     span: float = 0.0
     products: float = 0.0
     columns: float = 0.0
+    mma_products: float = 0.0
+    mma_columns: float = 0.0
+    fences: float = 0.0
+    fence_bytes: float = 0.0
     barriers: float = 0.0
     copies: float = 0.0
     copy_bytes: float = 0.0
@@ -635,11 +641,15 @@ def chained(work: Work, target: targets.GpuTarget) -> float:
     (`GpuTarget.product_latency`, `barrier_seconds`, `copy_latency`, `kernel_step_seconds`)."""
     step = target.kernel_step_seconds or 0.0
     fixed, per_column = target.product_latency or (0.0, 0.0)
+    mma_fixed, mma_per_column = target.mma_latency or (0.0, 0.0)
+    fence, per_fenced = target.fence_latency or (0.0, 0.0)
     barrier = target.barrier_seconds or 0.0
     copied, per_byte = target.copy_latency or (0.0, 0.0)
 
     def seconds(chain: Chain) -> float:
         waited = (chain.span * step + chain.products * fixed + chain.columns * per_column
+                  + chain.mma_products * mma_fixed + chain.mma_columns * mma_per_column
+                  + chain.fences * fence + chain.fence_bytes * per_fenced
                   + chain.barriers * barrier + chain.exposed
                   + max(0.0, chain.whole_copies * copied + chain.whole_copy_bytes * per_byte))
         # Seconds already priced (`Chain.seconds`: launches one after another, each at its own rings) wait

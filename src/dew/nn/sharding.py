@@ -92,6 +92,15 @@ width for."""
 STREAMS: LogicalAxes = ("activation_batch", "activation_length", None, "activation_embed")
 """Hyper-connections' `[batch, length, streams, width]` residual streams: `RESIDUAL`'s placement, each token's
 streams whole."""
+
+
+def residual_axes(x) -> LogicalAxes:
+    """`x`'s logical axes as a residual `[batch, length, ..., width]`: `RESIDUAL`'s, any axes between its
+    length and width (a token's stack of residuals: hyper-connections' streams, `STREAMS`, or a depth read's
+    sources) whole."""
+    return (*RESIDUAL[:2], *(None,) * (x.ndim - len(RESIDUAL)), RESIDUAL[-1])
+
+
 HEADS: LogicalAxes = ("activation_batch", "activation_length", "activation_heads", None)
 """A `[batch, length, heads, head_dim]` query, or the attention's output."""
 KV_HEADS: LogicalAxes = ("activation_batch", "activation_length", "activation_kv", None)

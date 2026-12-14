@@ -135,3 +135,12 @@ def test_a_router_that_selects_every_expert_and_group_flips_nothing(groups):
     captured = selection_margins.capture(router)(variables, hidden)
     mixture = {"top_k": 8, "groups_per_token": groups, "expert_groups": groups}
     assert np.isinf(selection_margins.margin({"mixture": mixture}, captured, f"{groups} groups"))
+
+
+def test_a_looped_routers_margin_is_its_nearest_passes():
+    """A looped layer's Router selects once a pass, each call captured apart: its margin is the least of
+    every pass's, a pass's tie not hidden behind a later pass's clear choice (row 16819: Inkling 2's second
+    pass through its layer 4 parted a replayed block from its walk)."""
+    near, clear = np.asarray([[1.0, 1.0 + 1e-7, 0.0]]), np.asarray([[1.0, 2.0, 0.0]])
+    calls = {"intermediates": {"layers_4": {"mlp": {"gate": {"selection": (clear, near, clear)}}}}}
+    assert margin({"mixture": {"top_k": 1}}, calls, "a looped router") < MARGIN

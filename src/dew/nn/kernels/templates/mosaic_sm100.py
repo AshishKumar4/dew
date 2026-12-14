@@ -436,7 +436,9 @@ class ScaleRing(CommittedRing):
         slot, slots, (rows, columns) = rings.opaque(turn.slot), self.smem.shape[0], self.tmem.shape
         if rows == SCALE_ROWS:
             return self.tmem.at[:, pl.ds(slot * (columns // slots), columns // slots)]
-        return self.tmem.at[pl.ds(slot * (rows // slots), rows // slots), :]
+        # Whole tiles of rows, the only rows a tensor-memory ref of scales slices: its first row a multiple of
+        # a tile's, stated where its slot is traced.
+        return self.tmem.at[pl.ds(pl.multiple_of(slot * (rows // slots), SCALE_ROWS), rows // slots), :]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -820,14 +822,17 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
 
     def stream_tensor_columns(self, blocks: dict, stages: int) -> int:
         # Each block-scale ring's tensor memory as `streams` allocates it (`scale_memory` in `SCALES_LAYOUT`,
-        # its rows past 128 and its replication its own columns: `resources.tensor_memory_columns`).
+        # its rows past 128 and its replication its own columns: `resources.tensor_memory_columns`); a slot
+        # of several tiles of scale rows (a 256-column product's matrix scales) is its whole tiles' columns,
+        # which a slice of its rows reads (`ScaleRing._scales`). jax 0.12.2.post22's tensor-memory refs slice
+        # block scales so one tile of scale columns wide alone (an MXFP8 step's four scales a row, not an
+        # NVFP4 step's eight, whose compiled projection refused to lower): wider, more than all of tensor
+        # memory, so no tile takes one.
+        scaled = [shape for shape, _ in blocks.values() if tuple(shape[-2:]) == SCALE_TILE]
+        if any(shape[-4] > 1 and shape[-3] > 1 for shape in scaled):
+            return (generation.gpu_target().tmem_columns or 0) + 1
         memories = [(scale_memory(shape, stages), dtype) for shape, dtype in blocks.values()
                     if tuple(shape[-2:]) == SCALE_TILE]
-        if any(rows > SCALE_ROWS for (rows, _), _ in memories):
-            # A slot of several tiles of scale rows (a 256-column product's matrix scales) is sliced by its
-            # rows, which the pinned JAX's tensor-memory refs refuse (jax 0.12.2.post22 slices them): more
-            # than all of tensor memory, so no tile takes one.
-            return (generation.gpu_target().tmem_columns or 0) + 1
         return resources.tensor_memory_columns([
             plgpu.TMEM(memory, dtype, layout=plgpu.TMEMLayout.SCALES_LAYOUT) for memory, dtype in memories])
 

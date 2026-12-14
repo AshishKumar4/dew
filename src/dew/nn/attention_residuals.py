@@ -62,7 +62,7 @@ from .derivatives import Realization, Statement, bind
 from .flops import projection_flops
 from .norms import unweighted_rmsnorm
 from .precision import at_least_fp32, computed_einsum, rms_statistics
-from .sharding import constrained, declared
+from .sharding import constrained, declared, residual_axes
 
 
 @dataclasses.dataclass(frozen=True)
@@ -233,6 +233,26 @@ def window_rolled(blocks: jax.Array, partial: jax.Array) -> jax.Array:
     return jnp.concatenate([first, older + held[:, :, :1], held[:, :, 1:], partial[:, :, None]], axis=2)
 
 
+class ReadTables(NamedTuple):
+    """A loop read's parameters (`DepthAttention.read_parameters`), each a row a pass's or a knot's, which a
+    read weighs by its rows' weights `at` `[..., rows]`, beside the loop's keys of its sources."""
+
+    queries: jax.Array
+    """Each row's content query `[rows, D]`, which scores each source's normalized rows."""
+    bias: jax.Array | None
+    """Each row's bias `β` `[rows, n, D]` of each source's weight (`anchored_departure`); None for a mixture
+    read, whose softmax mixture of its sources replaces the stream (`DepthAttention.mixture`)."""
+    adapter_a: jax.Array | None = None
+    """Each row's low-rank map into the read's adapter `[rows, D, r]`, where it adapts."""
+    adapter_b: jax.Array | None = None
+    """Each row's low-rank map out of it `[rows, r, D]`."""
+    identities: jax.Array | None = None
+    """Each row's identity query `[rows, D]`, which scores each source's identity key (`keys`)."""
+    keys: jax.Array | None = None
+    """Each source's identity key `[n, D]`, the loop's, which no source's value moves: where the source lies
+    among the loop's blocks and passes (a trainable vector a block a pass)."""
+
+
 class DepthAttention(nn.Module):
     """Mix `[B, S, n, D]` sources into `[B, S, D]` by one learned pseudo-query.
 
@@ -267,6 +287,12 @@ class DepthAttention(nn.Module):
     rows: int = 1
     """The rows an anchored site's query and biases hold (`anchored`)."""
     adapter_rank: int = 0
+    identity_keys: bool = False
+    """Whether an anchored site's rows each hold an identity query (`identity_query_<r>`, drawn at zero),
+    which scores the loop's key of each source (`ReadTables.keys`) beside its content."""
+    mixture: bool = False
+    """Whether an anchored site's read is the softmax mixture of its sources, which replaces the stream
+    (`ResidualReads.anchored` False), rather than its biased departure from it: no `bias`."""
 
     def setup(self):
         if self.anchored is not None:
@@ -275,8 +301,8 @@ class DepthAttention(nn.Module):
                                  f"{len(self.anchored)} weights")
             self.queries = tuple(self.param(f'query_{row}', nn.initializers.zeros, (self.emb_features,),
                                             jnp.float32) for row in range(self.rows))
-            self.bias = self.param('bias', nn.initializers.zeros,
-                                   (self.rows, self.sources, self.emb_features), jnp.float32)
+            self.bias = None if self.mixture else self.param(
+                'bias', nn.initializers.zeros, (self.rows, self.sources, self.emb_features), jnp.float32)
             if self.adapter_rank:
                 # Each row is a separate matrix for matrix optimizers. A zero output
                 # factor leaves the initial trajectory unchanged.
@@ -287,6 +313,10 @@ class DepthAttention(nn.Module):
                 self.adapter_b = self.param(
                     'adapter_b', declared(nn.initializers.zeros, ('groups', None, 'embed')),
                     (self.rows, rank, width), jnp.float32)
+            if self.identity_keys:
+                width = self.emb_features
+                self.identities = tuple(self.param(f'identity_query_{row}', nn.initializers.zeros, (width,),
+                                                   jnp.float32) for row in range(self.rows))
             return
         # An ungained query (`gained=False`) is its kernel alone, its gain none rather than a held one.
         self.scale = (self.param('scale', nn.initializers.ones, (self.emb_features,), jnp.float32)
@@ -320,25 +350,31 @@ class DepthAttention(nn.Module):
         two projections of `adapter_rank`."""
         return num_sources + 2 * self.rows * self.adapter_rank
 
-    def read_parameters(self) -> tuple[jax.Array, ...]:
-        """Keep these small tables whole before contracting with row-sharded token weights.
+    def read_parameters(self, keys: jax.Array | None = None) -> ReadTables:
+        """An anchored site's tables, beside the loop's `keys` of its sources where it reads them
+        (`identity_keys`). Keep these small tables whole before contracting with row-sharded token weights.
         Splitting the width over the same axes would exchange a vector at every token."""
-        whole = jax.sharding.PartitionSpec()
-        tables = (jnp.stack(self.queries), self.bias)
-        if self.adapter_rank:
-            tables += (self.adapter_a, self.adapter_b)
-        return tuple(constrained(table, whole) for table in tables)
+        adapters = (self.adapter_a, self.adapter_b) if self.adapter_rank else (None, None)
+        identities = jnp.stack(self.identities) if self.identity_keys else None
+        if (identities is None) != (keys is None):
+            raise ValueError("a site with identity queries reads the loop's keys of its sources, and one "
+                             "without reads none")
+        tables = ReadTables(jnp.stack(self.queries), self.bias, *adapters, identities, keys)
+        return jax.tree.map(lambda table: constrained(table, jax.sharding.PartitionSpec()), tables)
 
-    def __call__(self, values, at=None):
+    def __call__(self, values, at=None, keys=None, valid=None):
         # The values' cotangent leaves only with the query's scale and kernel gradients formed, the
         # mixture recomputed from its operands in the reverse mode (a launch of its meaning, `bind`): XLA
         # otherwise puts those reductions over every token off to the step's end, holding the fp32 keys and
         # values live across layers and an exit-gated loop's unrolled passes (row 11713). A call a
         # quantization may own or a caller watches runs as it is (`watched_or_owned`). An anchored site's
-        # sources are a tuple of `[B, S, D]` arrays, exactly as many as it reads, and its rows' weights `at`.
+        # sources are a tuple of `[B, S, D]` arrays, exactly as many as it reads, its rows' weights `at` and,
+        # where it reads them, the loop's `keys` of those sources (`identity_keys`), and those it reads where
+        # not all (`valid`, `anchored_departure`'s).
         if self.anchored is not None:
-            operands = (tuple(values), jnp.asarray(at, jnp.float32), self.read_parameters())
-            attended = functools.partial(_anchored, starts=self.anchored, eps=self.norm_eps)
+            operands = (tuple(values), jnp.asarray(at, jnp.float32), self.read_parameters(keys), valid)
+            attended = functools.partial(_anchored, starts=self.anchored, eps=self.norm_eps,
+                                         scaled=self.scaled)
         else:
             read = depth_rectified if self.rectified else depth_attended
             operands = (values, (self.scale, self.kernel, *((self.bias,) if self.rectified else ())))
@@ -365,24 +401,27 @@ class ReadBank:
     sources: tuple[jax.Array, ...]
     opened: jax.Array
     weights: jax.Array
-    parameters: tuple[jax.Array, ...]
+    parameters: ReadTables
     first: int = struct.field(pytree_node=False)
     starts: tuple[float, ...] = struct.field(pytree_node=False)
     eps: float = struct.field(pytree_node=False)
+    scaled: bool = struct.field(pytree_node=False, default=True)
 
     @classmethod
-    def over(cls, sources, opened, weights, first, sites):
-        """Stack the sub-block after its first read, which has no partial offset yet."""
-        tables = jax.tree.map(lambda *values: jnp.stack(values), *(site.read_parameters() for site in sites))
+    def over(cls, sources, opened, weights, first, sites, keys=None):
+        """Stack the sub-block after its first read, which has no partial offset yet; `keys`, the loop's of
+        the sources its layers read, where they read them (`DepthAttention.identity_keys`)."""
+        tables = jax.tree.map(lambda *values: jnp.stack(values),
+                              *(site.read_parameters(keys) for site in sites))
         return cls(sources, opened, jnp.asarray(weights, jnp.float32), tables, first,
-                   sites[0].anchored, sites[0].norm_eps)
+                   sites[0].anchored, sites[0].norm_eps, sites[0].scaled)
 
     def rows(self, first: int, count: int):
         return _layer_rows(self.parameters, first - self.first, count)
 
     def departure(self, state, parameters):
-        read = functools.partial(_anchored, starts=self.starts, eps=self.eps)
-        return _bound_read(read, ((*self.sources, state - self.opened), self.weights, parameters))
+        read = functools.partial(_anchored, starts=self.starts, eps=self.eps, scaled=self.scaled)
+        return _bound_read(read, ((*self.sources, state - self.opened), self.weights, parameters, None))
 
 
 @struct.dataclass
@@ -429,11 +468,12 @@ class SpanReads:
 
     fixed: tuple[jax.Array, ...]
     weights: jax.Array | None
-    parameters: tuple[jax.Array, ...] | None
+    parameters: tuple[ReadTables, jax.Array, jax.Array] | None
     state: SpanState
     first: int = struct.field(pytree_node=False)
     period: int = struct.field(pytree_node=False)
     eps: float = struct.field(pytree_node=False, default=0.0)
+    scaled: bool = struct.field(pytree_node=False, default=True)
 
     def rows(self, first: int, count: int):
         assert self.parameters is not None, "a first pass's sub-blocks read nothing"
@@ -450,33 +490,34 @@ class SpanReads:
         valid = jnp.concatenate([jnp.ones((len(self.fixed),), jnp.float32),
                                  (jnp.arange(slots) < state.index).astype(jnp.float32)])
         return PeriodReads(sources, state.opened, jnp.asarray(self.weights, jnp.float32), valid, parameters,
-                           0, self.eps)
+                           0, self.eps, self.scaled)
 
 
 @struct.dataclass
 class PeriodReads:
     """One sub-block's reads inside a scan over a pass's sub-blocks (`SpanReads.at`): its sources, the stream
     it opened at, the reads' row weights, which sources but its partial offset it reads (`valid`, one where
-    it does, zero where not), and its
-    layers' rows (`SpanReads.parameters`' layout), one a layer from `first`."""
+    it does, zero where not), and its layers' rows (`SpanReads.parameters`' layout: each layer's tables,
+    the weights `ω` its stream gives its sources and whether it reads a partial offset), one a layer from
+    `first`."""
 
     sources: tuple[jax.Array, ...]
     opened: jax.Array
     weights: jax.Array
     valid: jax.Array
-    parameters: tuple[jax.Array, ...]
+    parameters: tuple[ReadTables, jax.Array, jax.Array]
     first: int = struct.field(pytree_node=False)
     eps: float = struct.field(pytree_node=False)
+    scaled: bool = struct.field(pytree_node=False, default=True)
 
     def rows(self, first: int, count: int):
         return _layer_rows(self.parameters, first - self.first, count)
 
     def departure(self, state, parameters):
-        *tables, starts, partial = parameters
+        tables, starts, partial = parameters
         valid = jnp.concatenate([self.valid, jnp.reshape(partial, (1,)).astype(self.valid.dtype)])
-        read = functools.partial(_masked, eps=self.eps)
-        return _bound_read(read, ((*self.sources, state - self.opened), self.weights, tuple(tables), starts,
-                                  valid))
+        read = functools.partial(_masked, eps=self.eps, scaled=self.scaled)
+        return _bound_read(read, ((*self.sources, state - self.opened), self.weights, tables, starts, valid))
 
 
 def shifted_input(state, departure):
@@ -508,7 +549,7 @@ def depth_rectified(values: jax.Array, scale: jax.Array, kernel: jax.Array, bias
     dtype. A zero kernel with a unit bias sums the sources as they are."""
     wide = at_least_fp32(values.dtype)
     query = scale.astype(wide) * kernel[:, 0].astype(wide)
-    keys = unweighted_rmsnorm(values, norm_eps, implementation='xla')
+    keys = unweighted_rmsnorm(values, norm_eps, implementation='xla', axes=residual_axes(values))
     scores = computed_einsum('bsnd,dq->bsnq', keys, query[:, None], dtype=values.dtype)[..., 0].astype(wide)
     if scaled:
         scores = scores * jnp.asarray(keys.shape[-1] ** -0.5, wide)
@@ -526,7 +567,7 @@ def depth_read(values: jax.Array, queries: jax.Array, *, norm_eps: float,
     (`dew.nn.precision.computed_einsum`: a bf16 run's Tensor Cores, `ACCURATE`'s exact float32; row 12918).
     With `normalize_values` the mixture sums the sources as their keys read them; with `scaled` each score
     is over the root of the width."""
-    keys = unweighted_rmsnorm(values, norm_eps, implementation='xla')
+    keys = unweighted_rmsnorm(values, norm_eps, implementation='xla', axes=residual_axes(values))
     mixed = depth_mixed(keys, queries, keys if normalize_values else values, scaled=scaled)
     return mixed.astype(values.dtype)
 
@@ -545,14 +586,14 @@ def depth_mixed(keys: jax.Array, queries: jax.Array, values: jax.Array, *, scale
     return computed_einsum('bsnq,bsnd->bsqd', weights, values, dtype=compute)
 
 
-def _anchored(values, at, parameters, *, starts, eps):
+def _anchored(values, at, tables, valid, *, starts, eps, scaled):
     """An anchored site's read (`DepthAttention.__call__`) of its operands."""
-    return anchored_departure(values, starts, at, *parameters, norm_eps=eps)
+    return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled, valid=valid)
 
 
-def _masked(values, at, parameters, starts, valid, *, eps):
+def _masked(values, at, tables, starts, valid, *, eps, scaled):
     """A sub-block's read in a scan over its pass's sub-blocks (`PeriodReads`) of its padded operands."""
-    return anchored_departure(values, starts, at, *parameters, norm_eps=eps, valid=valid)
+    return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled, valid=valid)
 
 
 def _read(read, values, parameters, **options):
@@ -560,27 +601,21 @@ def _read(read, values, parameters, **options):
     return read(values, *parameters, **options)
 
 
-def anchored_departure(values, starts, at, queries, bias, adapter_a=None, adapter_b=None, *,
-                       norm_eps: float, valid: jax.Array | None = None) -> jax.Array:
-    """An anchored site's departure (`DepthAttention.anchored`) from the stream that gives each of its sources
-    `values` (a tuple of `[B, S, D]` arrays, or `[B, S, M, D]` a multi-stream residual's, which `at` weighs
-    alike over its streams) the weight `starts` (`ω`), in at least float32:
+def source_scores(values, at, tables: ReadTables, *, norm_eps: float, scaled: bool,
+                  valid: jax.Array | None = None) -> jax.Array:
+    """A loop read's score of each of its sources `values` `[..., n]`, in at least float32: its content query
+    `q` against the source's normalized rows, over the root of the width where `scaled`, plus, where the read
+    holds identity queries, its identity query against the loop's key of the source,
 
-        D = Σ_s ((ω_s + β_s) alpha_s - ω_s) v_s,    alpha = n softmax_s(q · RMSNorm(v_s) / √D),
+        score_s = q · RMSNorm(v_s) (/ √D) + q_loop · k_s,
 
-    `q` and `β` its `queries` `[rows, D]` and `bias` `[rows, n, D]` weighed by `at` `[..., rows]`. The softmax
-    is taken over exactly its `n` sources, as each one's exponent over their mean (one at equal scores,
-    exactly, where `n` times a softmax would round), less their stopped maximum. At a zero query and bias
-    every share is one and the departure exactly zero. `valid` `[n]`, where given, one at each source it reads
-    among `values` (a sub-block's read in a scan over its pass's sub-blocks, `PeriodReads`, its sources
-    padded to the last sub-block's count, each one it does not read zero and weighed zero): one it does not
-    read takes no share and is no term of the softmax, its mean over the ones it reads."""
+    each query its `tables`' rows weighed by `at` (one-hot by pass, hat weights by time); a source `valid`
+    zeroes, where given, scores minus infinity (no term of a softmax over them)."""
     from .pass_rules import over_streams
 
     wide = at_least_fp32(values[0].dtype)
     at = over_streams(at, values[0].ndim).astype(wide)
-    query = jnp.einsum('...r,rd->...d', at, queries.astype(wide))
-    scale = jnp.asarray(queries.shape[-1] ** -0.5, wide)
+    query = jnp.einsum('...r,rd->...d', at, tables.queries.astype(wide))
 
     def score(value):
         # The source's normalized rows' dot with the query, its inverse RMS factored out of the sum: no
@@ -588,26 +623,62 @@ def anchored_departure(values, starts, at, queries, bias, adapter_a=None, adapte
         rows = value.astype(wide)
         return jnp.sum(rows * query, axis=-1) * rms_statistics(rows, norm_eps)[1][..., 0]
 
-    scores = jnp.stack([score(value) for value in values], axis=-1) * scale
-    if valid is not None:
-        scores = jnp.where(valid > 0, scores, -jnp.inf)
+    scores = jnp.stack([score(value) for value in values], axis=-1)
+    if scaled:
+        scores = scores * jnp.asarray(tables.queries.shape[-1] ** -0.5, wide)
+    if tables.identities is not None:
+        assert tables.keys is not None  # an identity query reads the loop's keys (`read_parameters`)
+        # Each row's identity query against each source's key, `[rows, n]`, the token's rows weighing them.
+        known = jnp.einsum('rd,nd->rn', tables.identities.astype(wide), tables.keys.astype(wide))
+        scores = scores + jnp.einsum('...r,rn->...n', at, known)
+    return scores if valid is None else jnp.where(valid > 0, scores, -jnp.inf)
+
+
+def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: float, scaled: bool = True,
+                       valid: jax.Array | None = None) -> jax.Array:
+    """An anchored site's departure (`DepthAttention.anchored`) from the stream that gives each of its sources
+    `values` (a tuple of `[B, S, D]` arrays, or `[B, S, M, D]` a multi-stream residual's, which `at` weighs
+    alike over its streams) the weight `starts` (`ω`), in at least float32:
+
+        D = Σ_s ((ω_s + β_s) alpha_s - ω_s) v_s,    alpha = n softmax_s(score_s),
+
+    `score` each source's (`source_scores`: its content query's score over the root of the width where
+    `scaled`, and its identity query's score of the loop's key of the source where the read holds one), `β`
+    the `tables`' bias `[rows, n, D]` weighed by `at` `[..., rows]`. The softmax is taken over exactly its `n`
+    sources, as each one's exponent over their mean (one at equal scores, exactly, where `n` times a softmax
+    would round), less their stopped maximum. At a zero query, identity query and bias every share is one and
+    the departure exactly zero. A read of no bias is a mixture (`ResidualReads.anchored` False, LoopRes's):
+    the softmax mixture of its sources replaces the stream, `D = Σ_s (softmax_s(score_s) - ω_s) v_s`. `valid`
+    `[n]`, where given, one at each source it reads among `values` (a sub-block's read in a scan over its
+    pass's sub-blocks, `PeriodReads`, its sources padded to the last sub-block's count, each one it does not
+    read zero and weighed zero): one it does not read takes no share and is no term of the softmax, its mean
+    over the ones it reads."""
+    from .pass_rules import over_streams
+
+    wide = at_least_fp32(values[0].dtype)
+    scores = source_scores(values, at, tables, norm_eps=norm_eps, scaled=scaled, valid=valid)
+    at = over_streams(at, values[0].ndim).astype(wide)
     shares = jnp.exp(scores - jax.lax.stop_gradient(jnp.max(scores, axis=-1, keepdims=True)))
-    if valid is None:
+    if tables.bias is None:
+        shares = shares / jnp.sum(shares, axis=-1, keepdims=True)
+    elif valid is None:
         shares = shares / jnp.mean(shares, axis=-1, keepdims=True)
     else:
         read = jnp.sum(valid.astype(wide))
         shares = shares / (jnp.sum(shares, axis=-1, keepdims=True) / read)
     departed = jnp.zeros(values[0].shape, wide)
     for index, (value, start) in enumerate(zip(values, starts, strict=True)):
-        weight = jnp.asarray(start, wide) + jnp.einsum('...r,rd->...d', at, bias[:, index].astype(wide))
-        moved = weight * shares[..., index, None] - jnp.asarray(start, wide)
-        departed = departed + moved * value.astype(wide)
-    if adapter_a is not None and adapter_b is not None:
+        share = shares[..., index, None]
+        if tables.bias is not None:
+            share = share * (jnp.asarray(start, wide)
+                             + jnp.einsum('...r,rd->...d', at, tables.bias[:, index].astype(wide)))
+        departed = departed + (share - jnp.asarray(start, wide)) * value.astype(wide)
+    if tables.adapter_a is not None and tables.adapter_b is not None:
         # Interpolate the low-rank maps' results. Multiplying interpolated factors
         # instead would introduce cross terms between neighbouring rows.
         stream = sum(jnp.asarray(start, wide) * value.astype(wide)
                      for value, start in zip(values, starts, strict=True))
-        normalized = unweighted_rmsnorm(stream, norm_eps, implementation='xla')
-        low = jnp.einsum('...d,rdk->...rk', normalized, adapter_a.astype(wide))
-        departed += jnp.einsum('...rk,rkd->...d', low * at[..., None], adapter_b.astype(wide))
+        normalized = unweighted_rmsnorm(stream, norm_eps, implementation='xla', axes=residual_axes(stream))
+        low = jnp.einsum('...d,rdk->...rk', normalized, tables.adapter_a.astype(wide))
+        departed += jnp.einsum('...rk,rkd->...d', low * at[..., None], tables.adapter_b.astype(wide))
     return departed

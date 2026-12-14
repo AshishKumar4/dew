@@ -465,6 +465,31 @@ def test_a_hyper_connections_write_and_its_streams_norms_hold_the_float64_gate(w
             ("seam", "x", "branch", "inject", "scale"), SEEDS[f"injected {width}"])
 
 
+@pytest.mark.parametrize("name", ["sm90", "sm103"])
+def test_a_seams_norm_takes_the_fused_kernel_no_kernel_named(name):
+    """A pre-norm seam over bf16 rows and a hyper-connection's injected seam, each as a block calls it
+    (`norms.stream_rms_normalized`, `norms.injected_rms_normalized`, no kernel named), take the fused norm on
+    an H100 and a B300, as a plain norm's rows do (`NormCase.received`): an H100's stream rows trained in
+    0.74x QuACK's time, where its composed step ran every hyper-connection seam in XLA's (row 16793)."""
+    from kernel_matrix import traced_routes
+
+    bf16 = jnp.bfloat16
+    rows, streams = jax.ShapeDtypeStruct((2, 64, 2048), bf16), jax.ShapeDtypeStruct((2, 64, 4, 2048), bf16)
+
+    def seam(x, branch, scale):
+        return norms.stream_rms_normalized(x, branch, scale, 1e-6, bf16, scale_offset=True,
+                                           scale_after_cast=False, fp32_statistics=True)
+
+    def injected(x, branch, injection, scale):
+        return norms.injected_rms_normalized(x, norms.Injected(branch, injection), scale, 1e-6, bf16,
+                                             scale_offset=True, scale_after_cast=False, fp32_statistics=True)
+
+    routes = [*traced_routes(name, seam, rows, rows, jax.ShapeDtypeStruct((2048,), bf16)),
+              *traced_routes(name, injected, streams, rows, jax.ShapeDtypeStruct((2, 64, 4), bf16),
+                             jax.ShapeDtypeStruct((4, 2048), jnp.float32))]
+    assert {(route.choice, route.kernel) for route in routes} == {("rms_norm", "pallas")}, routes
+
+
 def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way():
     """The injected seam at a hyper-connected 4-stream model's width on an H100, forward and reverse: each one
     launch, Triton's masked one at the norm's own warps as every ungated norm's wide rows take

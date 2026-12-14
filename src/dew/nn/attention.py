@@ -523,7 +523,7 @@ def template_attention(query, key, value, causal: bool, sliding_window, *, sinks
             params = (Side(rows_bias, template.Kind.QUERY),
                       Side(columns_bias, template.Kind.KEY))
         elif band_values is not None and band_origins is not None:
-            # A band read a tile at a time at its key tile's column (`band.band_tile`), its origins the
+            # A band read a tile at a time at its key tile's column (`band.band_column`), its origins the
             # side after it (`template.Kind.BAND`).
             params = (Side(band_values, template.Kind.BAND),
                       Side(band_origins[:, None, :], template.Kind.QUERY))

@@ -171,6 +171,32 @@ def _counted_alike(traced, config: tiling.Tiles, walk=None):
     return alike
 
 
+def test_a_grouped_derivation_weighs_each_tile_once_a_call():
+    """A call's derivations weigh each tile once however many of them ask (its filling areas', its program
+    counts', its splits': a cold hybrid step's 448 grouped derivations weighed 64,000 tiles, 45 s of its
+    trace), the tile derived the same."""
+    import collections
+
+    launch = grouped_matmul.MosaicGmm()
+    operands = (jax.ShapeDtypeStruct((2048, 1024), jnp.bfloat16),
+                jax.ShapeDtypeStruct((1, 1024, 2560), jnp.bfloat16), jax.ShapeDtypeStruct((1,), jnp.int32))
+    bound = launch.bind(*operands, out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=True)
+    weighed = collections.Counter()
+
+    def counted(ba, tile, target) -> bool:
+        weighed[tile] += 1
+        return launch._admits(ba, tile, target)
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        target = generation.gpu_target()
+        alone = launch._derived(bound, target, candidate=counted)
+        weighed.clear()
+        twice = tuning.one_call(lambda: [launch._derived(bound, target, candidate=counted)
+                                         for _ in range(2)])()
+    assert alone is not None and twice == [alone, alone], (alone, twice)
+    assert weighed and max(weighed.values()) == 1, weighed.most_common(2)
+
+
 @lowers("sm90")
 @pytest.mark.parametrize("launch,trans_rhs", [(grouped_matmul.MosaicGmm(), False),
                                               (grouped_matmul.MosaicGmm(), True),
