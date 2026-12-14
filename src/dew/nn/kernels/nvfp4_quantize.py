@@ -51,11 +51,11 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool,
     a byte (uint8, the even depth's in the low nibble) and E4M3 scales, `[..., depth / 2]` and
     `[..., depth / 16]`, or with `transpose` blocked along its rows, `[..., depth, rows / 2]` and
     `[..., depth, rows / 16]`; interpreted by Pallas where `interpret`. Under the run's fast forms
-    (`bits.nvfp4_fast`) Transformer Engine's arithmetic (`bits.nvfp4_fast_scaled`, at the encode scale XLA
-    takes here), its codes rounded a pair an instruction where the GPU converts them (`_paired`); under the
-    accurate forms `bits.nvfp4_blocks`' exact rule, `over` its per-element quotient (the run's,
-    `bits.nvfp4_quotient`, where None, or a check's own). `live`, an int32 scalar: each matrix's rows (the
-    last axis but one) from it on read as zeros, every row read where None."""
+    (`bits.nvfp4_fast`) Transformer Engine's arithmetic (`bits.nvfp4_fast_scaled`), its codes rounded a pair
+    an instruction where the GPU converts them (`_paired`); under the accurate forms `bits.nvfp4_blocks`'
+    exact rule, `over` its per-element quotient (the run's, `bits.nvfp4_quotient`, where None, or a check's
+    own). `live`, an int32 scalar: each matrix's rows (the last axis but one) from it on read as zeros, every
+    row read where None."""
     from dew.nn.kernels.templates import rows
 
     fast = bits.nvfp4_fast(jnp.float32)
@@ -70,7 +70,10 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool,
         across, along = values.shape
         blocks = values.reshape(across, along // NVFP4.depth, NVFP4.depth)
         if fast:
-            scaled, scales = bits.nvfp4_fast_scaled(blocks, 2, scale, candidate=_e4m3)
+            # The encode scale divided out once a program, in its program: XLA's scalar division took four
+            # launches of its own beside it on a B200.
+            encode = bits.nvfp4_encode_scale(scale)
+            scaled, scales = bits.nvfp4_fast_scaled(blocks, 2, encode, candidate=_e4m3)
             pairs = _paired(scaled.reshape(across, along), converts)
         else:
             codes, scales, _ = bits.nvfp4_blocks(blocks, 2, scale, encoded=True, over=over, candidate=_e4m3)
@@ -78,8 +81,7 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool,
         return pairs, jax.lax.bitcast_convert_type(scales, jnp.uint8)
 
     codes, scales = rows.map_blocks(x, coded, block=NVFP4.depth, name="nvfp4_quantize", transpose=transpose,
-                                    interpret=interpret, code_dtype=jnp.uint8, pack=2,
-                                    tensor=bits.nvfp4_encode_scale(tensor) if fast else tensor,
+                                    interpret=interpret, code_dtype=jnp.uint8, pack=2, tensor=tensor,
                                     live=live, tile=tile, warps=warps)
     return codes, jax.lax.bitcast_convert_type(scales, NVFP4.scale)
 
