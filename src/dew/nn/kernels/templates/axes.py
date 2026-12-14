@@ -66,7 +66,14 @@ def run_columns(by_axis: Mapping, axes: Sequence[str]) -> dict:
     if isinstance(columns, slice):
         narrowed = slice(columns.start // runs, columns.stop // runs)
     elif isinstance(columns, pl.Slice):
-        narrowed = pl.ds(columns.start // runs, columns.size // runs)
+        # A traced start is a tile's origin (`mosaic_gpu._side_origins`), a whole multiple of the tile's
+        # width: its run's a multiple of the run's, stated, as Mosaic GPU proves no quotient's divisibility,
+        # so a run's copy lands in staging tiled as the epilogue's register load reads it (a warpgroup
+        # MMA's run tiles found no layout at an origin of unknown alignment: row 16710).
+        start, size = columns.start // runs, columns.size // runs
+        if isinstance(start, jax.Array) and isinstance(size, int):
+            start = pl.multiple_of(start, size)
+        narrowed = pl.ds(start, size)
     else:
         narrowed = columns // runs
     return {**by_axis, 'columns': narrowed}
