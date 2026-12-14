@@ -988,7 +988,7 @@ def test_a_loops_routers_change_by_pass_from_their_stored_routing(rule):
         return tiny(num_layers=4, loop=loop, mixture=Mixture(experts=4, top_k=2, layers=(1, 2)))
 
     changing, plain = model(True), model(False)
-    variables = changing.init(jax.random.key(0), ids)
+    variables = nn.unbox(changing.init(jax.random.key(0), ids))
 
     def without(tree):
         return ({name: without(value) for name, value in tree.items() if name != "pass_delta"}
