@@ -711,7 +711,7 @@ def _formed_stages(family: mosaic.Family, stages: tuple, buffers: tuple, interpr
     them (each step summed apart, `_walked_gradient`)."""
     with family.staged_together():
         for stage, buffer in zip(stages, buffers, strict=True):
-            width = zeroing_columns(family, buffer.dtype)
+            width = min(zeroing_columns(family, buffer.dtype), stage.shape[1])
             for column in range(0, stage.shape[1], width):
                 columns = pl.ds(column, width)
                 held = stage.at[:, columns]
