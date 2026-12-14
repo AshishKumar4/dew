@@ -496,7 +496,8 @@ class _Program:
         self.eqns: dict[int, jcore.JaxprEqn] = {id(equation): equation for equation in jaxpr.eqns}
         self.order: dict[int, tuple] = {id(equation): (place, 0) for place, equation in enumerate(jaxpr.eqns)}
         self.written_since = itertools.count(1)
-        self.owner: dict[int, int] = {id(jaxpr.eqns[at]): owner for owner, each in made.items() for at in each}
+        self.owner: dict[int, int] = {id(jaxpr.eqns[at]): owner for owner, laid in made.items()
+                                      for at in laid}
         self.returned = {var for var in jaxpr.outvars if _variable(var)}
         # Each value's maker and readers, kept as equations move: a launch's moves read them, not the program.
         self.makers: dict[jcore.Var, jcore.JaxprEqn] = {}
