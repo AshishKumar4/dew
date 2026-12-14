@@ -1159,7 +1159,7 @@ def test_an_expert_permutation_holds_every_order():
                     "an expert permutation", plain_fn=lambda rows: rows[permutation], taking=BOUND_ORDERS)
 
 
-ROUTES = jnp.asarray([3, 0, 5, 1, 4, 2], jnp.int32)
+ROUTES = np.asarray([3, 0, 5, 1, 4, 2], np.int32)
 """Three tokens' two routes each, slot `2 t + k`, sorted by expert: the order the routes' contracts walk."""
 
 

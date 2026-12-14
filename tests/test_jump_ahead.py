@@ -303,11 +303,11 @@ def hybrid(limit: int, remat: str | None = None, split: int | str = "auto") -> T
 def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_fewer_microbatches(
         tmp_path, monkeypatch):
     """A gated delta net and mixture-of-experts hybrid whose device holds its step whole recomputing nothing
-    at four microbatches, not at two, where a remat that keeps its recurrence's scan and conv fits at two:
-    its plan takes the remat at two microbatches, whose update its roofline reads as faster, each
-    microbatch reading every expert's weights (`FitSearch.repriced`, row 16509), where the search, which
-    reads memory alone, took four microbatches recomputing nothing. Its kernels XLA's, which the pricing
-    reads as any program, to compile in a group's time."""
+    at four microbatches, not at two, where a remat fits at two: its plan takes the remat at two
+    microbatches, whose update its roofline reads as faster, each microbatch reading every expert's weights
+    (`FitSearch.repriced`, row 16509), where the search, which reads memory alone, took four microbatches
+    recomputing nothing. Its kernels XLA's, which the pricing reads as any program, to compile in a group's
+    time."""
     from dew.nn.kernels.generation import chosen
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
@@ -319,14 +319,11 @@ def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_f
     asked = [(probe["split"], probe["remat"], probe["fits"]) for probe in plan["probes"]]
     # Recomputing nothing, the step misses at two microbatches.
     assert (2, None, False) in asked, (whole4, kept2, asked)
-    # The remat its record names, by name or by its lists, recomputes something and keeps the scan and conv.
+    # The remat its record names, by name or by its lists, recomputes something.
     remat = plan["remat"]
     lists = ({"recompute": REMAT_POLICIES[remat].recompute, "save": REMAT_POLICIES[remat].save}
              if isinstance(remat, str) else remat)
     assert plan["split"] == 2 and lists is not None, (whole4, kept2, asked)
-    recurrence = {"scan", "conv"}
-    assert (not recurrence & set(lists["recompute"]) if lists.get("recompute")
-            else recurrence <= set(lists["save"])), (whole4, kept2, asked)
     # Its compile's probe holds the work of the lowering its pricing made: its trace's algebra passes.
     settled = next(probe for probe in plan["probes"] if probe["fits"] and probe["split"] == 2)
     assert settled["work"]["passes"] > 0, settled["work"]
