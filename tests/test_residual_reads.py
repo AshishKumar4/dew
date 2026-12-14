@@ -774,7 +774,7 @@ def test_a_refined_query_reads_its_routers_changes_by_pass_as_its_walks_pass_did
     deltas = [path for path in flat if path[-1] == "pass_delta"]
     assert deltas, sorted(flat)
     key = jax.random.key(16812)
-    moved = {path: jax.random.normal(jax.random.fold_in(key, index), flat[path].shape)
+    moved = {path: jax.random.normal(jax.random.fold_in(key, index), np.shape(flat[path]))
              for index, path in enumerate(deltas)}
     variables = {**variables, "params": unflatten_dict({**flat, **moved})}
     _, state = looped.apply(variables, tokens, mutable=[REFINEMENT])
@@ -783,7 +783,7 @@ def test_a_refined_query_reads_its_routers_changes_by_pass_as_its_walks_pass_did
     np.testing.assert_array_equal(queried, last)
     # A row's own time, its rows of change read over each of its tokens (`moe.Router.logits`).
     by_row = looped.apply(variables, anchor, first, jnp.zeros(tokens.shape[0]), tokens, method="refined")
-    assert by_row.shape == last.shape and np.isfinite(np.asarray(by_row)).all()
+    assert np.shape(by_row) == np.shape(last) and np.isfinite(np.asarray(by_row)).all()
 
 
 def _unet(loop: Loop | None) -> UNet2DCondition:
