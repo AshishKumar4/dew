@@ -413,6 +413,30 @@ def block_selected(tokens: int, block: int) -> np.ndarray:
     return runs
 
 
+def scattered_runs(tokens: int, runs: int) -> np.ndarray:
+    """`runs` short runs a query `[1, tokens, runs, 2]` at scattered keys (a sparse selection's): up to four
+    keys each, some empty, some overlapping."""
+    rng = np.random.default_rng(0)
+    start = rng.integers(0, tokens, (1, tokens, runs))
+    end = np.minimum(start + rng.integers(0, 5, start.shape), tokens)
+    return np.stack([start, end], axis=-1).astype(np.int32)
+
+
+@INTERPRETS
+def test_runs_past_a_walks_registers_are_read_as_their_keys_bits_interpreted():
+    """72 scattered causal runs a query, past a warpgroup walk's registers and a tcgen05 one's: their keys'
+    bits (`attention.key_bits`) hold exactly the keys the runs do, none past them, and the forward and
+    backward reading them are on par with the reference (check 1) on sm90 and sm103."""
+    spans = template.spans(256, 256, 1, causal=True, runs=jnp.asarray(scattered_runs(256, 72)))
+    places = jnp.arange(9 * 32)
+    bits = template.key_bits(spans, words=9)[:, places // 32, :] >> (places % 32)[None, :, None] & 1
+    np.testing.assert_array_equal(np.asarray(bits[:, :256]).transpose(0, 2, 1) == 1,
+                                  np.asarray(template.dense(spans)))
+    np.testing.assert_array_equal(np.asarray(bits[:, 256:]), 0)
+    _check_spans("scattered runs", spans, (1, 256, 2, 1), [("sm90", None), ("sm103", None)], interpret=True,
+                 backward=True, include_forward=True, routed=False, seeds=8)
+
+
 def _host_primitives(jaxpr) -> list:
     from dew.nn import programs
 
@@ -465,6 +489,15 @@ def test_a_tpu_cores_forward_and_backward_are_on_par_under_a_score_hooks_paramet
     _check_spans("causal", documents, (1, 160, 2, 1), interpret=True, backward=True, include_forward=True,
                  score=COMBINED_HOOKS["key-tile"], pins=(None, None), target=generation.gpu_target("v5e"),
                  routed=False, seeds=16)
+
+
+@INTERPRETS
+def test_a_tpu_cores_segmented_dq_walk_is_on_par_over_padded_full_tiles_interpreted():
+    """A v5e's dQ walk of a full call segments its steps (`reach(segments=True)`): two whole 128-key tiles,
+    then the padded third masked, and the padded last query block's all masked."""
+    tiles = attention_mosaic.BackwardTiles(128, 128, 2, 1, family="mxu", columns=1)
+    _check_spans("full", template.spans(320, 320, 1), (1, 320, 2, 1), interpret=True, backward=True,
+                 pins=(None, tiles), target=generation.gpu_target("v5e"), routed=False, seeds=16)
 
 
 @INTERPRETS

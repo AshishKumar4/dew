@@ -351,14 +351,14 @@ def _scores(walk: _Backward, coords: algebra.Coords, params: tuple, s, dp, peak,
                                                              masked=masked)
         # On the MXU, dP from a tiled matmul and its centre from a row dot can round differently even
         # when they are the very same inner product. Other keys keep their normal subtraction order.
-        at_anchor = (coords.k_pos == coords.queries(_read(chosen), coords.k_pos)
+        at_anchor = (algebra.at_key(coords, _read(chosen))
                      if uses_anchor_key(walk.program.family, walk.dropped) else None)
         cotangents = _score_cotangents(coords, weights, dp, anchor, delta, seen, at_anchor=at_anchor)
         return exponentials, weights, cotangents, slopes, seen
     logits, slopes, seen = _score_logits(walk, coords, params, s, masked=masked)
     # A dropping anchor's centre can survive where its tile's product rounds to zero before the multiplier
     # joins it; take its self-difference as 0 as the accurate form does. The undropped fast form omits it.
-    at_anchor = coords.k_pos == coords.queries(_read(chosen), coords.k_pos)
+    at_anchor = algebra.at_key(coords, _read(chosen))
     tiles = {"logits": logits, "products": dp, "peak": _read(peak), "total": _read(total),
              "anchor": _read(anchor), "delta": _read(delta), "at_anchor": at_anchor}
     if multiplier is not None:

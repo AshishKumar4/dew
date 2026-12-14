@@ -60,6 +60,7 @@ from dew.nn.kernels.templates.attention import (
     head_width,
     kept_dtype,
     kept_value,
+    key_bits,
     key_tiles,
     kind_of,
     padded_call,
@@ -1184,10 +1185,11 @@ class _Spans(NamedTuple):
     block_q]`), and the query tiles reading each key block, `q_lo`, `q_hi` (`[B, Kp // block_k]`, a key
     block's walk's: None for a launch walking query blocks); with
     documents, the queries' and keys' ids (`[B, Qp]`, `[B, Kp]`) and the blocks' uniform ones (`query_doc`,
-    `key_doc`)."""
+    `key_doc`); where a call's runs outgrow its walks' registers (`reads_bits`), its keys' bits, which the
+    walks read in place of the runs (`[B, W, Qp]`, `attention.key_bits`; its bounds then None)."""
 
-    start: jax.Array
-    end: jax.Array
+    start: jax.Array | None
+    end: jax.Array | None
     lo: jax.Array | None
     hi: jax.Array | None
     full_lo: jax.Array | None
@@ -1201,6 +1203,7 @@ class _Spans(NamedTuple):
     walk_lo: jax.Array | None = None
     walk_offset: jax.Array | None = None
     walk_count: jax.Array | None = None
+    bits: jax.Array | None = None
 
 
 def indexed_views(views: dict, tile: Callable | None) -> dict:
@@ -1400,14 +1403,15 @@ def modelled(spec: algebra.Forward, batch: int, heads: int, queries: int, widths
     return None if pairs is None else 2 * batch * heads * pairs * widths
 
 
-def _spans_of(spec: algebra.Forward, call: PaddedCall, block_q: int, block_k: int, *, readers: bool = False,
-              pair: int | None = None) -> _Spans | None:
+def _spans_of(spec: algebra.Forward, call: PaddedCall, block_q: int, block_k: int, family: mosaic.Family, *,
+              readers: bool = False, pair: int | None = None) -> _Spans | None:
     """A spans call's `_Spans` at `block_q` by `block_k` tiles over its padded keys (None for a full or
     causal call, whose programs take their tiles from their places), with each key block's query readers
     where a launch walks key blocks (`readers`: the backward's; skipped by forwards to avoid unused
     reductions). A call's runs (`KeySpans`) lie run by
-    run, `[B, R, Qp]`, so a program reads each run's bounds as a row (`_coords`); its blocks walk their
-    runs' envelopes (`attention.block_map`), each tile masked by the union of its queries' runs
+    run, `[B, R, Qp]`, so a program reads each run's bounds as a row (`_coords`), or, where they outgrow the
+    registers of a walk on `family` (`reads_bits`), its tile's words of the keys' bits; its blocks walk
+    their runs' envelopes (`attention.block_map`), each tile masked by the union of its queries' runs
     (`algebra.seen`), or where a launch walks query blocks of `pair` queries the tiles their runs select
     alone (`indexed_walk`)."""
     if spec.form != "spans":
@@ -1418,12 +1422,21 @@ def _spans_of(spec: algebra.Forward, call: PaddedCall, block_q: int, block_k: in
         return _Spans(call.start, call.end, None, None, None, None, None, None)
     key_spans = KeySpans(call.start, call.end, call.query_ids, call.key_ids, call.key_rows)
     blocks = block_map(key_spans, block_q, block_k)
-    start, end = (jnp.moveaxis(bound, 2, 1) if bound.ndim == 3 else bound for bound in (call.start, call.end))
-    walk = (indexed_walk(key_spans, pair, block_k) if pair is not None and call.start.ndim == 3
-            else (None, None, None))
+    walk_lo, walk_offset, walk_count = (indexed_walk(key_spans, pair, block_k)
+                                        if pair is not None and call.start.ndim == 3 else (None, None, None))
+    # The bits cover every key tile's words, the last tile's past the call's keys (none set) too; a call
+    # reading them passes its walks no bounds.
+    batch, queries, runs = call.start.shape if call.start.ndim == 3 else (*call.start.shape, 1)
+    words = -(-call.key_rows // block_k) * block_k // 32 + 1
+    bits = (key_bits(key_spans, words=words) if reads_bits(family, runs, words, batch * queries) else None)
+    start = end = None
+    if bits is None:
+        start, end = (jnp.moveaxis(bound, 2, 1) if bound.ndim == 3 else bound
+                      for bound in (call.start, call.end))
     return _Spans(start, end, blocks.lo, blocks.hi, blocks.full_lo, blocks.full_hi,
                   blocks.q_lo if readers else None, blocks.q_hi if readers else None,
-                  call.query_ids, call.key_ids, blocks.query_doc, blocks.key_doc, *walk)
+                  call.query_ids, call.key_ids, blocks.query_doc, blocks.key_doc, walk_lo, walk_offset,
+                  walk_count, bits)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1512,16 +1525,19 @@ class _Program[T: (Tiles, BackwardTiles)]:
         return seen_whole("causal" if self.causal else "full", first, walked, self.tiles.block_q,
                           self.tiles.block_k, self.keys, self.queries)
 
-    def reach(self, first, spans: _Spans | None, row):
-        """Return this query block's step bounds, mask predicate, unmasked run and step-to-tile map."""
+    def reach(self, first, spans: _Spans | None, row, *, segments: bool = False):
+        """Return this query block's step bounds, mask predicate, unmasked run and step-to-tile map. The run
+        (`segmented`'s) a causal dense walk's and an inference decode's, or wherever its whole steps are one
+        interval for a walk that `segments` them (a TPU core's: a step's branch on its mask would hold its
+        tile's values in memory across the branch); else None, a step's mask chosen at run time (`whole`)."""
         if spans is None:
             walked = self.walked(first)
             count = self.seen_whole(first, walked)
-            run = (None, count) if self.causal else None
+            run = (None, count) if self.causal or segments else None
             return *self._sliced(jnp.int32(0), walked), lambda index: index < count, run, None
         if spans.lo is None:
             lo, hi, full_lo, full_hi = self._positions_bounds(first, spans, row)
-            run = None if self.training else (full_lo, full_hi)
+            run = None if self.training and not segments else (full_lo, full_hi)
             return (*self._sliced(lo, hi), lambda i: (i >= full_lo) & (i < full_hi), run, None)
         block = lax.div(first, self.tiles.block_q)
         at = functools.partial(self._entry, row=row)
@@ -1536,7 +1552,9 @@ class _Program[T: (Tiles, BackwardTiles)]:
 
         tile = self.tile_of(first, spans, row)
         if tile is None:
-            return *self._sliced(at(spans.lo, block), at(spans.hi, block)), whole, None, None
+            interval = segments and (spans.query_doc is None or spans.key_doc is None)
+            run = (full_lo, full_hi) if interval else None
+            return *self._sliced(at(spans.lo, block), at(spans.hi, block)), whole, run, None
         count = at(spans.walk_count, lax.div(first, self.tiles.consumers * self.tiles.block_q))
         return *self._sliced(jnp.int32(0), count), lambda i: whole(tile(i)), None, tile
 
@@ -1572,7 +1590,9 @@ class _Program[T: (Tiles, BackwardTiles)]:
         each one's index, its interval `[start, end)` (batch row `row`'s) and whether the block holds its
         rows; as many as the block can hold. Uses a loop so per-position bounds are not unrolled and held
         live in registers across the walk."""
-        positions = spans.start.shape[1]
+        start, end = spans.start, spans.end
+        assert start is not None and end is not None  # a call read by position holds its bounds, no bits
+        positions = start.shape[1]
         held = min(positions, self.tiles.block_q // self.per_span + 1)
         at = lax.div(first, self.per_span)
 
@@ -1581,8 +1601,8 @@ class _Program[T: (Tiles, BackwardTiles)]:
             # A position past the call's holds no row: read its last one's, unused.
             index = jnp.minimum(position, positions - 1)
             holds = (position < positions) & (position * self.per_span < first + self.tiles.block_q)
-            return step(carry, position, self._entry(spans.start, index, row=row),
-                        self._entry(spans.end, index, row=row), holds)
+            return step(carry, position, self._entry(start, index, row=row), self._entry(end, index, row=row),
+                        holds)
 
         return lax.fori_loop(0, held, body, carry)
 
@@ -1722,7 +1742,8 @@ def _per_span(spec: algebra.Forward, spans: _Spans | None) -> int:
     positions where its programs read them by position (`_spans_of`), else 1."""
     if spans is None or spans.lo is not None:
         return 1
-    assert spec.queries is not None  # a call read by position states its queries (`_prepared`)
+    # A call read by position states its queries (`_prepared`) and holds its bounds.
+    assert spec.queries is not None and spans.start is not None
     return spec.queries // spans.start.shape[1]
 
 
@@ -1778,6 +1799,11 @@ def _coords(family: mosaic.Family, spans: _Spans | None, row, first, k_first, sh
         base, key_offsets = family.column_offsets(shape)
         key_start = k_first + base
         k_pos = key_start + key_offsets
+    elif not family.budgets_registers:
+        # A TPU core's keys as the tile's start and its offsets (`Coords.key_start`), which a comparison
+        # reads against a row's subtraction, not a tile's (`algebra.at_key`, `_keys_before`).
+        key_start, key_offsets = k_first, family.iota(shape, key_axis)
+        k_pos = key_start + key_offsets
     else:
         k_pos = places(k_first, key_axis) if keys_read else k_first + family.iota(shape, key_axis)
     keys = pl.ds(k_first, shape[key_axis])
@@ -1794,6 +1820,9 @@ def _coords(family: mosaic.Family, spans: _Spans | None, row, first, k_first, sh
                               key_start=key_start, key_offsets=key_offsets, drop_at=drop_at)
     bounds, query_ids = held if held is not None else _query_bounds(family, spans, row, first,
                                                                     shape[query_axis], keys_first=keys_first)
+    if isinstance(bounds, _BitsRead):
+        # The keys' bits, the tile's own words a step (`reads_bits`).
+        bounds = bounds.at(k_first, shape[key_axis])
     ids = None
     if query_ids is not None and spans.key_ids is not None:
         # Tie `k_first` to `first` via `lax.optimization_barrier` so resident-key walks read key ids inside
@@ -1810,6 +1839,33 @@ def streamed_runs(family: mosaic.Family, runs: int) -> bool:
     return family.budgets_registers and 2 * runs > family.rows
 
 
+KEY_BITS_LIMIT = 1 << 33
+"""The bytes of a call's keys' bits (`attention.key_bits`) past which its walks stream its runs instead:
+8 GiB, nearly four rows of 128K queries by 128K keys."""
+
+
+def reads_bits(family: mosaic.Family, runs: int, words: int, queries: int) -> bool:
+    """Whether a walk on `family` reads a call's `runs` intervals a query as its keys' bits (`_Spans.bits`,
+    `words` a row of its `queries`, a tile's words a step, `_BitsRead`): where the runs outgrow its
+    registers (`streamed_runs`), whose stream reads every run's two bounds each step where a tile's bits are
+    at most 8 words (256 keys), as long as the bits stay within `KEY_BITS_LIMIT`."""
+    return streamed_runs(family, runs) and 4 * words * queries <= KEY_BITS_LIMIT
+
+
+class _BitsRead(NamedTuple):
+    """A query block's reader of its keys' bits (`_Spans.bits`): `word(w)` the block's query vector of word
+    `w`, a tile's words read at its step (`at`)."""
+
+    word: Callable[[jax.Array], jax.Array]
+
+    def at(self, k_first, keys: int) -> algebra.KeyBits:
+        """The words of the `keys` keys from `k_first`, a multiple of their count: those from its own word
+        to the last its keys reach, which a count past a multiple of 32 starts at most `32 - gcd` into."""
+        first = lax.div(k_first, 32)
+        reach = keys + (32 - math.gcd(keys, 32)) % 32
+        return algebra.KeyBits(first, tuple(self.word(first + index) for index in range(-(-reach // 32))))
+
+
 def _query_bounds(family: mosaic.Family, spans: _Spans, row, first, count: int, *, keys_first: bool = False
                   ) -> tuple[tuple, jax.Array | None]:
     """A query block's intervals (one vector of bounds a call's run, `_spans_of`) and its ids, read from the
@@ -1817,14 +1873,18 @@ def _query_bounds(family: mosaic.Family, spans: _Spans, row, first, count: int, 
     share its queries, avoiding repeated global loads inside the loop."""
     rows = pl.ds(first, count)
     of_queries = family.columns_of if keys_first else family.rows_of
+    ids = None if spans.query_ids is None else of_queries(spans.query_ids.at[row, rows])
+    if (bits := spans.bits) is not None:
+        return _BitsRead(lambda word: of_queries(bits.at[row, word, rows])), ids
+    start, end = spans.start, spans.end
+    assert start is not None and end is not None  # a call reads its runs' bounds where it holds no bits
 
     def bounds_of(*run):
-        return of_queries(spans.start.at[(row, *run, rows)]), of_queries(spans.end.at[(row, *run, rows)])
+        return of_queries(start.at[(row, *run, rows)]), of_queries(end.at[(row, *run, rows)])
 
-    ids = None if spans.query_ids is None else of_queries(spans.query_ids.at[row, rows])
-    if spans.start.ndim == 2:
+    if start.ndim == 2:
         return (bounds_of(),), ids
-    runs = spans.start.shape[1]
+    runs = start.shape[1]
     if streamed_runs(family, runs):
         return algebra.RunStream(runs, bounds_of), ids
     return tuple(bounds_of(run) for run in range(runs)), ids

@@ -80,7 +80,7 @@ from dew.nn.kernels.templates.attention_mosaic_derivation import (
     shared_candidates,
 )
 from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_allocations, _dkv_summed_allocations, dq_widths
-from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL, _dq_allocations
+from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL, _dq_allocations, lane_partials
 from dew.nn.kernels.templates.attention_mosaic_forward import (
     NATURAL_NAME,
     SplitOutput,
@@ -482,7 +482,11 @@ class MosaicForward(_Mainloop[Tiles]):
         return hooks, decides, family, scaled, dispatched
 
     def _scaled_in_place(self, residuals: Kept, table) -> bool:
-        return residuals is not Kept.SPLIT and self.splits == 1 and table is None and not self.in_key
+        """Whether the call's scaled walk rewrites its common walk's outputs in place, launched under a device
+        predicate (`scaled_forward`), else under a branch: a GPU's, whose inactive programs exit at once; not
+        a TPU core's, whose launch pays each grid step its predicate skips, a branch launching none."""
+        return (residuals is not Kept.SPLIT and self.splits == 1 and table is None and not self.in_key
+                and not targets.tpu(self.launch_target()))
 
     def certified_walk(self, ba: tokamax.BoundArguments, config
                        ) -> Callable[[tuple, dict], jax.Array | tuple[jax.Array, ...]] | None:
@@ -2120,7 +2124,11 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                     if is_dq:
                         blocks = {"keys": ((tiles.block_k, width), dtype),
                                   "values": ((tiles.block_k, value_width), dtype)}
+                        # Its dQ accumulators and the row sums its walk carries in lane partials.
+                        lanes = lane_partials(layout)
+                        summed = () if lanes is None else (((tiles.block_q, lanes), jnp.float32),) * 2
                         held_values = (((tiles.block_q, share_w), jnp.float32),) * (2 if self.accurate else 1)
+                        held_values += summed
                         outputs = live
                     else:
                         blocks = {"queries": ((tiles.block_q, width), dtype),

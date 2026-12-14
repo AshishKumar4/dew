@@ -751,6 +751,15 @@ def _runs_and_walked_rows() -> list[Row]:
                                                         implementation="template"),
         (q_runs, q_runs, q_runs, _sd(2, 2048, 3, 2, dtype=jnp.int32))), certs_unspilled, ops="without"))
 
+    # 72 runs a query, past each family's registers: its forward and backward read their keys' bits.
+    def bits_step(q, k, v, do, r):
+        return _training_attention(template.spans(2048, 2048, 1, runs=r))(q, k, v, do)
+
+    bits_ops = (_sd(1, 2048, 8, 128), _sd(1, 2048, 2, 128), _sd(1, 2048, 2, 128), _sd(1, 2048, 8, 128),
+                _sd(1, 2048, 72, 2, dtype=jnp.int32))
+    found.extend(_row(gen, "bits-72-runs", lambda: (bits_step, bits_ops), _spill_free)
+                 for gen in ("sm90", "sm100", "sm103"))
+
     for gen, width, sp in (("sm100", 128, _CAUSAL_12K), ("sm100", 256, _CAUSAL_12K),
                            ("sm103", 256, _PACKED_12K)):
         def walked_4b(width=width, sp=sp):

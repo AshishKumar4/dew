@@ -29,6 +29,7 @@ from dew.nn.kernels.templates import (
 )
 from dew.nn.kernels.templates.attention import DKV_GRADS, TILED, Dropout, Kind, by_power, shared_place
 from dew.nn.kernels.templates.attention_mosaic_program import (
+    STATISTICS,
     BackwardTiles,
     TileWalk,
     _coords,
@@ -118,6 +119,8 @@ def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, v
                    family.schedule(consumers)]
     else:
         blocks["logits"] = ((block_q, width), dtype)
+    if streams_statistics(family):
+        blocks |= {name: ((block_q,), statistic) for name, statistic in STATISTICS.items()}
     if family.pairs_product:
         blocks = _paired_blocks(blocks, family.cluster, columns)
     if tiled:
@@ -228,7 +231,7 @@ def _dkv_step(walk: _Backward, resident: tuple, rows_of, coords_of, params_of, s
     read = walk.places_read(masked=masked)
     fused = add_dq is not None
     coords = coords_of(q_first, shape=shape, read=read)
-    rows = rows_of(q_first, count)
+    rows = rows_of(q_first, count, slots)
     dtypes = (do_slot.dtype, q_slot.dtype)
     if _splits_scores(walk):
         def between(s):
@@ -696,10 +699,23 @@ def _keys_stored(family: mosaic.Family, sums: tuple, views: tuple, stages: tuple
         after(lambda *scoped: stored(_output_stages(scoped, widths=widths, vectors=family.stages_vectors)))
 
 
+def streams_statistics(family: mosaic.Family) -> bool:
+    """Whether a dK/dV walk streams each query tile's `STATISTICS` through its rings beside its queries: a
+    TPU core's (a family budgeting no registers), which reads an array in device memory by a blocking copy
+    (`mosaic_tpu._read`), five a step that stall its walk, where its rings copy them a step ahead."""
+    return not family.budgets_registers
+
+
 def _stat_rows(family: mosaic.Family, stat_refs, row, head):
-    """Per-query-tile row-statistic loader bound to `(row, head)` for `attention_dkv`."""
-    return lambda q_first, rows: tuple(
-        functools.partial(family.columns_of, ref.at[row, head, pl.ds(q_first, rows)]) for ref in stat_refs)
+    """Per-query-tile row-statistic loader bound to `(row, head)` for `attention_dkv`: each statistic from
+    its stream's slot where the walk streams them (`streams_statistics`), else from its array."""
+    def rows_of(q_first, rows: int, slots: dict | None = None) -> tuple:
+        if slots is not None and streams_statistics(family):
+            return tuple(functools.partial(family.columns_of, slots[name]) for name in STATISTICS)
+        return tuple(functools.partial(family.columns_of, ref.at[row, head, pl.ds(q_first, rows)])
+                     for ref in stat_refs)
+
+    return rows_of
 
 
 def _group_dkv_walk(walk: _Backward, streams, named: dict, score_refs, stat_refs, *, row, kv_head,
@@ -714,7 +730,7 @@ def _group_dkv_walk(walk: _Backward, streams, named: dict, score_refs, stat_refs
     for g in range(group):
         head_g = kv_head * group + g
         _, streams_g = _query_streams(family, streams, named, (score_refs, walk.kinds), row, head_g,
-                                      heads=heads, shares=shares)
+                                      heads=heads, shares=shares, statistics=tuple(stat_refs))
         step_g = _consumer_step(
             _relayed(walk, relay, 0), (row, head_g), k_first, 0, 0, part, stage, shares,
             query_first=query_first, refs=refs, statistics=_stat_rows(family, stat_refs, row, head_g))
@@ -777,7 +793,8 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
         row, head = batch_head(family, heads, grid, grid_names)
         named = {"queries": q_ref, "douts": do_ref, **({} if l_ref is None else {"logits": l_ref})}
         views, streams_opened = ({}, streams) if group_dkv else _query_streams(
-            family, streams, named, (score_refs, kinds), row, head, heads=heads, shares=shares)
+            family, streams, named, (score_refs, kinds), row, head, heads=heads, shares=shares,
+            statistics=tuple(stat_refs))
         pair_first = family.program_index("k_tiles") * pair
         # A pair's CTAs walk every tile either's keys read (`TileWalk.common`), its products over both's.
         streamed = _streamed([program.readers(pair_first + index * block_k, q_steps, spans_of, row)[:2]
@@ -906,12 +923,16 @@ def _pair_keys_loaded(family: mosaic.Family, k_ref, scoped: tuple, place: tuple,
 
 
 def _query_streams(family: mosaic.Family, streams, named: dict, score: tuple, row, head, *,
-                   heads: int, shares: tuple) -> tuple[dict, dict]:
+                   heads: int, shares: tuple, statistics: tuple = ()) -> tuple[dict, dict]:
     """A dK/dV program's views of its query streams (`named`'s refs, `_views_of`; a pair's at its column
     `shares`, `_paired_views`) beside those of its score hook's parameters that ride them (`score`, their refs
-    and kinds: `score_views`, at the program's key tile), and its streams opened with them."""
+    and kinds: `score_views`, at the program's key tile) and of its query tiles' `statistics` where it streams
+    them (`streams_statistics`, a step a tile of each), and its streams opened with them."""
     refs, kinds = score
     views = _views_of(family, named, row, head, heads=heads)
+    if streams_statistics(family):
+        views |= {name: (ref.at[row, head], lambda j: (j,)) for name, ref in zip(STATISTICS, statistics,
+                                                                                    strict=True)}
     if family.pairs_product:
         views = _paired_views(views, shares)
     if riding(family, kinds, "queries"):
