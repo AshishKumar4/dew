@@ -638,6 +638,15 @@ class GpuTarget:
         return self.architecture.vmem_bytes
 
     @property
+    def kernel_vmem(self) -> int | None:
+        """The VMEM a Dew kernel on a TPU core may scope (`shared_budget`): half its VMEM (`vmem_bytes`), a
+        stated rule rather than a measurement, the other half headroom for what its compiler holds beside a
+        kernel's buffers and for XLA's own fusions. A kernel past XLA's default (`scoped_vmem`) states its own
+        limit at its launch's statement (`mosaic_tpu.VmemRings.kernel`). None on GPUs and where no rule
+        states the core's VMEM."""
+        return None if self.vmem_bytes is None else self.vmem_bytes // 2
+
+    @property
     def deep_left_copy(self) -> float:
         """The left blocks a TPU core's matmul lowering holds once more past `mosaic_tpu.COPY_DEPTH`
         (`Architecture.deep_left_copy`)."""
@@ -1031,8 +1040,9 @@ def tpu(target: GpuTarget) -> bool:
 
 def shared_budget(target: GpuTarget) -> int:
     """The scratch memory, in bytes, a program on `target` may stage: a GPU block's shared memory, which a
-    real device reports (`runtime_facts`), else `SHARED_BUDGET`; a TPU core's scoped VMEM
-    (`Architecture.scoped_vmem`), where it is known."""
+    real device reports (`runtime_facts`), else `SHARED_BUDGET`; the VMEM a TPU core's kernel may scope
+    (`GpuTarget.kernel_vmem`), else its scoped VMEM at XLA's default (`Architecture.scoped_vmem`), where it
+    is known."""
     if tpu(target) and target.scoped_vmem is not None:
-        return target.scoped_vmem
+        return target.kernel_vmem or target.scoped_vmem
     return target.shared_limit or SHARED_BUDGET

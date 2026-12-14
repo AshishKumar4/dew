@@ -1385,12 +1385,25 @@ def _tpu_device(generation: str) -> Mesh:
 def lower_tpu_case(fn, args, generation: str):
     """Trace and lower `fn` over `args` for a compile-only TPU of `generation`, under its abstract mesh and
     assumed generation so a kernel's `get_tpu_info` and target facts read that TPU."""
-    mesh = _tpu_device(generation)
-    replicated = NamedSharding(mesh, PartitionSpec())
+    with _on_tpu(generation):
+        return trace_tpu_case(fn, args, generation).lower()
+
+
+def trace_tpu_case(fn, args, generation: str) -> jax.stages.Traced:
+    """`fn` traced over `args` as `lower_tpu_case` lowers it: its program's kernels as a compile-only TPU of
+    `generation` takes them."""
+    replicated = NamedSharding(_tpu_device(generation), PartitionSpec())
     placed = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=replicated)
                           if isinstance(leaf, jax.ShapeDtypeStruct) else leaf, args)
-    with assumed(generation), jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
-        return jax.jit(fn).trace(*placed).lower()
+    with _on_tpu(generation):
+        return jax.jit(fn).trace(*placed)
+
+
+@contextlib.contextmanager
+def _on_tpu(generation: str):
+    """A compile-only TPU of `generation` assumed, its one-device mesh the abstract mesh."""
+    with assumed(generation), jax.sharding.use_abstract_mesh(_tpu_device(generation).abstract_mesh):
+        yield
 
 
 def compile_tpu_kernels(cases, generation: str) -> list[dict]:

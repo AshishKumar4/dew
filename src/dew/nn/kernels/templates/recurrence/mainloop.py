@@ -1578,7 +1578,9 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
                                          stored(*charged(arrays), *jax.tree.leaves(out_type))),
                              model_flops=int(model * tiles),
                              resident=found.programs if found else 1, registers=registers,
-                             producer=producer, reducing_warpgroups=consumers * reducing)(*arrays)
+                             producer=producer, reducing_warpgroups=consumers * reducing,
+                             # A TPU core scopes its VMEM at the plan's own bytes (`VmemRings.kernel`).
+                             shared=found.shared if found and targets.tpu(call.target) else None)(*arrays)
 
     return launched
 
