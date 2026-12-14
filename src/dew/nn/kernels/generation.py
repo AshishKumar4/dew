@@ -746,11 +746,16 @@ def routes(*, alone: bool = False) -> Iterator[list[Route]]:
 
     collected = _Routes()
     enclosing = () if alone else _cache.KERNEL_ROUTES.value
-    with _cache.KERNEL_ROUTES((*enclosing, collected)):
-        yield collected.found
-    if not alone and not enclosing:
-        for found in collected.found:
-            _diagnose(found)
+    try:
+        with _cache.KERNEL_ROUTES((*enclosing, collected)):
+            yield collected.found
+        if not alone and not enclosing:
+            for found in collected.found:
+                _diagnose(found)
+    finally:
+        # Its collection, which a cached trace's key keeps past the block, holds none of its routes
+        # (`tuning.seen`'s).
+        collected.found = []
 
 
 def route_marks() -> tuple[tuple[_Routes, int], ...]:
