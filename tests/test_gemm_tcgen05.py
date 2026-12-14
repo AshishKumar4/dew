@@ -249,6 +249,7 @@ def test_an_mxfp8_projection_on_a_b200_derives_the_pairs_256_column_tile_at_one_
     with generation.assumed("sm100"), tuning.seen() as launched:
         jax.make_jaxpr(product)(*shapes)
         [config] = [each.config for each in launched if isinstance(each.op, grouped_quantized.MosaicMxGmm)]
+        assert isinstance(config, tiling.Tiles), config
         family = pricing.family_of(config, jnp.float8_e4m3fn)
     assert (pricing.tile_columns(config, family), config.turns) == (256, 1), config
 
