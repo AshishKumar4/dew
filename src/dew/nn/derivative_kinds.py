@@ -216,10 +216,10 @@ build lowers a call primitive there as its body)."""
 _calls_dropped = partial_eval.dce_rules[marked_call_p]
 
 
-def _dropped(used_outputs: list[bool], equation):
+def _dropped(used_outputs: list[bool], live_inputs: list[bool], equation):
     """JAX's dead-code elimination of a marked call (its call primitive's), a declared launch's span told
     the places among its function's results of those it still returns (`KernelGlue.results`)."""
-    used_inputs, kept = _calls_dropped(used_outputs, equation)
+    used_inputs, kept = _calls_dropped(used_outputs, live_inputs, equation)
     kind = equation.params["kind"]
     if (kept is None or not isinstance(kind, KernelGlue) or kind.declared is None
             or len(kept.outvars) == len(equation.outvars)):
