@@ -407,6 +407,46 @@ def test_a_dense_mlps_price_walks_the_paired_launch_a_policy_keeping_its_gated_p
 
 
 @lowers("sm90")
+def test_a_scaled_mixtures_price_walks_the_paired_launch_its_rows_prologue_runs(monkeypatch):
+    """A mixture whose experts' rows a prologue scales by their routes' weights (`moe.ExpertMLP(scale_inputs=
+    True)`, `moe._streamed`), on an H100: its price walks the pair its launch runs, its rows gathered from the
+    tokens through that prologue, its plain arm's derived seconds the paired launch's own the mixture runs
+    apart, where the price walked the tokens unscaled, a launch no arm runs (row 16773)."""
+    from dew.nn import gated_mlp, moe
+    from dew.nn.kernels import fused_gemm, grouped_matmul, tuning
+
+    walked = []
+    walk = fused_gemm.launch_seconds
+
+    def recorded(*args, **kwargs):
+        walked.append((kwargs["epilogue"], walk(*args, **kwargs)))
+        return walked[-1][1]
+
+    monkeypatch.setattr(fused_gemm, "launch_seconds", recorded)
+    gated_mlp._paired_cheaper.cache_clear()
+    tokens, hidden, experts, expert, top, bf16 = 4096, 1024, 64, 256, 4, jnp.dtype(jnp.bfloat16)
+    operands = (jax.ShapeDtypeStruct((tokens, hidden), bf16),
+                jax.ShapeDtypeStruct((tokens, top), jnp.float32), jax.ShapeDtypeStruct((tokens, top), jnp.int32))
+    module = moe.ExpertMLP(num_experts=experts, hidden_features=expert, out_features=hidden, dtype=bf16,
+                           scale_inputs=True)
+    params = jax.eval_shape(module.init, jax.random.key(0), *operands)
+
+    def apply(params, *operands):
+        return module.apply(params, *operands)
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        jax.eval_shape(apply, params, *operands)
+        with generation.chosen(gated_mlp="apart"), tuning.seen() as launches:
+            jax.eval_shape(apply, params, *operands)
+        target = generation.gpu_target()
+        launched = {each.op.derived_seconds(each.arguments, target) for each in launches
+                    if isinstance(each.op, grouped_matmul.MosaicGmm)
+                    and each.arguments.arguments.get("paired") is not None}
+    plain = [seconds for epilogue, seconds in walked if epilogue is None]
+    assert len(plain) == 1 and plain[0] in launched, (plain, launched)
+
+
+@lowers("sm90")
 def test_a_fused_expert_mlps_paired_launch_takes_the_tile_the_pair_apart_takes():
     """A fused expert MLP's paired gate and up launch (a 256-expert bank of 2048 to 512 experts over a step's
     top-8 routed tokens, on an H100) reads its three outputs out a chunk of columns at a time, so it takes the
