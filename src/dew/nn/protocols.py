@@ -223,10 +223,13 @@ class OutputTable:
     scored: int | None = struct.field(pytree_node=False, default=None)
     copy: jax.Array | None = None
     """The step's compute copy of `matrix` where it holds one (`dew.nn.copies.copied`), which a product
-    rounding the matrix to its dtype reads in its place (`product_matrix`)."""
+    rounding the matrix to its dtype reads in its place (`product_matrix`): a head's that reads its matrix
+    narrowed (a tied embedding's, `dew.nn.backbones.decoder_head._narrowed`); None for one that reads it as
+    stored, its product's gradient the master's at fp32 (an untied head's)."""
     stored: bool = struct.field(pytree_node=False, default=False)
-    """Whether `matrix` is its parameter as stored (`dew.nn.copies.stored`), which a product rounding it
-    reads narrowed as a copy would be made of it (`NARROW_READ`), where it holds no copy."""
+    """Whether `matrix` is its parameter as stored (`dew.nn.copies.stored`) in a head that reads it narrowed,
+    which a product rounding it reads narrowed as a copy would be made of it (`NARROW_READ`), where it holds
+    no copy."""
 
     def with_matrix(self, matrix: jax.Array) -> Self:
         """The table over `matrix` in place of its own: no copy of its own matrix is `matrix`'s (`copy`),

@@ -25,7 +25,7 @@ from .templates.product_modes import eight
 
 if TYPE_CHECKING:
     from .templates import cost, mosaic, resources, tail as tail_of
-    from .templates.gemm import allocations, pricing
+    from .templates.gemm import allocations, derivation, pricing
 
 
 def _stages_for(family: mosaic.Family, outputs: tuple, config: tiling.Tiles) -> bool:
@@ -205,9 +205,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     def _merging_dense(self, ba) -> bool:
         """Whether `ba` is one product whose last wave a balanced tail may split (`pricing.merges`' `dense`):
         a dense call's, no second matrix paired with it or beside it, no scales its steps read."""
-        call = ba.arguments
-        return (bool(call.get('dense')) and call.get('paired') is None and not call.get('beside')
-                and not self._scaled)
+        return self._walks_alone(ba, chained=True) and not ba.arguments.get('beside')
 
     def _planned_tail(self, ba, config: tiling.Tiles, target) -> tail_of.Quote | None:
         """The balanced tail the launch at `config` takes, quoted (`_balancing`), whose saving its priced walk
@@ -656,10 +654,26 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return (steps * tile.block_m * pricing.tile_columns(unswapped, family) * tile.block_k,
                 steps * pricing.step_shared_bytes(unswapped, family, walk.itemsizes))
 
-    def _walks_alone(self, ba) -> bool:
+    def _gathered(self, ba) -> derivation.Gathered | None:
+        """What rows the call reads at its tables (`gather`, `derivation.Gathered`): a product's own rows,
+        each program's apart, or a kernel gradient's steps, the contraction both programs of a pair read
+        alike; None where it reads none."""
+        from .templates.gemm import derivation
+
+        if not jax.tree.leaves(ba.arguments.get('gather')):
+            return None
+        return derivation.Gathered.STEPS if self.STAGED_ROWS else derivation.Gathered.ROWS
+
+    def _walks_alone(self, ba, *, chained: bool = False) -> bool:
         """Whether `ba` is one dense product walked alone (the walk `pricing.SplitWalk` prices): every row one
-        group's, no second matrix paired with it, beside it or chained to it, no scales its steps read."""
-        return self._merging_dense(ba) and not ba.arguments.get('chained')
+        group's, no second matrix paired with it or chained to it (taken where `chained`, as
+        `_merging_dense` takes them), no scales its steps read; matrices side by side one walk too
+        (`beside`: each column tile one matrix's product, their widths walked together, `_matrix_extents`),
+        whose tile its walk ranks as a plain product's of their columns (a 4B's gate and up on an H100
+        derived 128 x 256 beside, 128 x 192 as one matrix)."""
+        call = ba.arguments
+        return (bool(call.get('dense')) and call.get('paired') is None and not self._scaled
+                and (chained or not call.get('chained')))
 
     def _priced(self, ba, tile: tiling.Tiles, target):
         """The launch's walk of `ba` at `tile` (`pricing.Walk`, the one its kernel states) as its planner
@@ -793,6 +807,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                       launch_of=lambda tile: self.launch_of(ba, formed(tile), target),
                                       grouped=depth is not None, depths=self._step_sizes(ba),
                                       dense=bool(ba.arguments.get('dense')),
+                                      gathered=self._gathered(ba),
                                       ragged=self._ragged(ba, tried[0]),
                                       units=self._vector_units(ba, tried[0]), programs=programs,
                                       outputs=_stored_dtypes(ba),
@@ -1362,12 +1377,14 @@ class MosaicGmm(_Mosaic):
 
     def _generated_extents(self, ba) -> tuple[int, int | None, int]:
         # A group's rows on average over the call's groups, which a stack read from its `first` matrix
-        # holds fewer of than matrices.
-        tokens = ba.arguments['tokens']
+        # holds fewer of than matrices: the rows it walks (`walked_rows`), a gathered call's its table's,
+        # its routes', not its source tokens' (a top-8 routing's gate and up derived at an eighth of their
+        # rows took no cluster: row 16713's H100 pair ran 4.5% slower at one).
+        walked = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=False)
         depth, width = _matrix_extents(ba)
         # Chained products' depths joined end to end: one contraction the launch walks (`gmm`'s `chained`).
         depth += sum(rows.shape[1] for rows, _ in ba.arguments.get('chained') or ())
-        return -(-tokens.shape[0] // max(ba.arguments['sizes'].shape[0], 1)), depth, width
+        return -(-walked // max(ba.arguments['sizes'].shape[0], 1)), depth, width
 
     def _divides(self, ba, config: tiling.Tiles, target) -> bool:
         # A depth or width the tile does not divide where its last step or column tile runs partial
@@ -1595,13 +1612,13 @@ class MosaicGmm(_Mosaic):
 
         _, depth, width = self._generated_extents(ba)
         assert depth is not None, "a product's steps run over its depth"
-        chained, gather = ba.arguments.get('chained'), ba.arguments.get('gather')
+        chained = ba.arguments.get('chained')
         if layouts := self._families(ba, target):
             _, whole = self._whole_extents(ba, layouts[0])
             # A chained call's depth its products' together, as its launch walks them (`Chained.depth`).
             depth, width = depth if chained else whole.get('depth', depth), whole.get('width', width)
         # The rows its launch walks (`mosaic_gpu.gmm`'s): a gathered call's table's.
-        rows = (ba.arguments['tokens'] if gather is None else gather).shape[0]
+        rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=False)
         groups = ba.arguments['sizes'].shape[0]
         unswapped = dataclasses.replace(tile, swapped=False)
         family = pricing.family_of(unswapped, jnp.bfloat16, target)
@@ -1673,8 +1690,7 @@ class MosaicGmm(_Mosaic):
         from .templates.gemm import pricing, row_tiles
 
         dtype = ba.arguments['tokens'].dtype
-        gather = ba.arguments.get('gather')
-        rows = ba.arguments['tokens'].shape[0] if gather is None else gather.shape[0]
+        rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=False)
         width = _matrix_extents(ba)[1]
         if layouts := self._families(ba, target):
             launched = self._aligned_extents(ba, layouts[0], target, config=config)[1]
@@ -1713,7 +1729,7 @@ class MosaicGmm(_Mosaic):
                 or pricing.family_of(tile, ba.arguments['tokens'].dtype, target).pairs_product):
             return tile
         dense = bool(ba.arguments.get('dense'))
-        if not dense and ba.arguments['tokens'].shape[0] > ba.arguments['sizes'].shape[0] * tile.block_m:
+        if not dense and self._generated_extents(ba)[0] > tile.block_m:
             return tile
         if dense and self.balanced(ba, tile, target):
             return tile

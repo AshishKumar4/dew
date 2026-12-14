@@ -89,6 +89,9 @@ RESIDUAL: LogicalAxes = ("activation_batch", "activation_length", "activation_em
 which is also each sublayer's input. Under a tensor axis the width stays
 whole, so every tensor shard reads every row it computes its share of the
 width for."""
+STREAMS: LogicalAxes = ("activation_batch", "activation_length", None, "activation_embed")
+"""Hyper-connections' `[batch, length, streams, width]` residual streams: `RESIDUAL`'s placement, each token's
+streams whole."""
 HEADS: LogicalAxes = ("activation_batch", "activation_length", "activation_heads", None)
 """A `[batch, length, heads, head_dim]` query, or the attention's output."""
 KV_HEADS: LogicalAxes = ("activation_batch", "activation_length", "activation_kv", None)
