@@ -1272,6 +1272,24 @@ def test_a_batch_is_placed_by_the_step_of_the_phase_it_was_read_in():
     assert kept[PHASE] == Phase(0) and whole[PHASE] == Phase(1)
 
 
+def test_a_task_beside_the_start_traces_under_its_callers_states():
+    """A task run beside the start (`Startup.beside`: a resume's array read, its decode programs a save
+    compiled ahead) runs under its caller's trace states and logical axes, so what it traces is what the run
+    traces, by the same keys (row 16720)."""
+    from flax import linen as nn
+
+    from dew.training.startup import Startup
+
+    rules = (("batch", "data"),)
+
+    def seen():
+        return tuple(nn.get_logical_axis_rules()), jax.config.jax_default_matmul_precision
+
+    with nn.logical_axis_rules(rules), jax.default_matmul_precision("float32"):
+        with Startup().beside("probe", seen) as future:
+            assert future.result() == (rules, "float32")
+
+
 def committed_phases(first: int = 10**6, second: int = 10**6 + 1, *, elastic: bool = False):
     """Three phases on the committed-token clock sharing `SHARED`, read each on its own stream (`StepPhases`):
     the first with another corpus, its draws shuffled within windows of six after the mix, to `first`

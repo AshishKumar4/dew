@@ -104,11 +104,17 @@ class Startup:
 
     @contextlib.contextmanager
     def beside[T](self, name: str, work: Callable[[], T]) -> Iterator[Future[T]]:
-        """Run a startup task in the caller's context and drain it before its resources close."""
+        """Run a startup task in the caller's context, its trace-affecting states and logical axes among it
+        (`carried`, as the evaluation warmup runs), and drain it before its resources close: a resume's
+        read traces its decode under the states the save that compiled it ahead traced it under (row
+        16720: read with no axes and the run's numerics unset, its programs were none of the save's)."""
+        enter = carried()
+
         def timed() -> T:
             began = time.perf_counter()
             try:
-                return work()
+                with enter():
+                    return work()
             finally:
                 self._finish(name, began)
 
