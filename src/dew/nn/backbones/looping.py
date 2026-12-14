@@ -2209,7 +2209,8 @@ class _Passes:
                      else jax.tree.map(lambda row, index=index: row[index], rows))
             run = nn.map_variables(program, mapped_collections=mapped, trans_in_fn=view.inside,
                                    trans_out_fn=view.outside, mutable=True)
-            (x, bank), exited = run(model, (x, bank), theta, (self.inputs, self.prelude, self.injected))
+            (x, bank), exited = run(model, (x, bank), theta, (self.inputs, self.prelude, self.injected),
+                                    jnp.asarray(step, jnp.int32))
             passed.append(exited)
             self.remember(bank, step)
         # Each pass's exit sown in pass order as an unrolled pass sows its own (`sown`), its gate reading
@@ -2357,39 +2358,39 @@ def _draws(module: nn.Module) -> int:
 
 def _traced_once(passes: _Passes, *, exit_stop: bool, enter_stop: bool, exits: bool) -> Callable:
     """A later pass of `passes` (its scan's body, `_Passes.stepped`) as a Flax module function
-    `(module, carry, theta, operands)`, each call of which runs one nested program (`dew.nn.nested`, a jit
-    within the step's trace) traced once for every call of the same form, as Flax's lifted jit runs a
-    module's function: the module's collections, the carry, θ and the operands every pass reads (the
-    block's per-layer inputs, the prelude's publications, its injected input) its arguments, so the
-    program holds no value of the trace around it and each pass's call reuses the first's trace. A pass
-    draws no randomness here (`_Passes.fixed`: a step whose block draws from any stream keeps the scan, one
-    rounding its quantized gradients stochastically traces its passes apart), so the program takes no
-    PRNG."""
+    `(module, carry, theta, operands, step)`, each call of which runs one nested program (`dew.nn.nested`, a
+    jit within the step's trace) traced once for every call of the same form, as Flax's lifted jit runs a
+    module's function: the module's collections, the carry, θ, the operands every pass reads (the block's
+    per-layer inputs, the prelude's publications, its injected input) and its step (its routers' rows,
+    `Loop.router_weights`) its arguments, so the program holds no value of the trace around it and each
+    pass's call reuses the first's trace. A pass draws no randomness here (`_Passes.fixed`: a step whose
+    block draws from any stream keeps the scan, one rounding its quantized gradients stochastically traces
+    its passes apart), so the program takes no PRNG."""
     held: dict[str, Callable] = {}
 
-    def program(variable_groups, carry, theta, operands):
+    def program(variable_groups, carry, theta, operands, step):
         scope = held["scope"](variable_groups, ())
-        return held["pass"](scope, carry, theta, operands), held["repack"](scope)
+        return held["pass"](scope, carry, theta, operands, step), held["repack"](scope)
 
     # Its equations inlined where each call binds them, from the one trace: the step's program is the passes'
     # straight run, as XLA compiles it once a pass, where calls of one program each partitioned at their
     # boundary compiled slower than the passes traced apart.
     traced = nested(program, inline=True)
 
-    def one_pass(module, carry, theta, operands):
-        return passes.stepped(module, carry, theta, exit_stop=exit_stop, enter_stop=enter_stop,
+    def one_pass(module, carry, theta, operands, step):
+        return passes.stepped(module, carry, theta, step=step, exit_stop=exit_stop, enter_stop=enter_stop,
                               operands=operands, exits=exits)[:2]
 
-    def transform(each_pass, scope, carry, theta, operands):
+    def transform(each_pass, scope, carry, theta, operands, step):
         def inner(scope_fn, repack_fn, variable_groups, rng_groups):
             # The call's own scope functions, which the program reads where it is traced: the first call.
             held.update({"scope": scope_fn, "repack": repack_fn, "pass": each_pass})
-            return traced(variable_groups, carry, theta, operands)
+            return traced(variable_groups, carry, theta, operands, step)
 
         return lift.pack(inner, (True,), (True,), (False,), name='once')(scope)
 
-    def run(module, carry, theta, operands):
-        return lift_direct_transform(transform, (one_pass,), module, carry, theta, operands)
+    def run(module, carry, theta, operands, step):
+        return lift_direct_transform(transform, (one_pass,), module, carry, theta, operands, step)
 
     return run
 
