@@ -256,3 +256,81 @@ def test_each_result_of_an_op_of_several_is_named_by_its_own_names():
     ops["gemm"].frontend_attributes.map[checkpoint_key(1, "aux")] = ""
     assert [names(loaded, ops[key]) for key in ("first", "second", "product", "aux")] == [
         ("first",), ("second",), (), ("aux",)]
+
+
+def _kernels_unknown(fn, specs, rows: frozenset[tuple[int, int]], **chosen) -> list:
+    """The buffers `fn`'s Mosaic GPU launches make, compiled for a compile-only H100 with `chosen` named,
+    whose provenance leaves unknown whether they scale with `rows` (`LiveInterval.scales` None): each with its
+    instruction, shape and dimensions."""
+    from kernel_compile import lowered_for
+
+    from dew.telemetry import hlo
+
+    with generation.chosen(**chosen), uncached():
+        compiled = lowered_for(fn, specs, "sm90").compile()
+    intervals = live_intervals(compiled)
+    assert intervals is not None
+    module: Any = hlo.module_proto(hlo_module(compiled).as_serialized_hlo_module_proto())
+    launches = {instruction.name for computation in module.computations
+                for instruction in computation.instructions if instruction.opcode == "custom-call"
+                and instruction.custom_call_target.startswith("mosaic_gpu")}
+    made = [interval for interval in intervals if interval.instruction in launches]
+    assert made, sorted(launches)
+    return [(interval.instruction, interval.shape, interval.dims) for interval in made
+            if interval.scales(rows) is None]
+
+
+def test_a_kernels_in_place_and_stated_buffers_scale_with_the_rows_or_are_fixed():
+    """Each buffer a Mosaic GPU launch makes states whether it scales with the step's rows (row 16716): an
+    attention step's, those it takes in place (its gradients' zeros, a fill its launch adds into, stated by
+    `launches.filled`'s rows; its rewalk's outputs, each its first walk's) beside those it states; a Muon
+    Gram's, of its matrix's axes; a scattered projection's, its stored rows those it scatters. None unknown,
+    which a fit search reads as a microbatch's rows scaling it."""
+    from dew.nn.kernels import gemm
+    from dew.nn.kernels.symmetric import symmetric_gram
+    from dew.nn.kernels.templates import attention as template, attention_route
+
+    spec = jax.ShapeDtypeStruct((2, 256, 4, 128), jnp.bfloat16)
+    spans = template.spans(256, 256, 2, causal=True)
+
+    def attended(q, k, v, cotangent):
+        out, pull = jax.vjp(lambda q, k, v: attention_route.attend(q, k, v, spans), q, k, v)
+        return out, pull(cotangent)
+
+    rows = frozenset({(0, 0), (1, 0), (2, 0), (3, 0)})
+    assert _kernels_unknown(attended, (spec,) * 4, rows) == []
+    # Each launch's result read by a reduction, so its buffer is a temporary of the program's, not its output.
+    def gram(x):
+        return jnp.sum(symmetric_gram(x), axis=-1)
+
+    assert _kernels_unknown(gram, (jax.ShapeDtypeStruct((4, 128, 256), jnp.bfloat16),), frozenset({(0, 0)}),
+                            syrk="mosaic") == []
+
+    def scattered(tokens, matrices, sizes, table, slots):
+        product = gemm.gemm(tokens, matrices, sizes, gather=table, scatter=slots, out_dtype=tokens.dtype)
+        return jnp.sum(product, axis=-1)
+
+    specs = (jax.ShapeDtypeStruct((64, 128), jnp.bfloat16), jax.ShapeDtypeStruct((3, 128, 128), jnp.bfloat16),
+             jax.ShapeDtypeStruct((3,), jnp.int32), jax.ShapeDtypeStruct((96,), jnp.int32),
+             jax.ShapeDtypeStruct((96,), jnp.int32))
+    assert _kernels_unknown(scattered, specs, frozenset({(0, 0), (3, 0), (4, 0)}),
+                            grouped_matmul="mosaic") == []
+
+
+def test_a_lone_output_a_launch_updates_in_place_is_the_fill_it_updates():
+    """A launch's one result aliased to a fill it adds into (a lone result, its alias's output index empty),
+    stating no `output_dims`: its dimensions those the launch's `operand_dims` states the fill's (row 16716),
+    its rows the call's argument's, its other axis opaque."""
+    from live_buffers_support import descended
+
+    found = descended(
+        "HloModule m, entry_computation_layout={(f32[8,4]{1,0})->f32[8,4]{1,0}}\n\n"
+        "ENTRY e {\n"
+        "  p0 = f32[8,4]{1,0} parameter(0)\n"
+        "  c = f32[] constant(0)\n"
+        "  z = f32[8,4]{1,0} broadcast(c), dimensions={}\n"
+        "  ROOT k = f32[8,4]{1,0} custom-call(p0, z), custom_call_target=\"mosaic_gpu_v2\",\n"
+        "    output_to_operand_aliasing={{}: (1, {})},\n"
+        "    frontend_attributes={operand_dims=\"[null,[[[0,0]],null]]\"}\n"
+        "}\n")
+    assert found["k"] == (frozenset({(0, 0)}), None), found

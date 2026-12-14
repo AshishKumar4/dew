@@ -27,7 +27,16 @@ from jax.extend.mlir import ir as mgpu_ir
 from jax.extend.mlir.dialects import arith as mgpu_arith, vector as mgpu_vector
 
 from dew.nn.kernels import generation, grouped_launch, targets, tuning
-from dew.nn.kernels.templates import bundles, cost as unit_cost, mosaic, resources, rings, stores, swizzling
+from dew.nn.kernels.templates import (
+    bundles,
+    cost as unit_cost,
+    mosaic,
+    outputs,
+    resources,
+    rings,
+    stores,
+    swizzling,
+)
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import derivation
 from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, operand_streams
@@ -484,17 +493,19 @@ def _syrk_mainloop(x: jax.Array, coeffs: jax.Array | None, shape: tuple[int, int
                                              multicast=multicast(tiles, family, allocations.shared),
                                              joined=operand_streams(rewritten=False)))
 
-    out_type = jax.ShapeDtypeStruct((g, m, m), out_dtype)
+    # Its outputs `x`'s groups by its rows (`X X^T`) or its columns (`X^T X`) twice, each side its operand's.
+    gram = outputs.axis(x, 2 if transpose else 1)
+    out_type = outputs.output(out_dtype, outputs.axis(x, 0), gram, gram)
     operands = (coeffs, x) if has_poly else (x,)
     programs = max(total_tiles, 1) if family.walks_scoped and not interpret else multiprocessors
     # Upper-triangle FLOPs: g * (tri * tile_side^2) * 2k (~half of dense 2*g*m*m*k).
     flops = 2 * g * tri * tile_side * tile_side * k
+    cost = tiled_walk(tiles, family, total_tiles, steps).stated(*operands, outputs.structs(out_type))
     kernel = family.kernel(body, out_type=out_type, grid=(programs // pair,), grid_names=("programs",),
                            consumers=consumers, interpret=interpret, approx_math=APPROX_MATH, name=SYRK,
                            cluster=pair, resident=tiles.programs, scalars=1 if has_poly else 0,
                            registers=registers, producer=tiles.producers.of(SYRK), shared=shared, moves=MOVES,
-                           model_flops=flops,
-                           cost=tiled_walk(tiles, family, total_tiles, steps).stated(*operands, out_type))
+                           model_flops=flops, cost=cost)
     return kernel(*operands)
 
 

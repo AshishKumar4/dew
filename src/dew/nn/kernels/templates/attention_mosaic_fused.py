@@ -838,10 +838,11 @@ def fused_called(runs: Sequence[tuple[Callable, tuple]], grads: tuple, *, copies
     its own, the one that ran chosen."""
     operands = runs[0][1]
     shape = dq_shape if copies is None else (copies, *dq_shape)
-    dq = jax.new_ref(launches.filled(shape, jnp.float32, *operands[:4]))
+    # Each buffer's rows the queries' or keys' (a call's row first), past any copies.
+    dq = launches.filled_ref(shape, jnp.float32, *operands[:4], rows=0 if copies is None else 1)
     if grouped:
         shapes, groups = grads
-        dkv = stacked.zeros(shapes, groups, *operands[:4])
+        dkv = stacked.zeros(shapes, groups, *operands[:4], rows=0)
         for launch, ran in runs:
             launch(*ran, dq, *dkv)
         dk, dv = stacked.read(dkv, groups)
@@ -850,7 +851,7 @@ def fused_called(runs: Sequence[tuple[Callable, tuple]], grads: tuple, *, copies
         dk, dv = (jnp.where(chosen, late, early) for early, late in zip(first, second, strict=True))
     elif len(runs) > 1:
         out = kv_type[0]
-        dkv = jax.new_ref(launches.filled((len(kv_type), *out.shape), out.dtype, *operands[:4]))
+        dkv = launches.filled_ref((len(kv_type), *out.shape), out.dtype, *operands[:4], rows=1)
         for launch, ran in runs:
             launch(*ran, dq, dkv)
         dk, dv = stacked.read([dkv], (tuple(range(len(kv_type))),))

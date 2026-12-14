@@ -755,22 +755,23 @@ def _declared(lhs, rhs, gather, shape: tuple[int, int, int | None], splits: int,
     (`[splits, rows, n]`), stated as its operands' axes (`outputs.output`): its rows `lhs`'s (a gathered
     product's table's, `gather`), its columns `rhs`'s width (each as its transpose lays it). A
     scattered product declares its stored rows alone, which its table's entries land on, each once: its padded
-    rows land nowhere, so rows past them would be declared and never written; that count is its
-    call's, no operand axis of the launch, so its outputs state their shapes alone. Matrices side by side
+    rows land nowhere, so rows past them would be declared and never written; that count is its call's,
+    sized by the launch, its rows descending from the rows it scatters. Matrices side by side
     declare each one's own (`Beside.declared`), `beside_matrices` those past `rhs`. An output a form
     reduces (`forms`, `quantized.forms_of`) is `[rows, n // divisor]`, `[n // divisor, rows]` transposed."""
     m, n, stored = shape
     if beside is not None:
         return beside.declared(lhs, (rhs, *beside_matrices), dtypes[0], m)
-    if stored is not None:
-        return tuple(jax.ShapeDtypeStruct((stored, n) if splits == 1 else (splits, stored, n), dtype)
-                     for dtype in dtypes)
-    # Its rows the walked rows' less their extension past the last tile (`_walked_rows`), sized by the launch.
     rows = outputs.axis(lhs, 1 if transpose_lhs else 0) if gather is None else outputs.axis(gather, 0)
-    rows = rows.sized(m)
     width = outputs.axis(rhs, 1 if transpose_rhs else 2)
     if width.size != n:
         raise ValueError(f"a gmm's outputs are its matrix's width, {n}, not {width.size}")
+    if stored is not None:
+        rows = rows.sized(stored)
+        return tuple(outputs.output(dtype, *((rows, width) if splits == 1 else (splits, rows, width)))
+                     for dtype in dtypes)
+    # Its rows the walked rows' less their extension past the last tile (`_walked_rows`), sized by the launch.
+    rows = rows.sized(m)
     if any(forms):
         return quantized.declared_all(dtypes, forms, splits, lambda dtype: outputs.output(dtype, rows, width),
                                       m, n)
