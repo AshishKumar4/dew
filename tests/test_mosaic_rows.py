@@ -283,3 +283,34 @@ def test_an_ungated_norms_wide_rows_take_the_masked_launch_at_their_own_warps(st
     assert found[2560] == ([("RmsBackward", 2), ("RmsForward", 2)], ["triton"] * 2), found
     assert found[4096] == ([("RmsBackward", 8), ("RmsForward", 8)], ["triton"] * 2), found
     assert found[256] == ([("RmsBackward", 4), ("RmsForward", 4)], ["triton"] * 2), found
+
+
+def test_an_ungated_norms_one_row_reverse_takes_the_programs_its_multiprocessors_hold():
+    """An ungated norm's one-row reverse on the masked launch over 12288 bf16 rows on an sm90: two programs a
+    multiprocessor at eight warps (4096 wide, and 4032, a width the warpgroup walk refuses) and four at two
+    (2560), where 1024 programs, each's fp32 partial row a sixth of the bytes its rows moved, ran 4-10%
+    slower on an H100; a weight a row of each 4 (a hyper-connection's streams' norm), whose launch runs a
+    residue's programs 4 times over, a quarter of them each; over 1024 rows, fewer than such a grid walks
+    twelve each, twelve rows a program as before."""
+    from dew.nn.kernels import norm_swiglu
+    from dew.nn.norms import rms_normalized
+
+    def step(x, scale, cotangent):
+        def forward(x, scale):
+            return rms_normalized(x, scale, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False,
+                                  fp32_statistics=True, implementation="pallas")
+
+        return jax.vjp(forward, x, scale)[1](cotangent)
+
+    found, count = {}, 0
+    for shape, weight in (((12288, 4096), (4096,)), ((12288, 2560), (2560,)), ((1024, 4096), (4096,)),
+                          ((12288, 4032), (4032,)), ((3072, 4, 4096), (4, 4096))):
+        x = jax.ShapeDtypeStruct(shape, jnp.bfloat16)
+        with generation.assumed("sm90"), tuning.seen() as seen:
+            lowered_for(step, (x, jax.ShapeDtypeStruct(weight, jnp.float32), x), "sm90")
+            count = generation.gpu_target().multiprocessors
+        [config] = {each.config for each in seen if isinstance(each.config, norm_swiglu.ReverseConfig)}
+        found[shape] = (config.programs, config.warps)
+    expected = {(12288, 4096): (2 * count, 8), (12288, 2560): (4 * count, 2), (1024, 4096): (86, 8),
+                (12288, 4032): (2 * count, 8), (3072, 4, 4096): (2 * count // 4, 8)}
+    assert found == expected, found

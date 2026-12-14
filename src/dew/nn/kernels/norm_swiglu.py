@@ -140,6 +140,21 @@ def _row_warps(width: int) -> int:
     return least if width <= ROW_SHARE * least * 32 else WARPS[1]
 
 
+def _resident(programs: int, warps: int, period: int, target) -> int:
+    """A one-row reverse's programs a residue of its `period`-row weight (`ReverseConfig.programs`, which
+    `rows.reduce_rows` launches `period` times over) on the masked launch: at most `programs`, and at most
+    the residue's share of the programs the target's multiprocessors hold, two each and eight warps between
+    them at least (QuACK's persistent grid takes two a multiprocessor up to 4096 wide). Each program clears,
+    writes and sums a whole fp32 partial row of the weight's gradient: at 1024 programs over 12288 bf16
+    rows, a sixth of the bytes the rows move. On an H100, two programs of eight warps a multiprocessor and
+    four of two ran the reverse and its partials' sum fastest at every width from 2048 to 8192, bf16 and f32
+    outputs and a stream's seam alike, 4-10% below 1024 programs; one a multiprocessor ran a third slower.
+    `programs` where the target counts no multiprocessors."""
+    if not target.multiprocessors:
+        return programs
+    return min(programs, max(1, target.multiprocessors * max(2, 8 // warps) // period))
+
+
 def _row_block(width: int) -> int:
     """The heuristic's rows a program holds: at most sixteen, the tile at most
     `ROW_ELEMENTS` elements except when a single row is wider. A 4096-wide
@@ -932,29 +947,34 @@ class RmsBackward(_Relieved):
         rows, width = ba.arguments['x'].shape
         block = _row_block(width)
         programs = max(1, min(MAX_PROGRAMS, pl.cdiv(rows, block * ROW_BLOCKS)))
+        scale, interpret = ba.arguments['scale'], ba.arguments['interpret']
+        period = scale.shape[0] if scale is not None and scale.ndim == 2 else 1
+        target = generation.interpreted_target() if interpret else generation.gpu_target()
+        ungated = ba.arguments['gate'] is None
         if block == 1:
             # One row a program the row engine's warpgroup walk takes (`rows.whole_programs`: each row of its
             # sources staged in shared memory and read once, its tile within its registers at any width): its
             # programs, at the walk's own four warps (eight are the masked launch's spill relief,
             # `_relieving`); its hook asked last, the costliest question.
-            scale, interpret = ba.arguments['scale'], ba.arguments['interpret']
-            period = scale.shape[0] if scale is not None and scale.ndim == 2 else 1
-            target = generation.interpreted_target() if interpret else generation.gpu_target()
             whole = row_engine.whole_programs(target, rows, width, period, programs, mosaic=True)
             if whole is not None and _warpgroup_lowers(ba.arguments.get('epilogue'), reverse=True,
                                                        interpret=interpret):
                 # An ungated norm's reverse (a stream's own cotangent too) on the masked launch at its own
                 # warps (`_row_warps`), as its forward: the walk ran slower on an H100 at 2560 and 4096 wide,
                 # a stream seam's by a quarter, and spilled at 2048.
-                if ba.arguments['gate'] is None:
-                    return ReverseConfig(1, programs, _row_warps(width))
+                if ungated:
+                    warps = _row_warps(width)
+                    return ReverseConfig(1, _resident(programs, warps, period, target), warps)
                 return ReverseConfig(1, whole, 4)
         # Else Triton's masked launch: four warps a `ROW_ELEMENTS` of a program's row elements, the nearest
         # power of two, from four up to `WARPS`' most: four spilled a 4096-wide row's reverse on an H100 at
         # 255 registers, eight held it in 165 (row 16057); a 2560-wide one four hold, and four a narrow one's,
-        # whose share is a fraction of four (no shift by a negative count).
+        # whose share is a fraction of four (no shift by a negative count). An ungated one-row launch's
+        # programs those its multiprocessors hold (`_resident`), whatever width the walk refuses.
         share = 4 * block * width / ROW_ELEMENTS
         warps = min(WARPS[1], 1 << round(math.log2(max(4, share))))
+        if block == 1 and ungated:
+            programs = _resident(programs, warps, period, target)
         return ReverseConfig(block, programs, warps)
 
     def variants(self, ba) -> tuple[ReverseConfig, ...]:
