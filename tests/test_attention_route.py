@@ -189,7 +189,8 @@ def _launches(fn, *operands) -> set[str]:
 def test_qsa_only_ranks_keys_when_a_complete_block_can_be_omitted():
     """A short packed batch takes ordinary attention. A longer call can discard a key block, and a rematted
     layer's backward reads the selection its forward kept (`residuals.SELECTION`): its gradient ranks as
-    often as its forward, replaying no indexer."""
+    often as its forward, replaying no indexer. A call whose selection outgrows its layer's input (its keys'
+    bits grow as its length squared, `qsa_bits`' `kept`) keeps none, its backward ranking again."""
     from test_mixers import KIND_FIELDS, packed_row, tiny
 
     from dew.nn.backbones.decoder_block import RematPolicy
@@ -220,6 +221,28 @@ def test_qsa_only_ranks_keys_when_a_complete_block_can_be_omitted():
         forward = ranked(jax.make_jaxpr(lambda p, x: rematted.apply(p, x, train=True))(params, ids))
         assert forward and ranked(jax.make_jaxpr(jax.grad(loss))(params, ids)) == forward
 
+        # 1056 keys: 33 words a query, 132 bytes, past its 32-wide fp32 input's 128.
+        longer = tiny(mixer=mixers.build("qsa_attention", **fields), max_seq_len=1056)
+        longer = longer.with_remat(RematPolicy())
+        long_ids = (jnp.arange(1056, dtype=jnp.int32) % budget)[None]
+        long_params = jax.eval_shape(longer.init, jax.random.key(0), long_ids)
+
+        def long_loss(p, x):
+            return jnp.sum(jnp.asarray(longer.apply(p, x, train=True), jnp.float32))
+
+        long_forward = ranked(jax.make_jaxpr(lambda p, x: longer.apply(p, x, train=True))(
+            long_params, long_ids))
+        long_backward = ranked(jax.make_jaxpr(jax.grad(long_loss))(long_params, long_ids))
+        assert long_forward and long_backward > long_forward, (long_forward, long_backward)
+
+
+def normal_draws(shape: tuple[int, ...], count: int):
+    """A draw of `count` fp32 standard-normal arrays of `shape`, each seed its own."""
+    def draw(seed):
+        normal = np.random.default_rng(seed).standard_normal
+        return tuple(jnp.asarray(normal(shape), jnp.float32) for _ in range(count))
+    return draw
+
 
 def test_a_calls_keys_given_as_bits_attend_as_the_runs_they_pack_on_every_route():
     """`key_runs` given packed (`KeyBits`, a selection's) attend as the runs they pack, forward and backward,
@@ -245,9 +268,7 @@ def test_a_calls_keys_given_as_bits_attend_as_the_runs_they_pack_on_every_route(
             return out, *pull(dout)
         return jax.jit(pulled)
 
-    def draw(seed):
-        normal = np.random.default_rng(seed).standard_normal
-        return tuple(jnp.asarray(normal((rows, tokens, 2, 32)), jnp.float32) for _ in range(4))
+    draw = normal_draws((rows, tokens, 2, 32), 4)
 
     assert_as_exact(pulled_by("template", KeyBits(words)), pulled_by("reference", runs), draw,
                     "packed keys on the template's route", seeds=FEWEST_SEEDS)
@@ -255,6 +276,34 @@ def test_a_calls_keys_given_as_bits_attend_as_the_runs_they_pack_on_every_route(
     packed, unpacked = (pulled_by("reference", given)(*draw(0)) for given in (KeyBits(words), runs))
     for got, want in zip(packed, unpacked, strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+def test_a_filled_call_of_packed_keys_on_the_kernel_dispatch_fills_the_keys_its_bits_hide():
+    """`attention_kernel` called directly with packed keys (`KeyBits`) and a `mask_fill` fills each key the
+    bits hide, as its whole entry's call does (`_filled_bits` at the dispatch every entry takes, the keys the
+    mask they mean): on par with the reference path's call of the runs they pack (Check 1); the template,
+    whose fill reads intervals and ids alone (`template.Filled`), refuses such a call named onto it rather
+    than fill past its bits."""
+    from dew.nn.attention_masks import KeyBits
+    from dew.nn.kernels.selection import KernelRefused
+
+    rng = np.random.default_rng(16765)
+    rows, tokens = 2, 64
+    start = rng.integers(0, tokens, (rows, tokens, 4))
+    runs = jnp.asarray(np.stack([start, np.minimum(start + rng.integers(0, 9, start.shape), tokens)],
+                                axis=-1).astype(np.int32))
+    bits = KeyBits(template.key_bits(template.spans(tokens, tokens, rows, runs=runs), words=tokens // 32))
+
+    def filled(implementation, given):
+        return jax.jit(lambda q, k, v: attention.attention_kernel(
+            q, k, v, causal=True, key_runs=given, mask_fill=1.0, implementation=implementation))
+
+    draw = normal_draws((rows, tokens, 2, 16), 3)
+
+    assert_as_exact(filled("auto", bits), filled("reference", runs), draw,
+                    "a filled call of packed keys on the kernel dispatch", seeds=FEWEST_SEEDS)
+    with pytest.raises(KernelRefused):
+        filled("template", bits)(*draw(0))
 
 
 @pytest.mark.mesh(devices=4)
@@ -280,9 +329,7 @@ def test_packed_keys_bits_split_with_their_rows_over_a_sequence_exchange():
     def truth(q, k, v):
         return scaled_dot_product_attention(q, k, v, causal=True, key_runs=runs, implementation="reference")
 
-    def draw(seed):
-        normal = np.random.default_rng(seed).standard_normal
-        return tuple(jnp.asarray(normal((rows, tokens, heads, 16)), jnp.float32) for _ in range(3))
+    draw = normal_draws((rows, tokens, heads, 16), 3)
 
     mesh = MeshSpec(sequence=2).build(jax.devices()[:4])
     assert_runs_per_shard(attend, draw, [PartitionSpec("data", "sequence")] * 3, mesh,

@@ -1286,7 +1286,8 @@ class CausalSelfAttention(nn.Module):
 
         if (not decode and append is None and not traced and masking.causal and masking.mask is None
                 and masking.runs is None and masking.implementation in ("auto", "template")):
-            bits = qsa_bits(self.qsa, query, keys, masking.documents, masking.valid, turn, self.indexer)
+            bits = qsa_bits(self.qsa, query, keys, masking.documents, masking.valid, turn, self.indexer,
+                            kept=x.size * x.dtype.itemsize)
             return masking._replace(runs=bits)
 
         groups = masking.groups

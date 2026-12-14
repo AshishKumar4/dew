@@ -842,7 +842,7 @@ def test_qsa_selected_windows_and_unfinished_tail(interpret):
             return keys
 
         visible = template.dense(template.spans(512, 512, 1, causal=True, segment_ids=docs))
-        return (qsa_bits(spec, qi, ki, docs, None, turn, indexer),
+        return (qsa_bits(spec, qi, ki, docs, None, turn, indexer, kept=x.size * x.dtype.itemsize),
                 qsa_selection(spec, qi, ki, visible, turn, indexer))
 
     x = jax.random.normal(jax.random.key(22), (1, 512, 64))
