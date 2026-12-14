@@ -532,18 +532,19 @@ def _read_twice(product, z):
 def test_an_attention_forwards_walk_issues_its_row_reductions_butterflies():
     """The attention forward's walk, for an H100 at 64 x 128 with two consumers and an A100 at 64 x 64,
     issues 12 shuffles a thread a step as their SASS does: three row reductions, two rows a thread, two rounds
-    each, the scaled kernel's repeated max and sum merged as the lowering's CSE does."""
-    from dew.nn.attention import scaled_dot_product_attention
+    each, the scaled kernel's repeated max and sum merged as the lowering's CSE does (the rescue of a call
+    stating the accurate form in the folded one, `attention_mosaic.rescues`)."""
     from dew.nn.kernels import tuning
-    from dew.nn.kernels.templates import attention_mosaic
+    from dew.nn.kernels.templates import attention as template, attention_mosaic, attention_route
 
+    spans = template.spans(2048, 2048, 1)
     for gen, tiles in (("sm90", attention_mosaic.Tiles(64, 128, 2, 2, family="wgmma")),
                        ("sm80", attention_mosaic.Tiles(64, 64, 2, 1, family="mma.sync"))):
         operand = jax.ShapeDtypeStruct((1, 2048, 8, 64), jnp.bfloat16)
 
         def forward(q, k, v, tiles=tiles):
             with tuning.pinned({attention_mosaic.MosaicForward: tiles}):
-                return scaled_dot_product_attention(q, k, v, causal=False, implementation="template")
+                return attention_route.attend(q, k, v, spans, natural=False, accurate=True)
 
         with generation.assumed(gen):
             traced = jax.make_jaxpr(forward)(operand, operand, operand)
@@ -837,6 +838,7 @@ from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import attention_mosaic, emission
 from dew.nn.kernels.templates.hooks import Hook
+from dew.nn.numerics import Numerics
 
 counting, counted = emission._launched, []
 def launched(*arguments):
@@ -850,7 +852,8 @@ def forward(q, k, v, hook=None):
         return scaled_dot_product_attention(q, k, v, implementation="template", output_hook=hook)
 
 operand = jax.ShapeDtypeStruct((1, 1536, 4, 64), jnp.bfloat16)
-with tuning.verdicts_kept_in(sys.argv[1]), generation.assumed("sm90"):
+with (tuning.verdicts_kept_in(sys.argv[1]), generation.assumed("sm90"),
+      generation.run_precision(Numerics(forms="accurate"))):
     def variants(q, k, v):
         return forward(q, k, v), forward(q, k, v, Hook(lambda tile: tile * 0.25))
     traced = jax.make_jaxpr(variants)(operand, operand, operand)
@@ -878,7 +881,8 @@ with tempfile.TemporaryDirectory() as apart, tuning.verdicts_kept_in(apart), gen
 print(json.dumps({**kept, "warps": warps}))
 """
 """Counted in a fresh process over a tuning store held in the directory argv[1]: an H100's attention forward
-traced, the kernels it counted (`emission._launched`, by name) and the estimates its kernels carry; then one
+traced in the accurate forms (its walk and the scaled op rescuing it, `attention_mosaic.rescues`), the kernels
+it counted (`emission._launched`, by name) and the estimates its kernels carry; then one
 Pallas Triton body of one name at one warp and at eight, the warps each count issues over (`warps`)."""
 
 

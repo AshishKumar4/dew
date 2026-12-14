@@ -20,19 +20,21 @@ import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
 from dew.mesh import logical_spec
-from dew.nn.attention import AttentionImpl, dispatched_route, scaled_dot_product_attention
+from dew.nn.attention import AttentionImpl, KeyBits, dispatched_route, scaled_dot_product_attention
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.inputs import sequence_blocks
-from dew.nn.kernels import decode_attention, generation
+from dew.nn.kernels import decode_attention, generation, projections, router
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
 from dew.nn.precision import accumulated, at_least_fp32, exact_products, float32_einsum
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import (
     HEADS,
+    automatic_axes,
     explicit_placement,
     manual_map,
+    on_shards,
     row_shards,
     rows_like,
     rows_put,
@@ -120,9 +122,165 @@ def selection_mask(indices, total: int):
                     jnp.ones_like(slots, jnp.bool_), mode="drop")
 
 
-def top_k_keys(scores, keep, top_k: int):
-    """`top_k_selection` as the `[B, S, T]` mask the dense kernels read."""
-    return selection_mask(top_k_selection(scores, keep, top_k), scores.shape[-1])
+TOP_K_WIDEST = 4096
+"""The most entries a row's top-k mask kernel holds in its registers (`_top_k_rows`): 32 a thread."""
+
+
+@dataclasses.dataclass(frozen=True)
+class TopKCase:
+    """A top-k mask as its selector reads it (`TOP_K`): its rows' `entries`, whether their order keys are
+    64-bit (`wide`, a float64 score's) and whether each shard holds whole rows (`whole`)."""
+
+    entries: int
+    wide: bool
+    whole: bool
+
+
+TOP_K_SUPPORTS: tuple[Requirement[TopKCase], ...] = (
+    Requirement('capability', lambda case: router.placed(),
+                "no GPU a Mosaic GPU bundle claims (`router.placed`): off one the kernel interprets, as the "
+                "CPU suite runs it where a call names it", row=INHERENT, kind='measured'),
+    Requirement('placement', lambda case: case.whole,
+                "a mesh's automatic axes split the rows otherwise than its rows' layout (`rows_split`); the "
+                "kernel reads a shard's rows whole", row='ledger 1306'),
+    Requirement('keys', lambda case: not case.wide,
+                "a float64 score's 64-bit order keys; the kernel compares 32-bit ones", row=INHERENT),
+    Requirement('entries', lambda case: case.entries <= TOP_K_WIDEST,
+                lambda case: f"{case.entries} entries a row; the kernel holds a row's in its registers, at "
+                             f"most {TOP_K_WIDEST}", row=INHERENT),
+)
+"""What the top-k mask kernel needs: a GPU it compiles for, a shard's rows whole, 32-bit order keys and a
+row it holds."""
+
+TOP_K: Op[TopKCase] = Op(Choice.TOP_K, (Kernel('mosaic', TOP_K_SUPPORTS), Kernel('xla', (), generic=True)),
+                         lambda case: 'mosaic' if backend() == 'gpu' else 'xla')
+"""The top-k mask's selector (`top_k_keys`): on a GPU one warpgroup a row searching its keys' bits
+(`_top_k_rows`), no sort; elsewhere XLA's `top_k` of the keys (`_top_k_xla`)."""
+
+
+def top_k_keys(scores, keep, top_k: int) -> jax.Array:
+    """`top_k_selection`'s selection as the `[..., T]` mask the dense kernels read, found with no sort: each
+    row's `top_k`
+    highest-scoring entries among those `keep` allows (broadcast to the scores), ties to the lower entry,
+    every allowed entry where fewer are. Its scores' order keys (`_order_keys`: IEEE totalOrder, -0 taken as 0
+    and a NaN above every number, a forbidden entry below them all) hold the k-th largest a row, and the
+    ties at it the row takes are those lowest in index while its count lasts. On a GPU a warpgroup a row
+    finds both by a search of the keys' 32 bits and of the ties' indices (`_top_k_rows`); elsewhere XLA's
+    `top_k` of the keys finds the k-th and a prefix count the ties (`_top_k_xla`); each row by its own
+    (`row_shards`). No gradient."""
+    entries = scores.shape[-1]
+    keep = jnp.broadcast_to(keep, scores.shape)
+    count = min(top_k, entries)
+    if count == 0:
+        return jnp.zeros(scores.shape, bool)
+    keys = _order_keys(jax.lax.stop_gradient(scores), keep)
+    # A mesh's automatic axes splitting the rows as their layout does map the kernel on each shard's own,
+    # as the router's (`moe.Router.counted`).
+    rows = projections.rows_split(keys)
+    case = TopKCase(entries, keys.dtype.itemsize > 4, rows is not None or not automatic_axes())
+    if select(TOP_K, case).kernel == 'xla':
+        return row_shards(functools.partial(_top_k_held, found=_top_k_xla, top_k=count), keys) & keep
+    held = functools.partial(_top_k_held, found=_top_k_rows, top_k=count)
+    return (row_shards(held, keys) if rows is None else on_shards(held, rows, (keys,))) & keep
+
+
+def _top_k_held(keys, *, found: Callable, top_k: int) -> jax.Array:
+    """`found`'s mask (`_top_k_rows`, `_top_k_xla`) of order keys `[..., T]`, a row a row of theirs."""
+    return found(keys.reshape(-1, keys.shape[-1]), top_k=top_k).reshape(keys.shape)
+
+
+def _order_keys(scores, keep) -> jax.Array:
+    """Each entry's order key: its score (at least fp32, `at_least_fp32`) as a signed integer of its width
+    whose order is the scores' (IEEE totalOrder: a negative score's magnitude bits flipped, -0 taken as 0 and
+    every NaN as one above every number), a forbidden entry's the least integer, below every score's."""
+    wide = scores.astype(at_least_fp32(scores.dtype))
+    signed = jnp.dtype(f"int{8 * wide.dtype.itemsize}")
+    held = jnp.where(wide == 0, jnp.zeros((), wide.dtype), jnp.where(jnp.isnan(wide), jnp.nan, wide))
+    bits = jax.lax.bitcast_convert_type(held, signed)
+    flipped = bits ^ (jax.lax.shift_right_arithmetic(bits, jnp.asarray(8 * signed.itemsize - 1, signed))
+                      & jnp.iinfo(signed).max)
+    return jnp.where(keep, flipped, jnp.iinfo(signed).min)
+
+
+def _top_k_xla(keys, *, top_k: int) -> jax.Array:
+    """`top_k_keys` of order keys `[R, T]` in XLA: the k-th largest key a row (`lax.top_k`), every key above
+    it, and the ties at it while the row's count lasts, lowest in index first."""
+    threshold = jax.lax.top_k(keys, top_k)[0][..., -1:]
+    above, tied = keys > threshold, keys == threshold
+    quota = top_k - jnp.sum(above, axis=-1, keepdims=True, dtype=jnp.int32)
+    return above | (tied & (jnp.cumsum(tied, axis=-1, dtype=jnp.int32) <= quota))
+
+
+def _top_k_rows(keys, *, top_k: int) -> jax.Array:
+    """`top_k_keys` of 32-bit order keys `[R, T]` on the Mosaic GPU row template (`rows.map_rows`), a
+    warpgroup a row in its registers, its padding the least key: the k-th largest key, built a bit at a time
+    from the top as the largest whose count of keys at or above it reaches `top_k` (a bit set in the keys'
+    offset order is that bit flipped in their signed one), then the ties at it, the last one taken the
+    largest index whose count of ties before it falls short of what the row has left; 32 + log2(T) of the
+    warpgroup's counts (`Row.sum`, exact in fp32), no sort. Interpreted off a GPU."""
+    from dew.nn.kernels.templates import outputs, rows
+
+    least = jnp.iinfo(jnp.int32).min
+
+    def choose(row, held):
+        width = held.size
+        at = row.iota(width)
+
+        # A count and each search's bound held in every lane, laid as the row is: a warpgroup's select
+        # broadcasts no scalar predicate.
+        def counted(taken):
+            return row.full(width, row.sum(jnp.where(taken, 1.0, 0.0)), jnp.float32)
+
+        # The k-th largest key a bit at a time from the sign down, its steps unrolled with constant bits.
+        threshold = row.full(width, least, jnp.int32)
+        for bit in (least, *(1 << shift for shift in range(30, -1, -1))):
+            candidate = threshold ^ bit
+            threshold = jnp.where(counted(held >= candidate) >= top_k, candidate, threshold)
+        above, tied = held > threshold, held == threshold
+        left = top_k - counted(above)
+        # The last tied entry taken, the lowest-indexed `left` of them.
+        last = row.full(width, 0, jnp.int32)
+        for shift in range(max(width - 1, 1).bit_length() - 1, -1, -1):
+            candidate = last | (1 << shift)
+            last = jnp.where(counted(tied & (at < candidate)) < left, candidate, last)
+        return (jnp.where(above | (tied & (at <= last)), 1, 0).astype(jnp.int8),)
+
+    def out_type(padded):
+        return (outputs.output(jnp.int8, outputs.axis(padded, 0), outputs.axis(padded, 1)),)
+
+    (chosen,) = rows.map_rows(keys, choose, out_type=out_type, name="top_k_mask", pad=least)
+    return chosen[:, :keys.shape[1]] != 0
+
+
+def selected_bits(chosen, groups, own=None) -> KeyBits:
+    """Each query's keys packed as bits (`KeyBits`, `scaled_dot_product_attention`'s `key_runs`) from its
+    selection `chosen` `[B, Q, T]` of a row's entries, `groups` `[B, K]` naming each key's entry (one entry a
+    key, outside `[0, T)` none), and its own run `own` `[B, Q, 2]` where given: key k's bit its entry's
+    choice, or within its own run. One pass of each word's 32 keys a query, each key's choices one row of the
+    transposed selection (`[T, Q]`, a query block's contiguous), the words laid as the template's walks read
+    them: no run list, sort or scatter between a selection and its kernel (`selected_runs`' round trip).
+    Each row by its own (`row_shards`); no gradient."""
+    held = (chosen, groups) if own is None else (chosen, groups, own)
+    return KeyBits(row_shards(_row_selected_bits, *held))
+
+
+def _row_selected_bits(chosen, groups, own=None):
+    rows, queries, entries = chosen.shape
+    keys = groups.shape[-1]
+    words = -(-keys // 32)
+    places = jnp.arange(32 * words, dtype=jnp.int32)
+    entry = jnp.pad(groups.astype(jnp.int32), ((0, 0), (0, 32 * words - keys)), constant_values=-1)
+    named = (entry >= 0) & (entry < entries)
+    seen = jax.vmap(lambda each, at: jnp.take(each.T, at, axis=0))(chosen, jnp.clip(entry, 0, entries - 1))
+    seen = seen & named[..., None]  # [B, 32 W, Q]
+    if own is not None:
+        at = places[None, :, None]
+        seen = seen | ((at >= own[:, None, :, 0]) & (at < own[:, None, :, 1]))
+    bit = jax.lax.shift_left(jnp.uint32(1), (places % 32).astype(jnp.uint32))[None, :, None]
+    # The bits of a word's keys are distinct powers of two: their sum is their or.
+    packed = jnp.sum(jnp.where(seen, bit, jnp.uint32(0)).reshape(rows, words, 32, queries), axis=2,
+                     dtype=jnp.uint32)
+    return jax.lax.stop_gradient(jax.lax.bitcast_convert_type(packed, jnp.int32))
 
 
 SPARSE_QUERY_BLOCK = 128
@@ -439,37 +597,6 @@ def _row_runs(selected, bounds, slots, own=None, *, causal: bool):
     start, end, held = (jnp.take_along_axis(each, order, axis=-1) for each in (start, end, held))
     runs = jnp.stack([jnp.where(held, start, 0), jnp.where(held, end, 0)], axis=-1)
     return jax.lax.stop_gradient(runs)
-
-
-def ordered_runs(selected, bounds, own):
-    """`selected_runs` of a selection whose entries' runs lie in key order as their indices do and apart (a
-    document's windows, `documents.document_windows`, none selected twice: `top_k_selection`'s), each query's
-    `own` run past them all: its runs its indices' bounds sorted, its own run next, its empty slots after,
-    `[B, Q, S + 1, 2]`. One sort of 16-bit keys a query where its entries are fewer than 65535 (a radix sort
-    on a GPU, where a sort of several keys, `selected_runs`', compares them in turn), else `selected_runs`."""
-    entries = bounds.shape[-2]
-    if entries >= _NO_ENTRY:
-        return selected_runs(selected, bounds, own=own, causal=False)
-    bounds = jnp.broadcast_to(bounds, (selected.shape[0], *bounds.shape[-2:]))
-    return row_shards(_row_ordered_runs, selected, bounds, own)
-
-
-_NO_ENTRY = 0xFFFF
-"""An `ordered_runs` key past every entry and the own run (`entries`): an empty slot's."""
-
-
-def _row_ordered_runs(selected, bounds, own):
-    """`ordered_runs` over operands laid out a row each (`bounds` `[B, T, 2]`)."""
-    entries = bounds.shape[-2]
-    keys = jnp.where(selected >= 0, selected, _NO_ENTRY).astype(jnp.uint16)
-    keys = jnp.concatenate([keys, jnp.full((*keys.shape[:-1], 1), entries, jnp.uint16)], axis=-1)
-    taken = jnp.sort(keys, axis=-1).astype(jnp.int32)
-    at = jnp.minimum(taken, entries - 1).reshape(taken.shape[0], -1)
-    picked = jnp.take_along_axis(bounds, at[..., None], axis=1).reshape(*taken.shape, 2)
-    runs = jnp.where((taken == entries)[..., None], own[..., None, :], picked)
-    # An empty own run reads as an empty slot, (0, 0), as `selected_runs` lays it.
-    held = (taken < _NO_ENTRY) & (runs[..., 1] > runs[..., 0])
-    return jax.lax.stop_gradient(jnp.where(held[..., None], runs, 0))
 
 
 class IndexedCall(NamedTuple):

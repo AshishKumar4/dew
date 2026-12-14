@@ -115,8 +115,11 @@ def _eligible(ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
 
 
 def refused(spans: KeySpans, hooks: Hooks | None = None) -> Refusal | None:
-    """Refusal reason for unsupported `hooks` (dropout or quantized rounding), or None."""
-    del spans
+    """Refusal reason for packed keys' bits or unsupported `hooks` (dropout or quantized rounding), or
+    None."""
+    if spans.bits is not None:
+        return Refusal('spans', "the Pallas-Triton mainloop unrolls a call's runs and reads no packed keys' "
+                       "bits (`KeyBits`); the Mosaic and plain-JAX mainloops do")
     if hooks is not None and hooks.drop is not None:
         return Refusal('dropout', "the Pallas-Triton mainloop takes no probability dropout (the route runs a "
                        "dropping call on the reference path)")
@@ -883,7 +886,8 @@ def _backward_launch(query, key, value, dout, *statistics, spans, score_params, 
     from jax.experimental.pallas import triton as plgpu
 
     batch, queries, heads, width, keys, value_width, group = _geometry(query, key, value)
-    start, end, query_ids, key_ids = spans
+    # Its spans' bits none: the mainloop refuses a call of packed keys (`refused`).
+    start, end, query_ids, key_ids, _ = spans
     ids = query_ids is not None
     q, k = (block_q, keys) if dq else (queries, block_k)
     bounds = (blocks.lo, blocks.hi) if dq else (blocks.q_lo, blocks.q_hi)

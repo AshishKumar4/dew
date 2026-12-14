@@ -3,6 +3,7 @@ causality, a window, chunks, key lengths and starts (`visibility_mask`, `key_spa
 and grouped key heads repeated to the query's (`repeat_kv_heads`).
 """
 
+import dataclasses
 import math
 from typing import TYPE_CHECKING
 
@@ -115,6 +116,21 @@ def combined_attention_mask(query_length: int, key_length: int, causal: bool,
     return visibility_mask(query_length, key_length, causal, sliding_window, mask=mask)
 
 
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class KeyBits:
+    """Each query's visible keys packed 32 to a word, `words` `[B, W, Q]` int32 (`[1, W, Q]` every row's):
+    bit b of word w whether query q may see key `32 w + b`, `W` at least `ceil(K / 32)`, a bit past the keys
+    none. `scaled_dot_product_attention`'s `key_runs` given so are the union its runs would state, packed as
+    the template's walks read it (queries last, a query block's word one contiguous read): a selection
+    builds it at once (`dew.nn.sparse_selection.selected_bits`), no run list or scatter between them. The
+    call's other bounds (causality, documents, lengths, starts, validity) still narrow it; it takes no chunk,
+    window over places or block and image groups, whose narrowings read runs. Every route but the template
+    writes out its mask (`template.dense`)."""
+
+    words: jax.Array
+
+
 def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: int | None,
               segment_ids=None, key_value_seq_lengths=None, key_value_seq_starts=None, *, block_groups=None,
               image_groups=None, key_valid=None, key_runs=None, places=None, chunk: int | None = None,
@@ -125,7 +141,8 @@ def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: 
     and image groups, and the keys' validity `key_valid` `[B, K]`, and each query's key runs `key_runs`
     `[B, Q, R, 2]`, every row's `[Q, R, 2]` or every query's `[R, 2]`, whose union it may see
     (`template.spans`'s `runs`), its rows taken from the leading axis of the 4-D form alone so a shared
-    form's queries or runs are never misread as rows. `places` `[B, S]` are a call's own
+    form's queries or runs are never misread as rows, or that union packed (`KeyBits`, `[B, W, Q]`
+    or every row's `[1, W, Q]`). `places` `[B, S]` are a call's own
     tokens' places a window or a chunk counts by (`counted_places`), by default their indices, or a pair,
     its queries' `[B, Q]` and its keys' `[B, K]`. `query_slots` `[B, Q]` are the queries' own keys in a
     cache call, -1 for padding (`template.spans`' `slots`). `rows` is the call's batch, by default the
@@ -133,7 +150,14 @@ def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: 
     from .kernels.templates import attention as template
 
     pair = places if isinstance(places, tuple) else (places, places)
-    if key_runs is not None:
+    packed = isinstance(key_runs, KeyBits)
+    if packed:
+        words = key_runs.words
+        if (jnp.ndim(words) != 3 or words.shape[2] != query_length or 32 * words.shape[1] < key_length
+                or jnp.dtype(words.dtype) != jnp.dtype(jnp.int32)):
+            raise ValueError(f"key bits of shape {jnp.shape(words)} and dtype {words.dtype} are no int32 "
+                             f"[B, W, Q] of {query_length} queries and at least {-(-key_length // 32)} words")
+    elif key_runs is not None:
         shape = jnp.shape(key_runs)
         queries = {4: shape[1:2], 3: shape[:1], 2: (query_length,)}.get(len(shape))
         bad_dtype = not jnp.issubdtype(key_runs.dtype, jnp.integer)
@@ -147,7 +171,9 @@ def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: 
                  key_valid, pair[0], query_slots]
         batches = [(jnp.shape(x)[0],) for x in (key_value_seq_lengths, key_value_seq_starts) if x is not None]
         batches += [(jnp.shape(x)[0],) for x in rowed if x is not None and jnp.ndim(x) >= 2]
-        batches += [(jnp.shape(key_runs)[0],)] if key_runs is not None and jnp.ndim(key_runs) == 4 else []
+        runs_rows = (key_runs.words.shape[0] if packed else jnp.shape(key_runs)[0]
+                     if key_runs is not None and jnp.ndim(key_runs) == 4 else None)
+        batches += [] if runs_rows is None else [(runs_rows,)]
         rows = int(np.broadcast_shapes(*batches, (1,))[0])
     lengths, starts = (None if x is None else jnp.asarray(x, jnp.int32)
                        for x in (key_value_seq_lengths, key_value_seq_starts))
@@ -157,8 +183,9 @@ def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: 
                      jnp.broadcast_to(jnp.atleast_2d(pair[1]), (rows, key_length)))
     valid = None if key_valid is None else jnp.broadcast_to(key_valid, (rows, key_length))
     slots = None if query_slots is None else jnp.broadcast_to(query_slots, (rows, query_length))
-    runs = None if key_runs is None else jnp.broadcast_to(
-        key_runs, (rows, query_length, *jnp.shape(key_runs)[-2:]))
+    runs = (KeyBits(jnp.broadcast_to(key_runs.words, (rows, *key_runs.words.shape[1:]))) if packed
+            else None if key_runs is None else jnp.broadcast_to(
+                key_runs, (rows, query_length, *jnp.shape(key_runs)[-2:])))
     return template.spans(query_length, key_length, rows, causal=causal, sliding_window=sliding_window,
                           chunk=chunk, positions=positions, segment_ids=segment_ids, lengths=lengths,
                           starts=starts, block_groups=block_groups, image_groups=image_groups, valid=valid,

@@ -224,9 +224,10 @@ query's 71 windows and its own run."""
 
 def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_their_keys_bits():
     """A bf16 decoder of one QSA attention layer that keeps 71 windows a query, 72 runs with the query's own,
-    more than a GPU walk holds in registers: its training step lowered for an H100 builds the runs' keys'
-    bits under a bitwise-or scatter (`attention.key_bits`) and hands its attention kernels those bits, never
-    the runs' bounds, which a walk would stream from memory every step, forward and back (row 16618)."""
+    more than a GPU walk holds in registers: its training step lowered for an H100 packs its selection's
+    keys as bits with no runs (`selected_bits`; no bitwise-or scatter of runs into words, row 16707) and
+    hands its attention kernels those bits, a word to 32 keys of each query, never runs' bounds, which a walk
+    would stream from memory every step, forward and back (row 16618)."""
     from dew.nn.kernels.lowered import kernel_calls, read_operations
     from dew.training import MeshSpec
 
@@ -244,11 +245,15 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
         update = [inner.operation.name for block in operation.regions[0].blocks for inner in block.operations]
         return str(tensor_types(operation.operands)[0].element_type), "stablehlo.or" in update
 
-    assert ("ui32", True) in read_operations(lowered, ored), read_operations(lowered, ored)
+    assert ("ui32", True) not in read_operations(lowered, ored), read_operations(lowered, ored)
     kernels = [call for call in kernel_calls(lowered) if call.kind == "mosaic_gpu"]
     bounded = [(call.name, shape) for call in kernels for shape, kind in call.signature[0]
                if kind == "i32" and RUNS in shape]
-    assert kernels and not bounded, (len(kernels), bounded)
+    # Each query's words `[B, W, Q]`, W a word to 32 keys of every key tile and one past (`_spans_of`).
+    packed = [call.name for call in kernels for shape, kind in call.signature[0]
+              if kind == "i32" and len(shape) == 3 and shape[-1] == keys
+              and keys // 32 <= shape[1] < keys // 16]
+    assert packed and not bounded, (len(kernels), packed, bounded)
 
 
 def explicit_cases() -> dict[str, dict]:

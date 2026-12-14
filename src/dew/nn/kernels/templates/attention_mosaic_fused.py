@@ -3,7 +3,7 @@
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from typing import Any, NamedTuple
 
 import jax
@@ -26,7 +26,6 @@ from dew.nn.kernels.templates import (
 )
 from dew.nn.kernels.templates.attention import Dropout
 from dew.nn.kernels.templates.attention_mosaic_program import (
-    PAST_REACH,
     STATISTICS,
     BackwardTiles,
     TileWalk,
@@ -510,37 +509,27 @@ def opened_query_streams(family: mosaic.Family, streams, q_ref, do_ref, stat_ref
 
 
 class _FusedProgram(NamedTuple):
-    """A queries-first fused backward launch as `_fused_program` builds it: the launch, its dQ shape, its
-    ungrouped dK/dV outputs' types (`fused_kernel`), whether it stores them typed, and the grouped sums'
-    shapes and groups."""
+    """A queries-first fused backward launch as `_fused_program` builds it: the launch, its dQ shape and the
+    grouped sums' shapes and groups."""
 
     launch: Callable
     dq_shape: tuple
-    kv_type: tuple
-    typed: bool
     shapes: list
     groups: tuple
 
 
 def _fused_program(query, key, value, dout, spans: _Spans | None, drop: Dropout | None, *, walk: _Backward,
-                   gated: bool, rounded: bool) -> _FusedProgram:
-    """The queries-first fused backward's launch at `walk` (`_fused_launch`): `gated`, its whole program on
-    a device predicate after its operands (`active != 0`), on a device writing dK/dV in place into one ref, a
-    leading axis of the two (`fused_called`); `rounded`, dK/dV typed where they fit."""
+                   rounded: bool) -> _FusedProgram:
+    """The queries-first fused backward's launch at `walk` (`_fused_launch`): `rounded`, dK/dV typed where
+    they fit."""
     batch, queries, heads, width = query.shape
     keys_padded, kv_heads = key.shape[1], key.shape[2]
     program, consumers = walk.program, walk.consumers
-    # Interpreted, each consumer adds into its own dQ copy, a leading axis as long as dK/dV's stacked pair:
-    # the two refs one shape and dtype where its keys are as many as its queries (`mosaic.checked`).
-    in_place = gated and not walk.interpret
     family = program.family
     summed = dq_summed(family, consumers)
     block_q, block_k = program.tiles.block_q, program.tiles.block_k
     pair, q_steps = consumers * block_k, queries // block_q
-    # The 4-statistic launch beside a folded one runs where a call's rows pass the fold's reach alone
-    # (`PAST_REACH`): its ring two stages at most, its registers the plain walk's at the tile's deepest.
-    rare = gated and not walk.folded
-    stages = min(program.tiles.stages, q_steps, *((2,) if rare else ()))
+    stages = min(program.tiles.stages, q_steps)
     # A score hook's warpgroups' scratch, or fp16's running scale's (`staged_parts`).
     reduced = reducing(family, consumers, walk.reduces, scaled=staged_parts(query.dtype) > 1)
     anchored = uses_anchor_key(family, walk.dropped)
@@ -564,8 +553,8 @@ def _fused_program(query, key, value, dout, spans: _Spans | None, drop: Dropout 
         working_bytes=k_working_bytes(queries, width, value.shape[-1], query.dtype, dout.dtype, fused=True))
     def body(*refs, streams, after=None):
         (q_ref, k_ref, v_ref, do_ref, *stat_refs), refs = refs[:9], refs[9:]
-        (spans_of, drop_of), refs = treedef.unflatten(refs[:len(leaves)]), refs[len(leaves) + gated:]
-        if grouped or in_place:
+        (spans_of, drop_of), refs = treedef.unflatten(refs[:len(leaves)]), refs[len(leaves):]
+        if grouped:
             dq_ref, dkv_ref, *refs = refs
             dk_ref, dv_ref = stacked.views([dkv_ref], groups)
         else:
@@ -632,61 +621,31 @@ def _fused_program(query, key, value, dout, spans: _Spans | None, drop: Dropout 
         family.scheduled(consumers, consumer, producer)
 
     def entry(*refs):
-        run = functools.partial(family.scoped, functools.partial(body, *refs), *scoped, streams=rings,
-                                after_walks=tuple(after))
-        if gated:
-            pl.when(family.scalar_of(refs[9 + len(leaves)]) != 0)(run)
-        else:
-            run()
-    launch, dq_shape, kv_type = fused_kernel(walk, entry, (query, key, value), reduced, grid=grid,
-                                             grid_names=grid_names, grouped=grouped, typed=plan.typed,
-                                             shared=plan.shared, in_place=in_place, rare=rare)
-    return _FusedProgram(launch, dq_shape, kv_type, plan.typed, shapes, groups)
+        family.scoped(functools.partial(body, *refs), *scoped, streams=rings, after_walks=tuple(after))
+    launch, dq_shape = fused_kernel(walk, entry, (query, key, value), reduced, grid=grid,
+                                    grid_names=grid_names,
+                                    grouped=grouped, typed=plan.typed, shared=plan.shared)
+    return _FusedProgram(launch, dq_shape, shapes, groups)
 
 
 @tuning.lowered_once(("walk",))
 def _fused_launch(query, key, value, dout, peak, total, anchor, delta, key_index, spans: _Spans | None,
                   drop: Dropout | None, folded: tuple | None = None, *, walk: _Backward
                   ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Queries-first fused backward launch returning fp32 dQ and dK/dV (typed when ungrouped and fitting).
-    With `folded` (`(normalizer, centre, far)`, `attention_backward_algebra.folded_rows`), two launches
-    into one call's outputs, each its whole program on a device predicate: the folded fast form's
-    (`_Backward.folded`) where no row's normalizer reaches `FOLD_REACH`, else the 4-statistic form's at
-    the same tiles, `far` choosing on the device, so no host waits on it (an XLA conditional reads its
-    predicate on the host) and the untaken launch's programs return at once."""
+    """Queries-first fused backward launch returning fp32 dQ and dK/dV (typed when ungrouped and fitting):
+    with `folded` (`(normalizer, centre)`, `attention_backward_algebra.folded_rows`) the folded fast form's
+    (`_Backward.folded`), FlashAttention's arithmetic at every reach, as the fast forward rescues none
+    (`attention_mosaic.rescues`); else the 4-statistic form's."""
     heads, kv_heads = query.shape[2], key.shape[2]
     family = walk.program.family
-    plain = _fused_program(query, key, value, dout, spans, drop, walk=walk, gated=folded is not None,
-                           rounded=walk.rounded)
+    rows = (peak, total, anchor, delta) if folded is None else (folded[0], folded[0], folded[1], folded[1])
+    program = _fused_program(query, key, value, dout, spans, drop, rounded=walk.rounded,
+                             walk=walk if folded is None else dataclasses.replace(walk, folded=True))
     laid = tuple(head_layout(family, arr) for arr in (query, key, value, dout))
-    leaves = jax.tree.leaves((spans, drop))
-
-    def operands(rows: tuple, *active) -> tuple:
-        return (*laid, *rows, key_index, *leaves, *active)
-
-    if folded is None:
-        runs = ((plain.launch, operands((peak, total, anchor, delta))),)
-        chosen = None
-    else:
-        normalizer, centre, far = folded
-        fold_walk = dataclasses.replace(walk, folded=True)
-        fold = _fused_program(query, key, value, dout, spans, drop, walk=fold_walk, gated=True,
-                              rounded=walk.rounded)
-        if fold.typed != plain.typed:
-            # One call's dK/dV, of one dtype: the launch that would type them stores them in fp32 too.
-            if plain.typed:
-                plain = _fused_program(query, key, value, dout, spans, drop, walk=walk, gated=True,
-                                       rounded=False)
-            else:
-                fold = _fused_program(query, key, value, dout, spans, drop, walk=fold_walk, gated=True,
-                                      rounded=False)
-        beyond = far.astype(jnp.int32)[None]
-        runs = ((fold.launch, operands((normalizer, normalizer, centre, centre), 1 - beyond)),
-                (plain.launch, operands((peak, total, anchor, delta), beyond)))
-        chosen = far if walk.interpret else None
-    dq, dk, dv = fused_called(runs, (plain.shapes, plain.groups),
+    operands = (*laid, *rows, key_index, *jax.tree.leaves((spans, drop)))
+    dq, dk, dv = fused_called(program.launch, operands, (program.shapes, program.groups),
                               copies=walk.consumers if walk.interpret else 1, grouped=heads != kv_heads,
-                              dq_shape=plain.dq_shape, kv_type=plain.kv_type, chosen=chosen)
+                              dq_shape=program.dq_shape)
     return (head_unlayout(family, dq, heads), head_unlayout(family, dk, kv_heads),
             head_unlayout(family, dv, kv_heads))
 
@@ -710,11 +669,8 @@ class _Held(NamedTuple):
 
 def fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: int, *,
                  grid: tuple[int, int, int], grid_names: tuple[str, str, str],
-                 grouped: bool, typed: bool, shared: bool, tmem: int = 0, in_place: bool = False,
-                 rare: bool = False) -> tuple[Callable, tuple, tuple]:
-    """Build the fused or shared-keys kernel, its dQ shape and its ungrouped dK/dV outputs' types (refs it
-    writes in place, `in_place`, where it returns none); `rare`, the 4-statistic launch beside a folded one
-    (`PAST_REACH`), which states none of the call's model flops, the folded launch's."""
+                 grouped: bool, typed: bool, shared: bool, tmem: int = 0) -> tuple[Callable, tuple]:
+    """Build the fused or shared-keys kernel and its dQ shape."""
     query, key, value = operands
     batch, queries, heads, width = query.shape
     program, consumers = walk.program, walk.consumers
@@ -728,20 +684,17 @@ def fused_kernel(walk: _Backward, entry: Callable, operands: tuple, reduced: int
         return outputs.output(dtype, *((b, h, s) if head_first(family, dtype, width) else (b, s, h)), width)
 
     kv_type = () if grouped else (grad_out(key), grad_out(value))
-    out_type = () if in_place else kv_type
     coop = program.tiles.shared_keys
     dq_shape = query.shape if coop else (*head_slice(family, batch, heads, queries, jnp.float32), width)
     tile_walk = TileWalk((queries, keys_padded), (block_q, block_k), keyed=True,
                          holders=1 if coop else consumers, sharing=consumers if coop else 1,
                          common=not coop and (family.walks_streamed or shared))
     launch = walk.kernel(
-        entry, query, out_type=out_type, grid=grid, grid_names=grid_names, tmem=tmem,
-        name=("attention_dkv_shared" if coop
-              else f"attention_dkv_fused{PAST_REACH}" if rare
-              else "attention_dkv_fused"), reduced=reduced,
+        entry, query, out_type=kv_type, grid=grid, grid_names=grid_names, tmem=tmem,
+        name="attention_dkv_shared" if coop else "attention_dkv_fused", reduced=reduced,
         reduces=fused_reduces(family, program.tiles, reduced), tile_walk=tile_walk,
-        asymmetric=shared or grouped, widths=2 * (width + value.shape[-1]), common=not rare)
-    return launch, dq_shape, kv_type
+        asymmetric=shared or grouped, widths=2 * (width + value.shape[-1]))
+    return launch, dq_shape
 
 
 def _held_refs(refs: list, *, summed: bool, fused_across: bool, shared: bool, lent: bool) -> _Held:
@@ -828,33 +781,17 @@ def _dq_summed(walk: _Backward, dq_ref, out_smem, place: tuple, summing: dict, q
                                                  columns=columns))
 
 
-def fused_called(runs: Sequence[tuple[Callable, tuple]], grads: tuple, *, copies: int | None, grouped: bool,
-                 dq_shape: tuple, kv_type: tuple = (), chosen: jax.Array | None = None
-                 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Run each launch of `runs` (`(launch, operands)`) in turn into one call's outputs, its own zeros:
-    consumers writing disjoint dQ columns need no copy axis. Two launches (each gated on its own device
-    predicate, `_fused_launch`) write ungrouped dK/dV in place, one ref of `kv_type`'s (one shape and dtype)
-    a leading axis of the two (`stacked`); interpreted (`chosen`, whether the second runs), each returns
-    its own, the one that ran chosen."""
-    operands = runs[0][1]
+def fused_called(launch: Callable, operands: tuple, grads: tuple, *, copies: int | None, grouped: bool,
+                 dq_shape: tuple) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Run `launch` on `operands` into a call's outputs, its own zeros: consumers writing disjoint dQ
+    columns need no copy axis; grouped dK/dV a stacked ref every query head adds into (`stacked`)."""
     shape = dq_shape if copies is None else (copies, *dq_shape)
     dq = jax.new_ref(launches.filled(shape, jnp.float32, *operands[:4]))
     if grouped:
         shapes, groups = grads
         dkv = stacked.zeros(shapes, groups, *operands[:4])
-        for launch, ran in runs:
-            launch(*ran, dq, *dkv)
+        launch(*operands, dq, *dkv)
         dk, dv = stacked.read(dkv, groups)
-    elif chosen is not None:
-        (first, second) = (launch(*ran, dq) for launch, ran in runs)
-        dk, dv = (jnp.where(chosen, late, early) for early, late in zip(first, second, strict=True))
-    elif len(runs) > 1:
-        out = kv_type[0]
-        dkv = jax.new_ref(launches.filled((len(kv_type), *out.shape), out.dtype, *operands[:4]))
-        for launch, ran in runs:
-            launch(*ran, dq, dkv)
-        dk, dv = stacked.read([dkv], (tuple(range(len(kv_type))),))
     else:
-        ((launch, ran),) = runs
-        dk, dv = launch(*ran, dq)
+        dk, dv = launch(*operands, dq)
     return jax.freeze(dq) if copies is None else stacked.added(dq), dk, dv

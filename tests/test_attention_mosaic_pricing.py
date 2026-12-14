@@ -295,6 +295,34 @@ def test_split_forward_pricing_traces_once():
         assert work is not None and set(work) == {"scaled", "bounded"}
 
 
+def test_a_fused_backwards_scope_is_its_own_forms_whether_or_not_it_folds():
+    """An H100's fused bf16 backward of a softcapped call (its four statistics streamed) and of a plain one
+    (the folded fast form's two, `folds`) at one fused tile share shape, tiles, lending and reductions: each
+    stages its own scope (`_BACKWARD_SCOPES` keyed by the form), the second priced as it would be first."""
+    from dew.nn.kernels.templates.hooks import Hook
+
+    spans = template.spans(1024, 1024, 1, causal=True)
+    q, k = _sd(1, 1024, 8, 128, dtype=jnp.bfloat16), _sd(1, 1024, 2, 128, dtype=jnp.bfloat16)
+    capped = template.Hooks(score=Hook(template.Capped(30.0)))
+    with generation.assumed("sm90"):
+        target = generation.gpu_target()
+        bound = [_bound_backward(q, k, spans, hooks=hooks) for hooks in (None, capped)]
+        cfg = next(cfg for cfg in bound[0][0].candidates(bound[0][1], target)
+                   if cfg.fused and cfg.queries_first and not cfg.shared_keys)
+
+        def staged(op, ba):
+            return [(entry.dq, entry.tiles, entry.shared, entry.streamed, repr(entry.scope))
+                    for entry in op._scopes_with_bytes(ba, cfg, target)]
+
+        fresh = []
+        for op, ba in bound:
+            attention_mosaic._BACKWARD_SCOPES.clear()
+            fresh.append(staged(op, ba))
+        attention_mosaic._BACKWARD_SCOPES.clear()
+        held = [staged(op, ba) for op, ba in bound]
+    assert fresh[0] != fresh[1] and held == fresh, cfg
+
+
 def test_backward_and_liveness_caches_match_fresh():
     """`BackwardTiles.dkv`, `_BACKWARD_SCOPES`, and `liveness._shaped_words` caches match fresh values."""
     from dew.nn.kernels.templates import attention_mosaic_registers, cost, emission, liveness, resources

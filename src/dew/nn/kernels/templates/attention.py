@@ -60,7 +60,9 @@ def drops(dtype) -> bool:
 @dataclasses.dataclass(frozen=True)
 class KeySpans:
     """Per-query key visibility intervals `[start, end)` (`[B, Q]` or `[B, Q, R]`), optional document IDs,
-    static `keys` count and `form` ('full', 'causal', 'spans'), `per_span` grouping, and `excluded` flag."""
+    static `keys` count and `form` ('full', 'causal', 'spans'), `per_span` grouping, and `excluded` flag;
+    `bits`, a call whose keys come packed (`dew.nn.attention_masks.KeyBits`), its words `[B, W, Q]` within
+    each query's interval already, which every walk reads in place of runs."""
 
     start: jax.Array
     end: jax.Array
@@ -70,6 +72,7 @@ class KeySpans:
     form: str = dataclasses.field(default="spans", metadata={"static": True})
     per_span: int = dataclasses.field(default=1, metadata={"static": True})
     excluded: bool = dataclasses.field(default=True, metadata={"static": True})
+    bits: jax.Array | None = None
 
     def per_query(self) -> "KeySpans":
         if self.per_span == 1:
@@ -112,7 +115,29 @@ def _dense(spans: KeySpans, columns: jax.Array | None = None) -> jax.Array:
     start, end = ((spans.start[:, :, None, :], spans.end[:, :, None, :]) if spans.start.ndim == 3
                   else (spans.start[:, :, None], spans.end[:, :, None]))
     visible = within(keys, start, end, ids)
+    if spans.bits is not None:
+        visible = visible & unpacked(spans.bits, columns)
     return visible if every else visible & (keys < spans.keys)
+
+
+def unpacked(bits: jax.Array, columns: jax.Array) -> jax.Array:
+    """Packed keys' bits `[B, W, Q]` (`KeyBits`' words) at the keys `columns` `[C]`, `[B, Q, C]` bool: each
+    key's word's bit, a key past the words none."""
+    words = bits.shape[1]
+    held = jnp.take(bits, jnp.clip(columns // 32, 0, words - 1), axis=1)  # [B, C, Q]
+    seen = (jax.lax.shift_right_logical(held, (columns % 32).astype(bits.dtype)[None, :, None]) & 1) != 0
+    return jnp.swapaxes(seen & (columns < 32 * words)[None, :, None], 1, 2)
+
+
+def clipped_bits(words: jax.Array, start: jax.Array, end: jax.Array) -> jax.Array:
+    """Packed keys' bits `words` `[B, W, Q]` (`KeyBits`) each query's within its interval `[start, end)`
+    `[B, Q]` alone, one pass over the words: word w keeps its bits from `start - 32 w` to `end - 32 w`,
+    clamped to the word, a shift by 32 clearing all."""
+    first = 32 * jnp.arange(words.shape[1], dtype=jnp.int32)[None, :, None]
+    low, high = (jnp.clip(bound[:, None, :] - first, 0, 32).astype(jnp.uint32) for bound in (start, end))
+    every = np.uint32(0xFFFFFFFF)
+    kept = jax.lax.shift_left(every, low) & ~jax.lax.shift_left(every, high)
+    return jax.lax.bitcast_convert_type(jax.lax.bitcast_convert_type(words, jnp.uint32) & kept, jnp.int32)
 
 
 def reads(spans: KeySpans) -> jax.Array:
@@ -124,6 +149,12 @@ def reads(spans: KeySpans) -> jax.Array:
 
 def _reads(spans: KeySpans) -> jax.Array:
     spans = spans.per_query()
+    if spans.bits is not None:
+        # Its bits within each query's interval already (`clipped_bits`): any word holds one where no ids
+        # narrow them further.
+        if spans.query_ids is None or spans.key_ids is None:
+            return jnp.any(spans.bits != 0, axis=1)
+        return jnp.any(_dense(spans), axis=-1)
     start, end = spans.start, spans.end
     runs = start.ndim == 3
     if spans.query_ids is None or spans.key_ids is None:
@@ -205,12 +236,20 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
           chunk: int | None = None, positions: tuple[jax.Array, jax.Array] | None = None, segment_ids=None,
           lengths: jax.Array | None = None, starts: jax.Array | None = None,
           block_groups: jax.Array | None = None, image_groups: jax.Array | None = None,
-          valid: jax.Array | None = None, runs: jax.Array | None = None,
+          valid: jax.Array | None = None, runs=None,
           slots: jax.Array | None = None) -> KeySpans:
     """Build `KeySpans` from attention visibility parameters (causality, window, chunks, documents,
-    lengths/starts, block/image groups, key validity, explicit runs, and cache slots)."""
+    lengths/starts, block/image groups, key validity, explicit runs or their packed bits (`KeyBits`), and
+    cache slots)."""
+    from dew.nn.attention_masks import KeyBits
     from dew.nn.documents import CrossDocuments, aligned_places, document_ids
     from dew.nn.visibility import chunk_of, window_sides
+
+    packed = isinstance(runs, KeyBits)
+    if packed and (chunk is not None or (sliding_window is not None and positions is not None)
+                   or block_groups is not None or image_groups is not None):
+        raise ValueError("a call's keys given as bits (`KeyBits`) take no chunk, window over places or block "
+                         "and image groups, whose narrowings read each run of keys")
 
     index = jnp.broadcast_to(jnp.arange(queries, dtype=jnp.int32)[None, :], (batch, queries))
     place = index
@@ -274,7 +313,7 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
             # never decrease along it, and their first and last key indices bound the span.
             numbers = jnp.take_along_axis(by_places[-1][0], order, axis=1)
             start, end = _narrowed(start, end, order, run_lo, run_hi, numbers, wanted, wanted)
-    if runs is not None:
+    if runs is not None and not packed:
         sides = None if sliding_window is None or positions is None else window_sides(causal, sliding_window)
         start, end = _read_runs(jnp.asarray(runs, jnp.int32), start, end, keys,
                                 (by_places, sides, positions), (place, own, block_groups))
@@ -289,8 +328,9 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
     form = "spans" if any(narrowing is not None for narrowing in narrowed) else "causal" if causal else "full"
     if valid is not None:
         query_ids, key_ids = _valid_ids(query_ids, key_ids, jnp.asarray(valid, bool), batch, queries)
-    return _by_row(KeySpans(start, end, query_ids, key_ids, keys, form), causal, sliding_window, chunk,
-                   segment_ids, valid, runs, slots)
+    bits = clipped_bits(runs.words, start, end) if packed else None
+    return _by_row(KeySpans(start, end, query_ids, key_ids, keys, form, bits=bits), causal, sliding_window,
+                   chunk, segment_ids, valid, runs, slots)
 
 
 def _by_row(spans: KeySpans, causal: bool, *narrowings) -> KeySpans:
@@ -529,7 +569,10 @@ def _block_map(spans: KeySpans, block_q: int, block_k: int) -> BlockMap:
     run: each run's tile envelope over a block's queries and its tiles every query of the block sees whole,
     the envelopes merged into their sorted union where a call has several (`_merged`), the widest run's
     whole tiles the block's, and each key block read by the query blocks some range of which holds it;
-    each row by its own (`row_shards`)."""
+    each row by its own (`row_shards`). A call of packed keys (`KeySpans.bits`) reads its map off them
+    (`bits_block_map`)."""
+    if spans.bits is not None:
+        return _bits_block_map(spans.bits, spans.query_ids, spans.key_ids, block_q, block_k, spans.keys)
     return row_shards(functools.partial(_row_block_map, block_q=block_q, block_k=block_k), spans)
 
 
@@ -633,16 +676,28 @@ def _ored(operand: jax.Array, places: tuple[jax.Array, ...], values: jax.Array) 
 key_bits = nested(_key_bits, static_argnames=("words",))
 
 
-def _bits_tiles(bits: jax.Array, block_k: int) -> tuple[jax.Array, jax.Array]:
-    """Each query's key tiles of `block_k` keys (a whole number of words) as its keys' bits (`key_bits`,
-    `[B, W, Q]`) hold them, `[B, Q, Kb]`: whether it sees a key of the tile, and whether it sees every key;
-    the bits' last word, past every tile, read by none."""
-    words = block_k // 32
+def _bits_tiles(bits: jax.Array, block_k: int, keys: int) -> tuple[jax.Array, jax.Array]:
+    """Each query's tiles of `block_k` keys over a call's `keys` key rows as its keys' bits (`key_bits`,
+    `KeyBits`; `[B, W, Q]`) hold them, `[B, Q, Kb]`: whether it sees a key of the tile, and whether it sees
+    every key; a tile of whole words read a word at a time, else key by key (`unpacked`), the words past the
+    tiles none's."""
     rows, _, queries = bits.shape
-    tiles = (bits.shape[1] - 1) // words
-    held = bits[:, :tiles * words].reshape(rows, tiles, words, queries)
-    seen, whole = jnp.any(held != 0, axis=2), jnp.all(held == -1, axis=2)
+    tiles = -(-keys // block_k)
+    if block_k % 32 == 0:
+        per = block_k // 32
+        held = worded(bits, tiles * per).reshape(rows, tiles, per, queries)
+        seen, whole = jnp.any(held != 0, axis=2), jnp.all(held == -1, axis=2)
+    else:
+        held = jnp.swapaxes(unpacked(bits, jnp.arange(tiles * block_k)), 1, 2)
+        held = held.reshape(rows, tiles, block_k, queries)
+        seen, whole = jnp.any(held, axis=2), jnp.all(held, axis=2)
     return jnp.moveaxis(seen, 1, 2), jnp.moveaxis(whole, 1, 2)
+
+
+def worded(bits: jax.Array, words: int) -> jax.Array:
+    """Packed keys' bits `[B, W, Q]` at `words` words: their first `words`, or past their own none set."""
+    held = bits.shape[1]
+    return bits[:, :words] if held >= words else jnp.pad(bits, ((0, 0), (0, words - held), (0, 0)))
 
 
 def _first_and_past(held: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -655,19 +710,19 @@ def _first_and_past(held: jax.Array) -> tuple[jax.Array, jax.Array]:
 
 
 def _bits_block_map(bits: jax.Array, query_ids: jax.Array | None, key_ids: jax.Array | None, block_q: int,
-                    block_k: int) -> BlockMap:
-    """The `BlockMap` of a call whose walks read its keys' bits (`key_bits`) at `block_q` by `block_k`
-    tiles, read off the bits rather than its runs (`block_map`'s envelopes, sorts and tree): a query block
-    reads the key tiles some query of it sees a key of, `[lo, hi)` enveloping them, sees whole the longest
-    stretch of tiles its every query sees every key of, and a key tile is read by the query blocks reading
-    it; each row by its own (`row_shards`)."""
-    blocks = row_shards(functools.partial(_row_bits_map, block_q=block_q, block_k=block_k), bits)
+                    block_k: int, keys: int) -> BlockMap:
+    """The `BlockMap` of a call whose walks read its keys' bits (`key_bits`, `KeyBits`) at `block_q` by
+    `block_k` tiles over its `keys` key rows, read off the bits rather than its runs (`block_map`'s
+    envelopes, sorts and tree): a query block reads the key tiles some query of it sees a key of, `[lo, hi)`
+    enveloping them, sees whole the longest stretch of tiles its every query sees every key of, and a key
+    tile is read by the query blocks reading it; each row by its own (`row_shards`)."""
+    blocks = row_shards(functools.partial(_row_bits_map, block_q=block_q, block_k=block_k, keys=keys), bits)
     return dataclasses.replace(blocks, query_doc=_uniform_doc(query_ids, block_q),
                                key_doc=_uniform_doc(key_ids, block_k))
 
 
-def _row_bits_map(bits: jax.Array, block_q: int, block_k: int) -> BlockMap:
-    seen, whole = (_blocked(tiles, block_q, fill=False) for tiles in _bits_tiles(bits, block_k))
+def _row_bits_map(bits: jax.Array, block_q: int, block_k: int, keys: int) -> BlockMap:
+    seen, whole = (_blocked(tiles, block_q, fill=False) for tiles in _bits_tiles(bits, block_k, keys))
     read, whole = jnp.any(seen, axis=2), jnp.all(whole, axis=2)  # [B, Qb, Kb]
     lo, hi = _first_and_past(read)
     # The longest stretch of whole tiles: at each tile the whole tiles since the last one not whole.
@@ -680,7 +735,7 @@ def _row_bits_map(bits: jax.Array, block_q: int, block_k: int) -> BlockMap:
     return BlockMap(lo, hi, full_lo, full_hi, q_lo, q_hi, None, None, block_q, block_k)
 
 
-bits_block_map = nested(_bits_block_map, static_argnames=("block_q", "block_k"))
+bits_block_map = nested(_bits_block_map, static_argnames=("block_q", "block_k", "keys"))
 
 
 def _walk_table(read: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -696,18 +751,18 @@ def _walk_table(read: jax.Array) -> tuple[jax.Array, jax.Array]:
     return table.reshape(rows, blocks * tiles), count
 
 
-def _bits_walk(bits: jax.Array, pair: int, block_k: int) -> tuple[jax.Array, jax.Array]:
+def _bits_walk(bits: jax.Array, pair: int, block_k: int, keys: int) -> tuple[jax.Array, jax.Array]:
     """A call of runs' walks over the key tiles its query blocks of `pair` queries read (`_walk_table`), off
-    its keys' bits (`key_bits`); each row by its own (`row_shards`)."""
-    return row_shards(functools.partial(_row_bits_walk, pair=pair, block_k=block_k), bits)
+    its keys' bits (`key_bits`, `KeyBits`) over its `keys` key rows; each row by its own (`row_shards`)."""
+    return row_shards(functools.partial(_row_bits_walk, pair=pair, block_k=block_k, keys=keys), bits)
 
 
-def _row_bits_walk(bits: jax.Array, pair: int, block_k: int) -> tuple[jax.Array, jax.Array]:
-    seen, _ = _bits_tiles(bits, block_k)
+def _row_bits_walk(bits: jax.Array, pair: int, block_k: int, keys: int) -> tuple[jax.Array, jax.Array]:
+    seen, _ = _bits_tiles(bits, block_k, keys)
     return _walk_table(jnp.any(_blocked(seen, pair, fill=False), axis=2))
 
 
-bits_walk = nested(_bits_walk, static_argnames=("pair", "block_k"))
+bits_walk = nested(_bits_walk, static_argnames=("pair", "block_k", "keys"))
 
 
 def _readers(ranges: jax.Array, key_blocks: int) -> tuple[jax.Array, jax.Array]:
@@ -1630,7 +1685,8 @@ def padded_side(param: Side, queries: int, keys: int, value_width: int, *, widen
 
 @dataclasses.dataclass(frozen=True)
 class PaddedCall:
-    """Attention call operands, spans, and hook sides padded to kernel block and head-width multiples."""
+    """Attention call operands, spans, and hook sides padded to kernel block and head-width multiples; a call
+    of packed keys' bits (`KeySpans.bits`) padded along its queries, none set past them."""
 
     query: jax.Array
     key: jax.Array
@@ -1647,6 +1703,7 @@ class PaddedCall:
     page: int | None = None
     per_span: int = 1
     query_params: tuple[jax.Array, ...] = ()
+    bits: jax.Array | None = None
 
     @property
     def key_rows(self) -> int:
@@ -1736,7 +1793,13 @@ def padded_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySp
                    tuple(padded_side(
                        param, padded_q, padded_k,
                        widths(param.value.shape[-1]) if kind_of(param) is Kind.OUTPUT else padded_d,
-                       widened=False) for param in hooks.query.sides))
+                       widened=False) for param in hooks.query.sides),
+                   None if spans.bits is None else padded_bits(spans.bits, padded_q))
+
+
+def padded_bits(bits: jax.Array, queries: int) -> jax.Array:
+    """Packed keys' bits `[B, W, Q]` (`KeySpans.bits`) at `queries` queries, a padding query seeing none."""
+    return jnp.pad(bits, ((0, 0), (0, 0), (0, queries - bits.shape[2])))
 
 
 def kept_dtype(dtype) -> str:
@@ -1891,6 +1954,11 @@ def launch_arguments(query: jax.Array, key: jax.Array, value: jax.Array, call: P
                   call.rows(totals.astype(jnp.float32)), offset_rows)
     params = {"score_mod": hooks.score.fn, "score_kinds": kinds, "score_dtypes": dtypes, "scale": scale,
               "prescale": power}
+    if call.bits is not None:
+        # A call of packed keys' bits (`KeySpans.bits`): a launch reading them takes them by name, one that
+        # reads none refuses the call before it (a mainloop's admission) or fails here, never reads its
+        # interval alone.
+        params["bits"] = call.bits
     return arrays, params, (starts, cotangent)
 
 

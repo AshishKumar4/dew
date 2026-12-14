@@ -361,7 +361,7 @@ def _planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
         from dew.nn.kernels.templates import attention_mosaic
 
         return attention_mosaic.bind_forward(query, key, value, spans, taken() if fuse else hooks,
-                                             residuals=kept, in_key=config.in_key,
+                                             residuals=kept, in_key=config.in_key, accurate=config.accurate,
                                              out_dtype=None if fuse else config.out_dtype, **form)
 
     @functools.cache
@@ -383,10 +383,10 @@ def _planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
     def decode_step() -> Callable | None:
         # A decode step's output is its query's dtype, its output hook fused in its merge: its packed walks
         # planned once and run as planned, or none where they derive no config, the call then the regular
-        # forward's to admit.
+        # forward's to admit; none of packed keys' bits (`KeySpans.bits`), whose rows its packing keeps not.
         from dew.nn.kernels.templates import attention_decode
 
-        if not (kept is Kept.NONE and (config.out_dtype is None or fused())
+        if not (kept is Kept.NONE and spans.bits is None and (config.out_dtype is None or fused())
                 and attention_decode.serves(query, key, taken(), natural=config.natural,
                                             target=generation.gpu_target())):
             return None
