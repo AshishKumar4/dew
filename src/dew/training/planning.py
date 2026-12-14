@@ -1102,10 +1102,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     def released_unplanned(self, planned: Planned | None, *, settled: bool = False) -> None:
         """Once a provisional plan settles, release the losing candidates' executables (a live one reserves
-        communication space before its first dispatch), and every candidate's lowering, the plan's too (it
-        holds its program until admitted, `Planned.released`): each kept as its trace alone, which a trainer
-        built anew lowers again (`forget_unplanned`), its module every kernel's, GBs a large step's; the
-        plan's whole where no trace of it is kept, as a trainer built anew would trace it again."""
+        communication space first) and every candidate's lowering, GBs a large step's, kept as its trace
+        alone, which a trainer built anew lowers again (`forget_unplanned`); the plan's whole if none is."""
         if self.provisional and not settled:
             return
         from dew.training._candidates import forget_unplanned
@@ -1119,8 +1117,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         for key in self.holding - stepped:
             self.executables.pop(key, None)
         self.holding &= stepped
-        forget_unplanned([each.program for each in self.lowered.values() if each.program is not None],
-                         None if planned is None else planned.candidate.lowered)
+        programs = [each.program for each in self.lowered.values() if each.program is not None]
+        forget_unplanned(programs, None if planned is None else planned.candidate.lowered)
 
     def past_selective(self) -> bool:
         """Whether a "selective" run's climb has put a module at the top of its ladder (`remat_topped`), its
