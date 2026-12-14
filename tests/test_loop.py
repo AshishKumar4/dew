@@ -950,15 +950,17 @@ def test_a_loops_routers_change_by_pass_from_their_stored_routing(rule):
     drawn at zero) routes as the loop without them does, its logits bit for bit, at its drawn parameters,
     under a plain loop and under residual reads; its changes, moved off zero, move its later passes' routing
     and its logits, and a step's gradient reaches them, its first pass reading the routers as stored."""
+    from test_residual_reads import reached
+
     from dew.nn.backbones.decoder_block import Mixture
 
     ids = tokens(jax.random.key(1))
 
-    def model(deltas: bool):
+    def model(*, deltas: bool):
         loop = Loop(3, layers=(1, 3), step_norm=False, router_deltas=deltas, rule=rule)
         return tiny(num_layers=4, loop=loop, mixture=Mixture(experts=4, top_k=2, layers=(1, 2)))
 
-    changing, plain = model(True), model(False)
+    changing, plain = model(deltas=True), model(deltas=False)
     variables = nn.unbox(changing.init(jax.random.key(0), ids))
 
     def without(tree):
@@ -978,14 +980,7 @@ def test_a_loops_routers_change_by_pass_from_their_stored_routing(rule):
 
     params = moved(variables["params"], jax.random.key(2))
     assert np.any(np.asarray(changing.apply({**variables, "params": params}, ids)) != np.asarray(logits))
-
-    def loss(params):
-        out = jnp.asarray(changing.apply({**variables, "params": params}, ids), jnp.float32)
-        return jnp.sum(jnp.square(out))
-
-    grads = jax.tree_util.tree_flatten_with_path(jax.grad(loss)(variables["params"]))[0]
-    deltas = [leaf for path, leaf in grads if str(getattr(path[-1], "key", "")) == "pass_delta"]
-    assert deltas and any(np.any(np.asarray(leaf) != 0) for leaf in deltas)
+    assert reached(changing, variables, variables["params"], ids, "pass_delta")
 
 
 UNROLLED_SEEDS = 8

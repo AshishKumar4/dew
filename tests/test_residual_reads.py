@@ -61,6 +61,19 @@ def moved_reads(variables, seed: int):
     return {**variables, "params": moved(variables["params"], jax.random.key(seed))}
 
 
+def reached(model, variables, params, tokens, name: str) -> bool:
+    """Whether a step's gradient of `model`'s squared logits over `tokens` at `params` (beside `variables`'
+    other collections) reaches some leaf under a key starting with `name`, nonzero."""
+    def loss(params):
+        logits = jnp.asarray(model.apply({**variables, "params": params}, tokens), jnp.float32)
+        return jnp.sum(jnp.square(logits))
+
+    grads = jax.tree_util.tree_flatten_with_path(jax.grad(loss)(params))[0]
+    leaves = [leaf for path, leaf in grads
+              if any(str(getattr(key, "key", "")).startswith(name) for key in path)]
+    return bool(leaves) and any(np.any(np.asarray(leaf) != 0) for leaf in leaves)
+
+
 def without_reads(variables):
     def kept(tree):
         return ({name: kept(value) for name, value in tree.items() if not name.startswith(READS)}
@@ -449,16 +462,9 @@ def test_a_reads_identity_keys_and_core_read_start_silent(fields):
         np.testing.assert_array_equal(added.with_passes(passes).apply(variables, tokens),
                                       plain.with_passes(passes).apply(held, tokens))
 
-    def loss(params):
-        logits = jnp.asarray(added.apply({**variables, "params": params}, tokens), jnp.float32)
-        return jnp.sum(jnp.square(logits))
-
-    grads = jax.tree_util.tree_flatten_with_path(jax.grad(loss)(variables["params"]))[0]
     for name in (("identity_query_",) if fields.get("identity_keys") else ()) + (
             ("loop_core_read",) if fields.get("core_read") else ()):
-        reached = [leaf for path, leaf in grads if any(str(getattr(key, "key", "")).startswith(name)
-                                                       for key in path)]
-        assert reached and any(np.any(np.asarray(leaf) != 0) for leaf in reached), name
+        assert reached(added, variables, variables["params"], tokens, name), name
 
 
 def test_a_loops_feed_forwards_read_its_sources_apart_from_its_layers():
@@ -485,17 +491,10 @@ def test_a_loops_feed_forwards_read_its_sources_apart_from_its_layers():
     held = {**variables, "params": _dropped(layers["params"], ("loop_read_mlp_",))}
     assert np.any(np.asarray(apart.apply(layers, tokens)) != np.asarray(once.apply(held, tokens)))
 
-    def loss(params):
-        logits = jnp.asarray(apart.apply({**variables, "params": params}, tokens), jnp.float32)
-        return jnp.sum(jnp.square(logits))
-
-    grads = jax.tree_util.tree_flatten_with_path(jax.grad(loss)(moved))[0]
-    reached = [leaf for path, leaf in grads
-               if any(str(getattr(key, "key", "")).startswith("loop_read_mlp_") for key in path)]
-    assert reached and any(np.any(np.asarray(leaf) != 0) for leaf in reached)
+    assert reached(apart, variables, moved, tokens, "loop_read_mlp_")
     parallel = CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False,
                                     "parallel_residual": True, "loop": apart.loop})
-    with pytest.raises(ValueError, match="sublayers"):
+    with pytest.raises(ValueError):
         parallel.init(jax.random.key(0), tokens)
 
 

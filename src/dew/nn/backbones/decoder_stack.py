@@ -860,8 +860,7 @@ def _stepped_tied(step: Callable, held: Mapping[str, object] | None, run: nn.Mod
 def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[LayerSpec], x: jax.Array, *,
                   fetching: bool, train: bool, decode: bool, kv_store, per_layer_input, attention_metadata,
                   remats: Sequence[RematPolicy | None],
-                  prior_bank: jax.Array | ReadBank | PeriodReads | SpanReads | MidRead | None = None
-                  ) -> jax.Array:
+                  prior_bank: jax.Array | ReadBank | PeriodReads | SpanReads | None = None) -> jax.Array:
     """`run_stack` without the inference prefetch: each run of one layer
     called as the plain loop calls it, and each longer run under flax's
     scan, a periodic run's (a `PipelineStage` of its period) over its repeats. Training, or a
@@ -919,6 +918,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             elif isinstance(bank, ReadBank) and isinstance(layer, PipelineStage):
                 bank = dataclasses.replace(bank, parameters=row, first=0)
             elif isinstance(bank, ReadBank | PeriodReads):
+                assert row is not None  # a read bank's run reads its rows (`read_rows`)
                 carry, applied = shifted_input(carry, bank.departure(carry, row.read))
                 # Its feed-forward's read, where it reads apart, the layer's to take past its mixer.
                 bank = None if row.mid is None else MidRead(bank, row.mid, applied)
