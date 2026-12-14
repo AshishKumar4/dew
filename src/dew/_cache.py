@@ -20,7 +20,7 @@ import os
 import sys
 import tempfile
 import threading
-from collections.abc import Callable, Hashable, Iterator
+from collections.abc import Callable, Hashable, Iterator, Mapping
 from pathlib import Path
 
 import jax
@@ -156,14 +156,11 @@ ENTRY = "-cache"
 """The suffix of each executable JAX's file cache holds (`jax._src.lru_cache`), beside its access time's."""
 
 
-def kept_compilations(*, resumed: bool = False) -> dict[str, JSON] | None:
+def kept_compilations() -> dict[str, JSON] | None:
     """The persistent compilation cache this process reads, as a run's start records it
-    (`dew.telemetry.FitStarted.compilation_cache`): its directory and the executables it holds then (JAX's
+    (`dew.telemetry.FitStarted.compilation_cache`): its directory and the executables it holds (JAX's
     entries, `ENTRY`), none for a directory not made yet; None where JAX's cache is off or no directory is
-    set. A resumed run's start (`resumed`) whose directory holds none was handed a cache its earlier
-    process's did not survive into, which it says: an 8 x H100 run resumed in a fresh container missed
-    every program, its step compiled again in 285 s. A bucket's count (`is_uri`) is None, a listing its
-    client's call, as an unreadable directory's."""
+    set. A bucket's count (`is_uri`) is None, a listing its client's call, as an unreadable directory's."""
     directory = jax.config.jax_compilation_cache_dir
     if not jax.config.jax_enable_compilation_cache or not directory:
         return None
@@ -176,11 +173,18 @@ def kept_compilations(*, resumed: bool = False) -> dict[str, JSON] | None:
             entries = 0
         except OSError:
             entries = None
-    if resumed and entries == 0:
+    return {"directory": directory, "entries": entries}
+
+
+def cold_resume(kept: Mapping[str, JSON] | None, *, resumed: bool) -> None:
+    """Say where a resumed run's compilation cache held no executable as its fit began (`kept`, read
+    before it traced or compiled anything): it was handed a cache its earlier process's did not survive
+    into, and compiles every program again, as an 8 x H100 run resumed in a fresh container compiled its
+    step in 285 s."""
+    if resumed and kept is not None and kept["entries"] == 0:
         _log.warning("the run resumes with no executable in its compilation cache %s: it compiles its "
                      "programs again, its earlier process's cache not kept here (a directory on storage "
-                     "the run keeps, trainer.compilation_cache_dir, keeps it)", directory)
-    return {"directory": directory, "entries": entries}
+                     "the run keeps, trainer.compilation_cache_dir, keeps it)", kept["directory"])
 
 
 def read_kept(path: Path) -> JSON | None:

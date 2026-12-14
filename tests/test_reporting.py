@@ -74,3 +74,47 @@ def test_a_fit_records_the_compilation_cache_its_process_reads_and_what_it_holds
         compilation_cache.reset_cache()
     started = next(value for _, value in tracker.artifacts if isinstance(value, FitStarted))
     assert started.compilation_cache == {"directory": str(kept), "entries": 2}, started.compilation_cache
+
+
+def test_a_resume_records_the_cache_it_found_before_compiling_and_says_an_empty_one(tmp_path, caplog):
+    """A resumed fit's start record counts its compilation cache as the fit found it, before it traced or
+    compiled anything (`Trainer._fit`), where its start's own compiles would have filled it, and says where
+    that held no executable: a cache its earlier process's did not survive into, whose programs it compiles
+    again (`dew._cache.cold_resume`)."""
+    import logging
+
+    from jax.experimental.compilation_cache import compilation_cache
+
+    from dew.training import Checkpoints
+
+    x = np.random.default_rng(0).normal(size=(16, FEATURES)).astype(np.float32)
+
+    def run(tracker=None):
+        trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), tracker=tracker,
+                          checkpoints=Checkpoints(str(tmp_path / "run")))
+        return trainer.fit(Pipeline(Memory({"x": x, "y": 2 * x[:, :2]})).read("streamed").batch(8),
+                           steps=1 if tracker is None else 2, checkpoint_every=1, log_every=1)
+
+    # Every compile kept, so a start that compiled before counting would count its own.
+    names = ("jax_enable_compilation_cache", "jax_compilation_cache_dir",
+             "jax_persistent_cache_min_compile_time_secs")
+    before = [getattr(jax.config, name) for name in names]
+    fresh, tracker = tmp_path / "fresh", RecordingTracker()
+    try:
+        for name, value in zip(names, (True, str(tmp_path / "first"), 0.0), strict=True):
+            jax.config.update(name, value)
+        compilation_cache.reset_cache()
+        run()
+        # The resume's process handed a cache directory its first's did not reach, as a fresh container is.
+        jax.config.update("jax_compilation_cache_dir", str(fresh))
+        compilation_cache.reset_cache()
+        with caplog.at_level(logging.WARNING, logger="dew._cache"):
+            run(tracker)
+    finally:
+        for name, value in zip(names, before, strict=True):
+            jax.config.update(name, value)
+        compilation_cache.reset_cache()
+    started = next(value for _, value in tracker.artifacts if isinstance(value, FitStarted))
+    assert started.resumed_from is not None and started.start_step == 1, started
+    assert started.compilation_cache == {"directory": str(fresh), "entries": 0}, started.compilation_cache
+    assert any(fresh.glob("*-cache")) and "no executable in its compilation cache" in caplog.text
