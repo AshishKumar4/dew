@@ -721,8 +721,9 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
 
 def _fused_gradients(states, table, labels, operands, excluded, softcap, columns: _Columns, precision,
                      temperature: float, picked: bool, group: tuple[str, ...]) -> bool:
-    """Whether a head's gradients take the template's products a vocabulary tile at a time
-    (`linear_ce.head_tile_gradients`, `_bounded_head_bwd`): a plain bf16 head's (no cap, exclusion,
+    """Whether a head's gradients take the template's products: the bounded head's a vocabulary tile at a
+    time (`linear_ce.head_tile_gradients`, `_bounded_head_bwd`), the fused head's a chunk of tokens at a
+    time (`linear_ce.head_chunk_gradients`, `_fused_terms`); a plain bf16 head's (no cap, exclusion,
     temperature, picked target, per-column terms or vocabulary split) wherever its fused loss takes it
     (`linear_ce.takes_head_gradients`). Read once a call, as it traces."""
     if (softcap is not None or excluded is not None or temperature != 1.0 or picked or group
@@ -839,7 +840,10 @@ def _whole_head_bwd(chunks, precision, predict, temperature, picked, group, save
     logits: the logits' cotangent as `_logits_cotangent` gives it to both
     products, the head's gradient accumulated in fp32 once, and an fp32 head's
     state gradient over the tiled head's column tiles (`_state_product`); the
-    logits and their cotangent under the whole head's name (`HEAD_SCOPE`)."""
+    logits and their cotangent under the whole head's name (`HEAD_SCOPE`). A
+    plain bf16 head whose fused loss takes the template (`_fused_gradients`)
+    makes no cotangent: both products form it from the kept logits as they read
+    them (`linear_ce.head_chunk_gradients`)."""
     del predict
     raw, (peaks, masses, rests) = saved
     hidden, table, targets, excluded, softcap, columns = operands
@@ -847,14 +851,28 @@ def _whole_head_bwd(chunks, precision, predict, temperature, picked, group, save
     work = at_least_fp32(hidden.dtype)
     operands = _operand_dtype(precision, work)
     features = table.shape[1]
+    flat, labels = hidden.reshape(-1, features), targets.reshape(-1)
+    if _fused_gradients(flat, table, labels, operands, excluded, softcap, columns, precision, temperature,
+                        picked, group):
+        from dew.nn.kernels.templates.gemm import linear_ce
+
+        # The kept bf16 logits read by both products, whose prologues form their cotangent as they read
+        # them (`linear_ce.head_chunk_gradients`): no fp32 logits or cotangent made.
+        with jax.named_scope(HEAD_SCOPE):
+            d_states, d_table = linear_ce.head_chunk_gradients(
+                raw, table.astype(operands), flat.astype(operands), labels, peaks, masses, rests,
+                loss_cotangent.reshape(-1), partition_cotangent.reshape(-1))
+        d_states, d_table = with_gradients_formed(d_states.reshape(hidden.shape).astype(hidden.dtype),
+                                                  d_table.astype(table.dtype))
+        return (d_states, d_table, zero_from_primal(targets), zero_from_primal(excluded), None,
+                _Columns(None, None))
     with jax.named_scope(HEAD_SCOPE):
         logits, pullback = _capped(_widened(raw), softcap, columns, temperature)
-        d_logits = _softmax_cotangent(logits, 0, excluded, peaks, masses, rests, targets.reshape(-1),
+        d_logits = _softmax_cotangent(logits, 0, excluded, peaks, masses, rests, labels,
                                       loss_cotangent.reshape(-1), partition_cotangent.reshape(-1), picked)
     width = None if precision is BF16 else tile_columns(table.shape[0], chunks, chunked_tile()[1])
     d_states, d_table, d_cap, d_columns = _head_backward(
-        pullback, d_logits, table.astype(operands), hidden.reshape(-1, features).astype(operands), precision,
-        work, width)
+        pullback, d_logits, table.astype(operands), flat.astype(operands), precision, work, width)
     d_states, (d_table, d_cap, d_columns) = with_gradients_formed(
         d_states.reshape(hidden.shape).astype(hidden.dtype), (d_table.astype(table.dtype), d_cap, d_columns))
     return d_states, d_table, zero_from_primal(targets), zero_from_primal(excluded), d_cap, d_columns
@@ -1030,23 +1048,44 @@ def _fused_terms(hidden, table, labels, weights, z_loss: float, cap, columns: _C
     """`fused_head_loss`'s per-token terms, a `chunk` of tokens at a time
     against the whole vocabulary, and with `gradients` the loss's gradients
     taken in the same chunk: the states', the head's (fp32 until every chunk
-    is in) and the per-column terms'."""
+    is in) and the per-column terms'. A plain bf16 head whose fused loss takes
+    the template (`_fused_gradients`) holds a chunk's logits as the launch that
+    takes its rows' terms stores them, bf16 (`linear_ce.head_terms`), and its
+    two backward products form their cotangent from them as they read them
+    (`linear_ce.head_chunk_gradients`): no fp32 logits or cotangent held, three
+    products a chunk."""
     count, features = hidden.shape
     work = at_least_fp32(hidden.dtype)
     operands = _operand_dtype(precision, work)
     # Once, not per chunk: every chunk multiplies the same rounded table.
     matrix = rounded_operand(table.astype(work), operands)
     product_matrix = table.astype(jnp.bfloat16) if precision is BF16 else matrix
+    templated = gradients and _fused_gradients(hidden, table, labels, operands, excluded, cap, columns,
+                                               precision, temperature, picked=False, group=())
 
     def tokens(start, carry, size):
         outputs, d_table, d_columns = carry
-        states = rounded_operand(jax.lax.dynamic_slice_in_dim(hidden, start, size).astype(work), operands)
+        sliced = jax.lax.dynamic_slice_in_dim(hidden, start, size)
         targets = jax.lax.dynamic_slice_in_dim(labels, start, size)
-        logits, pullback = _capped(_tile_logits(states, matrix, precision), cap, columns, temperature)
-        # One masked row for the partition and the target: a target at the excluded column scores
-        # +inf, as the chunked heads score it, and its gradient moves no logit.
-        kept = _without(logits, 0, excluded)
-        loss, log_z, top, (peaks, masses, rests) = _row_terms(kept, predict, targets)
+        if templated:
+            from dew.nn.kernels.templates.gemm import linear_ce
+
+            given = sliced.astype(operands)
+            # The chunk's bf16 logits stored by the launch that takes its rows' terms of them.
+            loss, peaks, masses, rests, held = linear_ce.head_terms(given, product_matrix, targets)
+            log_z = peaks + jnp.log(masses)
+            # The first column holding each row's maximum, as `_row_terms` predicts.
+            top = (peaks, jnp.argmax(held, axis=-1).astype(jnp.int32)) if predict else None
+            backward = functools.partial(_stored_chunk_gradients, held, product_matrix, given, targets)
+        else:
+            logits, pullback = _capped(_tile_logits(rounded_operand(sliced.astype(work), operands), matrix,
+                                                    precision), cap, columns, temperature)
+            # One masked row for the partition and the target: a target at the excluded column scores
+            # +inf, as the chunked heads score it, and its gradient moves no logit.
+            loss, log_z, top, (peaks, masses, rests) = _row_terms(_without(logits, 0, excluded), predict,
+                                                                  targets)
+            backward = functools.partial(_chunk_gradients, logits, pullback, excluded, targets,
+                                         product_matrix, sliced, operands, precision, work)
         values = [loss, log_z]
         if predict:
             assert top is not None
@@ -1055,11 +1094,7 @@ def _fused_terms(hidden, table, labels, weights, z_loss: float, cap, columns: _C
             weight = jax.lax.dynamic_slice_in_dim(weights, start, size).astype(work)
             z_cotangent = (jnp.where(weight != 0, 2 * z_loss * log_z * weight, 0) if z_loss
                            else jnp.zeros_like(weight))
-            d_states, d_matrix, _, terms = _head_backward(
-                pullback, _softmax_cotangent(logits, 0, excluded, peaks, masses, rests, targets, weight,
-                                             z_cotangent),
-                product_matrix, jax.lax.dynamic_slice_in_dim(hidden, start, size).astype(operands), precision,
-                work)
+            d_states, d_matrix, terms = backward(peaks, masses, rests, weight, z_cotangent)
             d_columns = jax.tree.map(added_to, d_columns, terms)
             values.append(d_states)
             # Summed over the token tiles as the bounded head sums them (`_token_sum`).
@@ -1079,6 +1114,25 @@ def _fused_terms(hidden, table, labels, weights, z_loss: float, cap, columns: _C
     outputs, d_table, d_columns = _over_tiles((outputs, d_table, d_columns), count, chunk, tokens)
     summed = None if d_columns is None else jax.tree.map(running_total, d_columns)
     return outputs, None if d_table is None else running_total(d_table), summed
+
+
+def _stored_chunk_gradients(logits, matrix, states, targets, peaks, masses, rests, weight, z_cotangent):
+    """A plain bf16 head's chunk gradients on the template from its stored bf16 `logits`
+    (`linear_ce.head_chunk_gradients`): the states', the head's and its per-column terms', none."""
+    from dew.nn.kernels.templates.gemm import linear_ce
+
+    return (*linear_ce.head_chunk_gradients(logits, matrix, states, targets, peaks, masses, rests, weight,
+                                            z_cotangent), _Columns(None, None))
+
+
+def _chunk_gradients(logits, pullback, excluded, targets, matrix, states, operands, precision, work, peaks,
+                     masses, rests, weight, z_cotangent):
+    """A chunk's gradients from its logits on XLA: their cotangent (`_softmax_cotangent`) through the
+    head's backward products (`_head_backward`), the states', the head's and the per-column terms'."""
+    cotangent = _softmax_cotangent(logits, 0, excluded, peaks, masses, rests, targets, weight, z_cotangent)
+    d_states, d_matrix, _, terms = _head_backward(pullback, cotangent, matrix, states.astype(operands),
+                                                  precision, work)
+    return d_states, d_matrix, terms
 
 
 def _fused_total(losses, log_z, weights, z_loss: float):

@@ -695,26 +695,13 @@ def head_tile_gradients(states: jax.Array, matrix: jax.Array, targets: jax.Array
     return d_states, d_matrix
 
 
-def head_logits(states: jax.Array, matrix: jax.Array) -> jax.Array:
-    """A bf16 head's logits over a chunk of tokens, `[tokens, columns]` bf16: the template's product of the
-    bf16 `states` `[tokens, features]` and the head's `matrix` rows `[columns, features]`, its fp32 sums
-    rounded to bf16 once, a bf16 head's values (`precision.bf16_product`), as the fused head reads them
-    (`head_chunk_gradients`, a caller's row terms). Interpreted where the call's fused loss is
-    (`head_tile_gradients`)."""
-    from dew.nn.kernels import gemm
-
-    with xla_products.interpreted_context(interpret_on_cpu=True):
-        return gemm.gemm(states, matrix, None, transpose_rhs=True, out_dtype=jnp.bfloat16,
-                         interpret_on_cpu=True)
-
-
 def head_terms(states: jax.Array, matrix: jax.Array, targets: jax.Array) -> tuple[jax.Array, ...]:
     """A bf16 head's logits over a chunk of tokens and its rows' terms from the one launch that stores them
     (`linear_ce`'s `logits`): `(loss, peak, mass, rest, logits)`, each row's loss, maximum, exponentials'
     sum against it and that sum without the target's column (fp32 `[tokens]`), and the `[tokens, columns]`
-    logits, `head_logits`' values, the terms taken of them as stored. `states` `[tokens, features]` and
-    the head's `matrix` rows `[columns, features]` bf16, `targets` each row's target column. Interpreted
-    where the call's fused loss is (`head_tile_gradients`)."""
+    logits, a bf16 head's values (`precision.bf16_product`), the terms taken of them as stored. `states`
+    `[tokens, features]` and the head's `matrix` rows `[columns, features]` bf16, `targets` each row's target
+    column. Interpreted where the call's fused loss is (`head_tile_gradients`)."""
     with xla_products.interpreted_context(interpret_on_cpu=True):
         return MOSAIC_LINEAR_CE(states, matrix, targets, None, transpose_rhs=True, round_logits=True,
                                 interpret=xla_products.interpreted(interpret_on_cpu=True), logits=True)
@@ -723,7 +710,7 @@ def head_terms(states: jax.Array, matrix: jax.Array, targets: jax.Array) -> tupl
 def head_chunk_gradients(logits: jax.Array, matrix: jax.Array, states: jax.Array, targets: jax.Array,
                          peaks: jax.Array, masses: jax.Array, rests: jax.Array, d_loss: jax.Array,
                          d_partition: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """A bf16 head's gradients over a chunk of tokens from its stored bf16 `logits` (`head_logits`'): the
+    """A bf16 head's gradients over a chunk of tokens from its stored bf16 `logits` (`head_terms`'): the
     states' `[tokens, features]` and the head's `[columns, features]`, both fp32, each a product of the
     template whose prologue forms the logits' cotangent from the logits it reads (`_stored_cotangent`,
     rounded to bf16 once, alike for both), so no cotangent is stored: `logits @ matrix` and `logits.T @
