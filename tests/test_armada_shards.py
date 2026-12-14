@@ -382,18 +382,22 @@ def heavy_file_groups(ci, rows: dict[str, float]) -> list[tuple[str, float]]:
 
 def test_a_file_cut_finer_than_its_measured_seconds_need_is_cut_afresh(ci, tmp_path):
     """A file its rows measured at a cut more than twice as fine as its seconds need is cut afresh into the
-    fewest groups the target holds, each its share of those seconds (`cuts.split`): every group of the old
-    cut paid its setup again (829caf4ff's cold suite: 3,401 groups ran a median 26 to 70 s against a 240 s
-    target); a cut within twice what it needs is kept, its groups' compiled programs cached under it."""
+    fewest groups the target holds with `KEPT` of it to spare, each its share of those seconds (`cuts.split`):
+    every group of the old cut paid its setup again (829caf4ff's cold suite: 3,401 groups ran a median 26 to
+    70 s against a 240 s target); a cut within twice what it needs is kept, its groups' compiled programs
+    cached under it, never recut to groups at the bare target, which a group's tests run past at the fleet's
+    pace (tests/test_step_memory.py's 16 groups of 95 to 297 s recut to 7 of 473 s ran 450 to 1,016 s)."""
     heavy_file(tmp_path)
 
     def groups(count: int, each: float) -> list[float]:
         rows = {f"3.12:tests/test_heavy.py#{group}/{count}": each for group in range(1, count + 1)}
         return [weight for _, weight in heavy_file_groups(ci, rows)]
 
-    # Twelve groups of 20 s, 240 s in all at a 100 s target: three groups of 80 s.
-    assert groups(12, 20.0) == [80.0] * 3
-    # Four groups of 60 s: within twice the three its seconds need, kept.
+    # Twelve groups of 20 s, 240 s in all at a 100 s target: four groups of 60 s.
+    assert groups(12, 20.0) == [60.0] * 4
+    # Twelve groups of 40 s: within twice the eight its seconds need, kept, never five groups of 96 s.
+    assert len(groups(12, 40.0)) == 12
+    # Four groups of 60 s: kept.
     assert len(groups(4, 60.0)) == 4
 
 

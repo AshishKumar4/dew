@@ -15,7 +15,7 @@ read them alike.
 import dataclasses
 import functools
 from collections.abc import Mapping
-from typing import ClassVar, NamedTuple, Protocol
+from typing import ClassVar, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -53,44 +53,21 @@ def triton_call(config, interpret: bool, kernel, *, name: str, grid, in_specs, o
                                 out_shape=out_shape, compiler_params=params, interpret=interpret)
 
 
-MOST_WARPS = 8
-"""The most warps a port's spilling launch steps to (`relieving`): past eight a block's threads share its 64K
-registers so each holds fewer than the 255 it may at eight, a doubling of the warps halving what a thread
-needs and what it holds alike."""
-
-
 LEAST_BLOCK = 16
 """The narrowest block a port's spilling launch halves its value block to (`relieving`): a Triton product's
 narrowest operand."""
 
 
-class TritonTiles(Protocol):
-    """A port's launch's config as Triton issues it (`triton_call`): a dataclass of its warps and stages."""
-
-    __dataclass_fields__: ClassVar[dict[str, dataclasses.Field]]
-
-    @property
-    def warps(self) -> int: ...
-
-    @property
-    def stages(self) -> int: ...
-
-
-def relieving[C: TritonTiles](config: C, *, block: str | None = None) -> tuple[C, ...]:
+def relieving[C: tuning.Stepped](config: C, *, block: str | None = None) -> tuple[C, ...]:
     """A port's launch's `config` (`triton_call`'s), then each config a compile finding it spilling steps it
-    to in turn (`tuning.Relieved.relief`): twice its warps up to `MOST_WARPS`, each thread holding a smaller
-    share of its tiles, then a stage fewer down to one, then, where `block` names one of its blocks (the
-    values', which each kernel grids or walks a block at a time, any power of two dividing them), that block
-    halved down to `LEAST_BLOCK`. Warps and stages change how Triton issues a kernel, never what it computes;
-    a narrower block, only the order a product over the values sums its blocks in fp32."""
-    found = [config]
-    while found[-1].warps < MOST_WARPS:
-        found.append(dataclasses.replace(found[-1], warps=2 * found[-1].warps))
-    while found[-1].stages > 1:
-        found.append(dataclasses.replace(found[-1], stages=found[-1].stages - 1))
-    while block is not None and getattr(found[-1], block) > LEAST_BLOCK:
-        found.append(dataclasses.replace(found[-1], **{block: getattr(found[-1], block) // 2}))
-    return tuple(found)
+    to in turn (`tuning.relieved`): twice its warps up to `tuning.MOST_WARPS`, each thread holding a
+    smaller share of its tiles, then a stage fewer down to one, then, where `block` names one of its blocks
+    (the values', which each kernel grids or walks a block at a time, any power of two dividing them), that
+    block halved down to `LEAST_BLOCK`. Warps and stages change how Triton issues a kernel, never what it
+    computes; a narrower block, only the order a product over the values sums its blocks in fp32."""
+    blocks = () if block is None else ((block, tuning.halved, LEAST_BLOCK),)
+    return tuning.relieved(config, ("warps", tuning.twice, tuning.MOST_WARPS), ("stages", tuning.fewer, 1),
+                           *blocks)
 
 
 def _even(batch: int, length: int, count: int) -> jax.Array:

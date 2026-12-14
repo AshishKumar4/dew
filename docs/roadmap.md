@@ -22,11 +22,11 @@ This page groups open public references under theme subjects or, when unthemed, 
 - One attention algebra: state, visibility, hooks. [1293]
 - The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 6216, 5284, 5285, 5293]
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
-- Exact on every path, every edge and every derivative order. [6267, 2656, 16678, 16681]
 - The recurrence suite's wall: every case within CI's group target. [15232, 15261]
 - The full November-December audit's findings, each fixed at its cause. [16597, 16612]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
 - Native TPU GEMM dispatch. [14327, 1560]
+- Exact on every path, every edge and every derivative order. [6267, 2656, 16678]
 - Attention tests to the testing spec's rules and native qualification. [5250]
 - Attention stability: check 1 on the accurate form, finiteness on the default, everywhere. [14611, 5327]
 - Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093]
@@ -48,7 +48,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Training and parallelism
 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
-- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16062, 16011, 16107, 16109, 16222, 16230, 16551, 16716]
+- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16062, 16011, 16107, 16109, 16222, 16230, 16551]
 - P0 findings. [16711]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Distributed and memory training modes. [6638, 6646, 6698, 8792, 156, 873, 1306, 617]
@@ -71,7 +71,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Algebra
 
-- P0 findings. [16710, 16713]
+- P0 findings. [16713]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - algebra.md and the engine agree. [15694]
@@ -96,3 +96,4 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Dew's CI, test cache and compile-ahead tests. [6421, 11756, 15436, 5670, 14356]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15564, 15565, 15569, 15572, 15574, 15575, 15576, 15579, 15580, 15633]
 - CI cache reuse and wall back to the targets, against the setup trains flowed on. [16117]
+- Final post18 native wheels and Python correction. [16721]

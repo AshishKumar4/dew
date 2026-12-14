@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from dew.nn.kernels.templates import axes as side_axes_of
-from dew.nn.kernels.templates.axes import GROUPS
+from dew.nn.kernels.templates.axes import GROUPS, RUNS
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 LAUNCH_AXES = {'prologue': ('rows', 'depth'), 'epilogue': ('rows', 'columns')}
@@ -30,12 +30,15 @@ def split(sides: tuple[Side, ...], hook: str,
     """A hook's side operands' arrays and their axes (`hooks.Side`), each checked: one axis per dimension,
     each a launch axis the hook's operands follow, `groups` beside no rows (one value a group of the call's,
     a dense product's one group: `axes.GROUPS`) or None for a dimension of one, at least one a launch
-    axis."""
+    axis; an epilogue's `runs` its runs' axis between its rows and its columns (`axes.RUNS`)."""
     groups = 1 if group_sizes is None else group_sizes.shape[0]
     arrays, axes_of = [], []
     for side in sides:
         array, axes = side.value, tuple(side.axes)
-        named = [axis for axis in axes if axis not in (None, GROUPS)]
+        if RUNS in axes and (hook != 'epilogue' or axes != ('rows', RUNS, 'columns')):
+            raise ValueError(f"a side operand's runs lie between an epilogue's rows and columns "
+                             f"('rows', {RUNS!r}, 'columns'), not {hook} axes {axes}")
+        named = [axis for axis in axes if axis not in (None, GROUPS, RUNS)]
         if (len(axes) != array.ndim or not named or any(axis not in LAUNCH_AXES[hook] for axis in named)
                 or any(extent != 1 for axis, extent in zip(axes, array.shape, strict=True) if axis is None)):
             raise ValueError(f"a {hook} side operand of shape {array.shape} does not take axes {axes}: one "
@@ -52,18 +55,37 @@ def split(sides: tuple[Side, ...], hook: str,
 
 def rows(arrays: tuple, axes_of: tuple, group_sizes: jax.Array, rows: int) -> tuple:
     """The side operands as XLA's program reads them: a `groups` axis as `rows` rows, each its group's
-    value (`axes.at_rows`), every other operand as it is."""
-    return tuple(side_axes_of.at_rows(array, axes, group_sizes, rows) if GROUPS in axes else array
-                 for array, axes in zip(arrays, axes_of, strict=True))
+    value (`axes.at_rows`), a `runs` axis as each run's slice in their order (`axes.RUNS`), every other
+    operand as it is."""
+    read = []
+    for array, axes in zip(arrays, axes_of, strict=True):
+        if RUNS in axes:
+            at = axes.index(RUNS)
+            read.extend(jax.lax.index_in_dim(array, run, at, keepdims=False)
+                        for run in range(array.shape[at]))
+        else:
+            read.append(side_axes_of.at_rows(array, axes, group_sizes, rows) if GROUPS in axes else array)
+    return tuple(read)
 
 
 def launchable(arrays: tuple, axes_of: tuple) -> tuple[tuple, tuple, tuple]:
     """The side operands and axes a launch takes, each dimension of one squeezed out, and each one's
-    positions of them, which the launch gives the hook back (`Hooks`); an abstract operand's
-    (`jax.ShapeDtypeStruct`, a pricing's stand-in) its shape so squeezed."""
-    positions = tuple(tuple(i for i, axis in enumerate(axes) if axis is None) for axes in axes_of)
-    squeezed = tuple(_squeezed(array, where) for array, where in zip(arrays, positions, strict=True))
-    named = tuple(tuple(axis for axis in axes if axis is not None) for axes in axes_of)
+    positions of them, which the launch gives the hook back (`Hooks`); a `runs` side its runs flattened
+    (`[rows, runs * columns]`, a view), one of the launch's sides a run along the run's own column axis
+    (`axes.run_axis`), each reading the one array, as XLA's program reads each run (`rows`); an abstract
+    operand's (`jax.ShapeDtypeStruct`, a pricing's stand-in) its shape so laid."""
+    expanded = []
+    for array, axes in zip(arrays, axes_of, strict=True):
+        if RUNS not in axes:
+            expanded.append((array, axes))
+            continue
+        rows, runs, columns = array.shape
+        flat = (jax.ShapeDtypeStruct((rows, runs * columns), array.dtype)
+                if isinstance(array, jax.ShapeDtypeStruct) else array.reshape(rows, runs * columns))
+        expanded.extend((flat, ('rows', side_axes_of.run_axis(run, runs))) for run in range(runs))
+    positions = tuple(tuple(i for i, axis in enumerate(axes) if axis is None) for _, axes in expanded)
+    squeezed = tuple(_squeezed(array, where) for (array, _), where in zip(expanded, positions, strict=True))
+    named = tuple(tuple(axis for axis in axes if axis is not None) for _, axes in expanded)
     return squeezed, named, positions if any(positions) else ()
 
 
@@ -75,6 +97,32 @@ def _squeezed(array, where: tuple[int, ...]):
         kept = tuple(extent for at, extent in enumerate(array.shape) if at not in where)
         return jax.ShapeDtypeStruct(kept, array.dtype)
     return jnp.squeeze(array, where)
+
+
+def runs_refusal(axes_of: tuple, pieces: tuple[int, ...], family) -> str | None:
+    """Why a launch on `family` whose epilogue reads `runs` sides (`axes.run_axis`, sides on `axes_of`)
+    reads none at tiles whose columns are read out in `pieces` (its tile's, each piece its issuer reads out
+    at once, its staged chunk): each piece whole `wide.UNIT`s, each holding every run's same columns, which
+    the hook splits (`wide.split`) and each run's tile meets at its own; on an mma.sync issuer, whose warps
+    may split a share's columns 16 or 32 at a time (`mosaic_sm80.MmaIssuer.specialized`), no more than two
+    runs, each `wide.GROUP`; none on warpgroup MMA, whose epilogue's register load of a run's tile, a
+    `runs`-th of the accumulator's columns, Mosaic's layout inference finds no layout for (an H100's two-
+    and four-run reads at 128 and 256 columns, where a side of the accumulator's own columns lowered;
+    tcgen05's lowers, row 16710). None where it reads none."""
+    from dew.nn.kernels.templates import mosaic_sm80, mosaic_sm90
+    from dew.nn.kernels.templates.gemm import wide
+
+    ways = max(map(side_axes_of.runs_in, axes_of), default=1)
+    if ways == 1:
+        return None
+    if isinstance(family, mosaic_sm90.WgmmaIssuer):
+        return "a warpgroup MMA epilogue's register load of a run's narrowed side tile finds no layout"
+    if ways > 2 and isinstance(family, mosaic_sm80.MmaIssuer):
+        return f"an mma.sync tile's warps may split the {wide.run_columns(ways)}-column runs of {ways} sides"
+    if any(piece % wide.UNIT for piece in pieces):
+        return (f"a tile read out in {pieces} columns holds no whole {wide.UNIT}-column units of its sides' "
+                "runs")
+    return None
 
 
 def finished(epilogue: Hook) -> tuple[Callable, tuple[jax.Array, ...]]:

@@ -55,6 +55,7 @@ class Kernels:
     linear_ce: Literal['mosaic', 'xla'] | None = None
     low_rank: Literal['fused', 'xla'] | None = None
     # Keyword-only: a positional call of the fields before it keeps naming the ones it named.
+    memory_blend: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     memory_form: Literal['derived', 'form', 'general'] | None = dataclasses.field(default=None, kw_only=True)
     merge: Literal['mosaic', 'triton'] | None = dataclasses.field(default=None, kw_only=True)
     mx_quantize: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
@@ -69,6 +70,7 @@ class Kernels:
     router: Literal['fused', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     selective_scan: Literal['mosaic_gpu', 'xla'] | None = None
     short_conv: Literal['mosaic_gpu', 'xla'] | None = None
+    sinkhorn: Literal['pallas', 'xla'] | None = dataclasses.field(default=None, kw_only=True)
     sparse_attention: Literal['template', 'xla'] | None = None
     ssd: Literal['mosaic_gpu', 'pallas', 'tpu', 'xla'] | None = None
     swiglu: Literal['pallas', 'xla'] | None = None

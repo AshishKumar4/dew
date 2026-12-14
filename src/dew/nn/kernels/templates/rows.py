@@ -224,19 +224,51 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
     return tuple(a.reshape(*shape[:-1], along // k) for a, k in zip(mapped, (pack, block), strict=True))
 
 
-def pointwise(operands: tuple, transform: Callable, *, name: str, parts: tuple[int, ...],
-              output_parts: tuple[int, ...], dtypes: tuple, interpret: bool, block: int | None = None,
-              warps: int | None = None, mosaic: bool = True):
+@dataclasses.dataclass(frozen=True)
+class Planes:
+    """`count` ranges of a pointwise operand or output laid along a leading axis, `[count, rows, width]`: a
+    stack's planes, each read where it lies."""
+    count: int
+
+
+@dataclasses.dataclass(frozen=True)
+class Scalars:
+    """`count` values a row of a pointwise operand, `[rows, count]`, each spread along its row's width."""
+    count: int
+
+
+Part = int | Planes | Scalars
+"""How a pointwise operand holds its ranges: an int, that many equal-width column ranges of `[rows, count *
+width]`; `Planes`, along a leading axis; `Scalars`, a value a row spread along the width."""
+
+
+def _counted(part: Part) -> int:
+    return part if isinstance(part, int) else part.count
+
+
+def _laid(part: Part, rows: int, width: int) -> tuple[int, ...]:
+    """The shape an operand of `part` holds over `rows` rows `width` wide."""
+    if isinstance(part, Planes):
+        return part.count, rows, width
+    return (rows, part.count) if isinstance(part, Scalars) else (rows, part * width)
+
+
+def pointwise(operands: tuple, transform: Callable, *, name: str, parts: tuple[Part, ...],
+              output_parts: tuple[int | Planes, ...], dtypes: tuple, interpret: bool,
+              block: int | None = None, warps: int | None = None, mosaic: bool = True):
     """Map corresponding column ranges, splitting packed operands before and packing after the hook.
-    `parts` and `output_parts` count equal-width ranges in each matrix. Index the original 2-D
-    views so the lowering widens row strides for matrices past four GiB. `mosaic`, whether the hook
-    lowers on Mosaic GPU (`_warpgroups`)."""
+    `parts` and `output_parts` count equal-width ranges in each matrix (`Part`): packed along its columns,
+    stacked along a leading axis (`Planes`) or a value a row (`Scalars`), which the hook takes spread along
+    the row. Index the original views so the lowering widens row strides for matrices past four GiB.
+    `mosaic`, whether the hook lowers on Mosaic GPU (`_warpgroups`)."""
     inputs = tuple(varied_alike(operands))
-    rows, packed = inputs[0].shape
-    width = packed // parts[0]
-    if any(a.shape != (rows, width * count) for a, count in zip(inputs, parts, strict=True)):
+    first = next(at for at, part in enumerate(parts) if not isinstance(part, Scalars))
+    reference, held = inputs[first], parts[first]
+    rows, packed = reference.shape[-2:]
+    width = packed if isinstance(held, Planes) else packed // _counted(held)
+    if any(a.shape != _laid(part, rows, width) for a, part in zip(inputs, parts, strict=True)):
         raise ValueError("pointwise operands need the same rows and logical width")
-    live = sum(parts) + sum(output_parts)
+    live = sum(map(_counted, parts)) + sum(map(_counted, output_parts))
     target = _target()
     elements = _capacity(target, live) if block is None else block
     columns = min(elements, pl.next_power_of_2(width))
@@ -247,40 +279,66 @@ def pointwise(operands: tuple, transform: Callable, *, name: str, parts: tuple[i
     # need masking, including the last column of every packed range.
     direct = (warpgroups(target, mosaic) and not (rows % height or width % columns) and height == 1
               and columns % scan.THREADS == 0 and threads == _warps())
-    m, n = outputs.axis(inputs[0], 0), outputs.axis(inputs[0], 1)
-    out_type = tuple(outputs.output(dtype, m, n.sized(width * count))
-                     for count, dtype in zip(output_parts, dtypes, strict=True))
+    m, n = outputs.axis(reference, -2), outputs.axis(reference, -1)
+    out_type = tuple(outputs.output(dtype, part.count, m, n.sized(width)) if isinstance(part, Planes)
+                     else outputs.output(dtype, m, n.sized(width * part))
+                     for part, dtype in zip(output_parts, dtypes, strict=True))
 
     def entry(*refs):
         if direct:
             r = lax.axis_index("rows")
             c = lax.axis_index("columns") * columns
-            mask = None
+            within = mask = None
         else:
             start, c = pl.program_id(0) * height, pl.program_id(1) * columns
             r = pl.ds(start, height)
-            mask = ((start + jnp.arange(height)) < rows)[:, None] & (
-                (c + jnp.arange(columns)) < width)[None, :]
+            within = ((start + jnp.arange(height)) < rows)[:, None]
+            mask = within & ((c + jnp.arange(columns)) < width)[None, :]
 
         def spans(refs, counts):
-            for ref, count in zip(refs, counts, strict=True):
-                for at in range(count):
-                    yield ref.at[r, pl.ds(at * width + c, columns)]
+            # Each range's ref and where in it this program's tile lies.
+            for ref, part in zip(refs, counts, strict=True):
+                for at in range(_counted(part)):
+                    if isinstance(part, Scalars):
+                        yield part, ref, (r, at) if direct else (r, pl.ds(at, 1))
+                    elif isinstance(part, Planes):
+                        # Its plane an index array: the interpreter discharges no literal int beside slices.
+                        yield part, ref, (jnp.int32(at), r, pl.ds(c, columns))
+                    else:
+                        yield part, ref, (r, pl.ds(at * width + c, columns))
 
-        values = tuple((gpu.load(ref, layout=scan.blocked(columns), optimized=False) if direct
-                        else triton.load(ref, mask=mask, other=0))
-                       for ref in spans(refs[:len(parts)], parts))
+        def load(part, ref, index):
+            if isinstance(part, Scalars):
+                # A value a row, read as a row's statistic is and spread along the tile by its arithmetic.
+                return ref[index] if direct else triton.load(ref.at[index], mask=within, other=0)
+            return (gpu.load(ref.at[index], layout=scan.blocked(columns), optimized=False) if direct
+                    else triton.load(ref.at[index], mask=mask, other=0))
+
+        values = tuple(load(*span) for span in spans(refs[:len(parts)], parts))
         mapped = transform(*values)
-        for ref, value in zip(spans(refs[len(parts):], output_parts), mapped, strict=True):
+        for (_, ref, index), value in zip(spans(refs[len(parts):], output_parts), mapped, strict=True):
             if direct:
-                gpu.store(ref, value.astype(ref.dtype), optimized=False)
+                gpu.store(ref.at[index], value.astype(ref.dtype), optimized=False)
             else:
-                triton.store(ref, value.astype(ref.dtype), mask=mask)
+                triton.store(ref.at[index], value.astype(ref.dtype), mask=mask)
 
     if direct:
         return _warpgroup(entry, inputs, out_type, name=name, grid=grid, width=columns,
                           vectors=live, interpret=interpret)
     return _masked(entry, inputs, out_type, grid=grid, name=name, warps=threads, interpret=interpret)
+
+
+def _spread(array, size: int, width: int) -> tuple[int, bool]:
+    """How a row reduction over `size` rows `width` wide reads `array` (`reduce_rows`): `(n, scalar)`, each
+    of its rows `n` consecutive rows', `scalar` where it holds one value a row (`[size // n]`), else the
+    row's own columns (`[size // n, width]`); `(1, False)` for None."""
+    if array is None:
+        return 1, False
+    held = array.shape[0] if array.ndim in (1, 2) else 0
+    if not held or size % held or (array.ndim == 2 and array.shape[1] != width):
+        raise ValueError(f"a row operand of shape {array.shape} spreads over none of {size} rows {width} "
+                         f"wide: its rows divide them, each a row's columns or one value a row")
+    return size // array.shape[0], array.ndim == 1
 
 
 def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str, dtypes: tuple,
@@ -293,15 +351,23 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     statistic per row, or in reverse the weight-gradient contributions. Each reverse program
     owns one residue of a periodic weight and writes one row of fp32 partials. `mosaic`, whether the hooks
     lower on Mosaic GPU (`_warpgroups`).
+
+    The first operand holds every row. Another may hold fewer, each of its rows the next rows' in turn
+    (`[rows // n, width]`: a branch every group of `n` rows of a grouped stream adds), or one value a row
+    (`[rows // n]`), spread along it (`_spread`): each read where its row is, never materialized whole.
     """
     *arrays, weight, statistics = varied_alike((*operands, weight, statistics))
     x = arrays[0]
     size, width = x.shape
+    spread = tuple(_spread(array, size, width) for array in arrays)
+    # The operands a row's tiles read, whose rows a program stages; a value a row is read alone.
+    rowed = [array for array, (_, scalar) in zip(arrays, spread, strict=True)
+             if array is not None and not scalar]
     reverse = statistics is not None
     partial = reverse and weight is not None
     period = weight.shape[0] if weight is not None and weight.ndim == 2 else 1
     target = _target()
-    live = sum(a is not None for a in (*arrays, weight, *dtypes)) + int(partial)
+    live = len(rowed) + sum(a is not None for a in (weight, *dtypes)) + int(partial)
     capacity = _capacity(target, live)
     height = row_block or max(1, min(capacity, scan.THREADS) // pl.next_power_of_2(width))
     threads = _warps() if warps is None else warps
@@ -333,7 +399,7 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     # A row of several tiles read once (QuACK's): its sources staged in shared memory as its sum reads them,
     # its map reading them back, where they fit beside the reduction's scratch.
     family = bundles.of(target.generation, jnp.bfloat16, scoped=True) if direct else None
-    staged = tuple(staged_row(width, a.dtype) for a in arrays if a is not None) if direct else ()
+    staged = tuple(staged_row(width, a.dtype) for a in rowed) if direct else ()
     staging = family is not None and width > columns and _fits(family, target, staged)
     # A forward row too wide for one CTA's shared memory split over a pair where the GPU runs pairs, each
     # CTA staging its half and the pair's total handed between them (`across.total_across_pair`, QuACK's
@@ -341,13 +407,13 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     scratch = staged if staging else ()
     if (family is not None and not staging and not interpret and statistics is None
             and width % (2 * columns) == 0 and target.architecture.cluster >= 2):
-        halves = (*(staged_row(width // 2, a.dtype) for a in arrays if a is not None),
+        halves = (*(staged_row(width // 2, a.dtype) for a in rowed),
                   *across.pair_totaling(PAIRED_TILE).values())
         scratch = halves if _fits(family, target, halves) else ()
     paired = bool(scratch) and not staging
     entry = _Reduction(size, width, height, columns, groups, period, trips, direct, terms, finish,
-                       staged=sum(a is not None for a in arrays) if scratch else 0, scratched=len(scratch),
-                       paired=paired)
+                       staged=len(rowed) if scratch else 0, scratched=len(scratch), paired=paired,
+                       spread=spread)
     args = (*arrays, weight, statistics)
     body = functools.partial(entry.run, len(arrays))
     if direct:
@@ -403,7 +469,8 @@ class _Reduction:
     tiles a warpgroup reduces (`staged` sources, in shared memory) is read from device memory once: its sum
     stages each tile it reads, its map reads them back. A `paired` program is a CTA pair, each CTA its half
     of each row's tiles, the halves' sums totaled across the pair (`across.total_across_pair`); `scratched`,
-    the launch's scratch refs past its outputs."""
+    the launch's scratch refs past its outputs; `spread`, how each source is read along the rows
+    (`_spread`)."""
 
     size: int
     width: int
@@ -415,6 +482,7 @@ class _Reduction:
     direct: bool
     terms: Callable
     finish: Callable
+    spread: tuple[tuple[int, bool], ...]
     staged: int = 0
     scratched: int = 0
     paired: bool = False
@@ -449,30 +517,40 @@ class _Reduction:
             mask = (at[0] < self.size) & (at[1] < self.width)
             statistic = None if saved is None else triton.load(saved.at[row], mask=row < self.size, other=1)
 
-        def read(ref, stage):
+        def read(ref, stage, spread):
             if ref is None:
                 return None
+            rows, scalar = spread
+            if scalar:
+                # One value a row, read as the row's statistic is and spread along its tile.
+                value = (ref[row // rows][None] if self.direct
+                         else triton.load(ref.at[row // rows], mask=row < self.size, other=0))
+                return value.astype(jnp.float32)[:, None]
+            # A source of fewer rows read at the row each of its rows serves.
+            place = (at if rows == 1 else (pl.ds(row // rows, 1), at[1]) if self.direct
+                     else (at[0] // rows, at[1]))
             if self.direct:
                 layout = gpu.Layout.WG_STRIDED((1, self.columns), vec_size=self.columns // scan.THREADS)
                 held = (None if stage is None
                         else stage.at[pl.ds(0, 1), pl.ds(start - held_from, self.columns)])
                 # Each thread writes its own elements and reads them back: no barrier between them.
-                value = gpu.load(ref.at[at] if held is None or staging else held, layout=layout,
+                value = gpu.load(ref.at[place] if held is None or staging else held, layout=layout,
                                  optimized=False)
                 if held is not None and staging:
                     gpu.store(held, value, optimized=False)
             else:
-                value = triton.load(ref.at[at], mask=mask, other=0)
+                value = triton.load(ref.at[place], mask=mask, other=0)
             return value.astype(jnp.float32)
 
         given = iter(stages or ())
-        held_stages = [None if ref is None or not stages else next(given) for ref in sources]
+        held_stages = [None if ref is None or scalar or not stages else next(given)
+                       for ref, (_, scalar) in zip(sources, self.spread, strict=True)]
         weights = None
         if scale is not None:
             weight_row = None if len(scale.shape) == 1 else residue
             weights = self.load(scale, weight_row, start).astype(jnp.float32)
-        values, carry = self.terms(*map(read, sources, held_stages), weight=weights, statistic=statistic,
-                                   mask=True if mask is None else mask)
+        values, carry = self.terms(*map(read, sources, held_stages, self.spread), weight=weights,
+                                   statistic=statistic, mask=True if mask is None else mask)
         total = (jnp.sum(values, dtype=jnp.float32)[None] if mask is None else
                  jnp.sum(jnp.where(mask, values, 0), axis=1, dtype=jnp.float32))
         return total, carry, start, at, mask

@@ -982,7 +982,8 @@ def _dkv_launched(walk: _Backward, launch, operands: tuple, graded: list[Kind], 
     """Run `launch` with stacked zero gradient refs (and optional fused dQ ref) and unlayout outputs."""
     family = walk.program.family
     operands = (*(head_layout(family, arr) for arr in operands[:4]), *operands[4:])
-    grads = stacked.zeros(buffers, groups, *operands[:4])
+    # Each gradient's rows the queries' (`_graded`'s buffers, each a call's row first).
+    grads = stacked.zeros(buffers, groups, *operands[:4], rows=0)
     if not walk.fused:
         dk, dv = launch(*operands, *grads)
         sides = stacked.read(grads, groups)
@@ -997,7 +998,7 @@ def _dkv_launched(walk: _Backward, launch, operands: tuple, graded: list[Kind], 
     restored = (0, 1, 3, 2) if head_first(family, jnp.float32) else (0, 3, 1, 2)
     dq_axes, dq_order = (((batch, heads, width, queries), restored) if family.pairs_product
                          else ((*dq_axes, width), None))
-    dq = jax.new_ref(launches.filled((copies, *dq_axes), jnp.float32, *operands[:4]))
+    dq = launches.filled_ref((copies, *dq_axes), jnp.float32, *operands[:4], rows=1)
     dk, dv = launch(*operands, dq, *grads)
     summed = stacked.added(dq)
     return (head_unlayout(family, summed if dq_order is None else jnp.transpose(summed, dq_order), heads),

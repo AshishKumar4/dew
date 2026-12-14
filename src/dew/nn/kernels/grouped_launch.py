@@ -214,7 +214,7 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
             return value if isinstance(value, str) else None
 
         from .templates.gemm import quantized
-        from .templates.gemm.hooks import column_local
+        from .templates.gemm.hooks import column_local, side_shape
         from .templates.gemm.locality import dense_hook_shape, tile_callable
 
         traced = math.lcm(TRACED_TILE, *(form.unit for form in quantized.forms_of(
@@ -234,7 +234,7 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
             rows, columns = dense_hook_shape(hook, (extent, extent))
             sizes = {'rows': rows, 'groups': rows, 'depth': columns, 'columns': columns}
             return tuning.program(hook, *(jax.ShapeDtypeStruct((rows, columns), tile),) * tiles,
-                                  *(jax.ShapeDtypeStruct(tuple(sizes[a] for a in axes), dtype)
+                                  *(jax.ShapeDtypeStruct(side_shape(axes, sizes), dtype)
                                     for axes, dtype in zip(axes_of, sides, strict=True)))
 
         # A column-local epilogue (`hooks.ColumnLocal`) is read out a chunk at a time, another kernel than

@@ -940,7 +940,7 @@ def _backward_launch(query, key, value, dout, *statistics, spans, score_params, 
                     else pl.BlockSpec((None, None, q, param.shape[-1]), lambda i, b, h: (b, h, 0, 0)))
             aliases[len(arrays)] = len(specs)
             inputs.append(spec)
-            arrays.append(launches.filled((batch, heads, *param.shape[2:]), jnp.float32, query, dout))
+            arrays.append(launches.filled((batch, heads, *param.shape[2:]), jnp.float32, query, dout, rows=0))
         else:
             spec = per_head if dq else pl.BlockSpec((None, None, k), lambda i, b, h: (b, h, i))
         specs.append(spec)

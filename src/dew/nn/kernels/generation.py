@@ -148,6 +148,9 @@ class Choice(enum.StrEnum):
     default until a scanned step holds and takes no more than it (row 4074), runs every layer unrolled."""
     LINEAR_CE = 'linear_ce'
     LOW_RANK = 'low_rank'
+    MEMORY_BLEND = 'memory_blend'
+    """A cross-pass memory's lanes mixed by its Sinkhorn-normalized matrix and blended toward the pass's total
+    at its rates (`dew.nn.kernels.norm_swiglu.memory_blend`)."""
     MEMORY_FORM = 'memory_form'
     """How an in-context memory's call of rows of one document runs, decided without a selector
     (`dew.nn.memory.InContextMemory`): "derived", the default, on its mini-batched form where the memory is
@@ -168,6 +171,9 @@ class Choice(enum.StrEnum):
     ROUTER = 'router'
     SELECTIVE_SCAN = 'selective_scan'
     SHORT_CONV = 'short_conv'
+    SINKHORN = 'sinkhorn'
+    """A hyper-connection's or a cross-pass memory's mixing matrices, their softmax normalized by Sinkhorn's
+    alternating sums (`dew.nn.kernels.norm_swiglu.softmax_sinkhorn`)."""
     SPARSE_ATTENTION = 'sparse_attention'
     SSD = 'ssd'
     SWIGLU = 'swiglu'

@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 import tokamax
 from jax._src import mesh as mesh_lib
+from process_support import assert_exits_cleanly
 from reference_error import assert_computes_the_oracle
 from tuned import recorded
 
@@ -35,6 +36,14 @@ def _step_launches():
     from test_tuning import _shapes, step
 
     return recorded(step(), *_shapes(15))
+
+
+def test_a_platform_whose_processes_never_fork_imports_the_kernels():
+    """A process whose `os` registers nothing at fork (Windows') imports the kernels' tuning, which a CPU
+    norm imports before it dispatches: its choices' writer is made afresh in a forked child only where a
+    process forks."""
+    assert_exits_cleanly("import os\nimport jax\ndel os.register_at_fork\n"
+                         "import dew.nn.kernels.norm_swiglu\n")
 
 
 def test_a_steps_launches_and_their_timings_round_trip_through_dews_json(tmp_path, monkeypatch):

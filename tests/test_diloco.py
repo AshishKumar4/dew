@@ -77,3 +77,6 @@ def test_a_single_replica_diloco_run_between_syncs_trains_as_a_plain_run():
                       split=2).fit(dataset(), steps=1)
     expected = -np.arange(1, BATCH + 1).reshape(2, -1).mean(axis=1)
     np.testing.assert_array_equal(grouped.inner.variables["params"]["p"], expected)
+    # No save inside a group's update writes its start, which no resume replays (`replays_window`): the
+    # groups' windows hold none.
+    assert grouped.window is not None and grouped.window.started is None, grouped.window

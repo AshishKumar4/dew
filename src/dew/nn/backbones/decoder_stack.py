@@ -341,7 +341,10 @@ class Loop:
     bank, so the prelude still trains through every pass after it. Its merges are parameters, so a resume
     compares it (not `PASSED`).
 
-    With `gathered`, a block whose parameters fully sharded data parallelism splits (the run's FSDP axis,
+    `gathered` says how a training step's passes read the block: True gathered, "sharded" where it lies,
+    stated so; False, the default a record of a run holds, leaves it to the step's plan, which reads it
+    gathered where that fits (`dew.training.planning`'s `gathered_copy`, `Rung.loop_gathered`). Gathered, a
+    block whose parameters fully sharded data parallelism splits (the run's FSDP axis,
     `dew.mesh.FSDP_AXIS`) reads them gathered whole over that axis, and every other its tokens are split over
     (a hybrid run's data axis, a sequence axis), once, before its first pass, and every pass reads that one
     copy (`looping.run_loop`): no all-gather inside the passes' loop, forward or recomputed, where each pass
@@ -385,7 +388,7 @@ class Loop:
     exits: bool | tuple[int, ...] = False
     theta_passes: int | None = None
     messages: CrossPass | None = None
-    gathered: bool = False
+    gathered: bool | Literal["sharded"] = False
     exit_at: Literal["coda", "block"] = "coda"
     exit_by: Literal["token", "row"] = "token"
     blocks: tuple[tuple[int, int], ...] | None = None
@@ -537,7 +540,7 @@ class Loop:
         # A cut of no pass (`backprop_steps` of every one) is none.
         held = {"exits": self.exiting, "messages": self.messages is not None, "implicit": self.implicit,
                 "backprop_steps": self.backprop_steps not in (None, self.steps),
-                "shared_cache": self.shared_cache, "gathered": self.gathered}
+                "shared_cache": self.shared_cache, "gathered": self.gathered is True}
         if any(held.values()):
             raise ValueError(f"a loop over several blocks exits at its last pass, keeps no shared cache, "
                              f"passes no messages and takes no implicit step, cut or gathered copy, each of "
@@ -598,7 +601,7 @@ class Loop:
         if self.messages is not None and self.layers is not None and self.layers[0] == self.layers[1]:
             raise ValueError(f"a loop passing messages banks its block's summaries, and the block "
                              f"{self.layers} holds no layer")
-        if self.messages is not None and self.gathered:
+        if self.messages is not None and self.gathered is True:
             raise ValueError("a loop passing messages takes no gathered copy: each merge's depth query is a "
                              "product of two of its parameters alone, which a gathered copy cannot type "
                              "(`looping.gatherable`)")

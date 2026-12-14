@@ -16,7 +16,7 @@ from jax.experimental import pallas as pl
 
 from dew.nn.kernels import recurrence_algebra as algebra, tables
 from dew.nn.kernels.chunked_launch import zero_padded
-from dew.nn.kernels.templates import mosaic, operands, product, resources, swizzling
+from dew.nn.kernels.templates import cost, mosaic, operands, product, resources
 from dew.nn.kernels.templates.operands import Issuer, Parts
 from dew.nn.kernels.templates.recurrence import key_backward
 from dew.nn.kernels.templates.recurrence.chunk_forward import ForkedTable, _Run, prepared
@@ -45,6 +45,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     lowered_once,
     masks,
     named,
+    plain_memory,
     prefix_reader,
     product_fragments,
     product_results,
@@ -1109,14 +1110,15 @@ def _values_gated_back(call: Call, slots, columns, out: Parts, dv, betas, skip, 
     return dv + skipped, beta_grad, (skip_hi, skip_lo)
 
 def _query_key_views(call: Call, keyed: tuple, served: tuple, memory: tuple, *, row, key_columns, first,
-                     chunk, block, scores: tuple, split=0, vq: int | None = None) -> dict:
+                     chunk, block, scores: tuple, vq: int | None = None, split=0) -> dict:
     """`_query_key`'s streams' views (`stream_views`) for a program's key block `block` of chunk `chunk`, its
     key head's first value head `first`: the queries' and keys' block (`keyed`, their refs), and each step `i`
-    the group's `i`-th value head's values, output gradient and corrected values' gradient (`served`) at
-    its columns, its entered memory and leaving memory's gradient (`memory`) a head's rows apart, and its
-    scores' gradient (`scores`: the ref and the key head; without the delta rule each step the key head's,
-    summed over its value heads, `_grouped_scores`); of each value head's columns the `split`-th `vq` (all of
-    them where None, `_query_key_split`)."""
+    a value head's value split, the group's `i // splits`-th value head's `i % splits`-th `vq` columns
+    (`_query_key_steps`; every column where `vq` is None, `_query_key_split`), or where a program takes one
+    split (`_walks_splits`, its `split`) the `i`-th value head's at that split: its values, output gradient
+    and corrected values' gradient (`served`) there, its entered memory and leaving memory's gradient
+    (`memory`) a head's rows apart, and its scores' gradient (`scores`: the ref and the key head; without the
+    delta rule the key head's, summed over its value heads, `_grouped_scores`, loaded once)."""
     width, value_width, group = call.width, call.value_width, call.group
     held, memories, given = call.held, call.memories, call.given
     q_ref, k_ref = keyed
@@ -1127,41 +1129,64 @@ def _query_key_views(call: Call, keyed: tuple, served: tuple, memory: tuple, *, 
         del operands["value_grads"]
     memory_row = (chunk * call.heads + first) * width + block * call.block
     vq = value_width if vq is None else vq
-    # Step `i` the `i`-th value head's columns from the split's, a value head's columns apart: the view from
-    # the first head's split to the last head's, `vq` blocks.
-    columns, apart, rows = first * value_width + split * vq, value_width // vq, call.chunk
+    splits = value_width // vq
+    rows = call.chunk
     ds_ref, keyed_head = scores
     scored = (first, group) if call.delta else (keyed_head, 1)
-    ds = ({} if ds_ref is None else stream_views(lambda i: (0, i if call.delta else 0),
+    walked = splits if _walks_splits(call) else 1
+    ds = ({} if ds_ref is None else stream_views(lambda i: (0, i // walked if call.delta else 0),
           ds=_score_grads(call).views(ds_ref, row, rows, scored[0] * rows, scored[1] * rows)))
-    return {**ds,
-            **stream_views(lambda i: (0, 0), queries=given.views(q_ref, row, rows, key_columns, call.block),
-                           keys=given.views(k_ref, row, rows, key_columns, call.block)),
-            **stream_views(lambda i: (0, i * apart),
-                           **{name: operand.views(ref, row, rows, columns, (group - 1) * value_width + vq)
+    keyed_views = stream_views(lambda i: (0, 0),
+                               queries=given.views(q_ref, row, rows, key_columns, call.block),
+                               keys=given.views(k_ref, row, rows, key_columns, call.block))
+    memories_named = tuple(zip(('entered', 'leaving'), (memories, call.gradient_memories), memory,
+                               strict=True))
+    if walked == 1:
+        # Step `i` the `i`-th value head's columns from the program's split's, a value head's columns apart:
+        # the view from the first head's split to the last head's, `vq` blocks.
+        columns, apart = first * value_width + split * vq, value_width // vq
+        return {**ds, **keyed_views,
+                **stream_views(lambda i: (0, i * apart),
+                               **{name: operand.views(ref, row, rows, columns, (group - 1) * value_width + vq)
+                                  for name, (operand, ref) in operands.items()}),
+                **stream_views(lambda i: (i * (width // call.block), 0),
+                               **{name: form.views(ref, memory_row, group * width, split * vq, vq)
+                                  for name, form, ref in memories_named})}
+    # Step `i` the group's columns' `i`-th `vq` block (a value head's splits side by side, the heads one
+    # after another), and its value head's memory rows' `i % splits`-th block.
+    return {**ds, **keyed_views,
+            **stream_views(lambda i: (0, i),
+                           **{name: operand.views(ref, row, rows, first * value_width, group * value_width)
                               for name, (operand, ref) in operands.items()}),
-            **stream_views(lambda i: (i * (width // call.block), 0),
-                           **{name: form.views(ref, memory_row, group * width, split * vq, vq)
-                              for name, form, ref in zip(('entered', 'leaving'),
-                                                         (memories, call.gradient_memories),
-                                                         memory, strict=True)})}
+            **stream_views(lambda i: (i // splits * (width // call.block), i % splits),
+                           **{name: form.views(ref, memory_row, group * width, 0, value_width)
+                              for name, form, ref in memories_named})}
 
 
 def _gradient_stored(call: Call, kind: str, block: int, grad, *, weights: Sequence, sums: dict, first,
-                     landing: dict, held_sums: dict | None, split: bool = False) -> None:
+                     landing: dict, held_sums: dict | None, steps: int, split_first=None,
+                     split: bool = False) -> None:
     """`algebra.memory_gradients`' emit in `_query_key`: the weights' gradient (`kind` 'dw') in the
     operands' dtype to `weights` (its parts' views) as it is final, as fla's dqkwg writes it; the queries'
-    and keys' ('dq', 'dk') summed over the key head's value heads in fp32, the first value head's (`first`)
-    taken as it is and the rest added, in the order the steps take them: in their own shared tiles where
-    the launch holds them (`held_sums[kind]`, `_query_key_holds`), which the step stores once at the last;
-    else into `sums[kind]` in turn (`Family.added`: a TMA reduction, or an A100's element-wise global
-    atomics), each through the launch's landing tile. A value split's (`split`) weights' gradient is its
-    split's own part of it, fp32, which XLA adds, through its own landing tile."""
+    and keys' ('dq', 'dk') summed over the walk's `steps` (the key head's value heads' value splits) in
+    fp32, the first step's (`first`) taken as it is and the rest added, in the order the steps take them:
+    in their own shared tiles where the launch holds them (`held_sums[kind]`, `_query_key_holds`), which the
+    walk stores once at its last step; else into `sums[kind]` in turn (`Family.added`: a TMA reduction, or
+    an A100's element-wise global atomics), each through the launch's landing tile. A value head split in
+    parts its walk takes in turn (`split_first`: whether the step is its head's first split) sums its
+    weights' gradient in fp32 across its splits alike, its first split's stored and the rest added, each
+    through its own landing; one a program takes apart (`split`, `_walks_splits`) stores its split's part
+    in fp32, which XLA adds (`_joined_key_gradients`)."""
     del block
     family = call.family
     if kind == "dw":
         if split:
             family.stored([grad], weights, smem=landing["weights"])
+            return
+        if split_first is not None:
+            pl.when(split_first)(lambda: family.stored([grad], weights, smem=landing["weights"]))
+            pl.when(jnp.logical_not(split_first))(
+                lambda: family.added(grad, weights[0], call.interpret, smem=landing["weights"]))
             return
         pieces = product.formed(grad.astype(jnp.float32), call.held.parts) if call.held.parts > 1 else (grad,)
         family.stored([piece.astype(call.held.stored) for piece in pieces], weights, smem=landing["weights"])
@@ -1172,8 +1197,9 @@ def _gradient_stored(call: Call, kind: str, block: int, grad, *, weights: Sequen
         def _():
             family.stored([grad], [sums[kind]], smem=landing["sums"])
 
-        # A key head of one value head takes no later step to add (its sums stored once, in their dtype).
-        if call.group > 1:
+        # A walk of one step (a key head's one value head, whole) has none later to add: its sums stored
+        # once, in their dtype.
+        if steps > 1:
             @pl.when(jnp.logical_not(first))
             def _():
                 family.added(grad, sums[kind], call.interpret, smem=landing["sums"])
@@ -1265,9 +1291,10 @@ def _query_key_chosen(call: Call) -> tuple[int, int, "QueryKeyLaunch"]:
     `[C, vq]`, its memories `[block, vq]`, the queries', keys' and scores' gradient's blocks) fit the block's
     shared memory (`targets.shared_budget`) and their live registers (`_query_key_held`) at the widest block
     that holds them (`_query_key_blocks`), the one whose launch, planned as it launches (`query_key_launch`,
-    `mainloop.laid_launch`: at its tiles' cap on its residents), hides the most latency (`resources.hidden` of
-    its programs a multiprocessor and ring depth), the widest among equals, on a family of resident warps
-    the widest; a tile where none fits: an fp32
+    `mainloop.laid_launch`: at its tiles' cap on its residents), keeps the most bytes loading
+    (`query_key_ranks`), the widest among equals, on a family of resident warps the widest; a program walks
+    every split of its value heads (`_query_key_steps`), so a narrower split takes more steps, not more
+    programs; a tile where none fits: an fp32
     call's two parts and a 256-wide value row overflow an A100's block. A split of whole tiles, not a half
     (192 columns would take 96, a block and a half), so its programs read no column past their first block's.
     Each split's bytes are the launch's own (`shared_allocation`, as `launch_kernel` lays it: its streams one
@@ -1276,17 +1303,18 @@ def _query_key_chosen(call: Call) -> tuple[int, int, "QueryKeyLaunch"]:
     blocks = _query_key_blocks(call)
     splits = query_key_splits(call)
     if not splits:
-        return call.value_block, blocks[0], query_key_launch(call, call.value_block, blocks[0])
+        # Where none fits, the launch plans itself as it lowers.
+        return call.value_block, blocks[0], query_key_launch(call, call.value_block, blocks[0])._replace(
+            laid=None)
     # A family of resident warps (mma.sync, no producer) takes the widest split that fits, its warps hiding
     # latency whatever the split (ranked, a Nemotron-H SSD's derived chunk moved on an A100); another ranks.
     candidates = [max(splits)] if call.family.warpgroups(1) == 1 else list(splits)
     launched = {vq: query_key_launch(call, vq, splits[vq]) for vq in candidates}
-    laid = {vq: laid_launch(call, "recurrence_query_key", **launch.arguments)
-            for vq, launch in launched.items()}
-    ranks = query_key_ranks(call.family, {vq: found[0] for vq, found in laid.items()})
-    vq = max(launched, key=lambda vq: (ranks[vq], vq))
-    # Its launch takes the winner as laid here: planned once, chosen once a call (cached).
-    return vq, splits[vq], launched[vq]._replace(laid=laid[vq])
+    plans = {vq: launch.plan for vq, launch in launched.items()}
+    ranks = query_key_ranks(launched, plans)
+    vq = candidates[0] if len(candidates) == 1 else max(launched, key=ranks.__getitem__)
+    # Its launch takes the winner as `query_key_launch` laid it: planned once, chosen once a call (cached).
+    return vq, splits[vq], launched[vq]
 
 
 def query_key_splits(call: Call) -> dict[int, int]:
@@ -1298,21 +1326,53 @@ def query_key_splits(call: Call) -> dict[int, int]:
     return {vq: vb for vq, vb in fitting.items() if vb is not None}
 
 
-def query_key_ranks(family, plans: dict) -> dict:
-    """Each value split's latency hidden (`resources.hidden` of its plan's programs a multiprocessor and ring
-    depth; none where no plan holds it), as `_query_key_chosen` ranks `plans`, a split's plan each."""
-    order = resources.hidden(family, 1)
-    return {vq: order(found.programs, found.stages) if found else (0, 0) for vq, found in plans.items()}
+def query_key_ranks(launched: dict, plans: dict) -> dict:
+    """Each value split's rank as `_query_key_chosen` ranks its `launched` (`query_key_launch`'s) at their
+    `plans`, a split's each: the bytes its plan keeps loading on a multiprocessor at once (its programs
+    there times its ring's depth times the bytes of a step's walked blocks; none where no plan holds it, its
+    loads' latency hidden as those bytes over it, Little's law), then its width. Every split's program walks
+    the same columns (`_query_key_steps`), a narrower split's in more, smaller steps: ranked by its plan's
+    slots alone (`resources.hidden`), the 4B SSD's 16-column split of its 80 was taken at a fifth of the
+    bytes loading and five times the steps."""
+    def step_bytes(vq: int) -> int:
+        return sum(cost.stored_bytes(shape, dtype)
+                   for shape, dtype in launched[vq].arguments["blocks"].values())
+
+    return {vq: (found.programs * found.stages * step_bytes(vq) if found else 0, vq)
+            for vq, found in plans.items()}
+
+
+def _query_key_steps(call: Call, vq: int) -> int:
+    """`_query_key`'s walk's steps at value split `vq`: each of its key head's value heads' splits, a value
+    head's splits in turn (`_query_key_views`), so a program sums every column of its group's value heads;
+    where a program takes one split (`_walks_splits`), each value head's at its split."""
+    return call.group * (call.value_width // vq if _walks_splits(call) else 1)
+
+
+def _walks_splits(call: Call) -> bool:
+    """Whether a `_query_key` program walks every value split of its value heads (`_query_key_steps`), its
+    sums the walk's: where its products read shared memory. Where they read registers (mma.sync's) a program
+    takes one split, a grid axis, each split's sums its own, which XLA adds (`_joined_key_gradients`): its
+    splits walked, the 27B gated delta net's training spilled query_key on an sm89 at every value block (64,
+    32 and 16, its split 64 of 128), no tiles derived, where a split a program holds."""
+    return not call.family.operands_in_registers
 
 
 class QueryKeyLaunch(NamedTuple):
     """`_query_key`'s launch at a value split (`query_key_launch`): whether it holds its sums
-    (`_query_key_holds`), `launch_kernel`'s planning arguments, and where `_query_key_chosen` chose it, the
-    launch as it laid and planned it (`mainloop.laid_launch`), which `launch_kernel` takes as given."""
+    (`_query_key_holds`), `launch_kernel`'s planning arguments, and the launch as `query_key_launch` laid
+    and planned it (`mainloop.laid_launch`), which its choice ranks (`_query_key_chosen`) and `launch_kernel`
+    takes as given; None where no split fits, the launch planning itself as it lowers."""
 
     holds: bool
     arguments: dict
     laid: Laid | None = None
+
+    @property
+    def plan(self) -> resources.LaunchPlan | None:
+        """Its laid launch's plan (`mainloop.laid_launch`'s first): None where none holds it, or where it
+        plans itself as it lowers (`laid` None)."""
+        return None if self.laid is None else self.laid[0]
 
 
 def query_key_launch(call: Call, vq: int, vb: int) -> QueryKeyLaunch:
@@ -1321,17 +1381,34 @@ def query_key_launch(call: Call, vq: int, vb: int) -> QueryKeyLaunch:
     and those its walk loads once (`_walked_once`), its sums held where they fit (`_query_key_holds`), its
     landing, staging and register model. Persistent (a program a tile pays each tile's setup), but without
     the delta rule where products read registers (a forked SSD spills there at every rung); two deep, a
-    tile's walk past no steps, a persistent ring's the next tile's."""
-    family, splits, holds = call.family, call.value_width // vq, _query_key_holds(call, vq, vb)
+    tile's walk past no steps, a persistent ring's the next tile's. A program a key block of a chunk and key
+    head, its walk every value head's every split (`_query_key_steps`), or one split's where it takes one
+    (`_walks_splits`, a grid axis). Its sums held where they fit and cost no program a multiprocessor holds
+    (`laid_launch`): held at a program fewer, a small Mamba-2's walk on an H100 planned at two programs where
+    it held three, its residency's ladder past its foot (row 6718's)."""
+    family, splits = call.family, call.value_width // vq
     tiles, once = _walked_once(call, _query_key_streams(call, vq))
-    return QueryKeyLaunch(holds, {"stages": (1, min(2, call.group)),
-            "grid": (splits, call.width // call.block, call.chunks, call.heads // call.group),
-            "blocks": tiles, "once": once or None, "held": _query_key_held(call, vq, vb, holds=holds),
-            "swizzles": _query_key_swizzles(call, vq, vb),
-            "landing": _query_key_landing(call, splits, _query_key_summed(call, splits, holds)),
-            "staging": _score_stage(call, vq) + (_query_key_staging(call) if holds else ()),
-            "persistent": call.delta or not family.operands_in_registers,
-            "together": (call.block,) * (2 + call.delta + 2 * (splits == 1))})
+    grid = (call.width // call.block, call.chunks, call.heads // call.group)
+
+    def launch(*, holds: bool) -> QueryKeyLaunch:
+        return QueryKeyLaunch(holds, {"stages": (1, min(2, _query_key_steps(call, vq))),
+                "grid": grid if _walks_splits(call) or splits == 1 else (splits, *grid),
+                "blocks": tiles, "once": once or None, "held": _query_key_held(call, vq, vb, holds=holds),
+                "swizzles": _query_key_swizzles(call, vq, vb),
+                "landing": _query_key_landing(call, splits, _query_key_summed(call, splits, holds)),
+                "staging": _score_stage(call, vq) + (_query_key_staging(call) if holds else ()),
+                "persistent": call.delta or not family.operands_in_registers,
+                "together": (call.block,) * (2 + call.delta + 2 * (splits == 1))})
+
+    def planned(each: QueryKeyLaunch) -> QueryKeyLaunch:
+        return each._replace(laid=laid_launch(call, "recurrence_query_key", **each.arguments))
+
+    unheld = planned(launch(holds=False))
+    if not _query_key_holds(call, vq, vb):
+        return unheld
+    held = planned(launch(holds=True))
+    found, without = held.plan, unheld.plan
+    return held if found is not None and found.programs >= (without.programs if without else 0) else unheld
 
 
 def _query_key_blocks(call: Call) -> list[int]:
@@ -1420,9 +1497,11 @@ def _query_key_landing(call: Call, splits: int, summed: jnp.dtype) -> dict:
 
 def _query_key_summed(call: Call, splits: int, holds: bool) -> jnp.dtype:
     """The dtype `_query_key` stores the queries' and keys' sums in (`finished_form`'s): each stored once
-    where one split holds them whole (its sums held or a key head's one value head) and nothing is added
-    after (the delta rule adds the keys launch's to the keys')."""
-    once = splits == 1 and (holds or call.group == 1) and not call.delta
+    where its walk holds them whole (its sums held, or a walk of one step: a key head's one value head at
+    one split), its program every split's (`_walks_splits`), and nothing is added after (the delta rule adds
+    the keys launch's to the keys')."""
+    whole = _walks_splits(call) or splits == 1
+    once = (holds or _query_key_steps(call, call.value_width // splits) == 1) and whole and not call.delta
     return jnp.dtype(finished_form(call, once).dtype)
 
 
@@ -1433,24 +1512,24 @@ def _score_stage(call: Call, vq: int) -> tuple:
 
 
 def _query_key_staging(call: Call) -> tuple:
-    """`_query_key`'s queries' and keys' sums over a key head's value heads, fp32, a plain shared tile each,
-    held across its steps (`_gradient_stored`): staging of their own, as a launch's landing tiles are its
-    stores' in turn, which a family whose stores finish when they return keys by shape (`_landing_keys`:
-    the two sums one tile there, each value head's 'dk' landing on its 'dq')."""
-    return (swizzling.plain((call.chunk, call.block), jnp.float32),) * 2
+    """`_query_key`'s queries' and keys' sums over a key head's value heads, fp32, a plain tile each in the
+    memory its family stages tiles in (`plain_memory`: a GPU's shared memory, a TPU core's VMEM), held
+    across its steps (`_gradient_stored`): staging of their own, as a launch's landing tiles are its stores'
+    in turn, which a family whose stores finish when they return keys by shape (`_landing_keys`: the two
+    sums one tile there, each value head's 'dk' landing on its 'dq')."""
+    return (plain_memory(call.family, (call.chunk, call.block), jnp.float32),) * 2
 
 
 def _query_key_holds(call: Call, vq: int, vb: int) -> bool:
     """Whether `_query_key` at value split `vq` and value block `vb` holds its sums in shared memory
-    (`_query_key_staging`): where
-    its block's shared memory and its registers fit them beside its streams, as `_query_key_split` fits
-    those. Else each value head's added into the output in turn (`Family.added`), the same fp32 sums in the
-    same order: held, element-wise global atomics each value head (which stall query_key) are one store a key
-    head. Where its family's stores and adds go through registers alone (`Family.stores_through_registers`):
-    a family's TMA reduction adds a tile from shared memory in one copy, which held sums only take residency
-    from (row 6718). A key head of one value head at one split adds nothing to hold: its sums stored as they
+    (`_query_key_staging`): where its block's shared memory and its registers fit them beside its streams,
+    as `_query_key_split` fits those, on every family. Else each step's added into the output in turn
+    (`Family.added`), the same fp32 sums in the same order: held, a step's element-wise global atomics (an
+    A100's) or TMA reduction (a Hopper's or a Blackwell's) are one store a program, where a 4B SSD's key
+    head took eleven reductions of each key block's sums, each awaited before the next was staged. A walk
+    of one step (a key head's one value head at one split) adds nothing to hold: its sums stored as they
     come."""
-    if not call.family.stores_through_registers or (call.group == 1 and vq == call.value_width):
+    if _query_key_steps(call, vq) == 1:
         return False
     return _query_key_fits(call, vq, vb, holds=True)
 
@@ -1483,17 +1562,21 @@ def _query_key_streams(call: Call, vq: int) -> dict:
 
 
 def _query_key_outputs(call: Call, vq: int, summed: jnp.dtype) -> tuple:
-    """`_query_key`'s outputs' types at value split `vq`, each split's sums its own (the weights' gradient,
-    the delta rule's alone, in fp32 where there are two splits or more; the queries' and keys' in `summed`,
-    `_query_key_summed`'s)."""
+    """`_query_key`'s outputs' types at value split `vq`: the queries' and keys' sums over every split in
+    `summed` (`_query_key_summed`'s), the weights' gradient (the delta rule's alone) summed over a value
+    head's splits, in fp32 where there are two or more; where a program takes one split (`_walks_splits`)
+    each split's sums its own, a split's columns after another's, which XLA adds (`_joined_key_gradients`);
+    the decay's range terms a value head's over its splits where its program walks them (`_ranges_summed`),
+    else each split's its own, which XLA adds."""
     width = call.width
     splits = call.value_width // vq
-    keyed_out = Rows(call.rows, splits * call.heads // call.group * width, jnp.dtype(summed))
-    terms = jax.ShapeDtypeStruct((splits * width // call.block, call.heads, call.rows), jnp.float32)
+    apart = 1 if _walks_splits(call) else splits
+    keyed_out = Rows(call.rows, apart * call.heads // call.group * width, jnp.dtype(summed))
+    terms = jax.ShapeDtypeStruct((apart * width // call.block, call.heads, call.rows), jnp.float32)
     weights = (call.held.shape(call.heads * width) if splits == 1
-               else Rows(call.rows, splits * call.heads * width, jnp.dtype(jnp.float32)))
+               else Rows(call.rows, apart * call.heads * width, jnp.dtype(jnp.float32)))
     # The decay's terms where a gradient reaches it (`Call.decayed`).
-    decayed = (terms, terms, jax.ShapeDtypeStruct((splits * width // call.block, call.heads,
+    decayed = (terms, terms, jax.ShapeDtypeStruct((apart * width // call.block, call.heads,
                                                    call.chunks * call.block), jnp.float32))
     return (keyed_out, keyed_out, *((weights,) if call.delta else ()), *(decayed if call.decayed else ()))
 
@@ -1503,10 +1586,12 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, prefix: tuple, taken, beta, c
                turn_loads=None):
     """`(dq, dk [R, H * Dk] fp32, dw [R, HV * Dk] as call.held or None, after, leaving [blocks, HV, R],
     memory [blocks, HV, chunks * block] fp32)`: each chunk and key block's memory and score-gradient
-    products (`algebra.memory_gradients`, `_scored_products`), stepping over a key head's value heads
-    (splitting value columns via `_query_key_split` when streams exceed shared memory, with `ds` products on
-    split 0 and step 0 without delta) and walking rows in `Call.pair` blocks. `h`/`dh` use `call.memories`;
-    `after`, `leaving`, and `sum(S dS)` return per-block fp32 range terms when `call.decayed`."""
+    products (`algebra.memory_gradients`, `_scored_products`), stepping over a key head's value heads, each
+    value head's columns `vq` at a time where its streams exceed shared memory (`_query_key_split`; its
+    splits steps of the same walk, `_query_key_steps`, their sums the walk's, held or added, never a sum of
+    XLA's), with `ds` products on a value head's first split and without delta the walk's first step alone,
+    and walking rows in `Call.pair` blocks. `h`/`dh` use `call.memories`; `after`, `leaving`, and `sum(S dS)`
+    return per-block fp32 range terms when `call.decayed`, a split's each, which XLA adds."""
     chunk, pair, pairs = call.chunk, call.pair, call.pair_blocks
     width, value_width, family = call.width, call.value_width, call.family
     held, memories, given = call.held, call.memories, call.given
@@ -1514,7 +1599,13 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, prefix: tuple, taken, beta, c
     vq, vb, launched = _query_key_chosen(call)
     holds = launched.holds
     splits, blocks, group = value_width // vq, vq // vb, call.group
-    keyed_width, key_blocks = call.heads // group * width, width // call.block
+    steps, key_blocks = _query_key_steps(call, vq), width // call.block
+    # The splits a program walks (`_walks_splits`), else one a program, a grid axis.
+    walked = splits if _walks_splits(call) else 1
+    keyed_width = call.heads // group * width
+    # A program walking its value heads' splits sums each value head's range terms over them in its carry
+    # (`_ranges_summed`), stored once at its last split; else each split's its own, which XLA adds.
+    summing = walked > 1 and call.decayed
 
     def program(at, q_ref, k_ref, v_ref, do_ref, dv_ref, h_ref, dh_ref, *args, streams, staging, landing):
         ds_ref, args = (args[0], args[1:]) if ds is not None else (None, args)
@@ -1524,21 +1615,25 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, prefix: tuple, taken, beta, c
         dq_ref, dk_ref, *weights_ref = outs[:2 + call.delta]
         after_ref, leaving_ref, memory_ref = outs[2 + call.delta:] if call.decayed else (None,) * 3
         c, n, keyed = at["blocks"], at["chunks"], at["heads"]
-        split = at["values"]
+        program_split = at["values"] if walked == 1 and splits > 1 else 0
         start, last = n * chunk, n * chunk + chunk - 1
         load_scale = turn_load_scale(family, loads_ref, n)
         key_columns = keyed * width + c * call.block
         first = keyed * group
         views, once = _walked_once(call, _query_key_views(
             call, (q_ref, k_ref), (v_ref, do_ref, dv_ref), (h_ref, dh_ref), row=start,
-            key_columns=key_columns, first=first, chunk=n, block=c, split=split, vq=vq,
-            scores=(ds_ref, keyed)))
+            key_columns=key_columns, first=first, chunk=n, block=c, vq=vq, scores=(ds_ref, keyed),
+            split=program_split))
 
         def step(index, slots, carry, accumulators, *, scores: bool = True):
-            h = first + index
+            # A step a value head's split, its splits in turn (`_query_key_views`), or the program's split.
+            split = program_split if walked == 1 else index % splits
+            h = first + (index if walked == 1 else index // splits)
             issue = Issuer(call)
             ds = stream_tile(slots, "ds", grads) if scores and ds_ref is not None else None
             ending = tuple(jnp.full((pair,), family.entry_of(ref.at[h], last)) for ref in prefix_refs)
+            ranges = _Ranges(call, summing, (c if summing else split * key_blocks + c, h))
+
             def row_block(r):
                 row = start + r * pair
                 rows = None if pairs == 1 else pl.ds(r * pair, pair)
@@ -1552,8 +1647,8 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, prefix: tuple, taken, beta, c
 
                 block_sums, sums, stored = _query_key_sinks(
                     call, (dq_ref, dk_ref, *weights_ref), h, row, c, split, splits,
-                    split * keyed_width + key_columns, held_sums=held_sums, rows=rows, first=index == 0,
-                    landing=landing)
+                    key_columns if walked > 1 else split * keyed_width + key_columns,
+                    held_sums=held_sums, rows=rows, first=index == 0, landing=landing, steps=steps)
                 scored = None if pairs == 1 or ds is None else _scored_products(call, slots, r)
                 rowed = tuple(family.rows_of(ref.at[h, span]) for ref in prefix_refs)
                 block_ds = ds if ds_ref is not None else _fused_score(
@@ -1577,44 +1672,46 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, prefix: tuple, taken, beta, c
                         _scores_summed, call, issue, block_ds, tile("keys", given, None)(0),
                         tile("queries", given, None)(0), sums=sums, landing=landing, held_sums=block_sums,
                         scored=scored))
-                # A decayed call's range terms, its outputs' refs and values alike None otherwise.
-                if (after_ref is not None and leaving_ref is not None and after is not None
-                        and leaving is not None):
-                    call.family.vector_written(after_ref.at[split * key_blocks + c, h, span], after)
-                    call.family.vector_written(leaving_ref.at[split * key_blocks + c, h, span], leaving)
+                ranges.emitted(span, (after_ref, after), (leaving_ref, leaving))
                 if block_sums is not None:
-                    _sums_stored(call, block_sums, sums, landing["sums"], index == group - 1)
+                    _sums_stored(call, block_sums, sums, landing["sums"], index == steps - 1)
             _rows_walked(call, row_block)
             if memory_ref is not None:
-                _memory_traced(call, issue, functools.partial(column_tile, call, slots, width=vb), blocks,
-                               memory_ref.at[split * key_blocks + c, h, pl.ds(n * call.block, call.block)],
-                               memory_scale=load_scale)
+                ranges.emitted(pl.ds(n * call.block, call.block), (memory_ref, _memory_traced(
+                    call, issue, functools.partial(column_tile, call, slots, width=vb), blocks,
+                    memory_scale=load_scale)))
+            carry = ranges.carried(carry, split == splits - 1)
             family.store_wait(0)  # by design: Mosaic GPU waits on no copy at its exit
             return carry, accumulators
 
         # Without the delta rule the scores' products the first step's alone.
-        return mosaic.Walk(views, step, steps=group, segments=() if call.delta else (
-            (step, 0, 1), (functools.partial(step, scores=False), 1, group)), once=once)
+        return mosaic.Walk(views, step, steps=steps, segments=() if call.delta else (
+            (step, 0, 1), (functools.partial(step, scores=False), 1, steps)), once=once,
+            carry=_ranges_carried(call) if summing else ())
 
     dq, dk, *rest = launch_kernel(
         program, call, rows=0, out_type=_query_key_outputs(call, vq, _query_key_summed(call, splits, holds)),
         live=chunk_liveness(7 + (ds is not None) + len(prefix)),
-        grid_names=("values", "blocks", "chunks", "heads"),
-        steps=call.group,
-        model=_query_key_model(call) / splits + (2 * chunk * chunk * value_width if ds is None else 0),
+        grid_names=("blocks", "chunks", "heads") if walked > 1 or splits == 1 else ("values", "blocks",
+                                                                                     "chunks", "heads"),
+        steps=steps,
+        model=(_query_key_model(call) * walked / splits
+               + (2 * chunk * chunk * value_width if ds is None else 0)),
         block=vb if family.operands_in_registers else None, laid=launched.laid, **launched.arguments)(
         q, k, corrected, do, dv, h, dh, *((ds,) if ds is not None else ()), *prefix, taken, beta,
         *(() if turn_loads is None else (turn_loads,)))
     weights, decayed = rest[:call.delta], rest[call.delta:]
-    return _joined_key_gradients(call, held, splits, dq, dk, weights, decayed)
+    return _joined_key_gradients(call, held, splits, dq, dk, weights, decayed, walked=walked > 1)
 
 
-def _joined_key_gradients(call, held, splits, dq, dk, weights, decayed):
-    # The splits' own sums added (one split's, as they are, where a program takes every value column).
-    if splits > 1:
+def _joined_key_gradients(call, held, splits, dq, dk, weights, decayed, *, walked: bool = True):
+    # The walk's sums its own (every split a step of it), or where a program takes one split
+    # (`_walks_splits`) each split's its own, added here; the range terms the walk's own where it walks the
+    # splits (`_ranges_summed`), else each split's, added here.
+    if splits > 1 and not walked:
         dq, dk, *weights = (x.reshape(call.rows, splits, -1).sum(1) for x in (dq, dk, *weights))
-    after, leaving, memory = ((x.reshape(splits, -1, *x.shape[1:]).sum(0) for x in decayed) if decayed
-                              else (None,) * 3)
+        decayed = [x.reshape(splits, -1, *x.shape[1:]).sum(0) for x in decayed]
+    after, leaving, memory = decayed if decayed else (None,) * 3
     dw = None if not weights else weights[0] if splits == 1 else held.split(weights[0])
     return dq, dk, dw, after, leaving, memory
 
@@ -1667,29 +1764,34 @@ def _scored_products(call: Call, slots, r: int | jax.Array) -> tuple:
 
 
 def _query_key_sinks(call: Call, refs: tuple, h, row, c, split, splits: int, columns, *, held_sums, rows,
-                     first, landing) -> tuple:
+                     first, landing, steps: int) -> tuple:
     """`_query_key`'s step's sinks at value head `h`, key block `c` and value split `split` of `splits` for
-    its block of rows from `row` (`Call.pair`, `rows` of the walk's tiles): `(held sums, sums, stored)`, its
-    held sums' rows where it holds them, the queries' and keys' sums at `columns`, each split's its own, a
-    split's columns after another's, and its gradients' store (`_gradient_stored`, the weights' gradient's
-    views none without the delta rule)."""
+    its block of rows from `row` (`Call.pair`, `rows` of the walk's tiles), the walk's step `first` its first
+    of `steps`: `(held sums, sums, stored)`, its held sums' rows where it holds them, the queries' and keys'
+    sums at `columns`, and its gradients' store (`_gradient_stored`; the weights' gradient's views none
+    without the delta rule, a value head's at its columns, in fp32 where its splits sum it)."""
     dq_ref, dk_ref, *weights_ref = refs
     span, block = pl.ds(row, call.pair), pl.ds(columns, call.block)
     weights_at, held = h * call.width + c * call.block, call.held
+    # A program a split (`_walks_splits`): each split's weights' gradient at its own columns.
+    apart = 0 if _walks_splits(call) else 1
     weights = (() if not weights_ref else
                held.views(weights_ref[0], row, call.pair, weights_at, call.block) if splits == 1 else
-               [weights_ref[0].at[span, pl.ds(split * call.heads * call.width + weights_at, call.block)]])
+               [weights_ref[0].at[span, pl.ds(apart * split * call.heads * call.width + weights_at,
+                                              call.block)]])
     block_sums = None if held_sums is None else {
         kind: tile if rows is None else tile.at[rows] for kind, tile in held_sums.items()}
     sums = {"dq": dq_ref.at[span, block], "dk": dk_ref.at[span, block]}
     return block_sums, sums, functools.partial(_gradient_stored, call, weights=weights, sums=sums,
                                                first=first, landing=landing, held_sums=block_sums,
-                                               split=splits > 1)
+                                               steps=steps,
+                                               split_first=None if splits == 1 or apart else split == 0,
+                                               split=splits > 1 and bool(apart))
 
 
-def _memory_traced(call: Call, issue: Issuer, column: Callable, blocks: int, ref, *,
-                   memory_scale=None) -> None:
-    """`_query_key`'s `sum(S dS)` over a key block's rows, stored to `ref`, read here rather than both
+def _memory_traced(call: Call, issue: Issuer, column: Callable, blocks: int, *,
+                   memory_scale=None) -> jax.Array:
+    """`_query_key`'s `sum(S dS)` over a key block's rows, `[block]` fp32, read here rather than both
     memories again: where products read registers (mma.sync's), each value block's `S^T dS` diagonal, a
     product of the memories as they lie in shared memory (their elementwise product held two fp32 tiles
     beside the step's fragments past 255 registers); where they read shared memory, that elementwise product
@@ -1698,7 +1800,59 @@ def _memory_traced(call: Call, issue: Issuer, column: Callable, blocks: int, ref
     traced = functools.reduce(jnp.add, (
         _memory_sum(call, issue, column("entered", memories, j), column("leaving", call.gradient_memories, j))
         for j in range(blocks)))
-    call.family.vector_written(ref, traced if memory_scale is None else traced * memory_scale)
+    return traced if memory_scale is None else traced * memory_scale
+
+
+class _Ranges:
+    """A `_query_key` step's range terms (`after` and `leaving` a row block's, `sum(S dS)` its key block's),
+    each at `at` (its key block, among its splits' where each split's is its own, and its value head) of its
+    output: stored as formed where its program takes one split, else gathered (`summing`) and summed over
+    the value head's splits in the walk's carry (`_ranges_summed`)."""
+
+    def __init__(self, call: Call, summing: bool, at: tuple):
+        self.call, self.summing, self.at, self.terms = call, summing, at, []
+
+    def emitted(self, span, *terms) -> None:
+        """Each of `terms` `(ref, value)` at `span` of its output: none where the call forms no range terms
+        (`Call.decayed`: its refs and values None)."""
+        for ref, value in terms:
+            if ref is None or value is None:
+                continue
+            place = ref.at[(*self.at, span)]
+            if self.summing:
+                self.terms.append((value, place))
+            else:
+                self.call.family.vector_written(place, value)
+
+    def carried(self, carry: tuple, last) -> tuple:
+        """The walk's carry past the step: its terms added (`_ranges_summed`) where it sums them."""
+        return _ranges_summed(self.call, carry, self.terms, last) if self.summing else carry
+
+
+def _ranges_carried(call: Call) -> tuple:
+    """The carry `_ranges_summed` sums a value head's range terms in, zero as `_query_key`'s walk starts: each
+    row block's `after` and `leaving` (`Call.pair` rows each), then `sum(S dS)` (a key block's), fp32 in a
+    row's layout (`Family.as_row`), as the walk's products reduce them."""
+    def zero(size: int) -> jax.Array:
+        return call.family.as_row(call.family.zeros((size,)))
+
+    return (*(zero(call.pair) for _ in range(2 * call.pair_blocks)), zero(call.block))
+
+
+def _ranges_summed(call: Call, carry: tuple, terms: Sequence, last) -> tuple:
+    """`_query_key`'s step's range terms `terms` (each `(value, ref)`, in `_ranges_carried`'s order) added to
+    the walk's `carry`, the totals stored once to their refs at the value head's `last` split, whose next
+    step starts the next head's from zero: a program walking a value head's splits (`_walks_splits`) sums its
+    range terms over them itself, one store a head, where XLA summed every split's apart after the launch."""
+    family = call.family
+    totals = tuple(total + family.as_row(value) for total, (value, _) in zip(carry, terms, strict=True))
+
+    @pl.when(last)
+    def _():
+        for total, (_, ref) in zip(totals, terms, strict=True):
+            family.vector_written(ref, total)
+
+    return tuple(jnp.where(mosaic.laid(last, total), jnp.zeros_like(total), total) for total in totals)
 
 def _walked_once(call: Call, streams: dict) -> tuple[dict, dict]:
     """`_query_key`'s `streams` (its views or its blocks, by part name) as those its steps stream and those

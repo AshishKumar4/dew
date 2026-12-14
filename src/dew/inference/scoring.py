@@ -509,14 +509,16 @@ def before_admission() -> None:
 
 def _behind(server: ScoringServer, compiling: Callable[[], Iterable]
             ) -> tuple[threading.Thread, Future[None]]:
-    """Run the task's warm-up in the caller's context. As on the foreground path the task
-    owns its compilation batch, so it can measure it and try smaller shapes before returning."""
+    """Run the task's warm-up in the caller's context, its trace-affecting states and logical axes among it
+    (`_cache.carried`, as a startup task's, `dew.training.startup.Startup.beside`), so a program it compiles
+    behind is the one a step traces. As on the foreground path the task owns its compilation batch, so it
+    can measure it and try smaller shapes before returning."""
     settled_by: Future[None] = Future()
-    context = contextvars.copy_context()
+    context, enter = contextvars.copy_context(), _cache.carried()
 
     def compiled() -> None:
         try:
-            with server._context():
+            with enter(), server._context():
                 compiling()
         except BaseException as failure:
             settled_by.set_exception(failure)

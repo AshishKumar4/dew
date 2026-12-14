@@ -419,14 +419,14 @@ def _restricts(hook) -> bool:
 
 def _declared_local(hook) -> bool:
     """Whether `hook`'s maker declares each row and column of its result its own (`rows_local`:
-    `ColumnLocal`'s, Dew's gated products, `activations.gated_hook`; `wide.Gated`'s), whose any fragment
-    computes that fragment of its whole program, bound as it is."""
+    `ColumnLocal`'s, Dew's gated products, `activations.gated_hook`; `wide.Gated`'s and `wide.Narrowed`'s),
+    whose any fragment computes that fragment of its whole program, bound as it is."""
     from .hooks import ColumnLocal
     from .quantized import BlockCodec
-    from .wide import Gated
+    from .wide import Gated, Narrowed
 
     source = hook.source if isinstance(hook, tuning.Prepared) else hook
-    return isinstance(source, (ColumnLocal, Gated, BlockCodec)) and source.rows_local
+    return isinstance(source, (ColumnLocal, Gated, Narrowed, BlockCodec)) and source.rows_local
 
 
 def admitted(hooks, *, epilogue: bool = True) -> bool:
@@ -646,6 +646,8 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
     epilogue where `epilogue` (default a dense call's: a grouped call's epilogue is bound once its route is
     chosen, `epilogue_restriction`, keeping that route's exact pins), each its whole program's restriction
     to a fragment (`RowProgram`, a dense one's `DenseProgram`) unless its maker declares it local."""
+    from dew.nn.kernels.templates.axes import run_of
+
     from .hooks import ColumnLocal, column_local
     from .quantized import forms_of
 
@@ -662,6 +664,9 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         if (hook is None or _program(hook) is not None
                 or (_declared_local(hook) and not any(restored or ()))):
             return hook
+        if any(run_of(axis) is not None for side_axes in named for axis in side_axes):
+            raise ValueError("an epilogue reading each run of a side (`axes.RUNS`) declares each row and "
+                             "run of columns of its output its own (`wide.Narrowed`)")
         axes: list[tuple] = [(0, 1)] * accumulators
         inputs = [jax.ShapeDtypeStruct((rows, columns), dtype)] * accumulators
         for i, (side, names) in enumerate(zip(ba.get(name+'_operands', ()), named, strict=True)):
