@@ -82,7 +82,7 @@ from ..residuals import (
     recomputing,
     with_gathered,
 )
-from ..sharding import RESIDUAL, STREAMS, constrain, declared
+from ..sharding import RESIDUAL, STREAMS, constrain, declared, residual_axes
 from ..short_conv_site import ShortConvSite
 
 if TYPE_CHECKING:
@@ -201,6 +201,14 @@ def prenormed(normed: jax.Array) -> jax.Array:
     """A pre-norm's output as its sublayer reads it, named (`Residual.NORMED`): a rung keeping it hands the
     backward the rows its projections' weight gradients read, where any other replays the norm for them."""
     return checkpoint_name(normed, Residual.NORMED)
+
+
+def _read_prenormed(norm: nn.Module, read: jax.Array) -> jax.Array:
+    """`read` through its pre-norm `norm` as its sublayer reads it (`prenormed`): an RMS norm's fused kernel
+    placed by the residual's logical axes (`residual_axes`), on a mesh as on one device; a layer norm takes
+    no launch to place."""
+    axes = {"axes": residual_axes(read)} if isinstance(norm, RMSNorm | GatedRMSNorm) else {}
+    return prenormed(norm(read, **axes))
 
 
 @runtime_checkable
@@ -1337,8 +1345,8 @@ class DecoderBlock(nn.Module):
                     # The attention's norm, of the feed-forward's own merged input where it has one.
                     mlp_input = normed if bank is None else self._attention_input(read)
                 else:
-                    mlp_input = (prenormed(self.post_attention_layernorm(read)) if self.wiring.pre_norms
-                                 else read)
+                    mlp_input = (_read_prenormed(self.post_attention_layernorm, read)
+                                 if self.wiring.pre_norms else read)
                 if self.wiring.normed_residual:
                     state = state._replace(x=mlp_input)
             with projection_role("mlp"):  # The feed-forward's projections, as a recipe takes them by role.
@@ -1402,7 +1410,7 @@ class DecoderBlock(nn.Module):
         """Mixer input site `name`'s states from its `read`: through its own input norm where its depth
         read is its own (`depth_sites`, a site past the first), else as the layer's attention reads them."""
         if self.depth_sites and name in self.site_norms and self.wiring.pre_norms and self.attention_norm:
-            return prenormed(self.site_norms[name](read))
+            return _read_prenormed(self.site_norms[name], read)
         return self._attention_input(read)
 
     def _attention_input(self, read: jax.Array) -> jax.Array:
@@ -1410,7 +1418,7 @@ class DecoderBlock(nn.Module):
         input norm where it pre-norms its attention (`prenormed`), else as they are."""
         if not (self.wiring.pre_norms and self.attention_norm):
             return read
-        return prenormed(self.input_layernorm(read))
+        return _read_prenormed(self.input_layernorm, read)
 
     @nn.nowrap
     def _joined(self, state: _BlockState) -> tuple[SeamNorm, _Plain] | None:
