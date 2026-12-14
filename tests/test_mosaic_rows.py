@@ -247,25 +247,31 @@ def test_a_norms_reverse_finds_the_programs_its_rows_walk_on_the_warpgroup():
     assert found == (256, None, None, None)
 
 
-def test_a_wide_rows_norm_forward_takes_eight_masked_warps_where_the_walk_would_run():
-    """A norm's forward of 4096-wide bf16 rows on an sm90, one row a program (`RmsForward`'s heuristic): eight
-    warps of Triton's masked launch, where four took the row engine's warpgroup walk, which ran slower on an
-    H100 at every wide row timed; its 256-wide heads, several rows a program, at four as they were."""
+def test_a_plain_norms_wide_rows_take_the_masked_launch_at_their_own_warps_where_the_walk_would_run():
+    """A plain norm's training step over bf16 rows on an sm90, one wide row a program: forward and reverse on
+    Triton's masked launch at the fewest warps whose threads hold at most `norm_swiglu.ROW_SHARE` of the row
+    each, two at 2560 wide and eight at 4096, where four took the row engine's warpgroup walk, which ran
+    slower on an H100 at both; 256-wide heads, several rows a program, at four as they were."""
     from dew.nn.kernels import norm_swiglu
     from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.norms import rms_normalized
 
-    def forward(x, scale):
-        return rms_normalized(x, scale, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False,
-                              fp32_statistics=True, implementation="pallas")
+    def step(x, scale, cotangent):
+        def forward(x, scale):
+            return rms_normalized(x, scale, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False,
+                                  fp32_statistics=True, implementation="pallas")
+
+        out, pull = jax.vjp(forward, x, scale)
+        return out, *pull(cotangent)
 
     found = {}
-    for width in (4096, 256):
-        operands = (jax.ShapeDtypeStruct((12288, width), jnp.bfloat16),
-                    jax.ShapeDtypeStruct((width,), jnp.float32))
+    for width in (2560, 4096, 256):
+        rows = jax.ShapeDtypeStruct((12288, width), jnp.bfloat16)
         with generation.assumed("sm90"), tuning.seen() as seen:
-            lowered = lowered_for(forward, operands, "sm90")
-        found[width] = ({each.config for each in seen if isinstance(each.op, norm_swiglu.RmsForward)},
+            lowered = lowered_for(step, (rows, jax.ShapeDtypeStruct((width,), jnp.float32), rows), "sm90")
+        found[width] = (sorted({(type(each.op).__name__, each.config.warps) for each in seen
+                                if isinstance(each.op, (norm_swiglu.RmsForward, norm_swiglu.RmsBackward))}),
                         [call.kind for call in kernel_calls(lowered, unrun=True)])
-    assert found[4096] == ({norm_swiglu.RowsConfig(1, 8)}, ["triton"]), found
-    assert found[256] == ({norm_swiglu.RowsConfig(8, 4)}, ["triton"]), found
+    assert found[2560] == ([("RmsBackward", 2), ("RmsForward", 2)], ["triton"] * 2), found
+    assert found[4096] == ([("RmsBackward", 8), ("RmsForward", 8)], ["triton"] * 2), found
+    assert found[256] == ([("RmsBackward", 4), ("RmsForward", 4)], ["triton"] * 2), found
