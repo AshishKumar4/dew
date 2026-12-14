@@ -726,18 +726,19 @@ class Mosaic(base.Template[mainloop.Tiles]):
         walk = [base, *self._ladder(ba, base, target)]
         if config not in walk:
             return frozenset()
-        refused = [report.refused_at(self, ba, rung, target) for rung in walk[:walk.index(config) + 1]]
+        refused = [report.names(_refusals(self, ba, rung, target))
+                   for rung in walk[:walk.index(config) + 1]]
         return frozenset(kernel for kernel in terminal if all(kernel in at for at in refused))
 
     def _exhausted(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget,
                    *, training: bool) -> bool:
         """Whether a compile refused `tiles` past what its derivation's rungs answer: a kernel spilled
-        (`report.refused_at`), of the product `training` names (`_refused`), that no next rung answers
+        (`_refusals`), of the product `training` names (`_refused`), that no next rung answers
         (`_stepped`: a producer raised, a program fewer, a key block narrowed). Read apart from the ladder,
         a launch that moves no registers, with no producer to raise, was exhausted at its first refusal
         before its program fewer was asked, and its derivation took the next ring depth, planning the launch
         alike, down to no tiles (row 14169)."""
-        spilled = frozenset(kernel for kernel in report.refused_at(self, ba, tiles, target)
+        spilled = frozenset(kernel for kernel in report.names(_refusals(self, ba, tiles, target))
                             if _of(kernel, training))
         return bool(spilled) and self._stepped(ba, tiles, spilled, target) is None
 
@@ -789,7 +790,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
           issuer where its launch prices less there (`_issued`).
         None where no block is legal: the launch refuses the call.
 
-        A compile that refused the joined tiles (`report.refused_at`: kernels of the launch spilled) refuses
+        A compile that refused the joined tiles (`_refusals`: kernels of the launch spilled) refuses
         the tiles each spilling kernel's product ran at, the training call's or the forward alone's
         (`Tiles.forward`), and that product's rules take the next they give: its ring a stage shallower, else
         the next narrower value block, as a refusal of a product's own tiles steps it (`legal`)."""
@@ -896,7 +897,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
             # scan refuses its ring's depth, not its whole value block.
             # A forward alone's launches are named apart from a training call's (`mainloop.Call.alone`), so a
             # refused kernel's name says which product ran it: each product steps its own tiles.
-            spilled = report.refused_at(self, ba, joined, target)
+            spilled = report.names(_refusals(self, ba, joined, target))
             products = ((refused[True], trained, self.launches(ba, joined, target, backward=True), spilled),
                         (refused[False], forward,
                          self.launches(ba, joined.forward or joined, target, backward=False),
@@ -981,7 +982,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
     def _settled(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget
                  ) -> mainloop.Tiles:
         """`tiles` with their spilling launches' producers stepped along their ladders for as long as a
-        compile refused them (`report.refused_at`: a training call's at its tiles, a forward alone's at its
+        compile refused them (`_refusals`: a training call's at its tiles, a forward alone's at its
         own, `Tiles.forward`) and a rung answers it (`_raised`): first each one's consumers at their
         statement's share (`resources.stated_producer`), then its producer's top, the program's entry share,
         which every role holds with no register moved, then a setmaxnreg step lower at a time, each rung
@@ -1073,13 +1074,13 @@ class Mosaic(base.Template[mainloop.Tiles]):
 
     def _consumers_spilled(self, ba: tokamax.BoundArguments, joined: mainloop.Tiles, spilled: frozenset[str],
                            target: targets.GpuTarget) -> bool:
-        """Whether `joined`'s `spilled` kernels each spilled in its consumers' code alone
-        (`report.spilled_in`, the training call's and its forward alone's) with its launch's producer at its
+        """Whether `joined`'s `spilled` kernels each spilled in its consumers' code alone (the roles of
+        `_product_refusals`, the training call's and its forward alone's) with its launch's producer at its
         consumers' statement's share, or at its least where it states none (`_stated_caps`): every rung its
         ladder has left raises the producer, giving the consumers less, which a program fewer gives more (row
         6744)."""
-        roles = report.spilled_in(self, ba, joined, target) | (
-            report.spilled_in(self, ba, joined.forward, target) if joined.forward else {})
+        roles = {kernel: roles for kernel, roles in _product_refusals(self, ba, joined, target)
+                 if roles is not None}
         if any(roles.get(kernel) != (sass.CONSUMERS,) for kernel in spilled):
             return False
         family = bundle(target, _dtype(ba))
@@ -1475,12 +1476,42 @@ class Mosaic(base.Template[mainloop.Tiles]):
 
 
 
+def _refusals(op, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget
+              ) -> frozenset[report.Refused]:
+    """The kernels a compile refused at `tiles` on `target`, with their roles (`report.refusals_at`):
+    there, or at the same tiles as their derivation issued them (`Mosaic._issued`) where the kernel's own
+    launch took the same issuer (`Tiles.at`), the one reading of a refusal in the derivation. A derivation
+    steps tiles before it issues them and a compile refuses the tiles issued: read at the issued tiles alone,
+    the 27B gated delta net's forward alone's output launch refused on an H100 stepped nothing, and the
+    derivation dropped every launch's issuer instead, its training call's among them."""
+    plain = _unissued(tiles)
+    return frozenset(
+        (kernel, roles) for config, kernels in report.refusals_at(op, ba, target)
+        if isinstance(config, mainloop.Tiles) and _unissued(config) == plain
+        for kernel, roles in kernels if config.at((kernel,)).issuers == tiles.at((kernel,)).issuers)
+
+
+def _unissued(tiles: mainloop.Tiles) -> mainloop.Tiles:
+    """`tiles` as their derivation stepped them, before it issued them (`Mosaic._issued`): no launch's issuer
+    chosen, its forward's neither."""
+    def plain(each: mainloop.Tiles) -> mainloop.Tiles:
+        return dataclasses.replace(each, issuers=mainloop.Issuers())
+
+    return dataclasses.replace(plain(tiles), forward=None if tiles.forward is None else plain(tiles.forward))
+
+
+def _product_refusals(op, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget
+                      ) -> frozenset[report.Refused]:
+    """`_refusals` of `tiles`' training call and of its forward alone, at its own tiles where it has them
+    (`Tiles.forward`)."""
+    return _refusals(op, ba, tiles, target) | (_refusals(op, ba, tiles.forward, target) if tiles.forward
+                                               else frozenset())
+
+
 def _refused_kernels(op, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget
                      ) -> frozenset[str]:
-    """The kernels a compile refused at `tiles` on `target` (`report.refused_at`): its training call's and its
-    forward alone's, at its own tiles where it has them (`Tiles.forward`)."""
-    return report.refused_at(op, ba, tiles, target) | (report.refused_at(op, ba, tiles.forward, target)
-                                                       if tiles.forward else frozenset())
+    """The kernels a compile refused at `tiles` on `target` (`_product_refusals`), by name."""
+    return report.names(_product_refusals(op, ba, tiles, target))
 
 
 def _of(kernel: str, training: bool) -> bool:

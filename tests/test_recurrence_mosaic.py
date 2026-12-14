@@ -1315,7 +1315,9 @@ def test_a_compile_refusing_the_joined_tiles_steps_the_derivation_down(kernel):
     kernel spilled), its forward alone's output launch (`mainloop.named`), its training forward's states or
     its backward's: the derivation steps the refused tiles down, which the call takes (`fits`); a refusal of
     the joined tiles once matched none of the rules' candidates, and the call found none (`Unfitted`). The
-    forward alone's steps its own (`Tiles.forward`): named as the training forward's, it stepped both."""
+    forward alone's steps its own (`Tiles.forward`): named as the training forward's, it stepped both. The
+    refused product's own tiles step, not their issuers (`Tiles.issuers`): read at the tiles before their
+    derivation issued them, the refusal stepped nothing and the derivation dropped every launch's issuer."""
     args = resource_operands('qwen3.5-27b-gdn', jnp.bfloat16, 1, 4096)
     bound = template.MOSAIC.bind(*args, None, bound=1.0)
     with report.refusals(), generation.assumed('sm90'):
@@ -1325,8 +1327,10 @@ def test_a_compile_refusing_the_joined_tiles_steps_the_derivation_down(kernel):
         stepped = template.MOSAIC.derived(bound, target)
         taken = template.MOSAIC.fits(bound, target)
         legal = stepped is not None and template.MOSAIC.legal(bound, stepped, target)
-    # The call takes legal tiles other than the refused ones.
+    # The call takes legal tiles other than the refused ones, the refused product's stepped.
     assert legal and stepped != first and taken == (stepped,)
+    training = kernel != 'recurrence_alone_output'
+    assert template._unissued(stepped).product(training) != template._unissued(first).product(training)
     if kernel == 'recurrence_alone_output':
         trained = [template.MOSAIC.launches(bound, each, target, backward=True) for each in (first, stepped)]
         assert trained[0] == trained[1], (first, stepped)
