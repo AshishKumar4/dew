@@ -1285,9 +1285,9 @@ def test_a_task_beside_the_start_traces_under_its_callers_states():
     def seen():
         return tuple(nn.get_logical_axis_rules()), jax.config.jax_default_matmul_precision
 
-    with nn.logical_axis_rules(rules), jax.default_matmul_precision("float32"):
-        with Startup().beside("probe", seen) as future:
-            assert future.result() == (rules, "float32")
+    with (nn.logical_axis_rules(rules), jax.default_matmul_precision("float32"),
+          Startup().beside("probe", seen) as future):
+        assert future.result() == (rules, "float32")
 
 
 def committed_phases(first: int = 10**6, second: int = 10**6 + 1, *, elastic: bool = False):
