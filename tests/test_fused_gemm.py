@@ -12,6 +12,7 @@ from generation_support import INTERPRETS
 from jax.ad_checkpoint import checkpoint_name
 from reference_error import assert_as_exact
 
+from dew import _cache
 from dew.nn import norms
 from dew.nn.kernels import formats, fused_gemm, generation
 from dew.nn.numerics import ACCURATE
@@ -456,6 +457,7 @@ def test_a_fused_norms_priced_prologue_keeps_no_tracer_past_its_trace():
     with generation.routes() as routes:
         traced()
     assert (generation.Choice.GROUPED_MATMUL, "mosaic") in {(r.choice, r.kernel) for r in routes}, routes
-    # Traced again alone: a routes' record holds the trace's launches while it lasts.
-    with jax.checking_leaks():
+    # Traced again recording nothing (`_cache.unrecorded`): a record of launches or routes open around a
+    # trace (a test session's) holds its launches while it lasts.
+    with _cache.unrecorded(), jax.checking_leaks():
         traced()
