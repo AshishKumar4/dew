@@ -2352,3 +2352,43 @@ def test_a_tcgen05_family_turned_to_a_count_is_one_family_a_count_and_refuses_ro
         scales = jnp.float8_e8m0fnu
         assert one.stream_tensor_columns({"rows": ((1, 4, 32, 16), scales)}, 5) <= columns
         assert one.stream_tensor_columns({"matrix": ((2, 4, 32, 16), scales)}, 5) > columns
+
+
+def test_a_persistent_tiles_finish_is_counted_once_whether_it_walks_the_tile_or_not():
+    """A persistent consumer's finish of a tile, one it walks or one it walks none of (`persistent.tiled`:
+    an inactive tile finished from a walk of no steps), is one arm of one conditional: an H100 count takes
+    the costlier arm, its store of one 128-element fp32 row, once a tile (row 16687: two `when`s, each
+    storing, counted both)."""
+    from dew.nn import programs
+    from dew.nn.kernels.templates import cost, emission, mosaic_sm90, persistent
+
+    family, tiles = mosaic_sm90.WGMMA, 4
+
+    def body(out_gmem, smem):
+        def schedule(index):
+            # Every other tile active; a kernel closes over no array constant.
+            return index[0] % 2 == 0, jnp.int32(1), {}, index[0]
+
+        def issue(wg, tile, walk, *, active):
+            del wg, walk, active
+            return (jnp.full((128,), tile, jnp.float32),)
+
+        def finish(wg, tile, accumulators, store, *, active):
+            del wg, store, active
+            plgpu.wait_smem_to_gmem(0)
+            smem[...] = accumulators[0]
+            plgpu.commit_smem()
+            plgpu.copy_smem_to_gmem(smem, out_gmem.at[tile])
+
+        persistent.consumed(family, (tiles,), schedule, issue, finish, None, 0,
+                            lambda counter, scheduled, done: persistent.unwalked(family), axis="sm")
+        plgpu.wait_smem_to_gmem(0)
+
+    interpreted = False
+    kernel = _warp_groups(body, (tiles, 128), interpreted, plgpu.SMEM((128,), jnp.float32), groups=1)
+    with generation.assumed("sm90"):
+        traced = jax.make_jaxpr(kernel)()
+        (launch,) = (equation for equation in programs.equations(traced.jaxpr)
+                     if equation.primitive in programs.NATIVE_KERNELS)
+        (role,) = emission.emitted_of(launch, cost.Stated(steps=1, tiles=tiles)).roles
+    assert role.tiled.device_bytes == 128 * 4, role.tiled
