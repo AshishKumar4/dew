@@ -12,6 +12,7 @@ from test_attention_mosaic import SEEDS, WGMMA, _device, _pinned
 
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import attention as template, attention_mosaic
+from dew.nn.numerics import Numerics
 
 ROWS, HEADS, KV_HEADS = 1, 2, 1
 
@@ -187,11 +188,13 @@ def test_deferred_derivation_and_rewalk_invariants():
         assert isinstance(forced, attention_mosaic.Tiles) and not b_op.legal(b_ba, forced, target)
 
         spans2 = template.spans(tokens, tokens, 2, causal=True)
+        # A walk's natural rewalk alike deferred or not, under the accurate forms, whose 16-bit walks rewalk.
         for width, block_k in ((64, 256), (128, 128)):
             q = jax.ShapeDtypeStruct((2, tokens, 32, width), jnp.bfloat16)
             k = jax.ShapeDtypeStruct((2, tokens, 8, width), jnp.bfloat16)
-            r_op, r_args = attention_mosaic._forward_call(q, k, k, spans2, None, scale=None,
-                                                          natural=attention_mosaic.NATURAL)
+            with generation.run_precision(Numerics(forms="accurate")):
+                r_op, r_args = attention_mosaic._forward_call(q, k, k, spans2, None, scale=None,
+                                                              natural=attention_mosaic.NATURAL)
             r_ba = r_op.bind(*r_args, residuals=template.Kept.NONE, interpret=False)
             walks = [r_op.completed(r_ba, attention_mosaic.Tiles(
                 64, block_k, 3, 2, family=WGMMA, ahead=ahead))

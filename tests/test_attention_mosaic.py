@@ -37,6 +37,7 @@ from dew.nn.kernels.templates import (
     mosaic_sm90,
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
+from dew.nn.numerics import Numerics
 
 pytestmark = pytest.mark.kernel
 
@@ -540,7 +541,8 @@ def test_a_fast_fused_backward_past_the_folds_reach_is_the_four_statistic_forms_
     alike over 128 keys: the folded form's normalizer rounds `s k - L` by up to 2^10, an overflowing or
     vanishing weight, so the fast fused backward takes the 4-statistic launch (`beyond_fold`), whose weights
     are exactly 2^-7: dV of V = 0 under a cotangent of ones is exactly 2, a key's weight summed over 128
-    queries of each of the two query heads its key head serves."""
+    queries of each of the two query heads its key head serves. Its residuals the accurate forward's, which
+    rescues logits past the fold's reach (`attention_mosaic.rescues`)."""
     tokens = 128
     q = jnp.zeros((1, tokens, 2, 64), jnp.bfloat16).at[..., 0].set(11 / 8 * 2.0 ** 18)
     k = jnp.zeros((1, tokens, 1, 64), jnp.bfloat16).at[..., 0].set(2.0 ** 19)
@@ -548,8 +550,9 @@ def test_a_fast_fused_backward_past_the_folds_reach_is_the_four_statistic_forms_
     spans = template.spans(tokens, tokens, 1)
     pin = attention_mosaic.BackwardTiles(64, 64, 2, 2, fused=True, family=WGMMA)
     with generation.assumed("sm90", interpreted=True), _pinned(backward=pin):
-        _, *saved = attention_mosaic.forward(q, k, k * 0, spans, None, residuals=template.Kept.SPLIT,
-                                             interpret=True)
+        with generation.run_precision(Numerics(forms="accurate")):
+            _, *saved = attention_mosaic.forward(q, k, k * 0, spans, None, residuals=template.Kept.SPLIT,
+                                                 interpret=True)
         grads = attention_mosaic.backward(q, k, k * 0, spans, None, dout, residuals=tuple(saved),
                                           accurate=False, interpret=True)
     value = np.asarray(grads.value, np.float32)
@@ -1096,7 +1099,10 @@ def test_derivation_staging_scaled_and_walked_depth_contracts():
     `tuning.lowered_once`/`prepared` reuse, reference contraction pruning, and walked-depth extents."""
     from reference_error import equations
 
-    _check_hopper_staging_and_walked_depth()
+    # Its rewalks named and completed the accurate forms', whose 16-bit walks rewalk
+    # (`attention_mosaic.rescues`).
+    with generation.run_precision(Numerics(forms="accurate")):
+        _check_hopper_staging_and_walked_depth()
 
     for gen, width, hooks, queries in (
             ("sm90", 64, ("softcap",), 512), ("sm90", 128, ("alibi",), 512), ("sm100", 128, (), 512),
@@ -1194,7 +1200,8 @@ def _check_mixed_width_and_into_raw_scaled_guards():
 @INTERPRETS
 def test_lowered_once_holds_no_call_arrays_and_in_place_scaled_guards_interpreted():
     """Rows 2440/2808/15740/15938: `lowered_once` drops call arrays, in-place scaled guard emits no host
-    sync `cond`, declines mixed-width/incompatible raw storage, and matches ordinary & extreme values."""
+    sync `cond`, declines mixed-width/incompatible raw storage, and matches ordinary & extreme values; the
+    guard the accurate forms', whose 16-bit walks rescue (`attention_mosaic.rescues`)."""
     shape = SHAPES["interpreted"]
     sp_gc = template.spans(shape[1], shape[1], shape[0], causal=True)
     for gen in INTERPRETED_ON:
@@ -1216,7 +1223,7 @@ def test_lowered_once_holds_no_call_arrays_and_in_place_scaled_guards_interprete
         b, t, h, kv, d = shp
         sp = template.spans(t, t, b, causal=window is None, sliding_window=window)
         q_a, k_a = _sd(b, t, h, d), _sd(b, t, kv, d)
-        with generation.assumed(gen):
+        with generation.assumed(gen), generation.run_precision(Numerics(forms="accurate")):
             tgt = generation.gpu_target()
             assert not attention_mosaic.streams(q_a, tgt)
             traced = jax.make_jaxpr(lambda q, k, v, g, sp_=sp, r_=kept, gt=gated: attention_mosaic.forward(
@@ -1228,7 +1235,8 @@ def test_lowered_once_holds_no_call_arrays_and_in_place_scaled_guards_interprete
                     if e.primitive is jax.lax.select_n_p
                     and getattr(e.outvars[0].aval, "size", 0) >= b * t * h * d]
 
-    _check_mixed_width_and_into_raw_scaled_guards()
+    with generation.run_precision(Numerics(forms="accurate")):
+        _check_mixed_width_and_into_raw_scaled_guards()
 
 
 @INTERPRETS

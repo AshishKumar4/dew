@@ -92,6 +92,9 @@ class Forward:
     narrowed: DTypeLike | None = None
     registered: bool = False
     excluded: bool = True
+    rescued: bool = True
+    """Whether a row whose folded logits pass `FOLD_REACH` rewalks in natural form (`reaches`): the accurate
+    forms' and fp32's walks; a fast form's 16-bit walk takes none, FlashAttention's way."""
     kept_rows: bool = False
     """Whether its rows' maximum and denominator are kept past the walk (a training forward's residuals, which
     a backward and the template's contract read as the row's own maximum and its sum): its maximum lags
@@ -124,10 +127,11 @@ class Forward:
 
     @property
     def reaches(self) -> bool:
-        """Whether folded logits can exceed `FOLD_REACH` and require a natural rewalk."""
+        """Whether folded logits can exceed `FOLD_REACH` and require a natural rewalk: none where its walk
+        rescues none (`rescued`)."""
         cap = _built_in_capped(self.score_mod)
         bounded = cap is not None and abs(float(cap.softcap)) * LOG2E < FOLD_REACH
-        return self.base2 and not self.raw and not bounded
+        return self.rescued and self.base2 and not self.raw and not bounded
 
     @property
     def base2(self) -> bool:

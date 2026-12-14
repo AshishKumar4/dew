@@ -337,6 +337,12 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
         return max(1, resources.register_model(family, config.consumers, regs,
                                                shared=staged, target=target, tmem=tmem, joined=joined).most)
 
+def rescues(dtype) -> bool:
+    """Whether a forward of `dtype` operands rescues sums or folded logits past fp32's range
+    (`MosaicForward.rescued`): in the accurate forms (`generation.numerics`), or of fp32 operands."""
+    return generation.numerics().forms == "accurate" or jnp.dtype(dtype).itemsize > 2
+
+
 @dataclasses.dataclass(frozen=True)
 class MosaicForward(_Mainloop[Tiles]):
     """Mosaic forward attention template over dense, paged, row-indexed, or quantized operands."""
@@ -364,6 +370,10 @@ class MosaicForward(_Mainloop[Tiles]):
     scaled: bool = False
     bounded: bool = False
     in_key: bool = False
+    rescued: bool = True
+    """Whether a walk whose sums or folded logits could pass fp32's range rewalks them (the scaled op over
+    `algebra.may_scale`'s values, the natural rewalk past a fold's reach): the accurate forms' and fp32's
+    (`rescues`); a fast form's 16-bit call takes none, FlashAttention's way, such values ±2^100 and past."""
 
     def _decides_and_registers(self, ba: tokamax.BoundArguments, config: Tiles,
                                target: targets.GpuTarget | None = None, *, peaks: bool = False,
@@ -457,9 +467,9 @@ class MosaicForward(_Mainloop[Tiles]):
             by_width = {w: self._products(ba, dataclasses.replace(config, columns=w), target)
                         for w in dict.fromkeys(widths)}
             products = tuple(by_width[w] for w in widths)
-        form = {"scale": self.scale, "natural": self.natural, "tiles": config, "interpret": interpret,
-                "counts": True if pricing else not self.scaled, "registered": registered,
-                "tmem_columns": target.tmem_columns}
+        form = {"scale": self.scale, "natural": self.natural, "rescued": self.rescued, "tiles": config,
+                "interpret": interpret, "counts": True if pricing else not self.scaled,
+                "registered": registered, "tmem_columns": target.tmem_columns}
         scaled = (self.scaled or (self.cached(table, sources, scales) and not self.bounded)) and not decides
         if not pricing and (reason := refused(query.dtype, query.shape[3], value.shape[3], hooks,
                                              backward=False, family=family)):
@@ -493,7 +503,7 @@ class MosaicForward(_Mainloop[Tiles]):
         """Common walk alone when the call also guards a nested `scaled_op`, so certifying the common launch
         never compiles or blames it for the nested scaled launch."""
         if (self.scales_in_kernel(ba) or self.bounded or self.rounds is not None
-                or not isinstance(config, Tiles)
+                or not isinstance(config, Tiles) or not self.rescued
                 or not algebra.headroom(ba.arguments["value"].dtype)
                 or self.deciding(ba, config, target=self.launch_target())):
             return None
@@ -515,7 +525,8 @@ class MosaicForward(_Mainloop[Tiles]):
             query, key, value, start, end, query_ids, key_ids, score_params, output_params, initial, drop,
             table, sources, scales, query_params, residuals=residuals, interpret=interpret, config=config)
 
-        if scaled or decides or self.bounded or hooks.rounds is not None or not algebra.headroom(value.dtype):
+        if (scaled or decides or self.bounded or hooks.rounds is not None or not algebra.headroom(value.dtype)
+                or not self.rescued):
             return dispatched(into=into_raw, active=active), None
         may = algebra.may_scale(product.joined(value, self.parts), keys_axis=1,
                                 initial=None if initial is None else initial.acc,
@@ -1140,7 +1151,7 @@ class MosaicForward(_Mainloop[Tiles]):
         subtracted = self.subtracted and residuals is not Kept.SPLIT
         return folded_form(self.form, self.keys, ids=False, dtype=query.dtype, width=query.shape[-1],
                            scale=self.scale, natural=self.natural, score_mod=self.score_mod,
-                           subtracted=subtracted)
+                           subtracted=subtracted, rescued=self.rescued)
 
     def staged_bytes(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                      decides: bool | None = None) -> int:
@@ -1479,6 +1490,8 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
     walked_initial(hooks.initial)
     fp32 = all(jnp.dtype(x.dtype) == jnp.dtype(jnp.float32) for x in (query, key, value))
     parts = product.bf16_part_count(accurate=True) if fp32 else 1
+    # Its operands' own dtype decides its rescue, an fp32 call's before its parts stack as bf16.
+    rescued = rescues(query.dtype)
     if hooks.query.fn is not None and (parts > 1 or head_width(query.shape[3]) != query.shape[3]):
         # A query prologue its consumers cannot take where they load the query: an fp32 call's query enters as
         # program before the launch takes it.
@@ -1498,7 +1511,7 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
                                          head_width(value.shape[3])),
                        score_reduces=hook_reduces(hooks), masked=masked, splits=splits,
                        subtracted=subtracted, per_span=spans.per_span, parts=parts, rounds=hooks.rounds,
-                       scaled=scaled, bounded=bounded, in_key=in_key,
+                       scaled=scaled, bounded=bounded, in_key=in_key, rescued=rescued,
                        query_mod=hooks.query.fn, query_kinds=query_kinds, query_dtypes=query_dtypes,
                        query_widths=query_widths, query_width=query.shape[3],
                        query_dtype=jnp.dtype(query.dtype).name)
