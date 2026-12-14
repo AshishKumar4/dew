@@ -1622,8 +1622,11 @@ class _Program[T: (Tiles, BackwardTiles)]:
             # A position past the call's holds no row: read its last one's, unused.
             index = jnp.minimum(position, positions - 1)
             holds = (position < positions) & (position * self.per_span < first + self.tiles.block_q)
-            return step(carry, position, self._entry(start, index, row=row), self._entry(end, index, row=row),
-                        holds)
+            # Its end within the call's keys: a call of key lengths gives them as given (`KeySpans.lengths`).
+            ending = jnp.minimum(self._entry(end, index, row=row), self.keys)
+            # A start of one row every row shares (`_forward_call`'s zeros) read at it.
+            starting = self._entry(start, index, row=row if start.shape[0] > 1 else 0)
+            return step(carry, position, starting, ending, holds)
 
         return lax.fori_loop(0, held, body, carry)
 

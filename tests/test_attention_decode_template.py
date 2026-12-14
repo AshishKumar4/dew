@@ -3,6 +3,7 @@ fp32 parted decode, and per-generation compile/zero-glue gates."""
 
 import functools
 import math
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -103,7 +104,9 @@ def test_a_paged_decode_step_through_the_template_is_on_par_interpreted():
 
 @COMPILES_ON_CPU
 def test_a_decode_steps_price_reads_its_keys_and_a_paged_pool_walks_no_fewer_steps():
-    """`attention_decode.priced_step`: bytes, span, and seconds grow with keys; paged pool walks >= dense."""
+    """`attention_decode.priced_step`: bytes and span grow with keys, and seconds never fall (a step whose
+    grid leaves the GPU idle splits more keys over more programs at a launch's latency); a paged pool walks
+    no fewer steps than a dense cache."""
     target = generation.gpu_target("sm90")
 
     def priced(keys, page_size=None):
@@ -114,7 +117,7 @@ def test_a_decode_steps_price_reads_its_keys_and_a_paged_pool_walks_no_fewer_ste
     assert dense is not None and longer is not None and paged is not None
     assert dense.kernels >= 1 and dense.device_bytes > 0
     assert longer.device_bytes > dense.device_bytes and longer.span >= dense.span and paged.span >= dense.span
-    assert cost.seconds(longer, target) > cost.seconds(dense, target) > 0
+    assert cost.seconds(longer, target) >= cost.seconds(dense, target) > 0
 
 
 def _split_work(form: str, queries: int, keys: int, consumers: int, splits: int):
@@ -169,13 +172,55 @@ def test_an_fp32_decode_steps_programs_are_its_walks_grid_and_its_step_is_on_par
     eval_keys = 128
     eval_spans = template.spans(1, eval_keys, 1, lengths=jnp.full((1,), eval_keys, jnp.int32))
     draw = functools.partial(qkv, (1, 1, 4, 64), jnp.float32, kv_shape=(1, eval_keys, 1, 64))
+    assert_as_exact(jax.jit(_interpreted_step(eval_spans)),
+                    jax.jit(lambda q_in, k_in, v_in: template.reference(q_in, k_in, v_in, eval_spans)), draw,
+                    "template fp32 decode of 128 keys", seeds=SEEDS)
 
-    def ours(q_in, k_in, v_in):
+
+def _interpreted_step(spans: template.KeySpans):
+    """The template's decode step of `spans` interpreted as an sm90's, at the default matmul precision."""
+    def step(q_in, k_in, v_in):
         with generation.assumed("sm90"), jax.default_matmul_precision("default"):
-            return attention_decode.attend(q_in, k_in, v_in, eval_spans, interpret=True)
+            return attention_decode.attend(q_in, k_in, v_in, spans, interpret=True)
 
-    assert_as_exact(jax.jit(ours), jax.jit(lambda q_in, k_in, v_in: template.reference(
-        q_in, k_in, v_in, eval_spans)), draw, "template fp32 decode of 128 keys", seeds=SEEDS)
+    return step
+
+
+@INTERPRETS
+def test_a_decode_step_past_its_cache_reads_its_keys_alone_interpreted():
+    """A grouped decode step whose key lengths reach past its cache's keys and fall short of them (120 keys,
+    padded to whole tiles; lengths 127 and 41): its walk takes the lengths as given (`KeySpans.lengths`) and
+    reads within the keys alone (`_Program._positions`' clamp), on par with the template's reference."""
+    keys = 120
+    spans = template.spans(1, keys, 2, lengths=jnp.asarray([keys + 7, 41], jnp.int32))
+    draw = functools.partial(qkv, (2, 1, 8, 64), jnp.float32, kv_shape=(2, keys, 2, 64))
+    assert_as_exact(jax.jit(_interpreted_step(spans)), jax.jit(lambda q_in, k_in, v_in: template.reference(
+        q_in, k_in, v_in, spans)), draw, "template decode of lengths past its keys", seeds=SEEDS)
+
+
+@COMPILES_ON_CPU
+def test_a_decode_step_of_key_lengths_launches_its_walk_and_merge_alone_on_an_h100():
+    """An H100's grouped decode step over a cache bounded by key lengths (B8, K4096, H32/KV8, d64): its
+    compiled program's entry runs its split walk and its merge and no XLA fusion beside them, its intervals
+    its lengths as given (`KeySpans.lengths`) and its starts a constant, where forming them took a fusion
+    each."""
+    from kernel_compile import lowered_for
+
+    from dew.telemetry import hlo
+
+    query, key = jax.ShapeDtypeStruct((8, 1, 32, 64), jnp.bfloat16), jax.ShapeDtypeStruct((8, 4096, 8, 64),
+                                                                                           jnp.bfloat16)
+
+    def step(q, k, v, lengths):
+        with generation.chosen(merge="triton"):
+            return attention_decode.attend(q, k, v, template.spans(1, 4096, 8, lengths=lengths))
+
+    compiled = lowered_for(step, (query, key, key, jax.ShapeDtypeStruct((8,), jnp.int32)), "sm90").compile()
+    proto: Any = hlo.module_proto(compiled.runtime_executable().hlo_modules()[0])
+    (entry,) = [computation for computation in proto.computations
+                if computation.id == proto.entry_computation_id]
+    opcodes = [instruction.opcode for instruction in entry.instructions]
+    assert opcodes.count("custom-call") == 2 and "fusion" not in opcodes, opcodes
 
 
 def _operands(batch, queries, keys, heads, kv_heads, width, dtype=jnp.bfloat16):
@@ -186,7 +231,8 @@ def _operands(batch, queries, keys, heads, kv_heads, width, dtype=jnp.bfloat16):
 def _hooked_step(step):
     from fla_gdn_support import KernelCase
 
-    batch, keys = (1, 1024) if step == "split" else (32, 256)
+    # A single step's keys one block of every walk's, which no split prices below one slice.
+    batch, keys = (1, 1024) if step == "split" else (32, 64)
     args = _operands(batch, 1, keys, 8, 2, 128)
     spans = template.spans(1, keys, batch)
     kind, param = {"single-head": (template.Kind.HEAD, _sd(8, dtype=jnp.float32)),

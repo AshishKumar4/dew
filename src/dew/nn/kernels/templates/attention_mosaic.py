@@ -10,6 +10,7 @@ from typing import ClassVar, Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import tokamax
 
 from dew import _cache
@@ -1541,7 +1542,15 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
                        query_mod=hooks.query.fn, query_kinds=query_kinds, query_dtypes=query_dtypes,
                        query_widths=query_widths, query_width=query.shape[3],
                        query_dtype=jnp.dtype(query.dtype).name)
-    args = (query, key, value, spans.start, spans.end, spans.query_ids, spans.key_ids,
+    start, end = spans.start, spans.end
+    if spans.lengths is not None and spans.per_span > 1:
+        # A call read by position whose key lengths alone bound its keys (`KeySpans.lengths`): its starts
+        # zero, one row every row shares (a constant XLA keeps, where a row apiece it forms as a broadcast),
+        # its ends those lengths as given, which its programs clamp to the keys (`_Program._positions`), so
+        # XLA forms neither.
+        start = np.zeros((1, *start.shape[1:]), np.int32)
+        end = jnp.broadcast_to(spans.lengths.reshape(-1, 1), end.shape)
+    args = (query, key, value, start, end, spans.query_ids, spans.key_ids,
             tuple(param.value for param in hooks.score.sides),
             tuple(param.value for param in hooks.output.sides), hooks.initial, hooks.drop,
             table, sources, scales, tuple(param.value for param in hooks.query.sides), spans.bits)
