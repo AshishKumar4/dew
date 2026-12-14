@@ -1594,9 +1594,14 @@ def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region)
     # A side the program lays out to the split shape from another value (the streams' normed rows, which a
     # reverse reads too): laid again in the region from that value, the program's layout kept for its other
     # readers, so the region is written where its rounding is first read whatever comes between.
-    laid = [index.producer[var] for var in sides
-            if var in index.producer and jaxpr.eqns[index.producer[var]].primitive in CAPTURED]
     places = sorted({region.product, *rounds, *chain, *tail})
+    # Only a layout of a value made outside the region: one of the region's own (a read gated by its own
+    # rounding) is read after the launch makes it, an input the region cannot take.
+    inside = {var for place in places for var in jaxpr.eqns[place].outvars}
+    laid = [index.producer[var] for var in sides
+            if var in index.producer and jaxpr.eqns[index.producer[var]].primitive in CAPTURED
+            and not any(atom in inside for atom in jaxpr.eqns[index.producer[var]].invars
+                        if isinstance(atom, jcore.Var))]
     covered = set(places)
 
     def read_past(var) -> bool:

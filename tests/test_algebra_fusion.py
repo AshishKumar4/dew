@@ -78,13 +78,13 @@ def gated(x, w, bias, other):
     return activations.logistic(product / jnp.float32(64)).astype(jnp.bfloat16)
 
 
-def streams_read_and_square(x, w, bias, other):
-    """A product's four streams' gated read beside its unrounded value squared: the square reads the product
-    no narrowed launch returns, so the read is no narrowed launch's (`fusion._narrowed`)."""
-    del bias
-    product = jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
-    gates = jax.nn.sigmoid(product.astype(jnp.bfloat16)).reshape(256, 4, 64)
-    return jnp.mean(gates * other.reshape(256, 4, 64), axis=1), product * product
+def self_gated_streams(x, w, bias, other):
+    """A product's four streams each gated by its own logistic, summed: the streams it reads beside the gates
+    are the product laid out again, the launch's own value, which no epilogue reads as a side, so the read is
+    no narrowed launch's (`fusion._narrowed`)."""
+    del bias, other
+    product = x @ w
+    return jnp.sum(jax.nn.sigmoid(product).reshape(256, 4, 64) * product.reshape(256, 4, 64), axis=1)
 
 
 def bare(x, w, bias, other):
@@ -137,7 +137,7 @@ def formed_and_returned(x, w, bias, other):
     return (rows @ w) * bias[0], rows
 
 
-LAYERS = [biased, escaping, widened, chained, gated, streams_read_and_square, bare, kernel_gradient, grouped,
+LAYERS = [biased, escaping, widened, chained, gated, self_gated_streams, bare, kernel_gradient, grouped,
           grouped_kernel_gradient, scaled_by_its_first_bias, formed_and_added_back, formed_and_returned]
 
 
