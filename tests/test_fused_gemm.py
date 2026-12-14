@@ -361,6 +361,61 @@ def test_a_launch_quantizing_its_epilogue_stores_the_quantizes_bytes():
         np.testing.assert_array_equal(np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8))
 
 
+def test_a_products_row_sum_after_its_epilogue_stores_its_blocks_partials():
+    """A region ending in a sum over the product's columns of its epilogue's value (`jnp.sum(..., axis=-1)`,
+    a hyper-connection write's or a norm's row reduction): its epilogue fused, the summed value stored as
+    each 64-column block's fp32 row sums (`fused_gemm.Summing`, `quantized.Form.summed`), their sum after the
+    launch the row's, on par with the region unfused (check 1) against float64, its gradients too (each
+    row's cotangent pulled back through the blocks' store); priced below it, the `[rows, width]` value never
+    stored; a grouped product's refused, its partials a dense launch's alone to store transposed; an integer
+    sum the consumer's own, exact past fp32's significand where fp32 partials would round it."""
+    def region(sizes=None, integer=False):
+        def run(x, w):
+            y = fused_gemm.product(x, w, sizes, out_dtype=jnp.float32)
+            return jnp.sum((y * 2 ** 26).astype(jnp.int32) if integer else jax.nn.silu(y), axis=-1)
+        return run
+
+    def draw(seed):
+        rng = np.random.default_rng(1240 + seed)
+        return (jnp.asarray(rng.standard_normal((256, 128)), jnp.bfloat16),
+                jnp.asarray(rng.standard_normal((128, 256)) / 8, jnp.bfloat16),
+                jnp.asarray(rng.standard_normal((256,)), jnp.float32))
+
+    def arm(stage):
+        # The launch's epilogue on XLA's route, which a CPU runs, its stores the template's forms
+        # (`gemm_xla`'s), the template's own interpreted in tests/test_gemm_template.py.
+        def run(x, w, dy):
+            with generation.assumed("sm90"), generation.chosen(gemm_epilogue=stage, grouped_matmul="xla"):
+                out, pull = jax.vjp(lambda *a: fused_gemm.fused(region(), *a), x, w)
+            return out, *pull(dy)
+        return jax.jit(run)
+
+    def counts(x, w):
+        with generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"):
+            return fused_gemm.fused(region(integer=True), x, w)
+
+    def summed(x, w):
+        return jnp.sum(jax.nn.silu(x @ w), axis=-1)
+
+    def truth(x, w, dy):
+        out, pull = jax.vjp(summed, *(a.astype(jnp.float64) for a in (x, w)))
+        return out, *pull(dy.astype(jnp.float64))
+
+    x, w, _ = draw(0)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        found = fused_gemm.analysis(region(), x, w)
+        grouped = fused_gemm.analysis(region(jnp.asarray([256], jnp.int32)), x, w[None])
+    assert (found.epilogue.kernel, found.launch.kernel, found.refused) == ("fused", "mosaic", None), found
+    assert found.fused_seconds < found.unfused_seconds, found
+    assert (grouped.epilogue.kernel, grouped.epilogue.refusal.code) == ("xla", "summed_grouped"), grouped
+    assert_as_exact(arm("fused"), arm("xla"), draw, "fused_gemm a row sum's partials", truth_fn=truth,
+                    seeds=8)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        counted = fused_gemm.analysis(region(integer=True), x, w)
+    assert (counted.epilogue.kernel, counted.epilogue.refusal.code) == ("xla", "summed_integer"), counted
+    np.testing.assert_array_equal(jax.jit(counts)(x, w), jax.jit(region(integer=True))(x, w))
+
+
 def test_a_fused_norms_launch_is_its_products_prologue():
     """An RMS norm's fused launch (`norms.rms_normalized`'s Pallas kernel) before a product: its meaning
     split as a written norm's (`norm_swiglu.norm_stage`), the rows' statistic in XLA and their scaling the

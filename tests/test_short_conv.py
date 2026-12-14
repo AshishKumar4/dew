@@ -283,6 +283,7 @@ def test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least(
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
     from dew.nn.kernels import targets
+    from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.kernels.targets import TARGETS
     from dew.nn.kernels.templates import bundles, resources, scan
     from dew.nn.kernels.templates.recurrence import conv
@@ -327,7 +328,10 @@ def test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least(
             share = resources.program_shared(targets.shared_budget(facts), resident)
         assert kernel["shared"] <= share, (name, kernel, staged, resident)
     for dtype in (jnp.float32, jnp.bfloat16):
-        lowered_for(*backward(64, dtype), "sm120")
+        lowered = lowered_for(*backward(64, dtype), "sm120")
+        # Its forward's and backward's launches each state their cost to XLA's analysis.
+        mosaic = [call for call in kernel_calls(lowered, unrun=True) if call.kind == "mosaic_gpu"]
+        assert mosaic and all(call.flops is not None for call in mosaic)
 
 
 def test_the_kernels_take_every_conv_whose_taps_their_backward_walk_holds():

@@ -12,7 +12,7 @@ import enum
 import functools
 import math
 from collections.abc import Callable
-from typing import NamedTuple
+from typing import ClassVar, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -20,6 +20,7 @@ from flax import linen as nn, struct
 from flax.linen.dtypes import canonicalize_dtype
 from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
+from typing_extensions import TypeIs
 
 from dew.mesh import mesh_axes
 
@@ -330,11 +331,17 @@ def unweighted_rmsnorm(x, eps: float, *, implementation: str = 'auto', axes: Log
     from .kernels import norm_swiglu
 
     if norm_swiglu.rms_kernel(implementation, x, None, x.dtype, fp32_statistics=True, axes=axes) == 'pallas':
-        def portable(x, scale):
-            return unweighted_rmsnorm(x, eps, implementation='xla')
+        # Its arithmetic as XLA's alone (`_unweighted_rms`): a portable path asking the selector again took
+        # the chosen kernel there too, and a derivative through it bound the launch inside itself (row 16791).
+        return norm_swiglu.rms_norm(x, None, eps, x.dtype, offset=False, after_cast=False,
+                                    portable=lambda x, scale: _unweighted_rms(x, eps), axes=axes,
+                                    inverse_rounded=True)
+    return _unweighted_rms(x, eps)
 
-        return norm_swiglu.rms_norm(x, None, eps, x.dtype, offset=False, after_cast=False, portable=portable,
-                                    axes=axes, inverse_rounded=True)
+
+def _unweighted_rms(x, eps: float):
+    """`unweighted_rmsnorm`'s arithmetic in XLA: `x`'s statistics in at least fp32, its inverse deviation
+    rounded to `x`'s dtype before it multiplies."""
     fp32 = x.astype(at_least_fp32(x.dtype))
     inverse = rms_statistics(fp32, eps)[1]
     return x * inverse.astype(x.dtype)
@@ -423,6 +430,8 @@ class RMSNorm(nn.Module):
     parts of the axis, under one weight over the whole axis, as
     `K2HorizonRMSNorm` does (modeling_k2_horizon.py:613-636).
     """
+    placed: ClassVar[bool] = True
+    """Its call takes its input's logical axes (`axes`), which place its fused kernel on a mesh."""
     epsilon: float | None = 1e-5
     """Llama 2's and 3's and Mistral's published `rms_norm_eps`, the decoders Dew's defaults follow
     (`CausalTransformer.norm_eps`), where Flax's RMSNorm takes 1e-6, Qwen's, which its configs set. None
@@ -558,6 +567,8 @@ class GatedRMSNorm(nn.Module):
     Megatron's GatedNormWrapper). `norm` is the `RMSNorm` it gates, built under the name `norm`; the gate
     is `NormGate` under `mlp`, as the checkpoint names them."""
 
+    placed: ClassVar[bool] = True
+    """Its call takes its input's logical axes (`axes`), as its norm's (`RMSNorm.placed`)."""
     rank: int
     norm: Callable[..., RMSNorm]
     dtype: Dtype | None = None
@@ -598,6 +609,9 @@ class _Shifted(nn.LayerNorm):
     zero, named (`SHIFT`); one shift over every shard its statistics read (`axis_name`), and taken in
     float32 at least, as flax's statistics read a narrower input, its output in the dtype flax gives that
     input."""
+
+    placed: ClassVar[bool] = False
+    """No fused kernel to place: its call takes no logical axes (`RMSNorm.placed`)."""
 
     @nn.compact
     def __call__(self, x, *, mask=None):
@@ -659,6 +673,8 @@ class OffsetLayerNorm(nn.Module):
     square in one read), times (1 + `scale`), plus `bias` (MaxText's `Gpt3LayerNorm`,
     maxtext/models/gpt3.py, PaxML's layer norm)."""
 
+    placed: ClassVar[bool] = False
+    """No fused kernel to place: its call takes no logical axes (`RMSNorm.placed`)."""
     epsilon: float = 1e-5
     use_bias: bool = True
     dtype: Dtype | None = None
@@ -681,6 +697,16 @@ class OffsetLayerNorm(nn.Module):
         """Its derivative bounds over `width` features (`NormBounds`), its weight |1 + w| read from the
         bound norm."""
         return NormBounds(_gain_of(self, offset=True), self.epsilon, width)
+
+
+DecoderNorm = RMSNorm | GatedRMSNorm | LayerNorm | OffsetLayerNorm
+"""A decoder layer's norm (`dew.nn.backbones.decoder_block.decoder_norm`'s)."""
+
+
+def places_kernel(norm: DecoderNorm) -> TypeIs[RMSNorm | GatedRMSNorm]:
+    """Whether `norm`'s call takes its input's logical axes (`axes`), which place its fused kernel on a mesh
+    (`placed`); a layer norm has no kernel to place."""
+    return norm.placed
 
 
 class GroupNorm(nn.Module):

@@ -291,14 +291,18 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
             moved_in(parts[0].dtype, work)) for index in members}
         even = [index for index in members if not mine[index].shape[1] % within]
         uneven = [index for index in members if mine[index].shape[1] % within]
+        # A stack whose matrices its devices divide and whose share is worth more than a join saves
+        # (`_joins`) iterates where it lies alone; the rest of them join.
+        alone = [index for index in even if not _joins(mine[index], apart * within, steps)]
+        even = [index for index in even if index not in alone]
         if joined is not None:
             # A joined stack's share a device of the devices it spreads over: its replicas' and theirs.
             sizes.extend(joined_bytes([stacks[index][0] for index in together], apart * within, work)
                          for together in (even, uneven) if len(together) > 1)
         spec = jax.sharding.PartitionSpec(lying or None, over or None)
-        if even:
-            for index, orthogonal in zip(even, _in_place([mine[index] for index in even], spec, axes, solved),
-                                         strict=True):
+        for together in [[index] for index in alone] + ([even] if even else []):
+            for index, orthogonal in zip(together, _in_place([mine[index] for index in together], spec, axes,
+                                                             solved), strict=True):
                 done[index] = stacks[index][1](orthogonal.reshape(stacks[index][0].shape).astype(
                     stacks[index][0].dtype))
         if uneven:
@@ -374,6 +378,21 @@ def _joined(mine: Sequence[jax.Array], spec: jax.sharding.PartitionSpec, axes: t
     return done if padded is joined else done[:, :joined.shape[1]]
 
 
+def _joins(stack: jax.Array, devices: int, steps: int) -> bool:
+    """Whether `stack`, `[replicas, matrices, rows, columns]` spread over `devices`, joins the other stacks
+    of its set (`_in_place`): where copying a device's share of it into the joined stack, written and read
+    once at the device's stream rate (`GpuTarget.memory_rate`), costs no more than the launches its own
+    iteration adds, its three products a step for `steps` steps at the device's launch seconds
+    (`newton_schulz_flops`' products, `GpuTarget.launch_seconds`); always where the device states neither.
+    A large stack (an expert bank on one GPU) iterates alone, its products full without another's."""
+    from dew.nn.kernels.generation import gpu_target
+
+    target = gpu_target()
+    rate, launch = target.memory_rate, target.launch_seconds
+    share = stack.size * stack.dtype.itemsize // devices
+    return rate is None or launch is None or 2 * share / rate <= 3 * steps * launch
+
+
 def _padded(joined: jax.Array, within: int) -> jax.Array:
     """`joined`, `[replicas, matrices, rows, columns]`, its matrices padded with zeros to a multiple of
     `within`."""
@@ -384,7 +403,8 @@ def _padded(joined: jax.Array, within: int) -> jax.Array:
 def spread_stacks(stacks: Sequence[jax.Array | jax.ShapeDtypeStruct], group: int | None) -> list[list[int]]:
     """The stacks `orthogonalized` iterates as one, by their places in `stacks`: those of one matrix shape and
     dtype together, `group` of them at a time (all where None). A set's stacks whose matrices the devices it
-    spreads over divide are joined on each device, its own shares of them (a copy), where they lie; the
+    spreads over divide are joined on each device, its own shares of them (a copy), where they lie, but one
+    whose share is worth more than the launches a join saves, which iterates alone (`_joins`); the
     rest are joined into one stack (a copy) and padded with zero matrices to a multiple of those devices.
     Every product of a set's joined stacks is one batched product: the fewer sets, the fewer and larger the
     products and the more the copies hold (row 5669)."""

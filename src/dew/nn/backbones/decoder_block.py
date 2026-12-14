@@ -61,7 +61,16 @@ from ..kv_cache import CacheSpec, cache_of
 from ..mlp import GatedMLP
 from ..moe import EXPERT_DISPATCHES, GROUPED_MATMULS, WEIGHT_SUM_EPSILON, SparseMLP, resolved_dispatch
 from ..ngpt import NGPT, stepped
-from ..norms import GatedRMSNorm, Injected, LayerNorm, NormSite, OffsetLayerNorm, RMSNorm
+from ..norms import (
+    DecoderNorm,
+    GatedRMSNorm,
+    Injected,
+    LayerNorm,
+    NormSite,
+    OffsetLayerNorm,
+    RMSNorm,
+    places_kernel,
+)
 from ..numerics import projection_role, recipe_role
 from ..precision import float32_dot_general, scaled
 from ..protocols import (
@@ -82,7 +91,7 @@ from ..residuals import (
     recomputing,
     with_gathered,
 )
-from ..sharding import RESIDUAL, STREAMS, constrain, declared
+from ..sharding import RESIDUAL, STREAMS, constrain, declared, residual_axes
 from ..short_conv_site import ShortConvSite
 
 if TYPE_CHECKING:
@@ -133,7 +142,7 @@ def decoder_norm(kind: Literal['rms', 'layer'], *, epsilon: float | None,
                  bias: bool, scale_offset: bool, scale_after_cast: bool,
                  dtype: Dtype | None, precision: PrecisionLike = None,
                  specs: Mapping[str, NormSpec] | None = None,
-                 routed: bool | None = None, weight_dtype_reads: bool = False) -> Callable[..., nn.Module]:
+                 routed: bool | None = None, weight_dtype_reads: bool = False) -> Callable[..., DecoderNorm]:
     """The decoder's norm factory, building each norm by its `name` as
     `specs` changes it there, a gated one (`NormSpec.gate_rank`) gated where
     `norm_gated` says: a layer's on the layers it names, the `routed` layer's
@@ -145,7 +154,7 @@ def decoder_norm(kind: Literal['rms', 'layer'], *, epsilon: float | None,
     (`RMSNorm.epsilon`); a layer norm states its own. `weight_dtype_reads` gives an RMS norm's output its
     weight's dtype where no `dtype` is set (`RMSNorm.weight_dtype_reads`)."""
 
-    def build(*, name: str, spec_of: str | None = None) -> nn.Module:
+    def build(*, name: str, spec_of: str | None = None) -> DecoderNorm:
         # A site's own name, a plain string (`NormSite`'s value): the module's path holds no enum. A norm
         # built as another site's (`spec_of`: a mixer site's own input norm, its layer's input norm's) takes
         # that site's spec and gate under its own name.
@@ -201,6 +210,13 @@ def prenormed(normed: jax.Array) -> jax.Array:
     """A pre-norm's output as its sublayer reads it, named (`Residual.NORMED`): a rung keeping it hands the
     backward the rows its projections' weight gradients read, where any other replays the norm for them."""
     return checkpoint_name(normed, Residual.NORMED)
+
+
+def _read_prenormed(norm: DecoderNorm, read: jax.Array) -> jax.Array:
+    """`read` through its pre-norm `norm` (`decoder_norm`'s) as its sublayer reads it (`prenormed`): a norm
+    whose fused kernel is placed by its input's logical axes (`RMSNorm.placed`) told the residual's
+    (`residual_axes`), on a mesh as on one device; a layer norm takes no launch to place."""
+    return prenormed(norm(read, axes=residual_axes(read)) if places_kernel(norm) else norm(read))
 
 
 @runtime_checkable
@@ -1113,7 +1129,7 @@ class DecoderBlock(nn.Module):
             self.mlp_conv = ShortConvSite(self.emb_features, self.feedforward_conv, dtype=self.dtype,
                                           name='mlp_conv')
 
-    def _depth_reads(self, residual_site: ResidualSite, norm: Callable[..., nn.Module]):
+    def _depth_reads(self, residual_site: ResidualSite, norm: Callable[..., DecoderNorm]):
         """The layer's depth mixtures over Kimi K3's blocks (`residual_site`): its attention's, each of its
         mixer's input sites' under `depth_sites` with its own norm, and its feed-forward's."""
         if (not self.wiring.pre_norms or self.wiring.output_norms or self.wiring.layer_scalar
@@ -1337,8 +1353,8 @@ class DecoderBlock(nn.Module):
                     # The attention's norm, of the feed-forward's own merged input where it has one.
                     mlp_input = normed if bank is None else self._attention_input(read)
                 else:
-                    mlp_input = (prenormed(self.post_attention_layernorm(read)) if self.wiring.pre_norms
-                                 else read)
+                    mlp_input = (_read_prenormed(self.post_attention_layernorm, read)
+                                 if self.wiring.pre_norms else read)
                 if self.wiring.normed_residual:
                     state = state._replace(x=mlp_input)
             with projection_role("mlp"):  # The feed-forward's projections, as a recipe takes them by role.
@@ -1402,7 +1418,7 @@ class DecoderBlock(nn.Module):
         """Mixer input site `name`'s states from its `read`: through its own input norm where its depth
         read is its own (`depth_sites`, a site past the first), else as the layer's attention reads them."""
         if self.depth_sites and name in self.site_norms and self.wiring.pre_norms and self.attention_norm:
-            return prenormed(self.site_norms[name](read))
+            return _read_prenormed(self.site_norms[name], read)
         return self._attention_input(read)
 
     def _attention_input(self, read: jax.Array) -> jax.Array:
@@ -1410,7 +1426,7 @@ class DecoderBlock(nn.Module):
         input norm where it pre-norms its attention (`prenormed`), else as they are."""
         if not (self.wiring.pre_norms and self.attention_norm):
             return read
-        return prenormed(self.input_layernorm(read))
+        return _read_prenormed(self.input_layernorm, read)
 
     @nn.nowrap
     def _joined(self, state: _BlockState) -> tuple[SeamNorm, _Plain] | None:

@@ -359,7 +359,7 @@ def _held_tile(block_n: int, held_rows: int, *, role: int, steps: list[int], sha
     shallowest step's busy ring holds: an A100's deep input gradient at 128 x 128 ran far faster at 64-deep
     steps, two stages, than at 32-deep, five."""
     family = layouts[0]
-    busy = 1 + family.loads_ahead + family.in_flight
+    busy = busy_stages(family)
     fallback = None
     best: tuple[tuple[float, float], Tiles] | None = None
     for block_m in range(held_rows, 0, -role):
@@ -402,6 +402,12 @@ def _held_tile(block_n: int, held_rows: int, *, role: int, steps: list[int], sha
     if best is not None:
         return best[1], True
     return fallback, False
+
+
+def busy_stages(family: mosaic.Family) -> int:
+    """The ring a tile of `family` stages to keep its products fed (`_held_tile`'s busy tiles): those its
+    family loads ahead, beside the one consumed and those it keeps in flight."""
+    return 1 + family.loads_ahead + family.in_flight
 
 
 def _ring_staged(tile: Tiles, layout: mosaic.Family, outputs: tuple, *, candidate: Callable,

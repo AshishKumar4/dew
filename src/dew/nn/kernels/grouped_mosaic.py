@@ -704,6 +704,10 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         # and the call Exhausted (row 12972).
         from .templates import report
         from .templates.gemm import producers
+        if not report.refusals_at(self, ba, target):
+            # A launch no compile refused at any config settles where it starts, unrefused: its ladder not
+            # walked (a derivation weighs each of thousands of candidates so).
+            return False
         with generation.as_target(target):
             settled = producers.settled(self, ba, config, target)
             if report.refused(self, ba, settled, target):
@@ -729,6 +733,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         `walk` where given, else, for one dense product walked alone (`_walks_alone`: the walk its launch
         prices, no second product a step), its own (`_walk_seconds`: its waves and epilogue,
         `derivation.derived`'s `walk`)."""
+        from .templates import report
         from .templates.gemm import derivation, hooks
 
         candidate = self._admits if candidate is None else candidate
@@ -740,6 +745,21 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         # Formed once a tile, the one tile its legality, its planned resources, its walk's price and the
         # launch read.
         formed = functools.cache(functools.partial(self._staged, ba, target=target))
+        # Each tile's verdict and launch once a call (`tuning.once_a_call`), however many derivations of it
+        # weigh the tile (its filling areas', its program counts', its splits': a cold hybrid step's 448
+        # weighed 64,000 tiles), where no compile refused the call: a refusal reads the tile's ladder afresh.
+        held = not report.refusals_at(self, call, target) and not report.refusals_at(self, ba, target)
+
+        def admitted(tile: tiling.Tiles) -> bool:
+            def judged() -> bool:
+                return candidate(ba, tile, target) and not self._refused(call, tile, target)
+            # By its rule: a bound method equals another of its object and function.
+            return (tuning.once_a_call(call, ("admitted", candidate, target, tile), judged) if held
+                    else judged())
+
+        def launched(tile: tiling.Tiles) -> resources.Launch:
+            return tuning.once_a_call(call, ("launched", target, tile),
+                                      lambda: self.launch_of(ba, tile, target))
         if walk is None and self._walks_alone(call):
             walk = functools.partial(self._walk_seconds, call, target=target)
         quoted = None if walk is None else (lambda tile: walk(formed(tile)))
@@ -755,11 +775,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             tile = derivation.derived(tried, rows=rows, depth=depth, width=width,
                                       dtype=ba.arguments['tokens'].dtype,
                                       multiprocessors=_multiprocessors(target), target=target,
-                                      candidate=lambda tile: (
-                                          candidate(ba, formed(tile), target)
-                                          and not self._refused(call, formed(tile), target)
-                                          and (admits is None or admits(tile))),
-                                      launch_of=lambda tile: self.launch_of(ba, formed(tile), target),
+                                      candidate=lambda tile: (admitted(formed(tile))
+                                                              and (admits is None or admits(tile))),
+                                      launch_of=lambda tile: launched(formed(tile)),
                                       grouped=depth is not None, depths=self._step_sizes(ba),
                                       dense=bool(ba.arguments.get('dense')),
                                       gathered=self._gathered(ba),
@@ -1284,19 +1302,29 @@ class MosaicGmm(_Mosaic):
         rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=False)
         return row_tiles.output_rows(rows, config, family, self._operand_dtype(ba))
 
+    def _read(self, ba, config: tiling.Tiles, family: mosaic.Family) -> int | None:
+        """The columns the launch's epilogue reads out at a time at `config` (`hooks.read_out`, as its kernel
+        reads them), which its side tiles' staging follows (`allocations.side_columns`)."""
+        from .templates.gemm import pricing, quantized
+        from .templates.gemm.hooks import read_out
+
+        hooks, stored = ba.arguments['hooks'], _stored_dtypes(ba)
+        return read_out(family, (config.share, pricing.tile_columns(config, family)), stored,
+                        quantized.forms_of(hooks.out_forms, stored), config.staging, hooks.after()).columns
+
     def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> allocations.Allocations:
         from .templates.gemm import allocations, quantized
 
-        hooks = ba.arguments['hooks']
+        hooks, stored = ba.arguments['hooks'], _stored_dtypes(ba)
         return allocations.gmm_allocations(
             config, family, dtype=ba.arguments['tokens'].dtype, rhs_dtype=ba.arguments['kernel'].dtype,
             transpose_rhs=ba.arguments['trans_rhs'], prologue_axes=hooks.prologue_axes,
             prologue_dtypes=tuple(side.dtype for side in ba.arguments['prologue_operands']),
             epilogue_axes=hooks.epilogue_axes,
             epilogue_dtypes=tuple(side.dtype for side in ba.arguments.get('epilogue_operands', ())),
-            dtypes=_stored_dtypes(ba),
-            forms=quantized.forms_of(hooks.out_forms, _stored_dtypes(ba)),
-            paired=ba.arguments.get('paired') is not None, step_scaled=self.STEP_SCALED,
+            dtypes=stored, forms=quantized.forms_of(hooks.out_forms, stored),
+            read=self._read(ba, config, family), paired=ba.arguments.get('paired') is not None,
+            step_scaled=self.STEP_SCALED,
             block_scaled=self.BLOCK_SCALED, gathered=ba.arguments.get('gather') is not None,
             interpret=bool(ba.arguments['interpret']), joined=ba.arguments.get('joined') is not None,
             whole=self._whole(ba, config, family), parts=self._parts(ba, config, family))
@@ -2339,7 +2367,7 @@ class MosaicTgmm(_Mosaic):
             prologue=hooks.before(), prologue_operands=call['prologue_operands'],
             prologue_axes=hooks.prologue_axes, exact_sums=exact_sums, dense=dense, gather=gather,
             whole_steps=whole_steps, beside=tuple(call.get('beside') or ()),
-            **self._stated(bound, config, target))
+            epilogue=None if hooks.epilogue is None else hooks.after(), **self._stated(bound, config, target))
         if isinstance(out, tuple):
             return tuple(each[:, :depth] for each in out), None
         return out[:, :depth, :width], None

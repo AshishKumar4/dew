@@ -91,16 +91,17 @@ def _block_ids(shape: tuple[int, ...], block: int) -> jax.Array:
     return jax.lax.broadcasted_iota(jnp.int32, shape, 1) >> jnp.int32(block.bit_length() - 1)
 
 
-def _blocks_reduced(values: jax.Array, block: int, fill: jax.Array) -> list[jax.Array]:
-    """Each `block`-column group's row maxima of `values` (`[rows, columns]`): one row reduction a group, its
-    columns selected by their group (`_block_ids`), the others `fill`, the form Mosaic GPU lowers in a
-    warpgroup's accumulator layouts (tcgen05's and WGMMA's), where a reshape to the blocks and its transpose
-    has no lowering (row 12721); one group's, its row reduction alone."""
+def _blocks_reduced(values: jax.Array, block: int, fill: jax.Array, reduce=jnp.max) -> list[jax.Array]:
+    """Each `block`-column group's row reduction (`reduce`: maxima, or sums with a `fill` of zero) of `values`
+    (`[rows, columns]`): one row reduction a group, its columns selected by their group (`_block_ids`), the
+    others `fill`, the form Mosaic GPU lowers in a warpgroup's accumulator layouts (tcgen05's and WGMMA's),
+    where a reshape to the blocks and its transpose has no lowering (row 12721); one group's, its row
+    reduction alone."""
     groups = values.shape[1] // block
     if groups == 1:
-        return [jnp.max(values, axis=1)]
+        return [reduce(values, axis=1)]
     block_id = _block_ids(values.shape, block)
-    return [jnp.max(jnp.where(block_id == group, values, fill), axis=1) for group in range(groups)]
+    return [reduce(jnp.where(block_id == group, values, fill), axis=1) for group in range(groups)]
 
 
 def _divided(numerator: jax.Array, denominator: jax.Array | float) -> jax.Array:
@@ -351,12 +352,16 @@ class Form(NamedTuple):
     epilogue computes it a `divisor`-th as wide as the tile (`[rows, columns // divisor]`, row-major) from
     whole runs of `narrowed` columns, `divisor` of them a stored run (a wide gated product's hidden
     activation, one of each gate and up run, `templates.gemm.wide.GROUP`), stored as computed; a tile, and
-    every piece its issuer reads out at once, holds whole `unit`s."""
+    every piece its issuer reads out at once, holds whole `unit`s. `summed`: each block's row sum of the
+    epilogue's own values (`summed_blocks`), fp32 and transposed, `[columns // divisor, rows]`: a row's
+    partial sums, whose sum over the blocks (a finishing reduction past the launch) is its sum over the
+    product's columns, so no `[rows, columns]` value is stored for a row reduction."""
 
     divisor: int
     transposed: bool = False
     packed: bool = False
     narrowed: int = 0
+    summed: bool = False
 
     @property
     def unit(self) -> int:
@@ -364,12 +369,12 @@ class Form(NamedTuple):
         return self.divisor * self.narrowed if self.narrowed else self.divisor
 
     def __repr__(self) -> str:
-        # A launch's pick key reads its forms' repr (`grouped_launch._GroupedLaunch.traced`): a form that
-        # narrows nothing keys as it did before `narrowed` was a field.
-        if not self.narrowed:
-            return f"Form(divisor={self.divisor!r}, transposed={self.transposed!r}, packed={self.packed!r})"
-        return (f"Form(divisor={self.divisor!r}, transposed={self.transposed!r}, packed={self.packed!r}, "
-                f"narrowed={self.narrowed!r})")
+        # A launch's pick key reads its forms' repr (`grouped_launch._GroupedLaunch.traced`): a form at a
+        # later field's default (`narrowed`, `summed`) keys as it did before that field was one.
+        later = "".join(f", {name}={getattr(self, name)!r}" for name in ("narrowed", "summed")
+                        if getattr(self, name))
+        first = f"divisor={self.divisor!r}, transposed={self.transposed!r}, packed={self.packed!r}"
+        return f"Form({first}{later})"
 
 
 class QuantizeStage(NamedTuple):
@@ -450,6 +455,10 @@ def forms_of(out_forms: tuple | None, dtypes: tuple) -> tuple:
         if form is not None and form.narrowed and (form.divisor < 2 or form.transposed or form.packed):
             raise ValueError(f"a narrowed output is a divisor-th of the tile's columns, row-major, not "
                              f"{form}")
+        if form is not None and form.summed and (not form.transposed or form.packed or form.narrowed
+                                                 or jnp.dtype(dtype) != jnp.dtype(jnp.float32)):
+            raise ValueError(f"a summed output is each block's row sums, transposed, fp32, not {form} in "
+                             f"{jnp.dtype(dtype)}")
     return forms
 
 
@@ -477,6 +486,16 @@ def reduced(buffer, piece: jax.Array) -> None:
         buffer[block, :] = peak.astype(buffer.dtype)
 
 
+def summed_blocks(buffer, piece: jax.Array) -> None:
+    """A summed output's chunk written (`stores.Output.write`): `piece`, a consumer's rows by the chunk's
+    columns of its epilogue's own values, into `buffer` (`[blocks, rows]`) as each row's fp32 sum over each
+    block, a buffer row a block (`_blocks_reduced`'s row reductions, as `reduced` writes its maxima)."""
+    blocks = buffer.shape[0]
+    sums = _blocks_reduced(piece.astype(jnp.float32), piece.shape[1] // blocks, jnp.float32(0), jnp.sum)
+    for block, total in enumerate(sums):
+        buffer[block, :] = total.astype(buffer.dtype)
+
+
 def paired(buffer, piece: jax.Array) -> None:
     """A packed output's chunk written (`stores.Output.write`): `piece`, a consumer's rows by the chunk's
     columns of 4-bit codes, into `buffer` (`[rows, columns / 2]` uint8) two a byte (`_pairs`)."""
@@ -498,7 +517,8 @@ def _pairs(codes: jax.Array) -> jax.Array:
 
 def outputs(part: tuple[int, int], dtypes: tuple, forms: tuple) -> tuple:
     """A consumer's share `part` of each output as its family stages it: `(shape, dtype)` for a tile,
-    `stores.Output` for one a form stores (`forms_of`), written by `paired` where packed, else `reduced`."""
+    `stores.Output` for one a form stores (`forms_of`), written by `paired` where packed, `summed_blocks`
+    where summed, else `reduced`."""
     from dew.nn.kernels.templates import stores
 
     if not forms:
@@ -509,8 +529,9 @@ def outputs(part: tuple[int, int], dtypes: tuple, forms: tuple) -> tuple:
             return part, jnp.dtype(dtype)
         if form.narrowed:
             return stores.Output(part, jnp.dtype(dtype), divisor=form.divisor, narrowed=True)
-        return stores.Output(part, jnp.dtype(dtype), divisor=form.divisor,
-                             write=paired if form.packed else reduced, transposed=form.transposed)
+        write = paired if form.packed else summed_blocks if form.summed else reduced
+        return stores.Output(part, jnp.dtype(dtype), divisor=form.divisor, write=write,
+                             transposed=form.transposed)
 
     return tuple(output(dtype, form) for dtype, form in zip(dtypes, _formed(forms), strict=True))
 
@@ -566,12 +587,13 @@ def _block_chunk(issued: tuple[int, int], unit: int) -> int:
 
 def forms_refusal(out_forms: tuple | None, config, *, dense: bool) -> str | None:
     """Why a GEMM launch at `config` stores no output in its form (`Hooks.out_forms`), None where it does or
-    the call states none: its staging whole units of the forms' columns a chunk (`formed`, which `reduced`
-    and `paired` write), each reduced output transposed (`reduced` writes a block's maxima as its buffer's
-    row, no strided column), and its call dense (a transposed store takes a share's whole rows,
-    `stores.transposed_rows`, and a packed row's store a share's from its first, `stores._aligned_ladder`: a
-    grouped tile's share starts mid-tile); a narrowed output (`Form.narrowed`) where the tile's family stores
-    one (`mosaic.Transport.stores_narrowed`), its stated chunk whole multiples of its divisor."""
+    the call states none: its staging whole units of the forms' columns a chunk (`formed`, which `reduced`,
+    `summed_blocks` and `paired` write), each reduced output transposed (`reduced` writes a block's maxima,
+    `summed_blocks` its sums, as its buffer's row, no strided column), and its call dense (a transposed store
+    takes a share's whole rows, `stores.transposed_rows`, and a packed row's store a share's from its first,
+    `stores._aligned_ladder`: a grouped tile's share starts mid-tile); a narrowed output (`Form.narrowed`)
+    where the tile's family stores one (`mosaic.Transport.stores_narrowed`), its stated chunk whole multiples
+    of its divisor."""
     from dew.nn.kernels.templates import bundles
 
     narrowed = [form for form in _formed(out_forms) if form is not None and form.narrowed]
@@ -605,9 +627,9 @@ def forms_refusal(out_forms: tuple | None, config, *, dense: bool) -> str | None
 
 def stored(value: jax.Array, form: Form | tuple | None) -> jax.Array:
     """`value` (`[rows, columns]`, an epilogue's output) as its call stores it (`declared`): itself for a
-    tile; two codes a byte where `form` packs it (`_pairs`); else a block's first column each block (its
-    value broadcast across its block), `[columns // divisor, rows]` where transposed: XLA's form of a form's
-    store."""
+    tile; two codes a byte where `form` packs it (`_pairs`); each block's row sums where summed; else a
+    block's first column each block (its value broadcast across its block), `[columns // divisor, rows]`
+    where transposed: XLA's form of a form's store."""
     if form is None:
         return value
     form = _form(form)
@@ -615,6 +637,9 @@ def stored(value: jax.Array, form: Form | tuple | None) -> jax.Array:
         return value
     if form.packed:
         return _pairs(value)
+    if form.summed:
+        rows, columns = value.shape
+        return value.reshape(rows, columns // form.divisor, form.divisor).sum(axis=-1).T
     blocks = value[:, ::form.divisor]
     return blocks.T if form.transposed else blocks
 
