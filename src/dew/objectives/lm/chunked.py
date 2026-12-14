@@ -280,8 +280,9 @@ class _Columns(NamedTuple):
 
 
 def _token_sum(shape: tuple[int, ...], dtype, count: int, tile: int) -> jax.Array:
-    """An empty running sum over `count` tokens' gradients taken `tile` tokens a product (`added_to`,
-    `running_total`): where it takes more additions than each product sums tokens, a double-float pair
+    """An empty running sum over `count` tokens' (or a vocabulary's columns') gradients taken `tile` a
+    product (`added_to`, `running_total`): where it takes more additions than each product sums terms, a
+    double-float pair
     and the plain sum beside it for an overflowed term's infinity (`compensated_total`) on every
     backend, else `running_sum`'s. Fewer additions than each product's terms round less than that
     product, which a whole head's one product rounds once; more come to dominate it. On an A100, 171
@@ -290,7 +291,10 @@ def _token_sum(shape: tuple[int, ...], dtype, count: int, tile: int) -> jax.Arra
     times unpaired (SF-a100-numerics-diag), and 43 tiles of a 128-token fp32 fused head left its scale
     and bias 1.5 times. A default tile, 1024 or 4096 tokens, pairs nothing: paired at an H100's four
     1024-token tiles, a bf16 Qwen3-0.6B head at 4096 tokens took 51.0 ms against 27.9 unpaired (node
-    receipts SF-time-fix@h100, SF-time2-bf16@h100)."""
+    receipts SF-time-fix@h100, SF-time2-bf16@h100). A state gradient over a 248320-word vocabulary's
+    tiles, paired on every backend, carried its three forms [3, tokens, features] stacked anew each tile,
+    which XLA copied whole each vocabulary tile on an sm103 step (6 GB four times a step); carried apart,
+    as a tuple of its forms, each tile updates its own in place."""
     tiles = -(-count // tile)
     return paired_sum(shape, dtype) if tiles > tile else running_sum(shape, dtype)
 
@@ -682,16 +686,16 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
                     jax.lax.dynamic_slice_in_dim(flat, start, size).astype(operands), precision, work)
             d_tile = jax.tree.map(added_to, d_tile, terms_tile)
             # The state and head gradients run over the vocabulary and token tiles as the whole
-            # head's products sum them (`running_sum`; the forms' axis comes first).
-            prior = jax.lax.dynamic_slice_in_dim(d_states, start, size, axis=1)
-            d_states = jax.lax.dynamic_update_slice_in_dim(
-                d_states, added_to(prior, states_tile), start, axis=1)
+            # head's products sum them (`running_sum`), the state gradient's forms each updated apart.
+            prior = tuple(jax.lax.dynamic_slice_in_dim(form, start, size) for form in d_states)
+            d_states = tuple(jax.lax.dynamic_update_slice_in_dim(form, added, start, axis=0)
+                             for form, added in zip(d_states, added_to(prior, states_tile), strict=True))
             if d_cap is not None and cap_tile is not None:
                 d_cap = added_to(d_cap, cap_tile)
             return d_states, added_to(d_matrix, matrix_tile), d_cap, d_tile
 
         d_states, d_matrix, d_cap, d_tile = _over_tiles(
-            (d_states, _token_sum((width, features), work, count, token_tile), d_cap,
+            (d_states, tuple(_token_sum((width, features), work, count, token_tile)), d_cap,
              jax.tree.map(lambda terms: _token_sum((width,), work, count, token_tile), columns)),
             count, token_tile, tokens)
         # fp32 until every token tile is in, so a bf16 head does not round
@@ -704,8 +708,9 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
         return d_states, d_table, d_cap, d_columns
 
     d_states, d_table, d_cap, d_columns = _over_tiles(
-        # The state gradient over the vocabulary tiles, paired on every backend (`paired_sum`).
-        (paired_sum(flat.shape, work),
+        # The state gradient over the vocabulary tiles, as few additions as each product sums columns
+        # unpaired (`_token_sum`), its forms carried apart.
+        (tuple(_token_sum(flat.shape, work, table.shape[0], vocab_tile)),
          jnp.zeros(table.shape, table.dtype),
          None if softcap is None else running_sum(jnp.shape(softcap), work),
          jax.tree.map(lambda terms: jnp.zeros(terms.shape, work), columns)),
@@ -906,8 +911,8 @@ def _state_product(d_raw, table, precision, work, width: int | None) -> jax.Arra
             jax.lax.dynamic_slice_in_dim(table, first, size), precision=precision,
             preferred_element_type=work))
 
-    return running_total(_over_tiles(paired_sum((d_raw.shape[0], table.shape[1]), work), table.shape[0],
-                                     width, columns))
+    return running_total(_over_tiles(tuple(_token_sum((d_raw.shape[0], table.shape[1]), work, table.shape[0],
+                                                      width)), table.shape[0], width, columns))
 
 
 def chunked_tile() -> tuple[int, int]:
