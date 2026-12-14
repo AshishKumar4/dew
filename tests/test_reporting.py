@@ -46,9 +46,9 @@ def test_a_clocked_fit_starts_its_display_on_its_bound_and_estimates_its_steps()
 
 def test_a_fit_records_the_compilation_cache_its_process_reads_and_what_it_holds(tmp_path):
     """A fit's start record names the persistent compilation cache its process reads and the executables it
-    holds then (`FitStarted.compilation_cache`), so a resume whose cache holds none shows it was handed one its
-    earlier process's did not survive into (an 8 x H100 resume in a fresh container compiled its step again):
-    JAX's entries counted, not their access times or a record kept beside them."""
+    holds then (`FitStarted.compilation_cache`), so a resume whose cache holds none shows it was handed one
+    its earlier process's did not survive into (an 8 x H100 resume in a fresh container compiled its step
+    again): JAX's entries counted, not their access times or a record kept beside them."""
     from jax.experimental.compilation_cache import compilation_cache
 
     kept = tmp_path / "xla"
