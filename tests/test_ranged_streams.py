@@ -343,6 +343,7 @@ def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_t
     from dew import algebra
     from dew.nn import hyper_connections
     from dew.nn.kernels import generation, grouped_matmul, tuning
+    from dew.nn.kernels.templates.gemm import wide
 
     hc, width, rank, bf16 = 4, 512, 256, jnp.bfloat16
     spec = hyper_connections.HyperConnections(hc_mult=hc, hc_lowrank=rank, head="gated")
@@ -372,4 +373,6 @@ def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_t
     assert all(str(value.dtype) == "bfloat16" for each in products
                for name, value in each.arguments.arguments.items()
                if name in ("tokens", "kernel", "cotangent")), products
-    assert len(up) == 1, up
+    epilogues = [getattr(getattr(hooks.epilogue, "source", hooks.epilogue), "fn", None) for each in up
+                 if (hooks := each.arguments.arguments.get("hooks"))]
+    assert len(up) == 1 and [type(fn) for fn in epilogues] == [wide.Narrowed], (up, epilogues)
