@@ -28,7 +28,6 @@ none of.
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import functools
 import json
@@ -858,42 +857,14 @@ class _Loops:
         return self.written[key]
 
 
-class _Trips(NamedTuple):
-    """XLA's trip count annotation of a while (WhileLoopBackendConfig): its steps, and where XLA states them
-    (its annotator's affine loops alone), its counter's start and stride and the state element holding the
-    counter."""
-
-    steps: int
-    init: int | None
-    step: int | None
-    counter: int | None
-
-
-def _annotation(loop) -> _Trips | None:
-    """`loop`'s trip count annotation (`_Trips`), None where it states no trip count: a config XLA's parser
-    held as an opaque string, or one of no count. Its counter's fields None where XLA states none (its
-    annotator's count of a loop whose counter is no affine one: a counter from -1); a field missing within
-    a stated one is 0 (Proto3's JSON leaves a zero out)."""
-    known = None
-    with contextlib.suppress(ValueError):  # JSON's, or bytes no text decodes
-        known = json.loads(loop.backend_config or "{}")
-    if not isinstance(known, dict) or "known_trip_count" not in known:
-        return None
-    start, counter = known.get("known_init_step"), known.get("known_induction_variable")
-    return _Trips(int(known["known_trip_count"].get("n", 0)),
-                  None if start is None else int(start.get("init", 0)),
-                  None if start is None else int(start.get("step", 0)),
-                  None if counter is None else int(counter.get("tuple_index", 0)))
-
-
 def _loop_named(loop, element: int, module: _Module, *, ran: bool = False) -> _Written | None:
     """What while `loop`'s body writes into the whole of its state's `element`: the body's element where it
     is named (the state element is that value, filled through the values `_stacked` finds where it is a
     scan's stack); else the row a scan writes into its stacked output each step (`_stacked`); None for any
     other element, a write into part of a buffer naming none of it. With `ran`,
-    for the loop's own result, the body's value where its annotation states it runs a step (`_Trips`): a
+    for the loop's own result, the body's value where its annotation states it runs a step (`hlo.Trips`): a
     loop of no step holds its initial value (review of row 12463)."""
-    trips = _annotation(loop)
+    trips = hlo.while_trips(loop.backend_config)
     if ran and (trips is None or trips.steps <= 0):
         return None
     # XLA's while names its body first, its condition second.
@@ -910,7 +881,7 @@ def _loop_named(loop, element: int, module: _Module, *, ran: bool = False) -> _W
     return stacked
 
 
-def _stacked(loop, element: int, written, trips: _Trips, module: _Module) -> _Written | None:
+def _stacked(loop, element: int, written, trips: hlo.Trips, module: _Module) -> _Written | None:
     """The row a scan writes into its stacked output each step, state `element` of while `loop`, `written`
     the body's value for it: XLA keeps a loop's state in its initial elements' buffers, so a scan's stack is
     the buffer its broadcast fills, which carries no name, while each step's dynamic-update-slice writes the
