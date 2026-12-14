@@ -851,10 +851,11 @@ class RmsForward(_Relieved):
         from dew.nn.kernels.templates import rows as row_engine
 
         rows, interpret = _row_block(ba.arguments['x'].shape[1]), ba.arguments['interpret']
-        # A plain norm's (no stream joined, no gate) one wide row a program at eight warps of the masked launch
-        # where four would take the row engine's warpgroup walk (`rows.reduce_rows`): on an H100 the masked
-        # launch at eight ran faster than the walk at every width timed from 2048 to 4096, by a third at 4096,
-        # on par with QuACK's norm there. A stream's seam, which the walk stages and reads once, keeps it.
+        # A plain norm's (no stream joined, no gate) one wide row a program at eight warps of the masked
+        # launch where four would take the row engine's warpgroup walk (`rows.reduce_rows`): on an H100 the
+        # masked launch at eight ran faster than the walk at every width timed from 2048 to 4096, by a
+        # third at 4096, on par with QuACK's norm there. A stream's seam, which the walk stages and reads
+        # once, keeps it.
         target = generation.interpreted_target() if interpret else generation.gpu_target()
         plain = ba.arguments['branch'] is None and ba.arguments['gate'] is None
         walked = plain and rows == 1 and row_engine.warpgroups(target, _warpgroup_lowers(

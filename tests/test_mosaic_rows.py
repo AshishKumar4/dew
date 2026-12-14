@@ -256,7 +256,8 @@ def test_a_wide_rows_norm_forward_takes_eight_masked_warps_where_the_walk_would_
     from dew.nn.norms import rms_normalized
 
     def forward(x, scale):
-        return rms_normalized(x, scale, 1e-6, jnp.bfloat16, False, False, True, implementation="pallas")
+        return rms_normalized(x, scale, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False,
+                              fp32_statistics=True, implementation="pallas")
 
     found = {}
     for width in (4096, 256):
