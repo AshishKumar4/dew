@@ -722,8 +722,8 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
 def _fused_gradients(states, table, labels, operands, excluded, softcap, columns: _Columns, precision,
                      temperature: float, picked: bool, group: tuple[str, ...]) -> bool:
     """Whether a head's gradients take the template's products: the bounded head's a vocabulary tile at a
-    time (`linear_ce.head_tile_gradients`, `_bounded_head_bwd`), the fused head's a chunk of tokens at a
-    time (`linear_ce.head_chunk_gradients`, `_fused_terms`); a plain bf16 head's (no cap, exclusion,
+    time (`linear_ce.head_tile_gradients`, `_bounded_head_bwd`), the whole head's from its kept logits
+    (`linear_ce.head_chunk_gradients`, `_whole_head_bwd`); a plain bf16 head's (no cap, exclusion,
     temperature, picked target, per-column terms or vocabulary split) wherever its fused loss takes it
     (`linear_ce.takes_head_gradients`). Read once a call, as it traces."""
     if (softcap is not None or excluded is not None or temperature != 1.0 or picked or group
@@ -1048,10 +1048,10 @@ def _fused_terms(hidden, table, labels, weights, z_loss: float, cap, columns: _C
     """`fused_head_loss`'s per-token terms, a `chunk` of tokens at a time
     against the whole vocabulary, and with `gradients` the loss's gradients
     taken in the same chunk: the states', the head's (fp32 until every chunk
-    is in) and the per-column terms'. A plain bf16 head whose fused loss takes
-    the template (`_fused_gradients`) holds a chunk's logits as the launch that
-    takes its rows' terms stores them, bf16 (`linear_ce.head_terms`), and its
-    two backward products form their cotangent from them as they read them
+    is in) and the per-column terms'. A plain bf16 head's chunk the template's
+    launch takes (`linear_ce.head_terms`, selected on the chunk's operands)
+    holds its logits as that launch stores them, bf16, and its two backward
+    products form their cotangent from them as they read them
     (`linear_ce.head_chunk_gradients`): no fp32 logits or cotangent held, three
     products a chunk."""
     count, features = hidden.shape
@@ -1060,19 +1060,22 @@ def _fused_terms(hidden, table, labels, weights, z_loss: float, cap, columns: _C
     # Once, not per chunk: every chunk multiplies the same rounded table.
     matrix = rounded_operand(table.astype(work), operands)
     product_matrix = table.astype(jnp.bfloat16) if precision is BF16 else matrix
-    templated = gradients and _fused_gradients(hidden, table, labels, operands, excluded, cap, columns,
-                                               precision, temperature, picked=False, group=())
+    # A plain bf16 head's chunk may take the template, which each chunk's launch selects on its own operands.
+    templated = (gradients and precision is BF16 and cap is None and excluded is None and temperature == 1.0
+                 and columns.scale is None and columns.bias is None)
 
     def tokens(start, carry, size):
         outputs, d_table, d_columns = carry
         sliced = jax.lax.dynamic_slice_in_dim(hidden, start, size)
         targets = jax.lax.dynamic_slice_in_dim(labels, start, size)
-        if templated:
+        given, stored = (sliced.astype(operands) if templated else None), None
+        if given is not None:
             from dew.nn.kernels.templates.gemm import linear_ce
 
-            given = sliced.astype(operands)
-            # The chunk's bf16 logits stored by the launch that takes its rows' terms of them.
-            loss, peaks, masses, rests, held = linear_ce.head_terms(given, product_matrix, targets)
+            # The chunk's bf16 logits stored by the launch that takes its rows' terms of them, where one runs.
+            stored = linear_ce.head_terms(given, product_matrix, targets)
+        if given is not None and stored is not None:
+            loss, peaks, masses, rests, held = stored
             log_z = peaks + jnp.log(masses)
             # The first column holding each row's maximum, as `_row_terms` predicts.
             top = (peaks, jnp.argmax(held, axis=-1).astype(jnp.int32)) if predict else None
