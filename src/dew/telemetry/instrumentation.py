@@ -21,7 +21,7 @@ import re
 import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import jax
 import numpy as np
@@ -1139,10 +1139,10 @@ def placed_outputs(executable: jax.stages.Compiled) -> int | None:
     `Compiled.buffer_assignment()`, an `xla.BufferAssignmentProto` of no module's size limit); None where it
     states none. XLA's output bytes count each output's own size and none of the granules a step of many small
     outputs (its scalars, its norms' gradients) is placed in."""
-    stated = executable.buffer_assignment() if hasattr(executable, "buffer_assignment") else None
+    stated = executable.buffer_assignment()
     if stated is None:
         return None
-    assignment = hlo.message_class("xla.BufferAssignmentProto").FromString(stated)
+    assignment: Any = hlo.message_class("xla.BufferAssignmentProto").FromString(stated)
     return sum(-(-allocation.size // GRANULE) * GRANULE for allocation in assignment.buffer_allocations
                if allocation.maybe_live_out and not (allocation.is_entry_computation_parameter
                                                      or allocation.is_constant or allocation.is_thread_local))
