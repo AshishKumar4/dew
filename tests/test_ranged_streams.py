@@ -373,6 +373,7 @@ def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_t
     assert all(str(value.dtype) == "bfloat16" for each in products
                for name, value in each.arguments.arguments.items()
                if name in ("tokens", "kernel", "cotangent")), products
-    epilogues = [getattr(getattr(hooks.epilogue, "source", hooks.epilogue), "fn", None) for each in up
-                 if (hooks := each.arguments.arguments.get("hooks"))]
-    assert len(up) == 1 and [type(fn) for fn in epilogues] == [wide.Narrowed], (up, epilogues)
+    # Its stored output the streams' read, a `ways`-th of the product's width (`wide.Narrowed.out_forms`).
+    stored = [getattr(each.arguments.arguments.get("hooks"), "out_forms", None) for each in up]
+    assert len(up) == 1 and any(getattr(form, "narrowed", 0) == wide.run_columns(hc)
+                                for form in stored[0] or ()), (up, stored)
