@@ -664,7 +664,10 @@ def _mosaic_takes(family: Family, drawn: tuple) -> bool:
 
 def _mainloop_names(family: Family, options: dict, *, dropping: bool = False) -> tuple[str, ...]:
     names = ["portable"] if dropping else ["triton", "portable"]
-    if ON_HOPPER and _mosaic_takes(family, family.draw(0)):
+    # A 16-bit call's overflowing sums the Mosaic template's fast form takes no rescue of
+    # (`attention_mosaic.rescues`): its accurate form's Check 1 (`accurate_is_as_exact`) holds them.
+    rescued = not (family.overflows and jnp.dtype(family.dtype).itemsize <= 2) or bool(options)
+    if ON_HOPPER and rescued and _mosaic_takes(family, family.draw(0)):
         names.append("mosaic")
         if not options and family.draw(0)[3] is None:
             names.append("mosaic two launches")
