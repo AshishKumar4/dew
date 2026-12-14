@@ -2011,8 +2011,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         decoder, variables = looped
         # Read off the stated loop and the store's layout, the decoder unbound: a store an adapter wraps holds
         # its base apart (frozen), which only the adapted step's view binds.
-        if (decoder.loop_gathered() is not False or not isinstance(decoder, Looped) or decoder.loop is None
-                or decoder.loop.steps < 2
+        if (not isinstance(decoder, Looped) or decoder.loop is None or decoder.loop.gathered is not False
+                or decoder.loop.blocks is not None or decoder.loop.steps < 2
                 or not gatherable(decoder.loop, variables, decoder.gathered_span(),
                                   self.mesh.shape.get(FSDP_AXIS, 1))):
             return None

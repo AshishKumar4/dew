@@ -727,7 +727,7 @@ def refuse_unexiting_reads(loop: Loop, owner: str) -> None:
     at its last pass alone and reads its layers where they lie (no exits, exit gate or gathering)."""
     if residual_reads(loop) is None:
         raise ValueError(f"{owner} loops its layers by residual reads (Loop(rule=ResidualReads(...)))")
-    if loop.exiting or loop.gathered:
+    if loop.exiting or loop.gathered is True:
         raise ValueError(f"{owner}'s loop exits at its last pass alone and reads its layers where they lie: "
                          "no exits, exit_gate or gathered")
 
@@ -1072,7 +1072,9 @@ def planned_gathering(gathered: bool = True) -> Iterator[None]:
 def loop_gathers(loop: Loop, planned: bool | None = None) -> bool:
     """Whether a training step's passes of `loop` read its block gathered: as the loop states
     (`Loop.gathered`), or as the step's plan chose (`planned_gathering`)."""
-    return loop.gathered or (bool(_cache.LOOP_GATHERED.value) if planned is None else planned)
+    if loop.gathered == "sharded":
+        return False
+    return loop.gathered is True or (bool(_cache.LOOP_GATHERED.value) if planned is None else planned)
 
 
 def gathered_span(loop: Loop, num_layers: int) -> tuple[int, int]:

@@ -1886,7 +1886,7 @@ class CausalTransformer(LinearProducts):
     @nn.nowrap
     def loop_gathered(self) -> bool | None:
         """`LoopGathering.loop_gathered`: its loop's `gathered`, None with no loop or a loop of blocks."""
-        return None if self.loop is None or self.loop.blocks is not None else self.loop.gathered
+        return None if self.loop is None or self.loop.blocks is not None else self.loop.gathered is True
 
     @nn.nowrap
     def _one_block_loop(self) -> Loop:
