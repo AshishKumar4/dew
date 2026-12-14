@@ -266,8 +266,8 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
 
 
 def formed_count(rows_dtype, matrix_dtype, exact_sums: bool) -> int | None:
-    """Dew: the bf16 parts a `gmm` multiplies each operand as (`product.formed`): an exactly summed fp32
-    product's (`product.bf16_part_count`'s), as an fp32 product asked above the default precision is
+    """Dew: the bf16 parts a `gmm` or `tgmm` multiplies each operand as (`product.formed`): an exactly summed
+    fp32 product's (`product.bf16_part_count`'s), as an fp32 product asked above the default precision is
     (`gemm_route.part_counts`), the pairs `product.terms` gives each exact and their sums fp32's, its rows
     read once (`gemm._in_parts`' terms in one walk: row 16795); None for any other product."""
     fp32 = jnp.dtype(jnp.float32)
@@ -277,11 +277,10 @@ def formed_count(rows_dtype, matrix_dtype, exact_sums: bool) -> int | None:
 
 
 def formed_call(call) -> int | None:
-    """Dew: `formed_count` of a launch's call (`grouped_matmul.gmm_call`'s arguments; a kernel gradient's,
-    of no `kernel`, none)."""
-    kernel = call.get('kernel')
-    return None if kernel is None else formed_count(call['tokens'].dtype, kernel.dtype,
-                                                    bool(call.get('exact_sums')))
+    """Dew: `formed_count` of a launch's call (`grouped_matmul.gmm_call`'s arguments, its rows and matrix; a
+    kernel gradient's, `tgmm_call`'s, its rows and cotangent)."""
+    return formed_count(call['tokens'].dtype, call.get('kernel', call.get('cotangent')).dtype,
+                        bool(call.get('exact_sums')))
 
 
 def formed_terms(count: int | None) -> int:
@@ -292,9 +291,9 @@ def formed_terms(count: int | None) -> int:
 
 def formed_on(family: mosaic.Family, parts: tuple) -> bool:
     """Dew: whether `family` forms an fp32 product's bf16 parts (`formed_count`): a GPU's whose consumers
-    issue its products, the rows' parts from their registers and the matrix's from shared memory (warpgroup
-    MMA's register operand A), of no prologue, pair, joined rows, scales, packed, side-by-side or chained
-    matrix (`parts`, each None where absent)."""
+    issue its products, a product's rows' parts from their registers and its matrix's from shared memory
+    (warpgroup MMA's register operand A; a kernel gradient's both from shared memory), of no prologue, pair,
+    joined rows, scales, packed, side-by-side or chained matrix (`parts`, each None where absent)."""
     return (family.budgets_registers and family.issues_in_consumers and not family.operands_in_registers
             and all(part is None for part in parts))
 

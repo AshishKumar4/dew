@@ -1003,8 +1003,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         tabled = ba.arguments.get('gather') is not None or ba.arguments.get('scatter') is not None
         whole = bool(ba.arguments.get('dense')) or bool(ba.arguments.get('whole_steps'))
         return (self.STAGED_ROWS and not self.K_MAJOR
-                and mosaic_tgmm.rows_unstaged(dense=whole,
-                                             prologue=ba.arguments['hooks'].prologue, tabled=tabled))
+                and mosaic_tgmm.rows_unstaged(dense=whole, prologue=ba.arguments['hooks'].prologue,
+                                             tabled=tabled, formed=self._formed(ba) is not None))
 
     def _admits(self, ba, config, target):
         return self.candidate(ba, config, target) and self.dense_hook_geometry(ba, config, target)
@@ -2087,7 +2087,7 @@ class MosaicTgmm(_Mosaic):
             unstaged=self.unstaged(ba), interpret=bool(ba.arguments['interpret']),
             gathered=tuple(table is not None for table in ba.arguments.get('gather') or (None, None)),
             whole=allocations.stores_whole(self._generated_extents(ba)[0], config.block_m),
-            parts=self._parts(ba, config, family))
+            parts=self._parts(ba, config, family), formed=self._formed(ba))
 
     def _plain(self, ba) -> bool:
         # Its stages read as loaded (`unstaged`), summed by its tensor cores, unscaled, no cotangents beside,
@@ -2239,7 +2239,7 @@ class MosaicTgmm(_Mosaic):
         from .templates import mosaic_sm90
         from .templates.gemm import pricing
 
-        family = pricing.family_of(tile, ba.arguments['tokens'].dtype, target)
+        family = pricing.family_of(tile, self._operand_dtype(ba), target)
         return isinstance(family, mosaic_sm90.WgmmaIssuer)
 
     def _walk_seconds(self, ba, tile: tiling.Tiles, target) -> float:
@@ -2267,7 +2267,7 @@ class MosaicTgmm(_Mosaic):
         if (tile is None or self.K_MAJOR or ba.arguments.get('beside') or self.balanced(ba, tile, target)
                 or self._splits(ba, tile, target) == 1):
             return tile
-        partials, d = self._partials(ba), ba.arguments['tokens'].dtype
+        partials, d = self._partials(ba), self._operand_dtype(ba)
         sliced = self._derived(partials, target, lambda each: (admits is None or admits(each)) and not (
             self._pair_refuses(partials, dataclasses.replace(each, splits=2),
                                pricing.family_of(each, d, target))))
@@ -2289,14 +2289,15 @@ class MosaicTgmm(_Mosaic):
         call as a launch at `tile` runs it (`_aligned`), its depth and width padded to whole tiles (a 100-wide
         gradient's 128 columns), its output stored at the call's own dtype, a split's fp32 partials priced by
         their passes (`SplitWalk.passes`), its balanced tail's saving the call's own (`_tail`)."""
-        from .templates.gemm import pricing
+        from .templates.gemm import mosaic_gpu, pricing
 
         tail = self._planned_tail(ba, tile, target)
         ba = self._aligned(ba, target, config=tile)
         depth, _, width = self._generated_extents(ba)
-        tokens, cotangent = ba.arguments['tokens'], ba.arguments['cotangent']
-        itemsizes = (tokens.dtype.itemsize, cotangent.dtype.itemsize)
-        rows = walked_rows(tokens, ba.arguments.get('gather'), gradient=True)
+        itemsizes = tuple(ba.arguments[name].dtype.itemsize for name in ('tokens', 'cotangent'))
+        step = pricing.step_seconds(tile, target, itemsizes, issued=self._operand_dtype(ba),
+                                    terms=mosaic_gpu.formed_terms(self._formed(ba)))
+        rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=True)
         groups = ba.arguments['sizes'].shape[0]
         whole_steps = bool(ba.arguments.get('whole_steps'))
         # Its steps whole where its runs' are or its operands lie rows-contiguous (`mosaic_tgmm.tgmm`'s).
@@ -2307,8 +2308,7 @@ class MosaicTgmm(_Mosaic):
         return walk.priced(operand_bytes=rows * (depth * itemsizes[0] + width * itemsizes[1]),
                            held=groups * depth, width=width, uniform_depth=bool(ba.arguments.get('dense')),
                            stored=jnp.dtype(ba.arguments['out_dtype']).itemsize,
-                           itemsizes=itemsizes, multiprocessors=_multiprocessors(target),
-                           step_seconds=pricing.step_seconds(tile, target, itemsizes, issued=tokens.dtype),
+                           itemsizes=itemsizes, multiprocessors=_multiprocessors(target), step_seconds=step,
                            bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
                            partial_bytes=self._slice_bytes(ba, tile, target),
                            serial=pricing.summed_seconds(tile, target) if ba.arguments.get('exact_sums')
@@ -2343,7 +2343,7 @@ class MosaicTgmm(_Mosaic):
         from .templates.gemm import pricing
 
         rows, _, width = self._generated_extents(ba)  # a pair's tile both CTAs' (`pricing.tile_rows`)
-        family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
+        family = pricing.family_of(config, self._operand_dtype(ba), target)
         whole = (rows % pricing.tile_rows(config, family) == 0
                  or (self._ragged(ba, family) and config.cluster == 1))
         return whole and width % pricing.tile_columns(config, family) == 0
@@ -2376,7 +2376,7 @@ class MosaicTgmm(_Mosaic):
         # workspace budget.
         if config.splits > 1 and (
                 self.K_MAJOR or ba.arguments.get('beside')
-                or pricing.family_of(config, ba.arguments['tokens'].dtype, target).pairs_product
+                or pricing.family_of(config, self._operand_dtype(ba), target).pairs_product
                 or not pricing.within_split_budget(target,
                                                    config.splits * self._slice_bytes(ba, config, target))):
             return False
@@ -2404,7 +2404,7 @@ class MosaicTgmm(_Mosaic):
             return False
         if ba.arguments.get('beside') and not self._takes_beside(ba, config, target):
             return False
-        family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
+        family = pricing.family_of(config, self._operand_dtype(ba), target)
         return not (family.operands_in_registers and config.block_k % family.transposed_rows)
 
     def _takes_beside(self, ba, config: tiling.Tiles, target=None) -> bool:
@@ -2416,7 +2416,7 @@ class MosaicTgmm(_Mosaic):
         arguments = ba.arguments
         widths = tuple(each.shape[1] for each in (arguments['cotangent'], *arguments['beside']))
         parts = (arguments['hooks'].prologue, arguments.get('gather'), self.K_MAJOR or None)
-        family = pricing.family_of(config, arguments['tokens'].dtype, target)
+        family = pricing.family_of(config, self._operand_dtype(ba), target)
         return beside.refusal(config, family, widths, parts=parts) is None
 
     BLOCKS: ClassVar[dict[str, str]] = {'rows': 'block_k', 'depth': 'block_m'}

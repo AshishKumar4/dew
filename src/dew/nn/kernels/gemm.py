@@ -787,39 +787,39 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         group_sizes = held(group_sizes)
         tabled = any(table is not None for table in tables)
         whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, tables)
-        # An fp32 product asked above the default precision runs as its operands' bf16 parts (`_in_parts`),
-        # each operand's values its own dtype's.
-        counts = part_counts(lhs.dtype, rhs.dtype, precision)
-        parted = declared(jnp.bfloat16, precision, outputs=(jnp.float32,))
         sides, axes, broadcast = hook_sides.launchable(prologue_arrays, prologue_axes)
-        hooked = Hooks(prologue, axes, prologue_broadcast=broadcast)  # rows rewritten whole: one part
-        if (counts is not None and (prologue is None or counts[0] == 1) and _parts_launched(
-                grouped_matmul.tgmm_call(lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), group_sizes,
-                                         sides, tables if tabled else None, out_dtype=jnp.float32,
-                                         hooks=hooked, interpret=interpret, promoted=parted.promoted,
-                                         dense=dense),
-                parted, whole=whole)):
-            def part(left, right, epilogue, prior, axes, dtypes):
-                # A kernel gradient takes no epilogue: the earlier parts' sum is added after.
-                del epilogue, axes, dtypes
-                out = _gemm_t(left, right, None if dense else group_sizes, prologue, prologue_arrays,
-                              prologue_axes, out_dtype=jnp.float32, precision=precision,
-                              interpret_on_cpu=interpret_on_cpu, gather=tables if tabled else None)
-                return out + prior[0] if prior else out
-            summed = _in_parts(part, lhs, rhs, counts, None, (), (), (jnp.dtype(jnp.float32),))
-            return _stored_through(epilogue, summed, out_dtype)
         # The rows widen to the product's dtype after the prologue, which reads and rounds them in their own
         # (as the portable program's: `prologue(lhs).astype(lhs.dtype)`, then the product).
         rewrite = (prologue if prologue is None or compute == jnp.dtype(lhs.dtype)
                    else functools.partial(_in_dtype, prologue, jnp.dtype(lhs.dtype)))
         hooks = Hooks(rewrite, axes, prologue_broadcast=broadcast, epilogue=epilogue)
         summed = _summed_dtype(epilogue, out_dtype)  # promoted and summed as a rounding epilogue stores
-        product = declared(compute, precision, outputs=(summed,), operands=(lhs.dtype, rhs.dtype))
-        call = grouped_matmul.tgmm_call(lhs.astype(compute), rhs.astype(compute), group_sizes, sides,
-                                        tables if tabled else None, out_dtype=out_dtype,
-                                        hooks=hooks, interpret=interpret, promoted=product.promoted,
-                                        dense=dense, summed_as=summed)
-        launch = grouped_matmul.launched(*call, product=product, whole=whole)
+        called = functools.partial(grouped_matmul.tgmm_call, sizes=group_sizes, prologue_operands=sides,
+                                   gather=tables if tabled else None, interpret=interpret, dense=dense)
+        # An fp32 product above the default precision: its bf16 parts formed by its launch (row 16795), else
+        # each pair's launch (`_in_parts`; rows a prologue rewrites, one part), else XLA's program, refused.
+        counts = part_counts(lhs.dtype, rhs.dtype, precision)
+        product = declared(compute, precision, outputs=(summed,), operands=(lhs.dtype, rhs.dtype),
+                           formed=counts is not None)
+        own = called(lhs.astype(compute), rhs.astype(compute), out_dtype=out_dtype, hooks=hooks,
+                     promoted=product.promoted, summed_as=summed)
+        if counts is not None and not _parts_launched(own, product, whole=whole):
+            product = declared(compute, precision, outputs=(summed,), operands=(lhs.dtype, rhs.dtype))
+            parted = declared(jnp.bfloat16, precision, outputs=(jnp.float32,))
+            if (prologue is None or counts[0] == 1) and _parts_launched(called(
+                    lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), out_dtype=jnp.float32,
+                    hooks=Hooks(prologue, axes, prologue_broadcast=broadcast), promoted=parted.promoted),
+                    parted, whole=whole):
+                def part(left, right, epilogue, prior, axes, dtypes):
+                    # A kernel gradient takes no epilogue: the earlier parts' sum is added after.
+                    del epilogue, axes, dtypes
+                    out = _gemm_t(left, right, None if dense else group_sizes, prologue, prologue_arrays,
+                                  prologue_axes, out_dtype=jnp.float32, precision=precision,
+                                  interpret_on_cpu=interpret_on_cpu, gather=tables if tabled else None)
+                    return out + prior[0] if prior else out
+                summed = _in_parts(part, lhs, rhs, counts, None, (), (), (jnp.dtype(jnp.float32),))
+                return _stored_through(epilogue, summed, out_dtype)
+        launch = grouped_matmul.launched(*own, product=product, whole=whole)
         # A kernel gradient is one product: no launch takes it apart.
         direct = not interpret and not targets.tpu(generation.gpu_target())
         if callable(launch) and not _UNBUILT.get():

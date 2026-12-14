@@ -403,33 +403,39 @@ def the_template_takes_a_gpt_oss_width_as_exactly_as_xla():
 
 @INTERPRETS
 @pytest.mark.parametrize("hooked", [False, True], ids=["plain", "epilogue"])
-@pytest.mark.parametrize("generation_name", ["sm90", "sm100"])
-def test_an_fp32_products_parts_are_one_launch_on_par_with_float64(generation_name, hooked):
+@pytest.mark.parametrize(("generation_name", "gradient"), [("sm90", False), ("sm100", False), ("sm90", True)],
+                         ids=["sm90", "sm100", "sm90-kernel-gradient"])
+def test_an_fp32_products_parts_are_one_launch_on_par_with_float64(generation_name, gradient, hooked):
     """An fp32 product asked at the highest precision runs as its operands' bf16 parts in one launch, its
     epilogue on the whole sum, on par with XLA's fp32 product against float64 (check 1, row 16795): an
     H100's launch forms them (`mosaic_gpu.formed_count`: its fp32 rows, read once, formed in registers a
-    step beside its matrix's streamed parts); a B200's, whose products issue apart from its consumers, runs
-    their six terms joined end to end along their depth (`gemm._in_parts`; a launch a term had written the
-    fp32 sum and read it back each)."""
+    step beside its matrix's streamed parts; a kernel gradient's, each consumer its share of a step's rows
+    and the whole cotangent, `mosaic_tgmm._formed_stages`); a B200's, whose products issue apart from its
+    consumers, runs their six terms joined end to end along their depth (`gemm._in_parts`; a launch a term
+    had written the fp32 sum and read it back each)."""
     sizes = jnp.asarray([96, 160], jnp.int32)
 
     def draw(seed):
         rng = np.random.default_rng(seed)
         return (jnp.asarray(rng.normal(size=(256, 128)), jnp.float32),
-                jnp.asarray(rng.normal(size=(2, 128, 256)) / 8, jnp.float32))
+                jnp.asarray(rng.normal(size=(256, 256) if gradient else (2, 128, 256)) / 8, jnp.float32))
 
     def product(kernel, dtype=jnp.float32):
         def run(x, w):
+            options = {"out_dtype": dtype, "precision": jax.lax.Precision.HIGHEST, "interpret_on_cpu": True}
             with generation.assumed(generation_name), generation.chosen(grouped_matmul=kernel):
-                return gemm.gemm(x.astype(dtype), w.astype(dtype), sizes, out_dtype=dtype,
-                                 precision=jax.lax.Precision.HIGHEST, interpret_on_cpu=True,
-                                 epilogue=Hook(jnp.tanh) if hooked else NO_HOOK)
+                if gradient:
+                    return gemm.gemm_t(x.astype(dtype), w.astype(dtype), sizes,
+                                       epilogue=jnp.tanh if hooked else None, **options)
+                return gemm.gemm(x.astype(dtype), w.astype(dtype), sizes,
+                                 epilogue=Hook(jnp.tanh) if hooked else NO_HOOK, **options)
         return run
 
     with tuning.seen() as launched:
         jax.eval_shape(product("mosaic"), *draw(0))
+    op = grouped_matmul.MosaicTgmm if gradient else grouped_matmul.MosaicGmm
     rows = [(each.arguments.arguments["tokens"].shape[1], each.arguments.arguments["tokens"].dtype)
-            for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
+            for each in launched if isinstance(each.op, op)]
     assert rows == {"sm90": [(128, jnp.float32)], "sm100": [(6 * 128, jnp.bfloat16)]}[generation_name], rows
     assert_as_exact(jax.jit(product("mosaic")), jax.jit(product("xla")), draw, "fp32 parts in one launch",
                     seeds=SEEDS, truth_fn=product("xla", jnp.float64))
@@ -438,7 +444,7 @@ def test_an_fp32_products_parts_are_one_launch_on_par_with_float64(generation_na
 @COMPILES_ON_CPU
 def test_an_fp32_products_formed_parts_compile_within_an_h100s_resources():
     """`mosaic_gpu.formed_count` on a compile-only H100: a mixture's expert projection at the highest
-    precision and its input gradient, each one launch forming its fp32 rows' bf16 parts in registers (row
+    precision and its input and kernel gradients, each one launch forming its fp32 operands' bf16 parts (row
     16795), within its shared memory and registers."""
     import fla_gdn_support as support
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
@@ -448,10 +454,10 @@ def test_an_fp32_products_formed_parts_compile_within_an_h100s_resources():
 
     def step(x, w, dy):
         sizes = jnp.full((experts,), rows // experts, jnp.int32)
-        def projected(x):
+        def projected(x, w):
             return gemm.gemm(x, w, sizes, out_dtype=jnp.float32, precision=jax.lax.Precision.HIGHEST)
-        out, pull = jax.vjp(projected, x)
-        return out, pull(dy)
+        out, pull = jax.vjp(projected, x, w)
+        return out, *pull(dy)
 
     operands = shaped((rows, depth)), shaped((experts, depth, width)), shaped((rows, width))
     with generation.chosen(grouped_matmul="mosaic"):
