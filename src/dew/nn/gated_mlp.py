@@ -432,24 +432,33 @@ def _paired_cheaper(gated: tuple[str, float | None], form: tuple[bool, bool, int
     MLP, each expert's for a grouped one) prices below the products apart on `target` (`priced`) in its
     executed `form`: whether its epilogue forms `gated`'s product (the rounded pair's,
     `activations.rounded_gated`; none where the gated product runs after it), whether that epilogue keeps
-    the pair as residuals, and how many outputs it writes. False where `target` states no tensor rate, the
-    hook untraced."""
+    the pair as residuals, and how many outputs it writes; each arm's launch no faster than its walk at the
+    tile it derives there (`Region.launches`: a fused pair whose epilogue holds narrower columns walks more
+    of them). False where `target` states no tensor rate, the hook untraced."""
     from dew.nn.kernels import fused_gemm
     from dew.nn.kernels.templates import cost
 
     if cost.rates(target, device=True).tensor is None:
         return False
     hooked, _, outputs = form
-    consumers = None
+    consumers = rounded = None
     if hooked:
         rounded = activations.rounded_gated(activations.gated_hook(*gated), dtype)
         paired = jax.ShapeDtypeStruct((rows, 2 * hidden), dtype)
         consumers = jax.make_jaxpr(lambda product: rounded(product[:, :hidden], product[:, hidden:]))(
             paired).jaxpr
+
+    def walked(epilogue, count: int) -> float | None:
+        # An arm's launch at the tile it derives (`fused_gemm.launch_seconds`).
+        return fused_gemm.launch_seconds(rows, depth, hidden, dtype, precision, paired=True, epilogue=epilogue,
+                                         out_dtypes=(dtype,) * count, target=target)
+
+    # The pair through its epilogue into its outputs, and the plain pair into its two.
+    launches = (walked(rounded, outputs), walked(None, 2))
     region = fused_gemm.Region(
         rows=rows, depth=depth, width=2 * hidden, operands=dtype, result=dtype, precision=precision,
         operand_bytes=float((rows + banks * 2 * hidden) * depth * dtype.itemsize), consumers=consumers,
-        captured_bytes=0.0, output_bytes=float(outputs * rows * hidden * dtype.itemsize))
+        captured_bytes=0.0, output_bytes=float(outputs * rows * hidden * dtype.itemsize), launches=launches)
     return fused_gemm.priced(region, target)[2]
 
 
