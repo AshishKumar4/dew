@@ -120,8 +120,10 @@ class Region(NamedTuple):
 
     @property
     def replayed(self) -> tuple[int, ...]:
-        """The places the fused region computes, in the body's order: its prologue's and its own."""
-        return tuple(sorted({*self.prologue, *self.places}))
+        """The places the fused region computes, in the body's order: its prologue's, a narrowed read's sides'
+        layouts (`_Narrowing.laid`) and its own."""
+        laid = () if self.narrowed is None else self.narrowed.laid
+        return tuple(sorted({*self.prologue, *laid, *self.places}))
 
 
 def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None = None) -> jcore.Jaxpr:
@@ -1516,8 +1518,9 @@ class _Narrowing(NamedTuple):
     total: int
     sides: tuple[jcore.Var, ...]
     laid: tuple[int, ...]
-    """The places of the layouts (`CAPTURED`) that make sides of earlier values the tail alone reads (the
-    streams' normed rows reshaped to the split shape): the region's, bound before its launch."""
+    """The places of the layouts (`CAPTURED`) that make its sides of other values (the streams' normed rows
+    reshaped to the split shape): bound again in the region before its launch (`Region.replayed`), each kept
+    in the program for its other readers."""
     plain: Region
     """The region without the sum (`_epilogued_region`'s), its fewer (`_fewer`)."""
 
@@ -1610,10 +1613,12 @@ def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region)
         reached.update(equation.outvars)
     if total is None:
         return None
-    in_tail = set(tail)
-    laid = [index.producer[var] for var in sides if var in index.producer
-            and jaxpr.eqns[index.producer[var]].primitive in CAPTURED and index.readers[var] <= in_tail]
-    places = sorted({region.product, *rounds, *chain, *tail, *laid})
+    # A side the program lays out to the split shape from another value (the streams' normed rows, which a
+    # reverse reads too): laid again in the region from that value, the program's layout kept for its other
+    # readers, so the region is written where its rounding is first read whatever comes between.
+    laid = [index.producer[var] for var in sides
+            if var in index.producer and jaxpr.eqns[index.producer[var]].primitive in CAPTURED]
+    places = sorted({region.product, *rounds, *chain, *tail})
     covered = set(places)
 
     def read_past(var) -> bool:
@@ -1633,7 +1638,7 @@ def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region)
     if any(var not in known for var in kept) or not any(map(read_past, final)):
         return None
     outputs = (*kept, *final)
-    inputs = region_inputs(jaxpr, places)
+    inputs = region_inputs(jaxpr, sorted({*places, *laid}))
     readers = [reader for var in outputs for reader in index.readers.get(var, ()) if reader not in covered]
     written = min([*readers, places[-1] + 1])
     if any((made_at := index.producer.get(var)) is not None and made_at >= written for var in inputs):
@@ -1655,9 +1660,8 @@ def _stages_bound(equations: Sequence[jcore.JaxprEqn], values: dict, tile: tuple
         if tile is None:
             made = bound(equation, operands)
         elif (body := _called_body(equation)) is not None:
-            opened = body.jaxpr if isinstance(body, jax_core.ClosedJaxpr) else body
-            inner = _stages_bound(opened.eqns, dict(zip(opened.invars, operands, strict=True)), tile)
-            made = [atom.val if isinstance(atom, jcore.Literal) else inner[atom] for atom in opened.outvars]
+            inner = _stages_bound(body.eqns, dict(zip(body.invars, operands, strict=True)), tile)
+            made = [atom.val if isinstance(atom, jcore.Literal) else inner[atom] for atom in body.outvars]
         elif _spread_scalar(equation):
             made = [jnp.broadcast_to(operands[0], tile)]
         else:
@@ -1806,7 +1810,7 @@ def _narrowed_priced(index: Index, region: Region) -> tuple[float | None, float 
                                        out_dtypes=(rounded, out) if kept else (out,), target=target),
              fused_gemm.launch_seconds(rows, depth, width, dtype, precision, paired=False, epilogue=None,
                                        out_dtypes=(forms.aval(value).dtype,), target=target))
-    stages = [place for place in region.places if place != region.product and place not in plan.laid]
+    stages = [place for place in region.places if place != region.product]
     consumers = window(jaxpr, (value, *plan.sides), stages, region.outputs)
     nbytes = sum(math.prod(shape_of(var)) * forms.aval(var).dtype.itemsize for var in region.outputs)
     side_bytes = sum(math.prod(side.shape) * side.dtype.itemsize for side in sides)
