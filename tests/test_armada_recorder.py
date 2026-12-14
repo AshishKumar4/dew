@@ -62,37 +62,15 @@ def test_what_a_conftest_starts_before_any_test_is_every_files_input(ci, tmp_pat
 
 
 def test_what_runs_after_the_last_test_is_every_files_input(ci, tmp_path, monkeypatch, cache_worker):
-    """What a session runs after its last test, which no test file owns (a session fixture's finalizer,
-    a late sessionfinish hook, an atexit a conftest registered), is every file's input: an edit to it
-    reruns them all."""
-    conftest = (
-        ON_SRC
-        + "import atexit, pytest\n"
-        + "@pytest.fixture(scope='session', autouse=True)\ndef held():\n    yield\n    import late_fixture\n"
-        + "@pytest.hookimpl(trylast=True)\ndef pytest_sessionfinish(session):\n    import late_finish\n"
-        + "atexit.register(lambda: __import__('late_atexit'))\n"
-    )
-    modules = ("late_fixture.py", "late_finish.py", "late_atexit.py")
-    reused = lifetime_task(
-        ci, tmp_path, monkeypatch, cache_worker,
-        {"conftest.py": conftest, **PASSING},
-        dict.fromkeys(modules, "VALUE = 1\n"),
-    )
-    assert reused() == [True, True]
-    for name in modules:
-        (tmp_path / "src" / name).write_text("VALUE = 2\n")
-        assert reused() == [False, False], name
-        (tmp_path / "src" / name).write_text("VALUE = 1\n")
-        assert reused() == [True, True], name
-
-
-def test_what_a_session_fixtures_post_finalizer_hook_runs_is_every_files_input(ci, tmp_path, monkeypatch,
-                                                                                cache_worker):
-    """What a hook runs once a session fixture's ending is done (pytest_fixture_post_finalizer, a hook of the
-    root's conftest, whose session node it serves), a plain hook or a wrapper around the others, is every
-    file's input: an edit to it reruns them all."""
+    """What a session runs after its last test, which no test file owns (a session fixture's finalizer, a late
+    sessionfinish hook, an atexit a conftest registered, and what a hook of the root's conftest runs once a
+    session fixture's ending is done, pytest_fixture_post_finalizer, a plain hook or a wrapper around the
+    others), is every file's input: an edit to it reruns them all."""
     (tmp_path / "conftest.py").write_text(
-        ON_SRC + "import pytest\n@pytest.fixture(scope='session', autouse=True)\ndef held():\n    yield\n"
+        ON_SRC + "import atexit, pytest\n"
+        "@pytest.fixture(scope='session', autouse=True)\ndef held():\n    yield\n    import late_fixture\n"
+        "@pytest.hookimpl(trylast=True)\ndef pytest_sessionfinish(session):\n    import late_finish\n"
+        "atexit.register(lambda: __import__('late_atexit'))\n"
         "def pytest_fixture_post_finalizer(fixturedef, request):\n    if fixturedef.scope == 'session':\n"
         "        import late_hook\n"
         "class _Wrapper:\n"
@@ -104,12 +82,11 @@ def test_what_a_session_fixtures_post_finalizer_hook_runs_is_every_files_input(c
         "def pytest_configure(config):\n"
         "    config.pluginmanager.register(_Wrapper())\n"
     )
-    reused = lifetime_task(
-        ci, tmp_path, monkeypatch, cache_worker, PASSING,
-        {"late_hook.py": "VALUE = 1\n", "late_wrapper.py": "VALUE = 1\n"},
-    )
+    modules = ("late_fixture.py", "late_finish.py", "late_atexit.py", "late_hook.py", "late_wrapper.py")
+    reused = lifetime_task(ci, tmp_path, monkeypatch, cache_worker, PASSING,
+                           dict.fromkeys(modules, "VALUE = 1\n"))
     assert reused() == [True, True]
-    for name in ("late_hook.py", "late_wrapper.py"):
+    for name in modules:
         (tmp_path / "src" / name).write_text("VALUE = 2\n")
         assert reused() == [False, False], name
         (tmp_path / "src" / name).write_text("VALUE = 1\n")

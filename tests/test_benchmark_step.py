@@ -265,25 +265,28 @@ def test_decision_case_with_muon_and_loop_measures_and_compiles_ahead_through_th
 ):
     """A decision case with Muon and a looped decoder round-trips through JSON, steps finitely through
     `Trainer` with real packed decision batches and looped training FLOPs, and compiles ahead in prepare
-    (`--compile-ahead`) like LM cases (row 15437)."""
+    (`--compile-ahead`) like LM cases: planned and compiled for one compile-only GPU of the
+    generation named, saved under the name its run's `--ahead` reads (`ahead_name`), and nothing measured.
+    The planner's own process, outside the suite's settings, is tests/test_perf_gate.py's."""
     from dew.training.ahead import AheadOfTime
 
     tool = load("benchmark_step")
     monkeypatch.syspath_prepend(str(REPO_ROOT / "tools"))
     import benchmark_models as models
 
-    trunk = {"vocab_size": 256, "emb_features": 32, "num_layers": 4, "num_heads": 2,
+    # A prelude, a block of one layer looped twice and a coda (`Loop`): the least trunk holding each part.
+    trunk = {"vocab_size": 256, "emb_features": 32, "num_layers": 3, "num_heads": 2,
              "mlp_features": 48, "max_seq_len": 160}
     case = tool.Case(
         "causal_transformer", trunk, dtype="float32", batch_size=8, seq_len=160,
         packed_documents=2, decoder_objective="decision",
-        optimizer="muon", optimizer_options={"weight_decay": 0.01, "ns_steps": 3},
-        loop={"steps": 2, "layers": [1, 3], "implicit": True, "step_norm": False},
+        optimizer="muon", optimizer_options={"weight_decay": 0.01, "ns_steps": 1},
+        loop={"steps": 2, "layers": [1, 2], "implicit": True, "step_norm": False},
         objective={"pass_weights": "mean"},
     )
     [roundtripped] = tool.cases_from_json(tool.cases_to_json([case]))
     assert roundtripped.optimizer == "muon"
-    assert roundtripped.optimizer_options["ns_steps"] == 3
+    assert roundtripped.optimizer_options["ns_steps"] == 1
     assert roundtripped.decoder_objective == "decision"
     assert roundtripped.loop is not None and roundtripped.loop["steps"] == 2
     resolved = roundtripped.resolved()
@@ -312,9 +315,9 @@ def test_decision_case_with_muon_and_loop_measures_and_compiles_ahead_through_th
     ahead_dir = tmp_path / "ahead"
     prepare = tool.BenchmarkConfig(cases=[roundtripped], dtype="float32", attention="xla",
                                    compile_ahead=str(ahead_dir), generation="sm90", capacity_gib=80)
-    tool.main(prepare)
+    assert tool.main(prepare) == []
+    assert [path.name for path in ahead_dir.iterdir()] == [tool.ahead_name(roundtripped)]
     artifact = ahead_dir / tool.ahead_name(roundtripped)
-    assert artifact.is_file()
     loaded = AheadOfTime.load(artifact)
     assert loaded.devices == 1
 

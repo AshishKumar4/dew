@@ -289,11 +289,11 @@ def test_a_bf16_decoders_gated_head_reads_in_bf16_as_its_layers_sites_do():
 @attending("reference")
 @pytest.mark.parametrize("residual_in_fp32", [False, True], ids=["bf16 residual", "fp32 residual"])
 def test_a_gated_sites_narrowed_read_is_as_exact_as_its_projections_own_calls(residual_in_fp32):
-    """A bf16 Qwen4-Exp decoder's gated sites read their streams as their up projections' narrowed products
-    (`hyper_connections._narrowed_read`: the gating and the mean over the streams the product's epilogue, no
-    `[B, S, H·D]` product written); its logits are as exact as the up projections' own calls give them, a
-    capture of their outputs holding those calls (check 1, against the float64 decoder; row 16709). Each
-    site's read takes the dtype those calls give it: fp32 where the residual, and so the normed rows, are."""
+    """A bf16 Qwen4-Exp decoder's gated sites read their streams as the plain read states it
+    (`hyper_connections._narrowed_read`, the product the algebra pass narrows, `fusion._narrowed`); its
+    logits are as exact as the up projections' own calls give them, a capture of their outputs holding those
+    calls (check 1, against the float64 decoder; row 16709). Each site's read takes the dtype those calls
+    give it: fp32 where the residual, and so the normed rows, are."""
     from dew.nn.dense import pre_call_capture
     from dew.nn.hyper_connections import GatedRead, GatedResidual
 
@@ -334,13 +334,16 @@ def test_a_gated_sites_narrowed_read_is_as_exact_as_its_projections_own_calls(re
 
 
 def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_template():
-    """A bf16 gated site's training step on an H100, no kernel named (`hyper_connections._narrowed_read`): its
-    reverse reads the rounded product its forward saved (`wide.Narrowed`'s `saved`), so the up projection's
-    product runs once, in its forward, and every product of its reverse is the 16-bit call's, each on the
-    template; formed again in fp32, the reverse's products were fp32 and ran XLA's (`FP32_ALONE`), an H100
-    step's three sites 13.8 ms longer (row 16793)."""
+    """A bf16 gated site's training step on an H100 under the algebra pass, no kernel named: its read is one
+    launch of the up projection's streams side by side, its epilogue the narrowed read (`fusion._narrowed`,
+    `wide.Narrowed`), and its reverse reads the rounding that launch returns, so the up projection's product
+    runs once, in its forward, and every product of its reverse is the 16-bit call's, each on the template;
+    formed again in fp32, the reverse's products were fp32 and ran XLA's (`FP32_ALONE`), an H100 step's
+    three sites 13.8 ms longer (row 16793)."""
+    from dew import algebra
     from dew.nn import hyper_connections
     from dew.nn.kernels import generation, grouped_matmul, tuning
+    from dew.nn.kernels.templates.gemm import wide
 
     hc, width, rank, bf16 = 4, 512, 256, jnp.bfloat16
     spec = hyper_connections.HyperConnections(hc_mult=hc, hc_lowrank=rank, head="gated")
@@ -358,7 +361,7 @@ def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_t
         return pull(out)
 
     with generation.assumed("sm90"), tuning.seen() as seen, generation.routes() as routes:
-        jax.eval_shape(step, variables, streams)
+        jax.eval_shape(algebra.rewritten(step, kernels=True), variables, streams)
     products = [each for each in seen
                 if isinstance(each.op, (grouped_matmul.MosaicGmm, grouped_matmul.MosaicTgmm))]
     # The up projection's product: the rank's rows into the four streams' columns (its input gradient takes
@@ -370,4 +373,7 @@ def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_t
     assert all(str(value.dtype) == "bfloat16" for each in products
                for name, value in each.arguments.arguments.items()
                if name in ("tokens", "kernel", "cotangent")), products
-    assert len(up) == 1, up
+    # Its stored output the streams' read, a `ways`-th of the product's width (`wide.Narrowed.out_forms`).
+    stored = [getattr(each.arguments.arguments.get("hooks"), "out_forms", None) for each in up]
+    assert len(up) == 1 and any(getattr(form, "narrowed", 0) == wide.run_columns(hc)
+                                for form in stored[0] or ()), (up, stored)

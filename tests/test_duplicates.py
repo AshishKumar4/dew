@@ -9,6 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from tool_support import load
 
 REPO = Path(__file__).resolve().parents[1]
@@ -159,136 +160,113 @@ def test_no_pragma_holds_a_text_copy(tmp_path):
     assert duplicates.text_copies(sorted(texts.glob("*.py")), forked=False) >= 7
 
 
-def test_a_function_two_files_write_under_other_names_fails_and_one_owner_passes(tmp_path):
+def _nested(outer: str, arguments: str, inner: str, function: str) -> str:
+    return (f"def {outer}({arguments}):\n" + "".join(f"    {line}\n" for line in function.splitlines())
+            + f"    return {inner}({arguments})\n")
+
+
+_EVALUATE = ("class {0}:\n    def evaluate(self, params, batch, step):\n"
+             "        {1} = {{{2!r}: batch[{2!r}], {3!r}: batch[{3!r}]}}\n"
+             "        return self.compiled(self.variables(params, step), {1}, step.key)\n")
+_EXIT = ("class {0}:\n    def close(self):\n        self.closed = True\n\n"
+         "    def __exit__(self, kind, {1}, traceback):\n        try:\n            self.close()\n"
+         "        except BaseException as {2}:\n            if {1} is None:\n                raise\n"
+         "            {1}.add_note(f'{0} cleanup failed: {{{2}!r}}')\n")
+_COMPUTED = ("class {0}:\n    def __init__(self, {1}):\n        super(choose({1}, min({1}), max({1}),"
+             " len({1}), sum({1}), tuple({1})), self).__init__()\n")
+_EMITS = [("loss", 1, "mean"), ("accuracy", 2, "mean"), ("tokens", 3, "sum"), ("rows", 4, "sum"),
+          ("seconds", 5, "max"), ("memory", 6, "max")]
+_SINGLE = "".join(f"    sink.emit('{name}', {order}, '{reduce}')\n" for name, order, reduce in _EMITS)
+_DOUBLE = "".join(f'    sink.emit("{name}", {order}, "{reduce}")\n' for name, order, reduce in _EMITS)
+_LONGER = [*STEPS, "spread = max(kept) - min(kept)"]
+ONE_LINE = ("def first(x): a = x + 1; b = a * 2; c = b - 3; d = c / 4; e = d ** 2; f = e % 5; return f\n",
+            "def second(y): p = y + 11; q = p * 12; r = q - 13; s = r / 14; t = s ** 12; u = t % 15;"
+            " return u\n")
+
+COPIES = {
+    "a function two files write under other names": (
+        {"spread.py": SPREAD, "ranges.py": RANGE_OVER_COUNT},
+        [("function", ["ranges.py range_over_count", "spread.py spread"])]),
+    "six statements two functions share, their functions apart": (
+        {"first.py": "def first(values, limit, scale):\n" + body(STEPS) + "    return balance * scale\n",
+         "second.py": "def second(values, limit):\n    values = sorted(values)\n" + body(renamed(STEPS))
+                      + "    return {'balance': balance, 'kept': len(chosen)}\n"},
+        [("statements", ["first.py first", "second.py second"])]),
+    # Seven shared statements are two windows over one copy: the gate names the copy once.
+    "seven statements, one copy": (
+        {"first.py": "def first(values, limit, scale):\n" + body(_LONGER) + "    return balance * scale\n",
+         "second.py": "def second(values, limit):\n    values = sorted(values)\n" + body(renamed(_LONGER))
+                      + "    return {'balance': balance, 'kept': len(chosen)}\n"},
+        [("statements", ["first.py first", "second.py second"])]),
+    "two algorithms both functions copy, apart in each": (
+        {"left.py": "def left(values, limit, scale):\n" + body(STEPS, ["scale = scale * 2"], MOMENTS)
+                    + "    return balance * scale + deviation\n",
+         "right.py": "def right(values, limit):\n"
+                     + body(renamed(STEPS), ["values = list(values)"], renamed(MOMENTS))
+                     + "    return {'balance': balance, 'deviation': deviation}\n"},
+        [("statements", ["left.py left", "right.py right"])] * 2),
+    "one file writing a function twice": (
+        {"both.py": SPREAD + "\n\n" + RANGE_OVER_COUNT},
+        [("function", ["both.py spread", "both.py range_over_count"])]),
+    "a local annotation": (
+        {"spread.py": SPREAD, "ranges.py": RANGE_OVER_COUNT.replace("centre = ", "centre: float = ")},
+        [("function", ["ranges.py range_over_count", "spread.py spread"])]),
+    "an inner function copied with its outer one": (
+        {"outer.py": _nested("summary", "values, limit", "spread", SPREAD),
+         "inner.py": _nested("report", "items, floor", "range_over_count", RANGE_OVER_COUNT)},
+        [("function", ["inner.py report", "outer.py summary"])]),
+    # Two objectives scoring their own batch fields through one compiled program: a small function.
+    "two files evaluating alike": (
+        {"grpo.py": _EVALUATE.format("Grpo", "prompts", "prompt", "length"),
+         "dpo.py": _EVALUATE.format("Dpo", "pairs", "ids", "mask")},
+        [("function", ["dpo.py Dpo.evaluate", "grpo.py Grpo.evaluate"])]),
+    # Two exits closing alike, the error noted on the one in flight: 21 nodes, as distributed.py's and
+    # tracker.py's.
+    "two files closing alike on exit": (
+        {"prefetch.py": _EXIT.format("Prefetch", "exc", "error"),
+         "tracker.py": _EXIT.format("Tracker", "pending", "failure")},
+        [("function", ["prefetch.py Prefetch.__exit__", "tracker.py Tracker.__exit__"])]),
+    # A function and its six statements on one line span the same lines: the copy is still named.
+    "a copy written on one line": (
+        {"first.py": ONE_LINE[0], "second.py": ONE_LINE[1]},
+        [("function", ["first.py first", "second.py second"])]),
+    # A constructor handing its arguments to its parent declares nothing, unless it computes which parent.
+    "a constructor computing its parent": (
+        {"left.py": _COMPUTED.format("Left", "values"), "right.py": _COMPUTED.format("Right", "items")},
+        [("function", ["left.py Left.__init__", "right.py Right.__init__"])]),
+    # Six calls to one function declare data: copied with their data, they are a copy, though no line reads
+    # alike as text.
+    "a copied run of one call": (
+        {"left.py": "def left(sink):\n    opened = sink.open()\n"
+                    + _SINGLE
+                    + "    return opened\n",
+         "right.py": "def right(sink):\n    sink.flush()\n"
+                     + _DOUBLE
+                     + "    return None\n"},
+        [("statements", ["left.py left", "right.py right"])]),
+}
+"""Code written twice that the structural reading names, each by its owners: renamed, re-annotated, nested,
+on one line, or a run of one call with its data."""
+
+
+@pytest.mark.parametrize("files, named", COPIES.values(), ids=COPIES)
+def test_a_copy_is_named_by_its_owners(tmp_path, files, named):
+    assert owners(copies(tree(tmp_path, "copied", files))) == named
+
+
+def test_a_copy_fails_the_gate_and_one_owner_its_callers_share_passes_it(tmp_path):
     copied = tree(tmp_path, "copied", {"spread.py": SPREAD, "ranges.py": RANGE_OVER_COUNT})
     assert gate(copied).returncode == 1
-    assert owners(copies(copied)) == [("function", ["ranges.py range_over_count", "spread.py spread"])]
     calling = ("from spread import spread\n\n\n"
                "def range_over_count(items, floor):\n    return spread(items, floor)\n")
     owned = tree(tmp_path, "owned", {"spread.py": SPREAD, "ranges.py": calling})
     assert gate(owned).returncode == 0
-
-
-def test_six_statements_two_functions_share_fail_where_their_functions_differ(tmp_path):
-    first = "def first(values, limit, scale):\n" + body(STEPS) + "    return balance * scale\n"
-    second = ("def second(values, limit):\n    values = sorted(values)\n" + body(renamed(STEPS))
-              + "    return {'balance': balance, 'kept': len(chosen)}\n")
-    copied = tree(tmp_path, "copied", {"first.py": first, "second.py": second})
-    assert gate(copied).returncode == 1
-    assert owners(copies(copied)) == [("statements", ["first.py first", "second.py second"])]
-    # Seven shared statements are two windows over one copy: the gate names the copy once.
-    longer = [*STEPS, "spread = max(kept) - min(kept)"]
-    first = "def first(values, limit, scale):\n" + body(longer) + "    return balance * scale\n"
-    second = ("def second(values, limit):\n    values = sorted(values)\n" + body(renamed(longer))
-              + "    return {'balance': balance, 'kept': len(chosen)}\n")
-    longer_copy = tree(tmp_path, "longer", {"first.py": first, "second.py": second})
-    assert gate(longer_copy).returncode == 1
-    assert owners(copies(longer_copy)) == [("statements", ["first.py first", "second.py second"])]
-
-
-def test_two_copies_between_two_functions_are_two_copies(tmp_path):
-    """Two algorithms both functions copy, apart in each, are two copies, each named."""
-    left = ("def left(values, limit, scale):\n" + body(STEPS, ["scale = scale * 2"], MOMENTS)
-            + "    return balance * scale + deviation\n")
-    right = ("def right(values, limit):\n" + body(renamed(STEPS), ["values = list(values)"], renamed(MOMENTS))
-             + "    return {'balance': balance, 'deviation': deviation}\n")
-    copied = tree(tmp_path, "copied", {"left.py": left, "right.py": right})
-    assert gate(copied).returncode == 1
-    assert owners(copies(copied)) == [("statements", ["left.py left", "right.py right"])] * 2
-
-
-def test_one_file_writing_a_function_twice_fails(tmp_path):
-    copied = tree(tmp_path, "copied", {"both.py": SPREAD + "\n\n" + RANGE_OVER_COUNT})
-    assert gate(copied).returncode == 1
-    assert owners(copies(copied)) == [("function", ["both.py spread", "both.py range_over_count"])]
-
-
-def test_a_local_annotation_hides_no_copy(tmp_path):
-    annotated = RANGE_OVER_COUNT.replace("centre = ", "centre: float = ")
-    copied = tree(tmp_path, "copied", {"spread.py": SPREAD, "ranges.py": annotated})
-    assert gate(copied).returncode == 1
-    assert owners(copies(copied)) == [("function", ["ranges.py range_over_count", "spread.py spread"])]
-
-
-def test_an_inner_function_copied_with_its_outer_one_is_one_copy(tmp_path):
-    def nested(outer: str, arguments: str, inner: str, function: str) -> str:
-        return (f"def {outer}({arguments}):\n" + "".join(f"    {line}\n" for line in function.splitlines())
-                + f"    return {inner}({arguments})\n")
-
-    copied = tree(tmp_path, "copied", {"outer.py": nested("summary", "values, limit", "spread", SPREAD),
-                                       "inner.py": nested("report", "items, floor", "range_over_count",
-                                                          RANGE_OVER_COUNT)})
-    assert gate(copied).returncode == 1
-    assert owners(copies(copied)) == [("function", ["inner.py report", "outer.py summary"])]
-
-
-def test_two_files_evaluating_alike_fail(tmp_path):
-    """Two objectives that score their own batch fields through one compiled program the same way: a small
-    function (ledger 932's size), written twice."""
-    evaluate = ("class {0}:\n    def evaluate(self, params, batch, step):\n"
-                "        {1} = {{{2!r}: batch[{2!r}], {3!r}: batch[{3!r}]}}\n"
-                "        return self.compiled(self.variables(params, step), {1}, step.key)\n")
-    copied = tree(tmp_path, "copied", {"grpo.py": evaluate.format("Grpo", "prompts", "prompt", "length"),
-                                       "dpo.py": evaluate.format("Dpo", "pairs", "ids", "mask")})
-    assert gate(copied).returncode == 1
-    assert owners(copies(copied)) == [("function", ["dpo.py Dpo.evaluate", "grpo.py Grpo.evaluate"])]
-
-
-def test_two_files_closing_alike_on_exit_fail(tmp_path):
-    """Two context managers whose exits close the same way, the error noted on the one in flight: a small
-    function (21 nodes, training/distributed.py's and tracker.py's), written twice."""
-    exit_ = ("class {0}:\n    def close(self):\n        self.closed = True\n\n"
-             "    def __exit__(self, kind, {1}, traceback):\n        try:\n            self.close()\n"
-             "        except BaseException as {2}:\n            if {1} is None:\n                raise\n"
-             "            {1}.add_note(f'{0} cleanup failed: {{{2}!r}}')\n")
-    copied = tree(tmp_path, "copied", {"prefetch.py": exit_.format("Prefetch", "exc", "error"),
-                                       "tracker.py": exit_.format("Tracker", "pending", "failure")})
-    assert gate(copied).returncode == 1
-    assert owners(copies(copied)) == [
-        ("function", ["prefetch.py Prefetch.__exit__", "tracker.py Tracker.__exit__"])]
-
-
-def test_a_copy_written_on_one_line_fails_held_to_a_base_or_not(tmp_path):
-    """A function and its six statements on one line span the same lines: the copy is still named, and
-    still fails."""
-    first = "def first(x): a = x + 1; b = a * 2; c = b - 3; d = c / 4; e = d ** 2; f = e % 5; return f\n"
-    second = ("def second(y): p = y + 11; q = p * 12; r = q - 13; s = r / 14; t = s ** 12; u = t % 15;"
-              " return u\n")
-    copied = tree(tmp_path, "copied", {"first.py": first, "second.py": second})
-    assert gate(copied).returncode == 1
-    assert owners(copies(copied)) == [("function", ["first.py first", "second.py second"])]
-    root = repository(tmp_path, {"first.py": first})
-    (root / "second.py").write_text(second)
+    # Held to a base, a copy the head adds on one line fails too.
+    root = repository(tmp_path, {"first.py": ONE_LINE[0]})
+    (root / "second.py").write_text(ONE_LINE[1])
     commit(root, "a head that copies it")
     assert gate(root, "--base=main").returncode == 1
     assert owners(added(root)) == [("function", ["first.py first", "second.py second"])]
-
-
-def test_a_constructor_computing_its_parent_is_logic(tmp_path):
-    """A constructor that only hands its arguments to its parent's declares nothing when it computes which
-    parent: written twice, it is a copy."""
-    computed = ("class {0}:\n    def __init__(self, {1}):\n        super(choose({1}, min({1}), max({1}),"
-                " len({1}), sum({1}), tuple({1})), self).__init__()\n")
-    copied = tree(tmp_path, "copied", {"left.py": computed.format("Left", "values"),
-                                       "right.py": computed.format("Right", "items")})
-    assert gate(copied).returncode == 1
-    assert owners(copies(copied)) == [("function", ["left.py Left.__init__", "right.py Right.__init__"])]
-
-
-def test_a_copied_run_of_one_call_fails(tmp_path):
-    """Six calls to one function declare data: copied with their data, they are a copy, though no line reads
-    alike as text."""
-    emits = [("loss", 1, "mean"), ("accuracy", 2, "mean"), ("tokens", 3, "sum"), ("rows", 4, "sum"),
-             ("seconds", 5, "max"), ("memory", 6, "max")]
-    left = ("def left(sink):\n    opened = sink.open()\n"
-            + "".join(f"    sink.emit('{name}', {order}, '{reduce}')\n" for name, order, reduce in emits)
-            + "    return opened\n")
-    right = ("def right(sink):\n    sink.flush()\n"
-             + "".join(f'    sink.emit("{name}", {order}, "{reduce}")\n' for name, order, reduce in emits)
-             + "    return None\n")
-    copied = tree(tmp_path, "copied", {"left.py": left, "right.py": right})
-    assert gate(copied).returncode == 1
-    assert owners(copies(copied)) == [("statements", ["left.py left", "right.py right"])]
 
 
 def commit(root: Path, message: str) -> None:

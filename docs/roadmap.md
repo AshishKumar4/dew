@@ -14,7 +14,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - The kernel challenge's lessons in the templates. [5271]
 - Carried JAX fixes upstream. [5486, 10742, 16682]
 - Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16500, 16506, 16511, 16564, 16566]
-- P0 findings. [16706, 16801, 16802]
+- P0 findings. [16706, 16802]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518]
 - Performance measurements. [569, 1378]
@@ -24,7 +24,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
 - The recurrence suite's wall: every case within CI's group target. [15232, 15261]
 - The full November-December audit's findings, each fixed at its cause. [16597, 16612]
-- P1 findings. [16798, 16818, 16821]
+- P1 findings. [16798, 16818, 16821, 16840]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
 - Native TPU GEMM dispatch. [14327, 1560]
 - Exact on every path, every edge and every derivative order. [6267, 2656]
@@ -36,6 +36,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - P2 findings. [16795, 16796, 16806, 16807]
 - MoE transport, role-aware low precision and observability. [4515]
 - Carried upstream fixes, deleted with their releases. [15044, 15062, 15083]
+- Other findings. [16839]
 
 ## Models and interop
 

@@ -74,37 +74,13 @@ def test_a_stalled_pytests_threads_say_which_still_compute(ci, tmp_path):
     assert spinning.cpu >= 10 * max(waiting.cpu, 0.01), (spinning, waiting)
 
 
-def test_a_collect_task_rows_each_file_red_where_it_would_not_import(ci, tmp_path):
-    """The newest Python's collect-only task turns a file's row red where
-    the file does not import or skips on a missing import, and keeps one
-    that imports green, without running any test; a red row says it is a
-    collection's, failing no test of its own."""
-    files = {
-        "test_fine.py": "def test_never_run(): raise SystemExit('ran')\n",
-        "test_broken.py": "import no_such_module_anywhere\n",
-        "test_missing.py": "import pytest\nmissing = pytest.importorskip('no_such_module_anywhere')\n"
-                           "def test_never(): pass\n",
-    }
-    written(tmp_path, files)
-    interpreter(tmp_path, "3.14")
-    out = tmp_path / "verdict.json"
-    ci.collect("3.14", [f"tests/{name}" for name in files], out, 120.0)
-    rows = {row["name"]: row for row in json.loads(out.read_text())["rows"]}
-    assert {name: row["exitCode"] for name, row in rows.items()} == {
-        "3.14:tests/test_fine.py#collect": 0, "3.14:tests/test_broken.py#collect": 1,
-        "3.14:tests/test_missing.py#collect": 1}
-    assert {name: (row["kind"], row["failed"]) for name, row in rows.items() if row["exitCode"]} == {
-        "3.14:tests/test_broken.py#collect": ("collect", []),
-        "3.14:tests/test_missing.py#collect": ("collect", [])}
-    # A collection runs no test, so its rows count no site moved onto YNNPACK's fusions.
-    assert all(row["ynn_switched"] == [] for row in rows.values())
-
-
-def test_a_task_rows_each_file_red_where_ci_would_fail(ci, tmp_path):
-    """A failed test, a skip on a missing import and a file that does not
-    collect each turn their own file's row red; a passing file and an
-    ordinary skip stay green, timed. A red row names the tests that failed
-    where they alone turned it red, and the whole file otherwise."""
+def test_a_task_rows_each_file_red_where_ci_would_fail_and_none_green_on_tests_that_did_not_run(ci, tmp_path):
+    """A failed test, a skip on a missing import, a file that does not collect and one whose tests a hook
+    drops unreported each turn their own file's row red, a red row naming the tests that failed where they
+    alone turned it red and the whole file otherwise; a passing file, an ordinary skip and a file whose every
+    test the selection deselected (`-m "not network"`) stay green, timed. A process that dies after its report
+    leaves every row it ran red, and a run that writes no report leaves every file red, pytest's exit 0
+    though."""
     files = {
         "test_pass.py": "import pytest\ndef test_ok(): pass\n"
                         "def test_skip(): pytest.skip('a GPU test on a CPU run')\n",
@@ -112,43 +88,6 @@ def test_a_task_rows_each_file_red_where_ci_would_fail(ci, tmp_path):
         "test_missing.py": "import pytest\nmissing = pytest.importorskip('no_such_module_anywhere')\n"
                            "def test_never(): pass\n",
         "test_broken.py": "import no_such_module_anywhere\n",
-    }
-    written(tmp_path, files)
-    interpreter(tmp_path, "3.12")
-    out = tmp_path / "verdict.json"
-    ci.task("3.12", [f"tests/{name}" for name in files], "", out, 600.0)
-    rows = {row["name"]: row for row in json.loads(out.read_text())["rows"]}
-    assert {name: row["exitCode"] for name, row in rows.items()} == {
-        "3.12:tests/test_pass.py": 0, "3.12:tests/test_fail.py": 1, "3.12:tests/test_missing.py": 1,
-        "3.12:tests/test_broken.py": 1}
-    assert {name: (row["kind"], row["failed"]) for name, row in rows.items() if row["exitCode"]} == {
-        "3.12:tests/test_fail.py": ("nodes", ["tests/test_fail.py::test_wrong"]),
-        "3.12:tests/test_missing.py": ("whole", []), "3.12:tests/test_broken.py": ("whole", [])}
-    assert rows["3.12:tests/test_pass.py"]["timings"].keys() == {"3.12:tests/test_pass.py"}
-    assert rows["3.12:tests/test_pass.py"]["tests"].keys() == {"tests/test_pass.py::test_ok",
-                                                               "tests/test_pass.py::test_skip"}
-    assert ci.node_of(ET.Element("testcase", classname="tests.test_split.TestB", name="test_b")) == \
-        "tests/test_split.py::TestB::test_b"
-    # A process that dies after its report is written leaves every row it ran red, green cases included;
-    # each file of a task runs in a process of its own (ci.py's `task`), so a file beside it stays green.
-    (tmp_path / "tests/test_dies.py").write_text("import atexit, os\natexit.register(lambda: os._exit(3))\n"
-                                                 "def test_ok(): pass\n")
-    ci.task("3.12", ["tests/test_pass.py", "tests/test_dies.py"], "", out, 600.0)
-    rows = json.loads(out.read_text())["rows"]
-    assert {row["name"]: (row["exitCode"], row.get("kind")) for row in rows} == {
-        "3.12:tests/test_pass.py": (0, None), "3.12:tests/test_dies.py": (1, "whole")}
-
-
-def test_a_file_pytest_reports_nothing_of_is_red_unless_its_collection_shows_every_test_deselected(
-        ci, tmp_path):
-    """Every requested file is accounted for by its tests' rows, or by its collection: one whose every
-    test the selection deselected (`-m "not network"`) is green, though another file of its task fails. A
-    file whose tests vanish from the run with no word (a hook dropping them unreported) is red, and so is
-    every file of a run that wrote no report at all, though pytest exits 0: CI never goes green on tests
-    that did not run."""
-    files = {
-        "test_pass.py": "def test_ok(): pass\n",
-        "test_fails.py": "def test_no(): assert False\n",
         "test_online.py": "import pytest\n@pytest.mark.network\ndef test_fetch(): pass\n",
         "test_dropped.py": "def test_one(): pass\ndef test_two(): pass\n",
     }
@@ -161,10 +100,25 @@ def test_a_file_pytest_reports_nothing_of_is_red_unless_its_collection_shows_eve
     ci.task("3.12", [f"tests/{name}" for name in files], "", out, 600.0)
     rows = {row["name"]: row for row in json.loads(out.read_text())["rows"]}
     assert {name: row["exitCode"] for name, row in rows.items()} == {
-        "3.12:tests/test_pass.py": 0, "3.12:tests/test_fails.py": 1, "3.12:tests/test_online.py": 0,
-        "3.12:tests/test_dropped.py": 1}
-    assert rows["3.12:tests/test_dropped.py"].get("kind") == "whole"
-    # A run that writes no report: pytest exits 0, and no file of it is green.
+        "3.12:tests/test_pass.py": 0, "3.12:tests/test_fail.py": 1, "3.12:tests/test_missing.py": 1,
+        "3.12:tests/test_broken.py": 1, "3.12:tests/test_online.py": 0, "3.12:tests/test_dropped.py": 1}
+    assert {name: (row["kind"], row["failed"]) for name, row in rows.items() if row["exitCode"]} == {
+        "3.12:tests/test_fail.py": ("nodes", ["tests/test_fail.py::test_wrong"]),
+        "3.12:tests/test_missing.py": ("whole", []), "3.12:tests/test_broken.py": ("whole", []),
+        "3.12:tests/test_dropped.py": ("whole", [])}
+    assert rows["3.12:tests/test_pass.py"]["timings"].keys() == {"3.12:tests/test_pass.py"}
+    assert rows["3.12:tests/test_pass.py"]["tests"].keys() == {"tests/test_pass.py::test_ok",
+                                                               "tests/test_pass.py::test_skip"}
+    assert ci.node_of(ET.Element("testcase", classname="tests.test_split.TestB", name="test_b")) == \
+        "tests/test_split.py::TestB::test_b"
+    # Each file of a task runs in a process of its own (ci.py's `task`), so a file beside a dying one stays
+    # green.
+    (tmp_path / "tests/test_dies.py").write_text("import atexit, os\natexit.register(lambda: os._exit(3))\n"
+                                                 "def test_ok(): pass\n")
+    ci.task("3.12", ["tests/test_pass.py", "tests/test_dies.py"], "", out, 600.0)
+    assert {row["name"]: (row["exitCode"], row.get("kind"))
+            for row in json.loads(out.read_text())["rows"]} == {
+        "3.12:tests/test_pass.py": (0, None), "3.12:tests/test_dies.py": (1, "whole")}
     (tmp_path / "tests" / "conftest.py").write_text(
         "def pytest_configure(config):\n    config.option.xmlpath = None\n")
     ci.task("3.12", ["tests/test_pass.py", "tests/test_online.py"], "", out, 600.0)
@@ -871,10 +825,12 @@ def test_dry_prepare_excludes_compiles_at_run_across_planning_and_split(ci, tmp_
 def test_structured_collection_grades_errors_and_skipped_imports_without_scraping_stdout(
     ci, tmp_path, monkeypatch,
 ):
-    """Selection (`collection.selected`) and collection grading (`ci.collect`) read pytest's structured
-    collect reports (`pins.py`), so stdout text resembling error/skip headers never poisons sibling files,
-    ordinary skips mentioning `could not import` stay green, and truncated, non-UTF-8, or schema-invalid
-    selection files fall back to red verdict rows instead of crashing."""
+    """The newest Python's collect-only task runs no test and turns a file's row red where it does not import
+    or skips on a missing import, a collection's red failing no test of its own; selection
+    (`collection.selected`) and collection grading (`ci.collect`) read pytest's structured collect reports
+    (`pins.py`), so stdout text resembling error/skip headers never poisons sibling files, ordinary skips
+    mentioning `could not import` stay green, and truncated, non-UTF-8 or schema-invalid selection files fall
+    back to red rows instead of crashing."""
     files = {
         "test_fine.py": "def test_never_run(): raise SystemExit('ran')\n",
         "test_noisy.py": (
@@ -908,7 +864,12 @@ def test_structured_collection_grades_errors_and_skipped_imports_without_scrapin
         "3.14:tests/test_broken.py#collect": 1,
         "3.14:tests/test_missing.py#collect": 1,
     }
-    assert {rows[f"3.14:tests/test_{n}.py#collect"]["kind"] for n in ("broken", "missing")} == {ci.COLLECT}
+    assert {(rows[f"3.14:tests/test_{n}.py#collect"]["kind"],
+             tuple(rows[f"3.14:tests/test_{n}.py#collect"]["failed"]))
+            for n in ("broken", "missing")} == {(ci.COLLECT, ())}
+    # A collection runs no test (test_fine's raises if it does), so its rows count no site moved onto
+    # YNNPACK's fusions.
+    assert all(row["ynn_switched"] == [] for row in rows.values())
     _, raw_done = ci.collection.collected("3.14", names, 120.0, tolerant=True)
     assert "ERROR collecting tests/test_fine.py" in raw_done.stdout.splitlines()
     monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
