@@ -61,7 +61,8 @@ RED_SITE = """
 @pytest.mark.check1_shards(seeds=2, per_task=5)
 def test_red_site():
     assert os.environ.get("DEW_CHECK1_DRAWS") != "2:7", "this map task's draws failed"
-""""""A second site of 10 draws, its first stage's 2 a map task and its second's 5, whose first later task
+"""
+"""A second site of 10 draws, its first stage's 2 a map task and its second's 5, whose first later task
 fails."""
 
 DRAWS = "def drawn(start, stop):\n    return ' '.join(str(seed) for seed in range(start, stop))\n"
