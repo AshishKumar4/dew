@@ -1823,6 +1823,12 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                              dtypes, several=False, transpose_rhs=transpose_rhs,
                              interpret_on_cpu=interpret_on_cpu, precision=precision, dense=dense, first=first,
                              gather=gather, summed_as=summed_as or dtypes, visible_epilogue=visible)
+            chain = _parts_chained(lhs, rhs, group_sizes, counts, epilogue, epilogue_arrays, epilogue_axes,
+                                   dtypes, transpose_rhs=transpose_rhs, interpret=interpret, dense=dense,
+                                   interpret_on_cpu=interpret_on_cpu, whole=whole,
+                                   tabled=first is not None or gather is not None)
+            if chain is not None:
+                return chain
             return _in_parts(part, lhs, rhs, counts, epilogue, epilogue_arrays, epilogue_axes, dtypes)
         call, product = _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue,
                                    epilogue_arrays, epilogue_axes, dtypes, several=several,
@@ -2248,6 +2254,41 @@ def _in_parts(product, lhs, rhs, counts: tuple[int, int], epilogue, epilogue_arr
     whole = functools.partial(_summed_then, epilogue) if epilogue is not None else _added
     return product(left[i], right[j], whole, (total, *epilogue_arrays), (('rows', 'columns'), *epilogue_axes),
                    dtypes)
+
+
+def _parts_chained(lhs, rhs, group_sizes, counts: tuple[int, int], epilogue, epilogue_arrays, epilogue_axes,
+                   dtypes, *, transpose_rhs: bool, interpret: bool, interpret_on_cpu: bool, dense: bool,
+                   whole: bool, tabled: bool):
+    """`_in_parts`' terms as one launch where Mosaic GPU's takes them chained (`gmm_call`'s `chained`, row
+    16795): their bf16 parts end to end over the joined depths, smallest first, one fp32 accumulator and one
+    store, `epilogue` (which no chained launch takes) on the whole sum after it in XLA, as `_apart` runs
+    one. Its sum reassociates the terms' as a product's walk does its depth's: check 1 against float64
+    (`chained.guarded_walk`'s contract). A launch a term read and wrote the fp32 sum each: an fp32 product
+    of 256 deep into 2048 columns wrote its output six times over. None where no launch chains them (a
+    table or a stack's matrix, a family that does not choose its sources, depths of no whole steps)."""
+    from dew.nn.kernels.gemm_route import _mosaic_route
+
+    if tabled:
+        return None
+    left, right = _bf16_parts(lhs, counts[0]), _bf16_parts(rhs, counts[1])
+    (rows, matrix), *rest = [(left[a], right[b]) for a, b in terms(*counts)]
+    wide = (jnp.dtype(jnp.float32),)
+    outs = wide if epilogue is not None else dtypes
+    # Each term's products exact, 16-bit ones, their sum the tensor cores' over the joined depths.
+    options = {'transpose_rhs': transpose_rhs, 'precision': jax.lax.Precision.DEFAULT, 'dense': dense,
+               'summed_as': wide, 'chained': tuple(rest)}
+    call, product = _gemm_call(rows, matrix, group_sizes, None, (), (), None, (), (), outs, several=False,
+                               interpret=interpret, paired=None, first=None, gather=None, scatter=None,
+                               **options)
+    route = _mosaic_route(call, product, whole)
+    if not route:
+        return None
+    total = _gemm(rows, matrix, group_sizes, None, (), (), None, (), (), outs, several=False,
+                  interpret_on_cpu=interpret_on_cpu, selected=route, **options)
+    if epilogue is None:
+        return total
+    sides = hook_sides.rows(epilogue_arrays, epilogue_axes, group_sizes, lhs.shape[0])
+    return _tupled(epilogue, total, *sides)[0].astype(dtypes[0])
 
 
 def _bf16_parts(x, count: int) -> tuple[jax.Array, ...]:

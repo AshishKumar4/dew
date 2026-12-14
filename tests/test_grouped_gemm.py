@@ -28,7 +28,7 @@ from dew.nn.kernels import (
     tuning,
 )
 from dew.nn.kernels.templates.gemm import allocations, mosaic_gpu, mosaic_tgmm, pricing, tiling
-from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.moe import expert_projection
 
 pytestmark = pytest.mark.kernel
@@ -373,6 +373,37 @@ def the_template_takes_a_gpt_oss_width_as_exactly_as_xla():
 
     assert_as_exact(jax.jit(through_template), jax.jit(projection("xla")), draw, "template gpt-oss width",
                     seeds=SEEDS, truth_fn=projection("xla", jnp.float64))
+
+
+@INTERPRETS
+@pytest.mark.parametrize("hooked", [False, True], ids=["plain", "epilogue"])
+def test_an_fp32_products_parts_are_one_chained_launch_on_par_with_float64(hooked):
+    """`gemm._parts_chained` (row 16795): an fp32 product asked at the highest precision runs its operands'
+    bf16 parts' six terms as one launch of an H100's template over their joined depths, one accumulator and
+    one store (a launch a term read and wrote the fp32 sum each), an epilogue on the whole sum after it; on
+    par with XLA's fp32 product against float64 (check 1)."""
+    sizes = jnp.asarray([96, 160], jnp.int32)
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        return (jnp.asarray(rng.normal(size=(256, 128)), jnp.float32),
+                jnp.asarray(rng.normal(size=(2, 128, 128)) / 8, jnp.float32))
+
+    def product(kernel, dtype=jnp.float32):
+        def run(x, w):
+            with generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel):
+                return gemm.gemm(x.astype(dtype), w.astype(dtype), sizes, out_dtype=dtype,
+                                 precision=jax.lax.Precision.HIGHEST, interpret_on_cpu=True,
+                                 epilogue=Hook(jnp.tanh) if hooked else NO_HOOK)
+        return run
+
+    with tuning.seen() as launched:
+        jax.eval_shape(product("mosaic"), *draw(0))
+    chains = [len(each.arguments.arguments.get("chained") or ()) for each in launched
+              if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert chains == [5], chains
+    assert_as_exact(jax.jit(product("mosaic")), jax.jit(product("xla")), draw, "fp32 parts chained",
+                    seeds=SEEDS, truth_fn=product("xla", jnp.float64))
 
 
 def test_cutlass_eligibility_reads_the_wheels_dispatch_for_a_gpu_no_target_names():
