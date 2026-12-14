@@ -143,6 +143,10 @@ class FitStarted:
     groups: Mapping[str, str] | None = None
     """Where the optimizer's split sent each parameter and why, by its path (`dew.optim.OptimConfig.groups`:
     Muon's matrices beside AdamW's vectors, lookups and filters); None for an optimizer that splits none."""
+    compilation_cache: Mapping[str, JSON] | None = None
+    """The persistent compilation cache the run's process reads as it starts (`dew._cache.kept_compilations`):
+    its directory and the executables it holds; None where it reads none. A resume whose cache holds none
+    compiles its programs again."""
 
 
 @dataclasses.dataclass(frozen=True)

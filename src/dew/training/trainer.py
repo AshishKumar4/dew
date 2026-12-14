@@ -33,6 +33,7 @@ from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from typing_extensions import TypeVar as DefaultTypeVar
 
 from dew import _faults, _position
+from dew._cache import kept_compilations
 from dew._cleanup import attempted
 from dew._coordination import agree_process_phase, agreed, agreed_same, broadcast_from_process_zero
 from dew._records import JSON
@@ -1803,7 +1804,8 @@ class Trainer(Generic[Loss, Effects]):
             split_share(state.variables),
             seed=self.seed, tokens=plan.tokens, examples=self._shape.examples,
             cadences=plan.recorded(self._config, self.accumulation, clocked=self._shape.examples is not None),
-            groups=self._groups(state))
+            groups=self._groups(state),
+            compilation_cache=kept_compilations(resumed=checkpoints is not None and position is not None))
         self._report(started, current)
         if run.restarted is not None:
             self._report(DataRestarted(current, run.restarted), current)

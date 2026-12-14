@@ -152,6 +152,37 @@ def kept_beside(name: str, *, variable: str | None = None, configured: bool = Fa
     return None if not cache or is_uri(cache) else Path(cache) / name
 
 
+ENTRY = "-cache"
+"""The suffix of each executable JAX's file cache holds (`jax._src.lru_cache`), beside its access time's."""
+
+
+def kept_compilations(*, resumed: bool = False) -> dict[str, JSON] | None:
+    """The persistent compilation cache this process reads, as a run's start records it
+    (`dew.telemetry.FitStarted.compilation_cache`): its directory and the executables it holds then (JAX's
+    entries, `ENTRY`), none for a directory not made yet; None where JAX's cache is off or no directory is
+    set. A resumed run's start (`resumed`) whose directory holds none was handed a cache its earlier
+    process's did not survive into, which it says: an 8 x H100 run resumed in a fresh container missed
+    every program, its step compiled again in 285 s. A bucket's count (`is_uri`) is None, a listing its
+    client's call, as an unreadable directory's."""
+    directory = jax.config.jax_compilation_cache_dir
+    if not jax.config.jax_enable_compilation_cache or not directory:
+        return None
+    entries: int | None = None
+    if not is_uri(directory):
+        try:
+            with os.scandir(directory) as listed:
+                entries = sum(entry.name.endswith(ENTRY) for entry in listed)
+        except FileNotFoundError:
+            entries = 0
+        except OSError:
+            entries = None
+    if resumed and entries == 0:
+        _log.warning("the run resumes with no executable in its compilation cache %s: it compiles its "
+                     "programs again, its earlier process's cache not kept here (a directory on storage "
+                     "the run keeps, trainer.compilation_cache_dir, keeps it)", directory)
+    return {"directory": directory, "entries": entries}
+
+
 def read_kept(path: Path) -> JSON | None:
     """The record kept at `path` (`keep`), or None where none is or it cannot be read (a home it cannot
     open, whose write the keeping then logs as its miss), or where it does not parse (another writer's
