@@ -633,6 +633,82 @@ def _ored(operand: jax.Array, places: tuple[jax.Array, ...], values: jax.Array) 
 key_bits = nested(_key_bits, static_argnames=("words",))
 
 
+def _bits_tiles(bits: jax.Array, block_k: int) -> tuple[jax.Array, jax.Array]:
+    """Each query's key tiles of `block_k` keys (a whole number of words) as its keys' bits (`key_bits`,
+    `[B, W, Q]`) hold them, `[B, Q, Kb]`: whether it sees a key of the tile, and whether it sees every key;
+    the bits' last word, past every tile, read by none."""
+    words = block_k // 32
+    rows, _, queries = bits.shape
+    tiles = (bits.shape[1] - 1) // words
+    held = bits[:, :tiles * words].reshape(rows, tiles, words, queries)
+    seen, whole = jnp.any(held != 0, axis=2), jnp.all(held == -1, axis=2)
+    return jnp.moveaxis(seen, 1, 2), jnp.moveaxis(whole, 1, 2)
+
+
+def _first_and_past(held: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Over `held`'s last axis, the first place it holds and one past its last, `(0, 0)` where it holds
+    none."""
+    some = jnp.any(held, axis=-1)
+    first = jnp.argmax(held, axis=-1).astype(jnp.int32)
+    past = held.shape[-1] - jnp.argmax(held[..., ::-1], axis=-1).astype(jnp.int32)
+    return jnp.where(some, first, 0), jnp.where(some, past, 0)
+
+
+def _bits_block_map(bits: jax.Array, query_ids: jax.Array | None, key_ids: jax.Array | None, block_q: int,
+                    block_k: int) -> BlockMap:
+    """The `BlockMap` of a call whose walks read its keys' bits (`key_bits`) at `block_q` by `block_k`
+    tiles, read off the bits rather than its runs (`block_map`'s envelopes, sorts and tree): a query block
+    reads the key tiles some query of it sees a key of, `[lo, hi)` enveloping them, sees whole the longest
+    stretch of tiles its every query sees every key of, and a key tile is read by the query blocks reading
+    it; each row by its own (`row_shards`)."""
+    blocks = row_shards(functools.partial(_row_bits_map, block_q=block_q, block_k=block_k), bits)
+    return dataclasses.replace(blocks, query_doc=_uniform_doc(query_ids, block_q),
+                               key_doc=_uniform_doc(key_ids, block_k))
+
+
+def _row_bits_map(bits: jax.Array, block_q: int, block_k: int) -> BlockMap:
+    seen, whole = (_blocked(tiles, block_q, fill=False) for tiles in _bits_tiles(bits, block_k))
+    read, whole = jnp.any(seen, axis=2), jnp.all(whole, axis=2)  # [B, Qb, Kb]
+    lo, hi = _first_and_past(read)
+    # The longest stretch of whole tiles: at each tile the whole tiles since the last one not whole.
+    counted = jnp.cumsum(whole, axis=-1, dtype=jnp.int32)
+    stretch = counted - jax.lax.cummax(jnp.where(whole, 0, counted), axis=whole.ndim - 1)
+    longest = jnp.max(stretch, axis=-1)
+    full_hi = jnp.where(longest > 0, jnp.argmax(stretch, axis=-1).astype(jnp.int32) + 1, lo)
+    full_lo = jnp.where(longest > 0, full_hi - longest, lo)
+    q_lo, q_hi = _first_and_past(jnp.swapaxes(read, 1, 2))
+    return BlockMap(lo, hi, full_lo, full_hi, q_lo, q_hi, None, None, block_q, block_k)
+
+
+bits_block_map = nested(_bits_block_map, static_argnames=("block_q", "block_k"))
+
+
+def walk_table(read: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """The walk over the key tiles each query block reads (`read` `[B, Qb, Kb]`): each block's tiles in order,
+    laid `[B, Qb * Kb]` (a step's tile at its block's first place and the step's index, none past its count),
+    which a walk reads a step's tile off, and each block's count, `[B, Qb]`."""
+    rows, blocks, tiles = read.shape
+    count = jnp.sum(read, axis=-1, dtype=jnp.int32)
+    step = jnp.where(read, jnp.cumsum(read, axis=-1, dtype=jnp.int32) - 1, tiles)
+    row, block, tile = (jax.lax.broadcasted_iota(jnp.int32, read.shape, axis) for axis in range(3))
+    table = jnp.zeros(read.shape, jnp.int32).at[row, block, step].set(tile, mode="drop")
+    return table.reshape(rows, blocks * tiles), count
+
+
+def _bits_walk(bits: jax.Array, pair: int, block_k: int) -> tuple[jax.Array, jax.Array]:
+    """A call of runs' walks over the key tiles its query blocks of `pair` queries read (`walk_table`), off
+    its keys' bits (`key_bits`); each row by its own (`row_shards`)."""
+    return row_shards(functools.partial(_row_bits_walk, pair=pair, block_k=block_k), bits)
+
+
+def _row_bits_walk(bits: jax.Array, pair: int, block_k: int) -> tuple[jax.Array, jax.Array]:
+    seen, _ = _bits_tiles(bits, block_k)
+    return walk_table(jnp.any(_blocked(seen, pair, fill=False), axis=2))
+
+
+bits_walk = nested(_bits_walk, static_argnames=("pair", "block_k"))
+
+
 def _readers(ranges: jax.Array, key_blocks: int) -> tuple[jax.Array, jax.Array]:
     """Each key block's first query block and one past its last whose ranges `[B, Qb, R, 2]` hold it, `(0, 0)`
     where none does (`BlockMap.q_lo`, `q_hi`): each range an update of the key blocks it holds, never a query
