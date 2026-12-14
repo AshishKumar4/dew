@@ -261,7 +261,8 @@ def test_an_ungated_norms_wide_rows_take_the_masked_launch_at_their_own_warps(st
     def step(x, branch, scale, cotangent):
         def forward(x, branch, scale):
             if stream:
-                return stream_rms_normalized(x, branch, scale, 1e-6, jnp.bfloat16, False, False, True,
+                return stream_rms_normalized(x, branch, scale, 1e-6, jnp.bfloat16, scale_offset=False,
+                                             scale_after_cast=False, fp32_statistics=True,
                                              implementation="pallas")
             return (rms_normalized(x, scale, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False,
                                    fp32_statistics=True, implementation="pallas"),)
