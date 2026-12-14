@@ -163,15 +163,24 @@ jobs:
           if unknown:
               raise SystemExit(f"unknown check_gates entries: {unknown}")
 
-          dedicated = {"collect-3.12", "collect-3.14", "pyright", "duplicate-structure"}
-          shards = []
+          # Each collection on its own Python and fixtures; the other slow gates grouped, so the lint's jobs stay
+          # few beside the test shards under GitHub's cap on concurrent jobs (each job pays minutes of setup
+          # before its gates): tools/ type checks in two shards, pyright with duplicate-structure, the rest fast.
+          tool_types = [gate for gate in requested if re.fullmatch(r"tool-types-[0-9]+", gate)]
+          grouped = {"collect-3.12": "collect-3.12", "collect-3.14": "collect-3.14", "pyright": "pyright",
+                     "duplicate-structure": "pyright",
+                     **{gate: f"tool-types-{'ab'[2 * index // len(tool_types)]}"
+                        for index, gate in enumerate(tool_types)}}
+          held = {}
           fast = []
           for gate in requested:
-              if gate in dedicated or re.fullmatch(r"tool-types-[0-9]+", gate):
-                  py = "3.14" if gate == "collect-3.14" else ""
-                  shards.append({"name": gate, "gates": [gate], "python": py, "fixtures": gate.startswith("collect-")})
-              else:
+              if gate not in grouped:
                   fast.append(gate)
+                  continue
+              name = grouped[gate]
+              held.setdefault(name, {"name": name, "gates": [], "python": "3.14" if name == "collect-3.14" else "",
+                                     "fixtures": name.startswith("collect-")})["gates"].append(gate)
+          shards = list(held.values())
           if fast:
               shards.insert(0, {"name": "fast", "gates": fast, "python": "", "fixtures": False})
 
