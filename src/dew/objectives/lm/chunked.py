@@ -840,7 +840,10 @@ def _whole_head_bwd(chunks, precision, predict, temperature, picked, group, save
     logits: the logits' cotangent as `_logits_cotangent` gives it to both
     products, the head's gradient accumulated in fp32 once, and an fp32 head's
     state gradient over the tiled head's column tiles (`_state_product`); the
-    logits and their cotangent under the whole head's name (`HEAD_SCOPE`)."""
+    logits and their cotangent under the whole head's name (`HEAD_SCOPE`). A
+    plain bf16 head whose fused loss takes the template (`_fused_gradients`)
+    makes no cotangent: both products form it from the kept logits as they read
+    them (`linear_ce.head_chunk_gradients`)."""
     del predict
     raw, (peaks, masses, rests) = saved
     hidden, table, targets, excluded, softcap, columns = operands
@@ -848,14 +851,28 @@ def _whole_head_bwd(chunks, precision, predict, temperature, picked, group, save
     work = at_least_fp32(hidden.dtype)
     operands = _operand_dtype(precision, work)
     features = table.shape[1]
+    flat, labels = hidden.reshape(-1, features), targets.reshape(-1)
+    if _fused_gradients(flat, table, labels, operands, excluded, softcap, columns, precision, temperature,
+                        picked, group):
+        from dew.nn.kernels.templates.gemm import linear_ce
+
+        # The kept bf16 logits read by both products, whose prologues form their cotangent as they read
+        # them (`linear_ce.head_chunk_gradients`): no fp32 logits or cotangent made.
+        with jax.named_scope(HEAD_SCOPE):
+            d_states, d_table = linear_ce.head_chunk_gradients(
+                raw, table.astype(operands), flat.astype(operands), labels, peaks, masses, rests,
+                loss_cotangent.reshape(-1), partition_cotangent.reshape(-1))
+        d_states, d_table = with_gradients_formed(d_states.reshape(hidden.shape).astype(hidden.dtype),
+                                                  d_table.astype(table.dtype))
+        return (d_states, d_table, zero_from_primal(targets), zero_from_primal(excluded), None,
+                _Columns(None, None))
     with jax.named_scope(HEAD_SCOPE):
         logits, pullback = _capped(_widened(raw), softcap, columns, temperature)
-        d_logits = _softmax_cotangent(logits, 0, excluded, peaks, masses, rests, targets.reshape(-1),
+        d_logits = _softmax_cotangent(logits, 0, excluded, peaks, masses, rests, labels,
                                       loss_cotangent.reshape(-1), partition_cotangent.reshape(-1), picked)
     width = None if precision is BF16 else tile_columns(table.shape[0], chunks, chunked_tile()[1])
     d_states, d_table, d_cap, d_columns = _head_backward(
-        pullback, d_logits, table.astype(operands), hidden.reshape(-1, features).astype(operands), precision,
-        work, width)
+        pullback, d_logits, table.astype(operands), flat.astype(operands), precision, work, width)
     d_states, (d_table, d_cap, d_columns) = with_gradients_formed(
         d_states.reshape(hidden.shape).astype(hidden.dtype), (d_table.astype(table.dtype), d_cap, d_columns))
     return d_states, d_table, zero_from_primal(targets), zero_from_primal(excluded), d_cap, d_columns
