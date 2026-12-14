@@ -441,6 +441,37 @@ def _row_runs(selected, bounds, slots, own=None, *, causal: bool):
     return jax.lax.stop_gradient(runs)
 
 
+def ordered_runs(selected, bounds, own):
+    """`selected_runs` of a selection whose entries' runs lie in key order as their indices do and apart (a
+    document's windows, `documents.document_windows`, none selected twice: `top_k_selection`'s), each query's
+    `own` run past them all: its runs its indices' bounds sorted, its own run next, its empty slots after,
+    `[B, Q, S + 1, 2]`. One sort of 16-bit keys a query where its entries are fewer than 65535 (a radix sort
+    on a GPU, where a sort of several keys, `selected_runs`', compares them in turn), else `selected_runs`."""
+    entries = bounds.shape[-2]
+    if entries >= _NO_ENTRY:
+        return selected_runs(selected, bounds, own=own, causal=False)
+    bounds = jnp.broadcast_to(bounds, (selected.shape[0], *bounds.shape[-2:]))
+    return row_shards(_row_ordered_runs, selected, bounds, own)
+
+
+_NO_ENTRY = 0xFFFF
+"""An `ordered_runs` key past every entry and the own run (`entries`): an empty slot's."""
+
+
+def _row_ordered_runs(selected, bounds, own):
+    """`ordered_runs` over operands laid out a row each (`bounds` `[B, T, 2]`)."""
+    entries = bounds.shape[-2]
+    keys = jnp.where(selected >= 0, selected, _NO_ENTRY).astype(jnp.uint16)
+    keys = jnp.concatenate([keys, jnp.full((*keys.shape[:-1], 1), entries, jnp.uint16)], axis=-1)
+    taken = jnp.sort(keys, axis=-1).astype(jnp.int32)
+    at = jnp.minimum(taken, entries - 1).reshape(taken.shape[0], -1)
+    picked = jnp.take_along_axis(bounds, at[..., None], axis=1).reshape(*taken.shape, 2)
+    runs = jnp.where((taken == entries)[..., None], own[..., None, :], picked)
+    # An empty own run reads as an empty slot, (0, 0), as `selected_runs` lays it.
+    held = (taken < _NO_ENTRY) & (runs[..., 1] > runs[..., 0])
+    return jax.lax.stop_gradient(jnp.where(held[..., None], runs, 0))
+
+
 class IndexedCall(NamedTuple):
     """`selected_attention`'s one call of the template's indexed form (`indexed_call`): its query, keys and
     values a selection a row (`[B * R, S, h, D]`), its keyword arguments (`key_runs` among them) and its

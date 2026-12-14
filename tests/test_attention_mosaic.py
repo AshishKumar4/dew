@@ -425,14 +425,38 @@ def scattered_runs(tokens: int, runs: int) -> np.ndarray:
 @INTERPRETS
 def test_runs_past_a_walks_registers_are_read_as_their_keys_bits_interpreted():
     """72 scattered causal runs a query, past a warpgroup walk's registers and a tcgen05 one's: their keys'
-    bits (`attention.key_bits`) hold exactly the keys the runs do, none past them, and the forward and
-    backward reading them are on par with the reference (check 1) on sm90 and sm103."""
+    bits (`attention.key_bits`) hold exactly the keys the runs do, none past them; the tiles read off them
+    (`bits_block_map`, `bits_walk`) are those a query of a block sees a key of, its whole stretch the
+    longest every query sees whole, each key tile's readers the blocks reading it, each pair's walk its
+    read tiles in order; and the forward and backward reading them are on par with the reference (check 1)
+    on sm90 and sm103."""
     spans = template.spans(256, 256, 1, causal=True, runs=jnp.asarray(scattered_runs(256, 72)))
     places = jnp.arange(9 * 32)
-    bits = template.key_bits(spans, words=9)[:, places // 32, :] >> (places % 32)[None, :, None] & 1
-    np.testing.assert_array_equal(np.asarray(bits[:, :256]).transpose(0, 2, 1) == 1,
-                                  np.asarray(template.dense(spans)))
+    words = template.key_bits(spans, words=9)
+    bits = words[:, places // 32, :] >> (places % 32)[None, :, None] & 1
+    dense = np.asarray(template.dense(spans))
+    np.testing.assert_array_equal(np.asarray(bits[:, :256]).transpose(0, 2, 1) == 1, dense)
     np.testing.assert_array_equal(np.asarray(bits[:, 256:]), 0)
+    tiles = dense[0].reshape(4, 64, 4, 64)
+    read, whole = tiles.any(axis=(1, 3)), tiles.all(axis=(1, 3))
+    blocks = template.bits_block_map(words, None, None, block_q=64, block_k=64)
+    first_and_past = [(np.flatnonzero(row)[0], np.flatnonzero(row)[-1] + 1) if row.any() else (0, 0)
+                      for row in read]
+    assert list(zip(np.asarray(blocks.lo[0]), np.asarray(blocks.hi[0]), strict=True)) == first_and_past
+    readers = [(np.flatnonzero(col)[0], np.flatnonzero(col)[-1] + 1) if col.any() else (0, 0)
+               for col in read.T]
+    assert list(zip(np.asarray(blocks.q_lo[0]), np.asarray(blocks.q_hi[0]), strict=True)) == readers
+    for block, (lo, hi) in enumerate(zip(np.asarray(blocks.full_lo[0]), np.asarray(blocks.full_hi[0]),
+                                         strict=True)):
+        assert whole[block, lo:hi].all()
+        marks = "".join("1" if seen else "0" for seen in whole[block])
+        longest = max(len(stretch) for stretch in marks.split("0"))
+        assert hi - lo == longest
+    table, count = template.bits_walk(words, pair=128, block_k=64)
+    pairs = dense[0].reshape(2, 128, 4, 64).any(axis=(1, 3))
+    for pair, held in enumerate(pairs):
+        steps = np.asarray(table[0, pair * 4:pair * 4 + int(count[0, pair])])
+        np.testing.assert_array_equal(steps, np.flatnonzero(held))
     _check_spans("scattered runs", spans, (1, 256, 2, 1), [("sm90", None), ("sm103", None)], interpret=True,
                  backward=True, include_forward=True, routed=False, seeds=8)
 
