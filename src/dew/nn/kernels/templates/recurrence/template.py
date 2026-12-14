@@ -262,7 +262,13 @@ def trained_form(delta: bool, rounded: bool, dtype, *, per_key: bool, wide: bool
 def _trains_form(ba: tokamax.BoundArguments) -> bool:
     """Whether the template trains the bound call's form (`trained_form`), as `mosaic_rule` reads it."""
     arguments = ba.arguments
-    return trained_form(arguments.get("delta", True), arguments.get("rounded", False), _dtype(ba),
+    delta, rounded = arguments.get("delta", True), arguments.get("rounded", False)
+    # A decay a key dimension without the delta rule trains as the read erase's (`chunk_forward.erased`).
+    erasing = chunk_forward.erased(delta, arguments["key"], arguments["g"], rounded=rounded,
+                                   skipped=arguments.get("skip") is not None, apart=arguments.get("apart", 0),
+                                   values_gated=arguments.get("values_gated", False),
+                                   unit_write=arguments.get("unit_write", False))
+    return trained_form(delta or erasing, rounded, _dtype(ba),
                         per_key=arguments["g"].ndim == 4, wide=arguments.get("wide", False),
                         normed=arguments.get("normed"))
 
@@ -335,7 +341,9 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
              "unit_write": unit_write, "family": issuing, "ranged": ranged(dtype, delta, bound)}
     run = {"interpret": interpret, "scale": scale, **forms}
     target = Mosaic.launched()
-    trainable = trained_form(delta, rounded, dtype, per_key=g.ndim == 4, wide=wide, normed=normed)
+    erasing = chunk_forward.erased(delta, key, g, rounded=rounded, skipped=skip is not None, apart=apart,
+                                   values_gated=values_gated, unit_write=unit_write)
+    trainable = trained_form(delta or erasing, rounded, dtype, per_key=g.ndim == 4, wide=wide, normed=normed)
 
     # The launch tracing the forward (`report.launch_digest`), whose name the fast backward's kernels carry
     # too (`report.relaunched`): JAX traces the backward after that launch's scope ended.

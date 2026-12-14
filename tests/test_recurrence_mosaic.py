@@ -721,7 +721,8 @@ def every_hook_the_mosaic_mainloop_takes_is_as_exact_as_the_recurrence_token_by_
     (`the_mosaic_forward_is_as_exact_as_its_reference`), which they put far off the fp32 recurrence; and
     fla's simple GLA, lightning attention's, whose fast forms take fla's rounding
     (`test_lightning_attentions_fast_forms_are_as_exact_as_flas_rounding_interpreted`)."""
-    upstream = hooks.delta or hooks.rated or recurrence_chunk.simple_gla(hooks)
+    upstream = (hooks.delta or hooks.rated or recurrence_chunk.simple_gla(hooks)
+                or recurrence_chunk.rwkv6(hooks))
     forms = 'accurate' if upstream else generation.numerics().forms
     (sample,) = hooked_draw(hooks, packed, 0)
     if not formed(forms, taken)(sample, hooks):

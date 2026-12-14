@@ -19,7 +19,7 @@ from dew.nn.kernels.chunked_launch import zero_padded
 from dew.nn.kernels.templates import mosaic, operands, product, resources, swizzling
 from dew.nn.kernels.templates.operands import Issuer, Parts
 from dew.nn.kernels.templates.recurrence import key_backward
-from dew.nn.kernels.templates.recurrence.chunk_forward import ForkedTable, _Run, prepared
+from dew.nn.kernels.templates.recurrence.chunk_forward import ForkedTable, _Run, erased_form, prepared
 from dew.nn.kernels.templates.recurrence.mainloop import (
     Call,
     Held,
@@ -87,7 +87,8 @@ def fast_backward_form(delta: bool, rounded: bool, dtype, *, per_key: bool = Fal
     accurate forms), held to the portable math; either in fp32 under the run's fast forms (`rounded`), its
     operands in two bf16 parts (`mainloop.FAST_PARTS`), or in three under the accurate forms, held to the
     portable math (tests/test_recurrence_mosaic_gradient.py, row 9700). An fp16 call without the delta
-    rule, which no recording holds, a decay a key dimension without it or in fp32's three parts, and a bf16
+    rule, which no recording holds, a decay a key dimension without it (but 16-bit RWKV6's at fla's
+    rounding, trained as the read erase's, `chunk_forward.erased`) or in fp32's three parts, and a bf16
     call's held in three parts whose output is fp32 (`wide`: an epilogue reads it, Mamba2's gated norm), its
     gradient fp32 where the launches read it in bf16 (rounded so, Mamba2's step's gradient under its norm was
     2.2e-3 from float64 against the portable math's 3.1e-7), take none. A decay a key dimension's form takes
@@ -179,6 +180,9 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
     (`_tabled_gradients`, `_entered_gradient`). Under `reads` the system's rows and weights are theirs,
     `dreads` their gradient. Where `not decayed` (`Call.decayed`), `dg` is None and no decay terms emit."""
     dtype = jnp.result_type(q, k, v)
+    given_reads = reads
+    delta, reads, erasing = erased_form(delta, k, g, reads, rounded=rounded, skipped=skip is not None,
+                                        apart=apart, values_gated=values_gated, unit_write=unit_write)
     if not fast_backward_form(delta, rounded, dtype, per_key=g.ndim == 4, wide=jnp.dtype(do.dtype) != dtype):
         raise NotImplementedError("the fast backward takes the delta rule (under a decay a key dimension "
                                   "not in fp32 three-part form), or a bf16 or fp32 call without it and a "
@@ -187,14 +191,14 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
                    tiles=tiles, family=family, interpret=interpret, inverse=inverse, kept=kept,
                    firsts=firsts, rounded=rounded, apart=apart, values_gated=values_gated,
                    unit_pairs=unit_pairs, decay_bound=decay_bound, ranged=ranged, forked=forked,
-                   skipped=skip is not None, reads=reads, unit_write=unit_write)
+                   skipped=skip is not None, reads=reads, unit_write=unit_write, erasing=erasing)
     run = dataclasses.replace(run, call=dataclasses.replace(run.call, decayed=decayed, unit_write=unit_write))
     call = run.call
     rows, heads, width, columns = call.rows, call.heads, call.width, call.value_width
     laid_do = call.given.split(run.laid(zero_padded(do.astype(run.dtype), 3, columns)).reshape(rows, -1))
     dht = zero_padded(zero_padded(dfinal.astype(jnp.float32), 2, width), 3, columns).reshape(-1, columns)
     if call.per_key:
-        return _key_kept_backward(run, (q, k, v, g, beta), laid_do, dht, tiles, starts, reads)
+        return _key_kept_backward(run, (q, k, v, g, beta), laid_do, dht, tiles, starts, given_reads)
     # Without the delta rule the launch forming the values' gradient gates them where their columns are the
     # call's own, sparing XLA's separate pass over them; a padded copy's gate saves nothing.
     gates = not delta and not unit_write and run.value_width == columns

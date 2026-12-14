@@ -281,11 +281,17 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
     a training call's norm follows its launches, `recurrence_chunk._normed`), the output is the
     epilogue's."""
     assert normed is None or skip is None or not delta, "an epilogue follows a skip the output launch adds"
+    erasing = False
+    if keeps:
+        # A training forward, in the form its fast backward takes (`erased_form`).
+        delta, reads, erasing = erased_form(delta, k, g, reads, rounded=rounded, skipped=skip is not None,
+                                            apart=apart, values_gated=values_gated, unit_write=unit_write)
     run = prepared(q, k, v, g, beta, h0, starts=starts, max_segments=max_segments, scale=scale, delta=delta,
                    tiles=tiles, family=family, interpret=interpret, keeps=keeps, firsts=firsts,
                    rounded=rounded, apart=apart, values_gated=values_gated, unit_pairs=unit_pairs,
                    decay_bound=decay_bound, unit_write=unit_write, ranged=ranged, forked=forked,
-                   out_dtype=jnp.float32 if wide else None, skipped=skip is not None, reads=reads)
+                   out_dtype=jnp.float32 if wide else None, skipped=skip is not None, reads=reads,
+                   erasing=erasing)
     call, tiles, out_dtype = run.call, run.tiles, run.landed
     # The skip in the launch that holds the values as given (`Call.gated_keys`); where they hold them gated,
     # added to the output after it, landed fp32 (the output rounded once).
@@ -435,6 +441,28 @@ def _taken(dtype, family: mosaic.Family | None, *, per_key: bool, rounded: bool,
     return family
 
 
+def erased(delta: bool, k, g, *, rounded: bool, skipped: bool = False, apart: int = 0,
+           values_gated: bool = False, unit_write: bool = False) -> bool:
+    """Whether a training call runs as the delta rule erasing along reads of zero (row 16678): a 16-bit
+    decay a key dimension without the delta rule at its upstream release's rounding (`rounded`: RWKV6's,
+    whose bar is fla's `chunk_rwkv6`, `recurrence_chunk.rwkv6`), `S' = D S + beta k v^T`, is exactly the read
+    erase's `S' = (I - beta k 0^T) D S + beta k v^T` (`recurrence.Hooks.erase` 'read'), whose fast backward
+    under a decay a key dimension (`key_backward`) takes it at fla's rounding; its write gate the call's own
+    (`prepared`'s `erasing`), its zero reads' gradient no operand's. An fp32 call, one under the accurate
+    forms, a skip, a readout apart or a unit write keeps its own launches."""
+    return (not delta and g.ndim == 4 and rounded and jnp.dtype(k.dtype).itemsize == 2
+            and not (skipped or apart or values_gated or unit_write))
+
+
+def erased_form(delta: bool, k, g, reads, **form) -> tuple[bool, jax.Array | None, bool]:
+    """A training call's `(delta, reads, erasing)` as its launches take them, `kept_forward`'s and
+    `mainloop_backward.kept_backward`'s alike: the delta rule along reads of zero where it runs as the read
+    erase's (`erased`, `form` its keywords), else as given."""
+    if erased(delta, k, g, **form):
+        return True, jnp.zeros_like(k), True
+    return delta, reads, False
+
+
 def _reads_taken(reads, k, *, delta: bool) -> None:
     """Refuses `reads` (`forward`'s) the mainloop takes none of: but of the keys' shape, under the delta
     rule."""
@@ -464,7 +492,8 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
              firsts=None, inverse=None, kept=None, keeps: bool = True, rounded: bool = False, apart: int = 0,
              values_gated: bool = False, unit_pairs: bool = False,
              decay_bound: float | None = None, ranged: bool = False, forked=None,
-             out_dtype=None, skipped: bool = False, reads=None, unit_write: bool = False) -> _Run:
+             out_dtype=None, skipped: bool = False, reads=None, unit_write: bool = False,
+             erasing: bool = False) -> _Run:
     """`forward`'s operands checked, padded and laid, and its launches before the output run: under a decay a
     head the solve's but where its `inverse` is given, and the weighted and states launches' but where their
     `kept` values, `(w, h, corrected, stored, prefix)`, are (`kept_forward`'s; its final memory then None;
@@ -475,7 +504,9 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
     inverse where the call `keeps` it (`_solved`). A forked call's documents, laid as a packed call's are (its
     `starts`, `firsts` and `max_segments`), give `forked` (`tabled`): each row's walk takes up each document's
     memory from its table (`table.Table`). Where `reads` is given (`forward`'s), the solve and weighted
-    launches form the system's rows and the weights from them (`_reads_taken`)."""
+    launches form the system's rows and the weights from them (`_reads_taken`). Where `erasing` (`erased`),
+    a call without the delta rule runs as the delta rule erasing along its zero `reads`: its write gate as
+    given and its intermediates held as its own form holds them."""
     dtype, per_key = jnp.result_type(q, k, v), g.ndim == 4
     _reads_taken(reads, k, delta=delta)
     family = _taken(dtype, family, per_key=per_key, rounded=rounded, delta=delta, skipped=skipped)
@@ -484,7 +515,7 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
     scale = key_width ** -0.5 if scale is None else scale
     width, columns = padded_widths(family, key_width, value_width, kept=keeps, per_key=per_key, tiles=tiles)
     q, k, v, g, beta, h0, reads = _padded(q, k, v, g, beta, h0, reads, width, columns, dtype=dtype,
-                                          delta=delta)
+                                          delta=delta and not erasing)
     if starts is not None:
         starts = jnp.asarray(starts, bool)
         h0 = jnp.where(starts[:, 0, None, None, None], 0.0, h0)
@@ -506,8 +537,9 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
     # values (`values_gated`, `Call.values_gated`). Else, and under the accurate forms, fp32's three parts, as
     # the portable math holds them (a 16-bit call's rounded loses the output's and the final memory's
     # precision).
-    held = given if delta or rounded else Operand(rows, product.bf16_part_count(), jnp.dtype(jnp.float32),
-                                                  stacked=family.copies_in_pieces)
+    held = (given if (delta and not erasing) or rounded
+            else Operand(rows, product.bf16_part_count(), jnp.dtype(jnp.float32),
+                         stacked=family.copies_in_pieces))
     if apart and (delta or per_key or tiles.chunk % apart):
         raise NotImplementedError("the mainloop reads a token's state apart from its group's writes under a "
                                   "decay a head without the delta rule alone, its chunk whole groups: the "
