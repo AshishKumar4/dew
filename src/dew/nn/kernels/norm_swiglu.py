@@ -120,7 +120,7 @@ def _neighbours[C: (RowsConfig, ReverseConfig, BlockConfig)](config: C,
     return tuple(dict.fromkeys(found))
 
 
-WARPS = (1, 8)
+WARPS = (1, tuning.MOST_WARPS)
 """The warps a program's variants range over: at least one, at most eight."""
 
 
@@ -814,12 +814,7 @@ def _relieving[C: RowsConfig | ReverseConfig](config: C) -> tuple[C, ...]:
     """`config`, then each config a spill steps it to in turn: its rows at twice its warps up to `WARPS`'
     most, each thread a smaller share of a row, the weight gradient's sums in the order `config`'s takes; then
     half its rows a step down to one. Not its variants (`variants`), which only a tuning run times."""
-    found = [config]
-    while found[-1].warps < WARPS[1]:
-        found.append(dataclasses.replace(found[-1], warps=2 * found[-1].warps))
-    while found[-1].rows > 1:
-        found.append(dataclasses.replace(found[-1], rows=found[-1].rows // 2))
-    return tuple(found)
+    return tuning.relieved(config, ("warps", tuning.twice, WARPS[1]), ("rows", tuning.halved, 1))
 
 
 @dataclasses.dataclass(frozen=True)
