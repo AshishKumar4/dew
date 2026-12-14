@@ -36,7 +36,7 @@ from .activations import (
 from .blocks import normal_kernel
 from .flops import projection_flops
 from .gated_mlp import gated_mlp, named_gated_product
-from .joined import joined_dense, joins, plain_denses, projections_of
+from .joined import plain_denses, projections_of, side_by_side
 from .kernels.generation import Choice
 from .kernels.projections import recipe_chain
 from .ngpt import NGPT, normed_hidden
@@ -279,7 +279,7 @@ class GatedMLP(nn.Module):
             halves = dict(zip(group.members, group.split(self.gate_up_proj(x)), strict=True))
             gate, up = halves['gate_proj'], halves['up_proj']
         else:
-            gate, up = self.gate_proj(x), self.up_proj(x)
+            gate, up = self._gate_and_up(x)
         gate = checkpoint_name(self._placed(gate), Residual.GATE_PROJ)
         up = checkpoint_name(self._placed(up), Residual.UP_PROJ)
         if self.ngpt is not None:
@@ -373,19 +373,19 @@ class GatedMLP(nn.Module):
         return scaled(checkpoint_name(self.down_proj(rows), Residual.DOWN_PROJ), self.down_multiplier)
 
     def _gate_up(self, x):
-        """The gate and up projections as one `[..., 2, H]` output: the packed
-        projection's, or both kernels joined per call where the generation
-        measured that faster (`joins`), else None."""
-        if self._packed():
-            # The product reads the gate first (`packed_gated_product`); an up-first projection is
-            # read apart, as its reference splits it.
-            if self.packed_order[0] != 'gate_proj':
-                return None
-            return self.gate_up_proj(x).reshape(*x.shape[:-1], 2, self.hidden_features)
-        projections = (self.gate_proj, self.up_proj)
-        if joins(projections, Choice.GATE_UP, x):
-            return joined_dense(x, projections, axis=-2)
-        return None
+        """The packed projection's gate and up as one `[..., 2, H]` output, gate first, else None."""
+        # The product reads the gate first (`packed_gated_product`); an up-first projection is read apart, as
+        # its reference splits it.
+        if not self._packed() or self.packed_order[0] != 'gate_proj':
+            return None
+        return self.gate_up_proj(x).reshape(*x.shape[:-1], 2, self.hidden_features)
+
+    def _gate_and_up(self, x):
+        """The gate and up projections of `x`, each its own output: side by side where a launch takes them
+        (`side_by_side`, `gate_up`'s selector: one launch over both kernels' columns, each read where it
+        lies, their input gradient chained in one accumulator), else each its own call."""
+        plan = side_by_side((self.gate_proj, self.up_proj), x, Choice.GATE_UP)
+        return plan() if plan is not None else (self.gate_proj(x), self.up_proj(x))
 
     def _activation(self) -> GatedActivation | Activation:
         """The gated product's activation (a name `gated_product` reads, or Situ), else the
