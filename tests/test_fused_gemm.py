@@ -449,7 +449,13 @@ def test_a_fused_norms_priced_prologue_keeps_no_tracer_past_its_trace():
     x = jax.ShapeDtypeStruct((1024, 512), jnp.bfloat16)
     scale = jax.ShapeDtypeStruct((512,), jnp.float32)
     w = jax.ShapeDtypeStruct((512, 1024), jnp.bfloat16)
-    with (generation.assumed("sm90"), generation.chosen(gemm_prologue="fused", grouped_matmul="mosaic"),
-          generation.routes() as routes, jax.checking_leaks()):
-        jax.eval_shape(lambda *a: fused_gemm.fused(region, *a), x, scale, w)
+    def traced():
+        with generation.assumed("sm90"), generation.chosen(gemm_prologue="fused", grouped_matmul="mosaic"):
+            jax.eval_shape(lambda *a: fused_gemm.fused(region, *a), x, scale, w)
+
+    with generation.routes() as routes:
+        traced()
     assert (generation.Choice.GROUPED_MATMUL, "mosaic") in {(r.choice, r.kernel) for r in routes}, routes
+    # Traced again alone: a routes' record holds the trace's launches while it lasts.
+    with jax.checking_leaks():
+        traced()
