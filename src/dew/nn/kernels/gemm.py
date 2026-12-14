@@ -1943,10 +1943,15 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
     # space is float0's, so its zeros join no VJP.
     reached = tuple(at for at, cotangent in enumerate(cotangents)
                     if cotangent is not None and jnp.issubdtype(dtypes[at], jnp.inexact))
+    from .templates.gemm import quantized
+
+    forms = stated_forms(epilogue) or (None,) * len(dtypes)
 
     def kept(*args):
+        # Each output as its launch stores it (`quantized.stored`: a summed one's blocks' row sums), so a
+        # cotangent of its stored shape pulls back through its store.
         outs = _tupled(epilogue, *args)
-        return tuple(outs[at] for at in reached)
+        return tuple(quantized.stored(outs[at], forms[at]) for at in reached)
 
     rows = functools.partial(hook_sides.rows, axes_of=epilogue_axes, group_sizes=group_sizes,
                              rows=acc_shape[0])

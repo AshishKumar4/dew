@@ -43,7 +43,8 @@ class Hooks:
     else `(divisor, transposed)`: one value a row each `divisor` columns, stored `[columns // divisor, rows]`
     where transposed (`stores.Output`; a next product's 1 x `divisor` scales, its rows contiguous, as a
     blockwise FP8 product reads them; row 8547). Its epilogue returns such an output broadcast across each
-    of its blocks' columns, so a block's row maximum is its value (`quantized.reduced`)."""
+    of its blocks' columns, so a block's row maximum is its value (`quantized.reduced`); a summed form's
+    (`quantized.Form.summed`) its own values, each block's row sum stored (`quantized.summed_blocks`)."""
     depth_masked: bool = False
     """Whether the prologue's result is zeroed past the call's depth by its last side vector
     (`mosaic_gpu.depth_masked`), which a launch's alignment binds once (`MosaicGmm._aligned_operands`)."""
