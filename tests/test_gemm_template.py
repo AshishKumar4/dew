@@ -845,7 +845,7 @@ def test_a_kernel_gradient_stored_through_its_rounding_is_the_rounded_gradient_w
 
     def sums_exactly(**options):
         with tuning.seen() as launched:
-            jax.eval_shape(lambda x, dy: gradient(x, dy, precision=HIGHEST, **options), *_gradient_rows_draw(0))
+            jax.eval_shape(functools.partial(gradient, precision=HIGHEST, **options), *_gradient_rows_draw(0))
         return [each.arguments.arguments["exact_sums"] for each in launched
                 if isinstance(each.op, grouped_matmul.MosaicTgmm)]
     assert sums_exactly(out_dtype=jnp.float32, epilogue=_rounded) == sums_exactly(out_dtype=jnp.bfloat16)
