@@ -49,14 +49,13 @@ def _hook_work(hooks: Hooks, name: str, family: mosaic.Family) -> cost.Work | No
     traced at the tile its launch's key traces it at (`grouped_launch.hook_operands`: `TRACED_TILE`, an
     epilogue's widened to whole runs of a narrowed output, `epilogue_extent`) counted as a kernel body's is
     (`emission.emitted`, its special functions in the family's forms, `hooks.hook_forms`), over the tile's
-    values; None where it has none or none a tile calls (a grouped epilogue its route has not bound). Held
-    per hook while it lives; a hook no key holds (an array in its closure), counted for its call."""
+    values; None where it has none or none a tile calls (a grouped epilogue its route has not bound). Counted
+    once a kernel call's making (`tuning.once_a_call`), the hooks held no longer: a bound prologue's meaning
+    holds its trace's values (`gemm._PROLOGUE_MEANINGS`), which a table past the call would keep."""
     if getattr(hooks, name) is None:
         return None
-    try:
-        return _held_hook_work(hooks, name, family)
-    except TypeError:
-        return _counted_hook_work(hooks, name, family)
+    return tuning.once_a_call(hooks, ('hook work', name, family),
+                              lambda: _counted_hook_work(hooks, name, family))
 
 
 def _counted_hook_work(hooks: Hooks, name: str, family: mosaic.Family) -> cost.Work | None:
@@ -85,8 +84,6 @@ def _counted_hook_work(hooks: Hooks, name: str, family: mosaic.Family) -> cost.W
     work = emission.emitted(jaxpr, 1, None, forms=hook_forms(family)).fixed
     return cost.repeated(work, 1 / (rows * columns))
 
-
-_held_hook_work = functools.lru_cache(maxsize=256)(_counted_hook_work)
 
 
 def _stored_bytes(ba, rows: int, width: int) -> float:

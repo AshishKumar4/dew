@@ -434,3 +434,22 @@ def test_a_fused_norms_launch_is_its_products_prologue():
     assert (found.prologue.kernel, found.refused) == ("fused", None), found
     assert_as_exact(arm("fused"), arm("xla"), draw, "fused_gemm a fused norm's launch as its prologue",
                     truth_fn=truth, seeds=8)
+
+
+def test_a_fused_norms_priced_prologue_keeps_no_tracer_past_its_trace():
+    """An RMS norm's fused launch before a product an H100 runs on the template, traced under
+    `jax.checking_leaks`: the launch's tiles priced with its prologue's work (`grouped_mosaic._hook_work`),
+    whose bound meaning holds the trace's row statistic (`gemm._PROLOGUE_MEANINGS`), nothing of that trace
+    held past it (a table kept across calls held every prologue it priced, and its trace with it)."""
+    def region(x, scale, w):
+        normed = norms.rms_normalized(x, scale, 1e-6, jnp.bfloat16, scale_offset=False,
+                                      scale_after_cast=False, fp32_statistics=True, implementation="pallas")
+        return fused_gemm.product(normed, w, out_dtype=jnp.bfloat16)
+
+    x = jax.ShapeDtypeStruct((1024, 512), jnp.bfloat16)
+    scale = jax.ShapeDtypeStruct((512,), jnp.float32)
+    w = jax.ShapeDtypeStruct((512, 1024), jnp.bfloat16)
+    with (generation.assumed("sm90"), generation.chosen(gemm_prologue="fused", grouped_matmul="mosaic"),
+          generation.routes() as routes, jax.checking_leaks()):
+        jax.eval_shape(lambda *a: fused_gemm.fused(region, *a), x, scale, w)
+    assert (generation.Choice.GROUPED_MATMUL, "mosaic") in {(r.choice, r.kernel) for r in routes}, routes
