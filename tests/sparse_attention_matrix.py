@@ -11,10 +11,13 @@ from reference_error import assert_as_exact
 from dew.nn import sparse_selection
 from dew.nn.kernels import generation, selection
 
-CHOICES = frozenset({"sparse_attention", "attention_mainloop"})
-"""The `generation.CHOICES` entries the cells run (`tests/test_kernel_matrix.py`'s union, row 184)."""
-KERNELS = {"sparse_attention": frozenset({"template"})}
-"""The non-generic kernel of `sparse_attention` run under test (row 4513)."""
+CHOICES = frozenset({"sparse_attention", "attention_mainloop", "top_k"})
+"""The `generation.CHOICES` entries the family runs, which the matrices' own test reads with every other
+family's: the top-k mask that selects a sparse layer's keys (`sparse_selection.TOP_K`) beside its step."""
+KERNELS = {"sparse_attention": frozenset({"template"}), "top_k": frozenset({"mosaic"})}
+"""The non-generic kernels run under test: `sparse_attention`'s template by the cells, and
+`top_k`'s Mosaic GPU kernel by tests/test_sparse_attention.py's top-k mask checks, bit for bit its sorted
+selection's mask interpreted as an H100's, and compiled for one as a single launch without a spill."""
 
 BATCH, LENGTH, HEADS, RANK, ROPE, TOP_K = 2, 4, 4, 32, 32, 4
 SCALE = (RANK + ROPE) ** -0.5
