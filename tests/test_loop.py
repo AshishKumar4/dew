@@ -1260,7 +1260,7 @@ def test_each_pass_of_a_shared_cache_step_starts_from_the_cache_the_step_found(r
 
 @pytest.mark.mesh(devices=4)
 def test_a_gathered_loops_like_layers_run_as_one_scan_in_each_pass():
-    """A gathered loop's block of eight like layers on four devices under the scanned layer scan (row 16551):
+    """A gathered loop's block of four like layers on four devices under the scanned layer scan (row 16551):
     its passes run them as one scan whose parameters are the gathered copies, their FSDP sums still to take
     (reduced), where its region once ran every layer of every pass unrolled, and its step is on par with one
     device's (check 1)."""
@@ -1268,11 +1268,11 @@ def test_a_gathered_loops_like_layers_run_as_one_scan_in_each_pass():
 
     from dew.nn.programs import equations
 
-    stepping = gathered_steps(lambda wide: tiny(num_layers=12, loop=Loop(2, layers=(2, 10), gathered=True),
+    stepping = gathered_steps(lambda wide: tiny(num_layers=6, loop=Loop(2, layers=(1, 5), gathered=True),
                                                 dtype="float64" if wide else "float32"),
                               {"fsdp": 4}, 4, "a gathered loop's scanned block", layer_scan="scanned")
     scans = [equation for equation in equations(stepping._compiled.planned.candidate.traced)
-             if equation.primitive is jax.lax.scan_p and equation.params["length"] == 8]
+             if equation.primitive is jax.lax.scan_p and equation.params["length"] == 4]
     assert any(isinstance(var.aval, ShapedArray) and "fsdp" in var.aval.sharding.spec.reduced
                for equation in scans for var in equation.invars), scans
 
