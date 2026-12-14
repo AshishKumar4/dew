@@ -734,6 +734,42 @@ def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name, coun
                                                                  range(1, COUNTED_CAP)]
 
 
+def _skips(jaxpr):
+    """Each switch's first branch (a drawn count's skipped pass, `counted_branch`) in `jaxpr` and every
+    program it calls, forward and transposed alike."""
+    for eqn in jaxpr.eqns:
+        if eqn.primitive.name == "cond":
+            yield eqn.params["branches"][0].jaxpr
+        for param in eqn.params.values():
+            for each in param if isinstance(param, tuple) else (param,):
+                if hasattr(inner := getattr(each, "jaxpr", each), "eqns"):
+                    yield from _skips(inner)
+
+
+def _zeros(branch) -> list:
+    """The type of each zero `branch` fills an output with."""
+    made = {id(out): each for each in branch.eqns for out in each.outvars}
+    return [(value.aval.shape, value.aval.dtype) for value in branch.outvars
+            if (filled := made.get(id(value))) is not None and filled.primitive.name == "broadcast_in_dim"
+            and hasattr(filled.invars[0], "val") and not np.any(filled.invars[0].val)]
+
+
+@pytest.mark.parametrize("name", sorted(COUNTED))
+def test_a_skipped_drawn_pass_writes_no_parameters_zero_in_its_step(name):
+    """A count of passes given per call skips a later pass by a switch whose skipped branch hands its carry
+    on (`_Passes.counted_step`), the parameters' gradients riding it (`pass_rules.gradient_taps`): no
+    switch's skipped branch, forward or transposed, fills an output with a zero of a parameter's type, where
+    the transposed skip wrote a zero gradient of each parameter its pass reads, every one a copy on a GPU
+    (an sm103 looped step's hundreds), and a tap read for its value would have saved each parameter beside
+    the pass's activations."""
+    capped, counted = _capped(name)
+    tree, *rest = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C0)(0)
+    typed = {(leaf.shape, leaf.dtype) for leaf in jax.tree.leaves(tree["params"])}
+    skips = list(_skips(jax.make_jaxpr(counted)(tree, *rest, jnp.int32(2)).jaxpr))
+    filled = [aval for skip in skips for aval in _zeros(skip) if aval in typed]
+    assert skips and not filled, filled
+
+
 def test_a_loop_whose_every_pass_exits_runs_under_a_capture_of_every_method():
     """A capture of every method works for unrolled passes but cannot stack non-arrays under a scan."""
     looped = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), exit_gate=True), dtype="float32")
