@@ -316,21 +316,13 @@ def normed_twice(x, w):
     return rows @ w, rows @ w[:, ::-1]
 
 
-def module_normed(x, w):
-    """An RMSNorm's rows through a model's own norm on its XLA path, projected."""
+def module_normed(x, w, implementation="xla"):
+    """An RMSNorm's rows through a model's own norm on its XLA path (or its fused kernel's,
+    `implementation`), projected."""
     from dew.nn.norms import rms_normalized
 
     return rms_normalized(x, w[:, 0], 1e-6, x.dtype, scale_offset=False, scale_after_cast=False,
-                          fp32_statistics=True, implementation="xla") @ w
-
-
-def kernel_normed(x, w):
-    """An RMSNorm's rows through a model's own norm launched as its fused kernel (its bound launch, whose
-    body is the kernel's, read by its statement), projected."""
-    from dew.nn.norms import rms_normalized
-
-    return rms_normalized(x, w[:, 0], 1e-6, x.dtype, scale_offset=False, scale_after_cast=False,
-                          fp32_statistics=True, implementation="pallas") @ w
+                          fp32_statistics=True, implementation=implementation) @ w
 
 
 @pytest.mark.parametrize("layer", [normed, normed_twice, module_normed], ids=lambda layer: layer.__name__)
@@ -365,7 +357,8 @@ def test_a_norm_kernels_launch_is_read_as_its_projections_prologue():
     projection's prologue as its XLA path's does (`module_normed`, whose program holds check 1 so)."""
     shapes = tuple(jax.ShapeDtypeStruct(s, jnp.bfloat16) for s in ((256, 512), (512, 256)))
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), generation.routes() as found:
-        jax.jit(algebra.rewritten(kernel_normed, kernels=True)).trace(*shapes)
+        jax.jit(algebra.rewritten(functools.partial(module_normed, implementation="pallas"),
+                                  kernels=True)).trace(*shapes)
     assert [r for r in found if r.choice == "rms_norm" and r.kernel == "pallas"], found
     assert [r for r in found if r.choice == "gemm_prologue" and r.kernel == "fused"], found
 

@@ -311,7 +311,7 @@ def _stated_program(span: jcore.JaxprEqn) -> tuple[jcore.Jaxpr, Sequence[int]] |
     """The program a declared span's statement states at its operands (`KernelGlue.declared`, called over its
     arrays by its `layout`), traced as XLA's arithmetic, every kernel choice within it its op's generic
     program (`generation.drawing`), and the place among its results of each of the span's
-    (`KernelGlue.results`); None where the span's operands are no longer those it was declared over (a
+    (`KernelGlue.kept`); None where the span's operands are no longer those it was declared over (a
     transformed span's: batched, pruned, linearized), where the statement makes other types than the span
     (beyond its results, a forward's saved values follow its value), or where it holds constants of its
     own."""
@@ -325,7 +325,7 @@ def _stated_program(span: jcore.JaxprEqn) -> tuple[jcore.Jaxpr, Sequence[int]] |
     if key not in held:
         held[key] = _traced_statement(span)
     program = held[key]
-    places = range(len(span.outvars)) if kind.results is None else kind.results
+    places = range(len(span.outvars)) if kind.kept is None else kind.kept
     if program is None or len(places) != len(span.outvars) or not all(
             jax_core.typematch(program.outvars[place].aval, own.aval)
             for place, own in zip(places, span.outvars, strict=True) if place < len(program.outvars)):

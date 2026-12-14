@@ -104,7 +104,7 @@ class KernelGlue:
     the launch's statement, its value then whatever it saves; the pullback with a statement whose meaning is
     its meaning's reverse mode (the binder's wide pullback, whatever pullback the launch runs), at the
     forward's saved values and operands and the outputs' cotangent. A span whose call returns fewer results
-    than its function holds the places of those it returns among the function's (`results`: a saving rule's
+    than its function holds the places of those it returns among the function's (`kept`: a saving rule's
     span returns no operand it saves, `marked`'s `saving`; dead-code elimination drops a result no one reads,
     `_dropped`), None where it returns them all."""
 
@@ -112,7 +112,7 @@ class KernelGlue:
     statics: tuple[tuple[int, object], ...] = dataclasses.field(default=(), compare=False)
     layout: Callable | None = dataclasses.field(default=None, compare=False)
     operands: tuple = dataclasses.field(default=(), compare=False)
-    results: tuple[int, ...] | None = dataclasses.field(default=None, compare=False)
+    kept: tuple[int, ...] | None = dataclasses.field(default=None, compare=False)
 
 
 def undeclared[K](kind: K) -> K | Protected | KernelGlue:
@@ -218,16 +218,16 @@ _calls_dropped = partial_eval.dce_rules[marked_call_p]
 
 def _dropped(used_outputs: list[bool], live_inputs: list[bool], equation):
     """JAX's dead-code elimination of a marked call (its call primitive's), a declared launch's span told
-    the places among its function's results of those it still returns (`KernelGlue.results`)."""
-    used_inputs, kept = _calls_dropped(used_outputs, live_inputs, equation)
+    the places among its function's results of those it still returns (`KernelGlue.kept`)."""
+    used_inputs, cleaned = _calls_dropped(used_outputs, live_inputs, equation)
     kind = equation.params["kind"]
-    if (kept is None or not isinstance(kind, KernelGlue) or kind.declared is None
-            or len(kept.outvars) == len(equation.outvars)):
-        return used_inputs, kept
-    places = range(len(used_outputs)) if kind.results is None else kind.results
-    results = tuple(place for place, used in zip(places, used_outputs, strict=True) if used)
-    told = dataclasses.replace(kind, results=results)
-    return used_inputs, kept.replace(params={**kept.params, "kind": told})
+    if (cleaned is None or not isinstance(kind, KernelGlue) or kind.declared is None
+            or len(cleaned.outvars) == len(equation.outvars)):
+        return used_inputs, cleaned
+    places = range(len(used_outputs)) if kind.kept is None else kind.kept
+    told = dataclasses.replace(kind, kept=tuple(
+        place for place, used in zip(places, used_outputs, strict=True) if used))
+    return used_inputs, cleaned.replace(params={**cleaned.params, "kind": told})
 
 
 partial_eval.dce_rules[marked_call_p] = _dropped

@@ -1212,7 +1212,7 @@ def marked[Result](kind: Kind, function: Callable[..., Result], *,
         else:
             pruned, forwarded = plan
             if isinstance(span_kind, KernelGlue) and span_kind.declared is not None:
-                span_kind = dataclasses.replace(span_kind, results=tuple(
+                span_kind = dataclasses.replace(span_kind, kept=tuple(
                     index for index in range(len(closed.outvars)) if index not in forwarded))
             made = iter(marked_call_p.bind(*flat, call_jaxpr=pruned, kind=span_kind))
             bound = [flat[forwarded[index]] if index in forwarded else next(made)
