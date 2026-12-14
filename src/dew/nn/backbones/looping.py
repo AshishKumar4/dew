@@ -1661,6 +1661,7 @@ class _Passes:
         keep("first", first)
         keep("last", bank_point(bank))
         keep("lanes_last", bank_lanes(bank))
+        keep("total_passes", jnp.asarray(self.loop.steps if passes is None else passes, jnp.int32))
         if self.estimates:
             history = jax.tree.map(lambda *chunks: jnp.concatenate(chunks), *self.estimates)
             estimates = bank_point(history)
@@ -1677,7 +1678,6 @@ class _Passes:
             keep("lanes_mid", bank_lanes(self.mid))
             keep("mid_time", times[self.mid_step])
             keep("mid_step", jnp.asarray(self.mid_step, jnp.int32))
-            keep("total_passes", jnp.asarray(self.loop.steps if passes is None else passes, jnp.int32))
 
     def remember(self, bank, step):
         if self.estimates is not None:

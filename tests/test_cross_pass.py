@@ -448,10 +448,13 @@ def _live_past_args(steps: int, messages: CrossPass | None) -> tuple[int, ...]:
     return ordinary, sampled.live - sampled.argument
 
 
+@attending("reference")
 def test_a_loop_passing_messages_bounds_its_step_memory_across_unrolled_passes():
     """Across four extra passes, the excess over a message-free loop may grow by the saved banks
     and their summed cotangents alone. Hold both the ordinary step and its MLP inspection step
-    to this bound on two compile-only H100s, so a watch cannot defer the merges' gradients."""
+    to this bound on two compile-only H100s, so a watch cannot defer the merges' gradients. Its attention is
+    XLA's (`attending`), alike in both loops, so the four steps compile without the fused kernel's lowering
+    (about a third of their time on the fleet)."""
     from step_memory import MIXER_LENGTH, MIXER_ROWS, MIXER_WIDTH
 
     spec = CrossPass(block_size=1, rank=64)
