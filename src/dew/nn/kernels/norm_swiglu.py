@@ -139,6 +139,20 @@ def _row_warps(width: int) -> int:
     return least if width <= ROW_SHARE * least * 32 else WARPS[1]
 
 
+def _resident(programs: int, warps: int, target) -> int:
+    """A one-row reverse's programs on the masked launch: at most `programs`, and at most the target's
+    multiprocessors' share, two programs each and eight warps between them at least (QuACK's persistent grid
+    takes two a multiprocessor up to 4096 wide). Each program clears, writes and sums a whole fp32 partial
+    row of the weight's gradient: at 1024 programs over 12288 bf16 rows, a sixth of the bytes the rows move.
+    On an H100, two programs of eight warps a multiprocessor and four of two ran the reverse and its
+    partials' sum fastest at every width from 2048 to 8192, bf16 and f32 outputs and a stream's seam alike,
+    4-10% below 1024 programs; one a multiprocessor ran a third slower. `programs` where the target counts
+    no multiprocessors."""
+    if not target.multiprocessors:
+        return programs
+    return min(programs, target.multiprocessors * max(2, 8 // warps))
+
+
 def _row_block(width: int) -> int:
     """The heuristic's rows a program holds: at most sixteen, the tile at most
     `ROW_ELEMENTS` elements except when a single row is wider. A 4096-wide
@@ -949,9 +963,11 @@ class RmsBackward(_Relieved):
                                                        interpret=interpret):
                 # An ungated norm's reverse (a stream's own cotangent too) on the masked launch at its own
                 # warps (`_row_warps`), as its forward: the walk ran slower on an H100 at 2560 and 4096 wide,
-                # a stream seam's by a quarter, and spilled at 2048.
+                # a stream seam's by a quarter, and spilled at 2048; its programs those its multiprocessors
+                # hold (`_resident`).
                 if ba.arguments['gate'] is None:
-                    return ReverseConfig(1, programs, _row_warps(width))
+                    warps = _row_warps(width)
+                    return ReverseConfig(1, _resident(programs, warps, target), warps)
                 return ReverseConfig(1, whole, 4)
         # Else Triton's masked launch: four warps a `ROW_ELEMENTS` of a program's row elements, the nearest
         # power of two, from four up to `WARPS`' most: four spilled a 4096-wide row's reverse on an H100 at
