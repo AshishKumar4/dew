@@ -15,6 +15,7 @@ from kernel_matrix import AXES, matrix_cell, ran_alone, traced_routes
 from reference_error import assert_as_exact, with_gradients
 
 from dew.nn.kernels import generation, norm_swiglu, selection
+from dew.nn.pass_rules import mixed_lanes as portable
 
 LANES, ROWS = 4, (2, 37)
 """A memory's lanes and a call's rows: a step's batch and a ragged count of its tokens."""
@@ -23,14 +24,6 @@ CHOICES = frozenset({"memory_blend"})
 `memory_blend` `pallas` and every choice outside `CHOICES` at XLA."""
 KERNELS = {"memory_blend": frozenset({"pallas"})}
 """The kernels under test of each choice the cells run: the memory blend's kernel."""
-
-
-def portable(lanes, mixing, rate, total):
-    """The blend as XLA computes it: the lanes mixed by the matrix, each blended toward the total at its rate,
-    rounded once to the lanes' dtype."""
-    mixed = jnp.einsum('...ij,j...d->i...d', mixing, lanes)
-    beta = jnp.moveaxis(rate, -1, 0)[..., None]
-    return ((1 - beta) * mixed + beta * total[None]).astype(lanes.dtype)
 
 
 def _entry(kernel: str):

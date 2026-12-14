@@ -332,17 +332,34 @@ def _memory_read(lanes, weights, query, bias, eps):
 
 @functools.partial(jax.checkpoint, static_argnums=(7, 8))
 def _memory_update(lanes, total, weights, qb, bb, qm, bm, eps, iterations):
-    from .hyper_connections import sinkhorn
+    from .hyper_connections import softmax_sinkhorn
 
     rows, inverse = _rows_and_inverse(lanes, eps)
     weights = over_streams(weights, rows.ndim - 1)
     rate = logistic(_memory_logits(rows, inverse, weights, qb, bb))
     scale = _lane_last(inverse)[..., None] * rows.shape[-1] ** -0.5
     logits = jnp.einsum('h...d,hjd->...hj', rows, qm) * scale + jnp.einsum('...r,rhj->...hj', weights, bm)
-    mixing = sinkhorn(jax.nn.softmax(logits) + 1e-6, iters=iterations, eps=1e-6)
+    return _blended_lanes(lanes, softmax_sinkhorn(logits, iterations, 1e-6), rate, total)
+
+
+def mixed_lanes(lanes, mixing, rate, total):
+    """Each lane `i` of `lanes` `[h, ..., d]` mixed by its token's `mixing` `[..., h, h]` and moved toward
+    the pass's `total` `[..., d]` at its `rate` `[..., h]`: `(1 - rate_i) * sum_j mixing_ij * lane_j +
+    rate_i * total`, in the dtype the mixing promotes the lanes to (fp32 for an fp32 mixing), rounded once to
+    the lanes' dtype: XLA's arithmetic, which the fused blend (`norm_swiglu.memory_blend`) states."""
     mixed = jnp.einsum('...ij,j...d->i...d', mixing, lanes)
     beta = jnp.moveaxis(rate, -1, 0)[..., None]
     return ((1 - beta) * mixed + beta * total[None]).astype(lanes.dtype)
+
+
+def _blended_lanes(lanes, mixing, rate, total):
+    """`mixed_lanes`, one launch where the selector runs the fused blend (`norm_swiglu.memory_blend`), XLA's
+    mix and blend apart otherwise."""
+    from .kernels import norm_swiglu
+
+    if norm_swiglu.blend_kernel('auto', lanes, mixing, rate, total) == 'pallas':
+        return norm_swiglu.memory_blend(lanes, mixing, rate, total, mixed_lanes)
+    return mixed_lanes(lanes, mixing, rate, total)
 
 
 def knot_weights(tau, knots: int) -> jax.Array:
