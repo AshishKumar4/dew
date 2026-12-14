@@ -18,7 +18,7 @@ from jax._src.lax import parallel as jax_parallel
 from jax.core import ShapedArray
 
 from dew.nn.derivative_kinds import marked_call_p, undeclared
-from dew.nn.programs import bodies, bound, called, computed, with_bodies, with_bodies_of
+from dew.nn.programs import bodies, bound, called, computed, typed_widths, with_bodies, with_bodies_of
 
 NARROW = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 """The dtypes whose exact upcasts a product reads narrow (`narrowed_products`): each value of either is a
@@ -212,25 +212,27 @@ def _widened(jaxpr: jcore.Jaxpr, consts: Sequence, operands: Sequence, tangent: 
         tangents = [computed(atom) and atom in carried for atom in equation.invars]
         wanted = [var in summed for var in equation.outvars]
         widening = any(wide(value, atom) for value, atom in zip(given, equation.invars, strict=True))
-        if not any(tangents):
-            made = bound(equation, given)
-        elif equation.primitive in COLLECTIVES:
-            made = _typed_bound(equation, given)
-        elif (body := called(equation)) is not None:
-            entered = equation.primitive in WIDENED_CALLS and (
-                widening or _summed(body, tangents, wanted, memo))
-            made = (_widened_call(equation, body, given, tangents, wanted, memo) if entered
-                    else _typed_bound(equation, given))
-        elif equation.primitive is jax.lax.cond_p:
-            entered = widening or any(_summed(branch, tangents[1:], wanted, memo)
-                                      for branch in equation.params["branches"])
-            made = (_widened_cond(equation, given, tangents, wanted, memo) if entered
-                    else bound(equation, given))
-        elif any(wanted) or _sums(equation, tangents) or (widening and not _rounding(equation, wanted)):
-            made = [_wide_value(value) for value in _widened_equation(equation, given)]
-        else:
-            # Typed: a route no sum reads, or a rounding the program keeps.
-            made = bound(equation, given)
+        # Each equation's conversions and calls under the x64 setting its types need, as its binding is.
+        with typed_widths(equation):
+            if not any(tangents):
+                made = bound(equation, given)
+            elif equation.primitive in COLLECTIVES:
+                made = _typed_bound(equation, given)
+            elif (body := called(equation)) is not None:
+                entered = equation.primitive in WIDENED_CALLS and (
+                    widening or _summed(body, tangents, wanted, memo))
+                made = (_widened_call(equation, body, given, tangents, wanted, memo) if entered
+                        else _typed_bound(equation, given))
+            elif equation.primitive is jax.lax.cond_p:
+                entered = widening or any(_summed(branch, tangents[1:], wanted, memo)
+                                          for branch in equation.params["branches"])
+                made = (_widened_cond(equation, given, tangents, wanted, memo) if entered
+                        else bound(equation, given))
+            elif any(wanted) or _sums(equation, tangents) or (widening and not _rounding(equation, wanted)):
+                made = [_wide_value(value) for value in _widened_equation(equation, given)]
+            else:
+                # Typed: a route no sum reads, or a rounding the program keeps.
+                made = bound(equation, given)
         values.update(zip(equation.outvars, made, strict=True))
     return [read(atom) for atom in jaxpr.outvars]
 
