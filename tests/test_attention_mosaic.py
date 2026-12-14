@@ -1005,9 +1005,7 @@ def _check_hopper_staging_and_walked_depth():
                 assert derived is not None and op.legal(ba, derived, target)
                 assert op.staged_bytes(ba, derived, target) <= targets.shared_budget(target)
 
-        # A named rewalk the accurate forms', whose 16-bit walks rewalk (`attention_mosaic.rescues`).
-        with generation.run_precision(Numerics(forms="accurate")):
-            op, ba = _forward_call((2, 4096, 32, 8), 256, 256, template.Kept.SPLIT)
+        op, ba = _forward_call((2, 4096, 32, 8), 256, 256, template.Kept.SPLIT)
         derived = op.derived(ba, target)
         assert derived is not None and 32 in {n.block_k for n in op.neighbours(ba, derived)}
         unnamed = dataclasses.replace(derived, relaunch_k=None, relaunch_consumers=None,
@@ -1077,7 +1075,10 @@ def test_derivation_staging_scaled_and_walked_depth_contracts():
     `tuning.lowered_once`/`prepared` reuse, reference contraction pruning, and walked-depth extents."""
     from reference_error import equations
 
-    _check_hopper_staging_and_walked_depth()
+    # Its rewalks named and completed the accurate forms', whose 16-bit walks rewalk
+    # (`attention_mosaic.rescues`).
+    with generation.run_precision(Numerics(forms="accurate")):
+        _check_hopper_staging_and_walked_depth()
 
     for gen, width, hooks, queries in (
             ("sm90", 64, ("softcap",), 512), ("sm90", 128, ("alibi",), 512), ("sm100", 128, (), 512),
