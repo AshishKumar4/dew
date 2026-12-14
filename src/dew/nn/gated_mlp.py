@@ -450,8 +450,8 @@ def _paired_cheaper(gated: tuple[str, float | None], form: tuple[bool, bool, int
 
     def walked(epilogue, count: int) -> float | None:
         # An arm's launch at the tile it derives (`fused_gemm.launch_seconds`).
-        return fused_gemm.launch_seconds(rows, depth, hidden, dtype, precision, paired=True, epilogue=epilogue,
-                                         out_dtypes=(dtype,) * count, target=target)
+        return fused_gemm.launch_seconds(rows, depth, hidden, dtype, precision, paired=True,
+                                         epilogue=epilogue, out_dtypes=(dtype,) * count, target=target)
 
     # The pair through its epilogue into its outputs, and the plain pair into its two.
     launches = (walked(rounded, outputs), walked(None, 2))
