@@ -281,7 +281,7 @@ def test_a_heads_row_summaries_scale_with_its_rows_in_a_steps_memory_plan():
     (`head_terms`'), descend from its rows' axis in a step's memory plan (`live_buffers.provenance` of the
     module XLA compiles for an H100, its custom call's `OUTPUT_DIMS`), as the logits do: a batch-sized plan
     scales them with the batch, where a constant extent held 74 MiB of a 4B head's at 8192 rows fixed."""
-    from live_buffers_support import descended
+    from live_buffers_support import descended, instruction_ids, module_bytes
 
     x = jax.ShapeDtypeStruct((256, 64), jnp.bfloat16)
     w = jax.ShapeDtypeStruct((512, 64), jnp.bfloat16)
@@ -292,7 +292,10 @@ def test_a_heads_row_summaries_scale_with_its_rows_in_a_steps_memory_plan():
 
     with generation.assumed("sm90"):
         module = jax.jit(fn).trace(x, w, t).lower(lowering_platforms=("cuda",)).as_text(dialect="hlo")
-    [launch] = [dims for name, dims in descended(module).items() if name.startswith("custom-call")]
+    found = descended(module)
+    calls = instruction_ids(module_bytes(module)).items()
+    [launch] = [found[name] for name, each in calls if each.opcode == "custom-call"
+                and isinstance(found.get(name), list) and len(found[name]) >= 5]
     # The summaries `[column tiles, rows]`, then the logits `[rows, columns]`: each one's rows the rows'
     # (argument 0, axis 0), its column tiles the head's, of no argument's batch.
     rows = [summary[1] for summary in launch[:4]] + [launch[4][0]]
