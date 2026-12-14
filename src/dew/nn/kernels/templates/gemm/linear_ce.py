@@ -368,7 +368,9 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
                       streams=family.streams(allocations.blocks, tiles.stages, tiles.sharing,
                                              multicast=multicast(tiles, family, allocations.shared)))
 
-    summary_type = (outputs.output(jnp.float32, grid[1], m),) * 4
+    # Each summary's rows the call's (its padded rows' axis), which a step's memory planner scales with the
+    # batch as it does the logits; its column tiles the head's, fixed.
+    summary_type = (outputs.output(jnp.float32, grid[1], outputs.axis(x, 0)),) * 4
     columns = outputs.axis(weight, 0 if transpose_rhs else 1)
     logits_type = (outputs.output(x.dtype, outputs.axis(x, 0), columns),) if logits else ()
     out_type = (*summary_type, *logits_type)
