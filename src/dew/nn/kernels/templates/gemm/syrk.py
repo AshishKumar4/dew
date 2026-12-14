@@ -658,10 +658,11 @@ MOSAIC_SYRK = MosaicSyrk()
 """The singleton Mosaic SYRK launch on the shared `Template`/`KernelOp` certification path."""
 
 
-MEASURED_GENERATIONS: frozenset[str] = frozenset({"sm80", "sm90"})
+MEASURED_GENERATIONS: frozenset[str] = frozenset({"sm80", "sm90", "sm100"})
 """GPU generations where receipts (rows 11941, 5972) timed whole-tile bf16 symmetric products ahead of
-XLA's batched dot on an A100 and a GH200, the Gram and the polynomial, across every stacked square and
-rectangular cell timed (the ragged 4 x 150 cells, no whole tile, slower)."""
+XLA's batched dot on an A100, a GH200 and a B200, the Gram and the polynomial, across every stacked square
+and rectangular cell timed (the ragged 4 x 150 cells, no whole tile, slower; a B200's 640-wide hybrid
+Gram and polynomial, two matrices short of a wave, behind or level, which the wave rule refuses)."""
 
 FP32_MEASURED: frozenset[str] = frozenset({"sm80"})
 """Generations where a receipt timed the fp32-storing Gram ahead of XLA's dot too, by the same whole-tile wave
