@@ -1641,7 +1641,8 @@ def _dispatched[Parameters](
     exchanging = dispatch == 'exchange' and not initializing and x.size > 0
     if not exchanging and (initializing or mesh.empty):
         return _sorted_locally(project, x, indices, parameters, input_weights, num_experts=num_experts,
-                               gathered_project=gathered_project, sizes=sizes, combined=combined)
+                               gathered_project=gathered_project, sizes=sizes, combined=combined,
+                               dropped=capacity is not None)
     if exchanging and combined:
         # An exchange's slots, each landed back where it was sent from, summed in token order.
         assert input_weights is not None  # the slots' output weights (`expert_dispatch`'s `combined`)
@@ -1696,7 +1697,8 @@ def _dispatched[Parameters](
                                   output_dtype=output_dtype, capacity=capacity)
     else:
         inner = functools.partial(_sorted_locally, project, num_experts=num_experts,
-                                  gathered_project=gathered_project, combined=combined)
+                                  gathered_project=gathered_project, combined=combined,
+                                  dropped=capacity is not None)
     # Every device holds every row where no axis larger than one splits them: its slots are the routing's
     # whole, and the routing's counts its groups' sizes (`expert_dispatch`'s `sizes`).
     whole = all(mesh.shape[axis] == 1 for entry in tokens[:-1] for axis in mesh_axes(entry))
@@ -1782,13 +1784,14 @@ def _sorted_locally[Parameters](
         x: jax.Array, indices: jax.Array, parameters: Parameters,
         input_weights: jax.Array | None, *, num_experts: int,
         gathered_project: Callable[[Gathered, jax.Array, jax.Array, Parameters], Projected] | None = None,
-        sizes: jax.Array | None = None, combined: bool = False) -> Projected:
+        sizes: jax.Array | None = None, combined: bool = False, dropped: bool = True) -> Projected:
     """Project every slot of `x`'s tokens where they are: sort the slots by
     expert, gather their token rows and put the results back in slot order
     (or hand `gathered_project` the tokens, the rows each slot reads, the
     slot each lands at and each row's input weight where the input is scaled,
     `Gathered`, and take its rows in slot order). A dropped slot's sentinel id
-    sorts last, outside every group, and its row comes back zero. The groups' sizes are `sizes` where the
+    sorts last, outside every group, and its row comes back zero, where any is `dropped` (a capacity's; a
+    routing of none leaves every row the product's own). The groups' sizes are `sizes` where the
     routing counted them (`expert_dispatch`'s), else counted here. `combined`, `input_weights` weigh each
     slot's output and each token's slots are summed (`expert_dispatch`'s): its rows gathered in the experts'
     order (`_routes`), projected as they lie, each group's rows one contiguous run of the grouped product's
@@ -1806,25 +1809,29 @@ def _sorted_locally[Parameters](
         # reordering reads it: a gathered projection's rows come back in slot order already.
         return _inverted(order)
 
+    def kept(projected: jax.Array, ids: jax.Array) -> jax.Array:
+        # A dropped slot's row, in no group, holds whatever the product left there: zeroed where any may be.
+        return jnp.where((ids < num_experts)[:, None], projected, 0) if dropped else projected
+
     sizes = jnp.bincount(experts, length=num_experts) if sizes is None else sizes
     if combined:
         assert input_weights is not None  # the slots' output weights, which `combined` sums them by
         projected, observed = project(_routes(tokens, order, inverse()), sizes, experts[order], parameters)
-        projected = jnp.where((experts[order] < num_experts)[:, None], projected, 0)
+        projected = kept(projected, experts[order])
         summed = _combined_routes(projected, input_weights.reshape(-1, top_k), order, inverse())
         return summed.reshape(*x.shape[:-1], summed.shape[-1]), observed
     weights = None if input_weights is None else _permute(input_weights.ravel(), order, inverse())
     if gathered_project is not None:
         rows = Gathered(tokens, order // top_k, order, weights)
         projected, observed = gathered_project(rows, sizes, experts[order], parameters)
-        projected = jnp.where((experts < num_experts)[:, None], projected, 0)
+        projected = kept(projected, experts)
         return projected.reshape(*indices.shape, projected.shape[-1]), observed
     # A token's routes sum wide, as a gathered product's do (`rows_gathered_wide`, row 12396).
     grouped = rows_gathered_wide(tokens, order // top_k)
     if weights is not None:
         grouped = grouped * weights[:, None].astype(grouped.dtype)
     projected, observed = project(grouped, sizes, experts[order], parameters)
-    projected = jnp.where((experts[order] < num_experts)[:, None], projected, 0)
+    projected = kept(projected, experts[order])
     return _permute(projected, inverse(), order).reshape(*indices.shape, projected.shape[-1]), observed
 
 

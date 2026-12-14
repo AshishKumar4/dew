@@ -56,9 +56,10 @@ def read_flops(model, lengths, evaluations: int, features: int | None = None, *,
     site = DepthAttention(width, rows=reads.read_at.rows, adapter_rank=reads.adapter_rank, parent=None)
     columns = sum(site.read_columns(reads.sources(span, layer)) for layer in range(*span))
     lanes = reads.memory_lanes
+    mixed = lanes > 1  # one lane is read whole and mixes with no other: its write rate alone
     # The loop's own, once a pass: input and update gate, then lane readout, write rates and mixing logits.
-    columns += 2 * reads.step_gate + lanes * (2 + lanes)
-    if not trained:
+    columns += 2 * reads.step_gate + lanes * (1 + mixed * (1 + lanes))
+    if not trained and mixed:
         columns += lanes * (1 + lanes)  # read and mix values using the computed weights
     return evaluations * streams * projection_flops(lengths, width, columns)
 
