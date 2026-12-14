@@ -948,7 +948,9 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
     `sum(h dh)` (`algebra.key_memory_decay`) from the memory's gradient the walk holds, its key rows a tile's
     (where the keys' columns met them, no layout held on an sm90). A forked call's `table`
     returns its slots' gradients (`Returning`): the gradient of the memory each chunk takes up, an output
-    after the rest (`table_returned`'s first; its stored slots' sums no caller reads)."""
+    after the rest (`table_returned`'s first; its stored slots' sums no caller reads). On the bundle its
+    tiles take for it (`mainloop.issuing`)."""
+    call = issuing(call, _reverse)
     chunk, width, value_width, family = call.chunk, call.width, call.value_width, call.family
     grads = _value_grads(call)
     bv, slices, walkers = tiles.block_v, width // call.block, tiles.walkers

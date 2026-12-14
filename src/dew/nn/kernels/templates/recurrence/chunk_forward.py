@@ -606,6 +606,7 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
         # The forward's saved states, with the delta rule's weights or without them (`w` None).
         (w, h, corrected, stored, _) = kept
         return dataclasses.replace(run, w=w, h=h, corrected=corrected, stored=stored)
-    h, corrected, final, stored = _states(keys, w, u, prefix, beta, h0, sequences, taken, call, tiles,
-                                          run.table)
+    # The states walk on the bundle its tiles take for it (`mainloop.issuing`).
+    h, corrected, final, stored = _states(keys, w, u, prefix, beta, h0, sequences, taken,
+                                          issuing(call, _states), tiles, run.table)
     return dataclasses.replace(run, h=h, corrected=corrected, final=run.shaped(final), stored=stored)
