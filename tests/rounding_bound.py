@@ -40,7 +40,7 @@ from arm_arithmetic import (
     unrewritten,
 )
 from float64_terms import SPAN_STEPS, SUMS, _target, evaluated_on, lowered, released, static, steps, walked
-from jax.extend.core import primitives
+from jax.extend.core import jaxpr_as_fun, primitives
 
 from _dew_torch.rounding import DRAWS, ULPS
 from dew.nn import programs
@@ -223,6 +223,11 @@ def rounding_scale(fn, *args, seed: int = 0):
                 held[compiled] = jax.jit(lambda consts, leaves, key, scale: walked(
                     jaxpr, consts, leaves, TapRule(key, scale)))
             outputs, scales = _scaled(closed.jaxpr, functools.partial(held[compiled], consts, leaves), keys)
+        elif static(closed.jaxpr):
+            # Its static runs compiled a span at a time (`_span`), the walk among them traced once
+            # (`_held_walk`).
+            walk = _held_walk(fn, (key, _target()), closed.jaxpr, consts, leaves, keys[0])
+            outputs, scales = _scaled(closed.jaxpr, functools.partial(walk, consts, leaves), keys)
         else:
             # Its runs of static steps between a branch and a loop compiled, the rule passed in (`_span`).
             outputs, scales = _scaled(closed.jaxpr, lambda key, scale: walked(
@@ -312,12 +317,30 @@ def _batched_scales(fn, closed, key, items: list, seeds: list) -> list:
                     jaxpr, consts, leaves, TapRule(key, scale)), in_axes=(None, 0, 0, None)))
             tapped = functools.partial(held[compiled], consts, leaves)
         else:
-            # Its runs of static steps compiled (`_span`), each batched as the walk under the map calls it.
-            def tapped(keys, scale):
-                return jax.vmap(lambda leaves, key: walked(
-                    jaxpr, consts, leaves, TapRule(key, jnp.float64(scale)), compiling=True))(leaves, keys)
+            # Its runs of static steps compiled (`_span`), each batched as the walk under the map calls it,
+            # the walk traced once (`_held_walk`).
+            walk = _held_walk(fn, (key, _target(), len(items)), jaxpr, consts, leaves, keys[0], batched=True)
+            tapped = functools.partial(walk, consts, leaves)
         _, scales = _scaled(jaxpr, tapped, keys)
     return scales
+
+
+def _held_walk(fn, compiled: Hashable, jaxpr, consts, leaves, key, *, batched: bool = False):
+    """The tapped walk of a static program `jaxpr` too long to compile whole (`walked`, its runs compiled a
+    span at a time, `_span`; each leaf's draws along a first axis where `batched`), as
+    `walk(consts, leaves, key, scale)`: traced once a trace key and device (`compiled`, held in `SCALES` as
+    a whole program's compile is) and replayed for each draw, its spans' programs those compiled. Traced
+    anew for each draw, a walk's trace was seconds of every draw of a weighed site."""
+    held = SCALES.setdefault(fn, {})
+    if compiled not in held:
+        def walk(consts, leaves, key, scale):
+            return walked(jaxpr, consts, leaves, TapRule(key, scale), compiling=True)
+
+        traced = jax.make_jaxpr(jax.vmap(walk, in_axes=(None, 0, 0, None)) if batched else walk)(
+            consts, leaves, key, jnp.float64(0))
+        replay = jaxpr_as_fun(traced)
+        held[compiled] = lambda consts, leaves, key, scale: replay(*consts, *leaves, key, jnp.float64(scale))
+    return held[compiled]
 
 
 def _key(args) -> Hashable:

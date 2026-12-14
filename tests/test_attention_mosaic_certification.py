@@ -393,3 +393,57 @@ def test_a_refusal_read_back_from_a_warm_store_and_ladder_caps(tmp_path):
 
         assert stated(dataclasses.replace(config, block_q=64)) != stated(config)
         assert all(stated(rung) == stated(config) for rung in op.ladder(ba, config))
+
+
+def test_a_launch_fits_past_the_refusal_its_store_holds_of_its_derived_config(tmp_path):
+    """A launch's eligible config (`fits`) steps past a refusal of its derived config that the verdict store
+    holds from an earlier start (`report.refused_before`), as that start's derivation stepped past it once
+    it refused it, compiling nothing (row 6593: a warm hybrid step compiled two configs its cold start never
+    certified, reading a stored refusal only as it took the launch)."""
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.templates import assembled, report
+
+    op, arguments, _ = _gated_backward("sm90", 64, accurate=True)
+    refused = {"kernel": ("module", assembled.Binary("kernel", "launch", 168, 0, "mosaic_gpu", spilled=64))}
+    device = generation.compile_only_gpus("sm90")[0]
+    with tuning.verdicts_kept_in(str(tmp_path)), generation.assumed("sm90"), report.certifying(device):
+        target = generation.gpu_target()
+        with report.refusals():
+            (derived,) = op.fits(arguments, target)
+            # Kept under the key its certification reads it by (`report.certified`).
+            identity, kept = report._identity(op, arguments, target), report.verdict_target(device)
+            stored = report._verdict_key(identity, derived, report._reversed(op),
+                                         report.op_provenance(op, arguments.arguments), kept)
+            tuning.store_verdict(kept, stored, refused)
+        with report.refusals():
+            stepped = op.fits(arguments, target)
+            refusals = {config for config, _ in report.refusals_of(identity)}
+    assert stepped and stepped != (derived,), (stepped, derived)
+    assert refusals == {derived}, refusals
+    assert not [each for each in report.certifications() if each.config == derived and not each.stored]
+
+
+def test_a_launch_whose_store_refuses_its_last_config_records_no_step_down(tmp_path, monkeypatch):
+    """A refusal the store holds of a launch's derived config, past which its derivation offers nothing
+    (`fits` empty), is recorded a miss with no step-down (`report.misses`), as a certification that refused a
+    launch's last config records it; one the launch steps past to a config of its own is a step-down."""
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.templates import assembled, report
+
+    op, arguments, _ = _gated_backward("sm90", 64, accurate=True)
+    refused = {"kernel": ("module", assembled.Binary("kernel", "launch", 168, 0, "mosaic_gpu", spilled=64))}
+    device = generation.compile_only_gpus("sm90")[0]
+    with tuning.verdicts_kept_in(str(tmp_path)), generation.assumed("sm90"), report.certifying(device):
+        target = generation.gpu_target()
+        with report.refusals():
+            (derived,) = op.fits(arguments, target)
+            identity, kept = report._identity(op, arguments, target), report.verdict_target(device)
+            stored = report._verdict_key(identity, derived, report._reversed(op),
+                                         report.op_provenance(op, arguments.arguments), kept)
+            tuning.store_verdict(kept, stored, refused)
+        offered = iter((derived,))
+        monkeypatch.setattr(type(op), "derived", lambda self, ba, target: next(offered, None))
+        with report.refusals():
+            assert op.fits(arguments, target) == ()
+            missed = [miss for miss in report.misses() if miss.config == derived]
+    assert missed and not any(miss.stepped for miss in missed), missed

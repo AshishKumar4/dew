@@ -415,7 +415,8 @@ _STEP_DEVICES = 2
 
 def _live_past_args(steps: int, messages: CrossPass | None) -> tuple[int, ...]:
     """Read the ordinary step and its MLP inspection step from the same compilation.
-    The baseline without messages needs only its ordinary step."""
+    The baseline without messages needs only its ordinary step. Its passes read the block where it lies,
+    stated (`Loop.gathered`), as a loop passing messages reads it: no gathered program beside it compiled."""
     from step_memory import MIXER_HEAD, MIXER_LENGTH, MIXER_ROWS, MIXER_WIDTH, STEP_LAYOUT
     from token_support import token_rows
 
@@ -432,7 +433,8 @@ def _live_past_args(steps: int, messages: CrossPass | None) -> tuple[int, ...]:
         vocab_size=512, emb_features=MIXER_WIDTH, num_layers=2, num_heads=8, head_dim=MIXER_HEAD,
         mlp_features=4 * MIXER_WIDTH, max_seq_len=MIXER_LENGTH, dtype="bfloat16",
         remat=REMAT_POLICIES["full"],
-        loop=Loop(steps, step_norm=False, layers=(0, 2), exit_gate=True, messages=messages))
+        loop=Loop(steps, step_norm=False, layers=(0, 2), exit_gate=True, messages=messages,
+                  gathered="sharded"))
     trainer = Trainer(LMObjective(model, MIXER_LENGTH, exit_entropy=0.1),
                       OptimConfig(optimizer=AdamW(), lr=1e-3).build(None), key=jax.random.key(0),
                       mesh=MeshSpec(fsdp=_STEP_DEVICES).build(

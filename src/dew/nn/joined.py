@@ -39,7 +39,6 @@ from dew.nn.dense import (
     _promoted,
     _rounds_once,
     column_product,
-    delayed,
     intercepting,
     observed,
 )
@@ -53,6 +52,7 @@ from .kernels.projections import (
     joined_columns,
     kernel_path,
     mapped_shards,
+    recipe_joins,
     recipe_takes,
     shard_placement,
 )
@@ -67,9 +67,9 @@ class Projections:
     fused gated MLP's, `dew.nn.gated_mlp`): whether each is a plain Dense (`dense`) on the default product
     (`dot_general`), whether a wrapper intercepts their own calls (`intercepted`), whether each holds
     its kernel and bias as its own call declares them (`held`, `_held`), whether the run's low-precision
-    recipe takes any one's product apart or their joined product (`recipe`: `projections.recipe_takes`),
-    and whether one recipe product of them would quantize them otherwise than apart (`recipe_apart`,
-    `_recipe_apart`), and whether a caller reads any one's own call (`observed`, `dense.observed`); `leaves`
+    recipe takes any one's product apart or their joined product (`recipe`), and whether one recipe product
+    of them would quantize them otherwise than apart (`recipe_apart`; both `projections.recipe_joins`),
+    and whether a caller reads any one's own call (`observed`, `dense.observed`); `leaves`
     the held leaves, the one read of them a join's operands are prepared from (`prepared`), None where any is
     not held."""
 
@@ -107,14 +107,13 @@ def projections_of(projections: Sequence[nn.Module], depth: int | None = None) -
         return Projections(dense=False, dot_general=False, intercepted=False, held=False, recipe=False,
                            observed=False)
     leaves = _leaves(projections, depth)
-    takes = () if leaves is None else _recipe_takes(leaves.kernels)
+    joins = None if leaves is None else recipe_joins([kernel.shape for kernel in leaves.kernels])
     return Projections(
         dense=True,
         dot_general=all(projection.dot_general in (None, float32_dot_general)
                         and projection.dot_general_cls is None for projection in projections),
         intercepted=any(intercepting(projection) or projection.product_owned() for projection in projections),
-        held=leaves is not None, recipe=any(takes),
-        recipe_apart=_recipe_apart(takes, () if leaves is None else leaves.kernels),
+        held=leaves is not None, recipe=joins is not None, recipe_apart=joins is False,
         observed=any(observed(projection) for projection in projections), leaves=leaves)
 
 
@@ -137,32 +136,6 @@ def _leaves(projections: Sequence[Dense], depth: int | None) -> Leaves | None:
         kernels.append(kernel)
         stored.append(bias)
     return Leaves(tuple(kernels), tuple(stored))
-
-
-def _recipe_takes(kernels: Sequence[jax.Array]) -> tuple[bool, ...]:
-    """Whether the run's low-precision recipe takes each of projections' `kernels` apart and their joined
-    product (`projections.recipe_takes`, the one decision `recipe_projection` reads, of each kernel's `[depth,
-    width]` and of the joined `[depth, their widths' sum]` the join multiplies by)."""
-    shapes = [kernel.shape[-2:] for kernel in kernels]
-    joined = (shapes[0][0], sum(width for _, width in shapes))
-    return tuple(recipe_takes(*shape) for shape in (*shapes, joined))
-
-
-def _recipe_apart(takes: Sequence[bool], kernels: Sequence[jax.Array]) -> bool:
-    """Whether one recipe product of projections would quantize them otherwise than each its own, by whether
-    the run's recipe takes each and their join (`takes`, `_recipe_takes`). Taken alike by a recipe whose
-    scales are its blocks' alone (blockwise FP8's, MXFP8's), one product of them, each one's columns side by
-    side (`joined_dense`), quantizes their input once and each block of their columns as apart: the recipe's
-    blocks run along the depth, each width holds whole blocks along the width, and their cotangent's blocks
-    along the width never straddle two of them; the GEMM's sums alone are ordered otherwise. Taken unalike,
-    one GEMM of them would not be quantized as they are apart (train 928 F1: two 16-wide gates no MXFP8
-    block takes, joined 32 wide, which one does). NVFP4 scales each tensor whole besides its blocks (a
-    weight's and a cotangent's largest magnitude), which one product of them takes each projection's own
-    (`projections.joined_columns`, row 16536; train 1731: one scale shared by a 2^24 up projection rounded
-    every gate code to zero), but under delayed scaling, where each projection's rows take its own amax
-    history's scale and record their largest magnitude in it (`dense.amax_history`), which one product of
-    `kernels` reads none of."""
-    return any(takes) and (not all(takes) or any(delayed(kernel.shape) is not None for kernel in kernels))
 
 
 def projection_requirements[C](of: Callable[[C], Projections], stands_in: str, *,
@@ -193,7 +166,7 @@ def projection_requirements[C](of: Callable[[C], Projections], stands_in: str, *
         (Requirement('recipe', lambda case: not of(case).recipe_apart,
                      "the run's low-precision recipe takes some of the projections' products and not others, "
                      "or scales each one's rows by its own amax history (delayed-scaling NVFP4), which one "
-                     "product of them does not quantize as apart (`joined._recipe_apart`)",
+                     "product of them does not quantize as apart (`projections.recipe_joins`)",
                      row=INHERENT, kind='handoff') if quantizes else
          Requirement('recipe', lambda case: not of(case).recipe,
                      f"the run's low-precision recipe takes the projections' products (`projections."
@@ -393,9 +366,9 @@ def _one_product(x: jax.Array, projections: Sequence[Dense],
     their biases alike into one), each kernel and bias read and cast as its own call casts it (`prepared`),
     the product taken and biased by the first's Dense arithmetic (`dense._biased`: a 16-bit product with an
     fp32-stored bias rounded once with it, as each projection apart rounds its own; the run's recipe's
-    product where it takes them as apart, `_recipe_apart`). None where their biases round otherwise (an
-    fp32-stored one once with
-    its product, a bfloat16-stored one after it): each its own call then. An empty product joins nothing:
+    product where it takes them as apart, `projections.recipe_joins`). None where their biases round
+    otherwise (an fp32-stored one once with its product, a bfloat16-stored one after it): each its own call
+    then. An empty product joins nothing:
     each projection's own call, its plain dot and bias (row 13328)."""
     if x.size == 0:
         return None

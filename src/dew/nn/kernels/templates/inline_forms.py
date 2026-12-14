@@ -104,35 +104,36 @@ def paired(codes, layout):
     return _inlined(RegisterForm(pairs), (layout,), (typed,))(codes)[0]
 
 
-def split_groups(tile, group: int, layout) -> tuple:
-    """`tile` (`[rows, columns]` in `layout`) as its even and odd runs of `group` columns, each `[rows,
-    columns / 2]` in `layout`: the registers holding each run selected where they lie, no instruction (a wide
-    gated product's gate and up columns, `templates.gemm.wide`). A run is whole tiles of the layout's
-    outermost column tile (WGMMA's and TCGEN05's 8, mma.sync's 8 a warp along the columns), each thread
-    holding the same columns of either run, so the two tiles share the layout."""
+def split_groups(tile, group: int, layout, ways: int = 2) -> tuple:
+    """`tile` (`[rows, columns]` in `layout`) as its `ways` interleaved runs of `group` columns (the first,
+    the second, ... `ways` apart), each `[rows, columns / ways]` in `layout`: the registers holding each run
+    selected where they lie, no instruction (a wide gated product's gate and up columns, a hyper-connection
+    read's streams, `templates.gemm.wide`). A run is whole tiles of the layout's outermost column tile
+    (WGMMA's and TCGEN05's 8, mma.sync's 8 a warp along the columns), each thread holding the same columns
+    of every run, so the tiles share the layout."""
     tiled = layout.to_mgpu()
     atom = tiled.tiling.tiles[0][-1]
     rows, columns = tile.shape
-    if group % atom or columns % (2 * group):
-        raise ValueError(f"{columns} columns in {layout}'s {atom}-column tiles hold no whole pairs of "
-                         f"{group}-column runs")
-    typed = plgpu.ShapeDtypeStruct((rows, columns // 2), jnp.dtype(tile.dtype), layout=layout)
-    split = _split_runs(group // atom)
-    return tuple(_inlined(split, (layout,), (typed, typed))(tile))
+    if group % atom or columns % (ways * group):
+        raise ValueError(f"{columns} columns in {layout}'s {atom}-column tiles hold no whole {ways}-way runs "
+                         f"of {group} columns")
+    typed = plgpu.ShapeDtypeStruct((rows, columns // ways), jnp.dtype(tile.dtype), layout=layout)
+    split = _split_runs(group // atom, ways)
+    return tuple(_inlined(split, (layout,), (typed,) * ways)(tile))
 
 
 @functools.cache
-def _split_runs(per: int) -> RegisterForm:
-    """The inline body splitting a tile's registers into its runs of `per` of its layout's column tiles
-    (`split_groups`), one form a `per`: `inline_work.body_work` holds a body's count by its form, so equal
-    calls reuse it (row 12991)."""
+def _split_runs(per: int, ways: int = 2) -> RegisterForm:
+    """The inline body splitting a tile's registers into its `ways` interleaved runs of `per` of its layout's
+    column tiles (`split_groups`), one form a `per` and `ways`: `inline_work.body_work` holds a body's count
+    by its form, so equal calls reuse it (row 12991)."""
 
     def split(ctx, tile):
         del ctx
-        runs = np.arange(tile.registers.shape[1]).reshape(-1, 2, per)
-        return tuple(mgpu_fragments.FragmentedArray(_registers=tile.registers[:, runs[:, half].ravel()],
+        runs = np.arange(tile.registers.shape[1]).reshape(-1, ways, per)
+        return tuple(mgpu_fragments.FragmentedArray(_registers=tile.registers[:, runs[:, way].ravel()],
                                                     _layout=tile.layout, _is_signed=tile.is_signed)
-                     for half in (0, 1))
+                     for way in range(ways))
 
     return RegisterForm(split)
 

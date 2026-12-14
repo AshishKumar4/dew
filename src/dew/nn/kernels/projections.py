@@ -106,6 +106,26 @@ def recipe_takes(depth: int, width: int) -> bool:
     return recipe_refusal(depth, width) is None
 
 
+def recipe_joins(shapes: Sequence[tuple[int, ...]]) -> bool | None:
+    """Whether one recipe product of projections' columns side by side (`joined_columns`) quantizes them as
+    each apart, by their matrices' `[..., depth, width]` `shapes`, under the run's recipe in the role traced
+    (`recipe_takes`, of each and of their join): None where it takes none of them, joined or apart (each
+    its plain product); True where it takes each and their join and scales them by their blocks alone, or
+    by each one's own tensor scale (NVFP4's, `joined_columns`); False where it takes them unalike (train 928
+    F1: two 16-wide gates no MXFP8 block takes, joined 32 wide, which one does) or reads delayed tensor
+    scales, each projection's rows quantized at its own amax history's (`dense.amax_history`), which one
+    product reads none of. The one decision a join of a layer's projections (`dew.nn.joined`) and an
+    expert MLP's gate and up (`recipe_joined`) read."""
+    from dew.nn.numerics import recipe_role
+
+    joined = (shapes[0][-2], sum(shape[-1] for shape in shapes))
+    takes = [recipe_takes(*shape[-2:]) for shape in (*shapes, joined)]
+    if not any(takes):
+        return None
+    held = recipe_role()
+    return all(takes) and held is not None and held[0].tensor_scaling != "delayed"
+
+
 def recipe_keeps(depth: int, width: int, spans: Sequence[tuple[int, int]]) -> bool:
     """Whether a `depth` x `width` projection's output columns in `spans` (`[start, end)` each, side by side)
     multiplied alone are those columns of its whole product, forward and backward, under the run's
@@ -138,7 +158,7 @@ def joined_columns(widths: Sequence[int]) -> Iterator[None]:
     `widths` wide each, side by side, as its matrix holds them (`dew.nn.joined`'s product of them): a recipe
     whose scales each tensor takes whole (NVFP4's) quantizes each one's columns and cotangent as its own
     (`nvfp4_projection`'s `spans`, row 16536); every other recipe's scales are its blocks', which no
-    projection's columns straddle (`joined._recipe_apart`)."""
+    projection's columns straddle (`recipe_joins`)."""
     token = _JOINED.set(tuple(widths))
     try:
         yield
@@ -153,18 +173,13 @@ def recipe_joined(rows: jax.Array, matrices: tuple[jax.Array, ...], group_sizes:
     (`joined_columns`: each its own tensor's under NVFP4, every other recipe's blocks none straddles), so the
     rows are laid in whole blocks and quantized once for them all, as are their kernel gradients' rows, and
     one launch takes each product: an expert MLP's gate and up projections. Each matrix's output apart; None
-    where the run's recipe takes not every one of them, or reads delayed tensor scales, each its own then."""
-    from dew.nn.numerics import recipe_role
-
-    held = recipe_role()
-    if (held is None or held[0].tensor_scaling == "delayed"
-            or any(recipe_refusal(*matrix.shape[-2:]) is not None for matrix in matrices)):
+    where the one product would not quantize them as apart (`recipe_joins`), each its own then."""
+    if not recipe_joins([matrix.shape for matrix in matrices]):
         return None
     widths = [matrix.shape[-1] for matrix in matrices]
     with joined_columns(widths):
         out = recipe_projection(rows, jnp.concatenate(matrices, axis=-1), group_sizes, out_dtype=out_dtype)
-    assert out is not None, "the recipe takes the joined columns as it takes each projection's"
-    return tuple(jnp.split(out, list(itertools.accumulate(widths))[:-1], axis=-1))
+    return None if out is None else tuple(jnp.split(out, list(itertools.accumulate(widths))[:-1], axis=-1))
 
 
 def kept_columns(matrix: jax.Array, columns: Callable[[jax.Array], jax.Array] | None

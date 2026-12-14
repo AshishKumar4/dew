@@ -26,13 +26,17 @@ def split(session, tests: list[float], seconds: float, target: float, cut: int =
     Counting the setup once a group, rather than scaling every test by the file's total, keeps a
     file from being cut finer each run for the setup its last cut added. A file keeps the cut it
     ran as while that cut's heaviest group, setup included, stays within `KEPT` of `target` and it
-    is no finer than twice what its seconds need. This avoids unstable boundaries when per-process
-    setup varies. A file with no recorded time
+    is no finer than twice what its seconds need, `KEPT` of the target left to each group (`needed`). This
+    avoids unstable boundaries when per-process setup varies. A file with no recorded time
     runs as equal counts of its tests."""
     if sum(tests) <= 0:
         count = math.ceil(seconds / target)
         return [seconds / count] * count
-    needed = math.ceil(seconds / target)
+    # The groups its measured seconds need, each planned within the target by `KEPT`: a group runs its
+    # tests at the fleet's pace, not the record's, which splits them (tests/test_step_memory.py, measured
+    # as 16 groups of 95 to 297 s, was cut afresh at the bare target into 7 of 473 s by its record, which
+    # ran 450 to 1,016 s; its 1/7 ran 5 cases at 185 s each, 924 s).
+    needed = math.ceil(session.KEPT * seconds / target)
     if cut > 2 * needed:
         # Cut finer than twice what its measured seconds need: as the fewest groups the target holds, each
         # its share of those seconds by its tests' record, every group of the old cut having paid its setup
