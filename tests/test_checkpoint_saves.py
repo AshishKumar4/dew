@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from affine_run import dataset
+from affine_run import Counting, dataset, val_batches
 from test_trainer import PoisonedThird, local_trainer, make_trainer
 
 from dew.checkpoints import Checkpoints, Ranking
@@ -91,3 +91,62 @@ def test_a_run_that_meets_a_non_finite_state_keeps_its_good_checkpoints(tmp_path
         header.unlink()
         with pytest.raises(ValueError):
             resumed.checkpoints.control(2)
+
+
+def test_a_run_resumed_from_its_local_copy_alone_saves_its_end_persistently(tmp_path):
+    """A run resumed from a step its local tier alone holds (a local copy every second step, a persistent one
+    every tenth), whose data then ends at once, saves that step to the persistent store as it ends, its local
+    copy written again with it as one save: a local copy is its host's disk's, which a replaced host loses,
+    and the run read the step it resumed as saved there, writing nothing; and the scores its end's
+    validation publishes for the persistent save (a plateau's count) are the local copy's too, so a resume
+    continues alike with its disk or without it. A state handed to a run whose data ends at once promotes
+    none of its directory's steps, and its local copy stays."""
+    from dew.training.budget import Plateau
+
+    class Two(Counting):
+        def __next__(self):
+            if self.index == 2:
+                raise StopIteration
+            return super().__next__()
+
+    first = local_trainer(tmp_path)
+    first.fit(dataset(), steps=2, log_every=100, checkpoint_every=10, checkpoint_final=False)
+    assert first.checkpoints.latest == 2 and first.checkpoints.committed() == []
+    handed = local_trainer(tmp_path)
+    handed.fit(dataset(lambda: iter(())), state=handed.initial_state(), steps=4, log_every=100)
+    assert handed.checkpoints.latest == 2 and handed.checkpoints.committed() == []
+    local_trainer(tmp_path).fit(dataset(Two, val_batches()), steps=4, log_every=100, checkpoint_every=10,
+                                eval_every=10, stop=Plateau("val/loss", evals=1))
+    durable = Checkpoints(str(tmp_path / "run"))
+    assert durable.committed() == [2]
+    assert local_trainer(tmp_path).checkpoints.control(2) == durable.control(2)
+
+
+def test_a_save_inside_an_update_holds_the_state_the_update_began_with_and_its_resume_replays_it(tmp_path):
+    """A run whose updates pool two steps, saving every step, saves each step inside an update as the update
+    began, with no window, whose gradient sum, a trainable-size float32 tree, a save holding it held beside
+    the state (a lab's 175 GB step wrote 291 GB and its retention ran its disk out), its control naming the
+    step the update began at; a run resumed from one replays the update's step, saving nothing at it again,
+    and lands where the run nobody stopped does. One asked for fewer steps than the save's, or whose data
+    ends before the replay reaches it, is refused, never handed the state the update began with."""
+    from dew.checkpoints._step_records import WINDOW_FROM
+
+    class Two(Counting):
+        def __next__(self):
+            if self.index == 2:
+                raise StopIteration
+            return super().__next__()
+
+    def run(name: str, steps: int, data=Counting):
+        trainer = make_trainer(tmp_path / name, accumulation=2)
+        return trainer.fit(dataset(data), steps=steps, log_every=100, checkpoint_every=1)
+
+    whole = run("whole", 4)
+    run("cut", 3)
+    cut = Checkpoints(str(tmp_path / "cut" / "run"))
+    assert (cut.stored(3)["accumulation"], cut.control(3)[WINDOW_FROM]) == (None, 2)
+    for steps, data in ((2, Counting), (4, Two)):
+        with pytest.raises(ValueError):
+            run("cut", steps, data)
+    resumed = run("cut", 4)
+    jax.tree.map(np.testing.assert_array_equal, resumed.variables, whole.variables)

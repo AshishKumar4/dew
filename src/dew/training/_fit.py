@@ -19,7 +19,7 @@ import time
 import types
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from itertools import accumulate, pairwise
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
 import grain.python as pygrain
 import jax
@@ -30,7 +30,15 @@ from flax.training.early_stopping import EarlyStopping
 from jax.sharding import Mesh
 
 from dew import _position
-from dew._coordination import agreed, agreed_next, agreed_reads, agreed_same, from_every_process, pool_size
+from dew._coordination import (
+    agree_process_phase,
+    agreed,
+    agreed_next,
+    agreed_reads,
+    agreed_same,
+    from_every_process,
+    pool_size,
+)
 from dew._records import JSON, integers
 from dew.batch import (
     CLOSES_WINDOW,
@@ -463,6 +471,18 @@ class FitRun:
     """The run's committed tokens as its budget, cadences and schedule read them (`FitPlan.committed`)."""
     stop_control: dict = dataclasses.field(default_factory=dict)
     last_local_saved: int | None = None
+    places: dict[int, tuple[Any, int, int | None, int | None]] = dataclasses.field(default_factory=dict)
+    """The data position, examples consumed and microbatches dispatched as each of the run's latest steps left
+    them, and the rows its batch held, by its count of steps (`placed`): what a save inside an update writes
+    as they stood where the update began, and the rows its replay reads
+    (`dew.training._written.window_started`)."""
+    replay_rows: dict[int, int] = dataclasses.field(default_factory=dict)
+    """The rows each step a replay runs (`replays_to`) held as the run that saved it read them, by its count
+    of steps, which its batches are held to (`placed`)."""
+    replays_to: int | None = None
+    """The step a resume from a save inside an update replays the update's steps to (its control's
+    `dew.checkpoints._step_records.WINDOW_FROM`), which
+    log, score and save nothing: what the run did at them stands. None past it."""
     stopped: bool = False
     training: dict[str, jax.Array] = dataclasses.field(default_factory=dict)
     update_flops: float | None = None
@@ -567,6 +587,43 @@ class FitRun:
     warmed: JSON = None
     """The last rung whose scoring programs were prepared."""
     validation_shapes: dict[str, list[Batch]] | None = None
+
+    def replaying(self, current: int, taken: Callable[[], None]) -> bool:
+        """Whether the run's step `current` is one a resume from a save inside an update replays
+        (`replays_to`): what the run logged, recorded, scored and saved at it stands, so its loop does none of
+        it again, the interval the replay ran taken unlogged (`taken`) where it reaches the step saved."""
+        if self.replays_to is None:
+            return False
+        if current >= self.replays_to:
+            taken()
+            self.replays_to = None
+        return True
+
+    def replayable(self) -> None:
+        """Refuse a replay (`replays_to`) whose data started again on any process: its steps are the batches
+        the run that saved it read, which no other reads."""
+        if self.replays_to is not None and agree_process_phase(
+                None, phase="replayed data", available=self.restarted is not None) > 0:
+            raise ValueError(f"the save of step {self.replays_to} holds the start of an update, whose steps "
+                             "its resume replays over the batches the run read, and its data started again")
+
+    def replayed(self) -> None:
+        """Refuse a run that ended before its replay reached the step its save holds (`replays_to`): its data
+        or budget reads otherwise than the run that saved it."""
+        if self.replays_to is not None:
+            raise ValueError(f"the run ended at step {self.current}, inside the update its save of step "
+                             f"{self.replays_to} holds the start of, whose steps its resume replays: its "
+                             "data or its budget reads otherwise than the run that saved it")
+
+    def placed(self, interval: Interval, position, steps: int, rows: int | None = None) -> None:
+        """Note where the run's current step leaves its data and clocks, and the `rows` its batch held
+        (`places`), the latest `steps` kept: an update's, beside the one it began after. A replayed step whose
+        batch held other rows than the run that saved it read (`replay_rows`) is refused."""
+        if (held := self.replay_rows.pop(self.current, rows)) != rows:
+            raise ValueError(f"the replay of step {self.current} read a batch of {rows} rows, and the run "
+                             f"that saved it read {held}: its data reads otherwise than that run's")
+        self.places[self.current] = (position, interval.consumed, interval.microbatches, rows)
+        self.places.pop(self.current - steps - 1, None)
 
     def wait_for_evaluation(self, interval: Interval | None = None) -> None:
         warm = self.startup.warm

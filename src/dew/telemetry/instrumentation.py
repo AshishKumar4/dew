@@ -19,9 +19,9 @@ import json
 import math
 import re
 import weakref
-from collections.abc import Callable, Iterable, Mapping, Sequence, Set as AbstractSet
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, NamedTuple, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import jax
 import numpy as np
@@ -1185,29 +1185,21 @@ type Origins = Callable[[int, int | None], bool | None]
 holds a model's variables (`weight_gathers`): True, False, or None where its origin is unknown."""
 
 
-@runtime_checkable
-class _KeptArguments(Protocol):
-    """An executable that states which of its arguments JAX kept, the unused pruned (JAX's
-    `MeshExecutable`, which no public API reads)."""
-
-    _kept_var_idx: AbstractSet[int]
-
-
 def entry_weights(compiled: jax.stages.Compiled, leaves: Sequence[bool | None]) -> Origins:
     """The origins of `compiled`'s entry parameters (`Origins`), from whether each leaf of the arguments it
-    was traced over, in their order (its `in_tree`), is a model's variable (`leaves`): an argument JAX pruned
-    as unused holds no parameter, the kept ones numbered in their order (its executable's kept indices), a
-    tupled entry's elements in that order. Every parameter's origin unknown (None) where the executable
-    states no kept indices or `leaves` is not one per argument."""
-    executable = compiled._executable
-    if not isinstance(executable, _KeptArguments) or len(leaves) != compiled.in_tree.num_leaves:
+    was traced over, in their order (its `in_tree`), is a model's variable (`leaves`): each parameter's the
+    argument's it holds (`hlo.entry_arguments`), none a model's where it holds no argument (an effect's
+    token, a constant JAX hoisted). Every parameter's origin unknown (None) where the executable states no
+    such map or `leaves` is not one per argument."""
+    arguments = hlo.entry_arguments(compiled)
+    if arguments is None or len(leaves) != compiled.in_tree.num_leaves:
         return lambda number, element: None
-    order = sorted(executable._kept_var_idx)
 
     def origin(number: int, element: int | None) -> bool | None:
-        # An entry parameter that is a tuple holds every kept argument (JAX's tupled arguments), by element.
-        position = number if element is None else element
-        return leaves[order[position]] if 0 <= position < len(order) else None
+        if element is not None or not 0 <= number < len(arguments):
+            return None  # A tuple's element: the map counts no tupled entry.
+        argument = arguments[number]
+        return False if argument is None else leaves[argument]
 
     return origin
 

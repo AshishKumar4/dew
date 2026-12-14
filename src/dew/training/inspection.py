@@ -25,7 +25,7 @@ from dew.distributed.batches import split_fields
 from dew.nn.inspection import Watched, statistics
 from dew.nn.sharding import layers_of
 from dew.optim import parameter_name
-from dew.state import occupied
+from dew.state import occupied, refuse_unreplayed
 
 if TYPE_CHECKING:
     from dew.batch import Batch
@@ -179,6 +179,7 @@ def inspected[LossT, EffectsT](trainer: Trainer[LossT, EffectsT], batch: Batch, 
     batch, _ = split_fields(batch)
     trainer._horizon(None if steps is None else steps // trainer.accumulation)
     state, _, _ = trainer.place()
+    refuse_unreplayed(state, "inspect")
     # The step at that phase's pass count, as `fit` and a step compiled ahead build it, not the run's base.
     with trainer.phase_passes.scoped(trainer, trainer._compiler):
         step, window = trainer.compile(state, batch), int(state.window_size)

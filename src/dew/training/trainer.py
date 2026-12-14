@@ -38,7 +38,13 @@ from dew._coordination import agree_process_phase, agreed, agreed_same, broadcas
 from dew._records import JSON
 from dew.batch import Batch, Variables, at_path, owned_dicts, placed_at, select, unboxed
 from dew.checkpoints import Checkpoints, Resume
-from dew.checkpoints._step_records import selecting
+from dew.checkpoints._step_records import (
+    WINDOW_ACCUMULATION,
+    WINDOW_COLLECTIONS,
+    WINDOW_FROM,
+    WINDOW_ROWS,
+    selecting,
+)
 from dew.data.dataset import (
     Checkpointable,
     Closeable,
@@ -48,6 +54,7 @@ from dew.data.dataset import (
     Position,
     ReadsInProcess,
     StepPhases,
+    rows_of,
     stream_identity,
 )
 from dew.data.handed import Handed
@@ -101,7 +108,16 @@ from dew.optim_schedules import (
 )
 from dew.registry import Unrecordable
 from dew.scores import Summary
-from dew.state import MODEL_STATE, TrainState, apart, drawn_in, occupied, together
+from dew.state import (
+    MODEL_STATE,
+    TrainState,
+    apart,
+    drawn_in,
+    occupied,
+    refuse_unreplayed,
+    rolled_back,
+    together,
+)
 from dew.telemetry.instrumentation import StepFlops
 from dew.telemetry.profile import region
 from dew.telemetry.records import AxisLink, DataRestarted, FitStarted, Record, StepCompiled
@@ -747,6 +763,11 @@ class Trainer(Generic[Loss, Effects]):
                 placed.variables["params"], accumulation.gradient, state.variables["params"]),
             batches=buffered_shardings(accumulation.batches, batches=True),
             variables=buffered_shardings(accumulation.variables, batches=False))
+        if pending.started is not None and accumulation.started is not None and accumulation.started.mutable:
+            # The mutable collections as the window's first microbatch found them, placed as they are.
+            written = {name: placed.variables[name] for name in accumulation.started.mutable}
+            started = dataclasses.replace(pending.started, mutable=written)
+            pending = dataclasses.replace(pending, started=started)
         return dataclasses.replace(placed, accumulation=pending)
 
     @numbered
@@ -1061,6 +1082,7 @@ class Trainer(Generic[Loss, Effects]):
         prioritized keys nor a concurrent transfer limit. The loader's batch is not donated. The plan takes
         the fewest microbatches at least recomputation, a compile-only GPU holding the memory stated for it,
         at the pass count of the phase its batch was read in (`PhasePasses.scoped`)."""
+        refuse_unreplayed(state, "step")
         self._update_known()
         self._handed_ahead()
         with self.phase_passes.scoped(self, self._compiler):
@@ -1367,7 +1389,7 @@ class Trainer(Generic[Loss, Effects]):
             interval = self._interval(run, current, self.checkpoints, abstract)
             placed_state = self._opened(
                 plan, run, interval, current, position, placed, abstract,
-                resumed=initial is None and interval.last_saved is not None, fresh=fresh)
+                resumed=initial is None and interval.resumable is not None, fresh=fresh)
         return interval, position, placed_state
 
     def _training_loop(self, plan: FitPlan, run: FitRun, profiler: Profiler | None,
@@ -1393,6 +1415,11 @@ class Trainer(Generic[Loss, Effects]):
             if cut:
                 run.preempted = run.current
                 return self._wind_down(plan, run, interval, state, shardings, position, profiler)
+        run.replayable()
+        noted = (lambda batch=None: None) if self.checkpoints is None else (
+            lambda batch=None: run.placed(interval, position, self.accumulation,
+                                          None if batch is None else rows_of(batch)))
+        noted()
         while not plan.ended(run.current, run.clock.read, interval.consumed):
             # A schedule's stage ends where the commits reach its tokens (a resume's start ended those).
             self._scheduled(plan, run)
@@ -1456,6 +1483,7 @@ class Trainer(Generic[Loss, Effects]):
                 self._display.step(run.current)
                 counted_step(interval, run, self.objective.row_tokens, batch, device, flops, loss,
                              finite, committed, aux)
+                noted(batch)
                 # The step's batch is no cooldown branch's to hold beside its own (`_cooled`).
                 batch = device = None
                 if run.first_step is None:
@@ -1476,6 +1504,7 @@ class Trainer(Generic[Loss, Effects]):
                                                            loss, aux, accepted)
             if stopped:
                 break
+        run.replayed()
         return self._wind_down(plan, run, interval, state, shardings, position, profiler)
 
     def _interval(self, run: FitRun, current: int, checkpoints: Checkpoints | None,
@@ -1484,10 +1513,19 @@ class Trainer(Generic[Loss, Effects]):
         drops a step not finite whole, a scaled one as its scale backs off or one whose optimizer holds
         updates back (`holds_back`, its groups' inner one under DiLoCo), stops at no single such step."""
         from dew.held_updates import holds_back
-        saved = current if checkpoints is not None and self._continued(run, checkpoints) is not None else None
+        saved = durable = None
+        if checkpoints is not None and self._continued(run, checkpoints) is not None:
+            # The step saved, past the one a save inside an update holds the state at (`FitRun.replays_to`).
+            saved = durable = current if run.replays_to is None else run.replays_to
+            # A step resumed from the local tier alone is not yet the persistent store's: its end saves it
+            # there (a state handed to the run is saved by no such rule).
+            if run.resumed is not None and not agreed_same("persisted checkpoint",
+                                                           lambda: saved in checkpoints.committed()):
+                durable = None
         skip = self.skip_nonfinite or self.dynamic_scale or holds_back((abstract.inner or abstract).opt_state)
-        first = Interval.resumed(run.stop_control, last_saved=saved, kept_paths=leaf_paths(checked(abstract)),
-                                 skips_nonfinite=skip, window=(self._shape.split or 1) * self.accumulation)
+        first = Interval.resumed(run.stop_control, last_saved=durable, resumable=saved,
+                                 kept_paths=leaf_paths(checked(abstract)), skips_nonfinite=skip,
+                                 window=(self._shape.split or 1) * self.accumulation)
         live = self._compiler.counting(first, host=self.host_master)  # its host steps' misses counted in it
         live.watching = functools.partial(run.writer.watch, noted=live.noted)  # `LogWriter.watch`
         return live
@@ -1545,15 +1583,32 @@ class Trainer(Generic[Loss, Effects]):
         if checkpoints is not None and resumed is not None and resumed.step is not None:
             step = resumed.step
             run.stop_control = checkpoints.control(step)
+            if WINDOW_FROM in run.stop_control:
+                # A save inside an update: its resume replays the update from its start, at its save's
+                # accumulation, over the batches the run read then alone (`_written.window_started`).
+                run.replays_to = step
+                run.stop_control.pop(WINDOW_COLLECTIONS, None)  # The restore's to read (`replay_start`).
+                rows = run.stop_control.pop(WINDOW_ROWS, None)
+                run.replay_rows = {step - len(rows) + 1 + at: int(held) for at, held in enumerate(rows)
+                                   } if isinstance(rows, list) else {}
+                if (saved := run.stop_control.pop(WINDOW_ACCUMULATION, None)) != self.accumulation:
+                    raise ValueError(f"the save of step {step} holds the start of an update of {saved} "
+                                     f"steps, whose steps its resume replays, and this run updates every "
+                                     f"{self.accumulation}: resume it at the accumulation it saved")
+                if resumed.differs:
+                    raise ValueError(f"the save of step {step} holds the start of an update, whose steps "
+                                     "its resume replays over the batches the run read, and the data's plan "
+                                     f"changed ({', '.join(resumed.differs)}): resume it as it read")
             if dataset.token_ends is not None:
                 resumed = committed_resume(dataset, self._stream_partition(dataset), resumed,
                                            committed_tokens(run.stop_control),
-                                           exact=self.data_resume == "exact")
+                                           exact=self._data_resume(run) == "exact")
                 run.resumed = resumed
             self.phase_passes.resumed(resumed.training)
         self._declare_input(lambda: self._primed_first(run, dataset,
                                                        None if resumed is None else resumed.position))
         if initial is not None:
+            refuse_unreplayed(initial, "fit")
             # A supplied state's trees are held as dicts too (`initial_state`), its optimizer's and
             # accumulation's mirrors of the parameters with them, each pipelined run stacked by stage. Its
             # run reads its data afresh: a clock of examples starts at none consumed, a run on another clock
@@ -1583,11 +1638,20 @@ class Trainer(Generic[Loss, Effects]):
                     return self._placed(start, positioned=False)[:2]
             return 0, None, placed, start.abstract, start
         current = start.resume
+        if (began := run.stop_control.pop(WINDOW_FROM, None)) is not None:
+            # The update's start, which the run replays from to the step saved.
+            current = int(began)
         start = restoring(self, run, start, scope)
         if resumed.differs:
             run.restarting(resumed.differs)
         return (current, resumed.position, lambda begun=None: self._placed(start, positioned=False)[:2],
                 start.abstract, start if start.restoring is not None else None)
+
+    def _data_resume(self, run: FitRun) -> DataResume:
+        """How the run's data resumes: exactly where it replays an update (`FitRun.replays_to`), whose
+        batches are the ones its save's run read, a plan changed refused on every share alike; else as the
+        trainer states."""
+        return "exact" if run.replays_to is not None else self.data_resume
 
     def _stream_partition(self, dataset: Loader) -> DataPartition:
         """The share of `dataset` this process's stream reads: the mesh's, its ramp's stages where updates
@@ -1599,8 +1663,11 @@ class Trainer(Generic[Loss, Effects]):
         partition = self._stream_partition(dataset)
         stream = dataset.train(partition)
         try:
+            if saved is not None and run.replays_to is not None and not isinstance(stream, Checkpointable):
+                raise ValueError("the run's save holds the start of an update, whose steps its resume "
+                                 "replays from the data's saved position, and its data states none")
             if saved is not None and isinstance(stream, Checkpointable):
-                run.restarting(restored_or_restarted(stream, saved, resume=self.data_resume,
+                run.restarting(restored_or_restarted(stream, saved, resume=self._data_resume(run),
                                                      step=run.current))
             # Its stages as its restore left them (`dew.data.staging.PhaseStaging.earlier`).
             run.stages = stages_of(stream)
@@ -1636,6 +1703,16 @@ class Trainer(Generic[Loss, Effects]):
         self.objective.inputs = InputSpec(Field(named, tuple(agreed_same("training input shape",
                                                                        lambda: list(shape)))))
 
+    def _replay_resolved(self, plan: FitPlan, run: FitRun, interval: Interval, current: int,
+                         pending: bool) -> int:
+        """The step a fit resumed from a save inside an update starts at: the update's start (`current`),
+        which it replays to the step saved, or that step where the save completes the run, whose state then
+        stands as saved, nothing replayed."""
+        if (run.replays_to is not None and not pending
+                and plan.ended(run.replays_to, interval.real_tokens, interval.consumed)):
+            current, run.replays_to = run.replays_to, None
+        return current
+
     def _opened(self, plan: FitPlan, run: FitRun, interval: Interval, current: int, position,
                 placed: Callable[[Compiling | None], tuple[TrainState, Placement[TrainState]]],
                 abstract: TrainState, *, resumed: bool, fresh: Start | None = None,
@@ -1644,8 +1721,8 @@ class Trainer(Generic[Loss, Effects]):
         the start compiles or restores. Return the placed state, shardings and completion status."""
         mesh, checkpoints, steps = self.device_mesh, self.checkpoints, plan.steps
         begun: Compiling | None = None
-        if steps is not None and current > steps:
-            raise ValueError(f"the run is at step {current}, past the {steps} asked for")
+        if steps is not None and (reached := run.replays_to or current) > steps:  # A replay's: its save's.
+            raise ValueError(f"the run is at step {reached}, past the {steps} asked for")
         if (bound := self._shape.examples) is not None and interval.consumed > bound:
             raise ValueError(f"the run consumed {interval.consumed} examples, past the {bound} asked for")
         if plan.checkpoint_every and checkpoints is None:
@@ -1654,13 +1731,14 @@ class Trainer(Generic[Loss, Effects]):
                 "checkpointer; pass Checkpoints(directory) to write any")
         # A cooldown a preemption cut short, which a resume from its step runs first, as every process
         # agrees it, its last step's too (`_cooled`).
-        kept = None if checkpoints is None else agreed(
-            "cooldown record", lambda: checkpoints.cooldown(current) if jax.process_index() == 0 else None)
+        kept = None if checkpoints is None else agreed("cooldown record", lambda: checkpoints.cooldown(
+            run.replays_to or current) if jax.process_index() == 0 else None)
         run.cooling = broadcast_from_process_zero(kept)
         pending = run.cooling is not None
         # Refused before the stream opens and the start's program begins to compile: what branches read is
         # the optimizer state's structure.
         check_branches(bool(plan.branches) or pending, plan.suites, settable=settable_rates(rated(abstract)))
+        current = self._replay_resolved(plan, run, interval, current, pending)
         continuing = pending or not plan.ended(current, interval.real_tokens, interval.consumed)
         complete = (not continuing and checkpoints is not None
                     and self._continued(run, checkpoints) is not None)
@@ -1715,12 +1793,14 @@ class Trainer(Generic[Loss, Effects]):
                 self._shape = staged(self._shape, stages_of(opened))
         with run.startup.phase("place", "placing the state"):
             state, shardings = placed(begun)
+            state = rolled_back(state) if run.replays_to is not None else state  # A replay's: its start.
         if begun is not None:
             run.startup.overlapped = begun.taken.is_set()
         if int(state.step) != current:
             raise ValueError(f"the checkpoint of step {current} holds a state at step {int(state.step)}")
         started = FitStarted(current, steps,
-            checkpoints.source(current) if checkpoints is not None and position is not None else None,
+            None if checkpoints is None or position is None else checkpoints.source(run.replays_to or
+                                                                                   current),
             sum(leaf.size for leaf in jax.tree.leaves(state.variables["params"])), mesh.devices.size,
             jax.devices()[0].device_kind, jax.process_count(), dict(mesh.shape),
             split_share(state.variables),
@@ -1858,7 +1938,7 @@ class Trainer(Generic[Loss, Effects]):
         elif position is not None and isinstance(source, PhasedStream):
             # A schedule's stage opens where the position stands, or where it starts again: the pool
             # agrees on the one it reads.
-            position, differs = resumed_on(source, lambda: position, resume=self.data_resume,
+            position, differs = resumed_on(source, lambda: position, resume=self._data_resume(run),
                                            step=run.current)
             run.restarting(differs)
             # Keep the admitted cursor as the prefetcher's initial position. Only a relaxed restart
@@ -1867,7 +1947,7 @@ class Trainer(Generic[Loss, Effects]):
 
         def restore(stream: Checkpointable, saved: bytes) -> None:
             if not sought:
-                run.restarting(restored_or_restarted(stream, saved, resume=self.data_resume,
+                run.restarting(restored_or_restarted(stream, saved, resume=self._data_resume(run),
                                                      step=run.current))
         if jax.process_count() > 1:
             # Each process opened its own stream over its own copy of the
@@ -1932,9 +2012,11 @@ class Trainer(Generic[Loss, Effects]):
         position = self._scheduled(plan, run, not plan.finished(current, real, interval.consumed)) or position
         retimed(self, plan, run, position)
         record, aux = taken_record(aux)
+        aux = {name: value for name, value in aux.items() if name not in (TRAINING_FLOPS, TOKENS)}
+        if run.replaying(current, lambda: interval.replayed(current, loss, aux, accepted, copied(state))):
+            return False, state, position
         if record is not None:
             self.records.append(record)
-        aux = {name: value for name, value in aux.items() if name not in (TRAINING_FLOPS, TOKENS)}
         run.training = {'train/loss': loss, **{f'train/{name}': value for name, value in aux.items()}}
         run.stepped = (loss, aux, accepted)
         counts = {"tokens": (real, before), "examples": (interval.consumed, interval.consumed_before)}
@@ -2159,9 +2241,13 @@ class Trainer(Generic[Loss, Effects]):
         candidate = bool(winners) or (run.stopped and checkpoints is not None)
         if checkpoints is None:
             return
-        local = run.local_due and run.last_local_saved != current
         persistent = interval.last_saved != current and (
             run.checkpoint_due or candidate or (final and plan.checkpoint_final) or full)
+        # A step resumed from its local copy alone saved persistently writes that copy again as one save with
+        # it, the scores published for it either tier's.
+        promoted = (persistent and interval.resumable == current and interval.last_saved != current
+                    and checkpoints.local_directory is not None and run.last_local_saved != current)
+        local = promoted or (run.local_due and run.last_local_saved != current)
         if not persistent and scores and run.saved is not None and run.saved[0] == current:
             checkpoints.scored(current, {k: v for k, v in scores.items() if k not in run.saved[1]}, ranking,
                                run.stop_control)
@@ -2170,7 +2256,7 @@ class Trainer(Generic[Loss, Effects]):
             run.other += saved_checkpoint(
                 self, checkpoints, current, state, position, interval, scores=scores, ranking=ranking,
                 training_best=not plan.validation and not plan.best, run=run,
-                local=local, persistent=persistent,
+                local=local, persistent=persistent, promoted=promoted,
                 provisional=not final and plan.evaluates,
                 weights_only=persistent and not run.checkpoint_due and not run.stopped and not full
                 and not (final and plan.checkpoint_final) and bool(winners)

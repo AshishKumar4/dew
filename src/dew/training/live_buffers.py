@@ -159,8 +159,8 @@ class LiveInterval(LiveBuffer):
 def _stated(executable: jax.stages.Compiled) -> tuple[bytes | None, Callable[[int], int | None] | None]:
     """`executable`'s serialized buffer assignment, None where the backend states none, and the call's
     argument each of its module's entry parameters holds (`Assignment`'s `argument`), None where it states
-    no such map: JAX 0.12.1.post1's `Compiled.buffer_assignment()` and `Compiled.entry_arguments()`."""
-    arguments = executable.entry_arguments()
+    no such map: JAX's `Compiled.buffer_assignment()` and `hlo.entry_arguments`."""
+    arguments = hlo.entry_arguments(executable)
     if arguments is None:
         return executable.buffer_assignment(), None
     return executable.buffer_assignment(), lambda number: (

@@ -44,7 +44,7 @@ from dew.distributed.placement import (
     parameter_axes,
     placed_bytes,
 )
-from dew.mesh import FSDP_AXIS, LayoutRefused
+from dew.mesh import FSDP_AXIS, LayoutRefused, kept_axes
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels.options import compiler_options, program_key
 from dew.nn.kernels.templates import compiling, report
@@ -1719,8 +1719,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         update is the faster (row 16509): a coarser split at the heavier remat its miss there reads as fitting
         (`by_shortfall`), then finer splits at the lighter remats that keep a recurrence the fit replays
         (`lighter`); each compiled only where its update's roofline is below the fit's (`Priced`), every
-        process alike, the first that fits taken. A GPU's step alone is priced, on a mesh whose weights split
-        over no other axes than a stated FSDP link (`parameter_axes`). Asked after every search's fit."""
+        process alike, the first taken that fits. A GPU's step alone, its weights split on a stated
+        FSDP link's alone (`parameter_axes`), its gathers read (none past 2 GiB, the fit kept); after fits."""
         from dew.nn.kernels.generation import device_target
         from dew.training._candidates import step_weights
 
@@ -1740,14 +1740,16 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         if not heavier and not lighter:
             return split
         target = device_target(device)
-        _, (candidate, executable, _), *_ = self.fits_at[self.rung()]
+        _, (candidate, executable, _), _, commit = self.fits_at[self.rung()]
+        if commit is not None and (kept := commit.lowered) is not None:  # Its commit's lowering, not again.
+            candidate = dataclasses.replace(candidate, commit=lambda: kept)
         fitted = update_seconds(candidate, split, target)
         weights = parameter_axes(self.mesh.axis_names)
         mixed = self.gather_rate and any(self.mesh.shape[axis] > 1 for axis in weights if axis != FSDP_AXIS)
-        agreed = all(self.gather(fitted is not None and not mixed))
-        if fitted is None or not agreed:
+        gathers = weight_gathers(executable, step_weights(executable)) if self.gather_rate else None
+        read = gathers is not None or not self.gather_rate
+        if not all(self.gather(fitted is not None and not mixed and read)) or fitted is None:
             return split
-        gathers = None if not self.gather_rate else weight_gathers(executable, step_weights(executable))
         fsdp = self.mesh.shape.get(FSDP_AXIS, 1)
         gathered = 0.0 if gathers is None or not self.gather_rate else (
             sum(gathers.values()) * (fsdp - 1) / fsdp / self.gather_rate)
@@ -2035,8 +2037,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 if not decoder.gathered_reads(keys, leaf.ndim):
                     continue
                 spec = leaf.sharding.spec if isinstance(leaf.sharding, NamedSharding) else P()
-                kept = P(*(tuple(axis for axis in ((entry,) if isinstance(entry, str) else entry or ())
-                                 if axis not in dropped) for entry in spec))
+                kept = kept_axes(spec, lambda axis: axis not in dropped)
                 held = NamedSharding(self.mesh, kept).shard_shape(leaf.shape)
                 gathered.add(extent(held))
                 copy = at_path(reads, keys)

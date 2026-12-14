@@ -13,6 +13,7 @@ import dataclasses
 import functools
 import operator
 import threading
+import weakref
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
@@ -240,9 +241,11 @@ program let go drops its steps without reading any other's (`forget_program`).""
 _BY_LOWERING: dict[int, Hashable] = {}
 """The key of each kept step by its lowering's identity (`forget_unplanned`)."""
 _KEEPING = threading.Lock()
-_MADE: contextvars.ContextVar[list[Hashable] | None] = _cache.untraced(
+type _Made = list[tuple[Hashable, weakref.ref[jax.stages.Lowered]]]
+_MADE: contextvars.ContextVar[_Made | None] = _cache.untraced(
     contextvars.ContextVar("made_steps", default=None))
-"""The keys of the steps kept while `keeping_last` runs, its caller's: no trace reads it (`untraced`)."""
+"""The steps kept while `keeping_last` runs, its caller's, each its key and the lowering it kept there (an
+equal step another thread compiles may replace it): no trace reads it (`untraced`)."""
 _LOWERABLE: collections.OrderedDict[Hashable, tuple[Candidate, _Traced]] = collections.OrderedDict()
 """The kept steps whose lowerings were let go (`forget_unplanned`, `forget_program`), the latest
 `KEPT_CANDIDATES`, each its candidate without its program and its trace: a candidate an equal trainer asks for
@@ -273,7 +276,7 @@ def _kept(key: Hashable, candidate: Candidate, traced: _Traced | None) -> None:
     lowerable = traced is not None and _bufferless(traced)
     _CANDIDATES[key] = _Held(candidate, traced if lowerable else None)
     if (made := _MADE.get()) is not None:
-        made.append(key)
+        made.append((key, weakref.ref(candidate.lowered)))
     _BY_PROGRAM.setdefault(program_key(candidate.lowered), set()).add(key)
     _BY_LOWERING[id(candidate.lowered)] = key
     while len(_CANDIDATES) > KEPT_CANDIDATES:
@@ -305,8 +308,9 @@ def keeping_last[T](make: Callable[[], T], kept: Callable[[T], jax.stages.Lowere
     """`make()`, every step it kept (`_kept`) but the one whose lowering `kept` reads off its value let go
     (`_dropped`, its trace kept to lower it again): a lowering its launches' refusals replaced, a relowering
     after a spill, whose module holds every kernel's, gigabytes a step of a large model's, which no reader
-    asks again; the one it leaves counted its caller's, where one keeps the steps it makes too."""
-    made: list[Hashable] = []
+    asks again; the one it leaves counted its caller's, where one keeps the steps it makes too. A step
+    another thread kept at one of its keys since (an equal trainer's compile) is that thread's to keep."""
+    made: _Made = []
     token, last = _MADE.set(made), None
     try:
         value = make()
@@ -316,12 +320,14 @@ def keeping_last[T](make: Callable[[], T], kept: Callable[[T], jax.stages.Lowere
         # Every step it made let go where it raised.
         _MADE.reset(token)
         with _KEEPING:
-            for key in made:
+            for key, published in made:
                 held = _CANDIDATES.get(key)
-                if held is not None and (last is None or held.candidate.program is not last):
+                if held is None or held.candidate.program is not published():
+                    continue
+                if last is None or held.candidate.program is not last:
                     _dropped(key, lowerable=True)
-                elif held is not None and (outer := _MADE.get()) is not None:
-                    outer.append(key)
+                elif (outer := _MADE.get()) is not None:
+                    outer.append((key, published))
 
 
 def _detached(traced: jax.stages.Traced) -> jax.stages.Traced:
