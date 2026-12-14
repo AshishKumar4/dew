@@ -158,7 +158,7 @@ def test_a_cooldown_cut_short_at_a_save_inside_an_update_runs_once_its_resume_re
         trainer = make_trainer(tmp_path / name, accumulation=2, tracker=tracker,
                                advanced=TrainerAdvanced(dynamic_scale=True))
         return trainer.fit(dataset(Overflowing, val_batches()), steps=4, log_every=100, checkpoint_every=1,
-                           cooldowns=Cooldowns(at=(2,), length=2))
+                           eval_every=100, cooldowns=Cooldowns(at=(2,), length=2))
 
     def cooled(tracker: RecordingTracker):
         # The branch's scores (`cooldown/<split>/<name>`) by the step they are logged at.
