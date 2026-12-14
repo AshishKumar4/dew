@@ -26,7 +26,7 @@ def in_launch_order(axes: tuple, hook: str) -> bool:
 
 
 def split(sides: tuple[Side, ...], hook: str,
-          group_sizes: jax.Array | np.ndarray | None) -> tuple[tuple, tuple]:
+          group_sizes: jax.Array | np.ndarray | jax.ShapeDtypeStruct | None) -> tuple[tuple, tuple]:
     """A hook's side operands' arrays and their axes (`hooks.Side`), each checked: one axis per dimension,
     each a launch axis the hook's operands follow, `groups` beside no rows (one value a group of the call's,
     a dense product's one group: `axes.GROUPS`) or None for a dimension of one, at least one a launch
