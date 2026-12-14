@@ -57,6 +57,7 @@ from typing import TYPE_CHECKING, NamedTuple, TypeGuard
 import jax
 import jax.numpy as jnp
 from jax._src import core as jax_core
+from jax._src.interpreters import partial_eval
 from jax._src.named_sharding import UNSPECIFIED
 from jax.core import ShapedArray
 from jax.extend import core as jcore
@@ -257,15 +258,19 @@ def _joined(program: jcore.Jaxpr, laid: frozenset[int], written: Sequence[frozen
             and any(not region <= laid for region in replays))
 
 
-_FREE = (jax.lax.reshape_p, jax.lax.broadcast_in_dim_p, jax.lax.squeeze_p, jax.lax.optimization_barrier_p,
-         jax.lax.copy_p)
+_FREE = (jax.lax.reshape_p, jax.lax.broadcast_in_dim_p, jax.lax.squeeze_p, jax.lax.transpose_p,
+         jax.lax.optimization_barrier_p, jax.lax.copy_p)
 """The layouts and barriers an opened launch may hold beside its products (`_joined`): XLA lays a reshape, a
-broadcast and a copy into their readers, and a barrier orders no work of its own."""
+broadcast, a copy and a transpose (a kernel gradient's, which a product's dimension numbers take) into their
+neighbours, and a barrier orders no work of its own."""
 
 
 def _free(equation: jcore.JaxprEqn) -> bool:
     """Whether `equation`, beside an opened launch's products, costs nothing a launch saved: an entrywise
-    operation (a cast among them) or a layout or barrier of `_FREE`."""
+    operation (a cast among them), a layout or barrier of `_FREE`, or a sum over axes of one entry (a
+    broadcast's transpose, a reshape in effect)."""
+    if equation.primitive is jax.lax.reduce_sum_p:
+        return all(shape_of(equation.invars[0])[axis] == 1 for axis in equation.params["axes"])
     return entrywise(equation.primitive) or equation.primitive in _FREE
 
 
@@ -291,7 +296,9 @@ def _launched_meaning(equation: jcore.JaxprEqn
         return None
     program = with_equations(program, list(program.eqns),
                              outvars=[program.outvars[places[index]] for index in outputs])
-    return _unwrapped(program), operands
+    # What the launch's results read alone: a reverse mode's trace holds the forward it linearized.
+    read, _ = partial_eval.dce_jaxpr(program, used_outputs=True, instantiate=True)
+    return _unwrapped(with_equations(program, list(read.eqns))), operands
 
 
 _STATED: weakref.WeakKeyDictionary[jcore.Jaxpr, dict[tuple, jcore.Jaxpr | None]] = (
