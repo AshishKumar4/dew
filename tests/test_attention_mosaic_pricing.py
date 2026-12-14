@@ -630,3 +630,39 @@ def test_counted_registers_and_sass_disassembly_contracts(monkeypatch):
     retired = (".L_mma:\n/*0000*/ HGMMA.64x64x16.F32.BF16 R8, R4, desc[UR4] gsb0 ;\n"
                "/*0010*/ WARPGROUP.DEPBAR.LE SB0, 0x0 ;\n/*0020*/ BRA `(.L_mma)` ;")
     assert sass.sass_findings_of(retired) == ()
+
+
+def test_a_blackwell_forward_a_compile_refuses_whole_takes_another_familys_whole_walk():
+    """A B200's gated inference of a 9B-shaped layer's packed batch (16 heads over 4 at width 256, 12288
+    tokens in six documents) whose `tcgen05.rows` walk a compile refuses whole (its kernel spilling,
+    `report.refuse_launch`, as an sm100's ptxas does): its derivation weighs each family's offer by price
+    (`MosaicForward._tiles`), so it takes another family's whole walk, one launch, over a column split of
+    rows, a launch a column block, each walking every score again."""
+    from dew.nn.kernels.templates import attention_route, report
+    from dew.nn.kernels.templates.hooks import Hook, Side
+    from dew.nn.mixers.attention import gated
+
+    lengths = (2016, 1568, 3040, 1056, 2592, 2016)
+    documents = np.concatenate([np.full(n, i + 1, np.int32) for i, n in enumerate(lengths)])[None]
+    spans = template.spans(12288, 12288, 1, causal=True, segment_ids=jnp.asarray(documents))
+
+    # The mixer's declared gate (an epilogue hook, `attention_route.epilogue_hook`), as its layer states it.
+    gate = attention_route.epilogue_hook(lambda o, g: gated(o, g, "sigmoid"))
+
+    def forward(q, k, v, g):
+        with generation.chosen(attention_mainloop="mosaic"):
+            return attention_route.attend(q, k, v, spans, template.Hooks(
+                output=Hook(gate, (Side(g, template.Kind.OUTPUT),))))
+
+    shapes = (_sd(1, 12288, 16, 256), _sd(1, 12288, 4, 256), _sd(1, 12288, 4, 256), _sd(1, 12288, 16, 256))
+    with generation.assumed("sm100"), tuning.seen() as seen:
+        jax.make_jaxpr(forward)(*shapes)
+        (observed,) = [o for o in seen if isinstance(o.op, attention_mosaic.MosaicForward)]
+        op, ba = observed.op, observed.arguments
+        whole = op.remaining(ba)
+        assert isinstance(whole, attention_mosaic.Tiles)
+        assert whole.family == "tcgen05.rows" and whole.columns is None, whole
+        report.refuse_launch(op, ba, whole, {"attention_forward"})
+        taken = op.remaining(ba)
+    assert isinstance(taken, attention_mosaic.Tiles)
+    assert taken.columns is None and taken.family != "tcgen05.rows", taken

@@ -822,6 +822,7 @@ class MosaicForward(_Mainloop[Tiles]):
         choose = (functools.partial(self._choose_consumers, ba, target=target, launch=launchable) if priced
                   else None)
         for prefer_helping in (True, False):
+            offers = []
             for family in families:
                 def fits(config: Tiles, *, helping=prefer_helping) -> bool:
                     return ((not helping or self._columns_help(ba, config, target))
@@ -830,9 +831,18 @@ class MosaicForward(_Mainloop[Tiles]):
                 config = self._searched(ba, family, fits, choose=choose)
                 if config is not None:
                     launched = launchable(config)
-                    if launched is None or not priced:
+                    if launched is None or choose is None:
                         return launched
-                    return self._deepened(ba, launched, target, refused=refused)
+                    offers.append(launched)
+                    if launched.columns is None:
+                        break
+            if offers:
+                # A family's whole walk is taken in `layouts`' order; its column split (one launch a column
+                # block, each walking every score again: what a family offers once a compile refused its
+                # whole walk) is weighed by price (`_choose_consumers`) against the next families' offers
+                # up to the first whole one.
+                taken = offers[0] if offers[0].columns is None or choose is None else choose(offers)
+                return self._deepened(ba, taken, target, refused=refused)
         return None
 
     def _deepened(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
