@@ -1,5 +1,6 @@
-"""The SFT data path's packing (`presets.sft`): conversations rendered through the chat template pack
-their ids beside each token's speaker, segments and positions, aligned, numbered where asked."""
+"""The SFT data path (`presets.sft`): conversations rendered through the chat template, each token's
+speaker the span each prefix's render gives it, pack their ids beside those speakers, segments and
+positions, aligned, numbered where asked."""
 
 from pathlib import Path
 
@@ -9,11 +10,13 @@ from transformers import AutoTokenizer
 
 from dew.batch import DOCUMENTS_FIELD
 from dew.data import Files, Loading, presets
-from dew.data.chat import ROLES_KEY, Conversation, render_conversation
+from dew.data.chat import ROLES_KEY, Conversation, Role, render_conversation
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition
+from dew.data.tokens import common_prefix
 
-TOKENIZER = Path(__file__).resolve().parent / "fixtures" / "tokenizers" / "tiny-chat"
+TOKENIZERS = Path(__file__).resolve().parent / "fixtures" / "tokenizers"
+TOKENIZER = TOKENIZERS / "tiny-chat"
 
 SYSTEM = "Be brief."
 SHORT = [
@@ -110,3 +113,131 @@ def test_a_packed_sft_batch_keeps_ids_roles_and_documents_aligned(tmp_path, toke
     np.testing.assert_array_equal(row_ids["text"], batch["text"])
     assert [[(int(high) << 32) | int(low) for high, low in row if high >= 0]
             for row in np.asarray(row_ids[DOCUMENTS_FIELD])] == [[0, 1], [2]]
+
+
+ADD = {"type": "function", "function": {"name": "add", "description": "Add two integers.", "parameters": {
+    "type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}}}}
+AGENTIC = [
+    {"role": "system", "content": "Use the tools."},
+    {"role": "user", "content": "Add 1 and 2, then 3 and 4."},
+    {"role": "assistant", "content": None, "reasoning_content": "Two sums, two calls.", "tool_calls": [
+        {"id": "call_0", "type": "function", "function": {"name": "add", "arguments": {"a": 1, "b": 2}}},
+        {"id": "call_1", "type": "function", "function": {"name": "add", "arguments": {"a": 3, "b": 4}}}]},
+    {"role": "tool", "tool_call_id": "call_0", "name": "add", "content": "3"},
+    {"role": "tool", "tool_call_id": "call_1", "name": "add", "content": "7"},
+    {"role": "assistant", "content": "<think>\nBoth returned.\n</think>\n\nThe sums are 3 and 7."},
+    {"role": "user", "content": "Thanks."},
+    {"role": "assistant", "content": "You are welcome."},
+]
+"""A tool loop: an assistant turn of two calls with its reasoning, a run of two tool responses (which a
+template may join into one block), a turn whose reasoning is in its content, and a plain exchange."""
+
+TURN_TEMPLATE = (
+    "{{ bos_token }}{% for message in messages %}<start_of_turn>"
+    "{{ 'model' if message.role == 'assistant' else message.role }}\n{{ message.content or '' }}"
+    "<end_of_turn>\n{% endfor %}{% if add_generation_prompt %}<start_of_turn>model\n{% endif %}")
+"""A turn-delimited template over a SentencePiece-style tokenizer (`turned`), whose first piece alone takes
+its leading space marker."""
+
+
+def turned(native: bool = False):
+    """A tokenizer of Metaspace pieces, the first of a text marked (`prepend_scheme="first"`), over
+    characters with a few merges and byte fallback, its turns between special tokens (`TURN_TEMPLATE`);
+    where `native`, one whose own chat encoding is not its rendered text's (as Mistral's common backend
+    encodes a chat natively): an unknown token before the text's ids."""
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    class Native(PreTrainedTokenizerFast):
+        def apply_chat_template(self, conversation, *arguments, tokenize=True, **keywords):
+            text = super().apply_chat_template(conversation, *arguments, tokenize=False, **keywords)
+            if not tokenize:
+                return text
+            return [self.unk_token_id, *self(text, add_special_tokens=False)["input_ids"]]
+
+    special = ["<unk>", "<bos>", "<eos>", "<start_of_turn>", "<end_of_turn>"]
+    spellings = [*special, *(f"<0x{byte:02X}>" for byte in range(256)), "\u2581",
+                 *(chr(code) for code in range(33, 127))]
+    merges = [("\u2581", "a"), ("e", "r"), ("\u2581", "t"), ("o", "n")]
+    spellings += [first + second for first, second in merges]
+    backend = Tokenizer(models.BPE({spelling: at for at, spelling in enumerate(spellings)}, merges,
+                                   byte_fallback=True, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.Metaspace(replacement="\u2581", prepend_scheme="first")
+    tokenizer = (Native if native else PreTrainedTokenizerFast)(
+        tokenizer_object=backend, bos_token="<bos>", eos_token="<eos>", unk_token="<unk>",
+        additional_special_tokens=["<start_of_turn>", "<end_of_turn>"])
+    tokenizer.chat_template = TURN_TEMPLATE
+    return tokenizer
+
+
+def prefix_rendered(tokenizer, conversation, tools, thinking):
+    """Each token's speaker as each turn's span is stated (`render_conversation`), every prefix's render
+    tokenized whole by the template call itself; None where a turn's spans refuse the conversation."""
+    parsed = Conversation.parse(conversation, tools)
+    rows = parsed.text_rows("reference")
+
+    def ids(count, *, prompt):
+        return tokenizer.apply_chat_template(
+            rows[:count], tools=[dict(tool) for tool in parsed.tools] or None, tokenize=True,
+            return_dict=False, add_generation_prompt=prompt,
+            **({} if thinking is None else {"enable_thinking": thinking}))
+
+    full = ids(len(rows), prompt=False)
+    roles, agreed = np.zeros(len(full), np.int8), 0
+    for index, message in enumerate(parsed.messages):
+        following = ids(index + 1, prompt=False)
+        if message.role is Role.ASSISTANT:
+            prefix = ids(index, prompt=True)
+            if full[:len(prefix)] != prefix or len(prefix) < agreed or full[:len(following)] != following:
+                return None
+            start, end = len(prefix), len(following)
+        else:
+            start, end = agreed, common_prefix(following, full)
+            if end <= agreed:
+                return None
+        roles[start:end] = message.role.value
+        agreed = end
+    return full, roles
+
+
+CASES = [*(pytest.param("tiny-chat", thinking, id=f"tiny-chat-{thinking}")
+           for thinking in (None, True, False)),
+         *(pytest.param(name, None, id=name) for name in ("tiny-tools", "turned", "native"))]
+
+
+@pytest.mark.parametrize(("name", "thinking"), CASES)
+def test_a_conversations_speakers_are_the_spans_each_prefixs_render_gives_them(name, thinking):
+    """Rendered once (`render_conversation`), a conversation's ids and speakers are those each prefix's
+    whole tokenization gives, bit for bit, or it is refused where that tokenization refuses it: over
+    ChatML templates and a turn-delimited one over SentencePiece-style pieces, a reasoning template
+    with thinking on, off or its default, a tool loop whose tool responses one template joins, and a
+    tokenizer that encodes a chat its own way, not as its rendered text."""
+    tokenizer = (turned(native=name == "native") if name in ("turned", "native")
+                 else AutoTokenizer.from_pretrained(TOKENIZERS / name))
+    for conversation, tools in ((SHORT, None), (MEDIUM, None), (LONG, None), (AGENTIC, [ADD])):
+        expected = prefix_rendered(tokenizer, conversation, tools, thinking)
+        parsed = Conversation.parse(conversation, tools)
+        if expected is None:
+            with pytest.raises(ValueError):
+                render_conversation(tokenizer, parsed, name, thinking)
+            continue
+        ids, roles = render_conversation(tokenizer, parsed, name, thinking)
+        assert ids.tolist() == expected[0] and roles.tolist() == expected[1].tolist(), conversation
+
+
+def test_a_long_conversation_tokenizes_about_its_own_text_once(tokenizer, monkeypatch):
+    """A conversation of forty exchanges tokenizes less than twice its whole render's text, where
+    tokenizing every prefix's render whole reads its text about sixty times over."""
+    conversation = [{"role": "system", "content": SYSTEM}, *(turn for at in range(40) for turn in (
+        {"role": "user", "content": f"What is {at} plus {at}?"},
+        {"role": "assistant", "content": f"{at} plus {at} is {2 * at}."}))]
+    whole = tokenizer.apply_chat_template(conversation, tokenize=False)
+    read, call = [], type(tokenizer).__call__
+
+    def counted(self, text, *arguments, **keywords):
+        read.append(len(text))
+        return call(self, text, *arguments, **keywords)
+
+    monkeypatch.setattr(type(tokenizer), "__call__", counted)
+    render(tokenizer, conversation)
+    assert sum(read) < 2 * len(whole), (sum(read), len(whole))
