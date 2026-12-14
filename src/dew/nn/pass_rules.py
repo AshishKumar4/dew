@@ -20,7 +20,7 @@ import dataclasses
 import functools
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from types import MappingProxyType
 from typing import Literal, NamedTuple
 
@@ -134,6 +134,14 @@ def latest_time(sampler: str, step: int, horizon: int) -> float:
     if not WALKS[sampler].spaced:
         return 0.0 if step == 1 else 1.0
     return min(1.0, (step - 1) / max(1, horizon - 2))
+
+
+def later_times(loop, steps: Iterable[int]) -> list[float]:
+    """The time each later pass of `steps` (1 the second) of `loop` (a `Loop`) reads its weights at
+    (`latest_time`): under its sampler where it walks from the last estimate (`Walk.latest`), else the
+    fixed walk's, over its horizon (its passes where it states none)."""
+    sampler = loop.sampler if loop.walk.latest else "fixed"
+    return [latest_time(sampler, step, loop.horizon or loop.steps) for step in steps]
 
 
 def _refuse_under_two(count, why: str) -> None:
