@@ -1014,7 +1014,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     cold: bool = False
     """Whether its start is no record's or checkpoint's (`admitted`'s `cold`): where alone its head may move
     to its tile before its first compile (`started_tiled`)."""
-    started: tuple[tuple[int, int] | None, bool] | None = None
+    tiled_start: tuple[tuple[int, int] | None, bool] | None = None
     """The head its start moved to, its tile and fusion (`started_tiled`), its compiler's base rung's from
     then; None where it kept the start it was given."""
     fits_at: dict[str, tuple[int, tuple[Candidate, jax.stages.Compiled, jax.stages.CompilerOptions | None],
@@ -1425,7 +1425,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         moved = self.objective.tile_head()
         _log.info("starting at %s: the head's tiled gradients take the template", moved)
         self.base = head_tile_of(self.objective)
-        self.started = (self.base, head_fused_of(self.objective))
+        self.tiled_start = (self.base, head_fused_of(self.objective))
         return True
 
     def fits_here(self, split: int) -> bool:
