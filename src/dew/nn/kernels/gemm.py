@@ -188,7 +188,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     group_sizes, first = _grouped(lhs, rhs, group_sizes, layer)
     held = _held(group_sizes)
     dtypes = tuple(jnp.dtype(dtype) for dtype in (out_dtypes or (out_dtype,) * (1 + len(beside))))
-    several = (formed_alone := _formed_alone(after, out_dtypes, beside)) or out_dtypes is not None or beside
+    several = bool((formed_alone := _formed_alone(after, out_dtypes, beside)) or out_dtypes or beside)
     plain = {'transpose_rhs': transpose_rhs, 'interpret_on_cpu': interpret_on_cpu, 'precision': precision,
              'dense': dense}
 
