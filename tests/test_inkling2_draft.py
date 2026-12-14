@@ -88,19 +88,20 @@ def test_its_taps_and_draft_are_on_par_with_the_releases(source, site, dtype, le
 
 
 @attending('reference')
-@pytest.mark.check1_shards(seeds=8, per_task=2)
+@pytest.mark.check1_shards(seeds=64, per_task=2)
 def test_a_replayed_block_drafts_as_a_prefill_of_its_history(source):
     """A speculative block's verified stretch replayed into the cache saved before it and recorded into the
     Markov drafter's windows, its rows keeping four tokens and fewer, drafts its next block as a fresh
-    prefill of each row's history does (row 13317; `speculative_support`). Its 8 seeds took 149 s whole on
-    armada, about 17 s each past its 15 s of setup: CI draws them in map tasks of 2 (row 14377)."""
+    prefill of each row's history does (row 13317; `speculative_support`). Its 64 seeds, `seeds_for`'s
+    paired count (12-14; its 8 left the verdict inconclusive on a fleet host), take about 17 s each past
+    15 s of setup on armada: CI draws them in map tasks of 2 (row 14377)."""
     walk = greedy_walk(source.model, source.variables)
 
     def drawn(seed):
         return block_draw(walk, draw(seed)['input_ids'], 20, 4, np.random.default_rng([0x1331, seed]))
 
     assert_replay_drafts_as_a_prefill(source.model, source.variables, drawn,
-                                      "Inkling 2's replayed block's draft", seeds=8)
+                                      "Inkling 2's replayed block's draft", seeds=64)
 
 
 def test_speculative_decoding_with_its_draft_emits_the_greedy_walk(source):

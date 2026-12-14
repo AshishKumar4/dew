@@ -19,7 +19,6 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.templates import (
     attention_algebra as algebra,
     attention_gradient as gradient,
-    flat_adds,
     mosaic,
     placed,
     resources,
@@ -56,6 +55,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     tile_values,
 )
 from dew.nn.kernels.templates.attention_mosaic_registers import BackwardRegisters
+from dew.nn.kernels.templates.cost import Stated
 from dew.nn.precision import scalar_power2
 
 KEY_ROWS = MappingProxyType({Kind.KEY: lambda entries: entries.sum(axis=-1)})
@@ -140,15 +140,17 @@ class _Backward:
 
     def kernel(self, entry, query, *, out_type: tuple, grid: tuple, grid_names: tuple, name: str,
                tile_walk: TileWalk, widths: int, asymmetric: bool = False, group: int = 1,
-               reduced: int | None = None, reduces: bool = True, tmem: int = 0) -> Callable:
-        """Charge each launch for the products it owns and the tiles its programs walk."""
+               reduced: int | None = None, reduces: bool = True, tmem: int = 0,
+               common: bool = True) -> Callable:
+        """Charge each launch for the products it owns and the tiles its programs walk, where `common`: a
+        rare launch beside its common one, which walks the call in its place, states no step of it."""
         family = self.program.family
         batch, queries, heads, _ = query.shape
         # A walked placement's first compute warpgroup alone copies its resident tile and stores its sums
         # (`placed.Tcgen05Walked`): its warpgroups no class.
         alike = alike_places(family, self.consumers, asymmetric=asymmetric or family.places_on_role)
-        cost = stated(self.spec, batch, heads, tile_walk=tile_walk, alike=alike,
-                      on_role=family.places_on_role)
+        cost = (stated(self.spec, batch, heads, tile_walk=tile_walk, alike=alike,
+                       on_role=family.places_on_role) if common else Stated(0.0))
         # Grouped dK/dV walks query heads serially. Their total step count stays the same.
         if group > 1 and cost is not None and cost.longest is not None:
             cost = dataclasses.replace(cost, longest=cost.longest * group)
@@ -159,7 +161,8 @@ class _Backward:
             cluster=family.cluster if family.pairs_product else 1,
             interpret=self.interpret, approx_math=self.approx_math, tmem=tmem, reduces=reduces,
             reducing_warpgroups=reduced, registers=resources.Counted(self.registers(dq=not tile_walk.keyed)),
-            cost=cost, model_flops=modelled(self.spec, batch, heads, self.spec.queries or queries, widths))
+            cost=cost, model_flops=(modelled(self.spec, batch, heads, self.spec.queries or queries, widths)
+                                    if common else 0))
 
     def places_read(self, *, masked: bool | None = None) -> tuple[bool, bool]:
         return algebra.places_read(self.spec, masked=masked is not False, hooked=self.hooked,
@@ -440,18 +443,11 @@ def _parts_dq(walk: _Backward, refs: tuple, keys, shape: tuple[int, int], expone
 
 
 def _dq_added(walk: _Backward, dq_ref, out_smem, place: tuple, index, q_first, dq, *,
-              columns: tuple[pl.Slice, int] | None = None, lent=None, flat: bool = False) -> None:
+              columns: tuple[pl.Slice, int] | None = None, lent=None) -> None:
     """Atomically add a consumer's dQ tile into `dq_ref` through rotating `out_smem` slots, or through its
-    one slot and the `lent` buffer (`FusedStaging.lent`) in turn, every earlier add retired; `flat`, through
-    those two a thread's quads at a time into its block of the permuted accumulator (`flat_adds`)."""
+    one slot and the `lent` buffer (`FusedStaging.lent`) in turn, every earlier add retired."""
     row, head = place
     rows = dq.shape[0]
-    if flat:
-        # The tile's row blocks' permuted spans, contiguous, its quads half in its slot and half lent.
-        half = flat_adds.quads(*dq.shape) // 2
-        blocks = dq_ref.at[0, row, head, pl.ds(lax.div(q_first, flat_adds.ROWS), rows // flat_adds.ROWS)]
-        flat_adds.flat_added(dq, (out_smem.at[index, pl.ds(0, rows)], lent), blocks, parts=(half, half))
-        return
     # Its share of the head's columns where its program's consumers share dQ (`columns`: the share and the
     # head's width).
     share, width = (None, dq.shape[1]) if columns is None else columns

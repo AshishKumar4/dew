@@ -224,19 +224,51 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
     return tuple(a.reshape(*shape[:-1], along // k) for a, k in zip(mapped, (pack, block), strict=True))
 
 
-def pointwise(operands: tuple, transform: Callable, *, name: str, parts: tuple[int, ...],
-              output_parts: tuple[int, ...], dtypes: tuple, interpret: bool, block: int | None = None,
-              warps: int | None = None, mosaic: bool = True):
+@dataclasses.dataclass(frozen=True)
+class Planes:
+    """`count` ranges of a pointwise operand or output laid along a leading axis, `[count, rows, width]`: a
+    stack's planes, each read where it lies."""
+    count: int
+
+
+@dataclasses.dataclass(frozen=True)
+class Scalars:
+    """`count` values a row of a pointwise operand, `[rows, count]`, each spread along its row's width."""
+    count: int
+
+
+Part = int | Planes | Scalars
+"""How a pointwise operand holds its ranges: an int, that many equal-width column ranges of `[rows, count *
+width]`; `Planes`, along a leading axis; `Scalars`, a value a row spread along the width."""
+
+
+def _counted(part: Part) -> int:
+    return part if isinstance(part, int) else part.count
+
+
+def _laid(part: Part, rows: int, width: int) -> tuple[int, ...]:
+    """The shape an operand of `part` holds over `rows` rows `width` wide."""
+    if isinstance(part, Planes):
+        return part.count, rows, width
+    return (rows, part.count) if isinstance(part, Scalars) else (rows, part * width)
+
+
+def pointwise(operands: tuple, transform: Callable, *, name: str, parts: tuple[Part, ...],
+              output_parts: tuple[int | Planes, ...], dtypes: tuple, interpret: bool,
+              block: int | None = None, warps: int | None = None, mosaic: bool = True):
     """Map corresponding column ranges, splitting packed operands before and packing after the hook.
-    `parts` and `output_parts` count equal-width ranges in each matrix. Index the original 2-D
-    views so the lowering widens row strides for matrices past four GiB. `mosaic`, whether the hook
-    lowers on Mosaic GPU (`_warpgroups`)."""
+    `parts` and `output_parts` count equal-width ranges in each matrix (`Part`): packed along its columns,
+    stacked along a leading axis (`Planes`) or a value a row (`Scalars`), which the hook takes spread along
+    the row. Index the original views so the lowering widens row strides for matrices past four GiB.
+    `mosaic`, whether the hook lowers on Mosaic GPU (`_warpgroups`)."""
     inputs = tuple(varied_alike(operands))
-    rows, packed = inputs[0].shape
-    width = packed // parts[0]
-    if any(a.shape != (rows, width * count) for a, count in zip(inputs, parts, strict=True)):
+    first = next(at for at, part in enumerate(parts) if not isinstance(part, Scalars))
+    reference, held = inputs[first], parts[first]
+    rows, packed = reference.shape[-2:]
+    width = packed if isinstance(held, Planes) else packed // _counted(held)
+    if any(a.shape != _laid(part, rows, width) for a, part in zip(inputs, parts, strict=True)):
         raise ValueError("pointwise operands need the same rows and logical width")
-    live = sum(parts) + sum(output_parts)
+    live = sum(map(_counted, parts)) + sum(map(_counted, output_parts))
     target = _target()
     elements = _capacity(target, live) if block is None else block
     columns = min(elements, pl.next_power_of_2(width))
@@ -247,35 +279,48 @@ def pointwise(operands: tuple, transform: Callable, *, name: str, parts: tuple[i
     # need masking, including the last column of every packed range.
     direct = (warpgroups(target, mosaic) and not (rows % height or width % columns) and height == 1
               and columns % scan.THREADS == 0 and threads == _warps())
-    m, n = outputs.axis(inputs[0], 0), outputs.axis(inputs[0], 1)
-    out_type = tuple(outputs.output(dtype, m, n.sized(width * count))
-                     for count, dtype in zip(output_parts, dtypes, strict=True))
+    m, n = outputs.axis(reference, -2), outputs.axis(reference, -1)
+    out_type = tuple(outputs.output(dtype, part.count, m, n.sized(width)) if isinstance(part, Planes)
+                     else outputs.output(dtype, m, n.sized(width * part))
+                     for part, dtype in zip(output_parts, dtypes, strict=True))
 
     def entry(*refs):
         if direct:
             r = lax.axis_index("rows")
             c = lax.axis_index("columns") * columns
-            mask = None
+            within = mask = None
         else:
             start, c = pl.program_id(0) * height, pl.program_id(1) * columns
             r = pl.ds(start, height)
-            mask = ((start + jnp.arange(height)) < rows)[:, None] & (
-                (c + jnp.arange(columns)) < width)[None, :]
+            within = ((start + jnp.arange(height)) < rows)[:, None]
+            mask = within & ((c + jnp.arange(columns)) < width)[None, :]
 
         def spans(refs, counts):
-            for ref, count in zip(refs, counts, strict=True):
-                for at in range(count):
-                    yield ref.at[r, pl.ds(at * width + c, columns)]
+            # Each range's ref and where in it this program's tile lies.
+            for ref, part in zip(refs, counts, strict=True):
+                for at in range(_counted(part)):
+                    if isinstance(part, Scalars):
+                        yield part, ref, (r, at) if direct else (r, pl.ds(at, 1))
+                    elif isinstance(part, Planes):
+                        # Its plane an index array: the interpreter discharges no literal int beside slices.
+                        yield part, ref, (jnp.int32(at), r, pl.ds(c, columns))
+                    else:
+                        yield part, ref, (r, pl.ds(at * width + c, columns))
 
-        values = tuple((gpu.load(ref, layout=scan.blocked(columns), optimized=False) if direct
-                        else triton.load(ref, mask=mask, other=0))
-                       for ref in spans(refs[:len(parts)], parts))
+        def load(part, ref, index):
+            if isinstance(part, Scalars):
+                # A value a row, read as a row's statistic is and spread along the tile by its arithmetic.
+                return ref[index] if direct else triton.load(ref.at[index], mask=within, other=0)
+            return (gpu.load(ref.at[index], layout=scan.blocked(columns), optimized=False) if direct
+                    else triton.load(ref.at[index], mask=mask, other=0))
+
+        values = tuple(load(*span) for span in spans(refs[:len(parts)], parts))
         mapped = transform(*values)
-        for ref, value in zip(spans(refs[len(parts):], output_parts), mapped, strict=True):
+        for (_, ref, index), value in zip(spans(refs[len(parts):], output_parts), mapped, strict=True):
             if direct:
-                gpu.store(ref, value.astype(ref.dtype), optimized=False)
+                gpu.store(ref.at[index], value.astype(ref.dtype), optimized=False)
             else:
-                triton.store(ref, value.astype(ref.dtype), mask=mask)
+                triton.store(ref.at[index], value.astype(ref.dtype), mask=mask)
 
     if direct:
         return _warpgroup(entry, inputs, out_type, name=name, grid=grid, width=columns,

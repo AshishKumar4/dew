@@ -29,7 +29,7 @@ from dew.nn import activations, precision_values
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Staged, Statement, bind
 from dew.nn.joined import Projections, projection_requirements, projections_of
-from dew.nn.kernels import gemm, grouped_matmul, projections, selection
+from dew.nn.kernels import gemm, projections, selection
 from dew.nn.kernels.generation import INHERENT, Choice, chosen, gpu_target
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, Requirement, analysed, forced, select
 from dew.nn.kernels.targets import GpuTarget
@@ -110,7 +110,7 @@ class GatedCase:
         plain down product (`projections.launches`) on this device, None where it does; asked only where
         `wide` is chosen. The selector's own refusal under its row where it takes another kernel
         (`_untaken`)."""
-        from dew.nn.kernels import generation
+        from dew.nn.kernels import generation, grouped_matmul
 
         if (self.grouped or self.kernels is None or self.hook is None
                 or self.kernels[0].shape[-1] % wide.GROUP):
@@ -225,6 +225,9 @@ def _paired_epilogue(hook: Callable, dtype: jnp.dtype, *, dense: bool,
 
 def _picked(case) -> str:
     """The kernel the GEMM selector takes for a grouped product's `case` (`grouped_matmul.grouped_case`)."""
+    # Read at a call: a run configuration imports this module, whose domain imports no tuner (test_imports).
+    from dew.nn.kernels import grouped_matmul
+
     return selection.selected(grouped_matmul.GROUPED, case).name
 
 
@@ -232,6 +235,8 @@ def _untaken(case, picked: str, what: str) -> Refusal:
     """Why the GEMM selector takes `picked`, not the template, for `what` (`case` its grouped product's): the
     template kernel's own refusal, its detail naming `what`, under the row of the GEMM requirement that gives
     it (`selection.Requirement.check` keeps it); else the selector's preference."""
+    from dew.nn.kernels import grouped_matmul
+
     found = grouped_matmul.MOSAIC.refused(case)
     if found is None:
         return Refusal('launched', f"the GEMM selector prefers {picked} for {what} here")
@@ -246,6 +251,8 @@ def _gradients_refusal(rows: jax.ShapeDtypeStruct, hidden: jax.ShapeDtypeStruct,
     projections' (`rows` times their cotangent, `gate_width` wide) and the down projection's (`hidden` times
     the output's), as the backward forms them (`gemm._gemm_t`). An H100's fp32 MLP takes its TF32 forwards on
     mma.sync and no kernel gradient there, so it is not fused. A refusal raises, as the forwards' does."""
+    from dew.nn.kernels import grouped_matmul
+
     product = declared(dtype, precision, outputs=(dtype,), operands=(dtype, dtype))
     sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
     for lhs, width, what in ((rows, gate_width, "the gate and up kernels' gradient"),
@@ -269,7 +276,7 @@ def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down
     where each runs on the template, else the selector's own refusal under its row (`_untaken`). Dense down
     reads the pair's formed value. Grouped admission checks the side hook as well, so a grouped target
     without the needed prologue will not enter the fused chain."""
-    from dew.nn.kernels import generation
+    from dew.nn.kernels import generation, grouped_matmul
 
     layered = layer is not None
     if dense:

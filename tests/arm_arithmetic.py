@@ -209,7 +209,7 @@ AS_WRITTEN = {"cpu": "algsimp,constant_folding,reduction-splitter,multi_output_f
                      "horizontal-input-fusion",
               "tpu": "algsimp,constant_folding,multi_output_fusion"}
 """XLA's passes a reference's twin compiles without (`as_written`), by backend: its algebraic simplifier,
-which rewrites (A/B)/C as A/(B*C) and divides by a broadcast through its reciprocal; its constant folding,
+which divides by a constant through its rounded reciprocal; its constant folding,
 which computes at compile time what the program computes when it runs (and, without the simplifier,
 XLA:CPU's raises SIGFPE on an operation of no elements: an MXFP8 step over an empty group); and a
 reduction's split, which reorders its sum. With them a reference carries the rewrite Dew's arm, compiled by
