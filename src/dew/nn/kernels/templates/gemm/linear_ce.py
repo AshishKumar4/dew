@@ -100,10 +100,11 @@ def linear_ce_registers(tiles: Tiles, dtype, *, has_bias: bool, target) -> int |
     vectors = 5 * family.row_registers(tiles.share, jnp.float32)
     if has_bias:
         vectors += family.column_registers(columns, jnp.float32)
-    # Beside the accumulators, a chunk's logits and their exponentials, fp32 each, as the finish reduces it:
-    # an H100's 256 x 192 tile, priced without them, spilled 4.5 KB at its raised 240 registers.
+    # Beside the accumulators, the finish's exponentials, fp32, half its tile's live at once as its row sums
+    # take them (a compile-only sm90's 4B head: 256 x 128 and 128 x 256 held its raised 240 registers, a
+    # consumer's 128 x 128 and 64 x 256 accumulators; 256 x 192 spilled 4.5 KB, priced without them).
     epilogue = epilogue_registers(family, tiles.share, columns, (jnp.float32,), vectors=vectors,
-                                  tiles=(jnp.float32, jnp.float32), has_hook=True)
+                                  tiles=(jnp.float32,), has_hook=True, hooked=columns // 2)
     return plain + epilogue
 
 
