@@ -407,11 +407,12 @@ def test_a_dense_mlps_price_walks_the_paired_launch_a_policy_keeping_its_gated_p
 
 
 @lowers("sm90")
-def test_a_scaled_mixtures_price_walks_the_paired_launch_its_rows_prologue_runs(monkeypatch):
-    """A mixture whose experts' rows a prologue scales by their routes' weights (`moe.ExpertMLP(scale_inputs=
-    True)`, `moe._streamed`), on an H100: its price walks the pair its launch runs, its rows gathered from the
-    tokens through that prologue, its plain arm's derived seconds the paired launch's own the mixture runs
-    apart, where the price walked the tokens unscaled, a launch no arm runs (row 16773)."""
+def test_a_scaled_mixtures_price_walks_the_paired_launch_its_rows_run(monkeypatch):
+    """A mixture whose experts' rows are scaled by their routes' weights (`moe.ExpertMLP(scale_inputs=True)`)
+    from float32 tokens into bf16 experts, on an H100: the rows are gathered and scaled ahead of the pair,
+    in the tokens' dtype (`moe._streamed`), which reads them whole; its price walks that pair, its plain
+    arm's derived seconds the paired launch's own the mixture runs apart, where the price walked the tokens
+    through a gather table, a launch no arm runs (row 16773)."""
     from dew.nn import gated_mlp, moe
     from dew.nn.kernels import fused_gemm, grouped_matmul, tuning
 
@@ -425,7 +426,7 @@ def test_a_scaled_mixtures_price_walks_the_paired_launch_its_rows_prologue_runs(
     monkeypatch.setattr(fused_gemm, "launch_seconds", recorded)
     gated_mlp._paired_cheaper.cache_clear()
     tokens, hidden, experts, expert, top, bf16 = 4096, 1024, 64, 256, 4, jnp.dtype(jnp.bfloat16)
-    operands = (jax.ShapeDtypeStruct((tokens, hidden), bf16),
+    operands = (jax.ShapeDtypeStruct((tokens, hidden), jnp.float32),
                 jax.ShapeDtypeStruct((tokens, top), jnp.float32),
                 jax.ShapeDtypeStruct((tokens, top), jnp.int32))
     module = moe.ExpertMLP(num_experts=experts, hidden_features=expert, out_features=hidden, dtype=bf16,
