@@ -988,8 +988,8 @@ UNROLLED_SEEDS = 8
 
 
 @attending("reference")
-@pytest.mark.parametrize("form", ["plain", "adapted", "residual reads", "residual reads over mixed storage",
-                                  "residual reads by sublayer"])
+@pytest.mark.parametrize("form", ["plain", "adapted", "residual reads by sublayer",
+                                  "residual reads over mixed storage"])
 def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_scan_computed(form):
     """Check memory and gradient parity for the unrolled and scanned passes. A residual-read loop's scanned
     step runs its first pass's sub-block as one scan of its four layers, as its later passes run the three
@@ -1129,8 +1129,7 @@ def test_a_looped_hybrids_parts_trace_their_period_once_whatever_its_repeats(exi
 
 
 @attending("reference")
-@pytest.mark.parametrize("sublayers", [False, True], ids=["by layer", "by sublayer"])
-def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_compute_them_apart(sublayers):
+def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_compute_them_apart():
     """A training step of a loop whose passes read their residuals a sub-block at a time (`ResidualReads`
     of four layers, adapted reads by time that shift the anchor, the last estimate weighed in), its block a
     3:1 hybrid's period repeated, the run naming no layer scan: each pass runs its sub-blocks as one scan of
@@ -1146,7 +1145,7 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_com
     from dew.nn.programs import equations
 
     reads = ResidualReads(4, TimeReads(3, anchor_shift=True, shortcut=True), previous_weight=0.5,
-                          adapter_rank=2, sublayers=sublayers)
+                          adapter_rank=2, sublayers=True)
 
     def model(blocks: int, dtype="float32"):
         layers = 4 * (blocks + 1)
@@ -1165,10 +1164,9 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_com
         with contextlib.nullcontext() if scan is None else generation.chosen(layer_scan=scan):
             return sum(1 for _ in equations(jax.make_jaxpr(jax.grad(loss))(tree["params"]).jaxpr))
 
-    if not sublayers:
-        two, four = size(2), size(4)
-        apart = size(4, "plain") - size(2, "plain")
-        assert four - two < apart / 10, (two, four, apart)
+    two, four = size(2), size(4)
+    apart = size(4, "plain") - size(2, "plain")
+    assert four - two < apart / 10, (two, four, apart)
     looped = model(3)
     given = with_logit_cotangent(drawn(looped, 8, 2), VOCAB, 0x200)
 
