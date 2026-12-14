@@ -494,9 +494,9 @@ def test_on_an_h100_a_heads_state_gradient_is_one_sum_its_vocabulary_tiles_updat
     updates where it lies (`chunked._token_sum`): its compiled backward copies nothing as large, where its
     three forms, stacked anew each tile, were copied whole every vocabulary tile (an sm103 step's 6 GB
     four times a step)."""
-    import re
-
     from kernel_compile import lowered_for
+
+    from dew.telemetry.instrumentation import hlo_instructions
 
     tokens, features, vocab = 2048, 512, 4 * 8192
 
@@ -508,7 +508,7 @@ def test_on_an_h100_a_heads_state_gradient_is_one_sum_its_vocabulary_tiles_updat
     arguments = (jax.ShapeDtypeStruct((1, tokens, features), jnp.float32),
                  jax.ShapeDtypeStruct((vocab, features), jnp.float32),
                  jax.ShapeDtypeStruct((1, tokens), jnp.int32))
-    text = lowered_for(jax.grad(loss), arguments, "sm90").compile().as_text()
-    copied = [math.prod(int(size) for size in dims.split(",")) * 4
-              for dims in re.findall(r"= f32\[([\d,]+)\][^=]*? copy\(", text)]
+    compiled = lowered_for(jax.grad(loss), arguments, "sm90").compile()
+    copied = [math.prod(instruction.dims) * 4 for instruction in hlo_instructions(compiled).values()
+              if instruction.op == "copy" and instruction.element == "f32"]
     assert max(copied, default=0) < tokens * features * 4, copied
