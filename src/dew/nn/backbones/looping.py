@@ -84,7 +84,7 @@ from ..pass_rules import (
     core_read,
     evaluation_plan,
     first_core_read,
-    latest_time,
+    later_times,
     loop_keys,
     over_streams,
     plan_steps,
@@ -172,11 +172,10 @@ def _theta(model, loop: Loop, steps: range, *, rows: bool = False):
     rows `[len(steps), d]` (None where they read one θ); None where the loop is not implicit. Under a rule
     (`Loop.rule`), θ and the rule's own parameters (`model.loop_rule`), each rowed as θ is. Under residual
     reads (`ResidualReads`), the weights each pass's reads take over their rows in the walk that trains
-    (`latest_time`), a pass's own, or with `rows` the passes' `[len(steps), rows]`."""
+    (`later_times`), a pass's own, or with `rows` the passes' `[len(steps), rows]`."""
     reads = residual_reads(loop)
     if reads is not None:
-        sampler = loop.sampler if loop.walk.latest else "fixed"
-        times = [latest_time(sampler, step, loop.horizon or loop.steps) for step in steps]
+        times = later_times(loop, steps)
         indices = jnp.arange(steps.start - 1, steps.stop - 1) if rows else steps.start - 1
         return reads.row_weights(index=indices, tau=jnp.asarray(times) if rows else times[0])
     if not loop.implicit or (rows and loop.theta_passes is None):

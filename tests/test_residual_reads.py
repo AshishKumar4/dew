@@ -578,17 +578,17 @@ def test_a_looped_stack_is_its_stack_at_one_pass_and_its_refined_query_reads_its
 
 @pytest.mark.parametrize("looped", [_dit, _middle], ids=["dit", "u-net middle stage"])
 def test_a_looped_stacks_count_holds_a_core_read_each_pass(looped):
-    """A looped DiT's or U-Net middle stage's count (`model_flops`, `spatial_flops`) holds its core read once
+    """A looped DiT's or U-Net middle stage's count (`image_flops`, `spatial_flops`) holds its core read once
     a pass, its first pass's among them (`ResidualReads.core_read`, `decoder_counts.first_read_flops`): the
     count of a loop of three passes with it less the count without it is three of its core reads, which
     one pass's count with it less one pass's without is one of."""
-    def counted(passes: int, core: bool) -> float:
+    def counted(passes: int, *, core: bool) -> float:
         model = looped(Loop(passes, step_norm=False, rule=ResidualReads(1, TimeReads(3), core_read=core)))
         if isinstance(model, SimpleDiT):
-            return model.model_flops(model.image_lengths((8, 8), 2))
-        return model.spatial_flops((8, 8), 2)
+            return model.image_flops(model.image_lengths((8, 8, 4), 2), 4)
+        return model.spatial_flops((8, 8, 4), 2)
 
-    one, three = (counted(passes, True) - counted(passes, False) for passes in (1, 3))
+    one, three = (counted(passes, core=True) - counted(passes, core=False) for passes in (1, 3))
     assert one > 0 and three == 3 * one, (one, three)
 
 

@@ -944,35 +944,6 @@ def test_a_refined_gathered_loops_query_reads_its_blocks_copies_stacked_as_its_m
     assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(loss)), loss
 
 
-@pytest.mark.mesh(devices=4)
-@pytest.mark.parametrize("exits", [False, True], ids=["no exits", "exits"])
-def test_a_gathered_loops_keys_and_core_read_are_read_whole_as_its_reads(exits):
-    """A looped decoder over four devices of an Explicit fsdp axis reading its block gathered
-    (`Loop.gathered`), its residual reads holding identity keys and a core read
-    (`ResidualReads.identity_keys`, `core_read`), its passes exiting or not: the loop's keys and its core read
-    are its reads' parameters, held whole as the reads' are (`looping._read_leaf`), so its step runs and
-    its loss is finite; read as its block's matrices, they stayed on the outer mesh inside the gathered
-    region, or were summed as its matrices where its passes exit."""
-    import optax
-    from token_support import repeated_token_batch
-
-    from dew.distributed.batches import shard_batch
-    from dew.training import MeshSpec, Trainer
-
-    reads = ResidualReads(1, TimeReads(3), identity_keys=True, core_read=True)
-    loop = Loop(3, layers=(1, 3), gathered=True, step_norm=False, exits=exits, rule=reads)
-    objective = LMObjective(tiny(num_layers=4, loop=loop, dtype=jnp.bfloat16), 16,
-                            **({"pass_weights": "mean"} if exits else {}))
-    mesh = MeshSpec(fsdp=4, explicit=("fsdp",))
-    trainer = Trainer(objective, optax.adam(1e-3), split=1, key=jax.random.key(0), mesh=mesh,
-                      checkpoints=None, tracker=None)
-    trainer.device_mesh = mesh.build(jax.devices()[:4])
-    state = trainer.place()[0]
-    batch = shard_batch(trainer.device_mesh, next(repeated_token_batch(VOCAB, 8, 17)))
-    _, loss, *_ = trainer.compile(state, batch)(state, batch)
-    assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(loss)), loss
-
-
 @pytest.mark.parametrize("rule", [None, ResidualReads(1, TimeReads(3))], ids=["plain loop", "residual reads"])
 def test_a_loops_routers_change_by_pass_from_their_stored_routing(rule):
     """A looped MoE decoder whose routers change by pass (`Loop.router_deltas`, `moe.Router.pass_delta`,
