@@ -2286,7 +2286,7 @@ class _Passes:
                 self.estimates.append(estimates)
         else:
             state, exited = self.scan(later, steps, carry, xs)
-        (x, bank), (leavings, outputs, gated) = state[:2], (state[2] if exited is None else exited)
+        (x, bank), (leavings, outputs, gated) = state[:2], tuple(state[2] if exited is None else exited)
         if exits and (self.exit_outputs or gated is not None):
             ran = None if passes is None else jnp.arange(steps.start, steps.stop) < passes
             self.exited.extend(_sown_exits(model, leavings, outputs, gated, ran, self.valid))
