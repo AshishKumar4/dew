@@ -12,7 +12,7 @@ from typing import NamedTuple, overload
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flax.typing import Dtype, PrecisionLike
+from flax.typing import Dtype
 
 from dew import _facts
 from dew.nn import programs
@@ -71,7 +71,7 @@ SUMMED_DEPTH = 128
 (`mosaic.Issuer.summed_window`): DeepSeek-V3's promotion interval for FP8 sums, 128."""
 
 
-def declared(compute: Dtype, precision: PrecisionLike, *, outputs: tuple = (),
+def declared(compute: Dtype, precision: jax.lax.PrecisionLike, *, outputs: tuple = (),
              operands: tuple = ()) -> Product:
     """The product a caller asks for with `precision` (explicitly or through
     `jax_default_matmul_precision`), multiplying in `compute` into `outputs`' dtypes from operands (or
@@ -98,7 +98,7 @@ def promoted(*, above: bool, outputs: tuple) -> bool:
     return above and jnp.dtype(jnp.float32) in {jnp.dtype(dtype) for dtype in outputs}
 
 
-def _refusal(compute: jnp.dtype, operands: tuple, above: bool, precision: PrecisionLike = None
+def _refusal(compute: jnp.dtype, operands: tuple, above: bool, precision: jax.lax.PrecisionLike = None
              ) -> str | None:
     if _facts.x64():
         return "x64 widens the kernels' int32 group offsets"

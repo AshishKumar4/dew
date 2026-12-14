@@ -349,9 +349,9 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
     return fused_seconds, unfused_seconds, fused_seconds < unfused_seconds and no_more
 
 
-def launch_seconds(rows: int, depth: int, width: int, dtype, precision: PrecisionLike, *, paired: bool,
-                   epilogue: Callable | None, out_dtypes: tuple, target: targets.GpuTarget, groups: int = 1,
-                   gathered: int | None = None) -> float | None:
+def launch_seconds(rows: int, depth: int, width: int, dtype, precision: jax.lax.PrecisionLike, *,
+                   paired: bool, epilogue: Callable | None, out_dtypes: tuple, target: targets.GpuTarget,
+                   groups: int = 1, gathered: int | None = None) -> float | None:
     """The seconds the template's launch of a product takes on `target` at the tile it derives there
     (`grouped_mosaic._Mosaic.derived_seconds`, its priced walk): `rows` of `dtype` by a `[depth, width]`
     matrix, by a second one beside it where `paired`, through `epilogue` (side-free) into `out_dtypes`, as
