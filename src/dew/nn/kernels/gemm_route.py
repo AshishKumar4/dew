@@ -17,11 +17,11 @@ from dew.nn.kernels.gemm import _gemm_call
 from dew.nn.kernels.templates.gemm import launched_whole, sides as hook_sides
 from dew.nn.kernels.templates.gemm.hooks import NO_HOOKS, Hooks
 from dew.nn.kernels.templates.product import bf16_part_count, declared
-from dew.nn.precision import at_least_fp32, exact_products
+from dew.nn.precision import exact_products
 from dew.nn.precision_values import asks_default_precision
 
 
-def _one_launch(reached: list, group_sizes, dtype, prologue, options: dict, *, whole: bool) -> tuple | None:
+def _one_launch(reached: list, group_sizes, dtype, options: dict, *, whole: bool) -> tuple | None:
     """The one launch an input gradient's products (`reached`'s `(cotangent, matrix)` pairs) take whole over
     their joined depths, as `_input_cotangents` calls it: `(cotangent, matrix, form, route)`, `_gemm`'s first
     product, its `form` and the route Mosaic GPU's launch takes it by (`_mosaic_route`, found unreported:
@@ -34,7 +34,7 @@ def _one_launch(reached: list, group_sizes, dtype, prologue, options: dict, *, w
     6783), where `chained` refuses (e.g. unaligned depth, banked layers, or a family without runtime source
     selection). Cotangents of one dtype and no gathered rows; elsewhere each product runs as before, the next
     adding it in its epilogue. `whole`, whether a launch sees the operands whole (no automatic mesh axis
-    splits them)."""
+    splits them). Its sum stored in `dtype`, as a prologue's VJP reads it too (`_input_cotangents`)."""
     if options['gather'] is not None or len({d.dtype for d, _ in reached}) > 1:
         return None
     forms = []
@@ -46,18 +46,18 @@ def _one_launch(reached: list, group_sizes, dtype, prologue, options: dict, *, w
         (d, matrix), (d_paired, paired) = reached
         forms.append((d, matrix, {'paired': paired, 'joined': d_paired}))
     for d, matrix, form in forms:
-        route = _launch_route(d, matrix, form, group_sizes, dtype, prologue, options, whole)
+        route = _launch_route(d, matrix, form, group_sizes, dtype, options, whole)
         if route:
             return d, matrix, form, route
     return None
 
 
-def _launch_route(d, matrix, form: dict, group_sizes, dtype, prologue, options: dict, whole: bool):
+def _launch_route(d, matrix, form: dict, group_sizes, dtype, options: dict, whole: bool):
     """The route Mosaic GPU's launch takes `d @ matrix` in `form` (`_one_launch`'s) by, as `_gemm` binds it
     (`_mosaic_route`), else False."""
     interpret = xla_products.interpreted(options['interpret_on_cpu'])
     sizes = jnp.full((1,), d.shape[0], jnp.int32) if group_sizes is None else group_sizes
-    out = at_least_fp32(dtype) if prologue is not None else jnp.dtype(dtype)
+    out = jnp.dtype(dtype)
     call, product = _gemm_call(d, matrix, sizes, None, (), (), None, (), (), (out,), several=False,
                                transpose_rhs=options['transpose_rhs'], interpret=interpret,
                                precision=options['precision'], dense=options['dense'],

@@ -2032,7 +2032,7 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     stored = rounded if prologue is None else operand_dtype  # the last product's, as its reader rounds it
     whole = launched_whole(lhs, reached, group_sizes, prologue_arrays, options['first'], options['gather'])
     taken = (None if entrywise
-             else _one_launch(reached, group_sizes, operand_dtype, prologue, options, whole=whole))
+             else _one_launch(reached, group_sizes, operand_dtype, options, whole=whole))
     if taken is not None:
         # The cotangents through their matrices, one product over their joined depths (`_one_launch`'s
         # form): one launch, one accumulator, rounded once (row 6783: lm-moe's start certified and built a
@@ -2179,7 +2179,7 @@ def side_by_side(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *,
                for matrix in grouped]
     options = {'interpret_on_cpu': False, 'precision': precision, 'transpose_rhs': True, 'dense': True,
                'first': None, 'gather': None}
-    return None if _one_launch(reached, None, rows.dtype, None, options, whole=whole) is None else forward
+    return None if _one_launch(reached, None, rows.dtype, options, whole=whole) is None else forward
 
 
 def _kernel_gradient(*args, **kwargs):
