@@ -1157,8 +1157,8 @@ def _evaluated(program, consts, args, *, lifted: frozenset = frozenset()):
     """`program` evaluated over `args` and its constants `consts`, each equation bound as it is but a recorded
     cast along manual axes where nothing checks them; a program whose calls run in it (`_inlined`) reads
     each through. `lifted`, rank-0 inputs given as vectors of their values (`_scalars_lifted`): each
-    equation of them a vector's of its scalars broadcast, their broadcast along no axis one along the last
-    (`_lifted_broadcast`)."""
+    equation of scalars alone a vector's, its scalars broadcast to it; a broadcast along no axis one along the
+    last; an operand of an equation into an array, its vector broadcast along that array's last axis."""
     env = dict(zip(program.invars, args, strict=True)) | dict(zip(program.constvars, consts, strict=True))
     vectors = set(lifted)
 
@@ -1171,10 +1171,14 @@ def _evaluated(program, consts, args, *, lifted: frozenset = frozenset()):
         if any(reached) and eqn.primitive is jax.lax.broadcast_in_dim_p:
             shape = eqn.params['shape']
             along = {**eqn.params, 'broadcast_dimensions': (len(shape) - 1,)}
-            outvals = [eqn.primitive.bind(invals[0], **along)]
-            env.update(zip(eqn.outvars, outvals, strict=True))
+            env.update(zip(eqn.outvars, [eqn.primitive.bind(invals[0], **along)], strict=True))
             continue
-        if any(reached):
+        if any(reached) and jnp.shape(eqn.outvars[0].aval):
+            # An array's entrywise arithmetic with the scalar: its vector along the array's last axis.
+            shape = eqn.outvars[0].aval.shape
+            invals = [jax.lax.broadcast_in_dim(value, shape, (len(shape) - 1,)) if vector else value
+                      for value, vector in zip(invals, reached, strict=True)]
+        elif any(reached):
             width = next(jnp.shape(value)[0] for value, vector in zip(invals, reached, strict=True) if vector)
             invals = [value if vector else jnp.broadcast_to(value, (width,))
                       for value, vector in zip(invals, reached, strict=True)]
@@ -1220,13 +1224,13 @@ def _scalars_lifted(staged, values, acc) -> tuple:
 def _lifts(program, scalars: frozenset, width: int, *, nested: tuple) -> bool:
     """Whether the values of `scalars` (rank-0 inputs of `program`) reach only what `_scalars_lifted` reads as
     a `[width]` vector: an equation of scalars alone into a scalar (their arithmetic, a cast; no program of
-    its own, `nested`'s types), or a broadcast of one along no axis into a shape whose last axis is `width`;
-    and no output of `program`."""
+    its own, `nested`'s types), a broadcast of one along no axis into a shape whose last axis is `width`, or
+    an array's entrywise arithmetic with one (`_lifted_operand`); and no output of `program`."""
     reached = set(scalars)
     for eqn in program.eqns:
         if not any(var in reached for var in eqn.invars if not isinstance(var, jax_core.Literal)):
             continue
-        if _lifted_broadcast(eqn, width):
+        if _lifted_broadcast(eqn, width) or _lifted_operand(eqn, width, nested):
             continue
         if (all(not jnp.shape(var.aval) for var in (*eqn.invars, *eqn.outvars))
                 and not any(isinstance(param, nested) for param in eqn.params.values())):
@@ -1234,6 +1238,17 @@ def _lifts(program, scalars: frozenset, width: int, *, nested: tuple) -> bool:
             continue
         return False
     return not any(var in reached for var in program.outvars if not isinstance(var, jax_core.Literal))
+
+
+def _lifted_operand(eqn, width: int, nested: tuple) -> bool:
+    """Whether `eqn` is entrywise arithmetic of an array whose last axis is `width` (a product's columns) with
+    scalars, its one output of that array's shape (a lax binary op's scalar operand), which reads a `[width]`
+    vector of a scalar broadcast along that axis (`_scalars_lifted`)."""
+    if len(eqn.outvars) != 1 or any(isinstance(param, nested) for param in eqn.params.values()):
+        return False
+    shape = eqn.outvars[0].aval.shape
+    return (len(shape) > 0 and shape[-1] == width
+            and all(jnp.shape(var.aval) in ((), shape) for var in eqn.invars))
 
 
 def _lifted_broadcast(eqn, width: int) -> bool:
