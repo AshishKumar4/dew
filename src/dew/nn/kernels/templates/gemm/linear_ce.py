@@ -60,14 +60,10 @@ the target's and the rest's selects and adds (a padded vocabulary's last tile's 
 price takes its epilogue's work at (`_walk_seconds`): on an H100's CUDA cores, 0.4 ms of a 4B head's
 8192-token loss."""
 
-BEST_OPERATIONS = 3
+BEST_OPERATIONS = 5
 """The vector operations a launch forming its rows' predictions (`best`) spends on a logit beside
-`FINISH_OPERATIONS`: its compare with the row's maximum, the select of its column and its share of the
-row's first such column."""
-
-NO_COLUMN = jnp.iinfo(jnp.int32).max
-"""A row's first column at its maximum where a chunk of it holds no finite maximum (a padded chunk's columns,
-a row holding NaN): past every column, so a row's minimum over its chunks takes any it holds."""
+`FINISH_OPERATIONS`: its compares with the row's maximum and with itself (a NaN), their union, the select of
+its column and its share of the row's first such column."""
 
 
 def supports_dtype(dtype) -> bool:
@@ -121,8 +117,8 @@ def linear_ce_registers(tiles: Tiles, dtype, *, has_bias: bool, target, best: bo
 
 
 def linear_ce_launch_of(tiles: Tiles, shape: tuple[int, int, int], dtype, *, transpose_rhs: bool,
-                        has_bias: bool, target, interpret: bool = False, logits: bool = False
-                        ) -> resources.Launch:
+                        has_bias: bool, target, interpret: bool = False, logits: bool = False,
+                        best: bool = False) -> resources.Launch:
     """Resource planner `Launch` for `linear_ce` at `tiles` on `target` (`resources.plan`)."""
     _, _, k = shape
     family = family_of(tiles, dtype, target)
@@ -138,7 +134,7 @@ def linear_ce_launch_of(tiles: Tiles, shape: tuple[int, int, int], dtype, *, tra
     shared = resources.program_shared(targets.shared_budget(target), tiles.programs)
     most = min(shared // ((tiles.block_m + tiles.block_n) * tiles.block_k), max(2, steps))
     most = family.ring_slots or most
-    regs = linear_ce_registers(tiles, dtype, has_bias=has_bias, target=target)
+    regs = linear_ce_registers(tiles, dtype, has_bias=has_bias, target=target, best=best)
     return resources.Launch(scope, tiles.warpgroups, regs, most=most, producer=tiles.producers.of(LINEAR_CE))
 
 
@@ -147,7 +143,7 @@ def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smem
                            family: mosaic.Family, tiles: Tiles, round_logits: bool = False,
                            logits: tuple | None = None, masked: bool = True, out_b=None) -> None:
     """Reduce one `[share, columns]` fp32 logit tile into per-row `(m, l, target_logit, rest)` summaries,
-    with `out_b` the tile's first column holding its row's maximum too (`NO_COLUMN` where it holds none),
+    with `out_b` the tile's first column holding its row's maximum too (`jnp.argmax`'s: its first NaN),
     through the toolkit's native side-operand staging (`family.loaded`/`side_tile`), each written from its
     registers (`family.vector_written`/`as_row`); with `round_logits` each logit rounds to bf16 before its
     bias and softmax, as a bf16 head's product does (`precision.bf16_product`). With `logits`, `(store,
@@ -186,12 +182,13 @@ def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smem
         exp_z = jnp.exp(z - peak_at)
         b_chunk = None
         if out_b is not None:
-            # The chunk's first column at its row's maximum, `jnp.argmax`'s rule: a row's prediction formed
+            # The chunk's first column at its row's maximum, `jnp.argmax`'s rule (its first NaN where it holds
+            # one, its maximum then NaN; an infinite or a whole row's -inf its own): a row's prediction formed
             # beside its maximum, so no reduction reads the stored logits back for it; the chunk's own column,
-            # its place in the row added a row. A chunk of no finite maximum matches no column of its own (its
-            # peak a zero none of its columns holds).
-            first = jnp.min(jnp.where(z == peak_at, columns_in, jnp.int32(NO_COLUMN)), axis=1)
-            b_chunk = jnp.where(first == NO_COLUMN, first, first + (col_tile + start))
+            # its place in the row added a row. Every chunk holds one.
+            at_maximum = (z == jax.lax.broadcast_in_dim(m_chunk, z.shape, (0,))) | (z != z)
+            first = jnp.min(jnp.where(at_maximum, columns_in, jnp.int32(z.shape[1])), axis=1)
+            b_chunk = first + (col_tile + start)
         # Each row's target's place in the chunk where the chunk holds it, else none of its columns': a target
         # past the vocabulary (a padding id, `categorical.label_logit`'s zero logit) matches no padded column,
         # a padded row's -1 none.
@@ -210,8 +207,10 @@ def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smem
             assert l_acc is not None and t_acc is not None and r_acc is not None
             if b_chunk is not None:
                 assert b_acc is not None
-                # A later chunk's columns follow: it takes the first column only past the maximum so far.
-                b_acc = jnp.where(m_chunk > m_acc, b_chunk, b_acc)
+                # A later chunk's columns follow: it takes the first column only past the maximum so far, or
+                # holding the row's first NaN.
+                later = (m_chunk > m_acc) | ((m_chunk != m_chunk) & (m_acc == m_acc))
+                b_acc = jnp.where(later, b_chunk, b_acc)
             merged_m = jnp.maximum(m_acc, m_chunk)
             merged_peak = jnp.where(jnp.isfinite(merged_m), merged_m, jnp.float32(0.0))
             l_acc = (categorical.rescaled(m_acc, l_acc, merged_peak)
@@ -497,7 +496,8 @@ def derive_linear_ce(shape: tuple[int, int, int], dtype, target, *, transpose_rh
         def launch_of(tile: Tiles, *, rm: int = aligned_m, rv: int = aligned_v,
                       rk: int = aligned_k) -> resources.Launch:
             return linear_ce_launch_of(tile, (rm, rv, rk), dtype, transpose_rhs=transpose_rhs,
-                                       has_bias=has_bias, target=target, interpret=interpret, logits=logits)
+                                       has_bias=has_bias, target=target, interpret=interpret, logits=logits,
+                                       best=best)
 
         tile = derivation.derived(tried, rows=aligned_m, depth=aligned_k, width=aligned_v, dtype=dtype,
                                   multiprocessors=multiprocessors, target=target, candidate=candidate,
@@ -530,7 +530,8 @@ class MosaicLinearCE(TilesTemplate):
         return linear_ce_launch_of(config, self._shape(ba), ba.arguments["x"].dtype,
                                    transpose_rhs=ba.arguments["transpose_rhs"],
                                    has_bias=ba.arguments["bias"] is not None, target=target,
-                                   interpret=ba.arguments["interpret"], logits=ba.arguments["logits"])
+                                   interpret=ba.arguments["interpret"], logits=ba.arguments["logits"],
+                                   best=ba.arguments["best"])
 
     def registers(self, ba, config: Tiles, target=None) -> int | None:
         target = generation.gpu_target() if target is None else target

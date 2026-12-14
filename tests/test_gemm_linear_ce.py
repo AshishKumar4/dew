@@ -378,7 +378,9 @@ def test_a_fused_heads_predictions_are_its_launchs_none_read_back_from_its_store
     row's first column at its maximum, XLA's head's to the column, over a vocabulary of three column tiles
     the last one padded, the launch's own (each tile's first column at its row's maximum beside its other
     terms), so no argmax reads a chunk's stored logits back (an H100's step read a 248320-word head's for
-    it, 2 ms a 2048-token chunk). Operands of eighths, whose bf16 logits tie often."""
+    it, 2 ms a 2048-token chunk). Operands of eighths, whose bf16 logits tie often; and a row gone NaN (a
+    training activation's: its first NaN, column 0) and one past fp32's largest (its first infinite logit,
+    not a column the softmax's finite peak names), as `jnp.argmax` picks them."""
     vocab = 300
     draw = functools.partial(_drawn_head, tokens=96, features=64, vocab=vocab)
 
@@ -398,8 +400,11 @@ def test_a_fused_heads_predictions_are_its_launchs_none_read_back_from_its_store
     assert [route.kernel for route in routes if route.choice == "linear_ce"] == ["mosaic"] * 2, routes
     read = [eqn for eqn in _equations(program.jaxpr, "argmax") if eqn.invars[0].aval.shape[-1] == vocab]
     assert not read, read
-    for seed in range(4):
-        args = draw(seed)
+    hidden, table, targets = draw(0)
+    overflowing = jnp.zeros_like(hidden[1]).at[0].set(3e38)
+    drawn = [draw(seed) for seed in range(4)] + [(hidden.at[0].set(jnp.nan).at[1].set(overflowing), table,
+                                                  targets)]
+    for args in drawn:
         np.testing.assert_array_equal(jax.jit(predicted)(*args),
                                       jax.jit(functools.partial(predicted, kernel="xla"))(*args))
 
