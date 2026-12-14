@@ -377,7 +377,7 @@ def launch_seconds(rows: int, depth: int, width: int, dtype, precision: jax.lax.
     dense = groups is None and gathered is None
     lhs = jax.ShapeDtypeStruct((rows if gathered is None else gathered, depth), dtype)
     matrix = jax.ShapeDtypeStruct((groups or 1, depth, width), dtype)
-    sizes = jnp.full((1,), rows, jnp.int32) if dense else jax.ShapeDtypeStruct((groups or 1,), jnp.int32)
+    sizes = jax.ShapeDtypeStruct((groups or 1,), jnp.int32)  # abstract, as `gemm_route.DENSE_SIZES`
     table = None if gathered is None else jax.ShapeDtypeStruct((rows,), jnp.int32)
     dtypes = tuple(jnp.dtype(each) for each in out_dtypes)
     # Several where an epilogue states its outputs' forms, one of them too (`wide.Gated`'s narrowed product):

@@ -2184,9 +2184,9 @@ def side_by_side(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *,
     automatic mesh axis splits them; a device's own rows where the caller maps them per shard): a layer's
     choice of the side-by-side product over its projections apart (`dew.nn.joined.side_by_side`)."""
     from dew.nn.kernels import grouped_matmul
-    from dew.nn.kernels.gemm_route import _one_launch, _pin_refuses
+    from dew.nn.kernels.gemm_route import DENSE_SIZES, _one_launch, _pin_refuses
 
-    sizes = jnp.full((1,), rows.shape[0], jnp.int32)
+    sizes = DENSE_SIZES
     grouped = tuple(jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype) for matrix in matrices)
     dtypes = (jnp.dtype(out_dtype),) * len(matrices)
     call, product = _gemm_call(rows, grouped[0], sizes, None, (), (), None, (), (), dtypes, several=True,
