@@ -508,6 +508,22 @@ def shared_candidates(family: mosaic.Family, dtype, keys: int, queries: int, sta
     return found
 
 
+def keys_first_launch(family: mosaic.Family, dtype, keys: int, queries: int, dkv: dict, *, stages: int,
+                      fits: Callable[[BackwardTiles], bool]) -> BackwardTiles | None:
+    """The fused backward keys first at `stages`: its dK/dV walk on the fed layout `dkv` names (its consumers
+    splitting a slot's queries, each its tile's Pᵀ and dSᵀ in registers the left operands of dV's and dK's
+    products, `attention_mosaic_dkv._dkv_step`), dQ added from its staged dSᵀ; its logits staged where its
+    queries' stream does not fit beside it. None where `dkv` names no fed layout or no tile fits."""
+    for staged in (False, True) if dkv else ():
+        if config := derive_backward_rows(
+                family, dtype, keys, queries,
+                lambda rows, walked, consumers, narrow, staged=staged: BackwardTiles(
+                    walked, rows, stages, consumers, fused=True, family=family.name, narrow=narrow, **dkv,
+                    staged_logits=staged), fits):
+            return config
+    return None
+
+
 def one_launch(family: mosaic.Family, dtype, keys: int, queries: int, fed: Sequence[mosaic.Family],
                dkv: dict, *, stages: int, raised: bool,
                fits: Callable[[BackwardTiles], bool]) -> BackwardTiles | None:
@@ -528,13 +544,13 @@ def one_launch(family: mosaic.Family, dtype, keys: int, queries: int, fed: Seque
                     walked, rows, stages, family.shared_consumers, fused=True, family=family.name,
                     narrow=narrow), fits))):
         return config
-    for extra in [*({**dkv, "staged_logits": staged} for staged in (False, True) if dkv), {}]:
-        if config := derive_backward_rows(
-                family, dtype, keys, queries,
-                lambda rows, walked, consumers, narrow, extra=extra: BackwardTiles(
-                    walked, rows, stages, consumers, fused=True, family=family.name, narrow=narrow, **extra),
-                fits):
-            return config
+    if config := keys_first_launch(family, dtype, keys, queries, dkv, stages=stages, fits=fits):
+        return config
+    if config := derive_backward_rows(
+            family, dtype, keys, queries,
+            lambda rows, walked, consumers, narrow: BackwardTiles(
+                walked, rows, stages, consumers, fused=True, family=family.name, narrow=narrow), fits):
+        return config
     for layout in layouts:
         if config := derive_backward_rows(
                 layout, dtype, keys, queries,
