@@ -203,8 +203,10 @@ def injected_rms_normalized(x, branch: Injected, scale, epsilon: float, dtype, s
 
     def portable(x, output, injection, scale):
         stream = x + (injection[..., None] * output[..., None, :]).astype(x.dtype)
+        # No weight folded into the inverse: the seam's write and norm as `stream_rms_normalized`'s portable.
+        weight_first = False
         return stream, _xla_rms_normalized(stream, scale, epsilon, dtype, scale_offset, scale_after_cast,
-                                           fp32_statistics, activation, False)
+                                           fp32_statistics, activation, weight_first)
 
     if chosen == 'pallas':
         return norm_swiglu.injected_stream_rms_norm(x, branch.output, branch.injection, scale, epsilon, dtype,

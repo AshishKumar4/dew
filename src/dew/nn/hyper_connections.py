@@ -423,10 +423,55 @@ class GatedResidual(nn.Module):
             down, injected = concatenated_dense(normed, (down_proj, inject_proj))
         else:
             down, injected = down_proj(normed), inject_proj(normed)
-        weights = logistic(dense(hc * width, name='input_mix_weight_up')(silu(down / hc)))
-        read = jnp.mean(weights.reshape(streams.shape) * normed.reshape(streams.shape), axis=2)
+        up_proj, gates = dense(hc * width, name='input_mix_weight_up'), silu(down / hc)
+        if _reads_narrowed(up_proj, gates, hc, width):
+            read = _narrowed_read(up_proj, gates, normed, streams.shape)
+        else:
+            weights = logistic(up_proj(gates))
+            read = jnp.mean(weights.reshape(streams.shape) * normed.reshape(streams.shape), axis=2)
         return GatedRead(read, None if injected is None else 2 * logistic(injected / hc),
                          summed.reshape(streams.shape))
+
+
+def _reads_narrowed(up_proj: Dense, gates: jax.Array, hc: int, width: int) -> bool:
+    """Whether a gated site's read runs as its up projection's narrowed product (`_narrowed_read`): where
+    that projection's own call would be its plain 16-bit product (`joined.concatenates`, and no recipe of
+    it) and its streams' runs tile the width (`wide.run_columns`)."""
+    from dew.nn.joined import projections_of
+    from dew.nn.kernels.templates.gemm import wide
+
+    if hc not in (2, 4, 8) or width % wide.run_columns(hc):
+        return False
+    return concatenates((up_proj,), gates) and not projections_of((up_proj,)).recipe
+
+
+def _narrowed_read(up_proj: Dense, gates: jax.Array, normed: jax.Array, shape: tuple) -> jax.Array:
+    """A gated site's read as one product (row 16709): its up projection's per-stream matrices side by side
+    a run at a time (`wide.interleaved`), the product's epilogue (`wide.Narrowed`) gating each stream's
+    normed row by the logistic of its product, rounded as the projection rounds it, and taking their mean
+    in fp32, the streams read in place (a `runs` side): no `[B, S, H*D]` product or weights are written."""
+    from flax.core import meta
+
+    from dew.nn.copies import read_narrow
+    from dew.nn.kernels import gemm
+    from dew.nn.kernels.templates.gemm import wide
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    batch, length, hc, width = shape
+    dtype = jnp.dtype(gates.dtype if up_proj.dtype is None else up_proj.dtype)
+    kernel = read_narrow(up_proj, 'kernel', meta.unbox(up_proj.get_variable('params', 'kernel')), dtype)
+    matrix = wide.interleaved(*(kernel[:, stream * width:(stream + 1) * width] for stream in range(hc)))
+
+    def combine(*tiles):
+        parts, rows = tiles[:hc], tiles[hc:]
+        return sum((logistic(part.astype(dtype)) * row).astype(jnp.float32)
+                   for part, row in zip(parts, rows, strict=True)) / hc
+
+    streams = Side(normed.reshape(-1, hc, width), ('rows', 'runs', 'columns'))
+    hook = Hook(wide.Narrowed(combine, hc, dtype), (streams,))
+    read = gemm.gemm(gates.reshape(-1, gates.shape[-1]).astype(dtype), matrix, None, epilogue=hook,
+                     out_dtype=dtype, precision=up_proj.precision)
+    return read.reshape(batch, length, width)
 
 
 def gated_write(streams, injection, output):

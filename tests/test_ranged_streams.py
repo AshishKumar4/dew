@@ -202,3 +202,28 @@ def test_a_bf16_decoders_gated_head_reads_in_bf16_as_its_layers_sites_do():
 
     for model, variables in ((whole, masters), (looped, _head_moved(whole, masters))):
         assert read_dtypes(model, variables) == {"head": {"bfloat16"}, "layers": {"bfloat16"}}
+
+
+@attending("reference")
+def test_a_gated_sites_narrowed_read_is_as_exact_as_its_projections_own_calls():
+    """A bf16 Qwen4-Exp decoder's gated sites read their streams as their up projections' narrowed products
+    (`hyper_connections._narrowed_read`: the gating and the mean over the streams the product's epilogue, no
+    `[B, S, H·D]` product written); its logits are as exact as the up projections' own calls give them, a
+    capture of their outputs holding those calls (check 1, against the float64 decoder; row 16709)."""
+    loaded = _loaded("qwen4-exp-tiny")
+    model = loaded.model.clone(dtype=jnp.bfloat16)
+
+    def captured(module, method) -> bool:
+        return module.name == "input_mix_weight_up" and method == "__call__"
+
+    def logits(model, *, capture: bool):
+        def run(variables, ids):
+            if not capture:
+                return {"logits": model.apply(variables, ids)}
+            return {"logits": model.apply(variables, ids, mutable=["intermediates"],
+                                          capture_intermediates=captured)[0]}
+        return jax.jit(run)
+
+    assert_as_exact(logits(model, capture=False), logits(model, capture=True), _drawn(loaded),
+                    "a gated site's narrowed read", seeds=8,
+                    truth_fn=logits(loaded.model.clone(dtype=jnp.float64), capture=False))
