@@ -237,7 +237,7 @@ def _chunk_terms(logits, targets):
 
 
 def test_a_bf16_heads_chunk_gradients_on_the_templates_prologued_products_hold_check_1():
-    """A bf16 head's logits over a chunk of tokens (`linear_ce.head_logits`) and its gradients from them
+    """A bf16 head's logits over a chunk of tokens (`linear_ce.head_terms`') and its gradients from them
     (`linear_ce.head_chunk_gradients`, the logits' cotangent formed in each product's prologue), an sm90's
     launches interpreted, on par with XLA's bf16 head (check 1) against the float64 head whose logits round
     to bf16 (`rounded_to`): each token's loss weighted and its log partition's z-loss term, the row terms
@@ -256,7 +256,7 @@ def test_a_bf16_heads_chunk_gradients_on_the_templates_prologued_products_hold_c
 
     def fused(states, table, targets, d_loss, d_partition):
         with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-            logits = linear_ce.head_logits(states, table)
+            logits = linear_ce.head_terms(states, table, targets)[-1]
             d_states, d_table = linear_ce.head_chunk_gradients(
                 logits, table, states, targets, *_chunk_terms(logits, targets), d_loss, d_partition)
         return logits.astype(jnp.float32), d_states, d_table
@@ -291,7 +291,7 @@ def test_a_bf16_heads_chunk_gradients_on_the_templates_prologued_products_hold_c
 
 
 def test_a_4b_heads_chunk_gradients_compile_with_their_prologues_on_sm90():
-    """`linear_ce.head_logits` and `linear_ce.head_chunk_gradients` at a 4B model's head (a 2048-token
+    """`linear_ce.head_terms` and `linear_ce.head_chunk_gradients` at a 4B model's head (a 2048-token
     chunk of 2560 features into 151936 words, bf16) compiled for a compile-only sm90: no compile refusing
     a launch (spilling, or its warpgroup MMAs serialized: `report.refused`), its three products the
     template's wgmma launches, each prologue in its product's."""
@@ -301,7 +301,7 @@ def test_a_4b_heads_chunk_gradients_compile_with_their_prologues_on_sm90():
     targets = jax.ShapeDtypeStruct((2048,), jnp.int32)
 
     def fn(states, table, targets, peaks, masses, rests, d_loss, d_partition):
-        logits = linear_ce.head_logits(states, table)
+        logits = linear_ce.head_terms(states, table, targets)[-1]
         return linear_ce.head_chunk_gradients(logits, table, states, targets, peaks, masses, rests, d_loss,
                                               d_partition)
 
