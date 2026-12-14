@@ -77,9 +77,9 @@ def test_a_tight_start_tiles_its_head_fused_before_it_tiles_the_heads_gradient_a
 def test_a_tight_start_keeps_its_compute_copies_where_a_head_route_with_them_clears_its_miss(
         tmp_path, monkeypatch):
     """A bf16 decoder over fp32 parameters a little short with its whole head and its compute copies, where
-    its head tiled with them clears the miss: its jump keeps the copies, where its copy-free places, read first
-    in the ladder, took a tile without them (an H100 MoE step's 1.18 GB miss dropped its copies and fused head
-    both, about 18 ms a step for the copies)."""
+    its head tiled with them clears the miss: its jump keeps the copies, where its copy-free places, read
+    first in the ladder, took a tile without them (an H100 MoE step's 1.18 GB miss dropped its copies and
+    fused head both, about 18 ms a step for the copies)."""
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
 
     def narrow(limit: int) -> Trainer:
