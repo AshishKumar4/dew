@@ -752,7 +752,12 @@ def narrowly(move: Callable[[jax.Array], jax.Array], operand: jax.Array,
 
 
 def _moved_narrow(move: Callable[[jax.Array], jax.Array], operand: jax.Array, dtype: jnp.dtype) -> jax.Array:
-    return move(operand.astype(dtype)).astype(operand.dtype)
+    from dew.nn.protocols import NARROW_READ
+
+    # The narrowing a step's copy of the operand would stand in for, marked on the cast itself.
+    with jax.named_scope(NARROW_READ):
+        narrowed = operand.astype(dtype)
+    return move(narrowed).astype(operand.dtype)
 
 
 _narrow_move = bind(
