@@ -116,10 +116,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     its slots, row 1376), on a ring family's producer, with no rows-contiguous layout, step scales or dense
     call. `registers`, `shared` and
     `balanced` as `gmm`'s, its split's runs at the tile unsplit, as the launch prices them. A ping-pong tile
-    (`Tiles.pingpong`) is a call's whose stages are read as loaded (`_pingpong_refused`). `epilogue`, an
-    entrywise function of a tile's fp32 sums, no side operands, each output stored through it (a rounding
-    to a narrower dtype stored in a wider `out_dtype`: a narrowed read's widened kernel gradient, one
-    launch), a split's after its runs' partials are summed."""
+    (`Tiles.pingpong`) is a call's whose stages are read as loaded (`_pingpong_refused`); `epilogue` gemm_t's."""
     block_m, block_k = tiles.block_m, tiles.block_k
     family = family_of(tiles, lhs.dtype)
     _layout_refused(tiles, family, k_major=k_major, prologue=prologue, scales=(step_scales, mx_scales),
