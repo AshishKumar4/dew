@@ -468,9 +468,8 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     if out_fusion is None:
         return plain()
     consumer, given, prefetch = fuser.get_fusion_values(out_fusion, acc)
-    # A consumer ending in a stated block-scaled quantize (`_quantizing`): the epilogue its program before
-    # the quantize, the stage's codec after it, over the captured values that program reads; one ending in a
-    # sum over the product's columns (`_summing`): the summed value stored summed, its partials summed after.
+    # A consumer ending in a stated block-scaled quantize (`_quantizing`) or a row sum (`_summing`): the
+    # epilogue its program before that stage, which the launch's stores take, over the values it reads.
     traced = jax.make_jaxpr(consumer, return_shape=True)(given, acc)
 
     def summed(outputs: tuple) -> bool:
@@ -495,8 +494,6 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         return _rewritten_consumer(consumer, given, acc)[0](given, plain())
     epilogue, sides, dtypes, out_forms, outputs, scale, program, out_treedef = _launched_epilogue(
         staged, written, program, values, axes, names, acc, last, given)
-    # An output a form stores asked for as one of several, as every route stores its form only so
-    # (`gemm_xla`'s `stored_all`): a summed value's partials whatever route runs it.
     several = len(dtypes) > 1 or out_forms is not None
     if scatter is not None:
         # Epilogue runs before scatter: align post-scatter `'rows'` sides to pre-scatter row order.
@@ -538,7 +535,8 @@ def _launched_epilogue(staged, written, program, values, axes: tuple, names: tup
     launch takes as they are (`tuning.prepared_as`), stating what it computes (`hooks.consumer_form`), which a
     receipt keys the product's cell by; a quantizing one's (`Quantizing`) with the stage's codec after it
     (`QuantizeStage.rows`), its outputs stored in the stage's forms; a summing one's (`Summing`) its summed
-    value stored summed (`SUMMED`), fp32."""
+    value stored summed (`SUMMED`), fp32. Outputs in forms are a call's several, as every route stores a
+    form only so (`gemm_xla`'s `stored_all`)."""
     leaves, treedef = jax.tree.flatten(values)
     out_leaves, out_treedef = jax.tree.flatten(jax.eval_shape(staged, values, acc))
     value_types = tuple(jax.typeof(leaf) for leaf in leaves)
@@ -547,7 +545,7 @@ def _launched_epilogue(staged, written, program, values, axes: tuple, names: tup
     sides = tuple(Side(leaf.reshape(tuple(leaf.shape[dim] for dim in dims)),
                        tuple(axis for axis in leaf_axes if axis is not None))
                   for leaf, leaf_axes, dims in zip(leaves, axes, kept, strict=True))
-    dtypes = tuple(leaf.dtype for leaf in out_leaves)
+    dtypes: tuple = tuple(leaf.dtype for leaf in out_leaves)
     # Each value the program names (`checkpoint_name`) an output of the launch's, a residual of its
     # derivative under that name (`gemm`'s `named`), the consumer's outputs then the named values (`_named`).
     outputs = len(out_leaves) - len(names)
@@ -713,8 +711,7 @@ def _summing(closed, shapes, acc, *, dense: bool) -> Summing | Refusal | None:
     found = [place for place, equation in enumerate(jaxpr.eqns)
              if equation.primitive is jax.lax.reduce_sum_p
              and tuple(equation.params['axes']) == (len(acc.shape) - 1,)
-             and getattr(equation.invars[0], 'aval', None) is not None
-             and tuple(equation.invars[0].aval.shape) == tuple(acc.shape)
+             and programs.shape_of(equation.invars[0]) == tuple(acc.shape)
              and product in programs.read_by(jaxpr, equation.invars[:1])]
     if not found:
         return None
