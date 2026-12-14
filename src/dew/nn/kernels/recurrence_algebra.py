@@ -812,9 +812,25 @@ def plain_decay(later: tuple, earlier: tuple = ()):
     past one (a pair split at an anchor, `own_anchored`) keeps its guarded form. The device's own exp2, as
     the references' (fla's, mamba_ssm's, and the portable math's on a TPU core, whose own exp2 is no
     closer): the accurate forms' exponents alone take fp32's rounding (`exp2`), whose polynomial on a TPU
-    core slowed the template's 16-bit SSD forward by more than a third."""
+    core slowed the template's 16-bit SSD forward by more than a third. A GPU's exp2 in a Mosaic launch
+    flushes a result below fp32's least normal to zero (`ex2.approx.ftz`), where the references' (Triton's
+    `ex2.approx`) and `raised`'s power of two keep it subnormal: an exponent below it is lifted into the
+    normals (`LIFT`) and its exp2 scaled back by a multiply, which keeps the subnormal, every other's exp2
+    as it was (row 16686: the rated scan's initial state's gradient under spread gates, its decays past
+    2^-126, flushed whole on an H100)."""
     differences = [high - low for high, low in itertools.zip_longest(later, earlier, fillvalue=0.0)]
-    return jnp.exp2(functools.reduce(operator.add, differences))
+    exponent = functools.reduce(operator.add, differences)
+    low = exponent < LEAST_NORMAL
+    return jnp.exp2(jnp.where(low, exponent + LIFT, exponent)) * jnp.where(low, 2.0 ** -LIFT, 1.0)
+
+
+LEAST_NORMAL = -126.0
+"""fp32's least normal exponent, below which a GPU's exp2 flushes (`plain_decay`)."""
+
+LIFT = 64.0
+"""The exponent `plain_decay` lifts one below `LEAST_NORMAL` by: every subnormal's exponent, down to fp32's
+least, -149, lifted into the normals and exact there (an exponent of at least 2^6 in fp32 moves by 64 with no
+rounding)."""
 
 
 def raised_decay(limbs: tuple, *, plain: bool):

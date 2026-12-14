@@ -372,6 +372,18 @@ def test_kimis_faint_cross_terms_are_as_exact_as_fla_interpreted():
 
 
 @COMPILES_ON_CPU
+@pytest.mark.check1_shards(seeds=128, per_task=16)
+def test_the_rated_scans_accurate_gradient_holds_its_cancelling_queries_interpreted():
+    """The rated scan's 16-bit gradient through the template under the accurate forms and aligned keys,
+    interpreted off a GPU, held as its native cell holds it (check 1 against the recurrence a token at a time
+    in fp32, `the_template_stays_finite_and_on_par_where_chunked_forms_break`): its scores' gradient passed to
+    the query/key launch rounded to bf16, a query row whose terms cancel lay at 0.94 of its size on an H100
+    and 0.73 interpreted, against the reference's 3.3e-3 (row 16686)."""
+    the_template_stays_finite_and_on_par_where_chunked_forms_break('rated', 'aligned keys', 'gradient',
+                                                                   'accurate')
+
+
+@COMPILES_ON_CPU
 def test_a_gradients_kernels_are_each_certified_as_its_program_lowers():
     """The gated delta net's bf16 gradient compiled for a compile-only H100 as a start compiles it
     (`compiled_gradient`): every Mosaic GPU kernel its program runs, its training forward's and its fast
