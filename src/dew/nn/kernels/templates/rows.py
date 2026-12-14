@@ -20,7 +20,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as gpu, triton
 
 from dew.nn.kernels import generation, launches, targets
-from dew.nn.kernels.templates import across, bundles, mosaic, outputs, resources, rings, scan
+from dew.nn.kernels.templates import across, bundles, cost, mosaic, outputs, resources, rings, scan
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.sharding import varied_alike
 
@@ -69,9 +69,10 @@ def _warpgroup(entry, operands, out_type, *, name, grid, width, vectors, interpr
               *refs[boundary:])
 
     axes = ("rows", "columns")[:len(grid)]
+    # A program a step, its body counted (`emission.costed`): the cost XLA's analysis reads of the call.
     kernel = mosaic.kernel(issue, out_type=tuple(written), grid=grid, grid_names=axes, warpgroups=1,
                            interpret=interpret, family=family.name, compiled=compiled, scratch=scratch,
-                           name=name, cluster=cluster)
+                           name=name, cluster=cluster, cost=cost.Stated(math.prod(grid)))
     return structure.unflatten(kernel(*given))
 
 

@@ -9,6 +9,7 @@ from kernel_compile import lowered_for
 
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
+from dew.nn.kernels.lowered import kernel_calls
 from dew.nn.kernels.templates import assembled, emission, outputs, report, rows
 
 pytestmark = [pytest.mark.kernel, COMPILES_ON_CPU]
@@ -24,7 +25,11 @@ def _check(call, args, expected, chip="sm90"):
         def lower():
             return lowered_for(lambda *xs: call(*xs, interpret=False), tuning.shapes(args), chip)
 
-        executable = report.compiled(lower(), relower=lower)
+        lowered = lower()
+        # Each Mosaic GPU launch states its cost to XLA's analysis (its `cost_estimate_json`).
+        assert all(call.flops is not None for call in kernel_calls(lowered, unrun=True)
+                   if call.kind == "mosaic_gpu")
+        executable = report.compiled(lowered, relower=lower)
         assert not report.misses()
         return assembled.binaries(executable)
 
@@ -245,8 +250,6 @@ def _stores_across_a_pair(reduction, chip: str) -> bool:
     store across their pair (`across.total_across_pair`'s distributed shared memory)."""
     from jax.extend import core as jcore
 
-    from dew.nn.kernels.lowered import kernel_calls
-
     shape = jax.ShapeDtypeStruct((4, 65536), jnp.float32)
     with generation.assumed(chip):
         lowered = lowered_for(reduction, (shape,), chip)
@@ -296,8 +299,6 @@ def test_a_row_no_power_of_two_tile_divides_reduces_on_the_warpgroup(width):
     """A row of 2560 or 5120 columns, which no power-of-two tile of its width divides, walks whole warpgroup
     tiles that do (512 and 1024 wide, five a row): one Mosaic GPU launch, no masked Triton tile idling part of
     its lanes (row 16566 C1: Qwen's hidden widths on the row engine)."""
-    from dew.nn.kernels.lowered import kernel_calls
-
     with generation.assumed("sm90"):
         lowered = lowered_for(_totaled, (jax.ShapeDtypeStruct((8, width), jnp.bfloat16),), "sm90")
     assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
@@ -325,7 +326,6 @@ def test_an_ungated_norms_wide_rows_take_the_masked_launch_at_their_own_warps(st
     and eight at 4096, where four took the row engine's warpgroup walk, which ran slower on an H100 at both;
     256-wide heads, several rows a program, at four as they were."""
     from dew.nn.kernels import norm_swiglu
-    from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.norms import rms_normalized, stream_rms_normalized
 
     def step(x, branch, scale, cotangent):
