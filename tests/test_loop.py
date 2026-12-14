@@ -911,6 +911,39 @@ def test_a_looped_fsdp_step_reduces_each_layers_gradients_once_where_its_passes_
         assert not _fsdp_reductions(case, gathered=True, split=2, tensor=2)[0]
 
 
+@pytest.mark.mesh(devices=4)
+def test_a_refined_gathered_loops_query_reads_its_blocks_copies_stacked_as_its_matrices():
+    """A bf16 looped decoder over four devices reading its block gathered (`Loop.gathered`), a refinement
+    toward its best pass querying its own gathered block (`looping.query_weights`), its step one microbatch,
+    so no window hands the block, its leaves held whole, its compute copies on: the query hands each
+    matrix's copy stacked as it hands the matrix (`COPIES` at a handed path, `sharding.handed_over`), so the
+    step after the first, whose state holds the copies, runs and its loss is finite."""
+    import optax
+    from token_support import repeated_token_batch
+
+    from dew.distributed.batches import shard_batch
+    from dew.nn.kernels.generation import chosen
+    from dew.objectives.refinement import RefinementLoss
+    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+    from dew.training.narrow import held_copies
+
+    loop = Loop(3, layers=(1, 3), gathered=True, step_norm=False, rule=ResidualReads(1, TimeReads(3)))
+    objective = LMObjective(tiny(num_layers=4, loop=loop, dtype=jnp.bfloat16), 16,
+                            refinement=RefinementLoss(0.5, target="best"), pass_weights="mean")
+    mesh = MeshSpec(fsdp=4)
+    trainer = Trainer(objective, optax.adam(1e-3), split=1, key=jax.random.key(0), mesh=mesh,
+                      advanced=TrainerAdvanced(layout=Layout(min_shard=1_000_000, tolerance=1.0)),
+                      checkpoints=None, tracker=None)
+    trainer.device_mesh = mesh.build(jax.devices()[:4])
+    with chosen(narrow_copies="on"):
+        state = trainer.place()[0]
+        batch = shard_batch(trainer.device_mesh, next(repeated_token_batch(VOCAB, 8, 17)))
+        stepped, *_ = trainer.compile(state, batch)(state, batch)
+        _, loss, *_ = trainer.compile(stepped, batch)(stepped, batch)
+    assert held_copies(stepped.compute), "the first step leaves the second its compute copies"
+    assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(loss)), loss
+
+
 UNROLLED_SEEDS = 8
 """Paired draws of unrolled training and scanned inference against float64."""
 
@@ -1518,11 +1551,13 @@ def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
     if axes.get("fsdp", 1) == 1:
         return
     # Three banks, the layer of experts', each a step's whole once and its gradient reduce-scattered along
-    # each axis that splits it once, whole or as a device's own experts' shard.
+    # each axis that splits it once, whole or as a device's own experts' shard: the expert axis splits a
+    # bank's experts where the mesh has one, else fsdp does (`mesh.DEFAULT_RULES`).
     whole, split = {(experts, 32, 64), (experts, 64, 32)}, 1 + ("expert" in axes)
+    shard = experts // axes.get("expert", axes.get("fsdp", 1))
 
     def banks(moved):
-        return [each for each in moved if len(each[1]) == 3 and each[1][0] in (experts, experts // split)]
+        return [each for each in moved if len(each[1]) == 3 and each[1][0] in (experts, shard)]
 
     # What the step moves, as it traced it: a bank's shards and a dense kernel's in bf16, its gradient in
     # fp32, the router's fp32 kernel in fp32. A CPU's compiler moves bf16 in fp32 (its float normalization);

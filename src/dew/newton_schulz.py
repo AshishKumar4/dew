@@ -282,21 +282,25 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
                              f"Newton-Schulz cannot take: state none, so it multiplies in complex64")
         lying, over = placed(parts)
         apart, within = (math.prod(mesh.shape[axis] for axis in named) for named in (lying, over))
+        work = ns_operands(parts[0].dtype, preconditioning, algorithm)
         # Keep a replica axis even for one replica: joining and slicing along the matrix axis leaves every
-        # replica's matrices in place.
-        mine = {index: stacks[index][0].reshape(apart, -1, *stacks[index][0].shape[1:]) for index in members}
+        # replica's matrices in place. Each moves in the dtype it iterates in where that is the narrower
+        # (`moved_in`): a float32 update spread over eight H100s at fsdp 8 moved its matrices in float32 to
+        # an iteration in bfloat16.
+        mine = {index: stacks[index][0].reshape(apart, -1, *stacks[index][0].shape[1:]).astype(
+            moved_in(parts[0].dtype, work)) for index in members}
         even = [index for index in members if not mine[index].shape[1] % within]
         uneven = [index for index in members if mine[index].shape[1] % within]
         if joined is not None:
             # A joined stack's share a device of the devices it spreads over: its replicas' and theirs.
-            sizes.extend(joined_bytes([stacks[index][0] for index in together], apart * within,
-                                      ns_operands(parts[0].dtype, preconditioning, algorithm))
+            sizes.extend(joined_bytes([stacks[index][0] for index in together], apart * within, work)
                          for together in (even, uneven) if len(together) > 1)
         spec = jax.sharding.PartitionSpec(lying or None, over or None)
         if even:
             for index, orthogonal in zip(even, _in_place([mine[index] for index in even], spec, axes, solved),
                                          strict=True):
-                done[index] = stacks[index][1](orthogonal.reshape(stacks[index][0].shape))
+                done[index] = stacks[index][1](orthogonal.reshape(stacks[index][0].shape).astype(
+                    stacks[index][0].dtype))
         if uneven:
             whole = bool(over) and all((split := splits[index]) is not None and not split & set(over)
                                        for index in uneven)
@@ -304,7 +308,8 @@ def _spread_orthogonalized(updates, *, numbers, coeffs, steps: int, eps: float,
                                  over if whole else ())
             starts = itertools.accumulate((mine[index].shape[1] for index in uneven), initial=0)
             for index, (start, end) in zip(uneven, itertools.pairwise(starts), strict=True):
-                done[index] = stacks[index][1](orthogonal[:, start:end].reshape(stacks[index][0].shape))
+                part = orthogonal[:, start:end].reshape(stacks[index][0].shape)
+                done[index] = stacks[index][1](part.astype(stacks[index][0].dtype))
     if joined is not None and sizes:
         joined.append(sum(sizes))
     return jax.tree.unflatten(structure, done)
@@ -394,20 +399,28 @@ def spread_stacks(stacks: Sequence[jax.Array | jax.ShapeDtypeStruct], group: int
             for start in range(0, len(members), group or len(members))]
 
 
+def moved_in(dtype, work) -> jnp.dtype:
+    """The dtype a stack of `dtype` iterated in `work` (`ns_operands`) moves, joins and returns in across its
+    spread (`_spread_orthogonalized`): `work` where it is the narrower, the cast before the moves leaving
+    every matrix bitwise as the iteration's own cast after them (an elementwise cast commutes with a move
+    and with zero padding), else its own."""
+    return jnp.dtype(work) if jnp.dtype(work).itemsize < jnp.dtype(dtype).itemsize else jnp.dtype(dtype)
+
+
 def joined_bytes(stacks: Sequence[jax.Array | jax.ShapeDtypeStruct], devices: int, work) -> int:
     """The most bytes one of `devices` holds at once of the iteration of `stacks`, of one matrix shape and
     dtype, joined into one (`spread_stacks`) and iterated in `work` (`ns_operands`): its share of the
-    padded joined stack's matrices, each held as the joined copy, its padding and its result in the stacks'
-    dtype, as the operand, the iterate and its product in `work`, and as three Gram-side squares (the Gram
-    product, its square and the polynomial) of its shorter side in `work`. Each value counted once, by its
-    logical size: an estimate, which orders a plan's release (`dew.training.planning.Parting`) and rules
-    none out, as XLA's buffers can hold more (a spectral preconditioning's SVD writes its whole U and V
-    under NVIDIA's Jacobi lowering, eighty times this count on two 2 x 1024 float32 stacks; layout copies;
-    a portable SYRK's wider intermediates)."""
+    padded joined stack's matrices, each held as the joined copy, its padding and its result in the dtype
+    they move in (`moved_in`), as the operand, the iterate and its product in `work`, and as three
+    Gram-side squares (the Gram product, its square and the polynomial) of its shorter side in `work`.
+    Each value counted once, by its logical size: an estimate, which orders a plan's release
+    (`dew.training.planning.Parting`) and rules none out, as XLA's buffers can hold more (a spectral
+    preconditioning's SVD writes its whole U and V under NVIDIA's Jacobi lowering, eighty times this count
+    on two 2 x 1024 float32 stacks; layout copies; a portable SYRK's wider intermediates)."""
     matrices = sum(stack.shape[0] for stack in stacks)
     rows, columns = stacks[0].shape[1:]
     side, wide = min(rows, columns), jnp.dtype(work).itemsize
-    each = rows * columns * (3 * jnp.dtype(stacks[0].dtype).itemsize + 3 * wide) + 3 * side * side * wide
+    each = rows * columns * (3 * moved_in(stacks[0].dtype, work).itemsize + 3 * wide) + 3 * side * side * wide
     return -(-matrices // devices) * each
 
 

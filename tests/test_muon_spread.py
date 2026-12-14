@@ -254,3 +254,36 @@ def test_an_expert_parallel_muon_update_is_one_devices_bit_for_bit():
                   in zip(jax.tree_util.tree_flatten_with_path(done)[0], jax.tree.leaves(whole), strict=True)
                   if not np.array_equal(np.asarray(ours), np.asarray(theirs))]
     assert not mismatched, mismatched
+
+
+def test_a_float32_update_spread_over_its_fsdp_devices_moves_its_matrices_in_the_iterations_dtype():
+    """Compiled for eight H100s at fsdp 8, a float32 Muon update over stacks the layout splits along a weight
+    axis moves its matrices to their devices and back in the bfloat16 its Newton-Schulz iterates in, half
+    the float32 bytes: the stacks are cast before they move, which leaves every matrix bitwise as the
+    iteration's cast after the move did (`newton_schulz.moved_in`)."""
+    import jax
+    import numpy as np
+    import optax
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.newton_schulz import NEWTON_SCHULZ, ns_operands, orthogonalized, spread_on
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.telemetry.trace import collective
+    from dew.training import MeshSpec
+
+    mesh = MeshSpec(fsdp=8).build(compile_only_gpus("sm90", 8, 2**36))
+    plain = optax.contrib.MuonDimensionNumbers(reduction_axis=1, output_axis=2)
+    leaves = {"rows": ((12, 512, 2048), P(None, "fsdp")), "columns": ((12, 2048, 512), P(None, None, "fsdp")),
+              "odd": ((5, 256, 256), P(None, "fsdp"))}
+    placement = {name: NamedSharding(mesh, spec) for name, (_, spec) in leaves.items()}
+    updates = {name: jax.ShapeDtypeStruct(shape, np.float32, sharding=placement[name])
+               for name, (shape, _) in leaves.items()}
+    assert ns_operands(np.float32) == np.dtype(jax.numpy.bfloat16)
+    with jax.set_mesh(mesh), spread_on(placement):
+        compiled = jax.jit(lambda update: orthogonalized(update, dict.fromkeys(leaves, plain),
+                                                         np.asarray(NEWTON_SCHULZ), 5, 1e-8),
+                           out_shardings=placement).lower(updates).compile()
+    moved = [instruction for instruction in hlo_instructions(compiled).values()
+             if collective(instruction.op) == "all-to-all" and not instruction.op.endswith("-done")]
+    assert moved and {instruction.element for instruction in moved} == {"bf16"}, moved

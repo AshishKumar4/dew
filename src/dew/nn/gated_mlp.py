@@ -26,6 +26,7 @@ from flax.typing import PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
 from dew.nn import activations, precision_values
+from dew.nn.copies import read_narrow
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Staged, Statement, bind
 from dew.nn.joined import Projections, projection_requirements, projections_of
@@ -602,9 +603,11 @@ def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, 
     if form == 'apart' or leaves is None:
         return None
     runner = wide_products if form == 'wide' else fused_products
-    # Both kernels admit only the standard uniform promotion. Cast the common input once.
+    # Both kernels admit only the standard uniform promotion. Cast the common input once, and each kernel
+    # through the step's copy of it where it holds one (`copies.read_narrow`), as each projection apart does.
     inputs = jnp.asarray(x, dtype=case.dtype)
-    kernels = tuple(jnp.asarray(kernel, dtype=case.dtype) for kernel in leaves.kernels)
+    kernels = tuple(jnp.asarray(read_narrow(projection, 'kernel', kernel, case.dtype), dtype=case.dtype)
+                    for projection, kernel in zip(projections_, leaves.kernels, strict=True))
 
     def products(inputs, gate, up, down):
         out = runner(inputs.reshape(-1, inputs.shape[-1]), (gate, up, down), activation, limit=limit,

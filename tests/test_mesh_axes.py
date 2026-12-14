@@ -191,3 +191,17 @@ def one_step(spec):
     with jax.set_mesh(mesh):
         (loss, _), grads = step(placed["params"])
     return float(loss), grads
+
+
+@pytest.mark.parametrize(("axes", "experts", "split"), [
+    ({"fsdp": 8}, 8, ("fsdp", None, None)), ({"fsdp": 8}, 4, (None, "fsdp", None)),
+    ({"expert": 2, "fsdp": 4}, 8, ("expert", "fsdp", None))], ids=["fsdp", "fsdp-undivided", "expert-fsdp"])
+def test_an_expert_bank_splits_its_experts_over_fsdp_where_no_expert_axis_does(axes, experts, split):
+    """A mixture's expert bank (`[experts, embed, mlp]`) is split over its experts: by the expert axis where
+    one splits it, else by fsdp, each device holding its experts whole (Muon then iterates each where it
+    lies), and over its width where fsdp does not divide the experts (`DEFAULT_RULES`)."""
+    from dew.mesh import logical_spec
+
+    mesh = jax.sharding.AbstractMesh(tuple(axes.values()), tuple(axes))
+    spec = logical_spec(("exp", "embed", "mlp"), (experts, 64, 128), mesh=mesh)
+    assert tuple(spec) + (None,) * (3 - len(spec)) == split, spec

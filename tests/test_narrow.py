@@ -19,14 +19,14 @@ ADAM_3 = OptimConfig(optimizer=Optax('optax:adam'), lr=1e-3)
 SGD = OptimConfig(optimizer=Optax('optax:sgd'), lr=0.5)
 
 
-def _decoder(*, remat=None, rows=8, seed=0, dtype=jnp.bfloat16):
+def _decoder(*, remat=None, rows=8, seed=0, dtype=jnp.bfloat16, precision=None):
     from dew.batch import TEXT_KEY
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.objectives.lm import LMObjective
 
     model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=2, num_heads=2,
                               num_kv_heads=1, mlp="swiglu", mlp_features=64, max_seq_len=16, qk_norm=True,
-                              tie_embeddings=True, dtype=dtype, remat=remat)
+                              tie_embeddings=True, dtype=dtype, remat=remat, precision=precision)
     objective = LMObjective(model, seq_len=8, pad_id=0)
     tokens = np.random.default_rng(seed).integers(1, 64, (rows, 9))
     return objective, {TEXT_KEY: jnp.asarray(tokens, jnp.int32)}
@@ -423,71 +423,107 @@ def test_a_step_over_a_state_holding_a_frozen_collection_reads_copies_of_the_par
     jax.tree.map(np.testing.assert_array_equal, jax.tree.map(np.asarray, stepped.variables[FROZEN]), frozen)
 
 
-def test_a_weight_a_stack_ties_at_a_layer_boundary_keeps_its_narrow_copy():
-    """A weight passed through a stack's layer-boundary tie (`formed_together`, `layer_boundary`) before its
-    one cast is read as the value the tie returns, its narrow copy kept (row 15471: the tie made the weight's
-    first use a custom derivative's, which keeps its own dtype); a custom derivative of the identity of any
-    other kind still holds its weight to its own dtype, its cotangent its rule's; and a weight read twice,
-    each read cast alike, keeps its own, its cotangents summed as wide as they were, and so do weights a
-    branch joins, which another branch may keep apart."""
-    from dew.nn.derivative_kinds import Ordered, Protected
+def test_a_weight_a_models_narrowing_read_takes_is_copied_however_often_and_however_it_is_read():
+    """A weight some of whose reads are a model's narrowing reads (`narrow.read_through`: its cast under
+    `NARROW_READ`, where a forward handed a copy reads it) is planned a copy however it reaches those reads:
+    through a stack's layer-boundary tie (row 15471), a custom derivative's primal, two reads at once, a scan
+    reading it whole every iteration, a per-shard map, or beside a read of it as stored, which reads the
+    master (row 16708: each was refused, its reads' cotangents summed narrow, where a read now widens its own
+    and every sum is fp32). A weight cast anywhere but such a read is planned none."""
+    from dew.nn.derivative_kinds import Protected
     from dew.nn.derivatives import declared_tangent, formed_together
+    from dew.nn.protocols import NARROW_READ
     from dew.training.narrow import program_reads
+
+    def narrow(value):
+        with jax.named_scope(NARROW_READ):
+            return value.astype(jnp.bfloat16)
 
     def tied(params, x):
         x, held = formed_together(x, params)
-        return (x.astype(jnp.bfloat16) @ held["kernel"].astype(jnp.bfloat16)).sum()
+        return (narrow(x) @ narrow(held["kernel"])).sum()
 
     doubled = declared_tangent(Protected(), lambda value: value,
                                lambda primals, tangents: (primals[0], 2 * tangents[0]))
 
-    def other(params, x):
-        return (x.astype(jnp.bfloat16) @ doubled(params["kernel"]).astype(jnp.bfloat16)).sum()
+    def derived(params, x):
+        return (narrow(x) @ narrow(doubled(params["kernel"]))).sum()
 
-    # The tie's kind is its own, never a protected span's of another kind, by equality or hash.
-    assert Ordered() != Protected() and hash(Ordered()) != hash(Protected())
+    def twice(params, x):
+        kernel = params["kernel"]
+        return (narrow(x) @ narrow(kernel)).sum() + (narrow(x) @ narrow(kernel).T).sum()
+
+    def looped(params, x):
+        total, _ = jax.lax.scan(lambda carry, _: (carry + (narrow(x) @ narrow(params["kernel"])).sum(), None),
+                                jnp.zeros((), jnp.bfloat16), None, length=3)
+        return total
+
+    def mapped(params, x):
+        mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",))
+        local = jax.shard_map(lambda rows, kernel: narrow(rows) @ narrow(kernel), mesh=mesh,
+                              in_specs=(jax.sharding.PartitionSpec("data"), jax.sharding.PartitionSpec()),
+                              out_specs=jax.sharding.PartitionSpec("data"))
+        return local(x, params["kernel"]).sum()
+
+    def raw(params, x):
+        return (narrow(x) @ params["kernel"].astype(jnp.bfloat16)).sum()
+
+    def beside_stored(params, x):
+        return (narrow(x) @ narrow(params["kernel"])).sum() + (x @ params["kernel"]).sum()
+
     params, x = {"kernel": jnp.ones((4, 4), jnp.float32)}, jnp.ones((2, 4), jnp.float32)
+
     def casts(loss) -> dict:
         return program_reads(jax.make_jaxpr(loss)(params, x), params).casts
 
-    assert casts(tied) == {("kernel",): jnp.dtype(jnp.bfloat16)}
-    assert casts(other) == {}
+    copied = {("kernel",): jnp.dtype(jnp.bfloat16)}
+    for loss in (tied, derived, twice, looped, mapped, beside_stored):
+        assert casts(loss) == copied, loss.__name__
+    assert casts(raw) == {}
 
-    def twice(params, x):
-        # Two reads, each its own cast alike, whose cotangents a narrow copy would sum narrow.
-        kernel = params["kernel"]
-        return ((x.astype(jnp.bfloat16) @ kernel.astype(jnp.bfloat16)).sum()
-                + (x.astype(jnp.bfloat16) @ kernel.astype(jnp.bfloat16).T).sum())
 
-    def beside_literals(params, x):
-        # Its one cast inside a jitted product scaled by a literal, in a scan from a literal carry.
-        scaled = jax.jit(lambda kernel, scale: (x.astype(jnp.bfloat16) @ kernel.astype(jnp.bfloat16)).sum()
-                         * scale)
-        total, _ = jax.lax.scan(lambda carry, row: (carry + scaled(row, 2.0), None), 0.0,
-                                params["kernel"][None])
-        return total
+def test_a_decoder_whose_lookup_and_head_read_one_table_steps_through_its_copy():
+    """A decoder whose token lookup and vocabulary head read one table (`tie_embeddings`), its copies on and
+    its products at the default precision, where its head rounds its operands to bf16 (`rounds_to_bf16`),
+    steps through a compute copy of that table and of each matrix it reads narrow, none of a norm's scale,
+    each copy the cast of the parameters its update wrote (`_copies_of`): the head's read takes the copy, the
+    lookup gathers the master's rows, and their cotangents sum in fp32 (row 16708: a weight read twice took
+    no copy, its casts run every step). A head asked for fp32 logits reads the table whole, and no copy."""
+    from dew.training import Layout, MeshSpec, Trainer
 
-    assert casts(twice) == {}
-    assert casts(beside_literals) == {("kernel",): jnp.dtype(jnp.bfloat16)}
+    objective, batch = _decoder(precision="default")
+    with chosen(narrow_copies="on"):
+        trainer = Trainer(objective, optax.adam(1e-3), key=jax.random.key(0), mesh=MeshSpec(),
+                          advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+        state = trainer.initial_state()
+        stepped, *_ = trainer.compile(state, batch)(state, batch)
+    copies = _copies_of(stepped)
+    assert any(path[-1] == "embedding" for path in copies), sorted(copies)
+    assert not any("scale" in path or "norm" in path[-2] for path in copies), sorted(copies)
 
-    def branched(pair, x):
-        # One branch casts two weights joined; the other reads one as it is, which keeps its own dtype.
-        def joined(first, second):
-            stacked = jax.lax.concatenate([first, second], 0).astype(jnp.bfloat16)
-            return (x.astype(jnp.bfloat16) @ stacked).astype(jnp.float32).sum()
 
-        return jax.lax.cond(x.sum() > 0, joined, lambda first, second: (x @ second.T).sum(),
-                            pair["first"], pair["second"])
+def test_a_parameter_the_steps_projection_computes_anew_is_planned_no_copy():
+    """A step reads its parameters projected (`Objective.projected`: an AltUp layer's clamped prediction
+    coefficients, or an objective's own constraint, here one clipping each query projection before the
+    forward), so a copy of the stored value, or a window's stack of it, would hand the forward the unclipped
+    one: a parameter the projection computes anew is planned no copy, its read casting the clipped value
+    (`narrow.projected_anew`), and every other matrix the step reads narrow keeps its copy."""
+    from dew.objectives.lm import LMObjective
+    from dew.training import Layout, MeshSpec, Trainer
+    from dew.training.narrow import held_copies
 
-    # A copy of the one beside the other's own value would join two dtypes the forward cannot concatenate.
-    pair = {"first": jnp.ones((2, 4), jnp.float32), "second": jnp.ones((2, 4), jnp.float32)}
-    copies = program_reads(jax.make_jaxpr(branched)(pair, x), pair).casts
-    assert copies == {}
+    class Clipped(LMObjective):
+        def projected(self, params, *, updated: bool):
+            def clipped(path, leaf):
+                return jnp.clip(leaf, -0.01, 0.01) if "q_proj" in jax.tree_util.keystr(path) else leaf
+            return params if updated else jax.tree_util.tree_map_with_path(clipped, params)
 
-    def partial(params, x):
-        # The stack ties all its weights, but this pass uses only the last output.
-        _, held = formed_together(x, params)
-        return held["projection"].astype(jnp.bfloat16).sum()
-
-    params["projection"] = params["kernel"]
-    assert casts(partial) == {("projection",): jnp.dtype(jnp.bfloat16)}
+    objective, batch = _decoder()
+    with chosen(narrow_copies="on"):
+        trainer = Trainer(Clipped(objective.model, seq_len=8, pad_id=0), optax.adam(1e-3),
+                          key=jax.random.key(0), mesh=MeshSpec(),
+                          advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0)))
+        state = trainer.initial_state()
+        stepped, *_ = trainer.compile(state, batch)(state, batch)
+    copies = held_copies(stepped.compute)
+    assert copies and not any("q_proj" in path for path in copies), sorted(copies)

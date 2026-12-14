@@ -216,3 +216,29 @@ class Mapped(nn.Module):
     @nn.compact
     def __call__(self, x):
         return nn.vmap(nn.Dense, variable_axes={"params": None}, split_rngs={"params": False})(2)(x)
+
+
+def test_a_node_perturbations_moved_forwards_read_their_moved_parameters_not_the_steps_copies():
+    """A step hands its forward compute copies of its matrices beside its parameters (`COPIES`), each the
+    cast of the clean parameters, which the weight-space draws' moved forwards do not read: the estimate of
+    a parameter no site holds, which the moved forwards alone make (a norm's scale), is the same whatever
+    the copies hold (row 16708's review: a moved forward read each matrix's clean copy on both signs, and a
+    moved head its clean table's)."""
+    from dew.training.narrow import forward_variables
+
+    model = tied("plain")[0].clone(dtype=jnp.bfloat16)
+    objective = ForwardLM(model, 6)
+    variables = nn.meta.unbox(objective.init(jax.random.key(0)))
+
+    def estimate(shift: float) -> dict:
+        compute = {"params": jax.tree.map(lambda leaf: (leaf + shift).astype(jnp.bfloat16),
+                                          variables["params"])}
+        return gradient(objective, forward_variables(variables, compute), text(), jax.random.key(1))
+
+    clean, poisoned = estimate(0.0), estimate(1.0)
+    scales = [(jax.tree_util.keystr(path), leaf, other) for (path, leaf), other in
+              zip(jax.tree_util.tree_leaves_with_path(clean), jax.tree.leaves(poisoned), strict=True)
+              if path[-1].key == "scale"]
+    assert scales
+    moved = [name for name, leaf, other in scales if not np.array_equal(leaf, other)]
+    assert not moved, moved
