@@ -74,7 +74,7 @@ from dew.nn.dense import Dense
 from dew.nn.joined import concatenated_dense, concatenates
 
 from .flops import projection_flops
-from .norms import RMSNorm, unweighted_rmsnorm
+from .norms import Injected, RMSNorm, unweighted_rmsnorm
 from .precision import at_least_fp32, float32_dot_general, float32_einsum, float32_matmul
 
 __all__ = ["HyperConnections"]
@@ -389,11 +389,11 @@ class GatedResidual(nn.Module):
     """One Qwen4-Exp site over the streams `[B, S, H, D]` (the module doc),
     as a `GatedRead`: the sublayer's read `[B, S, D]` and, where it `injects`,
     the streams' write weights `[B, S, H]`, else None, as the model's head.
-    A site handed the write of the sublayer before it (`branch`,
-    `gated_branch`) adds it in its norm's residual seam (`RMSNorm.seam`),
-    which reads the streams once for the sum and its norm. Its weights are
-    the release's `hc_norm`, `input_mix_weight_down`, `input_mix_weight_up`
-    and `block_inject_weight`."""
+    A site handed the write of the sublayer before it (`branch`, its output
+    and injection, `norms.Injected`) adds it in its norm's residual seam
+    (`RMSNorm.seam`), which reads the streams once for the sum and its norm.
+    Its weights are the release's `hc_norm`, `input_mix_weight_down`,
+    `input_mix_weight_up` and `block_inject_weight`."""
 
     spec: HyperConnections
     emb_features: int
@@ -419,14 +419,12 @@ class GatedResidual(nn.Module):
         return self.model_flops(lengths)
 
     @nn.compact
-    def __call__(self, streams, branch=None) -> GatedRead:
+    def __call__(self, streams, branch: Injected | None = None) -> GatedRead:
         batch, length, hc, width = streams.shape
         dense = functools.partial(Dense, use_bias=False, dtype=self.dtype, precision=self.precision,
                                   dot_general=float32_dot_general)
-        rows = (batch, length, hc * width)
         summed, normed = RMSNorm(epsilon=self.norm_eps, scale_offset=True, groups=hc, dtype=streams.dtype,
-                                 name='hc_norm').seam(streams.reshape(rows),
-                                                      None if branch is None else branch.reshape(rows))
+                                 name='hc_norm').seam(streams.reshape(batch, length, hc * width), branch)
         down_proj = dense(self.projections()['input_mix_weight_down'][1], name='input_mix_weight_down')
         inject_proj = dense(hc, name='block_inject_weight') if self.injects else None
         if inject_proj is None:
@@ -438,21 +436,66 @@ class GatedResidual(nn.Module):
             down, injected = concatenated_dense(normed, (down_proj, inject_proj))
         else:
             down, injected = down_proj(normed), inject_proj(normed)
-        weights = logistic(dense(hc * width, name='input_mix_weight_up')(silu(down / hc)))
-        read = jnp.mean(weights.reshape(streams.shape) * normed.reshape(streams.shape), axis=2)
+        up_proj, gates = dense(hc * width, name='input_mix_weight_up'), silu(down / hc)
+        if _reads_narrowed(up_proj, gates, hc, width):
+            read = _narrowed_read(up_proj, gates, normed, streams.shape)
+        else:
+            weights = logistic(up_proj(gates))
+            read = jnp.mean(weights.reshape(streams.shape) * normed.reshape(streams.shape), axis=2)
         return GatedRead(read, None if injected is None else 2 * logistic(injected / hc),
                          summed.reshape(streams.shape))
 
 
-def gated_branch(streams, injection, output):
-    """What a sublayer's `output` `[B, S, D]` adds to each stream, at the stream's own weight `injection`
-    `[B, S, H]` (`GatedResidual`), in the streams' dtype (modeling_qwen4_exp.py:1236-1237)."""
-    return (output[:, :, None, :] * injection[..., None]).astype(streams.dtype)
+def _reads_narrowed(up_proj: Dense, gates: jax.Array, hc: int, width: int) -> bool:
+    """Whether a gated site's read runs as its up projection's narrowed product (`_narrowed_read`): where
+    that projection's own call would be its plain 16-bit product (`joined.concatenates`, and no recipe of
+    it) and its streams' runs tile the width (`wide.run_columns`)."""
+    from dew.nn.joined import projections_of
+    from dew.nn.kernels.templates.gemm import wide
+
+    if hc not in (2, 4, 8) or width % wide.run_columns(hc):
+        return False
+    return concatenates((up_proj,), gates) and not projections_of((up_proj,)).recipe
+
+
+def _narrowed_read(up_proj: Dense, gates: jax.Array, normed: jax.Array, shape: tuple) -> jax.Array:
+    """A gated site's read as one product (row 16709): its up projection's per-stream matrices side by side
+    a run at a time (`wide.interleaved`), the product's epilogue (`wide.Narrowed`) gating each stream's
+    normed row by the logistic of its product, rounded as the projection rounds it, and taking their mean
+    in fp32, the streams read in place (a `runs` side): no `[B, S, H*D]` product or weights are written.
+    The read is in the dtype the gating and the normed rows promote to, as the two products' mean is: fp32
+    rows (a residual held in fp32) read in fp32."""
+    from flax.core import meta
+
+    from dew.nn.copies import read_narrow
+    from dew.nn.kernels import gemm
+    from dew.nn.kernels.templates.gemm import wide
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    batch, length, hc, width = shape
+    dtype = jnp.dtype(gates.dtype if up_proj.dtype is None else up_proj.dtype)
+    kernel = read_narrow(up_proj, 'kernel', meta.unbox(up_proj.get_variable('params', 'kernel')), dtype)
+    matrix = wide.interleaved(*(kernel[:, stream * width:(stream + 1) * width] for stream in range(hc)))
+
+    def combine(*tiles):
+        parts, rows = tiles[:hc], tiles[hc:]
+        return sum((logistic(part.astype(dtype)) * row).astype(jnp.float32)
+                   for part, row in zip(parts, rows, strict=True)) / hc
+
+    out_dtype = jnp.result_type(dtype, normed.dtype)
+    streams = Side(normed.reshape(-1, hc, width), ('rows', 'runs', 'columns'))
+    hook = Hook(wide.Narrowed(combine, hc, out_dtype), (streams,))
+    read = gemm.gemm(gates.reshape(-1, gates.shape[-1]).astype(dtype), matrix, None, epilogue=hook,
+                     out_dtype=out_dtype, precision=up_proj.precision)
+    return read.reshape(batch, length, width)
 
 
 def gated_write(streams, injection, output):
-    """The streams after the sublayer's `output` is written into them (`gated_branch`)."""
-    return streams + gated_branch(streams, injection, output)
+    """Each stream plus the sublayer's `output` `[B, S, D]` at its own weight `injection` `[B, S, H]`
+    (`GatedResidual`, modeling_qwen4_exp.py:1236-1237), their product formed in the streams' dtype as a site
+    taking the write in its norm's seam forms it (`norms.Injected`)."""
+    dtype = streams.dtype
+    return streams + output[:, :, None, :].astype(dtype) * injection[..., None].astype(dtype)
 
 
 def stream_head(spec: HyperConnections, emb_features: int, norm_eps: float, *, dtype: Dtype | None = None,

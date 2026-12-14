@@ -42,7 +42,6 @@ from ..hyper_connections import (
     carried_parts,
     collapse_streams,
     enter_streams,
-    gated_branch,
     gated_write,
     leave_streams,
     mix_streams,
@@ -62,7 +61,7 @@ from ..kv_cache import CacheSpec, cache_of
 from ..mlp import GatedMLP
 from ..moe import EXPERT_DISPATCHES, GROUPED_MATMULS, WEIGHT_SUM_EPSILON, SparseMLP, resolved_dispatch
 from ..ngpt import NGPT, stepped
-from ..norms import GatedRMSNorm, LayerNorm, NormSite, OffsetLayerNorm, RMSNorm
+from ..norms import GatedRMSNorm, Injected, LayerNorm, NormSite, OffsetLayerNorm, RMSNorm
 from ..numerics import projection_role, recipe_role
 from ..precision import float32_dot_general, scaled
 from ..protocols import (
@@ -1502,9 +1501,8 @@ class DecoderBlock(nn.Module):
             assert spec is not None
             if spec.gated:
                 gated = self.attn_gated if site == "attention" else self.ffn_gated
-                branch = None if state.written is None else gated_branch(state.streams, *state.written[::-1])
-                taken = gated(state.streams, branch)
-                streams = state.streams if branch is None else constrain(taken.streams, STREAMS)
+                taken = gated(state.streams, None if state.written is None else Injected(*state.written))
+                streams = state.streams if state.written is None else constrain(taken.streams, STREAMS)
                 return _Streams(streams, state.pre), taken.read, taken.injection
             mapped = self.attn_hc if site == "attention" else self.ffn_hc
             pre, post, comb = mapped.mapping(state.streams)
