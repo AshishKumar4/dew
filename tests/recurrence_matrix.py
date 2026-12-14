@@ -306,11 +306,13 @@ the write gate's on the template (its bf16 training on it since 55cd6a126de) and
 (row 7673) its form and dtype's on the portable math's until an H100 sizes it."""
 
 TPU_CASES = (
-    ('v6e', 'rated scan', 'tpu', 'bfloat16', 'one'),
+    ('v5e', 'gated delta net', 'mosaic_gpu', 'bfloat16', 'one'),
     ('v5e', 'rated scan', 'tpu', 'float32', 'packed'),
-    ('v6e', 'rated scan', 'tpu', 'bfloat16', 'packed'),
-    ('v6e', 'rated scan', 'tpu', 'float32', 'one'),
-    ('v5e', 'rated scan', 'tpu', 'bfloat16', 'one'),
+    ('v6e', 'kimi delta attention', 'mosaic_gpu', 'bfloat16', 'packed'),
+    ('v6e', 'rated scan', 'mosaic_gpu', 'float32', 'one'),
+    ('v6e', 'rated scan', 'tpu', 'bfloat16', 'one'),
+    ('v6e', 'gated delta net', 'mosaic_gpu', 'float32', 'packed'),
+    ('v5e', 'kimi delta attention', 'mosaic_gpu', 'bfloat16', 'one'),
 )
 """The TPU cells' cases (`kernel_matrix.covering("recurrence_tpu")`)."""
 
