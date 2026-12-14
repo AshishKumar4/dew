@@ -53,7 +53,7 @@ from dew.nn.copies import compute_read, read_narrow
 from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
-from dew.nn.kernels.templates.gemm import launched_whole, rows_gathered_wide
+from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.programs import narrower
 from dew.nn.residuals import RECOMPUTED, RETAINED, Residual, recomputing
@@ -334,14 +334,21 @@ def _combined_routes(projected: jax.Array, weights: jax.Array, order: jax.Array,
     return _combined(projected, weights, order, inverse)
 
 
+def _weighted_slots(slots: jax.Array, weights: jax.Array) -> jax.Array:
+    """Each token's slots `[..., top_k, width]` weighed by their `weights` `[..., top_k]` and summed over the
+    slots, in at least fp32 (the weights' dtype where wider), rounded once to the slots' dtype: an expert
+    dispatch's combine, a device's own slots' (`_combined_routes`) and an exchange's landed back
+    (`_dispatched`)."""
+    wide = jnp.result_type(at_least_fp32(slots.dtype), weights.dtype)
+    return jnp.sum(slots.astype(wide) * weights.astype(wide)[..., None], axis=-2).astype(slots.dtype)
+
+
 def _combined_value(projected: jax.Array, weights: jax.Array, order: jax.Array,
                     inverse: jax.Array) -> jax.Array:
     """`_combined_routes`' value and meaning: the routes' rows at their slots, weighed and summed wide."""
     del order
     rows, top_k = weights.shape
-    wide = jnp.result_type(at_least_fp32(projected.dtype), weights.dtype)
-    slots = projected[inverse].reshape(rows, top_k, projected.shape[-1]).astype(wide)
-    return jnp.sum(slots * weights.astype(wide)[..., None], axis=1).astype(projected.dtype)
+    return _weighted_slots(projected[inverse].reshape(rows, top_k, projected.shape[-1]), weights)
 
 
 def _combined_pulled(saved, operands, cotangent, live) -> tuple:
@@ -1649,9 +1656,7 @@ def _dispatched[Parameters](
                                       None, parameter_axes=parameter_axes, num_experts=num_experts,
                                       dispatch=dispatch, output_dtype=output_dtype, initializing=initializing,
                                       capacity=capacity)
-        wide = jnp.result_type(at_least_fp32(slots.dtype), input_weights.dtype)
-        summed = jnp.sum(slots.astype(wide) * input_weights.astype(wide)[..., None], axis=-2)
-        return summed.astype(slots.dtype), observed
+        return _weighted_slots(slots, input_weights), observed
     rows = x.shape[0]
     if exchanging:
         # Each expert shard sends tokens of its own: the rows are padded until
@@ -1819,8 +1824,9 @@ def _sorted_locally[Parameters](
         projected, observed = gathered_project(rows, sizes, experts[order], parameters)
         projected = jnp.where((experts < num_experts)[:, None], projected, 0)
         return projected.reshape(*indices.shape, projected.shape[-1]), observed
-    # A token's routes sum wide, as a gathered product's do (`rows_gathered_wide`, row 12396).
-    grouped = rows_gathered_wide(tokens, order // top_k)
+    # A token's routes gathered in the experts' order, their reverse reading each route's cotangent at its
+    # slot and summing a token's routes wide (`_routes`): no scatter of them (row 16826).
+    grouped = _routes(tokens, order, inverse())
     if weights is not None:
         grouped = grouped * weights[:, None].astype(grouped.dtype)
     projected, observed = project(grouped, sizes, experts[order], parameters)
@@ -1855,7 +1861,6 @@ def _exchange_shard[Parameters](
     multiprocessors take (`exchange_updates`), and the reverse moves back over the
     same pieces (`_exchanged`).
     """
-    top_k = indices.shape[-1]
     tokens = x.reshape(-1, x.shape[-1])
     slots, per_shard = indices.size, num_experts // shards
     # The most slots one device sends one shard.
@@ -1865,9 +1870,9 @@ def _exchange_shard[Parameters](
     order = expert_order(indices.ravel(), num_experts)
     inverse = _inverted(order)
     experts = indices.ravel()[order]
-    # Each route's cotangent comes back over the exchange in the rows' own dtype, rounded there once, and a
-    # token's routes sum wide (`rows_gathered_wide`, as a gathered product's do, row 12396).
-    send = rows_gathered_wide(tokens, order // top_k)
+    # Each route's cotangent comes back over the exchange in the rows' own dtype, rounded there once, and is
+    # read at its slot, a token's routes summed wide (`_routes`): no scatter of them (row 16826).
+    send = _routes(tokens, order, inverse)
     if input_weights is not None:
         send = send * _permute(input_weights.ravel(), order, inverse)[:, None].astype(send.dtype)
     # Every device's slots for every expert, `[sender, expert]` (a dropped slot's sentinel expert sorts last
