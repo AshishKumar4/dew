@@ -265,3 +265,33 @@ def test_a_projection_differentiates_the_same_law_in_every_direction(
              f"{jnp.dtype(master).name} master")
     assert_as_exact(meshed, jax.jit(lambda *operands: evaluate(*operands, sizes)), draw, label,
                     seeds=FEWEST_SEEDS, truth_fn=law)
+
+
+@pytest.mark.parametrize("scan", ["plain", "scanned"])
+def test_a_decoders_fp32_expert_matrices_are_read_through_one_cast_a_narrow_copy_takes(scan):
+    """A bf16 decoder of routed experts over fp32 matrices, its stack unrolled or scanned, casts each expert
+    matrix to bf16 before its dispatch, as it casts a dense kernel before its product: the narrow copies a
+    trainer writes take every one (`dew.training.narrow.program_reads`), so its step casts none of them."""
+    from flax import linen as nn
+    from flax.traverse_util import flatten_dict
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.training.narrow import program_reads
+
+    model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=2, num_heads=2, num_kv_heads=1,
+                              mlp_features=64, max_seq_len=8, dtype=jnp.bfloat16,
+                              mixture=Mixture(experts=4, top_k=2))
+    ids = jnp.asarray(np.random.default_rng(0).integers(1, 64, (2, 8)), jnp.int32)
+
+    def loss(params, ids):
+        return jnp.mean(jnp.asarray(model.apply({"params": params}, ids), jnp.float32))
+
+    with kernel_choices(layer_scan=scan):
+        params = nn.unbox(model.init(jax.random.key(0), ids))["params"]
+        casts = program_reads(jax.make_jaxpr(loss)(params, ids), params).casts
+    experts = [path for path in flatten_dict(params) if len(path) > 2 and path[-3] == "experts"]
+    # Each layer's gate, up and down matrices, whichever way its stack runs.
+    assert len(experts) == 6, experts
+    narrow = dict.fromkeys(experts, jnp.dtype(jnp.bfloat16))
+    assert {path: casts.get(path) for path in experts} == narrow, casts

@@ -54,6 +54,7 @@ from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
 from dew.nn.kernels.templates.gemm import launched_whole, rows_gathered_wide
 from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.programs import narrower
 from dew.nn.residuals import RECOMPUTED, RETAINED, Residual, recomputing
 
 from .activations import (
@@ -1224,6 +1225,19 @@ def _one_layer(kernels: tuple) -> tuple:
     return tuple(Layered(kernel.stack, layer) for kernel in kernels)
 
 
+def _narrowed_before_dispatch(kernel: jax.Array | formats.NvFp4 | Layered, compute: Dtype) -> bool:
+    """Whether an `ExpertMLP`'s stored matrix is cast to `compute` before its dispatch reads it: where its
+    float dtype is wider (`programs.narrower`, the rule narrow copies and gathers read), outside the
+    dispatch's custom derivative (`_stored_primal`), as a dense projection's kernel is cast before its
+    product. A cast inside, each product's (`gemm.gemm`'s), ran once in the forward and again in the
+    backward and its recompute, every step, and no narrow copy could take its place: a custom
+    derivative's operand keeps its own dtype (`dew.nn.programs.narrow_reads`). A bank read in place
+    (`Layered`, whose layer the product reads where it lies), a packed bank and a matrix a run's
+    low-precision recipe takes (`_recipe_takes_experts`, its gradient the master's) are read as stored."""
+    return (isinstance(kernel, jax.Array) and narrower(jnp.dtype(compute), kernel.dtype)
+            and not _recipe_takes_experts(kernel))
+
+
 def _recipe_takes_experts(matrix: jax.Array) -> bool:
     """Whether the run's low-precision recipe takes experts of `matrix`'s widths (`recipe_refusal`), in the
     experts' role `expert_projection` multiplies them in, whatever role its caller traces in."""
@@ -1790,6 +1804,12 @@ class ExpertMLP(nn.Module):
     weights in fp32 (`maxtext layers/moe.py:940` `permute`, `:1101`
     `unpermute`). `dispatch` and `capacity_factor` are `expert_dispatch`'s;
     `expert_projection` holds one precision contract under both dispatches.
+    Each stored expert matrix wider than the compute dtype is cast to it
+    before the dispatch, as a dense projection casts its kernel before its
+    product (`_narrowed_before_dispatch`): its gradient is the cast's, summed
+    across devices in fp32, rounded once to the compute dtype and widened to
+    the master's, so a trainer's narrow copy takes the cast's place
+    (`dew.training.narrow`) and its step casts no expert matrix.
 
     `relu2` is Nemotron-H's ungated expert: up_proj, squared ReLU, down_proj.
     It allocates no gate and uses two grouped matmuls. Other activations
@@ -1919,6 +1939,8 @@ class ExpertMLP(nn.Module):
         # inferred inside the dispatch, where the parameters may be widened.
         compute = expert_compute_dtype(x, *(kernel.stack if isinstance(kernel, Layered) else kernel
                                             for kernel in kernels), dtype=self.dtype)
+        kernels = tuple(kernel.astype(compute) if _narrowed_before_dispatch(kernel, compute) else kernel
+                        for kernel in kernels)
         project = functools.partial(self._project, dtype=compute)
         # Each leaf's axes: a packed bank's four its own (`quantization.expert_leaf_axes`).
         axes = tuple(leaf for kernel, name in zip(kernels, names, strict=True)
