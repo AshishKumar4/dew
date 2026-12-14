@@ -399,6 +399,13 @@ asynchronously (`mosaic.Family.copy_extent`: a ring of two slots, `_staging`), i
 sums and its walk reading them there. Read from global memory a turn at a time, each turn waited for its
 loads, and a normalised piece's sums walk took two tokens a turn beside the walk's carry."""
 
+SUMMED = 32
+"""The tokens a backward walk sums its taps' and bias's gradients over plainly before it adds them into their
+running sums (`_summed_into`): its stages' sums carried across `SUMMED // staged` stages (one at the widest
+stage past it). Added at each stage's end, the taps' compensated adds were a large part of a narrow stage's
+walk: at eight-token stages on an H100, Qwen3.5-9B's conv backward took 0.531 ms against 0.465 every 32
+tokens, an unnormalised one 0.326 against 0.303."""
+
 
 def _staging(x, dy_dtype, count: int, lanes_: int, family: mosaic.Family, *, normed: bool, staged: int,
              budget: int, biased: bool) -> tuple | None:
@@ -753,7 +760,7 @@ def _backward_walk(piece: _Piece, dy_ref, outs, stage_refs, *, activation: bool,
     # The walk's tokens whole stages: those past the block's last K-1 add only to tokens no program here owns.
     steps = whole(tokens + count - 1, staged)
     last = piece.start + steps - 1
-    stages = steps // staged
+    stages, every = steps // staged, max(1, SUMMED // staged)
 
     def row(t):
         # A token's row of its stage's sums: a stage's tokens down from its newest.
@@ -810,9 +817,11 @@ def _backward_walk(piece: _Piece, dy_ref, outs, stage_refs, *, activation: bool,
         if norm is not None:
             norm(first=first_of(index), row=row, read=read, fetch=fetch)
         walked = functools.partial(turn, newest=last - index * staged, read=read, fetch=fetch)
-        *carry, partial = lax.fori_loop(0, staged // unrolled, walked, (*carry, [zero] * (count + biased)))
-        _summed_into(totals_ref, partial, piece.lanes)
-        return tuple(carry)
+        *carry, partial = lax.fori_loop(0, staged // unrolled, walked, carry)
+        # Its plain sums added into the running ones every `SUMMED` tokens and at the walk's end.
+        added = (index % every == every - 1) | (index == stages - 1)
+        pl.when(added)(functools.partial(_summed_into, totals_ref, partial, piece.lanes))
+        return (*carry, [_kept(jnp.logical_not(added), part) for part in partial])
 
     feed = None
     if stage_refs is not None:
@@ -825,7 +834,7 @@ def _backward_walk(piece: _Piece, dy_ref, outs, stage_refs, *, activation: bool,
         feed.primed()
     read, _ = readers(0)
     held = [read(last - count + 2 + j) for j in range(count - 1)]
-    carry = (held, [zero] * (count - 1), [jnp.int32(-2)] * (count - 1))
+    carry = (held, [zero] * (count - 1), [jnp.int32(-2)] * (count - 1), [zero] * (count + biased))
     _summed_into(totals_ref, None, piece.lanes)
 
     def ringed(index, carry):
