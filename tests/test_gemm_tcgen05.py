@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS
-from reference_error import assert_as_exact
+from reference_error import assert_as_exact, assert_within_roundings
 from test_gemm_template import biased, doubled, scaled_rows
 
 from dew.nn.kernels import gemm, generation, grouped_launch, grouped_matmul, tuning
@@ -299,6 +299,39 @@ def _rounded_gated(tile):
     return _gated_product(tile, ColumnLocal(swiglu))
 
 
+def _streams_mean(*parts):
+    """A hyper-connection's read of its four streams (`wide.Narrowed`'s `combine`): each stream's gate the
+    sigmoid of its product (the first four parts), the read their mean of each gated stream (the last
+    four, each stream's tile of its `runs` side)."""
+    gates, streams = parts[:4], parts[4:]
+    return functools.reduce(jnp.add, (jax.nn.sigmoid(gate) * stream.astype(jnp.float32)
+                                      for gate, stream in zip(gates, streams, strict=True))) / 4
+
+
+def _streams_read(tile=None, *, rows: int = 4096, width: int = 2048, interpret: bool = False,
+                  kernel: str = "mosaic"):
+    """A four-stream hyper-connection's read (row 16710) as one product: `rows` of 256 by its gates' wide
+    matrix (four `[256, width]` matrices interleaved, `wide.interleaved`), each output column the mean of
+    the four streams (`[rows, 4, width]`, a `runs` side, read in its own layout) each gated by its product's
+    sigmoid, bf16, narrowed to `width` (`wide.Narrowed`); pinned at `tile` where given, on `kernel`'s
+    route."""
+    from dew.nn.kernels.templates.gemm.wide import Narrowed
+    from dew.nn.kernels.templates.hooks import Side
+
+    def product(x, wide, streams):
+        pinned = {} if tile is None else {grouped_matmul.MosaicGmm: tile}
+        hook = Hook(Narrowed(_streams_mean, 4, jnp.dtype(jnp.bfloat16)),
+                    (Side(streams, ('rows', 'runs', 'columns')),))
+        with generation.chosen(grouped_matmul=kernel), tuning.pinned(pinned):
+            return gemm.gemm(x, wide, None, epilogue=hook, out_dtype=jnp.bfloat16, out_dtypes=(jnp.bfloat16,),
+                             interpret_on_cpu=interpret)[0]
+
+    shapes = (jax.ShapeDtypeStruct((rows, 256), jnp.bfloat16),
+              jax.ShapeDtypeStruct((256, 4 * width), jnp.bfloat16),
+              jax.ShapeDtypeStruct((rows, 4, width), jnp.bfloat16))
+    return product, shapes
+
+
 COMPILED = {
     "gated mlp, one CTA": ("sm100", lambda: _gated_product(dataclasses.replace(TILE, block_n=64))),
     "gated mlp, pair": ("sm100", lambda: _gated_product(dataclasses.replace(PAIRED, block_n=64))),
@@ -313,6 +346,7 @@ COMPILED = {
     "mxfp8 projection, pair": ("sm100", _mxfp8_pair),
     "exactly summed product at one turn, B200": ("sm100", _exactly_summed),
     "exactly summed product at one turn, B300": ("sm103", _exactly_summed),
+    "four streams' read, B200": ("sm100", lambda: _streams_read()),
 }
 """tcgen05 on compile-only Blackwell: the paired gated MLP (once falling to mma.sync at 128 x 64);
 `pricing.hook_staging` (64 columns spilled under JAX 0.12.1.post4); `pricing.dense_tail` (M-HS-60);
@@ -320,7 +354,8 @@ delayed NVFP4 up projection: codes two a byte (row 12743), scales stored transpo
 attention's q, k and v side by side on the pair, each step's block the column tile's own matrix's
 (`PairedRing.load` of a chosen source; one CTA's 128 x 256 before, row 15424); a block-scaled kernel
 gradient's scale tiles streamed beside its rings; an MXFP8 projection at its derived tile, the pair's, its
-scales copied to both CTAs' tensor memory by the leader (row 16506)."""
+scales copied to both CTAs' tensor memory by the leader (row 16506); a hyper-connection's four streams read
+by its gates' product's epilogue, each stream a run of one side, at its derived tile (row 16710)."""
 
 
 @COMPILES_ON_CPU
@@ -653,3 +688,40 @@ def test_a_launch_walking_a_fixed_wave_of_programs_takes_no_claimed_tile():
             taken.append((op.candidate(bound, tile, target),
                           op.candidate(bound, dataclasses.replace(tile, claimed=True), target)))
     assert taken == [(True, True), (True, False), (True, False)], taken
+
+
+@INTERPRETS
+def test_a_narrowed_products_epilogue_reads_each_run_of_its_side_at_its_own_columns():
+    """A four-stream hyper-connection's read (`_streams_read`) interpreted as a B200's, at a 128-column tile
+    (two of tcgen05's 64-column read-outs, each every stream's 16-column run) and its derived one: its read,
+    and the gradients of its rows, gates and streams, XLA's program of it (`sides.rows`: each stream its
+    slice) to a bf16 rounding, the streams read where they lie. Values small multiples of powers of two, so
+    each product is exact in any order: two programs' sigmoids alone may round apart (one of a gradient's
+    131,072 entries a bf16 ulp apart), where a run or column read wrongly moves an entry by its own size."""
+    from dew.nn.kernels.templates.gemm import wide
+
+    rng = np.random.default_rng(16710)
+    x = jnp.asarray(rng.integers(-2, 3, (256, 256)), jnp.bfloat16)
+    gates = [jnp.asarray(rng.integers(-2, 3, (256, 128)) / 64, jnp.bfloat16) for _ in range(4)]
+    streams = jnp.asarray(rng.normal(size=(256, 4, 128)), jnp.bfloat16)
+    operands = (x, wide.interleaved(*gates), streams)
+    cotangent = jnp.asarray(rng.normal(size=(256, 128)), jnp.float32)
+
+    def run(tile, kernel):
+        product, _ = _streams_read(tile, rows=256, width=128, interpret=True, kernel=kernel)
+
+        def loss(*operands):
+            out = product(*operands)
+            return jnp.sum(out.astype(jnp.float32) * cotangent), out
+
+        with generation.assumed("sm100"), tuning.seen() as seen:
+            (_, out), grads = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2), has_aux=True))(*operands)
+        launched = [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
+        return [np.asarray(each, np.float32) for each in (out, *grads)], launched
+
+    want, _ = run(None, "xla")
+    for tile in (TILE, None):
+        got, launched = run(tile, "mosaic")
+        assert launched, tile
+        for each, expected in zip(got, want, strict=True):
+            assert_within_roundings(each, expected, roundings=2, dtype=jnp.bfloat16)

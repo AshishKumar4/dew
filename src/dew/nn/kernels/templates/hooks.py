@@ -27,9 +27,10 @@ and the kernels it names read what a hook computes there, which no tile's extent
 @dataclasses.dataclass(frozen=True)
 class Side:
     """A hook's side operand: its array (`value`) and the axis each of its dimensions follows (`axes`,
-    static), by launch name (`templates/axes.py`: a GEMM's 'rows', 'depth', 'columns' and 'groups',
-    attention's 'batch', 'heads', 'queries', 'keys' and 'width', its `Kind`s), None for a dimension of one.
-    A launch reads the tile of it at its own tile's origins along those axes."""
+    static), by launch name (`templates/axes.py`: a GEMM's 'rows', 'depth', 'columns' and 'groups', a
+    narrowed epilogue's 'runs', each run's tile its own argument, attention's 'batch', 'heads', 'queries',
+    'keys' and 'width', its `Kind`s), None for a dimension of one. A launch reads the tile of it at its own
+    tile's origins along those axes."""
 
     value: Any
     axes: tuple = dataclasses.field(metadata={"static": True})
