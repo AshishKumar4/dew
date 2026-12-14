@@ -486,3 +486,29 @@ PROJECTED = CausalTransformer(vocab_size=97, emb_features=32, num_layers=1, num_
                               max_seq_len=8, embedding_features=16, qk_norm=False)
 """A decoder whose embedding has a width of its own (OPT-350m's `word_embed_proj_dim`): its final states
 reach the vocabulary matrix through `project_out` (`OutputTable.projection`)."""
+
+
+@pytest.mark.parametrize("tile", [None, (512, 1024)], ids=["whole", "tiled"])
+def test_on_an_h100_a_heads_state_gradient_is_one_sum_its_vocabulary_tiles_update_in_place(tile):
+    """On an H100, a head's state gradient over its vocabulary's tiles is one fp32 running sum each tile
+    updates where it lies (`chunked._token_sum`): its compiled backward copies nothing as large, where its
+    three forms, stacked anew each tile, were copied whole every vocabulary tile (an sm103 step's 6 GB
+    four times a step)."""
+    import re
+
+    from kernel_compile import lowered_for
+
+    tokens, features, vocab = 2048, 512, 4 * 8192
+
+    def loss(states, matrix, targets):
+        head = OutputTable(matrix, vocab_major=True)
+        losses, _, _ = chunked_cross_entropy(states, head, targets, 4, tile=tile)
+        return losses.sum()
+
+    arguments = (jax.ShapeDtypeStruct((1, tokens, features), jnp.float32),
+                 jax.ShapeDtypeStruct((vocab, features), jnp.float32),
+                 jax.ShapeDtypeStruct((1, tokens), jnp.int32))
+    text = lowered_for(jax.grad(loss), arguments, "sm90").compile().as_text()
+    copied = [math.prod(int(size) for size in dims.split(",")) * 4
+              for dims in re.findall(r"= f32\[([\d,]+)\][^=]*? copy\(", text)]
+    assert max(copied, default=0) < tokens * features * 4, copied
