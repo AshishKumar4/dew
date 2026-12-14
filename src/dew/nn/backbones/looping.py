@@ -91,6 +91,7 @@ from ..pass_rules import (
     over_streams,
     plan_steps,
     refuse_refined,
+    scan_left,
     state_times,
     taps_read,
     taps_relayed,
@@ -2286,7 +2287,7 @@ class _Passes:
                 self.estimates.append(estimates)
         else:
             state, exited = self.scan(later, steps, carry, xs)
-        (x, bank), (leavings, outputs, gated) = state[:2], tuple(state[2] if exited is None else exited)
+        (x, bank), (leavings, outputs, gated) = scan_left(state, exited)
         if exits and (self.exit_outputs or gated is not None):
             ran = None if passes is None else jnp.arange(steps.start, steps.stop) < passes
             self.exited.extend(_sown_exits(model, leavings, outputs, gated, ran, self.valid))
@@ -2318,9 +2319,8 @@ class _Passes:
             at_cut = False if backprop is None else step == passes - backprop
 
             def ran(module, carry, held: bool = False):
-                # A pass before the cut (`held`) passes no gradient back through its block, its state stopped
-                # where it leaves; its exit, read from the state stopped where it enters the coda, still
-                # trains the coda, the norm and the gate, as the static cut's exits do (`fixed`).
+                # A held pass, before the cut, passes no gradient back through its block; its exit, read from
+                # the state stopped where it enters the coda, still trains the coda, norm and gate (`fixed`).
                 state, exited, _ = taps_read(self.stepped, carry[3])(
                     module, carry[:2], theta, exit_stop=held or at_cut, enter_stop=not held and at_cut,
                     block=self.pass_block, exits=exits)

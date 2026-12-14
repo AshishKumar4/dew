@@ -735,6 +735,13 @@ def exit_buffers(model, x, count: int, states: bool, outputs: bool, gated: bool)
     return tuple(None if leaf is None else jnp.zeros((count, *leaf.shape), leaf.dtype) for leaf in exits)
 
 
+def scan_left(state: tuple, exited) -> tuple[tuple, tuple]:
+    """What a later passes' scan left (`looping._Passes.scanned`): its state and bank, and the passes'
+    exits, the rows its carry holds where its count was drawn (`exit_buffers`), else its stacked outputs
+    `exited`."""
+    x, bank, *rows = state
+    return (x, bank), (rows[0] if rows else exited)
+
 def exits_filled(buffers: tuple, exits: tuple, index) -> tuple:
     """`buffers` (`exit_buffers`) with a pass's `exits` written at its row `index`."""
     return tuple(None if buffer is None
