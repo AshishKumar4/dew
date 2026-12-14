@@ -309,20 +309,26 @@ def _streams_mean(*parts):
 
 
 def _streams_read(tile=None, *, rows: int = 4096, width: int = 2048, interpret: bool = False,
-                  kernel: str = "mosaic", single: bool = True):
+                  kernel: str = "mosaic", single: bool = True, saved: bool = False):
     """A four-stream hyper-connection's read (row 16710) as one product: `rows` of 256 by its gates' wide
     matrix (four `[256, width]` matrices interleaved, `wide.interleaved`), each output column the mean of
     the four streams (`[rows, 4, width]`, a `runs` side, read in its own layout) each gated by its product's
     sigmoid, bf16, narrowed to `width` (`wide.Narrowed`); pinned at `tile` where given, on `kernel`'s
-    route; its one output asked for as one (`single`, its form the epilogue's) or as a tuple of one."""
+    route; its one output asked for as one (`single`, its form the epilogue's) or as a tuple of one; `saved`,
+    its product rounded to bf16 first and kept for its reverse (`Narrowed.saved`, a gated site's)."""
     from dew.nn.kernels.templates.gemm.wide import Narrowed
     from dew.nn.kernels.templates.hooks import Side
 
+    bf16 = jnp.dtype(jnp.bfloat16)
+
     def product(x, wide, streams):
         pinned = {} if tile is None else {grouped_matmul.MosaicGmm: tile}
-        hook = Hook(Narrowed(_streams_mean, 4, jnp.dtype(jnp.bfloat16)),
+        hook = Hook(Narrowed(_streams_mean, 4, bf16, rounded=bf16 if saved else None, saved=saved),
                     (Side(streams, ('rows', 'runs', 'columns')),))
         with generation.chosen(grouped_matmul=kernel), tuning.pinned(pinned):
+            if saved:
+                return gemm.gemm(x, wide, None, epilogue=hook, out_dtype=bf16, out_dtypes=(bf16, bf16),
+                                 interpret_on_cpu=interpret)[0]
             if single:
                 return gemm.gemm(x, wide, None, epilogue=hook, out_dtype=jnp.bfloat16,
                                  interpret_on_cpu=interpret)
@@ -363,6 +369,7 @@ COMPILED = {
     "exactly summed product at one turn, B300": ("sm103", _exactly_summed),
     "four streams' read, B200": ("sm100", lambda: _streams_read()),
     "row partials summed, B200": ("sm100", _row_partials),
+    "four streams' read, its rounded product saved, B200": ("sm100", lambda: _streams_read(saved=True)),
 }
 """tcgen05 on compile-only Blackwell: the paired gated MLP (once falling to mma.sync at 128 x 64);
 `pricing.hook_staging` (64 columns spilled under JAX 0.12.1.post4); `pricing.dense_tail` (M-HS-60);
@@ -708,13 +715,15 @@ def test_a_launch_walking_a_fixed_wave_of_programs_takes_no_claimed_tile():
 
 
 @INTERPRETS
-def test_a_narrowed_products_epilogue_reads_each_run_of_its_side_at_its_own_columns():
+@pytest.mark.parametrize("saved", [False, True], ids=["formed again", "saved"])
+def test_a_narrowed_products_epilogue_reads_each_run_of_its_side_at_its_own_columns(saved):
     """A four-stream hyper-connection's read (`_streams_read`) interpreted as a B200's, at a 128-column tile
     (two of tcgen05's 64-column read-outs, each every stream's 16-column run) and its derived one: its read,
     and the gradients of its rows, gates and streams, XLA's program of it (`sides.rows`: each stream its
     slice) to a bf16 rounding, the streams read where they lie. Values small multiples of powers of two, so
     each product is exact in any order: two programs' sigmoids alone may round apart (one of a gradient's
-    131,072 entries a bf16 ulp apart), where a run or column read wrongly moves an entry by its own size."""
+    131,072 entries a bf16 ulp apart), where a run or column read wrongly moves an entry by its own size.
+    `saved`: its product rounded first and kept, the reverse reading the kept rounding (`Narrowed.saved`)."""
     from dew.nn.kernels.templates.gemm import wide
 
     rng = np.random.default_rng(16710)
@@ -725,7 +734,8 @@ def test_a_narrowed_products_epilogue_reads_each_run_of_its_side_at_its_own_colu
     cotangent = jnp.asarray(rng.normal(size=(256, 128)), jnp.float32)
 
     def run(tile, kernel, single=True):
-        product, _ = _streams_read(tile, rows=256, width=128, interpret=True, kernel=kernel, single=single)
+        product, _ = _streams_read(tile, rows=256, width=128, interpret=True, kernel=kernel, single=single,
+                                   saved=saved)
 
         def loss(*operands):
             out = product(*operands)
@@ -739,7 +749,9 @@ def test_a_narrowed_products_epilogue_reads_each_run_of_its_side_at_its_own_colu
     want, _ = run(None, "xla")
     # Its one output asked for as a tuple of one at the pinned tile, as one at the derived (`gemm.gemm`'s
     # `formed_alone`: the epilogue's form either way).
-    for tile, single in ((TILE, False), (None, True)):
+    # Saved, its rounded product's staging beside the read's leaves a 128 x 128 tile three stages.
+    pinned = dataclasses.replace(TILE, stages=3) if saved else TILE
+    for tile, single in ((pinned, False), (None, True)):
         got, launched = run(tile, "mosaic", single)
         assert launched, tile
         for each, expected in zip(got, want, strict=True):
