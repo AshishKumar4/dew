@@ -359,9 +359,9 @@ def launch_seconds(rows: int, depth: int, width: int, dtype, precision: jax.lax.
     matrix, by a second one beside it where `paired`, through `epilogue` into `out_dtypes`, as `gemm` would
     call it (a hook whose side operands' shapes and dtypes it reads alone, as a prologue's: a narrowed read's
     streams, `wide.Narrowed`; a bare function a side-free one's); with `groups`, a grouped call's (one group
-    too: an expert shard's one local
-    expert), its rows those groups', each its own matrix, their sizes known as the call runs (a mixture of
-    experts' routed rows, priced as its walk prices an even routing); with `gathered`, its rows read where
+    too: an expert shard's one local expert), its rows those groups', each its own matrix, their sizes known
+    as the call runs (a mixture of experts' routed rows, priced as its walk prices an even routing); with
+    `gathered`, its rows read where
     they lie among that many tokens (`gemm`'s `gather`); a dense product's where neither; through
     `prologue` where given (its side operands' shapes and dtypes read alone: a mixture's scaling of the rows
     it reads, `moe._streamed`'s), its registers and reads the derived tile's as its launch's. None where the
@@ -380,7 +380,7 @@ def launch_seconds(rows: int, depth: int, width: int, dtype, precision: jax.lax.
     after = epilogue if epilogue is None or isinstance(epilogue, Hook) else Hook(epilogue)
     several = len(dtypes) > 1 or stated_forms(None if after is None else after.fn) is not None
 
-    def split(hook: Hook | None, site: str) -> tuple:
+    def sided(hook: Hook | None, site: str) -> tuple:
         # A hook's function and its sides as the launch takes them, each side read by its type alone.
         if hook is None:
             return None, (), ()
@@ -388,8 +388,8 @@ def launch_seconds(rows: int, depth: int, width: int, dtype, precision: jax.lax.
                       for side in hook.sides)
         return (hook.fn, *hook_sides.split(stood, site, sizes))
 
-    before, before_arrays, before_axes = split(prologue, 'prologue')
-    hooked, hooked_arrays, hooked_axes = split(after, 'epilogue')
+    before, before_arrays, before_axes = sided(prologue, 'prologue')
+    hooked, hooked_arrays, hooked_axes = sided(after, 'epilogue')
     with generation.as_target(target):
         (launched, arguments, options), _ = gemm._gemm_call(
             lhs, matrix, sizes, before, before_arrays, before_axes, hooked, hooked_arrays, hooked_axes,
