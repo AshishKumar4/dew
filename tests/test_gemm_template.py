@@ -21,7 +21,7 @@ from tuned import each_config
 from dew.nn import programs
 from dew.nn.kernels import fused_gemm, gemm, generation, grouped_launch, grouped_matmul, tuning
 from dew.nn.kernels.templates import bodies, compiling, cost, mosaic_sm90, product, resources, tail
-from dew.nn.kernels.templates.gemm import allocations, mosaic_tgmm, pricing, tiling
+from dew.nn.kernels.templates.gemm import allocations, hooks, mosaic_tgmm, pricing, quantized, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 pytestmark = pytest.mark.kernel
@@ -301,6 +301,57 @@ def test_every_variant_of_the_mosaic_launches_holds_check_1(generation_name):
                 with tuning.pinned({pin: config}):
                     assert_as_exact(dew, jax.jit(plain), draw, f"{kernel.__name__} at {config}", seeds=SEEDS,
                                     truth_fn=functools.partial(plain, wide=jnp.float64, out=jnp.float64))
+
+
+ROW_PARTIALS = (None, quantized.Form(64, transposed=True, summed=True))
+"""A product's outputs' forms where its second is its rows' partial sums: each 64-column block's."""
+
+
+def silu_summed(acc):
+    """A product rounded to bf16 beside its SiLU, the second summed over its rows' blocks (`ROW_PARTIALS`)."""
+    return acc, jax.nn.silu(acc)
+
+
+ROW_SUMMED = hooks.StatedEpilogue(silu_summed, (), out_forms=ROW_PARTIALS)
+"""`silu_summed` stating its second output's form (`hooks.Formed`)."""
+
+
+@INTERPRETS
+@pytest.mark.parametrize("kernel", ["mosaic", "xla"])
+def test_a_dense_products_row_sums_stored_as_its_blocks_partials_hold_check_1(kernel):
+    """A dense product whose epilogue's second output is stored summed (`quantized.Form.summed`): each
+    64-column block's row sums of the epilogue's own values, `[width // 64, rows]` fp32, which a sum over the
+    blocks past the launch makes each row's sum over its columns, so no `[rows, width]` value is stored for
+    a row reduction after a product (the algebra pass's); an sm90's launch interpreted, and XLA's program,
+    on par with the product summed whole (check 1) against float64. A grouped call's refused: a transposed
+    store takes a share's whole rows."""
+    rows, depth, width = 136, 128, 256
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        return (jnp.asarray(rng.normal(size=(rows, depth)), jnp.bfloat16),
+                jnp.asarray(rng.normal(size=(depth, width)) / np.sqrt(depth), jnp.bfloat16))
+
+    def summed(x, w):
+        with generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel):
+            product, partials = gemm.gemm(x, w, None, epilogue=Hook(ROW_SUMMED), out_dtype=jnp.bfloat16,
+                                          out_dtypes=(jnp.bfloat16, jnp.float32), interpret_on_cpu=True)
+        assert partials.shape == (width // 64, rows), partials.shape
+        return product, partials.sum(axis=0)
+
+    def whole(x, w, wide=jnp.float32, out=jnp.bfloat16):
+        acc = jnp.dot(x.astype(wide), w.astype(wide))
+        return acc.astype(out), jax.nn.silu(acc).sum(axis=-1)
+
+    with tuning.seen() as launched:
+        jax.eval_shape(summed, *draw(0))
+    templated = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert bool(templated) == (kernel == "mosaic"), launched
+    assert_as_exact(jax.jit(summed), jax.jit(whole), draw, f"row partials on {kernel}", seeds=SEEDS,
+                    truth_fn=functools.partial(whole, wide=jnp.float64, out=jnp.float64))
+    staged = quantized.formed(COOPERATIVE, ROW_PARTIALS)
+    with pytest.raises(ValueError, match="dense"):
+        quantized.typed_outputs((jnp.bfloat16, jnp.float32), ROW_PARTIALS, staged, dense=False)
 
 
 DECODE_CELLS = [("sm80", False, 256, 384), ("sm80", True, 2048, 1024), ("sm90", False, 2048, 1024),
