@@ -543,7 +543,8 @@ jobs:
       DEW_SHARD_WORKERS: "4"
     strategy:
       fail-fast: false
-      max-parallel: 16
+      # As many shards at once as the land queue packs (it reads this bound), so none waits for a runner.
+      max-parallel: 32
       matrix:
         shard_id: ${{ fromJson(needs.shards-plan.outputs.shard_ids) }}
     steps:
@@ -556,6 +557,8 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           fetch-depth: 0
+          # Every commit, the blobs of the checked-out tree alone: others are fetched where a task reads them.
+          filter: blob:none
           persist-credentials: false
       - name: Verify exact commit
         env:
