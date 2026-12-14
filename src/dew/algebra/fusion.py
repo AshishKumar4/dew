@@ -1526,10 +1526,13 @@ def _narrowed(index: Index, region: Region, claimed: set[int]) -> Region | None:
     from dew.nn.kernels.templates.gemm import wide
 
     jaxpr, inside = index.jaxpr, set(region.places)
-    if region.form != FORWARD or region.at >= len(jaxpr.eqns) or region.at in claimed:
-        return None
-    split = jaxpr.eqns[region.at]
     made = {var for place in region.places for var in jaxpr.eqns[place].outvars}
+    # The first equation past the region reading its values: the split, where it is one.
+    at = next((place for place in range(region.product + 1, len(jaxpr.eqns)) if place not in inside
+               and any(isinstance(var, jcore.Var) and var in made for var in jaxpr.eqns[place].invars)), None)
+    if region.form != FORWARD or at is None or at in claimed:
+        return None
+    split = jaxpr.eqns[at]
     source = split.invars[0]
     if (split.primitive is not jax.lax.reshape_p or split.params.get("dimensions") is not None
             or not isinstance(source, jcore.Var) or source not in made):
@@ -1565,9 +1568,9 @@ def _narrowed(index: Index, region: Region, claimed: set[int]) -> Region | None:
         known.update(equation.outvars)
     if source not in known:
         return None
-    tail, sides, total, summed = [region.at], [], None, None
+    tail, sides, total, summed = [at], [], None, None
     reached = set(split.outvars)
-    for place in range(region.at + 1, len(jaxpr.eqns)):
+    for place in range(at + 1, len(jaxpr.eqns)):
         equation = jaxpr.eqns[place]
         if not any(isinstance(var, jcore.Var) and var in reached for var in equation.invars):
             continue
@@ -1602,13 +1605,12 @@ def _narrowed(index: Index, region: Region, claimed: set[int]) -> Region | None:
         return None
     outputs = (*kept, *final)
     inputs = region_inputs(jaxpr, places)
-    at = min([reader for var in outputs for reader in index.readers.get(var, ()) if reader not in covered]
-             + [places[-1] + 1])
-    if any((made_at := index.producer.get(var)) is not None and made_at >= at for var in inputs):
+    written = min([reader for var in outputs for reader in index.readers.get(var, ()) if reader not in covered]
+                  + [places[-1] + 1])
+    if any((made_at := index.producer.get(var)) is not None and made_at >= written for var in inputs):
         return None
-    plan = _Narrowing(ways, width, rounding, tuple(chain), region.at, tuple(tail), total, tuple(sides),
-                      region)
-    return Region(tuple(places), inputs, outputs, at, region.product, region.form, narrowed=plan)
+    plan = _Narrowing(ways, width, rounding, tuple(chain), at, tuple(tail), total, tuple(sides), region)
+    return Region(tuple(places), inputs, outputs, written, region.product, region.form, narrowed=plan)
 
 
 def _narrowed_epilogue(jaxpr: jcore.Jaxpr, region: Region, sides: Sequence, returned: bool):
