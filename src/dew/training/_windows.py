@@ -95,8 +95,8 @@ def window_shapes[L, E](state: TrainState, batch: Batch, shapes, records: Batch,
     held = state.accumulation
     assert held is not None
     # A window a checkpoint held, laid out as the step's but holding no start, read with the step's
-    # (`dew.training.compiler.unknown_start` makes it).
-    return state if held.started is not None else state.with_window(
+    # (`dew.training.compiler.unknown_start` makes it); as it is where the step's holds none either.
+    return state if held.started is not None or started is None else state.with_window(
         dataclasses.replace(held, started=started))
 
 
