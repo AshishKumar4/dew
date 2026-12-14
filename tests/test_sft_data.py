@@ -225,6 +225,19 @@ def test_a_conversations_speakers_are_the_spans_each_prefixs_render_gives_them(n
         assert ids.tolist() == expected[0] and roles.tolist() == expected[1].tolist(), conversation
 
 
+@pytest.mark.parametrize("tools", [None, [ADD]], ids=["plain", "tools"])
+def test_a_system_turn_before_any_user_query_spans_what_it_adds_to_the_rest(tools):
+    """Under a template that refuses a conversation naming no user query yet (Qwen 3.8's), one opening on a
+    system message renders: its system tokens lead, and every later token is the id and speaker the same
+    conversation without the system message renders, its tools block the system's."""
+    qwen = AutoTokenizer.from_pretrained(TOKENIZERS.parent / "hf" / "qwen38-dense-tiny")
+    ids, roles = render_conversation(qwen, Conversation.parse(MEDIUM, tools), "qwen38")
+    rest_ids, rest_roles = render_conversation(qwen, Conversation.parse(MEDIUM[1:]), "qwen38")
+    opened = len(ids) - len(rest_ids)
+    assert opened > 0 and set(roles[:opened].tolist()) == {Role.SYSTEM.value}
+    assert ids[opened:].tolist() == rest_ids.tolist() and roles[opened:].tolist() == rest_roles.tolist()
+
+
 def test_a_long_conversation_tokenizes_about_its_own_text_once(tokenizer, monkeypatch):
     """A conversation of forty exchanges tokenizes less than twice its whole render's text, where
     tokenizing every prefix's render whole reads its text about sixty times over."""

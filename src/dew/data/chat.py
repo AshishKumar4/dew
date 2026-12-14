@@ -533,7 +533,10 @@ def render_conversation(tokenizer: PreTrainedTokenizerBase, conversation: Conver
     block. A turn that renders to no tokens, or rewrites an earlier turn's
     tokens, fails. What a template emits before any message, a tools block
     for one, has no message of its own and counts as the first message's
-    span.
+    span. A template that refuses a turn's prefix, as Qwen 3.5's and later's refuse any conversation that
+    names no user query yet (a system message's), renders the rest of the conversation after it, its tools
+    aside, as the whole render's text ends: the turn then spans to where that text begins, and is refused
+    where the whole render does not end in it.
 
     Through a fast tokenizer's own Jinja template (`_templated`), the whole render is tokenized once
     and a prefix's render only from the last special token it shares with the whole
@@ -561,12 +564,28 @@ def render_conversation(tokenizer: PreTrainedTokenizerBase, conversation: Conver
                                       thinking=thinking))
         return whole.ids_of(text(count, prompt=prompt))
 
+    def turn(index: int) -> _Ids:
+        # The first `index + 1` messages' render, or the whole's up to where the rest's own render begins.
+        try:
+            return ids_of(index + 1, prompt=False)
+        except ValueError:
+            if whole is None or conversation.messages[index].role is Role.ASSISTANT:
+                raise
+            try:
+                rest = _rendered(tokenizer, rows[index + 1:], (), generation_prompt=False, where=where,
+                                 thinking=thinking, tokenize=False)
+            except ValueError:
+                rest = None
+            if not (isinstance(rest, str) and rest and whole.text.endswith(rest)):
+                raise
+            return whole.ids_of(whole.text[:len(whole.text) - len(rest)])
+
     whole = _Tokenized(tokenizer, text(len(rows), prompt=False)) if _templated(tokenizer) else None
     full = ids_of(len(rows), prompt=False).tail if whole is None else whole.ids
     roles = np.zeros(len(full), np.int8)
     agreed = 0
     for index, message in enumerate(conversation.messages):
-        following = ids_of(index + 1, prompt=False)
+        following = turn(index)
         if message.role is Role.ASSISTANT:
             if index == 0:
                 raise ValueError(
