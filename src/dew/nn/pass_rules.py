@@ -20,7 +20,7 @@ import dataclasses
 import functools
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Literal, NamedTuple
 
@@ -421,6 +421,23 @@ class ResidualReads:
     """Blend the proposed offsets with the incoming point by a learned per-token step."""
     memory_lanes: int = dataclasses.field(default=0, repr=False, metadata={ADDED: True})
     """Number of persistent summaries of earlier passes, zero to keep only the current point."""
+    identity_keys: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Whether each source holds a learned key of where it lies among the loop's blocks and passes (the loop's
+    `loop_keys`, one a source slot, `source_slots`), which each read's identity query, drawn at zero, scores
+    beside its content (`attention_residuals.source_scores`)."""
+    scaled: bool = dataclasses.field(default=True, repr=False, metadata={ADDED: True})
+    """Whether a read's content score is over the root of the width; unscaled, a unit-RMS source's score is
+    its query's dot with it, as a softmax over normalized sources reads it."""
+    anchored: bool = dataclasses.field(default=True, repr=False, metadata={ADDED: True})
+    """Whether each read departs from the stream by its sources' biased shares (`anchored_departure`, zero at
+    its drawn parameters, so a pretrained decoder's pass is its own); else each layer reads the softmax
+    mixture of its sources, which replaces the stream (`x = Σ_s softmax_s(score_s) v_s`, LoopRes's), and adds
+    its update to its sub-block's partial offset."""
+    core_read: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Whether each pass's output is read once more as it leaves the block (to its coda, or an exit): the
+    anchor, the previous pass's sub-blocks and its own by one read of the loop's (`loop_core_read`),
+    weighed as the stream weighs them (`core_starts`), so its departure is zero at its
+    drawn parameters; a first pass has no previous sub-blocks, which its core read masks."""
 
     def __post_init__(self):
         if isinstance(self.block_size, bool) or not isinstance(self.block_size, int) or self.block_size < 1:
@@ -432,8 +449,11 @@ class ResidualReads:
         for name, size in (("adapter_rank", self.adapter_rank), ("memory_lanes", self.memory_lanes)):
             if type(size) is not int or size < 0:
                 raise ValueError(f"{name} must be a nonnegative integer, got {size!r}")
-        if not isinstance(self.step_gate, bool):
-            raise TypeError("step_gate must be a boolean")
+        switches = {"step_gate": self.step_gate, "identity_keys": self.identity_keys, "scaled": self.scaled,
+                    "anchored": self.anchored, "core_read": self.core_read}
+        for name, chosen in switches.items():
+            if not isinstance(chosen, bool):
+                raise TypeError(f"{name} must be a boolean")
         if not math.isfinite(self.previous_weight):
             raise ValueError(f"previous_weight weighs the last estimate's offsets, finite, got "
                              f"{self.previous_weight}")
@@ -452,7 +472,32 @@ class ResidualReads:
         layer."""
         first, _ = span
         block, place = divmod(layer - first, self.block_size)
-        return 1 + len(self.sub_blocks(span)) + bool(self.memory_lanes) + block + (place > 0)
+        return self.fixed_sources(span) + block + (place > 0)
+
+    def fixed_sources(self, span: tuple[int, int]) -> int:
+        """The sources every read of a later evaluation takes: the block's input, the last estimate's
+        sub-blocks and the memory's read."""
+        return 1 + len(self.sub_blocks(span)) + bool(self.memory_lanes)
+
+    def source_count(self, span: tuple[int, int]) -> int:
+        """The source slots of a later evaluation's reads (`source_slots`): the fixed sources, each finished
+        sub-block's and one partial offset's, as a scan over the sub-blocks pads every read's to."""
+        return self.fixed_sources(span) + len(self.sub_blocks(span))
+
+    def source_slots(self, span: tuple[int, int], layer: int) -> tuple[int, ...]:
+        """Where each of `layer`'s sources (`sources`) lies among the slots (`source_count`): the fixed
+        sources and its evaluation's finished sub-blocks in their place, its own sub-block's partial offset
+        in the last (the slot of its bias, and of its source's key, `identity_keys`)."""
+        first, _ = span
+        block, place = divmod(layer - first, self.block_size)
+        partial = (self.source_count(span) - 1,) if place else ()
+        return (*range(self.fixed_sources(span) + block), *partial)
+
+    def core_starts(self, span: tuple[int, int]) -> tuple[float, ...]:
+        """The weight `ω` a pass's output gives each of its core read's sources (`core_read`): one on the
+        anchor and its own sub-blocks, zero on the previous pass's, which it holds none of."""
+        blocks = len(self.sub_blocks(span))
+        return (1.0, *(0.0,) * blocks, *(1.0,) * blocks)
 
     def starts(self, span: tuple[int, int], layer: int) -> tuple[float, ...]:
         """The weight `ω` the stream gives each of `layer`'s sources (`sources`), in their order."""
@@ -638,3 +683,39 @@ def evaluation_plan(sampler: str, steps: int, horizon: int | None = None) -> tup
     return tuple(stage for index in range(count) for stage in (
         Evaluation(index / count, "state", "first_stage", 1.0 / count),
         Evaluation((index + 1) / count, "stage", "second_stage", 1.0 / count)))
+
+
+def loop_keys(module, reads: ResidualReads, slots: Sequence[int] | None = None) -> jax.Array | None:
+    """The looped `module`'s keys of its `reads`' sources (`ResidualReads.identity_keys`), those of `slots`
+    (`ResidualReads.source_slots`) where given, every slot's otherwise; None where its reads hold none."""
+    if not reads.identity_keys:
+        return None
+    keys = constrained(module.loop_keys, jax.sharding.PartitionSpec())
+    return keys if slots is None else keys[np.asarray(slots)]
+
+
+def first_core_read(module, reads: ResidualReads, x, offsets, state):
+    """A first pass's output `state` as it leaves the block: its core read (`core_read`) over its input `x`
+    and its `offsets`, no previous pass's, at the first row a later pass reads (`row_weights`), where the
+    loop holds one; `state` itself otherwise."""
+    if not reads.core_read:
+        return state
+    return core_read(module, reads, x, None, offsets, state, reads.row_weights(index=0, tau=0.0))
+
+
+def core_read(module, reads: ResidualReads, anchor, point, offsets, state, weights):
+    """A pass's output `state` read once more as it leaves the block (`ResidualReads.core_read`): the
+    anchor, the previous pass's sub-blocks `point` (None for a first pass, which has none, masked) and its
+    own `offsets`, the stream's sum of them, its departure by the loop's core read added (`shifted_input`),
+    its sources' keys the loop's (`loop_core_keys`) where its reads hold keys."""
+    from .attention_residuals import shifted_input
+
+    stream = state.dtype
+    blocks = offsets.shape[0]
+    previous = jnp.zeros_like(offsets) if point is None else point
+    values = (anchor.astype(stream), *(previous[index].astype(stream) for index in range(blocks)),
+              *(offsets[index].astype(stream) for index in range(blocks)))
+    valid = None if point is not None else jnp.asarray([1.0, *(0.0,) * blocks, *(1.0,) * blocks], jnp.float32)
+    keys = (constrained(module.loop_core_keys, jax.sharding.PartitionSpec()) if reads.identity_keys
+            else None)
+    return shifted_input(state, module.loop_core_read(values, weights, keys, valid=valid))[0]
