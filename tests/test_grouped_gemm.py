@@ -28,7 +28,7 @@ from dew.nn.kernels import (
     tuning,
 )
 from dew.nn.kernels.templates.gemm import allocations, mosaic_gpu, mosaic_tgmm, pricing, tiling
-from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.moe import expert_projection
 
 pytestmark = pytest.mark.kernel
@@ -426,6 +426,75 @@ def the_template_takes_a_gpt_oss_width_as_exactly_as_xla():
                     seeds=SEEDS, truth_fn=projection("xla", jnp.float64))
 
 
+@INTERPRETS
+def test_products_joined_along_their_depths_walk_in_place_on_par_with_float64():
+    """`gemm.joined_depths`: a base product and its adapter's (a LoRA projection's) summed in one launch
+    walking each in place (`chained.joined_in_place`, its route asked as `_launch_route` asks it), on par with
+    their depths joined into XLA's product (check 1) against float64 (row 1304)."""
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        return (jnp.asarray(rng.normal(size=(256, 128)), jnp.bfloat16),
+                jnp.asarray(rng.normal(size=(128, 256)) / 8, jnp.bfloat16),
+                jnp.asarray(rng.normal(size=(256, 64)), jnp.bfloat16),
+                jnp.asarray(rng.normal(size=(64, 256)) / 8, jnp.bfloat16))
+
+    def joined(kernel, dtype=jnp.bfloat16):
+        def run(x, w, a, b):
+            products = [(x.astype(dtype), w.astype(dtype)), (a.astype(dtype), b.astype(dtype))]
+            with generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel):
+                return gemm.joined_depths(products, out_dtype=dtype, interpret_on_cpu=True)
+        return run
+
+    with tuning.seen() as launched:
+        jax.eval_shape(joined("mosaic"), *draw(0))
+    walks = [bool(each.arguments.arguments["chained"]) for each in launched
+             if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert walks == [True], launched
+    assert_as_exact(jax.jit(joined("mosaic")), jax.jit(joined("xla")), draw, "products joined in place",
+                    seeds=SEEDS, truth_fn=joined("xla", jnp.float64))
+
+
+@pytest.mark.parametrize("hooked", [False, True], ids=["plain", "epilogue"])
+def test_an_fp32_products_parts_are_one_joined_launch_on_par_with_float64(hooked):
+    """`gemm._in_parts` (row 16795): an fp32 product asked at the highest precision into twice as many columns
+    as its depth runs its operands' bf16 parts' six terms joined end to end along their depth, one launch of
+    an H100's template, its walk summing them and its epilogue on the whole sum (a launch a term wrote the
+    fp32 sum and read it back each); on par with XLA's fp32 product against float64 (check 1)."""
+    sizes = jnp.asarray([96, 160], jnp.int32)
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        return (jnp.asarray(rng.normal(size=(256, 128)), jnp.float32),
+                jnp.asarray(rng.normal(size=(2, 128, 256)) / 8, jnp.float32))
+
+    def product(kernel, dtype=jnp.float32):
+        def run(x, w):
+            with generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel):
+                return gemm.gemm(x.astype(dtype), w.astype(dtype), sizes, out_dtype=dtype,
+                                 precision=jax.lax.Precision.HIGHEST, interpret_on_cpu=True,
+                                 epilogue=Hook(jnp.tanh) if hooked else NO_HOOK)
+        return run
+
+    with tuning.seen() as launched:
+        jax.eval_shape(product("mosaic"), *draw(0))
+    depths = [each.arguments.arguments["tokens"].shape[1] for each in launched
+              if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert depths == [6 * 128], depths
+    assert_as_exact(jax.jit(product("mosaic")), jax.jit(product("xla")), draw, "fp32 parts joined",
+                    seeds=SEEDS, truth_fn=product("xla", jnp.float64))
+
+
+def test_a_gated_experts_pullback_is_a_blackwell_down_projections_epilogue():
+    """`gemm._prologue_pulled` (row 16796): a gated experts layer's down projection's input gradient (a step's
+    196608 routed rows over 256 experts of 2048 to 512) takes its gated product's pullback as its epilogue on
+    a B200 and a B300, its side tiles staged a read-out chunk at a time (`allocations.side_columns`), its
+    tile the plain product's; on an H100, whose sides it stages whole beside its walk, the 128 x 256 tile
+    falls to 128 x 128 and the pullback runs apart."""
+    pulled = {target: [call["hooks"].epilogue is not None for call in _down_input_gradients(target)]
+              for target in ("sm90", "sm100", "sm103")}
+    assert pulled == {"sm90": [False], "sm100": [True], "sm103": [True]}, pulled
+
+
 def test_cutlass_eligibility_reads_the_wheels_dispatch_for_a_gpu_no_target_names():
     """CUTLASS's eligibility asks the installed wheel how it dispatches a GPU's own compute capability, so a
     GPU no target names (8.7, which the wheel runs as it runs every 8.x) takes the kernels a named GPU of its
@@ -585,6 +654,38 @@ def test_a_paired_products_input_gradient_adds_its_parts_on_the_launch_its_plain
             [d_tokens] = jax.vjp(paired, tokens)[1](cotangents)
         np.testing.assert_array_equal(np.asarray(d_tokens), np.asarray(wide.astype(jnp.bfloat16)),
                                       err_msg=generation_name)
+
+
+def test_a_gated_products_cotangent_is_stored_as_its_vjp_reads_it():
+    """`gemm._input_cotangents`: a gated experts layer's down projection (a step's 196608 routed rows over 256
+    experts of 2048 to 512, on an H100 and a B300) forms its gated product's cotangent in bf16, the dtype its
+    VJP reads it in, whether that VJP is its epilogue or runs apart in XLA; fp32 stored, a layer wrote and
+    read back 400 MB more to round it there."""
+    for target in ("sm90", "sm103"):
+        stored = [call["out_dtype"] for call in _down_input_gradients(target)]
+        assert stored == ["bfloat16"], (target, stored)
+
+
+def _down_input_gradients(target: str) -> list:
+    """A gated experts layer's down projection's input gradient launches on `target` (a step's 196608 routed
+    rows over 256 experts of 2048 to 512), as its loss's gradient makes them: each one's bound arguments."""
+    from dew.nn import moe
+
+    rows, depth, width, experts = 196608, 2048, 512, 256
+    sizes = jnp.full((experts,), rows // experts, jnp.int32)
+
+    def loss(x, gate, up, down):
+        out = moe.gated_experts(x, gate, up, down, sizes, jnp.bfloat16, "auto", None, "swiglu", None)
+        return jnp.sum(out.astype(jnp.float32))
+
+    shapes = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+              *(jax.ShapeDtypeStruct((experts, depth, width), jnp.bfloat16),) * 2,
+              jax.ShapeDtypeStruct((experts, width, depth), jnp.bfloat16))
+    with generation.assumed(target), tuning.seen() as launched:
+        jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2, 3)), *shapes)
+    return [each.arguments.arguments for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)
+            and each.arguments.arguments["tokens"].shape == (rows, depth)
+            and each.arguments.arguments["kernel"].shape == (experts, width, depth)]
 
 
 UNSEEN = {

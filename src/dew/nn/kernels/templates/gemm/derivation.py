@@ -397,7 +397,7 @@ def _held_row(block_m: int, block_n: int, *, steps: list[int], shaped: Callable,
     busy ring holds: an A100's deep input gradient at 128 x 128 ran far faster at 64-deep steps, two stages,
     than at 32-deep, five."""
     family = layouts[0]
-    busy = 1 + family.loads_ahead + family.in_flight
+    busy = busy_stages(family)
     share = pricing.panel_share(block_m, block_n, depth, itemsize, target)
     deep = share is not None and share > 1
     short = None
@@ -431,6 +431,12 @@ def _held_row(block_m: int, block_n: int, *, steps: list[int], shaped: Callable,
             return short, (tile, price_of(tile))
         short = short or tile
     return short, None
+
+
+def busy_stages(family: mosaic.Family) -> int:
+    """The ring a tile of `family` stages to keep its products fed (`_held_row`'s busy tiles): those its
+    family loads ahead, beside the one consumed and those it keeps in flight."""
+    return 1 + family.loads_ahead + family.in_flight
 
 
 def _ring_staged(tile: Tiles, layout: mosaic.Family, outputs: tuple, *, candidate: Callable,
