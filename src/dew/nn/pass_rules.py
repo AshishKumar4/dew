@@ -31,8 +31,7 @@ from flax import linen as nn
 
 from .._records import ADDED
 from .activations import logistic
-from .norms import unweighted_rmsnorm
-from .precision import at_least_fp32
+from .precision import at_least_fp32, rms_statistics
 from .sharding import constrained
 
 
@@ -242,9 +241,12 @@ def _whole(vectors):
     return constrained(jnp.stack(vectors), jax.sharding.PartitionSpec())
 
 
-def _normalized(x, eps):
+def _rows_and_inverse(x, eps):
+    """`x` in at least fp32 and each row's inverse root mean square `[..., 1]` (`rms_statistics`): a read of
+    the normalized rows (`unweighted_rmsnorm`) through a product with them, the inverse multiplying the
+    product's sums, so no normalized copy of the rows is formed."""
     wide = x.astype(at_least_fp32(x.dtype))
-    return unweighted_rmsnorm(wide, eps, implementation='xla')
+    return wide, rms_statistics(wide, eps)[1]
 
 
 class StepGate(nn.Module):
@@ -269,7 +271,9 @@ def _gate(entered, delta, weights, wi, ws, bias, eps):
     weights = over_streams(weights, entered.ndim)
 
     def score(x, query):
-        return jnp.sum(_normalized(x, eps) * jnp.einsum('...r,rd->...d', weights, query), axis=-1)
+        # The normalized rows' dot with the query, the inverse RMS factored out of its sum.
+        rows, inverse = _rows_and_inverse(x, eps)
+        return jnp.sum(rows * jnp.einsum('...r,rd->...d', weights, query), axis=-1) * inverse[..., 0]
 
     logits = (score(entered, wi) + score(delta, ws)) * (entered.shape[-1] ** -0.5)
     return logistic(logits + jnp.einsum('...r,r->...', weights, bias))[..., None].astype(delta.dtype)
@@ -307,15 +311,22 @@ class CrossPassMemory(nn.Module):
                               self.norm_eps, self.sinkhorn_iters)
 
 
-def _memory_logits(unit, weights, query, bias):
-    weights = over_streams(weights, unit.ndim - 1)
-    return (jnp.einsum('h...d,hd->...h', unit, query) * unit.shape[-1] ** -0.5
+def _memory_logits(rows, inverse, weights, query, bias):
+    """Each lane's normalized rows' logit against its `query`, `rows` the lanes `[h, ..., d]` in at least fp32
+    and `inverse` their inverse RMS `[h, ..., 1]` (`_rows_and_inverse`), which scales the product's sums."""
+    weights = over_streams(weights, rows.ndim - 1)
+    return (jnp.einsum('h...d,hd->...h', rows, query) * _lane_last(inverse) * rows.shape[-1] ** -0.5
             + jnp.einsum('...r,rh->...h', weights, bias))
+
+
+def _lane_last(inverse):
+    """Lanes' inverse RMS `[h, ..., 1]` laid out as their logits are, `[..., h]`."""
+    return jnp.moveaxis(inverse[..., 0], 0, -1)
 
 
 @functools.partial(jax.checkpoint, static_argnums=(4,))
 def _memory_read(lanes, weights, query, bias, eps):
-    logits = _memory_logits(_normalized(lanes, eps), weights, query, bias)
+    logits = _memory_logits(*_rows_and_inverse(lanes, eps), weights, query, bias)
     return jnp.einsum('...h,h...d->...d', jax.nn.softmax(logits), lanes).astype(lanes.dtype)
 
 
@@ -323,11 +334,11 @@ def _memory_read(lanes, weights, query, bias, eps):
 def _memory_update(lanes, total, weights, qb, bb, qm, bm, eps, iterations):
     from .hyper_connections import sinkhorn
 
-    unit = _normalized(lanes, eps)
-    weights = over_streams(weights, unit.ndim - 1)
-    rate = logistic(_memory_logits(unit, weights, qb, bb))
-    logits = (jnp.einsum('h...d,hjd->...hj', unit, qm) * unit.shape[-1] ** -0.5
-              + jnp.einsum('...r,rhj->...hj', weights, bm))
+    rows, inverse = _rows_and_inverse(lanes, eps)
+    weights = over_streams(weights, rows.ndim - 1)
+    rate = logistic(_memory_logits(rows, inverse, weights, qb, bb))
+    scale = _lane_last(inverse)[..., None] * rows.shape[-1] ** -0.5
+    logits = jnp.einsum('h...d,hjd->...hj', rows, qm) * scale + jnp.einsum('...r,rhj->...hj', weights, bm)
     mixing = sinkhorn(jax.nn.softmax(logits) + 1e-6, iters=iterations, eps=1e-6)
     mixed = jnp.einsum('...ij,j...d->i...d', mixing, lanes)
     beta = jnp.moveaxis(rate, -1, 0)[..., None]

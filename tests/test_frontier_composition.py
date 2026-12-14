@@ -176,8 +176,10 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     widened to an fp32 product (row 16615); every expert exchange cuts its runs into more updates than the
     shards, so the collective fills the GPU's multiprocessors, and moves back over its own runs, no
     all-to-all of their offsets; no reordering of the experts' rows scatters back with atomic adds, a
-    scatter onto as many rows as it scatters (row 16616); and the slots sort by expert under an unsigned key,
-    a radix sort's, never a signed 16-bit one's bitonic network (row 16639)."""
+    scatter onto as many rows as it scatters (row 16616); the slots sort by expert under an unsigned key,
+    a radix sort's, never a signed 16-bit one's bitonic network (row 16639); and each expert bank's gradient
+    sums across its shards in bf16, the dtype its dispatch reads the bank in, as a dense kernel's does,
+    never widened to fp32 for its derivative, twice the bytes over the wire (row 16705)."""
     from jax.extend.mlir import ir
 
     from dew.nn.kernels.lowered import read_operations
@@ -205,6 +207,11 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
             target, *_, updates = tensor_types(operation.operands)
             if isinstance(target.element_type, ir.FloatType) and target.shape == updates.shape:
                 return "permuted back", tuple(updates.shape), None
+        if name == "stablehlo.reduce_scatter":
+            (summed,) = tensor_types(operation.operands)
+            if len(summed.shape) == 3:
+                # An expert bank's gradient, `[experts, in, out]`, summed onto its shards.
+                return "bank gradient", str(summed.element_type), tuple(summed.shape)
         return None
 
     found = read_operations(lowered, read)
@@ -215,6 +222,8 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     assert not [each for each in found if each[0] in ("all-to-all", "permuted back")], found
     keys = {key for kind, key, _ in found if kind == "sort"}
     assert "ui16" in keys and "i16" not in keys, keys
+    banks = [(dtype, shape) for kind, dtype, shape in found if kind == "bank gradient"]
+    assert banks and {dtype for dtype, _ in banks} == {"bf16"}, banks
 
 
 RUNS = 72

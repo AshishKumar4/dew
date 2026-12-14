@@ -42,6 +42,7 @@ from ..hyper_connections import (
     carried_parts,
     collapse_streams,
     enter_streams,
+    gated_branch,
     gated_write,
     leave_streams,
     mix_streams,
@@ -742,10 +743,13 @@ class _Plain(NamedTuple):
 
 class _Streams(NamedTuple):
     """mHC's streams `[B, S, hc_mult, D]` inside a block, and under Single-Pass
-    the fp32 `pre` the next site collapses them by."""
+    the fp32 `pre` the next site collapses them by. `written` is a gated
+    attention's write `(output, injection)` the feed-forward's site adds in its
+    norm (`GatedResidual`'s `branch`), not yet in `streams`."""
 
     streams: jax.Array
     pre: jax.Array | None
+    written: tuple[jax.Array, jax.Array] | None = None
 
 
 class _Depth(NamedTuple):
@@ -1497,8 +1501,11 @@ class DecoderBlock(nn.Module):
             spec = self.hyper_connections
             assert spec is not None
             if spec.gated:
-                read, injection = (self.attn_gated if site == "attention" else self.ffn_gated)(state.streams)
-                return state, read, injection
+                gated = self.attn_gated if site == "attention" else self.ffn_gated
+                branch = None if state.written is None else gated_branch(state.streams, *state.written[::-1])
+                taken = gated(state.streams, branch)
+                streams = state.streams if branch is None else constrain(taken.streams, STREAMS)
+                return _Streams(streams, state.pre), taken.read, taken.injection
             mapped = self.attn_hc if site == "attention" else self.ffn_hc
             pre, post, comb = mapped.mapping(state.streams)
             # Under Single-Pass, a site collapses by the `pre` the site before
@@ -1575,6 +1582,9 @@ class DecoderBlock(nn.Module):
         if isinstance(state, _Streams):
             assert self.hyper_connections is not None
             if self.hyper_connections.gated:
+                if site == "attention" and self.feedforward is not None:
+                    # The feed-forward's site adds it in its norm (`_read`), which reads the streams once.
+                    return state._replace(written=(output, mapping))
                 return state._replace(streams=constrain(gated_write(state.streams, mapping, output), STREAMS))
             post, comb = mapping
             return state._replace(streams=constrain(mix_streams(post, comb, output, state.streams), STREAMS))

@@ -50,7 +50,7 @@ from jax.typing import DTypeLike
 
 from dew.batch import Coordinates
 from dew.nn.inputs import ModelKwarg
-from dew.nn.precision import capped_logits, exact_float32, head_product, scaled_logits
+from dew.nn.precision import capped_logits, exact_float32, head_product, rounds_to_bf16, scaled_logits
 
 if TYPE_CHECKING:
     from flax.linen.module import Interceptor
@@ -221,6 +221,17 @@ class OutputTable:
     scale: jax.Array | None = None
     projection: Projection | None = None
     scored: int | None = struct.field(pytree_node=False, default=None)
+    copy: jax.Array | None = None
+    """The step's compute copy of `matrix` where it holds one (`dew.nn.copies.copied`), which a product
+    rounding the matrix to its dtype reads in its place (`product_matrix`)."""
+    stored: bool = struct.field(pytree_node=False, default=False)
+    """Whether `matrix` is its parameter as stored (`dew.nn.copies.stored`), which a product rounding it
+    reads narrowed as a copy would be made of it (`NARROW_READ`), where it holds no copy."""
+
+    def with_matrix(self, matrix: jax.Array) -> Self:
+        """The table over `matrix` in place of its own: no copy of its own matrix is `matrix`'s (`copy`),
+        nor is `matrix` its parameter as stored (`stored`), so no product reads its old matrix's copy."""
+        return dataclasses.replace(self, matrix=matrix, copy=None, stored=False)
 
     def states(self, hidden: jax.Array) -> jax.Array:
         """`hidden` as the product reads it: through the `projection` where the head has one, then the
@@ -234,8 +245,9 @@ class OutputTable:
         the input quantizer, the product (`head_product`), the scale and the
         bias (`scaled_logits`), the softcap, then `temperature`, which a
         sampler applies to the head's logits."""
+        states = self.states(hidden)
         logits = head_product('...d,vd->...v' if self.vocab_major else '...d,dv->...v',
-                              self.states(hidden), self.scored_matrix(), self.precision, compute=self.compute)
+                              states, self.product_matrix(states), self.precision, compute=self.compute)
         return capped_logits(scaled_logits(logits, self.scale, self.bias), self.softcap, temperature)
 
     def columns(self, hidden: jax.Array, ids: Sequence[int] | jax.Array, *, temperature: float = 1.0,
@@ -257,8 +269,9 @@ class OutputTable:
             vocab = self.vocab
             if index.size and (index.min() < 0 or index.max() >= vocab):
                 raise IndexError(f"columns {index.tolist()} reach past a vocabulary of {vocab}")
-        matrix = jnp.take(self.scored_matrix(), index, axis=0 if self.vocab_major else 1)
         states = self.states(hidden)
+        matrix = jnp.take(self.scored_matrix() if exact else self.product_matrix(states), index,
+                          axis=0 if self.vocab_major else 1)
         subscripts = '...d,vd->...v' if self.vocab_major else '...d,dv->...v'
         if exact:
             wide = jnp.promote_types(states.dtype, jnp.float32)
@@ -284,9 +297,31 @@ class OutputTable:
         """The matrix over the tokens it scores (`vocab`), in its stored layout: the stored matrix itself
         where it scores every row, its first rows (columns, `vocab_major` False) otherwise, which every
         product takes, so no unscored row enters a product or its pullback."""
+        return self._scored(self.matrix)
+
+    def product_matrix(self, states: jax.Array) -> jax.Array:
+        """`scored_matrix` as a product over `states` reads it: through the step's compute copy (`copy`,
+        `dew.nn.copies.compute_read`) where that product rounds its operands to the copy's dtype
+        (`rounds_to_bf16`), the copy's bits read and the cast's derivative its pullback, or, the parameter as
+        stored with no copy (`stored`), its cast under `NARROW_READ`; the stored matrix otherwise, an exact
+        product's widening of it among them."""
+        compute, copy = states.dtype if self.compute is None else self.compute, self.copy
+        if not rounds_to_bf16(compute, self.precision):
+            return self.scored_matrix()
+        if copy is not None and copy.dtype == jnp.bfloat16:
+            from dew.nn.copies import compute_read
+
+            return self._scored(compute_read(self.matrix, copy))
+        if not self.stored:
+            return self.scored_matrix()
+        # The product's own rounding of the stored matrix, read where a plan finds a copy's place.
+        with jax.named_scope(NARROW_READ):
+            return self._scored(self.matrix.astype(jnp.bfloat16))
+
+    def _scored(self, matrix: jax.Array) -> jax.Array:
         if self.scored is None:
-            return self.matrix
-        return self.matrix[:self.scored] if self.vocab_major else self.matrix[:, :self.scored]
+            return matrix
+        return matrix[:self.scored] if self.vocab_major else matrix[:, :self.scored]
 
     @property
     def vocab(self) -> int:
@@ -1036,6 +1071,15 @@ columns]` on a device: the buffer whose shape a fit search prices a tile of them
 COPIES_SCOPE = "dew_narrow_copies"
 """The name scope of a step's narrow copies of its parameters (`dew.training.narrow.narrowed`): the buffers a
 step reading none of them makes none of, read off a compile's live intervals as `HEAD_SCOPE`'s are."""
+
+COPIES = "copies"
+"""The collection of a step's compute copies of its parameters (`dew.nn.copies`): beside `params`, at their
+paths, each the master's shape in the dtype a layer reads it in, which the layer reads in place of its cast
+(`dew.nn.copies.compute_read`)."""
+
+NARROW_READ = "dew_narrow_read"
+"""The name scope of a layer's cast of a parameter to its narrower compute dtype where the step holds no copy
+of it (`dew.nn.copies.read_narrow`): the reads a trainer's plan gives copies (`dew.training.narrow`)."""
 
 UPDATE_SCOPE = "dew_update"
 """The name scope a step's optimizer update runs under (`dew.training.transaction.optimizer_update`): the

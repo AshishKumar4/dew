@@ -234,8 +234,10 @@ JOIN_SUPPORTS: tuple[Requirement[JoinCase], ...] = (
 agreement in what one GEMM's columns share."""
 
 
-def join_case(projections: Sequence[nn.Module], x: jax.Array | jax.ShapeDtypeStruct) -> JoinCase:
-    """The `JoinCase` of `projections` over their input `x`."""
+def join_case(projections: Sequence[nn.Module], x: jax.Array | jax.ShapeDtypeStruct, *,
+              widths: bool = True) -> JoinCase:
+    """The `JoinCase` of `projections` over their input `x`, their agreement in width asked where `widths`
+    (`_agree`: a concatenation's projections are each their own width, `concatenates`)."""
     found = projections_of(projections)
     wide, kept = False, True
     # Projections not all plain Denses no join takes (the `dense` requirement): their product's width is moot.
@@ -252,7 +254,7 @@ def join_case(projections: Sequence[nn.Module], x: jax.Array | jax.ShapeDtypeStr
         # A cast of the input (fp32 rows into fp16 projections) widens each call's input cotangent back
         # before they sum, where one product sums them in fp16: two partials of 40,960 its infinity.
         kept = rows.dtype == x.dtype
-    return JoinCase(projections=found, uniform=_agree(projections, widths=True), wide=wide, kept=kept)
+    return JoinCase(projections=found, uniform=_agree(projections, widths=widths), wide=wide, kept=kept)
 
 
 def _agree(projections: Sequence[nn.Module], *, widths: bool) -> bool:
@@ -301,6 +303,18 @@ def joins(projections: Sequence[nn.Module], choice: Choice, x: jax.Array) -> Typ
     if projections[0].is_initializing():
         return False
     return select(JOINS[choice], join_case(projections, x)).kernel == 'joined'
+
+
+def concatenates(projections: Sequence[nn.Module], x: jax.Array) -> TypeGuard[Sequence[Dense]]:
+    """Whether `projections`, each its own width, run as one GEMM of their kernels side by side over `x`
+    (`concatenated_dense`): where every requirement of a join holds of them (`JOIN_SUPPORTS`: no wrapper
+    intercepting or caller capturing one's own call, no recipe taking them apart, a 16-bit product, each
+    kernel held) but their widths' agreement, which a concatenation, each its own columns, does not ask.
+    Initialization creates each projection's parameters through its own call."""
+    if projections[0].is_initializing():
+        return False
+    case = join_case(projections, x, widths=False)
+    return all(requirement.holds(case) for requirement in JOIN_SUPPORTS)
 
 
 @dataclasses.dataclass(frozen=True)

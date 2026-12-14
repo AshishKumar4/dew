@@ -92,6 +92,7 @@ from ..pass_rules import (
 )
 from ..precision import at_least_fp32, softplus
 from ..protocols import (
+    COPIES,
     EXIT_PASSES,
     EXITS,
     GATHERED_COPY,
@@ -1381,10 +1382,14 @@ def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering,
     (`sharding.gathered_over`); any other as it is stored, a router's fp32 kernel, which its gate reads in
     fp32, among them; a matrix a value of the pass's own rows meets outside a product (`PassReads.mixed`: a
     Mamba layer's `A_log`) whole, its uses' gradients reduced as an Auto axis reduces them. A handed copy is
-    read as the caller made it: its gradient is its own."""
+    read as the caller made it: its gradient is its own; where the caller holds a compute copy of it at its
+    path (`COPIES`), that copy is handed over beside it, which the passes' reads take
+    (`dew.nn.copies.read_narrow`), and a matrix gathered for its summed reads gathers its copy alike; a leaf
+    the region places otherwise drops its copy, and one it reads as stored keeps it."""
     layout, mesh, scope, decoder, span = gathering
     loop = decoder.loop
     handed = dict(_named_leaves(variables.get(GATHERED_COPY, {})))
+    copies = dict(_named_leaves(variables.get(COPIES, {})))
 
     def leaf(where, value):
         keys = tuple(jax.tree_util.DictKey(key) for key in scope) + tuple(where)
@@ -1395,13 +1400,24 @@ def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering,
             return raw
         summed = summed_reads(loop, span, path, raw.ndim)
         if path in handed and summed:
+            if path in copies:
+                copies[path] = handed_over(unboxed(copies[path]), axes)
             return handed_over(handed.pop(path), axes)
-        if GATHERED_COPY in variables and _read_leaf(loop, path[0]):
-            return jax.sharding.reshard(raw, jax.sharding.PartitionSpec())
-        if not gathered_reads(loop, span, path):
+        replicated = GATHERED_COPY in variables and _read_leaf(loop, path[0])
+        if not (replicated or gathered_reads(loop, span, path)):
             return raw
+        # A leaf the region places anew is read as placed: its copy, placed as stored, is not, but where
+        # gathered alike below.
+        copy = copies.pop(path, None)
+        if replicated:
+            return jax.sharding.reshard(raw, jax.sharding.PartitionSpec())
         reduced = summed and path not in reads.mixed
-        return gathered_over(raw, layout.leaf_spec(mesh, keys, raw), axes, reduced=reduced,
+        spec = layout.leaf_spec(mesh, keys, raw)
+        if reduced and copy is not None:
+            # The copy gathered as its master, which the passes read through it: the master's gather is then
+            # read by no forward, and its transpose reduce-scatters the passes' widened sum once.
+            copies[path] = gathered_over(unboxed(copy), spec, axes)
+        return gathered_over(raw, spec, axes, reduced=reduced,
                              dtype=reads.dtypes.get(path) if reduced else None)
 
     params = jax.tree_util.tree_map_with_path(leaf, variables.get('params', {}),
@@ -1412,7 +1428,8 @@ def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering,
     # The handed copies read into the parameters, the region holds none of them: a scan of the passes'
     # layers stacks every collection they are handed (`decoder_stages.scanned`), the copies typed on the mesh
     # outside the region among them, which no stack of the region's joins.
-    return {**{name: tree for name, tree in variables.items() if name != GATHERED_COPY}, 'params': params}
+    held = {name: tree for name, tree in variables.items() if name != GATHERED_COPY}
+    return {**held, 'params': params, **({COPIES: unflatten_dict(copies)} if COPIES in variables else {})}
 
 
 @dataclasses.dataclass

@@ -996,7 +996,8 @@ def chunked_cross_entropy(hidden, head: OutputTable, targets, chunks: int, *,
     # A traced cap keeps `final_logit_softcap` differentiable; the head is
     # held vocabulary-major so a column tile is a row slice.
     cap = None if head.softcap is None else jnp.asarray(head.softcap, at_least_fp32(hidden.dtype))
-    held = head.scored_matrix()
+    # Read through the step's compute copy where the tiles round it to bf16 (`OutputTable.product_matrix`).
+    held = head.product_matrix(hidden)
     table = held if vocab_major else held.T
     product = _observed(_head_product(head, hidden))
 
@@ -1190,7 +1191,7 @@ def fused_head_loss(hidden, head: OutputTable, targets, weights, *, z_loss: floa
         raise ValueError(f"{hidden.shape[:-1]} states, {targets.shape} targets and {weights.shape} weights")
     states = head.states(hidden)
     precision = _observed(_head_product(head, states))
-    held = head.scored_matrix()
+    held = head.product_matrix(states)
     table = held if head.vocab_major else held.T
     columns = _Columns.of(head, at_least_fp32(states.dtype))
     statics = (float(z_loss), head.softcap)
