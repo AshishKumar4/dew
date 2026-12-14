@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS
 from reference_error import assert_as_exact, assert_within_roundings
-from test_gemm_template import biased, doubled, scaled_rows
+from test_gemm_template import ROW_SUMMED, biased, doubled, scaled_rows
 
 from dew.nn.kernels import gemm, generation, grouped_launch, grouped_matmul, tuning
 from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, tiling
@@ -236,6 +236,24 @@ def test_an_mxfp8_projection_derives_the_pairs_tile(generation_name):
         assert op.legal(arguments, config, generation.gpu_target()), config
 
 
+def test_an_mxfp8_projection_on_a_b200_derives_the_pairs_256_column_tile_at_one_turn():
+    """The 4B's MXFP8 up projection on sm100 derives the pair's widest tile at one accumulator turn: each CTA
+    128 of a 256-column product (CUTLASS's block-scaled 256-wide tile, one accumulator stage), its matrix's
+    scales a slot of two tiles of rows that its tensor memory slices whole (`stream_tensor_columns`), where a
+    slot of them was refused and the pair ran 64 columns a CTA (a B200's products 2.5x CUTLASS's time); its
+    walk priced below the family's two turns at 128 columns (`derivation._fewer_turns`)."""
+    from dew.nn.kernels import grouped_quantized
+    from dew.nn.kernels.templates.gemm import pricing
+
+    product, shapes = _mxfp8_pair()
+    with generation.assumed("sm100"), tuning.seen() as launched:
+        jax.make_jaxpr(product)(*shapes)
+        [config] = [each.config for each in launched if isinstance(each.op, grouped_quantized.MosaicMxGmm)]
+        assert isinstance(config, tiling.Tiles), config
+        family = pricing.family_of(config, jnp.float8_e4m3fn)
+    assert (pricing.tile_columns(config, family), config.turns) == (256, 1), config
+
+
 def _exactly_summed():
     """The 4B's up projection (12,288 rows of 2560 into 9216) summed exactly: an fp32 output above the default
     precision (`product.declared`'s exact sums, each depth step's partial promoted apart, a running sum
@@ -341,6 +359,18 @@ def _streams_read(tile=None, *, rows: int = 4096, width: int = 2048, interpret: 
     return product, shapes
 
 
+def _row_partials(rows: int = 4096, depth: int = 2048, width: int = 4096):
+    """A dense product beside its rows' partial sums of its SiLU, each 64-column block's (`ROW_SUMMED`,
+    `quantized.Form.summed`), `[width // 64, rows]` fp32, at its derived tile."""
+    def product(x, w):
+        with generation.chosen(grouped_matmul="mosaic"):
+            return gemm.gemm(x, w, None, epilogue=Hook(ROW_SUMMED), out_dtype=jnp.bfloat16,
+                             out_dtypes=(jnp.bfloat16, jnp.float32))
+
+    return product, (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+                     jax.ShapeDtypeStruct((depth, width), jnp.bfloat16))
+
+
 COMPILED = {
     "gated mlp, one CTA": ("sm100", lambda: _gated_product(dataclasses.replace(TILE, block_n=64))),
     "gated mlp, pair": ("sm100", lambda: _gated_product(dataclasses.replace(PAIRED, block_n=64))),
@@ -356,6 +386,7 @@ COMPILED = {
     "exactly summed product at one turn, B200": ("sm100", _exactly_summed),
     "exactly summed product at one turn, B300": ("sm103", _exactly_summed),
     "four streams' read, B200": ("sm100", lambda: _streams_read()),
+    "row partials summed, B200": ("sm100", _row_partials),
     "four streams' read, its rounded product saved, B200": ("sm100", lambda: _streams_read(saved=True)),
 }
 """tcgen05 on compile-only Blackwell: the paired gated MLP (once falling to mma.sync at 128 x 64);
@@ -365,7 +396,8 @@ attention's q, k and v side by side on the pair, each step's block the column ti
 (`PairedRing.load` of a chosen source; one CTA's 128 x 256 before, row 15424); a block-scaled kernel
 gradient's scale tiles streamed beside its rings; an MXFP8 projection at its derived tile, the pair's, its
 scales copied to both CTAs' tensor memory by the leader (row 16506); a hyper-connection's four streams read
-by its gates' product's epilogue, each stream a run of one side, at its derived tile (row 16710)."""
+by its gates' product's epilogue, each stream a run of one side, at its derived tile (row 16710); a dense
+product's rows' partial sums stored a block a row of a transposed buffer (`quantized.summed_blocks`)."""
 
 
 @COMPILES_ON_CPU
@@ -495,17 +527,22 @@ def pairs_dense_kernel_gradient_holds_check_1_on_blackwell(out_dtype, k_major):
                     truth_fn=functools.partial(plain, wide=jnp.float64))
 
 
-def mxfp8_pair_holds_check_1_on_blackwell():
-    """An MXFP8 product pinned on the pair (each CTA 128 rows and 64 of the pair's 128 columns) against its
-    decoded operands' product (tests/test_gpu_gemm.py's cell): the rows' 128-row blocks drawn at magnitudes
-    that differ between the pair's two CTAs, and the matrix's columns at magnitudes that differ between the
-    halves each CTA stages, so every CTA's own rows' scales and the matrix's scales it holds whole each count
+MX_PAIRS = {"128 x 64, two turns": dataclasses.replace(PAIRED, block_n=64, block_k=128),
+            "128 x 128, one turn": dataclasses.replace(PAIRED, block_n=128, block_k=128, turns=1)}
+"""The pair's block-scaled tiles: each CTA 64 of a 128-column product at the family's two accumulator turns,
+or 128 of a 256-column product at one, its matrix's scales a slot of two tiles of rows (`ScaleRing`)."""
+
+
+def mxfp8_pair_holds_check_1_on_blackwell(tile: tiling.Tiles = MX_PAIRS["128 x 64, two turns"]):
+    """An MXFP8 product pinned on the pair at `tile` (`MX_PAIRS`) against its decoded operands' product
+    (tests/test_gpu_gemm.py's cell): the rows' 128-row blocks drawn at magnitudes that differ between the
+    pair's two CTAs, and the matrix's columns at magnitudes that differ every 64 columns, so every CTA's own
+    rows' scales and each tile of rows of the matrix's scales it holds whole count
     (`mosaic_sm100.PairedScaleRing`, row 16506)."""
     from dew.nn.kernels import formats, grouped_quantized
 
     rows, depth, width = 1024, 512, 512
     blocks = np.asarray([rows // 128], np.int32)  # formed on no device: a GPU tier prepare computes on none
-    tile = dataclasses.replace(PAIRED, block_n=64, block_k=128)
 
     def draw(seed):
         rng = np.random.default_rng(seed)

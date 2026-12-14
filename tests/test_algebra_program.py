@@ -471,6 +471,20 @@ def test_a_template_walks_chain_is_priced_at_its_parts_measured_latencies():
                                "the cold copy's seconds", roundings=8)
 
 
+def test_an_h100s_walk_waits_its_synchronous_products_and_fences_at_their_own_latencies():
+    """An H100 walk's dependent synchronous warp products, each reading the last's accumulator, and the
+    shared-memory fences of an accumulator restaged as the next product's operand, priced at the latencies
+    measured for them (`Clocked.mma`, `Clocked.fence`), each a fact of its own beside a warpgroup product's: a
+    recurrence's solve walking its merges, which were priced at nothing."""
+    target = generation.gpu_target("NVIDIA H100 80GB HBM3")
+    (mma_fixed, mma_per_column), (fence, per_byte) = target.mma_latency, target.fence_latency
+    chain = kernel_cost.Chain(mma_products=23, mma_columns=23 * 64, fences=23, fence_bytes=23 * 8192)
+    waited = kernel_cost.chained(kernel_cost.Work(flops=1.0, chains=(chain,)), target)
+    expected = 23 * mma_fixed + 23 * 64 * mma_per_column + 23 * fence + 23 * 8192 * per_byte
+    assert_computes_the_oracle(np.float64(waited), np.float64(expected), "the chain's seconds", roundings=8)
+    assert waited > 0
+
+
 @pytest.mark.parametrize("products", [2, 0], ids=["events-bound", "ring-bound"])
 def test_a_copy_waited_whole_before_a_rings_walk_leaves_the_rings_stages_to_its_copies(products):
     """A copy waited whole before a ring's walk leaves the ring's stages to its copies, in either order (row

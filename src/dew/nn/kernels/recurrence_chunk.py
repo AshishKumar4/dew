@@ -895,6 +895,11 @@ PORT_SUPPORTS: tuple[Requirement[PortCase], ...] = (
     Requirement('forked', lambda case: not case.forked, PORT_FORKED.detail, row=INHERENT),
     Requirement('readout', lambda case: case.readout, READOUT_HANDOFF, row=INHERENT, kind='handoff'),
     Requirement('turns', lambda case: not case.turns, TURN_HANDOFF, row=INHERENT, kind='handoff'),
+    Requirement('tensor_memory',
+                lambda case: case.product != 'training' or case.per_key or case.family != 'tcgen05',
+                "a gated delta net's gradient on a tcgen05 device, whose dq/dk/dw/dg launch "
+                "(`fla_gdn.ChunkBwdDqkwg`) asked 960 of a B200's 512 columns of tensor memory",
+                row='ledger 16783'),
 )
 """What the port (`fla_rule`) needs of a rule's call: the gated delta rule, a decay with the delta rule (the
 other forms hand over to the portable math, the call's route reporting it); a GPU Dew's Triton kernels run on,

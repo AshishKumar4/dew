@@ -358,6 +358,37 @@ def test_a_refused_gathered_tile_leaves_its_launch_a_config_it_takes(depth):
         assert offered is not None and offered not in refused and op.legal(ba, offered, target), offered
 
 
+def test_a_gathered_products_tile_is_derived_at_the_rows_it_walks_on_no_cluster():
+    """A gathered product's tile derived at the rows it walks, its table's (`walked_rows`), as the product of
+    those rows ungathered is, but on no cluster: each program reads its own rows where they lie, so a pair
+    multicasts nothing to them and steps in lockstep for nothing (an H100's routed gate and up ran 14%
+    slower at 128 x 64 on a pair, their input gradient 6-9% at 128 x 256). Routed rows averaging 1024 a
+    group of 32 tokens' each: derived at the tokens', a group held fewer rows than a consumer's."""
+    bf16 = jnp.bfloat16
+    groups, routed, tokens, depth, width = 8, 8192, 256, 512, 512
+    sizes = jnp.full((groups,), routed // groups, jnp.int32)
+
+    def derived(rows: int, gather):
+        def product(x, w):
+            return gemm.gemm(x, w, sizes, compute=bf16, out_dtype=bf16, gather=gather)
+
+        shapes = (jax.ShapeDtypeStruct((rows, depth), bf16),
+                  jax.ShapeDtypeStruct((groups, depth, width), bf16))
+        with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
+              tuning.seen() as launches):
+            jax.make_jaxpr(product)(*shapes)
+            [ba] = [observed.arguments for observed in launches
+                    if isinstance(observed.arguments.op, grouped_matmul.MosaicGmm)]
+            op = ba.op
+            assert isinstance(op, grouped_matmul.MosaicGmm), op
+            tile = op.derived(ba, generation.gpu_target())
+        assert tile is not None
+        return tile.block_m, tile.block_n, tile.warpgroups, tile.cluster
+
+    gathered, plain = derived(tokens, jnp.arange(routed, dtype=jnp.int32) % tokens), derived(routed, None)
+    assert gathered[:3] == plain[:3] and (gathered[3], plain[3]) == (1, 2), (gathered, plain)
+
+
 def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model():
     """`producers.rungs` of a gathered warpgroup MMA tile a compile refused at its producer's least, its
     consumers' model past the program's entry share (a fused gated paired launch at 128 x 128, its pair read
@@ -383,6 +414,31 @@ def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model():
         report.refuse([(report._identity(op, ba, target), tile, frozenset({op.KERNEL}))])
         first = next(producers.rungs(op, ba, tile, target))
         assert op.legal(ba, first, target), (needed, first.producers)
+
+
+def test_a_gathered_kernel_gradient_keeps_its_cluster_and_walks_a_column_tile_a_band():
+    """A kernel gradient whose tokens are gathered (`gemm_t`'s `gather`, a routed gate and up's) reads its
+    gathered rows as its steps, both programs of a pair alike, so it keeps its multicast pair (on an H100 at
+    64 experts one alone ran 40% slower) and walks one column tile a band down every row tile (at 256
+    experts 1978 us against 2615 at its two-tile band; at 64 and 128 within 1.3%)."""
+    bf16 = jnp.bfloat16
+    groups, routed, tokens, depth, width = 64, 49152, 12288, 4096, 1024
+    sizes = jnp.full((groups,), routed // groups, jnp.int32)
+    table = jnp.arange(routed, dtype=jnp.int32) % tokens
+
+    def gradient(x, cotangent):
+        return gemm.gemm_t(x, cotangent, sizes, out_dtype=bf16, gather=(table, None))
+
+    shapes = (jax.ShapeDtypeStruct((tokens, depth), bf16), jax.ShapeDtypeStruct((routed, width), bf16))
+    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
+          tuning.seen() as launches):
+        jax.make_jaxpr(gradient)(*shapes)
+        [ba] = [observed.arguments for observed in launches
+                if isinstance(observed.arguments.op, grouped_matmul.MosaicTgmm)]
+        op = ba.op
+        assert isinstance(op, grouped_matmul.MosaicTgmm), op
+        tile = op.derived(ba, generation.gpu_target())
+    assert tile is not None and (tile.cluster, tile.grid_block_n) == (2, 1), tile
 
 
 def _routed(rows, matrix, *, routes=2, **options):

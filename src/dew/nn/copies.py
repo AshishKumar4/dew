@@ -21,7 +21,7 @@ import jax.numpy as jnp
 from flax import linen as nn
 from flax.core import meta
 
-from dew.nn.derivatives import Realization, Statement, bind
+from dew.nn.derivatives import Realization, Statement, bind, held_together
 from dew.nn.programs import narrower
 from dew.nn.protocols import COPIES, NARROW_READ
 
@@ -36,8 +36,10 @@ def compute_read(master: jax.Array, copy: jax.Array) -> jax.Array:
 
 
 def _cast(master: jax.Array, copy: jax.Array) -> jax.Array:
-    """`compute_read`'s meaning: the master cast to the copy's dtype."""
-    return master.astype(copy.dtype)
+    """`compute_read`'s meaning: the master cast to the copy's dtype, held there (`held_together`), so the
+    read's cotangent is held in the copy's dtype as its read forms it before it widens: the widening is
+    exact, and whatever reads the gradient past it (the update, a sum over reads) reads it widening it."""
+    return held_together(master.astype(copy.dtype))[0]
 
 
 def _copied(master: jax.Array, copy: jax.Array) -> jax.Array:

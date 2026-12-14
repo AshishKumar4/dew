@@ -431,8 +431,8 @@ def _rendered(tokenizer: PreTrainedTokenizerBase, rows, tools: Sequence[Mapping[
             tokenizer.apply_chat_template, rows, tools=[dict(tool) for tool in tools] or None,
             tokenize=tokenize, return_dict=False, add_generation_prompt=generation_prompt,
             **({} if chat_template is None else {"chat_template": chat_template}),
-            **template_options(options or {}, where=where,
-                               renderer=inspect.signature(tokenizer.apply_chat_template)))
+            **({} if not options else template_options(
+                options, where=where, renderer=inspect.signature(tokenizer.apply_chat_template))))
         return render() if thinking is None else render(enable_thinking=thinking)
     except (TemplateError, TypeError) as exc:
         raise ValueError(f"{where}: the chat template refused the conversation: {exc}") from exc
@@ -533,7 +533,12 @@ def render_conversation(tokenizer: PreTrainedTokenizerBase, conversation: Conver
     block. A turn that renders to no tokens, or rewrites an earlier turn's
     tokens, fails. What a template emits before any message, a tools block
     for one, has no message of its own and counts as the first message's
-    span.
+    span. A turn whose prefix the template refuses, as Qwen 3.5's and later's refuse any conversation
+    that names no user query yet (a system message's), ends where the next message's markup opens: past
+    its own content (where a render with that content stood in for, `CONTENT`, agrees with the whole
+    again to its end), at the second of the whole's special tokens (`_Tokenized`'s anchors) before the
+    next message's content (where a render with that content stood in for first differs), the first
+    closing the turn; a template that writes fewer between them refuses it still.
 
     Through a fast tokenizer's own Jinja template (`_templated`), the whole render is tokenized once
     and a prefix's render only from the last special token it shares with the whole
@@ -547,8 +552,11 @@ def render_conversation(tokenizer: PreTrainedTokenizerBase, conversation: Conver
     rows = conversation.text_rows(where)
     tools = conversation.tools
 
-    def text(count: int, *, prompt: bool) -> str:
-        rendered = _rendered(tokenizer, rows[:count], tools, generation_prompt=prompt,
+    def text(count: int, *, prompt: bool, stood: int | None = None) -> str:
+        # The first `count` messages' render, message `stood`'s content stood in for (`CONTENT`).
+        messages = rows[:count] if stood is None else [
+            *rows[:stood], {**rows[stood], "content": CONTENT}, *rows[stood + 1:count]]
+        rendered = _rendered(tokenizer, messages, tools, generation_prompt=prompt,
                              where=where, thinking=thinking, tokenize=False)
         if not isinstance(rendered, str):
             raise ValueError(f"tokenizer {where!r} answered the chat template with "
@@ -559,14 +567,33 @@ def render_conversation(tokenizer: PreTrainedTokenizerBase, conversation: Conver
         if whole is None:
             return _Ids(0, _token_ids(tokenizer, rows[:count], tools, generation_prompt=prompt, where=where,
                                       thinking=thinking))
-        return whole.ids_of(text(count, prompt=prompt))
+        # The whole conversation's own render is the whole's, rendered once.
+        return whole.ids_of(whole.text if count == len(rows) and not prompt else text(count, prompt=prompt))
+
+    def turn(index: int) -> _Ids:
+        # The first `index + 1` messages' render, or the whole's up to where the next message's opens.
+        try:
+            return ids_of(index + 1, prompt=False)
+        except ValueError as refused:
+            if whole is None or conversation.messages[index].role is Role.ASSISTANT or index + 1 == len(rows):
+                raise
+            try:
+                own, following = (text(len(rows), prompt=False, stood=at) for at in (index, index + 1))
+            except ValueError as stand_in:
+                raise refused from stand_in
+            ended = len(whole.text) - _shared_text(own[::-1], whole.text[::-1])
+            between = [begin for begin, _, _ in whole.anchors
+                       if ended <= begin < _shared_text(following, whole.text)]
+            if len(between) < 2:
+                raise
+            return whole.ids_of(whole.text[:between[1]])
 
     whole = _Tokenized(tokenizer, text(len(rows), prompt=False)) if _templated(tokenizer) else None
     full = ids_of(len(rows), prompt=False).tail if whole is None else whole.ids
     roles = np.zeros(len(full), np.int8)
     agreed = 0
     for index, message in enumerate(conversation.messages):
-        following = ids_of(index + 1, prompt=False)
+        following = turn(index)
         if message.role is Role.ASSISTANT:
             if index == 0:
                 raise ValueError(
@@ -611,11 +638,12 @@ class _Tokenized:
     each piece between them on its own. So a render that agrees with `text` through one of those tokens
     tokenizes as `ids` up to it, then as the rest of its own text from that token on (`ids_of`), where
     the token is matched whole, unstripped and unnormalized, and no other added token holds its text:
-    then no match the render's later text makes reaches back over it. A tokenizer that splits its
-    special tokens as text anchors nothing, and each render is tokenized whole."""
+    then no match the render's later text makes reaches back over it, and a render that is `text` up to
+    one of those tokens, or whole, is `ids` up to it. A tokenizer that splits its special tokens as text
+    anchors nothing, and each render is tokenized whole."""
 
     def __init__(self, tokenizer: PreTrainedTokenizerBase, text: str):
-        self.tokenizer, self.text = tokenizer, text
+        self.tokenizer, self.text, self.read = tokenizer, text, {}
         encoded = _encoding(tokenizer, text, offsets=True)
         self.ids: list[int] = list(encoded["input_ids"])
         self.anchors: list[tuple[int, int, int]] = []
@@ -627,16 +655,21 @@ class _Tokenized:
             whole = {index: token.content for index, token in added.items() if index in seen and not (
                 token.lstrip or token.rstrip or token.normalized or token.single_word
                 or sum(token.content in other for other in contents) > 1)}
-            self.anchors = [(begin, end, position) for position, (token, (begin, end))
-                            in enumerate(zip(self.ids, encoded["offset_mapping"], strict=True))
-                            if token in whole and text[begin:end] == whole[token]]
+            offsets = encoded["offset_mapping"]
+            self.anchors = [(begin, end, int(position))
+                            for position in np.flatnonzero(np.isin(self.ids, list(whole)))
+                            for begin, end in [offsets[position]]
+                            if text[begin:end] == whole[self.ids[position]]]
         self.ends = [end for _, end, _ in self.anchors]
+        self.begun = {begin: position for begin, _, position in self.anchors} | {len(text): len(self.ids)}
 
     def ids_of(self, text: str) -> _Ids:
         """The ids `text`, another render of the conversation, tokenizes to, as the tokenizer's own
         tokenization of it gives them: this render's up to the last anchor both share whole, then
         `text`'s own from that token on."""
         agreed = len(text) if self.text.startswith(text) else _shared_text(text, self.text)
+        if agreed == len(text) and agreed in self.begun:
+            return _Ids(self.begun[agreed], [])
         last = bisect.bisect_right(self.ends, agreed) - 1
         if last >= 0:
             begin, _, position = self.anchors[last]
@@ -646,7 +679,10 @@ class _Tokenized:
         return _Ids(0, self.encoded(text))
 
     def encoded(self, text: str) -> list[int]:
-        return list(_encoding(self.tokenizer, text)["input_ids"])
+        # Each text once: every assistant turn's header, its generation prompt, is one text a conversation.
+        if text not in self.read:
+            self.read[text] = list(_encoding(self.tokenizer, text)["input_ids"])
+        return self.read[text]
 
 
 def _templated(tokenizer: PreTrainedTokenizerBase) -> bool:
