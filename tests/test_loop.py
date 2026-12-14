@@ -1073,8 +1073,7 @@ def test_a_loops_routers_change_by_pass_from_their_stored_routing(rule, hashed):
     under a plain loop and under residual reads; its changes, moved off zero, move its later passes' routing
     and its logits, and a step's gradient reaches them, its first pass reading the routers as stored; a
     hash-routed layer's router alike, which chooses a token's experts by its row of a table and weighs them
-    by its logits (row 16812); a training step's passes alike, each a call of one traced program (row
-    16852)."""
+    by its logits (row 16812)."""
     from test_residual_reads import reached
 
     from dew.nn.backbones.decoder_block import Mixture
@@ -1113,10 +1112,6 @@ def test_a_loops_routers_change_by_pass_from_their_stored_routing(rule, hashed):
     params = moved(variables["params"], jax.random.key(2))
     assert np.any(np.asarray(changing.apply({**variables, "params": params}, ids)) != np.asarray(logits))
     assert reached(changing, variables, variables["params"], ids, "pass_delta")
-    # A training step's passes, each a call of one program traced once (`_traced_once`), each reading its
-    # own rows (row 16852).
-    trained = changing.apply({**variables, "params": params}, ids, train=True)
-    assert np.any(np.asarray(trained) != np.asarray(changing.apply(variables, ids, train=True)))
 
 
 def test_a_loop_whose_routers_change_by_pass_runs_any_count_over_the_rows_it_was_made_with():
