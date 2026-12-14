@@ -721,9 +721,8 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
 
 def _fused_gradients(states, table, labels, operands, excluded, softcap, columns: _Columns, precision,
                      temperature: float, picked: bool, group: tuple[str, ...]) -> bool:
-    """Whether a head's gradients take the template's products: the bounded head's a vocabulary tile at a
-    time (`linear_ce.head_tile_gradients`, `_bounded_head_bwd`), the whole head's from its kept logits
-    (`linear_ce.head_chunk_gradients`, `_whole_head_bwd`); a plain bf16 head's (no cap, exclusion,
+    """Whether a head's gradients take the template's products a vocabulary tile at a time
+    (`linear_ce.head_tile_gradients`, `_bounded_head_bwd`): a plain bf16 head's (no cap, exclusion,
     temperature, picked target, per-column terms or vocabulary split) wherever its fused loss takes it
     (`linear_ce.takes_head_gradients`). Read once a call, as it traces."""
     if (softcap is not None or excluded is not None or temperature != 1.0 or picked or group
@@ -840,10 +839,7 @@ def _whole_head_bwd(chunks, precision, predict, temperature, picked, group, save
     logits: the logits' cotangent as `_logits_cotangent` gives it to both
     products, the head's gradient accumulated in fp32 once, and an fp32 head's
     state gradient over the tiled head's column tiles (`_state_product`); the
-    logits and their cotangent under the whole head's name (`HEAD_SCOPE`). A
-    plain bf16 head whose fused loss takes the template (`_fused_gradients`)
-    makes no cotangent: both products form it from the kept logits as they read
-    them (`linear_ce.head_chunk_gradients`)."""
+    logits and their cotangent under the whole head's name (`HEAD_SCOPE`)."""
     del predict
     raw, (peaks, masses, rests) = saved
     hidden, table, targets, excluded, softcap, columns = operands
@@ -852,20 +848,6 @@ def _whole_head_bwd(chunks, precision, predict, temperature, picked, group, save
     operands = _operand_dtype(precision, work)
     features = table.shape[1]
     flat, labels = hidden.reshape(-1, features), targets.reshape(-1)
-    if _fused_gradients(flat, table, labels, operands, excluded, softcap, columns, precision, temperature,
-                        picked, group):
-        from dew.nn.kernels.templates.gemm import linear_ce
-
-        # The kept bf16 logits read by both products, whose prologues form their cotangent as they read
-        # them (`linear_ce.head_chunk_gradients`): no fp32 logits or cotangent made.
-        with jax.named_scope(HEAD_SCOPE):
-            d_states, d_table = linear_ce.head_chunk_gradients(
-                raw, table.astype(operands), flat.astype(operands), labels, peaks, masses, rests,
-                loss_cotangent.reshape(-1), partition_cotangent.reshape(-1))
-        d_states, d_table = with_gradients_formed(d_states.reshape(hidden.shape).astype(hidden.dtype),
-                                                  d_table.astype(table.dtype))
-        return (d_states, d_table, zero_from_primal(targets), zero_from_primal(excluded), None,
-                _Columns(None, None))
     with jax.named_scope(HEAD_SCOPE):
         logits, pullback = _capped(_widened(raw), softcap, columns, temperature)
         d_logits = _softmax_cotangent(logits, 0, excluded, peaks, masses, rests, labels,
@@ -1050,10 +1032,9 @@ def _fused_terms(hidden, table, labels, weights, z_loss: float, cap, columns: _C
     taken in the same chunk: the states', the head's (fp32 until every chunk
     is in) and the per-column terms'. A plain bf16 head's chunk the template's
     launch takes (`linear_ce.head_terms`, selected on the chunk's operands)
-    holds its logits as that launch stores them, bf16, and its two backward
-    products form their cotangent from them as they read them
-    (`linear_ce.head_chunk_gradients`): no fp32 logits or cotangent held, three
-    products a chunk."""
+    holds its logits as that launch stores them, bf16, its rows' terms taken in
+    the same launch, and its gradients formed from them by XLA's cotangent and
+    products."""
     count, features = hidden.shape
     work = at_least_fp32(hidden.dtype)
     operands = _operand_dtype(precision, work)
@@ -1074,12 +1055,16 @@ def _fused_terms(hidden, table, labels, weights, z_loss: float, cap, columns: _C
 
             # The chunk's bf16 logits stored by the launch that takes its rows' terms of them, where one runs.
             stored = linear_ce.head_terms(given, product_matrix, targets)
-        if given is not None and stored is not None:
+        if stored is not None:
             loss, peaks, masses, rests, held = stored
             log_z = peaks + jnp.log(masses)
             # The first column holding each row's maximum, as `_row_terms` predicts.
             top = (peaks, jnp.argmax(held, axis=-1).astype(jnp.int32)) if predict else None
-            backward = functools.partial(_stored_chunk_gradients, held, product_matrix, given, targets)
+            # Its cotangent formed once from the stored logits and read by XLA's products: a prologue forming
+            # it in each product forms it again for every tile of the product's columns.
+            logits, pullback = _capped(_widened(held), None, columns, 1.0)
+            backward = functools.partial(_chunk_gradients, logits, pullback, None, targets, product_matrix,
+                                         sliced, operands, precision, work)
         else:
             logits, pullback = _capped(_tile_logits(rounded_operand(sliced.astype(work), operands), matrix,
                                                     precision), cap, columns, temperature)
@@ -1117,15 +1102,6 @@ def _fused_terms(hidden, table, labels, weights, z_loss: float, cap, columns: _C
     outputs, d_table, d_columns = _over_tiles((outputs, d_table, d_columns), count, chunk, tokens)
     summed = None if d_columns is None else jax.tree.map(running_total, d_columns)
     return outputs, None if d_table is None else running_total(d_table), summed
-
-
-def _stored_chunk_gradients(logits, matrix, states, targets, peaks, masses, rests, weight, z_cotangent):
-    """A plain bf16 head's chunk gradients on the template from its stored bf16 `logits`
-    (`linear_ce.head_chunk_gradients`): the states', the head's and its per-column terms', none."""
-    from dew.nn.kernels.templates.gemm import linear_ce
-
-    return (*linear_ce.head_chunk_gradients(logits, matrix, states, targets, peaks, masses, rests, weight,
-                                            z_cotangent), _Columns(None, None))
 
 
 def _chunk_gradients(logits, pullback, excluded, targets, matrix, states, operands, precision, work, peaks,
