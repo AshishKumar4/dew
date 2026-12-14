@@ -939,7 +939,7 @@ class CausalTransformer(LinearProducts):
                 attention_norm=index > 0 or self.first_attention_norm,
                 dex=None if self.dex is None else self.dex.layer(index),
                 streams=layer_streams(self.hyper_connections, index, self.num_layers, self.loop is not None),
-                messaged=self._messaged(index))
+                messaged=self._messaged(index), pass_rows=self._pass_rows(index))
             for index, layer_type in enumerate(types))
 
     @nn.nowrap
@@ -949,6 +949,15 @@ class CausalTransformer(LinearProducts):
             return False
         first, end = self.loop.span(self.num_layers)
         return first <= index < end
+
+    @nn.nowrap
+    def _pass_rows(self, index: int) -> int:
+        """The rows of layer `index`'s router's change by pass (`Loop.router_deltas`): the loop's router rows
+        where the layer is in its block, none else."""
+        if self.loop is None or not self.loop.router_deltas:
+            return 0
+        first, end = self.loop.span(self.num_layers)
+        return self.loop.router_rows if first <= index < end else 0
 
     @nn.nowrap
     def _block(self, specs: tuple[LayerSpec, ...], mixer_spec, factories, wiring: BlockWiring,
@@ -965,7 +974,7 @@ class CausalTransformer(LinearProducts):
             feedforward=(
                 functools.partial(routed, expert_bias=False, media_bias=False, hash_vocab=self.vocab_size)
                 if spec.hash_routed and routed is not None else
-                routed
+                (functools.partial(routed, pass_rows=spec.pass_rows) if spec.pass_rows else routed)
                 if spec.routed and routed is not None else
                 None
                 if spec.width == 0 else

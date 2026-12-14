@@ -198,6 +198,9 @@ class LayerSpec:
     messaged: bool = False
     """Whether the layer is in a looped block that passes messages (`Loop.messages`): it merges the bank
     the pass before left into its sublayers' inputs, through parameters the layers outside hold none of."""
+    pass_rows: int = 0
+    """The rows of its router's change on the loop's later passes where it is a routed layer of a looped block
+    whose routers change by pass (`Loop.router_deltas`, `moe.Router.pass_delta`); none else."""
 
 
 def scan_plan(specs: Sequence[Hashable], first: int, end: int, *, limit: int | None = None,

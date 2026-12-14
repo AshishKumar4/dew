@@ -68,6 +68,7 @@ from ..attention_residuals import (
 )
 from ..dropout import adapter_dropout
 from ..kv_cache import row_axis
+from ..moe import passed_with
 from ..nested import nested
 from ..pass_rules import (
     AnchorShift,
@@ -493,7 +494,8 @@ def _read_pass(module, x, bank, *, block: tuple[int, int] | None, train: bool, d
         bank = initial_bank(reads, point, _stream_dtype(module, x))
         return first_core_read(module, reads, x, point, state), bank, store
     point, weights = bank
-    state, offsets = _evaluated(module, reads, x, point, weights, span, stack)
+    with passed_with(weights if module.loop.router_deltas else None):
+        state, offsets = _evaluated(module, reads, x, point, weights, span, stack)
     return state, offsets, store
 
 
@@ -2163,7 +2165,11 @@ class _Passes:
         if view is not None:
             run = nn.map_variables(run, mapped_collections=WRITTEN, trans_in_fn=view.inside,
                                    trans_out_fn=view.outside, mutable=True)
-        out, bank, left = run(module, entered, bank, store=store, **inputs)
+        # A plain loop's later pass gives its routers' pass rows its one-hot (`Loop.router_deltas`); a
+        # residual read's, its rows' weights, in its evaluation (`_read_pass`).
+        plain = self.loop.router_deltas and residual_reads(self.loop) is None
+        with passed_with(self.loop.router_weights(step) if plain else None):
+            out, bank, left = run(module, entered, bank, store=store, **inputs)
         return (_stepped(self.loop, out, entered, injected), bank), exited, left
 
     def pass_stack(self, steps: range, *, stacked: bool, exits_after: bool = False
