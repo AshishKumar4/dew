@@ -1317,12 +1317,14 @@ class MosaicGmm(_Mosaic):
 
     def _generated_extents(self, ba) -> tuple[int, int | None, int]:
         # A group's rows on average over the call's groups, which a stack read from its `first` matrix
-        # holds fewer of than matrices.
-        tokens = ba.arguments['tokens']
+        # holds fewer of than matrices: the rows it walks (`walked_rows`), a gathered call's its table's,
+        # its routes', not its source tokens' (a top-8 routing's gate and up derived at an eighth of their
+        # rows took no cluster: row 16713's H100 pair ran 4.5% slower at one).
+        walked = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=False)
         depth, width = _matrix_extents(ba)
         # Chained products' depths joined end to end: one contraction the launch walks (`gmm`'s `chained`).
         depth += sum(rows.shape[1] for rows, _ in ba.arguments.get('chained') or ())
-        return -(-tokens.shape[0] // max(ba.arguments['sizes'].shape[0], 1)), depth, width
+        return -(-walked // max(ba.arguments['sizes'].shape[0], 1)), depth, width
 
     def _divides(self, ba, config: tiling.Tiles, target) -> bool:
         # A depth or width the tile does not divide where its last step or column tile runs partial
@@ -1550,13 +1552,13 @@ class MosaicGmm(_Mosaic):
 
         _, depth, width = self._generated_extents(ba)
         assert depth is not None, "a product's steps run over its depth"
-        chained, gather = ba.arguments.get('chained'), ba.arguments.get('gather')
+        chained = ba.arguments.get('chained')
         if layouts := self._families(ba, target):
             _, whole = self._whole_extents(ba, layouts[0])
             # A chained call's depth its products' together, as its launch walks them (`Chained.depth`).
             depth, width = depth if chained else whole.get('depth', depth), whole.get('width', width)
         # The rows its launch walks (`mosaic_gpu.gmm`'s): a gathered call's table's.
-        rows = (ba.arguments['tokens'] if gather is None else gather).shape[0]
+        rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=False)
         groups = ba.arguments['sizes'].shape[0]
         unswapped = dataclasses.replace(tile, swapped=False)
         family = pricing.family_of(unswapped, jnp.bfloat16, target)
@@ -1602,8 +1604,7 @@ class MosaicGmm(_Mosaic):
         from .templates.gemm import pricing, row_tiles
 
         dtype = ba.arguments['tokens'].dtype
-        gather = ba.arguments.get('gather')
-        rows = ba.arguments['tokens'].shape[0] if gather is None else gather.shape[0]
+        rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=False)
         width = _matrix_extents(ba)[1]
         if layouts := self._families(ba, target):
             launched = self._aligned_extents(ba, layouts[0], target, config=config)[1]
@@ -1642,7 +1643,7 @@ class MosaicGmm(_Mosaic):
                 or pricing.family_of(tile, ba.arguments['tokens'].dtype, target).pairs_product):
             return tile
         dense = bool(ba.arguments.get('dense'))
-        if not dense and ba.arguments['tokens'].shape[0] > ba.arguments['sizes'].shape[0] * tile.block_m:
+        if not dense and self._generated_extents(ba)[0] > tile.block_m:
             return tile
         if dense and self.balanced(ba, tile, target):
             return tile

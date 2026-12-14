@@ -358,6 +358,36 @@ def test_a_refused_gathered_tile_leaves_its_launch_a_config_it_takes(depth):
         assert offered is not None and offered not in refused and op.legal(ba, offered, target), offered
 
 
+def test_a_gathered_products_tile_is_derived_at_the_rows_it_walks():
+    """A gathered product's tile derived at the rows it walks, its table's (`walked_rows`), as the product of
+    those rows ungathered: on an H100 each group's matrix multicast to a cluster of two where its routed rows
+    hold a tile's (a top-8 routing's gate and up, derived at an eighth of their rows, took no cluster and ran
+    4.5% slower than at one)."""
+    bf16 = jnp.bfloat16
+    groups, routed, tokens, depth, width = 8, 8192, 512, 512, 512
+    sizes = jnp.full((groups,), routed // groups, jnp.int32)
+
+    def derived(rows: int, gather):
+        def product(x, w):
+            return gemm.gemm(x, w, sizes, compute=bf16, out_dtype=bf16, gather=gather)
+
+        shapes = (jax.ShapeDtypeStruct((rows, depth), bf16),
+                  jax.ShapeDtypeStruct((groups, depth, width), bf16))
+        with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
+              tuning.seen() as launches):
+            jax.make_jaxpr(product)(*shapes)
+            [ba] = [observed.arguments for observed in launches
+                    if isinstance(observed.arguments.op, grouped_matmul.MosaicGmm)]
+            op = ba.op
+            assert isinstance(op, grouped_matmul.MosaicGmm), op
+            tile = op.derived(ba, generation.gpu_target())
+        assert tile is not None
+        return tile.block_m, tile.block_n, tile.warpgroups, tile.cluster
+
+    gathered = derived(tokens, jnp.arange(routed, dtype=jnp.int32) % tokens)
+    assert gathered == derived(routed, None) and gathered[-1] == 2, gathered
+
+
 def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model():
     """`producers.rungs` of a gathered warpgroup MMA tile a compile refused at its producer's least, its
     consumers' model past the program's entry share (a fused gated paired launch at 128 x 128, its pair read
