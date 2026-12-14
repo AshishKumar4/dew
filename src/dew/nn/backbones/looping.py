@@ -2286,7 +2286,7 @@ class _Passes:
                 self.estimates.append(estimates)
         else:
             state, exited = self.scan(later, steps, carry, xs)
-        (x, bank), (leavings, outputs, gated) = state[:2], (state[2] if len(state) > 2 else exited)
+        (x, bank), (leavings, outputs, gated) = state[:2], (state[2] if exited is None else exited)
         if exits and (self.exit_outputs or gated is not None):
             ran = None if passes is None else jnp.arange(steps.start, steps.stop) < passes
             self.exited.extend(_sown_exits(model, leavings, outputs, gated, ran, self.valid))
@@ -2328,7 +2328,7 @@ class _Passes:
                 return (*state, exits_filled(carry[2], exited, step - first), taps_relayed(carry[3]))
 
             # A skipped pass hands its carry on: its exits' row as `exit_buffers` wrote it, its taps as is.
-            skip, held = (lambda module, carry: carry), (lambda module, carry: ran(module, carry, True))
+            skip, held = (lambda module, carry: carry), (lambda module, carry: ran(module, carry, held=True))
             branches = (skip, ran) if backprop is None else (skip, held, ran)
             return taps_stopped(lambda module, carry: sown_switch(
                 counted_branch(step, passes, backprop), branches, module, carry), carry[3])(module, carry)

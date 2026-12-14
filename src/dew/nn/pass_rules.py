@@ -31,6 +31,8 @@ from flax import linen as nn
 
 from .._records import ADDED
 from .activations import logistic
+from .derivative_kinds import Protected
+from .derivatives import contracted, declared_derivative, declared_tangent
 from .precision import at_least_fp32, rms_statistics
 from .sharding import LogicalAxes, constrained, residual_axes
 
@@ -741,40 +743,46 @@ def exits_filled(buffers: tuple, exits: tuple, index) -> tuple:
 
 
 
-@jax.custom_jvp
-def _tap(value: jax.Array) -> jax.Array:
-    """A zero shaped as `value`, its tangent `value`'s: where a parameter's gradient gathers
-    (`gradient_taps`)."""
+def _zero(value: jax.Array) -> jax.Array:
     return jnp.zeros_like(value)
 
 
-_tap.defjvps(lambda tangent, out, value: tangent)
+def _tap_tangent(primals, tangents):
+    return _zero(primals[0]), tangents[0]
 
 
-@jax.custom_jvp
-def _tapped(value: jax.Array, tap: jax.Array) -> jax.Array:
-    """`value`, its tangent `tap`'s alone: a parameter read through its tap (`taps_read`)."""
+def _read(value: jax.Array, tap: jax.Array) -> jax.Array:
     return value
 
 
-@_tapped.defjvp
-def _tapped_jvp(primals, tangents):
-    # The value handed back as it came, so a switch reading it saves the parameter it was given for its
-    # backward, no output of its own.
-    return primals[0], tangents[1]
+def _read_forward(value: jax.Array, tap: jax.Array):
+    # The value handed back as it came (a saving rule's own operand, `derivatives.marked`), so a switch
+    # reading it saves the parameter it was given for its backward, no output of its own.
+    return value, None
 
 
-@jax.custom_jvp
-def _relayed(tap: jax.Array) -> jax.Array:
-    """`tap`, its tangent a value of its own: a pass that runs hands its taps on so (`taps_relayed`)."""
-    return tap
+def _read_backward(residuals, cotangent):
+    return None, cotangent
 
 
-@_relayed.defjvp
-def _relayed_jvp(primals, tangents):
-    # A tangent that is not the one given: JAX drops an output every branch of a switch forwards, and with it
-    # the skipped branch's identity, its transpose then a zero gradient written for each tap.
-    return primals[0], tangents[0] * 1
+def _relay_tangent(primals, tangents):
+    # A tangent of a call's own, never the one given: JAX drops an output every branch of a switch forwards,
+    # and with it the skipped branch's identity, its transpose then a zero gradient written for each tap.
+    return primals[0], tangents[0]
+
+
+_tap = contracted("test_a_loops_gradient_taps_hold_every_order")(
+    declared_tangent(Protected(), _zero, _tap_tangent))
+"""A zero shaped as a parameter, its tangent the parameter's: where its gradient gathers (`gradient_taps`)."""
+
+_tapped = contracted("test_a_loops_gradient_taps_hold_every_order")(
+    declared_derivative(Protected(), _read, _read_forward, _read_backward))
+"""A parameter read through its tap (`taps_read`): its value, its gradient the tap's alone, the parameter
+itself saved for the backward, never a value of the read's own."""
+
+_relayed = contracted("test_a_loops_gradient_taps_hold_every_order")(
+    declared_tangent(Protected(), lambda tap: tap, _relay_tangent))
+"""A tap a pass that runs hands on (`taps_relayed`): its value, its tangent a value of its own."""
 
 
 def gradient_taps(model: nn.Module, views: Sequence) -> dict | None:
@@ -786,12 +794,13 @@ def gradient_taps(model: nn.Module, views: Sequence) -> dict | None:
     parameters wrote a zero cotangent of each that a skipped pass does not read, every one a copy (an sm103
     looped step's hundreds). The entries of the layers `views` run (a pass's block and, exiting, its coda)
     and of no layer, floating throughout; None while the parameters are made."""
+    from .backbones.decoder_stack import PassView
     from .backbones.layer_names import group_layers
 
     if model.is_initializing() or model.is_mutable_collection('params'):
         return None
     parts = [part for view in views
-             for part in ((view.block, view.coda) if hasattr(view, 'coda') else (view,))]
+             for part in ((view,) if isinstance(view, PassView) else (view.block, view.coda))]
     read = {layer for part in parts for layer in range(part.first, part.first + part.count)}
     return {name: jax.tree.map(_tap, tree) for name, tree in model.variables.get('params', {}).items()
             if ((run := group_layers(name)) is None or not read.isdisjoint(run))
