@@ -59,12 +59,22 @@ def rows(arrays: tuple, axes_of: tuple, group_sizes: jax.Array, rows: int) -> tu
 
 def launchable(arrays: tuple, axes_of: tuple) -> tuple[tuple, tuple, tuple]:
     """The side operands and axes a launch takes, each dimension of one squeezed out, and each one's
-    positions of them, which the launch gives the hook back (`Hooks`)."""
+    positions of them, which the launch gives the hook back (`Hooks`); an abstract operand's
+    (`jax.ShapeDtypeStruct`, a pricing's stand-in) its shape so squeezed."""
     positions = tuple(tuple(i for i, axis in enumerate(axes) if axis is None) for axes in axes_of)
-    squeezed = tuple(jnp.squeeze(array, where) if where else array
-                     for array, where in zip(arrays, positions, strict=True))
+    squeezed = tuple(_squeezed(array, where) for array, where in zip(arrays, positions, strict=True))
     named = tuple(tuple(axis for axis in axes if axis is not None) for axes in axes_of)
     return squeezed, named, positions if any(positions) else ()
+
+
+def _squeezed(array, where: tuple[int, ...]):
+    """`array` without its dimensions of one at `where`; an abstract one's shape alone."""
+    if not where:
+        return array
+    if isinstance(array, jax.ShapeDtypeStruct):
+        kept = tuple(extent for at, extent in enumerate(array.shape) if at not in where)
+        return jax.ShapeDtypeStruct(kept, array.dtype)
+    return jnp.squeeze(array, where)
 
 
 def finished(epilogue: Hook) -> tuple[Callable, tuple[jax.Array, ...]]:

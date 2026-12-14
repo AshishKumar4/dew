@@ -126,7 +126,8 @@ def test_a_routed_pairs_launch_seconds_are_its_launchs_own():
 def test_a_scaled_routed_pairs_launch_seconds_take_its_prologue():
     """`fused_gemm.launch_seconds` of a mixture's gate and up pair whose rows a prologue scales by their
     routes' weights (`moe.ExpertMLP(scale_inputs=True)`, `moe._streamed`'s): its walk at its own launch's
-    tile on an H100, the prologue's side read and its registers the tile's, given as the call gives it."""
+    tile on an H100, the prologue's side read and its registers the tile's, given as the call gives it, a
+    scale a row laid `[rows, 1]` too (its dimension of one broadcast, `sides.launchable`)."""
     from dew.nn import moe
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.templates.hooks import Hook, Side
@@ -139,6 +140,8 @@ def test_a_scaled_routed_pairs_launch_seconds_take_its_prologue():
                            scale_inputs=True)
     params = jax.eval_shape(module.init, jax.random.key(0), x, weights, indices)
     scaled = Hook(moe._scaled, (Side(jax.ShapeDtypeStruct((tokens * top,), bf16), ('rows',)),))
+    columned = Hook(lambda rows, scales: rows * scales,
+                    (Side(jax.ShapeDtypeStruct((tokens * top, 1), bf16), ('rows', None)),))
     with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic", gated_mlp="apart"),
           tuning.seen() as launches):
         jax.eval_shape(lambda params, *operands: module.apply(params, *operands), params, x, weights, indices)
@@ -148,10 +151,11 @@ def test_a_scaled_routed_pairs_launch_seconds_take_its_prologue():
         assert isinstance(own.op, grouped_matmul.MosaicGmm)
         assert own.arguments.arguments["hooks"].prologue is not None
         launched = own.op.derived_seconds(own.arguments, target)
-        priced = fused_gemm.launch_seconds(tokens * top, hidden, expert, bf16, None, paired=True,
-                                           epilogue=None, out_dtypes=(bf16,) * 2, target=target,
-                                           groups=experts, gathered=tokens, prologue=scaled)
-    assert launched is not None and priced == launched, (priced, launched)
+        priced, broadcast = (fused_gemm.launch_seconds(tokens * top, hidden, expert, bf16, None, paired=True,
+                                                       epilogue=None, out_dtypes=(bf16,) * 2, target=target,
+                                                       groups=experts, gathered=tokens, prologue=prologue)
+                             for prologue in (scaled, columned))
+    assert launched is not None and priced == launched == broadcast, (priced, launched, broadcast)
 
 
 @pytest.mark.check1_shards(seeds=32, per_task=8)
