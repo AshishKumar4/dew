@@ -1537,6 +1537,11 @@ NEIGHBOURS = 3
 """The most variants a call's derived tiles have beside them (`Mosaic.neighbours`: the value block either
 side of the derived one and its stages' other depth), the resource gate's variant groups (`GATE_GROUPS`)."""
 
+NEIGHBOURED = 'qwen3.5-27b-gdn'
+"""The geometry whose forward's variants the gate compiles (`NEIGHBOURS`): the opt-in tuner's neighbours are
+one rule (`Mosaic.neighbours`) whatever the form, compiled at the production gated delta net's; at every
+geometry they were ~60 s of the gate's compiles."""
+
 
 TWO_ROLES = 'two roles'
 """A training group's variant: its walks at two consumer roles a program (`Tiles.walkers`), compiled apart
@@ -1565,7 +1570,7 @@ def _groups():
                     if not packed:
                         if training:
                             yield name, dtype, training, packed, TWO_ROLES
-                        elif dtype == jnp.bfloat16:
+                        elif dtype == jnp.bfloat16 and name == NEIGHBOURED:
                             for variant in range(NEIGHBOURS):
                                 yield name, dtype, training, packed, variant
 
