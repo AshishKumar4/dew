@@ -116,6 +116,13 @@ def unbuilt():
         _UNBUILT.reset(token)
 
 
+def _formed_alone(epilogue, out_dtypes, beside) -> bool:
+    """Whether a `gemm` asking for one output (no `out_dtypes`, nothing `beside`) runs as its tuple of one:
+    its epilogue states that output's form (`hooks.Formed`: `wide.Narrowed`'s narrowed product), which a
+    launch stores only as one of several outputs, its one output returned alone."""
+    return out_dtypes is None and not beside and stated_forms(epilogue) is not None
+
+
 def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
          group_sizes: jax.Array | np.ndarray | None = None, *,
          transpose_rhs: bool = False, prologue: Hook = NO_HOOK, epilogue: Hook = NO_HOOK, out_dtype,
@@ -180,10 +187,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     group_sizes, first = _grouped(lhs, rhs, group_sizes, layer)
     held = _held(group_sizes)
     dtypes = tuple(jnp.dtype(dtype) for dtype in (out_dtypes or (out_dtype,) * (1 + len(beside))))
-    # One output asked for whose form its epilogue states (`hooks.Formed`: `wide.Narrowed`'s narrowed
-    # product) runs as a tuple of one, which a launch stores only as one of several, returned alone.
-    formed_alone = out_dtypes is None and not beside and stated_forms(after) is not None
-    several = bool(formed_alone or out_dtypes or beside)
+    several = bool((formed_alone := _formed_alone(after, out_dtypes, beside)) or out_dtypes or beside)
     plain = {'transpose_rhs': transpose_rhs, 'interpret_on_cpu': interpret_on_cpu, 'precision': precision,
              'dense': dense}
 
@@ -2233,23 +2237,17 @@ def _in_parts(product, lhs, rhs, counts: tuple[int, int], epilogue, epilogue_arr
     next one's epilogue (`_added`), the last one's epilogue `epilogue` on the whole sum; as exact as the fp32
     product whole, its sums fp32's (an exactly split operand's parts sum to it, row 5405)."""
     left, right = _bf16_parts(lhs, counts[0]), _bf16_parts(rhs, counts[1])
-    pairs = terms(*counts)
-    wide = (jnp.dtype(jnp.float32),)
+    *earlier, (i, j) = terms(*counts)
     total = None
-    for index, (i, j) in enumerate(pairs):
-        last = index == len(pairs) - 1
-        if total is None and not last:
-            total = product(left[i], right[j], None, (), (), wide)
-            continue
-        if not last:
-            total = product(left[i], right[j], _added, (total,), (('rows', 'columns'),), wide)
-            continue
-        if total is None:
-            return product(left[i], right[j], epilogue, epilogue_arrays, epilogue_axes, dtypes)
-        whole = (functools.partial(_summed_then, epilogue) if epilogue is not None else _added)
-        return product(left[i], right[j], whole, (total, *epilogue_arrays),
-                       (('rows', 'columns'), *epilogue_axes), dtypes)
-    raise AssertionError("a product has a pair of parts")
+    for a, b in earlier:
+        summed = () if total is None else (total,)
+        total = product(left[a], right[b], _added if summed else None, summed,
+                        (('rows', 'columns'),) * len(summed), (jnp.dtype(jnp.float32),))
+    if total is None:
+        return product(left[i], right[j], epilogue, epilogue_arrays, epilogue_axes, dtypes)
+    whole = functools.partial(_summed_then, epilogue) if epilogue is not None else _added
+    return product(left[i], right[j], whole, (total, *epilogue_arrays), (('rows', 'columns'), *epilogue_axes),
+                   dtypes)
 
 
 def _bf16_parts(x, count: int) -> tuple[jax.Array, ...]:
