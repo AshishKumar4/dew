@@ -100,11 +100,13 @@ def linear_ce_registers(tiles: Tiles, dtype, *, has_bias: bool, target) -> int |
     vectors = 5 * family.row_registers(tiles.share, jnp.float32)
     if has_bias:
         vectors += family.column_registers(columns, jnp.float32)
-    # Beside the accumulators, the finish's exponentials, fp32, half its tile's live at once as its row sums
-    # take them (a compile-only sm90's 4B head: 256 x 128 and 128 x 256 held within its raised registers, a
-    # consumer's 128 x 128 and 64 x 256 accumulators; 256 x 192, priced without them, spilled).
+    # Beside a warpgroup MMA's accumulators, the finish's exponentials, fp32, half its tile's live at once as
+    # its row sums take them (a compile-only sm90's 4B head: 256 x 128 and 128 x 256 held within its raised
+    # registers, a consumer's 128 x 128 and 64 x 256 accumulators; 256 x 192, priced without them, spilled).
+    warpgroup = family.widest_product is not None
     epilogue = epilogue_registers(family, tiles.share, columns, (jnp.float32,), vectors=vectors,
-                                  tiles=(jnp.float32,), has_hook=True, hooked=columns // 2)
+                                  tiles=(jnp.float32,) if warpgroup else (), has_hook=True,
+                                  hooked=columns // 2 if warpgroup else None)
     return plain + epilogue
 
 
