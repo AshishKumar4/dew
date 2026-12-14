@@ -343,12 +343,14 @@ def _spread(array, size: int, width: int) -> tuple[int, bool]:
 
 def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str, dtypes: tuple,
                 interpret: bool, weight=None, statistics=None, row_block: int | None = None,
-                warps: int | None = None, programs: int | None = None, mosaic: bool = True):
+                warps: int | None = None, programs: int | None = None, mosaic: bool = True, along: int = 0):
     """Reduce each row and map the result back over its columns.
 
     For each tile, terms(*operands, weight=..., statistic=..., mask=...) returns the fp32
     summands and a carry. finish(carry, sums) returns the row outputs followed by one saved
-    statistic per row, or in reverse the weight-gradient contributions. Each reverse program
+    statistic per row, or in reverse the weight-gradient contributions, and with `along` that many tiles of
+    summands more, each row's summed over its tiles as the map writes them into an fp32 output a value a row
+    (a reduction of the mapped rows: an injection's cotangent, of the input's). Each reverse program
     owns one residue of a periodic weight and writes one row of fp32 partials. `mosaic`, whether the hooks
     lower on Mosaic GPU (`_warpgroups`).
 
@@ -394,7 +396,8 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     m, n = outputs.axis(x, 0), outputs.axis(x, 1)
     side = (outputs.output(jnp.float32, m.sized(count), n) if partial else
             None if reverse else outputs.output(jnp.float32, m))
-    out_type = (*(None if dt is None else outputs.output(dt, m, n) for dt in dtypes), side)
+    out_type = (*(None if dt is None else outputs.output(dt, m, n) for dt in dtypes),
+                *(outputs.output(jnp.float32, m) for _ in range(along)), side)
 
     # A row of several tiles read once (QuACK's): its sources staged in shared memory as its sum reads them,
     # its map reading them back, where they fit beside the reduction's scratch.
@@ -403,9 +406,10 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     staging = family is not None and width > columns and _fits(family, target, staged)
     # A forward row too wide for one CTA's shared memory split over a pair where the GPU runs pairs, each
     # CTA staging its half and the pair's total handed between them (`across.total_across_pair`, QuACK's
-    # cluster reduction); never interpreted, whose interpreter signals no peer's barrier.
+    # cluster reduction); never interpreted, whose interpreter signals no peer's barrier, nor where its map
+    # sums its rows (`along`), whose halves each CTA would sum and write alone.
     scratch = staged if staging else ()
-    if (family is not None and not staging and not interpret and statistics is None
+    if (family is not None and not staging and not interpret and statistics is None and not along
             and width % (2 * columns) == 0 and target.architecture.cluster >= 2):
         halves = (*(staged_row(width // 2, a.dtype) for a in rowed),
                   *across.pair_totaling(PAIRED_TILE).values())
@@ -413,7 +417,7 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     paired = bool(scratch) and not staging
     entry = _Reduction(size, width, height, columns, groups, period, trips, direct, terms, finish,
                        staged=len(rowed) if scratch else 0, scratched=len(scratch), paired=paired,
-                       spread=spread)
+                       spread=spread, along=along)
     args = (*arrays, weight, statistics)
     body = functools.partial(entry.run, len(arrays))
     if direct:
@@ -470,7 +474,8 @@ class _Reduction:
     stages each tile it reads, its map reads them back. A `paired` program is a CTA pair, each CTA its half
     of each row's tiles, the halves' sums totaled across the pair (`across.total_across_pair`); `scratched`,
     the launch's scratch refs past its outputs; `spread`, how each source is read along the rows
-    (`_spread`)."""
+    (`_spread`); `along`, the sums of its mapped rows `finish` states beside its outputs, each written a value
+    a row."""
 
     size: int
     width: int
@@ -486,6 +491,7 @@ class _Reduction:
     staged: int = 0
     scratched: int = 0
     paired: bool = False
+    along: int = 0
 
     def load(self, ref, row, start):
         if self.direct:
@@ -502,6 +508,12 @@ class _Reduction:
         else:
             cols = start + jnp.arange(self.columns)
             triton.store(ref.at[row, cols], value.astype(ref.dtype), mask=cols < self.width)
+
+    def summed(self, values, mask):
+        """A tile's summands summed along each of its rows in fp32, its masked columns none."""
+        if mask is None:
+            return jnp.sum(values, dtype=jnp.float32)[None]
+        return jnp.sum(jnp.where(mask, values, 0), axis=1, dtype=jnp.float32)
 
     def tile(self, sources, scale, saved, row, residue, c, stages=None, staging: bool = False,
              held_from: jax.Array | int = 0):
@@ -551,9 +563,7 @@ class _Reduction:
             weights = self.load(scale, weight_row, start).astype(jnp.float32)
         values, carry = self.terms(*map(read, sources, held_stages, self.spread), weight=weights,
                                    statistic=statistic, mask=True if mask is None else mask)
-        total = (jnp.sum(values, dtype=jnp.float32)[None] if mask is None else
-                 jnp.sum(jnp.where(mask, values, 0), axis=1, dtype=jnp.float32))
-        return total, carry, start, at, mask
+        return self.summed(values, mask), carry, start, at, mask
 
     def run(self, inputs, *refs):
         *sources, scale, saved = refs[:inputs + 2]
@@ -561,7 +571,8 @@ class _Reduction:
         stages = scratch[:self.staged] or None
         totaling = dict(zip(across.pair_totaling(PAIRED_TILE), scratch[self.staged:], strict=True)
                         ) if self.paired else None
-        *destinations, extra = refs[inputs + 2:len(refs) - self.scratched]
+        *written, extra = refs[inputs + 2:len(refs) - self.scratched]
+        destinations, alongs = written[:len(written) - self.along], written[len(written) - self.along:]
         index = lax.axis_index("rows") if self.direct else pl.program_id(0)
         group, residue = index // self.period, index % self.period
         steps = pl.cdiv(self.width, self.columns)
@@ -584,9 +595,11 @@ class _Reduction:
                 spread = gpu.layout_cast(jnp.full(PAIRED_TILE, total[0], jnp.float32), gpu.Layout.WGMMA)
                 total = jnp.max(across.total_across_pair(spread, totaling))[None]
 
-            def store(c, held):
+            def store(c, carried):
+                held, sums = carried
                 _, carry, start, at, mask = single if single is not None else tile(c)
-                values, other = self.finish(carry, total)
+                values, other, *mapped = self.finish(carry, total)
+                sums = tuple(s + self.summed(each, mask) for s, each in zip(sums, *mapped, strict=True))
                 for out, value in zip(destinations, values, strict=True):
                     if out is not None:
                         if self.direct:
@@ -606,15 +619,20 @@ class _Reduction:
                 elif partial:
                     contribution = other if mask is None else jnp.where(mask, other, 0)
                     if single is not None:
-                        return held + (contribution[0] if self.direct else contribution)
+                        return held + (contribution[0] if self.direct else contribution), sums
                     earlier = self.load(extra, index, start)
                     update = contribution[0] if self.direct else contribution.sum(axis=0)
                     self.write(extra, index, start, earlier + update)
-                return held
+                return held, sums
 
-            if single is not None:
-                return store(0, accumulated)
-            return lax.fori_loop(lo, hi, store, accumulated)
+            started = (accumulated, tuple(jnp.zeros((self.height,), jnp.float32) for _ in alongs))
+            held, sums = store(0, started) if single is not None else lax.fori_loop(lo, hi, store, started)
+            for out, value in zip(alongs, sums, strict=True):
+                if self.direct:
+                    out[row] = value[0]
+                else:
+                    triton.store(out.at[row], value, mask=row < self.size)
+            return held
 
         if partial and steps > 1:
             def clear(c, _):
