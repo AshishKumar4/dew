@@ -30,7 +30,7 @@ from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Staged, Statement, bind
 from dew.nn.joined import Projections, projection_requirements, projections_of
 from dew.nn.kernels import gemm, projections, selection
-from dew.nn.kernels.generation import INHERENT, Choice, chosen, gpu_target
+from dew.nn.kernels.generation import INHERENT, Choice, Route, chosen, gpu_target
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, Requirement, analysed, forced, select
 from dew.nn.kernels.targets import GpuTarget
 from dew.nn.kernels.templates.gemm import launched_whole, wide
@@ -132,8 +132,8 @@ class GatedCase:
                     precision=self.precision, dense=True, paired=None, first=None, gather=None,
                     scatter=None, summed_as=())
                 case = grouped_matmul.grouped_case(*call, product=product, whole=self.whole)
-                if (picked := _picked(case)) != grouped_matmul.MOSAIC.name:
-                    return _untaken(case, picked, "the wide gated product")
+                if (refused := _untaken(_route(case), "the wide gated product")) is not None:
+                    return refused
                 # A packed SwiGLU's pullback is XLA's (`_packed_pull`): no launch of its down or gradients.
                 if not _packed_pull(self.unclamped_swiglu):
                     if not projections.launches(hidden, down, self.dtype, self.precision, whole=self.whole):
@@ -223,24 +223,32 @@ def _paired_epilogue(hook: Callable, dtype: jnp.dtype, *, dense: bool,
     return (_RetainedPair(rounded) if retained else rounded), (dtype, dtype, dtype)
 
 
-def _picked(case) -> str:
-    """The kernel the GEMM selector takes for a grouped product's `case` (`grouped_matmul.grouped_case`)."""
+def _route(case) -> Route:
+    """The GEMM selector's route for a grouped product's `case` (`grouped_matmul.grouped_case`), reported
+    nowhere (`selection.decided`): the kernel it takes, the one it prefers and why that one refused, and the
+    kernel the run names for grouped products."""
     # Read at a call: a run configuration imports this module, whose domain imports no tuner (test_imports).
     from dew.nn.kernels import grouped_matmul
 
-    return selection.selected(grouped_matmul.GROUPED, case).name
+    return selection.decided(grouped_matmul.GROUPED, case)
 
 
-def _untaken(case, picked: str, what: str) -> Refusal:
-    """Why the GEMM selector takes `picked`, not the template, for `what` (`case` its grouped product's): the
-    template kernel's own refusal, its detail naming `what`, under the row of the GEMM requirement that gives
-    it (`selection.Requirement.check` keeps it); else the selector's preference."""
+def _untaken(route: Route, what: str) -> Refusal | None:
+    """Why the GEMM selector's `route` for `what` takes another kernel than the template, None where it takes
+    the template: the run naming that other kernel for grouped products (`chosen`); else the template's own
+    refusal its route holds, its detail naming `what`, under the row of the GEMM requirement that gives it
+    (`selection.Requirement.check` keeps it), or the measured preference over it; else the selector's
+    preference."""
     from dew.nn.kernels import grouped_matmul
 
-    found = grouped_matmul.MOSAIC.refused(case)
-    if found is None:
-        return Refusal('launched', f"the GEMM selector prefers {picked} for {what} here")
-    return dataclasses.replace(found, detail=f"{what}: {found.detail}")
+    template = grouped_matmul.MOSAIC.name
+    if route.kernel == template:
+        return None
+    if route.forced not in (None, template):
+        return Refusal('named', f"{what}: the run names {route.forced} for grouped products")
+    if route.preferred == template and route.refusal is not None:
+        return dataclasses.replace(route.refusal, detail=f"{what}: {route.refusal.detail}")
+    return Refusal('launched', f"the GEMM selector prefers {route.kernel} for {what} here")
 
 
 def _gradients_refusal(rows: jax.ShapeDtypeStruct, hidden: jax.ShapeDtypeStruct, gate_width: int,
@@ -261,8 +269,8 @@ def _gradients_refusal(rows: jax.ShapeDtypeStruct, hidden: jax.ShapeDtypeStruct,
                                         out_dtype=dtype, interpret=False, promoted=product.promoted,
                                         dense=True)
         case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
-        if (picked := _picked(case)) != grouped_matmul.MOSAIC.name:
-            return _untaken(case, picked, what)
+        if (refused := _untaken(_route(case), what)) is not None:
+            return refused
     return None
 
 
@@ -315,15 +323,11 @@ def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down
     def untabled(case, table, retry, what: str) -> Refusal | None:
         # Mirror `gemm._gemm`: only when no tabled launch takes `gather`/`scatter` (`XLA`), `gemm._gemm`
         # gathers/scatters around the untabled grouped launch; CUTLASS runs with an XLA-formed prologue.
-        picked = _picked(case)
-        if picked == mosaic:
-            return None
-        if picked != grouped_matmul.XLA.name or table is None:
-            return _untaken(case, picked, what)
-        retried = retry()
-        return None if (picked := _picked(retried)) == mosaic else _untaken(retried, picked, what)
+        route = _route(case)
+        if route.kernel == grouped_matmul.XLA.name and table is not None:
+            route = _route(retry())
+        return _untaken(route, what)
 
-    mosaic = grouped_matmul.MOSAIC.name
     with generation.routes(alone=True):
         try:
             sorted_lhs = (sorted_rows, rows.shape[-1])
@@ -331,9 +335,9 @@ def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down
                                lambda: pair_case(jax.ShapeDtypeStruct(sorted_lhs, dtype), None, epilogue,
                                                  output_dtypes), "the paired product")
             if refused is None and isinstance(epilogue, _RetainedPair):
-                case = pair_case(rows, None, epilogue.unsaved(), output_dtypes[epilogue.residuals:])
-                if (picked := _picked(case)) != mosaic:
-                    refused = _untaken(case, picked, "the paired product's recomputed form")
+                refused = _untaken(_route(pair_case(rows, None, epilogue.unsaved(),
+                                                    output_dtypes[epilogue.residuals:])),
+                                   "the paired product's recomputed form")
             if refused is None:
                 refused = untabled(down_case(scatter), scatter, lambda: down_case(None), "the down product")
             if refused is None and dense:
