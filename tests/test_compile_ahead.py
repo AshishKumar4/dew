@@ -93,6 +93,29 @@ def need_ahead(trainer, rows) -> int:
         return trainer.plan["pool"]["limit"] - trainer.plan["probes"][0]["headroom"]
 
 
+
+def test_a_scanned_steps_replicated_vectors_reduce_after_its_layers_scan():
+    """A step over two compile-only H100s splitting its matrices (fsdp 2, the default layout's) whose scanned
+    layers each read their norms' [1024] scales whole: each layer's scale gradients, stored by the scan, are
+    reduced across the devices after it (`memory.COLLECTIVES`' code motion bound), not an all-reduce a layer
+    inside it, where XLA's default bound of 10 KiB kept the scan's stored gradients, 12 KiB a scale, in it
+    (row 16816)."""
+    from sharded import between_devices
+
+    from dew.nn.kernels import generation
+    from dew.telemetry.trace import collective
+    from dew.training.ahead import compile_ahead
+
+    model = models.build("causal_transformer", vocab_size=VOCAB, **{**TINY_DECODER, "emb_features": 1024,
+                                                                     "mlp_features": 1024, "num_heads": 8})
+    trainer = Trainer(LMObjective(model, SEQ_LEN), optax.sgd(1e-3), key=jax.random.key(0),
+                      mesh=MeshSpec(fsdp=2).build(gpus("sm90", 2)))
+    with generation.chosen(layer_scan="scanned"):
+        compile_ahead(trainer, token_rows(VOCAB, BATCH, SEQ_LEN + 1))
+    looped = [(op.op, op.runs, op.shapes) for op in between_devices(trainer.executable)
+              if collective(op.op) == "all-reduce" and op.runs > 1]
+    assert not looped, looped
+
 def test_a_bfloat16_decoders_step_compiles_ahead_for_an_a100():
     """A custom VJP in the bf16 decoder must not prevent recognition during lowering."""
     from dew.training.ahead import compile_ahead
