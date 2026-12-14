@@ -465,26 +465,8 @@ def test_a_gated_experts_pullback_is_a_blackwell_down_projections_epilogue():
     a B200 and a B300, its side tiles staged a read-out chunk at a time (`allocations.side_columns`), its
     tile the plain product's; on an H100, whose sides it stages whole beside its walk, the 128 x 256 tile
     falls to 128 x 128 and the pullback runs apart."""
-    from dew.nn import moe
-
-    rows, depth, width, experts = 196608, 2048, 512, 256
-    sizes = jnp.full((experts,), rows // experts, jnp.int32)
-
-    def loss(x, gate, up, down):
-        out = moe.gated_experts(x, gate, up, down, sizes, jnp.bfloat16, "auto", None, "swiglu", None)
-        return jnp.sum(out.astype(jnp.float32))
-
-    shapes = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
-              *(jax.ShapeDtypeStruct((experts, depth, width), jnp.bfloat16),) * 2,
-              jax.ShapeDtypeStruct((experts, width, depth), jnp.bfloat16))
-    pulled = {}
-    for target in ("sm90", "sm100", "sm103"):
-        with generation.assumed(target), tuning.seen() as launched:
-            jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2, 3)), *shapes)
-        pulled[target] = [each.arguments.arguments["hooks"].epilogue is not None for each in launched
-                          if isinstance(each.op, grouped_matmul.MosaicGmm)
-                          and each.arguments.arguments["tokens"].shape == (rows, depth)
-                          and each.arguments.arguments["kernel"].shape == (experts, width, depth)]
+    pulled = {target: [call["hooks"].epilogue is not None for call in _down_input_gradients(target)]
+              for target in ("sm90", "sm100", "sm103")}
     assert pulled == {"sm90": [False], "sm100": [True], "sm103": [True]}, pulled
 
 
@@ -654,6 +636,14 @@ def test_a_gated_products_cotangent_is_stored_as_its_vjp_reads_it():
     experts of 2048 to 512, on an H100 and a B300) forms its gated product's cotangent in bf16, the dtype its
     VJP reads it in, whether that VJP is its epilogue or runs apart in XLA; fp32 stored, a layer wrote and
     read back 400 MB more to round it there."""
+    for target in ("sm90", "sm103"):
+        stored = [call["out_dtype"] for call in _down_input_gradients(target)]
+        assert stored == ["bfloat16"], (target, stored)
+
+
+def _down_input_gradients(target: str) -> list:
+    """A gated experts layer's down projection's input gradient launches on `target` (a step's 196608 routed
+    rows over 256 experts of 2048 to 512), as its loss's gradient makes them: each one's bound arguments."""
     from dew.nn import moe
 
     rows, depth, width, experts = 196608, 2048, 512, 256
@@ -666,14 +656,11 @@ def test_a_gated_products_cotangent_is_stored_as_its_vjp_reads_it():
     shapes = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
               *(jax.ShapeDtypeStruct((experts, depth, width), jnp.bfloat16),) * 2,
               jax.ShapeDtypeStruct((experts, width, depth), jnp.bfloat16))
-    for target in ("sm90", "sm103"):
-        with generation.assumed(target), tuning.seen() as launched:
-            jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2, 3)), *shapes)
-        stored = [each.arguments.arguments["out_dtype"] for each in launched
-                  if isinstance(each.op, grouped_matmul.MosaicGmm)
-                  and each.arguments.arguments["tokens"].shape == (rows, depth)
-                  and each.arguments.arguments["kernel"].shape == (experts, width, depth)]
-        assert stored == ["bfloat16"], (target, stored)
+    with generation.assumed(target), tuning.seen() as launched:
+        jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2, 3)), *shapes)
+    return [each.arguments.arguments for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)
+            and each.arguments.arguments["tokens"].shape == (rows, depth)
+            and each.arguments.arguments["kernel"].shape == (experts, width, depth)]
 
 
 UNSEEN = {
