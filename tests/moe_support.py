@@ -53,6 +53,25 @@ def exchange_worker(script, out, processes, process_id, coordinator):
         [sys.executable, str(script), str(process_id), coordinator, str(out)], devices=1)
 
 
+def held_within(ours: jax.Array, whole: np.ndarray, allowed, truth: np.ndarray | None = None) -> list[float]:
+    """Each local shard of `ours` within `allowed` of the whole reference, entry by entry; given `truth`,
+    its RMS distance from the truth within `allowed` times the reference's (check 1 of one draw,
+    `dew._accuracy.distance`); each shard's largest error as its share of what it allows, the share an
+    exchange worker reports (`assert_exchange_across_processes`, at most 1)."""
+    from dew._accuracy import distance
+
+    shares = []
+    for shard in ours.addressable_shards:
+        mine, theirs = np.asarray(shard.data).astype(np.float64), whole[shard.index]
+        if truth is None:
+            error, bound = np.abs(mine - theirs), np.broadcast_to(allowed, whole.shape)[shard.index]
+        else:
+            error, bound = distance(mine, truth[shard.index]), allowed * distance(theirs, truth[shard.index])
+        assert np.all(error <= bound), (error, bound)
+        shares.append(float(np.max(error / np.maximum(bound, np.finfo(np.float64).tiny), initial=0)))
+    return shares
+
+
 def assert_exchange_across_processes(worker: Path, tmp_path: Path, bound: float) -> None:
     """`worker` (a script beside the tests) run in two real CPU processes (`exchange_worker`):
     each reports two processes, and every error it measured against its one-process reference
