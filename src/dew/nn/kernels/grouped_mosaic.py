@@ -1590,7 +1590,8 @@ class MosaicGmm(_Mosaic):
             candidates.extend(self._filling(ba, target, derived, lambda admits: self._decode_split(
                 ba, self._derived(ba, target, admits), target)))
         if plain is not None and plain.warpgroups == 1:
-            family = pricing.family_of(plain, self._operand_dtype(ba), target)
+            dtype = self._operand_dtype(ba)
+            family = pricing.family_of(plain, dtype, target)
             same = {f.name for g in self._groups(ba, target)
                     if any(f.name == plain.family for f in g) for f in g}
             for count in range(pricing.max_programs(family, 1, target), plain.programs, -1):
