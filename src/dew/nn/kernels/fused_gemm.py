@@ -350,13 +350,15 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
 
 
 def launch_seconds(rows: int, depth: int, width: int, dtype, precision: jax.lax.PrecisionLike, *,
-                   paired: bool, epilogue: Callable | None, out_dtypes: tuple, target: targets.GpuTarget,
-                   groups: int | None = None, gathered: int | None = None,
+                   paired: bool, epilogue: Hook | Callable | None, out_dtypes: tuple,
+                   target: targets.GpuTarget, groups: int | None = None, gathered: int | None = None,
                    prologue: Hook | None = None) -> float | None:
     """The seconds the template's launch of a product takes on `target` at the tile it derives there
     (`grouped_mosaic._Mosaic.derived_seconds`, its priced walk): `rows` of `dtype` by a `[depth, width]`
-    matrix, by a second one beside it where `paired`, through `epilogue` (side-free) into `out_dtypes`, as
-    `gemm` would call it; with `groups`, a grouped call's (one group too: an expert shard's one local
+    matrix, by a second one beside it where `paired`, through `epilogue` into `out_dtypes`, as `gemm` would
+    call it (a hook whose side operands' shapes and dtypes it reads alone, as a prologue's: a narrowed read's
+    streams, `wide.Narrowed`; a bare function a side-free one's); with `groups`, a grouped call's (one group
+    too: an expert shard's one local
     expert), its rows those groups', each its own matrix, their sizes known as the call runs (a mixture of
     experts' routed rows, priced as its walk prices an even routing); with `gathered`, its rows read where
     they lie among that many tokens (`gemm`'s `gather`); a dense product's where neither; through
@@ -373,14 +375,21 @@ def launch_seconds(rows: int, depth: int, width: int, dtype, precision: jax.lax.
     dtypes = tuple(jnp.dtype(each) for each in out_dtypes)
     # Several where an epilogue states its outputs' forms, one of them too (`wide.Gated`'s narrowed product):
     # `gemm` stores a formed output as one of several, its stores and staging the form's.
-    several = len(dtypes) > 1 or stated_forms(epilogue) is not None
-    stood = () if prologue is None else tuple(Side(jax.ShapeDtypeStruct(side.value.shape, side.value.dtype),
-                                                   side.axes) for side in prologue.sides)
-    before = ((None, (), ()) if prologue is None
-              else (prologue.fn, *hook_sides.split(stood, 'prologue', sizes)))
+    after = epilogue if epilogue is None or isinstance(epilogue, Hook) else Hook(epilogue)
+    several = len(dtypes) > 1 or stated_forms(None if after is None else after.fn) is not None
+
+    def split(hook: Hook | None, site: str) -> tuple:
+        # A hook's function and its sides as the launch takes them, each side read by its type alone.
+        if hook is None:
+            return None, (), ()
+        stood = tuple(Side(jax.ShapeDtypeStruct(side.value.shape, side.value.dtype), side.axes)
+                      for side in hook.sides)
+        return (hook.fn, *hook_sides.split(stood, site, sizes))
+
     with generation.as_target(target):
         (launched, arguments, options), _ = gemm._gemm_call(
-            lhs, matrix, sizes, *before, epilogue, (), (), dtypes, several=several, transpose_rhs=False,
+            lhs, matrix, sizes, *split(prologue, 'prologue'), *split(after, 'epilogue'), dtypes,
+            several=several, transpose_rhs=False,
             interpret=False, precision=precision, dense=dense, paired=matrix if paired else None, first=None,
             gather=table, scatter=None, summed_as=())
         mosaic = next(each for each in launched if isinstance(each, grouped_matmul.MosaicGmm))

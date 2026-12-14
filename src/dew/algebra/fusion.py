@@ -114,6 +114,9 @@ class Region(NamedTuple):
     form: Form
     prologue: tuple[int, ...] = ()
     laid: _Laid | None = None
+    narrowed: _Narrowing | None = None
+    """Where its epilogue ends in a sum over runs of its columns (`_narrowed`): the plan of its narrowed
+    read (`wide.Narrowed`), its matrix's runs side by side; None for any other region."""
 
     @property
     def replayed(self) -> tuple[int, ...]:
@@ -762,6 +765,8 @@ def _fewer(index: Index, region: Region, decision: RegionDecision) -> list[Regio
     XLA's with it may not be without it). Each where the region has the stage it drops."""
     jaxpr = index.jaxpr
     product = region.product
+    if region.narrowed is not None:
+        return [region.narrowed.plain]
     fewer = []
     if region.prologue and decision.launchable:
         places = tuple(place for place in region.places if place not in region.prologue)
@@ -796,6 +801,8 @@ def _fusing(jaxpr: jcore.Jaxpr, region: Region, fused_gemm, selected=None) -> Ca
     """A product region's call: `_replayed` directly where it needs no fuser pass (`_is_direct`), its bare
     product running the launch `selected` where given (`_written_product`), else `fused_gemm.fused` over the
     region as the program wrote it (`_replayed`)."""
+    if region.narrowed is not None:
+        return _narrowed_call(jaxpr, region)
     replay = _replayed(jaxpr, region, fused_gemm, selected)
     return _laid(region, replay if _is_direct(region) else (
         lambda *inputs: fused_gemm.fused(replay, *inputs)))
@@ -1380,6 +1387,14 @@ def _regions(index: Index) -> list[Region]:
                 plan = _laid_plan(jaxpr, region, rows)
                 # A value its stages read both laid flat and as written: the product alone.
                 region = alone if plan is None else region._replace(laid=plan)
+            # A sum over runs of its columns after its stages (a gated read of streams): its narrowed read,
+            # which writes no value of its product's width (`_narrowed`), weighed first, the region without
+            # that sum among its fewer (`_fewer`).
+            narrowed = _narrowed(index, region, claimed) if not prologue else None
+            if narrowed is not None:
+                found.append(narrowed)
+                claimed.update(narrowed.places)
+                continue
             found.append(region)
             claimed.update(region.places)
     return found
@@ -1474,6 +1489,264 @@ def _alone(index: Index, prologue: Sequence[int], computed: set[int]) -> tuple[i
                 held.add(source)
                 kept.append(source)
     return tuple(place for place in prologue if place not in held)
+
+
+class _Narrowing(NamedTuple):
+    """A product region whose epilogue ends in a sum over runs of its columns (`_narrowed`): its stages split
+    the product's `ways * width` columns into `ways` streams of `width` (`split`, a reshape), read each
+    stream beside values of that split shape from outside (`sides`) and sum the streams (`total`), as a
+    gated read of a hyper-connection's streams does: written as one launch over its matrix's streams side
+    by side a run at a time, its epilogue the narrowed read (`wide.Narrowed`), no value of the product's
+    width written but its rounding where read past it."""
+
+    ways: int
+    width: int
+    rounding: jcore.Var
+    """The product as its epilogue reads it: its rounding (a narrowing convert right after it), or the
+    product itself where it is its own 16-bit value."""
+    chain: tuple[int, ...]
+    """The places of its stages between the rounding and the split, each entrywise of the rounding alone."""
+    split: int
+    tail: tuple[int, ...]
+    """The places of its stages from the split on: each stream's, the sum, and the sum's own."""
+    total: int
+    sides: tuple[jcore.Var, ...]
+    plain: Region
+    """The region without the sum (`_epilogued_region`'s), its fewer (`_fewer`)."""
+
+
+def _narrowed(index: Index, region: Region, claimed: set[int]) -> Region | None:
+    """`region` (`_epilogued_region`'s, ended at a reshape) with the stages after it where they split its
+    product's columns into whole runs of streams and sum the streams (`_Narrowing`): a dense product of one
+    dtype (`FORWARD`), its value read only through its rounding; between the rounding and the split, stages
+    entrywise of it alone; from the split, stages entrywise over the split shape whose operands from
+    outside are of that shape (`_Narrowing.sides`), then a sum over the streams' axis, then stages
+    entrywise over the sum's shape; read past it only its last value, and its rounding or a stage of the
+    chain, whose values the call forms again from the rounding it returns. None where any of that fails."""
+    from dew.nn.kernels.templates.gemm import wide
+
+    jaxpr, inside = index.jaxpr, set(region.places)
+    if region.form != FORWARD or region.at >= len(jaxpr.eqns) or region.at in claimed:
+        return None
+    split = jaxpr.eqns[region.at]
+    made = {var for place in region.places for var in jaxpr.eqns[place].outvars}
+    source = split.invars[0]
+    if (split.primitive is not jax.lax.reshape_p or split.params.get("dimensions") is not None
+            or not isinstance(source, jcore.Var) or source not in made):
+        return None
+    before, shape = shape_of(source), shape_of(split.outvars[0])
+    if len(shape) != len(before) + 1 or shape[:-2] != before[:-1] or shape[-2] * shape[-1] != before[-1]:
+        return None
+    ways, width = shape[-2], shape[-1]
+    try:
+        run = wide.run_columns(ways)
+    except ValueError:
+        return None
+    if width % run:
+        return None
+    # The product as its epilogue reads it: a narrowing convert right after it, else its own 16-bit value.
+    product = jaxpr.eqns[region.product]
+    (value,) = product.outvars
+    chain = [place for place in region.places if place != region.product]
+    first = jaxpr.eqns[chain[0]] if chain else None
+    if (first is not None and first.primitive is jax.lax.convert_element_type_p and first.invars[0] is value
+            and jnp.issubdtype(dtype_of(first.outvars[0]), jnp.floating)
+            and jnp.dtype(dtype_of(first.outvars[0])).itemsize < jnp.dtype(dtype_of(value)).itemsize):
+        rounding, chain = first.outvars[0], chain[1:]
+    elif jnp.dtype(dtype_of(value)).itemsize == 2:
+        rounding = value
+    else:
+        return None
+    known = {rounding}
+    for place in chain:
+        equation = jaxpr.eqns[place]
+        if not all(not isinstance(var, jcore.Var) or var in known for var in equation.invars):
+            return None
+        known.update(equation.outvars)
+    if source not in known:
+        return None
+    tail, sides, total, summed = [region.at], [], None, None
+    reached = set(split.outvars)
+    for place in range(region.at + 1, len(jaxpr.eqns)):
+        equation = jaxpr.eqns[place]
+        if not any(isinstance(var, jcore.Var) and var in reached for var in equation.invars):
+            continue
+        outside = [var for var in equation.invars if isinstance(var, jcore.Var) and var not in reached]
+        if place in claimed or any(_bits(var) for var in (*equation.invars, *equation.outvars)):
+            break
+        if total is None and _elementwise(equation, shape) and all(
+                shape_of(var) == shape and var not in made for var in outside):
+            sides += [var for var in outside if var not in sides]
+        elif (total is None and equation.primitive is jax.lax.reduce_sum_p and not outside
+              and tuple(equation.params["axes"]) == (len(shape) - 2,)):
+            total, summed = place, shape_of(equation.outvars[0])
+        elif total is not None and not outside and _elementwise(equation, summed):
+            pass
+        else:
+            break
+        tail.append(place)
+        reached.update(equation.outvars)
+    if total is None:
+        return None
+    places = sorted({*region.places, *tail})
+    covered = set(places)
+
+    def read_past(var) -> bool:
+        return var in index.escaping or any(reader not in covered for reader in index.readers.get(var, ()))
+
+    final = jaxpr.eqns[tail[-1]].outvars
+    if any(read_past(var) and var not in final for place in tail for var in jaxpr.eqns[place].outvars):
+        return None
+    kept = [var for place in region.places for var in jaxpr.eqns[place].outvars if read_past(var)]
+    if any(var not in known for var in kept) or not any(map(read_past, final)):
+        return None
+    outputs = (*kept, *final)
+    inputs = region_inputs(jaxpr, places)
+    at = min([reader for var in outputs for reader in index.readers.get(var, ()) if reader not in covered]
+             + [places[-1] + 1])
+    if any((made_at := index.producer.get(var)) is not None and made_at >= at for var in inputs):
+        return None
+    plan = _Narrowing(ways, width, rounding, tuple(chain), region.at, tuple(tail), total, tuple(sides),
+                      region)
+    return Region(tuple(places), inputs, outputs, at, region.product, region.form, narrowed=plan)
+
+
+def _narrowed_epilogue(jaxpr: jcore.Jaxpr, region: Region, sides: Sequence, returned: bool):
+    """The narrowed read of `region` (`_Narrowing`) as its launch's epilogue (`wide.Narrowed`) over `sides`
+    (arrays or their types, each `[rows, ways, width]`, a `runs` side): each stream's stages over its part of
+    the rounding and its tile of each side, summed over the streams as the program's sum is, then the sum's
+    stages; the rounding saved for a reverse pass, `returned` where the program reads it past the launch."""
+    from dew.nn.kernels.templates.axes import RUNS
+    from dew.nn.kernels.templates.gemm import wide
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    plan = region.narrowed
+    assert plan is not None
+    chain = [jaxpr.eqns[place] for place in plan.chain]
+    split = jaxpr.eqns[plan.split]
+    streams = [jaxpr.eqns[place] for place in plan.tail if plan.split < place < plan.total]
+    total = jaxpr.eqns[plan.total]
+    after = [jaxpr.eqns[place] for place in plan.tail if place > plan.total]
+    (final,) = jaxpr.eqns[plan.tail[-1]].outvars
+    ways, count = plan.ways, len(plan.sides)
+
+    def run(equations, values):
+        for equation in equations:
+            values.update(zip(equation.outvars, bound(equation, [
+                atom.val if isinstance(atom, jcore.Literal) else values[atom] for atom in equation.invars]),
+                strict=True))
+        return values
+
+    def combine(*tiles):
+        parts, rows = tiles[:ways], tiles[ways:]
+        summed = None
+        for way in range(ways):
+            values = run(chain, {plan.rounding: parts[way]})
+            values[split.outvars[0]] = values[split.invars[0]]
+            values.update(zip(plan.sides, (rows[side * ways + way] for side in range(count)), strict=True))
+            stream = run(streams, values)[total.invars[0]]
+            summed = stream if summed is None else summed + stream
+        return run(after, {total.outvars[0]: summed})[final]
+
+    epilogue = wide.Narrowed(combine, ways, dtype_of(final), rounded=dtype_of(plan.rounding), saved=True,
+                             returned=returned)
+    return Hook(epilogue, tuple(Side(side, ("rows", RUNS, "columns")) for side in sides))
+
+
+def _narrowed_call(jaxpr: jcore.Jaxpr, region: Region) -> Callable:
+    """`region`'s call where it ends in a narrowed read (`_Narrowing`): its product one launch over its
+    matrix's streams side by side a run at a time (`wide.interleaved`), its epilogue the read
+    (`_narrowed_epilogue`), its rows flattened; the rounding it returns where the program reads it past the
+    launch laid back in the matrix's own column order, and each chain stage read past it formed again from
+    that rounding, as the program forms it."""
+    from dew.nn.kernels import gemm
+    from dew.nn.kernels.templates.gemm import wide
+
+    plan = region.narrowed
+    assert plan is not None
+    product = jaxpr.eqns[region.product]
+    (final,) = jaxpr.eqns[plan.tail[-1]].outvars
+    kept = [var for var in region.outputs if var is not final]
+    chain = [jaxpr.eqns[place] for place in plan.chain]
+    ways, width, run = plan.ways, plan.width, wide.run_columns(plan.ways)
+
+    def call(*inputs):
+        values = dict(zip(region.inputs, inputs, strict=True))
+        lhs, matrix = (values[var] for var in product.invars[:2])
+        rows = lhs.shape[:-1]
+        streams = wide.interleaved(*(matrix[:, way * width:(way + 1) * width] for way in range(ways)))
+        sides = [values[var].reshape(-1, ways, width) for var in plan.sides]
+        hook = _narrowed_epilogue(jaxpr, region, sides, returned=bool(kept))
+        made = gemm.gemm(lhs.reshape(-1, lhs.shape[-1]), streams, None, epilogue=hook,
+                         out_dtype=dtype_of(final), out_dtypes=(dtype_of(plan.rounding), dtype_of(final)),
+                         precision=product.params["precision"])
+        values[final] = made[-1].reshape(*rows, width)
+        if kept:
+            # The matrix's own column order: each stream's runs back in place.
+            rounding = made[0].reshape(-1, width // run, ways, run).transpose(0, 2, 1, 3)
+            values[plan.rounding] = rounding.reshape(*rows, ways * width)
+            for equation in chain:
+                values.update(zip(equation.outvars, bound(equation, [
+                    atom.val if isinstance(atom, jcore.Literal) else values[atom]
+                    for atom in equation.invars]), strict=True))
+        return tuple(values[var] for var in region.outputs)
+
+    return call
+
+
+def _narrowed_takes(index: Index, region: Region) -> RegionDecision:
+    """Whether `region`'s narrowed read (`_narrowed_call`) is taken (`_takes`): its launch the template's
+    (its selector's choice, nothing refused), and its price below the region apart (`fused_gemm.priced`): its
+    launch at the tile it derives through the read (`fused_gemm.launch_seconds`, the epilogue's work and its
+    sides' reads its own) against the product's plain launch and XLA's fusion of the stages after it, each
+    reading and writing what it does."""
+    from dew.nn.kernels import fused_gemm, gemm
+    from dew.nn.kernels.selection import KernelRefused
+
+    shapes = _shapes(region.inputs)
+    try:
+        with (weighed_widths(region), forms.meshed((*region.inputs, *region.outputs)),
+              generation.routes(alone=True) as found, gemm.unbuilt()):
+            jax.eval_shape(_narrowed_call(index.jaxpr, region), *shapes)
+    except KernelRefused as refusal:
+        refused = fused_gemm.Analysis(None, None, None, refused=str(refusal))
+        return RegionDecision(False, False, True, refused)
+    launch = next((route for route in reversed(found) if route.choice == "grouped_matmul"), None)
+    template = launch is not None and launch.refusal is None and launch.kernel != "xla"
+    fused, apart, cheaper = _narrowed_priced(index, region)
+    return RegionDecision(template and cheaper, False, True,
+                          fused_gemm.Analysis(None, None, launch, fused, apart, cheaper))
+
+
+def _narrowed_priced(index: Index, region: Region) -> tuple[float | None, float | None, bool]:
+    """`region`'s narrowed read priced both ways (`fused_gemm.priced`): fused, its launch's walk through the
+    read at the tile it derives (`fused_gemm.launch_seconds`); apart, the product's plain launch, then the
+    stages after it as XLA fuses them, writing the product's rounding and reading it back."""
+    from dew.nn.kernels import fused_gemm
+
+    jaxpr, plan = index.jaxpr, region.narrowed
+    assert plan is not None
+    target = generation.gpu_target()
+    product = jaxpr.eqns[region.product]
+    lhs, (value,) = product.invars[0], product.outvars
+    (rows, depth), width = (math.prod(shape_of(lhs)[:-1]), shape_of(lhs)[-1]), plan.ways * plan.width
+    dtype, precision = jnp.dtype(dtype_of(lhs)), product.params["precision"]
+    (final,) = jaxpr.eqns[plan.tail[-1]].outvars
+    kept = [var for var in region.outputs if var is not final]
+    sides = [jax.ShapeDtypeStruct((rows, plan.ways, plan.width), dtype_of(var)) for var in plan.sides]
+    hook = _narrowed_epilogue(jaxpr, region, sides, returned=bool(kept))
+    walks = (fused_gemm.launch_seconds(rows, depth, width, dtype, precision, paired=False, epilogue=hook,
+                                       out_dtypes=(dtype_of(plan.rounding), dtype_of(final)), target=target),
+             fused_gemm.launch_seconds(rows, depth, width, dtype, precision, paired=False, epilogue=None,
+                                       out_dtypes=(dtype_of(value),), target=target))
+    stages = [place for place in region.places if place != region.product]
+    consumers = window(jaxpr, (value, *plan.sides), stages, region.outputs)
+    nbytes = sum(math.prod(shape_of(var)) * jnp.dtype(dtype_of(var)).itemsize for var in region.outputs)
+    side_bytes = sum(math.prod(side.shape) * side.dtype.itemsize for side in sides)
+    return fused_gemm.priced(fused_gemm.Region(
+        rows=rows, depth=depth, width=width, operands=dtype, result=dtype_of(value), precision=precision,
+        operand_bytes=float((rows + width) * depth * dtype.itemsize), consumers=consumers,
+        captured_bytes=float(side_bytes), output_bytes=float(nbytes), launches=walks), target)
 
 
 def window(jaxpr: jcore.Jaxpr, inputs: Sequence, places: Sequence[int], outputs: Sequence) -> jcore.Jaxpr:
@@ -1759,6 +2032,8 @@ def _takes(index: Index, region: Region) -> RegionDecision:
     most `BEHIND` behind XLA's dot (`r <= BEHIND`), its launch named the template's where it is written
     (`_fusing`): the whole step's A/B then confirms it. Further behind, it stays XLA's, a candidate for that
     A/B, its fusions counted."""
+    if region.narrowed is not None:
+        return _narrowed_takes(index, region)
     found = analyzed(index, region)
 
     def kernel(route) -> bool:

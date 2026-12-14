@@ -404,6 +404,38 @@ def _stepped(layer, sizes, salt: int):
         return jax.make_jaxpr(rewritten)(*(jax.ShapeDtypeStruct(size, jnp.bfloat16) for size in sizes))
 
 
+def gated_streams_read(gates, kernel, normed):
+    """Four streams' gated read as a hyper-connection's site writes it plainly: each stream's normed rows
+    gated by the logistic of its columns of one projection, rounded as the projection rounds it, their mean
+    taken in fp32 (`jnp.mean`'s)."""
+    up = jax.lax.dot_general(gates, kernel, (((1,), (0,)), ((), ())),
+                             preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+    rows, width = normed.shape[0], normed.shape[1] // 4
+    return jnp.mean(jax.nn.sigmoid(up).reshape(rows, 4, width) * normed.reshape(rows, 4, width), axis=1)
+
+
+@lowers("sm90")
+def test_a_gated_read_of_streams_runs_as_one_launch_its_epilogue_the_narrowed_read():
+    """A plainly written gated read of four streams (`gated_streams_read`) trains on an H100 naming the
+    template as one launch over its projection's streams side by side, its epilogue the narrowed read
+    (`wide.Narrowed`): no value of the product's width written but the rounding its reverse reads, and its
+    training step holds check 1 against the program as written, gradients too."""
+    from reference_error import with_gradients
+
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.templates.gemm import wide
+
+    sizes = [(256, 64), (64, 512), (256, 512)]
+    _stepped(gated_streams_read, sizes, 11)
+    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen):
+        jax.make_jaxpr(algebra.rewritten(with_gradients(gated_streams_read), kernels=True))(
+            *(jax.ShapeDtypeStruct(size, jnp.bfloat16) for size in sizes))
+    epilogues = [getattr(getattr(hook, "source", hook), "fn", None)
+                 for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)
+                 for hook in (getattr(each.arguments.arguments.get("hooks"), "epilogue", None),)]
+    assert any(isinstance(fn, wide.Narrowed) and fn.ways == 4 for fn in epilogues), epilogues
+
+
 @lowers("sm90")
 def test_a_models_launched_projections_take_their_neighbours_forward_and_in_reverse():
     """A model's projections, each a bound launch of the template (row 16710: a training step's pass formed no
