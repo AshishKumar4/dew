@@ -32,7 +32,7 @@ from flax import linen as nn
 from .._records import ADDED
 from .activations import logistic
 from .precision import at_least_fp32, rms_statistics
-from .sharding import RESIDUAL, STREAMS, LogicalAxes, constrained
+from .sharding import LogicalAxes, constrained, residual_axes
 
 
 @dataclasses.dataclass(frozen=True)
@@ -281,7 +281,8 @@ def _gate(entered, delta, weights, wi, ws, bias, eps):
 
 class CrossPassMemory(nn.Module):
     """Read one summary of the previous lanes. Mix them by Sinkhorn normalization,
-    then write the current offset sum into each lane at a learned rate."""
+    then write the current offset sum into each lane at a learned rate. One lane is a gated running mean: read
+    whole, it has no other to mix with, so it holds no readout or mixing parameters and runs no Sinkhorn."""
 
     rows: int
     lanes: int
@@ -291,23 +292,27 @@ class CrossPassMemory(nn.Module):
 
     def setup(self):
         count = self.lanes
-        self.pre = _vectors(self, "q_pre", count, self.features)
         self.beta = _vectors(self, "q_beta", count, self.features)
-        self.mix = tuple(_vectors(self, f"q_mix_{i}", count, self.features) for i in range(count))
-        self.pre_bias = _vectors(self, "pre_bias", self.rows, count)
         # Start fast and slow lanes at distinct rates, and the mixer near the identity.
         rates = np.linspace(1.73, -2.20, count, dtype=np.float32) if count > 1 else np.zeros(1, np.float32)
         self.beta_bias = _vectors(self, "beta_bias", self.rows, count, nn.initializers.constant(rates))
-        self.mix_bias = tuple(tuple(self.param(
-            f"mix_bias_{r}_{i}", nn.initializers.constant(row), (count,), jnp.float32)
-            for i, row in enumerate(2 * np.eye(count, dtype=np.float32))) for r in range(self.rows))
+        if count > 1:
+            self.pre = _vectors(self, "q_pre", count, self.features)
+            self.pre_bias = _vectors(self, "pre_bias", self.rows, count)
+            self.mix = tuple(_vectors(self, f"q_mix_{i}", count, self.features) for i in range(count))
+            self.mix_bias = tuple(tuple(self.param(
+                f"mix_bias_{r}_{i}", nn.initializers.constant(row), (count,), jnp.float32)
+                for i, row in enumerate(2 * np.eye(count, dtype=np.float32))) for r in range(self.rows))
 
     def read(self, lanes, weights):
+        if self.lanes == 1:
+            return lanes[0]
         return _memory_read(lanes, weights, _whole(self.pre), _whole(self.pre_bias), self.norm_eps)
 
     def update(self, lanes, total, weights):
-        return _memory_update(lanes, total, weights, _whole(self.beta), _whole(self.beta_bias),
-                              _whole(tuple(map(_whole, self.mix))), _whole(tuple(map(_whole, self.mix_bias))),
+        mixer = (None, None) if self.lanes == 1 else (_whole(tuple(map(_whole, self.mix))),
+                                                      _whole(tuple(map(_whole, self.mix_bias))))
+        return _memory_update(lanes, total, weights, _whole(self.beta), _whole(self.beta_bias), *mixer,
                               self.norm_eps, self.sinkhorn_iters)
 
 
@@ -337,32 +342,29 @@ def _memory_update(lanes, total, weights, qb, bb, qm, bm, eps, iterations):
     rows, inverse = _rows_and_inverse(lanes, eps)
     weights = over_streams(weights, rows.ndim - 1)
     rate = logistic(_memory_logits(rows, inverse, weights, qb, bb))
+    if qm is None:  # one lane, which no mixer has (`CrossPassMemory`)
+        return mixed_lanes(lanes, None, rate, total)
     scale = _lane_last(inverse)[..., None] * rows.shape[-1] ** -0.5
     logits = jnp.einsum('h...d,hjd->...hj', rows, qm) * scale + jnp.einsum('...r,rhj->...hj', weights, bm)
-    axes = _total_axes(total)
+    axes = residual_axes(total)
     mixing = softmax_sinkhorn(logits, iterations, 1e-6, axes=(*axes[:-1], None, None))
     return _blended_lanes(lanes, mixing, rate, total, axes)
-
-
-def _total_axes(total) -> LogicalAxes:
-    """A pass's total's logical axes, by which its memory's kernels place their launches on a mesh: a
-    residual's `[B, S, D]` (`RESIDUAL`), or hyper-connections' streams `[B, S, M, D]` (`STREAMS`)."""
-    return STREAMS if total.ndim == len(STREAMS) else RESIDUAL
 
 
 def mixed_lanes(lanes, mixing, rate, total):
     """Each lane `i` of `lanes` `[h, ..., d]` mixed by its token's `mixing` `[..., h, h]` and moved toward
     the pass's `total` `[..., d]` at its `rate` `[..., h]`: `(1 - rate_i) * sum_j mixing_ij * lane_j +
     rate_i * total`, in the dtype the mixing promotes the lanes to (fp32 for an fp32 mixing), rounded once to
-    the lanes' dtype: XLA's arithmetic, which the fused blend (`norm_swiglu.memory_blend`) states."""
-    mixed = jnp.einsum('...ij,j...d->i...d', mixing, lanes)
+    the lanes' dtype: XLA's arithmetic, which the fused blend (`norm_swiglu.memory_blend`) states. A `mixing`
+    of None leaves each lane as it is (one lane's, whose mixing is 1)."""
+    mixed = lanes if mixing is None else jnp.einsum('...ij,j...d->i...d', mixing, lanes)
     beta = jnp.moveaxis(rate, -1, 0)[..., None]
     return ((1 - beta) * mixed + beta * total[None]).astype(lanes.dtype)
 
 
 def _blended_lanes(lanes, mixing, rate, total, axes: LogicalAxes):
     """`mixed_lanes`, one launch where the selector runs the fused blend (`norm_swiglu.memory_blend`), XLA's
-    mix and blend apart otherwise; `axes`, the total's logical axes (`_total_axes`), place the launch on a
+    mix and blend apart otherwise; `axes`, the total's logical axes (`residual_axes`), place the launch on a
     mesh of automatic axes, each token's lanes and features whole."""
     from .kernels import norm_swiglu
 

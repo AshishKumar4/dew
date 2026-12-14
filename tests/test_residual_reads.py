@@ -282,10 +282,12 @@ def _stepped(model):
 @pytest.mark.parametrize("rows", [1, 2], ids=["one device", "rows split by a data axis"])
 def test_a_streamed_memory_loops_step_runs_its_sinkhorns_and_blend_as_their_launches_where_chosen(rows):
     """The streamed memory loop's step (`_streamed_memory_loop`), lowered for H100s with the fused launches
-    chosen (`FUSED_MIXES`), on one device and on an automatic data axis splitting its rows, runs each comb and
-    lane mixing as the Sinkhorn launch and each pass's lanes' blend as the blend's, forward and reverse: the
-    sites ask their selectors with their logits' and totals' logical axes, by which each launch runs on its
-    shard's rows, where the selectors refused an unnamed placement on the data axis (row 16776)."""
+    chosen (`FUSED_MIXES`) and the fused RMS norm with them, on one device and on an automatic data axis
+    splitting its rows, runs each comb and lane mixing as the Sinkhorn launch, each pass's lanes' blend as the
+    blend's and its depth reads' unweighted norms as the norm's, forward and reverse: the sites ask their
+    selectors with their logits', totals' and sources' logical axes (`sharding.residual_axes`), by which each
+    launch runs on its shard's rows, where the selectors refused an unnamed placement on the data axis
+    (row 16776; the reads' norms after it)."""
     from jax.sharding import PartitionSpec
     from kernel_compile import Expected, lowered_for
 
@@ -298,10 +300,11 @@ def test_a_streamed_memory_loops_step_runs_its_sinkhorns_and_blend_as_their_laun
              jax.ShapeDtypeStruct((*tokens.shape, VOCAB), jnp.float32))
     placed = None if rows == 1 else Expected((("data", rows),), (None, PartitionSpec("data"),
                                                                  PartitionSpec("data")), frozenset())
-    with generation.assumed("sm90"), generation.chosen(**FUSED_MIXES):
+    with generation.assumed("sm90"), generation.chosen(**FUSED_MIXES, rms_norm="pallas"):
         lowered = lowered_for(_stepped(looped), specs, "sm90", placed)
         names = [call.name for call in kernel_calls(lowered, unrun=True)]
-    launches = ("sinkhorn_forward", "sinkhorn_backward", "memory_blend_forward", "memory_blend_backward")
+    launches = ("sinkhorn_forward", "sinkhorn_backward", "memory_blend_forward", "memory_blend_backward",
+                "rms_norm_forward")
     assert all(any(launch in name for name in names) for launch in launches), names
 
 
@@ -329,6 +332,26 @@ def test_a_streamed_memory_loops_fused_sinkhorns_and_blend_are_as_exact_as_xlas(
                     "a streamed memory loop's fused launches", seeds=8,
                     truth_fn=jax.jit(_stepped(looped.clone(dtype=jnp.float64))))
 
+
+def test_a_one_lane_memory_is_a_gated_running_mean():
+    """A loop memory of one lane (`ResidualReads.memory_lanes`, `pass_rules.CrossPassMemory`) reads its lane
+    whole and moves it toward a pass's total at its learned rate, with no other lane to mix: a lane already at
+    the total stays there to float32's rounding, where a Sinkhorn of its one-entry mixing, each of its 21
+    divisions carrying its `eps`, shrank the lane's kept share by about 2e-5 a pass. It holds its rate's
+    parameters alone."""
+    from dew.nn.pass_rules import CrossPassMemory
+
+    memory = CrossPassMemory(rows=1, lanes=1, features=64)
+    lanes = jnp.asarray(np.random.default_rng(0).standard_normal((1, 2, 8, 64)), jnp.float32)
+    weights = jnp.ones((2, 8, 1), jnp.float32)
+    variables = memory.init(jax.random.key(0), lanes, weights, method=CrossPassMemory.read)
+    assert set(variables["params"]) == {"q_beta_0", "beta_bias_0"}
+    read = memory.apply(variables, lanes, weights, method=CrossPassMemory.read)
+    np.testing.assert_array_equal(read, lanes[0])
+    written = memory.apply(variables, lanes, lanes[0], weights, method=CrossPassMemory.update)
+    np.testing.assert_allclose(written, lanes, rtol=1e-6)
+
+
 WALK_SEEDS = 8
 """Paired sizing for the spread walk against queries and the cached walk against prefixes."""
 
@@ -343,6 +366,8 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
     anchor, first, last, before, estimates = (jnp.asarray(state[REFINEMENT][name][0])
                                               for name in ("anchor", "first", "last", "before", "estimates"))
     assert first.shape == last.shape == (2, *anchor.shape) and first.dtype == jnp.float32
+    # The passes it ran, which an objective's continuation reads beside its ends however the walk ran.
+    assert int(state[REFINEMENT]["total_passes"][0]) == 2
     np.testing.assert_array_equal(before, first)
     np.testing.assert_array_equal(estimates, last[None])
     np.testing.assert_array_equal(looped.apply(variables, anchor, first, 0.0, tokens, method="refined"), last)
