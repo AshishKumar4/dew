@@ -95,10 +95,11 @@ def test_a_replayed_block_drafts_as_a_prefill_of_its_history(source):
     prefill of each row's history does (row 13317; `speculative_support`). Its 64 seeds, `seeds_for`'s
     paired count (12-14; its 8 left the verdict inconclusive on a fleet host), take about 17 s each past
     15 s of setup on armada: CI draws them in map tasks of 2 (row 14377). Each draw's history, its prompt
-    and its greedy walk, clears the release's expert selection margins (`selection_margins.clearing`), so
-    the block's verify and the walk route each token alike: a draw within rounding of a routing tie took
-    another expert in one of them and parted their tokens (row 16819: seed 312 of a verdict's redraws, its
-    fifth token 121 in one and 103 in the other, swapped between instruction sets)."""
+    and its greedy walk, clears the release's expert selection margins at every pass of its looped layers
+    (`selection_margins.clearing`), so the block's verify and the walk route each token alike: a draw
+    within rounding of a routing tie took another expert in one of them and parted their tokens (row 16819:
+    seed 312 of a verdict's redraws, its fifth token's second pass through layer 4, 121 in one and 103 in
+    the other, swapped between instruction sets)."""
     import selection_margins
 
     walk = greedy_walk(source.model, source.variables)
