@@ -756,6 +756,10 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
     # What every entry carries to its task (.armada.json's command): the cache's policy, the census, and
     # main's commit, which a task's checkout cannot find (`mainline`).
     stamped = {"cache": cache, "census": "1" if census else "0", "main": ci.mainline() or ""}
+    # The GPU tier's dry prepares collect their files in a pytest of their own, a minute or more of a plan's
+    # one core: begun first, beside the rest of the plan (`prepares.collecting`), not after it.
+    preparing = (ci.prepares.collecting(ci, ci.PYTHONS[0])
+                 if not census and os.environ.get("DEW_PLAN_TEST_ROWS_ONLY") != "1" else None)
     budget = wall_budget()
     every = ci.test_files()
     # Every file's check-1 sites its marks shard, refused where one site's map tasks outnumber what its
@@ -839,10 +843,10 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
                                                  heavy)]
         # The GPU tier's files prepared dry on the floor Python's CPU (`prepare_entries`), beside its rows,
         # apart from what reach and the census read, each task on a `PREPARE_SIZE` container.
-        if python == ci.PYTHONS[0] and not census and os.environ.get("DEW_PLAN_TEST_ROWS_ONLY") != "1":
+        if python == ci.PYTHONS[0] and preparing is not None:
             entries += [{**entry, "size": ci.PREPARE_SIZE}
                         for entry in ci.prepares.entries(ci, python, timings, target, cache,
-                                                         stamped)]
+                                                         stamped, preparing.result())]
     # What the newest Python runs no test of, it imports (`COLLECT`): on a pushed run, every file but its own.
     rest = [] if census else [name for name in every if name not in ci.NEWEST_FILES]
     collecting = ci.collect_entries(rest, timings, target)
