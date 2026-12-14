@@ -43,7 +43,7 @@ import time
 import types
 import weakref
 from collections.abc import Callable, Collection, Hashable, Iterator, Mapping, Sequence
-from typing import ClassVar, NamedTuple
+from typing import ClassVar, NamedTuple, Protocol
 
 import filelock
 import jax
@@ -1047,6 +1047,44 @@ class Relieved[C: Hashable](KernelOp):
     def keeps(self, ba: tokamax.BoundArguments, config: Hashable) -> bool:
         # Its relief derived from its operands' shapes and refusals alone, read past their trace as within it.
         return self.offered_again(ba, config)
+
+
+MOST_WARPS = 8
+"""The most warps a spilling launch's relief steps it to (`relieved`): past eight a block's threads share its
+64K registers so each holds fewer than the 255 it may at eight, a doubling of the warps halving what a thread
+needs and what it holds alike."""
+
+
+class Stepped(Protocol):
+    """A config a relief steps (`relieved`): a dataclass whose int fields its walks name."""
+
+    __dataclass_fields__: ClassVar[dict[str, dataclasses.Field]]
+
+
+def relieved[C: Stepped](config: C, *walks: tuple[str, Callable[[int], int], int]) -> tuple[C, ...]:
+    """`config`, then each config a spill steps it to in turn (`Relieved.relief`): each of `walks`' fields
+    `(name, step, bound)` in its turn stepped while short of its bound, a step up (twice the warps) while
+    below it, a step down (a stage fewer, half the rows or a block) while above it."""
+    found = [config]
+    for name, step, bound in walks:
+        while (value := getattr(found[-1], name)) != bound and (value < bound) == (step(value) > value):
+            found.append(dataclasses.replace(found[-1], **{name: step(value)}))
+    return tuple(found)
+
+
+def twice(value: int) -> int:
+    """A relief's step up (`relieved`): twice `value`."""
+    return 2 * value
+
+
+def halved(value: int) -> int:
+    """A relief's step down by halves (`relieved`): half `value`."""
+    return value // 2
+
+
+def fewer(value: int) -> int:
+    """A relief's step down by ones (`relieved`): one fewer than `value`."""
+    return value - 1
 
 
 _Structure = tuple[jax.tree_util.PyTreeDef]
