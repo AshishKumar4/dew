@@ -94,6 +94,35 @@ def test_a_formed_single_outputs_launch_seconds_are_its_launchs_own():
     assert launched is not None and priced == launched, (priced, launched)
 
 
+def test_a_routed_pairs_launch_seconds_are_its_launchs_own():
+    """`fused_gemm.launch_seconds` of a mixture of experts' gate and up pair (`moe.ExpertMLP`'s apart arm:
+    its tokens read where they lie as their experts' rows, 64 experts' banks) at the walk its own launch
+    takes on an H100: its groups and gathered rows priced as the routed call's, where one dense group's
+    walk differs."""
+    from dew.nn import moe
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    tokens, hidden, experts, expert, top, bf16 = 4096, 1024, 64, 256, 4, jnp.dtype(jnp.bfloat16)
+    x = jax.ShapeDtypeStruct((tokens, hidden), bf16)
+    weights = jax.ShapeDtypeStruct((tokens, top), jnp.float32)
+    indices = jax.ShapeDtypeStruct((tokens, top), jnp.int32)
+    module = moe.ExpertMLP(num_experts=experts, hidden_features=expert, out_features=hidden, dtype=bf16)
+    params = jax.eval_shape(module.init, jax.random.key(0), x, weights, indices)
+    walked = functools.partial(fused_gemm.launch_seconds, tokens * top, hidden, expert, bf16, None,
+                               paired=True, epilogue=None, out_dtypes=(bf16,) * 2)
+    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic", gated_mlp="apart"),
+          tuning.seen() as launches):
+        jax.eval_shape(lambda params, *operands: module.apply(params, *operands), params, x, weights, indices)
+        target = generation.gpu_target()
+        own = next(each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)
+                   and each.arguments.arguments.get("paired") is not None)
+        assert isinstance(own.op, grouped_matmul.MosaicGmm)
+        launched = own.op.derived_seconds(own.arguments, target)
+        routed = walked(target=target, groups=experts, gathered=tokens)
+        dense = walked(target=target)
+    assert launched is not None and routed == launched != dense, (routed, launched, dense)
+
+
 @pytest.mark.check1_shards(seeds=32, per_task=8)
 def test_fused_product_fuses_its_epilogue_with_gather_and_scatter():
     """`fused_gemm.product`: the token-order producer runs in XLA, so its derivative sums each token's
