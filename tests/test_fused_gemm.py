@@ -8,12 +8,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import INTERPRETS
+from generation_support import COMPILES_ON_CPU, INTERPRETS
 from jax.ad_checkpoint import checkpoint_name
 from reference_error import assert_as_exact
 
 from dew.nn import norms
-from dew.nn.kernels import formats, fused_gemm, generation
+from dew.nn.kernels import formats, fused_gemm, gemm, generation
 from dew.nn.numerics import ACCURATE
 
 
@@ -40,6 +40,21 @@ def test_a_regions_price_reads_its_declared_precision_and_every_bank_of_its_matr
         rate = generation.gpu_target().memory_rate
     assert thrice.fused_seconds > 2 * once.fused_seconds, (thrice, once)
     assert found.fused_seconds >= 4 * 4096 * 4096 * 2 / rate, found
+
+
+@COMPILES_ON_CPU
+def test_a_dense_launch_is_priced_and_routed_on_a_compile_only_gpu():
+    """`fused_gemm.launch_seconds` and `gemm.side_by_side` ask of a dense product's launch by its operands'
+    and its group sizes' shapes alone (`gemm_route.DENSE_SIZES`), so a process on a compile-only GPU (an
+    AOT plan's, a composed step's fit search) prices and routes it: its sizes had been an array, which a
+    compile-only client cannot make."""
+    bf16 = jnp.dtype(jnp.bfloat16)
+    shaped = functools.partial(jax.ShapeDtypeStruct, dtype=bf16)
+    with generation.assumed("sm90"), jax.default_device(generation.compile_only_gpus("sm90")[0]):
+        seconds = fused_gemm.launch_seconds(4096, 1024, 2048, bf16, None, paired=False, epilogue=None,
+                                            out_dtypes=(bf16,), target=generation.gpu_target())
+        gemm.side_by_side(shaped((4096, 1024)), (shaped((1024, 2048)),) * 2, bf16, None, whole=True)
+    assert seconds is not None and seconds > 0, seconds
 
 
 def test_a_regions_arms_are_priced_no_faster_than_their_launches_walks_at_their_derived_tiles():
