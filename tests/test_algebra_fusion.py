@@ -78,6 +78,15 @@ def gated(x, w, bias, other):
     return activations.logistic(product / jnp.float32(64)).astype(jnp.bfloat16)
 
 
+def self_gated_streams(x, w, bias, other):
+    """A product's four streams each gated by its own logistic, summed: the streams it reads beside the gates
+    are the product laid out again, the launch's own value, which no epilogue reads as a side, so the read is
+    no narrowed launch's (`fusion._narrowed`)."""
+    del bias, other
+    product = x @ w
+    return jnp.sum(jax.nn.sigmoid(product).reshape(256, 4, 64) * product.reshape(256, 4, 64), axis=1)
+
+
 def bare(x, w, bias, other):
     """A projection alone, nothing after it."""
     del bias, other
@@ -128,8 +137,8 @@ def formed_and_returned(x, w, bias, other):
     return (rows @ w) * bias[0], rows
 
 
-LAYERS = [biased, escaping, widened, chained, gated, bare, kernel_gradient, grouped, grouped_kernel_gradient,
-          scaled_by_its_first_bias, formed_and_added_back, formed_and_returned]
+LAYERS = [biased, escaping, widened, chained, gated, self_gated_streams, bare, kernel_gradient, grouped,
+          grouped_kernel_gradient, scaled_by_its_first_bias, formed_and_added_back, formed_and_returned]
 
 
 def _compare(layer, *operands, kernels=True):
