@@ -300,6 +300,26 @@ def hybrid(limit: int, remat: str | None = None, split: int | str = "auto") -> T
                    mesh=MeshSpec().build(gpus("sm103", limit=limit)), split=split)
 
 
+def test_a_tight_start_whose_copies_free_nothing_keeps_them_at_the_remat_place_that_fits(
+        tmp_path, monkeypatch):
+    """A bf16 hybrid whose experts outweigh its activations, short at one microbatch by less than its compute
+    copies' bank, whose step casts its weights whole without them, so their release alone frees nothing it
+    needs and misses: its next jump, priced from the start holding them, fits a remat place with its copies,
+    where one priced from the release charged that place their whole bank and took it without them (an H100
+    MoE step's expert casts, about 6.5 ms a step)."""
+    from dew.nn.kernels.generation import chosen
+
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
+    with chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"):
+        whole = need_ahead(hybrid(ROOMY, split=1), HYBRID_TEXT)
+        monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
+        plan = planned(hybrid(whole - 2**20, split=1), HYBRID_TEXT)
+    asked = [(probe["narrow"], probe["remat"], probe["fits"]) for probe in plan["probes"]]
+    # The start, then the release of its copies alone, each missing.
+    assert asked[:2] == [(True, None, False), (False, None, False)], asked
+    assert plan["narrow"] is True and plan["remat"] is not None, asked
+
+
 def test_a_hybrid_whose_experts_outweigh_its_activations_trains_recomputing_at_fewer_microbatches(
         tmp_path, monkeypatch):
     """A gated delta net and mixture-of-experts hybrid whose device holds its step whole recomputing nothing

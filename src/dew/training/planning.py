@@ -1089,7 +1089,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         if self.remat == "full":
             # Every module at the top of its ladder, its whole recomputation, before the search starts there.
             remat_topmost(self.objective)
-        self.started = self.remat_rung()
+        self.started = json.dumps(recompute_record(self.objective), sort_keys=True)
         # Whether the run sets its remat, which it compiles at alone: a module's own, or "none" or "full".
         explicit = remat_stated(self.objective) if self.stated_remat is None else self.stated_remat
         self.remat_set = self.remat in ("none", "full") or explicit
@@ -1248,9 +1248,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     def rung(self) -> str:
         return json.dumps(self.current(), sort_keys=True)
-
-    def remat_rung(self) -> str:
-        return json.dumps(recompute_record(self.objective), sort_keys=True)
 
     def compiled_options(self, candidate: Candidate) -> jax.stages.CompilerOptions | None:
         """The options the search compiles `candidate` under: `required` at a rung of XLA's defaults, else the
@@ -1895,8 +1892,12 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 break
             if (split := self.asked_jump(jump, candidates, named, ask) or parted(jump.rung)) is not None:
                 return split, jumped
-            source = jump.rung
-            jumped.append(source)
+            jumped.append(jump.rung)
+            # A release of the copies alone that freed nothing its miss needed gives them back: the next jump
+            # is priced from their source, where one from the release charged a remat place their bank.
+            if jump.rung != dataclasses.replace(source, narrow=False) or self.freed(
+                    named[self.asked.index(source)], named[self.asked.index(jump.rung)]):
+                source = jump.rung
         self.at(start)
         return self.floored(ask, start, resumed, candidates), jumped
 
@@ -2279,10 +2280,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         if joined is None:
             return None, None
         live = self.live.get((rung, joined.split))
-        temporaries = joined.temp
         held = None if live is None else live.updating()
-        if temporaries is not None:
-            held = temporaries if held is None else min(held, temporaries)
+        if joined.temp is not None:
+            held = joined.temp if held is None else min(held, joined.temp)
         return self.shortfall_at(rung, joined.split), held
 
     def shortfall_at(self, rung: str, split: int) -> int | None:
