@@ -410,31 +410,33 @@ def priced(case: GatedCase) -> str:
             or not case.paired):
         return 'apart'
     (rows, depth), hidden = case.rows.shape, case.kernels[0].shape[-1]
-    # A grouped launch multiplies the rows it gathers (each token once a routed expert), reading every bank
-    # of its `[..., experts, depth, hidden]` stack; a dense one its rows and its one matrix.
+    # A grouped launch multiplies the rows it gathers from its tokens (each token once a routed expert),
+    # reading every bank of its `[..., experts, depth, hidden]` stack; a dense one its rows and one matrix.
+    gathered = None
     if case.grouped and case.gather is not None:
-        rows = case.gather.shape[0]
+        gathered, rows = rows, case.gather.shape[0]
     banks = case.kernels[0].shape[-3] if case.grouped else 1
     precision = precision_values.effective_precision(case.precision)
     # The epilogue and outputs the call declares under its remat policy, priced as it runs.
     epilogue, outputs = _paired_epilogue(case.hook, case.dtype, dense=not case.grouped,
                                          unclamped_swiglu=case.unclamped_swiglu)
     form = (epilogue is not None, isinstance(epilogue, _RetainedPair), len(outputs))
-    return 'fused' if _paired_cheaper(case.gated, form, rows, depth, hidden, banks, case.dtype, precision,
-                                      pricing_key(gpu_target())) else 'apart'
+    return 'fused' if _paired_cheaper(case.gated, form, rows, depth, hidden, banks, gathered, case.dtype,
+                                      precision, pricing_key(gpu_target())) else 'apart'
 
 
 @functools.lru_cache(maxsize=256)
 def _paired_cheaper(gated: tuple[str, float | None], form: tuple[bool, bool, int], rows: int, depth: int,
-                    hidden: int, banks: int, dtype: jnp.dtype, precision: jax.lax.PrecisionLike,
-                    target: GpuTarget) -> bool:
+                    hidden: int, banks: int, gathered: int | None, dtype: jnp.dtype,
+                    precision: jax.lax.PrecisionLike, target: GpuTarget) -> bool:
     """Whether the paired product of `rows` over `banks` pairs of `[depth, hidden]` kernels (one for a dense
-    MLP, each expert's for a grouped one) prices below the products apart on `target` (`priced`) in its
-    executed `form`: whether its epilogue forms `gated`'s product (the rounded pair's,
-    `activations.rounded_gated`; none where the gated product runs after it), whether that epilogue keeps
-    the pair as residuals, and how many outputs it writes; each arm's launch no faster than its walk at the
-    tile it derives there (`Region.launches`: a fused pair whose epilogue holds narrower columns walks more
-    of them). False where `target` states no tensor rate, the hook untraced."""
+    MLP, each expert's for a grouped one, its rows gathered from `gathered` tokens where it gathers them)
+    prices below the products apart on `target` (`priced`) in its executed `form`: whether its epilogue
+    forms `gated`'s product (the rounded pair's, `activations.rounded_gated`; none where the gated product
+    runs after it), whether that epilogue keeps the pair as residuals, and how many outputs it writes; each
+    arm's launch no faster than its walk at the tile it derives there, over the groups and gathered rows a
+    grouped one's walks (`Region.launches`: a fused pair whose epilogue holds narrower columns walks more of
+    them). False where `target` states no tensor rate, the hook untraced."""
     from dew.nn.kernels import fused_gemm
     from dew.nn.kernels.templates import cost
 
@@ -451,7 +453,8 @@ def _paired_cheaper(gated: tuple[str, float | None], form: tuple[bool, bool, int
     def walked(epilogue, count: int) -> float | None:
         # An arm's launch at the tile it derives (`fused_gemm.launch_seconds`).
         return fused_gemm.launch_seconds(rows, depth, hidden, dtype, precision, paired=True,
-                                         epilogue=epilogue, out_dtypes=(dtype,) * count, target=target)
+                                         epilogue=epilogue, out_dtypes=(dtype,) * count, target=target,
+                                         groups=banks, gathered=gathered)
 
     # The pair through its epilogue into its outputs, and the plain pair into its two.
     launches = (walked(rounded, outputs), walked(None, 2))
