@@ -11,7 +11,7 @@ from model_support import TINY_DECODER, decode_steps, model_draw, prefixes_forwa
 from reference_error import as_given, assert_as_exact, dew_path
 
 from dew.nn.attention_blocks import BasicTransformerBlock, Stage
-from dew.nn.attention_residuals import anchored_departure
+from dew.nn.attention_residuals import ReadTables, anchored_departure
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.dit import SimpleDiT
@@ -416,25 +416,35 @@ DEPARTURE_SEEDS = 16
 """Check 1's declared draws of the anchored departure against a NumPy reading of its formula."""
 
 
-def _numpy_departure(values, at, queries, bias, starts, dtype):
+def _numpy_departure(values, at, queries, bias, identities, keys, starts, dtype, *, scaled: bool):
     values = [np.asarray(value, dtype) for value in values]
-    query = np.asarray(at, dtype) @ np.asarray(queries, dtype)
-    keys = [value / np.sqrt(np.mean(value * value, axis=-1, keepdims=True) + dtype(1e-6)) for value in values]
-    scores = np.stack([np.sum(key * query, axis=-1) for key in keys], axis=-1)
-    scores = scores / np.sqrt(dtype(query.shape[-1]))
+    at = np.asarray(at, dtype)
+    query = at @ np.asarray(queries, dtype)
+    normed = [value / np.sqrt(np.mean(value * value, axis=-1, keepdims=True) + dtype(1e-6))
+              for value in values]
+    scores = np.stack([np.sum(key * query, axis=-1) for key in normed], axis=-1)
+    if scaled:
+        scores = scores / np.sqrt(dtype(query.shape[-1]))
+    scores = scores + (at @ np.asarray(identities, dtype)) @ np.asarray(keys, dtype).T
     shares = np.exp(scores - scores.max(axis=-1, keepdims=True))
     shares = len(values) * shares / shares.sum(axis=-1, keepdims=True)
-    weights = np.asarray(at, dtype) @ np.asarray(bias, dtype).reshape(bias.shape[0], -1)
+    weights = at @ np.asarray(bias, dtype).reshape(bias.shape[0], -1)
     weights = weights.reshape(*np.shape(at)[:-1], len(values), -1)
     return sum(((dtype(start) + weights[..., index, :]) * shares[..., index, None] - dtype(start)) * value
                for index, (value, start) in enumerate(zip(values, starts, strict=True)))
 
 
-def test_an_anchored_departure_reads_its_formula():
+@pytest.mark.parametrize("scaled", [True, False], ids=["scaled", "unscaled"])
+def test_an_anchored_departure_reads_its_formula(scaled):
+    """An anchored site's departure (`attention_residuals.anchored_departure`) of drawn sources, queries,
+    identity queries, keys and biases on par with a NumPy reading of its formula (check 1): each source's
+    score its content query's dot with its normalized rows, over the root of the width where `scaled`, plus
+    its identity query's dot with the source's key (`source_scores`); and a rank-one adapter's maps mixed
+    by their outputs, not their factors."""
     # Orthogonal rank-one maps distinguish mixing their outputs from mixing their factors.
     a, b = jnp.eye(2)[..., None], jnp.eye(2)[:, None]
-    adapted = anchored_departure((jnp.ones((1, 2)),), (1.0,), jnp.array([0.25, 0.75]),
-                                 jnp.zeros((2, 2)), jnp.zeros((2, 1, 2)), a, b, norm_eps=0.0)
+    tables = ReadTables(jnp.zeros((2, 2)), jnp.zeros((2, 1, 2)), a, b)
+    adapted = anchored_departure((jnp.ones((1, 2)),), (1.0,), jnp.array([0.25, 0.75]), tables, norm_eps=0.0)
     np.testing.assert_array_equal(adapted, [[0.25, 0.75]])
     starts = (1.0, 0.5, 0.5, 1.0)
 
@@ -442,15 +452,20 @@ def test_an_anchored_departure_reads_its_formula():
         rng = np.random.default_rng(seed)
         values = tuple(rng.standard_normal((2, 3, 16)).astype(np.float32) for _ in starts)
         at = np.asarray(knot_weights(rng.uniform(size=(2, 3)), 3), np.float32)
-        queries = (0.5 * rng.standard_normal((3, 16))).astype(np.float32)
+        queries, identities = ((0.5 * rng.standard_normal((3, 16))).astype(np.float32) for _ in range(2))
         bias = (0.5 * rng.standard_normal((3, len(starts), 16))).astype(np.float32)
-        return values, at, queries, bias
+        keys = rng.standard_normal((len(starts), 16)).astype(np.float32)
+        return values, at, queries, bias, identities, keys
 
-    assert_as_exact(lambda values, at, queries, bias: anchored_departure(values, starts, at, queries, bias,
-                                                                         norm_eps=1e-6),
-                    as_given(lambda *drawn: _numpy_departure(*drawn, starts, np.float32)), draw,
-                    "an anchored departure", seeds=DEPARTURE_SEEDS,
-                    truth_fn=as_given(lambda *drawn: _numpy_departure(*drawn, starts, np.float64)))
+    def departed(values, at, queries, bias, identities, keys):
+        tables = ReadTables(queries, bias, identities=identities, keys=keys)
+        return anchored_departure(values, starts, at, tables, norm_eps=1e-6, scaled=scaled)
+
+    def formula(dtype):
+        return as_given(lambda *drawn: _numpy_departure(*drawn, starts, dtype, scaled=scaled))
+
+    assert_as_exact(departed, formula(np.float32), draw, "an anchored departure", seeds=DEPARTURE_SEEDS,
+                    truth_fn=formula(np.float64))
 
 
 def test_a_residual_read_loops_cached_decode_is_its_prefills():

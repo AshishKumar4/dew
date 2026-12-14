@@ -413,6 +413,13 @@ class ResidualReads:
     """Blend the proposed offsets with the incoming point by a learned per-token step."""
     memory_lanes: int = dataclasses.field(default=0, repr=False, metadata={ADDED: True})
     """Number of persistent summaries of earlier passes, zero to keep only the current point."""
+    identity_keys: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Whether each source holds a learned key of where it lies among the loop's blocks and passes (the loop's
+    `loop_keys`, one a source slot, `source_slots`), which each read's identity query, drawn at zero, scores
+    beside its content (`attention_residuals.source_scores`)."""
+    scaled: bool = dataclasses.field(default=True, repr=False, metadata={ADDED: True})
+    """Whether a read's content score is over the root of the width; unscaled, a unit-RMS source's score is
+    its query's dot with it, as a softmax over normalized sources reads it."""
 
     def __post_init__(self):
         if isinstance(self.block_size, bool) or not isinstance(self.block_size, int) or self.block_size < 1:
@@ -424,8 +431,10 @@ class ResidualReads:
         for name, size in (("adapter_rank", self.adapter_rank), ("memory_lanes", self.memory_lanes)):
             if type(size) is not int or size < 0:
                 raise ValueError(f"{name} must be a nonnegative integer, got {size!r}")
-        if not isinstance(self.step_gate, bool):
-            raise TypeError("step_gate must be a boolean")
+        for name, flag in (("step_gate", self.step_gate), ("identity_keys", self.identity_keys),
+                           ("scaled", self.scaled)):
+            if not isinstance(flag, bool):
+                raise TypeError(f"{name} must be a boolean")
         if not math.isfinite(self.previous_weight):
             raise ValueError(f"previous_weight weighs the last estimate's offsets, finite, got "
                              f"{self.previous_weight}")
@@ -444,7 +453,26 @@ class ResidualReads:
         layer."""
         first, _ = span
         block, place = divmod(layer - first, self.block_size)
-        return 1 + len(self.sub_blocks(span)) + bool(self.memory_lanes) + block + (place > 0)
+        return self.fixed_sources(span) + block + (place > 0)
+
+    def fixed_sources(self, span: tuple[int, int]) -> int:
+        """The sources every read of a later evaluation takes: the block's input, the last estimate's
+        sub-blocks and the memory's read."""
+        return 1 + len(self.sub_blocks(span)) + bool(self.memory_lanes)
+
+    def source_count(self, span: tuple[int, int]) -> int:
+        """The source slots of a later evaluation's reads (`source_slots`): the fixed sources, each finished
+        sub-block's and one partial offset's, as a scan over the sub-blocks pads every read's to."""
+        return self.fixed_sources(span) + len(self.sub_blocks(span))
+
+    def source_slots(self, span: tuple[int, int], layer: int) -> tuple[int, ...]:
+        """Where each of `layer`'s sources (`sources`) lies among the slots (`source_count`): the fixed
+        sources and its evaluation's finished sub-blocks in their place, its own sub-block's partial offset
+        in the last (the slot of its bias, and of its source's key, `identity_keys`)."""
+        first, _ = span
+        block, place = divmod(layer - first, self.block_size)
+        partial = (self.source_count(span) - 1,) if place else ()
+        return (*range(self.fixed_sources(span) + block), *partial)
 
     def starts(self, span: tuple[int, int], layer: int) -> tuple[float, ...]:
         """The weight `ω` the stream gives each of `layer`'s sources (`sources`), in their order."""

@@ -310,9 +310,9 @@ class DepthAttention(nn.Module):
                     'adapter_b', declared(nn.initializers.zeros, ('groups', None, 'embed')),
                     (self.rows, rank, width), jnp.float32)
             if self.identity_keys:
-                self.identities = tuple(
-                    self.param(f'identity_query_{row}', nn.initializers.zeros, (self.emb_features,), jnp.float32)
-                    for row in range(self.rows))
+                width = self.emb_features
+                self.identities = tuple(self.param(f'identity_query_{row}', nn.initializers.zeros, (width,),
+                                                   jnp.float32) for row in range(self.rows))
             return
         # An ungained query (`gained=False`) is its kernel alone, its gain none rather than a held one.
         self.scale = (self.param('scale', nn.initializers.ones, (self.emb_features,), jnp.float32)

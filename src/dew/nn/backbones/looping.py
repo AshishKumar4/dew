@@ -541,24 +541,36 @@ def _span_reads(module, reads: ResidualReads, span: tuple[int, int], fixed: tupl
     rest, which its read masks."""
     first, end = span
     blocks = len(reads.sub_blocks(span))
-    count = len(fixed) + blocks
+    count = reads.source_count(span)
+    assert count == len(fixed) + blocks, (count, len(fixed), blocks)
     wide = at_least_fp32(entered.dtype)
     rows = []
     for layer in range(first, end):
         site = module.loop_reads[layer - first]
-        queries, bias, *adapters = site.read_parameters()
-        block, place = divmod(layer - first, reads.block_size)
-        slots = [*range(len(fixed) + block), *((count - 1,) if place else ())]
+        # Every slot's key, as every source's bias below is padded to every slot.
+        tables = site.read_parameters(loop_keys(module))
+        slots = list(reads.source_slots(span, layer))
+        bias = tables.bias
         padded = jnp.zeros((bias.shape[0], count, bias.shape[2]), bias.dtype).at[:, slots].set(bias)
         starts = np.zeros(count, np.float64)
         starts[slots] = site.anchored
-        partial = jnp.asarray(float(place > 0), wide)
-        rows.append((queries, padded, *adapters, jnp.asarray(starts, wide), partial))
+        partial = jnp.asarray(float((layer - first) % reads.block_size > 0), wide)
+        rows.append((tables._replace(bias=padded), jnp.asarray(starts, wide), partial))
     parameters = jax.tree.map(lambda *each: jnp.stack(each), *rows)
     finished, written = _span_buffer(entered, blocks, entered.dtype), _span_buffer(entered, blocks, wide)
     state = SpanState(entered, finished, written, jnp.zeros((), jnp.int32))
     eps = module.loop_reads[0].norm_eps
-    return SpanReads(fixed, weights, parameters, state, first, reads.block_size, eps)
+    return SpanReads(fixed, weights, parameters, state, first, reads.block_size, eps, reads.scaled)
+
+
+def loop_keys(module, slots: Sequence[int] | None = None) -> jax.Array | None:
+    """The looped `module`'s keys of its reads' sources (`ResidualReads.identity_keys`), those of `slots`
+    (`ResidualReads.source_slots`) where given, every slot's otherwise; None where its reads hold none."""
+    reads = residual_reads(module.loop)
+    if reads is None or not reads.identity_keys:
+        return None
+    keys = constrained(module.loop_keys, jax.sharding.PartitionSpec())
+    return keys if slots is None else keys[np.asarray(slots)]
 
 
 def _scan_reads(module) -> bool:
@@ -609,12 +621,15 @@ def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[i
         sources = (shifted_anchor, *last, *finished)
         for layer in range(start, start + 1 if grouped else end):
             values = sources if layer == start else (*sources, state - opened)
-            departed = layers[layer - first](values, weights)
+            keys = loop_keys(module, reads.source_slots(span, layer))
+            departed = layers[layer - first](values, weights, keys)
             shifted, applied = shifted_input(state, departed)
             state = unshifted_output(stack(shifted, span=(layer, layer + 1)), applied)
         if grouped:
             sites = layers[start + 1 - first:end - first]
-            bank = ReadBank.over(sources, opened, weights, start + 1, sites)
+            # The sub-block's later layers read alike: their sources' slots are its second layer's.
+            keys = loop_keys(module, reads.source_slots(span, start + 1))
+            bank = ReadBank.over(sources, opened, weights, start + 1, sites, keys)
             state = stack(state, span=(start + 1, end), prior_bank=bank)
         finished.append(state - opened)
         written.append(_offset(state, opened))
@@ -744,8 +759,13 @@ def read_modules(model, num_layers: int, features: int, norm_eps: float, stream)
     model.loop_reads = [
         DepthAttention(emb_features=features, norm_eps=norm_eps, sources=reads.sources(span, layer),
                        rows=rows, name=f'loop_read_{layer}', adapter_rank=reads.adapter_rank,
-                       anchored=tuple(float(np.asarray(w, stream)) for w in reads.starts(span, layer)))
+                       anchored=tuple(float(np.asarray(w, stream)) for w in reads.starts(span, layer)),
+                       scaled=reads.scaled, identity_keys=reads.identity_keys)
         for layer in range(*span)]
+    if reads.identity_keys:
+        # A key a source slot, drawn apart (N(0, I)), which each read's identity query, drawn at zero, scores.
+        model.loop_keys = model.param('loop_keys', nn.initializers.normal(1.0),
+                                      (reads.source_count(span), features), jnp.float32)
     if isinstance(reads.read_at, TimeReads) and reads.read_at.anchor_shift:
         model.loop_shift = AnchorShift(rows, features, name='loop_shift')
     if reads.step_gate:
@@ -763,7 +783,7 @@ def draw_reads(model, x) -> None:
     span = model.loop.span(model.num_layers)
     rows = jnp.zeros((reads.read_at.rows,), jnp.float32)
     for layer, read in zip(range(*span), model.loop_reads, strict=True):
-        read((x,) * reads.sources(span, layer), rows)
+        read((x,) * reads.sources(span, layer), rows, loop_keys(model, reads.source_slots(span, layer)))
     if isinstance(reads.read_at, TimeReads) and reads.read_at.anchor_shift:
         model.loop_shift(rows)
     if reads.step_gate:
