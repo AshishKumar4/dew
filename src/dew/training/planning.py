@@ -2361,10 +2361,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             return None
         if start.tile is None:
             # A head's route the run left to the search: among the places of one recomputation (the same
-            # remat, split, copies, options and Newton-Schulz group), the one whose quote clears the shortfall
-            # by most on the process that reads it least first, no compile having told their speeds apart, as
-            # a tile that clears it barely may miss on XLA's heap where one that clears it widely fits.
-            # Classes in ladder order, an unfused tile after all: its chunked backward costs past a remat.
+            # remat, split, copies, options and NS group), the one whose quote clears the shortfall by most on
+            # the process that reads it least first, as a tile that clears it barely may miss on XLA's heap.
+            # Classes in ladder order; where the head may fuse, an unfused tile's chunked backward after all.
+            fusing = any(place.tile is not None and place.fused for place in places)
             least = {pair: min(clear for verdict in read for *read_at, clear in verdict
                                if tuple(read_at) == pair) for pair in common}
             # Each class numbered in the order its first place stands, told apart by equality: a module's
@@ -2377,8 +2377,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 if stated not in classes:
                     classes.append(stated)
                 numbered[pair] = classes.index(stated)
-            common.sort(key=lambda pair: (places[pair[0]].tile is not None and not places[pair[0]].fused,
-                                          numbered[pair], -least[pair]))
+            common.sort(key=lambda pair: (fusing and places[pair[0]].tile is not None
+                                          and not places[pair[0]].fused, numbered[pair], -least[pair]))
         # The first place every process reads as fitting that no compile asked, a jump's miss among them.
         unasked = [(at, index) for at, index in common if places[at] not in self.asked]
         at, index = unasked[0] if unasked else common[0]
