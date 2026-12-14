@@ -670,8 +670,11 @@ def _dkv_kernel(walk: _Backward, entry, query, key, value, dout, shares: tuple, 
                          common=family.feeds_itself or tiles.staged_logits or family.pairs_product)
     widths = ((width if walk.fused else 0) + shares[0][1] + shares[1][1]
               + (value_width if shares[0][0] == 0 else 0))
+    # Each column launch recomputes its scores and their cotangents whole, beside its shares' products.
+    issued = width + value_width + shares[0][1] + shares[1][1] + (width if walk.fused else 0)
     return walk.kernel(entry, query, out_type=(dk, dv), grid=grid, grid_names=grid_names, name=name,
-                       tile_walk=tile_walk, widths=widths, asymmetric=tiles.staged_logits or group_dkv,
+                       tile_walk=tile_walk, widths=widths, issued=issued,
+                       asymmetric=tiles.staged_logits or group_dkv,
                        group=heads // kv_heads if group_dkv else 1)
 
 

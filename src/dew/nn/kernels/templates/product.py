@@ -81,7 +81,7 @@ def declared(compute: Dtype, precision: jax.lax.PrecisionLike, *, outputs: tuple
     whose products are not `compute`'s whole ones (TF32's, bf16 parts of an fp32 product, F64's:
     `precision.exact_products`) is refused too, forward and gradient alike: the kernels multiply
     `compute` whole and sum in fp32, so a portable route computes it. `formed`, an fp32 product above the
-    default precision a launch multiplies as its operands' bf16 parts (`mosaic_gpu.formed_parts`): exact,
+    default precision a launch multiplies as its operands' bf16 parts (`mosaic_gpu.formed_count`): exact,
     each step promoted, as those launches tell it from a TF32 product."""
     compute = jnp.dtype(compute)
     above = not asks_default_precision(precision, configured=True, dtype=compute)

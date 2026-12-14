@@ -4,6 +4,7 @@ lookups over tasks of the target's, and a task reuses each kept row it finds fre
 inputs a row is keyed by, which a planner's clean checkout and a task's carried one read alike."""
 
 import json
+import shutil
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -26,40 +27,13 @@ def ci(tmp_path, monkeypatch):
     return loaded(tmp_path, monkeypatch)
 
 
-def test_a_row_that_observed_cpu_is_reused_only_on_its_actual_placement(
+def test_a_row_that_read_a_limit_is_reused_where_it_reads_that_limit_and_a_uniform_memory_limit_at_plan_time(
         ci, tmp_path, monkeypatch, cache_worker):
-    file = "tests/test_envelope.py"
-    out, parent = cached_cgroup_checkout(
-        ci, tmp_path, monkeypatch, cache_worker,
-        {"test_envelope.py": "import os\nfrom pathlib import Path\n"
-                             "def test_quota():\n"
-                             "    assert (Path(os.environ['DEW_CGROUP_ROOT'])/'cpu.max').read_bytes()\n"},
-        cgroup={"cpu.max": "100000 100000"},
-    )
-    assert parent is not None
-    quota = parent / "cpu.max"
-    ci.task("3.12", [file], "", out, 120)
-    common = ci.shared("3.12")
-    assert ci.reused("3.12", file, "", common) is not None
-    # A stale exact-token lookup bundle is not the execution placement for this new sensitive record.
-    stale_token = ("GenuineIntel-6-143", "a" * 64)
-    assert ci.reused("3.12", file, "", common, kept=stale_token, replacement=True) is None
-    impact = {}
-    assert not ci.reusable("3.12", [(file, "")], common, {}, impact=impact)
-    assert impact["placement_deferred"] == ["3.12:" + file]
-    quota.write_text("139000 100000")
-    ci.task("3.12", [file], "", out, 120)
-    fresh, = json.loads(out.read_text())["rows"]
-    assert fresh["exitCode"] == 0 and not fresh.get("cached")
-    ci.task("3.12", [file], "", out, 120)
-    same, = json.loads(out.read_text())["rows"]
-    assert same["exitCode"] == 0 and same["cached"]
-
-
-def test_uniform_memory_limit_reuses_at_plan_time_while_cpu_still_defers_and_memory_change_invalidates(
-        ci, tmp_path, monkeypatch, cache_worker):
-    """A runner declaring `DEW_UNIFORM_LIMITS=limit:memory` lets memory-only records hit at plan time
-    while keeping `limit:cpu` deferred and still invalidating if `memory.max` changes."""
+    """A row whose tests read their cgroup's limits is reused only on its actual placement: a planner,
+    which reads no destination's limit, defers it (`placement_deferred`), a stale exact-token lookup finds
+    none, and a task under another CPU quota runs it again, then reuses its new green. A runner declaring
+    `DEW_UNIFORM_LIMITS=limit:memory` lets memory-only records hit at plan time while keeping `limit:cpu`
+    deferred and still invalidating if `memory.max` changes."""
     mem_file, cpu_file = "tests/test_mem_env.py", "tests/test_cpu_env.py"
     out, cgroup = cached_cgroup_checkout(
         ci, tmp_path, monkeypatch, cache_worker,
@@ -77,6 +51,10 @@ def test_uniform_memory_limit_reuses_at_plan_time_while_cpu_still_defers_and_mem
     ci.task("3.12", [mem_file], "", out, 120)
     ci.task("3.12", [cpu_file], "", out, 120)
     common = ci.shared("3.12")
+    assert ci.reused("3.12", cpu_file, "", common) is not None
+    # A stale exact-token lookup bundle is not the execution placement for this new sensitive record.
+    stale_token = ("GenuineIntel-6-143", "a" * 64)
+    assert ci.reused("3.12", cpu_file, "", common, kept=stale_token, replacement=True) is None
     both = [(mem_file, ""), (cpu_file, "")]
     monkeypatch.delenv("DEW_UNIFORM_LIMITS", raising=False)
     impact: dict = {}
@@ -93,6 +71,15 @@ def test_uniform_memory_limit_reuses_at_plan_time_while_cpu_still_defers_and_mem
     (cgroup / "memory.max").write_text("4294967296\n")
     assert not ci.reusable("3.12", [(mem_file, "")], common, {})
     assert ci.reused("3.12", mem_file, "", common, kept=(held_cls, held_key)) is None
+    # Under another CPU quota the task runs the row again, and reuses that green from then on.
+    monkeypatch.delenv("DEW_UNIFORM_LIMITS")
+    (cgroup / "cpu.max").write_text("139000 100000")
+    ci.task("3.12", [cpu_file], "", out, 120)
+    fresh, = json.loads(out.read_text())["rows"]
+    assert fresh["exitCode"] == 0 and not fresh.get("cached")
+    ci.task("3.12", [cpu_file], "", out, 120)
+    same, = json.loads(out.read_text())["rows"]
+    assert same["exitCode"] == 0 and same["cached"]
 
 
 def planned_checkout(ci, root: Path, monkeypatch, cache_worker,
@@ -131,11 +118,24 @@ def test_a_run_plans_only_the_files_whose_inputs_changed_and_its_verdict_names_e
     inputs, on the class .armada.json pins the tasks to, share one task, which looks each row up again in
     its container, and only a changed file plans a task of its own, so containers scale with the change;
     the verdict still names every file, the unchanged ones' rows reused (a lane
-    run with most files unchanged booted a container a task, each exiting after a lookup)."""
+    run with most files unchanged booted a container a task, each exiting after a lookup). The plan's
+    checkout, clean, keys rows as the task's does, though the task's held an editable install's metadata
+    under src/ (setuptools' dewml.egg-info) and a fetched fixture's payload, which the planner never
+    downloads: a build's output is no input, and a fetched payload is keyed by the digest its manifest pins
+    (a one-file change planned 493 tasks, as the planner's src/ listing and walk lacked them)."""
     verdict, planned = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
     assert planned() == ["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"]
+    payload = tmp_path / "tests/fixtures/model.npz"
+    payload.parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "tests/fixtures/model.npz.fetched.json").write_text(json.dumps({"sha256": "ab" * 32}))
+    built = tmp_path / "src/dewml.egg-info"
+    built.mkdir(parents=True)
+    (built / "PKG-INFO").write_text("Name: dewml\n")
+    payload.write_bytes(b"payload")
     rows = armada_task(ci, monkeypatch, verdict)
     assert len(rows) == 3 and all(row["exitCode"] == 0 for row in rows)
+    payload.unlink()
+    shutil.rmtree(built)
     (tmp_path / "tests/test_c.py").write_text((tmp_path / "tests/test_c.py").read_text() + "\nCHANGED = 1\n")
     assert planned() == ["tests/test_a.py tests/test_b.py", "tests/test_c.py"]
     impact: dict = {}
@@ -184,32 +184,6 @@ def test_a_row_green_on_a_runner_class_ci_lands_on_is_reused_where_no_class_is_p
     armada_task(ci, monkeypatch, verdict)
     # One task holding the three kept rows, none run again.
     assert planned() == ["tests/test_a.py tests/test_b.py tests/test_c.py"]
-
-
-SCRIPT = str(ROOT / "tools/armada/ci.py")
-
-
-def test_a_plan_without_build_output_or_fetched_payloads_finds_what_a_task_recorded_with_them(
-        ci, tmp_path, monkeypatch, cache_worker):
-    """The plan's checkout, clean, keys rows as the task's checkout does, though the task's holds an editable
-    install's metadata under src/ (setuptools' dewml.egg-info) and the fetched fixtures' payloads, which the
-    planner never downloads: a build's output is no input, and a fetched payload is keyed by the digest its
-    manifest pins (a one-file change planned 493 tasks, as the planner's src/
-    listing and walk lacked them)."""
-    verdict, planned = planned_checkout(ci, tmp_path, monkeypatch, cache_worker, "GenuineIntel-6-143")
-    payload = tmp_path / "tests/fixtures/model.npz"
-    payload.parent.mkdir(parents=True, exist_ok=True)
-    (tmp_path / "tests/fixtures/model.npz.fetched.json").write_text(json.dumps({"sha256": "ab" * 32}))
-    built = tmp_path / "src/dewml.egg-info"
-    built.mkdir(parents=True)
-    (built / "PKG-INFO").write_text("Name: dewml\n")
-    payload.write_bytes(b"payload")
-    armada_task(ci, monkeypatch, verdict)
-    payload.unlink()
-    (built / "PKG-INFO").unlink()
-    built.rmdir()
-    (tmp_path / "tests/test_c.py").write_text((tmp_path / "tests/test_c.py").read_text() + "\nCHANGED = 1\n")
-    assert planned() == ["tests/test_a.py tests/test_b.py", "tests/test_c.py"]
 
 
 def test_a_kept_task_runs_a_stale_row_only_within_its_deadline_and_says_the_rest_stale_not_run(

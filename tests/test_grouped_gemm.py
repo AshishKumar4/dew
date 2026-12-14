@@ -407,7 +407,7 @@ def the_template_takes_a_gpt_oss_width_as_exactly_as_xla():
 def test_an_fp32_products_parts_are_one_launch_on_par_with_float64(generation_name, hooked):
     """An fp32 product asked at the highest precision runs as its operands' bf16 parts in one launch, its
     epilogue on the whole sum, on par with XLA's fp32 product against float64 (check 1, row 16795): an
-    H100's launch forms them (`mosaic_gpu.formed_parts`: its fp32 rows, read once, formed in registers a
+    H100's launch forms them (`mosaic_gpu.formed_count`: its fp32 rows, read once, formed in registers a
     step beside its matrix's streamed parts); a B200's, whose products issue apart from its consumers, runs
     their six terms joined end to end along their depth (`gemm._in_parts`; a launch a term had written the
     fp32 sum and read it back each)."""
@@ -437,7 +437,7 @@ def test_an_fp32_products_parts_are_one_launch_on_par_with_float64(generation_na
 
 @COMPILES_ON_CPU
 def test_an_fp32_products_formed_parts_compile_within_an_h100s_resources():
-    """`mosaic_gpu.formed_parts` on a compile-only H100: a mixture's expert projection at the highest
+    """`mosaic_gpu.formed_count` on a compile-only H100: a mixture's expert projection at the highest
     precision and its input gradient, each one launch forming its fp32 rows' bf16 parts in registers (row
     16795), within its shared memory and registers."""
     import fla_gdn_support as support

@@ -197,9 +197,9 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
     and v's projections, row 6794). With `chained`, `(rows, matrix)` products summed with `lhs @ rhs` over
     their depths end to end, in order (`Chained`: a multi-matrix input gradient, row 8282; its overflowing
     tiles again, `guarded_walk`). An exactly summed product of fp32 rows and matrix multiplies their bf16
-    parts (`formed_parts`): its matrix's formed once, each part streamed, and each step's rows' formed in
+    parts (`formed_count`): its matrix's formed once, each part streamed, and each step's rows' formed in
     registers, every term exact and summed in fp32 (row 16795)."""
-    count, formed = formed_parts(lhs.dtype, rhs.dtype, exact_sums), None
+    count, formed = formed_count(lhs.dtype, rhs.dtype, exact_sums), None
     if count is not None:
         rhs, *further = formed_of(rhs, count)
         formed = tuple(further)
@@ -277,7 +277,7 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
                         rows, forms, several=bool(out_dtypes or beside))
 
 
-def formed_parts(rows_dtype, matrix_dtype, exact_sums: bool) -> int | None:
+def formed_count(rows_dtype, matrix_dtype, exact_sums: bool) -> int | None:
     """Dew: the bf16 parts a `gmm` multiplies each operand as (`product.formed`): an exactly summed fp32
     product's (`product.bf16_part_count`'s), as an fp32 product asked above the default precision is
     (`gemm_route.part_counts`), the pairs `product.terms` gives each exact and their sums fp32's, its rows
@@ -290,7 +290,7 @@ def formed_parts(rows_dtype, matrix_dtype, exact_sums: bool) -> int | None:
 
 def _formed_refused(family: mosaic.Family, tiles: Tiles, extents: tuple[int, int], *, parts: tuple,
                     transpose_lhs: bool) -> None:
-    """Dew: `gmm`'s refusal of an fp32 product in bf16 parts (`formed_parts`) it cannot form: but on a family
+    """Dew: `gmm`'s refusal of an fp32 product in bf16 parts (`formed_count`) it cannot form: but on a family
     whose consumers issue its products, its rows' parts from their registers and its matrix's from shared
     memory (warpgroup MMA's register operand A), of rows as they lie, whole steps and column tiles (its
     `extents`, depth and width: its fp32 rows' step twice its parts' swizzled tiles, its launch padding the
@@ -516,7 +516,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
     (or `joined` rows). A balanced `tail` (a dense product's) shares the steps of the tiles past the whole
     waves over the programs, the last to arrive at a tile adding the partials and storing it (`tail.Tail`,
     `mosaic.Family.fixed_up`); `chained` on: `guarded_walk`'s (a replay: no products of the model's).
-    `formed`, an fp32 product's matrix's bf16 parts past `rhs`, its first (`formed_parts`)."""
+    `formed`, an fp32 product's matrix's bf16 parts past `rhs`, its first (`formed_count`)."""
     family = family_of(tiles, _products_dtype(lhs, {'matrix': rhs}, packed_rows))
     decode = packed_format or packing.decode_of(lhs.dtype, rhs.dtype)
     (prologue, prologue_axes, epilogue, epilogue_axes), (prologue_operands, epilogue_operands) = hooks, sides
@@ -1151,7 +1151,7 @@ def _gmm_allocated(tiles: Tiles, family: mosaic.Family, operands: tuple, hooks: 
     sums, matrices beside or chained, scatter) and the call one product of rows and matrix of a dtype, as
     they lie, no hook or form; a split's runs too, each run's tile its parts' flags together. `read`, its
     epilogue's read-out chunk (`hooks.read_out`), its side tiles staged at it where loaded as it finishes.
-    `formed`, an fp32 product's matrix's parts past `rhs` (`formed_parts`), each its stream."""
+    `formed`, an fp32 product's matrix's parts past `rhs` (`formed_count`), each its stream."""
     rows, row_tile, dense, scattered = stores
     lhs, rhs, paired, scales, step_scales, mx_scales, gather = operands
     prologue, prologue_axes, epilogue, epilogue_axes = hooks
@@ -1643,7 +1643,7 @@ def _gmm_views(lhs_gmem, matrix_gmems: dict, prologue_gmems, group, row_start, c
 def _products_dtype(lhs, matrices: dict, packed_rows: bool):
     """Dew: the dtype `gmm`'s products take, which names its family: its rows', or its matrix's where the
     rows are a packed matrix's words (`packed_rows`) or codes each stage converts into its dtype
-    (`packed.converted`), or fp32 rows formed into the bf16 parts the matrix's are (`formed_parts`)."""
+    (`packed.converted`), or fp32 rows formed into the bf16 parts the matrix's are (`formed_count`)."""
     matrix = matrices['matrix']
     if isinstance(matrix, BesideRefs):
         return lhs.dtype
@@ -1765,7 +1765,7 @@ def _gmm_step(index, slots, nothing, accumulators, *, family: mosaic.Family, pro
     product's first step on (`Issuer.added_onto`), each product's sum its own (`chained.guarded_walk`). With
     `boundary` (the walk's prefetch, `_gmm_prefetch`: a plain step's one product), its product issued from
     its `prefetched` first fragments, the next step's read under its last (`Issuer.products_across`),
-    returning its carry beside them. With `formed` (`formed_parts`), its half of the fp32 rows' slot formed in
+    returning its carry beside them. With `formed` (`formed_count`), its half of the fp32 rows' slot formed in
     registers into that many bf16 parts (`Family.formed`), each term's product (`product.terms`) with the
     matrix's parts' slots issued into the step's own sum, added into the running sum (exact sums)."""
     read = {name: slots[name] for name in matrices if decoded is None or decoded.converts_rows}
@@ -1800,7 +1800,7 @@ def _gmm_step(index, slots, nothing, accumulators, *, family: mosaic.Family, pro
         return issue() if idle is None else family.issued_unless(idle, acc, issue)
 
     if formed is not None:
-        assert summed, "an fp32 product's parts sum each step apart (`formed_parts`)"
+        assert summed, "an fp32 product's parts sum each step apart (`formed_count`)"
         stage, (total,) = slots['rows'].at[mine_rows], accumulators
         rows = stage[...] if interpret or not family.budgets_registers else family.tile_of(stage)
         parts = family.formed(rows, formed, interpret)

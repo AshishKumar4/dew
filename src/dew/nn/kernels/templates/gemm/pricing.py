@@ -273,7 +273,7 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
     and the right's) in their `decoded` forms, and those forms' decodes on their busiest unit
     (`decode_seconds`); None where the target states no tensor rate. A pair's step is a CTA's: its rows by
     the pair's columns (`tile_columns`). `terms`, the products a step issues (an fp32 product's parts', each
-    pair `product.terms` gives, `mosaic_gpu.formed_parts`)."""
+    pair `product.terms` gives, `mosaic_gpu.formed_count`)."""
     rates = unit_cost.rates(target, device=False)
     tensor = _tensor_rate(rates, issued, tiles.block_k)
     shared = rates.shared

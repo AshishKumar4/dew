@@ -329,7 +329,7 @@ def test_fp32_tf32_grouped_and_dense_gemm_derives_and_compiles_on_mosaic(gpu: st
         assert gmm_launch.derived(dx_ba, target) is not None
         assert tgmm_launch.derived(dw_ba, target) is not None
         # Public HIGHEST precision on fp32 is never TF32 (`exact_sums=True`): warpgroup MMA's launch forms its
-        # bf16 parts (`mosaic_gpu.formed_parts`), the other families' take none.
+        # bf16 parts (`mosaic_gpu.formed_count`), the other families' take none.
         high_ba = gmm_launch.bind(f32((256, 128)), f32((2, 128, 128)), sizes, out_dtype="float32",
                                   trans_rhs=(gpu == "sm90"), interpret=False, dense=False, exact_sums=True)
         assert (gmm_launch.derived(high_ba, target) is not None) == (gpu == "sm90")

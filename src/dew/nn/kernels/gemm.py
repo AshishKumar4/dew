@@ -1821,7 +1821,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                joined, beside, chained, *, interpret):
         group_sizes = held(group_sizes)
         # An fp32 product asked above the default precision runs as its operands' bf16 parts: whole where its
-        # launch forms them (`mosaic_gpu.formed_parts`: its rows read once, row 16795), else through the
+        # launch forms them (`mosaic_gpu.formed_count`: its rows read once, row 16795), else through the
         # launches that take its parts (`_in_parts`); the matrix's values are `rhs`'s where the rows' dtype
         # holds them, else theirs rounded to it, as the product multiplies them.
         holds = jnp.promote_types(rhs.dtype, lhs.dtype) == jnp.dtype(lhs.dtype)

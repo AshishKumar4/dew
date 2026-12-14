@@ -34,7 +34,7 @@ staged at its own swizzle beside the rest (`matrix`), its products into an accum
 
 
 def formed_streams(count: int | None) -> tuple[str, ...]:
-    """Dew: the streams of an fp32 product's matrix's bf16 parts past its first (`mosaic_gpu.formed_parts`,
+    """Dew: the streams of an fp32 product's matrix's bf16 parts past its first (`mosaic_gpu.formed_count`,
     `count` of them; none where None), each step's block of each staged beside `matrix`'s, its products
     summed with the first's into its one accumulator."""
     return tuple(f'matrix_{part}' for part in range(1, count or 1))
@@ -175,7 +175,7 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
     matrix's columns in parts (`parts_staged`): a block (`MATRIX_TAIL` the rest's) and an accumulator each.
     `read`, the columns its epilogue reads out at a time (`hooks.read_out`), which its side tiles' staging
     follows where its family loads them as it finishes (`side_columns`). `formed`, an fp32 product's bf16
-    parts (`mosaic_gpu.formed_parts`): its rows staged fp32, `rhs_dtype` its matrix's parts', a stream each
+    parts (`mosaic_gpu.formed_count`): its rows staged fp32, `rhs_dtype` its matrix's parts', a stream each
     (`formed_streams`)."""
     block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
     # A consumer's accumulators: its share of the rows by the tile's columns, a pair's both where its products

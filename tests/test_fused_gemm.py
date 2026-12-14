@@ -123,6 +123,39 @@ def test_a_routed_pairs_launch_seconds_are_its_launchs_own():
     assert launched is not None and routed == launched != dense, (routed, launched, dense)
 
 
+def _residual_silu(rows, down):
+    """A low-rank gate's input formed in its up product's prologue: the down product's silu, scaled."""
+    return (rows + jax.nn.silu(down * 0.25)).astype(rows.dtype)
+
+
+def test_a_launchs_seconds_price_its_hooks_special_functions_its_prologues_once_a_column_tile():
+    """`fused_gemm.launch_seconds` of a gated residual's up product on an H100 (24,576 rows of 256 into
+    8192): a prologue forming its rows with a silu of a side is formed again by every column tile its launch
+    walks, so it adds at least an exponential a value of the rows for each of the fewest column tiles any
+    tile walks (256 columns a tile) at the device's special-function rate; a logistic epilogue at least one
+    a value it stores (`MosaicGmm._hook_seconds`). Priced at none, the fusion took the prologue in and the
+    launch ran 920 us, bound by its special functions."""
+    from dew.nn.kernels.templates import cost
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    rows, depth, width, bf16 = 24576, 256, 8192, jnp.dtype(jnp.bfloat16)
+    target = generation.gpu_target("NVIDIA H100 80GB HBM3")
+    down = jax.ShapeDtypeStruct((rows, depth), jnp.float32)
+    formed = Hook(_residual_silu, (Side(down, ("rows", "depth")),))
+
+    def seconds(**hooks):
+        found = fused_gemm.launch_seconds(rows, depth, width, bf16, None, paired=False, out_dtypes=(bf16,),
+                                          target=target, **{"epilogue": None, **hooks})
+        assert found is not None, hooks
+        return found
+
+    special = cost.rates(target, device=True).special
+    assert special is not None
+    bare = seconds()
+    assert seconds(prologue=formed) - bare >= rows * depth * (width // 256) / special, (bare, special)
+    assert seconds(epilogue=jax.nn.sigmoid) - bare >= rows * width / special, (bare, special)
+
+
 def test_a_scaled_routed_pairs_launch_seconds_take_its_prologue():
     """`fused_gemm.launch_seconds` of a mixture's gate and up pair whose rows a prologue scales by their
     routes' weights (`moe.ExpertMLP(scale_inputs=True)`, `moe._streamed`'s): its walk at its own launch's
