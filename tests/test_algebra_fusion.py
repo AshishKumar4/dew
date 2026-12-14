@@ -406,10 +406,11 @@ def _stepped(layer, sizes, salt: int):
 
 def gated_streams_read(gates, kernel, normed):
     """Four streams' gated read as a hyper-connection's site writes it plainly: each stream's normed rows
-    gated by the logistic of its columns of one projection, rounded as the projection rounds it, their mean
-    taken in fp32 (`jnp.mean`'s)."""
+    gated by the logistic of its columns of one projection, summed in fp32 at least and rounded to the
+    operands' dtype as the projection rounds it, their mean taken in fp32 (`jnp.mean`'s)."""
+    summed = jnp.promote_types(gates.dtype, jnp.float32)
     up = jax.lax.dot_general(gates, kernel, (((1,), (0,)), ((), ())),
-                             preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+                             preferred_element_type=summed).astype(gates.dtype)
     rows, width = normed.shape[0], normed.shape[1] // 4
     return jnp.mean(jax.nn.sigmoid(up).reshape(rows, 4, width) * normed.reshape(rows, 4, width), axis=1)
 
