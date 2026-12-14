@@ -261,3 +261,16 @@ def test_a_scheduled_rate_is_as_near_float64_as_optaxs(name):
 
     assert_as_exact(as_given(dew), as_given(optax_rates), draw, f"the {name} rate", seeds=RATE_SEEDS,
                     truth_fn=truth)
+
+
+@pytest.mark.parametrize("shape", [(3, 96, 16), (3, 16, 96), (2, 24, 24)], ids=["tall", "wide", "square"])
+def test_each_matrix_of_a_stack_newton_schulz_orthogonalizes_is_optaxs(shape):
+    """A stack's Newton-Schulz (`dew.newton_schulz.newton_schulz`), its Frobenius scale folded into the first
+    step where the stack is more than twice as long as it is short, is optax's orthogonalization of each of
+    its matrices, within float32's rounding."""
+    from dew.newton_schulz import NEWTON_SCHULZ, newton_schulz
+
+    stack = jax.random.normal(jax.random.key(0), shape, jnp.float32)
+    theirs = [optax.contrib.orthogonalize_via_newton_schulz(matrix, jnp.asarray(NEWTON_SCHULZ), 5, eps=1e-8)
+              for matrix in stack]
+    np.testing.assert_allclose(newton_schulz(stack, NEWTON_SCHULZ, 5, 1e-8), np.stack(theirs), atol=2e-5)
