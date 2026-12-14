@@ -2269,12 +2269,14 @@ def _in_parts(product, lhs, rhs, counts: tuple[int, int], epilogue, epilogue_arr
     smallest first, those under fp32's significand), each exact, the earlier ones' fp32 sum added in the
     next one's epilogue (`_added`), the last one's epilogue `epilogue` on the whole sum; as exact as the fp32
     product whole, its sums fp32's (an exactly split operand's parts sum to it, row 5405). Where `depth_axis`
-    names the matrix's depth (a product's, not a kernel gradient's) and its `outputs` entries' fp32 sums
-    written and read back a term outweigh each part repeated a term it takes (`_joined_pays`), one product of
-    the terms joined end to end along it: one walk sums them, one store, `epilogue` its own (row 16795)."""
+    names the matrix's depth (a product's, not a kernel gradient's) and its bytes pay, one product of the
+    terms joined end to end along it: one walk sums them, one store, `epilogue` its own (row 16795)."""
     left, right = _bf16_parts(lhs, counts[0]), _bf16_parts(rhs, counts[1])
     pairs = terms(*counts)
-    if depth_axis is not None and _joined_pays(counts, lhs.size, rhs.size, outputs):
+    # Joined, a part is written and read once a term takes it; a launch a term writes its `outputs` entries'
+    # fp32 sums and reads them back but the first's (256 deep into 2048 columns: the output six times over).
+    repeated = 2 * ((len(pairs) - counts[0]) * lhs.size + (len(pairs) - counts[1]) * rhs.size)
+    if depth_axis is not None and repeated < 8 * (len(pairs) - 1) * outputs:
         return product(jnp.concatenate([left[a] for a, _ in pairs], axis=1),
                        jnp.concatenate([right[b] for _, b in pairs], axis=depth_axis),
                        epilogue, epilogue_arrays, epilogue_axes, dtypes)
@@ -2289,16 +2291,6 @@ def _in_parts(product, lhs, rhs, counts: tuple[int, int], epilogue, epilogue_arr
     whole = functools.partial(_summed_then, epilogue) if epilogue is not None else _added
     return product(left[i], right[j], whole, (total, *epilogue_arrays), (('rows', 'columns'), *epilogue_axes),
                    dtypes)
-
-
-def _joined_pays(counts: tuple[int, int], lhs_size: int, rhs_size: int, outputs: int) -> bool:
-    """Whether `_in_parts`' terms joined end to end move fewer bytes than a launch a term: the joined
-    operands write and read each bf16 part once a term takes it, not once a part; the launches a term write
-    the fp32 sum of `outputs` entries each and read it back but the first's, the joined product writes it
-    once (an fp32 product of 256 deep into 2048 columns wrote its output six times over)."""
-    count = len(terms(*counts))
-    repeated = 2 * ((count - counts[0]) * lhs_size + (count - counts[1]) * rhs_size)
-    return repeated < 4 * 2 * (count - 1) * outputs
 
 
 def _bf16_parts(x, count: int) -> tuple[jax.Array, ...]:
