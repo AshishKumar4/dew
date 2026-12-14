@@ -412,10 +412,12 @@ output's dtype. The kernel computes the first alone."""
 
 
 def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, fp32_statistics=True,
-              activation=None) -> NormCase:
+              activation=None, inject=None) -> NormCase:
     """The `NormCase` of a norm over `x` and its weight `scale`, a residual `branch`, a `gate` and an
     activation after it (`epilogue`, None for none). A branch adds in `x`'s dtype, as the stream's own add
-    does; a gate is read in fp32 whatever its float dtype, as the XLA arithmetic widens it."""
+    does, times `inject` where given: `x` a grouped stream `[..., groups, features]`, the branch a row of its
+    groups (`[..., features]`) and the injection a value a group (`[..., groups]`); a gate is read in fp32
+    whatever its float dtype, as the XLA arithmetic widens it."""
     return NormCase(
         dtypes=tuple(jnp.dtype(dtype_of) for dtype_of in (x.dtype, dtype, *(
             operand.dtype for operand in (scale, gate) if operand is not None))),
@@ -424,13 +426,24 @@ def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, f
                                                                     and scale.shape == x.shape[-2:]),
         # A branch no wider than the stream: its sum the stream's dtype, as an fp32 residual stream and a
         # bf16 block output's (`residual_in_fp32`) is.
-        branch_fits=branch is None or (branch.shape == x.shape and jnp.result_type(x, branch) == x.dtype),
+        branch_fits=branch is None or (_branch_fits(x, branch, inject) and jnp.result_type(
+            x, branch, *(() if inject is None else (inject,))) == x.dtype),
         gate_fits=gate is None or gate.shape == x.shape,
-        # A periodic weight's rows keep each period of rows whole on a shard, its residues the weight's rows.
-        placed=_placed((x, scale, branch, gate), _shard_spec(axes, x),
-                       whole_last=1 if scale is None else max(1, scale.ndim)),
+        # A periodic weight's rows keep each period of rows whole on a shard, its residues the weight's rows;
+        # an injected branch's groups too, each shard's branch a row of its whole groups.
+        placed=_placed((x, scale, branch, gate, inject), _shard_spec(axes, x),
+                       whole_last=2 if inject is not None else 1 if scale is None else max(1, scale.ndim)),
         activated=epilogue is not None and not elementwise(epilogue, x.shape),
         fp32_statistics=fp32_statistics, activation=activation, streamed=branch is not None)
+
+
+def _branch_fits(x, branch, inject) -> bool:
+    """Whether `branch` joins `x`'s rows as the kernel reads it: of `x`'s shape, or, injected, a row of each
+    of its groups of rows (`[..., groups, features]` beside a `[..., features]` branch and `[..., groups]`
+    injection)."""
+    if inject is None:
+        return branch.shape == x.shape
+    return x.ndim >= 2 and branch.shape == (*x.shape[:-2], x.shape[-1]) and inject.shape == x.shape[:-1]
 
 
 NORM_SUPPORTS: tuple[Requirement[NormCase], ...] = (
@@ -455,7 +468,8 @@ NORM_SUPPORTS: tuple[Requirement[NormCase], ...] = (
                 "(`[groups, features]` over rows laid `[..., groups, features]`), not another broadcast",
                 row=INHERENT),
     Requirement('branch', lambda case: case.branch_fits,
-                "a residual branch must match the normalized input's shape and add in its dtype",
+                "a residual branch must match the normalized input's shape, or an injected one a row of its "
+                "groups, and add in its dtype",
                 row=INHERENT),
     Requirement('gate', lambda case: case.gate_fits, "a gate must match the normalized input's shape",
                 row=INHERENT),
@@ -483,14 +497,14 @@ requirements hold, else XLA's arithmetic."""
 
 
 def rms_kernel(implementation: str, x, scale, dtype, fp32_statistics: bool, *,
-               branch=None, axes=None, epilogue=None) -> str:
+               branch=None, axes=None, epilogue=None, inject=None) -> str:
     """Resolve RMSNorm without changing its arithmetic or collecting a split
     feature axis. Float64 and input-dtype statistics belong to XLA, and so
     do a residual `branch` the stream's own add would broadcast or cast and
     an activation after the norm that is not `elementwise`. `axes`, `x`'s
     logical axes, places the kernel on a mesh (`_placed`)."""
     case = norm_case(x, scale, dtype, axes, branch=branch, epilogue=epilogue,
-                     fp32_statistics=fp32_statistics)
+                     fp32_statistics=fp32_statistics, inject=inject)
     return _selected(NORM, case, implementation)
 
 
@@ -562,19 +576,25 @@ def packed_swiglu_kernel(implementation: str, gate_up, *, axes=None) -> str:
 @tuning.lowered_once(('row_block', 'warps', 'epsilon', 'dtype', 'offset', 'stored', 'after_cast',
                       'inverse_rounded', 'activation', 'weight_first', 'epilogue', 'interpret', 'gate_first',
                       'rounded'))
-def _forward_rows(x, branch, scale, gate, *, row_block: int, warps: int, epsilon: float, dtype, offset: bool,
-                  stored, after_cast: bool, inverse_rounded: bool, activation: str, weight_first: bool,
-                  epilogue, interpret: bool, gate_first: bool = False, rounded: bool = False) -> tuple:
+def _forward_rows(x, branch, scale, gate, inject=None, *, row_block: int, warps: int, epsilon: float, dtype,
+                  offset: bool, stored, after_cast: bool, inverse_rounded: bool, activation: str,
+                  weight_first: bool, epilogue, interpret: bool, gate_first: bool = False,
+                  rounded: bool = False) -> tuple:
     """The norm's forward over `[rows, width]` as one row reduction (`rows.reduce_rows`): each row's sum of
     squares of the rows it normalizes, then the normed rows, the stream `x + branch` where a branch joins, and
-    each row's mean square with epsilon, whose inverse root the norm multiplies by. Lowered once a
-    configuration (`tuning.lowered_once`), so a model's same-shape layers call one launch."""
+    each row's mean square with epsilon, whose inverse root the norm multiplies by. A branch of fewer rows
+    joins each of its rows to the next rows in turn, times `inject`, one value a row (`[rows]`) rounded to the
+    stream's dtype before it adds: a hyper-connection's write into its streams (`injected_stream_rms_norm`).
+    Lowered once a configuration (`tuning.lowered_once`), so a model's same-shape layers call one launch."""
     from dew.nn.kernels.templates import rows
 
     width, out = x.shape[1], jnp.dtype(dtype)
 
-    def terms(x, branch, gate, *, weight, statistic, mask):
+    def terms(x, branch, gate, inject, *, weight, statistic, mask):
         del statistic, mask
+        if inject is not None:
+            # The injected branch rounds to the stream's dtype first, as the write's own product does.
+            branch = _round(inject * branch, stream_dtype, interpret)
         if branch is not None:
             # The residual sum rounds to the stream's dtype, as the block's own add does.
             x = _round(x + branch, stream_dtype, interpret)
@@ -609,7 +629,7 @@ def _forward_rows(x, branch, scale, gate, *, row_block: int, warps: int, epsilon
 
     stream_dtype = x.dtype
     y, stream, mean_square = rows.reduce_rows(
-        (x, branch, gate), terms, finish, name="rms_norm_forward",
+        (x, branch, gate, inject), terms, finish, name="rms_norm_forward",
         dtypes=(out, None if branch is None else stream_dtype), interpret=interpret, weight=scale,
         row_block=row_block, warps=warps,
         mosaic=_warpgroup_lowers(epilogue, reverse=False, interpret=interpret))
@@ -845,22 +865,23 @@ class RmsForward(_Relieved):
 
     config_cls: ClassVar[type[RowsConfig]] = RowsConfig
 
-    ROWS: ClassVar[tuple[str, ...]] = ('x', 'branch', 'gate')
+    ROWS: ClassVar[tuple[str, ...]] = ('x', 'branch', 'gate', 'inject')
 
     HOOKS: ClassVar[tuple[str, ...]] = ('epilogue',)
 
     def traced(self, name: str, value) -> str | None:
         return _traced_epilogue(value)
 
-    def _fwd(self, x: jax.Array, branch: jax.Array | None, scale: jax.Array | None, gate: jax.Array | None, *,
-             epsilon: float, dtype: str, offset: bool, stored: str, after_cast: bool, activation: str,
-             interpret: bool, inverse_rounded: bool, weight_first: bool, config: RowsConfig,
-             epilogue=None, gate_first: bool = False, rounded: bool = False, return_residuals: bool = False):
+    def _fwd(self, x: jax.Array, branch: jax.Array | None, scale: jax.Array | None, gate: jax.Array | None,
+             inject: jax.Array | None = None, *, epsilon: float, dtype: str, offset: bool, stored: str,
+             after_cast: bool, activation: str, interpret: bool, inverse_rounded: bool, weight_first: bool,
+             config: RowsConfig, epilogue=None, gate_first: bool = False, rounded: bool = False,
+             return_residuals: bool = False):
         return _forward_rows(
-            x, branch, scale, gate, row_block=config.rows, warps=config.warps, epsilon=epsilon, dtype=dtype,
-            offset=offset, stored=jnp.dtype(stored), after_cast=after_cast, inverse_rounded=inverse_rounded,
-            activation=activation, weight_first=weight_first, epilogue=epilogue, interpret=interpret,
-            gate_first=gate_first, rounded=rounded), None
+            x, branch, scale, gate, inject, row_block=config.rows, warps=config.warps, epsilon=epsilon,
+            dtype=dtype, offset=offset, stored=jnp.dtype(stored), after_cast=after_cast,
+            inverse_rounded=inverse_rounded, activation=activation, weight_first=weight_first,
+            epilogue=epilogue, interpret=interpret, gate_first=gate_first, rounded=rounded), None
 
     def _get_heuristics_config(self, ba) -> RowsConfig:
         from dew.nn.kernels.templates import rows as row_engine
@@ -970,9 +991,11 @@ def _logical(norm: _Norm, shape: tuple[int, ...]) -> _Norm:
     return norm if norm.epilogue is None else norm._replace(epilogue=_Logical(norm.epilogue, tuple(shape)))
 
 
-def _rms_with_mean_square(x, branch, scale, gate, norm: _Norm):
-    """`(stream, y)` and each row's mean square with epsilon, the stream `x + branch`, or `x` itself."""
+def _rms_with_mean_square(x, branch, scale, gate, norm: _Norm, inject=None):
+    """`(stream, y)` and each row's mean square with epsilon, the stream `x + branch` (`x + inject * branch`:
+    a branch a row of `x`'s groups of rows, one injection a row of `x`'s), or `x` itself."""
     y, stream, mean_square = _RMS_FORWARD(_by_rows(x), _by_rows(branch), scale, _by_rows(gate),
+                                          None if inject is None else inject.reshape(-1),
                                           **_logical(norm, x.shape)._asdict())
     return (x if branch is None else stream.reshape(x.shape), y.reshape(x.shape)), mean_square
 
@@ -1096,6 +1119,45 @@ def stream_rms_norm(x, branch, scale, epsilon: float, dtype, offset: bool, after
                            meaning=_Stored(portable, norm, 2)),
                  _realized(forward, _typed(backward, parameters=1)))
     return _per_shard(local, axes, (x, branch, scale), (False, False, True))
+
+
+def injected_stream_rms_norm(x, branch, inject, scale, epsilon: float, dtype, offset: bool, after_cast: bool,
+                             portable, *, axes=None, weight_first: bool = False, epilogue=None):
+    """A grouped pre-norm seam a hyper-connection's write joins, fused: `(stream, y)` for the streams `x`
+    `[..., groups, features]`, the stream `x + inject[..., None] * branch[..., None, :]` (the branch
+    `[..., features]` a row of each token's groups, the injection `[..., groups]` a value a group, their
+    product rounded to the stream's dtype before it adds, as the write's own product rounds) and each group's
+    RMSNorm under `scale`, a weight's row a group (`[groups, features]`) or one row for all; `portable(x,
+    branch, inject, scale)` its arithmetic in XLA. The forward reads each stream, the branch and the injection
+    once and writes the streams beside their norm (`rows.reduce_rows`' spread operands), the injected branch
+    never formed whole; the reverse takes the streams' own cotangent into the norm's pass, as
+    `stream_rms_norm`'s, and sums the branch's and the injection's cotangents from it in fp32 (over the
+    groups, over the features). Every order of derivative goes through `portable`, as `stream_rms_norm`'s."""
+    norm = _norm(epsilon, dtype, offset, after_cast, scale)._replace(weight_first=weight_first,
+                                                                     epilogue=epilogue)
+
+    def forward(x, branch, inject, scale):
+        outputs, mean_square = _rms_with_mean_square(x, branch, scale, None, norm, inject=inject)
+        return outputs, (outputs[0], mean_square)
+
+    def backward(saved, operands, cotangents):
+        stream, mean_square = saved
+        _, branch, inject, scale = operands
+        ds, dy = map(_cotangent, cotangents)
+        dstream, _, dscale = _rms_backward_call(stream, scale, None, mean_square, dy, ds, norm)
+        # The write's rounding passes its cotangent on unchanged: the branch's is the streams' times each
+        # group's injection summed over the groups, the injection's the streams' times the branch summed over
+        # the features, both in fp32 from the one cotangent of the streams, rounded to their operands' dtypes
+        # once any shards' partials are summed (`_typed`).
+        wide = dstream.astype(jnp.float32)
+        dbranch = jnp.sum(wide * inject.astype(jnp.float32)[..., None], axis=-2)
+        dinject = jnp.sum(wide * branch.astype(jnp.float32)[..., None, :], axis=-1)
+        return dstream, dbranch, dinject, dscale
+
+    local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
+                           meaning=_Stored(portable, norm, 3)),
+                 _realized(forward, _typed(backward, parameters=1)))
+    return _per_shard(local, axes, (x, branch, inject, scale), (False, False, False, True))
 
 
 def rms_norm(x, scale, epsilon: float, dtype, offset: bool, after_cast: bool, portable, *, axes=None,
