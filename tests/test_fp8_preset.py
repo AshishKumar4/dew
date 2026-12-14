@@ -815,7 +815,7 @@ def _summed_recording(module, held, *args):
 
 
 def test_a_delayed_nvfp4_models_every_taken_projection_reads_its_own_history():
-    """Delayed-scaling NVFP4 (row 12721): `joined._recipe_apart` refuses a join under NVFP4, whose tensor
+    """Delayed-scaling NVFP4 (row 12721): `projections.recipe_joins` refuses a join under NVFP4, whose tensor
     scales are each tensor's own, and the recipe chain declines a delayed recipe for the MLPs, each
     projection then its own."""
     model = mixed()
