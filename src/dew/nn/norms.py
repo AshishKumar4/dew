@@ -609,6 +609,9 @@ class _Shifted(nn.LayerNorm):
     float32 at least, as flax's statistics read a narrower input, its output in the dtype flax gives that
     input."""
 
+    placed: ClassVar[bool] = False
+    """No fused kernel to place: its call takes no logical axes (`RMSNorm.placed`)."""
+
     @nn.compact
     def __call__(self, x, *, mask=None):
         axes = (self.reduction_axes,) if isinstance(self.reduction_axes, int) else tuple(self.reduction_axes)
@@ -669,6 +672,8 @@ class OffsetLayerNorm(nn.Module):
     square in one read), times (1 + `scale`), plus `bias` (MaxText's `Gpt3LayerNorm`,
     maxtext/models/gpt3.py, PaxML's layer norm)."""
 
+    placed: ClassVar[bool] = False
+    """No fused kernel to place: its call takes no logical axes (`RMSNorm.placed`)."""
     epsilon: float = 1e-5
     use_bias: bool = True
     dtype: Dtype | None = None
