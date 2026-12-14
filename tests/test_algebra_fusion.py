@@ -425,7 +425,7 @@ def test_a_gated_read_of_streams_runs_as_one_launch_its_epilogue_the_narrowed_re
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.templates.gemm import wide
 
-    sizes = [(256, 64), (64, 512), (256, 512)]
+    sizes = ((256, 64), (64, 512), (256, 512), (256, 128))  # the gates, kernel and streams, the cotangent last
     _stepped(gated_streams_read, sizes, 11)
     with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen):
         jax.make_jaxpr(algebra.rewritten(with_gradients(gated_streams_read), kernels=True))(
