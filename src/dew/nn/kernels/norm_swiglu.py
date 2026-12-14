@@ -78,7 +78,7 @@ from ..sharding import automatic_axes, excess_axes, explicit_spec, manual_map, o
 from . import generation, tuning
 from .generation import INHERENT, Choice
 from .selection import Kernel, Op, Requirement, select
-from .templates import layout, report
+from .templates import layout
 
 IMPLEMENTATIONS = ('auto', 'xla', 'pallas')
 DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
@@ -802,22 +802,15 @@ class _Norm(NamedTuple):
 
 
 @dataclasses.dataclass(frozen=True)
-class _Relieved(tuning.KernelOp):
-    """A norm launch whose derivation reads its refusals (`report.refused`: a compile found its kernel
-    spilling): its heuristic, else the first config `_relieving` steps it to that no compile refused, else
-    the last of them again, kept (`keeps`), so no program is relowered for a refusal it cannot take."""
+class _Relieved(tuning.Relieved[RowsConfig | ReverseConfig]):
+    """A norm launch stepping past its refusals (`tuning.Relieved`) through `_relieving`."""
 
-    def remaining(self, ba) -> RowsConfig | ReverseConfig:
-        walk = _relieving(self._get_heuristics_config(ba))
-        target = generation.gpu_target()
-        return next((config for config in walk if not report.refused(self, ba, config, target)), walk[-1])
-
-    def keeps(self, ba, config: Hashable) -> bool:
-        # Its walk derived from its operands' shapes and refusals alone, read after their trace as during it.
-        return self.offered_again(ba, config)
+    def relief(self, ba, config: RowsConfig | ReverseConfig) -> tuple[RowsConfig | ReverseConfig, ...]:
+        del ba
+        return _relieving(config)
 
 
-def _relieving[C: (RowsConfig, ReverseConfig)](config: C) -> tuple[C, ...]:
+def _relieving[C: RowsConfig | ReverseConfig](config: C) -> tuple[C, ...]:
     """`config`, then each config a spill steps it to in turn: its rows at twice its warps up to `WARPS`'
     most, each thread a smaller share of a row, the weight gradient's sums in the order `config`'s takes; then
     half its rows a step down to one. Not its variants (`variants`), which only a tuning run times."""

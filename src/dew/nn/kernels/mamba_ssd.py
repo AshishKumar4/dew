@@ -45,7 +45,7 @@ from jax.experimental import pallas as pl
 
 from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels import recurrence_algebra as algebra, tuning
-from dew.nn.kernels.chunked_launch import read_rows, triton_call, write_rows
+from dew.nn.kernels.chunked_launch import read_rows, relieving, triton_call, write_rows
 from dew.nn.kernels.fla_gdn import _dot, _issue
 from dew.nn.kernels.templates import axes
 from dew.nn.precision import compensated_add, compensated_difference, compensated_sum, two_sum
@@ -66,9 +66,10 @@ class Tiles:
 
 
 @dataclasses.dataclass(frozen=True)
-class _Launch(tuning.KernelOp):
+class _Launch(tuning.Relieved[Tiles]):
     """One of the port's fourteen launches, its `Tiles` by operand dtype `PICKS` (`_picks`), fitted to
-    the call (`_fitted`). A subclass names its kernel, its tiles and what each block spans (`SPANS`)."""
+    the call (`_fitted`), stepping past a compile's refusal of them (`chunked_launch.relieving`). A subclass
+    names its kernel, its tiles and what each block spans (`SPANS`)."""
 
     config_cls: ClassVar[type[Tiles]] = Tiles
     NAME: ClassVar[str]
@@ -98,6 +99,10 @@ class _Launch(tuning.KernelOp):
 
     def _get_heuristics_config(self, ba) -> Tiles:
         return self._fitted(ba, self.PICKS[_picked(ba)])
+
+    def relief(self, ba, config: Tiles) -> tuple[Tiles, ...]:
+        del ba
+        return relieving(config)
 
     def variants(self, ba) -> tuple[Tiles, ...]:
         """Its derived config, then, for a call of bf16 operands, the scan `MEASURED` timed, mamba_ssm's own

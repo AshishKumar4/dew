@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 from gdn_cases import CASES
 
-from dew.nn.kernels import chunked_launch, fla_gdn, fla_kda, generation, recurrence, tuning
+from dew.nn.kernels import chunked_launch, fla_gdn, fla_kda, generation, mamba_ssd, recurrence, tuning
 from dew.nn.kernels.templates import resources
 from dew.nn.precision import l2norm
 
@@ -24,6 +24,50 @@ COMPILED_SHAPES = {**{name: CASES[name] for name in ("0.8b", "9b", "27b")},
 """The shapes every declared config compiles at (`gdn_cases`): the training shapes, and the widest keys and
 values the port declares it takes (`fla_gdn.WIDEST_KEYS`, `fla_gdn.WIDEST`), so the compile boundary moves
 with the declared support."""
+
+
+def port_training(module, dtype=jnp.bfloat16, *, interpret: bool = True) -> tuple[Callable, tuple]:
+    """A training step's forward and backward on the port of `module` (`fla_gdn`, `fla_kda`, `mamba_ssd`) at
+    64-wide heads over one 64-token chunk, its output returned so every forward launch is live (a dead one
+    is DCE'd, jax 0.12), and its abstract operands, the activations in `dtype`."""
+    if module is mamba_ssd:
+        x = jax.ShapeDtypeStruct((1, 64, 2, 64), dtype)
+        rates = jax.ShapeDtypeStruct((1, 64, 2), jnp.float32)
+        heads = jax.ShapeDtypeStruct((2,), jnp.float32)
+        rows = jax.ShapeDtypeStruct((1, 64, 1, 64), dtype)
+        state = jax.ShapeDtypeStruct((1, 2, 64, 64), jnp.float32)
+
+        def rule(*args):
+            return mamba_ssd.ssd_scan(*args, None, 64, interpret)
+
+        operands = (x, rates, heads, rows, rows, heads, state)
+    else:
+        per_key = module is fla_kda
+        q = jax.ShapeDtypeStruct((1, 64, 1, 64), dtype)
+        v = jax.ShapeDtypeStruct((1, 64, 2, 64), dtype)
+        g = jax.ShapeDtypeStruct((1, 64, 2, *(64,) * per_key), jnp.float32)
+        h0 = jax.ShapeDtypeStruct((1, 2, 64, 64), jnp.float32)
+        port = fla_kda.chunk_kda if per_key else fla_gdn.chunk_gated_delta_rule
+
+        def rule(*args):
+            return port(*args, None, 0.125, 64, interpret=interpret)
+
+        operands = (q, q, v, g, g.update(shape=g.shape[:3], dtype=dtype), h0)
+
+    def both(*args):
+        (out, final), pull = jax.vjp(rule, *args)
+        return out, pull((out, jnp.zeros_like(final)))
+
+    return both, operands
+
+
+def rule_launches(module) -> list:
+    """The launches the port of `module` (`port_training`'s) makes forward and backward, as its trace records
+    them (`tuning.seen`)."""
+    both, operands = port_training(module)
+    with tuning.seen() as found:
+        jax.make_jaxpr(both)(*operands)
+    return [observed.keyed for observed in found]
 
 
 class KernelCase(NamedTuple):
