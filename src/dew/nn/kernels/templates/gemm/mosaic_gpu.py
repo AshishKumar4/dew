@@ -288,18 +288,38 @@ def formed_count(rows_dtype, matrix_dtype, exact_sums: bool) -> int | None:
     return bf16_part_count(fp32)
 
 
+def formed_call(call) -> int | None:
+    """Dew: `formed_count` of a launch's call (`grouped_matmul.gmm_call`'s arguments; a kernel gradient's,
+    of no `kernel`, none)."""
+    kernel = call.get('kernel')
+    return None if kernel is None else formed_count(call['tokens'].dtype, kernel.dtype,
+                                                    bool(call.get('exact_sums')))
+
+
+def formed_terms(count: int | None) -> int:
+    """Dew: the products a step issues a matrix (`product.terms` of `count` parts each; one unformed), which
+    its price weighs (`pricing.step_seconds`)."""
+    return 1 if count is None else len(terms(count, count))
+
+
+def formed_on(family: mosaic.Family, parts: tuple) -> bool:
+    """Dew: whether `family` forms an fp32 product's bf16 parts (`formed_count`): a GPU's whose consumers
+    issue its products, the rows' parts from their registers and the matrix's from shared memory (warpgroup
+    MMA's register operand A), of no prologue, pair, joined rows, scales, packed, side-by-side or chained
+    matrix (`parts`, each None where absent)."""
+    return (family.budgets_registers and family.issues_in_consumers and not family.operands_in_registers
+            and all(part is None for part in parts))
+
+
 def _formed_refused(family: mosaic.Family, tiles: Tiles, extents: tuple[int, int], *, parts: tuple,
                     transpose_lhs: bool) -> None:
     """Dew: `gmm`'s refusal of an fp32 product in bf16 parts (`formed_count`) it cannot form: but on a family
-    whose consumers issue its products, its rows' parts from their registers and its matrix's from shared
-    memory (warpgroup MMA's register operand A), of rows as they lie, whole steps and column tiles (its
+    that forms them (`formed_on`, of `parts`), of rows as they lie, whole steps and column tiles (its
     `extents`, depth and width: its fp32 rows' step twice its parts' swizzled tiles, its launch padding the
-    call where a partial copy's one tile would take it, `partial_runs`) and no prologue, pair, joined rows,
-    scales, packed matrix, matrices beside or chained (`parts`)."""
+    call where a partial copy's one tile would take it, `partial_runs`)."""
     depth, width = extents
-    if (not family.issues_in_consumers or family.operands_in_registers or transpose_lhs
-            or depth % tiles.block_k or width % tile_columns(tiles, family)
-            or any(part is not None for part in parts)):
+    if (not formed_on(family, parts) or transpose_lhs or depth % tiles.block_k
+            or width % tile_columns(tiles, family)):
         raise ValueError(f"an fp32 product's bf16 parts form on {family.name}'s registers alone, of rows as "
                          f"they lie, whole steps and column tiles of {tiles} and no prologue, pair, scales, "
                          "packed, side-by-side or chained matrix")

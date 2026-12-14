@@ -128,15 +128,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return jnp.dtype(jnp.bfloat16) if self._formed(ba) is not None else ba.arguments['tokens'].dtype
 
     def _formed(self, ba) -> int | None:
-        """The bf16 parts the launch multiplies each operand as (`mosaic_gpu.formed_count`): an exactly summed
-        fp32 product's (not a kernel gradient's, `STAGED_ROWS`); None for any other call."""
         from .templates.gemm import mosaic_gpu
 
-        call = ba.arguments
-        if self.STAGED_ROWS or call.get('kernel') is None:
-            return None
-        return mosaic_gpu.formed_count(call['tokens'].dtype, call['kernel'].dtype,
-                                       bool(call.get('exact_sums')))
+        return mosaic_gpu.formed_call(ba.arguments)
     EXACT_SUMS: ClassVar[bool] = False
     """Whether the kernel adds each depth step's product apart (`exact_sums`); one that does not is not
     eligible where the call asks for it."""
@@ -395,8 +389,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         step its family keeps in flight (`Family.in_flight`) still holds its own; the kernel gradient
         rewrites its stage (`STAGED_ROWS`) and holds none; a family's own role rewriting it
         (`_prologue_rewritten`) transforms a role's rows of the stage at a time (`mosaic_gpu._prologue_stage`)
-        and holds none past it. An fp32 product's rows' parts (`_formed`) are held as its value is: its
-        share fp32, then each of its parts in bf16."""
+        and holds none past it; an fp32 product's rows' parts (`_formed`) as its value, past its step none."""
         from .templates import resources
         from .templates.axes import held as held_axes
         from .templates.gemm import pricing
@@ -409,7 +402,6 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         family = pricing.family_of(config, self._operand_dtype(ba), target)
         rewritten = self._prologue_rewritten(ba, family)
         share = (family.rewriting.role_rows if rewritten else config.share) * config.block_k
-        # An fp32 product's parts are read by its step's own sum, done within the step (`Issuer.summed`).
         in_flight = 0 if self.STAGED_ROWS or rewritten or formed is not None else family.in_flight
         # A family whose products read registers casts the result into its left operand's fragments
         # (`MmaIssuer._left`) beside the result itself: a cast forward on sm80 at 64 x 128 x 64 spilled under
@@ -493,25 +485,6 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                 and ba.arguments['hooks'].prologue is None and ba.arguments.get('paired') is None
                 and (family.transposes_tf32 or k_major))
 
-    def _forms(self, ba, family: mosaic.Family) -> bool:
-        """Whether an fp32 product's bf16 parts (`_formed`) form on `family` (`mosaic_gpu._formed_refused`): a
-        GPU's whose consumers issue its products, the rows' parts from their registers and the matrix's
-        from shared memory (warpgroup MMA's), of no prologue, scales, pair, joined rows, or matrices beside
-        or chained."""
-        call = ba.arguments
-        return (self._formed(ba) is not None and family.budgets_registers and family.issues_in_consumers
-                and not family.operands_in_registers and not self._scaled and call['hooks'].prologue is None
-                and call.get('paired') is None and call.get('joined') is None
-                and not call.get('beside') and not call.get('chained'))
-
-    def _terms(self, ba) -> int:
-        """The products a step of the launch issues a matrix (`product.terms` of an fp32 product's parts,
-        `_formed`; one otherwise), which its price weighs (`pricing.step_seconds`)."""
-        from .templates.product import terms
-
-        count = self._formed(ba)
-        return 1 if count is None else len(terms(count, count))
-
     def _families(self, ba, target) -> tuple[mosaic.Family, ...]:
         """The bundles the launch may run on `target`, in preference order: the most capable issuer's whose
         bundle takes the call (`bundles.groups`, its kernels stating their tiles' accumulators,
@@ -548,6 +521,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         steps of one group never need, an exactly summed step's product
         apart, but where its persistent walk sums the windows itself, `sums_in_persist`, or rewrites the
         stage in a role of its own, `rewrites_in_persist`) where its consumers issue their products."""
+        from .templates.gemm import mosaic_gpu
         dtype = ba.arguments['tokens'].dtype
         summed = bool(ba.arguments.get('exact_sums'))
         prepared = ((ba.arguments['hooks'].prologue is not None and not self._prologue_rewritten(ba, family))
@@ -559,7 +533,10 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         tabled = gathered or ba.arguments.get('scatter') is not None
         multiplied = family.operand_dtypes is None or jnp.dtype(dtype) in family.operand_dtypes
         return (((jnp.dtype(dtype).itemsize == 2 and multiplied) or self._fp8(ba, dtype, family)
-                 or self._tf32(ba, dtype, family) or self._forms(ba, family))
+                 or self._tf32(ba, dtype, family) or (self._formed(ba) is not None and mosaic_gpu.formed_on(
+                     family, (ba.arguments['hooks'].prologue, *map(ba.arguments.get, ('paired', 'joined')),
+                              self._scaled or None, ba.arguments.get('beside') or None,
+                              ba.arguments.get('chained') or None))))
                 and (not tabled or (family.gathers_rows and family.gathers_alone))
                 and (family.issues_in_consumers or not prepared)
                 and (family.takes_prologue_tiles or not _prologue_tiled(ba))
@@ -1670,7 +1647,7 @@ class MosaicGmm(_Mosaic):
         depth, each group an even share; else each nonempty group's one row tile, its partials the call's
         rows whole to a TMA descriptor's; its operands' bytes and decoded forms the launch's
         (`_operand_bytes`)."""
-        from .templates.gemm import pricing, row_tiles
+        from .templates.gemm import mosaic_gpu, pricing, row_tiles
 
         _, depth, width = self._generated_extents(ba)
         assert depth is not None, "a product's steps run over its depth"
@@ -1707,7 +1684,7 @@ class MosaicGmm(_Mosaic):
                 held = axes.whole(rows, row_tiles.TMA_ROWS)
             out_width = width
         step = pricing.step_seconds(unswapped, target, itemsizes, decoded, issued=self._operand_dtype(ba),
-                                    terms=self._terms(ba))
+                                    terms=mosaic_gpu.formed_terms(self._formed(ba)))
         formed, finishing = self._hook_seconds(ba, unswapped, family, target, step,
                                                outputs=held * out_width)
         summed = pricing.summed_seconds(unswapped, target) if ba.arguments.get('exact_sums') else 0.0
@@ -1774,8 +1751,8 @@ class MosaicGmm(_Mosaic):
 
     def _operand_bytes(self, ba, tile: tiling.Tiles) -> tuple[tuple[float, float], tuple]:
         """The bytes an element of the products' left and right operands moves from device memory at `tile`
-        (swapped, the matrix the left) and each one's decode (`pricing.step_shared_bytes`): none; an fp32
-        product's parts' (`_formed`), its rows' formed in registers and its matrix's parts each streamed."""
+        (swapped, the matrix the left) and each one's decode (`pricing.step_shared_bytes`): none, but an fp32
+        product's parts' (`_formed`): its rows formed in registers, its matrix's parts each streamed."""
         from .templates.gemm import pricing
 
         tokens, kernel = ba.arguments['tokens'], ba.arguments['kernel']

@@ -1820,10 +1820,9 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     def kernel(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                joined, beside, chained, *, interpret):
         group_sizes = held(group_sizes)
-        # An fp32 product asked above the default precision runs as its operands' bf16 parts: whole where its
-        # launch forms them (`mosaic_gpu.formed_count`: its rows read once, row 16795), else through the
-        # launches that take its parts (`_in_parts`); the matrix's values are `rhs`'s where the rows' dtype
-        # holds them, else theirs rounded to it, as the product multiplies them.
+        # An fp32 product above the default precision runs as its operands' bf16 parts: whole where its launch
+        # forms them (`mosaic_gpu.formed_count`, row 16795), else through the launches taking its parts
+        # (`_in_parts`); its matrix's values `rhs`'s where the rows' dtype holds them, else rounded to it.
         holds = jnp.promote_types(rhs.dtype, lhs.dtype) == jnp.dtype(lhs.dtype)
         counts = part_counts(lhs.dtype, rhs.dtype if holds else lhs.dtype, precision)
         whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
