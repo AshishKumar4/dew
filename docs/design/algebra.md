@@ -87,8 +87,10 @@ traces each surrogate's written bodies, not its pilot's generated functions.
   - `KernelGlue`: the XLA glue of a kernel's custom derivative around its Pallas launches, which rules rewrite as
     any other math; the launches stay opaque leaves. A launch the binder binds with a meaning
     (`Realization.launch`) declares its value's, its primal's, its forward's and its pullback's spans with a
-    statement (`KernelGlue.declared`, the pullback's the launch's reverse mode of its meaning) and the types
-    of the arrays it was bound over, so the fusion search reads the launch as its statement states it,
+    statement (`KernelGlue.declared`, the pullback's its meaning's reverse mode, whatever pullback the launch
+    runs), the types of the arrays it was bound over and, where it returns fewer, the places of the results
+    it returns among its function's (`KernelGlue.results`: a saving forward forwards its operands, dead-code
+    elimination drops what no one reads), so the fusion search reads the launch as its statement states it,
     whatever kernel its body runs, where a region reaches across it (§2 "Fusion").
   - `Activation`: an activation's gated or ungated product (the fusion seam its epilogue reads), which rules
     rewrite within, as a `Surrogate` span's body.
