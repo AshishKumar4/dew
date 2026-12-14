@@ -402,12 +402,14 @@ def _mamba1_lowered(generation_name: str, layers: int = 1):
         return tuning.tune(lower)
 
 
-@pytest.mark.parametrize("step", [lambda rows: _norm_step(rows, 2048), lambda rows: _swiglu_step(rows, 2048)],
+@pytest.mark.parametrize(("step", "kind"), [(lambda rows: _norm_step(rows, 2048), "triton"),
+                                            (lambda rows: _swiglu_step(rows, 2048), "mosaic_gpu")],
                          ids=["norm", "swiglu"])
-def test_two_layers_of_a_row_kernel_lower_its_launches_once(step):
+def test_two_layers_of_a_row_kernel_lower_its_launches_once(step, kind):
     """Two same-shape layers of a fused row op, forward and backward, lowered for an H100 at a width whose
-    tiles are whole, Mosaic GPU's warpgroups launching them: as many as one layer's, which both layers call
-    (`tuning.lowered_once`)."""
+    tiles are whole, each on its launch (a plain norm's one wide row a program on Triton's masked launch,
+    `norm_swiglu._row_warps`; SwiGLU's on Mosaic GPU's warpgroups): as many as one layer's, which both layers
+    call (`tuning.lowered_once`)."""
     loss, args = step(384)
 
     def launched(layers: int) -> list:
@@ -416,7 +418,7 @@ def test_two_layers_of_a_row_kernel_lower_its_launches_once(step):
         return _kernel_launches(stacked, args, "sm90", 1, ("rms_norm", "swiglu"))[0]
 
     one = launched(1)
-    assert any(call.kind == "mosaic_gpu" for call in one) and len(launched(2)) == len(one)
+    assert any(call.kind == kind for call in one) and len(launched(2)) == len(one), one
 
 
 def test_a_norm_then_an_activation_lowers_its_reverse_inside_a_steps_gradient():

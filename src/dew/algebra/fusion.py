@@ -52,11 +52,12 @@ import dataclasses
 import math
 import weakref
 from collections.abc import Callable, Collection, Hashable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, TypeGuard
 
 import jax
 import jax.numpy as jnp
 from jax._src import core as jax_core
+from jax._src.interpreters import partial_eval
 from jax._src.named_sharding import UNSPECIFIED
 from jax.core import ShapedArray
 from jax.extend import core as jcore
@@ -73,7 +74,6 @@ from dew.nn.programs import (
     called,
     dtype_of,
     entrywise,
-    equations,
     inlined,
     interpreted,
     ragged_layout,
@@ -172,37 +172,51 @@ def _named_launch(call: Callable, launch) -> Callable:
 
 
 def opened_launches(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None = None) -> jcore.Jaxpr:
-    """`jaxpr` with each launch of XLA's arithmetic a product region the pass takes opened in place
-    (`_opened_where_fused`), before the pass rewrites its bodies (`program._rewritten`), which would leave its
-    span declaring its statement no more; `jaxpr` itself where it holds no product."""
+    """`jaxpr` with each bound launch and each Algebra span a product region the pass takes reaches across
+    opened in place (`_opened_where_fused`), before the pass rewrites its bodies (`program._rewritten`),
+    which would leave its span declaring its statement no more; `jaxpr` itself where it holds neither a
+    product nor a span."""
     from dew.algebra import recognize
 
-    if not recognize.binds_any(jaxpr, PRODUCTS):
+    if not recognize.binds_any(jaxpr, (*PRODUCTS, derivative_kinds.marked_call_p)):
         return jaxpr
     return _opened_where_fused(jaxpr, choice_context(_base))
 
 
 def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> jcore.Jaxpr:
-    """`jaxpr` with each launch of XLA's arithmetic its meaning states (`_launched_arithmetic`: a norm's
-    portable path, bound for its weight gradient's schedule) opened in place where a product region the
-    pass takes and its splice writes (`_writes`, of the trace the splice then takes, reporting nothing:
-    the splice reports what it writes) replays any of it, and as
-    written elsewhere: its elementwise part then a product's prologue and its row statistic outside it, as
-    a plain norm's (`_prologue`), its derivatives JAX's of the meaning it ran, which the launch's were; a
-    launch no written region takes keeps its own rule, its recomputation and its weight gradient's order."""
-    if not any(product_form(equation) for equation in jaxpr.eqns):
-        return jaxpr
+    """`jaxpr` with each bound launch read as its statement states it (`_launched_meaning`: a projection's
+    product, a norm's arithmetic, a launch's reverse mode), each call of an epilogue's value laid out to its
+    shape (`_laid_call`) and each Algebra span (`program.opening`) opened in place where a product region
+    the pass takes and its splice writes (`_writes`, of the trace the splice then takes, reporting nothing:
+    the splice reports what it writes) reaches across it (`_joined`), and as written elsewhere: a launch's
+    elementwise part then a product's prologue and its row statistic outside it, as a plain norm's
+    (`_prologue`), or its product's epilogue the equations after it, its derivatives JAX's of the meaning it
+    ran, which the launch's were. Opened, a launch's products read their rows as the program holds them and
+    the barriers of its reverse mode keep their consumers' values (`_canonical`). A launch no written region
+    reaches across keeps its own rule, its kernels, its recomputation and its weight gradient's order."""
+    from dew.algebra.program import opening
+
     epilogued = _epilogued(jaxpr)
-    meanings = {place: meaning for place, equation in enumerate(jaxpr.eqns)
-                if (meaning := _launched_arithmetic(equation)
-                    or _laid_call(equation, epilogued)) is not None}
+    meanings: dict[int, tuple[jcore.Jaxpr, list]] = {}
+    launches = set()
+    for place, equation in enumerate(jaxpr.eqns):
+        if (meaning := _launched_meaning(equation)) is not None:
+            launches.add(place)
+        elif (body := opening(equation)) is not None:
+            meaning = body, list(equation.invars)
+        else:
+            meaning = _laid_call(equation, epilogued)
+        if meaning is not None:
+            meanings[place] = meaning
     if not meanings:
         return jaxpr
-    trial, made = _opened(jaxpr, meanings)
+    trial, owned = _canonical(*_opened(jaxpr, meanings), launches)
+    if not any(product_form(equation) for equation in trial.eqns):
+        return jaxpr
     index = Index(trial)
     products, _ = eligible(index, _base=base)
-    opened = {place for places in made.values() for place in places}
-    fused = set()
+    opened = set().union(*owned.values())
+    written = []
     for product in products:
         # Dropping stages cannot introduce a use of an opened launch. Trace only
         # replacements that can affect whether this trial changes the program.
@@ -211,35 +225,123 @@ def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> 
         selection = _taken(index, product, base)
         if selection is None or opened.isdisjoint(selection[0].replayed):
             continue
-        written = _written_product(index, *selection)
-        if _writes(written, _held_trace(written, base)):
-            fused.update(selection[0].replayed)
-    kept = {place: meanings[place] for place, laid in made.items() if not fused.isdisjoint(laid)}
-    return trial if len(kept) == len(made) else _opened(jaxpr, kept)[0] if kept else jaxpr
+        if _writes(region := _written_product(index, *selection), _held_trace(region, base)):
+            written.append(frozenset(selection[0].replayed))
+    kept = {place: meanings[place] for place, laid in owned.items()
+            if _joined(trial, laid, written, launch=place in launches)}
+    if len(kept) == len(meanings):
+        return trial
+    return _canonical(*_opened(jaxpr, kept), launches)[0] if kept else jaxpr
 
 
-def _launched_arithmetic(equation: jcore.JaxprEqn
-                         ) -> tuple[jcore.Jaxpr, list[jcore.Var | jcore.Literal]] | None:
-    """The arithmetic of a bound launch (`derivatives.bind`'s `Realization.launch`: a custom derivative whose
-    value is one `KernelGlue` span declared with its statement, `derivatives._launched`) whose body runs
-    XLA's arithmetic alone, no kernel or host call at any depth (a norm's portable path,
-    `norms.stream_rms_normalized`): the declared span's own body, its jits and checkpoints unwrapped
-    (`_unwrapped`), its results the launch's that survive the pass's pruning (`_declared_launch`), and the
-    span's operands as the launch reads them; None for any other equation."""
-    if equation.primitive is not jcore.primitives.custom_jvp_call_p:
-        return None
-    if any(word in str(inner.primitive) for inner in equations(equation.params["call_jaxpr"].jaxpr)
-           for word in ("pallas", "mosaic", "callback", "custom_call")):
-        return None
+def _joined(program: jcore.Jaxpr, laid: frozenset[int], written: Sequence[frozenset[int]], *,
+            launch: bool) -> bool:
+    """Whether a call opened at the places `laid` of `program` stays open (`_opened_where_fused`): a call
+    (a laid one's, an Algebra span's) where a written region replays any of it; a launch where its every
+    product is written in a region, at least one region reaches past it into the program around it (a
+    neighbour joins the launch: written alone, its products would only be launched again), and, holding a
+    product, it holds nothing else but what a region takes or XLA fuses for free (`_free`: no gather,
+    scatter or reduction its launch read in place, which opened would run apart)."""
+    replays = [region for region in written if not region.isdisjoint(laid)]
+    if not launch:
+        return bool(replays)
+    shaped = {place: form for place in laid if (form := product_form(program.eqns[place])) is not None}
+    # One product a value reads, beside kernel gradients (a projection's reverse: its rows' cotangent and its
+    # matrix's gradient); a launch of several (a pair's, products side by side or chained) runs as one
+    # launch its regions would split.
+    if sum(not form.transpose_lhs for form in shaped.values()) > 1:
+        return False
+    products = set(shaped)
+    if products and not all(_free(program.eqns[place]) for place in laid - products):
+        return False
+    return (all(any(place in region for region in replays) for place in products)
+            and any(not region <= laid for region in replays))
+
+
+_FREE = (jax.lax.reshape_p, jax.lax.broadcast_in_dim_p, jax.lax.squeeze_p, jax.lax.transpose_p,
+         jax.lax.optimization_barrier_p, jax.lax.copy_p)
+"""The layouts and barriers an opened launch may hold beside its products (`_joined`): XLA lays a reshape, a
+broadcast, a copy and a transpose (a kernel gradient's, which a product's dimension numbers take) into their
+neighbours, and a barrier orders no work of its own."""
+
+
+def _free(equation: jcore.JaxprEqn) -> bool:
+    """Whether `equation`, beside an opened launch's products, costs nothing a launch saved: an entrywise
+    operation (a cast among them), a layout or barrier of `_FREE`, or a sum over axes of one entry (a
+    broadcast's transpose, a reshape in effect)."""
+    if equation.primitive is jax.lax.reduce_sum_p:
+        return all(shape_of(equation.invars[0])[axis] == 1 for axis in equation.params["axes"])
+    return entrywise(equation.primitive) or equation.primitive in _FREE
+
+
+def _launched_meaning(equation: jcore.JaxprEqn
+                      ) -> tuple[jcore.Jaxpr, list[jcore.Var | jcore.Literal]] | None:
+    """A bound launch read as its statement states it (`derivatives.bind`'s `Realization.launch`: its value,
+    its forward and its pullback each a `KernelGlue` span declared with a statement, `derivatives._launched`),
+    whatever kernel its body runs: the declared span's statement traced at its operands (`_stated_program`),
+    its jits and checkpoints unwrapped (`_unwrapped`), its results the launch's that survive the pass's
+    pruning (`_declared_launch`), and the span's operands as the launch reads them; None for any other
+    equation, for a span its statement no longer states (`_stated_program`), and for a forward whose saved
+    values the launch's results hold (a step's forward, whose pullback reads them): its statement states
+    its value alone."""
     found = _declared_launch(equation)
     if found is None:
         return None
     span, operands, outputs = found
-    body = called(span)
-    if body is None or body.constvars:
+    stated = _stated_program(span)
+    if stated is None:
         return None
-    program = with_equations(body, list(body.eqns), outvars=[body.outvars[index] for index in outputs])
-    return _unwrapped(program), operands
+    program, places = stated
+    if any(places[index] >= len(program.outvars) for index in outputs):
+        return None
+    program = with_equations(program, list(program.eqns),
+                             outvars=[program.outvars[places[index]] for index in outputs])
+    # What the launch's results read alone: a reverse mode's trace holds the forward it linearized.
+    read, _ = partial_eval.dce_jaxpr(program, used_outputs=True, instantiate=True)
+    return _unwrapped(with_equations(program, list(read.eqns))), operands
+
+
+_STATED: weakref.WeakKeyDictionary[jcore.Jaxpr, dict[tuple, jcore.Jaxpr | None]] = (
+    weakref.WeakKeyDictionary())
+"""Each declared span's statement traced at its operands' types (`_traced_statement`), by the span's body:
+every layer's launch of one body and types traces it once."""
+
+
+def _stated_program(span: jcore.JaxprEqn) -> tuple[jcore.Jaxpr, Sequence[int]] | None:
+    """The program a declared span's statement states at its operands (`KernelGlue.declared`, called over its
+    arrays by its `layout`), traced as XLA's arithmetic, every kernel choice within it its op's generic
+    program (`generation.drawing`), and the place among its results of each of the span's
+    (`KernelGlue.kept`); None where the span's operands are no longer those it was declared over (a
+    transformed span's: batched, pruned, linearized), where the statement makes other types than the span
+    (beyond its results, a forward's saved values follow its value), or where it holds constants of its
+    own."""
+    kind = span.params["kind"]
+    if (kind.layout is None or kind.declared is None or kind.declared.meaning is None
+            or len(kind.operands) != len(span.invars) or not all(map(_variable, span.invars))
+            or not all(map(jax_core.typematch, (forms.aval(var) for var in span.invars), kind.operands))):
+        return None
+    held = _STATED.setdefault(span.params["call_jaxpr"].jaxpr, {})
+    key = tuple(forms.aval(var) for var in span.invars)
+    if key not in held:
+        held[key] = _traced_statement(span)
+    program = held[key]
+    places = range(len(span.outvars)) if kind.kept is None else kind.kept
+    if program is None or len(places) != len(span.outvars) or not all(
+            jax_core.typematch(program.outvars[place].aval, own.aval)
+            for place, own in zip(places, span.outvars, strict=True) if place < len(program.outvars)):
+        return None
+    return program, places
+
+
+def _traced_statement(span: jcore.JaxprEqn) -> jcore.Jaxpr | None:
+    """`_stated_program`'s trace of `span`'s statement at its operands' types, None where it holds constants
+    of its own."""
+    kind = span.params["kind"]
+    variables = [var for var in span.invars if _variable(var)]
+    with forms.meshed(variables), generation.drawing():
+        closed = jax.make_jaxpr(lambda *arrays: kind.layout(kind.declared.meaning, *arrays))(
+            *_shapes(variables, placed=forms.mesh_named(variables) is not None))
+    return None if closed.consts else closed.jaxpr
 
 
 def _epilogued(jaxpr: jcore.Jaxpr) -> set[jcore.Var]:
@@ -292,14 +394,21 @@ def _unwrapped(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
     return _opened(jaxpr, bodies)[0] if bodies else jaxpr
 
 
+_RULED = (jcore.primitives.custom_jvp_call_p, jcore.primitives.custom_vjp_call_p,
+          derivative_kinds.marked_call_p)
+"""The calls a bound launch's rule runs its declared span through (`_declared_launch`): its custom derivative
+and its rule's glue spans (`KernelGlue`, undeclared)."""
+
+
 def _declared_launch(equation: jcore.JaxprEqn
                      ) -> tuple[jcore.JaxprEqn, list[jcore.Var | jcore.Literal], list[int]] | None:
-    """The span declared with a launch's statement (`KernelGlue.declared`) that the launch's custom
-    derivative runs as its value, reached through the rule's own calls (its undeclared glue span, its
-    nested forward's custom derivative), each the one call of its program and reading only that program's
-    operands; the launch's operands in the span's operands' places; and the place among the span's results
-    of each of the launch's (the pass's pruning keeps some of them, `program._read`). None where no such
-    chain reaches one."""
+    """The span declared with a statement (`KernelGlue.declared`) that a bound launch's equation runs, the
+    equation itself or reached through the rule's own calls (its custom derivative, the undeclared glue
+    span of its rule around a level, its nested level's custom derivative: `_RULED`), each the one call of
+    its program and reading only that program's operands; the launch's operands in the span's operands'
+    places; and the place among the span's results of each of the launch's (the pass's pruning keeps some
+    of them, `program._read`). None where no such chain reaches one: never through a checkpoint, whose
+    boundary decides what a derivative recomputes, nor any other call."""
     operands: list[jcore.Var | jcore.Literal] = list(equation.invars)
     outputs = list(range(len(equation.outvars)))
     current = equation
@@ -307,6 +416,9 @@ def _declared_launch(equation: jcore.JaxprEqn
         kind = current.params.get("kind") if current.primitive is derivative_kinds.marked_call_p else None
         if isinstance(kind, derivative_kinds.KernelGlue) and kind.declared is not None:
             return current, operands, outputs
+        if current.primitive not in _RULED or (current.primitive is derivative_kinds.marked_call_p
+                                               and not isinstance(kind, derivative_kinds.KernelGlue)):
+            return None
         body = called(current)
         if body is None or len(body.eqns) != 1 or body.constvars:
             return None
@@ -326,15 +438,15 @@ def _declared_launch(equation: jcore.JaxprEqn
 def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, tuple[jcore.Jaxpr, list]]
             ) -> tuple[jcore.Jaxpr, dict[int, range]]:
     """`jaxpr` with each bound launch at a place of `meanings` run in place as its meaning's own equations
-    (`_launched_arithmetic`'s, `programs.inlined`) over the launch's operands, every later reader of its
+    (`_launched_meaning`'s, `programs.inlined`) over the launch's operands, each named within the launch's
+    scope (a model's `layers_0._read/...`, which a profile reads its work by), every later reader of its
     results reading the meaning's; and each opened launch's places in the result."""
     renamed: dict[jcore.Var, jcore.Var | jcore.Literal] = {}
     written: list[jcore.JaxprEqn] = []
     made: dict[int, range] = {}
 
-    def read(atom):
-        held = isinstance(atom, jcore.Var) and not isinstance(atom, jcore.Literal)
-        return renamed.get(atom, atom) if held else atom
+    def read(atom: jcore.Var | jcore.Literal) -> jcore.Var | jcore.Literal:
+        return renamed.get(atom, atom) if _variable(atom) else atom
 
     for place, equation in enumerate(jaxpr.eqns):
         equation = equation.replace(invars=[read(atom) for atom in equation.invars])
@@ -344,10 +456,249 @@ def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, tuple[jcore.Jaxpr, list]]
             continue
         meaning, operands = found
         inner, opened = inlined(meaning, [read(atom) for atom in operands])
+        scope = equation.source_info.name_stack
+        inner = [each.replace(source_info=each.source_info.replace(
+            name_stack=scope + each.source_info.name_stack)) for each in inner]
         made[place] = range(len(written), len(written) + len(inner))
         written.extend(inner)
         renamed.update(zip(equation.outvars, opened, strict=True))
     return with_equations(jaxpr, written, outvars=[read(atom) for atom in jaxpr.outvars]), made
+
+
+def _canonical(jaxpr: jcore.Jaxpr, made: Mapping[int, range], launches: Collection[int]
+               ) -> tuple[jcore.Jaxpr, dict[int, frozenset[int]]]:
+    """`jaxpr`, the calls at `made`'s places opened (`_opened`), with each opened launch's (`launches`)
+    products and barriers read as the program around it holds their values, so a region reaches across it
+    (`_opened_where_fused`): each barrier of its reverse mode (`derivatives.with_gradients_formed`'s, its
+    rule's entry's) holding the values the launch's neighbours make of its own and the rows they read in
+    their own layout (`_Program.through`), and each of its products laid out as it makes its value
+    (`_Program.untransposed`) over rows a model holds in several axes taking them so (`_Program.folded`), as
+    a product of `[batch, sequence, features]` traces; and each opened
+    call's places in the result, every equation it made or reads within it, its neighbours' none."""
+    program = _Program(jaxpr, made)
+    for equation in program.launched(launches, jax.lax.optimization_barrier_p):
+        program.through(equation)
+    for equation in program.launched(launches):
+        program.folded(program.untransposed(equation))
+    return program.written()
+
+
+class _Program:
+    """An opened program's equations, rewritten in place by `_canonical`: each equation's owner (the place of
+    the opened call that made it, None for the program's own), and each value's readers, read afresh."""
+
+    def __init__(self, jaxpr: jcore.Jaxpr, made: Mapping[int, range]):
+        self.jaxpr = jaxpr
+        self.eqns = list(jaxpr.eqns)
+        self.owner: dict[int, int] = {id(self.eqns[at]): place for place, laid in made.items() for at in laid}
+        self.returned = {var for var in jaxpr.outvars if _variable(var)}
+        # Each value's maker and readers, kept as equations move: a launch's moves read them, not the program.
+        self.makers: dict[jcore.Var, jcore.JaxprEqn] = {}
+        self.reading: dict[jcore.Var, list[jcore.JaxprEqn]] = collections.defaultdict(list)
+        for equation in self.eqns:
+            self._listed(equation)
+        # Every equation rewritten away stays alive while its owner is read by identity.
+        self.gone: list[jcore.JaxprEqn] = []
+
+    def _listed(self, equation: jcore.JaxprEqn, *, listed: bool = True) -> None:
+        """`equation` entered (or, not `listed`, taken out of) its values' makers and readers."""
+        for var in equation.outvars:
+            if listed:
+                self.makers[var] = equation
+            elif self.makers.get(var) is equation:
+                del self.makers[var]
+        for var in {id(atom): atom for atom in equation.invars if _variable(atom)}.values():
+            if listed:
+                self.reading[var].append(equation)
+            else:
+                self.reading[var] = [each for each in self.reading[var] if each is not equation]
+
+    def launched(self, launches: Collection[int], primitive: jcore.Primitive | None = None
+                 ) -> list[jcore.JaxprEqn]:
+        """The equations the launches at `launches` made (of `primitive` where given), as the program
+        holds them now."""
+        held = frozenset(launches)
+        return [equation for equation in self.eqns if self.owner.get(id(equation)) in held
+                and (primitive is None or equation.primitive is primitive)]
+
+    def lone_reader(self, var) -> jcore.JaxprEqn | None:
+        """The one equation reading `var`, None where others do too, none does, or the program returns it."""
+        if not _variable(var) or var in self.returned:
+            return None
+        found = self.reading.get(var, ())
+        return found[0] if len(found) == 1 else None
+
+    def at(self, equation: jcore.JaxprEqn) -> int:
+        return next(place for place, each in enumerate(self.eqns) if each is equation)
+
+    def made_before(self, atom, place: int) -> bool:
+        """Whether `atom` is a literal, one of the program's binders or made by an equation before `place`."""
+        maker = self.makers.get(atom) if _variable(atom) else None
+        return maker is None or self.at(maker) < place
+
+    def put(self, place: int, equation: jcore.JaxprEqn, owner: int | None) -> None:
+        """`equation` written at `place`, owned by `owner` (None: the program's own)."""
+        if owner is None:
+            self.owner.pop(id(equation), None)
+        else:
+            self.owner[id(equation)] = owner
+        self.eqns.insert(place, equation)
+        self._listed(equation)
+
+    def replace(self, old: jcore.JaxprEqn, new: jcore.JaxprEqn) -> None:
+        """`old` rewritten as `new` in its place, owned as `old` was."""
+        place = self.at(old)
+        self.remove(old)
+        self.put(place, new, self.owner.get(id(old)))
+
+    def remove(self, old: jcore.JaxprEqn) -> None:
+        self.gone.append(self.eqns.pop(self.at(old)))
+        self._listed(old, listed=False)
+
+    def through(self, barrier: jcore.JaxprEqn) -> None:
+        """A launch's `barrier` taking its neighbours' value-wise work on what it holds (`_canonical`): each
+        operand that flattens the rows of a model's `[batch, sequence, ...]` value (`_flattening`) held as
+        those rows, flattened again after the barrier (any other reader reads the flattening as it did); and
+        each value it releases that one entrywise equation or the laying back of its rows alone reads
+        (`_rows_laid_back`), its other operands made before the barrier, released as that equation's value,
+        the equation before it: a barrier is the identity, so each value is the program's own, and what it
+        ties (a cotangent to the gradients a reverse mode forms) leaves it together still. Each equation moved
+        or made stays the program's own, never the launch's."""
+        for index, operand in enumerate(barrier.invars):
+            flattening = self._flattening(operand)
+            if flattening is None or id(flattening) in self.owner:
+                continue
+            (rows,) = flattening.invars
+            held = jcore.Var(rows.aval)
+            released = barrier.outvars[index]
+            tied = barrier.replace(invars=[*barrier.invars[:index], rows, *barrier.invars[index + 1:]],
+                                   outvars=[*barrier.outvars[:index], held, *barrier.outvars[index + 1:]])
+            self.replace(barrier, tied)
+            self.put(self.at(tied) + 1, flattening.replace(invars=[held], outvars=[released]), None)
+            barrier = tied
+        for index in range(len(barrier.outvars)):
+            while (reader := self.lone_reader(barrier.outvars[index])) is not None:
+                released = barrier.outvars[index]
+                # A neighbour's work alone: the launch's own reads what its barrier releases as it does.
+                valuewise = id(reader) not in self.owner and (
+                    (entrywise(reader.primitive) and not reader.effects) or _rows_laid_back(reader))
+                place = self.at(barrier)
+                if len(reader.outvars) != 1 or not valuewise or not all(
+                        self.made_before(atom, place) for atom in reader.invars if atom is not released):
+                    break
+                (made,) = reader.outvars
+                formed = jcore.Var(made.aval)
+                moved = reader.replace(invars=[barrier.invars[index] if atom is released else atom
+                                               for atom in reader.invars], outvars=[formed])
+                tied = barrier.replace(invars=[*barrier.invars[:index], formed, *barrier.invars[index + 1:]],
+                                       outvars=[*barrier.outvars[:index], made, *barrier.outvars[index + 1:]])
+                self.remove(reader)
+                self.replace(barrier, tied)
+                self.put(self.at(tied), moved, self.owner.get(id(reader)))
+                barrier = tied
+
+    def untransposed(self, product: jcore.JaxprEqn) -> jcore.JaxprEqn:
+        """`product`, where a launch's matrix product's value one transpose alone reads back to front (a
+        reverse mode's input gradient, as JAX transposes a product), as the product of its operands swapped,
+        which makes the transpose's value, the transpose gone; `product` itself otherwise."""
+        if product.primitive is not jax.lax.dot_general_p or product.params.get("out_sharding") is not None:
+            return product
+        (lhs_axes, rhs_axes), batch = product.params["dimension_numbers"]
+        reader = self.lone_reader(product.outvars[0])
+        if (any(batch) or len(shape_of(product.outvars[0])) != 2 or reader is None
+                or reader.primitive is not jax.lax.transpose_p
+                or tuple(reader.params["permutation"]) != (1, 0)):
+            return product
+        precision = product.params.get("precision")
+        swapped = product.replace(
+            invars=product.invars[::-1], outvars=list(reader.outvars),
+            params={**product.params, "dimension_numbers": ((rhs_axes, lhs_axes), batch),
+                    "precision": precision[::-1] if isinstance(precision, tuple) else precision})
+        self.remove(reader)
+        self.replace(product, swapped)
+        return swapped
+
+    def folded(self, product: jcore.JaxprEqn) -> None:
+        """`product`, a launch's `x @ W` or `dy @ Wᵀ` over rows a model's `[batch, sequence, ...]` value holds
+        flattened (`_flattening`), whose value one chain of entrywise equations of one operand leads to its
+        rows laid back alone: the product over the value's own rows, as a model's projection traces
+        (`product_form`), the chain after it at those rows, the laying back gone."""
+        form = product_form(product)
+        if (form is None or form.grouped or form.transpose_lhs
+                or product.params.get("out_sharding") is not None):
+            return
+        flattening = self._flattening(product.invars[0])
+        if flattening is None:
+            return
+        (rows,) = flattening.invars
+        chain, value = [], product.outvars[0]
+        while (reader := self.lone_reader(value)) is not None and len(reader.outvars) == 1:
+            # The rows laid back as the flattening took them, in order: never a permuting reshape.
+            if _rows_laid_back(reader) and shape_of(reader.outvars[0]) == (
+                    *shape_of(rows)[:-1], shape_of(value)[-1]):
+                break
+            # A cast placing its value (`sharding`) states the matrix's placement, which no row axes take.
+            if (len(reader.invars) != 1 or not entrywise(reader.primitive) or reader.effects
+                    or reader.params.get("sharding") is not None):
+                return
+            chain.append(reader)
+            value = reader.outvars[0]
+        else:
+            return
+        laid_back = reader
+        (laid,) = laid_back.outvars
+        (_, against), batch = product.params["dimension_numbers"]
+        made = laid if not chain else jcore.Var(laid.aval.update(dtype=dtype_of(product.outvars[0]),
+                                                                  weak_type=False))
+        self.replace(product, product.replace(
+            invars=[rows, *product.invars[1:]], outvars=[made],
+            params={**product.params,
+                    "dimension_numbers": (((len(shape_of(rows)) - 1,), tuple(against)), batch)}))
+        for place, equation in enumerate(chain):
+            out = equation.outvars[0]
+            typed = laid if place == len(chain) - 1 else jcore.Var(
+                laid.aval.update(dtype=out.aval.dtype, weak_type=out.aval.weak_type))
+            self.replace(equation, equation.replace(invars=[made], outvars=[typed]))
+            made = typed
+        self.remove(laid_back)
+
+    def _flattening(self, var) -> jcore.JaxprEqn | None:
+        """The reshape that makes `var`, the `[rows, features]` matrix of a value holding its rows in several
+        axes (`[batch, sequence, features]`), None for any other value."""
+        maker = self.makers.get(var) if _variable(var) else None
+        if maker is None or maker.primitive is not jax.lax.reshape_p or maker.params.get("dimensions"):
+            return None
+        (source,) = maker.invars
+        shape, flat = shape_of(source), shape_of(var)
+        return maker if (isinstance(source, jcore.Var) and len(shape) > 2 and len(flat) == 2
+                         and flat == (math.prod(shape[:-1]), shape[-1])) else None
+
+    def written(self) -> tuple[jcore.Jaxpr, dict[int, frozenset[int]]]:
+        """The program as rewritten (the given one where nothing changed) and each owner's places in it."""
+        owned: dict[int, set[int]] = collections.defaultdict(set)
+        for place, equation in enumerate(self.eqns):
+            if (owner := self.owner.get(id(equation))) is not None:
+                owned[owner].add(place)
+        same = len(self.eqns) == len(self.jaxpr.eqns) and all(
+            mine is given for mine, given in zip(self.eqns, self.jaxpr.eqns, strict=True))
+        program = self.jaxpr if same else with_equations(self.jaxpr, self.eqns)
+        return program, {owner: frozenset(places) for owner, places in owned.items()}
+
+
+def _variable(atom: jcore.Var | jcore.Literal | None) -> TypeGuard[jcore.Var]:
+    """Whether `atom` is a program's value (a variable), not a literal."""
+    return isinstance(atom, jcore.Var) and not isinstance(atom, jcore.Literal)
+
+
+def _rows_laid_back(equation: jcore.JaxprEqn) -> bool:
+    """Whether `equation` lays its one operand's rows back out in more axes alone, its last axis kept (a
+    model's `[rows, features]` laid back as `[batch, sequence, features]`), never flattening them."""
+    if equation.primitive is not jax.lax.reshape_p or equation.params.get("dimensions"):
+        return False
+    (source,), (made,) = equation.invars, equation.outvars
+    return (isinstance(source, jcore.Var) and shape_of(source)[-1:] == shape_of(made)[-1:]
+            and len(shape_of(made)) > len(shape_of(source))
+            and math.prod(shape_of(source)) == math.prod(shape_of(made)))
 
 
 def eligible(index: Index, *, _base: tuple[Hashable, Hashable] | None = None

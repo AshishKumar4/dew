@@ -368,7 +368,9 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
                       streams=family.streams(allocations.blocks, tiles.stages, tiles.sharing,
                                              multicast=multicast(tiles, family, allocations.shared)))
 
-    summary_type = (outputs.output(jnp.float32, grid[1], m),) * 4
+    # Each summary's rows the call's (its padded rows' axis), which a step's memory planner scales with the
+    # batch as it does the logits; its column tiles the head's, fixed.
+    summary_type = (outputs.output(jnp.float32, grid[1], outputs.axis(x, 0)),) * 4
     columns = outputs.axis(weight, 0 if transpose_rhs else 1)
     logits_type = (outputs.output(x.dtype, outputs.axis(x, 0), columns),) if logits else ()
     out_type = (*summary_type, *logits_type)
@@ -390,11 +392,14 @@ def _walk_seconds(tiles: Tiles, *, shape: tuple[int, int, int], dtype, target, l
     it (`pricing.Walk.priced`), its operands each read once: every tile's products, and its epilogue's
     reduction of every logit (`FINISH_OPERATIONS` and an exponential each, on the CUDA cores and the
     special-function units at once) with the logits' store where it stores them, after its products where
-    a tile takes one accumulator turn (`pricing.walk_turns`). Infinite where the target states no rate."""
+    a tile takes one accumulator turn (`pricing.walk_turns`); and its four fp32 row summaries a column tile,
+    the launch's stores of them over the padded rows and their merge's reads over the call's
+    (`_merge_summaries`). Infinite where the target states no rate."""
     m, v, k = shape
     family = family_of(tiles, dtype, target)
     itemsize = jnp.dtype(dtype).itemsize
-    walked = -(-m // tile_rows(tiles, family)) * -(-v // tile_columns(tiles, family))
+    padded, column_tiles = whole(m, tile_rows(tiles, family)), -(-v // tile_columns(tiles, family))
+    walked = padded // tile_rows(tiles, family) * column_tiles
     rates = unit_cost.rates(target, device=True)
     finishing = (0.0 if rates.cuda is None or rates.special is None
                  else m * v * max(FINISH_OPERATIONS / rates.cuda, 1 / rates.special))
@@ -404,7 +409,8 @@ def _walk_seconds(tiles: Tiles, *, shape: tuple[int, int, int], dtype, target, l
         step_seconds=step_seconds(tiles, target, (itemsize, itemsize), issued=dtype),
         bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
         finishing=finishing)
-    return math.inf if walk is None else walk.seconds(1)
+    summaries = 4 * jnp.dtype(jnp.float32).itemsize * (padded + m) * column_tiles
+    return math.inf if walk is None else walk.seconds(1) + summaries / target.memory_rate
 
 
 def derive_linear_ce(shape: tuple[int, int, int], dtype, target, *, transpose_rhs: bool = True,
@@ -597,11 +603,13 @@ BF16_HEAD = jax.lax.DotAlgorithmPreset.BF16_BF16_F32
 
 
 def _fused(x, weight, targets, bias, *, transpose_rhs: bool, precision: jax.lax.PrecisionLike, on_gpu: bool,
-           interpreting: bool, whole: bool, logits: bool = False) -> bool:
+           interpreting: bool, whole: bool, logits: bool = False, published: bool = True) -> bool:
     """Whether `LINEAR_CE_OP` takes the head's fused loss (`mosaic_linear_ce`), read within the operands'
     committed and interpreted contexts: `on_gpu` the call's own platform's, `interpreting` its launch's
     (a host's, named), `whole` whether it reads its operands whole (`launched_whole`); `x` and `weight` as
-    the products read them (arrays or stand-ins); its launch planned storing its logits where `logits`."""
+    the products read them (arrays or stand-ins); its launch planned storing its logits where `logits`. Its
+    route reported (`published`) by the call that runs the fused loss alone, a question of what the loss
+    would take (`takes_head_gradients`) reporting none."""
     from dew.nn.kernels import gemm
 
     dtype_ok = supports_dtype(x.dtype) and jnp.dtype(x.dtype) == jnp.dtype(weight.dtype)
@@ -618,8 +626,8 @@ def _fused(x, weight, targets, bias, *, transpose_rhs: bool, precision: jax.lax.
             *gemm._abstract(bias), transpose_rhs=transpose_rhs, round_logits=precision is BF16_HEAD,
             interpret=False, logits=logits))
 
-    case = LinearCECase(whole, exact, dtype_ok, plan, on_gpu)
-    return selection.select(LINEAR_CE_OP, case).kernel == "mosaic"
+    route = selection.decided(LINEAR_CE_OP, LinearCECase(whole, exact, dtype_ok, plan, on_gpu))
+    return (generation.published(route) if published else route).kernel == "mosaic"
 
 
 def takes_head_gradients(states: jax.Array, table: jax.Array, targets: jax.Array, *, dtype,
@@ -628,7 +636,9 @@ def takes_head_gradients(states: jax.Array, table: jax.Array, targets: jax.Array
     temperature, scale, exclusion or picked target) take the template's products, its logits' cotangent
     formed in the first's epilogue (`head_tile_gradients`): a bf16 head's (`BF16_HEAD`: its cotangent
     rounded to bf16 as both its backward products read it), wherever `LINEAR_CE_OP` takes its fused loss
-    of `states` and `table` multiplied in `dtype`, the head's operands' (read, never converted here)."""
+    of `states` and `table` multiplied in `dtype`, the head's operands' (read, never converted here): asked
+    unreported, the gradients' own products reporting what runs (a head whose forward skipped the fused loss,
+    `chunked`'s predicting one, reports no fused route for its gradients)."""
     if precision is not BF16_HEAD:
         return False
     x, weight = (jax.ShapeDtypeStruct(operand.shape, dtype) for operand in (states, table))
@@ -637,7 +647,7 @@ def takes_head_gradients(states: jax.Array, table: jax.Array, targets: jax.Array
         with xla_products.interpreted_context(interpret_on_cpu=True):
             return _fused(x, weight, targets, None, transpose_rhs=True, precision=precision, on_gpu=on_gpu,
                           interpreting=xla_products.interpreted(interpret_on_cpu=True),
-                          whole=launched_whole(states, table, targets))
+                          whole=launched_whole(states, table, targets), published=False)
 
 
 def _logits_cotangent(acc, targets, peaks, masses, rests, d_loss, d_partition, columns) -> jax.Array:

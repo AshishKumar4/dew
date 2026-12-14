@@ -276,8 +276,15 @@ def _no_depth_outputs(beside: Beside | None, shape: tuple, group_sizes, paired, 
         return tuple(jnp.zeros((rows, width), dtypes[0]) for width in beside.widths)
     hook, operands, axes_of = epilogue
     zeros = (jnp.zeros((rows, n), jnp.float32),) * (1 if paired is None else 2)
-    by_row = tuple(axes.at_rows(side, side_axes, group_sizes, rows) if axes.GROUPS in side_axes else side
-                   for side, side_axes in zip(operands, axes_of, strict=True))
+    def read(side, side_axes):
+        # A group's value at each row; a run's columns of its flattened runs (`axes.run_axis`).
+        if axes.GROUPS in side_axes:
+            return axes.at_rows(side, side_axes, group_sizes, rows)
+        runs, width = axes.runs_in(side_axes), side.shape[-1]
+        start = axes.run_index(side_axes) * (width // runs)
+        return side if runs == 1 else jax.lax.slice_in_dim(side, start, start + width // runs, axis=1)
+
+    by_row = tuple(read(side, side_axes) for side, side_axes in zip(operands, axes_of, strict=True))
     values = zeros if hook is None else hook(*zeros, *by_row)
     values = values if isinstance(values, tuple) else (values,)
     values = tuple(value.astype(dtype) for value, dtype in zip(values, dtypes, strict=True))
@@ -755,22 +762,23 @@ def _declared(lhs, rhs, gather, shape: tuple[int, int, int | None], splits: int,
     (`[splits, rows, n]`), stated as its operands' axes (`outputs.output`): its rows `lhs`'s (a gathered
     product's table's, `gather`), its columns `rhs`'s width (each as its transpose lays it). A
     scattered product declares its stored rows alone, which its table's entries land on, each once: its padded
-    rows land nowhere, so rows past them would be declared and never written; that count is its
-    call's, no operand axis of the launch, so its outputs state their shapes alone. Matrices side by side
+    rows land nowhere, so rows past them would be declared and never written; that count is its call's,
+    sized by the launch, its rows descending from the rows it scatters. Matrices side by side
     declare each one's own (`Beside.declared`), `beside_matrices` those past `rhs`. An output a form
     reduces (`forms`, `quantized.forms_of`) is `[rows, n // divisor]`, `[n // divisor, rows]` transposed."""
     m, n, stored = shape
     if beside is not None:
         return beside.declared(lhs, (rhs, *beside_matrices), dtypes[0], m)
-    if stored is not None:
-        return tuple(jax.ShapeDtypeStruct((stored, n) if splits == 1 else (splits, stored, n), dtype)
-                     for dtype in dtypes)
-    # Its rows the walked rows' less their extension past the last tile (`_walked_rows`), sized by the launch.
     rows = outputs.axis(lhs, 1 if transpose_lhs else 0) if gather is None else outputs.axis(gather, 0)
-    rows = rows.sized(m)
     width = outputs.axis(rhs, 1 if transpose_rhs else 2)
     if width.size != n:
         raise ValueError(f"a gmm's outputs are its matrix's width, {n}, not {width.size}")
+    if stored is not None:
+        rows = rows.sized(stored)
+        return tuple(outputs.output(dtype, *((rows, width) if splits == 1 else (splits, rows, width)))
+                     for dtype in dtypes)
+    # Its rows the walked rows' less their extension past the last tile (`_walked_rows`), sized by the launch.
+    rows = rows.sized(m)
     if any(forms):
         return quantized.declared_all(dtypes, forms, splits, lambda dtype: outputs.output(dtype, rows, width),
                                       m, n)
@@ -898,9 +906,10 @@ def _fixed_loaded(family: mosaic.Family, prologue_gmems, prologue_axes: tuple, f
 
 def _side_copies(sides: tuple, origins: dict, group, wg) -> tuple[list, dict]:
     """Dew: a consumer's side tiles' copies (`Family.loaded`'s and `loading`'s): each side's global ref at
-    `origins`, a side operand by group at the tile's `group`, into its staging and barrier at `wg`, and the
-    axes its tile holds."""
-    return ([(gmem.at[axes.named(side_axes, origins | axes.at_group(side_axes, gmem.shape, group))],
+    `origins`, a side operand by group at the tile's `group`, a run's at its narrowed output's columns of its
+    run (`axes.run_origins`), into its staging and barrier at `wg`, and the axes its tile holds."""
+    return ([(gmem.at[axes.named(side_axes, axes.run_origins(origins, side_axes, gmem.shape)
+                                 | axes.at_group(side_axes, gmem.shape, group))],
               smem.at[wg], barrier.at[wg]) for gmem, side_axes, smem, barrier in sides],
             {'axes': tuple(axes.held(side_axes) for _, side_axes, _, _ in sides)})
 
@@ -954,8 +963,9 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
         # packed output's pairs, `quantized.paired`).
         with quantized.epilogue_layout(layout):
             values = chunk if epilogue is None else epilogue(*chunk, *(
-                axes.by_rows(family.side_tile(smem.at[wg].at[axes.placed(axes.held(side_axes), columns)],
-                                              axes.held(side_axes)), side_axes, rows)
+                axes.by_rows(family.side_tile(smem.at[wg].at[axes.placed(
+                    axes.held(side_axes), axes.run_columns(columns, side_axes))], axes.held(side_axes)),
+                    side_axes, rows)
                 for _, side_axes, smem, _ in sides))
             values = values if isinstance(values, tuple) else (values,)
             for output, (o_gmem, value) in enumerate(zip(o_gmems, values, strict=True)):

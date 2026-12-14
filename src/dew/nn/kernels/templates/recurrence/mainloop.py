@@ -488,11 +488,12 @@ roundoff; tests/interval_certificates.py's `two_parts_reach`), below bf16's norm
 not relatively."""
 
 
-def keys_gated(delta: bool, held_parts: int, values_gated: bool) -> bool:
+def keys_gated(delta: bool, held_parts: int, values_gated: bool, per_key: bool) -> bool:
     """Whether a call's write gate takes the keys' side (`Call.gated_keys`): without the delta rule, its
     values passed between launches in one part (a 16-bit call's under the run's fast forms, `chunk_forward`'s
-    `held`), its write not gated on the values (`values_gated`)."""
-    return not delta and held_parts == 1 and not values_gated
+    `held`), its write not gated on the values (`values_gated`), its decay a head's (a key dimension's writes
+    are gated in its weighting launch, `states._write_terms`)."""
+    return not delta and not per_key and held_parts == 1 and not values_gated
 
 
 def paired(gated_keys: bool, per_key: bool, apart: int) -> bool:
@@ -656,7 +657,7 @@ class Call:
     def gated_keys(self) -> bool:
         """Whether the write gate scales keys/scores in fp32 before rounding rather than values (`keys_gated`,
         as mamba_ssm places `dt`; rounding `x dt` added a rounding step). Calls with `values_gated` do not."""
-        return keys_gated(self.delta, self.held.parts, self.values_gated)
+        return keys_gated(self.delta, self.held.parts, self.values_gated, self.per_key)
 
     @property
     def pair(self) -> int:

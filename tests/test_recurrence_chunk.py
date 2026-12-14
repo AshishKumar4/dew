@@ -336,10 +336,10 @@ def token_by_token(hooks: recurrence.Hooks, operands: Chunk, *, segment: int | N
 
 def release(hooks: recurrence.Hooks) -> str | None:
     """The upstream library a form's family has a release of, whose own code is its oracle (testing.md): fla's
-    for the delta rule and for its simple GLA (lightning attention's, `recurrence_chunk.simple_gla`),
-    mamba_ssm's for the rated scan; None for a write gate without the delta rule, whose oracle is the
-    recurrence a token at a time (`token_by_token`)."""
-    if hooks.delta or recurrence_chunk.simple_gla(hooks):
+    for the delta rule, its simple GLA (lightning attention's, `recurrence_chunk.simple_gla`) and RWKV6
+    (`recurrence_chunk.rwkv6`), mamba_ssm's for the rated scan; None for a write gate without the delta
+    rule, whose oracle is the recurrence a token at a time (`token_by_token`)."""
+    if hooks.delta or recurrence_chunk.simple_gla(hooks) or recurrence_chunk.rwkv6(hooks):
         return "fla"
     return "mamba_ssm" if hooks.rated else None
 
@@ -1116,6 +1116,25 @@ def test_a_read_before_its_update_takes_the_template_unnamed_where_its_plan_does
 
     assert traced("sm90") and traced("v5e")
     assert not traced("sm75")
+
+
+@pytest.mark.parametrize('product', ['forward', 'training'])
+@pytest.mark.parametrize('layout', ['one sequence', 'packed'])
+def test_rwkv6_on_the_template_is_as_exact_as_fla_under_the_fast_forms_interpreted(layout, product):
+    """RWKV6 (`fla_sites.RWKV6`: a decay a key dimension read before its update, its own write weighed) in
+    bf16 under the run's fast forms on the template, interpreted, at fla's rounding
+    (`recurrence_chunk.rwkv6`): a forward without a gradient its shifted after-update walk's
+    (`recurrence_chunk._read_entering`), its output and final memory; a training call's forward and fast
+    backward the read erase's along zero reads (`chunk_forward.erased`, row 16678), every operand's gradient
+    too: on par from float64 with recorded fla-core's `chunk_rwkv6` (`fla_sites`' 'rwkv6/bf16/<layout>',
+    check 1), the truth the recurrence a token at a time in float64."""
+    from fla_sites import OWN_LEAVES, RWKV6, the_template_is_as_exact_as_fla
+
+    bound = {'max_segments': MOST_DOCUMENTS} if layout == 'packed' else {}
+    rule = functools.partial(chunk_on, 'mosaic_gpu', RWKV6, chunk_size=CHUNK, **bound)
+    leaves = OWN_LEAVES if product == 'training' else ("out", "final")
+    the_template_is_as_exact_as_fla(rule, f'rwkv6/bf16/{layout}', leaves, label=f'RWKV6 {layout} {product}',
+                                    under=functools.partial(formed, 'fast'))
 
 
 RATED = recurrence.Hooks(decay='scalar', rated=True, delta=False, skip=True)

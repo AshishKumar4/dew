@@ -40,9 +40,14 @@ def sides_extended(sides: Sequence[jax.Array], axes_of: Sequence[tuple[str, ...]
                    extent: int) -> tuple[jax.Array, ...]:
     """Each side operand (`sides_padded`'s) extended with zeros along the dimension that follows the rows to
     `extent`, as the rows are, or past it to the fewest rows whose strides a TMA copy of it takes
-    (`strided_rows`); one that follows no rows as it is."""
-    return tuple(rows_extended(side, axes.index('rows'), strided_rows(side, axes.index('rows'), extent))
-                 if 'rows' in axes else side for side, axes in zip(sides, axes_of, strict=True))
+    (`strided_rows`); one that follows no rows as it is. One array several sides read (a `runs` side's runs,
+    `axes.run_axis`) extended once, each of them reading that one."""
+    extended: dict[tuple[int, int], jax.Array] = {}
+    for side, axes in zip(sides, axes_of, strict=True):
+        if 'rows' in axes and (key := (id(side), axes.index('rows'))) not in extended:
+            extended[key] = rows_extended(side, key[1], strided_rows(side, key[1], extent))
+    return tuple(extended[(id(side), axes.index('rows'))] if 'rows' in axes else side
+                 for side, axes in zip(sides, axes_of, strict=True))
 
 
 def strided_rows(side: jax.Array, axis: int, extent: int) -> int:

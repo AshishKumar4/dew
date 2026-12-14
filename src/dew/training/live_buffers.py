@@ -28,7 +28,6 @@ none of.
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import functools
 import json
@@ -858,42 +857,14 @@ class _Loops:
         return self.written[key]
 
 
-class _Trips(NamedTuple):
-    """XLA's trip count annotation of a while (WhileLoopBackendConfig): its steps, and where XLA states them
-    (its annotator's affine loops alone), its counter's start and stride and the state element holding the
-    counter."""
-
-    steps: int
-    init: int | None
-    step: int | None
-    counter: int | None
-
-
-def _annotation(loop) -> _Trips | None:
-    """`loop`'s trip count annotation (`_Trips`), None where it states no trip count: a config XLA's parser
-    held as an opaque string, or one of no count. Its counter's fields None where XLA states none (its
-    annotator's count of a loop whose counter is no affine one: a counter from -1); a field missing within
-    a stated one is 0 (Proto3's JSON leaves a zero out)."""
-    known = None
-    with contextlib.suppress(ValueError):  # JSON's, or bytes no text decodes
-        known = json.loads(loop.backend_config or "{}")
-    if not isinstance(known, dict) or "known_trip_count" not in known:
-        return None
-    start, counter = known.get("known_init_step"), known.get("known_induction_variable")
-    return _Trips(int(known["known_trip_count"].get("n", 0)),
-                  None if start is None else int(start.get("init", 0)),
-                  None if start is None else int(start.get("step", 0)),
-                  None if counter is None else int(counter.get("tuple_index", 0)))
-
-
 def _loop_named(loop, element: int, module: _Module, *, ran: bool = False) -> _Written | None:
     """What while `loop`'s body writes into the whole of its state's `element`: the body's element where it
     is named (the state element is that value, filled through the values `_stacked` finds where it is a
     scan's stack); else the row a scan writes into its stacked output each step (`_stacked`); None for any
     other element, a write into part of a buffer naming none of it. With `ran`,
-    for the loop's own result, the body's value where its annotation states it runs a step (`_Trips`): a
+    for the loop's own result, the body's value where its annotation states it runs a step (`hlo.Trips`): a
     loop of no step holds its initial value (review of row 12463)."""
-    trips = _annotation(loop)
+    trips = hlo.while_trips(loop.backend_config)
     if ran and (trips is None or trips.steps <= 0):
         return None
     # XLA's while names its body first, its condition second.
@@ -910,7 +881,7 @@ def _loop_named(loop, element: int, module: _Module, *, ran: bool = False) -> _W
     return stacked
 
 
-def _stacked(loop, element: int, written, trips: _Trips, module: _Module) -> _Written | None:
+def _stacked(loop, element: int, written, trips: hlo.Trips, module: _Module) -> _Written | None:
     """The row a scan writes into its stacked output each step, state `element` of while `loop`, `written`
     the body's value for it: XLA keeps a loop's state in its initial elements' buffers, so a scan's stack is
     the buffer its broadcast fills, which carries no name, while each step's dynamic-update-slice writes the
@@ -1484,22 +1455,29 @@ def _loop(initial, called, evaluate):
 def _custom(instruction, operands, shape):
     """A custom call's provenance: as its `output_dims` frontend attribute states it (one list an output, one
     entry a dimension, each a list of [operand, axis] pairs, empty for a size descending from none, null for
-    one unknown; `dew.nn.kernels.templates.outputs`); a cuBLAS call's from its dot's dimension numbers, its
+    one unknown; `dew.nn.kernels.templates.outputs`), an output it updates in place its operand's, as its
+    `operand_dims` attribute states that operand where it does (a buffer a launch fills, whose own provenance
+    is a constant's: `outputs.OPERAND_DIMS`); a cuBLAS call's from its dot's dimension numbers, its
     workspace's from none; else unknown."""
-    stated = instruction.frontend_attributes.map.get("output_dims")
-    if stated:
+    attributes = instruction.frontend_attributes.map
+    stated, filled = attributes.get("output_dims"), attributes.get("operand_dims")
+    # An output's alias by its place among the call's results: a lone result's index empty, its place first.
+    aliased = {tuple(alias.output_shape_index) or (0,): alias.operand_index
+               for alias in instruction.output_operand_aliasing}
+    # A cuBLAS call's own provenance its dot's, an accumulator it updates in place and its workspace alike.
+    if stated or (aliased and not xla_gemm(instruction.custom_call_target)):
         elements = list(shape.tuple_shapes) if shape.tuple_shapes else [shape]
-        aliased = {tuple(alias.output_shape_index): alias.operand_index
-                   for alias in instruction.output_operand_aliasing}
-        given = json.loads(stated)
+        given = json.loads(stated) if stated else []
+        fills = json.loads(filled) if filled else []
         outputs = []
         for index, element in enumerate(elements):
             if (index,) in aliased:
-                # An operand updated in place (a ref a kernel adds into): its own.
-                outputs.append(operands[aliased[(index,)]])
+                # An operand updated in place (a ref a kernel adds into): its own, as its fill states it.
+                operand = aliased[(index,)]
+                fill = fills[operand] if operand < len(fills) else None
+                outputs.append(operands[operand] if fill is None else _stated_dims(fill, operands))
             elif index < len(given) and given[index] is not None:
-                outputs.append(tuple(None if entry is None else _from_operands(entry, operands)
-                                     for entry in given[index]))
+                outputs.append(_stated_dims(given[index], operands))
             else:
                 # Stated unknown (null), or past the outputs stated (a kernel's scratch): unknown.
                 outputs.append(_filled(element, None))
@@ -1513,6 +1491,11 @@ def _custom(instruction, operands, shape):
                 return [product, *(_filled(element, frozenset()) for element in shape.tuple_shapes[1:])]
             return product
     return _filled(shape, None)
+
+
+def _stated_dims(entries: list, operands) -> tuple[frozenset[tuple[int, int]] | None, ...]:
+    """A stated value's dimensions (`_custom`), each as its [operand, axis] pairs descend, None where null."""
+    return tuple(None if entry is None else _from_operands(entry, operands) for entry in entries)
 
 
 def _from_operands(entry: list[list[int]], operands) -> frozenset[tuple[int, int]] | None:

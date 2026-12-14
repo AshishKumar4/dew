@@ -65,6 +65,41 @@ def test_every_process_keeps_or_drops_the_narrow_copies_together():
         assert FitSearch.freed(search, "with", "without") is drop
 
 
+def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_them():
+    """A tight start's first jump, to its compute copies' release alone, misses (a GPU's step casts its
+    weights whole without them): its next jump is priced from the start holding them and takes the remat place
+    keeping them, where one priced from the release charged that place their whole bank and took it without
+    them (an H100 MoE step's expert casts, about 6.5 ms a step)."""
+    from types import SimpleNamespace
+
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.training.planning import FitSearch, Rung
+
+    model = lm(policy="auto").objective.model
+    start = Rung((model,), None, fused=False, xla_defaults=False, narrow=True)
+    release = dataclasses.replace(start, narrow=False)
+    recomputing = dataclasses.replace(start, modules=(model.clone(remat=REMAT_POLICIES["minimal"]),))
+    fake = SimpleNamespace(asked=[start])
+
+    def jumped(source, narrow, group, candidates, begun):
+        # Priced from a source holding the copies: their release first, then the remat place keeping them.
+        # Priced from the release, the place keeping them is charged their bank: the one without them clears.
+        if not source.narrow:
+            return SimpleNamespace(rung=dataclasses.replace(recomputing, narrow=False))
+        return SimpleNamespace(rung=release if release not in fake.asked else recomputing)
+
+    def asked_jump(jump, candidates, named, ask):
+        fake.asked.append(jump.rung)
+        named.append(f"asked {len(named)}")
+        return None if jump.rung == release else 1
+
+    fake.jumped, fake.asked_jump = jumped, asked_jump
+    fake.at, fake.floored = (lambda rung: None), (lambda *args: None)
+    split, _ = FitSearch.jumps(fake, start, None, narrow=True, group=None, candidates=(1,), named=["start"],
+                               ask=None, parted=lambda rung: None)
+    assert split == 1 and fake.asked == [start, release, recomputing], fake.asked
+
+
 def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_room_for():
     """Choose residuals before compiling the finer split, retrying without them only on a miss."""
     from types import SimpleNamespace

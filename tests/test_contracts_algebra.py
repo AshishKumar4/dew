@@ -456,9 +456,9 @@ def test_a_generated_module_whose_tables_are_not_its_declarations_is_refused():
 
 
 def test_a_launch_called_with_a_tree_of_operands_is_declared_with_its_layout():
-    """A launch over a tuple of sides declares each span its reader replays as the meaning through its layout,
-    its value among them, and its rule's spans as none (row 13588); one closing over the enclosing trace's
-    value is declared as none."""
+    """A launch over a tuple of sides declares each span its reader replays as its statement through its
+    layout (row 13588): its value as the meaning, its pullback as the meaning's reverse mode (row 16710), each
+    under the launch's contract; one closing over the enclosing trace's value is declared as none."""
     from jax.core import ShapedArray
     from reference_error import equations
 
@@ -492,9 +492,10 @@ def test_a_launch_called_with_a_tree_of_operands_is_declared_with_its_layout():
 
     for span in spans:
         kind = span.params["kind"]
-        assert kind.declared is statement, kind
+        assert kind.declared.contract == statement.contract, kind
         replayed = jax.eval_shape(functools.partial(kind.layout, kind.declared.meaning), *typed(span.invars))
         assert jax.tree.leaves(replayed) == typed(span.outvars), (span, replayed)
+    assert any(span.params["kind"].declared is statement for span in spans), spans
     np.testing.assert_array_equal(np.asarray(spans[0].params["kind"].layout(meaning, side, factor, w)),
                                   np.asarray(launched((side, factor), w)))
 
@@ -534,6 +535,27 @@ def test_a_launch_stating_its_own_pullback_takes_it_in_the_wide_pullbacks_place(
     np.testing.assert_array_equal(np.asarray(tangent), np.full(3, 2.0, np.float32))
     with pytest.raises(ValueError):
         Realization(lambda x, w: x * w, launch=True, forward=forward)
+
+
+def test_a_wide_pullback_of_a_meaning_with_a_float64_region_takes_its_types():
+    """A meaning holding a region traced under x64 (`jax.enable_x64`: float64 values, their zeros a float64
+    literal's) in a float32 process pulls back wide (`widening.wide_pullback`, a launch's statement of its
+    reverse mode) to its exact cotangent: each of its equations is bound again under the x64 setting its
+    types need (`programs.typed_widths`), so none makes float32 values where its program states float64
+    (a select of the region's zeros beside its float64 cotangent, as a GRPO step's pullback met)."""
+    from dew.nn import widening
+
+    def meaning(x):
+        with jax.enable_x64(new_val=True):
+            wide = x.astype(jnp.float64)
+            kept = jnp.where(wide > 0, wide * wide, 0.0)
+        return kept.astype(jnp.float32)
+
+    x = np.asarray([-1.5, 0.5, 2.0, -0.25], np.float32)
+    cotangent = np.asarray([1.0, 2.0, 3.0, 4.0], np.float32)
+    (pulled,) = widening.wide_pullback(meaning, (jnp.asarray(x),), jnp.asarray(cotangent))
+    assert pulled.dtype == np.float32
+    np.testing.assert_array_equal(np.asarray(pulled), np.where(x > 0, 2 * x * cotangent, 0))
 
 
 def test_a_launchs_forward_is_told_the_leaves_a_derivative_reaches():

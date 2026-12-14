@@ -67,6 +67,7 @@ from dew.nn.kernels import launches
 
 from .. import programs
 from ..precision import (
+    EXACT_FLOAT32,
     activation_and_slope,
     at_least_fp32,
     logistic_value,
@@ -120,8 +121,38 @@ def _neighbours[C: (RowsConfig, ReverseConfig, BlockConfig)](config: C,
     return tuple(dict.fromkeys(found))
 
 
-WARPS = (1, 8)
+WARPS = (1, tuning.MOST_WARPS)
 """The warps a program's variants range over: at least one, at most eight."""
+
+ROW_SHARE = 40
+"""The most of a row's elements each thread of an ungated norm's one-row program holds on its masked launch
+(`_row_warps`): on an H100, 2560-wide bf16 rows ran fastest forward and reverse at two warps, forty elements a
+thread, and 4096-wide ones at eight, where two, sixty-four a thread, ran a third slower in reverse; the row
+engine's warpgroup walk at four ran slower than both at 2560 and 4096, a plain norm's and a stream's seam's
+alike (the seam's training step 0.287 to 0.231 ms at 2560 wide, against QuACK's prenorm 0.307)."""
+
+
+def _row_warps(width: int) -> int:
+    """An ungated norm's one-row program's warps on its masked launch: the fewer of two and `WARPS`' most
+    (four are the row engine's warpgroup walk, `rows.reduce_rows`) whose threads, a warp's 32 each, hold at
+    most `ROW_SHARE` of the row's elements apiece."""
+    least = 2
+    return least if width <= ROW_SHARE * least * 32 else WARPS[1]
+
+
+def _resident(programs: int, warps: int, period: int, target) -> int:
+    """A one-row reverse's programs a residue of its `period`-row weight (`ReverseConfig.programs`, which
+    `rows.reduce_rows` launches `period` times over) on the masked launch: at most `programs`, and at most
+    the residue's share of the programs the target's multiprocessors hold, two each and eight warps between
+    them at least (QuACK's persistent grid takes two a multiprocessor up to 4096 wide). Each program clears,
+    writes and sums a whole fp32 partial row of the weight's gradient: at 1024 programs over 12288 bf16
+    rows, a sixth of the bytes the rows move. On an H100, two programs of eight warps a multiprocessor and
+    four of two ran the reverse and its partials' sum fastest at every width from 2048 to 8192, bf16 and f32
+    outputs and a stream's seam alike, 4-10% below 1024 programs; one a multiprocessor ran a third slower.
+    `programs` where the target counts no multiprocessors."""
+    if not target.multiprocessors:
+        return programs
+    return min(programs, max(1, target.multiprocessors * max(2, 8 // warps) // period))
 
 
 def _row_block(width: int) -> int:
@@ -397,10 +428,12 @@ output's dtype. The kernel computes the first alone."""
 
 
 def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, fp32_statistics=True,
-              activation=None) -> NormCase:
+              activation=None, inject=None) -> NormCase:
     """The `NormCase` of a norm over `x` and its weight `scale`, a residual `branch`, a `gate` and an
     activation after it (`epilogue`, None for none). A branch adds in `x`'s dtype, as the stream's own add
-    does; a gate is read in fp32 whatever its float dtype, as the XLA arithmetic widens it."""
+    does, times `inject` where given: `x` a grouped stream `[..., groups, features]`, the branch a row of its
+    groups (`[..., features]`) and the injection a value a group (`[..., groups]`); a gate is read in fp32
+    whatever its float dtype, as the XLA arithmetic widens it."""
     return NormCase(
         dtypes=tuple(jnp.dtype(dtype_of) for dtype_of in (x.dtype, dtype, *(
             operand.dtype for operand in (scale, gate) if operand is not None))),
@@ -409,13 +442,24 @@ def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, f
                                                                     and scale.shape == x.shape[-2:]),
         # A branch no wider than the stream: its sum the stream's dtype, as an fp32 residual stream and a
         # bf16 block output's (`residual_in_fp32`) is.
-        branch_fits=branch is None or (branch.shape == x.shape and jnp.result_type(x, branch) == x.dtype),
+        branch_fits=branch is None or (_branch_fits(x, branch, inject) and jnp.result_type(
+            x, branch, *(() if inject is None else (inject,))) == x.dtype),
         gate_fits=gate is None or gate.shape == x.shape,
-        # A periodic weight's rows keep each period of rows whole on a shard, its residues the weight's rows.
-        placed=_placed((x, scale, branch, gate), _shard_spec(axes, x),
-                       whole_last=1 if scale is None else max(1, scale.ndim)),
+        # A periodic weight's rows keep each period of rows whole on a shard, its residues the weight's rows;
+        # an injected branch's groups too, each shard's branch a row of its whole groups.
+        placed=_placed((x, scale, branch, gate, inject), _shard_spec(axes, x),
+                       whole_last=2 if inject is not None else 1 if scale is None else max(1, scale.ndim)),
         activated=epilogue is not None and not elementwise(epilogue, x.shape),
         fp32_statistics=fp32_statistics, activation=activation, streamed=branch is not None)
+
+
+def _branch_fits(x, branch, inject) -> bool:
+    """Whether `branch` joins `x`'s rows as the kernel reads it: of `x`'s shape, or, injected, a row of each
+    of its groups of rows (`[..., groups, features]` beside a `[..., features]` branch and `[..., groups]`
+    injection)."""
+    if inject is None:
+        return branch.shape == x.shape
+    return x.ndim >= 2 and branch.shape == (*x.shape[:-2], x.shape[-1]) and inject.shape == x.shape[:-1]
 
 
 NORM_SUPPORTS: tuple[Requirement[NormCase], ...] = (
@@ -440,7 +484,8 @@ NORM_SUPPORTS: tuple[Requirement[NormCase], ...] = (
                 "(`[groups, features]` over rows laid `[..., groups, features]`), not another broadcast",
                 row=INHERENT),
     Requirement('branch', lambda case: case.branch_fits,
-                "a residual branch must match the normalized input's shape and add in its dtype",
+                "a residual branch must match the normalized input's shape, or an injected one a row of its "
+                "groups, and add in its dtype",
                 row=INHERENT),
     Requirement('gate', lambda case: case.gate_fits, "a gate must match the normalized input's shape",
                 row=INHERENT),
@@ -468,14 +513,14 @@ requirements hold, else XLA's arithmetic."""
 
 
 def rms_kernel(implementation: str, x, scale, dtype, fp32_statistics: bool, *,
-               branch=None, axes=None, epilogue=None) -> str:
+               branch=None, axes=None, epilogue=None, inject=None) -> str:
     """Resolve RMSNorm without changing its arithmetic or collecting a split
     feature axis. Float64 and input-dtype statistics belong to XLA, and so
     do a residual `branch` the stream's own add would broadcast or cast and
     an activation after the norm that is not `elementwise`. `axes`, `x`'s
     logical axes, places the kernel on a mesh (`_placed`)."""
     case = norm_case(x, scale, dtype, axes, branch=branch, epilogue=epilogue,
-                     fp32_statistics=fp32_statistics)
+                     fp32_statistics=fp32_statistics, inject=inject)
     return _selected(NORM, case, implementation)
 
 
@@ -547,19 +592,25 @@ def packed_swiglu_kernel(implementation: str, gate_up, *, axes=None) -> str:
 @tuning.lowered_once(('row_block', 'warps', 'epsilon', 'dtype', 'offset', 'stored', 'after_cast',
                       'inverse_rounded', 'activation', 'weight_first', 'epilogue', 'interpret', 'gate_first',
                       'rounded'))
-def _forward_rows(x, branch, scale, gate, *, row_block: int, warps: int, epsilon: float, dtype, offset: bool,
-                  stored, after_cast: bool, inverse_rounded: bool, activation: str, weight_first: bool,
-                  epilogue, interpret: bool, gate_first: bool = False, rounded: bool = False) -> tuple:
+def _forward_rows(x, branch, scale, gate, inject=None, *, row_block: int, warps: int, epsilon: float, dtype,
+                  offset: bool, stored, after_cast: bool, inverse_rounded: bool, activation: str,
+                  weight_first: bool, epilogue, interpret: bool, gate_first: bool = False,
+                  rounded: bool = False) -> tuple:
     """The norm's forward over `[rows, width]` as one row reduction (`rows.reduce_rows`): each row's sum of
     squares of the rows it normalizes, then the normed rows, the stream `x + branch` where a branch joins, and
-    each row's mean square with epsilon, whose inverse root the norm multiplies by. Lowered once a
-    configuration (`tuning.lowered_once`), so a model's same-shape layers call one launch."""
+    each row's mean square with epsilon, whose inverse root the norm multiplies by. A branch of fewer rows
+    joins each of its rows to the next rows in turn, times `inject`, one value a row (`[rows]`) rounded to the
+    stream's dtype before it adds: a hyper-connection's write into its streams (`injected_stream_rms_norm`).
+    Lowered once a configuration (`tuning.lowered_once`), so a model's same-shape layers call one launch."""
     from dew.nn.kernels.templates import rows
 
     width, out = x.shape[1], jnp.dtype(dtype)
 
-    def terms(x, branch, gate, *, weight, statistic, mask):
+    def terms(x, branch, gate, inject, *, weight, statistic, mask):
         del statistic, mask
+        if inject is not None:
+            # The injected branch rounds to the stream's dtype first, as the write's own product does.
+            branch = _round(inject * branch, stream_dtype, interpret)
         if branch is not None:
             # The residual sum rounds to the stream's dtype, as the block's own add does.
             x = _round(x + branch, stream_dtype, interpret)
@@ -594,7 +645,7 @@ def _forward_rows(x, branch, scale, gate, *, row_block: int, warps: int, epsilon
 
     stream_dtype = x.dtype
     y, stream, mean_square = rows.reduce_rows(
-        (x, branch, gate), terms, finish, name="rms_norm_forward",
+        (x, branch, gate, inject), terms, finish, name="rms_norm_forward",
         dtypes=(out, None if branch is None else stream_dtype), interpret=interpret, weight=scale,
         row_block=row_block, warps=warps,
         mosaic=_warpgroup_lowers(epilogue, reverse=False, interpret=interpret))
@@ -814,12 +865,7 @@ def _relieving[C: RowsConfig | ReverseConfig](config: C) -> tuple[C, ...]:
     """`config`, then each config a spill steps it to in turn: its rows at twice its warps up to `WARPS`'
     most, each thread a smaller share of a row, the weight gradient's sums in the order `config`'s takes; then
     half its rows a step down to one. Not its variants (`variants`), which only a tuning run times."""
-    found = [config]
-    while found[-1].warps < WARPS[1]:
-        found.append(dataclasses.replace(found[-1], warps=2 * found[-1].warps))
-    while found[-1].rows > 1:
-        found.append(dataclasses.replace(found[-1], rows=found[-1].rows // 2))
-    return tuple(found)
+    return tuning.relieved(config, ("warps", tuning.twice, WARPS[1]), ("rows", tuning.halved, 1))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -830,25 +876,38 @@ class RmsForward(_Relieved):
 
     config_cls: ClassVar[type[RowsConfig]] = RowsConfig
 
-    ROWS: ClassVar[tuple[str, ...]] = ('x', 'branch', 'gate')
+    ROWS: ClassVar[tuple[str, ...]] = ('x', 'branch', 'gate', 'inject')
 
     HOOKS: ClassVar[tuple[str, ...]] = ('epilogue',)
 
     def traced(self, name: str, value) -> str | None:
         return _traced_epilogue(value)
 
-    def _fwd(self, x: jax.Array, branch: jax.Array | None, scale: jax.Array | None, gate: jax.Array | None, *,
-             epsilon: float, dtype: str, offset: bool, stored: str, after_cast: bool, activation: str,
-             interpret: bool, inverse_rounded: bool, weight_first: bool, config: RowsConfig,
-             epilogue=None, gate_first: bool = False, rounded: bool = False, return_residuals: bool = False):
+    def _fwd(self, x: jax.Array, branch: jax.Array | None, scale: jax.Array | None, gate: jax.Array | None,
+             inject: jax.Array | None = None, *, epsilon: float, dtype: str, offset: bool, stored: str,
+             after_cast: bool, activation: str, interpret: bool, inverse_rounded: bool, weight_first: bool,
+             config: RowsConfig, epilogue=None, gate_first: bool = False, rounded: bool = False,
+             return_residuals: bool = False):
         return _forward_rows(
-            x, branch, scale, gate, row_block=config.rows, warps=config.warps, epsilon=epsilon, dtype=dtype,
-            offset=offset, stored=jnp.dtype(stored), after_cast=after_cast, inverse_rounded=inverse_rounded,
-            activation=activation, weight_first=weight_first, epilogue=epilogue, interpret=interpret,
-            gate_first=gate_first, rounded=rounded), None
+            x, branch, scale, gate, inject, row_block=config.rows, warps=config.warps, epsilon=epsilon,
+            dtype=dtype, offset=offset, stored=jnp.dtype(stored), after_cast=after_cast,
+            inverse_rounded=inverse_rounded, activation=activation, weight_first=weight_first,
+            epilogue=epilogue, interpret=interpret, gate_first=gate_first, rounded=rounded), None
 
     def _get_heuristics_config(self, ba) -> RowsConfig:
-        return RowsConfig(_row_block(ba.arguments['x'].shape[1]), 4)
+        from dew.nn.kernels.templates import rows as row_engine
+
+        width, interpret = ba.arguments['x'].shape[1], ba.arguments['interpret']
+        rows = _row_block(width)
+        # An ungated norm's (a plain one or a stream's seam) one wide row a program on the masked launch at
+        # its own warps (`_row_warps`) where four would take the row engine's warpgroup walk
+        # (`rows.reduce_rows`), which ran slower on an H100 at every wide row timed, the seam's too though
+        # it stages its two sources.
+        target = generation.interpreted_target() if interpret else generation.gpu_target()
+        ungated = ba.arguments['gate'] is None
+        walked = ungated and rows == 1 and row_engine.warpgroups(target, _warpgroup_lowers(
+            ba.arguments.get('epilogue'), reverse=False, interpret=interpret))
+        return RowsConfig(rows, _row_warps(width) if walked else 4)
 
     def variants(self, ba) -> tuple[RowsConfig, ...]:
         # A program's rows within twice the heuristic's register tile.
@@ -888,24 +947,34 @@ class RmsBackward(_Relieved):
         rows, width = ba.arguments['x'].shape
         block = _row_block(width)
         programs = max(1, min(MAX_PROGRAMS, pl.cdiv(rows, block * ROW_BLOCKS)))
+        scale, interpret = ba.arguments['scale'], ba.arguments['interpret']
+        period = scale.shape[0] if scale is not None and scale.ndim == 2 else 1
+        target = generation.interpreted_target() if interpret else generation.gpu_target()
+        ungated = ba.arguments['gate'] is None
         if block == 1:
             # One row a program the row engine's warpgroup walk takes (`rows.whole_programs`: each row of its
             # sources staged in shared memory and read once, its tile within its registers at any width): its
             # programs, at the walk's own four warps (eight are the masked launch's spill relief,
             # `_relieving`); its hook asked last, the costliest question.
-            scale, interpret = ba.arguments['scale'], ba.arguments['interpret']
-            period = scale.shape[0] if scale is not None and scale.ndim == 2 else 1
-            target = generation.interpreted_target() if interpret else generation.gpu_target()
             whole = row_engine.whole_programs(target, rows, width, period, programs, mosaic=True)
             if whole is not None and _warpgroup_lowers(ba.arguments.get('epilogue'), reverse=True,
                                                        interpret=interpret):
+                # An ungated norm's reverse (a stream's own cotangent too) on the masked launch at its own
+                # warps (`_row_warps`), as its forward: the walk ran slower on an H100 at 2560 and 4096 wide,
+                # a stream seam's by a quarter, and spilled at 2048.
+                if ungated:
+                    warps = _row_warps(width)
+                    return ReverseConfig(1, _resident(programs, warps, period, target), warps)
                 return ReverseConfig(1, whole, 4)
         # Else Triton's masked launch: four warps a `ROW_ELEMENTS` of a program's row elements, the nearest
         # power of two, from four up to `WARPS`' most: four spilled a 4096-wide row's reverse on an H100 at
         # 255 registers, eight held it in 165 (row 16057); a 2560-wide one four hold, and four a narrow one's,
-        # whose share is a fraction of four (no shift by a negative count).
+        # whose share is a fraction of four (no shift by a negative count). An ungated one-row launch's
+        # programs those its multiprocessors hold (`_resident`), whatever width the walk refuses.
         share = 4 * block * width / ROW_ELEMENTS
         warps = min(WARPS[1], 1 << round(math.log2(max(4, share))))
+        if block == 1 and ungated:
+            programs = _resident(programs, warps, period, target)
         return ReverseConfig(block, programs, warps)
 
     def variants(self, ba) -> tuple[ReverseConfig, ...]:
@@ -938,9 +1007,11 @@ def _logical(norm: _Norm, shape: tuple[int, ...]) -> _Norm:
     return norm if norm.epilogue is None else norm._replace(epilogue=_Logical(norm.epilogue, tuple(shape)))
 
 
-def _rms_with_mean_square(x, branch, scale, gate, norm: _Norm):
-    """`(stream, y)` and each row's mean square with epsilon, the stream `x + branch`, or `x` itself."""
+def _rms_with_mean_square(x, branch, scale, gate, norm: _Norm, inject=None):
+    """`(stream, y)` and each row's mean square with epsilon, the stream `x + branch` (`x + inject * branch`:
+    a branch a row of `x`'s groups of rows, one injection a row of `x`'s), or `x` itself."""
     y, stream, mean_square = _RMS_FORWARD(_by_rows(x), _by_rows(branch), scale, _by_rows(gate),
+                                          None if inject is None else inject.reshape(-1),
                                           **_logical(norm, x.shape)._asdict())
     return (x if branch is None else stream.reshape(x.shape), y.reshape(x.shape)), mean_square
 
@@ -1064,6 +1135,45 @@ def stream_rms_norm(x, branch, scale, epsilon: float, dtype, offset: bool, after
                            meaning=_Stored(portable, norm, 2)),
                  _realized(forward, _typed(backward, parameters=1)))
     return _per_shard(local, axes, (x, branch, scale), (False, False, True))
+
+
+def injected_stream_rms_norm(x, branch, inject, scale, epsilon: float, dtype, offset: bool, after_cast: bool,
+                             portable, *, axes=None, weight_first: bool = False, epilogue=None):
+    """A grouped pre-norm seam a hyper-connection's write joins, fused: `(stream, y)` for the streams `x`
+    `[..., groups, features]`, the stream `x + inject[..., None] * branch[..., None, :]` (the branch
+    `[..., features]` a row of each token's groups, the injection `[..., groups]` a value a group, their
+    product rounded to the stream's dtype before it adds, as the write's own product rounds) and each group's
+    RMSNorm under `scale`, a weight's row a group (`[groups, features]`) or one row for all; `portable(x,
+    branch, inject, scale)` its arithmetic in XLA. The forward reads each stream, the branch and the injection
+    once and writes the streams beside their norm (`rows.reduce_rows`' spread operands), the injected branch
+    never formed whole; the reverse takes the streams' own cotangent into the norm's pass, as
+    `stream_rms_norm`'s, and sums the branch's and the injection's cotangents from it in fp32 (over the
+    groups, over the features). Every order of derivative goes through `portable`, as `stream_rms_norm`'s."""
+    norm = _norm(epsilon, dtype, offset, after_cast, scale)._replace(weight_first=weight_first,
+                                                                     epilogue=epilogue)
+
+    def forward(x, branch, inject, scale):
+        outputs, mean_square = _rms_with_mean_square(x, branch, scale, None, norm, inject=inject)
+        return outputs, (outputs[0], mean_square)
+
+    def backward(saved, operands, cotangents):
+        stream, mean_square = saved
+        _, branch, inject, scale = operands
+        ds, dy = map(_cotangent, cotangents)
+        dstream, _, dscale = _rms_backward_call(stream, scale, None, mean_square, dy, ds, norm)
+        # The write's rounding passes its cotangent on unchanged: the branch's is the streams' times each
+        # group's injection summed over the groups, the injection's the streams' times the branch summed over
+        # the features, both in fp32 from the one cotangent of the streams, rounded to their operands' dtypes
+        # once any shards' partials are summed (`_typed`).
+        wide = dstream.astype(jnp.float32)
+        dbranch = jnp.sum(wide * inject.astype(jnp.float32)[..., None], axis=-2)
+        dinject = jnp.sum(wide * branch.astype(jnp.float32)[..., None, :], axis=-1)
+        return dstream, dbranch, dinject, dscale
+
+    local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
+                           meaning=_Stored(portable, norm, 3)),
+                 _realized(forward, _typed(backward, parameters=1)))
+    return _per_shard(local, axes, (x, branch, inject, scale), (False, False, False, True))
 
 
 def rms_norm(x, scale, epsilon: float, dtype, offset: bool, after_cast: bool, portable, *, axes=None,
@@ -1314,3 +1424,404 @@ def packed_swiglu(gate_up, portable, *, axes=None):
                          "explicit placement leaving the pair axis whole")
     in_spec, out_spec = specs
     return manual_map(local, (in_spec,), out_spec)(gate_up)
+
+
+SINKHORN_SIZE = 8
+"""The widest `[H, H]` matrix the Sinkhorn kernel holds in registers, its `H * H` entries a row of its own."""
+
+SINKHORN_ROWS = 128
+"""The Sinkhorn launches' heuristic matrices a program: the forward holds each one's entries, the reverse
+each step's results and line sums beside them, every entry an fp32 register."""
+
+
+@dataclasses.dataclass(frozen=True)
+class SinkhornCase:
+    """A softmax normalized by Sinkhorn's alternating sums as its selector reads it (`SINKHORN`): its logits'
+    `dtypes`, whether they hold nonempty square matrices the kernel's registers take (`size_fits`) and whether
+    their mesh placement fits (`placed`)."""
+    dtypes: tuple[np.dtype, ...]
+    size_fits: bool
+    placed: bool
+
+
+SINKHORN_SUPPORTS: tuple[Requirement[SinkhornCase], ...] = (
+    Requirement('capability', lambda case: generation.triton_runs(),
+                "the Sinkhorn kernel needs a Pallas Triton lowering", row=INHERENT),
+    *_dtype_requirements('Sinkhorn', SinkhornCase),
+    Requirement('size', lambda case: case.size_fits,
+                f"the Sinkhorn kernel holds nonempty square [..., H, H] matrices of H up to {SINKHORN_SIZE}, "
+                "each in registers", row=INHERENT),
+    Requirement('placement', lambda case: case.placed,
+                "a mesh splits the Sinkhorn logits by automatic axes the caller does not name, or across a "
+                "matrix", row='ledger 822'),
+)
+"""The Sinkhorn kernel's requirements: fp32, bf16 or fp16 square matrices small enough for its registers,
+placed as it reads them, each matrix whole on a shard."""
+
+SINKHORN: Op[SinkhornCase] = Op(Choice.SINKHORN, (Kernel[SinkhornCase]('pallas', SINKHORN_SUPPORTS),
+                                                  Kernel('xla', (), generic=True)), lambda case: 'xla')
+"""The Sinkhorn selector: XLA's arithmetic (its loop of small fusions) until a receipt measures the kernel's
+one launch a pass against it; a kernel named per call or by `chosen` runs as named."""
+
+
+def sinkhorn_kernel(implementation: str, logits, *, axes=None) -> str:
+    """Resolve a softmax normalized by Sinkhorn's sums over `logits` `[..., H, H]` (`softmax_sinkhorn`).
+    `axes`, the logits' logical axes, places the kernel on a mesh, each matrix whole (`_placed`)."""
+    size = logits.shape[-1] if logits.ndim >= 2 else 0
+    case = SinkhornCase(dtypes=(jnp.dtype(logits.dtype),),
+                        size_fits=logits.shape[-2:] == (size, size) and 0 < size <= SINKHORN_SIZE
+                        and logits.size > 0,
+                        placed=_placed((logits,), _shard_spec(axes, logits), whole_last=2))
+    return _selected(SINKHORN, case, implementation)
+
+
+def _softmaxed(cells: list, size: int) -> list:
+    """Each row of a tile of matrices (`cells`: their `size * size` entries, row-major, each a tile of the
+    matrices' one entry) through a softmax over its columns, as `jax.nn.softmax` takes one: its entries'
+    exponentials past the row's largest over their sum."""
+    found = []
+    for row in range(size):
+        held = cells[row * size:(row + 1) * size]
+        top = functools.reduce(jnp.maximum, held)
+        exponentials = [jnp.exp(each - top) for each in held]
+        total = functools.reduce(jnp.add, exponentials)
+        found += [each / total for each in exponentials]
+    return found
+
+
+def _lines(size: int, columns: bool) -> list[list[int]]:
+    """The places of each column of a matrix's `size * size` row-major entries (`columns`), else of each
+    row."""
+    return [[at * size + line if columns else line * size + at for at in range(size)] for line in range(size)]
+
+
+def _sinkhorn_steps(cells: list, size: int, iters: int, eps: float) -> tuple[list, list]:
+    """A tile of matrices (`cells`, `_softmaxed`'s plus `eps`) normalized as `hyper_connections.sinkhorn`
+    normalizes one: its columns, then `iters - 1` times its rows and its columns, each entry over its line's
+    sum plus `eps`. The result and each step's lines' places, their sums plus `eps` and its entries, which the
+    reverse reads (`_sinkhorn_pulled`)."""
+    steps = []
+
+    def normalized(cells: list, columns: bool) -> list:
+        lines = _lines(size, columns)
+        sums = [functools.reduce(jnp.add, [cells[at] for at in line]) + eps for line in lines]
+        found = list(cells)
+        for line, total in zip(lines, sums, strict=True):
+            for at in line:
+                found[at] = cells[at] / total
+        steps.append((lines, sums, found))
+        return found
+
+    cells = normalized(cells, columns=True)
+    for _ in range(max(iters - 1, 0)):
+        cells = normalized(normalized(cells, columns=False), columns=True)
+    return cells, steps
+
+
+def _sinkhorn_pulled(cotangent: list, softmax: list, steps: list, size: int) -> list:
+    """The logits' cotangent of a tile of matrices from their result's (`cotangent`): back through each step
+    of `_sinkhorn_steps` (an entry over its line's sum `s`, `y = x / s`: `(dy - sum(dy * y)) / s` along the
+    line), then the softmax's rows (`softmax`, `_softmaxed`'s: `p * (dp - sum(dp * p))` along each row)."""
+    for lines, sums, found in reversed(steps):
+        pulled = list(cotangent)
+        for line, total in zip(lines, sums, strict=True):
+            along = functools.reduce(jnp.add, [cotangent[at] * found[at] for at in line])
+            for at in line:
+                pulled[at] = (cotangent[at] - along) / total
+        cotangent = pulled
+    found = list(cotangent)
+    for line in _lines(size, columns=False):
+        along = functools.reduce(jnp.add, [cotangent[at] * softmax[at] for at in line])
+        for at in line:
+            found[at] = softmax[at] * (cotangent[at] - along)
+    return found
+
+
+@tuning.lowered_once(('name', 'size', 'iters', 'eps', 'reverse', 'config', 'interpret'))
+def _sinkhorn_rows(*operands, name: str, size: int, iters: int, eps: float, reverse: bool,
+                   config: BlockConfig, interpret: bool):
+    """A Sinkhorn launch (`rows.pointwise`) over `[matrices, size * size]` operands, a matrix a row, each of
+    its entries a column range of its own, every program `config`'s matrices: the forward the logits' softmax
+    plus `eps` normalized `iters` times (`_sinkhorn_steps`), or with `reverse` the logits' cotangent from the
+    result's, its forward recomputed in registers (`_sinkhorn_pulled`). Lowered once a configuration."""
+    from dew.nn.kernels.templates import rows
+
+    entries = size * size
+
+    def forward(*cells):
+        softmax = _softmaxed([each.astype(jnp.float32) for each in cells], size)
+        return tuple(_sinkhorn_steps([each + eps for each in softmax], size, iters, eps)[0])
+
+    def backward(*cells):
+        softmax = _softmaxed([each.astype(jnp.float32) for each in cells[:entries]], size)
+        _, steps = _sinkhorn_steps([each + eps for each in softmax], size, iters, eps)
+        return tuple(_sinkhorn_pulled([each.astype(jnp.float32) for each in cells[entries:]], softmax, steps,
+                                      size))
+
+    (found,) = rows.pointwise(operands, backward if reverse else forward, name=name,
+                              parts=(entries,) * len(operands), output_parts=(entries,),
+                              dtypes=(operands[0].dtype,), interpret=interpret, block=config.block,
+                              warps=config.warps)
+    return found
+
+
+@dataclasses.dataclass(frozen=True)
+class _Matrices(_Rows):
+    """A Sinkhorn launch over `[matrices, H * H]` operands (`_sinkhorn_rows`): `SINKHORN_ROWS` matrices a
+    program, four warps."""
+
+    def _get_heuristics_config(self, ba) -> BlockConfig:
+        return BlockConfig(SINKHORN_ROWS, 4)
+
+    def variants(self, ba) -> tuple[BlockConfig, ...]:
+        return _neighbours(ba.heuristics_config, block=(32, 4 * SINKHORN_ROWS), warps=WARPS)
+
+
+@dataclasses.dataclass(frozen=True)
+class SinkhornForward(_Matrices):
+    """The Sinkhorn forward launch: each matrix's softmax normalized (`_sinkhorn_rows`)."""
+
+    ROWS: ClassVar[tuple[str, ...]] = ('logits',)
+
+    def _fwd(self, logits: jax.Array, *, size: int, iters: int, eps: float, interpret: bool,
+             config: BlockConfig, return_residuals: bool = False):
+        return _sinkhorn_rows(logits, name="sinkhorn_forward", size=size, iters=iters, eps=eps, reverse=False,
+                              config=config, interpret=interpret), None
+
+
+@dataclasses.dataclass(frozen=True)
+class SinkhornBackward(_Matrices):
+    """The Sinkhorn reverse launch: the logits' cotangent, each matrix's forward recomputed in registers."""
+
+    ROWS: ClassVar[tuple[str, ...]] = ('logits', 'cotangent')
+
+    def _fwd(self, logits: jax.Array, cotangent: jax.Array, *, size: int, iters: int, eps: float,
+             interpret: bool, config: BlockConfig, return_residuals: bool = False):
+        return _sinkhorn_rows(logits, cotangent, name="sinkhorn_backward", size=size, iters=iters, eps=eps,
+                              reverse=True, config=config, interpret=interpret), None
+
+
+_SINKHORN_FORWARD = SinkhornForward()
+_SINKHORN_BACKWARD = SinkhornBackward()
+
+
+def softmax_sinkhorn(logits, iters: int, eps: float, portable, *, axes=None):
+    """`logits` `[..., H, H]`' softmax over each row plus `eps`, normalized by Sinkhorn's alternating sums
+    `iters` times, its columns first (`hyper_connections.sinkhorn`), fused: one launch a pass, each matrix's
+    every step in registers, where XLA runs a loop of fusions over the whole tensor; its caller asks its
+    selector first (`sinkhorn_kernel`). `portable(logits)` is its arithmetic in XLA, which differentiates
+    every order past the first as `stream_rms_norm`'s does; the reverse recomputes each matrix's steps from
+    its logits. `axes`, the logits' logical axes, run it on each shard, every matrix whole on one."""
+    size, interpret = logits.shape[-1], not generation.triton_runs()
+
+    def matrices(value):  # each shard's `[..., H, H]` as the launches' `[matrices, H * H]`
+        return value.reshape(math.prod(value.shape[:-2]), size * size)
+
+    def forward(logits):
+        found = _SINKHORN_FORWARD(matrices(logits), size=size, iters=iters, eps=eps, interpret=interpret)
+        return found.reshape(logits.shape), ()
+
+    def backward(saved, operands, cotangent):
+        (logits,) = operands
+        if (cotangent := _cotangent(cotangent)) is None:
+            return jnp.zeros_like(logits),
+        pulled = _SINKHORN_BACKWARD(matrices(logits), matrices(cotangent), size=size, iters=iters, eps=eps,
+                                    interpret=interpret)
+        return pulled.reshape(logits.shape),
+
+    local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=portable),
+                 _realized(forward, _typed(backward)))
+    return _per_shard(local, axes, (logits,), (False,))
+
+
+BLEND_LANES = 8
+"""The most lanes the memory blend's launch mixes, each lane and each of its matrix's entries a range a
+program holds of its own."""
+
+
+@dataclasses.dataclass(frozen=True)
+class BlendCase:
+    """A cross-pass memory's blend as its selector reads it (`MEMORY_BLEND`): the `dtypes` it reads, whether
+    its operands are laid as the kernel reads them (`shape_fits`) and whether their mesh placement fits."""
+    dtypes: tuple[np.dtype, ...]
+    shape_fits: bool
+    placed: bool
+
+
+BLEND_SUPPORTS: tuple[Requirement[BlendCase], ...] = (
+    Requirement('capability', lambda case: generation.triton_runs(),
+                "the memory blend needs a Pallas Triton lowering", row=INHERENT),
+    *_dtype_requirements('the memory blend', BlendCase),
+    Requirement('shape', lambda case: case.shape_fits,
+                f"the memory blend takes lanes [H, ..., D] of H up to {BLEND_LANES}, a mixing [..., H, H], "
+                "rates [..., H] and a total [..., D] over the same rows", row=INHERENT),
+    Requirement('placement', lambda case: case.placed,
+                "a mesh splits the memory blend's operands by automatic axes the caller does not name, or "
+                "across its features", row='ledger 822'),
+)
+"""The memory blend's requirements: fp32, bf16 or fp16 operands laid as its launch reads them, placed so."""
+
+MEMORY_BLEND: Op[BlendCase] = Op(Choice.MEMORY_BLEND, (Kernel[BlendCase]('pallas', BLEND_SUPPORTS),
+                                                       Kernel('xla', (), generic=True)), lambda case: 'xla')
+"""The memory blend's selector: XLA's arithmetic until a receipt measures the kernel's one launch a pass
+against it; a kernel named per call or by `chosen` runs as named."""
+
+
+def blend_kernel(implementation: str, lanes, mixing, rate, total, *, axes=None) -> str:
+    """Resolve a cross-pass memory's blend (`memory_blend`) of `lanes` `[H, ..., D]`. `axes`, the total's
+    logical axes (`[..., D]`), place the kernel on a mesh, each token's lanes and features whole."""
+    size, rows = (lanes.shape[0], lanes.shape[1:-1]) if lanes.ndim >= 2 else (0, ())
+    case = BlendCase(dtypes=tuple(jnp.dtype(each.dtype) for each in (lanes, mixing, rate, total)),
+                     shape_fits=(0 < size <= BLEND_LANES and lanes.size > 0
+                                 and mixing.shape == (*rows, size, size) and rate.shape == (*rows, size)
+                                 and total.shape == lanes.shape[1:]),
+                     placed=_placed((total, mixing, rate), _shard_spec(axes, total), whole_last=1))
+    return _selected(MEMORY_BLEND, case, implementation)
+
+
+def _blend_arithmetic(size: int) -> tuple[Callable, Callable]:
+    """A memory blend's arithmetic on one tile of its rows (`rows.pointwise`'s transform), in fp32: the
+    forward of the lanes' tiles, the matrix's and the rates' values and the total's tile, each lane
+    `(1 - rate_i) * sum_j mixing_ij * lane_j + rate_i * total`; the reverse of the matrix's and the rates'
+    values and the output's cotangent, the lanes' cotangents `sum_i mixing_ij * (1 - rate_i) * d_i` and the
+    total's `sum_i rate_i * d_i`."""
+    entries = size * size
+
+    def widened(tiles):
+        return [each.astype(jnp.float32) for each in tiles]
+
+    def forward(*tiles):
+        lanes, mixing = widened(tiles[:size]), widened(tiles[size:size + entries])
+        rate, (total,) = widened(tiles[size + entries:-1]), widened(tiles[-1:])
+        return tuple((1 - rate[i]) * functools.reduce(jnp.add, [mixing[i * size + j] * lanes[j]
+                                                                for j in range(size)]) + rate[i] * total
+                     for i in range(size))
+
+    def backward(*tiles):
+        mixing, rate = widened(tiles[:entries]), widened(tiles[entries:entries + size])
+        cotangent = widened(tiles[entries + size:])
+        kept = [(1 - rate[i]) * cotangent[i] for i in range(size)]
+        lanes = [functools.reduce(jnp.add, [mixing[i * size + j] * kept[i] for i in range(size)])
+                 for j in range(size)]
+        return (*lanes, functools.reduce(jnp.add, [rate[i] * cotangent[i] for i in range(size)]))
+
+    return forward, backward
+
+
+@tuning.lowered_once(('name', 'size', 'dtype', 'reverse', 'config', 'interpret'))
+def _blended(*operands, name: str, size: int, dtype, reverse: bool, config: BlockConfig, interpret: bool):
+    """A memory blend's launch (`rows.pointwise`) over its tokens' rows, `config`'s elements a program: the
+    forward of lanes `[H, rows, D]` (planes), each row's mixing `[rows, H * H]` and rates `[rows, H]` (values
+    a row) and the total `[rows, D]`; or with `reverse` the lanes' cotangent and the total's (of `dtype`) of
+    the mixing, the rates and the output's cotangent `[H, rows, D]` (`_blend_arithmetic`). Lowered once a
+    configuration."""
+    from dew.nn.kernels.templates import rows
+
+    forward, backward = _blend_arithmetic(size)
+    lanes, entries = rows.Planes(size), rows.Scalars(size * size)
+    if reverse:
+        return rows.pointwise(operands, backward, name=name, parts=(entries, rows.Scalars(size), lanes),
+                              output_parts=(lanes, 1), dtypes=(operands[-1].dtype, dtype),
+                              interpret=interpret, block=config.block, warps=config.warps)
+    (found,) = rows.pointwise(operands, forward, name=name, parts=(lanes, entries, rows.Scalars(size), 1),
+                              output_parts=(lanes,), dtypes=(dtype,), interpret=interpret,
+                              block=config.block, warps=config.warps)
+    return found
+
+
+@dataclasses.dataclass(frozen=True)
+class _Blends(_Rows):
+    """A memory blend's launch (`_blended`): a program a tile of `ROW_BLOCK` over its lanes (their count
+    rounded up to a power of two, as Triton's ranges are) of its rows' elements, four warps."""
+
+    def _get_heuristics_config(self, ba) -> BlockConfig:
+        from dew.nn.kernels.templates import scan
+
+        return BlockConfig(max(scan.THREADS, ROW_BLOCK // pl.next_power_of_2(ba.arguments['size'])), 4)
+
+
+@dataclasses.dataclass(frozen=True)
+class BlendForward(_Blends):
+    """The memory blend's forward launch: each lane mixed and blended toward the total (`_blended`)."""
+
+    ROWS: ClassVar[tuple[str, ...]] = ('mixing', 'rate', 'total')
+
+    def _fwd(self, lanes: jax.Array, mixing: jax.Array, rate: jax.Array, total: jax.Array, *, size: int,
+             interpret: bool, config: BlockConfig, return_residuals: bool = False):
+        return _blended(lanes, mixing, rate, total, name="memory_blend_forward", size=size, dtype=lanes.dtype,
+                        reverse=False, config=config, interpret=interpret), None
+
+
+@dataclasses.dataclass(frozen=True)
+class BlendBackward(_Blends):
+    """The memory blend's reverse launch: the lanes' and the total's cotangents (`_blended`)."""
+
+    ROWS: ClassVar[tuple[str, ...]] = ('mixing', 'rate')
+
+    def _width(self, ba) -> int:
+        return ba.arguments['cotangent'].shape[-1]
+
+    def _fwd(self, mixing: jax.Array, rate: jax.Array, cotangent: jax.Array, *, size: int, dtype: str,
+             interpret: bool, config: BlockConfig, return_residuals: bool = False):
+        return _blended(mixing, rate, cotangent, name="memory_blend_backward", size=size,
+                        dtype=jnp.dtype(dtype), reverse=True, config=config, interpret=interpret), None
+
+
+_BLEND_FORWARD = BlendForward()
+_BLEND_BACKWARD = BlendBackward()
+
+
+def memory_blend(lanes, mixing, rate, total, portable, *, axes=None):
+    """A cross-pass memory's lanes `[H, ..., D]` mixed by each token's matrix `mixing` `[..., H, H]` and
+    blended toward the pass's `total` `[..., D]` at the lanes' rates `rate` `[..., H]`: lane `i` is
+    `(1 - rate_i) * sum_j mixing_ij * lane_j + rate_i * total`, in fp32 rounded once to the lanes' dtype, one
+    launch over the tokens' rows (`rows.pointwise`: the lanes and the output planes, the matrix and the rates
+    a token's values) where XLA forms the mixed lanes apart; its caller asks its selector first
+    (`blend_kernel`). `portable(lanes, mixing, rate, total)` is its arithmetic in XLA, which differentiates
+    every order past the first. The reverse's lanes' and total's cotangents are one launch, the matrix's and
+    the rates' XLA's sums over the features. `axes`, the total's logical axes, run it on each shard, each
+    token's lanes and features whole."""
+    size, interpret = lanes.shape[0], not generation.triton_runs()
+
+    def laid(lanes, mixing, rate, total):  # each shard's operands over the launches' rows
+        width = total.shape[-1]
+        return (lanes.reshape(size, -1, width), mixing.reshape(-1, size * size), rate.reshape(-1, size),
+                total.reshape(-1, width))
+
+    def forward(lanes, mixing, rate, total):
+        found = _BLEND_FORWARD(*laid(lanes, mixing, rate, total), size=size, interpret=interpret)
+        return found.reshape(lanes.shape), ()
+
+    def backward(saved, operands, cotangent):
+        lanes, mixing, rate, total = operands
+        if (cotangent := _cotangent(cotangent)) is None:
+            return tuple(jnp.zeros_like(each) for each in operands)
+        flat_lanes, flat_mixing, flat_rate, flat_total = laid(lanes, mixing, rate, total)
+        flat = cotangent.reshape(flat_lanes.shape)
+        dlanes, dtotal = _BLEND_BACKWARD(flat_mixing, flat_rate, flat, size=size,
+                                         dtype=jnp.dtype(total.dtype).name, interpret=interpret)
+        # The matrix's and the rates' cotangents, sums over the features in fp32: each lane's cotangent
+        # against every lane, and against the total less its mixed lanes, subtracted before the sum (a
+        # difference of the two sums cancels).
+        wide = functools.partial(jnp.einsum, precision=EXACT_FLOAT32,
+                                 preferred_element_type=jnp.float32)
+        matrices = flat_mixing.reshape(-1, size, size).astype(jnp.float32)
+        dmixing = (1 - flat_rate.astype(jnp.float32))[..., None] * wide('itd,jtd->tij', flat, flat_lanes)
+        mixed = wide('tij,jtd->itd', matrices, flat_lanes)
+        drate = wide('itd,itd->ti', flat, flat_total.astype(jnp.float32)[None] - mixed)
+        return (dlanes.reshape(lanes.shape), dmixing.reshape(mixing.shape), drate.reshape(rate.shape),
+                dtotal.reshape(total.shape))
+
+    local = bind(Statement("test_the_fused_norms_and_products_hold_every_order", meaning=portable),
+                 _realized(forward, _typed(backward)))
+    if not automatic_axes():
+        return local(lanes, mixing, rate, total)
+    spec = _shard_spec(axes, total)
+    if spec is None:
+        raise ValueError("an automatic mesh axis no caller names splits the memory blend's operands, which "
+                         "its selector refuses (`_placed`)")
+    # Each operand placed by the total's rows, the lanes' own axis and the features whole.
+    leading = (*spec, *(None,) * total.ndim)[:total.ndim - 1]
+    P = jax.sharding.PartitionSpec
+    specs = (P(None, *leading, None), P(*leading, None, None), P(*leading, None), P(*leading, None))
+    return manual_map(local, specs, specs[0])(lanes, mixing, rate, total)

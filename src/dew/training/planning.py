@@ -1089,7 +1089,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         if self.remat == "full":
             # Every module at the top of its ladder, its whole recomputation, before the search starts there.
             remat_topmost(self.objective)
-        self.started = self.remat_rung()
+        self.started = json.dumps(recompute_record(self.objective), sort_keys=True)
         # Whether the run sets its remat, which it compiles at alone: a module's own, or "none" or "full".
         explicit = remat_stated(self.objective) if self.stated_remat is None else self.stated_remat
         self.remat_set = self.remat in ("none", "full") or explicit
@@ -1248,9 +1248,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     def rung(self) -> str:
         return json.dumps(self.current(), sort_keys=True)
-
-    def remat_rung(self) -> str:
-        return json.dumps(recompute_record(self.objective), sort_keys=True)
 
     def compiled_options(self, candidate: Candidate) -> jax.stages.CompilerOptions | None:
         """The options the search compiles `candidate` under: `required` at a rung of XLA's defaults, else the
@@ -1895,8 +1892,12 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 break
             if (split := self.asked_jump(jump, candidates, named, ask) or parted(jump.rung)) is not None:
                 return split, jumped
-            source = jump.rung
-            jumped.append(source)
+            jumped.append(jump.rung)
+            # A release of the copies alone that missed gives them back: the next jump is priced from their
+            # source, where one from the release charged a place keeping them their whole bank, whatever less
+            # the release measured them to hold (a GPU's step casts its weights whole without them).
+            if jump.rung != dataclasses.replace(source, narrow=False):
+                source = jump.rung
         self.at(start)
         return self.floored(ask, start, resumed, candidates), jumped
 
@@ -2011,8 +2012,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         decoder, variables = looped
         # Read off the stated loop and the store's layout, the decoder unbound: a store an adapter wraps holds
         # its base apart (frozen), which only the adapted step's view binds.
-        if (decoder.loop_gathered() is not False or not isinstance(decoder, Looped) or decoder.loop is None
-                or decoder.loop.steps < 2
+        if (not isinstance(decoder, Looped) or decoder.loop is None or decoder.loop.gathered is not False
+                or decoder.loop.blocks is not None or decoder.loop.steps < 2
                 or not gatherable(decoder.loop, variables, decoder.gathered_span(),
                                   self.mesh.shape.get(FSDP_AXIS, 1))):
             return None
@@ -2279,10 +2280,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         if joined is None:
             return None, None
         live = self.live.get((rung, joined.split))
-        temporaries = joined.temp
         held = None if live is None else live.updating()
-        if temporaries is not None:
-            held = temporaries if held is None else min(held, temporaries)
+        if joined.temp is not None:
+            held = joined.temp if held is None else min(held, joined.temp)
         return self.shortfall_at(rung, joined.split), held
 
     def shortfall_at(self, rung: str, split: int) -> int | None:

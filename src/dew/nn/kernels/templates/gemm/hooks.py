@@ -337,6 +337,16 @@ def column_local(hook) -> bool:
     return True
 
 
+def side_shape(axes_of: tuple, extents: dict) -> tuple[int, ...]:
+    """The shape of the tile a hook takes of a side on `axes_of` where its accumulator's extents are
+    `extents` (by launch axis, 'groups' at each row): a run's (`templates.axes.run_axis`) its rows by the
+    narrowed output's columns (`axes.run_columns`); any other side's along each axis."""
+    from dew.nn.kernels.templates import axes
+
+    by_axis = axes.run_columns(extents, axes_of)
+    return tuple(by_axis['columns' if axes.run_of(axis) is not None else axis] for axis in axes_of)
+
+
 class ReadOut(NamedTuple):
     """How a launch's epilogue reads its tile out (`read_out`): each output's divisor where its form narrows
     it, 1 elsewhere (`narrowed`; a tile's own columns by `mosaic_gpu._gmm_finished`), and the columns its
@@ -386,7 +396,7 @@ def epilogue_scratch(hooks: Hooks, family, tile, dtypes: tuple, target) -> int:
     shape = (rows, columns or family.chunk_columns(width))
     extents = {"rows": rows, "groups": rows, "columns": shape[1]}
     acc = jax.ShapeDtypeStruct(shape, jnp.float32)
-    sides = tuple(jax.ShapeDtypeStruct(tuple(extents[axis] for axis in axes), dtype)
+    sides = tuple(jax.ShapeDtypeStruct(side_shape(axes, extents), dtype)
                   for axes, dtype in zip(hooks.epilogue_axes, hooks.epilogue_dtypes[1:], strict=True))
     arguments = (acc,) * hooks.accumulators + sides
     layout = family.layout
@@ -424,7 +434,7 @@ def hooks_lower(ba, dtype, target) -> bool:
         shape = dense_hook_shape(fn, (128, 128))
         args = (jax.ShapeDtypeStruct(shape, kind),) * count
         dims = {'rows': shape[0], 'groups': shape[0], 'depth': shape[1], 'columns': shape[1]}
-        sides = [jax.ShapeDtypeStruct(tuple(dims[a] for a in axes), side.dtype) for axes, side in zip(
+        sides = [jax.ShapeDtypeStruct(side_shape(axes, dims), side.dtype) for axes, side in zip(
             getattr(hooks, name + '_axes'), ba.arguments.get(operands, ()), strict=True)]
         tile_hook = hooks.after() if epilogue else hooks.before()
         return _lowers(tile_hook, args, sides, target, dtype, epilogue=epilogue)

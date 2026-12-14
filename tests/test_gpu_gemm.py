@@ -248,6 +248,9 @@ def _chain_cells() -> tuple[Cell, ...]:
                native={"launch": "blockwise fp8 chain", "epilogue": "codes and scales",
                        "rows": "whole row tiles" if rows == 256 else "a partial last share"})
           for rows in (256, 384)),
+        Cell("the blockwise FP8 recipe on Blackwell's block-scaled products holds check 1",
+             gemm_blockwise.a_blockwise_recipe_on_blackwell_holds_check_1, "sm100",
+             native={"launch": "blockwise fp8 mx", "pass": "training step"}),
         *(Cell(f"a quantizing epilogue rounds before subtraction on {gpu}",
                functools.partial(gemm_blockwise.a_quantizing_epilogue_rounds_before_subtraction, gpu), gpu,
                at_run=EXACT_CODES, fault="the compiled epilogue can contract its activation's multiply-add")
