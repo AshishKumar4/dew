@@ -536,6 +536,33 @@ def test_a_paired_products_input_gradient_adds_its_parts_on_the_launch_its_plain
                                       err_msg=generation_name)
 
 
+def test_a_gated_products_cotangent_is_stored_as_its_vjp_reads_it():
+    """`gemm._input_cotangents`: a gated experts layer's down projection (a step's 196608 routed rows over 256
+    experts of 2048 to 512, on an H100 and a B300) forms its gated product's cotangent in bf16, the dtype its
+    VJP reads it in, whether that VJP is its epilogue or runs apart in XLA; fp32 stored, a layer wrote and
+    read back 400 MB more to round it there."""
+    from dew.nn import moe
+
+    rows, depth, width, experts = 196608, 2048, 512, 256
+    sizes = jnp.full((experts,), rows // experts, jnp.int32)
+
+    def loss(x, gate, up, down):
+        out = moe.gated_experts(x, gate, up, down, sizes, jnp.bfloat16, "auto", None, "swiglu", None)
+        return jnp.sum(out.astype(jnp.float32))
+
+    shapes = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+              *(jax.ShapeDtypeStruct((experts, depth, width), jnp.bfloat16),) * 2,
+              jax.ShapeDtypeStruct((experts, width, depth), jnp.bfloat16))
+    for target in ("sm90", "sm103"):
+        with generation.assumed(target), tuning.seen() as launched:
+            jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2, 3)), *shapes)
+        stored = [each.arguments.arguments["out_dtype"] for each in launched
+                  if isinstance(each.op, grouped_matmul.MosaicGmm)
+                  and each.arguments.arguments["tokens"].shape == (rows, depth)
+                  and each.arguments.arguments["kernel"].shape == (experts, width, depth)]
+        assert stored == ["bfloat16"], (target, stored)
+
+
 UNSEEN = {
     "ampere-class": targets.GpuTarget("sm80", "Unmeasured Ampere-class GPU", shared_limit=99 * 1024,
                                          multiprocessors=46, clock_hz=1.4e9, memory_bandwidth=0.45e12,
