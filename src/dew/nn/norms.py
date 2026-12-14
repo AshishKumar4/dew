@@ -12,7 +12,7 @@ import enum
 import functools
 import math
 from collections.abc import Callable
-from typing import ClassVar, NamedTuple, TypeIs
+from typing import ClassVar, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -20,6 +20,7 @@ from flax import linen as nn, struct
 from flax.linen.dtypes import canonicalize_dtype
 from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
+from typing_extensions import TypeIs
 
 from dew.mesh import mesh_axes
 
