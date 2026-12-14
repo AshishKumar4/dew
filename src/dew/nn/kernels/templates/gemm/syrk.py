@@ -692,7 +692,8 @@ def measured(target: targets.GpuTarget, shape: tuple[int, int, int], dtype,
     if in_dtype != jnp.bfloat16 or resolved_out not in stored:
         return False
     g, m, k = (shape[0], shape[2], shape[1]) if transpose else shape
-    if (tile := plan()) is None:
+    # An empty product is XLA's zeros: a launch of no steps leaves its accumulators unwritten.
+    if not (g and m and k) or (tile := plan()) is None:
         return False
     side = tile_rows(tile, family_of(tile, in_dtype, target))
     if m % side != 0 or k % tile.block_k != 0:
