@@ -1415,9 +1415,13 @@ def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering,
         reduced = summed and path not in reads.mixed
         spec = layout.leaf_spec(mesh, keys, raw)
         if reduced and copy is not None:
-            # The copy gathered as its master, which the passes read through it: the master's gather is then
-            # read by no forward, and its transpose reduce-scatters the passes' widened sum once.
+            # The copy gathered as its master, gathered as stored, which each of the passes' reads takes
+            # through the copy (`dew.nn.copies.read_narrow`): the master's gather is then read by no forward,
+            # and its transpose reduce-scatters the passes' widened sum once.
             copies[path] = gathered_over(unboxed(copy), spec, axes)
+            return gathered_over(raw, spec, axes, reduced=True)
+        # A matrix gathered in the narrower dtype its reads compute it in is narrowed where a copy of it
+        # would be read (`sharding.narrowly`'s cast, under `NARROW_READ`), so a step's plan gives it one.
         return gathered_over(raw, spec, axes, reduced=reduced,
                              dtype=reads.dtypes.get(path) if reduced else None)
 
