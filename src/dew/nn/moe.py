@@ -1348,15 +1348,16 @@ def _one_layer(kernels: tuple) -> tuple:
     return tuple(Layered(kernel.stack, layer) for kernel in kernels)
 
 
-def _narrowed_before_dispatch(kernel: jax.Array | formats.NvFp4 | Layered, compute: Dtype) -> bool:
-    """Whether an `ExpertMLP`'s stored matrix is cast to `compute` before its dispatch reads it: where its
-    float dtype is wider (`programs.narrower`, the rule narrow copies and gathers read), outside the
-    dispatch's custom derivative (`_stored_primal`), as a dense projection's kernel is cast before its
-    product, through the step's copy where it holds one (`dew.nn.copies.read_narrow`). A cast inside, each
-    product's (`gemm.gemm`'s), ran once in the forward and again in the backward and its recompute, every
-    step, and no copy could take its place. A bank read in place
-    (`Layered`, whose layer the product reads where it lies), a packed bank and a matrix a run's
-    low-precision recipe takes (`_recipe_takes_experts`, its gradient the master's) are read as stored."""
+def narrowed_before_dispatch(kernel: jax.Array | formats.NvFp4 | Layered, compute: Dtype) -> bool:
+    """Whether an expert bank's stored matrix (`ExpertMLP`'s, `gpt_oss.GptOssExperts`') is cast to `compute`
+    before its dispatch reads it: where its float dtype is wider (`programs.narrower`, the rule narrow copies
+    and gathers read), outside the dispatch's custom derivative (`_stored_primal`), as a dense projection's
+    kernel is cast before its product, through the step's copy where it holds one
+    (`dew.nn.copies.read_narrow`). A cast inside, each product's (`gemm.gemm`'s), ran once in the forward and
+    again in the backward and its recompute, every step, and no copy could take its place; a gathered loop
+    gathered a copy no read took (row 16824). A bank read in place (`Layered`, whose layer the product reads
+    where it lies), a packed bank and a matrix a run's low-precision recipe takes (`_recipe_takes_experts`,
+    its gradient the master's) are read as stored."""
     return (isinstance(kernel, jax.Array) and narrower(jnp.dtype(compute), kernel.dtype)
             and not _recipe_takes_experts(kernel))
 
@@ -1577,7 +1578,7 @@ def _stored(run, x, indices, parameters, input_weights):
     """`run` over the parameters as handed in, and differentiated over them as
     its products read them: an expert's gradient takes the dtype its dispatch
     reads the matrix in (the compute dtype's, read before the dispatch,
-    `_narrowed_before_dispatch`) and sums across devices in it, as a dense
+    `narrowed_before_dispatch`) and sums across devices in it, as a dense
     kernel's does. Widened to fp32 for its derivative, a bf16 read's gradient
     was reduce-scattered in fp32, twice a dense one's bytes (row 16705). A
     kernel's glue (`_stored_primal`, `dew.nn.derivatives.bind`), the whole
@@ -1955,7 +1956,7 @@ class ExpertMLP(nn.Module):
     `expert_projection` holds one precision contract under both dispatches.
     Each stored expert matrix wider than the compute dtype is read in it
     before the dispatch, as a dense projection reads its kernel before its
-    product (`_narrowed_before_dispatch`): through the step's copy of it where
+    product (`narrowed_before_dispatch`): through the step's copy of it where
     it holds one, else cast (`dew.nn.copies.read_narrow`), its gradient summed
     across devices in the compute dtype and widened to the master's at that
     read, as a dense kernel's is.
@@ -2083,7 +2084,7 @@ class ExpertMLP(nn.Module):
         compute = expert_compute_dtype(x, *(kernel.stack if isinstance(kernel, Layered) else kernel
                                             for kernel in kernels), dtype=self.dtype)
         kernels = tuple(read_narrow(getattr(self, name), 'kernel', kernel, compute)
-                        if _narrowed_before_dispatch(kernel, compute) else kernel
+                        if narrowed_before_dispatch(kernel, compute) else kernel
                         for name, kernel in zip(names, kernels, strict=True))
         project = functools.partial(self._project, dtype=compute)
         # Each leaf's axes: a packed bank's four its own (`quantization.expert_leaf_axes`).
