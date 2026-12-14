@@ -17,6 +17,9 @@ from dew.nn.backbones.decoder_block import REMAT_POLICIES
 from dew.objectives.lm import LMObjective
 from dew.training import MeshSpec, Trainer
 
+pytestmark = pytest.mark.greedy_extraction
+"""A fit search's jumps, its kernels' derivations extracted greedily as a run's are."""
+
 SEQ, ROWS, VOCAB, ROOMY = 512, 32, 32768, 2**36
 TEXT = {"text": (np.arange(ROWS * (SEQ + 1)).reshape(ROWS, SEQ + 1) * 7 % VOCAB).astype(np.int32)}
 """A batch whose whole logits (16384 tokens by 32768 columns, 2 GiB) and whose four layers' activations each

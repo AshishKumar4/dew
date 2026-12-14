@@ -34,6 +34,9 @@ from dew.telemetry.compiles import Compiles
 from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
 from dew.training.targets import AheadTarget
 
+pytestmark = pytest.mark.greedy_extraction
+"""Steps compiled ahead, their kernels' derivations extracted greedily as a run's are."""
+
 VOCAB, SEQ_LEN, BATCH = 96, 16, 8
 TINY_SHARD = 256
 LADDER_VOCAB = 16384
