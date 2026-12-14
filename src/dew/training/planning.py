@@ -1414,13 +1414,14 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             if key not in self.lowered:
                 with handed(self.ahead):
                     self.lowered[key] = self.lowering(split)
-                start = tiled_start(self.objective, self.lowered[key].head_templated,
-                                    cold=self.cold and not self.probes)
-                if start is not None:
-                    # The whole head's lowering, dropped before any compile: the tile's is the start.
-                    (self.base, _), self.tiled_start = start, start
-                    del self.lowered[key]
-                    return self.fits_here(split)
+            # Its first lowering, this search's or its forecast's (`prospective`), read before any compile.
+            start = tiled_start(self.objective, self.lowered[key].head_templated,
+                                cold=self.cold and not self.probes)
+            if start is not None:
+                # The whole head's lowering, dropped before any compile: the tile's is the start.
+                (self.base, _), self.tiled_start = start, start
+                del self.lowered[key]
+                return self.fits_here(split)
             refused = len(self.refusals)
             self.chosen, candidate, executable, probe, judged = self.measured(split, self.lowered[key])
         failure = self.refusals[-1] if len(self.refusals) > refused else None
