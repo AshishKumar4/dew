@@ -644,8 +644,14 @@ def prepared_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Tr
     with group_of(state, batch) as (view, rows):
         traced, shapes, records = stepping.loss_shape(view, rows, window, split)
         stepping.staging.refuse_unpipelined(schedule, settings.objective)
-        copies = state_reads(state, traced).casts if narrow and copies_narrow(settings, state) else {}
         handed = handed_of(stepping, state, records, window, shared=pooled_by_mean(shapes[0]))
+        narrowing, copies = narrow and copies_narrow(settings, state), {}
+        if narrowing or handed is not None:
+            # How the loss reads the state's parameters, read once off its trace: its narrow copies, and
+            # where a window may hand its looped block's matrices, those it reads beside its rows.
+            reads = state_reads(state, traced, mixed=handed is not None)
+            copies = reads.casts if narrowing else {}
+            handed = None if handed is None else handed.apart(reads.mixed)
         compute = jax.eval_shape(lambda variables: forward_copies(variables, copies, handed),
                                  state.variables) if copies or handed is not None else None
         prepared = dataclasses.replace(state, compute=compute)
@@ -665,7 +671,9 @@ def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Train
                                window: int, *, shared: bool) -> HandedCopies | None:
     """Gather eligible matrices once per update and reduce their partial sums at commit.
     The decoder selects matrices relative to its own parameters. The window holds them at
-    their paths in the objective, so other modules' gradients retain their normal placement."""
+    their paths in the objective, so other modules' gradients retain their normal placement.
+    Every matrix its passes sum: `prepared_for` keeps none the loss reads beside its rows
+    (`HandedCopies.apart`)."""
     from dew.nn.backbones.looping import gathered_axes, gathered_passes, stream_axes
 
     settings = stepping.settings

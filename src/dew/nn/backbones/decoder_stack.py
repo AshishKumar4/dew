@@ -38,7 +38,7 @@ from dew.nn.protocols import StagedStacks, fixed_remat
 from dew.quantization import held_scales, holds_quantized
 
 from .. import in_backward
-from ..attention_residuals import ReadBank, shifted_input, unshifted_output
+from ..attention_residuals import PeriodReads, ReadBank, SpanCarry, SpanReads, shifted_input, unshifted_output
 from ..cross_pass import CrossPass
 from ..derivatives import formed_together
 from ..host_memory import fetched, fetched_at, on_host
@@ -821,14 +821,16 @@ def _stepped_tied(step: Callable, held: Mapping[str, object] | None, run: nn.Mod
 
 def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[LayerSpec], x: jax.Array, *,
                   fetching: bool, train: bool, decode: bool, kv_store, per_layer_input, attention_metadata,
-                  remats: Sequence[RematPolicy | None], prior_bank: jax.Array | ReadBank | None = None
-                  ) -> jax.Array:
+                  remats: Sequence[RematPolicy | None],
+                  prior_bank: jax.Array | ReadBank | PeriodReads | SpanReads | None = None) -> jax.Array:
     """`run_stack` without the inference prefetch: each run of one layer
     called as the plain loop calls it, and each longer run under flax's
     scan, a periodic run's (a `PipelineStage` of its period) over its repeats. Training, or a
     forward that keeps intermediates, through host-resident banks scans with
     the fetch mapped onto each row under remat (`run_stack`). A training step's run of one ties the input of
-    the run before it to its parameters (`layer_boundary`) and reads them as tied."""
+    the run before it to its parameters (`layer_boundary`) and reads them as tied. A residual-read pass's
+    sub-blocks as one scan of their period (`SpanReads`) carry their state beside the stream, each
+    iteration's layers reading its sub-block's reads (`PeriodReads`), and return both (`SpanCarry`)."""
     # A training step's runs whose weights the layout places apart (`weights_apart`), whose gradients a
     # reduce-scatter forms: replicated (one device, or an Auto data-parallel mesh's), none moves, and the
     # projections run as they did (row 15908). Nor inside a scanned run's body (a period's layers each a run
@@ -839,7 +841,8 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
     # `tied_runs`).
     tying, tied = tied_runs(groups), None
     for position, (run, (first, count), remat) in enumerate(zip(runs, groups, remats, strict=True)):
-        if prior_bank is not None and not decode and not isinstance(prior_bank, ReadBank):
+        if (prior_bank is not None and not decode
+                and not isinstance(prior_bank, ReadBank | PeriodReads | SpanReads)):
             # `x`'s cotangent leaves each run only with the bank's formed (`formed_together`): the bank's
             # cotangent summed over the layers above in one accumulator before the layers below run, rather
             # than every merge site's `[B, S, blocks, D]` one held live to the pass's end (row 11713); every
@@ -857,7 +860,8 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                 inputs = jax.tree.map(lambda leaf, period=period: leaf.reshape(
                     *leaf.shape[:2], leaf.shape[2] // period, period, *leaf.shape[3:]), inputs)
 
-        read_rows = prior_bank.rows(first, count) if isinstance(prior_bank, ReadBank) else None
+        read_rows = (prior_bank.rows(first, count) if isinstance(prior_bank, ReadBank | PeriodReads) or (
+            isinstance(prior_bank, SpanReads) and prior_bank.parameters is not None) else None)
         if periodic and read_rows is not None:
             period = len(run.specs)
             read_rows = jax.tree.map(lambda leaf, width=period: leaf.reshape(
@@ -868,18 +872,23 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             # transform the writes come back explicitly, as `DecoderBlock.__call__`'s remat returns
             # them, so no tracer of the transform leaks through the dict.
             written = None if store is None else dict(store)
-            applied = None
-            if isinstance(bank, ReadBank):
-                if isinstance(layer, PipelineStage):
-                    bank = dataclasses.replace(bank, parameters=row, first=0)
-                else:
-                    carry, applied = shifted_input(carry, bank.departure(carry, row))
-                    bank = None
+            applied = span = None
+            if isinstance(bank, SpanReads):
+                # A sub-block a period: its reads its state's, the stream and the state carried.
+                carry, span = carry
+                bank = bank.at(span, row)
+            elif isinstance(bank, ReadBank) and isinstance(layer, PipelineStage):
+                bank = dataclasses.replace(bank, parameters=row, first=0)
+            elif isinstance(bank, ReadBank | PeriodReads):
+                carry, applied = shifted_input(carry, bank.departure(carry, row))
+                bank = None
             banked = {} if bank is None else {'prior_bank': bank}
             out = layer(carry, train=train, decode=decode, kv_store=written,
                         per_layer_input=per_layer_input, attention_metadata=attention_metadata, **banked)
             if applied is not None:
                 out = unshifted_output(out, applied)
+            if span is not None:
+                out = SpanCarry(out, span.closed(out))
             changes = {} if written is None or store is None else {
                 name: value for name, value in written.items() if value is not store.get(name)}
             return out, changes
@@ -915,7 +924,8 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             # The run's scope is the decoder's own, its iterations' parameters stored at its layers
             # (`scanned_run`).
             with scanned_run(run.path, first, len(run.specs) if periodic else 1):
-                x = _scanned_run(run, x, stepped, store, inputs, count=count, periodic=periodic,
+                carry = SpanCarry(x, prior_bank.state) if isinstance(prior_bank, SpanReads) else x
+                x = _scanned_run(run, carry, stepped, store, inputs, count=count, periodic=periodic,
                                  fetching=fetching, train=train, decode=decode, remat=remat,
                                  read_rows=read_rows)
     return x

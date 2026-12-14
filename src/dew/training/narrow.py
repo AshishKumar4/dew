@@ -35,7 +35,7 @@ The gradients are the cast's on split meshes as partitioned for the CPU
 its first should compare a few steps against copies off.
 """
 
-from typing import NamedTuple
+from typing import NamedTuple, Self
 
 import jax
 import jax.numpy as jnp
@@ -44,20 +44,24 @@ from jax.extend import core
 
 from dew.batch import FROZEN, Variables, merge, select, under_roots
 from dew.nn.kernels.options import OuterProgram, owned_program
-from dew.nn.programs import narrow_reads, readers
+from dew.nn.programs import mixed_reads, narrow_reads, readers
 from dew.nn.protocols import COPIES_SCOPE, GATHERED_COPY
 
 
 class Reads(NamedTuple):
     """How a program reads the leaves of a tree it takes first (`program_reads`), each by its path: those
-    whose one use is a cast to a narrower float dtype, with that dtype (`casts`), and every one it reads at
-    all (`read`), in its live equations alone."""
+    whose one use is a cast to a narrower float dtype, with that dtype (`casts`), every one it reads at
+    all (`read`), and, where asked, those a value of its other inputs meets outside a product (`mixed`,
+    `programs.mixed_reads`: a Mamba layer's `A_log` decaying each step of its rows), in its live equations
+    alone."""
 
     casts: dict[tuple[str, ...], jnp.dtype]
     read: frozenset[tuple[str, ...]]
+    mixed: frozenset[tuple[str, ...]] = frozenset()
 
 
-def program_reads(closed: core.Jaxpr, tree: Variables, within: tuple[str, ...] = ()) -> Reads:
+def program_reads(closed: core.Jaxpr, tree: Variables, within: tuple[str, ...] = (), *,
+                  mixed: bool = False) -> Reads:
     """Index live uses of weights under the mapping `within`. JAX removes dead selectors but
     preserves effectful reads. Non-dictionary leaves cannot receive a copied overlay."""
     leaves = jax.tree_util.tree_flatten_with_path(tree)[0]
@@ -67,10 +71,13 @@ def program_reads(closed: core.Jaxpr, tree: Variables, within: tuple[str, ...] =
             for (path, leaf), var in zip(leaves, live.invars[:len(leaves)], strict=True)
             if under_roots(path, (within,))
             and all(isinstance(key, jax.tree_util.DictKey) for key in path)]
-    dtypes = narrow_reads(live, [var for _, _, var in held], alone=True)
+    matrices = [var for _, _, var in held]
+    dtypes = narrow_reads(live, matrices, alone=True)
     casts = {path: dtype for (path, _, _), dtype in zip(held, dtypes, strict=True) if dtype is not None}
     used = readers(live)
-    return Reads(casts, frozenset(path for path, _, var in held if var in used))
+    met = mixed_reads(live, matrices, live.invars[len(leaves):]) if mixed else [False] * len(held)
+    return Reads(casts, frozenset(path for path, _, var in held if var in used),
+                 frozenset(path for (path, _, _), mixes in zip(held, met, strict=True) if mixes))
 
 
 def narrowed(variables: Variables, paths: dict[tuple[str, ...], jnp.dtype]) -> Variables:
@@ -91,6 +98,14 @@ class HandedCopies(NamedTuple):
     paths: tuple[tuple[str, ...], ...]
     axes: tuple[str, ...]
     mesh: jax.sharding.Mesh
+
+    def apart(self, mixed: frozenset[tuple[str, ...]]) -> Self | None:
+        """The copies but those of `mixed`, matrices the loss reads beside its rows outside a product
+        (`Reads.mixed`: a Mamba layer's `A_log`), which a handed copy, typed reduced, cannot meet: the
+        gathered region reads them whole, as it reads every matrix where none is handed. None where none
+        is left."""
+        paths = tuple(path for path in self.paths if path not in mixed)
+        return self._replace(paths=paths) if paths else None
 
 
 def dict_keys(path) -> tuple[str, ...]:
@@ -165,11 +180,11 @@ def narrow_copies(state) -> bool:
             and FROZEN not in state.variables)
 
 
-def state_reads(state, traced: core.Jaxpr) -> Reads:
+def state_reads(state, traced: core.Jaxpr, *, mixed: bool = False) -> Reads:
     """How `traced`, a step's loss whose first inputs are `state`'s variables, reads its parameters
-    (`program_reads` under `params`): once, for its narrow copies and for those its window holds."""
+    (`program_reads` under `params`): once, for its narrow copies and, `mixed`, for those its window holds."""
     variables = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), state.variables)
-    return program_reads(traced, variables, ("params",))
+    return program_reads(traced, variables, ("params",), mixed=mixed)
 
 
 def held_copies(compute: Variables | None) -> dict[tuple[str, ...], jnp.dtype]:

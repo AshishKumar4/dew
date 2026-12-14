@@ -867,6 +867,78 @@ def _read_once(readers: Mapping, var: jcore.Var) -> bool:
     return len(held) == 1 and held[0][0] is not None and len(held[0][1]) == 1
 
 
+CONTRACTIONS = frozenset({jax.lax.dot_general_p, jax.lax.conv_general_dilated_p,
+                          jcore.primitives.ragged_dot_general_p})
+"""The primitives that contract their operands: a product's and a convolution's, whose transpose sums what
+each operand's partial products leave."""
+
+
+def mixed_reads(jaxpr: jcore.Jaxpr, matrices: Sequence[jcore.Var], activations: Sequence[jcore.Var]
+                ) -> list[bool]:
+    """For each of `matrices`, whether a value computed from it alone meets one computed from `activations`
+    in any operation but a contraction (`CONTRACTIONS`) or a native kernel (`opaque`): a gathered block's
+    matrix whose copy, typed reduced over the axes the stream's rows are split over
+    (`sharding.gathered_over`), an elementwise read beside those rows would type varying and reduced over
+    one axis, which JAX refuses (a Mamba layer's `A_log` decaying each step, a two-dimensional bias added to
+    a product). Followed into the programs `jaxpr` runs (`_handed`) and out of what they return, each
+    result computed as its program computes it (a layer boundary's tie hands its parameters on as they are);
+    an operation whose programs are no such call's, computed from everything it was handed."""
+    found: set[int] = set()
+
+    def walk(body: jcore.Jaxpr, held: dict, active: set) -> tuple[dict, set]:
+        for equation in body.eqns:
+            operands = [(index, atom) for index, atom in enumerate(equation.invars)
+                        if isinstance(atom, jcore.Var)]
+            read = frozenset().union(*(held.get(atom, frozenset()) for _, atom in operands))
+            acting = any(atom in active for _, atom in operands)
+            handed = [(_handed(equation, index), atom) for index, atom in operands]
+            if equation.primitive in CONTRACTIONS or opaque(equation):
+                read = frozenset()
+            elif operands and all(inner is not None for inner, _ in handed):
+                programs: dict[int, tuple[jcore.Jaxpr, dict, set]] = {}
+                for inner, atom in handed:
+                    for program, var in inner or ():
+                        _, reads, acts = programs.setdefault(id(program), (program, {}, set()))
+                        if atom in held:
+                            reads[var] = held[atom]
+                        if atom in active:
+                            acts.add(var)
+                returned = [(*walk(program, reads, acts), program)
+                            for program, reads, acts in programs.values()]
+                if all(len(program.outvars) == len(equation.outvars) for *_, program in returned):
+                    # Each result as its programs compute it: a branch's, any branch's.
+                    for position, out in enumerate(equation.outvars):
+                        inner = [(var, reads, acts) for reads, acts, program in returned
+                                 if isinstance(var := program.outvars[position], jcore.Var)]
+                        if any(var in acts for var, _, acts in inner):
+                            active.add(out)
+                        elif taken := frozenset().union(
+                                *(reads.get(var, frozenset()) for var, reads, _ in inner)):
+                            held[out] = taken
+                    continue
+            elif read and acting:
+                found.update(read)
+            if acting:
+                active.update(equation.outvars)
+            elif read:
+                held.update(dict.fromkeys(equation.outvars, read))
+        return held, active
+
+    walk(jaxpr, {var: frozenset({index}) for index, var in enumerate(matrices)}, set(activations))
+    return [index in found for index in range(len(matrices))]
+
+
+def _handed(equation: jcore.JaxprEqn, index: int) -> list[tuple[jcore.Jaxpr, jcore.Var]] | None:
+    """The values `equation`'s operand `index` is within the programs it runs (`_within`), a loop's carry
+    its body's entering one; none for a branch's index; None for any other operation."""
+    if (inner := _within(equation, [index])) is not None:
+        return inner
+    if equation.primitive is jax.lax.scan_p:
+        body = scan_body(equation).jaxpr
+        return [(body, body.invars[index])]
+    return [] if equation.primitive is jax.lax.cond_p and index == 0 else None
+
+
 class _Returned(NamedTuple):
     """A program's read of a value that it returns as its `result`th result (`narrow_reads`)."""
 

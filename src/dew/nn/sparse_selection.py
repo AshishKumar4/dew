@@ -29,7 +29,15 @@ from dew.nn.kernels.generation import INHERENT, Choice, Route, backend
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
 from dew.nn.precision import accumulated, at_least_fp32, exact_products, float32_einsum
 from dew.nn.scatter import DROPPED
-from dew.nn.sharding import HEADS, explicit_placement, manual_map, row_shards, shard_shapes
+from dew.nn.sharding import (
+    HEADS,
+    explicit_placement,
+    manual_map,
+    row_shards,
+    rows_like,
+    rows_put,
+    shard_shapes,
+)
 
 
 def index_agreements(query, keys, precision=None):
@@ -89,7 +97,9 @@ def top_k_selection(scores, keep, top_k: int, *, forced=None):
     allowed = jnp.cumsum(keep, axis=-1, dtype=jnp.int32)
     index = jnp.broadcast_to(jnp.arange(total, dtype=allowed.dtype), allowed.shape)
     place = jnp.where(keep, allowed - 1, allowed[..., -1:] + index - allowed)
-    order = jnp.put_along_axis(jnp.zeros_like(place), place, index, axis=-1, inplace=False)
+    # Each row's keys put at their places, its own (`rows_put`).
+    rows = tuple(axis[..., None] for axis in jnp.indices(place.shape[:-1], sparse=True))
+    order = rows_put(jnp.zeros_like(place), (*rows, place), index)
     picked = jax.lax.top_k(jnp.take_along_axis(ranked, order, axis=-1), min(top_k, total), is_stable=True)[1]
     chosen = jnp.take_along_axis(order, picked, axis=-1)
     chosen = jnp.where(jnp.take_along_axis(keep, chosen, axis=-1), chosen, -1)
@@ -104,9 +114,10 @@ def selection_mask(indices, total: int):
     # A negative index would wrap around in jnp, and one at or past `total`
     # names no key; both go to `DROPPED`, which the scatter drops.
     slots = jnp.where((indices >= 0) & (indices < total), indices, DROPPED)
-    return jnp.zeros((batch, length, total), jnp.bool_).at[
-        jnp.arange(batch)[:, None, None], jnp.arange(length)[None, :, None], slots
-    ].set(True, mode='drop')
+    # Each row's mask its own, placed as its indices' rows are (`rows_like`, `rows_put`).
+    rows = (jnp.arange(batch)[:, None, None], jnp.arange(length)[None, :, None], slots)
+    return rows_put(rows_like(jnp.zeros((batch, length, total), jnp.bool_), indices), rows,
+                    jnp.ones_like(slots, jnp.bool_), mode="drop")
 
 
 def top_k_keys(scores, keep, top_k: int):

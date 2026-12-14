@@ -1243,6 +1243,25 @@ def rows_taken(table: jax.Array, index: jax.Array) -> jax.Array:
     return jnp.take(table, index, axis=0) if placed is None else table.at[index].get(out_sharding=placed)
 
 
+def rows_read(table: jax.Array, index: tuple[jax.Array, ...]) -> jax.Array:
+    """`table[index]`, advanced indices into its leading dimensions broadcast together (a row's read of its
+    own entries, `index` led by the rows' numbers), placed where an Explicit axis splits the indices as
+    their rows are (`rows_spec`), which JAX's gather does not infer beside a replicated row number."""
+    ndim = len(jnp.broadcast_shapes(*(jnp.shape(entry) for entry in index))) + table.ndim - len(index)
+    placed = next((spec for entry in index if (spec := rows_spec(jnp.asarray(entry), ndim))), None)
+    return table[index] if placed is None else table.at[index].get(out_sharding=placed)
+
+
+def rows_put(target: jax.Array, index: tuple[jax.Array, ...], values, *, mode: str | None = None
+             ) -> jax.Array:
+    """`target.at[index].set(values, mode=mode)`, each row writing its own entries (`index` led by the rows'
+    numbers), its result placed as `target` is where an Explicit axis splits it (`explicit_spec`), which
+    JAX's scatter does not infer beside a replicated row number."""
+    placed = explicit_spec(target)
+    held = target.at[index]
+    return held.set(values, mode=mode) if placed is None else held.set(values, mode=mode, out_sharding=placed)
+
+
 def rows_spec(like: jax.Array, ndim: int) -> jax.sharding.NamedSharding | None:
     """A placement for an array of `ndim` dimensions whose rows are `like`'s:
     the Explicit axis that splits `like`'s first dimension on its first, the

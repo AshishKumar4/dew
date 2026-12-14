@@ -1041,6 +1041,132 @@ def _first_layer_traces(function, *args):
     return len(calls), shapes
 
 
+def test_a_looped_blocks_pass_traces_its_like_layers_once_whatever_their_count():
+    """A training step of a loop over a block of like layers, the run naming no layer scan: each pass runs
+    the block's layers as one scan (`decoder_stages.scanned`), so its program holds one layer's however many
+    the block holds (row 16223: each pass traced, lowered and compiled every layer again); a run naming
+    separate calls keeps them. The pass's state keys its outer trace and leaves a kernel's portable price
+    (`_cache.outside_pricing`)."""
+    from dew.nn.kernels import generation
+    from dew.nn.programs import equations
+
+    def size(layers: int, scan: str | None = None) -> int:
+        model = tiny(num_layers=layers + 2, loop=Loop(3, layers=(1, layers + 1)), dtype="float32")
+        ids = jnp.zeros((2, 8), jnp.int32)
+        tree = jax.eval_shape(model.init, jax.random.key(0), ids)
+
+        def loss(tree):
+            return jnp.sum(model.apply(tree, ids, train=True))
+
+        with contextlib.nullcontext() if scan is None else generation.chosen(layer_scan=scan):
+            return sum(1 for _ in equations(jax.make_jaxpr(jax.grad(loss))(tree).jaxpr))
+
+    two, eight = size(2), size(8)
+    assert eight - two < two / 10, (two, eight)
+    assert size(8, "plain") - size(2, "plain") > two, (two, eight)
+    # The pass's state keys the outer trace alone: a kernel priced within it keeps its portable context.
+    from dew import _records
+    from dew.nn.backbones.decoder_stages import LOOPED
+    from dew.nn.kernels import options
+
+    with _records.scoped(LOOPED, value=True):
+        assert options.price_context() is not None
+
+
+@pytest.mark.parametrize("exits", [False, True], ids=["its last pass", "every pass's exit"])
+def test_a_looped_hybrids_parts_trace_their_period_once_whatever_its_repeats(exits):
+    """A training step of a looped 3:1 hybrid (three gated delta nets, then full attention) over two residual
+    streams, its second layer an engram lookup's, its prelude and coda each the period repeated around a
+    block of one period whose passes read their residuals (`ResidualReads`, which a loop over streams takes):
+    the run naming no layer scan, each part runs its period's repeats as one scan
+    (`decoder_stages.scanned`), so its program holds as many equations at six repeats a part as at three,
+    where every layer unrolled grew it with them (row 16551: a 40-layer hybrid's step traced every layer of
+    every part); a run naming separate calls keeps them. The prelude's period runs past its two layers
+    before it, the engram's among them; its coda runs after its last pass, or after each pass's exit too
+    (`Loop.exits`)."""
+    from dew.nn.engram import Engram
+    from dew.nn.hyper_connections import HyperConnections
+    from dew.nn.kernels import generation
+    from dew.nn.programs import equations
+    from dew.nn.protocols import EXITS
+
+    def size(repeats: int, scan: str | None = None) -> int:
+        part = 4 * repeats
+        lookup = Engram(layer_ids=(1,), num_embeddings=(), max_ngram_size=3, vocab_size=VOCAB, n_heads=2,
+                        head_dim=4, compressed_vocab_size=VOCAB)
+        reads = ResidualReads(4, TimeReads(3))
+        model = tiny(num_layers=2 * part + 4, dtype="float32", engram=lookup,
+                     hyper_connections=HyperConnections(hc_mult=2, head="weighted"),
+                     layer_types=(("linear_attention",) * 3 + ("full_attention",)) * (2 * repeats + 1),
+                     kinds=DELTA_NETS,
+                     loop=Loop(2, layers=(part, part + 4), step_norm=False, rule=reads, exits=exits))
+        ids = jnp.zeros((2, 8), jnp.int32)
+        tree = jax.eval_shape(model.init, jax.random.key(0), ids)
+        rest = {name: value for name, value in tree.items() if name != "params"}
+
+        def loss(params, rest):
+            out = model.apply({**rest, "params": params}, ids, train=True,
+                              mutable=[EXITS] if exits else False)
+            return jnp.sum(out[0] if exits else out)
+
+        with contextlib.nullcontext() if scan is None else generation.chosen(layer_scan=scan):
+            return sum(1 for _ in equations(jax.make_jaxpr(jax.grad(loss))(tree["params"], rest).jaxpr))
+
+    three, six = size(3), size(6)
+    assert six - three < three / 10, (three, six)
+    assert size(4, "plain") - size(3, "plain") > three / 4, three
+
+
+@attending("reference")
+def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_compute_them_apart():
+    """A training step of a loop whose passes read their residuals a sub-block at a time (`ResidualReads`
+    of four layers, adapted reads by time that shift the anchor, the last estimate weighed in), its block a
+    3:1 hybrid's period repeated, the run naming no layer scan: each pass runs its sub-blocks as one scan of
+    the period (`looping._spans`), its reads' sources padded and masked, so two more sub-blocks grow its
+    program by a tenth of what they grow it traced apart (`layer_scan='plain'`), its reads' added sources
+    alone (row 16551: a 40-layer hybrid's looped core traced every sub-block of every pass), and its logits
+    and gradients are what its passes compute with every sub-block traced apart (an inference pass's) as
+    close as float64 reads them."""
+    from test_residual_reads import moved_reads
+
+    from dew.nn.kernels import generation
+    from dew.nn.programs import equations
+
+    reads = ResidualReads(4, TimeReads(3, anchor_shift=True, shortcut=True), previous_weight=0.5,
+                          adapter_rank=2)
+
+    def model(blocks: int, dtype="float32"):
+        layers = 4 * (blocks + 1)
+        return tiny(num_layers=layers, dtype=dtype, kinds=DELTA_NETS,
+                    layer_types=(("linear_attention",) * 3 + ("full_attention",)) * (blocks + 1),
+                    loop=Loop(3, layers=(4, layers), step_norm=False, rule=reads))
+
+    def size(blocks: int, scan: str | None = None) -> int:
+        decoder = model(blocks)
+        ids = jnp.zeros((2, 8), jnp.int32)
+        tree = jax.eval_shape(decoder.init, jax.random.key(0), ids)
+
+        def loss(params):
+            return jnp.sum(decoder.apply({**tree, "params": params}, ids, train=True))
+
+        with contextlib.nullcontext() if scan is None else generation.chosen(layer_scan=scan):
+            return sum(1 for _ in equations(jax.make_jaxpr(jax.grad(loss))(tree["params"]).jaxpr))
+
+    two, four = size(2), size(4)
+    apart = size(4, "plain") - size(2, "plain")
+    assert four - two < apart / 10, (two, four, apart)
+    looped = model(3)
+    given = with_logit_cotangent(drawn(looped, 8, 2), VOCAB, 0x200)
+
+    def draw(seed):
+        variables, ids, cotangent = given(seed)
+        return moved_reads(variables, seed), ids, cotangent
+
+    assert_as_exact(_logits_and_gradients(looped), dew_path(_logits_and_gradients(looped, train=False)), draw,
+                    "a residual-read pass's sub-blocks scanned and traced apart", seeds=UNROLLED_SEEDS,
+                    truth_fn=_logits_and_gradients(model(3, jnp.float64)))
+
+
 @pytest.mark.parametrize("form", ["plain", "adapted", "watched"])
 def test_a_training_step_traces_its_later_passes_once(form):
     """Inspect the same trace that counts the initial and repeated calls."""
@@ -1327,6 +1453,81 @@ def gathered_steps(model: Callable[[bool], CausalTransformer], axes: dict[str, i
     layout = (tuple(axes.items()), devices)
     layouts_agree(run, lambda seed: (np.int32(seed),), label, layout, ((), 1))
     return trainer(*layout, wide=False)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_gathered_region_handed_every_matrix_traces_no_pass_to_read_them():
+    """A gathered loop's region whose caller hands it a copy of every matrix its passes sum (`GATHERED_COPY`,
+    as an accumulating split step's window does) reads each as handed and holds no reading of a pass traced
+    to learn how its passes compute them (`looping.read_dtypes`, its readings `looping._READS`, row 16599);
+    handed none, it holds the one reading of its pass. Rows of four, which no other step here reads, so no
+    reading held before stands in for this one's, split over the two devices."""
+    from dew.batch import unboxed
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.backbones import looping
+    from dew.nn.protocols import GATHERED_COPY
+    from dew.nn.sharding import placing
+    from dew.training import MeshSpec
+
+    model = tiny(loop=Loop(2, layers=(0, 2), gathered=True))
+    mesh, layout = MeshSpec(fsdp=2).build(jax.devices()[:2]), Layout(min_shard=1)
+    ids = tokens(jax.random.key(0), rows=4)
+    variables = unboxed(model.init(jax.random.key(1), ids))
+
+    def read(handed: bool) -> int:
+        def loss(params, other):
+            if handed:
+                other = {**other, GATHERED_COPY: looping.handed_copies(params, ("fsdp",), mesh,
+                                                                       model.summed_reads)}
+            return jnp.mean(model.apply({**other, "params": params}, ids, train=True))
+
+        held = set(looping._READS)
+        with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
+            tree = jax.device_put(variables, layout.shardings(mesh, variables))
+            jax.jit(jax.grad(loss)).trace(tree.pop("params"), tree)
+        return len(set(looping._READS) - held)
+
+    assert read(handed=True) == 0
+    assert read(handed=False) == 1
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_window_hands_no_copy_of_a_matrix_its_passes_read_beside_their_rows(monkeypatch):
+    """A window over a gathered loop's block that hands its matrices whole (`training.narrow.HandedCopies`:
+    two microbatches over FSDP of two) hands none its loss reads beside its rows outside a product
+    (`narrow.Reads.mixed`: a Mamba layer's `A_log`, decaying each step of its scan), which a handed copy,
+    typed reduced, cannot meet: the region reads it whole, as it reads every matrix where none is handed,
+    and the step places and runs, the layers' projections handed. It runs the library's CPU arithmetic, none
+    of the tests' wide sums, whose pullback lowers a float64 product outside x64 in a gathered region until
+    the JAX pin with row 16545's fix."""
+    import optax
+    from token_support import repeated_token_batch
+
+    from dew.batch import leaves_by_path
+    from dew.distributed.batches import shard_batch
+    from dew.nn import precision
+    from dew.nn.kernels import generation
+    from dew.nn.protocols import GATHERED_COPY
+    from dew.training import Layout, MeshSpec, Trainer, TrainerAdvanced
+
+    monkeypatch.setenv(precision.WIDE_CPU_ARITHMETIC, "0")
+    mamba = {"mixer": {"class": "mamba", "fields": {"intermediate_size": 32, "state_size": 4,
+                                                    "time_step_rank": 2, "chunk_size": 4}}}
+    model = tiny(num_layers=2, layer_types=("linear_attention",) * 2, kinds={"linear_attention": mamba},
+                 loop=Loop(2, layers=(0, 2), gathered=True))
+    mesh = MeshSpec(fsdp=2)
+    trainer = Trainer(LMObjective(model, 16), optax.adam(1e-3), split=2, key=jax.random.key(0), mesh=mesh,
+                      advanced=TrainerAdvanced(layout=Layout(min_shard=1)), checkpoints=None, tracker=None)
+    trainer.device_mesh = mesh.build(jax.devices()[:2])
+    with generation.chosen(selective_scan="xla"):
+        state = trainer.place()[0]
+        batch = shard_batch(trainer.device_mesh, next(repeated_token_batch(VOCAB, 8, 17)))
+        stepped, loss, *_ = trainer.compile(state, batch)(state, batch)
+    handed = [str(path) for path in leaves_by_path(stepped.compute[GATHERED_COPY])]
+    assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(loss)), loss
+    assert handed and not [path for path in handed if "A_log" in path], handed
+    assert [path for path in handed if "in_proj" in path], handed
 
 
 def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:

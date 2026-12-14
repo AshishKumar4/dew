@@ -52,13 +52,20 @@ from flax.core.scope import DenyList
 from flax.linen.transforms import lift_direct_transform
 from flax.traverse_util import flatten_dict, unflatten_dict
 
-from dew import _cache
+from dew import _cache, _records
 from dew.batch import FROZEN, merge, part, sows_appended, thaw, unboxed
 from dew.mesh import FSDP_AXIS, LogicalAxisRules, axis_rules, logical_spec, mesh_axes, spec_axes
 from dew.nn.dense import captures_any_method, watched_or_owned
 
 from .. import programs
-from ..attention_residuals import DepthAttention, ReadBank, shifted_input, unshifted_output
+from ..attention_residuals import (
+    DepthAttention,
+    ReadBank,
+    SpanReads,
+    SpanState,
+    shifted_input,
+    unshifted_output,
+)
 from ..dropout import adapter_dropout
 from ..kv_cache import row_axis
 from ..nested import nested
@@ -408,18 +415,24 @@ def _passed(module, x, bank, *, block: tuple[int, int] | None, train: bool, deco
     no bank. The pass's layers read their providers' publications from a copy of `store` (the prelude's,
     which every pass enters with) and leave their own in it, one store across its message blocks, so a
     layer reads its provider's own pass's publication or the prelude's, never another pass's (row 12929)."""
+    from .decoder_stages import LOOPED
+
     messages = module.loop.messages
     store = None if store is None else dict(store)
-    if residual_reads(module.loop) is not None:
-        return _read_pass(module, x, bank, block=block, train=train, decode=decode, store=store, **inputs)
-    if messages is None:
-        return module.stack(x, span=block, train=train, decode=decode, kv_store=store, **inputs), None, store
-    first, end = block or (0, module.num_layers)
-    summaries = []
-    for span in messages.blocks(first, end):
-        x = module.stack(x, span=span, train=train, decode=decode, prior_bank=bank, kv_store=store, **inputs)
-        summaries.append(module.residual_summary(x))
-    return x, jnp.stack(summaries, axis=2), store
+    # The block's like layers one scan a pass where the run names no layer scan (`_part`).
+    with contextlib.nullcontext() if decode else _records.scoped(LOOPED, value=True):
+        if residual_reads(module.loop) is not None:
+            return _read_pass(module, x, bank, block=block, train=train, decode=decode, store=store, **inputs)
+        if messages is None:
+            return (module.stack(x, span=block, train=train, decode=decode, kv_store=store, **inputs), None,
+                    store)
+        first, end = block or (0, module.num_layers)
+        summaries = []
+        for span in messages.blocks(first, end):
+            x = module.stack(x, span=span, train=train, decode=decode, prior_bank=bank, kv_store=store,
+                             **inputs)
+            summaries.append(module.residual_summary(x))
+        return x, jnp.stack(summaries, axis=2), store
 
 
 def residual_reads(loop: Loop | None) -> ResidualReads | None:
@@ -454,12 +467,16 @@ def _read_pass(module, x, bank, *, block: tuple[int, int] | None, train: bool, d
     if bank is None:
         if not _forms_offsets(module):
             return stack(x, span=span), None, store
+        grouped = _grouped(module, reads, train, decode)
+        if grouped and _spans(module, reads, span):
+            carried = stack(x, span=span, prior_bank=_recorded(x, reads, span))
+            return carried.stream, initial_bank(reads, carried.state.written, _stream_dtype(module, x)), store
         state, offsets = x, []
         # A training step's sub-blocks each one scan of their layers, as its later evaluations' read banks
         # run theirs (`_evaluated`), the decoder storing them a layer a run (`loop_spans`).
         from .decoder_stages import SCANNED_SPAN
 
-        spanned = {"prior_bank": SCANNED_SPAN} if _grouped(module, reads, train, decode) else {}
+        spanned = {"prior_bank": SCANNED_SPAN} if grouped else {}
         for start, end in reads.sub_blocks(span):
             opened = state
             state = stack(state, span=(start, end), **spanned)
@@ -485,6 +502,61 @@ def _grouped(module, reads: ResidualReads, train: bool, decode: bool) -> bool:
     layers, and a decoder whose stacks a store may bank and whose reads scan (`_scan_reads`)."""
     return (reads.block_size > 2 and train and not decode and isinstance(module, BankedStacks)
             and _scan_reads(module))
+
+
+def _spans(module, reads: ResidualReads, span: tuple[int, int]) -> bool:
+    """Whether a training pass over `span` (`_grouped`) runs its sub-blocks as one scan of their period
+    (`SpanReads`): two or more sub-blocks whose layers repeat the first's, as the stack's scan keys read
+    them, so one body runs each. Each sub-block traced apart, a pass traced, lowered and compiled every
+    layer of its block, and a step every pass again (row 16551)."""
+    first, end = span
+    size, keys = reads.block_size, module.scan_keys
+    return end - first > size and all(keys[layer] == keys[first + (layer - first) % size]
+                                       for layer in range(first, end))
+
+
+def _recorded(x, reads: ResidualReads, span: tuple[int, int]) -> SpanReads:
+    """A first pass's sub-blocks as one scan of their period (`_spans`), each recording its offset in at least
+    float32, reading nothing."""
+    blocks = len(reads.sub_blocks(span))
+    written = _span_buffer(x, blocks, at_least_fp32(x.dtype))
+    state = SpanState(x, None, written, jnp.zeros((), jnp.int32))
+    return SpanReads((), None, None, state, span[0], reads.block_size)
+
+
+def _span_buffer(x, blocks: int, dtype) -> jax.Array:
+    """`[blocks, *x.shape]` zeros in `dtype`, each row placed as `x` is: a span scan's offsets
+    (`SpanState`)."""
+    return jnp.broadcast_to(jnp.zeros_like(x, dtype)[None], (blocks, *x.shape))
+
+
+def _span_reads(module, reads: ResidualReads, span: tuple[int, int], fixed: tuple, entered, weights
+                ) -> SpanReads:
+    """A later evaluation's sub-blocks as one scan of their period (`_spans`), opened at `entered`: each layer
+    reads the stream's `fixed` sources (the block's input, the last estimate's offsets, the memory's read),
+    the pass's finished sub-blocks and its partial offset, its site's bias and weights `ω` placed at those
+    slots of the last sub-block's count (`DepthAttention.anchored`, `ResidualReads.sources`), zero at the
+    rest, which its read masks."""
+    first, end = span
+    blocks = len(reads.sub_blocks(span))
+    count = len(fixed) + blocks
+    wide = at_least_fp32(entered.dtype)
+    rows = []
+    for layer in range(first, end):
+        site = module.loop_reads[layer - first]
+        queries, bias, *adapters = site.read_parameters()
+        block, place = divmod(layer - first, reads.block_size)
+        slots = [*range(len(fixed) + block), *((count - 1,) if place else ())]
+        padded = jnp.zeros((bias.shape[0], count, bias.shape[2]), bias.dtype).at[:, slots].set(bias)
+        starts = np.zeros(count, np.float64)
+        starts[slots] = site.anchored
+        partial = jnp.asarray(float(place > 0), wide)
+        rows.append((queries, padded, *adapters, jnp.asarray(starts, wide), partial))
+    parameters = jax.tree.map(lambda *each: jnp.stack(each), *rows)
+    finished, written = _span_buffer(entered, blocks, entered.dtype), _span_buffer(entered, blocks, wide)
+    state = SpanState(entered, finished, written, jnp.zeros((), jnp.int32))
+    eps = module.loop_reads[0].norm_eps
+    return SpanReads(fixed, weights, parameters, state, first, reads.block_size, eps)
 
 
 def _scan_reads(module) -> bool:
@@ -523,6 +595,11 @@ def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[i
     entered = shifted_anchor + held * jnp.sum(point, axis=0).astype(stream)
     layers = module.loop_reads
     grouped = _grouped(module, reads, stack.keywords["train"], stack.keywords["decode"])
+    if grouped and _spans(module, reads, span):
+        spanning = _span_reads(module, reads, span, (shifted_anchor, *last), entered, weights)
+        carried = stack(entered, span=span, prior_bank=spanning)
+        return _write_offsets(module, reads, point, lanes, anchor, entered, carried.stream,
+                              carried.state.written, weights)
     state = entered
     finished, written = [], []
     for start, end in reads.sub_blocks(span):
@@ -703,8 +780,8 @@ def _exit_state(model, x, step: int, *, train: bool, decode: bool, store=None, *
     view = PassView(exit_offset(loop, layers, step), end, layers - end)
 
     def pass_coda(module, x):
-        return module.stack(x, span=(end, layers), train=train, decode=decode,
-                            kv_store=None if store is None else dict(store), **inputs)
+        return _part(module, x, span=(end, layers), train=train, decode=decode,
+                     kv_store=None if store is None else dict(store), **inputs)
 
     coda = nn.map_variables(pass_coda, mapped_collections=WRITTEN, trans_in_fn=view.inside,
                             trans_out_fn=view.outside, mutable=True)
@@ -753,6 +830,19 @@ def _entered(model, x, bank, injected, *, stop: bool, normed=None, theta=None):
     return _preamble(model, loop, x, injected, stop=stop, normed=normed, theta=theta), None
 
 
+def _part(model, x, *, decode: bool, **stack):
+    """`model.stack(x, decode=decode, **stack)`, one part of a looped decoder's walk (its prelude, a pass of a
+    block, its coda after the last pass or a pass's exit, a piece of a walk run piece by piece), its like
+    layers one scan and a period of unlike layers repeated (a hybrid's) one scan of its period where the run
+    names no layer scan (`decoder_stages.LOOPED`): unrolled, a looped decoder's step traced, lowered and
+    compiled every layer of every part, and of every pass again (rows 16223, 16551). Decode keeps its layers
+    apart."""
+    from .decoder_stages import LOOPED
+
+    with contextlib.nullcontext() if decode else _records.scoped(LOOPED, value=True):
+        return model.stack(x, decode=decode, **stack)
+
+
 def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven | None = None,
              refining=None, piece: LoopPiece | None = None, **inputs):
     """Run the prelude, the loop's scheduled blocks and the coda. A dynamic pass
@@ -761,7 +851,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
 
     The walk publishes intermediate exits when requested. A refinement time
     known in advance asks the last pass to publish its field estimate too.
-    Queries that depend on the scored exits read the same matrices later."""
+    Queries that depend on the scored exits read the same matrices later. Each part runs as `_part`."""
     loop = model.loop
     if loop is None and passes is not None:
         raise ValueError("a count of passes is given a model that loops none of its layers")
@@ -796,7 +886,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
     exited, stopped = [], None
     for index, (first, following) in enumerate(loop.schedule(layers)):
         if end < first:
-            x = model.stack(x, span=(end, first), train=train, decode=decode, kv_store=left, **inputs)
+            x = _part(model, x, span=(end, first), train=train, decode=decode, kv_store=left, **inputs)
         end = following
 
         def every_pass(module, x, inputs, prelude, passes, refining, span=(first, end), index=index):
@@ -833,8 +923,8 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
     if handing and at_block:
         x = handed_on(x)
     if end < layers:
-        x = model.stack(x, span=(end, layers), train=train, decode=decode,
-                        kv_store=None if left is None else dict(left), **inputs)
+        x = _part(model, x, span=(end, layers), train=train, decode=decode,
+                  kv_store=None if left is None else dict(left), **inputs)
     if loop.exit_gate and loop.exit_at == "coda":
         _final_gate(model, model.exit_states(x), valid)
     if not handing or at_block:
@@ -906,7 +996,7 @@ def _piece(model, x, piece: LoopPiece, driven: Driven | None, inputs: dict):
             start, store = schedule[piece.block - 1][1], held.store if held.left is None else dict(held.left)
             x = model.norm(held.x) if loop.reinject and driven is None else held.x
         if start < first:
-            x = model.stack(x, span=(start, first), train=False, decode=False, kv_store=store, **inputs)
+            x = _part(model, x, span=(start, first), train=False, decode=False, kv_store=store, **inputs)
         run = _Passes(model, train=False, decode=False, inputs=inputs, prelude=store, driven=driven,
                       refining=None, repeated=(first, end), block=piece.block)
         x, bank = run.opened(model, x)
@@ -922,8 +1012,8 @@ def _piece(model, x, piece: LoopPiece, driven: Driven | None, inputs: dict):
     x = model.norm(held.x) if loop.reinject and driven is None else held.x
     if end < layers:
         left = held.store if held.left is None else held.left
-        x = model.stack(x, span=(end, layers), train=False, decode=False,
-                        kv_store=None if left is None else dict(left), **inputs)
+        x = _part(model, x, span=(end, layers), train=False, decode=False,
+                  kv_store=None if left is None else dict(left), **inputs)
     return x
 
 
@@ -1038,23 +1128,35 @@ matrices' paths and types, the pass's input, inputs and publications, its random
 the span, the step's mode and the trace's states (`dew._cache.trace_states`)."""
 
 
+class PassReads(NamedTuple):
+    """How a gathered pass reads the matrices its region sums (`read_dtypes`): the narrower dtype every read
+    of one computes it in, by its path, where every read narrows it to one; and the paths of those a value of
+    the pass's own rows meets outside a product (`programs.mixed_reads`), whose copies are held whole, not
+    reduced (`sharding.gathered_over`)."""
+
+    dtypes: Mapping[tuple[str, ...], np.dtype]
+    mixed: frozenset[tuple[str, ...]]
+
+
 def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool, store: Mapping | None
-                ) -> Mapping[tuple[str, ...], np.dtype]:
-    """Each matrix a gathered region sums (`summed_reads`), by its path, and the narrower dtype every read of
-    it computes it in, where every read narrows it to one (`programs.narrow_reads`): read off one pass of the
-    gathered span traced apart, its matrices its inputs (`_one_pass`), over the publications the prelude
-    left (`store`), whose layers read them as every pass does. A read computing with one as stored keeps it
-    so: a router's fp32 kernel, a low-precision recipe's, a mixer built at a dtype of its own. Held per trace
-    (`_READS`): a step traced again (a plan's next rung) reads its passes' matrices as before and traces no
-    second pass."""
+                ) -> PassReads:
+    """How a gathered region reads each matrix it sums (`summed_reads`, `PassReads`): read off one pass of the
+    gathered span traced apart, its matrices, its input and the publications the prelude left (`store`),
+    whose layers read them as every pass does, its inputs (`_one_pass`), under the collections the caller
+    may write. A read computing with one as stored keeps it so: a router's fp32 kernel, a low-precision
+    recipe's, a mixer built at a dtype of its own. Held per trace (`_READS`): a step traced again (a plan's
+    next rung) reads its passes' matrices as before and traces no second pass. A matrix the caller hands a
+    copy of (`GATHERED_COPY`) is read as handed (`_gathered_params`), so none is read here, and a region
+    handed every one traces no pass (row 16599)."""
     params = model.variables.get('params', {})
+    handed = {path for path, _ in _named_leaves(model.variables.get(GATHERED_COPY, {}))}
     summed = [(path, raw) for where, value in jax.tree_util.tree_leaves_with_path(
                   params, is_leaf=lambda value: isinstance(value, meta.AxisMetadata))
               if summed_reads(model.loop, span, path := parameter_path(where), (raw := unboxed(value)).ndim)
-              and jnp.issubdtype(raw.dtype, jnp.floating)
+              and path not in handed and jnp.issubdtype(raw.dtype, jnp.floating)
               and not model.reads_in_place(path, raw.ndim)]
     if not summed:
-        return {}
+        return PassReads({}, frozenset())
     unbound = model.clone(parent=None)
     held = None if store is None else dict(store)
     rngs = {name: jax.random.key(0) for name in model.scope.rngs}
@@ -1064,26 +1166,42 @@ def read_dtypes(model, x, inputs: Mapping, *, span: tuple[int, int], train: bool
         return structure, tuple(jax.typeof(leaf) if isinstance(leaf, jax.Array | np.ndarray) else leaf
                                 for leaf in leaves)
 
+    # The collections the pass may write, as a key: a filter's names in order, any other filter as written.
+    mutable = model.scope.mutable
+    writable = repr(sorted(mutable) if isinstance(mutable, list | tuple | set | frozenset) else mutable)
     key = (repr(unbound), tuple((path, jax.typeof(raw)) for path, raw in summed), typed(x), typed(inputs),
-           typed(held), tuple(sorted(rngs)), tuple(sorted(model.variables)), span, train,
+           typed(held), tuple(sorted(rngs)), tuple(sorted(model.variables)), writable, span, train,
            _cache.trace_states())
 
-    def made() -> Mapping[tuple[str, ...], np.dtype]:
+    def made() -> PassReads:
         paths = [path for path, _ in summed]
+        # The pass's rows, its inputs and the publications it reads, the program's inputs beside its matrices.
+        leaves, structure = jax.tree.flatten((x, inputs, held))
+        rows = [index for index, leaf in enumerate(leaves) if isinstance(leaf, jax.Array | np.ndarray)]
 
-        def one_pass(*matrices):
+        def one_pass(matrices, given):
             tree = {**flatten_dict(nn.unbox(params)), **dict(zip(paths, matrices, strict=True))}
-            out, written = unbound.apply(
-                {**model.variables, 'params': unflatten_dict(tree)}, x, method=_one_pass, span=span,
-                train=train, inputs=inputs, store=None if held is None else dict(held), mutable=True,
-                rngs=rngs)
+            handed = list(leaves)
+            for index, value in zip(rows, given, strict=True):
+                handed[index] = value
+            entering, read, published = jax.tree.unflatten(structure, handed)
+            out = unbound.apply(
+                {**model.variables, 'params': unflatten_dict(tree)}, entering, method=_one_pass, span=span,
+                train=train, inputs=read, store=None if published is None else dict(published),
+                mutable=mutable, rngs=rngs)
             # What the pass computes and the collections it makes: a collection it was handed comes back
-            # whole under `mutable=True`, its matrices unchanged, which is no read of them.
+            # whole, its matrices unchanged, which is no read of them.
+            out, written = out if mutable is not False else (out, {})
             return out, {name: value for name, value in written.items() if name not in model.variables}
 
-        traced = jax.make_jaxpr(one_pass)(*(jax.ShapeDtypeStruct(raw.shape, raw.dtype) for _, raw in summed))
-        narrowed = programs.narrow_reads(traced.jaxpr, traced.jaxpr.invars)
-        return {path: dtype for path, dtype in zip(paths, narrowed, strict=True) if dtype is not None}
+        traced = jax.make_jaxpr(one_pass)([jax.ShapeDtypeStruct(raw.shape, raw.dtype) for _, raw in summed],
+                                          [jax.ShapeDtypeStruct(leaves[index].shape, leaves[index].dtype)
+                                           for index in rows])
+        matrices, given = traced.jaxpr.invars[:len(summed)], traced.jaxpr.invars[len(summed):]
+        narrowed = programs.narrow_reads(traced.jaxpr, matrices)
+        mixed = programs.mixed_reads(traced.jaxpr, matrices, given)
+        dtypes = {path: dtype for path, dtype in zip(paths, narrowed, strict=True) if dtype is not None}
+        return PassReads(dtypes, frozenset(path for path, met in zip(paths, mixed, strict=True) if met))
 
     return _cache.holding(_READS, key, made, 64)
 
@@ -1253,15 +1371,17 @@ def _placed_passes(model, every_pass: Callable, x, inputs: dict, store: Mapping 
     return explicit_over(run_inside, x)
 
 
-def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering,
-                     reads: Mapping[tuple[str, ...], np.dtype], axes: Collection[str]) -> dict:
+def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering, reads: PassReads,
+                     axes: Collection[str]) -> dict:
     """Read the caller's copies where available, otherwise gather as the layout
     places each leaf. Unbox without restoring the original shard's constraints.
     A matrix gathers in the dtype every read of it computes it in where that is narrower (`reads`,
     `read_dtypes`: an expert bank, an attention or feed-forward kernel of a bf16 decoder), so only those
     bits move and the copy is what they read, its gradient still summed and reduce-scattered in its own
     (`sharding.gathered_over`); any other as it is stored, a router's fp32 kernel, which its gate reads in
-    fp32, among them. A handed copy is read as the caller made it: its gradient is its own."""
+    fp32, among them; a matrix a value of the pass's own rows meets outside a product (`PassReads.mixed`: a
+    Mamba layer's `A_log`) whole, its uses' gradients reduced as an Auto axis reduces them. A handed copy is
+    read as the caller made it: its gradient is its own."""
     layout, mesh, scope, decoder, span = gathering
     loop = decoder.loop
     handed = dict(_named_leaves(variables.get(GATHERED_COPY, {})))
@@ -1280,15 +1400,19 @@ def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering,
             return jax.sharding.reshard(raw, jax.sharding.PartitionSpec())
         if not gathered_reads(loop, span, path):
             return raw
-        return gathered_over(raw, layout.leaf_spec(mesh, keys, raw), axes, reduced=summed,
-                             dtype=reads.get(path) if summed else None)
+        reduced = summed and path not in reads.mixed
+        return gathered_over(raw, layout.leaf_spec(mesh, keys, raw), axes, reduced=reduced,
+                             dtype=reads.dtypes.get(path) if reduced else None)
 
     params = jax.tree_util.tree_map_with_path(leaf, variables.get('params', {}),
                                               is_leaf=lambda value: isinstance(value, meta.AxisMetadata))
     if unread := sorted(handed):
         raise ValueError(f"a handed copy is a matrix's the gathered passes sum (`summed_reads`), not "
                          f"{'/'.join(unread[0])}'s")
-    return {**variables, 'params': params}
+    # The handed copies read into the parameters, the region holds none of them: a scan of the passes'
+    # layers stacks every collection they are handed (`decoder_stages.scanned`), the copies typed on the mesh
+    # outside the region among them, which no stack of the region's joins.
+    return {**{name: tree for name, tree in variables.items() if name != GATHERED_COPY}, 'params': params}
 
 
 @dataclasses.dataclass
@@ -1664,8 +1788,8 @@ class _Passes:
         layers = self.model.num_layers
         if end == layers:
             return x
-        return module.stack(x, span=(end, layers), train=self.train, decode=self.decode,
-                            kv_store=None if store is None else dict(store), **inputs)
+        return _part(module, x, span=(end, layers), train=self.train, decode=self.decode,
+                     kv_store=None if store is None else dict(store), **inputs)
 
     def given(self, inputs: dict, store) -> dict:
         """Each pass receives the same inputs and a private copy of any shared publications."""
