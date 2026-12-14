@@ -156,7 +156,7 @@ class Walk:
                bandwidth: float | None, launch_seconds: float | None,
                target: targets.GpuTarget | None = None,
                partial_bytes: float | None = None, serial: float = 0.0,
-               tail: tail_of.Quote | None = None) -> "SplitWalk | None":
+               tail: tail_of.Quote | None = None, finishing: float = 0.0) -> "SplitWalk | None":
         """Its routed walk as the planner prices it (`SplitWalk`), None where the device states no rate or it
         walks no tile: its CTAs' routed tiles over a wave of every program its multiprocessors run at once,
         each `routed_steps` at a multiprocessor's whole rate (`step_seconds`), its operands' `operand_bytes`
@@ -165,7 +165,9 @@ class Walk:
         None) and their sum's launch (`launch_seconds`); `serial`, the seconds each step waits past its
         products on its program's chain (`summed_seconds`). `uniform_depth` means every store follows a full
         depth walk, not a typical group's estimated share of it; `tail`, its last wave's balanced tail where
-        its launch takes one (`dense_tail`), whose saving its walk deducts (`SplitWalk.saved`)."""
+        its launch takes one (`dense_tail`), whose saving its walk deducts (`SplitWalk.saved`); `finishing`,
+        the seconds its epilogue's own work takes over the whole output beside its store (a fused loss's
+        reduction of every logit), its epilogue's as the store's."""
         output = self.tiles.cluster * self.routed
         if step_seconds is None or bandwidth is None or output == 0:
             return None
@@ -173,7 +175,7 @@ class Walk:
                          multiprocessors, operand_bytes, bandwidth, step_seconds,
                          held * width * 4 / bandwidth / step_seconds,
                          0.0 if launch_seconds is None else launch_seconds / step_seconds,
-                         held * width * stored / bandwidth / step_seconds,
+                         (held * width * stored / bandwidth + finishing) / step_seconds,
                          held * width * 4.0 if partial_bytes is None else partial_bytes, target, self.turns,
                          itemsizes, self.routed_steps if uniform_depth else 0, serial / step_seconds,
                          0.0 if tail is None else tail.saved)

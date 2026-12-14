@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import math
 from collections.abc import Callable
 from typing import ClassVar
 
@@ -34,6 +35,7 @@ from dew.nn.kernels.templates.gemm.pricing import (
     TilesTemplate,
     epilogue_registers,
     family_of,
+    step_seconds,
     tile_columns,
     tile_rows,
     tiled_walk,
@@ -44,6 +46,12 @@ from dew.nn.precision import exact_products
 
 LINEAR_CE = "dew_linear_ce"
 """Kernel name for GEMM-fused linear cross-entropy launches."""
+
+FINISH_OPERATIONS = 15
+"""The vector operations `_linear_ce_finish_tile` spends on a logit beside its one exponential: its rounding
+to bf16 and back, its column's place and the vocabulary's mask, its share of the row's maximum and its shift
+by it, and the sum's, the target's and the rest's compares, selects and adds. What its walk's price takes
+its epilogue's work at (`_walk_seconds`): on an H100's CUDA cores, 0.6 ms of a 4B head's 8192-token loss."""
 
 
 def supports_dtype(dtype) -> bool:
@@ -308,7 +316,7 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
             family.persist(streams, (total_tiles,), schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=allocations.outputs, interpret=bool(interpret),
                            in_flight=family.in_flight, unrolled=True, accumulators=allocations.held,
-                           producer=tiles.producers.of(LINEAR_CE))
+                           producer=tiles.producers.of(LINEAR_CE), pingpong=tiles.pingpong)
 
         side_specs = [((tiles.share,), targets_gmem)]
         if bias_gmem is not None:
@@ -333,6 +341,29 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
                            model_flops=flops,
                            cost=tiled_walk(tiles, family, total_tiles, steps).stated(*operands, *out_type))
     return kernel(*operands)
+
+
+def _walk_seconds(tiles: Tiles, *, shape: tuple[int, int, int], dtype, target, logits: bool) -> float:
+    """`linear_ce`'s walk of a `[rows, vocabulary, depth]` head at `tiles` on `target` as the planner prices
+    it (`pricing.Walk.priced`), its operands each read once: every tile's products, and its epilogue's
+    reduction of every logit (`FINISH_OPERATIONS` and an exponential each, on the CUDA cores and the
+    special-function units at once) with the logits' store where it stores them, which a cooperative tile
+    takes after its products with its tensor cores idle and a ping-pong tile's other consumer takes under
+    them (`Tiles.pingpong`, `pricing.walk_turns`). Infinite where the target states no rate."""
+    m, v, k = shape
+    family = family_of(tiles, dtype, target)
+    itemsize = jnp.dtype(dtype).itemsize
+    walked = -(-m // tile_rows(tiles, family)) * -(-v // tile_columns(tiles, family))
+    rates = unit_cost.rates(target, device=True)
+    finishing = (0.0 if rates.cuda is None or rates.special is None
+                 else m * v * max(FINISH_OPERATIONS / rates.cuda, 1 / rates.special))
+    walk = tiled_walk(tiles, family, walked, -(-k // tiles.block_k)).priced(
+        operand_bytes=k * (m + v) * itemsize, held=m, width=v, stored=itemsize if logits else 0.0,
+        uniform_depth=True, itemsizes=(itemsize, itemsize), multiprocessors=target.multiprocessors or 1,
+        step_seconds=step_seconds(tiles, target, (itemsize, itemsize), issued=dtype),
+        bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
+        finishing=finishing)
+    return math.inf if walk is None else walk.seconds(1)
 
 
 def derive_linear_ce(shape: tuple[int, int, int], dtype, target, *, transpose_rhs: bool = True,
@@ -376,7 +407,9 @@ def derive_linear_ce(shape: tuple[int, int, int], dtype, target, *, transpose_rh
 
         tile = derivation.derived(tried, rows=aligned_m, depth=aligned_k, width=aligned_v, dtype=dtype,
                                   multiprocessors=multiprocessors, target=target, candidate=candidate,
-                                  launch_of=launch_of, grouped=False, dense=True, ragged=True, walked_rows=m)
+                                  launch_of=launch_of, grouped=False, dense=True, ragged=True, walked_rows=m,
+                                  walk=functools.partial(_walk_seconds, shape=(m, v, k), dtype=dtype,
+                                                         target=target, logits=logits))
         if tile is not None:
             return tile
     return None
