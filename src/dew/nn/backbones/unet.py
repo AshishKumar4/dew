@@ -18,7 +18,7 @@ from ..blocks import Downsample, FourierEmbedding, ResidualBlock, TimeProjection
 from ..conv import Conv
 from ..flops import MissingFlopsCount, patch_lengths
 from ..norms import GroupNorm, RMSNorm
-from .decoder_counts import read_flops
+from .decoder_counts import first_read_flops, read_flops
 from .decoder_stack import Loop
 from .looping import read_modules, refined, refuse_unexiting_reads, run_loop
 from .spatial import SpatialCount, SpatialForward, SpatialShape
@@ -207,9 +207,10 @@ class Unet(nn.Module):
         unet_body(self, SpatialShape((rows, *sample_shape)), SpatialShape((rows, self.emb_features)),
                   None, operations=operations)
         if self.loop is not None:
-            # A loop's later evaluations rerun its block's layers, each with its reads.
+            # A loop's later evaluations rerun its block's layers, each with its reads; its first pass reads
+            # its core read alone.
             operations.flops += (self.loop.steps - 1) * self.refined_flops(
-                sample_shape, rows, context_lengths, text_features)
+                sample_shape, rows, context_lengths, text_features) + self.first_read_flops(sample_shape, rows)
         return operations.flops
 
     @nn.nowrap
@@ -224,6 +225,22 @@ class Unet(nn.Module):
             raise ValueError(f"a target walk of {target_passes} passes is shorter than the loop's own "
                              f"{self.loop.steps}")
         queries = 1 if target_passes is None else 1 + target_passes - self.loop.steps
+        operations, looped, positions = self._looped_middle(sample_shape, rows, context_lengths,
+                                                            text_features)
+        return queries * (operations.flops + read_flops(looped, positions, 1))
+
+    @nn.nowrap
+    def first_read_flops(self, sample_shape: tuple[int, ...], rows: int) -> float:
+        """The looped middle stage's first pass's reads at its bottleneck (`decoder_counts.first_read_flops`):
+        its core read where its residual reads hold one."""
+        _, looped, positions = self._looped_middle(sample_shape, rows, None, None)
+        return first_read_flops(looped, positions)
+
+    @nn.nowrap
+    def _looped_middle(self, sample_shape: tuple[int, ...], rows: int, context_lengths, text_features):
+        """The looped middle stage's block's layers' count at its bottleneck (`SpatialCount`), the looped
+        stage (`_LoopedMiddle`) and its tokens' positions there."""
+        assert self.loop is not None
         middle = MiddleStage.of(self)
         divisor = 2**(len(self.feature_depths) - 1)
         x = SpatialShape((rows, sample_shape[0] // divisor, sample_shape[1] // divisor, middle.features))
@@ -231,8 +248,7 @@ class Unet(nn.Module):
         first, end = self.loop.span(len(middle.layers()))
         for kind, name in middle.layers()[first:end]:
             x = middle.walked(operations, kind, name, x, SpatialShape((rows, self.emb_features)), None)
-        looped = _LoopedMiddle(middle, self.loop, parent=None)
-        return queries * (operations.flops + read_flops(looped, operations.positions(x), 1))
+        return operations, _LoopedMiddle(middle, self.loop, parent=None), operations.positions(x)
 
     def setup(self):
         if self.norm_groups > 0:

@@ -122,7 +122,9 @@ def test_a_residual_read_loop_refuses_what_moves_or_skips_its_evaluations():
     by_pass, by_time = ResidualReads(1, PassReads(3)), ResidualReads(1, TimeReads(3))
     for steps, rule, fields in ((3, by_pass, {"implicit": True}), (3, by_pass, {"shared_cache": True}),
                                 (4, by_pass, {}), (3, by_pass, {"sampler": "rising"}),
-                                (4, by_time, {"sampler": "heun"})):
+                                (4, by_time, {"sampler": "heun"}),
+                                (3, dataclasses.replace(by_time, core_read=True), {"sampler": "heun"}),
+                                (3, dataclasses.replace(by_time, core_read=True), {"sampler": "euler"})):
         with pytest.raises(ValueError):
             Loop(steps, step_norm=False, rule=rule, **fields)
     with pytest.raises(ValueError):
@@ -572,6 +574,22 @@ def test_a_looped_stack_is_its_stack_at_one_pass_and_its_refined_query_reads_its
     anchor, first, last = (jnp.asarray(state[REFINEMENT][name][0]) for name in ("anchor", "first", "last"))
     np.testing.assert_array_equal(
         twice.apply(variables, anchor, first, 0.0, temb=noise, method="refined"), last)
+
+
+@pytest.mark.parametrize("looped", [_dit, _middle], ids=["dit", "u-net middle stage"])
+def test_a_looped_stacks_count_holds_a_core_read_each_pass(looped):
+    """A looped DiT's or U-Net middle stage's count (`model_flops`, `spatial_flops`) holds its core read once
+    a pass, its first pass's among them (`ResidualReads.core_read`, `decoder_counts.first_read_flops`): the
+    count of a loop of three passes with it less the count without it is three of its core reads, which
+    one pass's count with it less one pass's without is one of."""
+    def counted(passes: int, core: bool) -> float:
+        model = looped(Loop(passes, step_norm=False, rule=ResidualReads(1, TimeReads(3), core_read=core)))
+        if isinstance(model, SimpleDiT):
+            return model.model_flops(model.image_lengths((8, 8), 2))
+        return model.spatial_flops((8, 8), 2)
+
+    one, three = (counted(passes, True) - counted(passes, False) for passes in (1, 3))
+    assert one > 0 and three == 3 * one, (one, three)
 
 
 def _unet(loop: Loop | None) -> UNet2DCondition:

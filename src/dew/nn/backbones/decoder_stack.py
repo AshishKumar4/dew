@@ -679,6 +679,9 @@ class Loop:
         if self.walk.integrates and self.exiting:
             raise ValueError(f"under the {self.sampler!r} sampler an evaluation is a step of an integration, "
                              "no estimate: only the last exits, so it takes no exits and no exit_gate")
+        if self.walk.integrates and isinstance(self.rule, ResidualReads) and self.rule.core_read:
+            raise ValueError(f"under the {self.sampler!r} sampler the coda reads the block's input plus the "
+                             "integration's endpoint, no pass's output: it takes no core read (core_read)")
 
 
 
