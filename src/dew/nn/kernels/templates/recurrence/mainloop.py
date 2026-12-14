@@ -1340,9 +1340,10 @@ def _landed(landing: dict, family: mosaic.Family) -> dict:
     """A launch's stores' shared-memory tiles, `landing[name]` a store's `(shape, dtype)`, by key
     (`_landing_keys`): every family's stores go through shared memory (`Family.stored`, `Family.added`; a TMA
     copy, or rows through registers where a GPU has none), since a product layout's register store of a tile
-    to global memory leaves partial 32-byte sectors (JAX's `plan_gmem_transfer` refuses it)."""
+    to global memory leaves partial 32-byte sectors (JAX's `plan_gmem_transfer` refuses it). Each a landing
+    tile (`Family.landing_memory`), whose copy a store leaves in flight (`walk_stores`) its family awaits."""
     keys = _landing_keys(landing, family)
-    return {keys[name]: family.staged_memory(shape, dtype) for name, (shape, dtype) in landing.items()}
+    return {keys[name]: family.landing_memory(shape, dtype) for name, (shape, dtype) in landing.items()}
 
 
 def _planned_launch(call: Call, launch: resources.Launch) -> resources.LaunchPlan | None:

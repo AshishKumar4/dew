@@ -8,8 +8,10 @@ sum's or a launch's own, carries its values), streams each step's blocks into a 
 asynchronous copies a step ahead (two slots, double buffered, each awaited at its DMA semaphore), stores an
 output tile's rows as one whole window of them from VMEM (a tile storing every row of its window as it
 stands; another's window read back first and its rows past the tile's own kept: its DMAs start at whole
-tiles of the layout, `copies_tiled_rows`), and runs a persistent launch's tiles round-robin over the launch's
-programs, one a core. A program is one role: no producer runs beside it, and nothing is multicast."""
+tiles of the layout, `copies_tiled_rows`), leaves a store's copy out of its landing tile in flight where the
+store asks (`VmemRings.stored`'s `wait`), awaited before the tile is written again (`_Landings`), and runs a
+persistent launch's tiles round-robin over the launch's programs, one a core. A program is one role: no
+producer runs beside it, and nothing is multicast."""
 
 import contextvars
 import dataclasses
@@ -21,6 +23,7 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 from jax import lax
+from jax._src.pallas.mosaic import core as tpu_core
 from jax._src.state import indexing, types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -226,6 +229,88 @@ def _refused_in_flight(verb: str) -> None:
     if _IN_FLIGHT.get():
         raise NotImplementedError(f"a TPU launch whose whole tiles copy out while its next tiles walk {verb} "
                                   "no other view of global memory")
+
+
+class _LandingMemory(tpu_core.MemoryRef):
+    """A store's landing tile in VMEM (`VmemRings.landing_memory`), which its program scope gives a DMA
+    semaphore and an in-flight flag (`_Landings`); every other tile is scoped as it is."""
+
+
+_LANDINGS: contextvars.ContextVar[tuple["_Landings", ...]] = contextvars.ContextVar("tpu_landings",
+                                                                                     default=())
+"""The landing tiles of the program scopes whose bodies trace (`VmemRings.program_scoped`), the innermost
+last: where a store's tile (`VmemRings.stored`'s `smem`) was allocated, its copies out awaited there."""
+
+
+class _Landings:
+    """A program scope's landing tiles (`_LandingMemory`), each with a DMA semaphore of `semaphores` and an
+    SMEM flag of `flags` set while a store's copy out of it is in flight (`VmemRings.stored`'s `wait`
+    false). A tile defers its copies where the first store traced into it does (one of the tile whole into
+    a view whose array `_origin` names, the view its waits read the size of, `origins`); every store into
+    it then awaits the copy in flight before writing it (`landed`), a walk's next chunk's included,
+    wherever the walk's own waits trace (a `store_wait` traced ahead of a store before the store names its
+    tile), and the scope's end awaits every copy still in flight (`settle`), inside the scope that holds
+    the tile, its semaphore and its flag: every copy started is awaited once, on the semaphore it started
+    on, and no wait names a copy none started. A tile whose first store waits defers none (`waited`): a
+    store traced into it ahead of a deferring one would write it under a copy it awaits none of. A copy
+    left in flight orders no later read of the global memory it writes: a walk reads back none it stores
+    so (a forked walk's table reads its own slots, stored and awaited, `Family.kept`)."""
+
+    def __init__(self, tiles: list, semaphores, flags):
+        self.tiles, self.semaphores, self.flags = tiles, semaphores, flags
+        self.slots = {id(tile): slot for slot, tile in enumerate(tiles)}
+        for slot in range(len(tiles)):
+            flags[slot] = 0
+        # A flag just cleared read back: a traced zero the waits' views index by (`_origin`).
+        self.zero = flags[0]
+        self.origins: dict[int, Any] = {}
+        self.waited: set[int] = set()
+
+    def defers(self, slot: int, smem, view, *, wanted: bool) -> bool:
+        """Whether a store of `smem`, tile `slot`'s, into `view` leaves its last copy in flight: `wanted`
+        (its `wait` false), `smem` the tile whole, the tile not `waited`, and `view`'s array named
+        (`_origin`). The first store traced into a tile that does not leaves the tile `waited`."""
+        origin = (_origin(view, smem.shape, smem.dtype, self.zero)
+                  if wanted and slot not in self.waited and smem is self.tiles[slot] else None)
+        if origin is None:
+            if slot not in self.origins:
+                self.waited.add(slot)
+            return False
+        self.origins.setdefault(slot, origin)
+        return True
+
+    def landed(self, slot: int) -> None:
+        """Tile `slot`'s copy in flight, where its tile defers its copies, awaited: one started before."""
+        if slot not in self.origins:
+            return
+
+        @pl.when(self.flags[slot] == 1)
+        def _():
+            pltpu.make_async_copy(self.tiles[slot], self.origins[slot], self.semaphores.at[slot]).wait()
+            self.flags[slot] = 0
+
+    def started(self, slot: int, view) -> None:
+        """Tile `slot` copied into `view`, its copy left in flight (awaited at `landed`)."""
+        pltpu.make_async_copy(self.tiles[slot], view, self.semaphores.at[slot]).start()
+        self.flags[slot] = 1
+
+    def settle(self) -> None:
+        """Every copy in flight out of a tile awaited."""
+        for slot in self.origins:
+            self.landed(slot)
+
+
+def _landing(smem) -> tuple[_Landings | None, int]:
+    """The program scope whose landing tile `smem` is or views (`_Landings`), the innermost first, and the
+    tile's slot there; `(None, 0)` where it is no scope's landing tile (staged as any tile, or a store's own
+    scope's)."""
+    base = smem
+    while isinstance(base, state_types.TransformedRef):
+        base = base.ref
+    for landings in reversed(_LANDINGS.get()):
+        if (slot := landings.slots.get(id(base))) is not None:
+            return landings, slot
+    return None, 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -570,8 +655,27 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         return pl.program_id(_GRID_NAMES.get().index(name))
 
     def program_scoped(self, body, *allocations, streams):
-        return swizzling.run_scoped(lambda *refs, **rings: body(*refs, streams=rings), *allocations,
-                                    **streams)
+        # Its landing tiles (`landing_memory`) each with a DMA semaphore and an SMEM flag beside them
+        # (`_Landings`), the copies its stores leave in flight awaited before the scope ends.
+        landed = [isinstance(kind, _LandingMemory) for kind in jax.tree.leaves(allocations)]
+        if not any(landed):
+            return swizzling.run_scoped(lambda *refs, **rings: body(*refs, streams=rings), *allocations,
+                                        **streams)
+
+        def scoped(*refs, **rings):
+            *held, semaphores, flags = refs
+            tiles = [ref for ref, landing in zip(jax.tree.leaves(held), landed, strict=True) if landing]
+            landings = _Landings(tiles, semaphores, flags)
+            token = _LANDINGS.set((*_LANDINGS.get(), landings))
+            try:
+                done = body(*held, streams=rings)
+            finally:
+                _LANDINGS.reset(token)
+            landings.settle()
+            return done
+
+        return swizzling.run_scoped(scoped, *allocations, pltpu.SemaphoreType.DMA((sum(landed),)),
+                                    pltpu.SMEM((sum(landed),), jnp.int32), **streams)
 
     names_lone_consumer = False  # a core's one consumer, no warpgroup axis (`roles`)
 
@@ -861,6 +965,11 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         del swizzle
         return pltpu.VMEM(shape, dtype)
 
+    def landing_memory(self, shape: tuple[int, ...], dtype):
+        # A VMEM tile its program scope gives a DMA semaphore and an in-flight flag (`_Landings`).
+        tile = pltpu.VMEM(shape, dtype)
+        return _LandingMemory(tile.inner_aval, tile.memory_space)
+
     def schedule(self, consumers: int):
         # One role a core takes no turns (`turn` passes for one consumer): a semaphore it never signals, no
         # byte of its VMEM (`resources.scratch_bytes`).
@@ -875,14 +984,35 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         pass
 
     def stored(self, parts, views, *, smem, wait: bool = True) -> None:
-        del wait
+        # Each part staged in `smem` and copied out, each copy awaited before the next part is staged, the
+        # last left in flight where `wait` is false and `smem` is a tile its program scope defers the copies
+        # of (`_Landings`), whose copy in flight is awaited before `smem` is written.
         _refused_in_flight("stores")
-        for part, view in zip(parts, views, strict=True):
+        landings, slot = _landing(smem)
+        started = None
+        if landings is not None:
+            if landings.defers(slot, smem, views[-1], wanted=not wait):
+                started = functools.partial(landings.started, slot)
+            landings.landed(slot)
+        last = len(parts) - 1
+        for index, (part, view) in enumerate(zip(parts, views, strict=True)):
             if isinstance(part, stores.StagedWriter):
                 part.write(smem)
             else:
                 smem[...] = part.astype(smem.dtype)
-            pltpu.sync_copy(smem, view)
+            if started is not None and index == last:
+                started(view)
+            else:
+                pltpu.sync_copy(smem, view)
+
+    def store_wait(self, pending: int) -> None:
+        # A store awaits its own tile's copy in flight before writing it (`stored`), wherever a wait traced:
+        # at `pending` 0 every copy in flight out of the program scopes' tiles awaited (a walk's after its
+        # last step, `mainloop.sequence_walk`), past it none, each running on under the work until its tile
+        # is written again.
+        if pending == 0:
+            for landings in _LANDINGS.get():
+                landings.settle()
 
     def kept(self, parts, views, interpret: bool, *, smem) -> None:
         # Stored whole by the program's one thread of control, each copy waited (`stored`), so its own later
