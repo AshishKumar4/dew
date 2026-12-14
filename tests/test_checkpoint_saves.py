@@ -155,7 +155,9 @@ def test_a_cooldown_cut_short_at_a_save_inside_an_update_runs_once_its_resume_re
             return super().reached()
 
     def run(name: str, tracker: RecordingTracker):
-        trainer = make_trainer(tmp_path / name, accumulation=2, tracker=tracker,
+        # A cooldown scales the rate its optimizer's state holds.
+        rated = optax.inject_hyperparams(optax.sgd)(learning_rate=0.1)
+        trainer = make_trainer(tmp_path / name, optimizer=rated, accumulation=2, tracker=tracker,
                                advanced=TrainerAdvanced(dynamic_scale=True))
         return trainer.fit(dataset(Overflowing, val_batches()), steps=4, log_every=100, checkpoint_every=1,
                            eval_every=100, cooldowns=Cooldowns(at=(2,), length=2))
