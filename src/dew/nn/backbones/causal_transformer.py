@@ -867,7 +867,8 @@ class CausalTransformer(LinearProducts):
                 for index in range(self.altup.num_inputs - 1)]
         hc = self.hyper_connections
         if hc is not None and self.streams_end_stack and hc.head in ('weighted', 'gated'):
-            self.hc_head = stream_head(hc, self.emb_features, self.norm_eps, name='hc_head')
+            self.hc_head = stream_head(hc, self.emb_features, self.norm_eps, dtype=self.dtype,
+                                       precision=self.precision, name='hc_head')
         if self.attention_residuals is not None:
             self.output_res = self.attention_residuals.output_read(self.emb_features, self.norm_eps,
                                                                    self.num_layers, name='output_res')
