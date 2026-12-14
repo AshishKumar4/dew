@@ -143,7 +143,7 @@ def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.Groupe
     cutting tensor activity to 41-47% (M-NG-48d, M-NG-56b, M-FS-55). A call of one wave runs every tile at
     once at either residency, so fewer programs a multiprocessor cost it nothing (an A100's paired input
     gradient's `_added` epilogue: 64x64x32 s4 at four programs plain, two hooked, a dozen tiles)."""
-    from dew.nn.kernels.templates.gemm import tiling
+    from dew.nn.kernels.templates.gemm import derivation, pricing, tiling
 
     mosaic = grouped_matmul.MOSAIC.name
     if mosaic not in plain.call.bound or mosaic not in hooked.call.bound:
@@ -167,8 +167,11 @@ def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.Groupe
     h_waves, h_area = _tile_waves(hooked, h_ba, h_tile)
     if h_waves > p_waves:
         return False
-    return p_waves <= 1 or (h_tile.programs >= p_tile.programs
-                            and (h_tile.stages >= p_tile.stages or h_area > p_area))
+    # A ring as deep as the plain one's, or as its family keeps busy (`derivation.busy_stages`), feeds its
+    # products as the plain one's does.
+    family = pricing.family_of(h_tile, h_ba.arguments['tokens'].dtype, hooked.call.target)
+    deep = h_tile.stages >= min(p_tile.stages, derivation.busy_stages(family))
+    return p_waves <= 1 or (h_tile.programs >= p_tile.programs and (deep or h_area > p_area))
 
 
 def _tile_waves(case: grouped_matmul.GroupedCase, ba, tile) -> tuple[int, int]:

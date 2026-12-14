@@ -157,7 +157,7 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
                     packed_rows: bool = False, joined: bool = False,
                     packed_format: str | None = None, forms: tuple = (), products: int | None = None,
                     whole: bool = False, parts: tuple[int, int] | None = None,
-                    formed: int | None = None) -> Allocations:
+                    read: int | None = None, formed: int | None = None) -> Allocations:
     """Dew: `gmm`'s allocations at `tiles` (`Allocations`), for rows of `dtype` and a matrix of `rhs_dtype`
     (two with `paired`), its side operands' axes and dtypes and its outputs' dtypes: a stream for the rows,
     each matrix and each prologue side operand that follows the steps (`stepped_sides`), each epilogue side
@@ -173,8 +173,10 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
     product's two), or one each of `products` where a guarded chained walk sums each apart
     (`chained.guarded_walk`); `whole`, whether every store is a whole tile (`stores_whole`). `parts`, its
     matrix's columns in parts (`parts_staged`): a block (`MATRIX_TAIL` the rest's) and an accumulator each.
-    `formed`, an fp32 product's bf16 parts (`mosaic_gpu.formed_parts`): its rows staged fp32, `rhs_dtype`
-    its matrix's parts', a stream each (`formed_streams`)."""
+    `read`, the columns its epilogue reads out at a time (`hooks.read_out`), which its side tiles' staging
+    follows where its family loads them as it finishes (`side_columns`). `formed`, an fp32 product's bf16
+    parts (`mosaic_gpu.formed_parts`): its rows staged fp32, `rhs_dtype` its matrix's parts', a stream each
+    (`formed_streams`)."""
     block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
     # A consumer's accumulators: its share of the rows by the tile's columns, a pair's both where its products
     # span it (`tile_columns`); each stream's slot a multiprocessor's block.
@@ -208,8 +210,9 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
               **(_scale_tiles(block_m, part[1], block_k, dtype) if block_scaled else {}),
               **{f'side_{i}': (axes.named(axes.held(prologue_axes[i]), extent), prologue_dtypes[i])
                  for i in stepped}}
+    staged = side_columns(family, part[1], read, epilogue_axes)
     sides = family.staging('side', [(axes.named(axes.held(side_axes), axes.run_columns(
-                                         {'rows': part[0], 'columns': part[1]}, side_axes)), typed(side))
+                                         {'rows': part[0], 'columns': staged}, side_axes)), typed(side))
                                     for side_axes, side in zip(epilogue_axes, epilogue_dtypes, strict=True)])
     held = family.staging('fixed', [(axes.named(axes.held(prologue_axes[i]), extent),
                                      typed(prologue_dtypes[i])) for i in fixed])
@@ -287,6 +290,19 @@ def parts_staging(parts: tuple[int, int], buffers: int = 2) -> tuple[int, int]:
     """Dew: an output staging (`Tiles.staging`) whose chunks divide each of a tile's column `parts`
     (`parts_staged`): their greatest common width a chunk, in `buffers` buffers."""
     return math.gcd(*parts), buffers
+
+
+def side_columns(family: mosaic.Family, columns: int, read: int | None, axes_of: tuple) -> int:
+    """The columns of a consumer's `columns`-wide tile each epilogue side operand stages at a time: the
+    tile's where its walk copies them before its products (`mosaic_gpu._SideAwaits`, their latency under the
+    products), or its epilogue reads out whole (`read` None) or a side runs (`axes.RUNS`); else, a family
+    issuing its products apart from its consumers (tcgen05's, which loads them as it finishes), its
+    read-out's chunk (`Issuer.chunks` at `read`), each chunk's copied as it is read out. Staged whole, a
+    CTA pair's two 256-column side tiles held a mixture's down projection's gated pullback (its input
+    gradient's epilogue) to a single CTA's 128 x 64 tile (row 16796)."""
+    if family.issues_in_consumers or read is None or any(axes.RUNS in side_axes for side_axes in axes_of):
+        return columns
+    return min(read, family.chunk_columns(columns))
 
 
 def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dtype,

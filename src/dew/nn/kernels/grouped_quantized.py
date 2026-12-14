@@ -89,7 +89,7 @@ class MosaicPackedGmm(MosaicGmm):
             prologue_axes=(), prologue_dtypes=(), epilogue_axes=ba.arguments['hooks'].epilogue_axes,
             epilogue_dtypes=tuple(side.dtype for side in ba.arguments.get('epilogue_operands', ())),
             dtypes=_stored_dtypes(ba), packed_rows=rows, whole=self._whole(ba, config, family),
-            **self._packed_form(ba))
+            read=self._read(ba, config, family), **self._packed_form(ba))
 
     def _packed_form(self, ba) -> dict:
         """`allocations.gmm_allocations`' keyword naming its packed matrix's format: NVFP4's words and block
