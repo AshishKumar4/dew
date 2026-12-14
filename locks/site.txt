@@ -239,7 +239,7 @@ anywidget==0.11.0 \
     # via
     #   -c locks/cpu.txt
     #   egglog
-appnope==1.0.0 ; os_name != 'nt' and sys_platform == 'darwin' \
+appnope==1.0.0 ; sys_platform == 'darwin' \
     --hash=sha256:685db59cb6043c3c2e528adc0b3bce3a5f8d09bcf7492c6ea650d1b7421f3c49 \
     --hash=sha256:6fe0c04218aab65c54c4ff81638cdbf848d89f5653b74d68638a137f200dd16e
     # via
@@ -296,7 +296,7 @@ argon2-cffi-bindings==26.1.0 \
     # via
     #   -c locks/cpu.txt
     #   argon2-cffi
-array-record==0.8.4 ; (os_name != 'nt' and sys_platform == 'darwin') or (sys_platform != 'darwin' and sys_platform != 'win32') \
+array-record==0.8.4 ; sys_platform != 'win32' \
     --hash=sha256:30d419307e7ff9bdfee09b72bb95b8037ec889b32c04a277c2d5230cdcd79c81 \
     --hash=sha256:4ade949cccd7a34d531c09d5794f9b515a0488a17a3302051972a8ddac7c3be4 \
     --hash=sha256:8e20b15921186f9474af6455091d59fd483263152048ff6f703248cb7a52bc73 \
@@ -836,7 +836,7 @@ docstring-parser==0.18.0 \
     # via
     #   -c locks/cpu.txt
     #   tyro
-egglog==14.0.0 ; (os_name != 'nt' and sys_platform == 'darwin') or (sys_platform != 'darwin' and sys_platform != 'linux') \
+egglog==14.0.0 ; sys_platform != 'linux' \
     --hash=sha256:148db799dc218807914cb31511778872f66932e1c0f11618ef2fdcd64e955182 \
     --hash=sha256:1d173e24aec9a07b470e6a833fd797d2ae29f2494d0d14cb558d2339b78bf64c \
     --hash=sha256:2629ebb4cd1d3574095e5e6433d9fd2afd90bdf22a14c7eabc953027b5487e31 \
@@ -1300,7 +1300,7 @@ h11==0.16.0 \
     # via
     #   -c locks/cpu.txt
     #   httpcore
-hf-xet==1.7.0 ; (os_name != 'nt' and platform_machine == 'AMD64') or (os_name != 'nt' and platform_machine == 'aarch64') or (os_name != 'nt' and platform_machine == 'amd64') or (os_name != 'nt' and platform_machine == 'arm64') or (os_name != 'nt' and platform_machine == 'x86_64') or (platform_machine == 'AMD64' and sys_platform != 'darwin') or (platform_machine == 'aarch64' and sys_platform != 'darwin') or (platform_machine == 'amd64' and sys_platform != 'darwin') or (platform_machine == 'arm64' and sys_platform != 'darwin') or (platform_machine == 'x86_64' and sys_platform != 'darwin') \
+hf-xet==1.7.0 ; platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64' \
     --hash=sha256:0a9e802f33bf50c851abe45fc5380e61f959e2d369647d6742b79ad9d6c27cab \
     --hash=sha256:19c0e64f14175ccb6a1aff69e0d2ab9ec5269a560e6687abaf2b3fa4f73de7cd \
     --hash=sha256:2814a6e999d13464c4d679b788cc5d784eb5a4edfc638a31f10e9a11ab531ef8 \
@@ -2343,7 +2343,7 @@ pathspec==1.1.1 \
     # via
     #   -c locks/cpu.txt
     #   black
-pexpect==4.9.0 ; (os_name != 'nt' and sys_platform == 'darwin') or (sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32') \
+pexpect==4.9.0 ; sys_platform != 'emscripten' and sys_platform != 'win32' \
     --hash=sha256:7236d1e080e4936be2dc3e326cec0af72acf9212a7e1d060210e70a47e253523 \
     --hash=sha256:ee7d41123f3c9911050ea2c2dac107568dc43b2d3b0c7557a33212c398ead30f
     # via
@@ -2728,7 +2728,7 @@ psygnal==0.16.1 \
     # via
     #   -c locks/cpu.txt
     #   anywidget
-ptyprocess==0.7.0 ; os_name != 'nt' or (sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32') \
+ptyprocess==0.7.0 ; os_name != 'nt' or (sys_platform != 'emscripten' and sys_platform != 'win32') \
     --hash=sha256:4b41f3967fce3af57cc7e94b888626c18bf37a083e3651ca8feeb66d492fef35 \
     --hash=sha256:5c5d0a3b48ceee0b48485e0c26037c0acd7d29765ca3fbb5cb3831d347423220
     # via
@@ -2801,7 +2801,7 @@ pyasn1-modules==0.4.2 \
     # via
     #   -c locks/cpu.txt
     #   google-auth
-pycparser==3.11 ; (implementation_name != 'PyPy' and os_name != 'nt') or (implementation_name != 'PyPy' and sys_platform != 'darwin') \
+pycparser==3.11 ; implementation_name != 'PyPy' \
     --hash=sha256:51d5a8ba2be0bbe440b99d2112604c95bbbc3c2748a64260186c541e1729cd80 \
     --hash=sha256:d875f09c3507d00e1aba0eecc6dcadc1352f30fff09dc6bff2f1c2935e97c2bc
     # via
@@ -3050,7 +3050,7 @@ pywin32==312 ; sys_platform == 'win32' \
     # via
     #   -c locks/cpu.txt
     #   portalocker
-pywinpty==3.0.5 ; os_name == 'nt' and sys_platform != 'darwin' and sys_platform != 'linux' \
+pywinpty==3.0.5 ; os_name == 'nt' \
     --hash=sha256:03bb3c16d691d9242267201830bcd0e64a9b663170e9042bc84b210da9de15ac \
     --hash=sha256:22ce1b780d89821cc52daf6eac0708af22d93d000ce9c7c07e37489db8594598 \
     --hash=sha256:24366280a8aa677323da87bec729cb3ea3b35367386cece0978bdc6e4695c690 \
@@ -4032,7 +4032,7 @@ tyro==1.0.16 \
     # via
     #   -c locks/cpu.txt
     #   dewml (pyproject.toml)
-tzdata==2026.5 ; os_name != 'nt' or sys_platform != 'darwin' \
+tzdata==2026.5 \
     --hash=sha256:8cc73c0a0bfca7dbfa59235d60b2eff82231dee33f53d206db1acd9173cfc0a7 \
     --hash=sha256:b683bd1b6659ddcd810ff02ad09ba821d4bf1065072805063eb35c49617905ac
     # via
@@ -4053,7 +4053,7 @@ urllib3==2.8.0 \
     #   botocore
     #   requests
     #   xprof
-uvloop==0.23.0 ; (os_name != 'nt' and sys_platform == 'darwin') or (sys_platform != 'darwin' and sys_platform != 'win32') \
+uvloop==0.23.0 ; sys_platform != 'win32' \
     --hash=sha256:0305871ac712f54b62af73f943dbf21ae3ce80a44bc0f0151424484affa85645 \
     --hash=sha256:090865d8ce7a03986755a3ce711b7dd0d4b44eb14ab74368b717f3fad1180208 \
     --hash=sha256:098a85e1393ef5202767b7e5fb41a32cd8bd81e6ee4af364c179801c4aa3f6d4 \
