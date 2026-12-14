@@ -26,6 +26,7 @@ Pallas lowers in jax, which a release moves without jaxlib), in Dew's own JSON (
 from __future__ import annotations
 
 import collections
+import concurrent.futures
 import contextlib
 import contextvars
 import dataclasses
@@ -1811,7 +1812,74 @@ def storing_choices() -> Iterator[None]:
     with _records.scoped(_CHOICE_BATCH, pending):
         yield
     for (target, directory), written in pending.items():
+        _queued_choices(target, directory, written)
+
+
+_QUEUED: _ChoiceBatch = {}
+"""The choices handed to the process's writer and not yet in their store (`_queued_choices`), by target and
+directory, each by its key: read as a stored one is (`stored_choice`)."""
+
+_WRITER: list[concurrent.futures.ThreadPoolExecutor] = []
+"""The process's one writer of stored choices (`_queued_choices`), made at its first."""
+
+_QUEUEING = threading.Lock()
+"""`_QUEUED`'s and `_WRITER`'s guard: a choice is published and its write queued under it at once, so a
+reader that sees one and waits on the writer (`choices_written`) waits for its write too."""
+
+
+def _forked() -> None:
+    """A forked child's writer its own, none made yet: its parent's thread is not in it, and the choices its
+    parent queued are the parent's to write (its child derives them again where it reads none)."""
+    global _QUEUEING
+    _QUEUEING = threading.Lock()
+    _WRITER.clear()
+    _QUEUED.clear()
+
+
+os.register_at_fork(after_in_child=_forked)
+
+
+def _queued_choices(target: str, directory: str, written: dict[str, _records.JSON]) -> None:
+    """`written`'s choices stored for `target` in `directory` (`_store_choices`) by the process's writer, off
+    the deriving thread, which each record's durable write would hold (`dew._files.written_once`; a cold
+    start's tracing thread kept some 370 counts, derivations and verdicts, seconds on a local disk), and read
+    as stored meanwhile. The interpreter's exit waits for its writes; a process killed before one lands
+    derives that choice again at its next start."""
+    with _QUEUEING:
+        _QUEUED.setdefault((target, directory), {}).update(written)
+        if not _WRITER:
+            _WRITER.append(concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="dew-choices"))
+        write = _WRITER[0].submit(_stored_queued, target, directory, written)
+    write.add_done_callback(_unstored)
+
+
+def choices_written() -> None:
+    """Every choice queued for the store so far (`_queued_choices`) written: what a reader of the store's
+    files themselves, not through `stored_choice`, waits on in the process that stored them."""
+    with _QUEUEING:
+        # Its one thread writes in turn: the writes queued before this are done once it runs.
+        written = _WRITER[0].submit(lambda: None) if _WRITER else None
+    if written is not None:
+        written.result()
+
+
+def _unstored(write: concurrent.futures.Future) -> None:
+    """A queued write that raised (`_stored_queued`; a store it cannot reach logs its own `OSError`), logged:
+    its choices are derived again by the next start."""
+    if (error := write.exception()) is not None:
+        _log.warning("choices queued for the tuning store were not stored: %r", error)
+
+
+def _stored_queued(target: str, directory: str, written: dict[str, _records.JSON]) -> None:
+    """`written`'s choices stored (`_store_choices`) and no longer queued (`_QUEUED`)."""
+    try:
         _store_choices(target, directory, written)
+    finally:
+        with _QUEUEING:
+            queued = _QUEUED.get((target, directory), {})
+            for key, envelope in written.items():
+                if queued.get(key) is envelope:
+                    del queued[key]
 
 
 def _choice_checksum(target: str, key: str, payload: _records.JSON) -> str:
@@ -1840,6 +1908,9 @@ def stored_choice(target: str, key: str) -> Rebuilt | None:
         batch = _CHOICE_BATCH.get()
         queued = None if batch is None else batch.get((target, directory))
         found = None if queued is None else queued.get(key)
+        if found is None:
+            with _QUEUEING:
+                found = _QUEUED.get((target, directory), {}).get(key)
         if found is None and (found := _stored_record(directory, PRICED, key)) is None:
             return None
         match found:
@@ -1859,7 +1930,7 @@ def store_choice(target: str, key: str, choice: Hashable) -> None:
     if (batch := _CHOICE_BATCH.get()) is not None:
         batch.setdefault((target, directory), {})[key] = envelope
     else:
-        _store_choices(target, directory, {key: envelope})
+        _queued_choices(target, directory, {key: envelope})
 
 
 def shapes(value):

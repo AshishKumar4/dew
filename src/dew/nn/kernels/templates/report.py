@@ -1018,6 +1018,9 @@ class _AsideLaunch:
     target: "targets.GpuTarget"
     """The GPU it was queued for, its identity's (`_identity`), which its derivation is read for as it
     settles (`_offered_again`), whatever GPU is in effect as the block drains."""
+    placement: tuple[jax.sharding.Mesh, frozenset]
+    """Where its call was taken (`_certifying_placement`'s, as queued), which a certification of it alone
+    lowers it on (`_alone`)."""
     kernels: Future | None = None
     owned: bool = False
 
@@ -1031,6 +1034,9 @@ class Aside:
     opened: ThreadPoolExecutor | None = None
     pending: dict[tuple, _AsideLaunch] = dataclasses.field(default_factory=dict)
     awaiting: dict[tuple[str, bool], tuple] = dataclasses.field(default_factory=dict)
+    closed: bool = False
+    """Whether its block has ended (`_aside_block`), its pool shut: a launch submitted after (a settle's past
+    the block, `lowered_aside`) is certified on the submitting thread."""
 
     def submit(self, key: tuple, work: Callable[[], tuple[dict, str | None, bool]]) -> None:
         """Run a replay or a launch for another target beside the trace. Carry the calling thread's
@@ -1047,7 +1053,9 @@ class Aside:
                 return
             lowering, mine = lowerings.reserved(key, functools.partial(context.run, isolated))
             self.pending[key] = dataclasses.replace(self.pending[key], kernels=lowering.future, owned=mine)
-        if mine:
+        if mine and self.closed:
+            lowerings.ran(key, lowering)
+        elif mine:
             self.pool.submit(lowerings.ran, key, lowering)
 
     @property
@@ -1094,6 +1102,7 @@ def _aside_block() -> Iterator[Aside]:
         _withdrawn_captures(aside.pending.items())
         raise
     finally:
+        aside.closed = True
         if aside.opened is not None:
             aside.opened.shutdown(wait=True)
 
@@ -1115,6 +1124,7 @@ def _settled_aside(aside: Aside) -> frozenset[tuple]:
     the config again (`_offered_again`), which neither retries. The keys of those refused, kept ones aside."""
     settlement = _SETTLING.get()
     assert settlement is not None
+    _unreached(aside)
     captured = list(aside.pending.items())
     try:
         return _settled_captures(aside, captured, settlement)
@@ -1133,16 +1143,36 @@ def _withdrawn_captures(captured: Iterable[tuple[tuple, _AsideLaunch]]) -> None:
             lowerings.withdrawn(key, each.kernels)
 
 
+def _unreached(aside: Aside) -> None:
+    """Each launch `aside` holds that a derivation weighed and no trace called (a route's eligibility, a
+    prologue's launch alone), certified alone now (`_alone`), beside each other on the block's pool: its
+    verdict, which the block answered pending, decided what the trace took, as a stored one decides at once
+    in a process holding it, so a cold start decides as a warm one does, and a warm one certifies nothing
+    the cold one left (row 6593: a warm rerun compiled two such attention launches on its tracing thread)."""
+    with _GUARD:
+        uncalled = set(aside.awaiting.values())
+        unreached = [(key, each) for key, each in aside.pending.items()
+                     if each.kernels is None and key in uncalled]
+        # A later trace's call of one is no capture: its verdict is under way.
+        aside.awaiting.clear()
+    for key, each in unreached:
+        aside.submit(key, functools.partial(_alone, each))
+
+
+def _alone(each: _AsideLaunch) -> tuple[dict, str | None, bool]:
+    """`each`'s launch lowered alone where its call was taken and its kernels assembled (`certified`'s, for a
+    launch no trace's call is replayed for), for the GPU it was queued for."""
+    with generation.as_target(each.target):
+        return _assembled_launch(
+            _lowered_launch(each.op, each.arguments, each.config, each.placement, each.reverse), each.device)
+
+
 def _settled_captures(aside: Aside, captured: list[tuple[tuple, _AsideLaunch]], settlement: "_Settlement"
                       ) -> frozenset[tuple]:
     """`_settled_aside`'s keeping of each of `captured`, in order, the keys of those refused."""
     refused = set()
-    uncalled = set(aside.awaiting.values())
     for key, each in captured:
-        # A launch a derivation certified (a route's eligibility) and no trace called: no program holds it.
         with _GUARD:
-            if each.kernels is None and key in uncalled:
-                continue
             aside.pending.pop(key, None)
             # One certified meanwhile (a refusal's ladder, `tuning.KernelOp._certified`; another caller's
             # drain): its verdict is this block's to apply to its own scopes, which that caller never held.
@@ -1345,14 +1375,12 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
     # A refusal's next rung depends on the previous verdict. A judge also owns the process's PTX
     # dumps until it has read them. Other launches can compile independently beside the trace.
     if aside is not None and _cache.KERNEL_JUDGED.value is None and not refusals_of(key[0]):
-        aside.pending[key] = _AsideLaunch(op, arguments, config, reverse, device, stored, [reporting],
-                                          generation.gpu_target())
+        each = aside.pending[key] = _AsideLaunch(op, arguments, config, reverse, device, stored, [reporting],
+                                                 generation.gpu_target(), _certifying_placement(device))
         if _traced_for(device):
             aside.awaiting[(_launched(key[0], config, reverse), reverse)] = key
         else:
-            placement = _certifying_placement(device)
-            aside.submit(key, lambda: _assembled_launch(
-                _lowered_launch(op, arguments, config, placement, reverse), device))
+            aside.submit(key, functools.partial(_alone, each))
         return ()
 
     def lowered_here() -> tuple[dict, str | None, bool]:

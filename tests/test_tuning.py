@@ -582,7 +582,8 @@ def _derivation_call():
 
 
 def test_a_launchs_derived_config_is_kept_by_what_its_key_states_it_read(tmp_path, monkeypatch):
-    """Only facts named by a key and unchanged during derivation can survive a restart."""
+    """Only facts named by a key and unchanged during derivation can survive a restart, beside another
+    launch's refusals read as none, read again at the restart."""
     from dew.nn.kernels.templates import base, report
     from dew.nn.precision import WIDE_CPU_ARITHMETIC, wide_cpu_arithmetic
 
@@ -603,15 +604,22 @@ def test_a_launchs_derived_config_is_kept_by_what_its_key_states_it_read(tmp_pat
     assert first is not None and kept("read") == first and len(calls) == 1
     kept("read", (*contexts[:2], (("attention", "xla"),), *contexts[3:]))
     assert len(calls) == 2
+    # Another launch's refusals read as none hold it while that launch is refused nowhere (row 6593); any
+    # other fact its key does not state keeps it from the store.
+    calls.clear()
+    for _ in range(2):
+        kept("besides", observe=lambda: report.refusals_of("another launch"))
+        kept("unkeyed", observe=report.refusal_snapshot)
+    assert len(calls) == 3
+    with report.refusals():
+        report.refuse([("another launch", "a config", frozenset({"kernel"}))])
+        kept("besides", observe=lambda: report.refusals_of("another launch"))
+    assert len(calls) == 4
     calls.clear()
     for setting in ("1", "1", "0"):
         monkeypatch.setenv(WIDE_CPU_ARITHMETIC, setting)
         kept("setting", base.derivation_contexts(), wide_cpu_arithmetic)
     assert calls == [True, False]
-    calls.clear()
-    for _ in range(2):
-        kept("unkeyed", observe=lambda: report.refusals_of("another launch"))
-    assert len(calls) == 2
 
     common = derive(op, ba, target)
     with report.refusals():
