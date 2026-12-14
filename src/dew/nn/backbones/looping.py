@@ -1281,7 +1281,10 @@ def handed_copies(params, axes, mesh, keep: Callable[[tuple[str, ...], int], boo
 
 
 def query_weights(model, variables, token_shape, *, component: str | None = None):
-    """Reuse the window's trainable copies and gather the remaining layers once per query batch."""
+    """Reuse the window's trainable copies and gather the remaining layers once per query batch. A matrix
+    gathered here is handed as a window hands it (`dew.training.narrow.forward_variables`): its compute
+    copy, where the step holds one (`COPIES`), stacked beside it at its path, which the passes read
+    (`_gathered_params`), so a copy at a handed path is always a stack."""
     if placed_layout() is None:
         return variables
     mesh = jax.sharding.get_abstract_mesh()
@@ -1298,16 +1301,23 @@ def query_weights(model, variables, token_shape, *, component: str | None = None
     # Choose the storage layout before merging frozen and trainable leaves.
     prefix = () if component is None else (component,)
     roots = [root for root in ("params", FROZEN) if root in source]
+    # A window's handed matrices come with their stacked copies; those of the trainable ones gathered here
+    # are stacked from the step's copies, each laid out as its master.
+    own = GATHERED_COPY not in source
     # Its paths read where the component is stored (`stored_at`), as the passes read them (`reads_in_place`).
     with stored_at(*prefix):
         block = thaw({root: handed_copies(source[root], axes, mesh, reads, scope=(root, *prefix))
-                      for root in roots if root == FROZEN or GATHERED_COPY not in source}).get("params")
+                      for root in roots if root == FROZEN or own}).get("params")
+        copied = (handed_copies(source[COPIES], axes, mesh, reads, scope=("params", *prefix))
+                  if own and COPIES in source else {})
     # Read tables stay replicated across the walk and its later queries.
     tables: dict[tuple[str, ...], Any] = {
         (root, *prefix, name): constrained(unboxed(tree), jax.sharding.PartitionSpec())
         for root in roots for name, tree in source[root].items() if _read_leaf(model.loop, name)}
     if block:
         tables[GATHERED_COPY, *prefix] = block
+    if copied:
+        tables[COPIES, *prefix] = copied
     return merge(variables, unflatten_dict(tables))
 
 
