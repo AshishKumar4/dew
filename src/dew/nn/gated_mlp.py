@@ -17,6 +17,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Sequence
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -410,9 +411,9 @@ def priced(case: GatedCase) -> str:
     grouped call is priced as its launch runs it: the rows it gathers, every expert's matrices read. Held
     receipts: on par with apart at a 4B MLP's microbatch on a Hopper GPU, the wide form on an Ampere one;
     behind in forward at a larger microbatch, on par in training. The price is shared by every layer of
-    one activation, epilogue form, shape, dtype and precision on one target (`_paired_cheaper`)."""
+    one activation, epilogue form, shape, dtype and precision on one target (`_paired_price`)."""
     operands = _price_operands(case)
-    return 'fused' if operands is not None and _paired_cheaper(*operands) else 'apart'
+    return 'fused' if operands is not None and _paired_price(*operands).fused else 'apart'
 
 
 def paired_walks(case: GatedCase) -> tuple[float | None, float | None] | None:
@@ -421,11 +422,11 @@ def paired_walks(case: GatedCase) -> tuple[float | None, float | None] | None:
     (`fused_gemm.launch_seconds`), over the rows, groups, gather and prologue it runs with; None where the
     price weighs none (`priced`'s early refusals)."""
     operands = _price_operands(case)
-    return None if operands is None else _paired_walks(*operands)
+    return None if operands is None else _paired_price(*operands).walks
 
 
 def _price_operands(case: GatedCase) -> tuple | None:
-    """What a fused MLP's price reads of `case` (`_paired_cheaper`'s arguments), None where it prices none:
+    """What a fused MLP's price reads of `case` (`_paired_price`'s arguments), None where it prices none:
     biased, unpaired, of unlike projections, of no kernels a launch reads or of no hook made from an
     activation, each a requirement both fused forms state."""
     from dew.algebra.cost import pricing_key
@@ -450,62 +451,55 @@ def _price_operands(case: GatedCase) -> tuple | None:
             pricing_key(gpu_target()))
 
 
-@functools.lru_cache(maxsize=256)
-def _paired_walks(gated: tuple[str, float | None], form: tuple[bool, bool, int], rows: int, depth: int,
-                  hidden: int, groups: int | None, gathered: int | None, prologue: Hook | None,
-                  dtype: jnp.dtype, precision: jax.lax.PrecisionLike,
-                  target: GpuTarget) -> tuple[float | None, float | None]:
-    """`paired_walks` of `_paired_cheaper`'s arguments: the fused pair's launch through the epilogue `form`
-    runs (the rounded pair's, `activations.rounded_gated`; the retained pair's, `_RetainedPair`, where it
-    keeps the pair as residuals; none where the gated product runs after it) into its outputs, and the plain
-    pair's into its two, each at the tile it derives (`fused_gemm.launch_seconds`)."""
-    from dew.nn.kernels import fused_gemm
+class _PairedPrice(NamedTuple):
+    """A fused MLP's paired product as `priced` weighs it (`_paired_price`)."""
 
+    walks: tuple[float | None, float | None]
+    """The fused pair's launch seconds and the plain pair's, each at the tile it derives (`paired_walks`)."""
+    fused: bool
+    """Whether the fused pair prices below the products apart."""
+
+
+@functools.lru_cache(maxsize=256)
+def _paired_price(gated: tuple[str, float | None], form: tuple[bool, bool, int], rows: int, depth: int,
+                  hidden: int, groups: int | None, gathered: int | None, prologue: Hook | None,
+                  dtype: jnp.dtype, precision: jax.lax.PrecisionLike, target: GpuTarget) -> _PairedPrice:
+    """The paired product of `rows` over pairs of `[depth, hidden]` kernels (one for a dense MLP, `groups`
+    None; each of `groups` experts' for a grouped one, its rows gathered from `gathered` tokens where it
+    gathers them, through `prologue` where it scales them) on `target` in its executed `form`: whether its
+    epilogue forms `gated`'s product (the rounded pair's, `activations.rounded_gated`; none where the gated
+    product runs after it), whether that epilogue keeps the pair as residuals (`_RetainedPair`), and how many
+    outputs it writes. Its walks: the fused pair's launch through that epilogue into its outputs and the plain
+    pair's into its two, each at the tile it derives (`fused_gemm.launch_seconds`: a fused pair whose
+    epilogue holds narrower columns walks more of them); and whether the fused one prices below the products
+    apart (`fused_gemm.priced`), each arm's launch no faster than its walk. Neither walked nor fused where
+    `target` states no tensor rate, the hook untraced."""
+    from dew.nn.kernels import fused_gemm
+    from dew.nn.kernels.templates import cost
+
+    if cost.rates(target, device=True).tensor is None:
+        return _PairedPrice((None, None), False)
     hooked, retained, outputs = form
-    epilogue = None
+    consumers = epilogue = None
     if hooked:
         rounded = activations.rounded_gated(activations.gated_hook(*gated), dtype)
         epilogue = _RetainedPair(rounded) if retained else rounded
+        paired = jax.ShapeDtypeStruct((rows, 2 * hidden), dtype)
+        consumers = jax.make_jaxpr(lambda product: rounded(product[:, :hidden], product[:, hidden:]))(
+            paired).jaxpr
 
     def walked(after, count: int) -> float | None:
         return fused_gemm.launch_seconds(rows, depth, hidden, dtype, precision, paired=True,
                                          epilogue=after, out_dtypes=(dtype,) * count, target=target,
                                          groups=groups, gathered=gathered, prologue=prologue)
 
-    return walked(epilogue, outputs), walked(None, 2)
-
-
-@functools.lru_cache(maxsize=256)
-def _paired_cheaper(gated: tuple[str, float | None], form: tuple[bool, bool, int], rows: int, depth: int,
-                    hidden: int, groups: int | None, gathered: int | None, prologue: Hook | None,
-                    dtype: jnp.dtype, precision: jax.lax.PrecisionLike, target: GpuTarget) -> bool:
-    """Whether the paired product of `rows` over pairs of `[depth, hidden]` kernels (one for a dense MLP,
-    `groups` None; each of `groups` experts' for a grouped one, its rows gathered from `gathered` tokens
-    where it gathers them, through `prologue` where it scales them) prices below the products apart on
-    `target` (`priced`) in its executed `form`: whether its epilogue forms `gated`'s product (the rounded
-    pair's, `activations.rounded_gated`; none where the gated product runs after it), whether that epilogue
-    keeps the pair as residuals, and how many outputs it writes; each arm's launch no faster than its walk
-    at the tile it derives there (`_paired_walks`: a fused pair whose epilogue holds narrower columns walks
-    more of them). False where `target` states no tensor rate, the hook untraced."""
-    from dew.nn.kernels import fused_gemm
-    from dew.nn.kernels.templates import cost
-
-    if cost.rates(target, device=True).tensor is None:
-        return False
-    hooked, _, outputs = form
-    consumers = None
-    if hooked:
-        rounded = activations.rounded_gated(activations.gated_hook(*gated), dtype)
-        paired = jax.ShapeDtypeStruct((rows, 2 * hidden), dtype)
-        consumers = jax.make_jaxpr(lambda product: rounded(product[:, :hidden], product[:, hidden:]))(
-            paired).jaxpr
+    walks = (walked(epilogue, outputs), walked(None, 2))
     region = fused_gemm.Region(
         rows=rows, depth=depth, width=2 * hidden, operands=dtype, result=dtype, precision=precision,
         operand_bytes=float((rows + (groups or 1) * 2 * hidden) * depth * dtype.itemsize),
         consumers=consumers, captured_bytes=0.0, output_bytes=float(outputs * rows * hidden * dtype.itemsize),
-        launches=_paired_walks(gated, form, rows, depth, hidden, groups, gathered, prologue, dtype, precision,
-                               target))
-    return fused_gemm.priced(region, target)[2]
+        launches=walks)
+    return _PairedPrice(walks, fused_gemm.priced(region, target)[2])
 
 
 GATED_MLP: Op[GatedCase] = Op(Choice.GATED_MLP, (FUSED, WIDE, Kernel('apart', (), generic=True)), priced)
