@@ -160,12 +160,10 @@ def test_a_bf16_heads_gradients_on_the_templates_products_hold_check_1(biased, t
 
     def draw(seed):
         keys = jax.random.split(jax.random.key(seed), 4)
-        hidden, table = (jnp.round(jax.random.normal(key, shape, jnp.float32) * 8) / 8
-                         for key, shape in ((keys[0], (tokens, features)), (keys[1], (vocab, features))))
         bias = jax.random.normal(keys[2], (vocab,), jnp.float32) / 17 if biased else None
         targets = jax.random.randint(keys[3], (tokens,), 0, vocab)
         cotangent = jax.random.normal(jax.random.fold_in(keys[3], 1), (tokens,), jnp.float32)
-        return hidden.astype(jnp.bfloat16), table.astype(jnp.bfloat16), bias, targets, cotangent
+        return *_eighths(keys, tokens, features, vocab), bias, targets, cotangent
 
     def head(table, bias):
         return OutputTable(table, vocab_major=True, bias=bias, precision=chunked.BF16)
@@ -240,14 +238,7 @@ def test_a_bf16_heads_terms_and_stored_logits_from_one_launch_hold_check_1(vocab
     stored, each token's loss and log partition, and the share of its row's mass off its target, over a
     vocabulary its tiles pad and one they hold whole. Operands of eighths, so every product's sum is exact in
     any order."""
-    tokens, features = 96, 64
-
-    def draw(seed):
-        keys = jax.random.split(jax.random.key(seed), 3)
-        states, table = (jnp.round(jax.random.normal(key, shape, jnp.float32) * 8) / 8
-                         for key, shape in ((keys[0], (tokens, features)), (keys[1], (vocab, features))))
-        return (states.astype(jnp.bfloat16), table.astype(jnp.bfloat16),
-                jax.random.randint(keys[2], (tokens,), 0, vocab))
+    draw = functools.partial(_drawn_head, tokens=96, features=64, vocab=vocab)
 
     def fused(states, table, targets):
         with generation.assumed("sm90"), generation.chosen(linear_ce="mosaic"):
@@ -337,15 +328,14 @@ def test_a_fused_bf16_heads_gradients_taken_in_its_forward_on_the_templates_prod
 
     def draw(seed, biased=False):
         keys = jax.random.split(jax.random.key(seed), 5)
-        hidden, table = (jnp.round(jax.random.normal(key, shape, jnp.float32) * 8) / 8
-                         for key, shape in ((keys[0], (tokens, features)), (keys[1], (vocab, features))))
+        hidden, table = _eighths(keys, tokens, features, vocab)
         bias = jax.random.normal(keys[2], (vocab,), jnp.float32) / 17 if biased else None
         targets = jax.random.randint(keys[3], (tokens,), 0, vocab)
         # Weights known in the forward, some targets weighed at nothing.
         weights = jax.random.uniform(keys[4], (tokens,), jnp.float32) * jax.random.bernoulli(keys[4], .8,
                                                                                             (tokens,))
         cotangent = jax.random.normal(jax.random.fold_in(keys[3], 1), (), jnp.float32)
-        return hidden.astype(jnp.bfloat16), table.astype(jnp.bfloat16), bias, targets, weights, cotangent
+        return hidden, table, bias, targets, weights, cotangent
 
     def head(table, bias):
         return OutputTable(table, vocab_major=True, bias=bias, precision=chunked.BF16)
@@ -389,14 +379,8 @@ def test_a_fused_heads_predictions_are_its_launchs_none_read_back_from_its_store
     the last one padded, the launch's own (each tile's first column at its row's maximum beside its other
     terms), so no argmax reads a chunk's stored logits back (an H100's step read a 248320-word head's for
     it, 2 ms a 2048-token chunk). Operands of eighths, whose bf16 logits tie often."""
-    tokens, features, vocab = 96, 64, 300
-
-    def draw(seed):
-        keys = jax.random.split(jax.random.key(seed), 3)
-        hidden, table = (jnp.round(jax.random.normal(key, shape, jnp.float32) * 8) / 8
-                         for key, shape in ((keys[0], (tokens, features)), (keys[1], (vocab, features))))
-        return (hidden.astype(jnp.bfloat16), table.astype(jnp.bfloat16),
-                jax.random.randint(keys[2], (tokens,), 0, vocab))
+    vocab = 300
+    draw = functools.partial(_drawn_head, tokens=96, features=64, vocab=vocab)
 
     def predicted(hidden, table, targets, kernel="mosaic"):
         def loss(hidden, table):
@@ -418,6 +402,20 @@ def test_a_fused_heads_predictions_are_its_launchs_none_read_back_from_its_store
         args = draw(seed)
         np.testing.assert_array_equal(jax.jit(predicted)(*args),
                                       jax.jit(functools.partial(predicted, kernel="xla"))(*args))
+
+
+def _eighths(keys, tokens: int, features: int, vocab: int) -> tuple[jax.Array, jax.Array]:
+    """A bf16 head's states `[tokens, features]` and matrix `[vocab, features]` of eighths, drawn at `keys`'
+    first two: every product's sum exact in any order."""
+    states, table = (jnp.round(jax.random.normal(key, shape, jnp.float32) * 8) / 8
+                     for key, shape in ((keys[0], (tokens, features)), (keys[1], (vocab, features))))
+    return states.astype(jnp.bfloat16), table.astype(jnp.bfloat16)
+
+
+def _drawn_head(seed, tokens: int, features: int, vocab: int) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """`_eighths` at `seed` and each token's target column."""
+    keys = jax.random.split(jax.random.key(seed), 3)
+    return *_eighths(keys, tokens, features, vocab), jax.random.randint(keys[2], (tokens,), 0, vocab)
 
 
 def _equations(jaxpr, primitive: str) -> list:
@@ -473,11 +471,8 @@ def test_a_target_past_the_vocabulary_scores_its_partition_on_the_fused_loss():
     tokens, features, vocab = 96, 64, 97
 
     def draw(seed):
-        keys = jax.random.split(jax.random.key(seed), 3)
-        hidden, table = (jnp.round(jax.random.normal(key, shape, jnp.float32) * 8) / 8
-                         for key, shape in ((keys[0], (tokens, features)), (keys[1], (vocab, features))))
-        targets = jax.random.randint(keys[2], (tokens,), 0, vocab).at[::7].set(vocab)
-        return hidden.astype(jnp.bfloat16), table.astype(jnp.bfloat16), targets
+        hidden, table, targets = _drawn_head(seed, tokens, features, vocab)
+        return hidden, table, targets.at[::7].set(vocab)
 
     def loss(kernel):
         def run(hidden, table, targets):
