@@ -440,6 +440,30 @@ class ResidualReads:
     anchor, the previous pass's sub-blocks and its own by one read of the loop's (`loop_core_read`),
     weighed as the stream weighs them (`core_starts`), so its departure is zero at its
     drawn parameters; a first pass has no previous sub-blocks, which its core read masks."""
+    sublayers: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Whether each layer's feed-forward reads the sources apart from its mixer: a second read a layer
+    (`loop_read_mlp_<layer>`), between the mixer's write and the feed-forward, over the same sources with its
+    sub-block's partial offset holding the mixer's update (one source more at a sub-block's first layer,
+    `sources`' `mid`), its shift taken back off the feed-forward's output as the layer's is."""
+    differential_attention: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Whether a later evaluation's softmax-attention layers difference their attention against the stream
+    before their reads (`dew.nn.protocols.ReadsReference`): each head's output `M` less `λ` times its
+    reference's `R`, the reference's queries the layer's own projection of that stream over the same keys and
+    values (one attention, no cache of its own), `(M - λ R) / (1 - λ₀)` with `λ` each token's and head's
+    sigmoid of the stream's normalized rows, starting at `λ₀` (`dew.nn.inputs.REFERENCE_START`) so the pass
+    is its own where its reads depart from nothing; a block's other mixers (a linear attention's) read
+    none. The first pass is the decoder's own."""
+
+    @classmethod
+    def loop_res(cls, block_size: int, read_at: PassReads | TimeReads, **overrides) -> ResidualReads:
+        """Residual reads as LoopRes reads its looped layers (arXiv 2611.31094, its Eq. 3 and Fig. 8): each
+        sublayer's input the softmax mixture of its sources (`anchored` False, `sublayers`), each scored by
+        its unscaled content query against the source's normalized rows plus its identity query against the
+        source's key (`identity_keys`, `scaled` False), and each pass's output read once more before the coda
+        (`core_read`); `overrides` any field's own value."""
+        fields = {"identity_keys": True, "scaled": False, "anchored": False, "core_read": True,
+                  "sublayers": True}
+        return cls(block_size, read_at, **{**fields, **overrides})
 
     def __post_init__(self):
         if isinstance(self.block_size, bool) or not isinstance(self.block_size, int) or self.block_size < 1:
@@ -452,7 +476,8 @@ class ResidualReads:
             if type(size) is not int or size < 0:
                 raise ValueError(f"{name} must be a nonnegative integer, got {size!r}")
         switches = {"step_gate": self.step_gate, "identity_keys": self.identity_keys, "scaled": self.scaled,
-                    "anchored": self.anchored, "core_read": self.core_read}
+                    "anchored": self.anchored, "core_read": self.core_read, "sublayers": self.sublayers,
+                    "differential_attention": self.differential_attention}
         for name, chosen in switches.items():
             if not isinstance(chosen, bool):
                 raise TypeError(f"{name} must be a boolean")
@@ -468,13 +493,14 @@ class ResidualReads:
                              "layers, which do not cut it evenly")
         return tuple((start, start + self.block_size) for start in range(first, end, self.block_size))
 
-    def sources(self, span: tuple[int, int], layer: int) -> int:
+    def sources(self, span: tuple[int, int], layer: int, *, mid: bool = False) -> int:
         """How many sources `layer`'s read takes: the block's input, the last estimate's sub-blocks, its
         own evaluation's finished ones, and its own sub-block's partial offset past the sub-block's first
-        layer."""
+        layer; its feed-forward's (`mid`, `sublayers`) the partial offset at every layer, its mixer's update
+        among it."""
         first, _ = span
         block, place = divmod(layer - first, self.block_size)
-        return self.fixed_sources(span) + block + (place > 0)
+        return self.fixed_sources(span) + block + (place > 0 or mid)
 
     def fixed_sources(self, span: tuple[int, int]) -> int:
         """The sources every read of a later evaluation takes: the block's input, the last estimate's
@@ -486,14 +512,23 @@ class ResidualReads:
         sub-block's and one partial offset's, as a scan over the sub-blocks pads every read's to."""
         return self.fixed_sources(span) + len(self.sub_blocks(span))
 
-    def source_slots(self, span: tuple[int, int], layer: int) -> tuple[int, ...]:
-        """Where each of `layer`'s sources (`sources`) lies among the slots (`source_count`): the fixed
-        sources and its evaluation's finished sub-blocks in their place, its own sub-block's partial offset
-        in the last (the slot of its bias, and of its source's key, `identity_keys`)."""
+    def source_slots(self, span: tuple[int, int], layer: int, *, mid: bool = False) -> tuple[int, ...]:
+        """Where each of `layer`'s sources (`sources`, its feed-forward's where `mid`) lies among the slots
+        (`source_count`): the fixed sources and its evaluation's finished sub-blocks in their place, its own
+        sub-block's partial offset in the last (the slot of its bias, and of its source's key,
+        `identity_keys`)."""
         first, _ = span
         block, place = divmod(layer - first, self.block_size)
-        partial = (self.source_count(span) - 1,) if place else ()
+        partial = (self.source_count(span) - 1,) if place or mid else ()
         return (*range(self.fixed_sources(span) + block), *partial)
+
+    def read_sources(self, span: tuple[int, int]) -> tuple[int, ...]:
+        """Each read's sources in a later evaluation (`sources`): its layers', then, under `sublayers`, their
+        feed-forwards'."""
+        layers = range(*span)
+        mids = layers if self.sublayers else ()
+        return (*(self.sources(span, layer) for layer in layers),
+                *(self.sources(span, layer, mid=True) for layer in mids))
 
     def core_starts(self, span: tuple[int, int]) -> tuple[float, ...]:
         """The weight `ω` a pass's output gives each of its core read's sources (`core_read`): one on the
@@ -501,9 +536,10 @@ class ResidualReads:
         blocks = len(self.sub_blocks(span))
         return (1.0, *(0.0,) * blocks, *(1.0,) * blocks)
 
-    def starts(self, span: tuple[int, int], layer: int) -> tuple[float, ...]:
-        """The weight `ω` the stream gives each of `layer`'s sources (`sources`), in their order."""
-        blocks, count = len(self.sub_blocks(span)), self.sources(span, layer)
+    def starts(self, span: tuple[int, int], layer: int, *, mid: bool = False) -> tuple[float, ...]:
+        """The weight `ω` the stream gives each of `layer`'s sources (`sources`, its feed-forward's where
+        `mid`), in their order."""
+        blocks, count = len(self.sub_blocks(span)), self.sources(span, layer, mid=mid)
         previous = (1.0, *(float(self.previous_weight),) * blocks)
         if self.memory_lanes:
             previous += (0.0,)
@@ -721,6 +757,73 @@ def core_read(module, reads: ResidualReads, anchor, point, offsets, state, weigh
     keys = (constrained(module.loop_core_keys, jax.sharding.PartitionSpec()) if reads.identity_keys
             else None)
     return shifted_input(state, module.loop_core_read(values, weights, keys, valid=valid))[0]
+
+
+def read_modules(model, num_layers: int, features: int, norm_eps: float, stream) -> None:
+    """Declare the reads and optional pass controls in the looped module's own scope: a read a layer of the
+    loop's block (`loop_read_<layer>`), and under `sublayers` its feed-forward's (`loop_read_mlp_<layer>`)."""
+    from .attention_residuals import DepthAttention
+
+    loop = model.loop
+    reads = loop.rule
+    assert isinstance(reads, ResidualReads)
+    span = loop.span(num_layers)
+    rows = reads.read_at.rows
+
+    def site(layer: int, name: str, *, mid: bool = False):
+        starts = tuple(float(np.asarray(w, stream)) for w in reads.starts(span, layer, mid=mid))
+        return DepthAttention(emb_features=features, norm_eps=norm_eps, sources=len(starts), rows=rows,
+                              name=name, adapter_rank=reads.adapter_rank, anchored=starts,
+                              scaled=reads.scaled, identity_keys=reads.identity_keys,
+                              mixture=not reads.anchored)
+
+    model.loop_reads = [site(layer, f'loop_read_{layer}') for layer in range(*span)]
+    model.loop_mid_reads = ([site(layer, f'loop_read_mlp_{layer}', mid=True) for layer in range(*span)]
+                            if reads.sublayers else [])
+    if reads.identity_keys:
+        # A key a source slot, drawn apart (N(0, I)), which each read's identity query, drawn at zero, scores.
+        model.loop_keys = model.param('loop_keys', nn.initializers.normal(1.0),
+                                      (reads.source_count(span), features), jnp.float32)
+    if reads.core_read:
+        starts = reads.core_starts(span)
+        model.loop_core_read = DepthAttention(
+            emb_features=features, norm_eps=norm_eps, sources=len(starts), rows=rows, name='loop_core_read',
+            anchored=starts, scaled=reads.scaled, identity_keys=reads.identity_keys,
+            mixture=not reads.anchored)
+        if reads.identity_keys:
+            model.loop_core_keys = model.param('loop_core_keys', nn.initializers.normal(1.0),
+                                               (len(starts), features), jnp.float32)
+    if isinstance(reads.read_at, TimeReads) and reads.read_at.anchor_shift:
+        model.loop_shift = AnchorShift(rows, features, name='loop_shift')
+    if reads.step_gate:
+        model.loop_step_gate = StepGate(rows, features, norm_eps, name='loop_step_gate')
+    if reads.memory_lanes:
+        model.loop_memory = CrossPassMemory(rows, reads.memory_lanes, features, norm_eps, name='loop_memory')
+
+
+def draw_reads(model, x) -> None:
+    """Draw every read of a residual-read loop (`ResidualReads`) on stand-in sources, each as many as its
+    layer reads, and its anchor shift where it holds one: a model drawn at any count of passes, one among
+    them, holds every parameter its loop reads at any other."""
+    reads = model.loop.rule
+    assert isinstance(reads, ResidualReads)
+    span = model.loop.span(model.num_layers)
+    rows = jnp.zeros((reads.read_at.rows,), jnp.float32)
+    for mid, sites in ((False, model.loop_reads), (True, model.loop_mid_reads)):
+        if not sites:
+            continue
+        for layer, read in zip(range(*span), sites, strict=True):
+            keys = loop_keys(model, reads, reads.source_slots(span, layer, mid=mid))
+            read((x,) * reads.sources(span, layer, mid=mid), rows, keys)
+    if reads.core_read:
+        keys = model.loop_core_keys if reads.identity_keys else None
+        model.loop_core_read((x,) * len(reads.core_starts(span)), rows, keys)
+    if isinstance(reads.read_at, TimeReads) and reads.read_at.anchor_shift:
+        model.loop_shift(rows)
+    if reads.step_gate:
+        model.loop_step_gate(x, x, rows)
+    if reads.memory_lanes:
+        model.loop_memory.read(jnp.broadcast_to(x, (reads.memory_lanes, *x.shape)), rows)
 
 
 def exit_buffers(model, x, count: int, states: bool, outputs: bool, gated: bool) -> tuple:
