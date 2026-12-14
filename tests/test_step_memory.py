@@ -9,7 +9,6 @@ cuts its cases among tasks by their recorded seconds, as any file's."""
 import pytest
 from step_memory import cases, holds
 
-
 pytestmark = pytest.mark.greedy_extraction
 """The step's memory alone, its kernels' derivations extracted greedily as a run's are: solved by the oracle
 again, they took most of a cold case's seconds."""
