@@ -136,14 +136,17 @@ def _exchange_mesh():
 
 
 @pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("pieces", [1, 2])
 @pytest.mark.parametrize("routing", ["balanced", "skewed"])
-def test_an_exchange_cut_into_updates_moves_each_row_where_its_whole_run_moves_it(routing):
+def test_an_exchange_cut_into_updates_moves_each_row_where_its_whole_run_moves_it(routing, pieces):
     """An exchange whose runs are cut into updates (`moe._exchanged`, as many as a GPU's multiprocessors take
-    over the shards, `exchange_updates`) lands every row where XLA's ragged all-to-all of the whole runs lands
-    it, and its reverse, the exchange back over the runs each device holds (no exchange of their offsets, no
-    mask of the rows written), returns every cotangent as JAX's own transpose of that all-to-all does, bit for
-    bit, over an Explicit expert axis: runs of a balanced routing, and of one skewed onto a shard, some
-    empty, others shorter than the updates."""
+    over the runs, `exchange_updates`), or moved as one block a peer (a CPU's, `moe._blocked`), lands every
+    row where XLA's ragged all-to-all of the whole runs lands it, and its reverse, the exchange back over the
+    runs each device holds (no exchange of their offsets, no mask of the rows written), returns every
+    cotangent as JAX's own transpose of that all-to-all does, bit for bit, over an Explicit expert axis: runs
+    of a balanced routing, and of one skewed onto a shard, some empty, others shorter than the updates; one
+    run a peer, or each cut in two pieces landing grouped piece by piece, sender by sender within a piece,
+    as an exchange's pieces land by expert (`moe._landed`)."""
     from jax.sharding import PartitionSpec as P
 
     from dew.nn.moe import Runs, _exchanged
@@ -153,28 +156,43 @@ def test_an_exchange_cut_into_updates_moves_each_row_where_its_whole_run_moves_i
     share, width = int(table.max()), 8
     mesh = _exchange_mesh()
 
-    def moved(operand, updates):
+    def moved(operand, exchange):
         def shard(operand):
             me = jax.lax.axis_index("expert")
             sizes = jnp.asarray(table, jnp.int32)
             starts = jnp.cumsum(sizes, axis=1) - sizes
-            sent = Runs(starts[me], sizes[me], jnp.full((4,), me * share, jnp.int32))
-            output = jnp.zeros((4 * share, width), operand.dtype)
-            if updates is None:
-                return jax.lax.ragged_all_to_all(operand, output, *sent, sizes[:, me], axis_name="expert")
-            received = Runs(jnp.arange(4, dtype=jnp.int32) * share, sizes[:, me], starts[:, me])
-            return _exchanged(operand, output, sent, received, updates=updates)
+            first = sizes // 2 if pieces == 2 else sizes
+            # Each piece's rows `[sender, receiver]`, where it starts in its sender's run, and where it lands:
+            # after the earlier pieces' groups and the piece's earlier senders.
+            parts, within = [first, sizes - first][:pieces], [jnp.zeros_like(sizes), first][:pieces]
+            groups = [part.sum(0) for part in parts]
+            landing = [sum(groups[:index], jnp.zeros(4, jnp.int32))[None] + jnp.cumsum(part, axis=0) - part
+                       for index, part in enumerate(parts)]
+
+            def runs(*arrays):
+                return Runs(*(jnp.stack(each, axis=1).ravel() for each in arrays))
+
+            sent = runs([starts[me] + offset[me] for offset in within], [part[me] for part in parts],
+                        [place[me] for place in landing])
+            received = runs([place[:, me] for place in landing], [part[:, me] for part in parts],
+                            [starts[:, me] + offset[:, me] for offset in within])
+            return exchange(operand, jnp.zeros((4 * share, width), operand.dtype), sent, received)
 
         return jax.shard_map(shard, mesh=mesh, in_specs=P("expert"), out_specs=P("expert"))(operand)
+
+    def whole(operand, output, sent, received):
+        return jax.lax.ragged_all_to_all(operand, output, *sent, received.sizes, axis_name="expert")
 
     rows = jax.sharding.NamedSharding(mesh, P("expert"))
     operand = jax.device_put(jax.random.normal(jax.random.key(0), (4 * 4 * share, width)), rows)
     cotangent = jax.device_put(jax.random.normal(jax.random.key(1), (4 * 4 * share, width)), rows)
-    whole, whole_vjp = jax.vjp(functools.partial(moved, updates=None), operand)
-    for updates in (1, 2, 3, 8):
-        cut, cut_vjp = jax.vjp(functools.partial(moved, updates=updates), operand)
-        assert np.array_equal(np.asarray(cut), np.asarray(whole)), updates
-        assert np.array_equal(np.asarray(cut_vjp(cotangent)[0]), np.asarray(whole_vjp(cotangent)[0])), updates
+    expected, expected_vjp = jax.vjp(functools.partial(moved, exchange=whole), operand)
+    for updates in (None, 1, 2, 3, 8):
+        exchange = functools.partial(_exchanged, updates=updates)
+        cut, cut_vjp = jax.vjp(functools.partial(moved, exchange=exchange), operand)
+        assert np.array_equal(np.asarray(cut), np.asarray(expected)), updates
+        pulled, wanted = cut_vjp(cotangent)[0], expected_vjp(cotangent)[0]
+        assert np.array_equal(np.asarray(pulled), np.asarray(wanted)), updates
 
 
 EXCHANGE_ROUTINGS = {
@@ -248,44 +266,76 @@ def test_an_exchange_takes_the_rounds_its_routing_needs_and_lands_every_slot(rou
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=name)
 
 
-def test_an_exchanges_gradient_lowered_for_gpus_moves_its_rows_over_their_own_runs():
-    """`moe._exchange_shard`'s gradient lowered for four H100s: every exchange, each round's and its
-    reverse's, cuts its runs into more updates than the shards (`exchange_updates`, two blocks on every
-    multiprocessor) and moves back over the runs each device holds, with no all-to-all of their offsets
-    (`moe._exchanged`), and every reordering of the rows reverses by its inverse's gather (`moe._permute`):
-    the program's one scatter of float rows sums each token's routes into its row (`rows_gathered_wide`),
-    none a permutation's atomic adds."""
+def test_an_exchanges_step_lowered_for_gpus_moves_its_rows_over_their_own_runs():
+    """`moe._exchange_shard` over bf16 tokens lowered for four H100s. Its forward gathers the tokens' rows as
+    they are, no fp32 copy of them (`rows_gathered_wide`), and reorders rows twice, the slots sorted by
+    expert and then back in their own order: a round's rows land on their shard grouped by expert
+    (`moe._landed`), projected as they lie. Its gradient: every exchange, each round's and its reverse's, cuts
+    its runs into more updates than the shards (`exchange_updates`, two blocks on every multiprocessor) and
+    moves back over the runs each device holds, with no all-to-all of their offsets (`moe._exchanged`); its
+    one sort orders the slots by expert under an unsigned key (`moe.expert_order`); and every reordering of
+    the rows reverses by its inverse's gather (`moe._permute`): its one scatter of float rows sums each
+    token's routes into its row in fp32, none a permutation's atomic adds (rows 16616, 16639)."""
     from jax.extend.mlir import ir
     from jax.sharding import PartitionSpec as P
     from kernel_compile import Expected, lowered_for
 
     from dew.nn.kernels.lowered import read_operations
 
-    shard = _exchange_shard_of(_exchange_project())
+    mapped = jax.shard_map(_exchange_shard_of(_exchange_project()), in_specs=P("expert"),
+                           out_specs=P("expert"))
 
     def loss(x, indices, scales, weights):
-        out = jax.shard_map(shard, in_specs=P("expert"), out_specs=P("expert"))(x, indices, scales, weights)
+        out = mapped(x, indices, scales, weights).astype(jnp.float32)
         return jnp.sum(out * out)
 
-    shapes = (jax.ShapeDtypeStruct((64, 16), jnp.float32), jax.ShapeDtypeStruct((64, 2), jnp.int32),
+    shapes = (jax.ShapeDtypeStruct((64, 16), jnp.bfloat16), jax.ShapeDtypeStruct((64, 2), jnp.int32),
               jax.ShapeDtypeStruct((4,), jnp.float32), jax.ShapeDtypeStruct((64, 2), jnp.float32))
-    lowered = lowered_for(jax.grad(loss, argnums=(0, 2, 3)), shapes, "sm90",
-                          Expected((("expert", 4),), (P("expert"),) * 4, frozenset()))
+    placed = Expected((("expert", 4),), (P("expert"),) * 4, frozenset())
 
     def read(operation):
-        # Each exchange's offsets, one an update; an all-to-all; a scatter of floats.
+        # Each exchange's offsets, one an update; an all-to-all; a sort's key; a scatter or a gather of
+        # float rows; a bf16 array widened.
         if operation.name == "stablehlo.custom_call":
             target = ir.StringAttr(operation.attributes["call_target_name"]).value
             return ("exchange", ir.RankedTensorType(operation.operands[2].type).shape[0]
                     ) if target == "ragged_all_to_all" else None
         if operation.name == "stablehlo.all_to_all":
             return "all-to-all", None
-        if operation.name == "stablehlo.scatter":
-            element = ir.RankedTensorType(operation.results[0].type).element_type
-            return ("float scatter", None) if isinstance(element, ir.FloatType) else None
+        if operation.name == "stablehlo.sort":
+            return "sort", str(ir.RankedTensorType(operation.operands[0].type).element_type)
+        typed = [ir.RankedTensorType(value.type) for value in (*operation.operands, *operation.results)]
+        if operation.name in ("stablehlo.scatter", "stablehlo.gather"):
+            float_rows = isinstance(typed[-1].element_type, ir.FloatType) and typed[-1].rank == 2
+            kind = "float scatter" if operation.name == "stablehlo.scatter" else "rows gathered"
+            return (kind, tuple(typed[-1].shape)) if float_rows else None
+        widened = [str(each.element_type) for each in typed] == ["bf16", "f32"]
+        if operation.name == "stablehlo.convert" and widened:
+            return "widened", tuple(typed[0].shape)
         return None
 
-    found = read_operations(lowered, read)
+    forward = read_operations(lowered_for(mapped, shapes, "sm90", placed), read)
+    assert ("widened", (16, 16)) not in forward, forward
+    regathered = [shape for kind, shape in forward if kind == "rows gathered"]
+    assert regathered == [(32, 16)] * 2, forward
+    found = read_operations(lowered_for(jax.grad(loss, argnums=(0, 2, 3)), shapes, "sm90", placed), read)
     updates = [count for kind, count in found if kind == "exchange"]
     assert updates and all(count > 4 for count in updates), found
-    assert [kind for kind, _ in found if kind != "exchange"] == ["float scatter"], found
+    assert [each for each in found if each[0] in ("sort", "all-to-all", "float scatter")] == [
+        ("sort", "ui16"), ("float scatter", (16, 16))], found
+
+
+def test_a_routers_int16_experts_sort_as_one_radix_sort_on_a_gpu():
+    """Expert ids a router writes as int16 (`moe.capacity_positions`' queue of a sequence's slots), compiled
+    for a B300: their sort keys them unsigned (`moe.expert_order`), which XLA runs as one CUB radix sort over
+    the slots, never the bitonic network a signed 16-bit key ran (row 16639)."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.moe import capacity_positions
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    indices = jax.ShapeDtypeStruct((1, 4096, 2), jnp.int16)
+    compiled = lowered_for(lambda ids: capacity_positions(ids, 256, 1.0)[0], (indices,), "sm103").compile()
+    held = hlo_instructions(compiled).values()
+    assert [each for each in held if each.target.startswith("xla.gpu.ext.cub_sort")]
+    assert not [each for each in held if "sort" in {each.op, *each.fused}]
