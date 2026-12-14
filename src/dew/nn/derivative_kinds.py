@@ -94,13 +94,20 @@ class KernelGlue:
     launch the binder binds with a meaning (`dew.nn.derivatives.bind`, `Realization.launch`) carries that
     statement (`declared`), its call's statics and the call's layout (`layout(function, *arrays)`: any
     function, the meaning among them, called as the span calls its own over the span's arrays, its operand
-    tree, keywords and constants placed: a call of tuples of sides and tables as a flat one), so a reader
-    of its span reaches the meaning its derivatives are XLA's of; none is compared or hashed, so every such
-    span keys as its function alone (a call's meaning made at each use keys no span apart)."""
+    tree, keywords and constants placed: a call of tuples of sides and tables as a flat one), and the types
+    of the arrays it was bound over (`operands`), so a reader of its span reaches the meaning its
+    derivatives are XLA's of, and takes the span for it only where its operands are still those (a
+    transformation's span, a batch's or a pruned one's, reads others); none is compared or hashed, so every
+    such span keys as its function alone (a call's meaning made at each use keys no span apart). A launch's
+    forward and its pullback are spans declared so too (`dew.nn.derivatives._launched`): the forward with
+    the launch's statement, its value then whatever it saves; the pullback with a statement whose meaning is
+    the launch's reverse mode of its meaning, the binder's, at the forward's operands and the outputs'
+    cotangent."""
 
     declared: Statement | None = dataclasses.field(default=None, compare=False)
     statics: tuple[tuple[int, object], ...] = dataclasses.field(default=(), compare=False)
     layout: Callable | None = dataclasses.field(default=None, compare=False)
+    operands: tuple = dataclasses.field(default=(), compare=False)
 
 
 def undeclared[K](kind: K) -> K | Protected | KernelGlue:

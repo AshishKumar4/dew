@@ -321,22 +321,27 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
         inputs, formed = with_gradients_formed(tuple(inputs), tuple(gradients))
         return (*inputs, *formed)
 
-    # The launch's value, and its primal where it states one, each a span declared with its statement: the
-    # spans a reader replays as the meaning, called as the meaning is. The rule's own spans (its forward's
-    # residuals, its pullback, its tangents) are undeclared glue, their calls none of the meaning's.
+    # The launch's value, its primal where it states one, and its forward, each a span declared with its
+    # statement, the forward's value its first outputs and what it saves after them; and its pullback a span
+    # declared with this reverse mode of its meaning as the statement's (`pulled`): the spans a reader
+    # replays as the meaning or its reverse, called as they are (`dew.algebra.fusion`, which writes a
+    # launch's region where its neighbours join it). The rule's own spans (its tangents, the rule around a
+    # level) are undeclared glue, as partial evaluation splits them into pieces that compute neither.
     value = bound_span(kind, realization.value)
     primal = None if (stated := _primal(realization)) is None else bound_span(kind, stated)
 
     def saving_nothing(*operands):
         return value(*operands), ()
 
-    forward = saving_nothing if realization.forward is None else realization.forward
+    forward = (saving_nothing if realization.forward is None
+               else bound_span(kind, realization.forward, saving=True))
     reverse = backward if realization.pulled is None else realization.pulled
+    pulled = dataclasses.replace(kind, declared=Statement(kind.declared.contract, meaning=backward))
     return contracted("test_a_bound_launch_holds_every_order")(linear_tangent(
         forward, reverse, meaning, kind=KernelGlue(), live_cotangents=True,
         zero_cotangents=realization.zero_cotangents, primal=primal, nested=realization.nested,
         unread=realization.unread, live_forward=realization.live_forward, traced=realization.traced,
-        wide_orders=True))
+        wide_orders=True, pulled_kind=pulled))
 
 
 def _primal(realization: Realization) -> Callable | None:
@@ -904,15 +909,16 @@ def declared_tangent[Value](kind: TangentKind, primal: Callable[..., Value], tan
     each one marked call of `kind` (`bound_span`) within the custom rule, as `declared_derivative` declares
     its; a surrogate's tangent is `surrogate`'s, whose rule reads the surrogate's own value, so a second
     order meets the rule again (`TangentKind`). A protected kind that states the operation its primal
-    computes (`Protected.computes`) states it of the primal alone: the rule's span is protected stating
-    nothing, as partial evaluation splits it into pieces that compute no such one operation; the statement
-    it is declared with is the binder's to state (`bound_kind`). `rule_kind`, where given, is the rule's own
-    kind apart from the primal's: an accurate primal kept `Protected` beside a rule the engine derived
-    (`Algebra`, `dew.algebra.tangents.derived`)."""
+    computes (`Protected.computes`) states it of the primal alone, as a launch's declared span (`KernelGlue`)
+    states its statement: the rule's span is of the kind stating nothing (`undeclared`), as partial
+    evaluation splits it into pieces that compute no such one operation; the statement it is declared with
+    is the binder's to state (`bound_kind`). `rule_kind`, where given, is the rule's own kind apart from the
+    primal's: an accurate primal kept `Protected` beside a rule the engine derived (`Algebra`,
+    `dew.algebra.tangents.derived`)."""
     fixed = tuple(nondiff_argnums)
     rule = contracted("test_a_declared_derivative_holds_every_order")(
         jax.custom_jvp(bound_span(kind, primal, static=fixed), nondiff_argnums=fixed))
-    ruled = rule_kind if rule_kind is not None else Protected() if isinstance(kind, Protected) else kind
+    ruled = rule_kind if rule_kind is not None else undeclared(kind)
     rule.defjvp(bound_span(ruled, tangent, static=range(len(fixed))), symbolic_zeros=symbolic_zeros)
     return rule
 
@@ -969,7 +975,8 @@ def bound_span[Result](kind: Kind, function: Callable[..., Result], *,
             tuple(leaf.perturbed if isinstance(leaf, CustomVJPPrimal) else None for leaf in held), statics)
         declared = kind
         if isinstance(kind, KernelGlue) and kind.declared is not None:
-            declared = dataclasses.replace(kind, statics=statics, layout=layout)
+            declared = dataclasses.replace(kind, statics=statics, layout=layout,
+                                           operands=tuple(jax.typeof(_array(leaf)) for leaf in held))
         elif isinstance(kind, Protected) and kind.declared is not None:
             plain = not named and len(leaves) == len(places) == len(operands) and all(
                 leaf is operand for leaf, operand in zip(held, operands, strict=True))
@@ -1318,7 +1325,7 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
                    live_cotangents: bool = False, zero_cotangents: bool = False,
                    primal: Callable | None = None, nested: bool = True,
                    unread: tuple[int, ...] = (), traced: bool = False, live_forward: bool = False,
-                   wide_orders: bool = False) -> Callable:
+                   wide_orders: bool = False, pulled_kind: TangentKind | None = None) -> Callable:
     """A fused kernel as one function of its operands, differentiated at every order through
     `portable`, the same arithmetic in XLA, while every level of it runs the kernels.
     `forward(*operands)` gives the kernel's output and what its backward reads (`saved`, a tree of
@@ -1353,7 +1360,8 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
     `forward` and `backward` as written (row 8656: the turned rule's crossing form). With `wide_orders` (a
     launch the binder binds, `dew.nn.derivatives._launched`, its cotangents live), the pullback whose tangent
     a higher order takes sums its routes as the launch's first order does, wide where routes meet and typed
-    elsewhere (`widening.wide_pullback`, row 13588)."""
+    elsewhere (`widening.wide_pullback`, row 13588). `pulled_kind`, where given, is the pullback's span's own
+    kind (a launch's declared reverse, `_launched`), `kind` where None."""
     from dew.nn.kernels.generation import linear_map
 
     def produced_jvp(primals, tangents):
@@ -1386,7 +1394,8 @@ def linear_tangent(forward: Callable, backward: Callable, portable: Callable, *,
         return value, symbolic_tangent(pullback, (operands, cotangent), (doperands, dcotangent), value)
 
     pulled = pulled_by if traced else contracted("test_an_embedding_lookup_holds_every_order")(
-        declared_tangent(kind, pulled_by, pulled_jvp, nondiff_argnums=(3,), symbolic_zeros=True))
+        declared_tangent(kind if pulled_kind is None else pulled_kind, pulled_by, pulled_jvp,
+                         nondiff_argnums=(3,), symbolic_zeros=True))
 
     def bounded_jvp(primals, tangents):
         # Only the perturbed operands are the linear map's: its transpose takes no known zero.

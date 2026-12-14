@@ -918,14 +918,14 @@ def _entry(equation: jcore.JaxprEqn) -> str | None:
     """How the pass enters `equation`'s bodies (`_within`): each a region of its own ("region": a call's,
     control flow's, a marked span's of `WITHIN`, an Algebra span's it does not open; "mapped": a manual
     mesh's, in the map's context), or only its body's own bodies ("opened": an Algebra span opened into the
-    region around it, `_opening`); None for an opaque leaf (a protected span's, a native kernel's, any
+    region around it, `opening`); None for an opaque leaf (a protected span's, a native kernel's, any
     other's)."""
     if _mapped(equation):
         return "mapped"
     if _holds_regions(equation) or _marked(equation, WITHIN) or (
-            _marked(equation, (Algebra,)) and _opening(equation) is None):
+            _marked(equation, (Algebra,)) and opening(equation) is None):
         return "region"
-    return "opened" if _opening(equation) is not None else None
+    return "opened" if opening(equation) is not None else None
 
 
 def _entered(equation: jcore.JaxprEqn,
@@ -1096,7 +1096,7 @@ def _reclosed(jaxpr: jcore.Jaxpr, spans: Sequence[_Span], spliced: Mapping[int, 
     return with_equations(jaxpr, equations)
 
 
-def _opening(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
+def opening(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
     """The body of an Algebra span the pass opens into the region around it (`_opened`), the program its
     call runs on its operands one for one (`called`), None for any other equation: a span of no effects
     over arrays alone, whose renamed variables no effect names (a reference's would). Any other Algebra
@@ -1124,8 +1124,8 @@ def _rewritten(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturatio
     an enclosing `_read` (`_cleaned`) skip redundant recursive DCE passes."""
     read = closed if _cleaned else _read(closed)
     base = None if _scope is None else _scope.fusion_base
-    # A launch of XLA's arithmetic a product's region takes opened first (`fusion.opened_launches`): its
-    # bodies, rewritten within, would hold its statement no more.
+    # A bound launch, an Algebra span or a laid call a product's region reaches across opened first
+    # (`fusion.opened_launches`): its bodies, rewritten within, would hold its statement no more.
     made = _within(fusion.opened_launches(read, _base=base) if kernels else read, accurate, saturation,
                    kernels, _scope=_scope)
     if _saturating(accurate):
@@ -1165,11 +1165,11 @@ class _Span(NamedTuple):
 
 
 def _opened(jaxpr: jcore.Jaxpr, spans: list[_Span] | None = None) -> jcore.Jaxpr:
-    """`jaxpr` with each Algebra span's call it opens (`_opening`, one of no constants) replaced by its body's
+    """`jaxpr` with each Algebra span's call it opens (`opening`, one of no constants) replaced by its body's
     equations, nested spans opened too, over the call's operands, and each reader of the call's results
     reading what its body computes them as; `jaxpr` itself where it holds none. Each span it opens recorded
     in `spans` (`_Span`), where given, so one no rewrite crosses is closed again (`_reclosed`)."""
-    if all(_opening(equation) is None for equation in jaxpr.eqns):
+    if all(opening(equation) is None for equation in jaxpr.eqns):
         return jaxpr
     computed: dict[jcore.Var, jcore.Var | jcore.Literal] = {}
     equations: list[jcore.JaxprEqn] = []
@@ -1179,11 +1179,11 @@ def _opened(jaxpr: jcore.Jaxpr, spans: list[_Span] | None = None) -> jcore.Jaxpr
 
     for equation in jaxpr.eqns:
         equation = equation.replace(invars=[outer(atom) for atom in equation.invars])
-        opening = _opening(equation)
-        if opening is None:
+        body = opening(equation)
+        if body is None:
             equations.append(equation)
             continue
-        made, returned = inlined(_opened(opening), equation.invars)
+        made, returned = inlined(_opened(body), equation.invars)
         equations += made
         computed.update(zip(equation.outvars, returned, strict=True))
         if spans is not None:

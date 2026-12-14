@@ -324,7 +324,17 @@ def module_normed(x, w):
                           fp32_statistics=True, implementation="xla") @ w
 
 
-@pytest.mark.parametrize("layer", [normed, normed_twice, module_normed], ids=lambda layer: layer.__name__)
+def kernel_normed(x, w):
+    """An RMSNorm's rows through a model's own norm launched as its fused kernel (its bound launch, whose
+    body is the kernel's, read by its statement), projected."""
+    from dew.nn.norms import rms_normalized
+
+    return rms_normalized(x, w[:, 0], 1e-6, x.dtype, scale_offset=False, scale_after_cast=False,
+                          fp32_statistics=True, implementation="pallas") @ w
+
+
+@pytest.mark.parametrize("layer", [normed, normed_twice, module_normed, kernel_normed],
+                         ids=lambda layer: layer.__name__)
 @lowers("sm90")
 def test_a_norms_normalization_runs_in_its_projections_prologue(layer):
     """An RMSNorm's normalization runs in each projection's prologue on an H100 naming the template, a model's
@@ -347,6 +357,44 @@ def test_a_norms_normalization_runs_in_its_projections_prologue(layer):
         fused = [r for r in found if r.choice == "gemm_prologue" and r.kernel == "fused"]
         assert len(fused) == len(leaves), found
         assert_gradients(f"{layer.__name__} under the pass", rewritten, layer, drawn)
+
+
+def launched_twice(x, w, v, other):
+    """One value's rows through two of a model's projections (`dense.plain_product`: the template's bound
+    launch, its derivative the binder's), one's product scaled after it, the other's summed with `other`,
+    both added: in reverse, the rows' cotangent is the sum of the two launches' input gradients."""
+    from dew.nn.dense import plain_product
+
+    product, numbers = plain_product(), (((2,), (0,)), ((), ()))
+    rows = _batched(x)
+    return product(rows, w, numbers) * jnp.bfloat16(2) + (product(rows, v, numbers) + _batched(other))
+
+
+@lowers("sm90")
+def test_a_models_launched_projections_take_their_neighbours_forward_and_in_reverse():
+    """A model's projections, each a bound launch of the template (row 16710: a training step's pass formed no
+    region around one), take their neighbours on an H100 naming the template: differentiated, each forward's
+    consumers are its launch's epilogue and the sum of the rows' two input gradients one launch's, no sum of
+    them left to XLA apart; the step holds check 1, its gradients too."""
+    from contract_support import normal_drawn
+    from reference_error import assert_as_exact, with_gradients
+
+    sizes = (256, 512), (512, 256), (512, 256), (256, 256), (2, 128, 256)
+    shapes = tuple(jax.ShapeDtypeStruct(s, jnp.bfloat16) for s in sizes)
+    operands = normal_drawn(16710, *sizes, dtype=jnp.bfloat16)
+    stepped = with_gradients(launched_twice)
+
+    def wide(*arguments):
+        return stepped(*(each.astype(jnp.float64) for each in arguments))
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        rewritten = algebra.rewritten(stepped, kernels=True)
+        with generation.routes() as found:
+            program = jax.make_jaxpr(rewritten)(*shapes)
+        assert [r for r in found if r.choice == "gemm_epilogue" and r.kernel == "fused"], found
+        assert not [e for e in program.jaxpr.eqns if str(e.primitive) == "add_any"], program
+        assert_as_exact(jax.jit(rewritten), jax.jit(stepped), operands, "launched projections under the pass",
+                        seeds=8, truth_fn=wide)
 
 
 def named_gate(x, w, up):
