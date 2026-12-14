@@ -467,8 +467,9 @@ def _canonical(jaxpr: jcore.Jaxpr, made: Mapping[int, range], launches: Collecti
     products and barriers read as the program around it holds their values, so a region reaches across it
     (`_opened_where_fused`): each barrier of its reverse mode (`derivatives.with_gradients_formed`'s, its
     rule's entry's) holding the values the launch's neighbours make of its own and the rows they read in
-    their own layout (`_Program.through`), and each of its products over rows a model holds in several axes
-    taking them so (`_Program.folded`), as a product of `[batch, sequence, features]` traces; and each opened
+    their own layout (`_Program.through`), and each of its products laid out as it makes its value
+    (`_Program.untransposed`) over rows a model holds in several axes taking them so (`_Program.folded`), as
+    a product of `[batch, sequence, features]` traces; and each opened
     call's places in the result, every equation it made or reads within it, its neighbours' none."""
     program = _Program(jaxpr, made)
     for owner in launches:
@@ -476,7 +477,7 @@ def _canonical(jaxpr: jcore.Jaxpr, made: Mapping[int, range], launches: Collecti
             program.through(equation)
     for owner in launches:
         for equation in program.owned(owner):
-            program.folded(equation)
+            program.folded(program.untransposed(equation))
     return program.written()
 
 
@@ -591,6 +592,27 @@ class _Program:
                 self.replace(barrier, tied)
                 self.put(self.at(tied), moved, self.owner.get(id(reader)))
                 barrier = tied
+
+    def untransposed(self, product: jcore.JaxprEqn) -> jcore.JaxprEqn:
+        """`product`, where a launch's matrix product's value one transpose alone reads back to front (a
+        reverse mode's input gradient, as JAX transposes a product), as the product of its operands swapped,
+        which makes the transpose's value, the transpose gone; `product` itself otherwise."""
+        if product.primitive is not jax.lax.dot_general_p or product.params.get("out_sharding") is not None:
+            return product
+        (lhs_axes, rhs_axes), batch = product.params["dimension_numbers"]
+        reader = self.lone_reader(product.outvars[0])
+        if (any(batch) or len(shape_of(product.outvars[0])) != 2 or reader is None
+                or reader.primitive is not jax.lax.transpose_p
+                or tuple(reader.params["permutation"]) != (1, 0)):
+            return product
+        precision = product.params.get("precision")
+        swapped = product.replace(
+            invars=product.invars[::-1], outvars=list(reader.outvars),
+            params={**product.params, "dimension_numbers": ((rhs_axes, lhs_axes), batch),
+                    "precision": precision[::-1] if isinstance(precision, tuple) else precision})
+        self.remove(reader)
+        self.replace(product, swapped)
+        return swapped
 
     def folded(self, product: jcore.JaxprEqn) -> None:
         """`product`, a launch's `x @ W` or `dy @ Wᵀ` over rows a model's `[batch, sequence, ...]` value holds
