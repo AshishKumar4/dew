@@ -217,6 +217,22 @@ def sinkhorn(comb, iters: int, eps: float):
     return jax.lax.fori_loop(0, iters - 1, normalized, comb)
 
 
+def softmax_sinkhorn(logits, iters: int, eps: float, *, axes=None):
+    """Each row's softmax of `logits` `[..., H, H]` plus `eps`, normalised alternately `iters` times
+    (`sinkhorn`): one launch a pass where the selector runs the fused kernel (`norm_swiglu.softmax_sinkhorn`,
+    each matrix's every step in registers), XLA's loop of fusions over the whole tensor otherwise. `axes`, the
+    logits' logical axes, their tokens' and each matrix's whole (`(..., None, None)`), place the kernel on a
+    mesh of automatic axes, as the selector asks and the launch runs on each shard."""
+    from .kernels import norm_swiglu
+
+    def portable(logits):
+        return sinkhorn(jax.nn.softmax(logits, axis=-1) + eps, iters, eps)
+
+    if norm_swiglu.sinkhorn_kernel('auto', logits, axes=axes) == 'pallas':
+        return norm_swiglu.softmax_sinkhorn(logits, iters, eps, portable, axes=axes)
+    return portable(logits)
+
+
 def mix_streams(post, comb, output, streams):
     """Write the sublayer's output into every stream over the mixed residual.
 
@@ -292,9 +308,9 @@ class HyperConnection(nn.Module):
 
     def comb(self, logits):
         """The site's comb from its logits `[..., H, H]`: each row's softmax plus `hc_eps`, normalised
-        alternately `hc_sinkhorn_iters` times (`sinkhorn`), the module's `comb`, a call of its own."""
-        spec = self.spec
-        return sinkhorn(jax.nn.softmax(logits, axis=-1) + spec.hc_eps, spec.hc_sinkhorn_iters, spec.hc_eps)
+        alternately `hc_sinkhorn_iters` times (`softmax_sinkhorn`), the module's `comb`, a call of its own."""
+        return softmax_sinkhorn(logits, self.spec.hc_sinkhorn_iters, self.spec.hc_eps,
+                                axes=(*RESIDUAL[:-1], None, None))
 
 
 def stream_mixes(streams, fn, norm_eps: float):
@@ -304,7 +320,7 @@ def stream_mixes(streams, fn, norm_eps: float):
     hc = streams.shape[2]
     flat = unweighted_rmsnorm(
         streams.reshape(*streams.shape[:2], hc * streams.shape[-1]).astype(at_least_fp32(streams.dtype)),
-        norm_eps)
+        norm_eps, axes=RESIDUAL)
     return float32_matmul(flat, fn.T)
 
 

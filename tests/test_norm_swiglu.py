@@ -11,7 +11,9 @@ import numpy as np
 import pytest
 from arm_arithmetic import drawn_on_the_host
 from jax.sharding import Mesh
+from memory_blend_matrix import portable as blend_portable
 from reference_error import assert_as_exact, equations, with_gradients
+from sinkhorn_matrix import portable as sinkhorn_portable
 from tuned import each_config
 
 from dew.nn import attention, norms
@@ -132,7 +134,8 @@ SEEDS = {(2, 3, 31): 32, (3, 257, 17): 32, (2, 3, 1000): 32, (4099, 256): 8, (24
          "step of distinct rows": 8, (5, 1000): 32, (2, 3, 4, 31): 64, (2, 64, 16, 128): 8,
          (2, 1, 16, 128): 32, (7, 1000): 32, (3, 4096): 32, (5, 37): 32, (24576, 1000): 8, (2, 31): 32,
          "composed": 32, "gates": 8, (25, 9000): 8, "module": 8, "per shard": 8, "c53 rms_norm": 8,
-         "c53 swiglu": 8, "injected 31": 64, "injected 1000": 32}
+         "c53 swiglu": 8, "sinkhorn 4": 32, "sinkhorn 8": 32, "blend 64": 32, "blend 1000": 32,
+         "injected 31": 64, "injected 1000": 32}
 """Each shape's declared seeds for check 1 (`assert_as_exact`), sized by `seeds_for`: the fewest for which
 XLA compared with itself resolves the factor in every output and gradient (on armada)."""
 
@@ -542,3 +545,65 @@ def test_an_injected_seam_refuses_a_mesh_that_splits_its_streams_groups():
     for scale_shape in ((4, 256), (256,)):
         assert not placed(PartitionSpec(None, "tp", None), scale_shape), scale_shape
         assert placed(PartitionSpec("tp", None, None), scale_shape), scale_shape
+
+
+def fused_sinkhorn(*, axes=None):
+    """The Sinkhorn kernel called itself (`norm_swiglu.softmax_sinkhorn`), as `fused_seam` is."""
+    return lambda logits: norm_swiglu.softmax_sinkhorn(logits, 10, 1e-6, sinkhorn_portable, axes=axes)
+
+
+@pytest.mark.parametrize("size", [4, 8])
+def test_a_sinkhorn_normalized_softmax_and_its_gradient_hold_the_float64_gate(size):
+    """Each `[H, H]` matrix's softmax normalized by Sinkhorn's alternating sums, every step in registers
+    (`norm_swiglu.softmax_sinkhorn`): the matrices and the logits' gradient, its reverse recomputing each
+    step, on par with XLA's loop (check 1), over a ragged count of matrices."""
+    def draw(index):
+        logits = 2.0 * jax.random.normal(drawn_key(29, index), (3, 37, size, size))
+        return (logits,), jax.random.normal(drawn_key(30, index), logits.shape)
+
+    compare((sinkhorn_portable, fused_sinkhorn(), sinkhorn_portable), draw, ("mixing", "logits"),
+            SEEDS[f"sinkhorn {size}"])
+
+
+def fused_blend(*, axes=None):
+    """The memory blend's kernel called itself (`norm_swiglu.memory_blend`), as `fused_seam` is."""
+    return lambda lanes, mixing, rate, total: norm_swiglu.memory_blend(lanes, mixing, rate, total,
+                                                                       blend_portable, axes=axes)
+
+
+@pytest.mark.parametrize("width", [64, 1000])
+def test_a_memory_blend_and_every_gradient_hold_the_float64_gate(width):
+    """A cross-pass memory's four lanes mixed by each token's matrix and blended toward the total at their
+    rates, one launch over the tokens' rows (`norm_swiglu.memory_blend`: the lanes planes of their own, the
+    matrix and the rates a token's values): the lanes and every operand's gradient on par with XLA's (check
+    1), over a whole tile and a masked one."""
+    def draw(index):
+        keys = [drawn_key(31 + at, index) for at in range(5)]
+        lanes = jax.random.normal(keys[0], (4, 3, 37, width)).astype(jnp.bfloat16)
+        mixing = jax.nn.softmax(jax.random.normal(keys[1], (3, 37, 4, 4)))
+        rate = jax.nn.sigmoid(jax.random.normal(keys[2], (3, 37, 4)))
+        total = jax.random.normal(keys[3], (3, 37, width)).astype(jnp.bfloat16)
+        return (lanes, mixing, rate, total), jax.random.normal(keys[4], lanes.shape).astype(jnp.bfloat16)
+
+    compare((blend_portable, fused_blend(), blend_portable), draw,
+            ("blended", "lanes", "mixing", "rate", "total"), SEEDS[f"blend {width}"])
+
+
+def test_a_memory_blend_of_three_lanes_lowers_its_launches_for_an_h100():
+    """A memory blend of three lanes, forward and reverse, lowered for an H100 at a width of 2048: each
+    launch's tile a power of two (`norm_swiglu._Blends`, its lanes' count rounded up to one), as Triton's
+    ranges are, not a third of its elements."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import kernel_calls
+
+    def step(lanes, mixing, rate, total, cotangent):
+        blended, pull = jax.vjp(fused_blend(), lanes, mixing, rate, total)
+        return blended, pull(cotangent)
+
+    lanes = jax.ShapeDtypeStruct((3, 256, 2048), jnp.bfloat16)
+    matrices, rates = (jax.ShapeDtypeStruct(shape, jnp.float32) for shape in ((256, 3, 3), (256, 3)))
+    specs = (lanes, matrices, rates, jax.ShapeDtypeStruct((256, 2048), jnp.bfloat16), lanes)
+    with generation.assumed("sm90"):
+        lowered = lowered_for(step, specs, "sm90")
+    assert len(kernel_calls(lowered, unrun=True)) == 2

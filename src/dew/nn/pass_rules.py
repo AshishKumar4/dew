@@ -32,7 +32,7 @@ from flax import linen as nn
 from .._records import ADDED
 from .activations import logistic
 from .precision import at_least_fp32, rms_statistics
-from .sharding import constrained
+from .sharding import RESIDUAL, STREAMS, LogicalAxes, constrained
 
 
 @dataclasses.dataclass(frozen=True)
@@ -332,17 +332,43 @@ def _memory_read(lanes, weights, query, bias, eps):
 
 @functools.partial(jax.checkpoint, static_argnums=(7, 8))
 def _memory_update(lanes, total, weights, qb, bb, qm, bm, eps, iterations):
-    from .hyper_connections import sinkhorn
+    from .hyper_connections import softmax_sinkhorn
 
     rows, inverse = _rows_and_inverse(lanes, eps)
     weights = over_streams(weights, rows.ndim - 1)
     rate = logistic(_memory_logits(rows, inverse, weights, qb, bb))
     scale = _lane_last(inverse)[..., None] * rows.shape[-1] ** -0.5
     logits = jnp.einsum('h...d,hjd->...hj', rows, qm) * scale + jnp.einsum('...r,rhj->...hj', weights, bm)
-    mixing = sinkhorn(jax.nn.softmax(logits) + 1e-6, iters=iterations, eps=1e-6)
+    axes = _total_axes(total)
+    mixing = softmax_sinkhorn(logits, iterations, 1e-6, axes=(*axes[:-1], None, None))
+    return _blended_lanes(lanes, mixing, rate, total, axes)
+
+
+def _total_axes(total) -> LogicalAxes:
+    """A pass's total's logical axes, by which its memory's kernels place their launches on a mesh: a
+    residual's `[B, S, D]` (`RESIDUAL`), or hyper-connections' streams `[B, S, M, D]` (`STREAMS`)."""
+    return STREAMS if total.ndim == len(STREAMS) else RESIDUAL
+
+
+def mixed_lanes(lanes, mixing, rate, total):
+    """Each lane `i` of `lanes` `[h, ..., d]` mixed by its token's `mixing` `[..., h, h]` and moved toward
+    the pass's `total` `[..., d]` at its `rate` `[..., h]`: `(1 - rate_i) * sum_j mixing_ij * lane_j +
+    rate_i * total`, in the dtype the mixing promotes the lanes to (fp32 for an fp32 mixing), rounded once to
+    the lanes' dtype: XLA's arithmetic, which the fused blend (`norm_swiglu.memory_blend`) states."""
     mixed = jnp.einsum('...ij,j...d->i...d', mixing, lanes)
     beta = jnp.moveaxis(rate, -1, 0)[..., None]
     return ((1 - beta) * mixed + beta * total[None]).astype(lanes.dtype)
+
+
+def _blended_lanes(lanes, mixing, rate, total, axes: LogicalAxes):
+    """`mixed_lanes`, one launch where the selector runs the fused blend (`norm_swiglu.memory_blend`), XLA's
+    mix and blend apart otherwise; `axes`, the total's logical axes (`_total_axes`), place the launch on a
+    mesh of automatic axes, each token's lanes and features whole."""
+    from .kernels import norm_swiglu
+
+    if norm_swiglu.blend_kernel('auto', lanes, mixing, rate, total, axes=axes) == 'pallas':
+        return norm_swiglu.memory_blend(lanes, mixing, rate, total, mixed_lanes, axes=axes)
+    return mixed_lanes(lanes, mixing, rate, total)
 
 
 def knot_weights(tau, knots: int) -> jax.Array:

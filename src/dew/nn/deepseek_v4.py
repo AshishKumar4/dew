@@ -83,7 +83,7 @@ from dew.nn.precision import at_least_fp32, float32_dot_general
 from dew.nn.residuals import ATTENTION_CONTEXT_RESIDUALS, Residual
 from dew.nn.rope import LongRopeScaling, Scaling, rotary_freqs, rotate
 from dew.nn.scatter import gather_positions
-from dew.nn.sharding import RESIDUAL, constrain, down_projection
+from dew.nn.sharding import HEADS, RESIDUAL, constrain, down_projection
 from dew.nn.sparse_selection import (
     candidate_pool,
     index_agreements,
@@ -909,7 +909,7 @@ class DeepseekV4Attention(FakeQuantizing):
         query = checkpoint_name(self.q_b_proj(constrain(q_resid, RESIDUAL)), Residual.Q_PROJ).reshape(
             *x.shape[:2], self.num_heads, self.head_dim)
         if self.query_norm:
-            query = unweighted_rmsnorm(query, self.norm_eps)
+            query = unweighted_rmsnorm(query, self.norm_eps, axes=HEADS)
         return (query if cos is None else _rotate_rope(query, cos, sin)), q_resid
 
     def _window_keys(self, x, cos, sin, place: LogicalAxes):

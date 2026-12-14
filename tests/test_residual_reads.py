@@ -253,6 +253,82 @@ def test_a_multi_stream_decoders_reads_weigh_each_rows_streams_at_its_own_time()
                                   refined_estimate(exiting, held, tokens, forward=False))
 
 
+def _streamed_memory_loop() -> CausalTransformer:
+    """Hyper-connections' four streams under a residual-read loop of three passes keeping two memory lanes:
+    each site's comb and each pass's lane mixing a softmax normalized by Sinkhorn's sums
+    (`hyper_connections.softmax_sinkhorn`), each pass's lanes blended toward its total
+    (`pass_rules._blended_lanes`)."""
+    from dew.nn.hyper_connections import HyperConnections
+
+    rule = ResidualReads(1, TimeReads(3, anchor_shift=True, shortcut=True), previous_weight=0.5,
+                         adapter_rank=4, memory_lanes=2, step_gate=True)
+    return decoder(Loop(3, step_norm=False, rule=rule)).clone(hyper_connections=HyperConnections(hc_mult=4))
+
+
+FUSED_MIXES = {"sinkhorn": "pallas", "memory_blend": "pallas"}
+"""The fused Sinkhorn normalization's and memory blend's launches chosen (`norm_swiglu.softmax_sinkhorn`,
+`norm_swiglu.memory_blend`), which their selectors take only on a receipt."""
+
+
+def _stepped(model):
+    """`model`'s logits and every variable's gradient under a cotangent, a step's forward and reverse."""
+    from reference_error import with_gradients
+
+    def run(variables, tokens, cotangent):
+        return with_gradients(lambda variables: model.apply(variables, tokens))(variables, cotangent)
+    return run
+
+
+@pytest.mark.parametrize("rows", [1, 2], ids=["one device", "rows split by a data axis"])
+def test_a_streamed_memory_loops_step_runs_its_sinkhorns_and_blend_as_their_launches_where_chosen(rows):
+    """The streamed memory loop's step (`_streamed_memory_loop`), lowered for H100s with the fused launches
+    chosen (`FUSED_MIXES`), on one device and on an automatic data axis splitting its rows, runs each comb and
+    lane mixing as the Sinkhorn launch and each pass's lanes' blend as the blend's, forward and reverse: the
+    sites ask their selectors with their logits' and totals' logical axes, by which each launch runs on its
+    shard's rows, where the selectors refused an unnamed placement on the data axis (row 16776)."""
+    from jax.sharding import PartitionSpec
+    from kernel_compile import Expected, lowered_for
+
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import kernel_calls
+
+    looped, tokens = _streamed_memory_loop(), ids(length=6)
+    variables = jax.eval_shape(looped.init, jax.random.key(0), tokens)
+    specs = (variables, jax.ShapeDtypeStruct(tokens.shape, tokens.dtype),
+             jax.ShapeDtypeStruct((*tokens.shape, VOCAB), jnp.float32))
+    placed = None if rows == 1 else Expected((("data", rows),), (None, PartitionSpec("data"),
+                                                                 PartitionSpec("data")), frozenset())
+    with generation.assumed("sm90"), generation.chosen(**FUSED_MIXES):
+        lowered = lowered_for(_stepped(looped), specs, "sm90", placed)
+        names = [call.name for call in kernel_calls(lowered, unrun=True)]
+    launches = ("sinkhorn_forward", "sinkhorn_backward", "memory_blend_forward", "memory_blend_backward")
+    assert all(any(launch in name for name in names) for launch in launches), names
+
+
+@pytest.mark.gpu(reason="the fused Sinkhorn and blend launches, Pallas Triton kernels, on a GPU")
+def test_a_streamed_memory_loops_fused_sinkhorns_and_blend_are_as_exact_as_xlas():
+    """The streamed memory loop (`_streamed_memory_loop`) run with the fused launches chosen
+    (`FUSED_MIXES`): its logits and every parameter's gradient are as exact as XLA's arithmetic gives them
+    (check 1, against the float64 decoder)."""
+    from dew.nn.kernels.generation import chosen
+
+    looped = _streamed_memory_loop()
+
+    def draw(seed):
+        tokens = ids(length=6, seed=seed)
+        cotangent = jax.random.normal(jax.random.key(seed + 1), (*tokens.shape, VOCAB))
+        return moved_reads(looped.init(jax.random.key(seed), tokens), seed), tokens, cotangent
+
+    held = jax.jit(_stepped(looped))
+
+    def fused(*drawn):
+        with chosen(**FUSED_MIXES):
+            return held(*drawn)
+
+    assert_as_exact(fused, dew_path(jax.jit(_stepped(looped))), draw,
+                    "a streamed memory loop's fused launches", seeds=8,
+                    truth_fn=jax.jit(_stepped(looped.clone(dtype=jnp.float64))))
+
 WALK_SEEDS = 8
 """Paired sizing for the spread walk against queries and the cached walk against prefixes."""
 
