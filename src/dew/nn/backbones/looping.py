@@ -629,7 +629,9 @@ def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[i
             departed = layers[layer - first](values, weights, keys)
             shifted, applied = shifted_input(state, departed)
             mid = _mid_read(module, reads, span, layer, (sources, opened, weights), applied)
-            state = unshifted_output(stack(shifted, span=(layer, layer + 1), prior_bank=mid), applied)
+            # A stack whose layers read no feed-forward read (a DiT's, a U-Net's) is handed none.
+            layered = stack if mid is None else functools.partial(stack, prior_bank=mid)
+            state = unshifted_output(layered(shifted, span=(layer, layer + 1)), applied)
         if grouped:
             sites = layers[start + 1 - first:end - first]
             keys = loop_keys(module, reads, reads.source_slots(span, start + 1))
