@@ -496,8 +496,9 @@ All accuracy checks are the [accuracy gate](testing.md)'s, with no tolerance of 
   fires on a backward's patterns is caught there, as JAX's derivative of a rewritten forward never exercises
   it. A backward is a program like any other to the pass. It sees equal-shape ordinary floating cotangent
   sums without explicit or manual placement and replays their original `add_any` primitive; other
-  cotangent sums stay opaque (§6.2, row 13132). `tests/test_algebra.py`'s `NEAR_LARGEST` holds the
-  dominance rule against rewrites that would overflow a finite value (§6.3).
+  cotangent sums stay opaque (§6.2, row 13132). The dominance rule's bounds are held where they are
+  stated: `tests/test_algebra_rules_sound.py` proves each rule's new intermediate fits the bound it
+  publishes (`log2_bound`) under every assignment of its inputs' bounds (§6.3).
 - **Marked regions:** protection is the marker's, whatever its body, so one test holds it: a `Protected` span
   of a program the pass rewrites unmarked stays as traced however often the pass runs, and an error-free
   transform's residual (`compensated_add`'s low word) is what a rewritten program computes. A test a
