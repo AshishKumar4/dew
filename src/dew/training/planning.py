@@ -177,6 +177,9 @@ class Candidate:
     """Bytes of joined Newton-Schulz stacks, used to order grouping trials only."""
     head_product: jax.lax.PrecisionLike | None = None
     """The precision of the head's table product, when known and unique."""
+    head_templated: bool = False
+    """Whether every head its trace scored whole would take the template's gradients tiled
+    (`chunked.head_products`), which a cold search starts the head tiled at (`FitSearch.started_tiled`)."""
     resident: Mapping[Hashable, int] = dataclasses.field(default_factory=dict)
     """Per-device argument bytes already resident, credited towards the compile limit."""
     arguments: Mapping[Hashable, int] = dataclasses.field(default_factory=dict)
@@ -1008,6 +1011,12 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     schedule, what the start was short by there and what the place frees, or why it read none; empty where its
     start fit. Its plan records it (`settled`)."""
     chosen: jax.stages.CompilerOptions | None = None
+    cold: bool = False
+    """Whether its start is no record's or checkpoint's (`admitted`'s `cold`): where alone its head may move
+    to its tile before its first compile (`started_tiled`)."""
+    started: tuple[tuple[int, int] | None, bool] | None = None
+    """The head its start moved to, its tile and fusion (`started_tiled`), its compiler's base rung's from
+    then; None where it kept the start it was given."""
     fits_at: dict[str, tuple[int, tuple[Candidate, jax.stages.Compiled, jax.stages.CompilerOptions | None],
                              Companion | None, Companion | None]] = dataclasses.field(default_factory=dict)
     """Each rung a split fitted at, by its record (`rung`, as `misses` holds a rung: a rung's modules are Flax
@@ -1132,6 +1141,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         (`step_fits`), the ladder walked from its first rung, each compile that misses naming the split asked
         next (`after`). Once admission succeeds, no optional alternate policy is compiled."""
         held = set(report.refused_launches())
+        self.cold = cold
         with report.recording() as recorded:
             split = self.searched(candidates, first, cold=cold)
         spills: list[JSON] = [spill_record(miss) for miss in recorded.missed]
@@ -1402,6 +1412,22 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         self._retain(key, compiled, fit=admission[0], cached=kept is not None)
         return (None if compiled is None else Companion(lowered, compiled)), admission
 
+    def started_tiled(self, candidate: Candidate) -> bool:
+        """Move a cold search's start to its head's tile (`Objective.tile_head`, fused where its loss fuses)
+        where the start's first lowering found the head it scores whole would take the template's gradients
+        tiled (`Candidate.head_templated`): the fused linear-CE tile, faster than the whole logits and holding
+        a tile of them, which the template's selector decides per head, operands and platform, not a rule
+        (row 16822). A head its run named stays (`Objective.tiles_first`); the search's base moves with it,
+        so its ladder climbs from the tile and its compiler's later layouts start there
+        (`StepCompiler._planned`)."""
+        if not (self.cold and not self.probes and candidate.head_templated and self.objective.tiles_first()):
+            return False
+        moved = self.objective.tile_head()
+        _log.info("starting at %s: the head's tiled gradients take the template", moved)
+        self.base = head_tile_of(self.objective)
+        self.started = (self.base, head_fused_of(self.objective))
+        return True
+
     def fits_here(self, split: int) -> bool:
         if self.ruled_out(split):
             # Its arguments alone are past the devices' room at every rung: no compile asks it again.
@@ -1429,6 +1455,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             if key not in self.lowered:
                 with handed(self.ahead):
                     self.lowered[key] = self.lowering(split)
+                if self.started_tiled(self.lowered[key]):
+                    # The whole head's lowering, dropped before any compile: the tile's is the start.
+                    del self.lowered[key]
+                    return self.fits_here(split)
             refused = len(self.refusals)
             self.chosen, candidate, executable, probe, judged = self.measured(split, self.lowered[key])
         failure = self.refusals[-1] if len(self.refusals) > refused else None

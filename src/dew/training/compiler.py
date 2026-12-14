@@ -1424,6 +1424,11 @@ class StepCompiler[L, E](Ladder[L, E]):
             index = candidates.index(first) if isinstance(first, int) and first in candidates else 0
             cold = recorded is None and resumed is None and self.ahead is None
             planned, probes = search.admitted(candidates, index, cold=cold)
+            if search.started is not None and self._base_rung is not None:
+                # Its head started at its tile (`FitSearch.started_tiled`): each later layout starts there.
+                (tile, fused), (rung, fields) = search.started, self._base_rung
+                self._base_rung = (dataclasses.replace(rung, tile=tile, fused=fused), {
+                    **fields, 'head_tile': None if tile is None else list(tile), 'head_fused': fused})
         except PlanRefused as refused:
             # Begun where a record or a checkpoint named, which a search of other shardings may not read.
             refused.recorded_start = recorded is not None or resumed is not None

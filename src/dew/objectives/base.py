@@ -1896,6 +1896,12 @@ class Objective(ABC, Generic[Loss, Effects]):
         """
         return None
 
+    def tiles_first(self) -> bool:
+        """Whether a cold fit search may start this objective's head at its tile (`tile_head`) where its
+        step's first trace finds the tiled head's gradients take the template (`FitSearch.started_tiled`):
+        a head whose whole logits are its default, not a choice its run named. None here: no such head."""
+        return False
+
     def unfuse_head(self) -> str | None:
         """Move a tiled head that takes its gradient in the forward to the tiled head's backward.
 

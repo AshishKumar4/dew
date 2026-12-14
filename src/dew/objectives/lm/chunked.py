@@ -145,20 +145,29 @@ _HEAD_PRODUCTS: contextvars.ContextVar[list[jax.lax.PrecisionLike | None] | None
     contextvars.ContextVar("head_products", default=None))
 
 
-def head_products[T](trace: Callable[[], T]) -> tuple[T, jax.lax.PrecisionLike | None]:
-    """`trace()`'s result, and the product the head it scored took (`_head_product` over the states its
+_WHOLE_TEMPLATED: contextvars.ContextVar[list[bool] | None] = _cache.untraced(
+    contextvars.ContextVar("whole_templated", default=None))
+
+
+def head_products[T](trace: Callable[[], T]) -> tuple[T, jax.lax.PrecisionLike | None, bool]:
+    """`trace()`'s result, the product the head it scored took (`_head_product` over the states its
     table reads, where `chunked_cross_entropy` or `fused_head_loss` decides it): None where it scored none
     through a table (its exact logits, `head_cross_entropy`), scored heads at two products, or traced
-    nothing anew (JAX's trace cache), so a price read off it is refused rather than guessed."""
+    nothing anew (JAX's trace cache), so a price read off it is refused rather than guessed; and whether
+    each head it scored whole would take the template's gradients tiled (`_noted_template`), none whole
+    reading False."""
     observed: list[jax.lax.PrecisionLike | None] = []
-    token = _HEAD_PRODUCTS.set(observed)
+    templated: list[bool] = []
+    tokens = _HEAD_PRODUCTS.set(observed), _WHOLE_TEMPLATED.set(templated)
     try:
         traced = trace()
     finally:
-        _HEAD_PRODUCTS.reset(token)
+        _HEAD_PRODUCTS.reset(tokens[0])
+        _WHOLE_TEMPLATED.reset(tokens[1])
     # A head scored through its exact logits notes None, which leaves no one product either way.
     taken = set(observed)
-    return traced, next(iter(taken)) if len(taken) == 1 else None
+    return traced, next(iter(taken)) if len(taken) == 1 else None, bool(templated) and all(templated)
+
 
 
 def _observed[P: jax.lax.PrecisionLike | None](product: P) -> P:
@@ -745,6 +754,18 @@ def _fused_gradients(states, table, labels, operands, excluded, softcap, columns
     return linear_ce.takes_head_gradients(states, table, labels, dtype=operands, precision=precision)
 
 
+def _noted_template(hidden, table, targets, excluded, softcap, columns: _Columns, precision,
+                    temperature: float, picked: bool, group: tuple[str, ...]) -> None:
+    """Note, where a trace observes its heads (`head_products`), whether this head scored whole would take
+    the template's gradients tiled (`_fused_gradients`, its tiled backward's own selector, on the operands
+    it reads here): what a fit search starts the head at (`FitSearch.started_tiled`)."""
+    if (held := _WHOLE_TEMPLATED.get()) is not None:
+        operands = _operand_dtype(precision, at_least_fp32(hidden.dtype))
+        held.append(_fused_gradients(hidden.reshape(-1, table.shape[1]), table, targets.reshape(-1),
+                                     operands, excluded, softcap, columns, precision, temperature, picked,
+                                     group))
+
+
 def _live(cotangents, live: tuple[int, ...]) -> tuple:
     """The cotangents of the operands' leaves at `live` alone, those a reverse pass differentiates, as a
     launch's own pullback returns them (`Realization.pulled`), a tuple as its higher order's are."""
@@ -1039,6 +1060,8 @@ def chunked_cross_entropy(hidden, head: OutputTable, targets, chunks: int, *,
     def scored(hidden, table, targets, excluded, cap, columns, *, picked: bool = False,
                group: tuple[str, ...] = ()):
         if tile is None:
+            _noted_template(hidden, table, targets, excluded, cap, columns, product, float(temperature),
+                            picked, group)
             return _whole_head(hidden, table, targets, excluded, cap, chunks, product, predict,
                                float(temperature), columns, picked, group)
         return _bounded_head(hidden, table, targets, excluded, chunks, tile, cap, product,

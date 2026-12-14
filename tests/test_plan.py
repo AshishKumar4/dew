@@ -1178,6 +1178,24 @@ def windows(corpus, *, seq_len: int = 4):
                    loading=Loading(workers=0, threads=1, read_buffer=1))
 
 
+
+@pytest.mark.parametrize(("named", "templated"), [(None, True), ("whole", True), (None, False)],
+                         ids=["templated", "named whole", "untemplated"])
+def test_a_cold_plan_starts_a_head_at_its_tile_where_its_tiled_gradients_take_the_template(monkeypatch, named,
+                                                                                            templated):
+    """A cold fit search lowers its start, and where the head that start scores whole would take the
+    template's gradients tiled (`chunked._fused_gradients`, its tiled backward's selector: a GPU's for a
+    plain bf16 head, given here), its first compile is the head at its tile, never its whole logits (row
+    16822); a head its run named whole stays whole, and one whose tiled gradients take no template starts
+    whole."""
+    from dew.objectives.lm import chunked
+
+    monkeypatch.setattr(chunked, "_fused_gradients", lambda *operands: templated)
+    trainer = lm(objective=LMObjective if named is None else functools.partial(LMObjective, head_tile=named))
+    stepped(trainer, steps=1)
+    heads = [probe["head_tile"] for probe in trainer.plan["probes"]]
+    assert heads[0] == (list(chunked.chunked_tile()) if templated and named is None else None), heads
+
 def windowed(directory, split, remat=None, objective=LMObjective, accumulation=1, *,
              seq_len: int = 4, num_layers: int = 2):
     model = CausalTransformer(vocab_size=32, emb_features=8, num_layers=num_layers, num_heads=1,
