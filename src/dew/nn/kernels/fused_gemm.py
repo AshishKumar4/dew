@@ -386,10 +386,12 @@ def launch_seconds(rows: int, depth: int, width: int, dtype, precision: jax.lax.
                       for side in hook.sides)
         return (hook.fn, *hook_sides.split(stood, site, sizes))
 
+    before, before_arrays, before_axes = split(prologue, 'prologue')
+    hooked, hooked_arrays, hooked_axes = split(after, 'epilogue')
     with generation.as_target(target):
         (launched, arguments, options), _ = gemm._gemm_call(
-            lhs, matrix, sizes, *split(prologue, 'prologue'), *split(after, 'epilogue'), dtypes,
-            several=several, transpose_rhs=False,
+            lhs, matrix, sizes, before, before_arrays, before_axes, hooked, hooked_arrays, hooked_axes,
+            dtypes, several=several, transpose_rhs=False,
             interpret=False, precision=precision, dense=dense, paired=matrix if paired else None, first=None,
             gather=table, scatter=None, summed_as=())
         mosaic = next(each for each in launched if isinstance(each, grouped_matmul.MosaicGmm))

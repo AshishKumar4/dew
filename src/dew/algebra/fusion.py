@@ -1541,22 +1541,21 @@ def _narrowed(index: Index, region: Region, claimed: set[int]) -> Region | None:
     if len(shape) != len(before) + 1 or shape[:-2] != before[:-1] or shape[-2] * shape[-1] != before[-1]:
         return None
     ways, width = shape[-2], shape[-1]
-    try:
-        run = wide.run_columns(ways)
-    except ValueError:
-        return None
-    if width % run:
+    # The streams a wide matrix interleaves, whole runs of its columns each (`wide.run_columns`).
+    if ways not in (2, 4, 8) or width % wide.run_columns(ways):
         return None
     # The product as its epilogue reads it: a narrowing convert right after it, else its own 16-bit value.
     product = jaxpr.eqns[region.product]
     (value,) = product.outvars
     chain = [place for place in region.places if place != region.product]
     first = jaxpr.eqns[chain[0]] if chain else None
-    if (first is not None and first.primitive is jax.lax.convert_element_type_p and first.invars[0] is value
-            and jnp.issubdtype(dtype_of(first.outvars[0]), jnp.floating)
-            and jnp.dtype(dtype_of(first.outvars[0])).itemsize < jnp.dtype(dtype_of(value)).itemsize):
+    wide_dtype = forms.aval(value).dtype
+    narrow = None if first is None else forms.aval(first.outvars[0]).dtype
+    if (first is not None and narrow is not None and first.primitive is jax.lax.convert_element_type_p
+            and first.invars[0] is value and jnp.issubdtype(narrow, jnp.floating)
+            and narrow.itemsize < wide_dtype.itemsize):
         rounding, chain = first.outvars[0], chain[1:]
-    elif jnp.dtype(dtype_of(value)).itemsize == 2:
+    elif wide_dtype.itemsize == 2:
         rounding = value
     else:
         return None
@@ -1568,7 +1567,7 @@ def _narrowed(index: Index, region: Region, claimed: set[int]) -> Region | None:
         known.update(equation.outvars)
     if source not in known:
         return None
-    tail, sides, total, summed = [at], [], None, None
+    tail, sides, total, summed = [at], [], None, ()
     reached = set(split.outvars)
     for place in range(at + 1, len(jaxpr.eqns)):
         equation = jaxpr.eqns[place]
@@ -1653,8 +1652,8 @@ def _narrowed_epilogue(jaxpr: jcore.Jaxpr, region: Region, sides: Sequence, retu
             summed = stream if summed is None else summed + stream
         return _stages_bound(after, {total.outvars[0]: summed})[final]
 
-    epilogue = wide.Narrowed(combine, ways, dtype_of(final), rounded=dtype_of(plan.rounding), saved=True,
-                             returned=returned)
+    epilogue = wide.Narrowed(combine, ways, forms.aval(final).dtype, rounded=forms.aval(plan.rounding).dtype,
+                             saved=True, returned=returned)
     return Hook(epilogue, tuple(Side(side, ("rows", RUNS, "columns")) for side in sides))
 
 
@@ -1674,16 +1673,17 @@ def _narrowed_call(jaxpr: jcore.Jaxpr, region: Region) -> Callable:
     kept = [var for var in region.outputs if var is not final]
     chain = [jaxpr.eqns[place] for place in plan.chain]
     ways, width, run = plan.ways, plan.width, wide.run_columns(plan.ways)
+    rounded, out = forms.aval(plan.rounding).dtype, forms.aval(final).dtype
 
     def call(*inputs):
         values = dict(zip(region.inputs, inputs, strict=True))
-        lhs, matrix = (values[var] for var in product.invars[:2])
+        lhs, matrix = (values[var] for var in product.invars[:2] if isinstance(var, jcore.Var))
         rows = lhs.shape[:-1]
         streams = wide.interleaved(*(matrix[:, way * width:(way + 1) * width] for way in range(ways)))
         sides = [values[var].reshape(-1, ways, width) for var in plan.sides]
         hook = _narrowed_epilogue(jaxpr, region, sides, returned=bool(kept))
         made = gemm.gemm(lhs.reshape(-1, lhs.shape[-1]), streams, None, epilogue=hook,
-                         out_dtype=dtype_of(final), out_dtypes=(dtype_of(plan.rounding), dtype_of(final)),
+                         out_dtype=out, out_dtypes=(rounded, out),
                          precision=product.params["precision"])
         values[final] = made[-1].reshape(*rows, width)
         if kept:
@@ -1712,12 +1712,12 @@ def _narrowed_takes(index: Index, region: Region) -> RegionDecision:
             jax.eval_shape(_narrowed_call(index.jaxpr, region), *shapes)
     except KernelRefused as refusal:
         refused = fused_gemm.Analysis(None, None, None, refused=str(refusal))
-        return RegionDecision(False, False, True, refused)
+        return RegionDecision(taken=False, launchable=False, launched=True, analysis=refused)
     launch = next((route for route in reversed(found) if route.choice == "grouped_matmul"), None)
     template = launch is not None and launch.refusal is None and launch.kernel != "xla"
     fused, apart, cheaper = _narrowed_priced(index, region)
-    return RegionDecision(template and cheaper, False, True,
-                          fused_gemm.Analysis(None, None, launch, fused, apart, cheaper))
+    return RegionDecision(taken=template and cheaper, launchable=False, launched=True,
+                          analysis=fused_gemm.Analysis(None, None, launch, fused, apart, cheaper))
 
 
 def _narrowed_priced(index: Index, region: Region) -> tuple[float | None, float | None, bool]:
@@ -1732,21 +1732,24 @@ def _narrowed_priced(index: Index, region: Region) -> tuple[float | None, float 
     product = jaxpr.eqns[region.product]
     lhs, (value,) = product.invars[0], product.outvars
     (rows, depth), width = (math.prod(shape_of(lhs)[:-1]), shape_of(lhs)[-1]), plan.ways * plan.width
-    dtype, precision = jnp.dtype(dtype_of(lhs)), product.params["precision"]
+    dtype, precision = jnp.dtype(forms.aval(lhs).dtype), product.params["precision"]
     (final,) = jaxpr.eqns[plan.tail[-1]].outvars
+    rounded, out = forms.aval(plan.rounding).dtype, forms.aval(final).dtype
     kept = [var for var in region.outputs if var is not final]
-    sides = [jax.ShapeDtypeStruct((rows, plan.ways, plan.width), dtype_of(var)) for var in plan.sides]
+    sides = [jax.ShapeDtypeStruct((rows, plan.ways, plan.width), forms.aval(var).dtype)
+             for var in plan.sides]
     hook = _narrowed_epilogue(jaxpr, region, sides, returned=bool(kept))
     walks = (fused_gemm.launch_seconds(rows, depth, width, dtype, precision, paired=False, epilogue=hook,
-                                       out_dtypes=(dtype_of(plan.rounding), dtype_of(final)), target=target),
+                                       out_dtypes=(rounded, out), target=target),
              fused_gemm.launch_seconds(rows, depth, width, dtype, precision, paired=False, epilogue=None,
-                                       out_dtypes=(dtype_of(value),), target=target))
+                                       out_dtypes=(forms.aval(value).dtype,), target=target))
     stages = [place for place in region.places if place != region.product]
     consumers = window(jaxpr, (value, *plan.sides), stages, region.outputs)
-    nbytes = sum(math.prod(shape_of(var)) * jnp.dtype(dtype_of(var)).itemsize for var in region.outputs)
+    nbytes = sum(math.prod(shape_of(var)) * forms.aval(var).dtype.itemsize for var in region.outputs)
     side_bytes = sum(math.prod(side.shape) * side.dtype.itemsize for side in sides)
     return fused_gemm.priced(fused_gemm.Region(
-        rows=rows, depth=depth, width=width, operands=dtype, result=dtype_of(value), precision=precision,
+        rows=rows, depth=depth, width=width, operands=dtype, result=forms.aval(value).dtype,
+        precision=precision,
         operand_bytes=float((rows + width) * depth * dtype.itemsize), consumers=consumers,
         captured_bytes=float(side_bytes), output_bytes=float(nbytes), launches=walks), target)
 
