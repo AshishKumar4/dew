@@ -896,6 +896,7 @@ def test_a_hoppers_input_gradient_into_2560_columns_takes_two_64_by_160_accumula
     (jnp.bfloat16, HIGHEST, (jnp.float32,), True, None),
     (jnp.bfloat16, HIGHEST, (jnp.bfloat16,), False, None),
     (jnp.bfloat16, HIGHEST, (jnp.bfloat16, jnp.float32), True, None),
+    (jnp.bfloat16, jax.lax.Precision.HIGH, (jnp.float32,), False, None),
     (jnp.float16, DEFAULT, (jnp.float32,), False, None),
     (jnp.bfloat16, DEFAULT, (jnp.bfloat16,), False, None),
     (jnp.float32, DEFAULT, (jnp.float32,), False, None),
@@ -913,7 +914,8 @@ def test_a_hoppers_input_gradient_into_2560_columns_takes_two_64_by_160_accumula
 def test_a_product_declares_its_promotion_and_the_kernels_refusal(compute, precision, outputs, promoted,
                                                                    refused):
     """`product.declared`: FP8 products always promote (testing.md, FP8 products); kernels refuse fp32
-    above the default (they multiply in TF32) and algorithms failing `precision.exact_products`."""
+    above the default (they multiply in TF32) and algorithms failing `precision.exact_products`; a 16-bit
+    product under 'tensorfloat32' (HIGH) promotes as at the default (row 16615)."""
     declared = product.declared(compute, precision, outputs=outputs)
     assert declared.promoted is promoted
     assert (declared.refusal is None) is (refused is None)

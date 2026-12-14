@@ -498,6 +498,21 @@ def test_gemm_over_a_window_computes_in_its_calls_dtype(compute, rounded):
     np.testing.assert_array_equal(np.asarray(served, np.float64), oracle)
 
 
+@pytest.mark.parametrize("configured", ["default", "tensorfloat32"])
+def test_gemm_over_a_window_its_packed_product_does_not_take_multiplies_its_decoded_matrix(configured):
+    """`gemm.gemm` of a window in a call its packed product does not take (a transposed matrix,
+    `gemm._packed_takes`) multiplies the window's decoded matrix, at the default precision and at
+    'tensorfloat32', whose bf16 products sum alike (row 16615): the window was kept and the call refused.
+    Sixteenths and quarters of small integers keep float32 sums exact."""
+    weights = (np.random.default_rng(16615).integers(-64, 64, (128, 64)) / 16.0).astype(jnp.bfloat16)
+    rows = (np.random.default_rng(16616).integers(-8, 8, (8, 64)) / 4.0).astype(jnp.bfloat16)
+    window = Bf16Window.of(jnp.asarray(weights)).checked()
+    with jax.default_matmul_precision(configured):
+        got = gemm.gemm(jnp.asarray(rows), window, None, out_dtype=jnp.float32, transpose_rhs=True)
+    np.testing.assert_array_equal(np.asarray(got, np.float64),
+                                  rows.astype(np.float64) @ weights.astype(np.float64).T)
+
+
 def test_gemm_over_a_window_into_bf16_at_the_highest_precision_takes_the_windows_launch():
     """`gemm.gemm`: a bf16 output's partial sums promoted nowhere (`templates.product.declared`).
     row 13686: a call routed to the decoded matrix's product took no window launch."""

@@ -162,12 +162,12 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     `beside` puts matrices of the same groups and depth side by side in a launch, each with its own output and
     kernel gradient; the input gradient sums in one accumulator (row 6794). `selected` runs the route the
     caller found (`side_by_side`)."""
-    rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,))
+    refused = (transpose_rhs, prologue.fn, prologue.sides, paired, prologue_meaning, out_dtypes, applied,
+               beside, selected)
+    rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,), (*refused, gather, layer))
     if isinstance(rhs, PACKED_FORMATS):
-        return _packed_gemm(lhs, rhs, group_sizes, epilogue=epilogue, out_dtype=out_dtype, layer=layer,
-                            gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu,
-                            refused=(transpose_rhs, prologue.fn, prologue.sides, paired, prologue_meaning,
-                                     out_dtypes, applied, beside, selected))
+        return _packed_gemm(lhs, rhs, group_sizes, refused, epilogue=epilogue, out_dtype=out_dtype,
+                            layer=layer, gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu)
     prologue_arrays, prologue_axes = hook_sides.split(prologue.sides, 'prologue', group_sizes)
     epilogue_arrays, epilogue_axes = hook_sides.split(epilogue.sides, 'epilogue', group_sizes)
     before, after = prologue.fn, epilogue.fn
@@ -440,26 +440,36 @@ def _gemm_refused(group_sizes, *, prologue, gather, scatter, compute, applied, l
         raise ValueError(f"a formed operand is a prologue's, of the rows' shape {lhs.shape} and dtype "
                          f"{expected}, not {applied.shape} {applied.dtype}")
 
-def _window_served(lhs, rhs, compute, precision, outputs: tuple):
+def _window_served(lhs, rhs, compute, precision, outputs: tuple, refused: tuple):
     """`gemm`'s matrix: a `Bf16Window` whose product (`window_product`: bf16 rows' exact products, fp32 sums
     none promoted, its dot the run's) is the call's (`templates.product.declared`'s of its `compute` into
-    its `outputs`, neither the call nor the run stating an algorithm), else its decoded matrix (13686)."""
+    its `outputs`, neither the call nor the run stating an algorithm) and takes the call's other parts (none
+    of `refused` given, `_packed_takes`: a transposed matrix, a prologue, a pair, several outputs, a gather,
+    a layer), else its decoded matrix (13686)."""
     if not isinstance(rhs, Bf16Window):
         return rhs
     computed = jnp.dtype(lhs.dtype if compute is None else compute)
     asked = declared(computed, precision, outputs=outputs)
-    kept = (computed == jnp.dtype(jnp.bfloat16) and not asked.promoted and asked.refusal is None
-            and stated_algorithm(precision) is stated_algorithm(None) is None)
+    kept = (_packed_takes(refused) and computed == jnp.dtype(jnp.bfloat16) and not asked.promoted
+            and asked.refusal is None and stated_algorithm(precision) is stated_algorithm(None) is None)
     return rhs if kept else rhs.admitted().decoded()
 
 
-def _packed_gemm(lhs, matrix: NvFp4 | TernaryWeights | Bf16Window, group_sizes, *, epilogue: Hook,
-                 out_dtype, layer, gather, scatter, interpret_on_cpu: bool, refused: tuple) -> jax.Array:
+def _packed_takes(refused: tuple) -> bool:
+    """Whether a packed matrix's product (`_packed_gemm`) takes a call: none of the parts it refuses (a
+    transposed matrix, a prologue, its side operands, a pair, a prologue's JVP, several outputs) given, each
+    None, False or empty where it is not (an array where it is, never compared)."""
+    return all(given is None or given is False or (isinstance(given, tuple) and not given)
+               for given in refused)
+
+
+def _packed_gemm(lhs, matrix: NvFp4 | TernaryWeights | Bf16Window, group_sizes, refused: tuple, *,
+                 epilogue: Hook, out_dtype, layer, gather, scatter, interpret_on_cpu: bool) -> jax.Array:
     """`gemm` of a packed weight matrix (`NvFp4`, `TernaryWeights`: its fp32 sums times its scale, frozen;
     `Bf16Window`: its decoded weights' fp32 sums), its epilogue on them in XLA before the one rounding, its
     rows scattered as any, one output; none of `refused` (a transposed matrix, a prologue, its side operands,
     a pair, a prologue's JVP, several outputs) given."""
-    if any(given not in (None, False, ()) for given in refused):
+    if not _packed_takes(refused):
         raise ValueError("a packed matrix's product takes no prologue, pair, transposed matrix or several "
                          "outputs")
     if isinstance(matrix, NvFp4):

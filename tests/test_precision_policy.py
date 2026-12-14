@@ -262,16 +262,20 @@ def test_a_rounding_survives_the_reduction_it_feeds(helper):
                     seeds=ROUNDED_SEEDS, truth_fn=as_given(lambda x: _reduced(rounded(x, np.float64))))
 
 
-@pytest.mark.parametrize("configured, default", [("F32_F32_F32", False), ("BF16_BF16_F32", False),
-                                                  ("TF32_TF32_F32_X3", False), ("tensorfloat32", False),
-                                                  ("highest", False), ("bfloat16", True), ("default", True)])
-def test_a_configured_dot_algorithm_reads_as_the_precision_it_asks(configured, default):
+@pytest.mark.parametrize("configured, default, sixteen", [
+    ("F32_F32_F32", False, False), ("BF16_BF16_F32", False, False), ("TF32_TF32_F32_X3", False, False),
+    ("tensorfloat32", False, True), ("highest", False, False), ("bfloat16", True, True),
+    ("default", True, True)])
+def test_a_configured_dot_algorithm_reads_as_the_precision_it_asks(configured, default, sixteen):
     """`jax_default_matmul_precision` takes a dot algorithm preset's name as well as a precision's, and
     a product without a precision of its own asks for the default only where the configured one is
-    the default."""
+    the default; a product of 16-bit operands under 'tensorfloat32' as well, whose TF32 rounds fp32
+    operands alone (row 16615)."""
     from dew.nn import precision_values
     with jax.default_matmul_precision(configured):
         assert precision_values.asks_default_precision(None, configured=True) is default
+        assert [precision_values.asks_default_precision(None, configured=True, dtype=dtype)
+                for dtype in (jnp.bfloat16, jnp.float16)] == [sixteen] * 2
 
 
 def test_a_dot_algorithm_reads_as_its_own_precision_past_the_default():
@@ -1007,15 +1011,36 @@ def test_a_bf16_head_under_a_runs_highest_precision_leaves_the_bf16_algorithm():
 def test_a_bf16_head_under_a_configured_dot_algorithm_keeps_the_bf16_algorithm():
     """A configured dot algorithm preset states how dots that state no precision sum (check 1's arms
     configure F32_F32_F32), no level a run picks: a bf16 product under it takes the bf16 algorithm, whose
-    sums are fp32 already, as under the default precision; a run's "highest" level leaves it
-    (`operand_precision`, `rounds_to_bf16`)."""
-    from dew.nn.precision import rounds_to_bf16
+    sums are fp32 already, as under the default precision, and so does one under 'tensorfloat32', whose
+    TF32 rounds fp32 operands alone; a run's "highest" level leaves it (`operand_precision`,
+    `rounds_to_bf16`). Lowered for an H100, a bf16 head's logits and both their gradients under
+    'tensorfloat32' multiply bf16 operands into fp32 sums in every product, its states never widened to
+    an fp32 product, which only 'highest' asks (row 16615)."""
+    from jax.extend.mlir import ir
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import read_operations
+    from dew.nn.precision import head_product, rounds_to_bf16
 
     def rounds(configured):
         with jax.default_matmul_precision(configured):
             return rounds_to_bf16(jnp.bfloat16)
 
-    assert rounds("F32_F32_F32") == rounds(None)
+    def operands(configured) -> set:
+        def loss(hidden, table):
+            return head_product("bsd,vd->bsv", hidden, table).sum()
+
+        arguments = (jax.ShapeDtypeStruct((2, 8, 64), jnp.bfloat16),
+                     jax.ShapeDtypeStruct((256, 64), jnp.bfloat16))
+        with jax.default_matmul_precision(configured):
+            lowered = lowered_for(jax.value_and_grad(loss, argnums=(0, 1)), arguments, "sm90")
+        return set(read_operations(lowered, lambda operation: tuple(
+            str(ir.RankedTensorType(operand.type).element_type) for operand in operation.operands)
+            if operation.name == "stablehlo.dot_general" else None))
+
+    assert operands("tensorfloat32") == {("bf16", "bf16")}
+    assert operands("highest") == {("f32", "f32")}
+    assert rounds("F32_F32_F32") and rounds("tensorfloat32") and rounds(None)
     assert not rounds("highest")
 
 
