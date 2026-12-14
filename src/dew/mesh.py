@@ -121,10 +121,14 @@ DEFAULT_RULES: LogicalAxisRules = (
     ("kvlora", FSDP_AXIS),
     ("qlora", FSDP_AXIS),
     ("output", FSDP_AXIS),
+    # A bank's experts over the expert axis and fsdp together where the two divide them, else over either:
+    # each device holds its experts whole, leading as fsdp's other splits lead, so Muon iterates each
+    # expert's matrices where they lie, where the bank's width over fsdp moved them in and out of each
+    # update's Newton-Schulz (an all-to-all each way), and a gather of the bank over fsdp gathers its
+    # leading dimension, which XLA lays out major, where a gather of its width made each kernel reading
+    # it transpose it first.
+    ("exp", (EXPERT_AXIS, FSDP_AXIS)),
     ("exp", EXPERT_AXIS),
-    # A bank's experts over fsdp where no expert axis splits them: each device holds its experts whole,
-    # leading as fsdp's other splits lead, so Muon iterates each expert's matrices where they lie, where the
-    # bank's width over fsdp moved them in and out of each update's Newton-Schulz (an all-to-all each way).
     ("exp", FSDP_AXIS),
     # A projection from the residual width to the heads, q_proj's shape: the
     # rule above gave 'embed' fsdp, so the heads take the tensor axis by
