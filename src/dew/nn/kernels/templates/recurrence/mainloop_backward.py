@@ -1565,17 +1565,18 @@ def _query_key_outputs(call: Call, vq: int, summed: jnp.dtype) -> tuple:
     """`_query_key`'s outputs' types at value split `vq`: the queries' and keys' sums over every split in
     `summed` (`_query_key_summed`'s), the weights' gradient (the delta rule's alone) summed over a value
     head's splits, in fp32 where there are two or more; where a program takes one split (`_walks_splits`)
-    each split's sums its own, a split's columns after another's; the decay's range terms each split's its
-    own; which XLA adds (`_joined_key_gradients`)."""
+    each split's sums its own, a split's columns after another's, which XLA adds (`_joined_key_gradients`);
+    the decay's range terms a value head's over its splits where its program walks them (`_ranges_summed`),
+    else each split's its own, which XLA adds."""
     width = call.width
     splits = call.value_width // vq
     apart = 1 if _walks_splits(call) else splits
     keyed_out = Rows(call.rows, apart * call.heads // call.group * width, jnp.dtype(summed))
-    terms = jax.ShapeDtypeStruct((splits * width // call.block, call.heads, call.rows), jnp.float32)
+    terms = jax.ShapeDtypeStruct((apart * width // call.block, call.heads, call.rows), jnp.float32)
     weights = (call.held.shape(call.heads * width) if splits == 1
                else Rows(call.rows, apart * call.heads * width, jnp.dtype(jnp.float32)))
     # The decay's terms where a gradient reaches it (`Call.decayed`).
-    decayed = (terms, terms, jax.ShapeDtypeStruct((splits * width // call.block, call.heads,
+    decayed = (terms, terms, jax.ShapeDtypeStruct((apart * width // call.block, call.heads,
                                                    call.chunks * call.block), jnp.float32))
     return (keyed_out, keyed_out, *((weights,) if call.delta else ()), *(decayed if call.decayed else ()))
 
@@ -1602,6 +1603,9 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, prefix: tuple, taken, beta, c
     # The splits a program walks (`_walks_splits`), else one a program, a grid axis.
     walked = splits if _walks_splits(call) else 1
     keyed_width = call.heads // group * width
+    # A program walking its value heads' splits sums each value head's range terms over them in its carry
+    # (`_ranges_summed`), stored once at its last split; else each split's its own, which XLA adds.
+    summing = walked > 1 and call.decayed
 
     def program(at, q_ref, k_ref, v_ref, do_ref, dv_ref, h_ref, dh_ref, *args, streams, staging, landing):
         ds_ref, args = (args[0], args[1:]) if ds is not None else (None, args)
@@ -1628,6 +1632,8 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, prefix: tuple, taken, beta, c
             issue = Issuer(call)
             ds = stream_tile(slots, "ds", grads) if scores and ds_ref is not None else None
             ending = tuple(jnp.full((pair,), family.entry_of(ref.at[h], last)) for ref in prefix_refs)
+            ranges = _Ranges(call, summing, (c if summing else split * key_blocks + c, h))
+
             def row_block(r):
                 row = start + r * pair
                 rows = None if pairs == 1 else pl.ds(r * pair, pair)
@@ -1666,24 +1672,22 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, prefix: tuple, taken, beta, c
                         _scores_summed, call, issue, block_ds, tile("keys", given, None)(0),
                         tile("queries", given, None)(0), sums=sums, landing=landing, held_sums=block_sums,
                         scored=scored))
-                # A decayed call's range terms, its outputs' refs and values alike None otherwise.
-                if (after_ref is not None and leaving_ref is not None and after is not None
-                        and leaving is not None):
-                    call.family.vector_written(after_ref.at[split * key_blocks + c, h, span], after)
-                    call.family.vector_written(leaving_ref.at[split * key_blocks + c, h, span], leaving)
+                ranges.emitted(span, (after_ref, after), (leaving_ref, leaving))
                 if block_sums is not None:
                     _sums_stored(call, block_sums, sums, landing["sums"], index == steps - 1)
             _rows_walked(call, row_block)
             if memory_ref is not None:
-                _memory_traced(call, issue, functools.partial(column_tile, call, slots, width=vb), blocks,
-                               memory_ref.at[split * key_blocks + c, h, pl.ds(n * call.block, call.block)],
-                               memory_scale=load_scale)
+                ranges.emitted(pl.ds(n * call.block, call.block), (memory_ref, _memory_traced(
+                    call, issue, functools.partial(column_tile, call, slots, width=vb), blocks,
+                    memory_scale=load_scale)))
+            carry = ranges.carried(carry, split == splits - 1)
             family.store_wait(0)  # by design: Mosaic GPU waits on no copy at its exit
             return carry, accumulators
 
         # Without the delta rule the scores' products the first step's alone.
         return mosaic.Walk(views, step, steps=steps, segments=() if call.delta else (
-            (step, 0, 1), (functools.partial(step, scores=False), 1, steps)), once=once)
+            (step, 0, 1), (functools.partial(step, scores=False), 1, steps)), once=once,
+            carry=_ranges_carried(call) if summing else ())
 
     dq, dk, *rest = launch_kernel(
         program, call, rows=0, out_type=_query_key_outputs(call, vq, _query_key_summed(call, splits, holds)),
@@ -1702,11 +1706,12 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, prefix: tuple, taken, beta, c
 
 def _joined_key_gradients(call, held, splits, dq, dk, weights, decayed, *, walked: bool = True):
     # The walk's sums its own (every split a step of it), or where a program takes one split
-    # (`_walks_splits`) each split's its own, added here; each split's range terms its own, added here.
+    # (`_walks_splits`) each split's its own, added here; the range terms the walk's own where it walks the
+    # splits (`_ranges_summed`), else each split's, added here.
     if splits > 1 and not walked:
         dq, dk, *weights = (x.reshape(call.rows, splits, -1).sum(1) for x in (dq, dk, *weights))
-    after, leaving, memory = ((x.reshape(splits, -1, *x.shape[1:]).sum(0) for x in decayed) if decayed
-                              else (None,) * 3)
+        decayed = [x.reshape(splits, -1, *x.shape[1:]).sum(0) for x in decayed]
+    after, leaving, memory = decayed if decayed else (None,) * 3
     dw = None if not weights else weights[0] if splits == 1 else held.split(weights[0])
     return dq, dk, dw, after, leaving, memory
 
@@ -1784,9 +1789,9 @@ def _query_key_sinks(call: Call, refs: tuple, h, row, c, split, splits: int, col
                                                split=splits > 1 and bool(apart))
 
 
-def _memory_traced(call: Call, issue: Issuer, column: Callable, blocks: int, ref, *,
-                   memory_scale=None) -> None:
-    """`_query_key`'s `sum(S dS)` over a key block's rows, stored to `ref`, read here rather than both
+def _memory_traced(call: Call, issue: Issuer, column: Callable, blocks: int, *,
+                   memory_scale=None) -> jax.Array:
+    """`_query_key`'s `sum(S dS)` over a key block's rows, `[block]` fp32, read here rather than both
     memories again: where products read registers (mma.sync's), each value block's `S^T dS` diagonal, a
     product of the memories as they lie in shared memory (their elementwise product held two fp32 tiles
     beside the step's fragments past 255 registers); where they read shared memory, that elementwise product
@@ -1795,7 +1800,59 @@ def _memory_traced(call: Call, issue: Issuer, column: Callable, blocks: int, ref
     traced = functools.reduce(jnp.add, (
         _memory_sum(call, issue, column("entered", memories, j), column("leaving", call.gradient_memories, j))
         for j in range(blocks)))
-    call.family.vector_written(ref, traced if memory_scale is None else traced * memory_scale)
+    return traced if memory_scale is None else traced * memory_scale
+
+
+class _Ranges:
+    """A `_query_key` step's range terms (`after` and `leaving` a row block's, `sum(S dS)` its key block's),
+    each at `at` (its key block, among its splits' where each split's is its own, and its value head) of its
+    output: stored as formed where its program takes one split, else gathered (`summing`) and summed over
+    the value head's splits in the walk's carry (`_ranges_summed`)."""
+
+    def __init__(self, call: Call, summing: bool, at: tuple):
+        self.call, self.summing, self.at, self.terms = call, summing, at, []
+
+    def emitted(self, span, *terms) -> None:
+        """Each of `terms` `(ref, value)` at `span` of its output: none where the call forms no range terms
+        (`Call.decayed`: its refs and values None)."""
+        for ref, value in terms:
+            if ref is None or value is None:
+                continue
+            place = ref.at[(*self.at, span)]
+            if self.summing:
+                self.terms.append((value, place))
+            else:
+                self.call.family.vector_written(place, value)
+
+    def carried(self, carry: tuple, last) -> tuple:
+        """The walk's carry past the step: its terms added (`_ranges_summed`) where it sums them."""
+        return _ranges_summed(self.call, carry, self.terms, last) if self.summing else carry
+
+
+def _ranges_carried(call: Call) -> tuple:
+    """The carry `_ranges_summed` sums a value head's range terms in, zero as `_query_key`'s walk starts: each
+    row block's `after` and `leaving` (`Call.pair` rows each), then `sum(S dS)` (a key block's), fp32 in a
+    row's layout (`Family.as_row`), as the walk's products reduce them."""
+    def zero(size: int) -> jax.Array:
+        return call.family.as_row(call.family.zeros((size,)))
+
+    return (*(zero(call.pair) for _ in range(2 * call.pair_blocks)), zero(call.block))
+
+
+def _ranges_summed(call: Call, carry: tuple, terms: Sequence, last) -> tuple:
+    """`_query_key`'s step's range terms `terms` (each `(value, ref)`, in `_ranges_carried`'s order) added to
+    the walk's `carry`, the totals stored once to their refs at the value head's `last` split, whose next
+    step starts the next head's from zero: a program walking a value head's splits (`_walks_splits`) sums its
+    range terms over them itself, one store a head, where XLA summed every split's apart after the launch."""
+    family = call.family
+    totals = tuple(total + family.as_row(value) for total, (value, _) in zip(carry, terms, strict=True))
+
+    @pl.when(last)
+    def _():
+        for total, (_, ref) in zip(totals, terms, strict=True):
+            family.vector_written(ref, total)
+
+    return tuple(jnp.where(mosaic.laid(last, total), jnp.zeros_like(total), total) for total in totals)
 
 def _walked_once(call: Call, streams: dict) -> tuple[dict, dict]:
     """`_query_key`'s `streams` (its views or its blocks, by part name) as those its steps stream and those
