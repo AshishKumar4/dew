@@ -12,6 +12,7 @@ import numpy as np
 from flax import linen as nn
 from jax.sharding import NamedSharding, PartitionSpec as P
 
+from dew._accuracy import distance
 from dew.nn.moe import ExpertMLP
 from dew.parity import FACTOR
 from dew.training import MeshSpec
@@ -21,7 +22,7 @@ def main() -> None:
     rank, coordinator, output = int(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
     jax.distributed.initialize(coordinator_address=coordinator, num_processes=2,
                                process_id=rank, local_device_ids=[0], initialization_timeout=30)
-    from moe_support import held_within, objective, routing_case
+    from moe_support import objective, routing_case
 
     mesh = MeshSpec(expert=2).build()
     split = NamedSharding(mesh, P('expert'))
@@ -82,6 +83,23 @@ def main() -> None:
         errors[f'{jnp.dtype(dtype).name}/{activation}/{skewed}'] = maxima
     output.write_text(json.dumps({'processes': jax.process_count(), 'errors': errors}))
     jax.distributed.shutdown()
+
+
+def held_within(ours: jax.Array, whole: np.ndarray, allowed, truth: np.ndarray | None = None) -> list[float]:
+    """Each local shard of `ours` within `allowed` of the whole reference, entry by entry; given `truth`,
+    its RMS distance from the truth within `allowed` times the reference's (check 1 of one draw,
+    `dew._accuracy.distance`); each shard's largest error as its share of what it allows, the share an
+    exchange worker reports (`moe_support.assert_exchange_across_processes`, at most 1)."""
+    shares = []
+    for shard in ours.addressable_shards:
+        mine, theirs = np.asarray(shard.data).astype(np.float64), whole[shard.index]
+        if truth is None:
+            error, bound = np.abs(mine - theirs), np.broadcast_to(allowed, whole.shape)[shard.index]
+        else:
+            error, bound = distance(mine, truth[shard.index]), allowed * distance(theirs, truth[shard.index])
+        assert np.all(error <= bound), (error, bound)
+        shares.append(float(np.max(error / np.maximum(bound, np.finfo(np.float64).tiny), initial=0)))
+    return shares
 
 
 def route_cotangents(model, parameters, x, weights, ids, out) -> np.ndarray:

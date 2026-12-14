@@ -23,17 +23,25 @@ def place(value: jax.Array, sharding: NamedSharding) -> jax.Array:
     return jax.device_put(value, sharding)
 
 
+def gathered(value: jax.Array) -> np.ndarray:
+    """`value` whole on this process, float64: an array over both processes' devices gathered from each
+    (`process_allgather`), every process gathering the same arrays in the same order."""
+    from jax.experimental import multihost_utils
+
+    return np.asarray(multihost_utils.process_allgather(value, tiled=True), np.float64)
+
+
 def compared(result, reference, truth, step: int) -> list[float]:
     """The exchange's training step `result` against the one-process dispatch's `reference`, each leaf
-    within 3e-5 of it (`moe_support.held_within`); in bf16 (`truth`, the fp32 step's), what the experts'
-    gradients reach (their gradients, the parameters and Adam's moments they move, and every leaf of a
-    later step, which reads them) within check 1's factor of the reference's RMS distance from the fp32
-    step: a bank's gradient is formed and summed in bf16 (`moe.narrowed_before_dispatch`), the exchange's
-    and the one-process dispatch's in their own orders, its rounding theirs."""
-    from moe_support import held_within
+    within 3e-5 of it (`moe_exchange_worker.held_within`); in bf16 (`truth`, the fp32 step's), what the
+    experts' gradients reach (their gradients, the parameters and Adam's moments they move, and every leaf
+    of a later step, which reads them) within check 1's factor of the reference's RMS distance from the
+    fp32 step: a bank's gradient is formed and summed in bf16 (`moe.narrowed_before_dispatch`), the
+    exchange's and the one-process dispatch's in their own orders, its rounding theirs."""
+    from moe_exchange_worker import held_within
 
     def tight(ours, theirs):
-        whole = np.asarray(theirs, np.float64)
+        whole = gathered(theirs)
         return held_within(ours, whole, 3e-5 + 3e-5 * np.abs(whole))
 
     if truth is None:
@@ -52,7 +60,7 @@ def compared(result, reference, truth, step: int) -> list[float]:
     for ours, theirs, wanted in pairs:
         for leaf, whole, exact in zip(jax.tree.leaves(ours), jax.tree.leaves(theirs), jax.tree.leaves(wanted),
                                       strict=True):
-            shares += held_within(leaf, np.asarray(whole, np.float64), FACTOR, np.asarray(exact, np.float64))
+            shares += held_within(leaf, gathered(whole), FACTOR, gathered(exact))
     return shares
 
 
@@ -60,7 +68,8 @@ def main() -> None:
     rank, coordinator, output = int(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
     jax.distributed.initialize(coordinator_address=coordinator, num_processes=2,
                                process_id=rank, local_device_ids=[0], initialization_timeout=30)
-    from moe_support import held_within, reference_case, training_shardings, training_step
+    from moe_exchange_worker import held_within
+    from moe_support import reference_case, training_shardings, training_step
 
     try:
         mesh = MeshSpec(expert=2).build()
