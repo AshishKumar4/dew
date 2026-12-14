@@ -2269,8 +2269,7 @@ def _in_parts(product, lhs, rhs, counts: tuple[int, int], epilogue, epilogue_arr
     smallest first, those under fp32's significand), each exact, the earlier ones' fp32 sum added in the
     next one's epilogue (`_added`), the last one's epilogue `epilogue` on the whole sum; as exact as the fp32
     product whole, its sums fp32's (an exactly split operand's parts sum to it, row 5405). Where `depth_axis`
-    names the matrix's depth (a product's, not a kernel gradient's) and its bytes pay, one product of the
-    terms joined end to end along it: one walk sums them, one store, `epilogue` its own (row 16795)."""
+    names a product's matrix's depth and its bytes pay, one walk of its terms joined along it (row 16795)."""
     left, right = _bf16_parts(lhs, counts[0]), _bf16_parts(rhs, counts[1])
     pairs = terms(*counts)
     # Joined, a part is written and read once a term takes it; a launch a term writes its `outputs` entries'
