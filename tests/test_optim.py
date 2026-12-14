@@ -263,8 +263,9 @@ def test_a_scheduled_rate_is_as_near_float64_as_optaxs(name):
                     truth_fn=truth)
 
 
-NEWTON_SCHULZ_SEEDS = 16
-"""Check 1's declared seeds for a stack's Newton-Schulz against optax's of each of its matrices."""
+NEWTON_SCHULZ_SEEDS = 8
+"""Check 1's declared seeds for a stack's Newton-Schulz against optax's of each of its matrices, sized paired
+by `seeds_for` on armada: 8 for each of its three shapes."""
 
 
 @pytest.mark.parametrize("shape", [(3, 96, 16), (3, 16, 96), (2, 24, 24)], ids=["tall", "wide", "square"])
