@@ -336,7 +336,7 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
     forward = (saving_nothing if realization.forward is None
                else bound_span(kind, realization.forward, saving=True))
     reverse = backward if realization.pulled is None else realization.pulled
-    pulled = dataclasses.replace(kind, declared=Statement(kind.declared.contract, meaning=backward))
+    pulled = dataclasses.replace(kind, declared=Statement(kind.declared.contract, meaning=reverse))
     return contracted("test_a_bound_launch_holds_every_order")(linear_tangent(
         forward, reverse, meaning, kind=KernelGlue(), live_cotangents=True,
         zero_cotangents=realization.zero_cotangents, primal=primal, nested=realization.nested,
