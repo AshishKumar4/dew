@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Mapping, MutableMapping
+from platform import machine
 
 import tier_wire
 from tool_support import REPO_ROOT, loaded
@@ -47,6 +48,25 @@ a user's process, which a flag of the lane's would override. Autotuning off
 leaves an fp8 convolution's emitted configuration,
 which cuDNN refuses on an H100, so that test compiles in its own process
 without it (tests/test_quantization.py)."""
+
+
+ONE_ISA = "--xla_cpu_max_isa=AVX2"
+"""The CPU lane's instruction set on an x86 host: AVX2, which every host the lane runs on runs (x86-64-v3), so
+each compiles a program to the same 256-bit vectors and the same fused multiply-adds, and rounds it alike.
+XLA:CPU marks each float add and multiply contractible, and which of a program's multiply-adds fuse is LLVM's
+choice for the instruction set it compiles for: at a host's own (AVX-512 on one, AVX2 on another) two programs
+of one function rounded apart by host, and check 1's verdicts between them with it (row 16770: Mamba over a
+tree of forks gave its `out_proj` kernel's gradient, which sums its inputs' errors over every token, 1.73
+times its own rows' error from float64 on one host's codegen, past PARITY, where other hosts held it). AVX2
+keeps the fused multiply-add the references' arithmetic has (torch's, a recorded float32 walk's); AVX, which
+has none, rounded every product apart and moved two sites past their references' error (a scheduler's
+gradient to 1.504 times it, an attention backward's to 1.563). XLA:CPU reads it once a process, where its
+client opens (a program's own compiler options leave the client's target machine as it is). An AArch64
+host keeps its own; a run naming the flag keeps its own; a user's process (`USERS_ARITHMETIC`) compiles as a
+user's does."""
+
+X86 = ("x86_64", "amd64")
+"""`platform.machine()`'s names of an x86-64 host."""
 
 
 USERS_GPU_FLAGS = (f"{DETERMINISTIC_OPS.split('=')[0]}=false", "--xla_gpu_autotune_level=0")
@@ -115,6 +135,9 @@ def configure_lane(environ: MutableMapping[str, str]) -> None:
         # bounds took 15,689,280 and 15,691,008 bytes of temporaries, a tight start's fewest stopped
         # undercutting its missing split, and a fit whose state fits refused its plan).
         flags.append("--xla_cpu_scheduler_type=CPU_SCHEDULER_TYPE_MEMORY_OPTIMIZED")
+        if (environ.get(USERS_ARITHMETIC) != "1" and machine().lower() in X86
+                and xla_flags.flag(inherited, ONE_ISA.lstrip("-").split("=")[0]) is None):
+            flags.append(ONE_ISA)
     else:
         if flagged == "cuda":
             flags.extend(USERS_GPU_FLAGS if environ.get(USERS_ARITHMETIC) == "1" else REPEATABLE_GPU_FLAGS)
