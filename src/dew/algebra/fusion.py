@@ -1525,12 +1525,14 @@ def _narrowed(index: Index, region: Region, claimed: set[int]) -> Region | None:
     chain, whose values the call forms again from the rounding it returns. None where any of that fails."""
     from dew.nn.kernels.templates.gemm import wide
 
+    if region.form != FORWARD:
+        return None
     jaxpr, inside = index.jaxpr, set(region.places)
     made = {var for place in region.places for var in jaxpr.eqns[place].outvars}
     # The first equation past the region reading its values: the split, where it is one.
-    at = next((place for place in range(region.product + 1, len(jaxpr.eqns)) if place not in inside
-               and any(isinstance(var, jcore.Var) and var in made for var in jaxpr.eqns[place].invars)), None)
-    if region.form != FORWARD or at is None or at in claimed:
+    at = min((reader for var in made for reader in index.readers.get(var, ()) if reader not in inside),
+             default=None)
+    if at is None or at in claimed:
         return None
     split = jaxpr.eqns[at]
     source = split.invars[0]
@@ -1622,11 +1624,12 @@ def _stages_bound(equations: Sequence[jcore.JaxprEqn], values: dict) -> dict:
     return values
 
 
-def _narrowed_epilogue(jaxpr: jcore.Jaxpr, region: Region, sides: Sequence, returned: bool):
+def _narrowed_epilogue(jaxpr: jcore.Jaxpr, region: Region, sides: Sequence, *, saved: bool, returned: bool):
     """The narrowed read of `region` (`_Narrowing`) as its launch's epilogue (`wide.Narrowed`) over `sides`
     (arrays or their types, each `[rows, ways, width]`, a `runs` side): each stream's stages over its part of
     the rounding and its tile of each side, summed over the streams as the program's sum is, then the sum's
-    stages; the rounding saved for a reverse pass, `returned` where the program reads it past the launch."""
+    stages; the rounding `saved` for a reverse pass, `returned` where the program reads it past the
+    launch."""
     from dew.nn.kernels.templates.axes import RUNS
     from dew.nn.kernels.templates.gemm import wide
     from dew.nn.kernels.templates.hooks import Hook, Side
@@ -1653,7 +1656,7 @@ def _narrowed_epilogue(jaxpr: jcore.Jaxpr, region: Region, sides: Sequence, retu
         return _stages_bound(after, {total.outvars[0]: summed})[final]
 
     epilogue = wide.Narrowed(combine, ways, forms.aval(final).dtype, rounded=forms.aval(plan.rounding).dtype,
-                             saved=True, returned=returned)
+                             saved=saved, returned=returned)
     return Hook(epilogue, tuple(Side(side, ("rows", RUNS, "columns")) for side in sides))
 
 
@@ -1681,10 +1684,11 @@ def _narrowed_call(jaxpr: jcore.Jaxpr, region: Region) -> Callable:
         rows = lhs.shape[:-1]
         streams = wide.interleaved(*(matrix[:, way * width:(way + 1) * width] for way in range(ways)))
         sides = [values[var].reshape(-1, ways, width) for var in plan.sides]
-        hook = _narrowed_epilogue(jaxpr, region, sides, returned=bool(kept))
+        hook = _narrowed_epilogue(jaxpr, region, sides, saved=True, returned=bool(kept))
+        assumed = generation.assumption()
         made = gemm.gemm(lhs.reshape(-1, lhs.shape[-1]), streams, None, epilogue=hook,
-                         out_dtype=out, out_dtypes=(rounded, out),
-                         precision=product.params["precision"])
+                         out_dtype=out, out_dtypes=(rounded, out), precision=product.params["precision"],
+                         interpret_on_cpu=assumed is not None and assumed.interpreted)
         values[final] = made[-1].reshape(*rows, width)
         if kept:
             # The matrix's own column order: each stream's runs back in place.
@@ -1738,9 +1742,11 @@ def _narrowed_priced(index: Index, region: Region) -> tuple[float | None, float 
     kept = [var for var in region.outputs if var is not final]
     sides = [jax.ShapeDtypeStruct((rows, plan.ways, plan.width), forms.aval(var).dtype)
              for var in plan.sides]
-    hook = _narrowed_epilogue(jaxpr, region, sides, returned=bool(kept))
+    # The launch a forward runs: its rounding stored only where the program reads it past the launch (a
+    # reverse's residual alone is no forward's store, `wide.Narrowed.unsaved`).
+    hook = _narrowed_epilogue(jaxpr, region, sides, saved=bool(kept), returned=bool(kept))
     walks = (fused_gemm.launch_seconds(rows, depth, width, dtype, precision, paired=False, epilogue=hook,
-                                       out_dtypes=(rounded, out), target=target),
+                                       out_dtypes=(rounded, out) if kept else (out,), target=target),
              fused_gemm.launch_seconds(rows, depth, width, dtype, precision, paired=False, epilogue=None,
                                        out_dtypes=(forms.aval(value).dtype,), target=target))
     stages = [place for place in region.places if place != region.product]
