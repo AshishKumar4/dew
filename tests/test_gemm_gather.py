@@ -311,20 +311,13 @@ def test_gathered_prologued_paired_stacked_layer_runs_fused(gpu: str, request):
                     seeds=marked_seeds(request), truth_fn=functools.partial(run_plain, wide=jnp.float64))
 
 
-@pytest.mark.parametrize("depth", [512, 511], ids=["whole", "padded"])
-def test_a_refused_gathered_tile_leaves_its_launch_a_config_it_takes(depth):
-    """`op.remaining` past a tile refused for spilling and its first `producers.rungs`, where its ladder
-    settles on a rung the launch does not take, at a depth tiles divide and one they pad (row 12972:
-    the refused tile offered again, its offer refused, the call Exhausted)."""
-    from dew.nn.activations import gated_hook, rounded_gated
-    from dew.nn.kernels.templates import report
-    from dew.nn.kernels.templates.gemm import producers
-
+def _gathered_pair(epilogue: Hook, depth: int) -> tuple[grouped_matmul.MosaicGmm, object]:
+    """A gathered gated pair's forward launch on an H100 and its bound call: 512 tokens read through a
+    table as 1024 rows of two groups, by two `[depth, 512]` matrices, through `epilogue` into three bf16
+    outputs."""
     bf16 = jnp.bfloat16
     sizes = jnp.asarray([512, 512], jnp.int32)
     table = jnp.arange(1024, dtype=jnp.int32) % 512
-
-    epilogue = Hook(rounded_gated(gated_hook("swiglu"), bf16))
 
     def paired(tokens, first, second):
         return gemm.gemm(tokens, first, sizes, compute=bf16, out_dtype=bf16, out_dtypes=(bf16,) * 3,
@@ -339,6 +332,19 @@ def test_a_refused_gathered_tile_leaves_its_launch_a_config_it_takes(depth):
             and not observed.arguments.arguments.get("trans_rhs")]
     op = ba.op
     assert isinstance(op, grouped_matmul.MosaicGmm), op
+    return op, ba
+
+
+@pytest.mark.parametrize("depth", [512, 511], ids=["whole", "padded"])
+def test_a_refused_gathered_tile_leaves_its_launch_a_config_it_takes(depth):
+    """`op.remaining` past a tile refused for spilling and its first `producers.rungs`, where its ladder
+    settles on a rung the launch does not take, at a depth tiles divide and one they pad (row 12972:
+    the refused tile offered again, its offer refused, the call Exhausted)."""
+    from dew.nn.activations import gated_hook, rounded_gated
+    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates.gemm import producers
+
+    op, ba = _gathered_pair(Hook(rounded_gated(gated_hook("swiglu"), jnp.bfloat16)), depth)
     with generation.assumed("sm90"), report.refusals():
         target = generation.gpu_target()
         tile = op.derived(ba, target)
@@ -350,6 +356,33 @@ def test_a_refused_gathered_tile_leaves_its_launch_a_config_it_takes(depth):
         refused = [tile, *rungs]
         offered = op.remaining(ba)
         assert offered is not None and offered not in refused and op.legal(ba, offered, target), offered
+
+
+def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model():
+    """`producers.rungs` of a gathered warpgroup MMA tile a compile refused at its producer's least, its
+    consumers' model past the program's entry share (a fused gated paired launch at 128 x 128, its pair read
+    a chunk of columns at a time, `ColumnLocal`): its first rung the producer's cap leaving the consumers
+    their model's registers (`resources.stated_producer`), which the launch takes (`legal`), so a compile
+    holding it keeps the tile. Its top first, the consumers' entry share below their model, an H100's every
+    rung spilled to 128 and the one that held, at 120, was past the model's, the call stepped down."""
+    from dew.nn.activations import gated_hook, rounded_gated
+    from dew.nn.kernels.templates import report, resources
+    from dew.nn.kernels.templates.gemm import producers
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+
+    gated = ColumnLocal(rounded_gated(gated_hook("swiglu"), jnp.bfloat16), rows_local=True)
+    op, ba = _gathered_pair(Hook(gated), 2048)
+    with generation.assumed("sm90"), report.refusals():
+        target = generation.gpu_target()
+        derived = op.derived(ba, target)
+        assert derived is not None
+        tile = dataclasses.replace(derived, block_n=128, stages=3, grid_block_n=4,
+                                   producers=resources.Producers())
+        needed = op.registers(ba, tile, target)
+        assert needed > resources.entry_registers(3), needed
+        report.refuse([(report._identity(op, ba, target), tile, frozenset({op.KERNEL}))])
+        first = next(producers.rungs(op, ba, tile, target))
+        assert op.legal(ba, first, target), (needed, first.producers)
 
 
 def _routed(rows, matrix, *, routes=2, **options):
