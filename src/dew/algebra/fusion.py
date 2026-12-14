@@ -1675,7 +1675,9 @@ def _narrowed_epilogue(jaxpr: jcore.Jaxpr, region: Region, sides: Sequence, *, s
         for way in range(ways):
             values = _stages_bound(chain, {plan.rounding: parts[way]})
             values[split.outvars[0]] = values[split.invars[0]]
-            values.update(zip(plan.sides, (rows[side * ways + way] for side in range(count)), strict=True))
+            # A runs side's tile of this stream, laid as the stream's part is (its run axis of one dropped).
+            values.update(zip(plan.sides, (rows[side * ways + way].reshape(parts[way].shape)
+                                           for side in range(count)), strict=True))
             stream = _stages_bound(streams, values)[total.invars[0]]
             summed = stream if summed is None else summed + stream
         return _stages_bound(after, {total.outvars[0]: summed})[final]
