@@ -1639,14 +1639,35 @@ def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region)
     return Region(tuple(places), inputs, outputs, written, region.product, region.form, narrowed=plan)
 
 
-def _stages_bound(equations: Sequence[jcore.JaxprEqn], values: dict) -> dict:
+def _stages_bound(equations: Sequence[jcore.JaxprEqn], values: dict, tile: tuple[int, ...] | None = None
+                  ) -> dict:
     """`values` with each of `equations` bound in order over the values it reads (`bound`), a literal by its
-    own value: a narrowed read's stages, over a tile or a whole value alike."""
+    own value: a narrowed read's stages, over a tile or a whole value alike. Over a launch's tiles of shape
+    `tile`, each states nothing of the whole value's shape: a call an epilogue opens (`_called_body`: Dew's
+    logistic) runs its body's equations so, a scalar's spread (`_spread_scalar`) lays it over the tile, and
+    no equation states a placement, which a tile has none of."""
     for equation in equations:
-        values.update(zip(equation.outvars, bound(equation, [
-            atom.val if isinstance(atom, jcore.Literal) else values[atom] for atom in equation.invars]),
-            strict=True))
+        operands = [atom.val if isinstance(atom, jcore.Literal) else values[atom] for atom in equation.invars]
+        if tile is None:
+            made = bound(equation, operands)
+        elif (body := _called_body(equation)) is not None:
+            opened = body.jaxpr if isinstance(body, jcore.ClosedJaxpr) else body
+            inner = _stages_bound(opened.eqns, dict(zip(opened.invars, operands, strict=True)), tile)
+            made = [atom.val if isinstance(atom, jcore.Literal) else inner[atom] for atom in opened.outvars]
+        elif _spread_scalar(equation):
+            made = [jnp.broadcast_to(operands[0], tile)]
+        else:
+            made = bound(equation, operands, {name: None if name == "sharding" else value
+                                              for name, value in equation.params.items()})
+        values.update(zip(equation.outvars, made, strict=True))
     return values
+
+
+def _spread_scalar(equation: jcore.JaxprEqn) -> bool:
+    """Whether `equation` lays a scalar over an array's shape (`broadcast_in_dim` of a rank-0 value: a
+    learning rate over a leaf, a literal over a tile), which a map over tiles lays over each tile."""
+    return (equation.primitive is jax.lax.broadcast_in_dim_p and len(equation.invars) == 1
+            and not shape_of(equation.invars[0]))
 
 
 def _narrowed_epilogue(jaxpr: jcore.Jaxpr, region: Region, sides: Sequence, *, saved: bool, returned: bool):
@@ -1673,14 +1694,14 @@ def _narrowed_epilogue(jaxpr: jcore.Jaxpr, region: Region, sides: Sequence, *, s
         parts, rows = tiles[:ways], tiles[ways:]
         summed = None
         for way in range(ways):
-            values = _stages_bound(chain, {plan.rounding: parts[way]})
+            values = _stages_bound(chain, {plan.rounding: parts[way]}, parts[way].shape)
             values[split.outvars[0]] = values[split.invars[0]]
             # A runs side's tile of this stream, laid as the stream's part is (its run axis of one dropped).
             values.update(zip(plan.sides, (rows[side * ways + way].reshape(parts[way].shape)
                                            for side in range(count)), strict=True))
-            stream = _stages_bound(streams, values)[total.invars[0]]
+            stream = _stages_bound(streams, values, parts[way].shape)[total.invars[0]]
             summed = stream if summed is None else summed + stream
-        return _stages_bound(after, {total.outvars[0]: summed})[final]
+        return _stages_bound(after, {total.outvars[0]: summed}, summed.shape)[final]
 
     epilogue = wide.Narrowed(combine, ways, forms.aval(final).dtype, rounded=forms.aval(plan.rounding).dtype,
                              saved=saved, returned=returned)
