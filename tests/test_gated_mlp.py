@@ -394,6 +394,25 @@ def test_a_fused_expert_mlps_paired_launch_takes_the_tile_the_pair_apart_takes()
     assert paired_columns("fused") == paired_columns("apart") == [128]
 
 
+@pytest.mark.parametrize("generation_name", generations("sm80", "sm90"))
+def test_a_fused_mlp_over_named_xla_products_hands_off_for_that_naming(generation_name):
+    """A fused gated MLP asked for (`gated_mlp="fused"`) where the run names XLA for grouped products
+    (`grouped_matmul="xla"`) hands off apart, its route's refusal that naming, the GEMM selector's own
+    route carried through admission: neither the template's capability on the target, which the run never
+    asked for, nor a preference the selector did not make (row 16749)."""
+    from dew.nn import gated_mlp
+
+    rows = jax.ShapeDtypeStruct((256, 128), jnp.bfloat16)
+    gate = jax.ShapeDtypeStruct((4, 128, 256), jnp.bfloat16)
+    down = jax.ShapeDtypeStruct((4, 256, 128), jnp.bfloat16)
+    with (generation.assumed(generation_name), generation.chosen(gated_mlp="fused", grouped_matmul="xla"),
+          generation.routes() as found):
+        assert not gated_mlp.fuses_grouped(rows, (gate, down), None, ("swiglu", None))
+    [route] = [route for route in found if route.choice == "gated_mlp"]
+    assert (route.kernel, route.refusal.code) == ("apart", "named")
+    assert "xla" in route.refusal.detail
+
+
 @pytest.mark.parametrize("generation_name", generations("sm90", "sm103"))
 def test_a_grouped_gated_expert_mlp_is_priced_fused_and_honors_named_and_handoff_gates(generation_name):
     """A grouped expert MLP (row 12847) is weighed by its price as its launches run it, its routed rows
