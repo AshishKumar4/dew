@@ -301,12 +301,12 @@ def test_an_ungated_norms_one_row_reverse_takes_the_programs_its_multiprocessors
         return jax.vjp(forward, x, scale)[1](cotangent)
 
     found, count = {}, 0
-    for rows, width in ((12288, 4096), (12288, 2560), (1024, 4096)):
-        x = jax.ShapeDtypeStruct((rows, width), jnp.bfloat16)
+    for height, width in ((12288, 4096), (12288, 2560), (1024, 4096)):
+        x = jax.ShapeDtypeStruct((height, width), jnp.bfloat16)
         with generation.assumed("sm90"), tuning.seen() as seen:
             lowered_for(step, (x, jax.ShapeDtypeStruct((width,), jnp.float32), x), "sm90")
             count = generation.gpu_target().multiprocessors
         [config] = {each.config for each in seen if isinstance(each.config, norm_swiglu.ReverseConfig)}
-        found[rows, width] = (config.programs, config.warps)
+        found[height, width] = (config.programs, config.warps)
     expected = {(12288, 4096): (2 * count, 8), (12288, 2560): (4 * count, 2), (1024, 4096): (86, 8)}
     assert found == expected, found
