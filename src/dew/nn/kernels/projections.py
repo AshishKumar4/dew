@@ -145,6 +145,27 @@ def joined_columns(widths: Sequence[int]) -> Iterator[None]:
         _JOINED.reset(token)
 
 
+def recipe_joined(rows: jax.Array, matrices: tuple[jax.Array, ...], group_sizes: jax.Array | None = None, *,
+                  out_dtype) -> tuple[jax.Array, ...] | None:
+    """`recipe_projection` of the same `rows` by each of `matrices` (each `[in, out_i]`, or experts'
+    `[groups, in, out_i]` its `group_sizes` count) as one product of their columns side by side
+    (`joined_columns`: each its own tensor's under NVFP4, every other recipe's blocks none straddles), so the
+    rows are laid in whole blocks and quantized once for them all, as are their kernel gradients' rows, and
+    one launch takes each product: an expert MLP's gate and up projections. Each matrix's output apart; None
+    where the run's recipe takes not every one of them, or reads delayed tensor scales, each its own then."""
+    from dew.nn.numerics import recipe_role
+
+    held = recipe_role()
+    if (held is None or held[0].tensor_scaling == "delayed"
+            or any(recipe_refusal(*matrix.shape[-2:]) is not None for matrix in matrices)):
+        return None
+    widths = [matrix.shape[-1] for matrix in matrices]
+    with joined_columns(widths):
+        out = recipe_projection(rows, jnp.concatenate(matrices, axis=-1), group_sizes, out_dtype=out_dtype)
+    assert out is not None, "the recipe takes the joined columns as it takes each projection's"
+    return tuple(jnp.split(out, list(itertools.accumulate(widths))[:-1], axis=-1))
+
+
 def kept_columns(matrix: jax.Array, columns: Callable[[jax.Array], jax.Array] | None
                  ) -> tuple[jax.Array, dict[str, jax.Array]]:
     """`columns(matrix)`, the columns a product keeps (`recipe_keeps`), and what the run's recipe takes of the
@@ -268,8 +289,9 @@ def recipe_chain(rows: jax.Array, up: jax.Array, down: jax.Array, activation: Ca
     histories), as `recipe_projection`'s `tensor_scale`: the chain's there, refused under every other recipe.
     None elsewhere: the run's recipe another's (current NVFP4's: an activation's own tensor scale is known
     only once the activation is) or none, a delayed recipe's chain given no scales, no rows (each projection
-    apart lays one zero block), or a projection its role keeps, which the `recipe_projection` calls then take
-    apart. Each product's route is its selector's (`BLOCKWISE_FP8`, `MXFP8`, `NVFP4_BLOCK_OP`). `names`, the
+    apart lays one zero block), a projection its role keeps, or blockwise FP8's where Blackwell's block-scaled
+    products take its projections, which the `recipe_projection` calls then take apart. Each product's route
+    is its selector's (`BLOCKWISE_FP8`, `MXFP8`, `NVFP4_BLOCK_OP`). `names`, the
     checkpoint names of the gate's and the up projection's rounded products (`_chain_forward`), which a remat
     policy reads, as `GatedMLP` names them apart (row 12758)."""
     from dew.nn.numerics import recipe_role
@@ -288,6 +310,15 @@ def recipe_chain(rows: jax.Array, up: jax.Array, down: jax.Array, activation: Ca
     # given its own.
     chained = recipe.recipe
     if chained not in _CHAINS or (chained == "nvfp4" and tensor_scales is None):
+        return None
+    if chained == "blockwise_fp8" and mxfp8_takes(
+            MxFp8.laid(jax.ShapeDtypeStruct((-(-rows.shape[0] // SCALE_DEPTH) * SCALE_DEPTH, rows.shape[1]),
+                                            jnp.float8_e4m3fn)),
+            MxFp8.laid(as_groups(up), transpose=True), jnp.ones((1,), jnp.int32), out_dtype=out_dtype,
+            whole=True) is not None:
+        # Blackwell's block-scaled products take the blockwise projections (`_blockwise_rows_product`, each
+        # device's rows as the whole's), where the chain's quantizing epilogue is Hopper's step-scaled walk's
+        # alone: its projections apart.
         return None
     along = _recipe_axis(rows)
     if along is not None:
@@ -385,19 +416,55 @@ def blocks_quantized(w: jax.Array, *, k_major: bool = False) -> tuple[jax.Array,
     return codes.astype(jnp.float8_e4m3fn), scale
 
 
-def _quantized_rows_product(rows, rows_scales, w, sizes, out_dtype, interpret) -> jax.Array:
+def as_mx(codes: jax.Array, scales: jax.Array, per: int = 1) -> MxFp8:
+    """The blockwise FP8 recipe's E4M3 `codes` (`[..., n, depth]`, the depth last) under their power-of-two
+    `scales` (`[..., n / per, depth / 128]` fp32: a 1 x 128 tile's, `per` 1, or a 128 x 128 block's, `per`
+    128) as one MX operand (`MxFp8`): each 32 depths of a block its block's scale, as E8M0 its exponent field
+    (`float_bits.raw_fields`: a power of two's biased exponent is the byte E8M0 stores). Blackwell's
+    block-scaled products multiply each value by exactly the power its blockwise product scales its block by,
+    so the recipe's FP8 products run there (`mxfp8_product`, `block_scaled_gradient`) where Hopper's
+    step-scaled walk is warpgroup MMA's alone."""
+    from dew.nn.float_bits import raw_fields
+
+    spread = jnp.repeat(jnp.repeat(scales, per, axis=-2), SCALE_DEPTH // MX_BLOCKS.depth, axis=-1)
+    exponent = raw_fields(spread.astype(jnp.float32))[2].astype(jnp.uint8)
+    return MxFp8(codes, jax.lax.bitcast_convert_type(exponent, MX_BLOCKS.scale))
+
+
+def _blockwise_rows_product(rows, rows_scales, blocks, blocks_scales, group_blocks, out_dtype, interpret,
+                            sources: tuple) -> jax.Array:
+    """A blockwise FP8 product of quantized rows (E4M3 codes `[rows, depth]` and their 1 x 128 scales
+    `[depth / 128, rows]`) by quantized matrices (K-major codes `[groups, width, depth]` and their 128 x 128
+    scales `[groups, depth / 128, width / 128]`), each group `group_blocks` whole 128-row blocks: on
+    Blackwell's block-scaled tensor cores where MXFP8's template takes it (`mxfp8_takes`, the operands
+    restated `as_mx`), else the blockwise product's own route (`blockwise_fp8_product`: Hopper's
+    step-scaled walk, else XLA's). `sources`, the arrays the operands were quantized from, place the call
+    (`launched_whole`)."""
+    groups, width, depth = blocks.shape
+    taken = mxfp8_takes(MxFp8.laid(jax.ShapeDtypeStruct(rows.shape, rows.dtype)),
+                        MxFp8.laid(jax.ShapeDtypeStruct((groups, width, depth), blocks.dtype)), group_blocks,
+                        out_dtype=out_dtype, whole=launched_whole(*sources), interpret_on_cpu=interpret)
+    if taken is not None:
+        return mxfp8_product(as_mx(rows, rows_scales.T), as_mx(blocks, jnp.swapaxes(blocks_scales, 1, 2),
+                                                              SCALE_DEPTH),
+                             group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret,
+                             decoded=jnp.bfloat16, taken=taken)
+    return blockwise_fp8_product(rows, blocks, (group_blocks * SCALE_DEPTH).astype(jnp.int32), rows_scales,
+                                 blocks_scales, out_dtype=out_dtype, interpret_on_cpu=interpret)
+
+
+def _quantized_rows_product(rows, rows_scales, w, group_blocks, out_dtype, interpret) -> jax.Array:
     """A blockwise FP8 projection of rows already quantized (E4M3 codes and their 1 x 128 scales, `[depth /
     128, rows]`) by `w` (grouped, `as_groups`): the one statement a projection, a chain's gate and its down
-    projection read."""
+    projection read (`_blockwise_rows_product`)."""
     blocks, scales = blocks_quantized(as_groups(w), k_major=True)
-    return blockwise_fp8_product(rows, blocks, sizes, rows_scales, scales, out_dtype=out_dtype,
-                                 interpret_on_cpu=interpret)
+    return _blockwise_rows_product(rows, rows_scales, blocks, scales, group_blocks, out_dtype, interpret,
+                                   (rows, w))
 
 
 def _projection_value(x, w, group_blocks, out_dtype, interpret):
     rows, rows_scales = rows_quantized(x)
-    sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
-    return _quantized_rows_product(rows, rows_scales.T, w, sizes, out_dtype, interpret)
+    return _quantized_rows_product(rows, rows_scales.T, w, group_blocks, out_dtype, interpret)
 
 
 def _projection_forward(x, w, group_blocks, out_dtype, interpret):
@@ -406,15 +473,24 @@ def _projection_forward(x, w, group_blocks, out_dtype, interpret):
 
 def _projection_backward(out_dtype, interpret, residuals, cotangent):
     x, w, group_blocks = residuals
-    sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
     dy, dy_scales = rows_quantized(cotangent)
     blocks, blocks_scales = blocks_quantized(as_groups(w))
-    d_x = blockwise_fp8_product(dy, blocks, sizes, dy_scales.T, jnp.swapaxes(blocks_scales, 1, 2),
-                                out_dtype=x.dtype, interpret_on_cpu=interpret)
+    # The matrices `[groups, depth, width]`: the input gradient's, K-major over the width it contracts.
+    d_x = _blockwise_rows_product(dy, dy_scales.T, blocks, jnp.swapaxes(blocks_scales, 1, 2), group_blocks,
+                                  x.dtype, interpret, (cotangent, w))
     rows_t, rows_t_scales = rows_quantized(x.T)
     dy_t, dy_t_scales = rows_quantized(cotangent.T)
-    d_w = blockwise_fp8_kernel_gradient(rows_t, dy_t, group_blocks, rows_t_scales.T, dy_t_scales.T,
-                                        out_dtype=w.dtype, interpret_on_cpu=interpret)
+    grouped = block_scaled_gradient_takes(
+        MxFp8.laid(x, transpose=True), MxFp8.laid(cotangent, transpose=True), group_blocks, MXFP8,
+        whole=launched_whole(x, cotangent, group_blocks), interpret_on_cpu=interpret)
+    if grouped is not None:
+        # Blackwell's block-scaled kernel gradient over each group's rows, each 1 x 128 scale its four 32-row
+        # blocks' (`as_mx`).
+        d_w = block_scaled_gradient(as_mx(rows_t, rows_t_scales), as_mx(dy_t, dy_t_scales), group_blocks,
+                                    MXFP8, interpret_on_cpu=interpret, taken=grouped).astype(w.dtype)
+    else:
+        d_w = blockwise_fp8_kernel_gradient(rows_t, dy_t, group_blocks, rows_t_scales.T, dy_t_scales.T,
+                                            out_dtype=w.dtype, interpret_on_cpu=interpret)
     return (*with_gradients_formed(d_x, as_given(d_w, w)), None)
 
 # The recipe's gradient (`blockwise_fp8_projection`): a derivative of Dew's choosing (`Surrogate`).
@@ -441,7 +517,7 @@ def _chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_
     # A gate's product stored rounded, the up product's epilogue reading it as a tile beside its own sum:
     # one accumulator a launch (two exact sums, each a running total and a step's partial, take a Hopper
     # consumer's 336 registers at FP8's least 128 columns; row 12689).
-    gated = tuple(_quantized_rows_product(rows, rows_scales.T, matrix, sizes, out_dtype, interpret)
+    gated = tuple(_quantized_rows_product(rows, rows_scales.T, matrix, group_blocks, out_dtype, interpret)
                   for matrix in gate)
     product, codes, scales = blockwise_fp8_finished(
         rows, up, sizes, rows_scales.T, up_scales,
@@ -451,7 +527,7 @@ def _chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_
     products = (*gated, product)
     # The codes cross the launch as their bytes (`quantized.encode_tile`, row 14235), E4M3 past it.
     codes = jax.lax.bitcast_convert_type(codes, jnp.float8_e4m3fn)
-    return _quantized_rows_product(codes, scales, w_down, sizes, out_dtype, interpret), tuple(products)
+    return _quantized_rows_product(codes, scales, w_down, group_blocks, out_dtype, interpret), tuple(products)
 
 
 def _chain(recipe, x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret, live,

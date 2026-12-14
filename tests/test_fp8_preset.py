@@ -100,8 +100,9 @@ def test_a_models_projections_take_the_recipe_or_are_refused_for_their_role_alon
     taken = [route for route in recipe if route.kernel != "unquantized"]
     refused = [route.refusal.code for route in recipe if route.kernel == "unquantized" and route.refusal]
     # Each layer's query, key, value and output; the dense layer's and the shared expert's gate, up and down;
-    # the experts' three; the shared expert's gate the one its role keeps. No router's, no head's.
-    assert len(taken) == model.num_layers * 4 + 3 + 3 + 3 and refused == ["kept_role"], recipe
+    # the experts' gate and up as one product (`projections.recipe_joined`) and their down; the shared
+    # expert's gate the one its role keeps. No router's, no head's.
+    assert len(taken) == model.num_layers * 4 + 3 + 3 + 2 and refused == ["kept_role"], recipe
 
 
 def test_a_projection_of_a_role_the_recipe_keeps_is_the_runs_own_product():
@@ -250,10 +251,17 @@ def test_experts_the_recipe_leaves_take_their_gate_and_up_as_one_paired_product(
         with generation.run_precision(recipe):
             recipes, recipe_routes = paired()
     if not pairs:
-        # Each product apart, in the recipe: its route a kernel of the recipe's choice, none unquantized.
+        # One recipe product of the gate's and the up's columns side by side (`projections.recipe_joined`):
+        # its route a kernel of the recipe's choice, none unquantized, each output its projection's apart.
+        from dew.nn.moe import expert_projection
+
         recipe_kernels = [kernel for choice, kernel in recipe_routes
                           if choice == projections.RECIPES["blockwise_fp8"].choice]
-        assert len(recipe_kernels) == 2 and "unquantized" not in recipe_kernels, recipe_routes
+        assert len(recipe_kernels) == 1 and "unquantized" not in recipe_kernels, recipe_routes
+        with projection_role("mlp"), generation.run_precision(recipe):
+            apart = [expert_projection(x, matrix, sizes, None, "auto", None) for matrix in (gate, up)]
+        for joined, each in zip(recipes, apart, strict=True):
+            np.testing.assert_array_equal(np.asarray(joined), np.asarray(each))
         return
     assert recipe_routes == plain_routes
     for without, under in zip(plain, recipes, strict=True):
