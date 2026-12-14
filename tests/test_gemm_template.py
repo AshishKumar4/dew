@@ -799,6 +799,41 @@ def test_a_kernel_gradient_at_its_tiles_holds_check_1(gpu, tiles, exact_sums):
                         _gradient_rows_draw, f"a kernel gradient at {tiles}", seeds=SEEDS)
 
 
+def _rounded(sums):
+    """A kernel gradient's sums rounded to bf16 (`gemm.gemm_t`'s `epilogue`)."""
+    return sums.astype(jnp.bfloat16)
+
+
+@INTERPRETS
+@pytest.mark.parametrize(("kernel", "dense", "tile"), [
+    ("mosaic", False, COOPERATIVE), ("mosaic", True, COOPERATIVE),
+    ("mosaic", False, tiling.Tiles(64, 64, 64, 2, 1, splits=3, family="wgmma")), ("xla", False, None)],
+    ids=["grouped", "dense", "grouped split", "xla"])
+def test_a_kernel_gradient_stored_through_its_rounding_is_the_rounded_gradient_widened(kernel, dense, tile):
+    """`gemm.gemm_t`'s `epilogue`: a kernel gradient rounded to bf16 and stored in fp32 (a narrowed read's
+    gradient widened to its master's) is, bit for bit, its bf16 gradient widened after it, from one launch
+    of an sm90's template at one tile (interpreted: grouped, dense, and a split's runs, summed before the
+    rounding) and from XLA's program, so no bf16 gradient is stored and read back to widen it."""
+    sizes = None if dense else jnp.asarray(SIZES)
+    pinned = {} if tile is None else {grouped_matmul.MosaicTgmm: tile}
+
+    def gradient(x, dy, **options):
+        with generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel), tuning.pinned(pinned):
+            return gemm.gemm_t(x, dy, sizes, interpret_on_cpu=True, **options)
+
+    widened = jax.jit(lambda x, dy: gradient(x, dy, out_dtype=jnp.float32, epilogue=_rounded))
+    narrow = jax.jit(lambda x, dy: gradient(x, dy, out_dtype=jnp.bfloat16).astype(jnp.float32))
+    with tuning.seen() as launched:
+        jax.eval_shape(widened, *_gradient_rows_draw(0))
+    templated = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)]
+    assert len(templated) == (kernel == "mosaic"), launched
+    for seed in range(3):
+        drawn = _gradient_rows_draw(seed)
+        got = widened(*drawn)
+        assert got.dtype == jnp.float32, got.dtype
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(narrow(*drawn)))
+
+
 def _gradient_rows_draw(seed):
     """Rows and a cotangent for a kernel gradient, both bf16."""
     rng = np.random.default_rng(seed + 4)

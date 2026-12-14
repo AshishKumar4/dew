@@ -86,7 +86,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
          dense: bool = False, k_major: bool = False, step_scales: tuple | None = None,
          mx_scales: tuple | None = None, gather: tuple | None = None, whole_steps: bool = False,
          registers: int | None = None, shared: int | None = None, balanced: bool | tail_of.Tail = True,
-         runs: int = 1, beside: tuple = ()) -> jax.Array | tuple[jax.Array, ...]:
+         runs: int = 1, beside: tuple = (), epilogue=None) -> jax.Array | tuple[jax.Array, ...]:
     """Each group's rows of `lhs` `[rows, depth]` transposed times its rows of `rhs` `[rows, width]`:
     `[groups, depth, width]` in `out_dtype`, an empty group's zero; `beside`, further cotangents side by side
     (`Beside.gradients`), each one's an output of its own. The depth must divide by `tiles.block_m` and each
@@ -116,7 +116,10 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     its slots, row 1376), on a ring family's producer, with no rows-contiguous layout, step scales or dense
     call. `registers`, `shared` and
     `balanced` as `gmm`'s, its split's runs at the tile unsplit, as the launch prices them. A ping-pong tile
-    (`Tiles.pingpong`) is a call's whose stages are read as loaded (`_pingpong_refused`)."""
+    (`Tiles.pingpong`) is a call's whose stages are read as loaded (`_pingpong_refused`). `epilogue`, an
+    entrywise function of a tile's fp32 sums, no side operands, each output stored through it (a rounding
+    to a narrower dtype stored in a wider `out_dtype`: a narrowed read's widened kernel gradient, one
+    launch), a split's after its runs' partials are summed."""
     block_m, block_k = tiles.block_m, tiles.block_k
     family = family_of(tiles, lhs.dtype)
     _layout_refused(tiles, family, k_major=k_major, prologue=prologue, scales=(step_scales, mx_scales),
@@ -157,7 +160,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
                            multiprocessors=multiprocessors, interpret=interpret, prologue=prologue,
                            prologue_operands=prologue_operands, prologue_axes=prologue_axes,
                            exact_sums=exact_sums, gather=gather, dense=dense, registers=registers,
-                           shared=shared, origin=origin)
+                           shared=shared, origin=origin, epilogue=epilogue)
     # Dew: the rows padded to a multiple of 8, as `gmm`'s, past every group; to whole row blocks where the
     # family's loads read past an operand unpredicated (its last group's last block). A table is padded to
     # whole row blocks always, a pad reading row 0 of its operand, which stays as it is: its producer reads
@@ -199,7 +202,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
         interpret=interpret, prologue=prologue, prologue_operands=prologue_operands,
         prologue_axes=prologue_axes, exact_sums=exact_sums, tail=tail, k_major=k_major,
         step_scales=step_scales, mx_scales=mx_scales, unstaged=unstaged, registers=registers, shared=shared,
-        walk=walk, origin=origin, beside=side_by_side, beside_operands=beside)
+        walk=walk, origin=origin, beside=side_by_side, beside_operands=beside, epilogue=epilogue)
 
 
 def _layout_refused(tiles: Tiles, family: mosaic.Family, *, k_major: bool, prologue, scales: tuple,
@@ -238,14 +241,16 @@ def _tgmm_rows_padded(operands: tuple, beside: tuple, tables: tuple, *, row_axis
 
 def _tgmm_split(lhs, rhs, group_sizes, shape: tuple, *, tiles: Tiles, out_dtype, multiprocessors: int,
                 interpret, prologue, prologue_operands: tuple, prologue_axes: tuple, exact_sums: bool, gather,
-                dense: bool, registers: int | None, shared: int | None, origin: int) -> jax.Array:
+                dense: bool, registers: int | None, shared: int | None, origin: int,
+                epilogue=None) -> jax.Array:
     """Dew: `tgmm` at a split tile (`Tiles.splits`, `shape` its groups, depth and width): each group's rows in
     `splits` runs of whole steps from the group's first step (at `origin`, the launch's
     `boundaries.step_origin`), the first and last clipped to its rows, each run a group of its own, its fp32
-    partial summed after. The operands go as they came, the run's call padding them (a padded table and its
-    ungathered operand would meet at two row counts). An exact sum's runs sum exactly too, and their partials
-    by IEEE adds in the runs' order: a reassociation of IEEE sums, which the exact-sum contract
-    (`templates.product.promoted`) allows, where the tensor cores' truncating adds are what it rules out."""
+    partial summed after, then through `epilogue` where given. The operands go as they came, the run's call
+    padding them (a padded table and its ungathered operand would meet at two row counts). An exact sum's
+    runs sum exactly too, and their partials by IEEE adds in the runs' order: a reassociation of IEEE sums,
+    which the exact-sum contract (`templates.product.promoted`) allows, where the tensor cores' truncating
+    adds are what it rules out."""
     g, m, n = shape
     sliced = row_tiles.sliced(group_sizes, tiles.block_k, tiles.splits, origin)
     # A side operand by group follows its group into each of its runs: its value repeated a run each, in
@@ -265,7 +270,8 @@ def _tgmm_split(lhs, rhs, group_sizes, shape: tuple, *, tiles: Tiles, out_dtype,
         prologue_operands=prologue_operands, prologue_axes=prologue_axes, exact_sums=exact_sums,
         gather=gather, whole_steps=dense, registers=registers, shared=shared, runs=tiles.splits)
     assert not isinstance(partials, tuple)  # one gradient, no cotangents side by side
-    return partials.reshape(g, tiles.splits, m, n).sum(axis=1).astype(out_dtype)
+    summed = partials.reshape(g, tiles.splits, m, n).sum(axis=1)
+    return (summed if epilogue is None else epilogue(summed)).astype(out_dtype)
 
 
 def tgmm_row_multiple(tiles: Tiles, family: mosaic.Family, *, unstaged: bool, interpret: bool) -> int:
@@ -351,16 +357,17 @@ def _whole_stages(slots: dict, mine_depth) -> tuple:
     return slots['ring_0'].at[mine_depth], slots['ring_1'].transpose((1, 0))
 
 
-def _stored_chunks(family: mosaic.Family, summed, store: Callable, place: tuple) -> None:
+def _stored_chunks(family: mosaic.Family, summed, store: Callable, place: tuple, epilogue=None) -> None:
     """Dew: a `tgmm` tile's columns stored as its family reads them out (`chunks`: a register home's whole,
-    tensor memory's a chunk at a time), each at its column (`store(value, place)`)."""
+    tensor memory's a chunk at a time), each at its column (`store(value, place)`), through `epilogue` where
+    given (`tgmm`'s)."""
     row_start, first_row, stored, column, *ladder = place
     for start_column, (chunk,) in family.chunks((summed,)):
         at = column + start_column if start_column else column
-        store(chunk, (row_start, first_row, stored, at, *ladder))
+        store(chunk if epilogue is None else epilogue(chunk), (row_start, first_row, stored, at, *ladder))
 
 
-def _stored_parts(family: mosaic.Family, parts: tuple, store: Callable, place: tuple) -> None:
+def _stored_parts(family: mosaic.Family, parts: tuple, store: Callable, place: tuple, epilogue=None) -> None:
     """Dew: a `tgmm` tile's columns in parts (`column_parts`), each stored from its first column on as its
     part of the tile's sequence of chunks (`stores.staged_chunks`' `within`): its chunks in their turns'
     buffers, waiting as the whole tile's would."""
@@ -369,7 +376,7 @@ def _stored_parts(family: mosaic.Family, parts: tuple, store: Callable, place: t
     for part in parts:
         within = (first, total)
         _stored_chunks(family, part, lambda value, at, within=within: store(value, at, within=within),
-                       (row_start, first_row, stored, column + first, *ladder))
+                       (row_start, first_row, stored, column + first, *ladder), epilogue)
         first += part.shape[1]
 
 
@@ -388,13 +395,13 @@ def _tgmm_declared(lhs, rhs, groups, shape: tuple[int, int, int], dtype, k_major
 
 @tuning.lowered_once(('shape', 'tiles', 'out_dtype', 'multiprocessors', 'interpret', 'prologue',
                       'prologue_axes', 'exact_sums', 'walk', 'origin', 'tail', 'k_major', 'unstaged',
-                      'registers', 'shared', 'stated', 'beside'))
+                      'registers', 'shared', 'stated', 'beside', 'epilogue'))
 def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_dtype,
                    multiprocessors: int, interpret, prologue, prologue_operands: tuple, prologue_axes: tuple,
                    exact_sums: bool, walk, origin: int, tail=None, k_major: bool = False,
                    step_scales=None, mx_scales=None, unstaged: bool = False, registers: int | None = None,
                    shared: int | None = None, stated: int | None = None, beside: Beside | None = None,
-                   beside_operands: tuple = ()) -> jax.Array | tuple[jax.Array, ...]:
+                   beside_operands: tuple = (), epilogue=None) -> jax.Array | tuple[jax.Array, ...]:
     """Dew: `tgmm`'s product at a tile `tiles.warpgroups` consumer roles compute, each its depth share by all
     the columns, one MMA a step (two cooperative; ping-pong: a tile whole), on its family's bundle
     (`family_of`), its streams running across the persistent loop's tiles where the family streams so (the
@@ -409,7 +416,7 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
     tables at `origin`, stacked (`_stacked_groups`); `shape` its unpadded rows' and output's extents;
     `stated`, the steps every tile walks, stated to its schedule (`tgmm_stated`: a dense call's, or a split's
     alike runs'); `beside`, cotangents side by side, `beside_operands` past `rhs`; `mx_scales`, block scales
-    its products read (`tgmm`'s)."""
+    its products read; `epilogue`, each tile stored through it (`tgmm`'s)."""
     lhs, rhs, tables = operands[0], operands[1], tuple(operands[2:])
     family = family_of(tiles, lhs.dtype)
     rewritten = rewrites(family, k_major, unstaged)
@@ -477,7 +484,7 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
 
             finish = functools.partial(_tgmm_finished, family=family, tiles=tiles, m=m, o_gmems=o_gmems,
                                        partials=None if tail is None else (workspace, ready, pairs),
-                                       beside=beside)
+                                       beside=beside, epilogue=epilogue)
             walks = (walk.slots,) if tail is None else (tail.segments, pairs)
             family.persist(streams, walks, schedule, issue, finish, consumers=consumers,
                            axis="programs", outputs=allocations.outputs, interpret=bool(interpret),
@@ -538,13 +545,14 @@ def _tgmm_outputs(lhs, cotangents: tuple, groups, shape: tuple, out_dtype, k_maj
 
 
 def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Family, tiles: Tiles, m: int,
-                   o_gmems: tuple, partials, beside: Beside | None = None) -> None:
+                   o_gmems: tuple, partials, beside: Beside | None = None, epilogue=None) -> None:
     """Dew: consumer `wg`'s share of a `tgmm` tile stored (`mosaic.Family.persist`'s `finish`): at once, or,
     a balanced tail's tile (`partials`: its workspace and readiness flags), its program's partial and the
     other programs' added first (`mosaic.Family.fixed_up`); nothing where its program walks none of it.
     Cotangents side by side (`beside`): a column tile's into its own cotangent's output (`Beside.placed`);
     its columns in parts (`summed` a tuple, `column_parts`: stored once each, no partials nor cotangents
-    beside), each at its own columns (`_stored_parts`)."""
+    beside), each at its own columns (`_stored_parts`); every value stored through `epilogue` where given, a
+    balanced tail's after its partials are added."""
     g_i, depth, columns, _, _, gathered, program, _ = tile
     if partials is not None:
         _cleared(family, partials, wg, tiles.cluster, gathered, program)
@@ -553,24 +561,24 @@ def _tgmm_finished(wg, tile: tuple, summed, store, *, active, family: mosaic.Fam
     place = _tgmm_place(m, depth.start + tiles.share_row(wg), columns.start, tiles)
     if beside is not None:
         beside.placed(lambda out, at: _stored_chunks(
-            family, summed, lambda value, there: store(0, value, out.at[g_i], there), at),
+            family, summed, lambda value, there: store(0, value, out.at[g_i], there), at, epilogue),
             place, columns.start // beside.block_n, o_gmems)
         return
     (o_gmem,) = o_gmems
     out_gmem = o_gmem.at[g_i]
     if isinstance(summed, tuple):
         _stored_parts(family, summed, lambda value, at, **within: store(0, value, out_gmem, at, **within),
-                      place)
+                      place, epilogue)
         return
     if partials is None:
-        _stored_chunks(family, summed, lambda value, at: store(0, value, out_gmem, at), place)
+        _stored_chunks(family, summed, lambda value, at: store(0, value, out_gmem, at), place, epilogue)
         return
     (workspace, ready, pairs), (first, gathered, slot, _) = partials, gathered
     cta = mosaic.cluster_index(tiles.cluster)
     held, firsts = tail_of.slots(workspace, cta, wg, pairs)
     # The merged tile stored as its family reads it out (`_stored_chunks`: tensor memory's a chunk at a time).
     def stored(value) -> None:
-        _stored_chunks(family, value, lambda chunk, at: store(0, chunk, out_gmem, at), place)
+        _stored_chunks(family, value, lambda chunk, at: store(0, chunk, out_gmem, at), place, epilogue)
 
     family.fixed_up(summed, held, None if ready is None else ready.at[cta, :, wg], program, first, gathered,
                     stored, firsts=firsts, slot=slot, exchange=store.partials)
