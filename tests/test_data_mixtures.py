@@ -1124,7 +1124,10 @@ def test_phases_of_other_batches_each_read_their_own_steps_in_their_own_rows():
     """Phases read until training steps, each in batches of its own (`phases`): one batched by 4 between
     two batched by 8 reads its three steps of 4 records, from step 1 to step 4, and the corpus it shares
     with the others reads on where the phase before left it, each record once, in the corpus's own order
-    (rows 3940, 4812; it was refused, its end once counted at the first phase's 8 records a step)."""
+    (rows 3940, 4812; it was refused, its end once counted at the first phase's 8 records a step). A pass
+    over the corpus's 64 records read on by phases of 8, then 4 records a step from step 2, takes its first 16
+    in two steps and the other 48 in twelve (`Loader.stages`, `steps_through`), as a ramp's stages count
+    theirs: fourteen, where counting every step in the first phase's batch took eight."""
     first = Pipeline(Memory(Indexed(1, 64))).shuffle(0).repeat()
     loader = compile(phases(Phase(first.batch(8), Steps(1)), Phase(first.batch(4), Steps(4)),
                             Phase(first.batch(8))), read="memory",
@@ -1134,6 +1137,9 @@ def test_phases_of_other_batches_each_read_their_own_steps_in_their_own_rows():
              for value in batch]
     assert [len(batch) for batch in read] == [8, 4, 4, 4, 8, 8]
     assert [value for batch in read for value in batch] == alone[:36]
+    epoch = compile(phases(Phase(first.batch(8), Steps(2)), Phase(first.batch(4))), read="memory",
+                    loading=READ)
+    assert epoch.steps_per_epoch == 14
 
 
 def test_a_fit_over_phases_of_other_batches_steps_each_in_updates_of_its_own():
@@ -1172,17 +1178,6 @@ def test_a_fit_over_phases_of_other_batches_steps_each_in_updates_of_its_own():
         assert isinstance(stream, Closeable)
         with contextlib.closing(stream), pytest.raises(ValueError) if refused else contextlib.nullcontext():
             next(stream)
-
-
-def test_an_epoch_over_phases_of_other_batches_counts_each_phases_steps_in_its_own_rows():
-    """A pass over one corpus of 64 records read on by phases of 8, then 4 records a step, the second from
-    step 2, takes its first 16 records in two steps and the other 48 in twelve (`Loader.stages`,
-    `steps_through`), as a ramp's stages count theirs: fourteen, where counting every step in the first
-    phase's batch took eight."""
-    corpus = Pipeline(Memory(Indexed(1, 64))).shuffle(0).repeat()
-    loader = compile(phases(Phase(corpus.batch(8), Steps(2)), Phase(corpus.batch(4))), read="memory",
-                     loading=READ)
-    assert loader.steps_per_epoch == 14
 
 
 class TokenCounted(Regression):
