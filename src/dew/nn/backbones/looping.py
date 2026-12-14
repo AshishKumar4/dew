@@ -629,8 +629,6 @@ def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[i
             keys = loop_keys(module, reads, reads.source_slots(span, layer))
             departed = layers[layer - first](values, weights, keys)
             shifted, applied = shifted_input(state, departed)
-            passed = _pass_read(module, reads, span, layer, (sources, opened, weights), applied)
-            state = unshifted_output(stack(shifted, span=(layer, layer + 1), prior_bank=passed), applied)
         if grouped:
             sites = layers[start + 1 - first:end - first]
             keys = loop_keys(module, reads, reads.source_slots(span, start + 1))
