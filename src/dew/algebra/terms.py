@@ -513,6 +513,17 @@ def _abstract_key(value: ShapedArray, sized: bool = True) -> Hashable:
             parameter_key((manual.varying, manual.unreduced, manual.reduced, manual.unreduced_kind)))
 
 
+@functools.lru_cache(maxsize=1 << 16)
+def _abstract_spelled(value: ShapedArray, sized: bool) -> bytes | None:
+    """`_abstract_key(value, sized)` spelled (`_spelled`), once each abstract value as its key is, where the
+    key holds no opaque part, which a body's key spells at each use in fresh slots; None where it holds one.
+    Every body's digest reads its values' keys spelled: once a process, where each body spelled its own."""
+    key = _abstract_key(value, sized)
+    held: list[Hashable] = []
+    _collect_opaque(key, held)
+    return None if held else _spelled(key)
+
+
 def _cycle_guard(value, kind: type, seen: set[int], *, reject_device: bool,
                  build: Callable[[], Hashable], opaques: list[Hashable] | None = None) -> Hashable:
     """Run `build()` with `id(value)` on active ancestor stack `seen`; on a cycle raise `_Unshareable` when
@@ -558,14 +569,20 @@ def _container_param_key(value, kind: type, recurse: Callable, seen: set[int], *
     # Sort by the keys themselves, before assigning their positions in the opaque table.
     if isinstance(value, (set, frozenset)):
         key = _cycle_guard(value, kind, seen, reject_device=reject_device, build=lambda: (
-            "set", tuple(sorted((recurse(part, None) for part in value), key=repr))))
+            "set", _ordered(recurse(part, None) for part in value)))
     elif isinstance(value, Mapping):
         key = _cycle_guard(value, kind, seen, reject_device=reject_device, build=lambda: (
-            "mapping", tuple(sorted(((recurse(k, None), recurse(v, None)) for k, v in value.items()),
-                                    key=repr))))
+            "mapping", _ordered((recurse(k, None), recurse(v, None)) for k, v in value.items())))
     else:
         return None
     return key if opaques is None else _collect_opaque(key, opaques)
+
+
+def _ordered(keys: Iterable[Hashable]) -> tuple:
+    """An unordered container's keys in the order of their spellings (`repr`), which orders them alike in
+    every process; one key, or none, spelled by no `repr` (an equation's effects, most often one)."""
+    held = tuple(keys)
+    return held if len(held) < 2 else tuple(sorted(held, key=repr))
 
 
 def parameter_key(value) -> Hashable:
@@ -774,14 +791,12 @@ def _extended_dtype(dtype) -> Hashable | None:
 
 class _FitKeys:
     """What a fit's keys share while it lowers alternative rungs of its original trace (`fitting`): each
-    reboxed typed body's live owner (`fit_body_owner`), whose structural digest its reboxings read, and the
-    plain abstract value descriptors already encoded (`fit_aval_encodings`)."""
+    reboxed typed body's live owner (`fit_body_owner`), whose structural digest its reboxings read."""
 
     def __init__(self):
         self.wrapped: weakref.WeakValueDictionary[tuple, jcore.Jaxpr] = weakref.WeakValueDictionary()
         self.aliases: weakref.WeakKeyDictionary[jcore.Jaxpr, weakref.ReferenceType[jcore.Jaxpr]] = (
             weakref.WeakKeyDictionary())
-        self.aval_encodings: dict[int, tuple[Hashable, bytes]] = {}
 
     def owner(self, body: jcore.Jaxpr) -> jcore.Jaxpr:
         if (alias := self.aliases.get(body)) is not None and (owner := alias()) is not None:
@@ -799,8 +814,8 @@ _FIT_KEYS = _cache.untraced(contextvars.ContextVar[_FitKeys | None]("fit_keys", 
 
 @contextlib.contextmanager
 def fitting() -> Iterator[None]:
-    """Within the block, a fit's keys share its bodies' owners and encoded descriptors (`_FitKeys`), as it
-    lowers alternative rungs of its original trace (`dew.algebra.fusion.fit_analysis`)."""
+    """Within the block, a fit's keys share its bodies' owners (`_FitKeys`), as it lowers alternative rungs
+    of its original trace (`dew.algebra.fusion.fit_analysis`)."""
     token = _FIT_KEYS.set(_FitKeys())
     try:
         yield
@@ -812,12 +827,6 @@ def fit_body_owner(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
     """Live owner of a reboxed typed body's structural digest; never used to run the body."""
     scope = _FIT_KEYS.get()
     return jaxpr if scope is None else scope.owner(jaxpr)
-
-
-def fit_aval_encodings() -> dict[int, tuple[Hashable, bytes]] | None:
-    """The current fit's already encoded plain abstract value descriptors, by exact normalized key."""
-    scope = _FIT_KEYS.get()
-    return None if scope is None else scope.aval_encodings
 
 
 def _in_process_digest(jaxpr: jcore.Jaxpr) -> _SubKey:
@@ -834,14 +843,6 @@ def _in_process_digest(jaxpr: jcore.Jaxpr) -> _SubKey:
     sub = _SubKey(*_body_digest(inner, in_process=True, reject_device=False))
     _IN_PROCESS_DIGESTS[inner] = sub
     return sub
-
-
-def _plain_descriptor(part) -> bool:
-    """An encoded aval cannot extend the life of an identity-bearing caller object."""
-    kind = type(part)
-    if kind is tuple:
-        return all(map(_plain_descriptor, part))
-    return kind in (str, int, float, bool, bytes, type(None))
 
 
 def _body_key_of(jaxpr: jcore.Jaxpr, *, cached_only: bool = False) -> _SubKey | None:
@@ -1034,10 +1035,10 @@ def _tupled(parts: Sequence[bytes]) -> bytes:
 
 def _body_aval_key(emit: Callable[[Hashable], None], opaques: list[Hashable], *,
                    in_process: bool) -> Callable[[jax_core.AbstractValue], bytes]:
-    """Each abstract value's key in this exact body, spelled (`_spelled`): a plain one's spelled once a body
-    and, in process, numbered by its descriptor, spelled once per fit (`fit_aval_encodings`); one with
-    opaque parts keyed once a body and spelled at each use, as its parts take fresh slots."""
-    # A body's binders hold its avals live; a key's object is held beside its spelling.
+    """Each abstract value's key in this exact body, spelled (`_spelled`): a plain one's as the process
+    spelled it (`_abstract_spelled`) and, in process, numbered by its descriptor; one with opaque parts keyed
+    once a body and spelled at each use, as its parts take fresh slots."""
+    # A body's binders hold its avals live.
     spellings: dict[int, bytes] = {}
     keys: dict[int, Hashable] = {}
 
@@ -1047,26 +1048,18 @@ def _body_aval_key(emit: Callable[[Hashable], None], opaques: list[Hashable], *,
         return key
 
     if not in_process:
-        plain: dict[int, tuple[Hashable, bytes]] = {}
-
         def portable_key(given) -> bytes:
             if (ready := spellings.get(id(given))) is not None:
                 return ready
-            before = len(opaques)
-            key = _collect_opaque(keyed(given), opaques)
-            if len(opaques) != before:
-                return _spelled(key)
-            # Equal abstract values share one key object (`_abstract_key`).
-            if (known := plain.get(id(key))) is None:
-                known = plain[id(key)] = key, _spelled(key)
-            spellings[id(given)] = known[1]
-            return known[1]
+            # Its key `parameter_key`'s, `_abstract_key` at the scope's sizing.
+            plain = _abstract_spelled(given, sized=_SIZED.get()) if isinstance(given, ShapedArray) else None
+            if plain is not None:
+                spellings[id(given)] = plain
+                return plain
+            return _spelled(_collect_opaque(keyed(given), opaques))
 
         return portable_key
 
-    fit = fit_aval_encodings()
-    # Outside a fit, a body's own: equal abstract values share one key object (`_abstract_key`).
-    encodings = {} if fit is None else fit
     descriptors: dict[bytes, bytes] = {}
 
     def descriptor(encoded: bytes) -> bytes:
@@ -1080,24 +1073,19 @@ def _body_aval_key(emit: Callable[[Hashable], None], opaques: list[Hashable], *,
     def aval_key(given) -> bytes:
         if not isinstance(given, ShapedArray):
             return _spelled(_collect_opaque(keyed(given), opaques))
-        identity = id(given)
-        if (ready := spellings.get(identity)) is not None:
+        if (ready := spellings.get(id(given))) is not None:
             return ready
-        shape = _abstract_key(given)
         extended = _extended_dtype(given.dtype)
-        shared = encodings if extended is None else None
-        if shared is not None and (encoded := shared.get(id(shape))) is not None:
-            spellings[identity] = ordinal = descriptor(encoded[1])
-            return ordinal
-        before = len(opaques)
-        key = _collect_opaque((shape, extended), opaques)
-        if len(opaques) != before:
-            return _spelled(key)
-        spelled = _spelled(key)
-        # A fit's encodings outlive the body: a descriptor holding no caller's object (`_plain_descriptor`).
-        if shared is not None and (fit is None or _plain_descriptor(shape)):
-            shared[id(shape)] = shape, spelled
-        spellings[identity] = ordinal = descriptor(spelled)
+        if extended is None and (plain := _abstract_spelled(given, sized=True)) is not None:
+            # `_spelled((_abstract_key(given), None))`.
+            encoded = b"(%b, None)" % plain
+        else:
+            before = len(opaques)
+            key = _collect_opaque((_abstract_key(given), extended), opaques)
+            if len(opaques) != before:
+                return _spelled(key)
+            encoded = _spelled(key)
+        spellings[id(given)] = ordinal = descriptor(encoded)
         return ordinal
 
     return aval_key
