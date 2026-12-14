@@ -21,25 +21,34 @@ def _combined(outputs, totals):
     return jnp.sum(totals / jnp.sum(totals) * outputs)[None, None]
 
 
+DIVISOR = np.float32(1.3 * 2.0 ** 127)
+"""A divisor whose reciprocal lies below float32's least normal, 2^-126: XLA's algebraic simplifier rewrites a
+quotient by it, a constant, as a product by its reciprocal (`HandleDivide`'s `A / Const`, which it takes
+without fast math too, where post22's XLA reassociates `(A / B) / C` only under it), a subnormal holding a
+few of the quotient's bits, or none where the CPU reads subnormals as zero."""
+
+
 def _dividing(seed):
-    """A quotient's three operands near 2^100 (1 + u): the product of its two divisors overflows float32."""
+    """A dividend's four entries near 2^100 (1 + u): their quotients by DIVISOR near 2^-27, normal floats."""
     rng = np.random.default_rng(seed)
-    return tuple((2.0 ** 100 * (1 + rng.uniform(size=4))).astype(np.float32) for _ in range(3))
+    return ((2.0 ** 100 * (1 + rng.uniform(size=4))).astype(np.float32),)
 
 
-def _divided(a, b, c):
-    """A quotient divided again, `(a / b) / c`."""
-    return jnp.divide(jnp.divide(a, b), c)
+def _divided(a):
+    """`a` divided by the constant DIVISOR."""
+    return jnp.divide(a, DIVISOR)
 
 
 def test_a_rewrite_both_arms_would_carry_fails_dews_arm_against_its_reference_as_written():
-    """A quotient of operands near 2^100 divided again, one function as both arms: compiled with XLA's
-    algebraic simplifier, as Dew's arm is (the gate's switch turns off YNNPACK's and XLA:CPU's fusions, not
-    the simplifier, `arm_forms.switched_off`), `(a / b) / c` is `a / (b * c)`, whose product overflows, and
-    leaves 0 where the truth is some 2^-100. On par with the reference compiled alike, both wrong, Dew's arm
-    fails against the reference compiled as written (`_written_twin`), which divides as written, near the
-    truth, by far more than PARITY to the power WRITTEN. (The convex combination of +-2^127 and a least
-    normal, row 6909's, failed so through XLA:CPU's fused multiply-add, which the switch now turns off.)"""
+    """A quotient by a constant whose reciprocal is subnormal (DIVISOR), one function as both arms: compiled
+    with XLA's algebraic simplifier, as Dew's arm is (the gate's switch turns off YNNPACK's and XLA:CPU's
+    fusions, not the simplifier, `arm_forms.switched_off`), `a / DIVISOR` is `a * (1 / DIVISOR)`, whose
+    subnormal factor keeps a few of the quotient's bits or none. On par with the reference compiled alike,
+    both wrong, Dew's arm fails against the reference compiled as written (`_written_twin`), which divides
+    as written, within half an ulp of the truth, by far more than PARITY to the power WRITTEN. (The convex
+    combination of +-2^127 and a least normal, row 6909's, failed so through XLA:CPU's fused multiply-add,
+    which the switch now turns off; `(a / b) / c` did through `a / (b * c)` until XLA took that rewrite
+    under fast math alone.)"""
     with pytest.raises(AssertionError) as raised:
         assert_as_exact(_divided, _divided, _dividing, "a quotient XLA's simplifier rewrites", seeds=8)
     assert raised.type is GateFailure
