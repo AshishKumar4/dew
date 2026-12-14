@@ -394,39 +394,46 @@ WIDE = Kernel[GatedCase]('wide', WIDE_SUPPORTS)
 
 def priced(case: GatedCase) -> str:
     """The fused MLP's preference (`GATED_MLP`): fused where the cost model prices the paired gate and up
-    product, in the epilogue and outputs `fused_products` executes under the call's remat policy
-    (`_paired_epilogue`), below the two products apart and the gated product after them (`fused_gemm.priced`,
-    on the target's rates, so per family and shape: the down product is plain either way); apart where it
-    does not, and with nothing traced where neither fused form could take the
-    call (grouped, biased, unpaired, of unlike projections, or of no hook made from an activation). Held
+    product, in the epilogue and outputs the call executes under its remat policy (`_paired_epilogue`: a
+    dense one's `fused_products`, a grouped expert bank's `moe.gated_experts`, the three it keeps), below the
+    two products apart and the gated product after them (`fused_gemm.priced`, on the target's rates, so per
+    family and shape: the down product is plain either way); apart where it does not, and with nothing
+    traced where neither fused form could take the call (biased, unpaired, of unlike projections, of no
+    kernels a launch reads, or of no hook made from an activation: each a requirement both forms state). A
+    grouped call is priced as its launch runs it: the rows it gathers, every expert's matrices read. Held
     receipts: on par with apart at a 4B MLP's microbatch on a Hopper GPU, the wide form on an Ampere one;
     behind in forward at a larger microbatch, on par in training. The price is shared by every layer of
     one activation, epilogue form, shape, dtype and precision on one target (`_paired_cheaper`)."""
     from dew.algebra.cost import pricing_key
 
-    if (case.grouped or case.kernels is None or case.hook is None or case.gated is None or case.biased
-            or not case.uniform or not case.paired):
+    if (case.kernels is None or case.hook is None or case.gated is None or case.biased or not case.uniform
+            or not case.paired):
         return 'apart'
     (rows, depth), hidden = case.rows.shape, case.kernels[0].shape[-1]
+    # A grouped launch multiplies the rows it gathers (each token once a routed expert), reading every bank
+    # of its `[..., experts, depth, hidden]` stack; a dense one its rows and its one matrix.
+    if case.grouped and case.gather is not None:
+        rows = case.gather.shape[0]
+    banks = case.kernels[0].shape[-3] if case.grouped else 1
     precision = precision_values.effective_precision(case.precision)
-    activation, limit = case.gated
-    # The epilogue and outputs `fused_products` declares under this call's remat policy, priced as it runs.
-    epilogue, outputs = _paired_epilogue(activations.gated_hook(activation, limit), case.dtype, dense=True,
-                                         unclamped_swiglu=activation == "swiglu" and limit is None)
+    # The epilogue and outputs the call declares under its remat policy, priced as it runs.
+    epilogue, outputs = _paired_epilogue(case.hook, case.dtype, dense=not case.grouped,
+                                         unclamped_swiglu=case.unclamped_swiglu)
     form = (epilogue is not None, isinstance(epilogue, _RetainedPair), len(outputs))
-    return 'fused' if _paired_cheaper(case.gated, form, rows, depth, hidden, case.dtype, precision,
+    return 'fused' if _paired_cheaper(case.gated, form, rows, depth, hidden, banks, case.dtype, precision,
                                       pricing_key(gpu_target())) else 'apart'
 
 
 @functools.lru_cache(maxsize=256)
 def _paired_cheaper(gated: tuple[str, float | None], form: tuple[bool, bool, int], rows: int, depth: int,
-                    hidden: int, dtype: jnp.dtype, precision: jax.lax.PrecisionLike,
+                    hidden: int, banks: int, dtype: jnp.dtype, precision: jax.lax.PrecisionLike,
                     target: GpuTarget) -> bool:
-    """Whether the paired product of `rows` over `[depth, hidden]` kernels prices below the products apart on
-    `target` (`priced`) in its executed `form`: whether its epilogue forms `gated`'s product (the rounded
-    pair's, `activations.rounded_gated`; none where the gated product runs after it), whether that epilogue
-    keeps the pair as residuals, and how many outputs it writes. False where `target` states no tensor rate,
-    the hook untraced."""
+    """Whether the paired product of `rows` over `banks` pairs of `[depth, hidden]` kernels (one for a dense
+    MLP, each expert's for a grouped one) prices below the products apart on `target` (`priced`) in its
+    executed `form`: whether its epilogue forms `gated`'s product (the rounded pair's,
+    `activations.rounded_gated`; none where the gated product runs after it), whether that epilogue keeps
+    the pair as residuals, and how many outputs it writes. False where `target` states no tensor rate, the
+    hook untraced."""
     from dew.nn.kernels import fused_gemm
     from dew.nn.kernels.templates import cost
 
@@ -441,7 +448,7 @@ def _paired_cheaper(gated: tuple[str, float | None], form: tuple[bool, bool, int
             paired).jaxpr
     region = fused_gemm.Region(
         rows=rows, depth=depth, width=2 * hidden, operands=dtype, result=dtype, precision=precision,
-        operand_bytes=float((rows + 2 * hidden) * depth * dtype.itemsize), consumers=consumers,
+        operand_bytes=float((rows + banks * 2 * hidden) * depth * dtype.itemsize), consumers=consumers,
         captured_bytes=0.0, output_bytes=float(outputs * rows * hidden * dtype.itemsize))
     return fused_gemm.priced(region, target)[2]
 
@@ -507,22 +514,21 @@ def _shape_struct(value: jax.Array | jax.ShapeDtypeStruct | None,
 
 def grouped_case(rows: jax.Array | jax.ShapeDtypeStruct,
                  kernels: tuple[jax.Array | jax.ShapeDtypeStruct, jax.Array | jax.ShapeDtypeStruct] | None,
-                 precision: PrecisionLike,
-                 hook: Callable[[jax.Array, jax.Array], jax.Array] | None, *,
+                 precision: PrecisionLike, gated: tuple[str, float | None] | None, *,
                  paired: bool = True, down_prologue: bool = True,
                  whole: bool | None = None,
                  group_sizes: jax.Array | jax.ShapeDtypeStruct | None = None,
                  gather: jax.Array | jax.ShapeDtypeStruct | None = None,
                  scatter: jax.Array | jax.ShapeDtypeStruct | None = None,
-                 layer: int | jax.Array | jax.ShapeDtypeStruct | None = None,
-                 unclamped_swiglu: bool = False) -> GatedCase:
+                 layer: int | jax.Array | jax.ShapeDtypeStruct | None = None) -> GatedCase:
     """The `GatedCase` of a grouped gated expert MLP (`moe.gated_experts`, row 12847) over `rows` in its
     compute dtype and `(gate, down)` expert kernel shapes (`[experts, in, hidden]` / `[experts, hidden, out]`
-    or stacked `[layers, experts, ...]` with `layer`, None where unavailable), plus optional `group_sizes`,
-    `gather`, `scatter`, and `layer` launch descriptors. `whole`, whether the launches read their operands
-    whole on every device (`launched_whole`); unnamed, as these describe them, which a caller holding the
-    operands themselves names from theirs (`moe.gated_experts`). `unclamped_swiglu`, whether its gated
-    product is SwiGLU's with no limit."""
+    or stacked `[layers, experts, ...]` with `layer`, None where unavailable), its gated product `gated`'s
+    (the activation and the limit its hook is made from, `activations.gated_hook`; None for an activation
+    with no hook, a `Situ`), plus optional `group_sizes`, `gather`, `scatter`, and `layer` launch
+    descriptors. `whole`, whether the launches read their operands whole on every device
+    (`launched_whole`); unnamed, as these describe them, which a caller holding the operands themselves
+    names from theirs (`moe.gated_experts`)."""
     dtype = jnp.dtype(rows.dtype)
     flat_rows = jax.ShapeDtypeStruct((math.prod(rows.shape[:-1]), rows.shape[-1]), dtype)
     typed_kernels = (None if kernels is None else (
@@ -536,7 +542,8 @@ def grouped_case(rows: jax.Array | jax.ShapeDtypeStruct,
         kernels=typed_kernels,
         whole=launched_whole(rows, kernels, group_sizes, gather, scatter) if whole is None else whole,
         precision=precision,
-        hook=hook,
+        hook=None if gated is None else activations.gated_hook(*gated),
+        gated=gated,
         grouped=True,
         paired=paired,
         down_prologue=down_prologue,
@@ -544,26 +551,23 @@ def grouped_case(rows: jax.Array | jax.ShapeDtypeStruct,
         gather=_shape_struct(gather, jnp.int32),
         scatter=_shape_struct(scatter, jnp.int32),
         layer=None if layer is None else jax.ShapeDtypeStruct((), jnp.int32),
-        unclamped_swiglu=unclamped_swiglu)
+        unclamped_swiglu=gated == ("swiglu", None))
 
 
 def fuses_grouped(rows: jax.Array | jax.ShapeDtypeStruct,
                   kernels: tuple[jax.Array | jax.ShapeDtypeStruct, jax.Array | jax.ShapeDtypeStruct] | None,
-                  precision: PrecisionLike,
-                  hook: Callable[[jax.Array, jax.Array], jax.Array] | None, *,
+                  precision: PrecisionLike, gated: tuple[str, float | None] | None, *,
                   paired: bool = True, down_prologue: bool = True,
                   whole: bool | None = None,
                   group_sizes: jax.Array | jax.ShapeDtypeStruct | None = None,
                   gather: jax.Array | jax.ShapeDtypeStruct | None = None,
                   scatter: jax.Array | jax.ShapeDtypeStruct | None = None,
-                  layer: int | jax.Array | jax.ShapeDtypeStruct | None = None,
-                  unclamped_swiglu: bool = False) -> bool:
+                  layer: int | jax.Array | jax.ShapeDtypeStruct | None = None) -> bool:
     """Whether a grouped gated expert MLP (`moe.gated_experts`) runs fused on the GEMM template's hooks, as
-    `GATED_MLP` selects it."""
+    `GATED_MLP` selects it (`grouped_case`'s arguments)."""
     return select(GATED_MLP, grouped_case(
-        rows, kernels, precision, hook, paired=paired, down_prologue=down_prologue, whole=whole,
-        group_sizes=group_sizes, gather=gather, scatter=scatter, layer=layer,
-        unclamped_swiglu=unclamped_swiglu)).kernel == 'fused'
+        rows, kernels, precision, gated, paired=paired, down_prologue=down_prologue, whole=whole,
+        group_sizes=group_sizes, gather=gather, scatter=scatter, layer=layer)).kernel == 'fused'
 
 
 def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, *,

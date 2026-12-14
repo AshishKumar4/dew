@@ -141,12 +141,15 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     shards, so the collective fills the GPU's multiprocessors, and moves back over its own runs, no
     all-to-all of their offsets; no reordering of the experts' rows scatters back with atomic adds, a
     scatter onto as many rows as it scatters (row 16616); and the slots sort by expert under an unsigned key,
-    a radix sort's, never a signed 16-bit one's bitonic network (row 16639)."""
+    a radix sort's, never a signed 16-bit one's bitonic network (row 16639); and every expert MLP's fused
+    form is weighed by its price, never refused unpriced (row 16713), whatever its launches then admit on the
+    expert-split mesh."""
     from jax.extend.mlir import ir
     from jax.sharding import NamedSharding, PartitionSpec as P
     from kernel_compile import compiling_for
 
     from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels import generation
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.lowered import read_operations
     from dew.nn.sharding import boxed, boxed_axes, placing
@@ -166,8 +169,12 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
 
     # Its parameters placed as a run's layout places them (`test_each_..._explicit_region`'s contexts).
     with (compiling_for("sm90", mesh), nn.logical_axis_rules(DEFAULT_RULES), boxed(boxed_axes(drawn)),
-          placing(Layout(min_shard=1)), jax.default_matmul_precision("tensorfloat32")):
+          placing(Layout(min_shard=1)), jax.default_matmul_precision("tensorfloat32"),
+          generation.routes() as routes):
         lowered = jax.jit(jax.value_and_grad(loss)).trace(tree["params"], rest, ids).lower()
+    experts = [route for route in routes
+               if route.choice == "gated_mlp" and route.site.endswith(":fuses_grouped")]
+    assert experts and {route.preferred for route in experts} == {"fused"}, experts
 
     def types(values) -> tuple:
         return tuple(ir.RankedTensorType(value.type) for value in values)
