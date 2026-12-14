@@ -24,10 +24,11 @@ from dew.nn.kernels.templates.attention import Kind
 THREADS = resources.THREADS
 """A program's threads: its one warpgroup's (`launch`), whose lanes its fragments' layouts index."""
 
-TRITON_SLICES = 16
-"""The most slices a Pallas Triton merge program reads a pass (`chunk_slices`), twice `windows.CHUNK`: a
-decode row's merge takes half the dependent stats and values passes, which bound its latency; a wider chunk
-read no faster under the planned block on an A100."""
+TRITON_SLICES = 32
+"""The most slices a Pallas Triton merge program reads a pass (`chunk_slices`), four times `windows.CHUNK`:
+a decode row's merge takes a quarter of the dependent stats and values passes, which bound its latency, and
+a decode split to fill a device's programs twice over (32 slices of a row's eight key heads on an H100) merges
+in one pass, where two dependent passes tripled the merge's price."""
 
 
 def chunk_slices(total_slices: int, *, mosaic: bool) -> int:

@@ -32,7 +32,7 @@ from jax._src import core as jax_core
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from typing_extensions import TypeVar as DefaultTypeVar
 
-from dew import _faults, _position
+from dew import _cache, _faults, _position
 from dew._cleanup import attempted
 from dew._coordination import agree_process_phase, agreed, agreed_same, broadcast_from_process_zero
 from dew._records import JSON
@@ -1243,6 +1243,7 @@ class Trainer(Generic[Loss, Effects]):
         startup = Startup()
         directory = None if self.checkpoints is None else self.checkpoints.directory
         ready_process()
+        cache = _cache.kept_compilations()  # As the fit finds it, before any of its traces or compiles.
         with (_faults.recording(directory), signal_wake(),
               selecting(self.checkpoints if state is None else None) as scope):
             if resume == "require" and (self.checkpoints is None or state is not None):
@@ -1261,7 +1262,7 @@ class Trainer(Generic[Loss, Effects]):
                         admitted = Resumed(step, *cursor(self, step), training=training)
             if plan is None:
                 plan = self._fit_plan(dataset, startup=startup, **asked)
-            run = FitRun(startup.began, startup)
+            run = FitRun(startup.began, startup, compilation_cache=cache)
             run.resumed = admitted
             # A refit starts at its original split. The restored window binds its own at compile time.
             self._planned_afresh()
@@ -1803,7 +1804,8 @@ class Trainer(Generic[Loss, Effects]):
             split_share(state.variables),
             seed=self.seed, tokens=plan.tokens, examples=self._shape.examples,
             cadences=plan.recorded(self._config, self.accumulation, clocked=self._shape.examples is not None),
-            groups=self._groups(state))
+            groups=self._groups(state), compilation_cache=run.compilation_cache)
+        _cache.cold_resume(run.compilation_cache, resumed=bool(run.resumed and run.resumed.step is not None))
         self._report(started, current)
         if run.restarted is not None:
             self._report(DataRestarted(current, run.restarted), current)

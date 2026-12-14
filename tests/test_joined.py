@@ -147,7 +147,7 @@ def test_joined_projections_whose_biases_round_differently_are_each_its_own_call
 
 
 def test_a_float32_products_projections_run_apart_where_16_bit_ones_join():
-    """On a GPU whose gate and up projections join (`joined.JOINS`), two bf16 projections
+    """On a GPU whose delta net's b and a gates join (`joined.JOINS`), two bf16 projections
     join and two float32 ones run apart: XLA's GEMM splits a float32 product's sums along its depth as the
     GEMM's width chooses, so one GEMM of the joined widths sums each column otherwise than its projection's
     own call (row 15868); so do bf16 projections whose float32 stored biases promote their product to
@@ -165,10 +165,10 @@ def test_a_float32_products_projections_run_apart_where_16_bit_ones_join():
         @nn.compact
         def __call__(self, x):
             projections = [Dense(4, dtype=self.dtype, param_dtype=jnp.bfloat16, name=name)
-                           for name in ("gate", "up")]
+                           for name in ("b", "a")]
             for projection in projections:
                 projection(x)
-            return joins(projections, Choice.GATE_UP, x)
+            return joins(projections, Choice.DELTA_GATES, x)
 
     def joined(dtype: DTypeLike | None, bias: DTypeLike = jnp.bfloat16) -> bool:
         x = jnp.ones((2, 8), jnp.bfloat16 if dtype is None else dtype)
@@ -179,7 +179,7 @@ def test_a_float32_products_projections_run_apart_where_16_bit_ones_join():
             return bool(Pair(dtype).apply(params, x))
 
     assert (joined(jnp.bfloat16), joined(jnp.float32), joined(None, jnp.float32)) == (True, False, False)
-    with generation.chosen(gate_up="joined"):
+    with generation.chosen(delta_gates="joined"):
         assert not joined(jnp.float32)
 
 
@@ -345,6 +345,63 @@ def test_an_attention_layers_query_key_and_value_side_by_side_are_as_exact_as_ap
         draw = drawing(params, (2, 64, 256), jnp.bfloat16)
         assert_joined_as_exact("qkv", with_gradients(layer.apply), draw, with_gradients(wide.apply),
                                "query, key and value side by side", seeds=JOINED_SEEDS["qkv", bias])
+    assert any(observed.arguments.arguments.get("beside") for observed in launches), launches
+
+
+def _gated_mlp():
+    """A bf16 gated SwiGLU MLP of 256 features, its gate and up 512 wide."""
+    from dew.nn.mlp import GatedMLP
+
+    return GatedMLP(hidden_features=512, out_features=256, activation="swiglu", dtype=jnp.bfloat16)
+
+
+@pytest.mark.parametrize("target", ["sm90", "sm100"])
+def test_a_gated_mlps_training_step_takes_its_gate_and_up_side_by_side_its_kernels_never_stacked(target):
+    """A bf16 gated MLP's training step on an assumed H100 or B200, its MLP apart and nothing else named,
+    runs its gate and up side by side (`gate_up` `joined`, the selector's own pick, `joined.BESIDES`): its
+    input gradient one chained launch over both kernels where they lie, and no value of the step the two
+    kernels stacked, nor their gradient unstacked from one (a B200's step at Qwen3.5-4B's widths spent 0.51
+    ms unstacking it, beside 0.26 ms summing apart's input gradients); named apart, no chained launch."""
+    from dew.nn.kernels import tuning
+    from dew.nn.programs import equations as every_equation
+
+    layer = _gated_mlp()
+    x = jax.ShapeDtypeStruct((2, 64, 256), jnp.bfloat16)
+    params = jax.eval_shape(layer.init, jax.random.key(0), x)
+    stacked = {(256, 2, 512), (256, 1024)}
+
+    def step(*named):
+        with (generation.assumed(target), generation.chosen(gated_mlp="apart", **dict(named)),
+              generation.routes() as routes, tuning.seen() as launches):
+            program = jax.make_jaxpr(_training_step(layer))(params, x)
+        shapes = {tuple(getattr(var.aval, "shape", ())) for equation in every_equation(program.jaxpr)
+                  for var in equation.outvars}
+        chained = any(observed.arguments.arguments.get("chained") for observed in launches)
+        return {route.kernel for route in routes if route.choice == "gate_up"}, chained, shapes & stacked
+
+    assert step() == ({"joined"}, True, set())
+    assert step(("gate_up", "apart")) == ({"apart"}, False, set())
+
+
+def test_a_gated_mlps_gate_and_up_side_by_side_are_as_exact_as_apart_from_float64():
+    """A bf16 gated MLP whose gate and up run side by side (`gate_up` joined, the GEMM template named and
+    interpreted on an assumed H100: one launch over both kernels' columns, `joined.beside_dense`, its input
+    gradient chained in one accumulator) computes its output and the gradients of its input and every
+    parameter within tests/reference_error.py's rule of the MLP's with them apart, on par from float64 over
+    drawn inputs (check 1); the joined arm binds the side-by-side launch."""
+    from dew.nn.kernels import tuning
+
+    layer = _gated_mlp()
+    params = jax.tree.map(lambda leaf: leaf + 0.1 * jax.random.normal(jax.random.key(6), leaf.shape),
+                          layer.init(jax.random.key(4), jnp.zeros((2, 64, 256), jnp.bfloat16)))
+    with (generation.assumed("sm90", interpreted=True),
+          generation.chosen(gated_mlp="apart", grouped_matmul="mosaic", swiglu="xla"),
+          tuning.seen() as launches):
+        draw = drawing(params, (2, 64, 256), jnp.bfloat16)
+        assert_joined_as_exact("gate_up", with_gradients(layer.apply), draw,
+                               with_gradients(layer.clone(dtype=jnp.float64).apply),
+                               "a gated MLP's gate and up side by side",
+                               seeds=JOINED_SEEDS["gate_up", jnp.bfloat16, False])
     assert any(observed.arguments.arguments.get("beside") for observed in launches), launches
 
 

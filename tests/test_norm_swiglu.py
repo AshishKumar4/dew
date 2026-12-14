@@ -452,32 +452,6 @@ def test_a_custom_derivative_activation_after_the_norm_differentiates_on_a_padde
             SEEDS[(2, 3, 31)])
 
 
-@pytest.mark.parametrize("width", [2560, 4096])
-def test_a_pre_norm_seams_forward_and_reverse_each_run_one_warpgroup_launch(width):
-    """A pre-norm's fused seam (`norms.stream_rms_normalized`: the residual stream and its RMS norm) at a 4B's
-    and an 8B's hidden width on an H100, forward and reverse: each a Mosaic GPU launch (`rows.reduce_rows`'
-    warpgroup walk: 2560 wide in five tiles, each row staged in shared memory; 4096 wide in one), no masked
-    Triton tile; the reverse at the walk's own warps and programs (`rows.whole_programs`: eight warps, or a
-    count of programs no rows divided, kept it masked)."""
-    from kernel_compile import lowered_for
-
-    from dew.nn.kernels.lowered import kernel_calls
-
-    def step(x, branch, scale, cotangent):
-        def seam(x, branch, scale):
-            return stream_rms_normalized(x, branch, scale, 1e-6, jnp.bfloat16, scale_offset=False,
-                                         scale_after_cast=False, fp32_statistics=True,
-                                         implementation="pallas")
-        _, pull = jax.vjp(seam, x, branch, scale)
-        return pull((cotangent, cotangent))
-
-    rows = jax.ShapeDtypeStruct((1024, width), jnp.bfloat16)
-    specs = (rows, rows, jax.ShapeDtypeStruct((width,), jnp.float32), rows)
-    with generation.assumed("sm90"):
-        lowered = lowered_for(step, specs, "sm90")
-    assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"] * 2
-
-
 @pytest.mark.parametrize("width", [31, 1000])
 def test_a_hyper_connections_write_and_its_streams_norms_hold_the_float64_gate(width):
     """The streams a hyper-connection's write joins `inject * branch` into and each stream's norm, fused
@@ -491,10 +465,36 @@ def test_a_hyper_connections_write_and_its_streams_norms_hold_the_float64_gate(w
             ("seam", "x", "branch", "inject", "scale"), SEEDS[f"injected {width}"])
 
 
-def test_a_hyper_connections_write_and_its_streams_norms_run_one_warpgroup_launch_each_way():
-    """The injected seam at a hyper-connected 4-stream model's width on an H100, forward and reverse: each a
-    Mosaic GPU launch (`rows.reduce_rows`' warpgroup walk), the forward reading the branch at its token's row
-    and the injection at its stream's, no `[tokens, streams, width]` product formed before it."""
+@pytest.mark.parametrize("name", ["sm90", "sm103"])
+def test_a_seams_norm_takes_the_fused_kernel_no_kernel_named(name):
+    """A pre-norm seam over bf16 rows and a hyper-connection's injected seam, each as a block calls it
+    (`norms.stream_rms_normalized`, `norms.injected_rms_normalized`, no kernel named), take the fused norm on
+    an H100 and a B300, as a plain norm's rows do (`NormCase.received`): an H100's stream rows trained in
+    0.74x QuACK's time, where its composed step ran every hyper-connection seam in XLA's (row 16793)."""
+    from kernel_matrix import traced_routes
+
+    bf16 = jnp.bfloat16
+    rows, streams = jax.ShapeDtypeStruct((2, 64, 2048), bf16), jax.ShapeDtypeStruct((2, 64, 4, 2048), bf16)
+
+    def seam(x, branch, scale):
+        return norms.stream_rms_normalized(x, branch, scale, 1e-6, bf16, scale_offset=True,
+                                           scale_after_cast=False, fp32_statistics=True)
+
+    def injected(x, branch, injection, scale):
+        return norms.injected_rms_normalized(x, norms.Injected(branch, injection), scale, 1e-6, bf16,
+                                             scale_offset=True, scale_after_cast=False, fp32_statistics=True)
+
+    routes = [*traced_routes(name, seam, rows, rows, jax.ShapeDtypeStruct((2048,), bf16)),
+              *traced_routes(name, injected, streams, rows, jax.ShapeDtypeStruct((2, 64, 4), bf16),
+                             jax.ShapeDtypeStruct((4, 2048), jnp.float32))]
+    assert {(route.choice, route.kernel) for route in routes} == {("rms_norm", "pallas")}, routes
+
+
+def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way():
+    """The injected seam at a hyper-connected 4-stream model's width on an H100, forward and reverse: each one
+    launch, Triton's masked one at the norm's own warps as every ungated norm's wide rows take
+    (`norm_swiglu._row_warps`), the forward reading the branch at its token's row and the injection at its
+    stream's, no `[tokens, streams, width]` product formed before it."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.lowered import kernel_calls
@@ -511,7 +511,33 @@ def test_a_hyper_connections_write_and_its_streams_norms_run_one_warpgroup_launc
              streams)
     with generation.assumed("sm90"):
         lowered = lowered_for(step, specs, "sm90")
-    assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"] * 2
+    assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["triton"] * 2
+
+
+def test_a_hyper_connections_reverse_sums_its_injections_cotangent_in_the_norms_launch():
+    """The injected seam's reverse at a hyper-connected 4-stream model's width, lowered for an H100: the
+    injection's cotangent is the norm's reverse launch's own output, its rows' cotangents times the branch
+    summed as the launch writes them (`rows.reduce_rows`' `along`), so the program reduces the streams'
+    cotangent once (over the groups, the branch's), where it read it back a second time to sum it over the
+    features for the injection's."""
+    from kernel_compile import lowered_for
+    from test_lowering import _operations
+
+    fused = fused_injected(1e-6, jnp.bfloat16)
+
+    def step(x, branch, inject, scale, cotangent):
+        _, pull = jax.vjp(fused, x, branch, inject, scale)
+        return pull((cotangent, cotangent))
+
+    streams = jax.ShapeDtypeStruct((8192, 4, 2048), jnp.bfloat16)
+    specs = (streams, jax.ShapeDtypeStruct((8192, 2048), jnp.bfloat16),
+             jax.ShapeDtypeStruct((8192, 4), jnp.bfloat16), jax.ShapeDtypeStruct((4, 2048), jnp.float32),
+             streams)
+    with generation.assumed("sm90"):
+        lowered = lowered_for(step, specs, "sm90")
+    summed = [operation for operation in _operations(lowered)
+              if operation[0] == "stablehlo.reduce" and operation[2][0][0] == streams.shape]
+    assert len(summed) == 1, summed
 
 
 def test_an_injected_seam_refuses_a_mesh_that_splits_its_streams_groups():

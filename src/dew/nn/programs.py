@@ -1442,9 +1442,26 @@ def bound(equation: jcore.JaxprEqn, operands: Sequence, params: Mapping | None =
     `dew.algebra.forms`)."""
     primitive = equation.primitive
     stated = primitive.get_bind_params(equation.params if params is None else params)
-    with equation.ctx.manager:
+    with equation.ctx.manager, typed_widths(equation):
         made = primitive.bind(*operands, **stated)
     return list(made) if primitive.multiple_results else [made]
+
+
+_X64_ONLY = frozenset(map(np.dtype, (np.float64, np.int64, np.uint64, np.complex128)))
+"""The dtypes JAX keeps only under x64 (`jax_enable_x64`), narrowing each to its 32-bit kind outside it."""
+
+
+def typed_widths(equation: jcore.JaxprEqn) -> contextlib.AbstractContextManager:
+    """The x64 setting `equation`'s own types need where it is bound again (`bound`, an evaluator's work
+    around it): on where any of its values is of a type only x64 keeps (`_X64_ONLY`: a region its program
+    traced under `jax.enable_x64`), else as the process holds it. Off, JAX narrows a numpy operand, a
+    literal's value and a dtype it is given to 32 bits, so a program evaluated again made values of other
+    types than it states (a float64 literal's zeros float32, beside the float64 values they are selected
+    with)."""
+    wide = not jax.config.jax_enable_x64 and any(
+        isinstance(var.aval, ShapedArray) and var.aval.dtype in _X64_ONLY
+        for var in (*equation.invars, *equation.outvars))
+    return jax.enable_x64(new_val=True) if wide else contextlib.nullcontext()
 
 
 def on_tile(jaxpr: jcore.Jaxpr, consts, logical: tuple, tile: tuple, *args) -> list:

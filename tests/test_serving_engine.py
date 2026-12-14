@@ -180,6 +180,37 @@ class Threaded(Named):
         return ["".join(each) for each in passes]
 
 
+@dataclass(frozen=True)
+class Stated(Named):
+    """`Named` whose passes' warm-ups record the logical axes and the matmul precision they compile under."""
+
+    warmed: list = field(default_factory=list, compare=False)
+
+    def compile_passes(self, variables, passes):
+        from flax import linen as nn
+
+        self.warmed.append((tuple(nn.get_logical_axis_rules()), jax.config.jax_default_matmul_precision))
+        return ["".join(each) for each in passes]
+
+
+def test_a_warm_up_behind_compiles_every_pass_under_its_callers_states():
+    """A warm-up behind (`compile_waiting(behind=True)`) compiles its passes behind under its caller's
+    trace-affecting states and logical axes (`dew._cache.carried`), as it compiles its first pass on the
+    caller's thread: a program compiled behind is the one a step traces, as a startup task's is
+    (`Startup.beside`)."""
+    from flax import linen as nn
+
+    rules = (("batch", "data"),)
+    task = Stated("a", width=1)
+    server = ScoringServer(task, weights(1.0))
+    answers = [server.submit(text) for text in ("x", "y")]
+    with nn.logical_axis_rules(rules), jax.default_matmul_precision("float32"):
+        server.compile_waiting(behind=True)
+        server.run()
+    assert task.warmed == [(rules, "float32")] * 2, task.warmed
+    assert [answer.result() for answer in answers] == [("a", "a", text, 1.0) for text in ("x", "y")]
+
+
 def test_a_warm_up_behind_compiles_the_first_pass_at_once_and_the_rest_behind_the_steps():
     """A warm-up behind (`compile_waiting(behind=True)`) compiles the first pass's program on the caller's
     thread before it returns and every other pass's on a thread of its own, once each; the server answers

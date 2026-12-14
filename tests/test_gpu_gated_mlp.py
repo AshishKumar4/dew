@@ -70,10 +70,10 @@ def test_a_model_width_gated_mlp_holds_native_check_1(target, form, keep):
 
 
 @pytest.mark.gpu(reason="the grouped gated products must hold on the native launch")
-@pytest.mark.generations("sm90", "sm100")
+@pytest.mark.generations("sm90", "sm100", "sm103")
 def test_the_native_gated_expert_chain_holds_check_1():
     """The grouped gated chain's fused launch (`gated_mlp="fused"` over `grouped_matmul="mosaic"`) holds
-    check 1 against its projections apart on an sm90 or sm100 GPU, which its file shares with an A100's
+    check 1 against its projections apart on an sm90, sm100 or sm103 GPU, which its file shares with an A100's
     cells (rows 15058, 15059: an A100 ran it and took the chain apart). Its routing, sizes and layer, which
     its arms close over, are made on the host in the prepare and the run alike, so each arm is one program
     in both (rows 15052, 15060: made on the GPU in the run, the arms closed over arrays placed elsewhere
@@ -82,8 +82,8 @@ def test_the_native_gated_expert_chain_holds_check_1():
 
     from dew.nn.residuals import recomputing
 
-    if generation_support.here() not in ("sm90", "sm100"):
-        pytest.skip("the fused chain's launch is qualified on sm90 and sm100")
+    if generation_support.here() not in ("sm90", "sm100", "sm103"):
+        pytest.skip("the fused chain's launch is qualified on sm90, sm100 and sm103")
     with ahead_on_the_host(wherever=True):
         drawn, gated, apart, (rows, depth, _) = _gated_case()
 

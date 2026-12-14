@@ -1,9 +1,10 @@
 {
- "bytes": 5669962,
+ "bytes": 9140750,
  "license": "MIT",
- "path": "recordings/14b113a5330cd16d7fac8726f7ef4905a3c3bc463a524b4447ada5b172d046eb.npz",
+ "origin": "github",
+ "path": "9f8908008c5003966c599d6639ee64df70ef433feb06008c593dd28b5e661199.npz",
  "reference": "fla-core-0.5.2",
- "repo": "dewml/fixtures",
- "revision": "d02d91c38aa9360f23b5e73634b67bb371c06095",
- "sha256": "14b113a5330cd16d7fac8726f7ef4905a3c3bc463a524b4447ada5b172d046eb"
+ "repo": "AshishKumar4/dew-fixtures",
+ "revision": "store-1",
+ "sha256": "9f8908008c5003966c599d6639ee64df70ef433feb06008c593dd28b5e661199"
 }

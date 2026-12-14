@@ -14,6 +14,7 @@ import dataclasses
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from jax._src.interpreters import partial_eval
 from jax.extend.core import create_call_primitive
 
 if TYPE_CHECKING:
@@ -94,13 +95,24 @@ class KernelGlue:
     launch the binder binds with a meaning (`dew.nn.derivatives.bind`, `Realization.launch`) carries that
     statement (`declared`), its call's statics and the call's layout (`layout(function, *arrays)`: any
     function, the meaning among them, called as the span calls its own over the span's arrays, its operand
-    tree, keywords and constants placed: a call of tuples of sides and tables as a flat one), so a reader
-    of its span reaches the meaning its derivatives are XLA's of; none is compared or hashed, so every such
-    span keys as its function alone (a call's meaning made at each use keys no span apart)."""
+    tree, keywords and constants placed: a call of tuples of sides and tables as a flat one), and the types
+    of the arrays it was bound over (`operands`), so a reader of its span reaches the meaning its
+    derivatives are XLA's of, and takes the span for it only where its operands are still those (a
+    transformation's span, a batch's or a pruned one's, reads others); none is compared or hashed, so every
+    such span keys as its function alone (a call's meaning made at each use keys no span apart). A launch's
+    forward and its pullback are spans declared so too (`dew.nn.derivatives._launched`): the forward with
+    the launch's statement, its value then whatever it saves; the pullback with a statement whose meaning is
+    its meaning's reverse mode (the binder's wide pullback, whatever pullback the launch runs), at the
+    forward's saved values and operands and the outputs' cotangent. A span whose call returns fewer results
+    than its function holds the places of those it returns among the function's (`kept`: a span returns a
+    value once and a saving rule's no operand it saves, `marked`; dead-code elimination drops a result no one
+    reads, `_dropped`), None where it returns them all."""
 
     declared: Statement | None = dataclasses.field(default=None, compare=False)
     statics: tuple[tuple[int, object], ...] = dataclasses.field(default=(), compare=False)
     layout: Callable | None = dataclasses.field(default=None, compare=False)
+    operands: tuple = dataclasses.field(default=(), compare=False)
+    kept: tuple[int, ...] | None = dataclasses.field(default=None, compare=False)
 
 
 def undeclared[K](kind: K) -> K | Protected | KernelGlue:
@@ -196,6 +208,28 @@ alone, the one route whose rule reads the surrogate's own value."""
 
 marked_call_p = create_call_primitive("marked_call")
 """A marked span: a call of its body's jaxpr (`call_jaxpr`) under its `kind`, whose JVP, linearization,
-transpose, batching, partial evaluation and checkpointing are JAX's call primitive's, each a marked call of
-the same kind; lowered by inlining its body, so it costs nothing compiled, inside a Pallas kernel's body too
-(Dew's JAX build lowers a call primitive there as its body)."""
+transpose, batching, partial evaluation, checkpointing and dead-code elimination are JAX's call primitive's,
+each a marked call of the same kind (a declared launch's kind told the results it keeps, `_dropped`);
+lowered by inlining its body, so it costs nothing compiled, inside a Pallas kernel's body too (Dew's JAX
+build lowers a call primitive there as its body)."""
+
+_calls_dropped = partial_eval.dce_rules[marked_call_p]
+
+
+def _dropped(used_outputs: list[bool], live_inputs: list[bool], equation):
+    """JAX's dead-code elimination of a marked call (its call primitive's), a declared launch's span told
+    the places among its function's results of those it still returns (`KernelGlue.kept`). A declared kind
+    on a call of other results than it counts is a transformation's of its span (a JVP's, a partial
+    evaluation's pieces, which JAX binds under the same kind), whose call states no statement: undeclared."""
+    used_inputs, cleaned = _calls_dropped(used_outputs, live_inputs, equation)
+    kind = equation.params["kind"]
+    if (cleaned is None or not isinstance(kind, KernelGlue) or kind.declared is None
+            or len(cleaned.outvars) == len(equation.outvars)):
+        return used_inputs, cleaned
+    places = range(len(used_outputs)) if kind.kept is None else kind.kept
+    told = (undeclared(kind) if len(places) != len(used_outputs) else dataclasses.replace(kind, kept=tuple(
+        place for place, used in zip(places, used_outputs, strict=True) if used)))
+    return used_inputs, cleaned.replace(params={**cleaned.params, "kind": told})
+
+
+partial_eval.dce_rules[marked_call_p] = _dropped

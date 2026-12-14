@@ -26,7 +26,7 @@ def in_launch_order(axes: tuple, hook: str) -> bool:
 
 
 def split(sides: tuple[Side, ...], hook: str,
-          group_sizes: jax.Array | np.ndarray | None) -> tuple[tuple, tuple]:
+          group_sizes: jax.Array | np.ndarray | jax.ShapeDtypeStruct | None) -> tuple[tuple, tuple]:
     """A hook's side operands' arrays and their axes (`hooks.Side`), each checked: one axis per dimension,
     each a launch axis the hook's operands follow, `groups` beside no rows (one value a group of the call's,
     a dense product's one group: `axes.GROUPS`) or None for a dimension of one, at least one a launch
@@ -72,40 +72,48 @@ def launchable(arrays: tuple, axes_of: tuple) -> tuple[tuple, tuple, tuple]:
     """The side operands and axes a launch takes, each dimension of one squeezed out, and each one's
     positions of them, which the launch gives the hook back (`Hooks`); a `runs` side its runs flattened
     (`[rows, runs * columns]`, a view), one of the launch's sides a run along the run's own column axis
-    (`axes.run_axis`), each reading the one array, as XLA's program reads each run (`rows`)."""
+    (`axes.run_axis`), each reading the one array, as XLA's program reads each run (`rows`); an abstract
+    operand's (`jax.ShapeDtypeStruct`, a pricing's stand-in) its shape so laid."""
     expanded = []
     for array, axes in zip(arrays, axes_of, strict=True):
         if RUNS not in axes:
             expanded.append((array, axes))
             continue
         rows, runs, columns = array.shape
-        flat = array.reshape(rows, runs * columns)
+        flat = (jax.ShapeDtypeStruct((rows, runs * columns), array.dtype)
+                if isinstance(array, jax.ShapeDtypeStruct) else array.reshape(rows, runs * columns))
         expanded.extend((flat, ('rows', side_axes_of.run_axis(run, runs))) for run in range(runs))
     positions = tuple(tuple(i for i, axis in enumerate(axes) if axis is None) for _, axes in expanded)
-    squeezed = tuple(jnp.squeeze(array, where) if where else array
-                     for (array, _), where in zip(expanded, positions, strict=True))
+    squeezed = tuple(_squeezed(array, where) for (array, _), where in zip(expanded, positions, strict=True))
     named = tuple(tuple(axis for axis in axes if axis is not None) for _, axes in expanded)
     return squeezed, named, positions if any(positions) else ()
+
+
+def _squeezed(array, where: tuple[int, ...]):
+    """`array` without its dimensions of one at `where`; an abstract one's shape alone."""
+    if not where:
+        return array
+    if isinstance(array, jax.ShapeDtypeStruct):
+        kept = tuple(extent for at, extent in enumerate(array.shape) if at not in where)
+        return jax.ShapeDtypeStruct(kept, array.dtype)
+    return jnp.squeeze(array, where)
 
 
 def runs_refusal(axes_of: tuple, pieces: tuple[int, ...], family) -> str | None:
     """Why a launch on `family` whose epilogue reads `runs` sides (`axes.run_axis`, sides on `axes_of`)
     reads none at tiles whose columns are read out in `pieces` (its tile's, each piece its issuer reads out
     at once, its staged chunk): each piece whole `wide.UNIT`s, each holding every run's same columns, which
-    the hook splits (`wide.split`) and each run's tile meets at its own; on an mma.sync issuer, whose warps
-    may split a share's columns 16 or 32 at a time (`mosaic_sm80.MmaIssuer.specialized`), no more than two
-    runs, each `wide.GROUP`; none on warpgroup MMA, whose epilogue's register load of a run's tile, a
-    `runs`-th of the accumulator's columns, Mosaic's layout inference finds no layout for (an H100's two-
-    and four-run reads at 128 and 256 columns, where a side of the accumulator's own columns lowered;
-    tcgen05's lowers, row 16710). None where it reads none."""
-    from dew.nn.kernels.templates import mosaic_sm80, mosaic_sm90
+    the hook splits (`wide.split`) and each run's tile meets at its own (a run's copy at an origin stated
+    a multiple of its width, `axes.run_columns`, which a warpgroup MMA's register load of it takes); on an
+    mma.sync issuer, whose warps may split a share's columns 16 or 32 at a time
+    (`mosaic_sm80.MmaIssuer.specialized`), no more than two runs, each `wide.GROUP`. None where it reads
+    none."""
+    from dew.nn.kernels.templates import mosaic_sm80
     from dew.nn.kernels.templates.gemm import wide
 
     ways = max(map(side_axes_of.runs_in, axes_of), default=1)
     if ways == 1:
         return None
-    if isinstance(family, mosaic_sm90.WgmmaIssuer):
-        return "a warpgroup MMA epilogue's register load of a run's narrowed side tile finds no layout"
     if ways > 2 and isinstance(family, mosaic_sm80.MmaIssuer):
         return f"an mma.sync tile's warps may split the {wide.run_columns(ways)}-column runs of {ways} sides"
     if any(piece % wide.UNIT for piece in pieces):

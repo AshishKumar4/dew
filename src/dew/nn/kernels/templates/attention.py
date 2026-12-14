@@ -62,7 +62,10 @@ class KeySpans:
     """Per-query key visibility intervals `[start, end)` (`[B, Q]` or `[B, Q, R]`), optional document IDs,
     static `keys` count and `form` ('full', 'causal', 'spans'), `per_span` grouping, and `excluded` flag;
     `bits`, a call whose keys come packed (`dew.nn.attention_masks.KeyBits`), its words `[B, W, Q]` within
-    each query's interval already, which every walk reads in place of runs."""
+    each query's interval already, which every walk reads in place of runs; `lengths`, a call whose key
+    lengths alone bound its keys (a decode step's over its cache), those lengths `[B]` as given, every
+    query's interval `[0, min(keys, length))`, which `start` and `end` state formed: a walk reading its
+    bounds by position takes them whole (`attention_mosaic._forward_call`), so no XLA op forms them."""
 
     start: jax.Array
     end: jax.Array
@@ -73,6 +76,7 @@ class KeySpans:
     per_span: int = dataclasses.field(default=1, metadata={"static": True})
     excluded: bool = dataclasses.field(default=True, metadata={"static": True})
     bits: jax.Array | None = None
+    lengths: jax.Array | None = None
 
     def per_query(self) -> "KeySpans":
         if self.per_span == 1:
@@ -324,13 +328,18 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
     if starts is not None:
         start = jnp.maximum(start, starts.astype(jnp.int32).reshape(-1, *(1,) * (start.ndim - 1)))
     blocks = True if causal and (block_groups is not None or image_groups is not None) else None
-    narrowed = (sliding_window, chunk, segment_ids, lengths, starts, blocks, valid, runs, slots)
-    form = "spans" if any(narrowing is not None for narrowing in narrowed) else "causal" if causal else "full"
+    others = (sliding_window, chunk, segment_ids, starts, blocks, valid, runs, slots)
+    form = ("spans" if lengths is not None or any(narrowing is not None for narrowing in others)
+            else "causal" if causal else "full")
     if valid is not None:
         query_ids, key_ids = _valid_ids(query_ids, key_ids, jnp.asarray(valid, bool), batch, queries)
     bits = clipped_bits(runs.words, start, end) if packed else None
-    return _by_row(KeySpans(start, end, query_ids, key_ids, keys, form, bits=bits), causal, sliding_window,
-                   chunk, segment_ids, valid, runs, slots)
+    # The call's lengths as given where they alone bound its keys, its intervals `[0, min(keys, length))`.
+    alone = (lengths is not None and not causal and all(x is None for x in others)
+             and positions is None and block_groups is None and image_groups is None)
+    given = jnp.asarray(lengths, jnp.int32).reshape(-1) if alone else None
+    return _by_row(KeySpans(start, end, query_ids, key_ids, keys, form, bits=bits, lengths=given), causal,
+                   sliding_window, chunk, segment_ids, valid, runs, slots)
 
 
 def _by_row(spans: KeySpans, causal: bool, *narrowings) -> KeySpans:

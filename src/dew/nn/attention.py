@@ -1162,7 +1162,6 @@ def scaled_dot_product_attention(query, key, value, dtype=None, precision=None,
     query, key, prologues, in_key = _prologues_kept(
         query, key, (query_prologue, key_prologue), keep=shards == 1, in_key=in_key)
     mask_fill = _fill_of(mask_fill, shards)
-    mask, key_runs = _filled_bits(mask, key_runs, mask_fill, query.shape[-3], key.shape[-3])
     words = _dropping(dropout_rate, deterministic, dropout_rng)
     segment_ids = _documents_of(segment_ids, key_segment_ids)
     if not causal and key_runs is None:
@@ -1453,6 +1452,8 @@ def attention_kernel(query, key, value, dtype=None, precision=None,
     """
     if sliding_window is not None and sliding_window < 1:
         raise ValueError(f"sliding_window must be positive, got {sliding_window}")
+    # Every entry's dispatch (`scaled_dot_product_attention`'s, a sequence exchange's, a direct call's).
+    mask, key_runs = _filled_bits(mask, key_runs, mask_fill, query.shape[-3], key.shape[-3])
     if (key_value_seq_lengths is not None and query.shape[-3] == 1 and not causal and sliding_window is None
             and query.shape[-2] > key.shape[-2] and query.shape[-2] % key.shape[-2] == 0
             and all(x is None for x in (mask, bias, sinks, segment_ids, dropout_seed, key_valid, key_runs,

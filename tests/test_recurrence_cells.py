@@ -25,19 +25,27 @@ def _measured_routes(choice, generation_name: str, run, *shapes, mesh=None) -> l
             for route in found if route.choice == choice]
 
 
-@pytest.mark.parametrize(('device', 'rows', 'tokens', 'product', 'packed', 'mesh', 'ported'), [
-    ('sm100', 1, 4096, 'forward', False, None, True), ('sm100', 1, 4096, 'training', False, None, True),
-    ('sm100', 2, 4096, 'forward', False, None, False), ('sm100', 1, 8192, 'forward', False, None, False),
-    ('sm100', 1, 4096, 'forward', True, None, False), ('sm100', 2, 4096, 'forward', False, ('data', 2), True),
-    ('sm100', 1, 4096, 'forward', False, ('tensor', 2), False),
-    ('sm103', 1, 4096, 'forward', False, None, False)],
+PORTED, TEMPLATE = {('fla', True)}, {('mosaic_gpu', False)}
+"""A call's routes where its receipt's cell runs it on the port (measured), and where the template does."""
+
+
+@pytest.mark.parametrize(('device', 'rows', 'tokens', 'product', 'packed', 'mesh', 'routes'), [
+    ('sm100', 1, 4096, 'forward', False, None, PORTED),
+    ('sm100', 1, 4096, 'training', False, None, PORTED | TEMPLATE),
+    ('sm100', 2, 4096, 'forward', False, None, TEMPLATE),
+    ('sm100', 1, 8192, 'forward', False, None, TEMPLATE),
+    ('sm100', 1, 4096, 'forward', True, None, TEMPLATE),
+    ('sm100', 2, 4096, 'forward', False, ('data', 2), PORTED),
+    ('sm100', 1, 4096, 'forward', False, ('tensor', 2), TEMPLATE),
+    ('sm103', 1, 4096, 'forward', False, None, TEMPLATE)],
     ids=['timed forward', 'timed training', 'two rows', 'longer', 'packed', 'two rows split', 'heads split',
          'timed forward on a B300'])
 def test_a_b200s_port_cell_overrides_only_the_extent_its_receipt_timed(device, rows, tokens, product, packed,
-                                                                     mesh, ported):
+                                                                     mesh, routes):
     """A bf16 gated delta net of Qwen3.5-27B's heads (16 key heads, 48 value heads, 128 wide) on a B200,
-    whose forward and training a receipt timed on fla's port at one unpacked row of 4096 tokens
-    (`recurrence_chunk.PORT_CELLS`, `TIMED`): the delta rule's selector runs the port by that receipt where
+    whose forward a receipt timed on fla's port at one unpacked row of 4096 tokens, its training the
+    template's (the port's ran past a B200's tensor memory) (`recurrence_chunk.PORT_CELLS`, `TIMED`): the
+    delta rule's selector runs the port by that receipt where
     each launch's shard computes that (two rows split over two devices among them), and for more rows,
     other tokens, packed documents or heads split apart no receipt overrides its kernels' order, where
     every length, batch and split at those heads took the port (row 8991): the template's, as a B300's
@@ -58,8 +66,7 @@ def test_a_b200s_port_cell_overrides_only_the_extent_its_receipt_timed(device, r
                                                         argnums=(0, 1, 2))
     found = _measured_routes(recurrence_chunk.GATED_DELTA.choice, device, run, *shapes, *gates, *starts,
                              mesh=mesh)
-    assert all(measured == ported for _, measured in found) and found, found
-    assert {kernel for kernel, _ in found} == {'fla' if ported else 'mosaic_gpu'}, found
+    assert set(found) == routes, found
 
 
 

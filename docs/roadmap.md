@@ -10,11 +10,11 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 14297, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751]
 - One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427, 16586, 16587]
-- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12699, 12889, 2987, 6010, 14189, 14190, 14210, 14311, 14493, 16753]
+- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12699, 12889, 2987, 6010, 14189, 14190, 14210, 14311, 14493]
 - The kernel challenge's lessons in the templates. [5271]
 - Carried JAX fixes upstream. [5486, 10742, 16682]
 - Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16500, 16506, 16511, 16564, 16566]
-- P0 findings. [16706, 16707]
+- P0 findings. [16706]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518]
 - Performance measurements. [569, 1378]
@@ -26,7 +26,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - The full November-December audit's findings, each fixed at its cause. [16597, 16612]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
 - Native TPU GEMM dispatch. [14327, 1560]
-- Exact on every path, every edge and every derivative order. [6267, 2656, 16678]
+- Exact on every path, every edge and every derivative order. [6267, 2656]
 - Attention tests to the testing spec's rules and native qualification. [5250]
 - Attention stability: check 1 on the accurate form, finiteness on the default, everywhere. [14611, 5327]
 - Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093]
@@ -49,16 +49,13 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
 - Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16062, 16011, 16107, 16109, 16222, 16230, 16551]
-- P0 findings. [16711]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Distributed and memory training modes. [6638, 6646, 6698, 8792, 156, 873, 1306, 617]
 - The first compile fits. [4090]
 - Diffusion solvers on par with their sources under check 1. [13657]
-- The saved data plan as recorded rules, one last version, and the resume modes. [16754]
 
 ## Data
 
-- P0 findings. [16708]
 - P1 findings. [16021]
 - Training and serving efficiency. [5292]
 - The shared-prefix fork as the GPU default, priced where it enters a recurrence. [5476, 5353]
@@ -72,7 +69,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Algebra
 
-- P0 findings. [16710, 16713]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - algebra.md and the engine agree. [15694]

@@ -25,10 +25,12 @@ default pool does not meet it. A module is decoded once per read; protobuf is im
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import importlib
 import importlib.resources
 import itertools
+import json
 import logging
 import re
 import weakref
@@ -82,6 +84,34 @@ class Instruction(NamedTuple):
     entry: bool
     proto: Any
     """An `xla.HloInstructionProto`, a message class `pool` makes, which no static type names."""
+
+
+class Trips(NamedTuple):
+    """XLA's trip count annotation of a while loop (`while_trips`, its `WhileLoopBackendConfig`): its steps,
+    and where XLA states them (its annotator's affine loops alone), its counter's start and stride and the
+    state element holding the counter."""
+
+    steps: int
+    init: int | None
+    step: int | None
+    counter: int | None
+
+
+def while_trips(config: str | bytes) -> Trips | None:
+    """A while loop's trip count annotation, as its backend config states it (`Trips`): None where it states
+    none, a config XLA's parser held as an opaque string or one of no count. Its counter's fields None where
+    XLA states none (its annotator's count of a loop whose counter is no affine one: a counter from -1); a
+    field missing within a stated one is 0, which Proto3's JSON leaves out (a loop of no step states `{}`)."""
+    known = None
+    with contextlib.suppress(ValueError):  # JSON's, or bytes no text decodes
+        known = json.loads(config or "{}")
+    if not isinstance(known, dict) or "known_trip_count" not in known:
+        return None
+    start, counter = known.get("known_init_step"), known.get("known_induction_variable")
+    return Trips(int(known["known_trip_count"].get("n", 0)),
+                 None if start is None else int(start.get("init", 0)),
+                 None if start is None else int(start.get("step", 0)),
+                 None if counter is None else int(counter.get("tuple_index", 0)))
 
 
 @functools.cache

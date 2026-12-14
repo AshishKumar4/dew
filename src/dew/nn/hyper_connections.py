@@ -479,10 +479,13 @@ def _narrowed_read(up_proj: Dense, gates: jax.Array, normed: jax.Array, shape: t
     """A gated site's read as one product (row 16709): its up projection's per-stream matrices side by side
     a run at a time (`wide.interleaved`), the product's epilogue (`wide.Narrowed`) gating each stream's
     normed row by the logistic of its product, rounded as the projection rounds it, and taking their mean
-    in fp32, the streams read in place (a `runs` side): no `[B, S, H*D]` product or weights are written.
-    The read is in the dtype the gating and the normed rows promote to, as the two products' mean is: fp32
-    rows (a residual held in fp32) read in fp32. Where its `placement` splits its rows
-    (`_narrowed_placement`), each shard reads its own rows and gathers the kernel, whose gradient the
+    in fp32, the streams read in place (a `runs` side): no `[B, S, H*D]` weights are written, and the
+    rounded product only where a derivative is taken, its reverse's residual (`wide.Narrowed`'s `saved`),
+    which its reverse reads in place of the product formed again in fp32, its products the projection's
+    16-bit ones (row 16793: formed again, an H100 step's three sites' reverses took 13.8 ms more, their
+    products fp32 in XLA). The read is in the dtype the gating and the normed rows promote to, as the two
+    products' mean is: fp32 rows (a residual held in fp32) read in fp32. Where its `placement` splits its
+    rows (`_narrowed_placement`), each shard reads its own rows and gathers the kernel, whose gradient the
     gather's transpose reduces and scatters back (row 16782)."""
     from flax.core import meta
 
@@ -504,9 +507,9 @@ def _narrowed_read(up_proj: Dense, gates: jax.Array, normed: jax.Array, shape: t
     def product(gates, kernel, normed):
         matrix = wide.interleaved(*(kernel[:, stream * width:(stream + 1) * width] for stream in range(hc)))
         streams = Side(normed.reshape(-1, hc, width), ('rows', 'runs', 'columns'))
-        hook = Hook(wide.Narrowed(combine, hc, out_dtype), (streams,))
-        read = gemm.gemm(gates.reshape(-1, gates.shape[-1]).astype(dtype), matrix, None, epilogue=hook,
-                         out_dtype=out_dtype, precision=up_proj.precision)
+        hook = Hook(wide.Narrowed(combine, hc, out_dtype, rounded=dtype, saved=True), (streams,))
+        read, = gemm.gemm(gates.reshape(-1, gates.shape[-1]).astype(dtype), matrix, None, epilogue=hook,
+                          out_dtype=out_dtype, out_dtypes=(dtype, out_dtype), precision=up_proj.precision)
         return read.reshape(*gates.shape[:-1], width)
 
     if not placement:
