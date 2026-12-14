@@ -71,9 +71,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Free runner disk space
+      - name: Free runner disk space where it is short
         shell: bash
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+        # A runner commonly holds ample free space, and clearing its preinstalled SDKs costs one to three
+        # minutes a job: cleared only where under 40 GB is free.
+        run: |
+          [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -ge 40 ] ||
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
@@ -186,10 +191,13 @@ jobs:
       matrix:
         shard: ${{ fromJson(needs.lint-plan.outputs.shards) }}
     steps:
-      - name: Free runner disk space
+      - name: Free runner disk space where it is short
         shell: bash
+        # A runner commonly holds ample free space, and clearing its preinstalled SDKs costs one to three
+        # minutes a job: cleared only where under 40 GB is free.
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -ge 40 ] ||
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
       - uses: actions/checkout@v4
         with:
@@ -392,10 +400,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Free runner disk space
+      - name: Free runner disk space where it is short
         shell: bash
+        # A runner commonly holds ample free space, and clearing its preinstalled SDKs costs one to three
+        # minutes a job: cleared only where under 40 GB is free.
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -ge 40 ] ||
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
       - uses: actions/checkout@v4
         with:
@@ -548,10 +559,13 @@ jobs:
       matrix:
         shard_id: ${{ fromJson(needs.shards-plan.outputs.shard_ids) }}
     steps:
-      - name: Free runner disk space
+      - name: Free runner disk space where it is short
         shell: bash
+        # A runner commonly holds ample free space, and clearing its preinstalled SDKs costs one to three
+        # minutes a job: cleared only where under 40 GB is free.
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -ge 40 ] ||
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
       - uses: actions/checkout@v4
         with:
