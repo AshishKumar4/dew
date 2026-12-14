@@ -80,7 +80,7 @@ def _combined(spec: "algebra.Forward", *parts, axis: int):
 
 
 @dataclasses.dataclass(frozen=True)
-class PagedDecodeAttention(tuning.KernelOp):
+class PagedDecodeAttention(tuning.Relieved[Split]):
     """`attend_paged`'s launch: programs a row, a key head and a slice."""
 
     config_cls: ClassVar[type[Split]] = Split
@@ -153,6 +153,13 @@ class PagedDecodeAttention(tuning.KernelOp):
 
     def _get_heuristics_config(self, ba) -> Split:
         return self.variants(ba)[0]
+
+    def relief(self, ba, config: Split) -> tuple[Split, ...]:
+        """`config` alone, its shape-derived heuristic: past a compile's refusal the split is kept
+        (`tuning.Relieved`), its program not relowered to launch it again. A split sets the grid and whether
+        a program writes partials or the finished output, not the step over keys a spill would sit in."""
+        del ba
+        return (config,)
 
     def variants(self, ba) -> tuple[Split, ...]:
         """The largest resident power-of-two split count and its immediate neighbors."""

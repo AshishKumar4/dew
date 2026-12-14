@@ -295,6 +295,25 @@ _PAGED_COMPILED = {
 }
 
 
+def test_a_paged_decode_launch_refused_at_its_split_keeps_it():
+    """A paged decode launch whose split a compile refused (`report.refuse_launch`: a kernel of it spilling)
+    offers that split again, kept (`tuning.Relieved.keeps`): a split sets the grid alone, so no other relieves
+    the kernel, and no program is relowered to launch the refused one again (row 16594's sibling)."""
+    from dew.nn.kernels import generation, tuning
+    from dew.nn.kernels.templates import report
+
+    pages = jax.ShapeDtypeStruct((8, 67, 16, 64), jnp.bfloat16)
+    operands = (jax.ShapeDtypeStruct((8, 16, 64), jnp.bfloat16), pages, pages,
+                jax.ShapeDtypeStruct((8, 64), jnp.int32), jax.ShapeDtypeStruct((8,), jnp.int32))
+    with generation.assumed("sm90"), tuning.seen() as found:
+        jax.make_jaxpr(decode_attention.attend_paged)(*operands)
+    (ba,), op = [observed.keyed for observed in found], decode_launch.PAGED_DECODE
+    with generation.assumed("sm90"), report.refusals():
+        config = op.remaining(ba)
+        report.refuse_launch(op, ba, config, {"paged_decode_attention"})
+        assert op.remaining(ba) == config and op.keeps(ba, config), config
+
+
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("target", ["sm80", "sm90", "sm120"])
 def test_the_paged_decode_kernel_compiles_on_tritons_compiler_within_each_gpus_block(target):
