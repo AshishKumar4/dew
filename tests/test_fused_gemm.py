@@ -381,15 +381,19 @@ def test_a_products_row_sum_after_its_epilogue_stores_its_blocks_partials():
                 jnp.asarray(rng.standard_normal((128, 256)) / 8, jnp.bfloat16),
                 jnp.asarray(rng.standard_normal((256,)), jnp.float32))
 
-    def arm(stage, *, integer=False):
+    def arm(stage):
         # The launch's epilogue on XLA's route, which a CPU runs, its stores the template's forms
         # (`gemm_xla`'s), the template's own interpreted in tests/test_gemm_template.py.
         def run(x, w, dy):
             with generation.assumed("sm90"), generation.chosen(gemm_epilogue=stage, grouped_matmul="xla"):
-                if integer:
-                    return fused_gemm.fused(region(integer=True), x, w)
                 out, pull = jax.vjp(lambda *a: fused_gemm.fused(region(), *a), x, w)
             return out, *pull(dy)
+        return jax.jit(run)
+
+    def integer(fused):
+        def run(x, w):
+            with generation.assumed("sm90"), generation.chosen(grouped_matmul="xla"):
+                return fused_gemm.fused(region(integer=True), x, w) if fused else region(integer=True)(x, w)
         return jax.jit(run)
 
     def summed(x, w):
@@ -411,7 +415,7 @@ def test_a_products_row_sum_after_its_epilogue_stores_its_blocks_partials():
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
         integer = fused_gemm.analysis(region(integer=True), x, w)
     assert (integer.epilogue.kernel, integer.epilogue.refusal.code) == ("xla", "summed_integer"), integer
-    np.testing.assert_array_equal(arm("fused", integer=True)(*draw(0)), arm("xla", integer=True)(*draw(0)))
+    np.testing.assert_array_equal(integer(True)(x, w), integer(False)(x, w))
 
 
 def test_a_fused_norms_launch_is_its_products_prologue():
