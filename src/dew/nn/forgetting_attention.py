@@ -13,25 +13,26 @@ from dew.algebra import scan
 from dew.batch import document_starts
 from dew.nn.attention import AttentionImpl, SeparableBias, scaled_dot_product_attention
 from dew.nn.documents import within_documents
+from dew.nn.kernels import generation
 from dew.nn.precision import softplus
 from dew.nn.sharding import placed_like
 
 
-def forget_prefix(forget_logits: jax.Array, segment_ids: jax.Array | None = None, *,
-                  accurate: bool = False) -> jax.Array:
+def forget_prefix(forget_logits: jax.Array, segment_ids: jax.Array | None = None) -> jax.Array:
     """`G` `[B, H, S]`: each head's cumulative log forget gate, `log sigmoid(forget_logits)` summed along the
     sequence of `forget_logits` `[B, S, H]` in fp32 at least (fp64 for fp64 gates), each packed document's
     own, restarting at its first token where `segment_ids` `[B, S]` mark documents: summed across a row, an
     earlier document's gates of -2^30 rounded every later prefix to theirs, the later documents' `G_i - G_j`
-    to 0 (row 7609's arithmetic). A plain sum, as FoX's reference takes it (an fp32 `cumsum`, a document's
-    own `within_documents`); compensated where `accurate` (`scan.compensated`), each prefix rounded once."""
+    to 0 (row 7609's arithmetic). In the run's fast forms (`generation.numerics`) a plain sum, as FoX's
+    reference takes it (an fp32 `cumsum`, a document's own `within_documents`); in its accurate forms
+    compensated (`scan.compensated`), each prefix rounded once, as the attention reading it is."""
     wide = forget_logits.astype(jnp.promote_types(forget_logits.dtype, jnp.float32))
     gates = -softplus(-wide)
     # Each document's first token, placed as the gates' tokens are: whole ids met rows an Explicit axis
     # splits, and the select between sums refused them.
     begins = None if segment_ids is None else placed_like(
         document_starts(segment_ids, jnp.ones(segment_ids.shape, bool)), gates[..., 0])
-    if accurate:
+    if generation.numerics().forms == "accurate":
         restarts = None if begins is None else placed_like(jnp.broadcast_to(begins[..., None], gates.shape),
                                                            gates)
         high, low = scan.compensated(gates, axis=1, restarts=restarts)
@@ -42,14 +43,14 @@ def forget_prefix(forget_logits: jax.Array, segment_ids: jax.Array | None = None
 
 
 def forgetting_attention(query: jax.Array, key: jax.Array, value: jax.Array, forget_logits: jax.Array, *,
-                         segment_ids: jax.Array | None = None, implementation: AttentionImpl = "auto",
-                         accurate: bool = False) -> jax.Array:
+                         segment_ids: jax.Array | None = None, implementation: AttentionImpl = "auto"
+                         ) -> jax.Array:
     """FoX's causal attention of `query` `[B, S, H, D]` over `key` and `value` `[B, S, Hk, D]`, each logit
     `+ G_i - G_j` (`forget_prefix` of `forget_logits` `[B, S, H]`, the query heads' gates), packed documents
     kept apart by `segment_ids` `[B, S]` where given (a document's prefix its own, `forget_prefix`, summed
-    plainly or compensated where `accurate`), on the route `implementation` names
+    plainly or compensated as the run's forms state), on the route `implementation` names
     (`scaled_dot_product_attention`).
     `[B, S, H, Dv]` out, differentiable in every input."""
-    prefix = forget_prefix(forget_logits, segment_ids, accurate=accurate)
+    prefix = forget_prefix(forget_logits, segment_ids)
     return scaled_dot_product_attention(query, key, value, causal=True, bias=SeparableBias(prefix, -prefix),
                                         segment_ids=segment_ids, implementation=implementation)

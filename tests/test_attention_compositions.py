@@ -74,35 +74,50 @@ def test_forgetting_attention_holds_check_1_against_its_logits_written_out():
 def test_a_forget_prefix_sums_as_foxs_reference_and_compensates_where_accurate():
     """`forget_prefix` sums a document's log gates as FoX's reference does, a plain fp32 `cumsum`, bit for
     bit; a packed document's prefix is its own, whatever an earlier document's gates (-2^30 among them, row
-    7609); and `accurate`'s compensated prefix is the float64 sum rounded once."""
+    7609); and under a run's accurate forms (`generation.run_precision`) its prefix is compensated, the
+    float64 sum rounded once, and the one `forgetting_attention` adds to its logits there (row 16689)."""
+    from dew.nn.attention import SeparableBias
     from dew.nn.forgetting_attention import forget_prefix
+    from dew.nn.numerics import ACCURATE
     from dew.nn.precision import softplus
 
     gates = jax.random.normal(jax.random.PRNGKey(7), (ROWS, LENGTH, HEADS), jnp.float32) * 4 + 2
     terms = -softplus(-gates)
-    np.testing.assert_array_equal(forget_prefix(gates), jnp.cumsum(terms, axis=1).transpose(0, 2, 1))
+    plain = forget_prefix(gates)
+    np.testing.assert_array_equal(plain, jnp.cumsum(terms, axis=1).transpose(0, 2, 1))
     segment_ids = jnp.repeat(jnp.asarray([[1] * 40 + [2] * 56]), ROWS, axis=0)
     drowned = forget_prefix(gates.at[:, :40].set(-2.0 ** 30), segment_ids)
     np.testing.assert_array_equal(forget_prefix(gates, segment_ids)[..., 40:], drowned[..., 40:])
-    wide = np.cumsum(np.asarray(terms, np.float64), axis=1).transpose(0, 2, 1)
-    np.testing.assert_array_equal(forget_prefix(gates, accurate=True), wide.astype(np.float32))
+    rounded = np.cumsum(np.asarray(terms, np.float64), axis=1).transpose(0, 2, 1).astype(np.float32)
+    # The gates tell the two sums apart, so the run's forms decide which one a call takes.
+    assert not np.array_equal(plain, rounded)
+    query, key, value = qkv((ROWS, LENGTH, HEADS, WIDTH), jnp.float32, seed=7,
+                            kv_shape=(ROWS, LENGTH, KV_HEADS, WIDTH))
+    with generation.run_precision(ACCURATE):
+        np.testing.assert_array_equal(forget_prefix(gates), rounded)
+        prefix = jnp.asarray(rounded)
+        np.testing.assert_array_equal(
+            forgetting_attention(query, key, value, gates),
+            scaled_dot_product_attention(query, key, value, causal=True, bias=SeparableBias(prefix, -prefix)))
 
 
 @pytest.mark.mesh(devices=2)
 def test_a_forget_prefix_over_rows_an_explicit_axis_splits_is_split_as_they_are():
     """`forget_prefix` over gates whose rows an Explicit axis splits, their document ids held whole: each
-    document's starts are placed as the gates' tokens are, so its prefix, plain or `accurate`, traces and is
-    split as its gates."""
+    document's starts are placed as the gates' tokens are, so its prefix, plain or compensated (a run's
+    accurate forms), traces and is split as its gates."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
     from dew.nn.forgetting_attention import forget_prefix
+    from dew.nn.numerics import ACCURATE
 
     mesh = jax.make_mesh((2,), ("fsdp",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:2])
     gates = jax.ShapeDtypeStruct((2, LENGTH, 1), jnp.float32, sharding=NamedSharding(mesh, P("fsdp")))
     ids = jax.ShapeDtypeStruct((2, LENGTH), jnp.int32, sharding=NamedSharding(mesh, P()))
     with jax.set_mesh(mesh):
-        prefixes = [jax.eval_shape(functools.partial(forget_prefix, accurate=accurate), gates, ids)
-                    for accurate in (False, True)]
+        prefixes = [jax.eval_shape(forget_prefix, gates, ids)]
+        with generation.run_precision(ACCURATE):
+            prefixes.append(jax.eval_shape(forget_prefix, gates, ids))
     placed = [(prefix.shape, prefix.sharding.spec[0], any(prefix.sharding.spec[1:])) for prefix in prefixes]
     assert placed == [((2, 1, LENGTH), "fsdp", False)] * 2, prefixes
 
