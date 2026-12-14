@@ -236,7 +236,8 @@ def linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array, *, tiles: Til
         out_m, out_l, out_t, out_r = out_m[:, :m], out_l[:, :m], out_t[:, :m], out_r[:, :m]
     summaries = _merge_summaries(out_m, out_l, out_t, out_r)
     # The logits' padded rows and columns, where the launch's operands were padded, left out.
-    return (*summaries, *(each[:m, :v] if each.shape != (m, v) else each for each in stored))
+    held: list[jax.Array] = [each if each.shape == (m, v) else each[:m, :v] for each in stored]
+    return (*summaries, *held)
 
 
 @tuning.lowered_once(("shape", "tiles", "transpose_rhs", "round_logits", "multiprocessors",
