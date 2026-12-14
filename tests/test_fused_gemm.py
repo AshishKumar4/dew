@@ -89,7 +89,7 @@ def test_a_formed_single_outputs_launch_seconds_are_its_launchs_own():
         assert isinstance(own.op, grouped_matmul.MosaicGmm)
         launched = own.op.derived_seconds(own.arguments, target)
         priced = fused_gemm.launch_seconds(rows, depth, 2 * hidden, bf16, None, paired=False,
-                                           epilogue=wide.Gated(hook, bf16, False), out_dtypes=(bf16,),
+                                           epilogue=wide.Gated(hook, bf16, saved=False), out_dtypes=(bf16,),
                                            target=target)
     assert launched is not None and priced == launched, (priced, launched)
 
