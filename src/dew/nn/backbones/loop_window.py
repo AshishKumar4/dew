@@ -53,12 +53,13 @@ def window_taken(looped, runs: list[tuple[range, bool]]) -> bool:
 
 
 def _draws_by_pass(looped) -> bool:
-    """Whether a training step's passes draw from a stream each (their dropout masks, an adapter's, a
-    quantized product's stochastic rounding, `_Passes.fixed`): one scan of every pass splits the step's key
-    a pass (`_Passes.scan`), which two scans would split apart."""
+    """Whether its passes draw from a stream each (what its first pass drew, a mixer's own network's
+    dropout among it, `_Passes.opened`; a training step's dropout masks, an adapter's, a quantized
+    product's stochastic rounding, `_Passes.fixed`): one scan of every pass splits the step's key a pass
+    (`_Passes.scan`), which two scans would split apart."""
     trace = _cache.QUANTIZED_TRACE.value
-    return looped.train and (looped.model.drops_masks or bool(adapter_dropout())
-                             or (trace is not None and trace.rounds_stochastically))
+    return looped.draws or (looped.train and (looped.model.drops_masks or bool(adapter_dropout())
+                                              or (trace is not None and trace.rounds_stochastically)))
 
 
 def cut_window(looped, x, bank, count, thetas, theta, *, exits: bool):
@@ -72,10 +73,13 @@ def cut_window(looped, x, bank, count, thetas, theta, *, exits: bool):
     cut = count - looped.loop.backprop_steps
     kept = tuple(exits and kept for kept in (looped.exit_states, looped.exit_outputs, looped.gates_block))
     buffers = exit_buffers(model, x, len(steps), *kept)
-    held, held_bank, entering, sown = held_passes(looped, x, bank, cut, thetas, theta, keep=any(kept))
+    # A held pass's exit runs where a window's pass runs its own (`_Passes.stepped`), calls beside its calls.
+    exiting = exits and looped.loop.exiting
+    held, held_bank, entering, sown = held_passes(looped, x, bank, cut, thetas, theta, keep=exiting)
     if entering is not None:
         buffers, coda = held_exits(looped, entering, cut, buffers)
-        sown = _merged(sown, coda)
+        # A pass's exit runs before its block (`_Passes.stepped`): a module both call has its calls so.
+        sown = _merged(coda, sown)
     # Where no pass is held, the window starts from the first pass's state, whose gradient it reads where
     # the count leaves no cut.
     x, bank = jax.tree.map(lambda held, own: jnp.where(cut > 1, held, own), (held, held_bank), (x, bank))
@@ -213,20 +217,21 @@ def _published(looped, length: int, cut, held, window) -> None:
 
 
 def _merged(base, own, combine=None) -> dict | tuple | jax.Array | None:
-    """`base`'s sows with `own`'s, key by key, each leaf both hold combined (`combine`, else summed: sows of
-    distinct sites never meet), one held alone kept, or `own`'s alone placed (`combine(None, leaf)`)."""
+    """`base`'s sows with `own`'s, key by key: a site's calls, `base`'s then `own`'s, where `combine` is
+    None (two scans' calls of one pass), else each call both hold combined (`combine`), one held alone kept
+    or `own`'s alone placed (`combine(None, leaf)`)."""
     if isinstance(own, Mapping) or isinstance(base, Mapping):
         base, own = base or {}, own or {}
         return {name: _merged(base.get(name), own.get(name), combine) for name in {**base, **own}}
     if isinstance(own, tuple) or isinstance(base, tuple):
+        if combine is None:
+            return (*(base or ()), *(own or ()))
         base = base or (None,) * len(own)
         own = own or (None,) * len(base)
         return tuple(_merged(left, right, combine) for left, right in zip(base, own, strict=True))
     if own is None:
         return base
-    if combine is not None:
-        return combine(base, own)
-    return own if base is None else base + own
+    return own if combine is None else combine(base, own)
 
 
 def _masked(looped, function, valid):
