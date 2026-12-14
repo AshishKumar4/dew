@@ -2363,7 +2363,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             # A head's route the run left to the search: among the places of one recomputation (the same
             # remat, split, copies, options and NS group), the one whose quote clears the shortfall by most on
             # the process that reads it least first, as a tile that clears it barely may miss on XLA's heap.
-            # Classes in ladder order; where the head may fuse, an unfused tile's chunked backward after all.
+            # Classes in ladder order; where the head may fuse, an unfused tile's chunked backward last.
             fusing = any(place.tile is not None and place.fused for place in places)
             least = {pair: min(clear for verdict in read for *read_at, clear in verdict
                                if tuple(read_at) == pair) for pair in common}
@@ -2377,8 +2377,8 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                 if stated not in classes:
                     classes.append(stated)
                 numbered[pair] = classes.index(stated)
-            common.sort(key=lambda pair: (fusing and places[pair[0]].tile is not None
-                                          and not places[pair[0]].fused, numbered[pair], -least[pair]))
+            common.sort(key=lambda pair: (numbered[pair], fusing and places[pair[0]].tile is not None
+                                          and not places[pair[0]].fused, -least[pair]))
         # The first place every process reads as fitting that no compile asked, a jump's miss among them.
         unasked = [(at, index) for at, index in common if places[at] not in self.asked]
         at, index = unasked[0] if unasked else common[0]

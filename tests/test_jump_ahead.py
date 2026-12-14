@@ -57,23 +57,21 @@ def test_a_tight_start_compiles_second_a_place_that_fits(tmp_path, monkeypatch):
     assert "kept" not in jump and jump["rung"]["remat"] in (*REMAT_POLICIES, None), jump
 
 
-def test_a_tight_start_recomputes_with_its_head_tiled_fused_before_it_tiles_the_heads_gradient_apart(
-        tmp_path, monkeypatch):
-    """A tight start whose device holds its step recomputing (`minimal`) with its head tiled and fused, or
-    with its head tiled and its gradient taken apart in the backward recomputing nothing, and not with its
-    head tiled and fused recomputing nothing: its jump takes the remat place, where the place first in the
-    ladder took the unfused tile, whose backward walks the head's gradient a chunk at a time (an H100 MoE
-    step's 180 chunks, about 90 ms a step)."""
+def test_a_tight_start_tiles_its_head_fused_before_it_tiles_the_heads_gradient_apart(tmp_path, monkeypatch):
+    """A tight start whose device holds its step with its head tiled, fused or its gradient taken apart in the
+    backward, recomputing nothing: its jump takes the fused tile, where the widest clearance took the unfused
+    one, which frees a little more and walks the head's gradient a chunk at a time in the backward (an H100
+    MoE step's 180 chunks, about 98 ms a step, for 0.12 GB)."""
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
     unfused = decoder(ROOMY, tiled=True)
     unfused.objective.unfuse_head()
-    fused, apart, kept = (need_ahead(trainer, TEXT) for trainer in (
-        decoder(ROOMY, tiled=True), unfused, decoder(ROOMY, "minimal", tiled=True)))
-    # Each of the two places holds the step where the fused tile recomputing nothing does not.
-    assert max(apart, kept) < fused, (fused, apart, kept)
+    whole, fused, apart = (need_ahead(trainer, TEXT)
+                           for trainer in (decoder(ROOMY), decoder(ROOMY, tiled=True), unfused))
+    # Each tile holds the step where the whole head does not, the one apart in no more room.
+    assert apart <= fused < whole, (whole, fused, apart)
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
-    plan = planned(decoder((max(apart, kept) + fused) // 2), TEXT)
-    assert plan["head_fused"] and plan["remat"] is not None, (fused, apart, kept, plan["probes"])
+    plan = planned(decoder((fused + whole) // 2), TEXT)
+    assert plan["head_fused"] and plan["head_tile"] is not None, (whole, fused, apart, plan["probes"])
 
 
 def test_a_jump_priced_to_fit_at_more_microbatches_asks_no_fewer_past_its_fit(tmp_path, monkeypatch):
