@@ -83,9 +83,9 @@ summary, not drift."""
 
 @dataclasses.dataclass(frozen=True)
 class HeldName:
-    """A function a site's held record holds that no module holds (a local hook a launch took, `Seen.held`),
-    as its run reads it: by its module and qualified name (`_held_bytes`). Its run reports the launch and
-    calls the program its prepare compiled, never the hook; a call of it is refused."""
+    """A function a site's held record holds that no module holds (a local hook a launch took,
+    `tuning.shaped`), as its run reads it: by its module and qualified name (`_held_bytes`). Its run reports
+    the launch and calls the program its prepare compiled, never the hook; a call of it is refused."""
 
     name: str
 
