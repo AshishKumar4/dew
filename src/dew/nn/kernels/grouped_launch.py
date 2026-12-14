@@ -76,6 +76,15 @@ def tgmm_gather(gather: tuple | None) -> tuple | None:
     return None if all(table is None for table in gather) else tuple(gather)
 
 
+def epilogue_extent(hooks: Hooks) -> int:
+    """The square tile an epilogue is traced at (`hook_operands`): `TRACED_TILE`, widened to whole units of
+    each output a form narrows (`quantized.Form.unit`: a narrowed read's `ways` runs, `wide.Narrowed`)."""
+    from .templates.gemm import quantized
+
+    return math.lcm(TRACED_TILE, *(form.unit for form in quantized.forms_of(
+        hooks.out_forms, hooks.out_dtypes or ()) if form is not None and form.narrowed))
+
+
 def hook_operands(hook, axes_of: tuple, dtypes: tuple, tiles: int = 1,
                   extent: int = TRACED_TILE) -> tuple[jax.ShapeDtypeStruct, ...]:
     """The operands a kernel traces `hook` on at an `extent` square tile (`_GroupedLaunch.traced`'s, a
@@ -229,12 +238,10 @@ class _GroupedLaunch[Config: Hashable](base.Template[Config]):
         if not isinstance(value, Hooks):
             return value if isinstance(value, str) else None
 
-        from .templates.gemm import quantized
         from .templates.gemm.hooks import column_local
         from .templates.gemm.locality import tile_callable
 
-        traced = math.lcm(TRACED_TILE, *(form.unit for form in quantized.forms_of(
-            value.out_forms, value.out_dtypes or ()) if form is not None and form.narrowed))
+        traced = epilogue_extent(value)
 
         def program(hook, axes_of: tuple, dtypes: tuple, tiles: int = 1,
                     extent: int = TRACED_TILE) -> str | None:

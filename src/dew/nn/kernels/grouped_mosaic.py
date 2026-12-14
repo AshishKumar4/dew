@@ -46,7 +46,8 @@ def _stored_dtypes(ba) -> tuple:
 
 def _hook_work(hooks: Hooks, name: str, family: mosaic.Family) -> cost.Work | None:
     """One value's work of `hooks`' prologue or epilogue (`name`) as a kernel on `family` runs it: its program
-    traced at a `TRACED_TILE` tile (`grouped_launch.hook_operands`) counted as a kernel body's is
+    traced at the tile its launch's key traces it at (`grouped_launch.hook_operands`: `TRACED_TILE`, an
+    epilogue's widened to whole runs of a narrowed output, `epilogue_extent`) counted as a kernel body's is
     (`emission.emitted`, its special functions in the family's forms, `hooks.hook_forms`), over the tile's
     values; None where it has none or none a tile calls (a grouped epilogue its route has not bound). Held
     per hook while it lives; a hook no key holds (an array in its closure), counted for its call."""
@@ -62,7 +63,8 @@ def _counted_hook_work(hooks: Hooks, name: str, family: mosaic.Family) -> cost.W
     """`_hook_work`'s count."""
     from dew.nn import programs
 
-    from .grouped_launch import hook_operands
+    from .grouped_launch import epilogue_extent, hook_operands
+    from .templates.hooks import TRACED_TILE
     from .templates import cost, emission
     from .templates.gemm.hooks import hook_forms
     from .templates.gemm.locality import tile_callable
@@ -74,7 +76,8 @@ def _counted_hook_work(hooks: Hooks, name: str, family: mosaic.Family) -> cost.W
     assert callable(hook), name
     operands = hook_operands(hook, hooks.epilogue_axes if epilogue else hooks.prologue_axes,
                              hooks.epilogue_dtypes if epilogue else hooks.prologue_dtypes,
-                             hooks.accumulators if epilogue else 1)
+                             hooks.accumulators if epilogue else 1,
+                             epilogue_extent(hooks) if epilogue else TRACED_TILE)
     # Traced in no mesh, as a launch's key traces it (`tuning.program`): a hook computes tile by tile.
     with programs.meshless():
         jaxpr = jax.make_jaxpr(lambda *values: hook(*values))(*operands).jaxpr
@@ -1644,7 +1647,7 @@ class MosaicGmm(_Mosaic):
         multiprocessor's rates), which every program forms again for each column tile it walks of them, as
         each step's wait past its products (`SplitWalk.serial`; where a rewriting warpgroup forms it beside
         the products, `rewritten`, its excess over a step's alone), and its epilogue's over the `outputs`
-        values it stores, at the device's rates (`SplitWalk.stored`'s `finishing`). A gated residual's up
+        values of its product it reads out, at the device's rates (`SplitWalk.stored`'s `finishing`). A gated residual's up
         product (a low-rank gate's 256 columns), its silu formed in a prologue, formed it again for each of
         its 128 column tiles at 64 columns a tile: bound by its special functions, 920 us a launch on an
         H100, where the walk priced none of them."""
