@@ -96,6 +96,49 @@ def _split(x, dy, *, interpret=False):
                           output_parts=(2, 1), dtypes=(x.dtype, dy.dtype), name="split", interpret=interpret)
 
 
+def test_one_launch_maps_leaves_of_their_own_shapes_each_at_its_own_scalars():
+    """A step's optimizer leaves, of three shapes, mapped in one launch (`rows.leaves`): each leaf's own
+    scalar and the call's beside it, an integer position carried, the first output in its operand's
+    buffer, each leaf's sum of a term beside, a leaf's tail past its last whole chunk masked."""
+    shapes = [(3, 5), (rows.LEAF_CHUNK + 7,), (2, rows.LEAF_CHUNK)]
+    rng = np.random.default_rng(0)
+    args = [part for shape in shapes for part in (rng.integers(-8, 8, size=shape).astype(np.float32) / 4,
+                                                  rng.integers(0, 9, size=shape).astype(np.int32))]
+    rates = np.array([[0.5], [0.25], [2.0]], np.float32)
+
+    def call(*operands, interpret):
+        return rows.leaves([operands[at:at + 2] for at in range(0, len(operands), 2)],
+                           lambda x, n, rate, kept: (x * kept - rate * n.astype(jnp.float32), n + 1),
+                           dtypes=(jnp.float32, jnp.int32), name="leaves", interpret=interpret,
+                           aliases=((0, 0),), group_scalars=jnp.asarray(rates),
+                           call_scalars=(jnp.float32(0.75),),
+                           partial=lambda x, n, y, m: m.astype(jnp.float32))
+
+    mapped = [(x * np.float32(0.75) - rate * n.astype(np.float32), n + 1)
+              for (x, n), rate in zip(zip(args[::2], args[1::2], strict=True), rates[:, 0], strict=True)]
+    _check(call, args, (mapped, np.array([m.sum() for _, m in mapped], np.float32)))
+
+    def uniform(*operands, interpret):
+        return rows.leaves([operands[at:at + 2] for at in range(0, len(operands), 2)],
+                           lambda x, n, kept: (x * kept,), dtypes=(jnp.float32,), name="leaves",
+                           interpret=interpret, call_scalars=(jnp.float32(0.75),))
+
+    # Leaves of no scalars of their own, the call's alone.
+    _check(uniform, args, ([(x * np.float32(0.75),) for x in args[::2]], None))
+
+    def copied(*operands):
+        return rows.leaves([operands], lambda x: (x,), dtypes=(jnp.float32,), name="leaves", interpret=True)
+
+    # A stacked expert bank of 2^31 elements, whole chunks, is read a chunk a row; a leaf with a tail past
+    # 2^31 elements is refused, its map left its caller's.
+    bank = jax.ShapeDtypeStruct((8, 256, 2048, 512), jnp.float32)
+    with generation.assumed("sm90", interpreted=True):
+        (((held,),), _) = jax.eval_shape(copied, bank)
+        assert held.shape == bank.shape
+        with pytest.raises(ValueError):
+            jax.eval_shape(copied, jax.ShapeDtypeStruct((2**31 + 7,), jnp.float32))
+
+
 @pytest.mark.parametrize("width", [127, 256])
 def test_a_packed_map_separates_ranges_and_preserves_result_types(width):
     x = np.random.default_rng(17).integers(-3, 4, (3, 2 * width)).astype(jnp.bfloat16)
