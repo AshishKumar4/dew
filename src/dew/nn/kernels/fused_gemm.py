@@ -494,7 +494,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         return _rewritten_consumer(consumer, given, acc)[0](given, plain())
     epilogue, sides, dtypes, out_forms, outputs, scale, program, out_treedef = _launched_epilogue(
         staged, written, program, values, axes, names, acc, last, given)
-    several = len(dtypes) > 1 or out_forms is not None
+    several = out_forms is not None or len(dtypes) > 1
     if scatter is not None:
         # Epilogue runs before scatter: align post-scatter `'rows'` sides to pre-scatter row order.
         sides = _indexed_rows(sides, scatter)
@@ -527,8 +527,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     return jax.tree.unflatten(out_treedef, consumed)[0]
 
 
-def _launched_epilogue(staged, written, program, values, axes: tuple, names: tuple, acc, last,
-                       given) -> tuple[Callable, tuple, tuple, tuple | None, int, tuple, Any, Any]:
+def _launched_epilogue(staged, written, program, values, axes: tuple, names: tuple, acc, last, given):
     """The consumer as the launch's epilogue (`_product`'s): its hook, side operands, outputs' dtypes and
     forms, the count of its outputs before the named values, the tensor scale it reads (NVFP4's quantizing
     stage; none else), the program its launch prices and states, and its outputs' tree. Its stage and
@@ -546,7 +545,7 @@ def _launched_epilogue(staged, written, program, values, axes: tuple, names: tup
     sides = tuple(Side(leaf.reshape(tuple(leaf.shape[dim] for dim in dims)),
                        tuple(axis for axis in leaf_axes if axis is not None))
                   for leaf, leaf_axes, dims in zip(leaves, axes, kept, strict=True))
-    dtypes: tuple = tuple(leaf.dtype for leaf in out_leaves)
+    dtypes = tuple(leaf.dtype for leaf in out_leaves)
     # Each value the program names (`checkpoint_name`) an output of the launch's, a residual of its
     # derivative under that name (`gemm`'s `named`), the consumer's outputs then the named values (`_named`).
     outputs = len(out_leaves) - len(names)
