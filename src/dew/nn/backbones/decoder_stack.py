@@ -458,9 +458,12 @@ class Loop:
             return self.rule.read_at.rows
         return max(1, (self.horizon or self.steps) - 1)
 
-    def router_weights(self, step) -> jax.Array:
+    def router_weights(self, step) -> jax.Array | None:
         """Later pass `step`'s (from 1, static or traced) weights over a plain loop's router rows
-        (`router_rows`): the one-hot of its row, the last for a pass past them."""
+        (`router_rows`): the one-hot of its row, the last for a pass past them; None where its routers keep no
+        change (`router_deltas`), or its residual reads' rows weigh them (`looping._read_pass`)."""
+        if not self.router_deltas or isinstance(self.rule, ResidualReads):
+            return None
         return jax.nn.one_hot(jnp.minimum(jnp.asarray(step) - 1, self.router_rows - 1), self.router_rows,
                               dtype=jnp.float32)
 

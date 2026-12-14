@@ -627,7 +627,6 @@ def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[i
             state = unshifted_output(stack(shifted, span=(layer, layer + 1)), applied)
         if grouped:
             sites = layers[start + 1 - first:end - first]
-            # The sub-block's later layers read alike: their sources' slots are its second layer's.
             keys = loop_keys(module, reads, reads.source_slots(span, start + 1))
             bank = ReadBank.over(sources, opened, weights, start + 1, sites, keys)
             state = stack(state, span=(start + 1, end), prior_bank=bank)
@@ -1767,7 +1766,8 @@ class _Passes:
         # The pass before's exit is read here only as the norm this pass enters by, which an exit hands on
         # where no coda runs after the block (`stepped`'s `normed`): a coda after it is the closing piece's,
         # over the publications the block's last pass leaves (`_piece`), and none runs here.
-        (x, bank), _, left = self.stepped(module, (x, bank), theta, exits=self.span[1] == module.num_layers)
+        (x, bank), _, left = self.stepped(module, (x, bank), theta, step=step,
+                                          exits=self.span[1] == module.num_layers)
         return x, bank, left
 
     def queried(self, module, last):
@@ -2165,10 +2165,7 @@ class _Passes:
         if view is not None:
             run = nn.map_variables(run, mapped_collections=WRITTEN, trans_in_fn=view.inside,
                                    trans_out_fn=view.outside, mutable=True)
-        # A plain loop's later pass gives its routers' pass rows its one-hot (`Loop.router_deltas`); a
-        # residual read's, its rows' weights, in its evaluation (`_read_pass`).
-        plain = self.loop.router_deltas and residual_reads(self.loop) is None
-        with passed_with(self.loop.router_weights(step) if plain else None):
+        with passed_with(self.loop.router_weights(step)):
             out, bank, left = run(module, entered, bank, store=store, **inputs)
         return (_stepped(self.loop, out, entered, injected), bank), exited, left
 
@@ -2242,16 +2239,18 @@ class _Passes:
                 x, (latest, slope) = carry
                 first = walk[0]
                 point = walked_point(row, first, latest, slope)
-                (x, offsets), exited, _ = self.stepped(module, (x, point), theta, exit_stop=exit_stop,
-                                                       enter_stop=enter_stop, exits=exits)
+                (x, offsets), exited, _ = self.stepped(module, (x, point), theta, step=step,
+                                                       exit_stop=exit_stop, enter_stop=enter_stop,
+                                                       exits=exits)
                 return (x, walked_moved(row, first, latest, slope, offsets)), exited
             if passes is not None:
                 return self.counted_step(module, carry, theta, step, passes, exits=exits)
             if entering_cache is None:
-                return self.stepped(module, carry, theta, exit_stop=exit_stop, enter_stop=enter_stop,
-                                    exits=exits)[:2]
+                return self.stepped(module, carry, theta, step=step, exit_stop=exit_stop,
+                                    enter_stop=enter_stop, exits=exits)[:2]
             reading = nn.map_variables(
-                functools.partial(self.stepped, exit_stop=exit_stop, enter_stop=enter_stop, exits=exits),
+                functools.partial(self.stepped, step=step, exit_stop=exit_stop, enter_stop=enter_stop,
+                                  exits=exits),
                 mapped_collections='cache', mutable=True,
                 trans_in_fn=lambda variables: {**variables, 'cache': entering_cache})
             return reading(module, carry, theta)[:2]
@@ -2315,7 +2314,7 @@ class _Passes:
             at_cut = False if backprop is None else step == passes - backprop
 
             def run(module, carry):
-                return self.stepped(module, carry, theta, exit_stop=at_cut, enter_stop=at_cut,
+                return self.stepped(module, carry, theta, step=step, exit_stop=at_cut, enter_stop=at_cut,
                                     block=self.pass_block, exits=exits)[:2]
 
             def skip(module, carry):
@@ -2334,8 +2333,8 @@ class _Passes:
                 # A pass before the cut passes no gradient back through its block, its state stopped where
                 # it leaves; its exit, read from the state stopped where it enters the coda, still trains
                 # the coda, the norm and the gate, as the static cut's exits do (`fixed`).
-                state, exited, _ = self.stepped(module, carry, theta, exit_stop=True, enter_stop=False,
-                                                block=self.pass_block, exits=exits)
+                state, exited, _ = self.stepped(module, carry, theta, step=step, exit_stop=True,
+                                                enter_stop=False, block=self.pass_block, exits=exits)
                 return jax.lax.stop_gradient(state), exited
 
             return sown_switch(counted_branch(step, passes, backprop), (skip, held_back, run), module, carry)
