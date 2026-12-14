@@ -410,15 +410,14 @@ class NormCase:
     activated: bool
     fp32_statistics: bool
     activation: str | None
-    streamed: bool = False
-    """Whether a residual branch joins the rows (`stream_rms_norm`, the pre-norm seam)."""
 
     @property
     def received(self) -> bool:
         """Whether a receipt measured the fused norm faster or on par over rows like these (`NORM`): bf16 or
-        fp16 rows that fit the register tile (`NARROW_WIDTH`), no branch joining them: the stream form ran
-        behind XLA's fusion of the add and the norm on an A100 and a B300, forward and training step alike."""
-        return jnp.dtype(self.dtypes[0]) in RECEIVED and self.width <= NARROW_WIDTH and not self.streamed
+        fp16 rows that fit the register tile (`NARROW_WIDTH`), a residual branch joining them or not (the
+        pre-norm seam, an injected one: an H100's stream rows trained in 0.74x QuACK's time, row 16760, and
+        its composed step ran every hyper-connection seam in XLA's for want of the route, row 16793)."""
+        return jnp.dtype(self.dtypes[0]) in RECEIVED and self.width <= NARROW_WIDTH
 
 
 GATED_FORMS = ('gate after', 'gate after, rounded', 'gate first', 'gate first, rounded')
@@ -450,7 +449,7 @@ def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, f
         placed=_placed((x, scale, branch, gate, inject), _shard_spec(axes, x),
                        whole_last=2 if inject is not None else 1 if scale is None else max(1, scale.ndim)),
         activated=epilogue is not None and not elementwise(epilogue, x.shape),
-        fp32_statistics=fp32_statistics, activation=activation, streamed=branch is not None)
+        fp32_statistics=fp32_statistics, activation=activation)
 
 
 def _branch_fits(x, branch, inject) -> bool:
