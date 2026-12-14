@@ -410,8 +410,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     """The fusible product: its operands from their fusions, its consumers (`fusions`' last) as the
     template's epilogue where the kernels take them tile by tile, after its product in XLA otherwise,
     reading it as `declared` (its precision and result dtype, `product`)."""
-    precision, out_dtype = declared
-    *operand_fusions, out_fusion = fusions
+    (precision, out_dtype), (*operand_fusions, out_fusion) = declared, fusions
     lhs_fusion, *rest_fusions = operand_fusions
     lhs, prologue, formed = _prologue(lhs_fusion, gathered=has_gather)
     rhs, *rest = (fusion() for fusion in rest_fusions)
@@ -484,9 +483,8 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
                               if isinstance(last, LastStage) else (consumer, given, traced))
     # The program's names lifted first (`_named`): the algebra's rewriting reads a name as an identity.
     staged, names = _named(staged, values, acc, traced)
-    lifted = _scalars_lifted(staged, values, acc)
-    staged, values = (staged, values) if isinstance(lifted, Refusal) else lifted
-    last = lifted if isinstance(lifted, Refusal) else _summed_alike(last, staged, values, acc, summed)
+    staged, values = _scalars_lifted(staged, values, acc)
+    last = _summed_alike(last, staged, values, acc, summed)
     written, staged, program = _rewritten_consumer(staged, values, acc)
     axes = _stage(EPILOGUE, Refusal('scalar_prefetch', "the consumer reads scalar prefetch") if prefetch
                   else last if isinstance(last, Refusal) else _axes(staged, values, acc))
@@ -1192,13 +1190,13 @@ def _evaluated(program, consts, args, *, lifted: frozenset = frozenset()):
     return [read(var) for var in program.outvars]
 
 
-def _scalars_lifted(staged, values, acc) -> tuple | Refusal:
+def _scalars_lifted(staged, values, acc) -> tuple:
     """The consumer `staged` (of the captured `values`, then the product `acc`) with each captured scalar
     read as a vector of its value along the product's columns, `[columns]`, a bias's form, which every
     launch's epilogue takes as a side (`_axes`): a manual body's literals, each a cast along its axes
     (`pvary`, under `check_vma`), and a step's traced scalars alike; the values with each scalar so
-    broadcast. Its refusal where a scalar reaches more than arithmetic of scalars and a broadcast whose last
-    axis is the product's columns (`_scalar_reach`)."""
+    broadcast. Each as it was where a scalar reaches more than arithmetic of scalars and a broadcast whose
+    last axis is the product's columns (`_lifts`), which the consumer's analysis then refuses (`_axes`)."""
     leaves, treedef = jax.tree.flatten(values)
     at = frozenset(place for place, leaf in enumerate(leaves) if not jnp.shape(leaf))
     if not at:
@@ -1207,9 +1205,8 @@ def _scalars_lifted(staged, values, acc) -> tuple | Refusal:
     closed, shapes = jax.make_jaxpr(lambda leaves, acc: staged(jax.tree.unflatten(treedef, leaves), acc),
                                     return_shape=True)(leaves, acc)
     scalars = frozenset(closed.jaxpr.invars[place] for place in at)
-    refusal = _scalar_reach(closed.jaxpr, scalars, width)
-    if refusal is not None:
-        return refusal
+    if not _lifts(closed.jaxpr, scalars, width, nested=(jax_core.Jaxpr, type(closed))):
+        return staged, values
     structure = jax.tree.structure(shapes)
 
     def lifted(values, acc):
@@ -1220,10 +1217,11 @@ def _scalars_lifted(staged, values, acc) -> tuple | Refusal:
                                                 for place, leaf in enumerate(leaves)])
 
 
-def _scalar_reach(program, scalars: frozenset, width: int) -> Refusal | None:
-    """Where the values of `scalars` (rank-0 inputs of `program`) reach more than `_scalars_lifted` reads as
-    a `[width]` vector: an equation of scalars alone into a scalar (their arithmetic, a cast), or a broadcast
-    of one along no axis into a shape whose last axis is `width`; none where they reach nothing else."""
+def _lifts(program, scalars: frozenset, width: int, *, nested: tuple) -> bool:
+    """Whether the values of `scalars` (rank-0 inputs of `program`) reach only what `_scalars_lifted` reads as
+    a `[width]` vector: an equation of scalars alone into a scalar (their arithmetic, a cast; no program of
+    its own, `nested`'s types), or a broadcast of one along no axis into a shape whose last axis is `width`;
+    and no output of `program`."""
     reached = set(scalars)
     for eqn in program.eqns:
         if not any(var in reached for var in eqn.invars if not isinstance(var, jax_core.Literal)):
@@ -1231,15 +1229,11 @@ def _scalar_reach(program, scalars: frozenset, width: int) -> Refusal | None:
         if _lifted_broadcast(eqn, width):
             continue
         if (all(not jnp.shape(var.aval) for var in (*eqn.invars, *eqn.outvars))
-                and not any(isinstance(param, (jax_core.Jaxpr, jax_core.ClosedJaxpr))
-                            for param in eqn.params.values())):
+                and not any(isinstance(param, nested) for param in eqn.params.values())):
             reached.update(eqn.outvars)
             continue
-        return Refusal('value_scalar', f"a captured scalar reaches {eqn.primitive}, not its arithmetic "
-                                       f"and a broadcast along the product's {width} columns")
-    if any(var in reached for var in program.outvars if not isinstance(var, jax_core.Literal)):
-        return Refusal('value_scalar', "a captured scalar is the consumer's output")
-    return None
+        return False
+    return not any(var in reached for var in program.outvars if not isinstance(var, jax_core.Literal))
 
 
 def _lifted_broadcast(eqn, width: int) -> bool:

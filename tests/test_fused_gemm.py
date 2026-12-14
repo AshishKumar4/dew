@@ -449,7 +449,8 @@ def test_a_captured_scalar_is_its_epilogues_vector_of_columns():
     x, w, b, scale, _ = draw(0)
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
         found = fused_gemm.analysis(region, x, w, b, scale)
-    assert (found.epilogue.kernel, found.launch.kernel, found.refused) == ("fused", "mosaic", None), found
+    assert (found.epilogue.kernel, found.launch.kernel, found.refused) == ("fused", "mosaic", None), (
+        found.epilogue.refusal)
     assert_as_exact(arm("fused"), arm("xla"), draw, "fused_gemm a captured scalar", truth_fn=truth, seeds=8)
 
     def body(x, w, b):
