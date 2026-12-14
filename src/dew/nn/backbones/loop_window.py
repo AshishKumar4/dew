@@ -15,7 +15,6 @@ in pass order, as one scan of every pass sows them (`_published`).
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -185,7 +184,7 @@ def _scanned(looped, later, steps: range, carry, xs):
     return looped.scan(later, steps, carry, xs, kept=kept), stash
 
 
-def _published(looped, length: int, cut, held: dict, window: dict) -> None:
+def _published(looped, length: int, cut, held, window) -> None:
     """The later passes' sows appended to the call's collections a pass at a time in pass order, as one scan
     of every pass appends them (`looping.PassStack.outside`): `held`'s rows (a row a later pass, a pass
     the held scan skipped zero) with the window's (`window`, a row a window step) at their passes' rows,
@@ -198,7 +197,7 @@ def _published(looped, length: int, cut, held: dict, window: dict) -> None:
         return base.at[at].set(own.astype(base.dtype), mode='drop')
 
     stitched = _merged(held, window, placed)
-    if not stitched:
+    if not isinstance(stitched, dict) or not stitched:
         return
 
     def appended(variables):
@@ -213,7 +212,7 @@ def _published(looped, length: int, cut, held: dict, window: dict) -> None:
     nn.map_variables(lambda module: None, tuple(stitched), trans_out_fn=appended, mutable=True)(looped.model)
 
 
-def _merged(base, own, combine=None) -> Any:
+def _merged(base, own, combine=None) -> dict | tuple | jax.Array | None:
     """`base`'s sows with `own`'s, key by key, each leaf both hold combined (`combine`, else summed: sows of
     distinct sites never meet), one held alone kept, or `own`'s alone placed (`combine(None, leaf)`)."""
     if isinstance(own, Mapping) or isinstance(base, Mapping):

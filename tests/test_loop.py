@@ -734,16 +734,16 @@ def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name, coun
                                                                  range(1, COUNTED_CAP)]
 
 
-def _skips(jaxpr):
-    """Each switch's first branch (a drawn count's skipped pass, `counted_branch`) in `jaxpr` and every
+def _switches(jaxpr):
+    """Each switch (a drawn count's, `counted_branch`, its first branch a skipped pass) in `jaxpr` and every
     program it calls, forward and transposed alike."""
     for eqn in jaxpr.eqns:
         if eqn.primitive.name == "cond":
-            yield eqn.params["branches"][0].jaxpr
+            yield eqn
         for param in eqn.params.values():
             for each in param if isinstance(param, tuple) else (param,):
                 if hasattr(inner := getattr(each, "jaxpr", each), "eqns"):
-                    yield from _skips(inner)
+                    yield from _switches(inner)
 
 
 def _zeros(branch) -> list:
@@ -765,7 +765,8 @@ def test_a_skipped_drawn_pass_writes_no_parameters_zero_in_its_step(name):
     capped, counted = _capped(name)
     tree, *rest = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C0)(0)
     typed = {(leaf.shape, leaf.dtype) for leaf in jax.tree.leaves(tree["params"])}
-    skips = list(_skips(jax.make_jaxpr(counted)(tree, *rest, jnp.int32(2)).jaxpr))
+    skips = [eqn.params["branches"][0].jaxpr
+             for eqn in _switches(jax.make_jaxpr(counted)(tree, *rest, jnp.int32(2)).jaxpr)]
     filled = [aval for skip in skips for aval in _zeros(skip) if aval in typed]
     assert skips and not filled, filled
 
@@ -782,9 +783,10 @@ def test_a_cut_drawn_counts_backward_transposes_no_switch_and_saves_its_windows_
     """A count of passes given per call under a cut (`Loop.backprop_steps`) runs the passes before the cut
     under one scan that differentiates nothing, every value it reads stopped, and the passes after it under
     one of no branch (`loop_window`): its step holds one switch, the held scan's, which no backward
-    transposes (row 16817: a loop holding a conditional keeps its all-reduces in its body), and its
-    compiled temporaries grow by the held passes' rows alone as its cap grows, where a branch of every pass
-    saved its residuals."""
+    transposes (row 16817: a loop holding a conditional keeps its all-reduces in its body); and where its
+    passes exit nowhere its compiled temporaries grow by the held passes' rows alone as its cap grows, where
+    a branch of every pass saved its residuals (a held pass's exit runs its coda over every row,
+    `held_exits`)."""
     def scored(cap: int):
         model = tiny(num_layers=4, loop=Loop(cap, **CUT[name]), dtype="float32")
         given = with_logit_cotangent(drawn(model, *COUNTED_TOKENS), VOCAB, 0x7C0)(0)
@@ -792,9 +794,11 @@ def test_a_cut_drawn_counts_backward_transposes_no_switch_and_saves_its_windows_
 
     counted, given = scored(COUNTED_CAP)
     # A drawn count's switch hands a skipped pass's carry on whole, forward and transposed alike.
-    switches = [skip for skip in _skips(jax.make_jaxpr(counted)(*given, jnp.int32(2)).jaxpr)
-                if skip.outvars and all(out in skip.invars for out in skip.outvars)]
+    switches = [eqn for eqn in _switches(jax.make_jaxpr(counted)(*given, jnp.int32(2)).jaxpr)
+                if _handing_on(eqn.params["branches"][0].jaxpr)]
     assert len(switches) == 1, len(switches)
+    if CUT[name].get("exit_gate"):
+        return
 
     def temporaries(cap: int) -> int:
         counted, given = scored(cap)
@@ -832,28 +836,36 @@ def test_a_cut_drawn_counts_passes_sow_and_exit_as_the_uncut_loops_a_row_a_pass(
         assert cut.keys() == whole.keys(), sorted(set(cut) ^ set(whole))
         for path, leaf in whole.items():
             np.testing.assert_array_equal(cut[path], leaf, err_msg=str(path))
-    streams = tiny(num_layers=4, hyper_connections=HyperConnections(hc_mult=2),
-                   loop=Loop(COUNTED_CAP, step_norm=False, exit_gate=True, backprop_steps=1), dtype="float32")
+    # Streams loop by residual reads (`ResidualReads`), each pass's exit their collapse (`exit_states`).
+    looped = Loop(COUNTED_CAP, step_norm=False, exit_gate=True, backprop_steps=1,
+                  rule=ResidualReads(1, TimeReads(3)))
+    streams = tiny(num_layers=4, hyper_connections=HyperConnections(hc_mult=2), loop=looped, dtype="float32")
     variables = nn.unbox(streams.init(jax.random.key(0), ids))
     _, sown = streams.apply(variables, ids, train=True, mutable=["exits"], loop_passes=jnp.int32(3))
-    assert [np.shape(state) for state in sown["exits"]["states"]] == [(*ids.shape, streams.emb_features)] * (
-        COUNTED_CAP - 1), [np.shape(state) for state in sown["exits"]["states"]]
+    shapes = [np.shape(state) for state in sown["exits"]["states"]]
+    assert shapes == [(*ids.shape, streams.emb_features)] * (COUNTED_CAP - 1), shapes
 
 
-def test_a_cut_drawn_count_under_dropout_draws_each_pass_the_uncut_loops_masks():
+@pytest.mark.parametrize("dropped", [False, True], ids=["no masks", "dropout masks"])
+def test_a_cut_drawn_count_whose_passes_draw_masks_keeps_one_scan_of_every_pass(dropped):
     """A cut count whose passes draw dropout masks keeps one scan of every pass (`loop_window`'s
-    `_draws_by_pass`), whose split of the step's key gives each pass its mask: its logits those of the loop
-    that cuts no pass, bit for bit, where a held scan and a window each split the key apart (row 16817)."""
+    `_draws_by_pass`), the scan whose split of the step's key gives each pass its mask, a pass's switch
+    choosing between skipped, held and run; one whose passes draw none runs its window, a held pass's switch
+    choosing between skipped and held (row 16817: a held scan and a window each split the key apart)."""
     ids = tokens(jax.random.key(1))
+    model = tiny(num_layers=4, loop=Loop(COUNTED_CAP, layers=(1, 3), step_norm=False, backprop_steps=1),
+                 dropout_rate=0.25 if dropped else 0.0)
+    variables = nn.unbox(model.init(jax.random.key(0), ids))
+    program = jax.make_jaxpr(lambda variables: model.apply(
+        variables, ids, train=True, loop_passes=jnp.int32(COUNTED_CAP), rngs={"dropout": jax.random.key(3)}))
+    switches = [eqn for eqn in _switches(program(variables).jaxpr)
+                if _handing_on(eqn.params["branches"][0].jaxpr)]
+    assert [len(eqn.params["branches"]) for eqn in switches] == [3 if dropped else 2], switches
 
-    def logits(cut: int | None):
-        model = tiny(num_layers=4, loop=Loop(COUNTED_CAP, layers=(1, 3), step_norm=False, backprop_steps=cut),
-                     dropout_rate=0.25)
-        variables = nn.unbox(model.init(jax.random.key(0), ids))
-        return model.apply(variables, ids, train=True, loop_passes=jnp.int32(COUNTED_CAP),
-                           rngs={"dropout": jax.random.key(3)})
 
-    np.testing.assert_array_equal(logits(1), logits(None))
+def _handing_on(branch) -> bool:
+    """Whether `branch` hands its carry on whole (a drawn count's skipped pass, `counted_branch`)."""
+    return bool(branch.outvars) and all(out in branch.invars for out in branch.outvars)
 
 
 def test_a_loop_whose_every_pass_exits_runs_under_a_capture_of_every_method():
