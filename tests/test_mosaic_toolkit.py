@@ -627,6 +627,28 @@ def test_a_kernel_derives_its_registers_and_stage_depth_on_its_target():
             assert generation.device_generation() == ambient
 
 
+@COMPILES_ON_CPU
+def test_a_call_plans_each_launch_once_however_many_derivations_ask():
+    """A kernel call's derivations plan each launch once however many of them ask it (a cold hybrid step's
+    grouped derivations planned 11,500 launches, 7 s of its trace), the plan the same."""
+    import collections
+
+    target, family = generation.gpu_target("sm90"), bundles.of("sm90", jnp.bfloat16)
+    scoped = collections.Counter()
+
+    def operand(depth):
+        scoped[depth] += 1
+        return resources.Scope(program=(plgpu.SMEM((depth, 128, 128), jnp.bfloat16),))
+
+    launch = resources.Launch(operand, consumers=1, registers=96, floor=1, most=8)
+    with generation.assumed("sm90"):
+        alone = resources.plan([launch], family, target)
+        scoped.clear()
+        thrice = tuning.one_call(lambda: [resources.plan([launch], family, target) for _ in range(3)])()
+    assert alone is not None and thrice == [alone] * 3, (alone, thrice)
+    assert max(scoped.values()) == 1, scoped
+
+
 def test_a_kernels_outputs_stated_as_its_operands_axes_are_stated_on_its_call(persistent_b200):
     """Both the result shape and its provenance in the operands survive lowering."""
     lowered, (x, w) = persistent_b200
