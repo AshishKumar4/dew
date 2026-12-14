@@ -1402,8 +1402,9 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
     """Return the kernels the assembler refused for this config. An empty tuple lets the call
     proceed, including interpreted calls and launches awaiting the current block's verdict. None
     leaves a launch XLA could not compile alone to its enclosing program. A lowering failure
-    propagates. The target's stored verdict avoids both tracing and assembly on a warm start."""
-    if (found := _certifying_key(op, arguments, config)) is None:
+    propagates. The target's stored verdict avoids both tracing and assembly on a warm start. A trial's
+    launch (`_cache.trial`), which no program emits as traced, certifies nothing."""
+    if _cache.KERNEL_TRIAL.value is not None or (found := _certifying_key(op, arguments, config)) is None:
         return ()
     key, device = found
     reverse = key[4]

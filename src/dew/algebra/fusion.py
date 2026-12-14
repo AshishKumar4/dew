@@ -222,11 +222,14 @@ def _opened_where_fused(jaxpr: jcore.Jaxpr, base: tuple[Hashable, Hashable]) -> 
         # replacements that can affect whether this trial changes the program.
         if opened.isdisjoint(product.replayed):
             continue
-        selection = _taken(index, product, base)
-        if selection is None or opened.isdisjoint(selection[0].replayed):
-            continue
-        if _writes(region := _written_product(index, *selection), _held_trace(region, base)):
-            written.append(frozenset(selection[0].replayed))
+        # A question, on a trial program the final regions are formed apart from: its launches certify
+        # nothing (`_cache.trial`), the final splice tracing its own (`_spliced`).
+        with _cache.trial():
+            selection = _taken(index, product, base)
+            if selection is None or opened.isdisjoint(selection[0].replayed):
+                continue
+            if _writes(region := _written_product(index, *selection), _held_trace(region, base)):
+                written.append(frozenset(selection[0].replayed))
     kept = {place: meanings[place] for place, laid in owned.items()
             if _joined(trial, laid, written, launch=place in launches)}
     if len(kept) == len(meanings):
@@ -1317,8 +1320,9 @@ def decided(index: Index, region: Region, *, _base: tuple[Hashable, Hashable] | 
     def weighed() -> RegionDecision:
         from dew.algebra import fusion_prices
 
-        # Its probes' routes are no program's: a report collects the calls a program runs.
-        with generation.routes(alone=True):
+        # Its probes' routes and launches are no program's: a report collects the calls a program runs, and
+        # a program tracing a call for itself certifies its launches (`_cache.trial`).
+        with generation.routes(alone=True), _cache.trial():
             return fusion_prices.priced(index, region, identity, context, lambda: _takes(index, region))
 
     return _cache.holding(_held, (identity, prologue, context), weighed, DECISIONS_HELD)
@@ -1920,7 +1924,9 @@ def _held_trace(region: Written, _base: tuple[Hashable, Hashable] | None) -> _Tr
         (equation,) = traced.jaxpr.eqns
         return _Trace(equation, tuple(traced.jaxpr.invars), record)
 
-    return _cache.holding(_traces, (region.key, choice_context(_base)), traced_once, DECISIONS_HELD)
+    # A trial's trace held apart (`_cache.trial`): its launches certified nothing, which a program's must.
+    key = (region.key, choice_context(_base), _cache.KERNEL_TRIAL.value)
+    return _cache.holding(_traces, key, traced_once, DECISIONS_HELD)
 
 
 def _writes(region: Written, trace: _Trace) -> bool:
