@@ -158,7 +158,7 @@ def joined_columns(widths: Sequence[int]) -> Iterator[None]:
     `widths` wide each, side by side, as its matrix holds them (`dew.nn.joined`'s product of them): a recipe
     whose scales each tensor takes whole (NVFP4's) quantizes each one's columns and cotangent as its own
     (`nvfp4_projection`'s `spans`, row 16536); every other recipe's scales are its blocks', which no
-    projection's columns straddle (`joined._recipe_apart`)."""
+    projection's columns straddle (`recipe_joins`)."""
     token = _JOINED.set(tuple(widths))
     try:
         yield
