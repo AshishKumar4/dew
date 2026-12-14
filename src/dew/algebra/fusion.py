@@ -438,7 +438,8 @@ def _declared_launch(equation: jcore.JaxprEqn
 def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, tuple[jcore.Jaxpr, list]]
             ) -> tuple[jcore.Jaxpr, dict[int, range]]:
     """`jaxpr` with each bound launch at a place of `meanings` run in place as its meaning's own equations
-    (`_launched_meaning`'s, `programs.inlined`) over the launch's operands, every later reader of its
+    (`_launched_meaning`'s, `programs.inlined`) over the launch's operands, each named within the launch's
+    scope (a model's `layers_0._read/...`, which a profile reads its work by), every later reader of its
     results reading the meaning's; and each opened launch's places in the result."""
     renamed: dict[jcore.Var, jcore.Var | jcore.Literal] = {}
     written: list[jcore.JaxprEqn] = []
@@ -455,6 +456,9 @@ def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, tuple[jcore.Jaxpr, list]]
             continue
         meaning, operands = found
         inner, opened = inlined(meaning, [read(atom) for atom in operands])
+        scope = equation.source_info.name_stack
+        inner = [each.replace(source_info=each.source_info.replace(
+            name_stack=scope + each.source_info.name_stack)) for each in inner]
         made[place] = range(len(written), len(written) + len(inner))
         written.extend(inner)
         renamed.update(zip(equation.outvars, opened, strict=True))
