@@ -40,6 +40,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Mapping, Sequence
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 import jax
@@ -1146,36 +1147,33 @@ def _opened(equation, *, operand: tuple | None) -> tuple | None:
     return inner, tuple(inner.consts if consts is None else consts), list(equation.invars), None
 
 
-def _evaluated(program, consts, args, *, lifted: frozenset = frozenset()):
+def _evaluated(program, consts, args, *, lifted: Mapping = MappingProxyType({}), eqns: Sequence | None = None,
+               outvars: Sequence | None = None):
     """`program` evaluated over `args` and its constants `consts`, each equation bound as it is but a recorded
     cast along manual axes where nothing checks them; a program whose calls run in it (`_inlined`) reads
-    each through. `lifted`, rank-0 inputs given as vectors of their values (`_scalars_lifted`): each
-    equation of scalars alone a vector's, its scalars broadcast to it; a broadcast along no axis one along the
-    last; an operand of an equation into an array, its vector broadcast along that array's last axis."""
-    env = dict(zip(program.invars, args, strict=True)) | dict(zip(program.constvars, consts, strict=True))
-    vectors = set(lifted)
+    each through. `lifted`, rank-0 variables given as vectors of their values (`_scalars_lifted`): a
+    broadcast of one along no axis one along the last; an operand of an equation into an array, its vector
+    broadcast along that array's last axis. `eqns` and `outvars`, the equations evaluated and the values
+    returned where not the program's own."""
+    env = (dict(zip(program.invars, args, strict=True)) | dict(zip(program.constvars, consts, strict=True))
+           | dict(lifted))
 
     def read(var):
         return var.val if isinstance(var, jax_core.Literal) else env[var]
 
-    for eqn in program.eqns:
+    for eqn in program.eqns if eqns is None else eqns:
         invals = [read(var) for var in eqn.invars]
-        reached = [not isinstance(var, jax_core.Literal) and var in vectors for var in eqn.invars]
+        reached = [not isinstance(var, jax_core.Literal) and var in lifted for var in eqn.invars]
         if any(reached) and eqn.primitive is jax.lax.broadcast_in_dim_p:
             shape = eqn.params['shape']
             along = {**eqn.params, 'broadcast_dimensions': (len(shape) - 1,)}
             env.update(zip(eqn.outvars, [eqn.primitive.bind(invals[0], **along)], strict=True))
             continue
-        if any(reached) and jnp.shape(eqn.outvars[0].aval):
+        if any(reached):
             # An array's entrywise arithmetic with the scalar: its vector along the array's last axis.
             shape = eqn.outvars[0].aval.shape
             invals = [jax.lax.broadcast_in_dim(value, shape, (len(shape) - 1,)) if vector else value
                       for value, vector in zip(invals, reached, strict=True)]
-        elif any(reached):
-            width = next(jnp.shape(value)[0] for value, vector in zip(invals, reached, strict=True) if vector)
-            invals = [value if vector else jnp.broadcast_to(value, (width,))
-                      for value, vector in zip(invals, reached, strict=True)]
-            vectors.update(eqn.outvars)
         if eqn.primitive in _MANUAL_CASTS and not jax_config._check_vma.value:
             # A recorded cast of a value's type along manual axes, where nothing checks them (a kernel's
             # tile, `_tiled`, which carries no mesh's types and binds no manual axis): the value as it is.
@@ -1185,16 +1183,18 @@ def _evaluated(program, consts, args, *, lifted: frozenset = frozenset()):
             outvals = eqn.primitive.bind(*invals, **eqn.primitive.get_bind_params(eqn.params))
             outvals = outvals if eqn.primitive.multiple_results else [outvals]
         env.update(zip(eqn.outvars, outvals, strict=True))
-    return [read(var) for var in program.outvars]
+    return [read(var) for var in (program.outvars if outvars is None else outvars)]
 
 
 def _scalars_lifted(staged, values, acc) -> tuple:
-    """The consumer `staged` (of the captured `values`, then the product `acc`) with each captured scalar
-    read as a vector of its value along the product's columns, `[columns]`, a bias's form, which every
+    """The consumer `staged` (of the captured `values`, then the product `acc`) with each scalar its arrays
+    meet read as a vector of its value along the product's columns, `[columns]`, a bias's form, which every
     launch's epilogue takes as a side (`_axes`): a manual body's literals, each a cast along its axes
-    (`pvary`, under `check_vma`), and a step's traced scalars alike; the values with each scalar so
-    broadcast. Each as it was where a scalar reaches more than arithmetic of scalars and a broadcast whose
-    last axis is the product's columns (`_lifts`), which the consumer's analysis then refuses (`_axes`)."""
+    (`pvary`, under `check_vma`), and a step's traced scalars alike, each scalar an array meets computed from
+    them before the launch as the consumer computes it (`_lifts`); the values the captured arrays then those
+    vectors. Each as it was where a scalar reaches more, which the consumer's analysis then refuses (`_axes`).
+    A promoted 16-bit scalar's gradient so sums its columns' fp32 cotangents before its one rounding, as the
+    consumer's own does."""
     leaves, treedef = jax.tree.flatten(values)
     at = frozenset(place for place, leaf in enumerate(leaves) if not jnp.shape(leaf))
     if not at:
@@ -1202,43 +1202,61 @@ def _scalars_lifted(staged, values, acc) -> tuple:
     width = acc.shape[-1]
     closed, shapes = jax.make_jaxpr(lambda leaves, acc: staged(jax.tree.unflatten(treedef, leaves), acc),
                                     return_shape=True)(leaves, acc)
-    scalars = frozenset(closed.jaxpr.invars[place] for place in at)
-    if not _lifts(closed.jaxpr, scalars, width, nested=(jax_core.Jaxpr, type(closed))):
+    program = closed.jaxpr
+    found = _lifts(program, frozenset(program.invars[place] for place in at), width)
+    if found is None:
         return staged, values
+    region, met = found
+    scalars = [leaf if place in at else None for place, leaf in enumerate(leaves)]
+    vectors = tuple(jnp.broadcast_to(value, (width,)) for value in _evaluated(
+        program, closed.consts, [*scalars, None], eqns=region, outvars=met))
+    rest = tuple(eqn for eqn in program.eqns if all(eqn is not each for each in region))
     structure = jax.tree.structure(shapes)
 
-    def lifted(values, acc):
-        return jax.tree.unflatten(structure, _evaluated(closed.jaxpr, closed.consts,
-                                                        [*jax.tree.leaves(values), acc], lifted=scalars))
+    def lifted(sides, acc):
+        arrays, columns = sides
+        captured = iter(arrays)
+        args = [None if place in at else next(captured) for place in range(len(leaves))]
+        given = dict(zip(met, columns, strict=True))
+        return jax.tree.unflatten(structure, _evaluated(program, closed.consts, [*args, acc], lifted=given,
+                                                        eqns=rest))
 
-    return lifted, jax.tree.unflatten(treedef, [jnp.broadcast_to(leaf, (width,)) if place in at else leaf
-                                                for place, leaf in enumerate(leaves)])
+    return lifted, (tuple(leaf for place, leaf in enumerate(leaves) if place not in at), vectors)
 
 
-def _lifts(program, scalars: frozenset, width: int, *, nested: tuple) -> bool:
-    """Whether the values of `scalars` (rank-0 inputs of `program`) reach only what `_scalars_lifted` reads as
-    a `[width]` vector: an equation of scalars alone into a scalar (their arithmetic, a cast; no program of
-    its own, `nested`'s types), a broadcast of one along no axis into a shape whose last axis is `width`, or
-    an array's entrywise arithmetic with one (`_lifted_operand`); and no output of `program`."""
-    reached = set(scalars)
+def _lifts(program, scalars: frozenset, width: int) -> tuple[tuple, tuple] | None:
+    """The equations of `program` computing from `scalars` (its rank-0 inputs) alone, constants aside, into
+    scalars (their arithmetic, a cast, a branch's program of theirs), which `_scalars_lifted` computes before
+    the launch, and the scalars of theirs an array meets (a broadcast whose last axis is `width`, an array's
+    entrywise arithmetic: `_lifted_broadcast`, `_lifted_operand`), none a program of its own (a call's, a
+    branch's: `programs.bodies`) and none a 16-bit float (its gradient, summed a column at a time in its own
+    dtype, rounded each column's first); None where they reach anything else or an output of `program`."""
+    reached, region, met, constants = set(scalars), [], {}, set(program.constvars)
     for eqn in program.eqns:
-        if not any(var in reached for var in eqn.invars if not isinstance(var, jax_core.Literal)):
-            continue
-        if _lifted_broadcast(eqn, width) or _lifted_operand(eqn, width, nested):
+        read = [var for var in eqn.invars if not isinstance(var, jax_core.Literal)]
+        if not any(var in reached for var in read):
             continue
         if (all(not jnp.shape(var.aval) for var in (*eqn.invars, *eqn.outvars))
-                and not any(isinstance(param, nested) for param in eqn.params.values())):
+                and all(var in reached or var in constants for var in read)):
+            region.append(eqn)
             reached.update(eqn.outvars)
             continue
-        return False
-    return not any(var in reached for var in program.outvars if not isinstance(var, jax_core.Literal))
+        if (_lifted_broadcast(eqn, width) or _lifted_operand(eqn, width)) and not programs.bodies(eqn):
+            met.update(dict.fromkeys(var for var in read if var in reached))
+            continue
+        return None
+    narrow = any(jnp.issubdtype(var.aval.dtype, jnp.floating) and jnp.dtype(var.aval.dtype).itemsize < 4
+                 for var in met)
+    if narrow or any(var in reached for var in program.outvars if not isinstance(var, jax_core.Literal)):
+        return None
+    return tuple(region), tuple(met)
 
 
-def _lifted_operand(eqn, width: int, nested: tuple) -> bool:
+def _lifted_operand(eqn, width: int) -> bool:
     """Whether `eqn` is entrywise arithmetic of an array whose last axis is `width` (a product's columns) with
     scalars, its one output of that array's shape (a lax binary op's scalar operand), which reads a `[width]`
     vector of a scalar broadcast along that axis (`_scalars_lifted`)."""
-    if len(eqn.outvars) != 1 or any(isinstance(param, nested) for param in eqn.params.values()):
+    if len(eqn.outvars) != 1:
         return False
     shape = eqn.outvars[0].aval.shape
     return (len(shape) > 0 and shape[-1] == width

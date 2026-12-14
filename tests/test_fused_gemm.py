@@ -492,6 +492,62 @@ def test_a_captured_scalar_is_its_epilogues_vector_of_columns():
     assert hooked == [True], launched
 
 
+def test_a_16_bit_captured_scalars_gradient_sums_its_columns_before_its_rounding():
+    """`fused_gemm._scalars_lifted` lifts a bf16 scalar where the region promotes it, so its gradient sums the
+    columns' fp32 cotangents before its one rounding, as the region's own does: columns of 257 and -256 give
+    1, where the scalar's bf16 vector had rounded each column's first (257 to 256, the gradient 0)."""
+    def region(x, w, scale):
+        return fused_gemm.product(x, w, out_dtype=jnp.float32) * scale
+
+    x, w = jnp.ones((128, 128), jnp.bfloat16), jnp.zeros((128, 256), jnp.bfloat16).at[0, :2].set(1)
+    scale, dy = jnp.asarray(1, jnp.bfloat16), jnp.zeros((128, 256), jnp.float32).at[0, :2].set([257, -256])
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        found = fused_gemm.analysis(region, x, w, scale)
+    assert (found.epilogue.kernel, found.refused) == ("fused", None), found.epilogue.refusal
+
+    def pulled(stage):
+        with generation.assumed("sm90"), generation.chosen(gemm_epilogue=stage, grouped_matmul="xla"):
+            _, pull = jax.vjp(lambda scale: fused_gemm.fused(region, x, w, scale), scale)
+            return float(pull(dy)[0])
+    assert (pulled("fused"), pulled("xla")) == (1.0, 1.0)
+
+
+def test_a_scalar_its_region_branches_on_is_computed_before_the_launch():
+    """`fused_gemm._lifts`: a scalar the region computes from its captured one through a branch
+    (`lax.cond`'s programs, `programs.bodies`) is computed before the launch, its value read as a vector,
+    the region fused; its value and gradients on par with it unfused (check 1) against float64 (the branch's
+    programs had been read as a scalar's arithmetic, its index and operands broadcast to the columns)."""
+    def region(x, w, scale):
+        flipped = jax.lax.cond(scale > 1, lambda s: s, lambda s: -s, scale)
+        return fused_gemm.product(x, w, out_dtype=jnp.float32) * flipped
+
+    def draw(seed):
+        rng = np.random.default_rng(1297 + seed)
+        return (jnp.asarray(rng.standard_normal((256, 128)), jnp.bfloat16),
+                jnp.asarray(rng.standard_normal((128, 256)) / 8, jnp.bfloat16),
+                jnp.asarray(rng.uniform(0.5, 2.0), jnp.float32),
+                jnp.asarray(rng.standard_normal((256, 256)), jnp.float32))
+
+    def arm(stage):
+        def run(x, w, scale, dy):
+            with generation.assumed("sm90"), generation.chosen(gemm_epilogue=stage, grouped_matmul="xla"):
+                out, pull = jax.vjp(lambda *a: fused_gemm.fused(region, *a), x, w, scale)
+                return out, *pull(dy)
+        return jax.jit(run)
+
+    def truth(x, w, scale, dy):
+        wide = (a.astype(jnp.float64) for a in (x, w, scale))
+        out, pull = jax.vjp(lambda x, w, s: (x @ w) * jnp.where(s > 1, s, -s), *wide)
+        return out, *pull(dy.astype(jnp.float64))
+
+    x, w, scale, _ = draw(0)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        found = fused_gemm.analysis(region, x, w, scale)
+    assert (found.epilogue.kernel, found.refused) == ("fused", None), found.epilogue.refusal
+    assert_as_exact(arm("fused"), arm("xla"), draw, "fused_gemm a branch of a captured scalar",
+                    truth_fn=truth, seeds=8)
+
+
 def test_a_fused_norms_launch_is_its_products_prologue():
     """An RMS norm's fused launch (`norms.rms_normalized`'s Pallas kernel) before a product: its meaning
     split as a written norm's (`norm_swiglu.norm_stage`), the rows' statistic in XLA and their scaling the
