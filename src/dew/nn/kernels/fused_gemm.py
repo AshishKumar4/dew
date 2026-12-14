@@ -1230,12 +1230,16 @@ def _lifts(program, scalars: frozenset, width: int) -> tuple[tuple, tuple] | Non
     the launch, and the scalars of theirs an array meets (a broadcast whose last axis is `width`, an array's
     entrywise arithmetic: `_lifted_broadcast`, `_lifted_operand`), none a program of its own (a call's, a
     branch's: `programs.bodies`) and none a 16-bit float (its gradient, summed a column at a time in its own
-    dtype, rounded each column's first); None where they reach anything else or an output of `program`."""
+    dtype, rounded each column's first); None where they reach anything else, an output of `program` or an
+    effect (an ordered callback's, a program's carrying one), which computed before the launch would run again
+    where the region runs apart."""
     reached, region, met, constants = set(scalars), [], {}, set(program.constvars)
     for eqn in program.eqns:
         read = [var for var in eqn.invars if not isinstance(var, jax_core.Literal)]
         if not any(var in reached for var in read):
             continue
+        if eqn.effects:
+            return None  # an effect (its programs' too) runs where the region states it, once
         if (all(not jnp.shape(var.aval) for var in (*eqn.invars, *eqn.outvars))
                 and all(var in reached or var in constants for var in read)):
             region.append(eqn)

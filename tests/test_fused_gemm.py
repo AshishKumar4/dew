@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 from generation_support import INTERPRETS
 from jax.ad_checkpoint import checkpoint_name
+from jax.experimental import io_callback
 from reference_error import assert_as_exact
 
 from dew.nn import norms
@@ -546,6 +547,22 @@ def test_a_scalar_its_region_branches_on_is_computed_before_the_launch():
     assert (found.epilogue.kernel, found.refused) == ("fused", None), found.epilogue.refusal
     assert_as_exact(arm("fused"), arm("xla"), draw, "fused_gemm a branch of a captured scalar",
                     truth_fn=truth, seeds=8)
+
+
+def test_a_captured_scalars_effect_runs_once_where_its_region_runs_apart():
+    """`fused_gemm._lifts` computes no effect before the launch: a region's ordered callback of its captured
+    scalar runs once, as the region states it, where its consumer runs in XLA (`gemm_epilogue="xla"`; an
+    effect computed before the launch had run there too, twice in all)."""
+    seen = []
+
+    def region(x, w, scale):
+        io_callback(lambda value: seen.append(float(value)), None, scale, ordered=True)
+        return fused_gemm.product(x, w, out_dtype=jnp.float32) * scale
+
+    x, w = jnp.ones((128, 128), jnp.bfloat16), jnp.ones((128, 256), jnp.bfloat16)
+    with generation.assumed("sm90"), generation.chosen(gemm_epilogue="xla", grouped_matmul="xla"):
+        jax.block_until_ready(jax.jit(lambda *a: fused_gemm.fused(region, *a))(x, w, jnp.float32(1.5)))
+    assert seen == [1.5], seen
 
 
 def test_a_fused_norms_launch_is_its_products_prologue():
