@@ -300,6 +300,11 @@ def hybrid(limit: int, remat: str | None = None, split: int | str = "auto") -> T
                    mesh=MeshSpec().build(gpus("sm103", limit=limit)), split=split)
 
 
+WIDE_HYBRID_TEXT = {"text": (np.arange(32 * (SEQ + 1)).reshape(32, SEQ + 1) * 7 % 1024).astype(np.int32)}
+"""Thirty-two rows of 512 tokens over a vocabulary of 1024: twice `HYBRID_TEXT`'s activations beside the same
+weights."""
+
+
 def test_a_tight_start_whose_copies_release_misses_keeps_them_at_the_remat_place_that_fits(
         tmp_path, monkeypatch):
     """A bf16 hybrid at one microbatch on a device that holds its step neither whole nor with its compute
@@ -311,12 +316,12 @@ def test_a_tight_start_whose_copies_release_misses_keeps_them_at_the_remat_place
 
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "needs"))
     with chosen(attention="xla", gated_delta_rule="xla", grouped_matmul="xla"):
-        whole, kept = (need_ahead(hybrid(ROOMY, remat, split=1), HYBRID_TEXT)
+        whole, kept = (need_ahead(hybrid(ROOMY, remat, split=1), WIDE_HYBRID_TEXT)
                        for remat in (None, "minimal_with_scan_and_conv"))
         with chosen(narrow_copies="off"):
-            bare = need_ahead(hybrid(ROOMY, split=1), HYBRID_TEXT)
+            bare = need_ahead(hybrid(ROOMY, split=1), WIDE_HYBRID_TEXT)
         monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "plans"))
-        plan = planned(hybrid(bare - 2**20, split=1), HYBRID_TEXT)
+        plan = planned(hybrid(bare - 2**20, split=1), WIDE_HYBRID_TEXT)
     # The copies hold room, and the remat keeping them frees more of it than their release.
     assert kept < bare < whole, (whole, bare, kept)
     asked = [(probe["narrow"], probe["remat"], probe["fits"]) for probe in plan["probes"]]
