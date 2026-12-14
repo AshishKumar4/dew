@@ -65,7 +65,7 @@ SYRK: selection.Op[SyrkCase] = selection.Op(generation.Choice.SYRK, (
         selection.Requirement(
             'measured', lambda case: case.measured(), "no receipt has Mosaic SYRK beat XLA's batched dot at "
             "this product's generation, dtype and shape class (`syrk.measured`: whole-tile "
-            "bf16 Grams and polynomials on sm80 and sm90)", SYRK_ROW, kind='measured'),
+            "bf16 Grams and polynomials on sm80, sm90 and sm100)", SYRK_ROW, kind='measured'),
         selection.Requirement(
             'launch', lambda case: case.certified(),
             "no legal square super-tile holds this symmetric product on the target", SYRK_ROW))),

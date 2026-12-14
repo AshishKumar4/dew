@@ -662,7 +662,13 @@ MEASURED_GENERATIONS: frozenset[str] = frozenset({"sm80", "sm90", "sm100"})
 """GPU generations where receipts (rows 11941, 5972) timed whole-tile bf16 symmetric products ahead of
 XLA's batched dot on an A100, a GH200 and a B200, the Gram and the polynomial, across every stacked square
 and rectangular cell timed (the ragged 4 x 150 cells, no whole tile, slower; a B200's 640-wide hybrid
-Gram and polynomial, two matrices short of a wave, behind or level, which the wave rule refuses)."""
+Gram and polynomial, 640 no whole number of its 256-row tiles, behind or level)."""
+
+SHORT_OF_A_WAVE: frozenset[str] = frozenset({"sm100"})
+"""Measured generations whose receipt timed whole-tile products short of a wave ahead too, which the wave
+clause of `measured` leaves to them: a B200's 1024 x 2560 Gram, 20 of its 148 multiprocessors busy, at
+0.81 of XLA's time, its 2560 x 9216 Gram at 110 at 0.86, its 1024- and 2560-wide polynomials at 0.93 and
+0.91."""
 
 FP32_MEASURED: frozenset[str] = frozenset({"sm80"})
 """Generations where a receipt timed the fp32-storing Gram ahead of XLA's dot too, by the same whole-tile wave
@@ -676,7 +682,8 @@ def measured(target: targets.GpuTarget, shape: tuple[int, int, int], dtype,
     selector and its launch read, asked only once the generation and dtypes qualify), is admitted by the
     derived whole-tile bf16 shape-class rule on measured generations (`MEASURED_GENERATIONS`, rows 11941,
     12163, 5972): whole square super-tile `m` and step `k`, filling at least one SM wave of upper-triangle
-    CTAs; bf16 stored, or fp32 where a receipt timed it (`FP32_MEASURED`)."""
+    CTAs where a generation's receipt timed fewer behind (all but `SHORT_OF_A_WAVE`); bf16 stored, or fp32
+    where a receipt timed it (`FP32_MEASURED`)."""
     if targets.tpu(target) or target.generation not in MEASURED_GENERATIONS:
         return False
     in_dtype = jnp.dtype(dtype)
@@ -691,4 +698,5 @@ def measured(target: targets.GpuTarget, shape: tuple[int, int, int], dtype,
     if m % side != 0 or k % tile.block_k != 0:
         return False
     tiles_m = m // side
-    return g * tiles_m * (tiles_m + 1) // 2 * tile.cluster >= (target.multiprocessors or 1)
+    return (target.generation in SHORT_OF_A_WAVE
+            or g * tiles_m * (tiles_m + 1) // 2 * tile.cluster >= (target.multiprocessors or 1))
