@@ -26,7 +26,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - The full November-December audit's findings, each fixed at its cause. [16597, 16612]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
 - Native TPU GEMM dispatch. [14327, 1560]
-- Exact on every path, every edge and every derivative order. [6267, 2656, 16678]
+- Exact on every path, every edge and every derivative order. [6267, 2656]
 - Attention tests to the testing spec's rules and native qualification. [5250]
 - Attention stability: check 1 on the accurate form, finiteness on the default, everywhere. [14611, 5327]
 - Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093]
@@ -71,7 +71,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Algebra
 
-- P0 findings. [16713]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - algebra.md and the engine agree. [15694]
