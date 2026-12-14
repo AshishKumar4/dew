@@ -349,6 +349,7 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
     return fused_seconds, unfused_seconds, fused_seconds < unfused_seconds and no_more
 
 
+@tuning.one_call
 def launch_seconds(rows: int, depth: int, width: int, dtype, precision: jax.lax.PrecisionLike, *,
                    paired: bool, epilogue: Hook | Callable | None, out_dtypes: tuple,
                    target: targets.GpuTarget, groups: int | None = None, gathered: int | None = None,
@@ -366,7 +367,8 @@ def launch_seconds(rows: int, depth: int, width: int, dtype, precision: jax.lax.
     it reads, `moe._streamed`'s), its registers and reads the derived tile's as its launch's. None where the
     template derives no tile of it or `target` states no rate. A region's arm priced at its launch's own
     tile (`Region.launches`): a fused pair whose epilogue's registers hold narrower columns than the plain
-    pair's walks more column tiles, each reading its rows again."""
+    pair's walks more column tiles, each reading its rows again. Its hooks' work counted once a call, as a
+    launch's making counts it (`tuning.one_call`), its tiles' prices each reading it."""
     dense = groups is None and gathered is None
     lhs = jax.ShapeDtypeStruct((rows if gathered is None else gathered, depth), dtype)
     matrix = jax.ShapeDtypeStruct((groups or 1, depth, width), dtype)
