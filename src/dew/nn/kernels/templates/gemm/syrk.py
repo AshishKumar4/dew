@@ -658,38 +658,22 @@ MOSAIC_SYRK = MosaicSyrk()
 """The singleton Mosaic SYRK launch on the shared `Template`/`KernelOp` certification path."""
 
 
-MEASURED_GENERATIONS: frozenset[str] = frozenset({"sm80", "sm90", "sm100"})
-"""GPU generations where receipts (rows 11941, 5972) timed whole-tile bf16 symmetric products ahead of
-XLA's batched dot on an A100, a GH200 and a B200, the Gram and the polynomial, across every stacked square
-and rectangular cell timed (the ragged 4 x 150 cells, no whole tile, slower; a B200's 640-wide hybrid
-Gram and polynomial, 640 no whole number of its 256-row tiles, behind or level)."""
-
-SHORT_OF_A_WAVE: frozenset[str] = frozenset({"sm100"})
-"""Measured generations whose receipt timed whole-tile products short of a wave ahead too, which the wave
-clause of `measured` leaves to them: a B200's 1024 x 2560 Gram, 20 of its 148 multiprocessors busy, at
-0.81 of XLA's time, its 2560 x 9216 Gram at 110 at 0.86, its 1024- and 2560-wide polynomials at 0.93 and
-0.91."""
-
-FP32_MEASURED: frozenset[str] = frozenset({"sm80"})
-"""Generations where a receipt timed the fp32-storing Gram ahead of XLA's dot too, by the same whole-tile wave
-rule (an A100's at 2560 x 9216, both orientations; a 1024 x 2560 Gram, short of a wave, behind it)."""
-
-
 def measured(target: targets.GpuTarget, shape: tuple[int, int, int], dtype,
              plan: Callable[[], Tiles | None], *, transpose: bool, out_dtype=None) -> bool:
     """Whether a symmetric product `(target, shape, transpose, dtype, out_dtype)`, a Gram or its polynomial,
     at the tile its launch derives for it (`plan`'s, `MosaicSyrk.derivable`, the one derivation its
-    selector and its launch read, asked only once the generation and dtypes qualify), is admitted by the
-    derived whole-tile bf16 shape-class rule on measured generations (`MEASURED_GENERATIONS`, rows 11941,
-    12163, 5972): whole square super-tile `m` and step `k`, filling at least one SM wave of upper-triangle
-    CTAs where a generation's receipt timed fewer behind (all but `SHORT_OF_A_WAVE`); bf16 stored, or fp32
-    where a receipt timed it (`FP32_MEASURED`)."""
-    if targets.tpu(target) or target.generation not in MEASURED_GENERATIONS:
+    selector and its launch read, asked only once the dtypes qualify), is admitted by the whole-tile bf16
+    shape-class rule a GPU's receipts timed it ahead of XLA's batched dot by (rows 11941, 12163, 5972: an
+    A100's, a GH200's and a B200's, every stacked square and rectangular whole-tile cell, a B200's short of a
+    wave too, its 1024 x 2560 Gram's 20 multiprocessors of 148 at 0.81x; ragged cells, no whole tile, behind,
+    and a 640-wide hybrid Gram, 640 no whole number of a B200's 256-row tiles): whole square super-tile `m`
+    and step `k`, bf16 or fp32 stored, an fp32 store filling a wave of upper-triangle CTAs (an A100's fp32
+    1024 x 2560 Gram, short of one, behind)."""
+    if targets.tpu(target):
         return False
     in_dtype = jnp.dtype(dtype)
     resolved_out = in_dtype if out_dtype is None else jnp.dtype(out_dtype)
-    stored = (jnp.bfloat16, jnp.float32) if target.generation in FP32_MEASURED else (jnp.bfloat16,)
-    if in_dtype != jnp.bfloat16 or resolved_out not in stored:
+    if in_dtype != jnp.bfloat16 or resolved_out not in (jnp.bfloat16, jnp.float32):
         return False
     g, m, k = (shape[0], shape[2], shape[1]) if transpose else shape
     if (tile := plan()) is None:
@@ -698,5 +682,5 @@ def measured(target: targets.GpuTarget, shape: tuple[int, int, int], dtype,
     if m % side != 0 or k % tile.block_k != 0:
         return False
     tiles_m = m // side
-    return (target.generation in SHORT_OF_A_WAVE
+    return (resolved_out == jnp.bfloat16
             or g * tiles_m * (tiles_m + 1) // 2 * tile.cluster >= (target.multiprocessors or 1))
