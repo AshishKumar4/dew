@@ -162,13 +162,6 @@ def lowered_step(model, target: str, devices: int, mesh, length: int = SEQ) -> j
         return jax.jit(jax.value_and_grad(loss)).trace(tree["params"], rest, ids).lower()
 
 
-def tensor_types(values) -> tuple:
-    """Each of a lowered operation's operands or results `values` as its MLIR tensor type."""
-    from jax.extend.mlir import ir
-
-    return tuple(ir.RankedTensorType(value.type) for value in values)
-
-
 def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     """A bf16 frontier decoder's training step under 'tensorfloat32', lowered for four H100s split by experts
     and weights, as their programs are compiled, holds none of the performance cliffs a whole-model profile
@@ -178,42 +171,32 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     all-to-all of their offsets; no reordering of the experts' rows scatters back with atomic adds, a
     scatter onto as many rows as it scatters (row 16616); and the slots sort by expert under an unsigned key,
     a radix sort's, never a signed 16-bit one's bitonic network (row 16639)."""
-    from jax.extend.mlir import ir
+    from moe_support import exchange_read
 
-    from dew.nn.kernels.lowered import read_operations
+    from dew.nn.kernels.lowered import read_operations, typed
     from dew.training import MeshSpec
 
     lowered = lowered_step(frontier(1, 1, 1, dtype="bfloat16"), "sm90", 4, MeshSpec(expert=2, fsdp=2))
 
     def read(operation):
-        # A product of the vocabulary head's table or forming its gradient, an exchange's offsets (one an
-        # update), an all-to-all, and a scatter of floats onto as many rows as it scatters.
-        name = operation.name
-        if name == "stablehlo.dot_general":
-            shaped = tensor_types([*operation.operands, *operation.results])
-            if any(tuple(typed.shape) in ((VOCAB, WIDTH), (WIDTH, VOCAB)) for typed in shaped):
-                return "head", tuple(str(typed.element_type) for typed in shaped[:2]), tuple(
-                    tuple(typed.shape) for typed in shaped)
-        if name == "stablehlo.custom_call" and ir.StringAttr(
-                operation.attributes["call_target_name"]).value == "ragged_all_to_all":
-            return "exchange", tensor_types(operation.operands)[2].shape[0], None
-        if name == "stablehlo.all_to_all":
-            return "all-to-all", None, None
-        if name == "stablehlo.sort":
-            return "sort", str(tensor_types(operation.operands)[0].element_type), None
-        if name == "stablehlo.scatter" and not ir.BoolAttr(operation.attributes["unique_indices"]).value:
-            target, *_, updates = tensor_types(operation.operands)
-            if isinstance(target.element_type, ir.FloatType) and target.shape == updates.shape:
-                return "permuted back", tuple(updates.shape), None
-        return None
+        # A product of the vocabulary head's table or forming its gradient, and the experts' exchange's
+        # operations (`exchange_read`).
+        if operation.name == "stablehlo.dot_general":
+            arrays = typed([*operation.operands, *operation.results])
+            if any(shape in ((VOCAB, WIDTH), (WIDTH, VOCAB)) for shape, _ in arrays):
+                return "head", tuple(kind for _, kind in arrays[:2])
+        return exchange_read(operation)
 
     found = read_operations(lowered, read)
-    heads = [(dtypes, shapes) for kind, dtypes, shapes in found if kind == "head"]
-    assert heads and {dtypes for dtypes, _ in heads} == {("bf16", "bf16")}, heads
-    updates = [count for kind, count, _ in found if kind == "exchange"]
+    heads = {entry[1] for entry in found if entry[0] == "head"}
+    assert heads == {("bf16", "bf16")}, heads
+    updates = [entry[1] for entry in found if entry[0] == "exchange"]
     assert updates and all(count > 2 for count in updates), found
-    assert not [each for each in found if each[0] in ("all-to-all", "permuted back")], found
-    keys = {key for kind, key, _ in found if kind == "sort"}
+    # No all-to-all, and no permutation of float rows scattered back with atomic adds.
+    permuted = [entry for entry in found
+                if entry[0] == "float scatter" and entry[1] == entry[2] and not entry[3]]
+    assert not permuted and not [entry for entry in found if entry[0] == "all-to-all"], found
+    keys = {entry[1] for entry in found if entry[0] == "sort"}
     assert "ui16" in keys and "i16" not in keys, keys
 
 
@@ -227,7 +210,7 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
     more than a GPU walk holds in registers: its training step lowered for an H100 builds the runs' keys'
     bits under a bitwise-or scatter (`attention.key_bits`) and hands its attention kernels those bits, never
     the runs' bounds, which a walk would stream from memory every step, forward and back (row 16618)."""
-    from dew.nn.kernels.lowered import kernel_calls, read_operations
+    from dew.nn.kernels.lowered import kernel_calls, read_operations, typed
     from dew.training import MeshSpec
 
     keys = 256
@@ -242,13 +225,21 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
         if operation.name != "stablehlo.scatter":
             return None
         update = [inner.operation.name for block in operation.regions[0].blocks for inner in block.operations]
-        return str(tensor_types(operation.operands)[0].element_type), "stablehlo.or" in update
+        return typed(operation.operands)[0][1], "stablehlo.or" in update
 
     assert ("ui32", True) in read_operations(lowered, ored), read_operations(lowered, ored)
-    kernels = [call for call in kernel_calls(lowered) if call.kind == "mosaic_gpu"]
-    bounded = [(call.name, shape) for call in kernels for shape, kind in call.signature[0]
+    # The attention launches, forward and back, each reading the keys' bits, `[B, W, Q]` words of 32 keys and
+    # the one past the last (`attention.key_bits`, bitcast to int32), and none the runs' bounds.
+    launches = [call for call in kernel_calls(lowered)
+                if call.kind == "mosaic_gpu" and "attention" in call.name]
+    forward = [call for call in launches if "forward" in call.name]
+    backward = [call for call in launches if "forward" not in call.name]
+    bits = ((4, keys // 32 + 1, keys), "i32")
+    unread = [call.name for call in launches if bits not in call.signature[0]]
+    bounded = [(call.name, shape) for call in launches for shape, kind in call.signature[0]
                if kind == "i32" and RUNS in shape]
-    assert kernels and not bounded, (len(kernels), bounded)
+    assert forward and backward and not unread and not bounded, ([call.name for call in launches], unread,
+                                                                 bounded)
 
 
 def explicit_cases() -> dict[str, dict]:
