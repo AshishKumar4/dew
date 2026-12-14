@@ -956,6 +956,9 @@ class CausalTransformer(LinearProducts):
         where the layer is in its block, none else."""
         if self.loop is None or not self.loop.router_deltas:
             return 0
+        if self.mixture is None or self.mixture.parallel:
+            raise ValueError("a loop's routers change by pass (router_deltas) in its block's sparse "
+                             "feed-forward layers (moe.SparseMLP): this decoder holds none")
         first, end = self.loop.span(self.num_layers)
         return self.loop.router_rows if first <= index < end else 0
 
