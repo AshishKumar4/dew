@@ -10,9 +10,12 @@ import pytest
 from fla_gdn_support import KernelCase
 from generation_support import lowers
 from kernel_compile import compile_mosaic_kernels, mosaic_failures
+from reference_error import as_given, assert_as_exact, with_gradients
 
-from dew.nn.kernels import generation, selection
+from dew.nn.kernels import generation, selection, tuning
 from dew.nn.kernels.templates.gemm import linear_ce
+from dew.nn.kernels.templates.gemm.tiling import Tiles
+from dew.nn.precision import rounded_to
 from dew.nn.protocols import OutputTable
 from dew.objectives.lm import chunked
 
@@ -110,3 +113,109 @@ def test_linear_cross_entropy_compiles_spill_free(gpu: str, with_bias: bool):
     assert all(any(k["kernel"] == linear_ce.LINEAR_CE for k in rec["kernels"]) for rec in records), records
 
 
+
+
+@lowers("sm90")
+def test_a_4b_heads_fused_loss_keeps_its_derived_warpgroup_tile_on_sm90():
+    """`MOSAIC_LINEAR_CE` at a 4B model's head (8192 tokens of 2560 features into 151936 words, bf16) compiled
+    for a compile-only sm90 at the tile its derivation takes, a wgmma one, no compile refusing it (spilling,
+    or its warpgroup MMAs serialized: `report.refused`): its summaries written from registers, where a staged
+    bulk copy's alignment check between its tiles serialized every wgmma tile's MMAs (C7520) and the launch
+    stepped down to a spilling mma.sync tile."""
+    x = jax.ShapeDtypeStruct((8192, 2560), jnp.bfloat16)
+    w = jax.ShapeDtypeStruct((151936, 2560), jnp.bfloat16)
+    t = jax.ShapeDtypeStruct((8192,), jnp.int32)
+
+    def fn(x, w, t):
+        return linear_ce.MOSAIC_LINEAR_CE(x, w, t, None, transpose_rhs=True, interpret=False)[0]
+
+    with generation.assumed("sm90"), tuning.seen() as derived:
+        jax.eval_shape(fn, x, w, t)
+    with generation.assumed("sm90"), tuning.seen() as compiled:
+        records = compile_mosaic_kernels([KernelCase("linear_ce 4b head", lambda: (fn, (x, w, t)))], "sm90")
+    assert not (failed := mosaic_failures(records)), "\n".join(failed)
+    taken = {each.config for each in derived}
+    assert {each.config for each in compiled} == taken, (taken, [each.config for each in compiled])
+    assert all(isinstance(config, Tiles) and config.family == "wgmma" for config in taken), taken
+
+
+@pytest.mark.parametrize("biased", [False, True], ids=["plain", "biased"])
+def test_a_bf16_heads_gradients_on_the_templates_products_hold_check_1(biased):
+    """`chunked_cross_entropy`'s gradients of a bf16 head on its fused loss (`linear_ce='mosaic'`, an sm90's
+    launches interpreted, its grouped products' too): a plain head's tiles on the template's products
+    (`linear_ce.head_tile_gradients`, its logits' cotangent formed in the first's epilogue), a biased one's
+    on XLA's token-tiled body, each on par with the whole head's logits over drawn heads (check 1) against
+    the float64 head whose logits round to bf16 (`rounded_to`, its cotangent rounding with them). Which ran
+    is the loss's routes': the plain head's backward takes the fused choice its forward takes and launches
+    its products on the template, the biased one's takes its forward's alone and launches none. Operands of
+    eighths, so every product's sum is exact in any order."""
+    tokens, features, vocab = 96, 64, 97
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 4)
+        hidden, table = (jnp.round(jax.random.normal(key, shape, jnp.float32) * 8) / 8
+                         for key, shape in ((keys[0], (tokens, features)), (keys[1], (vocab, features))))
+        bias = jax.random.normal(keys[2], (vocab,), jnp.float32) / 17 if biased else None
+        targets = jax.random.randint(keys[3], (tokens,), 0, vocab)
+        cotangent = jax.random.normal(jax.random.fold_in(keys[3], 1), (tokens,), jnp.float32)
+        return hidden.astype(jnp.bfloat16), table.astype(jnp.bfloat16), bias, targets, cotangent
+
+    def head(table, bias):
+        return OutputTable(table, vocab_major=True, bias=bias, precision=chunked.BF16)
+
+    def fused(hidden, table, bias, targets, cotangent):
+        def loss(hidden, table):
+            return chunked.chunked_cross_entropy(hidden, head(table, bias), targets, 2, tile=(64, 64),
+                                                 predict=False)[0]
+
+        with generation.assumed("sm90"), generation.chosen(linear_ce="mosaic", grouped_matmul="mosaic"):
+            return with_gradients(loss)(hidden, table, cotangent)
+
+    def whole(hidden, table, bias, targets, cotangent):
+        def loss(hidden, table):
+            logits = head(table, bias).logits(hidden)
+            picked = jnp.take_along_axis(logits, targets[:, None], axis=-1)[:, 0]
+            return jax.nn.logsumexp(logits, axis=-1) - picked
+
+        return with_gradients(loss)(hidden, table, cotangent)
+
+    def truth(hidden, table, bias, targets, cotangent):
+        def loss(hidden, table):
+            product = jnp.einsum("td,vd->tv", hidden.astype(jnp.float64), table.astype(jnp.float64))
+            logits = rounded_to(product, jnp.bfloat16) + (0.0 if bias is None else bias.astype(jnp.float64))
+            picked = jnp.take_along_axis(logits, targets[:, None], axis=-1)[:, 0]
+            return jax.nn.logsumexp(logits, axis=-1) - picked
+
+        return with_gradients(loss)(hidden, table, cotangent)
+
+    with generation.routes() as routes:
+        jax.eval_shape(fused, *draw(0))
+    taken = [route.kernel for route in routes if route.choice == "linear_ce"]
+    assert taken == ["mosaic"] * (1 if biased else 2), taken
+    products = {route.kernel for route in routes if route.choice == "grouped_matmul"}
+    assert products == (set() if biased else {"mosaic"}), products
+    assert_as_exact(jax.jit(fused), jax.jit(whole), draw, f"bf16 head{' biased' if biased else ''} fused",
+                    seeds=32, truth_fn=as_given(truth))
+
+
+def test_a_named_fused_heads_gradients_run_interpreted_on_a_host_of_no_gpu():
+    """A plain bf16 head's gradients on its fused loss named on a host (`linear_ce='mosaic'`, no GPU assumed):
+    its launches, the backward's products among them (`linear_ce.head_tile_gradients`), run interpreted on
+    the interpreted GPU, as the forward's does, where the backward's products asked a CPU target to
+    interpret them; its numerics are the check-1 test's above
+    (`test_a_bf16_heads_gradients_on_the_templates_products_hold_check_1`)."""
+    tokens, features, vocab = 64, 32, 80
+    keys = jax.random.split(jax.random.key(3), 3)
+    hidden = jax.random.normal(keys[0], (tokens, features), jnp.float32).astype(jnp.bfloat16)
+    table = jax.random.normal(keys[1], (vocab, features), jnp.float32).astype(jnp.bfloat16)
+    targets = jax.random.randint(keys[2], (tokens,), 0, vocab)
+
+    def loss(hidden, table):
+        head = OutputTable(table, vocab_major=True, precision=chunked.BF16)
+        losses = chunked.chunked_cross_entropy(hidden, head, targets, 2, tile=(32, 48), predict=False)[0]
+        return losses.sum()
+
+    with generation.chosen(linear_ce="mosaic"), generation.routes() as routes:
+        d_hidden, d_table = jax.grad(loss, argnums=(0, 1))(hidden, table)
+    assert [route.kernel for route in routes if route.choice == "linear_ce"] == ["mosaic", "mosaic"], routes
+    assert (d_hidden.shape, d_table.shape) == (hidden.shape, table.shape)

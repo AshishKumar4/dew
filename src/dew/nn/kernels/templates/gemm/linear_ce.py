@@ -53,8 +53,8 @@ def supports_dtype(dtype) -> bool:
 def linear_ce_allocations(tiles: Tiles, family: mosaic.Family, *, dtype, transpose_rhs: bool,
                           has_bias: bool = False, interpret: bool = False) -> Allocations:
     """Operand ring and side-vector staging allocations for `linear_ce`: rows `[block_m, block_k]`, vocab
-    weights `[block_n, block_k]` (transposed) or `[block_k, block_n]`, staged `targets` / optional `bias`,
-    and 1D per-row summary staging (`family.vector_stage`)."""
+    weights `[block_n, block_k]` (transposed) or `[block_k, block_n]`, and staged `targets` / optional
+    `bias`; its per-row summaries are written from registers (`_linear_ce_finish_tile`), staged nowhere."""
     del interpret
     block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
     columns = tile_columns(tiles, family)
@@ -64,8 +64,7 @@ def linear_ce_allocations(tiles: Tiles, family: mosaic.Family, *, dtype, transpo
     if has_bias:
         side_specs.append(((columns,), typed(jnp.float32)))
     sides = family.staging("side", side_specs)
-    row_stage = tuple(family.vector_stage((tiles.warpgroups, tiles.share), jnp.float32))
-    return Allocations(blocks, (sides["side_smems"], sides["side_barriers"], row_stage), (),
+    return Allocations(blocks, (sides["side_smems"], sides["side_barriers"]), (),
                        (((tiles.share, columns), jnp.float32),), ("matrix",), (), copied=('rows',))
 
 
@@ -108,13 +107,13 @@ def linear_ce_launch_of(tiles: Tiles, shape: tuple[int, int, int], dtype, *, tra
     return resources.Launch(scope, tiles.warpgroups, regs, most=most, producer=tiles.producers.of(LINEAR_CE))
 
 
-def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smems, side_barriers, row_stage,
+def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smems, side_barriers,
                            out_m, out_l, out_t, out_r, vocab: int, columns: int,
                            family: mosaic.Family, tiles: Tiles, round_logits: bool = False) -> None:
     """Reduce one `[share, columns]` fp32 logit tile into per-row `(m, l, target_logit, rest)` summaries
-    through the toolkit's native side-operand staging (`family.loaded`/`side_tile`) and vector store
-    (`family.stored`/`as_row`); with `round_logits` each logit rounds to bf16 before its bias and softmax,
-    as a bf16 head's product does (`precision.bf16_product`)."""
+    through the toolkit's native side-operand staging (`family.loaded`/`side_tile`), each written from its
+    registers (`family.vector_written`/`as_row`); with `round_logits` each logit rounds to bf16 before its
+    bias and softmax, as a bf16 head's product does (`precision.bf16_product`)."""
     row_start, ni, col_tile = tile
     part_row = row_start + tiles.share_row(wg)
     row_slice = pl.ds(part_row, tiles.share)
@@ -157,11 +156,11 @@ def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smem
             t_acc = t_acc + t_chunk
 
     assert m_acc is not None and l_acc is not None and t_acc is not None and r_acc is not None
-    row_smem = row_stage[0].at[wg] if row_stage else None
-    family.stored((family.as_row(m_acc), family.as_row(l_acc), family.as_row(t_acc), family.as_row(r_acc)),
-                  (out_m.at[ni, row_slice], out_l.at[ni, row_slice],
-                   out_t.at[ni, row_slice], out_r.at[ni, row_slice]),
-                  smem=row_smem)
+    # From registers, not by a staged bulk copy: a copy's alignment check (a `trap` under a branch) between
+    # a persistent launch's tiles put ptxas's warpgroup arrive in a divergent path, serializing every
+    # wgmma of an sm90 launch (C7520) and stepping its derivation down to a spilling mma.sync tile.
+    for summary, out in ((m_acc, out_m), (l_acc, out_l), (t_acc, out_t), (r_acc, out_r)):
+        family.vector_written(out.at[ni, row_slice], family.as_row(summary))
 
 
 def _merge_summaries(out_m: jax.Array, out_l: jax.Array, out_t: jax.Array, out_r: jax.Array
@@ -272,7 +271,7 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
                 }
             return jnp.ones((), jnp.bool_), steps, views, (row_start, ni, col_start)
 
-        def scope(side_smems, side_barriers, row_stage, *, streams):
+        def scope(side_smems, side_barriers, *, streams):
             def issue(wg, tile, walk, *, active):
                 del tile, active
                 mine_rows = pl.ds(tiles.share_row(wg), tiles.share)
@@ -287,7 +286,7 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
                 del store, active
                 _linear_ce_finish_tile(
                     wg, tile, accs, targets_gmem=targets_gmem, bias_gmem=bias_gmem,
-                    side_smems=side_smems, side_barriers=side_barriers, row_stage=row_stage,
+                    side_smems=side_smems, side_barriers=side_barriers,
                     out_m=out_m, out_l=out_l, out_t=out_t, out_r=out_r, vocab=vocab,
                     columns=block_n, family=family, tiles=tiles, round_logits=round_logits)
             family.persist(streams, (total_tiles,), schedule, issue, finish, consumers=consumers,
@@ -299,8 +298,7 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
         if bias_gmem is not None:
             side_specs.append(((block_n,), bias_gmem))
         sides = family.staging("side", side_specs)
-        row_stage = family.vector_stage((consumers, tiles.share), jnp.float32)
-        family.scoped(scope, sides["side_smems"], sides["side_barriers"], row_stage,
+        family.scoped(scope, sides["side_smems"], sides["side_barriers"],
                       streams=family.streams(allocations.blocks, tiles.stages, tiles.sharing,
                                              multicast=multicast(tiles, family, allocations.shared)))
 
@@ -482,31 +480,100 @@ def mosaic_linear_ce(x: jax.Array, weight: jax.Array, targets: jax.Array,
     rest)`), else `None` so `dew.objectives.lm.chunked._forward` runs its portable chunked XLA path
     untouched (rows 6103, 12136). A bf16 head (`precision` the `BF16_BF16_F32` algorithm) rounds each logit
     to bf16 before its bias and softmax, as `chunked._tile_logits` does forward and backward."""
-    from dew.nn.kernels import gemm
-
-    dtype_ok = supports_dtype(x.dtype) and jnp.dtype(x.dtype) == jnp.dtype(weight.dtype)
-    exact = exact_products(precision, x.dtype) if dtype_ok else False
-    # A bf16 head's algorithm (`chunked.BF16`), whose every logit rounds to bf16.
-    round_logits = precision is jax.lax.DotAlgorithmPreset.BF16_BF16_F32
     with xla_products.committed_context((x, weight, targets)):
         # The call's own platform, read before an interpreted host call assumes the interpreted target's.
         on_gpu = generation.backend() == "gpu"
         with xla_products.interpreted_context(interpret_on_cpu=True):
             interpreting = xla_products.interpreted(interpret_on_cpu=True)
-
-            def plan() -> Tiles | None:
-                if interpreting:
-                    return derive_linear_ce(
-                        (x.shape[0], weight.shape[0] if transpose_rhs else weight.shape[1], x.shape[1]),
-                        x.dtype, generation.interpreted_target(), transpose_rhs=transpose_rhs,
-                        has_bias=bias is not None, interpret=True)
-                return gemm._planned(MOSAIC_LINEAR_CE, MOSAIC_LINEAR_CE.bind(
-                    *gemm._abstract(x, weight), jax.ShapeDtypeStruct(targets.shape, jnp.int32),
-                    *gemm._abstract(bias), transpose_rhs=transpose_rhs, round_logits=round_logits,
-                    interpret=False))
-
-            case = LinearCECase(launched_whole(x, weight, targets, bias), exact, dtype_ok, plan, on_gpu)
-            if selection.select(LINEAR_CE_OP, case).kernel != "mosaic":
+            if not _fused(x, weight, targets, bias, transpose_rhs=transpose_rhs, precision=precision,
+                          on_gpu=on_gpu, interpreting=interpreting,
+                          whole=launched_whole(x, weight, targets, bias)):
                 return None
             return MOSAIC_LINEAR_CE(x, weight, targets, bias, transpose_rhs=transpose_rhs,
-                                    round_logits=round_logits, interpret=interpreting)
+                                    round_logits=precision is BF16_HEAD, interpret=interpreting)
+
+
+BF16_HEAD = jax.lax.DotAlgorithmPreset.BF16_BF16_F32
+"""A bf16 head's algorithm (`chunked.BF16`), whose every logit rounds to bf16."""
+
+
+def _fused(x, weight, targets, bias, *, transpose_rhs: bool, precision: jax.lax.PrecisionLike, on_gpu: bool,
+           interpreting: bool, whole: bool) -> bool:
+    """Whether `LINEAR_CE_OP` takes the head's fused loss (`mosaic_linear_ce`), read within the operands'
+    committed and interpreted contexts: `on_gpu` the call's own platform's, `interpreting` its launch's
+    (a host's, named), `whole` whether it reads its operands whole (`launched_whole`); `x` and `weight` as
+    the products read them (arrays or stand-ins)."""
+    from dew.nn.kernels import gemm
+
+    dtype_ok = supports_dtype(x.dtype) and jnp.dtype(x.dtype) == jnp.dtype(weight.dtype)
+    exact = exact_products(precision, x.dtype) if dtype_ok else False
+
+    def plan() -> Tiles | None:
+        if interpreting:
+            return derive_linear_ce(
+                (x.shape[0], weight.shape[0] if transpose_rhs else weight.shape[1], x.shape[1]),
+                x.dtype, generation.interpreted_target(), transpose_rhs=transpose_rhs,
+                has_bias=bias is not None, interpret=True)
+        return gemm._planned(MOSAIC_LINEAR_CE, MOSAIC_LINEAR_CE.bind(
+            *gemm._abstract(x, weight), jax.ShapeDtypeStruct(targets.shape, jnp.int32),
+            *gemm._abstract(bias), transpose_rhs=transpose_rhs, round_logits=precision is BF16_HEAD,
+            interpret=False))
+
+    case = LinearCECase(whole, exact, dtype_ok, plan, on_gpu)
+    return selection.select(LINEAR_CE_OP, case).kernel == "mosaic"
+
+
+def takes_head_gradients(states: jax.Array, table: jax.Array, targets: jax.Array, *, dtype,
+                         precision: jax.lax.PrecisionLike) -> bool:
+    """Whether a plain head's gradients (the bounded head's, `chunked._bounded_head_bwd`, of no bias, cap,
+    temperature, scale, exclusion or picked target) take the template's products, its logits' cotangent
+    formed in the first's epilogue (`head_tile_gradients`): a bf16 head's (`BF16_HEAD`: its cotangent
+    rounded to bf16 as both its backward products read it), wherever `LINEAR_CE_OP` takes its fused loss
+    of `states` and `table` multiplied in `dtype`, the head's operands' (read, never converted here)."""
+    if precision is not BF16_HEAD:
+        return False
+    x, weight = (jax.ShapeDtypeStruct(operand.shape, dtype) for operand in (states, table))
+    with xla_products.committed_context((states, table, targets)):
+        on_gpu = generation.backend() == "gpu"
+        with xla_products.interpreted_context(interpret_on_cpu=True):
+            return _fused(x, weight, targets, None, transpose_rhs=True, precision=precision, on_gpu=on_gpu,
+                          interpreting=xla_products.interpreted(interpret_on_cpu=True),
+                          whole=launched_whole(states, table, targets))
+
+
+def _logits_cotangent(acc, targets, peaks, masses, rests, d_loss, d_partition, columns) -> jax.Array:
+    """A tile of a bf16 head's logits' cotangent from its product's fp32 sums `acc` (`head_tile_gradients`'
+    epilogue): each logit the product rounded to bf16 as the head's (`chunked._tile_logits`), its
+    exponential against the row's maximum (`peaks`), then the categorical's one rule
+    (`categorical.logits_cotangent`) of the row's sum and rest (`masses`, `rests`) and its loss's and
+    partition's cotangents. A row's target, `targets`, and each column's place, `columns`, count from the
+    tile's first column (fp32, exact below 2**24)."""
+    logits = acc.astype(jnp.bfloat16).astype(jnp.float32)
+    exponentials = jnp.exp(logits - peaks[:, None])
+    share, target = categorical.logits_cotangent(exponentials, masses, rests, d_loss, d_partition)
+    return jnp.where(columns[None, :] == targets[:, None], target, share)
+
+
+def head_tile_gradients(states: jax.Array, matrix: jax.Array, targets: jax.Array, peaks: jax.Array,
+                        masses: jax.Array, rests: jax.Array, d_loss: jax.Array,
+                        d_partition: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """A bf16 head's gradients at one vocabulary tile (`takes_head_gradients`): the states' `[tokens,
+    features]` share and the tile's own `[columns, features]`, both fp32, from its logits' cotangent
+    (`_logits_cotangent`) formed in the epilogue of the tile's product over every token and rounded to bf16
+    as the head's backward reads it, then its two products (`gemm`, `gemm_t`): the template's walks, no
+    fp32 logits held. `states` and `matrix` (the tile's `[columns, features]` rows of the head) bf16,
+    `targets` each row's target counted from the tile's first column."""
+    from dew.nn.kernels import gemm
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    rows = tuple(Side(vector.astype(jnp.float32), ("rows",))
+                 for vector in (targets, peaks, masses, rests, d_loss, d_partition))
+    columns = Side(jnp.arange(matrix.shape[0], dtype=jnp.float32), ("columns",))
+    # Interpreted where the call's fused loss is (a host's, named; `mosaic_linear_ce`), its target the
+    # interpreted GPU's, as its launches.
+    with xla_products.interpreted_context(interpret_on_cpu=True):
+        d_logits = gemm.gemm(states, matrix, None, transpose_rhs=True, out_dtype=jnp.bfloat16,
+                             epilogue=Hook(_logits_cotangent, (*rows, columns)), interpret_on_cpu=True)
+        d_states = gemm.gemm(d_logits, matrix, None, out_dtype=jnp.float32, interpret_on_cpu=True)
+        d_matrix = gemm.gemm_t(d_logits, states, None, out_dtype=jnp.float32, interpret_on_cpu=True)[0]
+    return d_states, d_matrix
