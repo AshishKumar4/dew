@@ -23,7 +23,7 @@ from jax.core import ShapedArray
 from dew import _cache
 from dew._facts import Held
 from dew.nn.kernels import targets, tuning
-from dew.nn.kernels.templates import attention_algebra as algebra, report
+from dew.nn.kernels.templates import report
 from dew.nn.kernels.templates.attention import Kept, Kind, Side
 from dew.nn.kernels.templates.attention_mosaic_program import Tiles, _Identity, _width, bundle_of
 from dew.nn.kernels.templates.base import DERIVATIONS_HELD, derivation_contexts
@@ -441,8 +441,10 @@ def holds_prologue(op: MosaicForward, args: tuple, residuals: Kept, *, max_posit
         return None
     plain = dataclasses.replace(op, query_mod=None, query_kinds=(), query_dtypes=(), query_widths=(),
                                 query_trig=())
-    rare = op.scaled or op.bounded or op.rounds is not None or not algebra.headroom(args[2].dtype)
-    branches = (op,) if rare or not check_scaled else (op, dataclasses.replace(op, scaled=True))
+    # The scaled launch the call guards (`MosaicForward.guards_scaled`), checked beside its common one where
+    # it runs in place (`check_scaled`); none where the call guards none (a fast form's 16-bit call).
+    guarded = check_scaled and op.guards_scaled(args[2].dtype)
+    branches = (op, dataclasses.replace(op, scaled=True)) if guarded else (op,)
     # The call's query prologue's sides, its arguments' second to last (`_forward_call`'s, its packed keys'
     # bits last), and its arguments without them.
     query_params, unprologued = args[-2], (*args[:-2], (), args[-1])

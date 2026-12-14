@@ -518,14 +518,19 @@ class MosaicForward(_Mainloop[Tiles]):
         return (residuals is not Kept.SPLIT and self.splits == 1 and table is None and not self.in_key
                 and not targets.tpu(self.launch_target()))
 
+    def guards_scaled(self, value_dtype) -> bool:
+        """Whether the call's common walk may be rescued by a scaled one it guards (`_fwd`): a rescued call
+        (`rescues`, the accurate form's) of values with headroom, itself neither scaled, bounded nor walked
+        in rounds. A launch that decides its scaling in-kernel (`deciding`) guards none either."""
+        return (self.rescued and not (self.scaled or self.bounded or self.rounds is not None)
+                and algebra.headroom(value_dtype))
+
     def certified_walk(self, ba: tokamax.BoundArguments, config
                        ) -> Callable[[tuple, dict], jax.Array | tuple[jax.Array, ...]] | None:
         """Common walk alone when the call also guards a nested `scaled_op`, so certifying the common launch
         never compiles or blames it for the nested scaled launch."""
-        if (self.scales_in_kernel(ba) or self.bounded or self.rounds is not None
-                or not isinstance(config, Tiles) or not self.rescued
-                or not algebra.headroom(ba.arguments["value"].dtype)
-                or self.deciding(ba, config, target=self.launch_target())):
+        if (self.scales_in_kernel(ba) or not self.guards_scaled(ba.arguments["value"].dtype)
+                or not isinstance(config, Tiles) or self.deciding(ba, config, target=self.launch_target())):
             return None
 
         def walk_only(args: tuple, kwargs: dict) -> tuple[jax.Array, ...]:
@@ -546,8 +551,7 @@ class MosaicForward(_Mainloop[Tiles]):
             table, sources, scales, query_params, bits, residuals=residuals, interpret=interpret,
             config=config)
 
-        if (scaled or decides or self.bounded or hooks.rounds is not None or not algebra.headroom(value.dtype)
-                or not self.rescued):
+        if scaled or decides or hooks.rounds is not None or not self.guards_scaled(value.dtype):
             return dispatched(into=into_raw, active=active), None
         may = algebra.may_scale(product.joined(value, self.parts), keys_axis=1,
                                 initial=None if initial is None else initial.acc,
