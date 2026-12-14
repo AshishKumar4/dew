@@ -502,7 +502,7 @@ def test_a_narrow_gather_that_reads_the_master_is_planned_no_copy():
             def local(rows, bank):
                 return rows @ gather(bank).astype(jnp.bfloat16)
 
-            return jax.shard_map(local, mesh=mesh, in_specs=(P(), P("fsdp")), out_specs=P())(
+            return jax.shard_map(local, mesh=mesh, in_specs=(P(), P("fsdp")), out_specs=P(), check_vma=False)(
                 x, params["bank"]).sum()
 
         return program_reads(jax.make_jaxpr(loss)(params, x), params).casts
