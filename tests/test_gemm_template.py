@@ -814,7 +814,7 @@ def test_a_kernel_gradient_stored_through_its_rounding_is_the_rounded_gradient_w
     gradient widened to its master's) by one launch of an sm90's template at one tile (interpreted: grouped,
     dense, and a split's runs, summed before the rounding) or XLA's program, its sums a bf16 output's
     (`tgmm_call`'s `summed_as`), on par with its bf16 gradient widened after it (check 1) against the
-    float64 gradient so rounded; every value bf16's, no bf16 gradient stored and read back to widen it."""
+    float64 gradient; every value bf16's, no bf16 gradient stored and read back to widen it."""
     sizes = None if dense else SIZES
     pinned = {} if tile is None else {grouped_matmul.MosaicTgmm: tile}
 
@@ -829,8 +829,7 @@ def test_a_kernel_gradient_stored_through_its_rounding_is_the_rounded_gradient_w
         return gradient(x, dy, out_dtype=jnp.bfloat16).astype(jnp.float32)
 
     def truth(x, dy):
-        return _kernel_gradient(x.astype(jnp.float64), dy.astype(jnp.float64), sizes).astype(
-            jnp.bfloat16).astype(jnp.float64)
+        return _kernel_gradient(x.astype(jnp.float64), dy.astype(jnp.float64), sizes)
 
     with tuning.seen() as launched:
         jax.eval_shape(widened, *_gradient_rows_draw(0))
