@@ -1,5 +1,5 @@
 --index-url https://pypi.org/simple
---extra-index-url https://pypi.dewml.dev/staging/0.12.2.post22/ee24c1c168303eda/simple/
+--extra-index-url https://pypi.dewml.dev/staging/0.12.2.post22/b995a2b821dc7557/simple/
 --extra-index-url https://pypi.dewml.dev/simple
 
 absl-py==2.5.1 \
@@ -239,7 +239,7 @@ anywidget==0.11.0 \
     # via
     #   -c locks/cpu.txt
     #   egglog
-appnope==1.0.0 ; sys_platform == 'darwin' \
+appnope==1.0.0 ; os_name != 'nt' and sys_platform == 'darwin' \
     --hash=sha256:685db59cb6043c3c2e528adc0b3bce3a5f8d09bcf7492c6ea650d1b7421f3c49 \
     --hash=sha256:6fe0c04218aab65c54c4ff81638cdbf848d89f5653b74d68638a137f200dd16e
     # via
@@ -296,7 +296,7 @@ argon2-cffi-bindings==26.1.0 \
     # via
     #   -c locks/cpu.txt
     #   argon2-cffi
-array-record==0.8.4 ; sys_platform != 'win32' \
+array-record==0.8.4 ; (os_name != 'nt' and sys_platform == 'darwin') or (sys_platform != 'darwin' and sys_platform != 'win32') \
     --hash=sha256:30d419307e7ff9bdfee09b72bb95b8037ec889b32c04a277c2d5230cdcd79c81 \
     --hash=sha256:4ade949cccd7a34d531c09d5794f9b515a0488a17a3302051972a8ddac7c3be4 \
     --hash=sha256:8e20b15921186f9474af6455091d59fd483263152048ff6f703248cb7a52bc73 \
@@ -836,7 +836,7 @@ docstring-parser==0.18.0 \
     # via
     #   -c locks/cpu.txt
     #   tyro
-egglog==14.0.0 ; sys_platform != 'linux' \
+egglog==14.0.0 ; (os_name != 'nt' and sys_platform == 'darwin') or (sys_platform != 'darwin' and sys_platform != 'linux') \
     --hash=sha256:148db799dc218807914cb31511778872f66932e1c0f11618ef2fdcd64e955182 \
     --hash=sha256:1d173e24aec9a07b470e6a833fd797d2ae29f2494d0d14cb558d2339b78bf64c \
     --hash=sha256:2629ebb4cd1d3574095e5e6433d9fd2afd90bdf22a14c7eabc953027b5487e31 \
@@ -1300,7 +1300,7 @@ h11==0.16.0 \
     # via
     #   -c locks/cpu.txt
     #   httpcore
-hf-xet==1.7.0 ; platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64' \
+hf-xet==1.7.0 ; (os_name != 'nt' and platform_machine == 'AMD64') or (os_name != 'nt' and platform_machine == 'aarch64') or (os_name != 'nt' and platform_machine == 'amd64') or (os_name != 'nt' and platform_machine == 'arm64') or (os_name != 'nt' and platform_machine == 'x86_64') or (platform_machine == 'AMD64' and sys_platform != 'darwin') or (platform_machine == 'aarch64' and sys_platform != 'darwin') or (platform_machine == 'amd64' and sys_platform != 'darwin') or (platform_machine == 'arm64' and sys_platform != 'darwin') or (platform_machine == 'x86_64' and sys_platform != 'darwin') \
     --hash=sha256:0a9e802f33bf50c851abe45fc5380e61f959e2d369647d6742b79ad9d6c27cab \
     --hash=sha256:19c0e64f14175ccb6a1aff69e0d2ab9ec5269a560e6687abaf2b3fa4f73de7cd \
     --hash=sha256:2814a6e999d13464c4d679b788cc5d784eb5a4edfc638a31f10e9a11ab531ef8 \
@@ -1413,29 +1413,18 @@ jax==0.12.2.post22 \
     #   orbax-checkpoint
     #   qwix
     #   tokamax
-jaxlib==0.12.2.post21 ; platform_machine != 'x86_64' or sys_platform != 'linux' \
-    --hash=sha256:28c7796091f43f0f03609efcf01cd62915eb9ed80adc4f77344429013f40625d \
-    --hash=sha256:3101476f0613bc4d07791dc2be54faef47dd77a6c027130e3f89bb9b01ded91a \
-    --hash=sha256:3f72577ae5a089f3907c5bd4dfde8b23a90227391e4c71d49afacc6485a945d7 \
-    --hash=sha256:3fb12bcf16bc93d2bb21a6d07b23300914147ed80ba47f00f03b67c4a6226466 \
-    --hash=sha256:42907d4a61ba61f197c44cde8c832c8f00e6b39d340227f058b75d1832e3dc64 \
-    --hash=sha256:472d8690c88f26c71959046761afdd4772c27ab3b0404b5fca7df579e89a439a \
-    --hash=sha256:8b5eeaff00731aeec56e5e5c1db0b5e46feeeb0d3a2b9987b1a508c37ef49b51 \
-    --hash=sha256:96711edbcf493f525841c4aed88c601f8d201f83b809ae14da298c5077aa57e2 \
-    --hash=sha256:9b9b247a4bfcf6106a91c3d2116cd2cff1d634279d550717c194c833a133f8f8 \
-    --hash=sha256:d5cf5b002128382493da1e52bd2c9f793acb3af7f749d3f8b5ccca2fe87e412c \
-    --hash=sha256:ebf56ec5de972323bb3f1dc5191b54cc1493a084e9cbe54603ee6cba40f43ec0 \
-    --hash=sha256:fa1ad183b997145810dd705387cc6c016667090793b9b21dc3fd83850faa6dd3
-    # via
-    #   -c locks/cpu.txt
-    #   dewml (pyproject.toml)
-    #   jax
-    #   optax
-    #   qwix
-    #   tokamax
-jaxlib==0.12.2.post22 ; platform_machine == 'x86_64' and sys_platform == 'linux' \
+jaxlib==0.12.2.post22 \
+    --hash=sha256:062e10d9b23adb7ada52813e046bf1963db31e84d02cead46dac154d2913ad98 \
+    --hash=sha256:10a6f5f05d9de9c80bca1aafff65df48e96206fad5d091440c887e80c1de4221 \
     --hash=sha256:2afb8d532743ff8e95a6691644ea6041b1589500f85ecbd81cfebb5195b4f57a \
+    --hash=sha256:3ec75548c96c4d81a13dfd1344ab6f767405e142cf9807fcadae63b773cf54fd \
+    --hash=sha256:4ac308eb325cc92a1cd407916f79b8fef28f89cebb106a9112769eadd38dedf4 \
     --hash=sha256:72ab12218aebddd0a368e4e60e2e9cfaf47731f44a2bd495c5a8126e4c1783ef \
+    --hash=sha256:8d8ac0cbf9fb852a77d247e877150bb7d637218de7efc493dcf7200be1a79aef \
+    --hash=sha256:a1bd70906316c0e29138bbb7738af3b0b5be93aad0859173cf42265656f7543f \
+    --hash=sha256:bdf3975fd42376cb578745b61e5f938d879e7043f4e571b9472d054f2291577b \
+    --hash=sha256:d322704b71305d7b077e99b783f08ca7f14016b2022ca05fe7cf96079b392588 \
+    --hash=sha256:eeada7005bd909844d83a989de27398af8c4c88952e383a52dbe0fb61d410b65 \
     --hash=sha256:f31ecacb7032d55bf95eb308bacf36dc63a86c6bed7d7753ba2a1159099b5c2b
     # via
     #   -c locks/cpu.txt
@@ -2354,7 +2343,7 @@ pathspec==1.1.1 \
     # via
     #   -c locks/cpu.txt
     #   black
-pexpect==4.9.0 ; sys_platform != 'emscripten' and sys_platform != 'win32' \
+pexpect==4.9.0 ; (os_name != 'nt' and sys_platform == 'darwin') or (sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32') \
     --hash=sha256:7236d1e080e4936be2dc3e326cec0af72acf9212a7e1d060210e70a47e253523 \
     --hash=sha256:ee7d41123f3c9911050ea2c2dac107568dc43b2d3b0c7557a33212c398ead30f
     # via
@@ -2739,7 +2728,7 @@ psygnal==0.16.1 \
     # via
     #   -c locks/cpu.txt
     #   anywidget
-ptyprocess==0.7.0 ; os_name != 'nt' or (sys_platform != 'emscripten' and sys_platform != 'win32') \
+ptyprocess==0.7.0 ; os_name != 'nt' or (sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32') \
     --hash=sha256:4b41f3967fce3af57cc7e94b888626c18bf37a083e3651ca8feeb66d492fef35 \
     --hash=sha256:5c5d0a3b48ceee0b48485e0c26037c0acd7d29765ca3fbb5cb3831d347423220
     # via
@@ -2812,7 +2801,7 @@ pyasn1-modules==0.4.2 \
     # via
     #   -c locks/cpu.txt
     #   google-auth
-pycparser==3.11 ; implementation_name != 'PyPy' \
+pycparser==3.11 ; (implementation_name != 'PyPy' and os_name != 'nt') or (implementation_name != 'PyPy' and sys_platform != 'darwin') \
     --hash=sha256:51d5a8ba2be0bbe440b99d2112604c95bbbc3c2748a64260186c541e1729cd80 \
     --hash=sha256:d875f09c3507d00e1aba0eecc6dcadc1352f30fff09dc6bff2f1c2935e97c2bc
     # via
@@ -3061,7 +3050,7 @@ pywin32==312 ; sys_platform == 'win32' \
     # via
     #   -c locks/cpu.txt
     #   portalocker
-pywinpty==3.0.5 ; os_name == 'nt' \
+pywinpty==3.0.5 ; os_name == 'nt' and sys_platform != 'darwin' and sys_platform != 'linux' \
     --hash=sha256:03bb3c16d691d9242267201830bcd0e64a9b663170e9042bc84b210da9de15ac \
     --hash=sha256:22ce1b780d89821cc52daf6eac0708af22d93d000ce9c7c07e37489db8594598 \
     --hash=sha256:24366280a8aa677323da87bec729cb3ea3b35367386cece0978bdc6e4695c690 \
@@ -4043,7 +4032,7 @@ tyro==1.0.16 \
     # via
     #   -c locks/cpu.txt
     #   dewml (pyproject.toml)
-tzdata==2026.5 \
+tzdata==2026.5 ; os_name != 'nt' or sys_platform != 'darwin' \
     --hash=sha256:8cc73c0a0bfca7dbfa59235d60b2eff82231dee33f53d206db1acd9173cfc0a7 \
     --hash=sha256:b683bd1b6659ddcd810ff02ad09ba821d4bf1065072805063eb35c49617905ac
     # via
@@ -4064,7 +4053,7 @@ urllib3==2.8.0 \
     #   botocore
     #   requests
     #   xprof
-uvloop==0.23.0 ; sys_platform != 'win32' \
+uvloop==0.23.0 ; (os_name != 'nt' and sys_platform == 'darwin') or (sys_platform != 'darwin' and sys_platform != 'win32') \
     --hash=sha256:0305871ac712f54b62af73f943dbf21ae3ce80a44bc0f0151424484affa85645 \
     --hash=sha256:090865d8ce7a03986755a3ce711b7dd0d4b44eb14ab74368b717f3fad1180208 \
     --hash=sha256:098a85e1393ef5202767b7e5fb41a32cd8bd81e6ee4af364c179801c4aa3f6d4 \

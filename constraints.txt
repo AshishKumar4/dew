@@ -13,7 +13,7 @@
 # Pages directly, which refuses a resolve's burst with HTTP 429), whose files /simple lists once a pin locking
 # them has passed main's train (row 6829). Named before the index, so it answers for the fork's projects and
 # the index for every other; the next pin removes it.
---extra-index-url https://pypi.dewml.dev/staging/0.12.2.post22/ee24c1c168303eda/simple/
+--extra-index-url https://pypi.dewml.dev/staging/0.12.2.post22/b995a2b821dc7557/simple/
 # BEGIN package index (site/scripts/gen_install.py)
 --extra-index-url https://pypi.dewml.dev/simple
 # END package index
