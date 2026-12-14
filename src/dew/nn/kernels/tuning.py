@@ -1836,7 +1836,8 @@ def _forked() -> None:
     _QUEUED.clear()
 
 
-os.register_at_fork(after_in_child=_forked)
+if hasattr(os, "register_at_fork"):  # processes fork on POSIX alone, not on Windows
+    os.register_at_fork(after_in_child=_forked)
 
 
 def _queued_choices(target: str, directory: str, written: dict[str, _records.JSON]) -> None:
