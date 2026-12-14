@@ -1557,9 +1557,10 @@ type TraceContext = tuple[tuple, jax.sharding.Mesh, tuple, tuple, tuple, tuple, 
 def trace_context(*, facts_apart: bool = False) -> TraceContext:
     """This thread's context a trace reads beside its function and argument types: the key of a trace kept
     outside the compile point. What JAX keys a trace on (its configuration's traced states, meshes and
-    contexts, and Dew's contexts but `_cache.RECORDING`, which a trace records into); the concrete mesh in
-    place, read even in a trace, unlike `jax.sharding.get_mesh`; what a model reads from the step's own
-    entry, by value (`dew.nn.sharding.trace_context`, not what the entry sets anew, `sharding.STATED`); every
+    contexts, and Dew's contexts but the launches and routes a trace records, `_cache.unrecorded`); the
+    concrete mesh in place, read even in a trace, unlike `jax.sharding.get_mesh`; what a model reads from the
+    step's own entry, by value (`dew.nn.sharding.trace_context`, not what the entry sets anew,
+    `sharding.STATED`); every
     other context variable set but those no trace reads (`_cache.untraced`); Flax's logical axis rules; Dew's
     environment variables that may change a computation, each by its contents (`dew._environment.KEYED`, no
     store's location); whether XLA's flags ask for deterministic
@@ -1579,8 +1580,8 @@ def trace_context(*, facts_apart: bool = False) -> TraceContext:
     from dew._devices import deterministic_ops_requested
     from dew.nn import sharding
 
-    # Read as no trace records into (`_cache.unrecorded`, the one owner of `RECORDING`'s defaults), so the key
-    # holds alike under any enclosing recording.
+    # Read as no trace records launches or routes into (`_cache.unrecorded`), so the key holds alike under
+    # any enclosing recording; a weighing's collection in it, which no held trace replays.
     with _cache.unrecorded():
         traced = jax_config.trace_context()
     apart = _cache.UNTRACED | sharding.STATED | (_cache.READ_AS_FACTS if facts_apart else set())
@@ -1620,16 +1621,26 @@ def kernel_context() -> PriceContext | None:
     program traces them or certification replays them alone: inside a program (`_PASSING`), which changes no
     kernel's body but its hooks', whose traced programs their names hold (`report.called_name`), and under no
     judge (`report.judging`), whose verdicts pick a tile their names hold too and remake their binaries,
-    never the module a kernel lowers to; under no route choices (`generation.chosen`) and lowered as
-    written (`LOWERED_AS_REWRITTEN`), which choose a program's launches and their configs, each a part of
-    its kernels' names, never a launch's body."""
+    never the module a kernel lowers to; under no route choices, pins or tuned picks (`generation.chosen`,
+    `tuning.pinned`, `tuning.tune`) and lowered as written (`LOWERED_AS_REWRITTEN`), which choose a
+    program's launches and their configs, each a part of its kernels' names, never a launch's body;
+    recording into none of a trace's collections (`_cache.RECORDING`: a certification's capture, a routes
+    block), which a trace records its launches into, the program the same under any of them; and certified
+    on no device, for no run's devices, read for no binaries (`report.certifying`, `report.targeting`,
+    `compiling.for_devices`, `compiling.kernels_read`), which pick the device a launch's configs are
+    certified and compiled on, whose capacities its launch's identity holds (`report._identity`), never what
+    a kernel's body is (a kernel named while a compile-only GPU certified it and again in a program on no
+    certifying device was two contexts, which no store keyed from then on)."""
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import compiling, report
 
     # Certifying a launch's reverse (`report._PULLED`) names its forward's kernels as the step does.
     with (_records.scoped(_PASSING, value=True), _records.scoped(report._PULLED, value=False),
           _records.scoped(LOWERED_AS_REWRITTEN, value=False), _cache.KERNEL_JUDGED(None),
-          _cache.KERNEL_CHOICES(())):
+          _cache.KERNEL_CHOICES(()), _cache.KERNEL_PINS(()), _cache.KERNEL_TUNES(0), _cache.unrecorded(),
+          _cache.KERNEL_WEIGHED(None), _records.scoped(report._CERTIFYING, None),
+          _records.scoped(report._TARGETED, None), _records.scoped(compiling._FOR_DEVICES, value=False),
+          _records.scoped(compiling._KERNELS_READ, value=False)):
         return price_context()
 
 

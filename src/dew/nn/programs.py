@@ -148,12 +148,23 @@ def with_bodies_of(equation: jcore.JaxprEqn, params: dict) -> jcore.JaxprEqn:
         equation.effects, *(outer_effects(body.effects) for body in jax_core.jaxprs_in_params(params))))
 
 
-def equations(jaxpr: jcore.Jaxpr) -> Iterator[jcore.JaxprEqn]:
+def equations(jaxpr: jcore.Jaxpr, *, distinct: bool = False) -> Iterator[jcore.JaxprEqn]:
     """Every equation of `jaxpr` and of every program within it, at any depth (`jax.extend.core.subjaxprs`):
-    a call's, a loop's, a branch's, a custom derivative's, a kernel's."""
+    a call's, a loop's, a branch's, a custom derivative's, a kernel's; each program at every equation that
+    calls it, or once where `distinct` (a body calling one jitted body twice at each of 12 levels holds it
+    4096 times over, once by identity)."""
+    yield from _equations(jaxpr, set() if distinct else None)
+
+
+def _equations(jaxpr: jcore.Jaxpr, seen: set[int] | None) -> Iterator[jcore.JaxprEqn]:
+    """`equations`' walk, each program once by its identity where `seen` holds those walked."""
+    if seen is not None:
+        if id(jaxpr) in seen:
+            return
+        seen.add(id(jaxpr))
     yield from jaxpr.eqns
     for inner in jcore.subjaxprs(jaxpr):
-        yield from equations(inner)
+        yield from _equations(inner, seen)
 
 
 HOST_CALLS = frozenset({pure_callback_p, io_callback_p, debug_callback_p})

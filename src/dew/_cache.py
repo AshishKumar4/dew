@@ -648,11 +648,15 @@ def read_as_fact[Variable: contextvars.ContextVar](variable: Variable) -> Variab
 
 @contextlib.contextmanager
 def unrecorded() -> Iterator[None]:
-    """A block whose traces record into none of a trace's collections (`RECORDING`): a nested trace whose
-    launches and routes are its caller's to record (a portable walk under its dispatch's receipt) keys alike
-    under every receipt around it, so one cached trace serves them all, where each receipt's identity traced
-    it again (row 6740). A trace that records launches or routes of its own is not one to run here: its
-    records would be dropped."""
+    """A block whose traces record no launches or routes (`KERNEL_SEEN`, `KERNEL_ROUTES`): a nested trace
+    whose launches and routes are its caller's to record (a portable walk under its dispatch's receipt) keys
+    alike under every receipt around it, so one cached trace serves them all, where each receipt's identity
+    traced it again (row 6740). A trace that records launches or routes of its own is not one to run here: its
+    records would be dropped. A weighing's collection (`KERNEL_WEIGHED`) stays, in the trace's key too
+    (`dew.nn.kernels.options.trace_context`): no held trace replays the calls it weighed, as
+    `dew.nn.kernels.tuning.noted` replays the launches it took, so a product traced outside a weighing traces
+    again within it, where a key without it reused the trace and weighed none of its calls (a fused
+    epilogue's neighbours priced as costing its launch nothing)."""
     with KERNEL_SEEN(None), KERNEL_ROUTES(()):
         yield
 

@@ -656,12 +656,60 @@ def waited_whole(work: Work, target: targets.GpuTarget) -> float:
                 for chain in work.chains), default=0.0)
 
 
+@functools.cache
+def core_rates(target: targets.GpuTarget) -> Rates:
+    """One program's rates on `target` (`rates` but the device's): a GPU multiprocessor's, its device memory
+    the launch's whole to price (`seconds`), none of a program's own; a TPU core's with its HBM copies at its
+    share of the device's bandwidth, which its DMA engines copy at for its program alone."""
+    at = rates(target, device=False)
+    if not targets.tpu(target) or (whole := rates(target, device=True).device) is None:
+        return at
+    return at._replace(device=whole / (target.multiprocessors or 1))
+
+
+def core_computed(work: Work, target: targets.GpuTarget) -> float:
+    """A TPU core's seconds computing `work`: its MXU's or its vector and transcendental units' together
+    (`grouped`), at its rates (`core_rates`), the longer."""
+    ran = grouped(units(work, core_rates(target))[0], target)
+    return max(ran.tensor, ran.cuda)
+
+
+def copy_exposed(copied: float, ran: float, target: targets.GpuTarget) -> float:
+    """The seconds a TPU core's program waits on a copy of `copied` bytes past the `ran` seconds it computed
+    beside it since its start (`core_computed`): the copy's time at its core's HBM rate (`core_rates`) less
+    those, none less than none. A copy waited at once (a walk's first block, a load or a store its next
+    statement reads) waits its whole time; one a step ahead, what of it outlasts the step."""
+    rate = core_rates(target).device
+    return max(0.0, copied / rate - ran) if rate else 0.0
+
+
+def grouped(on_units: UnitSeconds, target: targets.GpuTarget) -> UnitSeconds:
+    """`on_units` as the units that issue apart take them (`overlapped`, an algebra walk's pieces): each its
+    own on a GPU; on a TPU core its vector and transcendental units' together (one VLIW sequencer issuing
+    both), stated as the vector unit's."""
+    if not targets.tpu(target):
+        return on_units
+    return on_units._replace(cuda=on_units.cuda + on_units.special, special=0.0)
+
+
+def overlapped(on_units: UnitSeconds, target: targets.GpuTarget, waited: float = 0.0) -> float:
+    """A program's seconds over its units (`units`, at one multiprocessor's rates, a TPU core's or the
+    device's): the longest unit's on a GPU, whose units issue apart; on a TPU core the longest of its groups
+    (`grouped`: its MXU's, its vector and transcendental units' together, the MXU's pushes beneath them, its
+    HBM copies', which its DMA engines run beside its compute), past the copies' seconds it waits on with
+    nothing beside them (`waited`, `copy_exposed`), which add."""
+    issued = grouped(on_units, target)
+    if not targets.tpu(target):
+        return max(issued)
+    return max(issued._replace(device=max(0.0, issued.device - waited))) + waited
+
+
 def walked(work: Work, target: targets.GpuTarget) -> float:
     """The seconds a program of a template's tile walk spends on `work` by the work-span model: its units'
-    work overlapped, each at its rate on one multiprocessor, the longest unit's time (`units`), or its span
-    at an in-kernel step's latency where longer (`spanned`); its device bytes the launch's, which a form of
-    its algebra does not change; or its longest dependent path where longer (`path`)."""
-    return max(*units(work, rates(target, device=False))[0], path(work, target))
+    work overlapped, each at its rate on one multiprocessor (`units`, `overlapped`), or its span at an
+    in-kernel step's latency where longer (`spanned`); its device bytes the launch's, which a form of its
+    algebra does not change; or its longest dependent path where longer (`path`)."""
+    return max(overlapped(units(work, rates(target, device=False))[0], target), path(work, target))
 
 
 def seconds(work: Work, target: targets.GpuTarget) -> float:
@@ -671,7 +719,7 @@ def seconds(work: Work, target: targets.GpuTarget) -> float:
     where unmeasured): a server's price of a step (`attention_decode.priced_step`), where `walked` is one
     program's."""
     launch = target.launch_seconds or 0.0
-    worked = max(*units(work, rates(target, device=True))[0], path(work, target))
+    worked = max(overlapped(units(work, rates(target, device=True))[0], target), path(work, target))
     return worked + work.kernels * launch
 
 
@@ -750,11 +798,13 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
     per_program = dataclasses.replace(work, **shared, kernels=0)
     per_sm = spread(count, target.multiprocessors or 1)
     waves = spread(count, wave(target.multiprocessors, resident))
-    at = rates(target, device=False)
+    at = core_rates(target)
     on_units = units(per_program, at)[0]
     turns = serial and target.clocks.copy is not None
     exposed = waited_whole(per_program, target) if turns else 0.0
-    throughput = max(max(on_units), on_units.tensor + on_units.issue if serial else 0.0)
+    # A TPU core's copies its program waits on with nothing beside them (`Chain.exposed`, `copy_exposed`).
+    taken = overlapped(on_units, target, waited_whole(per_program, target) if targets.tpu(target) else 0.0)
+    throughput = max(taken, on_units.tensor + on_units.issue if serial else 0.0)
 
     multiprocessor = target.architecture.multiprocessor
     share = 1.0 if multiprocessor is None else multiprocessor.resident_issue_share
@@ -771,8 +821,8 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
         bound = latency_bound(per_program, at, target, held=(1 + share * (held - 1)) * warps)
         if not turns:
             return held * max(throughput, bound)
-        overlapped = held * max(max(on_units), bound)
-        return max(overlapped, on_units.tensor + on_units.issue + (exposed if held == 1 else 0.0))
+        alone = on_units.tensor + on_units.issue + (exposed if held == 1 else 0.0)
+        return max(held * max(taken, bound), alone)
 
     # Its full waves at the residency it holds, then its last at the programs left (the review of
     # lane/toolkit 61dd3c7d2: three programs at two resident are a wave of two and one of one).

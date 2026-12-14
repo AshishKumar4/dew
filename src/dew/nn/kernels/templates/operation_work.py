@@ -17,6 +17,7 @@ from jax._src.pallas import primitives as pallas
 from jax._src.pallas.mosaic import primitives as tpu
 from jax._src.pallas.mosaic_gpu import core as gpu_core, primitives as gpu
 from jax._src.state import primitives as state
+from jax.experimental.mosaic.gpu import fragmented_array as fragments
 
 from dew.nn.division_primitive import correctly_rounded_divide_p
 from dew.nn.kernels import targets
@@ -354,3 +355,48 @@ def _software_division(inputs: Sequence, outputs: Sequence, target: targets.GpuT
                                   {"new_dtype": np.dtype(np.float32)}, target, forms=forms)
                    for aval in inputs if np.dtype(aval.dtype) != np.float32), Work())
     return repeated(stated, sum(elements_of(aval) for aval in outputs)) + widened
+
+
+def _redux(primitive, dtype, capability: tuple[int, int] | None) -> bool:
+    """Whether Mosaic GPU lowers a reduction across all of a warp's lanes by `redux.sync`, no shuffle
+    (`FragmentedArray.reduce`'s `redux_op`): a 32-bit integer's sum, maximum or minimum, and an fp32 maximum
+    or minimum where the kernel lowers for compute `capability` 10.x (`generation.lowering_capability`;
+    a datacenter Blackwell alone has the float form)."""
+    if np.dtype(dtype).itemsize == 4 and np.issubdtype(dtype, np.integer):
+        return primitive in (lax.reduce_sum_p, lax.reduce_max_p, lax.reduce_min_p)
+    blackwell = capability is not None and capability[0] == 10
+    return blackwell and np.dtype(dtype) == np.float32 and primitive in (lax.reduce_max_p, lax.reduce_min_p)
+
+
+def laid_reduction(layout: fragments.TiledLayout, value, axes: Sequence[int], threads: int,
+                   primitive, capability: tuple[int, int] | None) -> Work | None:
+    """A reduction of `value`, laid out as `layout`, along `axes`, as Mosaic GPU's `FragmentedArray.reduce`
+    lowers it: each thread combines its registers' values per output it keeps, then exchanges them across the
+    lanes `layout` spreads `axes` over, log2 of them rounds of a shuffle per 32-bit word and a combine per
+    value, on each of the role's `threads`; None where `layout` states no such lowering (a scalar's, an axis
+    no tile holds, an exchange across warps, a full-warp one `redux.sync` may take, `_redux`)."""
+    shape = tuple(value.shape)
+    untiled = len(shape) - len(layout.base_tile_shape)
+    kept = tuple(size for axis, size in enumerate(shape) if axis not in axes)
+    if not kept or any(axis < untiled for axis in axes):
+        return None
+    reduced = layout.reduce(tuple(axis - untiled for axis in axes))
+
+    def spread(dims) -> int:
+        return math.prod(dim.times for dim in dims if isinstance(dim, fragments.Replicated))
+
+    if spread(reduced.warp_dims) > spread(layout.warp_dims):
+        return None
+    # As the lowering decides: every lane dimension one the reduction collapses (`all_lanes`).
+    every_lane = all(isinstance(target, fragments.Replicated) and not isinstance(source, fragments.Replicated)
+                     for source, target in zip(layout.lane_dims, reduced.lane_dims, strict=True))
+    if every_lane and _redux(primitive, value.dtype, capability):
+        return None
+    rounds = int(math.log2(spread(reduced.lane_dims) // spread(layout.lane_dims)))
+    # A thread's values in and out as its registers hold them (a replicated layout's every copy's).
+    given = math.prod(layout.registers_shape(shape)) * layout.vector_length
+    kept_values = math.prod(reduced.registers_shape(kept)) * reduced.vector_length
+    words = math.prod(reduced.registers_shape(kept)) * math.ceil(
+        reduced.vector_length * np.dtype(value.dtype).itemsize / 4)
+    return Work(operations=(given - kept_values + rounds * kept_values) * threads,
+                shuffles=rounds * words * threads)

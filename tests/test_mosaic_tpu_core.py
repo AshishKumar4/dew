@@ -226,3 +226,139 @@ def test_a_tpu_walk_counts_hbm_rereads_and_holds_accumulators():
             np.testing.assert_array_equal(np.asarray(got), expected)
 
     assert not mosaic_tpu.MXU.atomic_adds and mosaic_sm90.WGMMA.atomic_adds
+
+
+def test_a_tpu_cores_copies_cost_it_only_where_its_program_waits_on_them():
+    """A TPU core's copies from its HBM run beside its compute (`cost.overlapped`): of two programs of one
+    vector work, the one copying for half its compute's time costs a v5e, a v6e and an H100 no more than the
+    one copying a twentieth; a program waiting on a copy with nothing beside it (`Chain.exposed`) costs a TPU
+    core that wait the more; and a TPU core's vector and transcendental work add, one sequencer issuing
+    both."""
+    from dew.nn.kernels import targets
+    from dew.nn.kernels.templates import cost
+
+    def priced(target, **work) -> float:
+        return cost.launch_seconds(cost.Work(operations=1 << 30, **work), 1, target)
+
+    for name in ("v5e", "v6e", "sm90"):
+        target = targets.TARGETS[name]
+        at = cost.rates(target, device=True)
+        computed = (1 << 30) / at.cuda
+        lean, rich = (priced(target, device_bytes=int(share * computed * at.device)) for share in (0.05, 0.5))
+        assert lean == rich, (name, lean, rich)
+        if targets.tpu(target):
+            waiting = [priced(target, chains=(cost.Chain(exposed=share * computed),))
+                       for share in (0.25, 0.5)]
+            assert priced(target) < waiting[0] < waiting[1], (name, waiting)
+            assert priced(target) < priced(target, exponentials=int(0.5 * computed * at.special)), name
+
+
+def test_a_tpu_walk_waits_its_first_blocks_and_its_stores_and_hides_each_block_a_step_ahead():
+    """A TPU core's program waits out the copies nothing runs beside (`emission`'s count of a DMA's wait,
+    `Chain.exposed`): an attention forward's walk on a v5e its query tile's, its first key and value blocks'
+    and its output's, none of the blocks it copies a step ahead. So its walk over twice the keys waits as
+    long, and one over twice the key block waits that block's added bytes the longer, at its core's HBM
+    rate."""
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import attention as template, attention_mosaic, cost
+    from dew.nn.kernels.templates.attention_mosaic_derivation import forward_price_work
+
+    def exposed(tokens: int, block_k: int) -> float:
+        # The forward's launch as its derivation counts it at the tile (its emission's work).
+        query = jax.ShapeDtypeStruct((1, tokens, 4, 128), jnp.bfloat16)
+        spans = template.spans(tokens, tokens, 1)
+        op, args = attention_mosaic._forward_call(query, query, query, spans, None, scale=None,
+                                                  natural=attention_mosaic.NATURAL)
+        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
+        family = op._named(target.generation, query.dtype, tokens)["mxu"]
+        tiles = next(config for config in op.offered(ba, family, target)
+                     if (config.block_q, config.block_k, config.columns) == (256, block_k, None))
+        ((work, *_),) = forward_price_work(*op._price_inputs(ba), tiles, target)
+        return max(chain.exposed for chain in work.chains)
+
+    with generation.assumed("v5e"):
+        target = generation.gpu_target()
+        rate = cost.core_rates(target).device
+        short, long, wider = exposed(2048, 512), exposed(4096, 512), exposed(2048, 1024)
+    assert short == long > 0
+    # The key and value blocks' added bytes, read back from their wait at the core's HBM rate.
+    assert round((wider - short) * rate) == 2 * 512 * 128 * 2
+
+
+def test_a_tpu_kernels_prologue_copy_and_its_conditional_store_both_wait_on_its_path():
+    """A TPU kernel's copy started before a walk of one static trip (a scan, counted trip by trip, its slot by
+    value) and waited in it, then a store a branch on its data makes at once: its program waits out both
+    in turn (`emission`'s count, `Chain.exposed`), the branch's wait after the walk's, not beside it."""
+    from jax import lax
+    from jax.experimental.pallas import tpu as pltpu
+
+    from dew.nn import programs
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import cost, emission
+
+    def kernel(source, out, slots, semaphores):
+        pltpu.make_async_copy(source.at[0], slots.at[0], semaphores.at[0]).start()
+
+        def walk(index, carry):
+            pltpu.make_async_copy(source.at[0], slots.at[index % 2], semaphores.at[index % 2]).wait()
+            return carry
+
+        lax.fori_loop(0, 1, walk, 0)
+
+        # A branch on the data it copied, which no count holds.
+        @pl.when(slots[0, 0, 0] > 0)
+        def _():
+            pltpu.sync_copy(slots.at[0], out)
+
+    tile = jax.ShapeDtypeStruct((2, 8, 128), jnp.float32)
+    call = pl.pallas_call(kernel, out_shape=jax.ShapeDtypeStruct(tile.shape[1:], tile.dtype), grid=(2,),
+                          in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
+                          out_specs=pl.BlockSpec(memory_space=pl.ANY),
+                          scratch_shapes=[pltpu.VMEM(tile.shape, tile.dtype), pltpu.SemaphoreType.DMA((2,))])
+    with generation.assumed("v5e"):
+        rate = cost.core_rates(generation.gpu_target()).device
+        traced = jax.make_jaxpr(call)(tile)
+        (launch,) = (equation for equation in programs.equations(traced.jaxpr)
+                     if equation.primitive in programs.NATIVE_KERNELS)
+        (role,) = emission.emitted_of(launch, cost.Stated(steps=1)).roles
+    waited = max(chain.exposed for chain in role.fixed.chains)
+    # The copy's bytes and the store's, read back from their waits at the core's HBM rate.
+    assert round(waited * rate) == 2 * 8 * 128 * 4
+
+
+def test_a_v5e_prices_an_attention_forwards_tiles_in_the_order_it_runs_them():
+    """A v5e's attention forward (B1 S8192 32/8 heads d128) at tiles within its default VMEM, priced as it
+    runs them: a deep query tile rereading its keys and values less first, ahead of the shallow one of the
+    widest key block the longest of its units took, and that one ahead of a shallower one; its copies' waits
+    at each program's start and end (`Chain.exposed`) part what the longest unit alone priced alike."""
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import attention as template, attention_mosaic
+
+    tokens = 8192
+    query = jax.ShapeDtypeStruct((1, tokens, 32, 128), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((1, tokens, 8, 128), jnp.bfloat16)
+    with generation.assumed("v5e"):
+        target = generation.gpu_target()
+        op, args = attention_mosaic._forward_call(query, key, key, template.spans(tokens, tokens, 1), None,
+                                                  scale=None, natural=attention_mosaic.NATURAL)
+        ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
+        family = op._named(target.generation, query.dtype, tokens)["mxu"]
+        offered = {(config.block_q, config.block_k): config for config in op.offered(ba, family, target)
+                   if config.columns is None}
+        tiles = ((512, 1024), (256, 2048), (128, 2048))
+        prices = [op.price_config(ba, offered[tile], target) for tile in tiles]
+    assert prices == sorted(prices), prices
+
+
+def test_a_tpu_walks_pieces_are_the_price_its_greedy_and_exact_extractions_both_read():
+    """An algebra walk's pieces on a TPU core (`algebra.cost.Walk.pieces`), whose longest the exact extraction
+    and its oracle minimize, are its tile's units as `cost.walked` prices them: its vector and transcendental
+    work one piece, which a softmax tile takes both of, so both extractions read the greedy one's price."""
+    from dew.algebra import cost as algebra_cost
+    from dew.nn.kernels import targets
+    from dew.nn.kernels.templates import cost
+
+    work = cost.Work(operations=1 << 24, exponentials=1 << 22)
+    for name in ("v5e", "v6e", "sm90"):
+        target = targets.TARGETS[name]
+        assert max(algebra_cost.Walk(target).pieces(work)) == cost.walked(work, target), name

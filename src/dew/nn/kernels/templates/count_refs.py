@@ -1,6 +1,7 @@
 """The refs a kernel body's count holds by what they are (`emission.emitted`): the barriers a kernel
-allocates, a warpgroup's cp.async groups in flight and the buffers of data it reads and writes; and what a
-loop's trips land on those barriers and groups that the count's next roles read as arriving (`Arrivals`)."""
+allocates (a TPU core's DMA semaphores among them), a warpgroup's cp.async groups in flight and the buffers
+of data it reads and writes; and what a loop's trips land on those barriers and groups that the count's next
+roles read as arriving (`Arrivals`)."""
 
 import dataclasses
 from collections.abc import Mapping
@@ -8,17 +9,20 @@ from collections.abc import Mapping
 import jax
 import jax.numpy as jnp
 from jax._src import core as jax_core
+from jax._src.pallas.mosaic import core as tpu_core
 from jax._src.pallas.mosaic_gpu import core as gpu_core
 from jax._src.state import types as state_types
 
+from dew.nn import programs
+from dew.nn.kernels.templates import transfer_work
 from dew.nn.kernels.templates.cost import Chain, Work
 
 
 @dataclasses.dataclass(frozen=True)
 class Barrier:
-    """A barrier array a kernel allocates (its own operand or its scope's, `run_scoped`), as every
-    warpgroup's count holds it: one allocation however each role's branch names it, so what one warpgroup
-    lands on it another's wait reads (`Arrivals`)."""
+    """A barrier array a kernel allocates (its own operand or its scope's, `run_scoped`), or a TPU core's DMA
+    semaphores, as every warpgroup's count holds it: one allocation however each role's branch or a loop's
+    body names it, so what one warpgroup lands on it another's wait reads (`Arrivals`)."""
 
     allocated: jax_core.Var
 
@@ -57,9 +61,24 @@ def barrier_of(var: jax_core.Var) -> Barrier | None:
     aval = var.aval
     inner = aval.inner_aval if isinstance(aval, state_types.AbstractRef) else None
     if isinstance(inner, jax_core.ShapedArray) and isinstance(
-            inner.dtype, gpu_core.BarrierType | gpu_core.ClusterBarrierType):
+            inner.dtype, gpu_core.BarrierType | gpu_core.ClusterBarrierType | tpu_core.DMASemaphore):
         return Barrier(var)
     return None
+
+
+def dma_slot(equation, values: list) -> tuple:
+    """The semaphore slot a TPU copy's start or its destination's wait names: the semaphores' allocation as
+    the count holds it (`Barrier`) or its variable, and its index as its transforms' leaves name it
+    (`transfer_work.slot`), so a step's own slot and the one it prefetches are apart, by value where the count
+    holds it."""
+    _, _, semaphore, _, _ = equation.params["tree"].unflatten(list(range(len(equation.invars))))
+    transformed = isinstance(semaphore, state_types.TransformedRef)
+    at, transforms = (semaphore.ref, semaphore.transforms) if transformed else (semaphore, ())
+    allocation = values[at] if isinstance(values[at], Barrier) else equation.invars[at]
+    # An index the count holds concretely by its value (a scan's trip's slot, a prologue's literal one).
+    named = [int(values[leaf]) if programs.integral_scalar(values[leaf]) else equation.invars[leaf]
+             for leaf in jax.tree.leaves(transforms)]
+    return allocation, transfer_work.slot(named)
 
 
 class Arrivals:

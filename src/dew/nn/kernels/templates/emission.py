@@ -55,6 +55,8 @@ from dew.nn.kernels.templates.cost import (
     Stated,
     Work,
     by_buffer,
+    copy_exposed,
+    core_computed,
     issued as issue_slots,
     most,
     nvfp4_product,
@@ -64,8 +66,16 @@ from dew.nn.kernels.templates.cost import (
     stored_bytes,
     units as unit_seconds,
 )
-from dew.nn.kernels.templates.count_refs import Arrivals, Barrier, Buffer, Groups, barrier_of, buffer_of
-from dew.nn.kernels.templates.emitted import Choice, Emitted, Ending, Role, mean, merged_walk
+from dew.nn.kernels.templates.count_refs import (
+    Arrivals,
+    Barrier,
+    Buffer,
+    Groups,
+    barrier_of,
+    buffer_of,
+    dma_slot,
+)
+from dew.nn.kernels.templates.emitted import Choice, Emitted, Ending, Loop, Role, mean, merged_walk
 from dew.nn.kernels.templates.operation_work import (
     ACCURATE_FORMS,
     APPROXIMATE_FORMS,
@@ -76,6 +86,7 @@ from dew.nn.kernels.templates.operation_work import (
     KERNEL_FORMS,
     REDUCTIONS,
     elements_of,
+    laid_reduction,
     operation_work,
 )
 from dew.telemetry.instrumentation import BOUNDED, UNSIZED
@@ -145,6 +156,7 @@ def emitted(body: jax_core.Jaxpr, warpgroups: int, axis: str | None, *, device: 
     def count(at: int) -> Role:
         counting = _Counting(places[at], shared, root)
         counting.run(body, values)
+        counting.flush()
         return Role(counting.held(), tuple(counting.walks), counting.tiled, tuple(counting.endings),
                     counting.peak, streamed=counting.streamed, proven=tuple(counting.proven),
                     ordered=counting.ordered, points=tuple(counting.points))
@@ -587,36 +599,6 @@ def _smem_to_tmem_bytes(equation) -> int:
 _EMPTY = Work()
 
 
-@dataclasses.dataclass
-class _Loop:
-    """A loop being counted (`_Counting.loop`): its body's work a trip, and the walk steps a trip runs (its
-    marks, `derivative_kinds.WalkStep`, along the branches its warpgroup takes)."""
-
-    work: Work = _EMPTY
-    marks: float = 0
-    tiles: float = 0
-    streams: float = 0
-    exact: bool = True
-    """Whether `marks` are the steps every trip marks, not an estimate: no loop within it whose trips the
-    count does not run one by one (a while's, one trip counted), no arms or warps marking apart (the most
-    taken)."""
-
-    def merged(self, children: Sequence["_Loop"], *, alternatives: Callable | None = None) -> None:
-        """Warp work sums in order. Conditional arms use their envelope. Both use the largest
-        step count, but a warp with no steps contributes no competing count."""
-        if alternatives is None:
-            self.work = sum((child.work for child in children), self.work)
-        else:
-            self.work = self.work + alternatives([child.work for child in children])
-        marks = {child.marks for child in children}
-        self.marks += max(marks, default=0)
-        self.tiles += max((child.tiles for child in children), default=0)
-        self.streams += max((child.streams for child in children), default=0)
-        if alternatives is None:
-            marks.discard(0)
-        self.exact &= len(marks) <= 1 and all(child.exact for child in children)
-
-
 def _rewalked(ending: Ending | Choice, walk: Callable[[int], int | None]) -> Ending | Choice:
     """`ending` (a conditional's arms' `Choice`, each of theirs) at the walk `walk` names for its own index
     among its count's walks (`Ending.walk`), one of every step of the walk where it names none."""
@@ -714,7 +696,7 @@ class _Counting:
         # Its walks' loops' end trips' work past steady ones' and how their trips follow from their steps
         # (`Role.endings`).
         self.endings: list[Ending | Choice] = []
-        self.loops = [_Loop()] if in_loop else []
+        self.loops = [Loop()] if in_loop else []
         # The variables the program's constants alone decide (`run`, `_static`) by their value numbers
         # (`number`), and the provenance of the last body's outputs it ran (their numbers, False where none).
         self.numbers: dict[jax_core.Var, int] = {}
@@ -730,6 +712,12 @@ class _Counting:
         # The slots of each barrier its copies landed on, as their transforms name them (`_slot`): a wait on
         # one of them waits for a copy it issued at once, which no stage of the ring hides (row 12369).
         self.slots: dict[Barrier | jax_core.Var, set[tuple]] = {}
+        # A TPU core's copies in flight by semaphore slot (`dma`), each one's bytes and its compute's seconds
+        # at its start (`ran`, `tailed`); its waits' seconds, on its path at `flush`; the semaphores it waited
+        # on for a copy started before its count (`prologued`).
+        self.dmas: dict[tuple, tuple[float, float]] = {}
+        self.ran = self.waits = 0.0
+        self.waited_before: set[Barrier | jax_core.Var] = set()
 
     def add(self, work: Work) -> None:
         # The warpgroup's work in its order: its paths followed one by the next (`Work.then`).
@@ -740,9 +728,12 @@ class _Counting:
         self.tailed(work)
 
     def tailed(self, work: Work) -> None:
-        # Issued past each one-slot cp.async group in flight (`tails`): an equation's, a loop's.
+        # Issued past each one-slot cp.async group in flight (`tails`) and each TPU copy (`dmas`): an
+        # equation's, a loop's.
         if self.tails:
             self.tails = {groups: tail.then(work) for groups, tail in self.tails.items()}
+        if self.dmas:
+            self.ran += core_computed(work, self.shared.target)
 
     @property
     def groups(self) -> Groups:
@@ -785,6 +776,32 @@ class _Counting:
             self.add(Work(chains=(landed,) if landed is not None else arrived or (Chain(barriers=1),)))
         elif primitive is gpu.wait_gmem_to_smem_p:
             self.drained(equation.params["n"])
+
+    def dma(self, slot: tuple, copied: float | None) -> None:
+        """A TPU copy on `slot` (`count_refs.dma_slot`) of `copied` bytes started, or waited: one this count
+        started waits what of its time its compute since left (`cost.copy_exposed`); one started before it
+        (a while's trip's slot filled a trip ahead, a walk's prologue, `prologued`) its enclosing one's."""
+        if copied is not None:
+            held = self.dmas.get(slot)
+            self.dmas[slot] = (copied + (held[0] if held else 0.0), self.ran)
+        elif (held := self.dmas.pop(slot, None)) is None:
+            self.waited_before.add(slot[0])
+        else:
+            self.waits += copy_exposed(held[0], self.ran - held[1], self.shared.target)
+
+    def flush(self) -> None:
+        # Its TPU copies' waits (`dma`) on its path after its work, a conditional's arms' the longest's.
+        if self.waits:
+            self.add(Work(chains=(Chain(exposed=self.waits),)))
+            self.waits = 0.0
+
+    def prologued(self, waited: set) -> None:
+        # A TPU copy started before a loop on a semaphore its trip waits with none of its own started: its
+        # prologue's, waited in its first trip ahead of that trip's work, so priced here once.
+        before = [slot for slot in self.dmas if slot[0] in waited]
+        for slot in before:
+            self.dma(slot, None)
+        self.waited_before |= waited - {slot[0] for slot in before}
 
     def grouped(self, depth: int, copied: float) -> None:
         """A cp.async group committed (a copy into shared memory with no barrier, or an inlined body's copies
@@ -883,8 +900,11 @@ class _Counting:
         if held is not None:
             self.points.append(liveness.Point(words, held))
 
-    def took(self, count: "_Counting") -> None:
-        """The count of a body it runs (a trip's, a warp's, an arm's): its peak (`rose`) and its points."""
+    def took(self, count: "_Counting", *, flushed: bool = False) -> None:
+        """The count of a body it runs (a trip's, a warp's, an arm's): its peak (`rose`) and its points; a
+        trip's TPU copies' waits on its path where `flushed` (`flush`), an arm's left to the longest arm's."""
+        if flushed:
+            count.flush()
         self.peak = max(self.peak, count.peak)
         self.points.extend(count.points)
 
@@ -1089,7 +1109,7 @@ class _Counting:
         lanes its operand's layout spreads it over where its provenance names that layout (`_butterfly`)."""
         layout = self.scope.get(equation.invars[0]) if equation.primitive in REDUCTIONS else None
         if isinstance(layout, fragments.TiledLayout):
-            reduced = _laid_reduction(layout, equation.invars[0].aval, equation.params["axes"], self.threads,
+            reduced = laid_reduction(layout, equation.invars[0].aval, equation.params["axes"], self.threads,
                                       equation.primitive, generation.lowering_capability())
             if reduced is not None:
                 return reduced
@@ -1168,12 +1188,16 @@ class _Counting:
         elif primitive in _TO_TENSOR_MEMORY:
             self.add(Work(shared_bytes=_smem_to_tmem_bytes(equation)))
         elif primitive in (tpu.dma_start_p, tpu.dma_wait_p):
-            # A TPU core's copy between HBM and VMEM: bytes at start, guaranteed HBM->VMEM reads at wait.
+            # A TPU core's copy between HBM and VMEM: bytes at start, guaranteed HBM->VMEM reads at wait, and
+            # what of its time its program waits out (`dma`).
             copied = _bytes(params["tree"].unflatten([variable.aval for variable in equation.invars])[1])
             if primitive is tpu.dma_start_p:
                 self.add(Work(device_bytes=copied, shared_bytes=copied))
-            elif not params.get("is_wait_send") and self.guaranteed and isinstance(values[0], Buffer):
-                self.add(Work(device_reads=(0.0,) * values[0].at + (copied,)))
+                self.dma(dma_slot(equation, values), copied)
+            elif not params.get("is_wait_send"):
+                if self.guaranteed and isinstance(values[0], Buffer):
+                    self.add(Work(device_reads=(0.0,) * values[0].at + (copied,)))
+                self.dma(dma_slot(equation, values), None)
         elif primitive is gpu.atomic_store_p:
             self.add(self.atomic(equation, values))
         elif primitive in transfer_work.ACCESSES and transfer_work.staged(equation.invars[0]):
@@ -1419,7 +1443,7 @@ class _Counting:
             if (control := self.shared.control) is not None:
                 # Its back edge, a trip's branch (`Control.trip`).
                 trial.add(Work(control=control.trip * trial.threads))
-            self.took(trial)
+            self.took(trial, flushed=True)
             if landing:
                 self.shared.arrivals.left(trial.in_flight(), body)
             return trial
@@ -1434,6 +1458,7 @@ class _Counting:
         # at another place or parity retraces it to the bit; where it read its parity alone, so does one at
         # the other trips' places.
         steady = trip("steady", 0)
+        self.prologued(steady.waited_before)
         odd = trip("steady", 1) if "parity" in consulted else steady
         marked = steady.loops[-1].marks > 0 or steady.loops[-1].tiles > 0 or steady.loops[-1].streams > 0
         # The first and last trips of a walk each take their own work in place of a steady one's, where a
@@ -1473,7 +1498,7 @@ class _Counting:
         self.walks.extend(_unread(walk) if consulted or not runs else walk for walk in steady.walks)
         self.proven.extend([None] * len(steady.walks))
         work = dataclasses.replace(mean([steady.loops[-1].work, odd.loops[-1].work]), device_reads=reads)
-        found = _Loop(work, steady.loops[-1].marks, steady.loops[-1].tiles, steady.loops[-1].streams)
+        found = Loop(work, steady.loops[-1].marks, steady.loops[-1].tiles, steady.loops[-1].streams)
         # Its steps a program where every trip is its steady one, marking alike (`_proven`).
         uniform = ("at" not in consulted and steady.loops[-1].exact and odd.loops[-1].exact
                    and odd.loops[-1].marks == steady.loops[-1].marks)
@@ -1562,7 +1587,7 @@ class _Counting:
         # Its constants keep their provenance; its carry, which the count holds concretely trip by trip, has
         # none.
         static = [*given[:len(consts)], *([False] * (len(carried) + len(xs)))]
-        self.loops.append(_Loop())
+        self.loops.append(Loop())
         # Its carry its own registers every trip (`handed`).
         handing = self.handing
         scope = self.scope
@@ -1581,7 +1606,7 @@ class _Counting:
         self.ended(self.loops.pop(), walks=False)
         return [*carried, *([None] * (len(body.outvars) - len(carried)))]
 
-    def ended(self, found: _Loop, *, walks: bool, proven: float | None = None) -> None:
+    def ended(self, found: Loop, *, walks: bool, proven: float | None = None) -> None:
         """A loop counted (`found`): its work and marks its enclosing loop's, else a walk where it `walks`
         steps (the steps a program walks it where `proven`), a tile's where it visits tiles, a stream's step
         where it streams, else the program's own work."""
@@ -1693,7 +1718,7 @@ class _Counting:
                               issuing=bool(arm) if index is _ISSUED else self.issuing, around=self.around,
                               around_held=self.around_held, leaving=self.leaving,
                               numbered=self.numbered if self.loops else set(self.numbered))
-            trial.tails = dict(tails)
+            trial.tails, trial.dmas, trial.ran = dict(tails), dict(self.dmas), self.ran
             trial.run(branch, operands, static=given[1:])
             self.took(trial)
             if (group := trial.landing.pop(self.groups, None)) is not None:
@@ -1701,6 +1726,10 @@ class _Counting:
             if self.loops:
                 self.shared.arrivals.left(trial.landing, self.leaving)
             trials.append(trial)
+        # A TPU copy any arm leaves in flight (one it started, one before it it left unwaited) stays so.
+        self.dmas = {slot: held for trial in trials for slot, held in trial.dmas.items()}
+        self.ran, self.waits = max(trial.ran for trial in trials), self.waits + max(t.waits for t in trials)
+        self.waited_before.update(*(trial.waited_before for trial in trials))
         taken = most if index is not _ISSUED else functools.partial(_shared, issued=self.shared.issued)
         self.committed(committed, [trial.tails for trial in trials] if index is _ISSUED else None, taken)
         walked = {len(trial.walks) for trial in trials}
@@ -1794,7 +1823,7 @@ def _ranged(params, values: list) -> tuple[int, ranges.Bound, ranges.Bound, int]
 
 def _proven(params, ranged, marks: float) -> float | None:
     """The steps a program walks a loop over a range (`_ranged`) whose every trip marks `marks` steps exactly
-    (`_Loop.exact`): its trips times `marks` when the range has concrete bounds from zero stepped by one with
+    (`Loop.exact`): its trips times `marks` when the range has concrete bounds from zero stepped by one with
     its stop carried unchanged (`fori_loop`'s); None otherwise."""
     if ranged is None:
         return None
@@ -1927,51 +1956,6 @@ def _computes(equation) -> tuple | None:
         return None
     return (equation.primitive, equation.invars[0],
             *(equation.params.get(name) for name in _REDUCTION_PARAMS))
-
-
-def _redux(primitive, dtype, capability: tuple[int, int] | None) -> bool:
-    """Whether Mosaic GPU lowers a reduction across all of a warp's lanes by `redux.sync`, no shuffle
-    (`FragmentedArray.reduce`'s `redux_op`): a 32-bit integer's sum, maximum or minimum, and an fp32 maximum
-    or minimum where the kernel lowers for compute `capability` 10.x (`generation.lowering_capability`;
-    a datacenter Blackwell alone has the float form)."""
-    if np.dtype(dtype).itemsize == 4 and np.issubdtype(dtype, np.integer):
-        return primitive in (lax.reduce_sum_p, lax.reduce_max_p, lax.reduce_min_p)
-    blackwell = capability is not None and capability[0] == 10
-    return blackwell and np.dtype(dtype) == np.float32 and primitive in (lax.reduce_max_p, lax.reduce_min_p)
-
-
-def _laid_reduction(layout: fragments.TiledLayout, value, axes: Sequence[int], threads: int,
-                    primitive, capability: tuple[int, int] | None) -> Work | None:
-    """A reduction of `value`, laid out as `layout`, along `axes`, as Mosaic GPU's `FragmentedArray.reduce`
-    lowers it: each thread combines its registers' values per output it keeps, then exchanges them across the
-    lanes `layout` spreads `axes` over, log2 of them rounds of a shuffle per 32-bit word and a combine per
-    value, on each of the role's `threads`; None where `layout` states no such lowering (a scalar's, an axis
-    no tile holds, an exchange across warps, a full-warp one `redux.sync` may take, `_redux`)."""
-    shape = tuple(value.shape)
-    untiled = len(shape) - len(layout.base_tile_shape)
-    kept = tuple(size for axis, size in enumerate(shape) if axis not in axes)
-    if not kept or any(axis < untiled for axis in axes):
-        return None
-    reduced = layout.reduce(tuple(axis - untiled for axis in axes))
-
-    def spread(dims) -> int:
-        return math.prod(dim.times for dim in dims if isinstance(dim, fragments.Replicated))
-
-    if spread(reduced.warp_dims) > spread(layout.warp_dims):
-        return None
-    # As the lowering decides: every lane dimension one the reduction collapses (`all_lanes`).
-    every_lane = all(isinstance(target, fragments.Replicated) and not isinstance(source, fragments.Replicated)
-                     for source, target in zip(layout.lane_dims, reduced.lane_dims, strict=True))
-    if every_lane and _redux(primitive, value.dtype, capability):
-        return None
-    rounds = int(math.log2(spread(reduced.lane_dims) // spread(layout.lane_dims)))
-    # A thread's values in and out as its registers hold them (a replicated layout's every copy's).
-    given = math.prod(layout.registers_shape(shape)) * layout.vector_length
-    kept_values = math.prod(reduced.registers_shape(kept)) * reduced.vector_length
-    words = math.prod(reduced.registers_shape(kept)) * math.ceil(
-        reduced.vector_length * np.dtype(value.dtype).itemsize / 4)
-    return Work(operations=(given - kept_values + rounds * kept_values) * threads,
-                shuffles=rounds * words * threads)
 
 
 _ARITHMETIC = ELEMENTWISE | REDUCTIONS
