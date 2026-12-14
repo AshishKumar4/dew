@@ -1761,7 +1761,8 @@ def _gated(target: str, group: tuple):
     return pytest.param(target, group, id=f"{target}-{group_name(group)}")
 
 
-@pytest.mark.parametrize('target, group', [_gated(target, group) for target in gate_generations(scoped=True)
+@pytest.mark.parametrize('target, group', [_gated(target, group)
+                                           for target in gate_generations(scoped=True, by_facts=True)
                                            for group in GATE_GROUPS
                                            if (target == 'sm90' or group == PACKED_GATED
                                                or (group[4] is None and not group[3]
@@ -1780,7 +1781,9 @@ def test_the_mosaic_mainloop_compiles_within_each_gpus_resources_as_its_model_de
     left a GPU's training cell compiling nothing). A GPU host's ptxas builds for its own GPU and those
     before it, not a newer one's (an A100's refuses sm_90a), so there the newer targets are the CPU suite's
     alone. A test a group of cases (`GATE_GROUPS`): every group on an H100, the production 16-bit unpacked
-    ones and a packed scalar decay's training (`PACKED_GATED`) on every other family."""
+    ones and a packed scalar decay's training (`PACKED_GATED`) on every other family, one architecture of
+    those whose launches take the same bundle at the same shared memory (`gate_generations`' `by_facts`: an
+    A10's and an L4's cp.async-fed mma.sync at 99 KB, a B200's and a B300's tcgen05 at 227 KB)."""
     if jax.default_backend() == 'gpu':
         local = targets.capability(generation.device_generation())
         if local is not None and local < targets.capability(target):
