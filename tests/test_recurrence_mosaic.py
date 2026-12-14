@@ -1187,17 +1187,20 @@ def resource_operands(name: str, dtype, rows: int, length: int) -> list[jax.Shap
 @COMPILES_ON_CPU
 @lowers('sm90')
 def test_the_resource_gate_reads_each_launch_of_one_kernel_apart():
-    """The 27B gated delta net's forward launched twice in one program on an H100, at the first two variants'
-    distinct forward tiles (`_ran`): a kernel's name compiled under both launches (`report.launching`) is
-    gated on each launch's evidence, the second's shared memory its own; one read by its name kept one's."""
+    """The 27B gated delta net's forward launched twice in one program on an H100, at the derived forward's
+    tiles (`_ran`) and the first variant's at another value block, which each of its kernels reads: a
+    kernel's name compiled under both launches (`report.launching`) is gated on each launch's evidence, the
+    second's shared memory its own; one read by its name kept one's. The first variant's distinct tiles at
+    the derived forward's block, the solve's issuer alone apart (`Tiles.issuers`), named every other kernel
+    as the derived forward did."""
     target = 'sm90'
     facts = generation.gpu_target(target)
     family = template.bundle(facts)
     args = resource_operands('qwen3.5-27b-gdn', jnp.bfloat16, 1, 256)
     bound = template.MOSAIC.bind(*args, None, max_segments=None, bound=1.0)
     with generation.assumed(facts):
-        forwards = dict.fromkeys(_ran(tiles, training=False) for tiles in template.MOSAIC.variants(bound))
-        derived, variant = list(forwards)[:2]
+        derived, *forwards = (_ran(tiles, training=False) for tiles in template.MOSAIC.variants(bound))
+        variant = next(tiles for tiles in forwards if tiles.block_v != derived.block_v)
 
     def call():
         def fn(*operands):
