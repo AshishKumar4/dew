@@ -169,8 +169,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     remat policy may keep; a saved rounding can stand in for its accumulator in the epilogue's VJP (row 7131).
     `beside` puts matrices of the same groups and depth side by side in a launch, each with its own output and
     kernel gradient; the input gradient sums in one accumulator (row 6794). `selected` runs the route the
-    caller found (`side_by_side`). `summed_as`, the dtypes its products sum as where its outputs are no
-    product's own (`_gemm`'s): a fused region's last stage's, its product's (`fused_gemm.LastStage`)."""
+    caller found (`side_by_side`); `summed_as`, the dtypes its products sum as (a fused stage's)."""
     refused = ((transpose_rhs, prologue.fn, prologue.sides, paired, prologue_meaning, out_dtypes, applied,
                 beside, selected, summed_as) if isinstance(rhs, PACKED_FORMATS) else ())
     rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,), (*refused, gather, layer))
@@ -181,9 +180,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     epilogue_arrays, epilogue_axes = hook_sides.split(epilogue.sides, 'epilogue', group_sizes)
     before, after = prologue.fn, epilogue.fn
     _gemm_refused(group_sizes, gather=gather, scatter=scatter, compute=compute, applied=applied,
-                  prologue=before, lhs=lhs,
-                  beside=beside and (before, after, paired, gather, scatter, applied, compute, layer,
-                                     out_dtypes, *named))
+                  prologue=before, lhs=lhs, beside=beside and (before, after, paired, gather, scatter,
+                                                                applied, compute, layer, out_dtypes, *named))
     straight, compute = compute is not None, jnp.dtype(lhs.dtype if compute is None else compute)
     dense = group_sizes is None and layer is None
     before = _prologued(before, prologue_meaning, prologue_tiling)
@@ -193,7 +191,6 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     several = bool((formed_alone := _formed_alone(after, out_dtypes, beside)) or out_dtypes or beside)
     plain = {'transpose_rhs': transpose_rhs, 'interpret_on_cpu': interpret_on_cpu, 'precision': precision,
              'dense': dense}
-    summed = tuple(jnp.dtype(dtype) for dtype in summed_as)
 
     # An epilogue's residual outputs (`Residualized`) written where a derivative is taken alone.
     residuals = after.residuals if isinstance(after, Residualized) else 0
@@ -204,11 +201,11 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
         if applied is not None:
             return _gemm(applied, rhs, held(group_sizes), None, (), (), epilogue, epilogue_arrays,
                          epilogue_axes, dtypes, several=several, paired=paired, first=first, scatter=scatter,
-                         summed_as=summed, visible_epilogue=not dense and epilogue is not None, **plain)
+                         summed_as=summed_as, visible_epilogue=not dense and epilogue is not None, **plain)
         return _gemm(lhs.astype(compute), rhs, held(group_sizes), before, prologue_arrays, prologue_axes,
                      epilogue, epilogue_arrays, epilogue_axes, dtypes, several=several, paired=paired,
                      first=first, gather=gather, scatter=scatter, beside=beside, selected=selected,
-                     summed_as=summed, visible_epilogue=not dense and epilogue is not None, **plain)
+                     summed_as=summed_as, visible_epilogue=not dense and epilogue is not None, **plain)
 
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                  applied, beside):
