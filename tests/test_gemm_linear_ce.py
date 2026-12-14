@@ -9,11 +9,13 @@ import numpy as np
 import pytest
 from fla_gdn_support import KernelCase
 from generation_support import lowers
+from jax.extend import core as jcore
 from kernel_compile import compile_mosaic_kernels, mosaic_failures
 from reference_error import as_given, assert_as_exact, with_gradients
 
 from dew.nn.kernels import generation, selection, tuning
 from dew.nn.kernels.templates.gemm import linear_ce
+from dew.nn.kernels.templates.gemm.pricing import family_of, tile_columns
 from dew.nn.kernels.templates.gemm.tiling import Tiles
 from dew.nn.precision import rounded_to
 from dew.nn.protocols import OutputTable
@@ -307,3 +309,81 @@ def test_a_4b_heads_chunk_gradients_compile_with_their_prologues_on_sm90():
     assert [route.kernel for route in routes if route.choice == "grouped_matmul"] == ["mosaic"] * 3, routes
     assert all(isinstance(each.config, Tiles) and each.config.family.startswith("wgmma")
                for each in compiled), [each.config for each in compiled]
+
+
+def test_a_bf16_heads_terms_and_stored_logits_from_one_launch_hold_check_1():
+    """A bf16 head's logits over a chunk of tokens and its rows' terms from the one launch that stores them
+    (`linear_ce.head_terms`, `MOSAIC_LINEAR_CE`'s `logits`), an sm90's launch interpreted, on par with XLA's
+    bf16 head (check 1) against the float64 head whose logits round to bf16 (`rounded_to`): the logits as
+    stored, each token's loss and log partition, and the share of its row's mass off its target. Operands
+    of eighths, so every product's sum is exact in any order."""
+    tokens, features, vocab = 96, 64, 97
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 3)
+        states, table = (jnp.round(jax.random.normal(key, shape, jnp.float32) * 8) / 8
+                         for key, shape in ((keys[0], (tokens, features)), (keys[1], (vocab, features))))
+        return (states.astype(jnp.bfloat16), table.astype(jnp.bfloat16),
+                jax.random.randint(keys[2], (tokens,), 0, vocab))
+
+    def fused(states, table, targets):
+        with generation.assumed("sm90"):
+            loss, peak, mass, rest, logits = linear_ce.head_terms(states, table, targets)
+        return logits.astype(jnp.float32), loss, peak + jnp.log(mass), rest / mass
+
+    def terms(logits, targets):
+        partition = jax.nn.logsumexp(logits, axis=-1)
+        picked = jnp.take_along_axis(logits, targets[:, None], axis=-1)[:, 0]
+        return logits, partition - picked, partition, 1 - jnp.exp(picked - partition)
+
+    def whole(states, table, targets):
+        return terms(OutputTable(table, vocab_major=True, precision=chunked.BF16).logits(states), targets)
+
+    def truth(states, table, targets):
+        product = jnp.einsum("td,vd->tv", states.astype(jnp.float64), table.astype(jnp.float64))
+        return terms(rounded_to(product, jnp.bfloat16), targets)
+
+    with tuning.seen() as launched:
+        jax.eval_shape(fused, *draw(0))
+    assert {type(each.op).__name__ for each in launched} == {"MosaicLinearCE"}, launched
+    assert_as_exact(jax.jit(fused), jax.jit(whole), draw, "bf16 head's terms and stored logits", seeds=32,
+                    truth_fn=as_given(truth))
+
+
+def _padded(jaxpr, shape: tuple[int, ...]) -> list:
+    """The `pad` equations of `jaxpr` and every program within it whose operand is of `shape`."""
+    found = []
+    for eqn in jaxpr.eqns:
+        if eqn.primitive.name == "pad" and tuple(eqn.invars[0].aval.shape) == shape:
+            found.append(eqn)
+        for param in eqn.params.values():
+            for inner in param if isinstance(param, (tuple, list)) else (param,):
+                if isinstance(inner, jcore.ClosedJaxpr):
+                    found += _padded(inner.jaxpr, shape)
+                elif isinstance(inner, jcore.Jaxpr):
+                    found += _padded(inner, shape)
+    return found
+
+
+def test_a_4b_heads_terms_store_their_logits_from_an_unpadded_head_on_sm90():
+    """`linear_ce.head_terms` at a 4B model's head (a 2048-token chunk of 2560 features into 151936 words, no
+    whole number of the tile's columns) for a compile-only sm90: its launch reads the head's matrix as it is,
+    no padded copy of it made (its last column tile partial, `linear_ce._width_partial`), and stores its
+    logits at their own shape, none cut from a padded one; no compile refusing it (spilling, or its
+    warpgroup MMAs serialized: `report.refused`), a wgmma tile its derivation's."""
+    states = jax.ShapeDtypeStruct((2048, 2560), jnp.bfloat16)
+    table = jax.ShapeDtypeStruct((151936, 2560), jnp.bfloat16)
+    targets = jax.ShapeDtypeStruct((2048,), jnp.int32)
+
+    with generation.assumed("sm90"), tuning.seen() as derived:
+        program = jax.make_jaxpr(linear_ce.head_terms)(states, table, targets)
+    assert not _padded(program.jaxpr, table.shape), "the head's matrix padded"
+    assert program.out_avals[-1].shape == (2048, 151936), program.out_avals[-1]
+    assert all(isinstance(each.config, Tiles) and each.config.family == "wgmma" for each in derived), derived
+    widths = {tile_columns(each.config, family_of(each.config, jnp.bfloat16)) for each in derived}
+    assert all(151936 % width for width in widths), widths
+    with generation.assumed("sm90"):
+        records = compile_mosaic_kernels([KernelCase("4b head terms", lambda: (linear_ce.head_terms,
+                                                                               (states, table, targets)))],
+                                         "sm90")
+    assert not (failed := mosaic_failures(records)), "\n".join(failed)
