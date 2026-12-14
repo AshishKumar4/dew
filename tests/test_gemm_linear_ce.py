@@ -365,23 +365,41 @@ def _padded(jaxpr, shape: tuple[int, ...]) -> list:
     return found
 
 
-def test_a_4b_heads_terms_store_their_logits_from_an_unpadded_head_on_sm90():
-    """`linear_ce.head_terms` at a 4B model's head (a 2048-token chunk of 2560 features into 151936 words, no
-    whole number of the tile's columns) for a compile-only sm90: its launch reads the head's matrix as it is,
-    no padded copy of it made (its last column tile partial, `linear_ce._width_partial`), and stores its
-    logits at their own shape, none cut from a padded one; no compile refusing it (spilling, or its
-    warpgroup MMAs serialized: `report.refused`), a wgmma tile its derivation's."""
+def test_a_phi3_heads_fused_loss_reads_its_head_unpadded_on_sm90():
+    """`MOSAIC_LINEAR_CE` at Phi-3-mini's head (2048 tokens of 3072 features into 32064 words, bf16, no whole
+    number of its tile's columns) for a compile-only sm90: its launch reads the head's matrix as it is, its
+    last column tile partial (`linear_ce._width_partial`), where a padded copy of the whole head was made
+    for every call; no compile refusing it (spilling, or its warpgroup MMAs serialized: `report.refused`)."""
+    x = jax.ShapeDtypeStruct((2048, 3072), jnp.bfloat16)
+    w = jax.ShapeDtypeStruct((32064, 3072), jnp.bfloat16)
+    t = jax.ShapeDtypeStruct((2048,), jnp.int32)
+
+    def fn(x, w, t):
+        return linear_ce.MOSAIC_LINEAR_CE(x, w, t, None, transpose_rhs=True, interpret=False)[0]
+
+    with generation.assumed("sm90"), tuning.seen() as derived:
+        program = jax.make_jaxpr(fn)(x, w, t)
+    widths = {tile_columns(each.config, family_of(each.config, jnp.bfloat16)) for each in derived}
+    assert widths and all(32064 % width for width in widths), widths
+    assert not _padded(program.jaxpr, w.shape), "the head's matrix padded"
+    with generation.assumed("sm90"):
+        records = compile_mosaic_kernels([KernelCase("phi3 head", lambda: (fn, (x, w, t)))], "sm90")
+    assert not (failed := mosaic_failures(records)), "\n".join(failed)
+
+
+def test_a_4b_heads_terms_compile_with_their_stored_logits_on_sm90():
+    """`linear_ce.head_terms` at a 4B model's head (a 2048-token chunk of 2560 features into 151936 words,
+    bf16) for a compile-only sm90: its one launch stores the chunk's logits at their own shape beside its
+    row terms, a wgmma tile its derivation's, no compile refusing it (spilling, or its warpgroup MMAs
+    serialized: `report.refused`)."""
     states = jax.ShapeDtypeStruct((2048, 2560), jnp.bfloat16)
     table = jax.ShapeDtypeStruct((151936, 2560), jnp.bfloat16)
     targets = jax.ShapeDtypeStruct((2048,), jnp.int32)
 
     with generation.assumed("sm90"), tuning.seen() as derived:
-        program = jax.make_jaxpr(linear_ce.head_terms)(states, table, targets)
-    assert not _padded(program.jaxpr, table.shape), "the head's matrix padded"
-    assert program.out_avals[-1].shape == (2048, 151936), program.out_avals[-1]
+        shapes = jax.eval_shape(linear_ce.head_terms, states, table, targets)
+    assert [each.shape for each in shapes] == [(2048,)] * 4 + [(2048, 151936)], shapes
     assert all(isinstance(each.config, Tiles) and each.config.family == "wgmma" for each in derived), derived
-    widths = {tile_columns(each.config, family_of(each.config, jnp.bfloat16)) for each in derived}
-    assert all(151936 % width for width in widths), widths
     with generation.assumed("sm90"):
         records = compile_mosaic_kernels([KernelCase("4b head terms", lambda: (linear_ce.head_terms,
                                                                                (states, table, targets)))],
