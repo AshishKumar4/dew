@@ -391,8 +391,8 @@ def _walk_seconds(tiles: Tiles, *, shape: tuple[int, int, int], dtype, target, l
     reduction of every logit (`FINISH_OPERATIONS` and an exponential each, on the CUDA cores and the
     special-function units at once) with the logits' store where it stores them, after its products where
     a tile takes one accumulator turn (`pricing.walk_turns`); and its four fp32 row summaries a column tile,
-    the launch's stores of them and their merge's reads (`_merge_summaries`), over the padded rows. Infinite
-    where the target states no rate."""
+    the launch's stores of them over the padded rows and their merge's reads over the call's
+    (`_merge_summaries`). Infinite where the target states no rate."""
     m, v, k = shape
     family = family_of(tiles, dtype, target)
     itemsize = jnp.dtype(dtype).itemsize
@@ -407,7 +407,7 @@ def _walk_seconds(tiles: Tiles, *, shape: tuple[int, int, int], dtype, target, l
         step_seconds=step_seconds(tiles, target, (itemsize, itemsize), issued=dtype),
         bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
         finishing=finishing)
-    summaries = 2 * 4 * jnp.dtype(jnp.float32).itemsize * padded * column_tiles
+    summaries = 4 * jnp.dtype(jnp.float32).itemsize * (padded + m) * column_tiles
     return math.inf if walk is None else walk.seconds(1) + summaries / target.memory_rate
 
 
