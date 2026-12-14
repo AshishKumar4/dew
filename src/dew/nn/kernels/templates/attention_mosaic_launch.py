@@ -40,6 +40,8 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     _views_of,
     alike_places,
     approximate,
+    dense_estimate,
+    estimated,
     forward_block_plan,
     forward_reduces,
     head_first,
@@ -128,9 +130,8 @@ def _launch(query, key, value, spans: _Spans | None, hooked: _Hooked, *,
         value_columns, column_width, value = columns or 0, block_width, key
     # A scaled walk's launch (`algebra.SCALED_WALK`) named apart: a call compiles it beside its unscaled form
     # where some row can be scaled (`MosaicForward.scaled`).
-    name = (f"attention_{kind}{fwd.NATURAL_NAME if spec.natural else ''}{'_scaled' if spec.headroom else ''}"
-            f"{'' if columns is None else f'_columns{block_width}'}"
-            f"{'_certified' if certified else ''}")
+    named = Named(kind, spec.natural, spec.headroom, None if columns is None else block_width,
+                  bool(certified), split=splits > 1)
     # The hooks' functions and their arrays' shapes and dtypes static, their arrays the programs' operands.
     # A column block passes its block index as a runtime scalar (`_key_views`) rather than a static offset so
     # every block compiles as one kernel instead of one per block.
@@ -159,7 +160,7 @@ def _launch(query, key, value, spans: _Spans | None, hooked: _Hooked, *,
                      training=training, interpret=interpret,
                      peaks=peaks, out_dtype=None if out_dtype is None else jnp.dtype(out_dtype),
                      counted=counted, finishes=finishes,
-                     name=name if splits == 1 else f"{name}_split", splits=splits,
+                     name=named.name, splits=splits,
                      page=None if table is None else table[1],
                      column_width=column_width, shared_by=shared_by,
                      certified=certified, flags=flags,
@@ -223,6 +224,51 @@ def _entry(program: _Program, layout: fwd._Layout, body: Callable, allocations: 
         pl.when(program.family.scalar_of(active) != 0)(run)
     else:
         run()
+
+
+@dataclasses.dataclass(frozen=True)
+class Named:
+    """A forward launch's kernel name (`_launch`'s) and what it states: its kind (`peaks`, `training` or
+    `forward`), whether it walks the natural form or the scaled walk, its column block's width (None for the
+    value's whole width), whether it is a certify form's, and whether it walks a slice of the keys (`split`,
+    a split launch's). Read back from a traced kernel's name by `read`, so a price takes each launch as its
+    launch named it."""
+
+    kind: str
+    natural: bool
+    scaled: bool
+    columns: int | None = None
+    certified: bool = False
+    split: bool = False
+
+    @property
+    def name(self) -> str:
+        return (f"attention_{self.kind}{fwd.NATURAL_NAME if self.natural else ''}"
+                f"{'_scaled' if self.scaled else ''}"
+                f"{'' if self.columns is None else f'_columns{self.columns}'}"
+                f"{'_certified' if self.certified else ''}{'_split' if self.split else ''}")
+
+    @classmethod
+    def read(cls, name: str) -> Named | None:
+        """The launch a kernel `name` (its launch suffix stripped, `assembled.kernel_of`) names, or None for
+        a kernel no forward launch names so."""
+        rest = name.removeprefix("attention_")
+        kind = next((kind for kind in ("peaks", "training", "forward") if rest.startswith(kind)), None)
+        if rest == name or kind is None:
+            return None
+        rest = rest.removeprefix(kind)
+        natural = rest.startswith(fwd.NATURAL_NAME)
+        rest = rest.removeprefix(fwd.NATURAL_NAME)
+        scaled = rest.startswith("_scaled")
+        rest = rest.removeprefix("_scaled")
+        columns = None
+        if rest.startswith("_columns"):
+            digits = rest.removeprefix("_columns").split("_", 1)[0]
+            columns, rest = int(digits), rest.removeprefix(f"_columns{digits}")
+        certified = rest.startswith("_certified")
+        rest = rest.removeprefix("_certified")
+        named = cls(kind, natural, scaled, columns, certified, split=rest == "_split")
+        return named if named.name == name else None
 
 
 def _program_of(family: mosaic.Family, tiles: Tiles, spec: algebra.Forward, read: fwd._Read, steps: int,
@@ -445,13 +491,12 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
     # Whole tiles segment apart from masked ones on plain causal inference; persistent launches state visits.
     alike = alike_places(family, consumers, asymmetric=decides or bool(joined),
                          turning=turns or (fwd.pairs_turns(family, tiles) and program.deferred))
-    cost, model = _launch_flops(spec, family, query, keys_count, value_width, tiles, peaks=peaks,
-                                training=training, counted=counted, shared_by=shared_by, splits=splits,
-                                segmented=(segmented and not (training or peaks or decides or certified
-                                                              or programs is not None)
-                                           and not program.ahead and spec.form == "causal"), parts=parts,
-                                programs=grid[0] if programs is not None else None, queries=queries,
-                                alike=alike)
+    cost, model, unsized = _launch_flops(
+        spec, family, query, keys_count, value_width, tiles, peaks=peaks, training=training, counted=counted,
+        shared_by=shared_by, splits=splits, moved=((query_in, key, value, *leaves), out_type),
+        segmented=(segmented and not (training or peaks or decides or certified or programs is not None)
+                   and not program.ahead and spec.form == "causal"), parts=parts,
+        programs=grid[0] if programs is not None else None, queries=queries, alike=alike)
     reduced = reducing(family, consumers, hook_reduces(hooks) or hooks.output.fn is not None,
                        magnitudes=(spec.headroom or decides) and not peaks and read.hooked.magnitudes is None,
                        joined=joined)
@@ -462,12 +507,12 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
               if family.budgets_registers else None)
     if page is None:
         key, value = head_layout(family, key), head_layout(family, value)
-    return family.kernel(entry, out_type=out_type, grid=grid, grid_names=grid_names, consumers=consumers,
-                         interpret=interpret, approx_math=spec.approximate, name=name, cost=cost,
-                         model_flops=model, registers=resources.Counted(registers), shared=shared, tmem=tmem,
-                         reducing_warpgroups=reduced, reduces=reduces, joined=joined,
-                         emulated=emulated_unit(spec, family, query.dtype, parts, alike))(
-                             query_in, key, value, *leaves)
+    launch = family.kernel(entry, out_type=out_type, grid=grid, grid_names=grid_names, consumers=consumers,
+                           interpret=interpret, approx_math=spec.approximate, name=name, cost=cost,
+                           model_flops=model, registers=resources.Counted(registers), shared=shared,
+                           tmem=tmem, reducing_warpgroups=reduced, reduces=reduces, joined=joined,
+                           emulated=emulated_unit(spec, family, query.dtype, parts, alike))
+    return (estimated(launch) if unsized else launch)(query_in, key, value, *leaves)
 
 
 EMULATED_UNIT = 16
@@ -646,21 +691,25 @@ def _program_views(program: _Program, refs, read: fwd._Read, *, peaks: bool, kv_
 def _launch_flops(spec: algebra.Forward, family: mosaic.Family, query, keys_count: int, value_width: int,
                   tiles: Tiles, *, peaks: bool, training: bool, counted: bool, shared_by: int,
                   splits: int = 1, segmented: bool = False, parts: int = 1, programs: int | None = None,
-                  queries: int | None = None,
-                  alike: tuple[tuple[int, ...], ...] | None = None) -> tuple:
-    """Forward launch cost statement (`stated`) and owned model FLOPs (`modelled`)."""
+                  queries: int | None = None, alike: tuple[tuple[int, ...], ...] | None = None,
+                  moved: tuple = ((), ())) -> tuple:
+    """Forward launch cost statement (`stated`; a spans call's dense estimate, `dense_estimate`, of the
+    operands and outputs it `moved`, its count unsized), owned model FLOPs (`modelled`) and whether its
+    count is unsized."""
     packed, raw_queries, heads, width = query.shape
     queries = raw_queries if queries is None else queries
     batch = packed // parts
     owned_value = 0 if peaks else value_width
     owned_query = 0 if training and not peaks else width
-    cost = (stated(spec, batch, heads,
-                   tile_walk=TileWalk((queries, keys_count), (tiles.block_q, tiles.block_k), tiles.consumers,
-                                      common=family.feeds_itself, splits=splits), segmented=segmented,
-                   programs=programs, alike=alike, on_role=family.places_on_role)
-            if counted else estimate(0))
+    tile_walk = TileWalk((queries, keys_count), (tiles.block_q, tiles.block_k), tiles.consumers,
+                         common=family.feeds_itself, splits=splits)
+    cost = (stated(spec, batch, heads, tile_walk=tile_walk, segmented=segmented, programs=programs,
+                   alike=alike, on_role=family.places_on_role) if counted else estimate(0))
+    unsized = cost is None
+    if unsized:
+        cost = dense_estimate(batch, heads, tile_walk, width + (0 if peaks else value_width), *moved)
     query_share = modelled(spec, batch, heads, spec.queries or queries, owned_query)
     value_share = modelled(spec, batch, heads, spec.queries or queries, owned_value)
     model = (0 if not counted else None if query_share is None or value_share is None
              else query_share // shared_by + value_share)
-    return cost, model
+    return cost, model, unsized
