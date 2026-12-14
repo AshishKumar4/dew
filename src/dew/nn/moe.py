@@ -32,7 +32,7 @@ from flax import linen as nn, struct
 from flax.linen.dtypes import canonicalize_dtype
 from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
-from jax.custom_derivatives import SymbolicZero
+from jax.custom_derivatives import SymbolicZero, zero_from_primal
 from jax.sharding import PartitionSpec as P
 
 from dew import _cache, quantization
@@ -113,6 +113,126 @@ def exchanges(num_experts: int, shards: int) -> bool:
     """Whether `num_experts` experts over `shards` expert shards exchange their tokens: an expert axis
     greater than one that divides them, each shard holding whole experts."""
     return shards > 1 and not num_experts % shards
+
+
+def exchange_share(slots: int, shards: int) -> int:
+    """The most rows one exchange round moves from a device of `slots` slots to one of `shards` shards
+    (`_exchange_shard`, before what a capacity lets it keep): its balanced share. A shard's receiving buffer
+    holds every sender's share once, and XLA keeps an exchange's buffers in the collectives' own memory, which
+    a share past the balanced one (half again, so a run a token past it took one round) overflowed at an
+    expert-parallel step's start. A pair's run past it takes further rounds of it."""
+    return -(-slots // shards)
+
+
+def exchange_updates(rows: int, shards: int) -> int:
+    """How many updates `_exchanged` cuts each pair's run into: XLA's ragged all-to-all runs one block of 128
+    threads an update (`RaggedAllToAll`'s thunk, xla/backends/gpu/runtime/ragged_all_to_all.cc), so one run a
+    shard keeps a GPU to as many blocks as the expert axis has devices, 8 of a B300's 148 multiprocessors at
+    eight shards. A GPU's run is cut into the fewest updates, a power of two, that put two blocks on each of
+    its multiprocessors over the shards, at most a row each (`rows`, the most a run holds); one where no GPU
+    runs it (a CPU's exchange copies in its own loop) or its target states no multiprocessors."""
+    target = generation.gpu_target() if generation.backend() == 'gpu' else None
+    if target is None or target.multiprocessors is None:
+        return 1
+    wanted = -(-2 * target.multiprocessors // shards)
+    return max(1, min(rows, 1 << (wanted - 1).bit_length()))
+
+
+class Runs(NamedTuple):
+    """One device's runs of an exchange over the expert axis (`_exchanged`), `[shards]` each, one a peer:
+    where each starts in this device's own buffer (`here`), its rows (`sizes`) and where it starts in the
+    peer's (`there`). An exchange's sent runs and received runs are its reverse's received and sent."""
+
+    here: jax.Array
+    sizes: jax.Array
+    there: jax.Array
+
+
+def _exchanged(operand: jax.Array, output: jax.Array, sent: Runs, received: Runs, *,
+               updates: int) -> jax.Array:
+    """`output` with `operand`'s `sent` runs exchanged into it over the expert axis, each peer's `received`
+    run landing where it starts here (`_ragged`, each run cut into `updates` updates). Its rows the exchange
+    writes hold zeros in `output` (a fresh buffer, or one an earlier round of the exchange wrote elsewhere),
+    so it is `output` plus the exchange into zeros (the meaning, `_exchange`): its reverse sends the
+    cotangent's received runs back as they came over the held runs alone, with no exchange of their offsets
+    and no mask of the rows written, and passes the cotangent to `output` whole."""
+    return _exchange(updates)(operand, output, *sent, *received)
+
+
+@functools.cache
+def _exchange(updates: int) -> Callable:
+    """`_exchanged` of `updates` updates a run, bound with its reverse (`bind`'s stated reverse)."""
+    def moved(operand, output, sent_here, sent_sizes, sent_there, received_here, received_sizes,
+              received_there):
+        del received_here, received_there
+        return _ragged(operand, output, sent_here, sent_sizes, sent_there, received_sizes, updates=updates)
+
+    def meaning(operand, output, *runs):
+        return output + moved(operand, jnp.zeros_like(output), *runs)
+
+    def pulled(saved, operands, cotangent, live):
+        del saved
+        operand, _, _, sent_sizes, _, received_here, received_sizes, received_there = operands
+
+        def cotangent_of(index: int):
+            if index == 0:
+                return _ragged(cotangent, jnp.zeros_like(operand), received_here, received_sizes,
+                               received_there, sent_sizes, updates=updates)
+            return cotangent if index == 1 else zero_from_primal(operands[index])
+
+        return tuple(cotangent_of(index) for index in live)
+
+    return bind(Statement("test_an_expert_exchange_holds_every_order", meaning=meaning),
+                Realization(moved, pulled=pulled))
+
+
+def _ragged(operand: jax.Array, output: jax.Array, input_offsets: jax.Array, send_sizes: jax.Array,
+            output_offsets: jax.Array, recv_sizes: jax.Array, *, updates: int) -> jax.Array:
+    """`jax.lax.ragged_all_to_all` over the expert axis of one run a shard (`[shards]` offsets and sizes),
+    each run cut into `updates` updates of a run's length over them (`exchange_updates`), the last ones short
+    or empty: each row moved once to the place it moves to whole, so the result is the whole run's. A
+    receiver cuts what it receives as its sender cuts what it sends, both from the run's length."""
+    if updates == 1:
+        return jax.lax.ragged_all_to_all(operand, output, input_offsets, send_sizes, output_offsets,
+                                         recv_sizes, axis_name=EXPERT_AXIS)
+    step = jnp.arange(updates, dtype=send_sizes.dtype)
+
+    def cut(sizes: jax.Array) -> tuple[jax.Array, jax.Array]:
+        # Each run's updates from its start, `[shards, updates]` flattened run by run, and their sizes: an
+        # empty one's start the run's end, within what the run reads and writes.
+        length = -(-sizes // updates)
+        starts = jnp.minimum(step[None, :] * length[:, None], sizes[:, None])
+        return starts, jnp.clip(sizes[:, None] - starts, 0, length[:, None]).ravel()
+
+    sent, sending = cut(send_sizes)
+    _, receiving = cut(recv_sizes)
+    return jax.lax.ragged_all_to_all(operand, output, (input_offsets[:, None] + sent).ravel(), sending,
+                                     (output_offsets[:, None] + sent).ravel(), receiving,
+                                     axis_name=EXPERT_AXIS)
+
+
+def _permute(x: jax.Array, permutation: jax.Array, inverse: jax.Array) -> jax.Array:
+    """`x`'s rows at `permutation` (`x[permutation]`), a bijection of its rows whose inverse is `inverse`
+    (`inverse[permutation]` counts its rows): its reverse gathers the cotangent's rows at `inverse`, each
+    read once, where JAX's transpose of the gather scatters them back with atomic adds."""
+    return _permuted(x, permutation, inverse)
+
+
+def _permuted_rows(x: jax.Array, permutation: jax.Array, inverse: jax.Array) -> jax.Array:
+    """`_permute`'s value and meaning: `x[permutation]`."""
+    del inverse
+    return x[permutation]
+
+
+def _permuted_pulled(saved, operands, cotangent, live) -> tuple:
+    """`_permute`'s reverse: the cotangent's rows at the inverse, the indices' float0 zeros."""
+    del saved
+    return tuple(cotangent[operands[2]] if index == 0 else zero_from_primal(operands[index])
+                 for index in live)
+
+
+_permuted = bind(Statement("test_an_expert_permutation_holds_every_order", meaning=_permuted_rows),
+                 Realization(_permuted_rows, pulled=_permuted_pulled))
 
 
 def resolved_dispatch(dispatch: str, num_experts: int, shards: int) -> str:
@@ -1450,19 +1570,21 @@ def _sorted_locally[Parameters](
     tokens = x.reshape(-1, x.shape[-1])
     experts = indices.ravel()
     order = jnp.argsort(experts).astype(jnp.int32)
+    # The slots back in their own order, gathered alike forward and back (`_permute`).
+    inverse = jnp.argsort(order).astype(jnp.int32)
+    weights = None if input_weights is None else _permute(input_weights.ravel(), order, inverse)
     sizes = jnp.bincount(experts, length=num_experts) if sizes is None else sizes
     if gathered_project is not None:
-        rows = Gathered(tokens, order // top_k, order,
-                        None if input_weights is None else input_weights.ravel()[order])
+        rows = Gathered(tokens, order // top_k, order, weights)
         projected, observed = gathered_project(rows, sizes, experts[order], parameters)
         projected = jnp.where((experts < num_experts)[:, None], projected, 0)
         return projected.reshape(*indices.shape, projected.shape[-1]), observed
     grouped = tokens[order // top_k]
-    if input_weights is not None:
-        grouped = grouped * input_weights.ravel()[order][:, None].astype(grouped.dtype)
+    if weights is not None:
+        grouped = grouped * weights[:, None].astype(grouped.dtype)
     projected, observed = project(grouped, sizes, experts[order], parameters)
     projected = jnp.where((experts[order] < num_experts)[:, None], projected, 0)
-    return projected[jnp.argsort(order)].reshape(*indices.shape, projected.shape[-1]), observed
+    return _permute(projected, inverse, order).reshape(*indices.shape, projected.shape[-1]), observed
 
 
 def _exchange_shard[Parameters](
@@ -1481,26 +1603,31 @@ def _exchange_shard[Parameters](
     each expert, from one gather of its own (`all_gather`), and so where its rows
     land on each shard, where theirs come back, and each received row's expert,
     as a device sends a shard its rows expert by expert. Each exchange is a round
-    of at most a balanced share a pair of devices (`share`, a device's slots over the
-    shards, or what a capacity lets it keep for one shard where that is fewer): a
-    shard's receiving buffer holds every device's share once, the most a balanced
-    routing sends it, and a skewed routing's overflow takes further rounds, as many
-    as its largest run needs, each projected and sent back before the next.
+    of at most a share a pair of devices (`share`, `exchange_share`'s balanced one,
+    or what a capacity lets it keep for one shard where that is fewer): a shard's
+    receiving buffer holds every device's share once, and a routing skewed past it
+    takes further rounds, as many as its largest run needs, each projected and sent
+    back before the next, into rows no earlier round wrote. Each run moves in as
+    many updates as the GPU's multiprocessors take (`exchange_updates`), and its
+    reverse moves back over the same runs (`_exchanged`); every reordering of the
+    rows reverses by its inverse's gather (`_permute`).
     """
     top_k = indices.shape[-1]
     tokens = x.reshape(-1, x.shape[-1])
     slots, per_shard = indices.size, num_experts // shards
     # The most slots one device sends one shard.
     most = slots if capacity is None else min(slots, math.prod(indices.shape[:-2]) * per_shard * capacity)
-    share = min(most, -(-slots // shards))
+    share = min(most, exchange_share(slots, shards))
+    updates = exchange_updates(share, shards)
     order = jnp.argsort(indices.ravel())
+    inverse = jnp.argsort(order)
     experts = indices.ravel()[order]
     rows = order // top_k
     # Each route's cotangent comes back over the exchange in the rows' own dtype, rounded there once, and a
     # token's routes sum wide (`rows_gathered_wide`, as a gathered product's do, row 12396).
     send = rows_gathered_wide(tokens, rows)
     if input_weights is not None:
-        send = send * input_weights.ravel()[order][:, None].astype(send.dtype)
+        send = send * _permute(input_weights.ravel(), order, inverse)[:, None].astype(send.dtype)
     # Every device's slots for every expert, `[sender, expert]` (a dropped slot's sentinel expert sorts last
     # and is sent to no shard), its slots for every shard, `[sender, receiver]`, and where each run starts on
     # its sender: after its runs for every earlier shard.
@@ -1520,26 +1647,30 @@ def _exchange_shard[Parameters](
         own width (a value expert's need not be its input's)."""
         sending = jnp.clip(table[me] - start, 0, share)
         receiving = jnp.clip(table[:, me] - start, 0, share)
-        # A sender's rows land in its own region of the buffer, `share` rows a sender.
-        received = jax.lax.ragged_all_to_all(
-            send, jnp.zeros((shards * share, tokens.shape[-1]), send.dtype), sent_from[me] + start, sending,
-            jnp.full((shards,), me * share, jnp.int32), receiving, axis_name=EXPERT_AXIS)
+        # Each run's round from `start` into it, or from its end where the run is shorter (an empty update,
+        # its offset within the run, as XLA checks every update's); a sender's rows land in its own region of
+        # the buffer, `share` rows a sender, and come back where they were sent from.
+        out = Runs(sent_from[me] + jnp.minimum(start, table[me]), sending,
+                   jnp.full((shards,), me * share, jnp.int32))
+        back = Runs(regions, receiving, sent_from[:, me] + jnp.minimum(start, table[:, me]))
+        received = _exchanged(send, jnp.zeros((shards * share, tokens.shape[-1]), send.dtype), out, back,
+                              updates=updates)
         # A received row's expert on this shard, by where it sits in its sender's run; the region past what
         # arrived holds the sentinel.
         place = start + jnp.arange(share, dtype=jnp.int32)
         received_ids = jax.vmap(lambda bounds: jnp.searchsorted(bounds, place, side='right'))(ends)
         received_ids = jnp.where(jnp.arange(share) < receiving[:, None], received_ids, per_shard).ravel()
         permutation = jnp.argsort(received_ids)
+        unpermutation = jnp.argsort(permutation)
         groups = jnp.bincount(received_ids, length=per_shard + 1)[:per_shard]
-        computed, observed = project(received[permutation], groups,
+        computed, observed = project(_permute(received, permutation, unpermutation), groups,
                                      received_ids[permutation].astype(experts.dtype), parameters)
-        computed = jnp.where((received_ids < per_shard)[:, None], computed[jnp.argsort(permutation)],
-                             0).astype(output_dtype)
+        computed = jnp.where((received_ids < per_shard)[:, None],
+                             _permute(computed, unpermutation, permutation), 0).astype(output_dtype)
         if returned is None:
             returned = jnp.zeros((slots, computed.shape[-1]), output_dtype)
         # Each sender's rows back where it sent them from.
-        return jax.lax.ragged_all_to_all(computed, returned, regions, receiving, sent_from[:, me] + start,
-                                         sending, axis_name=EXPERT_AXIS), observed
+        return _exchanged(computed, returned, back, out, updates=updates), observed
 
     def round_of(index, held):
         # Every device takes the same rounds, from the gathered table; a round's largest magnitudes kept
@@ -1556,7 +1687,7 @@ def _exchange_shard[Parameters](
     if most > share:
         returned, observed = jax.lax.fori_loop(1, -(-most // share), round_of, (returned, observed))
     # The rows in slot order; a dropped slot's, sent nowhere, stays zero.
-    return returned[jnp.argsort(order)].reshape(*indices.shape, returned.shape[-1]), observed
+    return _permute(returned, inverse, order).reshape(*indices.shape, returned.shape[-1]), observed
 
 
 def _widened[Tree](parameters: Tree) -> Tree:
