@@ -996,8 +996,8 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
     past their first (row 16546), its carry entering as its first layer promotes it: over a bf16 embedding
     table and fp32 layers of no dtype of their own, fp32 from the first layer on; and over six layers read
     by sub-blocks of three whose feed-forwards read apart (`ResidualReads.sublayers`), each pass's sub-blocks
-    one scan of their period (`SpanReads`), their feed-forwards' rows beside their layers' (`LayerRows`), their
-    attention differenced against the stream before their reads (`differential_attention`)."""
+    one scan of their period (`SpanReads`), their feed-forwards' rows beside their layers' (`LayerRows`),
+    their attention differenced against the stream before their reads (`differential_attention`)."""
     from model_support import scanning
     from test_residual_reads import moved_reads
 
