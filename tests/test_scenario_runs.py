@@ -368,19 +368,36 @@ def recurrent() -> tuple[str, ...]:
     return recurrent_of(cache_shapes)
 
 
-def mixer_settings(kind: str) -> dict[str, str]:
-    """The `dew train` settings of a decoder of mixer `kind`: the kind's record (`to_record`) at its tiny
-    fields (`test_mixers.KIND_FIELDS`), and the model's fields the kind needs beside it."""
-    fields, overrides = KIND_FIELDS.get(kind, ({}, {}))
-    return {"model.mixer": json.dumps(to_record(mixers.build(kind, **fields), MixerBase | None)),
-            **{f"model.{name}": json.dumps(value) for name, value in overrides.items()}}
+HYBRIDS = 2
+"""The hybrid decoders the scenario's cells train (`hybrids`), between them every recurrent kind."""
+
+
+def hybrids() -> tuple[str, ...]:
+    """The registry's recurrent kinds (`recurrent`) dealt in turn into `HYBRIDS` hybrid decoders, each named
+    by its layers' kinds joined by "+": every kind trained, saved, reloaded and decoded as one layer beside
+    the others' in one run, where a decoder of each kind alone took a run of its own (eight runs, 213 s of
+    the suite's 1,361)."""
+    kinds = recurrent()
+    return tuple("+".join(kinds[start::HYBRIDS]) for start in range(HYBRIDS))
+
+
+def mixers_settings(kinds: tuple[str, ...]) -> dict[str, str]:
+    """The `dew train` settings of a hybrid decoder of `kinds`, a layer of each in turn, its layer type the
+    kind's name: each kind (`LayerKind`) holds its mixer's record (`to_record`) at its tiny fields and the
+    fields it needs beside them (`test_mixers.KIND_FIELDS`, a head geometry of its own)."""
+    layers = {}
+    for kind in kinds:
+        fields, overrides = KIND_FIELDS.get(kind, ({}, {}))
+        layers[kind] = {"mixer": to_record(mixers.build(kind, **fields), MixerBase | None), **overrides}
+    return {"model.num_layers": str(len(kinds)), "model.layer_types": json.dumps(list(kinds)),
+            "model.kinds": json.dumps(layers)}
 
 
 def hybrid_trained(cell: Mapping, root: Path) -> Recorded:
-    """A decoder of the cell's recurrent mixer trained through the shared components."""
+    """A hybrid decoder of the cell's recurrent kinds (`hybrids`) trained through the shared components."""
     return Recorded(saved_record(lm_run(cell, root), root, "cell"),
                     settings(cell, root, {**EVALUATED, "max_new_tokens": "4",
-                                          **mixer_settings(cell["mixer"])}),
+                                          **mixers_settings(tuple(cell["mixers"].split("+")))}),
                     cell["devices"])
 
 
@@ -651,7 +668,7 @@ SCENARIOS: Mapping[str, Scenario] = {
          "devices": (1, 2)}, trained=diffusion_lm_trained, sampled="diffusion_sampled", admits=windowed,
         apart=("objective",), claims=diffusion_lm),
     "Hybrid and state-space models": Scenario(
-        {"mixer": recurrent(), "precision": PRECISIONS, "rows": ("padded", "packed"), "devices": (1, 2)},
+        {"mixers": hybrids(), "precision": PRECISIONS, "rows": ("padded", "packed"), "devices": (1, 2)},
         trained=hybrid_trained, sampled="generated", claims=decoder_claims, resumed=False),
     "Distributed training": Scenario(
         {"model": ("dense", "moe"), "mesh": ("fsdp", "expert"), "precision": PRECISIONS},
