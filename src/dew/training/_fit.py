@@ -451,6 +451,9 @@ class FitRun:
     started: float
     startup: Startup
     """Startup from fit entry, including checkpoint selection and cursor I/O."""
+    compilation_cache: Mapping[str, JSON] | None = None
+    """The persistent compilation cache the fit's process read as the fit began, before it traced or
+    compiled anything (`dew._cache.kept_compilations`), which its start records (`FitStarted`)."""
     restarted: tuple[str, ...] | None = None
     """What differed between a relaxed resume's saved data plan and the run's, which started its data
     again (`dew.data.plan.PlanChanged.differs`); None where the data read on or the run did not resume."""
