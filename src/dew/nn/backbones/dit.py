@@ -16,7 +16,7 @@ from ..flops import MissingFlopsCount, counted_flops, patch_lengths
 from ..precision import at_least_fp32
 from ..rope import rotary_freqs
 from ..scatter import gather_positions
-from .decoder_counts import read_flops
+from .decoder_counts import first_read_flops, read_flops
 from .decoder_stack import DecoderBank, Loop, block_sites, blocks_off_stages, pipelined_blocks, pipelines
 from .looping import read_modules, refined, refuse_unexiting_reads, run_loop
 
@@ -100,8 +100,9 @@ class SimpleDiT(_DiTStackOptions):
                     active = active - np.floor(active * ratio).astype(np.int64)
             total += counted_flops(block, active)
         if self.loop is not None:
-            # A loop's later evaluations rerun its block's blocks, each with its reads.
-            total += (self.loop.steps - 1) * self.refined_flops(lengths)
+            # A loop's later evaluations rerun its block's blocks, each with its reads; its first pass
+            # reads its core read alone.
+            total += (self.loop.steps - 1) * self.refined_flops(lengths) + first_read_flops(self, lengths)
         if self.attention_residuals is not None:
             read = self._output_read(parent=None)
             total += read.depth_flops(lengths, read.sources)

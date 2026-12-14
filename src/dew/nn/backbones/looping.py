@@ -1149,9 +1149,10 @@ def gathered_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...]) -> 
 
 def _read_leaf(loop: Loop, own: str) -> bool:
     """Whether the decoder's own subtree `own` is a residual read's (`read_modules`: `loop_read_<layer>`,
-    `loop_shift`)."""
+    `loop_shift`, the core read and the keys of its reads' sources)."""
     return residual_reads(loop) is not None and (
-        own.startswith("loop_read_") or own in ("loop_shift", "loop_step_gate", "loop_memory"))
+        own.startswith("loop_read_") or own in ("loop_shift", "loop_step_gate", "loop_memory", "loop_keys",
+                                                "loop_core_read", "loop_core_keys"))
 
 
 def summed_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...], ndim: int) -> bool:
