@@ -168,8 +168,9 @@ def forward_variables(variables: Variables, compute: Variables | None) -> Variab
 def narrow_copies(state) -> bool:
     """Whether a step the trainer composes over `state` reads narrow copies, of the parameters whose one use
     is a narrowing cast (`Reads.casts`): on every GPU but one whose row measured them off, for a state that
-    holds no frozen collection. They are read off the loss its first attempt reads as the trainer traced it
-    for its shapes (`state_reads`; `dew.training.transaction.traced_loss`: its update a window of
+    trains parameters, a frozen collection beside them read as it is (row 16704: a frozen table or encoder
+    took every parameter's copies away). They are read off the loss its first attempt reads as the trainer
+    traced it for its shapes (`state_reads`; `dew.training.transaction.traced_loss`: its update a window of
     microbatches, each step read in its split, its committed updates among its inputs, the state's
     variables its first inputs), in place of a trace of its own, so a parameter the step computes on before
     its cast (a DEX lambda's anneal) is not copied: a trace of a Qwen3.5-4B step's loss is seconds of its
@@ -177,7 +178,7 @@ def narrow_copies(state) -> bool:
     from dew.nn.kernels.generation import Choice, backend, chosen_kernel
 
     return (chosen_kernel(Choice.NARROW_COPIES, 'on' if backend() == 'gpu' else 'off') == 'on'
-            and FROZEN not in state.variables)
+            and bool(state.variables.get("params")))
 
 
 def state_reads(state, traced: core.Jaxpr, *, mixed: bool = False) -> Reads:
