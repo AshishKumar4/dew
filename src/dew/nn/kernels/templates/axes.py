@@ -71,8 +71,9 @@ def run_columns(by_axis: Mapping, axes: Sequence[str]) -> dict:
         # so a run's copy lands in staging tiled as the epilogue's register load reads it (a warpgroup
         # MMA's run tiles found no layout at an origin of unknown alignment: row 16710).
         start, size = columns.start // runs, columns.size // runs
-        stated = not isinstance(start, int) and isinstance(size, int)
-        narrowed = pl.ds(pl.multiple_of(start, size) if stated else start, size)
+        if isinstance(start, jax.Array) and isinstance(size, int):
+            start = pl.multiple_of(start, size)
+        narrowed = pl.ds(start, size)
     else:
         narrowed = columns // runs
     return {**by_axis, 'columns': narrowed}
