@@ -5,6 +5,7 @@ the same treatment as the training maths.
 """
 
 import functools
+import gc
 import itertools
 import json
 import os
@@ -268,7 +269,10 @@ def test_an_accumulating_runs_logs_rate_only_whole_windows_and_hold_no_step_coun
     """A run whose update pools four steps, logged every three: its log at step 3, which closed no update,
     reports its counts and no rates; its last, whose own step commits, rates (row 15749: every log rated its
     own steps, a commit's seconds on one and microseconds on the next). Logged once in forty steps, it
-    holds no counters of each step on the devices: the arrays alive grow by no step's."""
+    holds no counters of each step on the devices: the arrays alive grow by no step's, counted once the
+    interpreter has collected its garbage (row 16794: uncollected cycles from this test's earlier run and
+    the run's own earlier steps, freed whenever the collector next ran, moved the count by a dozen either
+    way)."""
     tracker = RecordingTracker()
     accumulating(tracker, 12, 3)
     # The run's goodput summary is logged last, at its final step.
@@ -276,10 +280,14 @@ def test_an_accumulating_runs_logs_rate_only_whole_windows_and_hold_no_step_coun
     assert [step for step, scalars in tracker.scalars if "train/data_wait_ms" in scalars] == [3, 6, 9, 12]
     assert 3 not in rated and 12 in rated and rated <= {6, 9, 12}, rated
 
-    alive = []
-    accumulating(RecordingTracker(), 40, 1000, observe=Observe(10, lambda state: alive.append(
-        len(jax.live_arrays()))))
-    assert len(alive) == 4 and alive[3] - alive[1] < 10, alive
+    def alive(state) -> int:
+        gc.collect()
+        return len(jax.live_arrays())
+
+    observed = Observe(10, alive)
+    accumulating(RecordingTracker(), 40, 1000, observe=observed)
+    counts = [count for _, count in observed.values]
+    assert len(counts) == 4 and counts[3] - counts[1] < 10, counts
 
 
 @pytest.mark.parametrize("logged", [6, 4], ids=["after-the-commit", "at-the-commit"])
