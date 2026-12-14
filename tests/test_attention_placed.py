@@ -415,23 +415,19 @@ def test_a_ragged_training_walk_on_tcgen05s_rows_finds_a_maximum_in_its_last_key
 
 
 def test_a_blackwell_forward_moves_part_of_its_exponentials_onto_the_lanes():
-    """A B200's 16-bit forward at width 32, whose step its special-function units bound past its products,
-    splits each step's exponentials with the fp32 lanes (`attention_mosaic_launch.emulated_unit`,
-    `exponentials.split_launch`: FlashAttention 4's mix): a kernel takes 2^x of fewer columns of a logit tile
-    than either of its walks' key tiles on those units."""
+    """A B200's fast 16-bit forward at width 32 walking 128-key tiles, whose step its special-function units
+    bound past its other work, splits each step's exponentials with the fp32 lanes
+    (`attention_mosaic_launch.emulated_unit`, `exponentials.split_launch`: FlashAttention 4's mix): its walk
+    takes 2^x of fewer columns of a logit tile than its key tile on those units, on either tcgen05 family."""
     spans = template.spans(1024, 1024, 1, causal=True)
     q, k = _sd(1, 1024, 4, 32, dtype=jnp.bfloat16), _sd(1, 1024, 2, 32, dtype=jnp.bfloat16)
-    with generation.assumed("sm100"):
-        target = generation.gpu_target()
-        op, args = attention_mosaic._forward_call(q, k, k, spans, None, scale=None,
-                                                  natural=attention_mosaic.NATURAL)
-        tiles = op.derived(op.bind(*args, residuals=template.Kept.NONE, interpret=False), target)
-        traced = jax.make_jaxpr(lambda q, k: attention_mosaic.forward(q, k, k, spans))(q, k)
-    assert tiles is not None
-    walked = {tiles.block_k, tiles.relaunch.block_k}
-    widths = {programs.shape_of(eqn.invars[0])[-1] for eqn in programs.equations(traced.jaxpr)
-              if eqn.primitive is jax.lax.exp2_p and len(programs.shape_of(eqn.invars[0])) == 2}
-    assert widths - walked, (widths, walked)
+    for tiles in (attention_mosaic.Tiles(128, 128, 2, 1, family="tcgen05.rows"),
+                  attention_mosaic.Tiles(64, 128, 3, 2, family="tcgen05.chunks")):
+        with generation.assumed("sm100"), tuning.pinned({attention_mosaic.MosaicForward: tiles}):
+            traced = jax.make_jaxpr(lambda q, k: attention_mosaic.forward(q, k, k, spans))(q, k)
+        widths = {programs.shape_of(eqn.invars[0])[-1] for eqn in programs.equations(traced.jaxpr)
+                  if eqn.primitive is jax.lax.exp2_p and len(programs.shape_of(eqn.invars[0])) == 2}
+        assert widths and max(widths) < tiles.block_k, (tiles.family, widths)
 
 
 @INTERPRETS

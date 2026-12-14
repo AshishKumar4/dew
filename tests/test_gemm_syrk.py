@@ -51,5 +51,16 @@ def test_naming_the_grouped_products_kernel_leaves_muons_symmetric_products_thei
 
     default = routes_of()
     assert default and routes_of(grouped_matmul=other) == default
+    # XLA's program of a small narrow stack's polynomial: one batched product, no loop over its matrices or
+    # strips of their rows (`symmetric.CHUNKED_FROM`; row 16711: Muon's 5 x 256 x 256 stacks mapped a
+    # matrix at a time, each cut into four strips), and a lone matrix's alike.
+    from dew.nn.programs import equations
+
+    for shape in ((5, 256, 256), (256, 256)):
+        with generation.assumed("sm90"), generation.chosen(syrk="xla"):
+            program = jax.make_jaxpr(lambda a: symmetric_polynomial(a, (3.4445, -4.7750, 2.0315)))(
+                jax.ShapeDtypeStruct(shape, jnp.bfloat16))
+        names = [equation.primitive.name for equation in equations(program.jaxpr, distinct=True)]
+        assert names.count("dot_general") == 1 and not {"scan", "while"} & set(names), (shape, names)
 
 

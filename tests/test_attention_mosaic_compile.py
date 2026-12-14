@@ -197,15 +197,18 @@ def _kernel_names(jaxpr) -> list[str]:
 
 
 def _assert_common_walk_only(op, ba, cfg) -> None:
+    """`op`'s launch at `cfg` and the walk certifying it launch its attention forward alone, no scaled op: a
+    rescued call's certified walk (`certified_walk`) beside its guarded launch, an unrescued one's (a fast
+    form's 16-bit call, `attention_mosaic.rescues`) its launch, which guards none, alone."""
     from dew.nn import programs
 
     fn, specs = op.lowering(ba, cfg)
     walk = op.certified_walk(ba, cfg)
-    assert walk is not None
+    assert (walk is None) is not op.rescued, (walk, op.rescued)
     arrays, fill = programs.holes((ba.args, ba.kwargs),
                                   lambda leaf: hasattr(leaf, "shape") and hasattr(leaf, "dtype"))
-    for jaxpr in (jax.make_jaxpr(fn)(*specs).jaxpr,
-                  jax.make_jaxpr(lambda *vs: walk(*fill(vs)))(*arrays).jaxpr):
+    walks = () if walk is None else (jax.make_jaxpr(lambda *vs: walk(*fill(vs)))(*arrays).jaxpr,)
+    for jaxpr in (jax.make_jaxpr(fn)(*specs).jaxpr, *walks):
         names = _kernel_names(jaxpr)
         assert any("attention_forward" in n for n in names) and all("scaled" not in n for n in names), names
 
@@ -1011,27 +1014,22 @@ def test_an_output_hook_taking_erf_lowers(backend, target):
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize(
-    "pin", [None, attention_mosaic.BackwardTiles(128, 64, 2, 1, fused=True, family="wgmma")],
-    ids=["derived", "rows-128"])
-def test_an_h100s_fused_backward_adds_dq_a_threads_quads_at_a_time(pin):
-    """An H100's fused dK/dV at d64 (bf16, B2 S8192 H8 causal training; derived, and a consumer's 128-row
-    tile of two row blocks) adds each step's dQ through its stage and the weights' stage dV has read
-    (`FusedStaging.lent`) a thread's four floats an instruction (`flat_adds`: 128-bit shared stores, none
-    narrower), each buffer into the permuted accumulator by one linear bulk reduce (no tensor map's), the two
-    with no wait between them."""
+def test_an_h100s_fused_backward_awaits_no_reduce_between_a_steps_dq_chunks():
+    """An H100's derived fused dK/dV at d64 (bf16, B2 S8192 H8 causal training) adds each step's dQ in two
+    32-column chunks, the second through the weights' stage dV has read (`FusedStaging.lent`): no bulk-copy
+    wait (`DEPBAR.LE SB0`) between a step's two TMA reduces, where one stage buffer waited on the first."""
     shape = _sd(2, 8192, 8, 64)
     step = _training_attention(template.spans(8192, 8192, 2, causal=True))
-    with generation.assumed("sm90"), report.refusals(), _pinned(backward=pin):
+    with generation.assumed("sm90"), report.refusals():
         compiled = compiling.xla_compiled(lowered_for(jax.jit(step), (shape,) * 4, "sm90"), None)
     listings = [sass.sass_listing(elf) or "" for binary, elf in
                 assembled.carried_entries(assembled.executable_thunks(compiled))
-                if binary.kernel.split("__")[0] == "attention_dkv_fused"]
+                if binary.kernel.startswith("attention_dkv_fused")]
     assert listings
     for listing in listings:
-        assert "STS.128" in listing and "STS.64" not in listing and "UTMAREDG" not in listing, listing
-        held = [line.strip() for line in listing.splitlines() if "BLKRED" in line or "DEPBAR.LE SB0" in line]
-        reduces = [index for index, line in enumerate(held) if "BLKRED" in line]
+        held = [line.strip() for line in listing.splitlines()
+                if "UTMAREDG" in line or "DEPBAR.LE SB0" in line]
+        reduces = [index for index, line in enumerate(held) if "UTMAREDG" in line]
         assert reduces and len(reduces) % 2 == 0, held
         pairs = zip(reduces[::2], reduces[1::2], strict=True)
         assert all(second == first + 1 for first, second in pairs), held
@@ -1040,10 +1038,9 @@ def test_an_h100s_fused_backward_adds_dq_a_threads_quads_at_a_time(pin):
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("width", [64, 128])
 def test_an_h100s_fused_backward_weighs_each_score_by_one_fused_multiply_add(width):
-    """An H100's derived fused dK/dV (bf16, B2 S8192 H8 causal training) takes the folded fast form beside
-    the 4-statistic form's launch for rows past its reach: each score's weight `exp2(s k - L)` an FFMA before
-    its exponential (the call's scale and `log2(e)` in `k`, the row's normalizer `L`), where the 4-statistic
-    form's subtract, multiply and reciprocal took none."""
+    """An H100's derived fused dK/dV (bf16, B2 S8192 H8 causal training) is the folded fast form's one launch:
+    each score's weight `exp2(s k - L)` an FFMA before its exponential (the call's scale and `log2(e)` in `k`,
+    the row's normalizer `L`), where the 4-statistic form's subtract, multiply and reciprocal took none."""
     shape = _sd(2, 8192, 8, width)
     step = _training_attention(template.spans(8192, 8192, 2, causal=True))
     with generation.assumed("sm90"), report.refusals():
@@ -1051,7 +1048,7 @@ def test_an_h100s_fused_backward_weighs_each_score_by_one_fused_multiply_add(wid
     kernels = [binary.kernel.split("__")[0] for binary, _ in
                assembled.carried_entries(assembled.executable_thunks(compiled))]
     assert sorted(name for name in kernels if name.startswith("attention_d")) == [
-        "attention_dkv_fused", "attention_dkv_fused_past_reach"], kernels
+        "attention_dkv_fused"], kernels
     listings = [sass.sass_listing(elf) or "" for binary, elf in
                 assembled.carried_entries(assembled.executable_thunks(compiled))
                 if binary.kernel.split("__")[0] == "attention_dkv_fused"]

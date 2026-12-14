@@ -54,17 +54,6 @@ def folded_rows(peak, total, anchor, delta, *, peak_scale: float) -> tuple[jax.A
     return normalizer, anchor + delta
 
 
-def beyond_fold(peak, total, *, peak_scale: float) -> jax.Array:
-    """Whether any query that saw a key holds a log2 normalizer `folded_rows` leaves past the fold's exact
-    reach, `|m a log2(e)| + log2(T)` at `FOLD_REACH` or past it (or not finite): there its rounding, half an
-    ulp of a normalizer past 2^16 at least 2^-8, can lift `s k - L` above 0 by more than a weight's error,
-    and past 2^24 overflow its exponential, so the call's backward takes the 4-statistic form."""
-    seen = ~stored_zero(total)
-    reach = (jnp.abs(peak * jnp.float32(peak_scale * LOG2E))
-             + jnp.log2(jnp.where(seen, total, jnp.float32(1.0))))
-    return jnp.any(seen & ~(reach < algebra.FOLD_REACH))
-
-
 def folded_weights(products, normalizer, seen=None, *, multiplier: float, keys_first: bool = False):
     """The folded fast form's normalized weights (`folded_rows`), FlashAttention's: `exp2(s k - L)` from the
     tile's raw products `s`, `k` the call's scale times `log2(e)` and `L` each query's log2 normalizer, 0

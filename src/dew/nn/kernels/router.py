@@ -52,15 +52,16 @@ class RouterCase:
     dtype: np.dtype
 
 
-def _placed() -> bool:
-    """Whether a Mosaic GPU bundle claims the device the router runs on (`mainloop.family_of`)."""
+def placed() -> bool:
+    """Whether a Mosaic GPU bundle claims the device a row kernel runs on (`mainloop.family_of`): the
+    router's, a top-k mask's (`dew.nn.sparse_selection.TOP_K`)."""
     from .templates.recurrence import mainloop
 
     return mainloop.family_of(jnp.float32) is not None
 
 
 SUPPORTS: tuple[Requirement[RouterCase], ...] = (
-    Requirement('capability', lambda case: _placed(),
+    Requirement('capability', lambda case: placed(),
                 "no GPU a Mosaic GPU bundle claims (`mainloop.family_of`): off one the kernel interprets, as "
                 "the CPU suite runs it where a call names it", row=INHERENT, kind='measured'),
     Requirement('placement', lambda case: case.whole,

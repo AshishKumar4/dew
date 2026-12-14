@@ -90,11 +90,10 @@ def pallas_call(kernel: Callable, *, name: str, **params) -> Callable:
     traced = _traced(kernel, params.get("interpret"))
     held = _typed(lambda typed: pl.pallas_call(traced, name=name, **{**params, "out_shape": typed}),
                   outputs.structs(out_shape), name)
-    if not outputs.dimensioned(out_shape):
-        return held
 
     def declaring(*operands):
-        with set_xla_metadata(**outputs.declared(out_shape, operands)):
+        stated = outputs.declared(out_shape, operands)
+        with set_xla_metadata(**stated) if stated else contextlib.nullcontext():
             return held(*operands)
 
     return declaring
@@ -248,8 +247,8 @@ def _held(launch: Callable, name: str) -> Callable:
     return launched
 
 
-def filled(shape: Sequence[int], dtype, anchor: jax.Array, *anchors: jax.Array, fill: float = 0.0
-           ) -> jax.Array:
+def filled(shape: Sequence[int], dtype, anchor: jax.Array, *anchors: jax.Array, fill: float = 0.0,
+           rows: int | None = None) -> jax.Array:
     """A buffer of `shape` filled with `fill` that one launch alone takes in place (a ref its programs add
     into atomically: an accumulator's zeros, a state's start), its fill passed through an optimization
     barrier with that launch's own operands (`anchor` and `anchors`, one at least) and broadcast after it,
@@ -258,6 +257,31 @@ def filled(shape: Sequence[int], dtype, anchor: jax.Array, *anchors: jax.Array, 
     buffer; unbound, one buffer serves every layer's launch and lives from the first backward to the last.
     The launch cannot zero its own target in its kernel: other programs add into it with no grid-wide
     barrier before their first add, so each launch's fill is made before it, on every family (Mosaic's,
-    Pallas-Triton's and the recurrence's alike)."""
+    Pallas-Triton's and the recurrence's alike). With `rows`, the axis of `shape` that is `anchor`'s rows
+    (its first axis), the launch taking it declares that axis its anchor's, the others opaque
+    (`outputs.fill_stated`): a buffer that scales with a step's rows, which its constant's broadcast states
+    none of."""
     value, _ = jax.lax.optimization_barrier((jnp.asarray(fill, dtype), (anchor, *anchors)))
-    return jnp.broadcast_to(value, tuple(shape))
+    buffer = jnp.broadcast_to(value, tuple(shape))
+    if rows is not None:
+        outputs.fill_stated(buffer, _filled_rows(shape, dtype, anchor, rows))
+    return buffer
+
+
+def filled_ref(shape: Sequence[int], dtype, anchor: jax.Array, *anchors: jax.Array, fill: float = 0.0,
+               rows: int | None = None):
+    """`filled`'s buffer as the ref a launch adds into (`jax.new_ref`), its `rows` stated as `filled` states
+    them, for the launch taking the ref to declare."""
+    ref = jax.new_ref(filled(shape, dtype, anchor, *anchors, fill=fill))
+    if rows is not None:
+        outputs.fill_stated(ref, _filled_rows(shape, dtype, anchor, rows))
+    return ref
+
+
+def _filled_rows(shape: Sequence[int], dtype, anchor: jax.Array, rows: int) -> outputs.Output:
+    """A fill of `shape` whose axis `rows` is `anchor`'s first, its others opaque (`outputs.opaque`)."""
+    if shape[rows] != anchor.shape[0]:
+        raise ValueError(f"a fill's axis {rows} of {tuple(shape)} is no row of its anchor of shape "
+                         f"{anchor.shape}")
+    return outputs.output(dtype, *(outputs.axis(anchor, 0) if at == rows else outputs.opaque(size)
+                                   for at, size in enumerate(shape)))

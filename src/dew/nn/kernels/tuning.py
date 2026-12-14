@@ -2024,8 +2024,14 @@ def seen() -> Iterator[Seen]:
     arguments, the config it took and where), recorded as it traces: a fresh collection each time, so a
     trace cached before traces again."""
     collected = _Seen()
-    with _cache.KERNEL_SEEN(collected):
-        yield collected.found
+    try:
+        with _cache.KERNEL_SEEN(collected):
+            yield collected.found
+    finally:
+        # The collection a cached trace's key keeps past the block (JAX's, which keys every trace under it,
+        # a library function's too, for as long as that function lives) holds none of its launches: their
+        # ops and bound arguments, held otherwise for the process (as `grouped_matmul.weighed`'s).
+        collected.found = Seen()
 
 
 def noted(found: Seen) -> None:

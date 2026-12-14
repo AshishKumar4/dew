@@ -1409,12 +1409,9 @@ class Trainer(Generic[Loss, Effects]):
         seen = 0
         run.notice = PreemptionNotice()
         run.clock = TokenClock(*interval.clocked(state.pending_tokens))
-        if run.cooling is not None and not plan.ended(run.current, run.clock.read, interval.consumed):
-            # A branch a preemption cut short runs again before the run reads on from where it stood.
-            state, cut = self._cooled(plan, run, interval, state, shardings, position, run.cooling)
-            if cut:
-                run.preempted = run.current
-                return self._wind_down(plan, run, interval, state, shardings, position, profiler)
+        cut, state, _ = self._branch_resumed(plan, run, interval, state, shardings, position)
+        if cut:
+            return self._wind_down(plan, run, interval, state, shardings, position, profiler)
         run.replayable()
         noted = (lambda batch=None: None) if self.checkpoints is None else (
             lambda batch=None: run.placed(interval, position, self.accumulation,
@@ -2014,7 +2011,7 @@ class Trainer(Generic[Loss, Effects]):
         record, aux = taken_record(aux)
         aux = {name: value for name, value in aux.items() if name not in (TRAINING_FLOPS, TOKENS)}
         if run.replaying(current, lambda: interval.replayed(current, loss, aux, accepted, copied(state))):
-            return False, state, position
+            return self._branch_resumed(plan, run, interval, state, shardings, position)
         if record is not None:
             self.records.append(record)
         run.training = {'train/loss': loss, **{f'train/{name}': value for name, value in aux.items()}}
@@ -2103,6 +2100,20 @@ class Trainer(Generic[Loss, Effects]):
                 run.preempted = current
             return True, state, position
         return False, state, position
+
+    def _branch_resumed(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
+                        shardings: Placement[TrainState], position) -> tuple[bool, TrainState, Position]:
+        """The cooldown branch a preemption cut short (`FitRun.cooling`), run again where the run stands on
+        its step: at its start, or where a resume's replay (`FitRun.replaying`) reached the step a save
+        inside an update holds, from the state and data position it rebuilt (row 16688); at the run's last
+        step after its final save (`_wind_down`). Whether a preemption cut it short again, and the place."""
+        if run.cooling is None or run.replays_to is not None or plan.ended(run.current, run.clock.read,
+                                                                            interval.consumed):
+            return False, state, position
+        with run.outside_window():
+            state, cut = self._cooled(plan, run, interval, state, shardings, position, run.cooling)
+        run.preempted = run.current if cut else run.preempted
+        return cut, state, position
 
     def _cooled(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
                 shardings: Placement[TrainState], position: _position.Place,

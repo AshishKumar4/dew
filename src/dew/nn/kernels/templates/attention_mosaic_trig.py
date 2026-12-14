@@ -443,6 +443,9 @@ def holds_prologue(op: MosaicForward, args: tuple, residuals: Kept, *, max_posit
                                 query_trig=())
     rare = op.scaled or op.bounded or op.rounds is not None or not algebra.headroom(args[2].dtype)
     branches = (op,) if rare or not check_scaled else (op, dataclasses.replace(op, scaled=True))
+    # The call's query prologue's sides, its arguments' second to last (`_forward_call`'s, its packed keys'
+    # bits last), and its arguments without them.
+    query_params, unprologued = args[-2], (*args[:-2], (), args[-1])
 
     def compute() -> tuple[tuple[int, int, tuple[int, ...]], ...] | None:
         planned: list[tuple[MosaicForward, tuple[Tiles, ...], Tiles]] = []
@@ -450,7 +453,7 @@ def holds_prologue(op: MosaicForward, args: tuple, residuals: Kept, *, max_posit
         geometries: set[tuple[int, int, tuple[int, ...]]] = set()
         for branch in branches:
             alone_op = dataclasses.replace(plain, scaled=branch.scaled)
-            alone = alone_op.bind(*args[:-1], (), residuals=residuals, interpret=False)
+            alone = alone_op.bind(*unprologued, residuals=residuals, interpret=False)
             if not (plain_held := alone_op.fits(alone, target)) or alone_op.pin_refuses(alone):
                 return None
             plain_config = alone_op.taken(alone)
@@ -482,11 +485,11 @@ def holds_prologue(op: MosaicForward, args: tuple, residuals: Kept, *, max_posit
         identity = _Identity(hook)
     except TypeError:
         return compute()
-    alone = plain.bind(*args[:-1], (), residuals=residuals, interpret=False)
+    alone = plain.bind(*unprologued, residuals=residuals, interpret=False)
     bound = op.bind(*args, residuals=residuals, interpret=False)
     if plain.pinned(alone) is not None or op.pinned(bound) is not None:
         return compute()
-    side_leaves, side_structure = jax.tree.flatten(args[-1])
+    side_leaves, side_structure = jax.tree.flatten(query_params)
     key = (identity, report.derivation_inputs(plain, alone, target),
            (side_structure, tuple(jax.typeof(leaf) for leaf in side_leaves)), op.query_kinds,
            op.query_dtypes, op.query_widths, max_position, host_param_bounds(op.query_kinds, sides),

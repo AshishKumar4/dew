@@ -1,7 +1,8 @@
 """Router parity readings, the fixtures the balance tests share (`balanced_decoder`,
-`favour_expert_zero` and `uniform_gates`), and the two-process expert-exchange launch the MoE tests
-share. The routers stay with their tests: V2's softmax and best-expert group score and V3's sigmoid,
-two-best group score and bias differ."""
+`favour_expert_zero` and `uniform_gates`), the two-process expert-exchange launch the MoE tests
+share, and the reading of an exchange's lowered operations (`exchange_read`). The routers stay with
+their tests: V2's softmax and best-expert group score and V3's sigmoid, two-best group score and bias
+differ."""
 
 import sys
 from pathlib import Path
@@ -114,3 +115,37 @@ def training_step(model, optimizer):
         return result, gradients, optax.apply_updates(parameters, updates), state
 
     return step
+
+
+FLOATS = frozenset({"f16", "bf16", "f32", "f64"})
+"""The floating element types of a lowered array, as MLIR spells them (`dew.nn.kernels.lowered.typed`)."""
+
+
+def exchange_read(operation) -> tuple | None:
+    """A lowered operation an expert exchange's cliffs are read off (`lowered.read_operations`' reader), its
+    arrays read by `dew.nn.kernels.lowered.typed`: a `ragged_all_to_all`, by the updates its offsets cut its
+    runs into (`("exchange", updates)`, its third operand's rows), an all-to-all (`("all-to-all",)`), a sort
+    by its key's element type (`("sort", key)`), a scatter of float rows by its target's and updates' shapes
+    and whether its indices are unique (`("float scatter", target, updates, unique)`: one not unique onto as
+    many rows as it scatters is a permutation's atomic adds), and a gather of float rows by its rows' shape
+    (`("rows gathered", rows)`); None for any other."""
+    from jax.extend.mlir import ir
+
+    from dew.nn.kernels.lowered import typed
+
+    name = operation.name
+    if name == "stablehlo.custom_call":
+        target = ir.StringAttr(operation.attributes["call_target_name"]).value
+        return ("exchange", typed(operation.operands)[2][0][0]) if target == "ragged_all_to_all" else None
+    if name == "stablehlo.all_to_all":
+        return ("all-to-all",)
+    if name == "stablehlo.sort":
+        return "sort", typed(operation.operands)[0][1]
+    if name == "stablehlo.scatter":
+        (target, kind), *_, (updates, _) = typed(operation.operands)
+        unique = ir.BoolAttr(operation.attributes["unique_indices"]).value
+        return ("float scatter", target, updates, unique) if kind in FLOATS and len(target) == 2 else None
+    if name == "stablehlo.gather":
+        ((rows, kind),) = typed(operation.results)
+        return ("rows gathered", rows) if kind in FLOATS and len(rows) == 2 else None
+    return None

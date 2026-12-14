@@ -650,3 +650,28 @@ def test_a_derivation_kept_under_one_matmul_precision_answers_no_start_under_ano
             again = op.derived(ba, target)
     assert kept != exact, "the precision decides nothing here: the premise fails"
     assert again == exact, (again, exact)
+
+
+def test_a_recording_a_cached_trace_keys_on_keeps_none_of_its_records_past_its_block():
+    """The launches and routes a block recorded are the caller's alone once it ends: a function traced within
+    it, whose trace JAX's cache keeps for as long as that function lives keyed on the block's collections,
+    holds none of them, where each record (an op and its bound operands) lived as long as the function."""
+    import gc
+    import weakref
+
+    class Record:
+        pass
+
+    @jax.jit
+    def traced(x):
+        return x + 1
+
+    records = Record(), Record()
+    kept = [weakref.ref(record) for record in records]
+    with tuning.seen() as launches, generation.routes(alone=True) as routes:
+        launches.append(records[0])
+        routes.append(records[1])
+        traced(jnp.ones(3))
+    del launches, routes, records
+    gc.collect()
+    assert [ref() for ref in kept] == [None, None]

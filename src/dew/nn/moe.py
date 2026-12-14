@@ -1257,11 +1257,36 @@ def _apart(x: jax.Array | Gathered, kernels: tuple, group_sizes: jax.Array, comp
            implementation: str, precision: PrecisionLike,
            scales: tuple[jax.Array | None, ...] | None = None) -> tuple[jax.Array, ...]:
     """`expert_projection` of `x` through each of `kernels` on its own, at its delayed-scaling NVFP4 tensor
-    scale of `scales` where given, each output the compute dtype's."""
+    scale of `scales` where given, each output the compute dtype's; under a run's recipe that takes them all
+    with no delayed scale, one recipe product of their columns side by side (`_recipe_joined`)."""
     scales = scales or (None,) * len(kernels)
+    if all(scale is None for scale in scales) and (
+            joined := _recipe_joined(x, kernels, group_sizes, compute)) is not None:
+        return joined
     return tuple(_computed(expert_projection(x, kernel, group_sizes, compute, implementation, precision,
                                              tensor_scale=scale), compute)
                  for kernel, scale in zip(kernels, scales, strict=True))
+
+
+def _recipe_joined(x: jax.Array | Gathered, kernels: tuple, group_sizes: jax.Array,
+                   compute: Dtype) -> tuple[jax.Array, ...] | None:
+    """`expert_projection`'s recipe product of `x` through every one of `kernels` as one product of their
+    columns side by side (`projections.recipe_joined`): the rows gathered, laid in whole blocks and quantized
+    once for them all (an expert MLP's gate and up), where the run's recipe takes them; None elsewhere (no
+    recipe, one it leaves, a packed bank's own product), each then its own projection."""
+    if recipe_role() is None:
+        return None
+    matrices = []
+    for kernel in kernels:
+        stack = kernel.stack if isinstance(kernel, Layered) else kernel
+        if isinstance(stack, formats.NvFp4):
+            return None
+        layer = stack[kernel.layer] if isinstance(kernel, Layered) else stack
+        matrices.append(rounded_operand(layer, compute))
+    with projection_role("experts"):
+        joined = projections.recipe_joined(jnp.asarray(gathered(x), compute), tuple(matrices), group_sizes,
+                                           out_dtype=compute)
+    return None if joined is None else tuple(_computed(each, compute) for each in joined)
 
 
 def _paired_call(paired: tuple, group_sizes: jax.Array, compute: Dtype, implementation: str,
