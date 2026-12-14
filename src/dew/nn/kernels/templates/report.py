@@ -888,8 +888,13 @@ def _refused_launch(identity: str, config: Hashable, kernels: Spilled) -> None:
     """The launch of `identity` (`_identity`: its op, arguments and target) refused at `config`, as
     `refuse_launch` refuses it: a settle of launches certified aside records each by the identity it queued
     it under, whatever GPU is in effect as it drains (row 12031)."""
+    _record((identity, config), _refusal(kernels))
+
+
+def _refusal(kernels: Spilled) -> frozenset[Refused]:
+    """`kernels` refused, each with the roles it spilled in where they are stated (a mapping's values)."""
     roles = kernels if isinstance(kernels, Mapping) else {}
-    _record((identity, config), frozenset((kernel, roles.get(kernel)) for kernel in kernels))
+    return frozenset((kernel, roles.get(kernel)) for kernel in kernels)
 
 
 def keep_refusal(op, arguments: "tokamax.BoundArguments", config: Hashable) -> None:
@@ -1336,21 +1341,72 @@ def targeting(mesh: jax.sharding.Mesh) -> Iterator[None]:
         yield
 
 
+def _certifying_key(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tuple[tuple, object] | None:
+    """`op`'s launch of `arguments` at `config` as its certification keys it (`certified`: its identity, the
+    config, the device it is certified on, reverse mode and the judge remaking it, `judging`: a run's
+    verdicts, its build's, no other's) and that device; None where it certifies on none (no device, its
+    kind read as the fact a verdict reads, `certifying_kind`; an interpreted call)."""
+    device = _certifying_device() if certifying_kind() is not None else None
+    if device is None or arguments.arguments.get("interpret"):
+        return None
+    return (_identity(op, arguments, generation.gpu_target()), config, device.id, device.device_kind,
+            _reversed(op), _cache.KERNEL_JUDGED.value), device
+
+
+def _stored_certification(op, arguments: "tokamax.BoundArguments", key: tuple, device) -> tuple:
+    """The key the launch certified as `key` keeps its verdict under for `device`'s generation, and that
+    verdict where its store holds one (`tuning.stored_verdict`), else None."""
+    from dew.nn.kernels import tuning
+
+    target = verdict_target(device)
+    stored = _verdict_key(key[0], key[1], key[4], op_provenance(op, arguments.arguments), target)
+    return stored, None if stored is None else tuning.stored_verdict(target, stored)
+
+
+def refused_before(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tuple["Binary", ...]:
+    """The kernels a certification this process holds, or the store's verdict, refuses at `config` for
+    `op`'s launch of `arguments` (`certified`'s own reading: nothing lowered or compiled, none pending, none
+    kept, `keep_refusal`), none this context refused already nor any within a `reading` narrower than its
+    registry (a launch reading none of its refusals reads none stored): a derivation steps past it at once
+    (`templates.base.Template.fits`), so a warm start derives what its cold one did and compiles none its
+    cold one never certified (row 6593: a warm hybrid step stepped its ladder through two configs compiled
+    alone, reading its stored refusal only as it took the launch)."""
+    if (found := _certifying_key(op, arguments, config)) is None or (found[0][0], config) in _kept():
+        return ()
+    key, device = found
+    with _GUARD:
+        held = _CERTIFIED.get(key)
+        # A reading narrower than the registry, a launch reading none of its refusals, reads no stored one.
+        if (read := _READING.get()) is not None and any(
+                each[0] == key[0] and each not in read.refused for each in _registry().refused):
+            return ()
+    if held is None:
+        _, verdict = _stored_certification(op, arguments, key, device)
+        if verdict is None or not any(binary.refused for _, binary in verdict.values()):
+            return ()
+        refused = _kept_certification(key, op, verdict, (), device, read=True)
+    else:
+        refused = held.refused
+    return () if config in {each for each, _ in refusals_of(key[0])} else refused
+
+
+def read_past(op, arguments: "tokamax.BoundArguments", passed: list) -> contextlib.AbstractContextManager:
+    """A block whose derivations read `passed`, `(config, refused)` pairs `refused_before` found of `op`'s
+    launch of `arguments`, as refused beside this context's own refusals, recording none (`reading`)."""
+    identity = _identity(op, arguments, generation.gpu_target())
+    return reading((*_snapshot(), *((identity, config, _refusal(spilled(refused)))
+                                    for config, refused in passed)))
+
+
 def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tuple["Binary", ...] | None:
     """Return the kernels the assembler refused for this config. An empty tuple lets the call
     proceed, including interpreted calls and launches awaiting the current block's verdict. None
     leaves a launch XLA could not compile alone to its enclosing program. A lowering failure
     propagates. The target's stored verdict avoids both tracing and assembly on a warm start."""
-    # Its kind read as the fact its verdict reads (`certifying_kind`), the device itself to compile on.
-    device = _certifying_device() if certifying_kind() is not None else None
-    if device is None or arguments.arguments.get("interpret"):
+    if (found := _certifying_key(op, arguments, config)) is None:
         return ()
-    from dew.nn.kernels import tuning
-
-    reverse = _reversed(op)
-    # Apart by the judge remaking it (`judging`): a run's verdicts, its build's, no other's.
-    key = (_identity(op, arguments, generation.gpu_target()), config, device.id, device.device_kind, reverse,
-           _cache.KERNEL_JUDGED.value)
+    key, device = found
+    reverse = key[4]
     aside = _ASIDE.get()
     reporting = _reporting()
     with _GUARD:
@@ -1365,10 +1421,7 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
                 return ()
     if held is not None:
         return _outcome(key, held)
-    provenance = op_provenance(op, arguments.arguments)
-    target = verdict_target(device)
-    stored = _verdict_key(key[0], config, reverse, provenance, target)
-    verdict = None if stored is None else tuning.stored_verdict(target, stored)
+    stored, verdict = _stored_certification(op, arguments, key, device)
     if verdict is not None:
         return _kept_certification(key, op, verdict, (), device, read=True)
 
