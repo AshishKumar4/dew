@@ -374,7 +374,7 @@ class DiffusionObjective(Objective[Ratio]):
             given = {"context_lengths": context, "text_features": None if work is None else work.features}
             once = model.refined_flops(self.latent_shape, rows, **given)
             if self.refinement.target_passes is None:
-                return 3 * once
+                return (3 + self.refinement.extra_target_passes) * once
             return 2 * once + model.refined_flops(self.latent_shape, rows, **given,
                                                   target_passes=self.refinement.target_passes)
         return self.refinement.work(model, model.image_lengths(self.latent_shape, rows))

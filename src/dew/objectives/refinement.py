@@ -31,7 +31,7 @@ import jax.numpy as jnp
 from dew._records import ADDED
 from dew.batch import LOOP_PASSES, Coordinates, Variables
 from dew.nn.backbones.looping import initial_bank, refined_point, residual_reads, slot_values
-from dew.nn.pass_rules import MemoryBank, TimedStep, bank_point
+from dew.nn.pass_rules import MemoryBank, TimedStep, bank_point, later_times
 from dew.nn.precision import at_least_fp32
 from dew.nn.protocols import REFINEMENT
 from dew.objectives.base import Ratio, Step, stream, training_rngs
@@ -59,29 +59,38 @@ REFINEMENT_RNG = stream("refinement query")
 class RefinementLoss:
     """An objective's refinement term (the module's), at `weight` beside its task's prediction: one query of
     the loop's field at a drawn point of the walk its forward ran, in training alone. `target_passes`
-    continues its detached endpoint at time one to that pass count. With `target="best"`, regress each
-    document toward its earliest least-loss pass (the continued endpoint if the last won), still
-    normalizing by travel to the endpoint. "endpoints" compares only the first and final scores and
-    needs no intermediate estimates, including when the forward draws its pass count."""
+    continues its detached endpoint to that pass count, `extra_target_passes` that many passes past the
+    count the walk ran, drawn or stated: each continued pass reads the time it would in a longer walk
+    (`later_times`). With `target="best"`, regress each document toward its earliest least-loss pass (the
+    continued endpoint if the last won), still normalizing by travel to the endpoint. "endpoints" compares
+    only the first and final scores and needs no intermediate estimates, including when the forward draws
+    its pass count; a walk of one pass, whose first is its last, halts at neither and regresses toward its
+    continued endpoint."""
 
     weight: float
     target_passes: int | None = dataclasses.field(default=None, repr=False, metadata={ADDED: True})
     target: Literal["last", "best", "endpoints"] = dataclasses.field(default="last", repr=False,
                                                                    metadata={ADDED: True})
+    extra_target_passes: int = dataclasses.field(default=0, repr=False, metadata={ADDED: True})
 
     def __post_init__(self):
         if self.target not in ("last", "best", "endpoints"):
             raise ValueError(f"unknown refinement target: {self.target!r}")
         if self.target_passes is not None and (type(self.target_passes) is not int or self.target_passes < 2):
             raise ValueError("a refinement target needs at least two passes")
+        if type(self.extra_target_passes) is not int or self.extra_target_passes < 0:
+            raise ValueError("a refinement target's extra passes are a count, not "
+                             f"{self.extra_target_passes!r}")
+        if self.target_passes is not None and self.extra_target_passes:
+            raise ValueError("a refinement target continues to target_passes or by extra_target_passes, "
+                             "not both")
         if not (math.isfinite(self.weight) and self.weight > 0):
             raise ValueError(f"a refinement term's weight is a positive finite number, not {self.weight!r}; "
                              "leave the term out (refinement=None) for none")
 
-
     @property
     def targeted(self) -> bool:
-        return self.target_passes is not None or self.target != "last"
+        return self.target_passes is not None or self.extra_target_passes > 0 or self.target != "last"
 
     @property
     def reads_every_pass(self) -> bool:
@@ -100,7 +109,7 @@ class RefinementLoss:
     def continued(self, model) -> int:
         """How many forward-only evaluations follow this site's last pass."""
         if self.target_passes is None:
-            return 0
+            return self.extra_target_passes
         steps = model.loop.steps
         if self.target_passes < steps:
             raise ValueError(f"target_passes={self.target_passes} is shorter than the walk of {steps} passes")
@@ -362,8 +371,10 @@ def _over(mask: jax.Array, like: jax.Array) -> jax.Array:
 
 def _chosen_endpoint(chosen: jax.Array, owned: jax.Array, walk: Ends, first: FieldPoint, end: FieldPoint,
                      *, endpoints: bool) -> tuple[FieldPoint, jax.Array]:
-    """Select a document's complete state; the last exit takes the continued teacher, as does filler."""
-    halted = (owned >= 0) & (chosen == 0)
+    """Select a document's complete state; the last exit takes the continued teacher, as does filler, and so
+    does a walk of one pass, whose first pass is its last."""
+    assert walk.total_passes is not None
+    halted = (owned >= 0) & (chosen == 0) & (walk.total_passes > 1)
     goal = jax.tree.map(lambda x, y: jnp.where(_over(halted, x), x, y), first, end)
     if endpoints:
         return goal, halted
@@ -454,15 +465,18 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
                 raise ValueError(f"a memory trajectory at {site!r} needs its residual-read site")
             first = initial_bank(reads, walk.first, walk.lanes_last.dtype)
             end = MemoryBank(walk.last, walk.lanes_last)
-        if term is not None and term.target_passes is not None:
-            assert query is not None
-            continued = term.continued(site_model)
-            if continued:
-                # Continue both offsets and memory, detaching each teacher update.
-                def onward(_, held, anchor=walk.anchor, site=site):
-                    return jax.tree.map(jax.lax.stop_gradient, query(site, anchor, held, jnp.float32(1)))
+        if term is not None and (continued := term.continued(site_model)):
+            loop = site_model.loop if isinstance(site_model, _LoopSite) else None
+            assert query is not None and loop is not None and walk.total_passes is not None
+            # Each later pass's time, past the walk's own count to its continuation's last: the passes the
+            # walk ran (drawn or stated, `total_passes`) are the first its continuation follows.
+            later = jnp.asarray(later_times(loop, range(1, loop.steps + continued)), jnp.float32)
 
-                end = jax.lax.fori_loop(0, continued, onward, end)
+            # Continue both offsets and memory, detaching each teacher update.
+            def onward(index, held, anchor=walk.anchor, site=site, ran=walk.total_passes, later=later):
+                return jax.tree.map(jax.lax.stop_gradient, query(site, anchor, held, later[ran - 1 + index]))
+
+            end = jax.lax.fori_loop(0, continued, onward, end)
         reach = bank_point(end)
         goal, halted = end, None
         if best is not None:
