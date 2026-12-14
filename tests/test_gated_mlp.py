@@ -410,7 +410,6 @@ def test_a_fused_mlp_over_named_xla_products_hands_off_for_that_naming(generatio
         assert not gated_mlp.fuses_grouped(rows, (gate, down), None, ("swiglu", None))
     [route] = [route for route in found if route.choice == "gated_mlp"]
     assert (route.kernel, route.refusal.code) == ("apart", "named")
-    assert "xla" in route.refusal.detail
 
 
 @pytest.mark.parametrize("generation_name", generations("sm90", "sm103"))

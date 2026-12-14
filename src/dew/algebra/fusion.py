@@ -49,6 +49,7 @@ import collections
 import contextlib
 import contextvars
 import dataclasses
+import itertools
 import math
 import weakref
 from collections.abc import Callable, Collection, Hashable, Iterator, Mapping, Sequence
@@ -485,17 +486,22 @@ def _canonical(jaxpr: jcore.Jaxpr, made: Mapping[int, range], launches: Collecti
 
 class _Program:
     """An opened program's equations, rewritten in place by `_canonical`: each equation's owner (the place of
-    the opened call that made it, None for the program's own), and each value's readers, read afresh."""
+    the opened call that made it, None for the program's own), and each value's readers, read afresh. Each
+    equation is held by its order key (`order`): a given equation's its place, one written before or after
+    another its neighbour's key extended, so no rewrite shifts or scans the program (row 16828: a training
+    step's thousands of equations); the program is laid out in order once (`_ordered`)."""
 
     def __init__(self, jaxpr: jcore.Jaxpr, made: Mapping[int, range]):
         self.jaxpr = jaxpr
-        self.eqns = list(jaxpr.eqns)
-        self.owner: dict[int, int] = {id(self.eqns[at]): place for place, laid in made.items() for at in laid}
+        self.eqns: dict[int, jcore.JaxprEqn] = {id(equation): equation for equation in jaxpr.eqns}
+        self.order: dict[int, tuple] = {id(equation): (place, 0) for place, equation in enumerate(jaxpr.eqns)}
+        self.written_since = itertools.count(1)
+        self.owner: dict[int, int] = {id(jaxpr.eqns[at]): place for place, laid in made.items() for at in laid}
         self.returned = {var for var in jaxpr.outvars if _variable(var)}
         # Each value's maker and readers, kept as equations move: a launch's moves read them, not the program.
         self.makers: dict[jcore.Var, jcore.JaxprEqn] = {}
         self.reading: dict[jcore.Var, list[jcore.JaxprEqn]] = collections.defaultdict(list)
-        for equation in self.eqns:
+        for equation in jaxpr.eqns:
             self._listed(equation)
         # Every equation rewritten away stays alive while its owner is read by identity.
         self.gone: list[jcore.JaxprEqn] = []
@@ -518,7 +524,7 @@ class _Program:
         """The equations the launches at `launches` made (of `primitive` where given), as the program
         holds them now."""
         held = frozenset(launches)
-        return [equation for equation in self.eqns if self.owner.get(id(equation)) in held
+        return [equation for equation in self._ordered() if self.owner.get(id(equation)) in held
                 and (primitive is None or equation.primitive is primitive)]
 
     def lone_reader(self, var) -> jcore.JaxprEqn | None:
@@ -528,21 +534,34 @@ class _Program:
         found = self.reading.get(var, ())
         return found[0] if len(found) == 1 else None
 
-    def at(self, equation: jcore.JaxprEqn) -> int:
-        return next(place for place, each in enumerate(self.eqns) if each is equation)
+    def _ordered(self) -> list[jcore.JaxprEqn]:
+        return sorted(self.eqns.values(), key=lambda equation: self.order[id(equation)])
 
-    def made_before(self, atom, place: int) -> bool:
+    def at(self, equation: jcore.JaxprEqn) -> tuple:
+        """`equation`'s order key."""
+        return self.order[id(equation)]
+
+    def before(self, equation: jcore.JaxprEqn) -> tuple:
+        """The key of a place right before `equation`, after any written there before it."""
+        return (*self.order[id(equation)][:-1], -1, next(self.written_since), 0)
+
+    def after(self, equation: jcore.JaxprEqn) -> tuple:
+        """The key of the place right after `equation`."""
+        return (*self.order[id(equation)][:-1], 1, -next(self.written_since), 0)
+
+    def made_before(self, atom, place: tuple) -> bool:
         """Whether `atom` is a literal, one of the program's binders or made by an equation before `place`."""
         maker = self.makers.get(atom) if _variable(atom) else None
         return maker is None or self.at(maker) < place
 
-    def put(self, place: int, equation: jcore.JaxprEqn, owner: int | None) -> None:
-        """`equation` written at `place`, owned by `owner` (None: the program's own)."""
+    def put(self, place: tuple, equation: jcore.JaxprEqn, owner: int | None) -> None:
+        """`equation` written at the order key `place`, owned by `owner` (None: the program's own)."""
         if owner is None:
             self.owner.pop(id(equation), None)
         else:
             self.owner[id(equation)] = owner
-        self.eqns.insert(place, equation)
+        self.eqns[id(equation)] = equation
+        self.order[id(equation)] = place
         self._listed(equation)
 
     def replace(self, old: jcore.JaxprEqn, new: jcore.JaxprEqn) -> None:
@@ -552,7 +571,8 @@ class _Program:
         self.put(place, new, self.owner.get(id(old)))
 
     def remove(self, old: jcore.JaxprEqn) -> None:
-        self.gone.append(self.eqns.pop(self.at(old)))
+        del self.eqns[id(old)], self.order[id(old)]
+        self.gone.append(old)
         self._listed(old, listed=False)
 
     def through(self, barrier: jcore.JaxprEqn) -> None:
@@ -574,7 +594,7 @@ class _Program:
             tied = barrier.replace(invars=[*barrier.invars[:index], rows, *barrier.invars[index + 1:]],
                                    outvars=[*barrier.outvars[:index], held, *barrier.outvars[index + 1:]])
             self.replace(barrier, tied)
-            self.put(self.at(tied) + 1, flattening.replace(invars=[held], outvars=[released]), None)
+            self.put(self.after(tied), flattening.replace(invars=[held], outvars=[released]), None)
             barrier = tied
         for index in range(len(barrier.outvars)):
             while (reader := self.lone_reader(barrier.outvars[index])) is not None:
@@ -594,7 +614,7 @@ class _Program:
                                        outvars=[*barrier.outvars[:index], made, *barrier.outvars[index + 1:]])
                 self.remove(reader)
                 self.replace(barrier, tied)
-                self.put(self.at(tied), moved, self.owner.get(id(reader)))
+                self.put(self.before(tied), moved, self.owner.get(id(reader)))
                 barrier = tied
 
     def untransposed(self, product: jcore.JaxprEqn) -> jcore.JaxprEqn:
@@ -676,12 +696,13 @@ class _Program:
     def written(self) -> tuple[jcore.Jaxpr, dict[int, frozenset[int]]]:
         """The program as rewritten (the given one where nothing changed) and each owner's places in it."""
         owned: dict[int, set[int]] = collections.defaultdict(set)
-        for place, equation in enumerate(self.eqns):
+        ordered = self._ordered()
+        for place, equation in enumerate(ordered):
             if (owner := self.owner.get(id(equation))) is not None:
                 owned[owner].add(place)
-        same = len(self.eqns) == len(self.jaxpr.eqns) and all(
-            mine is given for mine, given in zip(self.eqns, self.jaxpr.eqns, strict=True))
-        program = self.jaxpr if same else with_equations(self.jaxpr, self.eqns)
+        same = len(ordered) == len(self.jaxpr.eqns) and all(
+            mine is given for mine, given in zip(ordered, self.jaxpr.eqns, strict=True))
+        program = self.jaxpr if same else with_equations(self.jaxpr, ordered)
         return program, {owner: frozenset(places) for owner, places in owned.items()}
 
 
