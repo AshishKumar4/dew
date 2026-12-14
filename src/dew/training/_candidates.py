@@ -509,16 +509,23 @@ def forget_program(target: Hashable) -> None:
             _dropped(key, lowerable=True)
 
 
-def forget_unplanned(lowerings: Sequence[jax.stages.Lowered]) -> None:
+def forget_unplanned(lowerings: Sequence[jax.stages.Lowered],
+                     planned: jax.stages.Lowered | None = None) -> None:
     """Drop every step this process keeps for a trainer built anew (`candidate_for`) whose program is one of
     `lowerings`, by the lowering itself: a search's candidates once it settles, its misses as they miss
     (`dew.training.planning.FitSearch.released_unplanned`), whose lowerings hold every kernel's module and key
     their executables while they live. Each one's trace is kept to lower it again (`_LOWERABLE`): a later fit
-    in the process that asks for it, a refit or a resume after a refused plan, traces none of them again."""
+    in the process that asks for it, a refit or a resume after a refused plan, traces none of them again. The
+    plan's own step (`planned`) whose trace keeps none (`_bufferless`) stays whole, which a trainer built anew
+    would otherwise trace again."""
     with _KEEPING:
         for lowered in lowerings:
-            if (key := _BY_LOWERING.get(id(lowered))) is not None:
-                _dropped(key, lowerable=True)
+            if (key := _BY_LOWERING.get(id(lowered))) is None:
+                continue
+            held = _CANDIDATES.get(key)
+            if lowered is planned and held is not None and held.traced is None:
+                continue
+            _dropped(key, lowerable=True)
 
 
 
