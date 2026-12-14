@@ -389,7 +389,9 @@ def test_a_models_launched_projections_take_their_neighbours_forward_and_in_reve
     stepped = with_gradients(launched_twice)
 
     def wide(*arguments):
-        return stepped(*(each.astype(jnp.float64) for each in arguments))
+        # The truth in float64, which no template launch takes: XLA's products.
+        with generation.chosen(grouped_matmul="xla"):
+            return stepped(*(each.astype(jnp.float64) for each in arguments))
 
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
         rewritten = algebra.rewritten(stepped, kernels=True)
