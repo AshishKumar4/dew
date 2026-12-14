@@ -1605,8 +1605,8 @@ def _narrowed(index: Index, region: Region, claimed: set[int]) -> Region | None:
         return None
     outputs = (*kept, *final)
     inputs = region_inputs(jaxpr, places)
-    written = min([reader for var in outputs for reader in index.readers.get(var, ()) if reader not in covered]
-                  + [places[-1] + 1])
+    readers = [reader for var in outputs for reader in index.readers.get(var, ()) if reader not in covered]
+    written = min([*readers, places[-1] + 1])
     if any((made_at := index.producer.get(var)) is not None and made_at >= written for var in inputs):
         return None
     plan = _Narrowing(ways, width, rounding, tuple(chain), at, tuple(tail), total, tuple(sides), region)
