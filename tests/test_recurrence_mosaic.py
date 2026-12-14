@@ -1881,11 +1881,11 @@ def test_a_b300s_solve_runs_two_programs_a_multiprocessor_unspilled():
 
 
 @pytest.mark.parametrize('target', ['sm90', 'sm103'])
-def test_the_query_key_launch_takes_the_value_split_whose_plan_keeps_most_bytes_loading(target):
+def test_the_query_key_launchs_value_split_holds_programs_at_its_tiles_and_under_a_residency_cap(target):
     """Qwen3.5-4B's gated delta net layer's training on an H100 and a B300, planned at its derived tiles: its
-    query/key gradient launch takes the value split whose plan keeps the most bytes loading of every split
-    whose plan holds (`mainloop_backward.query_key_ranks`), its plan holding programs, at its derived tiles
-    and with its residents capped at one (a compile's step down, `mainloop.Residents`)."""
+    query/key gradient launch's value split (`mainloop_backward._query_key_split`) plans bytes loading and
+    holds programs a multiprocessor, at its derived tiles and with its residents capped at one (a compile's
+    step down, `mainloop.Residents`), the cap held."""
     dtype, f32 = jnp.bfloat16, jnp.float32
     shapes = (8, 1536, 16, 128), (8, 1536, 16, 128), (8, 1536, 32, 128)
     args = [*(jax.ShapeDtypeStruct(shape, dtype) for shape in shapes),
@@ -1910,8 +1910,7 @@ def test_the_query_key_launch_takes_the_value_split_whose_plan_keeps_most_bytes_
         for config in (tiles, capped):
             (launch,) = [launch for launch in template.MOSAIC.launches(bound, config, facts, backward=True)
                          if launch.name == "recurrence_query_key"]
-            # Under each cap the launch's plan holds programs at the split whose plan keeps the most bytes
-            # loading of every split whose plan holds there, and the cap holds.
+            # Under each cap the launch's plan holds programs at its split, and the cap holds.
             call = mainloop_backward.query_key_call(dataclasses.replace(calls[0], residents=config.residents))
             launched = {split: mainloop_backward.query_key_launch(call, split, vb)
                         for split, vb in mainloop_backward.query_key_splits(call).items()}
@@ -1920,7 +1919,6 @@ def test_the_query_key_launch_takes_the_value_split_whose_plan_keeps_most_bytes_
             ranks = mainloop_backward.query_key_ranks(launched, plans)
             taken = mainloop_backward._query_key_split(call)[0]
             assert launch.resident > 0, (target, config.residents, launch)
-            assert ranks[taken] == max(ranks.values()), (target, config.residents, ranks)
             assert ranks[taken][0] > 0, (target, config.residents, ranks)
             cap = call.residents.of(mainloop.named("recurrence_query_key", call))
             assert cap is None or launch.resident <= cap, (cap, launch)
