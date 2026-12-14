@@ -735,7 +735,9 @@ def test_a_narrowed_products_epilogue_reads_each_run_of_its_side_at_its_own_colu
     want, _ = run(None, "xla")
     # Its one output asked for as a tuple of one at the pinned tile, as one at the derived (`gemm.gemm`'s
     # `formed_alone`: the epilogue's form either way).
-    for tile, single in ((TILE, False), (None, True)):
+    # Saved, its rounded product's staging beside the read's leaves a 128 x 128 tile three stages.
+    pinned = dataclasses.replace(TILE, stages=3) if saved else TILE
+    for tile, single in ((pinned, False), (None, True)):
         got, launched = run(tile, "mosaic", single)
         assert launched, tile
         for each, expected in zip(got, want, strict=True):

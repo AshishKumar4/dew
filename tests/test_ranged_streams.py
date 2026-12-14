@@ -272,14 +272,16 @@ def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_t
     from dew.nn.kernels import generation, grouped_matmul, tuning
 
     hc, width, rank, bf16 = 4, 512, 256, jnp.bfloat16
-    site = hyper_connections.GatedResidual(hyper_connections.HyperConnections(hc_mult=hc, hc_lowrank=rank),
-                                           width, dtype=bf16)
+    spec = hyper_connections.HyperConnections(hc_mult=hc, hc_lowrank=rank, head="gated")
+    site = hyper_connections.GatedResidual(spec, width, dtype=bf16)
     streams = jax.ShapeDtypeStruct((2, 128, hc, width), bf16)
     variables = jax.eval_shape(site.init, jax.random.key(0), streams)
 
     def step(variables, streams):
         def read(variables, streams):
-            return site.apply(variables, streams).read
+            out = site.apply(variables, streams)
+            assert isinstance(out, hyper_connections.GatedRead), out
+            return out.read
 
         out, pull = jax.vjp(read, variables, streams)
         return pull(out)
