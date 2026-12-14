@@ -92,7 +92,7 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
         # hyper-connection read's streams, `wide.split`: 62 constraints unreduced), as on mma.sync
         # (`mosaic_sm80`). A side vector's its use infers.
         if len(ref.shape) > 1:
-            return plgpu.load(ref, (), layout=self.layout)
+            return plgpu.load(ref, layout=self.layout)
         return super().side_tile(ref, held_axes)
 
     def entry_floor(self, tiles) -> int:
