@@ -54,6 +54,31 @@ def test_an_ops_bound_call_is_stated_by_its_choice_whatever_its_declared_cells_h
     assert stated(bound, "an op's bound call") == stated(plain, "its op's own bound call")
 
 
+def test_a_routes_decision_builds_what_its_kernels_build_once_a_call_once():
+    """A route asked outside a kernel's own call (a backward's kept launch, a fused region's analysis) is a
+    call's making: what its kernels' requirements build once a call (a launch's description, its tiles'
+    verdicts) is built once however many of them ask, where each asking built it again (a GH200 dense
+    product's route described its launch 119,000 times, 39 s of a cold trace)."""
+    import collections
+
+    from dew.nn.kernels import selection, tuning
+
+    built: collections.Counter[str] = collections.Counter()
+    described = object()
+
+    def holds(case: str) -> bool:
+        def build() -> str:
+            built[case] += 1
+            return case
+
+        return all(tuning.once_a_call(described, ("described",), build) == case for _ in range(3))
+
+    kernels = (selection.Kernel("first", (selection.Requirement("first takes it", holds,
+                                                                row=generation.INHERENT),)),)
+    taken = selection.decided(selection.Op(generation.Choice("grouped_matmul"), kernels), "call")
+    assert taken.kernel == "first" and built == {"call": 1}, (taken, built)
+
+
 def test_a_selector_asks_each_kernel_once_and_none_past_the_one_taking_the_call():
     """A measured winner can avoid planning every other arm. A rejected one is asked once."""
     import collections

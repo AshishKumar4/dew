@@ -293,7 +293,19 @@ def _lowered[C](op: Op[C], kernel: Kernel[C]) -> Kernel[C]:
 
 def _decided[C](op: Op[C], case: C, named: str | None, preference: tuple[str, ...]
                 ) -> tuple[Kernel[C], str, Refusal | None, str | None]:
-    """Resolve one call. Only the first rejection is needed unless the caller asks for more."""
+    """Resolve one call, as a part of its making (`tuning.one_call`): what its kernels' requirements build
+    once a call (`tuning.once_a_call`: a launch's description, its tiles' verdicts) built once however many
+    of them ask, where a question outside a kernel's own call (a route a backward keeps, a fused region's
+    analysis, a test's) built them again at each config its derivation weighed: a GH200 dense product's
+    route described its launch 119,000 times, 39 s of a cold trace."""
+    from . import tuning
+
+    return tuning.one_call(_resolved)(op, case, named, preference)
+
+
+def _resolved[C](op: Op[C], case: C, named: str | None, preference: tuple[str, ...]
+                 ) -> tuple[Kernel[C], str, Refusal | None, str | None]:
+    """`_decided`'s resolution. Only the first rejection is needed unless the caller asks for more."""
     from . import generation
 
     if generation.draws():
