@@ -69,6 +69,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
     consumer_form,
     hook_forms,
     prologue_form,
+    stated_forms,
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.kernels.templates.product import declared as declared_product
@@ -255,6 +256,9 @@ class Region:
     arrays to its rows' order before its launch (`_indexed_rows`): an XLA gather reading and writing each
     once and reading the scatter table once for each, which its unfused arm, reading them where they lie
     after the scatter, does not run."""
+    launches: tuple[float | None, float | None] = (None, None)
+    """Its fused and its unfused arm's launch seconds at the tile each derives (`launch_seconds`), each arm's
+    launch priced no faster than its walk there; None for an arm whose walk is unpriced."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -283,7 +287,8 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
     """`region`'s seconds on `target`, fused and unfused, from one model (`templates.cost`): the launch's
     seconds as a step's launch is priced (`cost.seconds`: its units overlapped at the whole device's rates,
     its products in their tensor mode, its operands, captured arrays and outputs in device memory, or its
-    in-kernel span where longer, and its fixed launch, `GpuTarget.launch_seconds`), with its
+    in-kernel span where longer, and its fixed launch, `GpuTarget.launch_seconds`; no faster than its walk at
+    the tile it derives where the region states it, `Region.launches`), with its
     producer's element stage and its consumers' work in it, beside XLA's program of the producer's row or
     depth values where it has a prologue (a norm's statistics); and unfused, XLA's program forming the
     operand whole and writing it, the plain launch writing the product at its result dtype, then XLA's
@@ -327,12 +332,13 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
     launch_fused = product + counted(region.consumers, region.forms) + prologue + cost.Work(
         device_bytes=operands + region.captured_bytes + region.output_bytes)
     launch_unfused = product + cost.Work(device_bytes=operands + written)
-    fused_seconds = sides + cost.seconds(launch_fused, target)
+    walked_fused, walked_unfused = region.launches
+    fused_seconds = sides + max(cost.seconds(launch_fused, target), walked_fused or 0.0)
     if region.permuted_bytes:
         permuted = cost.Work(device_bytes=region.permuted_bytes, kernels=1.0)
         fused_seconds += xla(permuted)
         fused_work = fused_work + permuted
-    unfused_seconds = forming + cost.seconds(launch_unfused, target)
+    unfused_seconds = forming + max(cost.seconds(launch_unfused, target), walked_unfused or 0.0)
     fused_work, unfused_work = fused_work + launch_fused, unfused_work + launch_unfused
     if region.consumers is not None:
         chain = counted(region.consumers) + cost.Work(
@@ -341,6 +347,29 @@ def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, flo
         unfused_work += chain
     no_more = fused_work.unpriced_operations <= unfused_work.unpriced_operations
     return fused_seconds, unfused_seconds, fused_seconds < unfused_seconds and no_more
+
+
+def launch_seconds(rows: int, depth: int, width: int, dtype, precision: PrecisionLike, *, paired: bool,
+                   epilogue: Callable | None, out_dtypes: tuple, target: targets.GpuTarget) -> float | None:
+    """The seconds the template's launch of a dense product takes on `target` at the tile it derives there
+    (`grouped_mosaic._Mosaic.derived_seconds`, its priced walk): `rows` of `dtype` by a `[depth, width]`
+    matrix, by a second one beside it where `paired`, through `epilogue` (side-free) into `out_dtypes`, as
+    `gemm` would call it; None where the template derives no tile of it or `target` states no rate. A
+    region's arm priced at its launch's own tile (`Region.launches`): a fused pair whose epilogue's registers
+    hold narrower columns than the plain pair's walks more column tiles, each reading its rows again."""
+    lhs = jax.ShapeDtypeStruct((rows, depth), dtype)
+    matrix = jax.ShapeDtypeStruct((1, depth, width), dtype)
+    dtypes = tuple(jnp.dtype(each) for each in out_dtypes)
+    # Several where an epilogue states its outputs' forms, one of them too (`wide.Gated`'s narrowed product):
+    # `gemm` stores a formed output as one of several, its stores and staging the form's.
+    several = len(dtypes) > 1 or stated_forms(epilogue) is not None
+    with generation.as_target(target):
+        (launched, arguments, options), _ = gemm._gemm_call(
+            lhs, matrix, jnp.full((1,), rows, jnp.int32), None, (), (), epilogue, (), (), dtypes,
+            several=several, transpose_rhs=False, interpret=False, precision=precision, dense=True,
+            paired=matrix if paired else None, first=None, gather=None, scatter=None, summed_as=())
+        mosaic = next(each for each in launched if isinstance(each, grouped_matmul.MosaicGmm))
+        return mosaic.derived_seconds(mosaic.bind(*arguments, **options), target)
 
 
 def _written(program: algebra_cost.Seconds, written: float, xla: algebra_cost.Fused) -> float:
