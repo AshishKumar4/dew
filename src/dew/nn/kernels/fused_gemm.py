@@ -705,7 +705,7 @@ def _summing(closed, shapes, acc, *, dense: bool) -> Summing | Refusal | None:
     (a `reduce_sum` over its last axis) of a value it computes from the product, returned and read no
     further; the refusal where the launch takes no such stage (a grouped product's, whose partials no
     transposed store takes; columns of no whole `SUMMED` blocks; a value wider than fp32; the sum read past
-    it, or a second); None where it has none, or sums integers (exact past fp32's significand)."""
+    it, or a second; an integer sum, exact past fp32's significand); None where it has none."""
     jaxpr = closed.jaxpr
     product = jaxpr.invars[-1]
     found = [place for place, equation in enumerate(jaxpr.eqns)
@@ -726,8 +726,8 @@ def _summing(closed, shapes, acc, *, dense: bool) -> Summing | Refusal | None:
                                        f"{SUMMED.divisor}-column blocks")
     summed = jnp.dtype(programs.dtype_of(jaxpr.eqns[place].invars[0]))
     if not jnp.issubdtype(summed, jnp.floating):
-        # An integer sum is exact past fp32's significand, which its partials would round: the consumer's own.
-        return None
+        return Refusal('summed_integer', "an integer sum is exact past fp32's significand, which fp32 partials "
+                                         "round: the consumer's own, after the product")
     if summed.itemsize > 4:
         return Refusal('summed_width', "the launch sums fp32 at most")
     if _read_past(jaxpr, place):
