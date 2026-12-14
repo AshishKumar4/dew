@@ -2339,7 +2339,7 @@ class MosaicTgmm(_Mosaic):
             prologue=hooks.before(), prologue_operands=call['prologue_operands'],
             prologue_axes=hooks.prologue_axes, exact_sums=exact_sums, dense=dense, gather=gather,
             whole_steps=whole_steps, beside=tuple(call.get('beside') or ()),
-            **self._stated(bound, config, target))
+            epilogue=None if hooks.epilogue is None else hooks.after(), **self._stated(bound, config, target))
         if isinstance(out, tuple):
             return tuple(each[:, :depth] for each in out), None
         return out[:, :depth, :width], None

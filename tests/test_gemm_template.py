@@ -852,6 +852,63 @@ def test_a_kernel_gradient_at_its_tiles_holds_check_1(gpu, tiles, exact_sums):
                         _gradient_rows_draw, f"a kernel gradient at {tiles}", seeds=SEEDS)
 
 
+def _rounded(sums):
+    """A kernel gradient's sums rounded to bf16 (`gemm.gemm_t`'s `epilogue`)."""
+    return sums.astype(jnp.bfloat16)
+
+
+@INTERPRETS
+@pytest.mark.parametrize(("kernel", "dense", "tile"), [
+    ("mosaic", False, COOPERATIVE), ("mosaic", True, COOPERATIVE),
+    ("mosaic", False, tiling.Tiles(64, 64, 64, 2, 1, splits=3, family="wgmma")), ("xla", False, None)],
+    ids=["grouped", "dense", "grouped split", "xla"])
+def test_a_kernel_gradient_stored_through_its_rounding_is_the_rounded_gradient_widened(kernel, dense, tile):
+    """`gemm.gemm_t`'s `epilogue`: a kernel gradient rounded to bf16 and stored in fp32 (a narrowed read's
+    gradient widened to its master's) by one launch of an sm90's template at one tile (interpreted: grouped,
+    dense, and a split's runs, summed before the rounding) or XLA's program, its sums a bf16 output's
+    (`tgmm_call`'s `summed_as`) and promoted as one's at the highest precision, on par with its bf16
+    gradient widened after it (check 1) against the float64 gradient; every value bf16's, no bf16 gradient
+    stored and read back to widen it. An epilogue reading its output's extent reads the gradient's depth by
+    its columns on every route, as XLA's program stores it."""
+    sizes = None if dense else SIZES
+    pinned = {} if tile is None else {grouped_matmul.MosaicTgmm: tile}
+
+    def gradient(x, dy, **options):
+        with generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel), tuning.pinned(pinned):
+            return gemm.gemm_t(x, dy, None if dense else jnp.asarray(SIZES), interpret_on_cpu=True, **options)
+
+    def widened(x, dy):
+        return gradient(x, dy, out_dtype=jnp.float32, epilogue=_rounded)
+
+    def narrow(x, dy):
+        return gradient(x, dy, out_dtype=jnp.bfloat16).astype(jnp.float32)
+
+    def truth(x, dy):
+        return _kernel_gradient(x.astype(jnp.float64), dy.astype(jnp.float64), sizes)
+
+    with tuning.seen() as launched:
+        jax.eval_shape(widened, *_gradient_rows_draw(0))
+    templated = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)]
+    assert len(templated) == (kernel == "mosaic"), launched
+    got = jax.jit(widened)(*_gradient_rows_draw(0))
+    assert got.dtype == jnp.float32, got.dtype
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(got.astype(jnp.bfloat16).astype(jnp.float32)))
+    assert_as_exact(jax.jit(widened), jax.jit(narrow), _gradient_rows_draw,
+                    f"a rounded kernel gradient on {kernel}", seeds=SEEDS, truth_fn=truth)
+
+    def sums_exactly(**options):
+        with tuning.seen() as launched:
+            jax.eval_shape(functools.partial(gradient, precision=HIGHEST, **options), *_gradient_rows_draw(0))
+        return [each.arguments.arguments["exact_sums"] for each in launched
+                if isinstance(each.op, grouped_matmul.MosaicTgmm)]
+    assert sums_exactly(out_dtype=jnp.float32, epilogue=_rounded) == sums_exactly(out_dtype=jnp.bfloat16)
+    def fanned(x, dy, **options):
+        return gradient(x, dy, out_dtype=jnp.float32, **options)
+    x, dy = _gradient_rows_draw(0)
+    np.testing.assert_array_equal(jax.jit(lambda *a: fanned(*a, epilogue=lambda s: s / s.shape[-2]))(x, dy),
+                                  jax.jit(fanned)(x, dy) / DEPTH)
+
+
 def _gradient_rows_draw(seed):
     """Rows and a cotangent for a kernel gradient, both bf16."""
     rng = np.random.default_rng(seed + 4)

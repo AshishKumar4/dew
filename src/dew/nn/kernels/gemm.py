@@ -730,18 +730,35 @@ def fp8_codes_product(lhs: jax.Array, rhs: jax.Array, **kw) -> jax.Array:
 
 def gemm_t(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None, *, prologue: Hook = NO_HOOK,
            out_dtype, precision: PrecisionLike = None, interpret_on_cpu: bool = False,
-           gather: tuple | None = None) -> jax.Array:
+           gather: tuple | None = None, epilogue: Callable | None = None) -> jax.Array:
     """Each group's rows of `prologue(lhs)` transposed times its rows of `rhs`: `[groups, depth, width]`
     in `out_dtype`, an empty group's zero, summed as `gemm`'s `precision` asks; without `group_sizes`,
     every row one group, a dense product's (`[1, depth, width]`). A value, as `gemm`'s reverse mode
     takes it. `gather`, a grouped call's table for either operand (`(lhs_table, rhs_table)`, int32
     `[rows]` or None), makes the rows that operand's rows at its entries, read where they lie (`gemm`'s
-    `gather`: the reverse pass of gathered tokens and of a scattered product's cotangent, row 1376)."""
+    `gather`: the reverse pass of gathered tokens and of a scattered product's cotangent, row 1376).
+    `epilogue`, an entrywise function of the fp32 sums, no side operands, the output stored through it: a
+    rounding to a narrower dtype stored in a wider `out_dtype` (a narrowed read's kernel gradient widened to
+    its master's, `lambda sums: sums.astype(jnp.bfloat16)` into fp32) is the cast pair's values in one
+    launch, its output never stored narrow and read back."""
     if gather is not None and group_sizes is None:
         raise ValueError("gathered rows are a grouped call's")
     prologue_arrays, prologue_axes = hook_sides.split(prologue.sides, 'prologue', group_sizes)
     return _gemm_t(lhs, rhs, group_sizes, prologue.fn, prologue_arrays, prologue_axes, out_dtype=out_dtype,
-                   precision=precision, interpret_on_cpu=interpret_on_cpu, gather=gather)
+                   precision=precision, interpret_on_cpu=interpret_on_cpu, gather=gather, epilogue=epilogue)
+
+
+def _summed_dtype(epilogue: Callable | None, dtype):
+    """The dtype a kernel gradient's sums are stored as: its epilogue's result's (a rounding's, which its sums
+    follow as a narrow output's do: `grouped_matmul._summed`), else its output's `dtype`."""
+    if epilogue is None:
+        return dtype
+    return jax.eval_shape(epilogue, jax.ShapeDtypeStruct((8, 8), jnp.float32)).dtype
+
+
+def _stored_through(epilogue: Callable | None, sums: jax.Array, dtype) -> jax.Array:
+    """A kernel gradient's `sums` through its `epilogue` where given, in `dtype` (`gemm_t`'s)."""
+    return (sums if epilogue is None else epilogue(sums)).astype(dtype)
 
 
 def _gathered(operands: tuple, tables: tuple) -> tuple:
@@ -752,9 +769,11 @@ def _gathered(operands: tuple, tables: tuple) -> tuple:
 
 
 def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, out_dtype,
-            precision: PrecisionLike, interpret_on_cpu: bool, gather: tuple | None = None) -> jax.Array:
+            precision: PrecisionLike, interpret_on_cpu: bool, gather: tuple | None = None,
+            epilogue: Callable | None = None) -> jax.Array:
     """`gemm_t` of side operands checked (`sides.split`), its groups the call's, each operand multiplied
-    whole: in the wider of their dtypes (a wider cotangent never rounded to the rows')."""
+    whole: in the wider of their dtypes (a wider cotangent never rounded to the rows'), stored through
+    `epilogue` where given."""
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import _parts_launched, part_counts
 
@@ -773,8 +792,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         counts = part_counts(lhs.dtype, rhs.dtype, precision)
         parted = declared(jnp.bfloat16, precision, outputs=(jnp.float32,))
         sides, axes, broadcast = hook_sides.launchable(prologue_arrays, prologue_axes)
-        # A prologue rewrites the rows as they are, so the rows run whole, one part: their own 16 bits.
-        hooked = Hooks(prologue, axes, prologue_broadcast=broadcast)
+        hooked = Hooks(prologue, axes, prologue_broadcast=broadcast)  # rows rewritten whole: one part
         if (counts is not None and (prologue is None or counts[0] == 1) and _parts_launched(
                 grouped_matmul.tgmm_call(lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), group_sizes,
                                          sides, tables if tabled else None, out_dtype=jnp.float32,
@@ -788,18 +806,19 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
                               prologue_axes, out_dtype=jnp.float32, precision=precision,
                               interpret_on_cpu=interpret_on_cpu, gather=tables if tabled else None)
                 return out + prior[0] if prior else out
-            wide = (jnp.dtype(jnp.float32),)
-            return _in_parts(part, lhs, rhs, counts, None, (), (), wide).astype(out_dtype)
+            summed = _in_parts(part, lhs, rhs, counts, None, (), (), (jnp.dtype(jnp.float32),))
+            return _stored_through(epilogue, summed, out_dtype)
         # The rows widen to the product's dtype after the prologue, which reads and rounds them in their own
         # (as the portable program's: `prologue(lhs).astype(lhs.dtype)`, then the product).
         rewrite = (prologue if prologue is None or compute == jnp.dtype(lhs.dtype)
                    else functools.partial(_in_dtype, prologue, jnp.dtype(lhs.dtype)))
-        hooks = Hooks(rewrite, axes, prologue_broadcast=broadcast)
-        product = declared(compute, precision, outputs=(out_dtype,), operands=(lhs.dtype, rhs.dtype))
+        hooks = Hooks(rewrite, axes, prologue_broadcast=broadcast, epilogue=epilogue)
+        summed = _summed_dtype(epilogue, out_dtype)  # promoted and summed as a rounding epilogue stores
+        product = declared(compute, precision, outputs=(summed,), operands=(lhs.dtype, rhs.dtype))
         call = grouped_matmul.tgmm_call(lhs.astype(compute), rhs.astype(compute), group_sizes, sides,
                                         tables if tabled else None, out_dtype=out_dtype,
                                         hooks=hooks, interpret=interpret, promoted=product.promoted,
-                                        dense=dense)
+                                        dense=dense, summed_as=summed)
         launch = grouped_matmul.launched(*call, product=product, whole=whole)
         # A kernel gradient is one product: no launch takes it apart.
         direct = not interpret and not targets.tpu(generation.gpu_target())
@@ -842,9 +861,9 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
                                         precision=precision,
                                         out_sharding=xla_products.ragged_placement(((lhs, 1), (rhs, 1))))
             target = (direct_dtype(left, 0, right, 0, out_dtype, precision, wide)
-                      if direct_bf16 else wide)
+                      if direct_bf16 and epilogue is None else wide)
             out = accumulated(product, left, right, preferred_element_type=target)[None]
-            return out if out.dtype == jnp.dtype(out_dtype) else out.astype(out_dtype)
+            return _stored_through(epilogue, out, out_dtype)
         # Its operands and precision are XLA's ragged dot's as every one of its products takes them
         # (`xla_products.as_multiplied`): XLA's TPU kernel refuses 16-bit operands at HIGHEST, which a v5e's
         # grouped weight gradient met under a highest default (row 7064, "Bad lhs type").
@@ -853,7 +872,8 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         product = functools.partial(
             jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=_CONTRACTED_ROWS, precision=multiplied,
             out_sharding=xla_products.ragged_placement((None, (rows, 1), (columns, 1))))
-        return accumulated(product, rows, columns, group_sizes, preferred_element_type=wide).astype(out_dtype)
+        return _stored_through(epilogue, accumulated(product, rows, columns, group_sizes,
+                                                     preferred_element_type=wide), out_dtype)
 
     from .templates.gemm import batched
 
@@ -861,7 +881,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         lambda *a: xla_products.dispatched(tuning.one_call(kernel), portable, interpret_on_cpu, *a),
         lambda lf, rf, s, pa, *, dense: _gemm_t(lf, rf, None if dense else s, prologue, pa, prologue_axes,
                                                      out_dtype=out_dtype, precision=precision,
-                                                     interpret_on_cpu=interpret_on_cpu),
+                                                     interpret_on_cpu=interpret_on_cpu, epilogue=epilogue),
         portable, dense=dense, prologue=(prologue, prologue_axes))
     # Its `custom_vmap` dispatch bound by its meaning, so reverse-mode higher orders differentiate `portable`
     # without linearizing `custom_vmap_p` (row 6104).
