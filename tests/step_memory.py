@@ -110,13 +110,16 @@ def step_bytes(kind: str, layers: int, feature: str = "plain", copies: bool = Tr
 def widened_alone(executable) -> list[str]:
     """The kernels of `executable`'s backward that widen a value to fp32 and do nothing else: a gradient's
     widening its update would read fused (`dew.nn.copies.compute_read`'s, a copied matrix's cotangent), run
-    as a pass of its own over the matrix, its fp32 result written whole and read back."""
+    as a pass of its own over the matrix, its fp32 result written whole and read back. A forward the
+    backward recomputes (jax's `rematted_computation`) widens activations, a router's input among them, which
+    are no gradient's."""
     from dew.telemetry.instrumentation import hlo_instructions
 
     return sorted(name for name, instruction in hlo_instructions(executable).items()
                   if instruction.op == "fusion" and instruction.element == "f32"
                   and instruction.fused <= {"convert", "parameter", "bitcast"}
-                  and any("transpose(" in traced.op_name for traced in instruction.traced))
+                  and any("transpose(" in traced.op_name and "rematted_computation" not in traced.op_name
+                          for traced in instruction.traced))
 
 
 FEATURES = ("plain", "sinks", "biases", "ngpt", "experts")
