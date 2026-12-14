@@ -811,27 +811,36 @@ def _rounded(sums):
     ids=["grouped", "dense", "grouped split", "xla"])
 def test_a_kernel_gradient_stored_through_its_rounding_is_the_rounded_gradient_widened(kernel, dense, tile):
     """`gemm.gemm_t`'s `epilogue`: a kernel gradient rounded to bf16 and stored in fp32 (a narrowed read's
-    gradient widened to its master's) is, bit for bit, its bf16 gradient widened after it, from one launch
-    of an sm90's template at one tile (interpreted: grouped, dense, and a split's runs, summed before the
-    rounding) and from XLA's program, so no bf16 gradient is stored and read back to widen it."""
-    sizes = None if dense else jnp.asarray(SIZES)
+    gradient widened to its master's) by one launch of an sm90's template at one tile (interpreted: grouped,
+    dense, and a split's runs, summed before the rounding) or XLA's program, its sums a bf16 output's
+    (`tgmm_call`'s `summed_as`), on par with its bf16 gradient widened after it (check 1) against the
+    float64 gradient so rounded; every value bf16's, no bf16 gradient stored and read back to widen it."""
+    sizes = None if dense else SIZES
     pinned = {} if tile is None else {grouped_matmul.MosaicTgmm: tile}
 
     def gradient(x, dy, **options):
         with generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel), tuning.pinned(pinned):
-            return gemm.gemm_t(x, dy, sizes, interpret_on_cpu=True, **options)
+            return gemm.gemm_t(x, dy, None if dense else jnp.asarray(SIZES), interpret_on_cpu=True, **options)
 
-    widened = jax.jit(lambda x, dy: gradient(x, dy, out_dtype=jnp.float32, epilogue=_rounded))
-    narrow = jax.jit(lambda x, dy: gradient(x, dy, out_dtype=jnp.bfloat16).astype(jnp.float32))
+    def widened(x, dy):
+        return gradient(x, dy, out_dtype=jnp.float32, epilogue=_rounded)
+
+    def narrow(x, dy):
+        return gradient(x, dy, out_dtype=jnp.bfloat16).astype(jnp.float32)
+
+    def truth(x, dy):
+        return _kernel_gradient(x.astype(jnp.float64), dy.astype(jnp.float64), sizes).astype(
+            jnp.bfloat16).astype(jnp.float64)
+
     with tuning.seen() as launched:
         jax.eval_shape(widened, *_gradient_rows_draw(0))
     templated = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicTgmm)]
     assert len(templated) == (kernel == "mosaic"), launched
-    for seed in range(3):
-        drawn = _gradient_rows_draw(seed)
-        got = widened(*drawn)
-        assert got.dtype == jnp.float32, got.dtype
-        np.testing.assert_array_equal(np.asarray(got), np.asarray(narrow(*drawn)))
+    got = jax.jit(widened)(*_gradient_rows_draw(0))
+    assert got.dtype == jnp.float32, got.dtype
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(got.astype(jnp.bfloat16).astype(jnp.float32)))
+    assert_as_exact(jax.jit(widened), jax.jit(narrow), _gradient_rows_draw,
+                    f"a rounded kernel gradient on {kernel}", seeds=SEEDS, truth_fn=truth)
 
 
 def _gradient_rows_draw(seed):
