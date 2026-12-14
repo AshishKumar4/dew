@@ -76,11 +76,12 @@ from dew.nn.kernels.templates.attention_mosaic_derivation import (
     cheapest,
     cheapest_category,
     forward_price_work,
+    keys_first_launch,
     one_launch,
     ranks,
     shared_candidates,
 )
-from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_allocations, _dkv_summed_allocations, dq_widths
+from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_summed_allocations, dkv_allocations, dq_widths
 from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL, _dq_allocations, lane_partials
 from dew.nn.kernels.templates.attention_mosaic_forward import (
     NATURAL_NAME,
@@ -1654,8 +1655,7 @@ def producer_raised(family: mosaic.Family, target: targets.GpuTarget) -> bool:
 
 
 def _over_cap(launches: Iterable[tuple[BackwardTiles, int, resources.RegisterModel]]) -> bool:
-    """Whether a launch of `launches` (`MosaicBackward._launch_models`) holds more registers than its model's
-    cap (`RegisterModel.cap`): a candidate `price_config` leaves unpriced."""
+    """Whether a launch of `launches` (`MosaicBackward._launch_models`) holds more than its model's cap."""
     return any(registers > model.cap(1) for _, registers, model in launches)
 
 
@@ -2015,10 +2015,15 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 shared = shared_candidates(family, query.dtype, key.shape[1], query.shape[1], stages, fits)
                 fused = one_launch(family, query.dtype, key.shape[1], query.shape[1], fed, dkv, stages=stages,
                                    raised=producer_raised(family, target), fits=fits)
+                # Its keys-first form (`keys_first_launch`) beside a queries-first one, priced against it.
+                keyed = (keys_first_launch(family, query.dtype, key.shape[1], query.shape[1], dkv,
+                                           stages=stages, fits=fits)
+                         if fused is not None and fused.queries_first else None)
             else:
-                shared, fused = [], None
+                shared, fused, keyed = [], None, None
             found = [self._deepened(ba, config, target) for config in (
                 fused,
+                keyed,
                 *shared,
                 self._two_launches(ba, target, family, dkv, stages=stages, fits=fits)) if config is not None]
             if found:
@@ -2218,6 +2223,10 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         hooked = bool(self.score_kinds) or self.score_mod is not None
         lends = splits_scores(family, accurate=self.accurate, dropped=dropped, hooked=bool(self.score_kinds))
         folded = folds(family, dtype, accurate=self.accurate, dropped=dropped, hooked=hooked)
+        # A fused launch keys first in the folded form reads its logits from its queries
+        # (`_Backward.streams_logits`), no stream of them by the power beside.
+        logits = not (config.fused and folds(dkv_family, dtype, accurate=self.accurate, dropped=dropped,
+                                             hooked=hooked))
 
         spec = None if gpu else self._spec(
             query.shape[1], key.shape[1], ids=ba.arguments.get("query_ids") is not None,
@@ -2252,9 +2261,10 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 summed = _dkv_summed_allocations(
                     dkv_family, dkv, width, value_width, columns=dkv.columns,
                     key_grads=sum(kind == Kind.KEY for kind in self.score_kinds))
-                launches = [(False, dkv_family, dkv, _dkv_allocations(
-                    dkv_family, dkv, width, value_width, dtype, stages=dkv_stages, columns=dkv.columns,
-                    tiled=any(kind in TILED for kind in self.score_kinds), params=self.score_types), summed)]
+                launches = [(False, dkv_family, dkv, dkv_allocations(
+                    dkv_family, dkv, width, value_width, dtype, stages=dkv_stages, params=self.score_types,
+                    limit=targets.shared_budget(target), logits=logits, reduces=self.score_reduces,
+                    tiled=any(kind in TILED for kind in self.score_kinds)), summed)]
             if not config.fused:
                 dq = _dq_allocations(family, config, width, value_width, dtype, dq_stages,
                                      params=self.score_types)
@@ -2308,7 +2318,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         else:
             mode_key = ("split", 0 if self.query_only else dkv_stages, 0 if config.fused else dq_stages,
                         () if self.query_only else self.score_kinds,
-                        () if (self.query_only and config.fused) else self.score_types)
+                        () if (self.query_only and config.fused) else self.score_types, logits)
         scope_key = (target.generation, target.shared_limit, config, dtype, query.shape[-1], value.shape[-1],
                      self.query_only, self.score_reduces, mode_key, tpu_key)
         return _cache.holding(_BACKWARD_SCOPES, scope_key, build, DERIVATIONS_HELD)
@@ -2350,9 +2360,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                  self.score_reads, bounding_keys(self.form, self.keys), ids)
 
     def ranks_alone(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
-        # Backward takes its ranking's first legal config and lets the assembler refuse spills or serialized
-        # warpgroup MMAs (`assembled.Binary.refused`); the accurate form's two launches walk to the first
-        # their models hold (`_two_launches`).
+        # Backward takes its ranking's first legal config, the assembler refusing spills or serialized MMAs
+        # (`assembled.Binary.refused`); the accurate form's launches walk to its models' (`_two_launches`).
         del ba, target
         return True
 

@@ -22,7 +22,7 @@ from kernel_compile import (
     runs,
     spills,
 )
-from test_attention_mosaic import _abstract_residuals, _bound_backward, _pinned, _residuals, _sd
+from test_attention_mosaic import WGMMA, _abstract_residuals, _bound_backward, _pinned, _residuals, _sd
 from test_attention_mosaic_pricing import _bound_forward
 from test_attention_template import CASES, ROWS, arguments, geometry as core_geometry
 from test_attention_triton import SCORE_HOOKS, score_hooks
@@ -1025,28 +1025,42 @@ def test_an_output_hook_taking_erf_lowers(backend, target):
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("width", [64, 128])
 def test_an_h100s_fused_backward_is_one_launch_weighing_each_score_by_one_fused_multiply_add(width):
-    """An H100's derived fused dK/dV (bf16, B2 H8 causal training) is the folded fast form's one launch: each
-    score's weight `exp2(s k - L)` an FFMA before its exponential (the call's scale and `log2(e)` in `k`, the
-    row's normalizer `L`), where the 4-statistic form's subtract, multiply and reciprocal took none. Over keys
-    no tile divides (8160 at width 64), whose consumers share no dQ by columns (`dq_shared`), a step's dQ adds
-    in two chunks, the second through the weights' stage dV has read (`FusedStaging.lent`): no bulk-copy wait
-    (`DEPBAR.LE SB0`) between its two TMA reduces, where one stage buffer waited on the first."""
+    """An H100's derived fused dK/dV (bf16, B2 H8 causal training) is the folded fast form's one launch, keys
+    first (`keys_first_launch`: its tile's Pᵀ and dSᵀ in registers the left operands of dV's and dK's
+    products, priced below the queries-first launch that stages P and dS for them): each score's weight
+    `exp2(s k - L)` an FFMA before its exponential (the call's scale and `log2(e)` in `k`, the row's
+    normalizer `L`), where the 4-statistic form's subtract, multiply and reciprocal took none. Queries first
+    over keys no tile divides (8160 at width 64), whose consumers share no dQ by columns (`dq_shared`), a
+    step's dQ adds in two chunks, the second through the weights' stage dV has read
+    (`FusedStaging.lent`): no bulk-copy wait (`DEPBAR.LE SB0`) between its two TMA reduces, where one stage
+    buffer waited on the first."""
     length = 8160 if width == 64 else 8192
     shape = _sd(2, length, 8, width)
-    step = _training_attention(template.spans(length, length, 2, causal=True))
-    with generation.assumed("sm90"), report.refusals():
-        compiled = compiling.xla_compiled(lowered_for(jax.jit(step), (shape,) * 4, "sm90"), None)
-    entries = [(binary.kernel.split("__")[0], elf)
-               for binary, elf in assembled.carried_entries(assembled.executable_thunks(compiled))]
-    assert sorted(name for name, _ in entries if name.startswith("attention_d")) == ["attention_dkv_fused"], [
-        name for name, _ in entries]
-    listings = [sass.sass_listing(elf) or "" for name, elf in entries if name == "attention_dkv_fused"]
-    assert listings
-    for listing in listings:
+    spans = template.spans(length, length, 2, causal=True)
+    step = _training_attention(spans)
+
+    def listings(config=None) -> list[str]:
+        with generation.assumed("sm90"), report.refusals(), tuning.pinned(
+                {attention_mosaic.MosaicBackward: config} if config is not None else {}):
+            compiled = compiling.xla_compiled(lowered_for(jax.jit(step), (shape,) * 4, "sm90"), None)
+        entries = [(binary.kernel.split("__")[0], elf)
+                   for binary, elf in assembled.carried_entries(assembled.executable_thunks(compiled))]
+        assert sorted(name for name, _ in entries if name.startswith("attention_d")) == [
+            "attention_dkv_fused"], [name for name, _ in entries]
+        return [sass.sass_listing(elf) or "" for name, elf in entries if name == "attention_dkv_fused"]
+
+    with generation.assumed("sm90"):
+        op, ba = _bound_backward(shape, shape, spans, _abstract_residuals(shape.shape), accurate=False)
+        derived = op.derived(ba, generation.gpu_target())
+    assert derived.fused and not derived.queries_first, derived
+    derived_listings = listings()
+    assert derived_listings
+    for listing in derived_listings:
         exponentials = listing.count("MUFU.EX2")
         assert exponentials and listing.count(" FFMA") >= exponentials, (exponentials, listing.count(" FFMA"))
-        if width != 64:
-            continue
+    if width != 64:
+        return
+    for listing in listings(attention_mosaic.BackwardTiles(128, 64, 2, 2, fused=True, family=WGMMA)):
         held = [line.strip() for line in listing.splitlines()
                 if "UTMAREDG" in line or "DEPBAR.LE SB0" in line]
         reduces = [index for index, line in enumerate(held) if "UTMAREDG" in line]

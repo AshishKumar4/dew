@@ -11,7 +11,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew.nn.kernels import launches, tuning
+from dew.nn.kernels import generation, launches, targets, tuning
 from dew.nn.kernels.templates import (
     across,
     attention_algebra as algebra,
@@ -22,6 +22,7 @@ from dew.nn.kernels.templates import (
     mosaic_sm100,
     outputs,
     placed,
+    resources,
     rings,
     stacked,
     stores,
@@ -46,8 +47,10 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     holders,
     issued_into,
     keys_first_sides,
+    launch_scope,
     param_types,
     placed_scratch,
+    reducing,
     riding,
     scheduled_roles,
     score_streams,
@@ -80,9 +83,11 @@ from dew.nn.kernels.templates.hooks import Side
 
 
 def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, value_width: int, dtype, *,
-                     stages: int, columns: int = 1, tiled: bool = False,
-                     params: tuple = ()) -> tuple[list, dict, list]:
-    """Scoped shared-memory, stream, and post-walk allocations for `_dkv_launch`."""
+                     stages: int, columns: int = 1, tiled: bool = False, params: tuple = (),
+                     logits: bool = True, dq_columns: int | None = None) -> tuple[list, dict, list]:
+    """Scoped shared-memory, stream, and post-walk allocations for `_dkv_launch`; `logits`, whether its walk
+    streams its logits' queries beside its queries (`_Backward.streams_logits`); `dq_columns`, a fused
+    launch's dQ stage's columns (`fused_dq_columns`, its whole width where None)."""
     consumers, block_q, block_k = config.consumers, config.block_q, config.block_k
     split = split_queries(family)
     # A family placing its products on a role keys first (`placed.KEYS`) holds one key block its compute
@@ -109,7 +114,8 @@ def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, v
     blocks: dict[str, tuple] = {"queries": ((block_q, width), dtype),
                                 "douts": ((block_q, value_width), dtype)}
     if config.fused:
-        scoped += _fused_dq_allocations(family, consumers, block_k, rows, width, out_width, dtype)
+        scoped += _fused_dq_allocations(family, consumers, block_k, rows, width if dq_columns is None
+                                        else dq_columns, out_width, dtype)
     if config.staged_logits:
         # One slot's queries taken by the power, which the first consumer stages for every consumer's share,
         # and the two turns that order its writes against their products' reads (`_staged_logits`): the
@@ -117,7 +123,7 @@ def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, v
         staged = transposed_swizzles(config, "logits").get("logits", swizzle) if swizzle is None else swizzle
         scoped += [family.staged_memory((block_q, width), dtype, staged), family.schedule(consumers),
                    family.schedule(consumers)]
-    else:
+    elif logits:
         blocks["logits"] = ((block_q, width), dtype)
     if streams_statistics(family):
         blocks |= {name: ((block_q,), statistic) for name, statistic in STATISTICS.items()}
@@ -170,6 +176,42 @@ def _fused_dq_allocations(family: mosaic.Family, consumers: int, block_k: int, r
             *signals, family.staged_memory((pair, block_k, width // pair), dtype), family.load_barriers(pair)]
 
 
+DQ_STRIP = 64
+"""The columns a keys-first fused launch stages its dQ adds in where its whole width's stage does not fit
+(`fused_dq_columns`): a 128B-swizzled fp32 stage's widest rows' half."""
+
+
+def fused_dq_columns(family: mosaic.Family, config: BackwardTiles, width: int, value_width: int, dtype, *,
+                     stages: int, limit: int, columns: int = 1, tiled: bool = False, params: tuple = (),
+                     logits: bool = True, reduces: bool = False) -> int:
+    """The columns a keys-first fused launch's consumers stage their dQ tiles' adds in
+    (`_fused_dq_allocations`, `Family.added` adding a tile a strip at a time through a narrower stage): its
+    whole width where its walk's scope at it fits `limit` bytes of shared memory, else `DQ_STRIP` (an H100's
+    width-128 walk at 128 x 64 stages 247 KB whole, 215 KB in strips of 64). A launch of no fused dQ or a
+    role-placed one stages it its own way (`_fused_dq_allocations`)."""
+    if not config.fused or family.places_on_role or width <= DQ_STRIP:
+        return width
+    allocations = _dkv_allocations(family, config, width, value_width, dtype, stages=stages, columns=columns,
+                                   tiled=tiled, params=params, logits=logits, dq_columns=width)
+    reduced = reducing(family, config.consumers, reduces)
+    whole = resources.shared_bytes(family, launch_scope(family, allocations, reduced))
+    return width if whole <= limit else DQ_STRIP
+
+
+def dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, value_width: int, dtype, *,
+                    stages: int, limit: int | None = None, tiled: bool = False, params: tuple = (),
+                    logits: bool = True, reduces: bool = False) -> tuple[list, dict, list]:
+    """`_dkv_allocations` at `config`'s column shares and the dQ stage its walk takes within `limit` bytes of
+    shared memory (the GPU in effect's block where None, `fused_dq_columns`): the launch's own and its
+    pricing's (`MosaicBackward._scopes_with_bytes`)."""
+    limit = targets.shared_budget(generation.gpu_target()) if limit is None else limit
+    dq_columns = fused_dq_columns(family, config, width, value_width, dtype, stages=stages, limit=limit,
+                                  columns=config.columns, tiled=tiled, params=params, logits=logits,
+                                  reduces=reduces)
+    return _dkv_allocations(family, config, width, value_width, dtype, stages=stages, columns=config.columns,
+                            tiled=tiled, params=params, logits=logits, dq_columns=dq_columns)
+
+
 def _exchange_opened(scoped: tuple) -> handoffs.PeerRef:
     """A fused pair's exchanged score cotangents opened (`_fused_dq_allocations`' first: its slots, their
     full and empty barriers and the leader's ready barrier)."""
@@ -220,7 +262,7 @@ def _dkv_step(walk: _Backward, resident: tuple, rows_of, coords_of, params_of, s
     if logits_stage is not None:
         logits_slot = _staged_logits(walk, logits_stage, q_slot, part)
     else:
-        logits_slot = slots["logits"]
+        logits_slot = slots["logits"] if walk.streams_logits else q_slot
         logits_slot = logits_slot if count == tiles.block_q else logits_slot.at[pl.ds(first_row, count)]
     if count != tiles.block_q:
         q_slot, do_slot = q_slot.at[pl.ds(first_row, count)], do_slot.at[pl.ds(first_row, count)]
@@ -496,14 +538,16 @@ def _weighed(walk: _Backward, coords: algebra.Coords, scored: tuple, dtypes: tup
 
 
 def _staged_logits(walk: _Backward, stage: tuple, q_slot, part: tuple):
-    """Stage prescaled logits queries into shared `stage` via consumer 0 and return `part`'s slice."""
+    """Stage prescaled logits queries (as the call took them where the walk scales its scores itself,
+    `unscaled_logits`) into shared `stage` via consumer 0 and return `part`'s slice."""
     ref, written, read, index = stage
     family, consumers = walk.program.family, walk.consumers
     family.turn(read, consumers, arrive=False)
 
     @pl.when(index == 0)
     def _():
-        family.staged(by_power(family.tile_of(q_slot), walk.spec.prescale), ref)
+        power = 1.0 if walk.unscaled_logits else walk.spec.prescale
+        family.staged(by_power(family.tile_of(q_slot), power), ref)
 
     family.turn(written, consumers)
     first, count = part
@@ -682,9 +726,10 @@ def _dkv_kernel(walk: _Backward, entry, query, key, value, dout, shares: tuple, 
 
 
 def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, spans: _Spans | None,
-                score_params: tuple, drop: Dropout | None, scaled: jax.Array, *, walk: _Backward
+                score_params: tuple, drop: Dropout | None, scaled: jax.Array | None, *, walk: _Backward
                 ) -> tuple[jax.Array, ...]:
-    """Launch `_dkv_columns` across `walk.program.tiles.columns` and join column shares."""
+    """Launch `_dkv_columns` across `walk.program.tiles.columns` and join column shares; `scaled`, the
+    logits' queries by the power where its walk streams them (`_Backward.streams_logits`)."""
     name = "attention_dkv_fused" if walk.fused else "attention_dkv"
     return column_launches(
         walk.program.tiles.columns, (query.shape[-1], value.shape[-1]), name,
@@ -756,7 +801,7 @@ def _group_dkv_walk(walk: _Backward, streams, named: dict, score_refs, stat_refs
 
 @tuning.lowered_once(("walk", "shares", "name"))
 def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index, spans: _Spans | None,
-                 score_params: tuple, drop: Dropout | None, scaled: jax.Array, *, walk: _Backward,
+                 score_params: tuple, drop: Dropout | None, scaled: jax.Array | None, *, walk: _Backward,
                  shares: tuple, name: str) -> tuple[jax.Array, ...]:
     """Keys-first dK/dV launch over column `shares`: each consumer holds its `block_k` keys resident and
     walks reading query tiles (`_dkv_step`), returning fp32 dK/dV (`[B, Kp, Hk, D]` when GQA heads sum
@@ -773,7 +818,7 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
                                       query_first=query_first)
     # Call-wide `kinds` (not share-local `graded`) so multi-column shares agree on output head rank.
     group_dkv = (group > 1 and not family.budgets_registers and not walk.fused and Kind.KEY not in kinds)
-    scaled_in = None if program.tiles.staged_logits else head_layout(family, scaled)
+    scaled_in = None if program.tiles.staged_logits or scaled is None else head_layout(family, scaled)
     stored = _keys_last(score_params, kinds, transpose_kinds=keys_first_sides(family))
     leaves, treedef = jax.tree.flatten((spans, stored, drop, scaled_in))
     tiled = any(kind in TILED for kind in graded)
@@ -856,9 +901,9 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
             resident=(k_smem, v_smem, k_loaded, v_loaded), staged=fused_stages, shares=shares),
             reducer=None if ring is None else lambda role: ring.reduced(streamed[0], streamed[1], role))
 
-    scoped, allocated, after = _dkv_allocations(family, program.tiles, width, value_width, query.dtype,
-                                                stages=stages, columns=program.tiles.columns, tiled=tiled,
-                                                params=param_types(map(Side, score_params, kinds)))
+    scoped, allocated, after = dkv_allocations(
+        family, program.tiles, width, value_width, query.dtype, stages=stages, tiled=tiled,
+        params=param_types(map(Side, score_params, kinds)), logits=walk.streams_logits, reduces=walk.reduces)
     products = placed_scratch(family, block_q, query.dtype, dq_widths(family, width, block_q) if walk.fused
                               else (), tuple(share for _, share in shares))
     def entry(*refs):
