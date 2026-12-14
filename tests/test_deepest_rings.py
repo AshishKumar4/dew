@@ -76,7 +76,7 @@ ATTENTION = gate_generations(scoped=True, tpu=True, by_facts=True,
                              needs=lambda family, _: attention_mosaic_program.qualified(family))
 ATTENTION_BACKWARD = gate_generations(tpu=True, by_facts=True,
                                       needs=lambda family, _: attention_mosaic_program.runs_backward(family))
-RECURRENCE = {name: gate_generations(scoped=True, needs=_takes(name))
+RECURRENCE = {name: gate_generations(scoped=True, by_facts=True, needs=_takes(name))
               for name in ("qwen3.5-27b-gdn", "kimi-linear-kda")}
 CELLS = {
     "attention forward 128": (lambda: _attention("forward", 128), ATTENTION),

@@ -39,6 +39,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     fp32_operand,
     head_names,
     held_tile,
+    issuing,
     laid_launch,
     launch_fits,
     launch_kernel,
@@ -405,8 +406,9 @@ def _read_gradients(run, do, dv, dh, *, grouped):
                                  call, scale=run.scale)
         ds = _grouped_scores(ds, call)
     loads = run.table.loads if run.table is not None and run.table.turning is not None else None
+    # On the issuer its tiles took for it (`issuing`), as its split above was chosen.
     grads = _query_key(run.q, run.k, run.corrected, do, dv, run.h, dh, ds, run.prefix, run.taken,
-                       run.beta, call, scale=run.scale, turn_loads=loads)
+                       run.beta, issuing(call, _query_key), scale=run.scale, turn_loads=loads)
     return *grads, ds, pairs
 
 
@@ -1270,9 +1272,9 @@ def _memory_sum(call: Call, issue: Issuer, entered: Parts, leaving: Parts) -> ja
 
 
 def query_key_call(call: Call) -> Call:
-    """`call` as `_query_key`'s lowering gives it (`lowered_once`'s `Call.at`): its own producers', residents'
-    and keys' caps alone."""
-    return call.at([named("recurrence_query_key", call)])
+    """`call` as `_query_key`'s lowering gives it (`lowered_once`'s `Call.at`): its own producers',
+    residents', keys' and issuer's caps alone, on its issuer (`issuing`)."""
+    return issuing(call.at([named("recurrence_query_key", call)]), _query_key)
 
 
 QUERY_KEY_CHOSEN_KEPT = 64

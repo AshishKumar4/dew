@@ -20,7 +20,7 @@ from reference_error import assert_computes_the_oracle
 from tuned import recorded
 
 from dew import _cache
-from dew.nn.kernels import generation, norm_swiglu, tuning
+from dew.nn.kernels import generation, launches, norm_swiglu, tuning
 from dew.nn.kernels.templates import attention, report
 from dew.nn.numerics import Numerics
 from dew.telemetry import compiles
@@ -508,6 +508,27 @@ def test_a_cyclic_hook_graph_names_its_finite_program(bundled):
     bound = launch.bind(TILE, graph if bundled else _Hooks(None, ()))
     with report.launching(launch, bound, 1):
         assert report.named("hooked") is not None
+
+
+def test_a_kernel_a_pricing_trace_named_keeps_its_identity_where_its_launch_names_it_on_a_mesh():
+    """A derivation's pricing trace (`launches.priced_trace`, meshless) names a launch's kernel at the config
+    a certification then names it at on its launch's mesh (`Mesh([device], ('launch',))`): the run's naming
+    replaces the price's (`kernel_names.state`), the kernel keyed for every process
+    (`report.kernel_identity`). Named from the two contexts, it was kept by none: the 4B gated delta net's
+    training launch, priced at its derived tiles, lowered each of its kernels unkeyed at every rung."""
+    launch = _HookedKernel()
+    bound = launch.bind(TILE, _Hooks(None, ()))
+    priced = []
+
+    def pricing(tile):
+        priced.append(report.named("priced_kernel"))
+        return tile
+
+    with report.launching(launch, bound, 1):
+        launches.priced_trace(pricing, TILE)
+    with jax.set_mesh(jax.sharding.Mesh(jax.devices()[:1], ("launch",))), report.launching(launch, bound, 1):
+        run = report.named("priced_kernel")
+    assert priced == [run] and report.kernel_identity(run) is not None
 
 
 def _scaled_hook(tile):
