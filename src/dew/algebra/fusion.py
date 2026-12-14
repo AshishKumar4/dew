@@ -52,7 +52,7 @@ import dataclasses
 import math
 import weakref
 from collections.abc import Callable, Collection, Hashable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, TypeGuard
 
 import jax
 import jax.numpy as jnp
@@ -283,57 +283,58 @@ def _launched_meaning(equation: jcore.JaxprEqn
     if found is None:
         return None
     span, operands, outputs = found
-    program = _stated_program(span)
-    if program is None or any(index >= len(program.outvars) for index in outputs):
+    stated = _stated_program(span)
+    if stated is None:
+        return None
+    program, places = stated
+    if any(places[index] >= len(program.outvars) for index in outputs):
         return None
     program = with_equations(program, list(program.eqns),
-                             outvars=[program.outvars[index] for index in outputs])
+                             outvars=[program.outvars[places[index]] for index in outputs])
     return _unwrapped(program), operands
 
 
 _STATED: weakref.WeakKeyDictionary[jcore.Jaxpr, dict[tuple, jcore.Jaxpr | None]] = (
     weakref.WeakKeyDictionary())
-"""Each declared span's statement traced at its operands' types (`_stated_program`), by the span's body:
+"""Each declared span's statement traced at its operands' types (`_traced_statement`), by the span's body:
 every layer's launch of one body and types traces it once."""
 
 
-def _stated_program(span: jcore.JaxprEqn) -> jcore.Jaxpr | None:
+def _stated_program(span: jcore.JaxprEqn) -> tuple[jcore.Jaxpr, Sequence[int]] | None:
     """The program a declared span's statement states at its operands (`KernelGlue.declared`, called over its
     arrays by its `layout`), traced as XLA's arithmetic, every kernel choice within it its op's generic
-    program (`generation.drawing`); None where the span's operands are no longer those it was declared
-    over (a transformed span's: batched, pruned, linearized), where the statement does not trace at them
-    (a forward told its live leaves) or makes other types than the span's first results (a forward's
-    value, which what it saves follows), or where it holds constants of its own."""
+    program (`generation.drawing`), and the place among its results of each of the span's
+    (`KernelGlue.results`); None where the span's operands are no longer those it was declared over (a
+    transformed span's: batched, pruned, linearized), where the statement makes other types than the span
+    (beyond its results, a forward's saved values follow its value), or where it holds constants of its
+    own."""
     kind = span.params["kind"]
-    statement = kind.declared
-    if (kind.layout is None or statement is None or statement.meaning is None
-            or len(kind.operands) != len(span.invars)
+    if (kind.layout is None or kind.declared is None or kind.declared.meaning is None
+            or len(kind.operands) != len(span.invars) or not all(map(_variable, span.invars))
             or not all(map(jax_core.typematch, (forms.aval(var) for var in span.invars), kind.operands))):
         return None
     held = _STATED.setdefault(span.params["call_jaxpr"].jaxpr, {})
     key = tuple(forms.aval(var) for var in span.invars)
     if key not in held:
         held[key] = _traced_statement(span)
-    return held[key]
+    program = held[key]
+    places = range(len(span.outvars)) if kind.results is None else kind.results
+    if program is None or len(places) != len(span.outvars) or not all(
+            jax_core.typematch(program.outvars[place].aval, own.aval)
+            for place, own in zip(places, span.outvars, strict=True) if place < len(program.outvars)):
+        return None
+    return program, places
 
 
 def _traced_statement(span: jcore.JaxprEqn) -> jcore.Jaxpr | None:
-    """`_stated_program`'s trace of `span`'s statement at its operands' types."""
+    """`_stated_program`'s trace of `span`'s statement at its operands' types, None where it holds constants
+    of its own."""
     kind = span.params["kind"]
-    shapes = _shapes(span.invars, placed=forms.mesh_named(span.invars) is not None)
-    try:
-        with forms.meshed(span.invars), generation.drawing():
-            closed = jax.make_jaxpr(lambda *arrays: kind.layout(kind.declared.meaning, *arrays))(*shapes)
-    except TypeError:
-        # A statement taking other arguments than the span's function (a forward told its live leaves,
-        # `Realization.live_forward`, which its meaning is not): no reading of it here.
-        return None
-    stated = closed.jaxpr.outvars
-    if closed.consts or len(stated) > len(span.outvars) or not all(
-            jax_core.typematch(made.aval, own.aval)
-            for made, own in zip(stated, span.outvars[:len(stated)], strict=True)):
-        return None
-    return closed.jaxpr
+    variables = [var for var in span.invars if _variable(var)]
+    with forms.meshed(variables), generation.drawing():
+        closed = jax.make_jaxpr(lambda *arrays: kind.layout(kind.declared.meaning, *arrays))(
+            *_shapes(variables, placed=forms.mesh_named(variables) is not None))
+    return None if closed.consts else closed.jaxpr
 
 
 def _epilogued(jaxpr: jcore.Jaxpr) -> set[jcore.Var]:
@@ -436,8 +437,8 @@ def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, tuple[jcore.Jaxpr, list]]
     written: list[jcore.JaxprEqn] = []
     made: dict[int, range] = {}
 
-    def read(atom):
-        return renamed.get(atom, atom) if _held(atom) else atom
+    def read(atom: jcore.Var | jcore.Literal) -> jcore.Var | jcore.Literal:
+        return renamed.get(atom, atom) if _variable(atom) else atom
 
     for place, equation in enumerate(jaxpr.eqns):
         equation = equation.replace(invars=[read(atom) for atom in equation.invars])
@@ -480,7 +481,7 @@ class _Program:
         self.jaxpr = jaxpr
         self.eqns = list(jaxpr.eqns)
         self.owner: dict[int, int] = {id(self.eqns[at]): place for place, laid in made.items() for at in laid}
-        self.returned = {var for var in jaxpr.outvars if _held(var)}
+        self.returned = {var for var in jaxpr.outvars if _variable(var)}
         # Each value's maker and readers, kept as equations move: a launch's moves read them, not the program.
         self.makers: dict[jcore.Var, jcore.JaxprEqn] = {}
         self.reading: dict[jcore.Var, list[jcore.JaxprEqn]] = collections.defaultdict(list)
@@ -496,7 +497,7 @@ class _Program:
                 self.makers[var] = equation
             elif self.makers.get(var) is equation:
                 del self.makers[var]
-        for var in {id(atom): atom for atom in equation.invars if _held(atom)}.values():
+        for var in {id(atom): atom for atom in equation.invars if _variable(atom)}.values():
             if listed:
                 self.reading[var].append(equation)
             else:
@@ -508,7 +509,7 @@ class _Program:
 
     def lone_reader(self, var) -> jcore.JaxprEqn | None:
         """The one equation reading `var`, None where others do too, none does, or the program returns it."""
-        if not _held(var) or var in self.returned:
+        if not _variable(var) or var in self.returned:
             return None
         found = self.reading.get(var, ())
         return found[0] if len(found) == 1 else None
@@ -518,7 +519,7 @@ class _Program:
 
     def made_before(self, atom, place: int) -> bool:
         """Whether `atom` is a literal, one of the program's binders or made by an equation before `place`."""
-        maker = self.makers.get(atom) if _held(atom) else None
+        maker = self.makers.get(atom) if _variable(atom) else None
         return maker is None or self.at(maker) < place
 
     def put(self, place: int, equation: jcore.JaxprEqn, owner: int | None) -> None:
@@ -630,7 +631,7 @@ class _Program:
     def _flattening(self, var) -> jcore.JaxprEqn | None:
         """The reshape that makes `var`, the `[rows, features]` matrix of a value holding its rows in several
         axes (`[batch, sequence, features]`), None for any other value."""
-        maker = self.makers.get(var) if _held(var) else None
+        maker = self.makers.get(var) if _variable(var) else None
         if maker is None or maker.primitive is not jax.lax.reshape_p or maker.params.get("dimensions"):
             return None
         (source,) = maker.invars
@@ -650,7 +651,7 @@ class _Program:
         return program, {owner: frozenset(places) for owner, places in owned.items()}
 
 
-def _held(atom) -> bool:
+def _variable(atom: jcore.Var | jcore.Literal | None) -> TypeGuard[jcore.Var]:
     """Whether `atom` is a program's value (a variable), not a literal."""
     return isinstance(atom, jcore.Var) and not isinstance(atom, jcore.Literal)
 

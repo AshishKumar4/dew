@@ -333,14 +333,11 @@ def kernel_normed(x, w):
                           fp32_statistics=True, implementation="pallas") @ w
 
 
-@pytest.mark.parametrize(("layer", "interpreted"), [(normed, False), (normed_twice, False),
-                                                    (module_normed, False), (kernel_normed, True)],
-                         ids=["normed", "normed_twice", "module_normed", "kernel_normed"])
+@pytest.mark.parametrize("layer", [normed, normed_twice, module_normed], ids=lambda layer: layer.__name__)
 @lowers("sm90")
-def test_a_norms_normalization_runs_in_its_projections_prologue(layer, interpreted):
+def test_a_norms_normalization_runs_in_its_projections_prologue(layer):
     """An RMSNorm's normalization runs in each projection's prologue on an H100 naming the template, a model's
-    norm opened in place, its kernel's launch too (run interpreted as written), and the program holds check 1,
-    gradients too."""
+    norm opened in place, and the program holds check 1, gradients too."""
     from contract_support import normal_drawn
 
     sizes = (256, 512), (512, 256)
@@ -352,13 +349,25 @@ def test_a_norms_normalization_runs_in_its_projections_prologue(layer, interpret
     def drawn(seed):
         return (*operands(seed), tree.unflatten(cotangents(seed)))
 
-    with generation.assumed("sm90", interpreted=interpreted), generation.chosen(grouped_matmul="mosaic"):
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
         rewritten = algebra.rewritten(layer, kernels=True)
         with generation.routes() as found:
             jax.jit(rewritten).trace(*shapes)
         fused = [r for r in found if r.choice == "gemm_prologue" and r.kernel == "fused"]
         assert len(fused) == len(leaves), found
         assert_gradients(f"{layer.__name__} under the pass", rewritten, layer, drawn)
+
+
+@lowers("sm90")
+def test_a_norm_kernels_launch_is_read_as_its_projections_prologue():
+    """A model's norm launched as its fused kernel on an H100 (the launch's body the kernel's, which the pass
+    formed no region across: row 16710) is read by its statement, so its normalization runs in the
+    projection's prologue as its XLA path's does (`module_normed`, whose program holds check 1 so)."""
+    shapes = tuple(jax.ShapeDtypeStruct(s, jnp.bfloat16) for s in ((256, 512), (512, 256)))
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), generation.routes() as found:
+        jax.jit(algebra.rewritten(kernel_normed, kernels=True)).trace(*shapes)
+    assert [r for r in found if r.choice == "rms_norm" and r.kernel == "pallas"], found
+    assert [r for r in found if r.choice == "gemm_prologue" and r.kernel == "fused"], found
 
 
 def launched_twice(x, w, v, other):

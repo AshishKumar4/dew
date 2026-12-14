@@ -14,6 +14,7 @@ import dataclasses
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from jax._src.interpreters import partial_eval
 from jax.extend.core import create_call_primitive
 
 if TYPE_CHECKING:
@@ -102,12 +103,16 @@ class KernelGlue:
     forward and its pullback are spans declared so too (`dew.nn.derivatives._launched`): the forward with
     the launch's statement, its value then whatever it saves; the pullback with a statement whose meaning is
     its meaning's reverse mode (the binder's wide pullback, whatever pullback the launch runs), at the
-    forward's saved values and operands and the outputs' cotangent."""
+    forward's saved values and operands and the outputs' cotangent. A span whose call returns fewer results
+    than its function holds the places of those it returns among the function's (`results`: a saving rule's
+    span returns no operand it saves, `marked`'s `saving`; dead-code elimination drops a result no one reads,
+    `_dropped`), None where it returns them all."""
 
     declared: Statement | None = dataclasses.field(default=None, compare=False)
     statics: tuple[tuple[int, object], ...] = dataclasses.field(default=(), compare=False)
     layout: Callable | None = dataclasses.field(default=None, compare=False)
     operands: tuple = dataclasses.field(default=(), compare=False)
+    results: tuple[int, ...] | None = dataclasses.field(default=None, compare=False)
 
 
 def undeclared[K](kind: K) -> K | Protected | KernelGlue:
@@ -203,6 +208,26 @@ alone, the one route whose rule reads the surrogate's own value."""
 
 marked_call_p = create_call_primitive("marked_call")
 """A marked span: a call of its body's jaxpr (`call_jaxpr`) under its `kind`, whose JVP, linearization,
-transpose, batching, partial evaluation and checkpointing are JAX's call primitive's, each a marked call of
-the same kind; lowered by inlining its body, so it costs nothing compiled, inside a Pallas kernel's body too
-(Dew's JAX build lowers a call primitive there as its body)."""
+transpose, batching, partial evaluation, checkpointing and dead-code elimination are JAX's call primitive's,
+each a marked call of the same kind (a declared launch's kind told the results it keeps, `_dropped`);
+lowered by inlining its body, so it costs nothing compiled, inside a Pallas kernel's body too (Dew's JAX
+build lowers a call primitive there as its body)."""
+
+_calls_dropped = partial_eval.dce_rules[marked_call_p]
+
+
+def _dropped(used_outputs: list[bool], equation):
+    """JAX's dead-code elimination of a marked call (its call primitive's), a declared launch's span told
+    the places among its function's results of those it still returns (`KernelGlue.results`)."""
+    used_inputs, kept = _calls_dropped(used_outputs, equation)
+    kind = equation.params["kind"]
+    if (kept is None or not isinstance(kind, KernelGlue) or kind.declared is None
+            or len(kept.outvars) == len(equation.outvars)):
+        return used_inputs, kept
+    places = range(len(used_outputs)) if kind.results is None else kind.results
+    results = tuple(place for place, used in zip(places, used_outputs, strict=True) if used)
+    told = dataclasses.replace(kind, results=results)
+    return used_inputs, kept.replace(params={**kept.params, "kind": told})
+
+
+partial_eval.dce_rules[marked_call_p] = _dropped

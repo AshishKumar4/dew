@@ -333,12 +333,15 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
     def saving_nothing(*operands):
         return value(*operands), ()
 
+    # A forward told its live leaves (`live_forward`) takes them as its meaning does not: its span is glue.
     forward = (saving_nothing if realization.forward is None
-               else bound_span(kind, realization.forward, saving=True))
+               else bound_span(undeclared(kind) if realization.live_forward else kind, realization.forward,
+                               saving=True))
     reverse = backward if realization.pulled is None else realization.pulled
     # The pullback states its meaning's reverse mode (`backward`), whatever pullback its launch runs: a
     # launch's own (gemm's) runs its products through its kernels' dispatch, which states none of them.
-    pulled = dataclasses.replace(kind, declared=Statement(kind.declared.contract, meaning=backward))
+    pulled = (undeclared(kind) if kind.declared is None
+              else dataclasses.replace(kind, declared=Statement(kind.declared.contract, meaning=backward)))
     return contracted("test_a_bound_launch_holds_every_order")(linear_tangent(
         forward, reverse, meaning, kind=KernelGlue(), live_cotangents=True,
         zero_cotangents=realization.zero_cotangents, primal=primal, nested=realization.nested,
@@ -1208,6 +1211,9 @@ def marked[Result](kind: Kind, function: Callable[..., Result], *,
             bound = list(marked_call_p.bind(*flat, call_jaxpr=closed, kind=span_kind))
         else:
             pruned, forwarded = plan
+            if isinstance(span_kind, KernelGlue) and span_kind.declared is not None:
+                span_kind = dataclasses.replace(span_kind, results=tuple(
+                    index for index in range(len(closed.outvars)) if index not in forwarded))
             made = iter(marked_call_p.bind(*flat, call_jaxpr=pruned, kind=span_kind))
             bound = [flat[forwarded[index]] if index in forwarded else next(made)
                      for index in range(len(closed.outvars))]
