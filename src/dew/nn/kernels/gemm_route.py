@@ -200,15 +200,16 @@ def _prologue_keeps_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, pro
                            options: dict) -> bool:
     """Whether a kernel gradient with `prologue` on its rows runs on the launch its plain product runs on
     (`grouped_matmul.GROUPED`'s choice, read without reporting it: `selection.selected`), each the call
-    `_gemm_t` makes of it (`grouped_matmul.tgmm_call`): where it does not (tcgen05's kernel gradient takes no
-    prologue), the rows are formed by XLA and the product is the plain one's (`_kernel_gradient`), never
+    `_gemm_t` makes of it (`grouped_matmul.tgmm_call`), and forms them once there: its tile one column tile
+    of the gradient (`_formed_once`). Elsewhere (tcgen05's kernel gradient takes no prologue; a gradient wider
+    than its tile) the rows are formed by XLA and the product is the plain one's (`_kernel_gradient`), never
     XLA's program of the whole product."""
     interpret = xla_products.interpreted(options['interpret_on_cpu'])
     dense = group_sizes is None
     sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(jnp.int32)
     product = declared(lhs.dtype, options['precision'], outputs=(out_dtype,), operands=(lhs.dtype, rhs.dtype))
     sides, axes, broadcast = hook_sides.launchable(prologue_arrays, prologue_axes)
-    kernels = []
+    kernels, cases = [], []
     for hooks, after in ((NO_HOOKS, ()),
                          (Hooks(prologue, axes, prologue_broadcast=broadcast), sides)):
         call = grouped_matmul.tgmm_call(lhs, rhs.astype(lhs.dtype), sizes, after, options['gather'],
@@ -222,7 +223,24 @@ def _prologue_keeps_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, pro
             if hooks is NO_HOOKS:
                 raise
             return False
-    return kernels[0] == kernels[1]
+        cases.append(case)
+    return kernels[0] == kernels[1] and _formed_once(cases[1], kernels[1], rhs.shape[-1])
+
+
+def _formed_once(case, kernel: str, width: int) -> bool:
+    """Whether a kernel gradient's launch `kernel` of `case` forms its prologue's rows once: its tile
+    (`eligible_tile`, a templated launch's) one column tile of the gradient's `width`. Each column tile forms
+    the rows it multiplies again, reading the prologue's sides each time, where XLA forms them once and the
+    plain launch reads them: an H100's mixture's down projection's kernel gradient, 2048 columns over
+    256-column tiles, its SwiGLU formed in its prologue from the gate's and up's products, ran 1752 us,
+    the plain launch of the rows XLA formed 1079. XLA's own program forms them as its fusion does."""
+    from dew.nn.kernels.templates.gemm.tiling import TilesTemplate
+
+    implementation, bound = case.call.bound.get(kernel, (None, None))
+    if not isinstance(implementation, TilesTemplate):
+        return True
+    tile = implementation.eligible_tile(bound, case.call.target)
+    return tile is None or width <= tile.block_n
 
 
 def part_counts(lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:
