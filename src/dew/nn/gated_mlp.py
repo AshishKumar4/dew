@@ -411,11 +411,28 @@ def priced(case: GatedCase) -> str:
     receipts: on par with apart at a 4B MLP's microbatch on a Hopper GPU, the wide form on an Ampere one;
     behind in forward at a larger microbatch, on par in training. The price is shared by every layer of
     one activation, epilogue form, shape, dtype and precision on one target (`_paired_cheaper`)."""
+    operands = _price_operands(case)
+    return 'fused' if operands is not None and _paired_cheaper(*operands) else 'apart'
+
+
+def paired_walks(case: GatedCase) -> tuple[float | None, float | None] | None:
+    """The launches `priced` weighs a fused MLP's paired product by: its fused pair through the epilogue the
+    call declares and the plain pair, each one's seconds at the tile its launch derives on the target
+    (`fused_gemm.launch_seconds`), over the rows, groups, gather and prologue it runs with; None where the
+    price weighs none (`priced`'s early refusals)."""
+    operands = _price_operands(case)
+    return None if operands is None else _paired_walks(*operands)
+
+
+def _price_operands(case: GatedCase) -> tuple | None:
+    """What a fused MLP's price reads of `case` (`_paired_cheaper`'s arguments), None where it prices none:
+    biased, unpaired, of unlike projections, of no kernels a launch reads or of no hook made from an
+    activation, each a requirement both fused forms state."""
     from dew.algebra.cost import pricing_key
 
     if (case.kernels is None or case.hook is None or case.gated is None or case.biased or not case.uniform
             or not case.paired):
-        return 'apart'
+        return None
     (rows, depth), hidden = case.rows.shape, case.kernels[0].shape[-1]
     # A grouped launch multiplies the rows it gathers from its tokens (each token once a routed expert),
     # reading every bank of its `[..., experts, depth, hidden]` stack, one local expert's too (a grouped
@@ -429,8 +446,33 @@ def priced(case: GatedCase) -> str:
     epilogue, outputs = _paired_epilogue(case.hook, case.dtype, dense=not case.grouped,
                                          unclamped_swiglu=case.unclamped_swiglu)
     form = (epilogue is not None, isinstance(epilogue, _RetainedPair), len(outputs))
-    return 'fused' if _paired_cheaper(case.gated, form, rows, depth, hidden, groups, gathered, case.prologue,
-                                      case.dtype, precision, pricing_key(gpu_target())) else 'apart'
+    return (case.gated, form, rows, depth, hidden, groups, gathered, case.prologue, case.dtype, precision,
+            pricing_key(gpu_target()))
+
+
+@functools.lru_cache(maxsize=256)
+def _paired_walks(gated: tuple[str, float | None], form: tuple[bool, bool, int], rows: int, depth: int,
+                  hidden: int, groups: int | None, gathered: int | None, prologue: Hook | None,
+                  dtype: jnp.dtype, precision: jax.lax.PrecisionLike,
+                  target: GpuTarget) -> tuple[float | None, float | None]:
+    """`paired_walks` of `_paired_cheaper`'s arguments: the fused pair's launch through the epilogue `form`
+    runs (the rounded pair's, `activations.rounded_gated`; the retained pair's, `_RetainedPair`, where it
+    keeps the pair as residuals; none where the gated product runs after it) into its outputs, and the plain
+    pair's into its two, each at the tile it derives (`fused_gemm.launch_seconds`)."""
+    from dew.nn.kernels import fused_gemm
+
+    hooked, retained, outputs = form
+    epilogue = None
+    if hooked:
+        rounded = activations.rounded_gated(activations.gated_hook(*gated), dtype)
+        epilogue = _RetainedPair(rounded) if retained else rounded
+
+    def walked(after, count: int) -> float | None:
+        return fused_gemm.launch_seconds(rows, depth, hidden, dtype, precision, paired=True,
+                                         epilogue=after, out_dtypes=(dtype,) * count, target=target,
+                                         groups=groups, gathered=gathered, prologue=prologue)
+
+    return walked(epilogue, outputs), walked(None, 2)
 
 
 @functools.lru_cache(maxsize=256)
@@ -443,38 +485,26 @@ def _paired_cheaper(gated: tuple[str, float | None], form: tuple[bool, bool, int
     `target` (`priced`) in its executed `form`: whether its epilogue forms `gated`'s product (the rounded
     pair's, `activations.rounded_gated`; none where the gated product runs after it), whether that epilogue
     keeps the pair as residuals, and how many outputs it writes; each arm's launch no faster than its walk
-    at the tile it derives there, over the groups, gathered rows and prologue a grouped one's walks
-    (`Region.launches`: a fused pair whose epilogue holds narrower columns walks more of them). False where
-    `target` states no tensor rate, the hook untraced."""
+    at the tile it derives there (`_paired_walks`: a fused pair whose epilogue holds narrower columns walks
+    more of them). False where `target` states no tensor rate, the hook untraced."""
     from dew.nn.kernels import fused_gemm
     from dew.nn.kernels.templates import cost
 
     if cost.rates(target, device=True).tensor is None:
         return False
-    hooked, retained, outputs = form
-    consumers = rounded = epilogue = None
+    hooked, _, outputs = form
+    consumers = None
     if hooked:
         rounded = activations.rounded_gated(activations.gated_hook(*gated), dtype)
-        # The epilogue the launch runs (`_paired_epilogue`): the retained pair's, which keeps the pair as
-        # residuals, where the form keeps them.
-        epilogue = _RetainedPair(rounded) if retained else rounded
         paired = jax.ShapeDtypeStruct((rows, 2 * hidden), dtype)
         consumers = jax.make_jaxpr(lambda product: rounded(product[:, :hidden], product[:, hidden:]))(
             paired).jaxpr
-
-    def walked(after, count: int) -> float | None:
-        # An arm's launch at the tile it derives (`fused_gemm.launch_seconds`).
-        return fused_gemm.launch_seconds(rows, depth, hidden, dtype, precision, paired=True,
-                                         epilogue=after, out_dtypes=(dtype,) * count, target=target,
-                                         groups=groups, gathered=gathered, prologue=prologue)
-
-    # The pair through its epilogue into its outputs, and the plain pair into its two.
-    launches = (walked(epilogue, outputs), walked(None, 2))
     region = fused_gemm.Region(
         rows=rows, depth=depth, width=2 * hidden, operands=dtype, result=dtype, precision=precision,
         operand_bytes=float((rows + (groups or 1) * 2 * hidden) * depth * dtype.itemsize),
         consumers=consumers, captured_bytes=0.0, output_bytes=float(outputs * rows * hidden * dtype.itemsize),
-        launches=launches)
+        launches=_paired_walks(gated, form, rows, depth, hidden, groups, gathered, prologue, dtype, precision,
+                               target))
     return fused_gemm.priced(region, target)[2]
 
 

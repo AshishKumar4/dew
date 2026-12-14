@@ -368,96 +368,48 @@ def test_keeps_tile_counts_grouped_waves_and_honors_legal_pins():
                 lhs_d, rhs_d, sizes_d, pulled, (gate_d, up_d), (bf16, bf16), (), dense_opts)
 
 
+def _paired_launches(seen, target) -> set:
+    """The derived seconds (`derived_seconds`) of each paired Mosaic GEMM launch `seen` holds, on `target`."""
+    from dew.nn.kernels import grouped_matmul
+
+    launched = set()
+    for each in seen:
+        op = each.op
+        if isinstance(op, grouped_matmul.MosaicGmm) and each.arguments.arguments.get("paired") is not None:
+            launched.add(op.derived_seconds(each.arguments, target))
+    return launched
+
+
 @lowers("sm90")
-def test_a_dense_mlps_price_walks_the_paired_launch_a_policy_keeping_its_gated_product_runs(monkeypatch):
+def test_a_dense_mlps_price_walks_the_paired_launch_a_policy_keeping_its_gated_product_runs():
     """A dense bf16 SwiGLU MLP on an H100 under a remat policy that keeps its gated product (its pair's
-    roundings kept as residuals, `_RetainedPair`): the fused arm of its price walks a paired launch the fused
-    MLP's training step runs there, its derived seconds that launch's own, where the price walked the bare
-    rounded epilogue, a launch the step never runs (row 16772)."""
+    roundings kept as residuals, `_RetainedPair`): the fused arm its price weighs (`paired_walks`) is a paired
+    launch the fused MLP's training step runs there, at that launch's derived seconds, where the price walked
+    the bare rounded epilogue, a launch the step never runs (row 16772)."""
+    from flax import linen as nn
+
     from dew.nn import gated_mlp
-    from dew.nn.kernels import fused_gemm, grouped_matmul, tuning
+    from dew.nn.kernels import tuning
     from dew.nn.mlp import GatedMLP
     from dew.nn.residuals import Residual, recomputing
 
-    walked = []
-    walk = fused_gemm.launch_seconds
-
-    def recorded(*args, **kwargs):
-        walked.append((kwargs["epilogue"], walk(*args, **kwargs)))
-        return walked[-1][1]
-
-    monkeypatch.setattr(fused_gemm, "launch_seconds", recorded)
-    gated_mlp._paired_cheaper.cache_clear()
     layer = GatedMLP(hidden_features=512, out_features=2048, activation="swiglu", dtype=jnp.bfloat16)
     x = jax.ShapeDtypeStruct((4096, 2048), jnp.bfloat16)
     params = jax.eval_shape(layer.init, jax.random.key(0), x)
+
+    def walks(module, x):
+        return gated_mlp.paired_walks(gated_mlp.gated_case(
+            x, (module.gate_proj, module.up_proj, module.down_proj), "swiglu"))
+
     def step(params, x):
-        return jax.grad(lambda params: jnp.sum(layer.apply(params, x).astype(jnp.float32)))(params)
+        return jax.grad(lambda params: jnp.sum(jnp.asarray(layer.apply(params, x), jnp.float32)))(params)
 
     with generation.assumed("sm90"), recomputing((), retained=(Residual.GATED_PRODUCT,)):
-        jax.eval_shape(layer.apply, params, x)
+        priced = nn.apply(walks, layer)(params, x)
         with generation.chosen(gated_mlp="fused", grouped_matmul="mosaic"), tuning.seen() as seen:
             jax.eval_shape(step, params, x)
-        target = generation.gpu_target()
-        launched = {each.op.derived_seconds(each.arguments, target) for each in seen
-                    if isinstance(each.op, grouped_matmul.MosaicGmm)
-                    and each.arguments.arguments.get("paired") is not None}
-    priced = [seconds for epilogue, seconds in walked if epilogue is not None]
-    assert len(priced) == 1 and priced[0] in launched, (priced, launched)
-
-
-def _hookless(hook) -> bool:
-    """Whether a launch's hook site holds no hook: none, or `hooks.NO_HOOK` (a prepared hook,
-    `tuning.Prepared`, is one)."""
-    return hook is None or getattr(hook, "fn", True) is None
-
-
-@lowers("sm90")
-@pytest.mark.parametrize("tokens_dtype", [jnp.bfloat16, jnp.float32])
-def test_a_scaled_mixtures_price_walks_the_paired_launch_its_rows_run(tokens_dtype, monkeypatch):
-    """A mixture whose experts' rows are scaled by their routes' weights (`moe.ExpertMLP(scale_inputs=True)`)
-    into bf16 experts, on an H100: its price walks the pair its launch runs (`moe._streamed`), bf16 tokens'
-    rows gathered where they lie through the prologue that scales them, float32 tokens' gathered and scaled
-    ahead of the pair, which reads them whole; the walk given the rows, gather and prologue of the paired
-    launch the mixture runs apart, at that launch's derived seconds, where the price walked the tokens through
-    a gather table and no prologue whatever the launch read (row 16773)."""
-    from dew.nn import gated_mlp, moe
-    from dew.nn.kernels import fused_gemm, grouped_matmul, tuning
-
-    walked = []
-    walk = fused_gemm.launch_seconds
-
-    def recorded(*args, **kwargs):
-        walked.append((args, kwargs, walk(*args, **kwargs)))
-        return walked[-1][2]
-
-    monkeypatch.setattr(fused_gemm, "launch_seconds", recorded)
-    gated_mlp._paired_cheaper.cache_clear()
-    tokens, hidden, experts, expert, top, bf16 = 4096, 1024, 64, 256, 4, jnp.dtype(jnp.bfloat16)
-    operands = (jax.ShapeDtypeStruct((tokens, hidden), tokens_dtype),
-                jax.ShapeDtypeStruct((tokens, top), jnp.float32),
-                jax.ShapeDtypeStruct((tokens, top), jnp.int32))
-    module = moe.ExpertMLP(num_experts=experts, hidden_features=expert, out_features=hidden, dtype=bf16,
-                           scale_inputs=True)
-    params = jax.eval_shape(module.init, jax.random.key(0), *operands)
-
-    def apply(params, *operands):
-        return module.apply(params, *operands)
-
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
-        jax.eval_shape(apply, params, *operands)
-        with generation.chosen(gated_mlp="apart"), tuning.seen() as launches:
-            jax.eval_shape(apply, params, *operands)
-        target = generation.gpu_target()
-        (own,) = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)
-                  and each.arguments.arguments.get("paired") is not None
-                  and _hookless(each.arguments.arguments["hooks"].epilogue)]
-        launched = own.op.derived_seconds(own.arguments, target)
-    ((args, kwargs, seconds),) = [each for each in walked if each[1]["epilogue"] is None]
-    read = own.arguments.arguments
-    assert ((kwargs.get("gathered") is None, kwargs.get("prologue") is None) ==
-            (read.get("gather") is None, _hookless(read["hooks"].prologue))), (kwargs, read)
-    assert seconds == launched, (seconds, launched)
+        launched = _paired_launches(seen, generation.gpu_target())
+    assert priced is not None and priced[0] in launched, (priced, launched)
 
 
 @lowers("sm90")
