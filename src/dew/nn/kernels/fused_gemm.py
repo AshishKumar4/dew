@@ -73,6 +73,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
     stated_forms,
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
+from dew.nn.precision import at_least_fp32
 from dew.nn.sharding import computed_from
 
 if TYPE_CHECKING:
@@ -1164,16 +1165,17 @@ def _evaluated(program, consts, args, *, lifted: Mapping = MappingProxyType({}),
     for eqn in program.eqns if eqns is None else eqns:
         invals = [read(var) for var in eqn.invars]
         reached = [not isinstance(var, jax_core.Literal) and var in lifted for var in eqn.invars]
-        if any(reached) and eqn.primitive is jax.lax.broadcast_in_dim_p:
-            shape = eqn.params['shape']
-            along = {**eqn.params, 'broadcast_dimensions': (len(shape) - 1,)}
-            env.update(zip(eqn.outvars, [eqn.primitive.bind(invals[0], **along)], strict=True))
-            continue
         if any(reached):
-            # An array's entrywise arithmetic with the scalar: its vector along the array's last axis.
+            # A broadcast of the scalar, or an array's entrywise arithmetic with it: its vector along the
+            # array's last axis, each entry then in the scalar's own dtype (the vector at least fp32, so the
+            # broadcast's transpose sums its rows' cotangents wide).
             shape = eqn.outvars[0].aval.shape
-            invals = [jax.lax.broadcast_in_dim(value, shape, (len(shape) - 1,)) if vector else value
-                      for value, vector in zip(invals, reached, strict=True)]
+            invals = [jax.lax.broadcast_in_dim(value, shape, (len(shape) - 1,)).astype(var.aval.dtype)
+                      if vector else value
+                      for value, var, vector in zip(invals, eqn.invars, reached, strict=True)]
+            if eqn.primitive is jax.lax.broadcast_in_dim_p:
+                env.update(zip(eqn.outvars, invals[:1], strict=True))
+                continue
         if eqn.primitive in _MANUAL_CASTS and not jax_config._check_vma.value:
             # A recorded cast of a value's type along manual axes, where nothing checks them (a kernel's
             # tile, `_tiled`, which carries no mesh's types and binds no manual axis): the value as it is.
@@ -1193,8 +1195,8 @@ def _scalars_lifted(staged, values, acc) -> tuple:
     (`pvary`, under `check_vma`), and a step's traced scalars alike, each scalar an array meets computed from
     them before the launch as the consumer computes it (`_lifts`); the values the captured arrays then those
     vectors. Each as it was where a scalar reaches more, which the consumer's analysis then refuses (`_axes`).
-    A promoted 16-bit scalar's gradient so sums its columns' fp32 cotangents before its one rounding, as the
-    consumer's own does."""
+    Each vector holds its value widened (`_widened`), each entry read in the scalar's dtype past its
+    broadcast, so a 16-bit scalar's gradient sums its columns' cotangents in fp32 before its one rounding."""
     leaves, treedef = jax.tree.flatten(values)
     at = frozenset(place for place, leaf in enumerate(leaves) if not jnp.shape(leaf))
     if not at:
@@ -1208,8 +1210,8 @@ def _scalars_lifted(staged, values, acc) -> tuple:
         return staged, values
     region, met = found
     scalars = [leaf if place in at else None for place, leaf in enumerate(leaves)]
-    vectors = tuple(jnp.broadcast_to(value, (width,)) for value in _evaluated(
-        program, closed.consts, [*scalars, None], eqns=region, outvars=met))
+    met_values = _evaluated(program, closed.consts, [*scalars, None], eqns=region, outvars=met)
+    vectors = tuple(jnp.broadcast_to(_widened(value), (width,)) for value in met_values)
     rest = tuple(eqn for eqn in program.eqns if all(eqn is not each for each in region))
     structure = jax.tree.structure(shapes)
 
@@ -1224,13 +1226,18 @@ def _scalars_lifted(staged, values, acc) -> tuple:
     return lifted, (tuple(leaf for place, leaf in enumerate(leaves) if place not in at), vectors)
 
 
+def _widened(value: jax.Array) -> jax.Array:
+    """A lifted scalar's value as its vector holds it (`_scalars_lifted`): a float at least fp32, exactly, so
+    the cotangents of its columns sum wide before the one rounding to its dtype; any other as it is."""
+    return value.astype(at_least_fp32(value.dtype)) if jnp.issubdtype(value.dtype, jnp.floating) else value
+
+
 def _lifts(program, scalars: frozenset, width: int) -> tuple[tuple, tuple] | None:
     """The equations of `program` computing from `scalars` (its rank-0 inputs) alone, constants aside, into
     scalars (their arithmetic, a cast, a branch's program of theirs), which `_scalars_lifted` computes before
     the launch, and the scalars of theirs an array meets (a broadcast whose last axis is `width`, an array's
     entrywise arithmetic: `_lifted_broadcast`, `_lifted_operand`), none a program of its own (a call's, a
-    branch's: `programs.bodies`) and none a 16-bit float (its gradient, summed a column at a time in its own
-    dtype, rounded each column's first); None where they reach anything else, an output of `program` or an
+    branch's: `programs.bodies`); None where they reach anything else, an output of `program` or an
     effect (an ordered callback's, a program's carrying one), which computed before the launch would run again
     where the region runs apart."""
     reached, region, met, constants = set(scalars), [], {}, set(program.constvars)
@@ -1249,9 +1256,7 @@ def _lifts(program, scalars: frozenset, width: int) -> tuple[tuple, tuple] | Non
             met.update(dict.fromkeys(var for var in read if var in reached))
             continue
         return None
-    narrow = any(jnp.issubdtype(var.aval.dtype, jnp.floating) and jnp.dtype(var.aval.dtype).itemsize < 4
-                 for var in met)
-    if narrow or any(var in reached for var in program.outvars if not isinstance(var, jax_core.Literal)):
+    if any(var in reached for var in program.outvars if not isinstance(var, jax_core.Literal)):
         return None
     return tuple(region), tuple(met)
 

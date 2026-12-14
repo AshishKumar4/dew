@@ -493,15 +493,19 @@ def test_a_captured_scalar_is_its_epilogues_vector_of_columns():
     assert hooked == [True], launched
 
 
-def test_a_16_bit_captured_scalars_gradient_sums_its_columns_before_its_rounding():
-    """`fused_gemm._scalars_lifted` lifts a bf16 scalar where the region promotes it, so its gradient sums the
-    columns' fp32 cotangents before its one rounding, as the region's own does: columns of 257 and -256 give
-    1, where the scalar's bf16 vector had rounded each column's first (257 to 256, the gradient 0)."""
+@pytest.mark.parametrize("out_dtype", [jnp.float32, jnp.bfloat16], ids=["promoted", "bf16"])
+def test_a_16_bit_captured_scalars_gradient_sums_its_columns_before_its_rounding(out_dtype):
+    """`fused_gemm._scalars_lifted` holds a bf16 scalar's vector in fp32 (`_widened`), each entry read in bf16
+    past its broadcast, so its gradient sums the columns' cotangents in fp32 before its one rounding: columns
+    of 257 and -256 give 1, where a bf16 vector had rounded each column's first (257 to 256, the gradient 0);
+    lifted where the region promotes it (an fp32 product's, as the region's own gradient) and where a bf16
+    product multiplies it in bf16."""
     def region(x, w, scale):
-        return fused_gemm.product(x, w, out_dtype=jnp.float32) * scale
+        return fused_gemm.product(x, w, out_dtype=out_dtype) * scale
 
     x, w = jnp.ones((128, 128), jnp.bfloat16), jnp.zeros((128, 256), jnp.bfloat16).at[0, :2].set(1)
-    scale, dy = jnp.asarray(1, jnp.bfloat16), jnp.zeros((128, 256), jnp.float32).at[0, :2].set([257, -256])
+    scale = jnp.asarray(1, jnp.bfloat16)
+    dy = jnp.zeros((128, 256), out_dtype).at[:2, 0].set(jnp.asarray([128, 129], out_dtype)).at[0, 1].set(-256)
     with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
         found = fused_gemm.analysis(region, x, w, scale)
     assert (found.epilogue.kernel, found.refused) == ("fused", None), found.epilogue.refusal
@@ -510,7 +514,9 @@ def test_a_16_bit_captured_scalars_gradient_sums_its_columns_before_its_rounding
         with generation.assumed("sm90"), generation.chosen(gemm_epilogue=stage, grouped_matmul="xla"):
             _, pull = jax.vjp(lambda scale: fused_gemm.fused(region, x, w, scale), scale)
             return float(pull(dy)[0])
-    assert (pulled("fused"), pulled("xla")) == (1.0, 1.0)
+    assert pulled("fused") == 1.0
+    if out_dtype == jnp.float32:
+        assert pulled("xla") == 1.0
 
 
 def test_a_scalar_its_region_branches_on_is_computed_before_the_launch():
