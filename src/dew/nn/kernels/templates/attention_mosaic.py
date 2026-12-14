@@ -1471,11 +1471,16 @@ class MosaicForward(_Mainloop[Tiles]):
                            "cache, scaled, bounded, rounded or key-split walk")
         if not family.keeps_sums(value.shape[3]):
             return Refusal('dtype', f"{family.name} keeps the sums whole in tensor memory")
-        held = (arguments.get("residuals") not in (None, Kept.NONE) or hooks.output.fn is not None
-                or initial is not None or hooks.score.fn is not None)
+        residuals = arguments.get("residuals")
+        # An anchored training walk holds no more than its rows (its maximum known), but over documents its
+        # tile's key ids beside its step (`_ids`).
+        trained = residuals not in (None, Kept.NONE) and (residuals is not Kept.SPLIT or _ids(arguments))
+        held = (trained or hooks.output.fn is not None or initial is not None
+                or hooks.score.fn is not None)
         if held and value.shape[3] > ROWS_HELD_WIDTH:
-            return Refusal('hooks', f"{family.name}'s consumer holds a training, hooked or resumed walk's "
-                           f"state beside its blocks' reads to width {ROWS_HELD_WIDTH}")
+            return Refusal('hooks', f"{family.name}'s consumer holds a hooked, resumed, kept-output or "
+                           f"document training walk's state beside its blocks' reads to width "
+                           f"{ROWS_HELD_WIDTH}")
         return None
 
 
@@ -1485,9 +1490,11 @@ width-256 training walk deferring on two consumers at 64 x 16 counted 291 regist
 proposal held, and stepped down to three consumers, which ptxas refused (C7602: 158 of 128)."""
 
 ROWS_HELD_WIDTH = 128
-"""The widest value width at which `tcgen05.rows`' consumer holds a training, hooked or resumed walk's state
-beside the blocks its sums leave tensor memory in: a B200's gated width-256 forward spilled 68 and 152 bytes
-on one consumer (its register proposal 168, its count 453 and 901), where widths 64 compile spill-free."""
+"""The widest value width at which `tcgen05.rows`' consumer holds a hooked, resumed, kept-output or document
+training walk's state beside the blocks its sums leave tensor memory in: a B200's gated width-256 forward
+spilled 68 and 152 bytes on one consumer (its register proposal 168, its count 453 and 901), where widths 64
+compile spill-free; a B300's width-256 anchored training walk over documents 288 (its proposal 195), over
+causal spans none (168 registers, 128 x 64 on one consumer)."""
 
 
 def streams(query, target: targets.GpuTarget) -> bool:
