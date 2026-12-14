@@ -366,3 +366,67 @@ def test_a_4b_heads_terms_compile_with_their_stored_logits_on_sm90():
                                                                                (states, table, targets)))],
                                          "sm90")
     assert not (failed := mosaic_failures(records)), "\n".join(failed)
+
+
+@pytest.mark.parametrize("biased", [False, True], ids=["plain", "biased"])
+def test_a_fused_bf16_heads_gradients_taken_in_its_forward_on_the_templates_products_hold_check_1(biased):
+    """`fused_head_loss`'s weighted sum of a bf16 head's cross entropies and z-loss, its gradients taken in
+    its forward (`linear_ce='mosaic'`, an sm90's launches interpreted, its grouped products' too): a plain
+    head's chunk logits held as the template's product writes them, bf16, its two backward products forming
+    their cotangent from them as they read them (`linear_ce.head_chunk_gradients`), a biased one's on XLA's
+    chunk body, each on par with the whole head's logits over drawn heads and weights (check 1) against the
+    float64 head whose logits round to bf16 (`rounded_to`). Which ran is the loss's routes': the plain
+    head's gradients take the fused choice and launch their products on the template, the biased one's
+    launch none. Operands of eighths, so every product's sum is exact in any order."""
+    tokens, features, vocab, z_loss = 96, 64, 97, 1e-2
+
+    def draw(seed):
+        keys = jax.random.split(jax.random.key(seed), 5)
+        hidden, table = (jnp.round(jax.random.normal(key, shape, jnp.float32) * 8) / 8
+                         for key, shape in ((keys[0], (tokens, features)), (keys[1], (vocab, features))))
+        bias = jax.random.normal(keys[2], (vocab,), jnp.float32) / 17 if biased else None
+        targets = jax.random.randint(keys[3], (tokens,), 0, vocab)
+        # Weights known in the forward, some targets weighed at nothing.
+        weights = jax.random.uniform(keys[4], (tokens,), jnp.float32) * jax.random.bernoulli(keys[4], .8,
+                                                                                            (tokens,))
+        cotangent = jax.random.normal(jax.random.fold_in(keys[3], 1), (), jnp.float32)
+        return hidden.astype(jnp.bfloat16), table.astype(jnp.bfloat16), bias, targets, weights, cotangent
+
+    def head(table, bias):
+        return OutputTable(table, vocab_major=True, bias=bias, precision=chunked.BF16)
+
+    def summed(logits, targets, weights):
+        picked = jnp.take_along_axis(logits, targets[:, None], axis=-1)[:, 0]
+        log_z = jax.nn.logsumexp(logits, axis=-1)
+        return jnp.sum(jnp.where(weights != 0, weights * (log_z - picked + z_loss * jnp.square(log_z)), 0))
+
+    def fused(hidden, table, bias, targets, weights, cotangent):
+        def loss(hidden, table):
+            return chunked.fused_head_loss(hidden, head(table, bias), targets, weights, z_loss=z_loss,
+                                           tile=(64, 64), predict=False)[0]
+
+        with generation.assumed("sm90"), generation.chosen(linear_ce="mosaic", grouped_matmul="mosaic"):
+            return with_gradients(loss)(hidden, table, cotangent)
+
+    def whole(hidden, table, bias, targets, weights, cotangent):
+        def loss(hidden, table):
+            return summed(head(table, bias).logits(hidden), targets, weights)
+
+        return with_gradients(loss)(hidden, table, cotangent)
+
+    def truth(hidden, table, bias, targets, weights, cotangent):
+        def loss(hidden, table):
+            product = jnp.einsum("td,vd->tv", hidden.astype(jnp.float64), table.astype(jnp.float64))
+            logits = rounded_to(product, jnp.bfloat16) + (0.0 if bias is None else bias.astype(jnp.float64))
+            return summed(logits, targets, weights.astype(jnp.float64))
+
+        return with_gradients(loss)(hidden, table, cotangent)
+
+    with generation.routes() as routes:
+        jax.eval_shape(fused, *draw(0))
+    taken = [route.kernel for route in routes if route.choice == "linear_ce"]
+    assert taken == ([] if biased else ["mosaic"]), taken
+    products = {route.kernel for route in routes if route.choice == "grouped_matmul"}
+    assert products == (set() if biased else {"mosaic"}), products
+    assert_as_exact(jax.jit(fused), jax.jit(whole), draw, f"fused bf16 head{' biased' if biased else ''}",
+                    seeds=32, truth_fn=as_given(truth))
