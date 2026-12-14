@@ -333,12 +333,14 @@ def kernel_normed(x, w):
                           fp32_statistics=True, implementation="pallas") @ w
 
 
-@pytest.mark.parametrize("layer", [normed, normed_twice, module_normed, kernel_normed],
-                         ids=lambda layer: layer.__name__)
+@pytest.mark.parametrize(("layer", "interpreted"), [(normed, False), (normed_twice, False),
+                                                    (module_normed, False), (kernel_normed, True)],
+                         ids=["normed", "normed_twice", "module_normed", "kernel_normed"])
 @lowers("sm90")
-def test_a_norms_normalization_runs_in_its_projections_prologue(layer):
+def test_a_norms_normalization_runs_in_its_projections_prologue(layer, interpreted):
     """An RMSNorm's normalization runs in each projection's prologue on an H100 naming the template, a model's
-    norm opened in place, and the program holds check 1, gradients too."""
+    norm opened in place, its kernel's launch too (run interpreted as written), and the program holds check 1,
+    gradients too."""
     from contract_support import normal_drawn
 
     sizes = (256, 512), (512, 256)
@@ -350,7 +352,7 @@ def test_a_norms_normalization_runs_in_its_projections_prologue(layer):
     def drawn(seed):
         return (*operands(seed), tree.unflatten(cotangents(seed)))
 
-    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+    with generation.assumed("sm90", interpreted=interpreted), generation.chosen(grouped_matmul="mosaic"):
         rewritten = algebra.rewritten(layer, kernels=True)
         with generation.routes() as found:
             jax.jit(rewritten).trace(*shapes)

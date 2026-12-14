@@ -276,13 +276,15 @@ def _launched_meaning(equation: jcore.JaxprEqn
     whatever kernel its body runs: the declared span's statement traced at its operands (`_stated_program`),
     its jits and checkpoints unwrapped (`_unwrapped`), its results the launch's that survive the pass's
     pruning (`_declared_launch`), and the span's operands as the launch reads them; None for any other
-    equation, and for a span its statement no longer states (`_stated_program`)."""
+    equation, for a span its statement no longer states (`_stated_program`), and for a forward whose saved
+    values the launch's results hold (a step's forward, whose pullback reads them): its statement states
+    its value alone."""
     found = _declared_launch(equation)
     if found is None:
         return None
     span, operands, outputs = found
     program = _stated_program(span)
-    if program is None:
+    if program is None or any(index >= len(program.outvars) for index in outputs):
         return None
     program = with_equations(program, list(program.eqns),
                              outvars=[program.outvars[index] for index in outputs])
@@ -301,8 +303,8 @@ def _stated_program(span: jcore.JaxprEqn) -> jcore.Jaxpr | None:
     program (`generation.drawing`: a launch's reverse mode, `gemm`'s own, reads as its products'
     portable form, barriers and all); None where the span's operands are no longer those it was declared
     over (a transformed span's: batched, pruned, linearized), where the statement does not trace at them
-    (a forward told its live leaves) or makes other types than the span (a forward saving residuals), or
-    where it holds constants of its own."""
+    (a forward told its live leaves) or makes other types than the span's first results (a forward's
+    value, which what it saves follows), or where it holds constants of its own."""
     kind = span.params["kind"]
     statement = kind.declared
     if (kind.layout is None or statement is None or statement.meaning is None
@@ -327,9 +329,10 @@ def _traced_statement(span: jcore.JaxprEqn) -> jcore.Jaxpr | None:
         # A statement taking other arguments than the span's function (a forward told its live leaves,
         # `Realization.live_forward`, which its meaning is not): no reading of it here.
         return None
-    if closed.consts or len(closed.jaxpr.outvars) != len(span.outvars) or not all(
-            jax_core.typematch(made.aval, own.aval) for made, own in zip(closed.jaxpr.outvars, span.outvars,
-                                                                        strict=True)):
+    stated = closed.jaxpr.outvars
+    if closed.consts or len(stated) > len(span.outvars) or not all(
+            jax_core.typematch(made.aval, own.aval)
+            for made, own in zip(stated, span.outvars[:len(stated)], strict=True)):
         return None
     return closed.jaxpr
 
@@ -573,10 +576,11 @@ class _Program:
         rows laid back (`_row_layout`) alone: the product over the value's own rows, as a model's projection
         traces (`product_form`), the chain after it at those rows, the laying back gone."""
         form = product_form(product)
-        lhs = product.invars[0]
-        flattening = self._flattening(lhs)
-        if (form is None or form.grouped or form.transpose_lhs or flattening is None
+        if (form is None or form.grouped or form.transpose_lhs
                 or product.params.get("out_sharding") is not None):
+            return
+        flattening = self._flattening(product.invars[0])
+        if flattening is None:
             return
         (rows,) = flattening.invars
         chain, value = [], product.outvars[0]
