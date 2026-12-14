@@ -101,8 +101,8 @@ class KernelGlue:
     such span keys as its function alone (a call's meaning made at each use keys no span apart). A launch's
     forward and its pullback are spans declared so too (`dew.nn.derivatives._launched`): the forward with
     the launch's statement, its value then whatever it saves; the pullback with a statement whose meaning is
-    the launch's reverse mode of its meaning, the binder's, at the forward's operands and the outputs'
-    cotangent."""
+    its meaning's reverse mode (the binder's wide pullback, whatever pullback the launch runs), at the
+    forward's saved values and operands and the outputs' cotangent."""
 
     declared: Statement | None = dataclasses.field(default=None, compare=False)
     statics: tuple[tuple[int, object], ...] = dataclasses.field(default=(), compare=False)

@@ -300,8 +300,7 @@ every layer's launch of one body and types traces it once."""
 def _stated_program(span: jcore.JaxprEqn) -> jcore.Jaxpr | None:
     """The program a declared span's statement states at its operands (`KernelGlue.declared`, called over its
     arrays by its `layout`), traced as XLA's arithmetic, every kernel choice within it its op's generic
-    program (`generation.drawing`: a launch's reverse mode, `gemm`'s own, reads as its products'
-    portable form, barriers and all); None where the span's operands are no longer those it was declared
+    program (`generation.drawing`); None where the span's operands are no longer those it was declared
     over (a transformed span's: batched, pruned, linearized), where the statement does not trace at them
     (a forward told its live leaves) or makes other types than the span's first results (a forward's
     value, which what it saves follows), or where it holds constants of its own."""
