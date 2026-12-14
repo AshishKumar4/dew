@@ -1613,6 +1613,16 @@ def _narrowed(index: Index, region: Region, claimed: set[int]) -> Region | None:
     return Region(tuple(places), inputs, outputs, written, region.product, region.form, narrowed=plan)
 
 
+def _stages_bound(equations: Sequence[jcore.JaxprEqn], values: dict) -> dict:
+    """`values` with each of `equations` bound in order over the values it reads (`bound`), a literal by its
+    own value: a narrowed read's stages, over a tile or a whole value alike."""
+    for equation in equations:
+        values.update(zip(equation.outvars, bound(equation, [
+            atom.val if isinstance(atom, jcore.Literal) else values[atom] for atom in equation.invars]),
+            strict=True))
+    return values
+
+
 def _narrowed_epilogue(jaxpr: jcore.Jaxpr, region: Region, sides: Sequence, returned: bool):
     """The narrowed read of `region` (`_Narrowing`) as its launch's epilogue (`wide.Narrowed`) over `sides`
     (arrays or their types, each `[rows, ways, width]`, a `runs` side): each stream's stages over its part of
@@ -1632,23 +1642,16 @@ def _narrowed_epilogue(jaxpr: jcore.Jaxpr, region: Region, sides: Sequence, retu
     (final,) = jaxpr.eqns[plan.tail[-1]].outvars
     ways, count = plan.ways, len(plan.sides)
 
-    def run(equations, values):
-        for equation in equations:
-            values.update(zip(equation.outvars, bound(equation, [
-                atom.val if isinstance(atom, jcore.Literal) else values[atom] for atom in equation.invars]),
-                strict=True))
-        return values
-
     def combine(*tiles):
         parts, rows = tiles[:ways], tiles[ways:]
         summed = None
         for way in range(ways):
-            values = run(chain, {plan.rounding: parts[way]})
+            values = _stages_bound(chain, {plan.rounding: parts[way]})
             values[split.outvars[0]] = values[split.invars[0]]
             values.update(zip(plan.sides, (rows[side * ways + way] for side in range(count)), strict=True))
-            stream = run(streams, values)[total.invars[0]]
+            stream = _stages_bound(streams, values)[total.invars[0]]
             summed = stream if summed is None else summed + stream
-        return run(after, {total.outvars[0]: summed})[final]
+        return _stages_bound(after, {total.outvars[0]: summed})[final]
 
     epilogue = wide.Narrowed(combine, ways, dtype_of(final), rounded=dtype_of(plan.rounding), saved=True,
                              returned=returned)
@@ -1687,10 +1690,7 @@ def _narrowed_call(jaxpr: jcore.Jaxpr, region: Region) -> Callable:
             # The matrix's own column order: each stream's runs back in place.
             rounding = made[0].reshape(-1, width // run, ways, run).transpose(0, 2, 1, 3)
             values[plan.rounding] = rounding.reshape(*rows, ways * width)
-            for equation in chain:
-                values.update(zip(equation.outvars, bound(equation, [
-                    atom.val if isinstance(atom, jcore.Literal) else values[atom]
-                    for atom in equation.invars]), strict=True))
+            _stages_bound(chain, values)
         return tuple(values[var] for var in region.outputs)
 
     return call
