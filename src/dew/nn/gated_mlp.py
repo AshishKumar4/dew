@@ -400,15 +400,10 @@ def priced(case: GatedCase) -> str:
     family and shape: the down product is plain either way); apart where it does not, and with nothing
     traced where neither fused form could take the call (biased, unpaired, of unlike projections, of no
     kernels a launch reads, or of no hook made from an activation: each a requirement both forms state). A
-    grouped call is priced as its launch runs it: the rows it gathers, every expert's matrices read. The
-    forward's price bounds a training step's: the two forms' reverse passes run the same products (each
-    kernel gradient's prologue formed once, `gemm_route._formed_once`), the fused form's adding one pass
-    forming the gated product (three words a row and hidden column) where apart's adds the gated product's
-    backward (five), so a step never favors apart where its forward favors fused, and the forward alone
-    is what a selection knows it runs. Held receipts: on par with apart at a 4B MLP's microbatch on a
-    Hopper GPU, the wide form on an Ampere one; behind in forward at a larger microbatch, on par in
-    training. The price is shared by every layer of one activation, epilogue form, shape, dtype and
-    precision on one target (`_paired_cheaper`)."""
+    grouped call is priced as its launch runs it: the rows it gathers, every expert's matrices read. Held
+    receipts: on par with apart at a 4B MLP's microbatch on a Hopper GPU, the wide form on an Ampere one;
+    behind in forward at a larger microbatch, on par in training. The price is shared by every layer of
+    one activation, epilogue form, shape, dtype and precision on one target (`_paired_cheaper`)."""
     from dew.algebra.cost import pricing_key
 
     if (case.kernels is None or case.hook is None or case.gated is None or case.biased or not case.uniform
