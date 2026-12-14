@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
-from affine_run import Counting, dataset, val_batches
+from affine_run import Counting, Regression, dataset, val_batches
 from test_trainer import PoisonedThird, local_trainer, make_trainer
 
 from dew.checkpoints import Checkpoints, Ranking
@@ -144,6 +144,12 @@ def test_a_cooldown_cut_short_at_a_save_inside_an_update_runs_once_its_resume_re
             batch = super().__next__()
             return {**batch, "x": batch["x"] * 1e30} if batch["index"][0] == 0 else batch
 
+    class Live(Regression):
+        # Scored on the parameters it trains, which a branch's batches move, with no average beside them.
+        def __init__(self):
+            super().__init__()
+            self.ema = None
+
     asked = [0]
 
     class Noticed(PreemptionNotice):
@@ -157,8 +163,8 @@ def test_a_cooldown_cut_short_at_a_save_inside_an_update_runs_once_its_resume_re
     def run(name: str, tracker: RecordingTracker):
         # A cooldown scales the rate its optimizer's state holds.
         rated = optax.inject_hyperparams(optax.sgd)(learning_rate=0.1)
-        trainer = make_trainer(tmp_path / name, optimizer=rated, accumulation=2, tracker=tracker,
-                               advanced=TrainerAdvanced(dynamic_scale=True))
+        trainer = make_trainer(tmp_path / name, objective=Live(), optimizer=rated, accumulation=2,
+                               tracker=tracker, advanced=TrainerAdvanced(dynamic_scale=True))
         return trainer.fit(dataset(Overflowing, val_batches()), steps=4, log_every=100, checkpoint_every=1,
                            eval_every=100, cooldowns=Cooldowns(at=(2,), length=2))
 
