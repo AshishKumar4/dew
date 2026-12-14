@@ -144,7 +144,8 @@ class Kept(NamedTuple):
     keys_beta: jax.Array | None
     keys_after: jax.Array | None
     keys_decay: jax.Array | None
-    """`_keys_back`'s keys' gradient and its beta, range and pair terms, a key block's each, unsummed."""
+    """`_keys_back`'s keys' gradient, finished (a key head's, the queries and keys launch's added), and its
+    beta, range and pair terms, a key block's and value head's each, unsummed."""
 
 
 def gradients(q, k, v, g, beta, h0, do, dfinal, **options):
@@ -233,12 +234,13 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
         rows_of = run.k if run.reads is None else run.reads
         d_l, dv, dbeta_u = _system_back(run.a, rows_of, run.v, dw, dv2, run.prefix, run.beta, run.taken,
                                         call)
-        dk_w, *rest = _keys_back(run.a, run.k, dw, d_l, run.prefix, run.beta, run.taken,
-                                 issuing(call, _keys_back), reads=run.reads)
+        # The keys' gradient finished there, the queries and keys launch's added (`_keys_back`).
+        dk, *rest = _keys_back(run.a, run.k, dw, d_l, run.prefix, run.beta, run.taken,
+                               issuing(call, _keys_back), dk, reads=run.reads)
         d_reads = rest.pop(0) if run.reads is not None else None
         dbeta_k, *decay_terms = rest
         after_w, decay_w = decay_terms if decayed else (None, None)
-        kept_ = kept_._replace(d_l=d_l, values=dv, values_beta=dbeta_u, keys=dk_w, keys_beta=dbeta_k,
+        kept_ = kept_._replace(d_l=d_l, values=dv, values_beta=dbeta_u, keys=dk, keys_beta=dbeta_k,
                                keys_after=after_w, keys_decay=decay_w)
         dbeta = (dbeta_u + dbeta_k.sum(0)).T
         if decayed:
@@ -249,20 +251,12 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
             dv, dbeta, dskip = dv2, None, None
         else:
             dv, dbeta, dskip = _gate_back(run, call, dv2, gated, laid_do, skip)
-        dk_w, after_w, decay_w = None, 0.0, 0.0
+        after_w, decay_w = 0.0, 0.0
     dg = (_read_decay_gradient(run, after, leaving, memory, decay_pairs, after_w, decay_w)
           if decayed else None)
 
-    def keyed(x):
-        """A value head's gradient `[R, HV * Dk]` laid back as `[B, T, H, Dk]`, summed onto its key head's."""
-        laid = run.unlaid(x.reshape(rows, heads, width))
-        grouped = laid.reshape(*laid.shape[:2], heads // call.group, call.group, width)
-        return grouped.sum(3)[..., :run.key_width]
-
     # The launches' gradients in the operands' dtype (fla's), summed in fp32, the held operand's parts joined.
     dv = call.held.joined(dv) if delta else dv
-    dk_w = None if dk_w is None else call.held.joined(dk_w)
-    extra = None if dk_w is None else keyed(dk_w)
     if dg is not None:
         dg = run.unlaid(dg)
         if run.resets:
@@ -271,9 +265,8 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
         if g.ndim == 1:
             dg = dg.sum((0, 1))
     grads = _unlaid(run, (q, k, v, g, beta), dq, dk, dv, dg,
-                    None if dbeta is None else run.unlaid(dbeta), dh0, starts, extra_dk=extra)
-    dreads = (None if d_reads is None or reads is None
-              else keyed(call.held.joined(d_reads)).astype(reads.dtype))
+                    None if dbeta is None else run.unlaid(dbeta), dh0, starts)
+    dreads = None if d_reads is None or reads is None else _key_headed(run, d_reads).astype(reads.dtype)
     return (*_tabled_gradients(run, grads, taken), dskip, _entered_gradient(run, taken), dreads), kept_
 
 
@@ -430,20 +423,19 @@ def _key_headed(run, x):
     return run.unlaid(x.reshape(call.rows, call.heads // call.group, call.width))[..., :run.key_width]
 
 
-def _unlaid(run, operands: tuple, dq, dk, dv, dg, dbeta, dh0, starts, *, extra_dk=None) -> tuple:
+def _unlaid(run, operands: tuple, dq, dk, dv, dg, dbeta, dh0, starts) -> tuple:
     """The backward's gradients laid back as the call's operands (`operands`, `(q, k, v, g, beta)`) and in
-    their dtypes: the queries' and keys' `[R, H * Dk]` a key head's (fp32, or in their dtype already,
-    `_query_key_summed`), `extra_dk` `[B, T, H, Dk]` added to the keys' where given, the values'
-    `[R, HV * Dv]`, the log decay's and write gates' as the call's (laid back already), and the entering
-    memories' `[B * HV * Dk, Dv]` (`chunk_forward._Run.shaped`), zero for a row a document starts."""
+    their dtypes: the queries' and keys' `[R, H * Dk]` a key head's (fp32, or in their dtype already:
+    `_query_key_summed`'s, the delta rule's keys' `_keys_back`'s), the values' `[R, HV * Dv]`, the log decay's
+    and write gates' as the call's (laid back already), and the entering memories' `[B * HV * Dk, Dv]`
+    (`chunk_forward._Run.shaped`), zero for a row a document starts."""
     call = run.call
     q, k, v, g, beta = operands
     dv = run.unlaid(dv.reshape(call.rows, call.heads, call.value_width))[..., :run.value_width]
     dh0 = run.shaped(dh0)
     if starts is not None:
         dh0 = jnp.where(jnp.asarray(starts, bool)[:, 0, None, None, None], 0.0, dh0)
-    dk = _key_headed(run, dk) if extra_dk is None else _key_headed(run, dk) + extra_dk
-    return (_key_headed(run, dq).astype(q.dtype), dk.astype(k.dtype), dv.astype(v.dtype),
+    return (_key_headed(run, dq).astype(q.dtype), _key_headed(run, dk).astype(k.dtype), dv.astype(v.dtype),
             None if dg is None else dg.astype(g.dtype),
             None if dbeta is None else dbeta.astype(beta.dtype), dh0)
 
@@ -2226,47 +2218,53 @@ def _system_back(a, k, v, dw, du, prefix: tuple, beta, taken, call: Call):
 
 
 @lowered_once
-def _keys_back(a, k, dw, dl, prefix: tuple, beta, taken, call: Call, reads=None):
-    """`dk [R, HV * Dk]` as `call.held` and `(dbeta, after, decay [blocks, HV, R])` fp32: the WY
-    representation's backward's keys' part a key block of a chunk and value head at a time
-    (`algebra.keys_gradient`), given the system's gradient `dl` (`_system_back`'s): the keys' gradient through
-    `w` and through the system, beta's through both, the decay's range terms through `w`, and its gradient
-    from the pair terms (`algebra.summed_pairs`, in the launch), each a key block's, which `gradients` sums
-    (each linear in its block's terms). A program takes one key block: a program walking a chunk's key blocks
-    holds each block's operand fragments across the walk, past 255 registers. Under reads of their own
-    (`reads` `[R, H * Dk]`, `recurrence.Hooks.erase` 'read'), `(dk, dreads, dbeta, after, decay)`: the keys'
-    gradient through the system's columns alone, the reads' through `w` and its rows
-    (`algebra.keys_gradient`'s `reads`), their key block streamed beside the keys'. Its key block the call's,
-    or narrower where a compile found it spilling (`Call.key_block`, `Tiles.keys`)."""
+def _keys_back(a, k, dw, dl, prefix: tuple, beta, taken, call: Call, summed, reads=None):
+    """`dk [R, H * Dk]` finished (`finished_form`: in the operands' dtype, the backward's keys' gradient) and
+    `(dbeta, after, decay [blocks, HV, R])` fp32: the WY representation's backward's keys' part a key block of
+    a chunk and key head at a time, a step each of its value heads (`algebra.keys_gradient`), given the
+    system's gradient `dl` (`_system_back`'s): the keys' gradient through `w` and through the system, summed
+    over the key head's value heads in fp32 in shared memory (`_keys_summed`) and added to the queries and
+    keys launch's (`summed` `[R, H * Dk]` fp32, `_query_key`'s), stored once; beta's through both, the decay's
+    range terms through `w`, and its gradient from the pair terms (`algebra.summed_pairs`, in the launch),
+    each a key block's and value head's, which `gradients` sums (each linear in its block's terms). Each
+    value head's keys' gradient stored apart (`[R, HV * Dk]`) took an XLA pass summing a key head's and adding
+    the queries and keys launch's, the 27B gated delta net's 34 us on an H100. A program takes one key block:
+    a program walking a chunk's key blocks holds each block's operand fragments across the walk, past 255
+    registers. Under reads of their own (`reads` `[R, H * Dk]`, `recurrence.Hooks.erase` 'read'), `(dk,
+    dreads, dbeta, after, decay)`: the keys' gradient through the system's columns alone, the reads' through
+    `w` and its rows (`algebra.keys_gradient`'s `reads`), their key block streamed beside the keys' and summed
+    alike. Its key block the call's, or narrower where a compile found it spilling (`Call.key_block`,
+    `Tiles.keys`)."""
     chunk, block = call.chunk, call.key_block("recurrence_keys_back")
-    width, family = call.width, call.family
-    held, given = call.held, call.given
+    width, family, group = call.width, call.family, call.group
+    held, given, finished = call.held, call.given, finished_form(call, once=True)
     reading = reads is not None
+    kinds = ("keys", "reads") if reading else ("keys",)
 
     def program(at, a_ref, k_ref, dw_ref, dl_ref, *refs, streams, staging, landing):
+        del landing
         prefix_refs, (beta_ref, _taken_ref, *refs) = refs[:len(prefix)], refs[len(prefix):]
         reads_ref, refs = (refs[0], refs[1:]) if reading else (None, refs)
-        dk_ref, *refs = refs
-        dreads_ref, refs = (refs[0], refs[1:]) if reading else (None, refs)
-        dbeta_ref, *decay_refs = refs
+        summed_ref, *refs = refs
+        outs, (dbeta_ref, *decay_refs) = refs[:len(kinds)], refs[len(kinds):]
         after_ref, decay_ref = decay_refs if call.decayed else (None, None)
-        c, n, h = at["blocks"], at["chunks"], at["heads"]
-        row, span = n * chunk, pl.ds(n * chunk, chunk)
-        # The weighted system's tile and, where a chunk is wider than a key block, a block's apart: the
-        # products' operands in registers (the rest are streamed).
-        square, *rest = staging
+        c, n, keyed = at["blocks"], at["chunks"], at["heads"]
+        row, span, first = n * chunk, pl.ds(n * chunk, chunk), keyed * group
+        # The step's squares and, where a chunk is wider than a key block, a block's apart: the products'
+        # operands in registers (the rest are streamed); the decay's pair sums', the key head's sums last.
+        sums: dict[str, Any] = dict(zip(kinds, staging[-len(kinds):], strict=True))
+        square, *rest = staging[:-len(kinds)]
         blocked, summing = (rest[0], rest[1:]) if chunk != block else (square, rest)
-        column = c * block
-        keyed = h // call.group * width + column
-        views = stream_views(lower=held.views(a_ref, row, chunk, h * chunk, chunk),
-                             keys=given.views(k_ref, row, chunk, keyed, block),
-                             w_grads=held.views(dw_ref, row, chunk, h * width + column, block),
-                             system=held.views(dl_ref, row, chunk, h * chunk, chunk),
-                             **({"reads": given.views(reads_ref, row, chunk, keyed, block)}
-                                if reading else {}))
+        column = keyed * width + c * block
+        views, once = _keys_views(call, (a_ref, dl_ref, dw_ref, k_ref, reads_ref, summed_ref), row=row,
+                                  first=first, column=column, key_column=c * block)
+
+        def zeroed():
+            for tile in sums.values():
+                family.written(tile, family.zeros((chunk, block)), optimized=False)
 
         def step(index, slots, carry, accumulators):
-            del index
+            h = first + index
 
             def whole(name, operand, columns):
                 del columns
@@ -2274,12 +2272,6 @@ def _keys_back(a, k, dw, dl, prefix: tuple, beta, taken, call: Call, reads=None)
 
             rowed = tuple(family.rows_of(ref.at[h, span]) for ref in prefix_refs)
             beta = family.rows_of(beta_ref.at[h, span])
-            stores = {name: block_stored(call, ref, row, h * width + column, landing["block"], block)
-                      for name, ref in (("keys", dk_ref), ("reads", dreads_ref)) if ref is not None}
-
-            def stored(kind: str, index: int, grad) -> None:
-                stores[kind](kind, index, grad)
-
             # Finish the system's pair reduction before forming the row gradients: no decay term
             # or key gradient needs to stay in registers across the three-part triangle product.
             system = stream_tile(slots, 'system', held)
@@ -2294,55 +2286,124 @@ def _keys_back(a, k, dw, dl, prefix: tuple, beta, taken, call: Call, reads=None)
             d_beta, after = algebra.keys_gradient(
                 stream_tile(slots, "lower", held), functools.partial(whole, "keys", given), 1,
                 functools.partial(whole, "w_grads", held), system, beta, rowed, held.dtype, issue,
-                emit=stored,
+                emit=lambda kind, _, grad: _summed_into(call, sums[kind], grad),
                 reads=functools.partial(whole, "reads", given) if reading else None, decayed=call.decayed,
                 plain=call.plain_decays)
             call.family.vector_written(dbeta_ref.at[c, h, span], d_beta)
             if after_ref is not None and after is not None:
                 call.family.vector_written(after_ref.at[c, h, span], after)
+
+            @pl.when(index == group - 1)
+            def _():
+                # Stored through the products' key block tile, free at the walk's end, where it holds the
+                # finished form, else through each sum's own tile: no landing tile of its own.
+                landed = blocked[0] if finished.stored == held.stored else None
+                _keys_summed(call, sums, slots, dict(zip(kinds, outs, strict=True)), row, column, block,
+                             landed)
+
             return carry, accumulators
 
-        return mosaic.Walk(views, step)
+        return mosaic.Walk(views, step, steps=group, prologue=zeroed, once=once)
 
     tiles = stream_blocks(lower=((chunk, chunk), held), keys=((chunk, block), given),
                           w_grads=((chunk, block), held), system=((chunk, chunk), held),
+                          summed=((chunk, block), fp32_operand(call)),
                           **({"reads": ((chunk, block), given)} if reading else {}))
     blocks = width // block
     terms = jax.ShapeDtypeStruct((blocks, call.heads, call.rows), jnp.float32)
-    out_type = (*(held.shape(call.heads * width),) * (1 + reading), terms, *((terms, terms) * call.decayed))
-    # The key block's products through `w` and the system, and (where decayed) its keys' own pairs.
-    model = 2 * chunk * chunk * ((3 + call.decayed) * block)
-    # The system's gradient narrow and scaled by beta beside the key block's terms: through `w`, the keys in
-    # fp32, the product being issued and the sum it joins (`algebra.keys_gradient`: each term dies as the next
-    # forms); then its keys' own pairs, the pair terms, and the pairs' sums' masks and product.
-    # In turn (`algebra.keys_gradient`): the inverse read transposed against the weights' gradient
-    # ('inverse_t'), the system's gradient and its transpose against the keys ('keys_dl', 'keys_dlt').
+    out_type = (*(finished.shape(call.heads // group * width),) * len(kinds), terms,
+                *((terms, terms) * call.decayed))
+    # A value head's key block's products through `w` and the system, and (where decayed) its keys' own pairs.
+    model = 2 * chunk * chunk * ((3 + call.decayed) * block) * group
+    grid, (streamed, once) = (blocks, call.chunks, call.heads // group), _walked_keys(call, tiles)
+    return launch_kernel(program, call, rows=1, out_type=out_type, grid=grid,
+                         grid_names=("blocks", "chunks", "heads"), blocks=streamed, once=once or None,
+                         stages=(1, min(2, group)), live=chunk_liveness(5 + len(prefix)), steps=group,
+                         model=model, held=_keys_back_held(call, block, reading),
+                         staging=(staging_tiles(call.family, held,
+                                                *dict.fromkeys(((chunk, chunk), (chunk, block))))
+                                  + (summing_staging(call) if call.decayed else ())
+                                  + (plain_memory(call.family, (chunk, block), jnp.float32),) * len(kinds)),
+                         block=block)(
+        a, k, dw, dl, *prefix, beta, taken, *(() if reads is None else (reads,)),
+        summed.astype(jnp.float32))
+
+
+_KEYED = ("keys", "reads", "summed")
+"""`_keys_back`'s streams of its key head's key block, which every value head's step reads alike: its keys,
+its reads and the queries and keys launch's keys' gradient (`_keys_views`), loaded once a walk where its
+family walks them (`Family.walks_once`), else again a step."""
+
+
+def _walked_keys(call: Call, streams: dict) -> tuple[dict, dict]:
+    """`_keys_back`'s `streams` (its blocks, by part name) as those its steps stream and those its walk loads
+    once (`_KEYED`, `mosaic.Walk.once`)."""
+    once = _KEYED if call.family.walks_once else ()
+    held = {name: value for name, value in streams.items() if name.rstrip("0123456789") in once}
+    return {name: value for name, value in streams.items() if name not in held}, held
+
+
+def _keys_views(call: Call, refs: tuple, *, row, first, column, key_column) -> tuple[dict, dict]:
+    """`_keys_back`'s streams' views (`stream_views`) for a program's key block of chunk rows from `row`, its
+    key head's first value head `first`, its keys' and the summed gradient's columns from `column`: step `i`
+    the key head's `i`-th value head's inverse, system gradient (a chunk's columns a head) and weights'
+    gradient (a value head's key block, `key_column` into it), the key head's keys, reads and summed keys'
+    gradient alike each step (`_KEYED`), as those streamed and those loaded once (`_walked_keys`)."""
+    chunk, width, block, group = call.chunk, call.width, call.key_block("recurrence_keys_back"), call.group
+    held, given = call.held, call.given
+    a_ref, dl_ref, dw_ref, k_ref, reads_ref, summed_ref = refs
+    views = {**stream_views(lambda i: (0, i),
+                            lower=held.views(a_ref, row, chunk, first * chunk, group * chunk),
+                            system=held.views(dl_ref, row, chunk, first * chunk, group * chunk)),
+             **stream_views(lambda i: (0, i * (width // block)),
+                            w_grads=held.views(dw_ref, row, chunk, first * width + key_column,
+                                               (group - 1) * width + block)),
+             **stream_views(lambda i: (0, 0),
+                            keys=given.views(k_ref, row, chunk, column, block),
+                            summed=fp32_operand(call).views(summed_ref, row, chunk, column, block),
+                            **({"reads": given.views(reads_ref, row, chunk, column, block)}
+                               if reads_ref is not None else {}))}
+    return _walked_keys(call, views)
+
+
+def _keys_summed(call: Call, sums: dict, slots, outs: dict, row, column, block: int, landed) -> None:
+    """`_keys_back`'s key head's sums over its value heads (`sums`, fp32 tiles in shared memory, by kind),
+    the keys' with the queries and keys launch's keys' gradient added (the walk's `summed` slot), each stored
+    once to `outs[kind]` in its finished form (`finished_form`), through `landed` in turn (`Family.stored`
+    waits out the last one's read of it), or where None through its sum's own tile: a landing tile beside the
+    sums' passed an fp32 call's keys launch's addresses past a thread's registers on an H100."""
+    family, finished = call.family, finished_form(call, once=True)
+    added = {"keys": stream_tile(slots, "summed", fp32_operand(call)).value()}
+    for kind, tile in sums.items():
+        value = family.tile_of(tile) + added[kind] if kind in added else family.tile_of(tile)
+        finished.store(outs[kind], value, row, call.chunk, column, block, family=family,
+                       smem=tile if landed is None else landed)
+
+
+def _keys_back_held(call: Call, block: int, reading: bool) -> Held:
+    """`_keys_back`'s consumer thread at key block `block`: the system's gradient narrow and scaled by beta
+    beside the key block's terms: through `w`, the keys in fp32, the product being issued and the sum it joins
+    (`algebra.keys_gradient`: each term dies as the next forms); then its keys' own pairs, the pair terms, and
+    the pairs' sums' masks and product; at its last value head its sums and the summed keys' gradient read
+    for their store (`_keys_summed`). In turn (`algebra.keys_gradient`): the inverse read transposed against
+    the weights' gradient ('inverse_t'), the system's gradient and its transpose against the keys ('keys_dl',
+    'keys_dlt'). Under reads of their own a block's reads in fp32 beside its keys; the reads' gradient and the
+    keys' are summed in turn, neither beside the other."""
+    chunk, held = call.chunk, call.held
     keyed = largest_live_set(
         product_fragments(call, (held, chunk, chunk), (held, chunk, block)),
-        product_fragments(call, (held, chunk, chunk), (given, chunk, block)))
-    # Under reads of their own a block's reads in fp32 beside its keys; the reads' gradient and the keys' are
-    # stored in turn through one landing (`algebra.keys_gradient`), neither beside the other.
+        product_fragments(call, (held, chunk, chunk), (call.given, chunk, block)))
     apart = [f32(chunk, block)] * reading
     first_phase = held_tile(held, chunk, chunk) * 2 + [f32(chunk, block)] * 4 + apart + keyed
     pair_phase = held_tile(held, chunk, chunk) + [f32(chunk, chunk)] * 4 + masks(chunk, chunk)
-    held_tiles = Held(phases=(first_phase, pair_phase) if call.decayed else (first_phase,))
+    stored = [f32(chunk, block)] * 2
     if held.parts > 1 and product_results(call) == "registers":
         # An fp32 call's on warpgroup MMA (without these, its stated registers short of its need): its row
         # outputs kept beside the gradient's phase, and the pair sums' three-part operand, its exact bf16
         # triangle and their partial sums.
         rows = f32(chunk, 4)
-        first_fp32 = first_phase + [rows] * (2 + 2 * call.decayed)
-        pair_fp32 = (held_tile(Operand(call.rows, 3, jnp.dtype(jnp.float32)), chunk, chunk)
-                     + held_tile(Operand(call.rows, 1, jnp.dtype(jnp.bfloat16)), chunk, chunk)
-                     + [f32(chunk, chunk)] * 4 + masks(chunk, chunk) + [rows] * 2)
-        held_tiles = Held(phases=(first_fp32, pair_fp32) if call.decayed else (first_fp32,))
-    return launch_kernel(program, call, rows=1, out_type=out_type, grid=(blocks, call.chunks, call.heads),
-                         grid_names=("blocks", "chunks", "heads"), blocks=tiles, stages=1,
-                         live=chunk_liveness(5 + len(prefix)),
-                         steps=1, model=model, held=held_tiles,
-                         staging=(staging_tiles(call.family, held,
-                                                *dict.fromkeys(((chunk, chunk), (chunk, block))))
-                                  + (summing_staging(call) if call.decayed else ())),
-                         landing={"block": held.landing(chunk, block)},
-                         block=block)(
-        a, k, dw, dl, *prefix, beta, taken, *(() if reads is None else (reads,)))
+        first_phase = first_phase + [rows] * (2 + 2 * call.decayed)
+        pair_phase = (held_tile(Operand(call.rows, 3, jnp.dtype(jnp.float32)), chunk, chunk)
+                      + held_tile(Operand(call.rows, 1, jnp.dtype(jnp.bfloat16)), chunk, chunk)
+                      + [f32(chunk, chunk)] * 4 + masks(chunk, chunk) + [rows] * 2)
+    return Held(phases=(first_phase, pair_phase, stored) if call.decayed else (first_phase, stored))
