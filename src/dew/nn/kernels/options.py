@@ -28,7 +28,7 @@ import jax
 import numpy as np
 from jax._src import api_util, config as jax_config, core as jax_core
 from jax._src.array import ArrayImpl
-from jax._src.interpreters import pxla
+from jax._src.interpreters import partial_eval, pxla
 from jax._src.layout import AutoLayoutSingleton
 from jax._src.named_sharding import UnspecifiedValue
 from jax.experimental.layout import Format, Layout
@@ -966,7 +966,12 @@ class OuterProgram:
                 program = traced.jaxpr
                 if (after := report.refusals_held(made[1], reads[-1], program)) is not None:
                     made = made[0], after
-                rewritten = algebra.rewritten_program(program)
+                # Lowered without the work none of its outputs reads: a derivation's probe of a launch it
+                # never takes binds such work (a candidate's operands padded), as much as the verdicts a
+                # process holds leave it to probe, so a cold start and a warm one traced one program apart
+                # in it alone (row 16621).
+                read, _ = partial_eval.dce_jaxpr(program, used_outputs=True, instantiate=True)
+                rewritten = algebra.rewritten_program(read)
                 if rewritten is not program:
                     traced = algebra.program.traced_as(traced, rewritten)
                 return traced, made, program
