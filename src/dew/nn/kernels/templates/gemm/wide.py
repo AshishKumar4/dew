@@ -130,22 +130,44 @@ class Narrowed:
     in `dtype`, a `ways`-th of its tile's width (`quantized.Form.narrowed`): a hyper-connection's read of its
     streams (`combine(*gates, *streams)`: each stream's tile its run of a `runs` side, `axes.RUNS`, the
     streams' own layout read in place), no product of the matrices' stored. `combine` is entrywise over the
-    rows and the narrowed columns, which a launch reads out a piece of its tile at a time."""
+    rows and the narrowed columns, which a launch reads out a piece of its tile at a time. `rounded`, where
+    given, the accumulator rounded to it before `combine` reads its parts (a projection's product as its own
+    call rounds it); `saved`, that rounding first, whole, a reverse pass's residual alone
+    (`hooks.Residualized`, as `Gated`'s), which its derivative reads in place of the product formed again in
+    fp32: its parts' cotangents in the rounding's dtype, the reverse's products then the 16-bit call's
+    (`gemm._rounded_accumulators`, `epilogue_vjp.passes_cotangent`)."""
 
     combine: Callable
     ways: int
     dtype: jnp.dtype
+    rounded: jnp.dtype | None = None
+    saved: bool = False
     rows_local: ClassVar[bool] = True
     """Each row and run of columns of its output its own (`locality.bound` binds it as it is)."""
 
-    def __call__(self, acc: jax.Array, *sides: jax.Array) -> jax.Array:
-        return self.combine(*split(acc, self.ways), *sides).astype(self.dtype)
+    def __post_init__(self):
+        if self.saved and self.rounded is None:
+            raise ValueError("wide.Narrowed(saved=True) saves its rounding: it requires `rounded`")
+
+    def __call__(self, acc: jax.Array, *sides: jax.Array) -> jax.Array | tuple[jax.Array, jax.Array]:
+        parts = acc if self.rounded is None else acc.astype(self.rounded)
+        narrowed = self.combine(*split(parts, self.ways), *sides).astype(self.dtype)
+        return (parts, narrowed) if self.saved else narrowed
+
+    @property
+    def residuals(self) -> int:
+        """Its outputs a reverse pass alone reads (`hooks.Residualized`): the rounded product, where saved."""
+        return int(self.saved)
+
+    def unsaved(self) -> "Narrowed":
+        """The epilogue where no derivative is taken: its narrowed output alone, the same rounding read."""
+        return dataclasses.replace(self, saved=False)
 
     @property
     def out_forms(self) -> tuple:
-        """Its output's form (`Hooks.out_forms`): narrowed to a `ways`-th of its tile, each `ways` runs of
-        `run_columns` one stored run."""
-        return (quantized.Form(self.ways, narrowed=run_columns(self.ways)),)
+        """Each output's form (`Hooks.out_forms`): the rounded product, where saved, a tile of its own, the
+        output narrowed to a `ways`-th of its tile, each `ways` runs of `run_columns` one stored run."""
+        return (*((None,) if self.saved else ()), quantized.Form(self.ways, narrowed=run_columns(self.ways)))
 
 
 def gated_product(rows: jax.Array, wide: jax.Array, hook: Callable, *, out_dtype, saved: bool = False,

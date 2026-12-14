@@ -420,6 +420,15 @@ class Clocked:
     from device memory). Measured beside its serial programs' turns (M-NA-154): a serial launch's programs
     priced overlapping each other's turns, and a lone one waiting out its whole copies, only on a die that
     states it (`templates.cost.launch_seconds`)."""
+    mma: tuple[float, float] | None = None
+    """A synchronous warp product (`mma.sync`) waited on, each reading the last's accumulator through
+    registers (`templates.cost.Chain.mma_products`): its fixed seconds and its seconds a column (a 64 x N
+    product of 16-bit operands 64 deep, four warps), a fact of its own beside a warpgroup product's
+    (`product`)."""
+    fence: tuple[float, float] | None = None
+    """A warpgroup's stores to shared memory made visible to its next product (`commit_smem`) and waited on
+    (`templates.cost.Chain.fences`): its fixed seconds and its seconds a byte stored since its last fence (an
+    accumulator restaged as the next product's operand), past the product and barrier it sits between."""
 
 
 UNCLOCKED = Clocked()
@@ -717,6 +726,18 @@ class GpuTarget:
         return self.clocks.product
 
     @property
+    def mma_latency(self) -> tuple[float, float] | None:
+        """A waited synchronous warp product's fixed seconds and seconds a column on this die at its clock
+        (`Clocked.mma`); None where unmeasured, never a warpgroup product's (`product_latency`)."""
+        return self.clocks.mma
+
+    @property
+    def fence_latency(self) -> tuple[float, float] | None:
+        """A warpgroup's shared-memory fence's fixed seconds and seconds a byte stored since its last on this
+        die at its clock (`Clocked.fence`); None where unmeasured."""
+        return self.clocks.fence
+
+    @property
     def barrier_seconds(self) -> float | None:
         """Two warpgroups' round trip through a block's barriers on this die at its clock
         (`Clocked.barrier`); None where unmeasured."""
@@ -891,7 +912,19 @@ TARGETS = {target.generation: target for target in (
               # own power limit, its graphics clock locked: on XLA's path a one-element loop's iteration and
               # in-kernel a dependent lane reduction, its products and a barrier round trip within a few
               # percent across rounds.
-              clocked={'NVIDIA H100 80GB HBM3': Clocked(step=4.93e-6, kernel_step=142.7e-9),
+              # An H100's in-kernel latencies, each the slope over 256 to 4,096 dependent steps at its
+              # 1980 MHz (REC-latencies-h100-e81d55e9, two rounds within 1%): a waited warpgroup product
+              # 25.6 ns and 1.099 ns a column over N 64 to 256; a barrier round trip 62.8 ns; a synchronous
+              # warp product reading the last's accumulator 1.675 ns a column through the origin over N 64
+              # and 128; an accumulator restaged through shared memory as the next product's operand 47 ns
+              # and 5.2 ps a byte past its product and barrier, over 8 and 16 KiB. Its tile copies, measured
+              # (from device memory past an L2 eviction 461 ns and 4.67 ps a byte, from the L2 209 ns at 4 KiB
+              # to 502 at 64 KiB), are stated for neither: a walk's whole-waited copies are priced at none
+              # until a walk tells the copies its working set holds in the L2 from the cold ones, whose cold
+              # line priced a recurrence's reverse, its reloads in the L2, at 1.37x its time.
+              clocked={'NVIDIA H100 80GB HBM3': Clocked(step=4.93e-6, kernel_step=142.7e-9,
+                                                        product=(25.6e-9, 1.099e-9), barrier=62.8e-9,
+                                                        mma=(0.0, 1.675e-9), fence=(47e-9, 5.2e-12)),
                        'NVIDIA GH200 480GB': Clocked(step=3.00e-6, kernel_step=153.7e-9,
                                                      product=(20.6e-9, 1.156e-9), barrier=85.0e-9)},
               # tools/device_facts.py on an H100 SXM and a GH200: their streams, launches and hand-offs; the

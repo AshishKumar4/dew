@@ -207,8 +207,9 @@ def margin(config, captured, label: str, *, stable: bool = True) -> float:
     `config`, relative to their scale: the lightning indexer's top-k (the gap between the k-th and the
     next visible key's score, over the query's largest), Gemma 3n's gaussian top-k (`gate_margin`) and
     a mixture's routing, read from the router's own operands: a Router's best groups by its group
-    scores and its experts by its selection scores within them (`top_margin` of each), gpt-oss's and
-    Gemma 4's routers, which rank their logits or their softmax by a plain top-k, by their logits'. A
+    scores and its experts by its selection scores within them (`top_margin` of each, at every call: a
+    looped layer's router selects once a pass), gpt-oss's and Gemma 4's routers, which rank their logits or
+    their softmax by a plain top-k, by their logits'. A
     query that sees no more keys than its budget decides nothing. Where its budget ends in a tie of
     keys every head disagrees with, scored zero and ordered by index, the tie holds only while each
     such key's heads stay below zero: its margin is the least distance of those keys' best agreement
@@ -230,7 +231,9 @@ def margin(config, captured, label: str, *, stable: bool = True) -> float:
             indexers.setdefault(tuple(names[:-1]), {})[names[-1]] = np.asarray(values)
             continue
         if names[-2] in ("selection", "group_scores", "group_mask"):
-            routers.setdefault(tuple(names[:-2]), {})[names[-2]] = np.asarray(values)
+            # Keyed by the router and its call: a looped layer's router selects once a pass, each call's
+            # operands its own (row 16819: a second pass's tie the last pass's operands hid).
+            routers.setdefault((*names[:-2], names[-1]), {})[names[-2]] = np.asarray(values)
             continue
         if names[-2] in ("scores", "agreements"):
             # A call's scores and its heads' agreements, keyed by the indexer and the call, whichever

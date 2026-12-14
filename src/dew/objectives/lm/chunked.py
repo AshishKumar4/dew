@@ -280,8 +280,9 @@ class _Columns(NamedTuple):
 
 
 def _token_sum(shape: tuple[int, ...], dtype, count: int, tile: int) -> jax.Array:
-    """An empty running sum over `count` tokens' gradients taken `tile` tokens a product (`added_to`,
-    `running_total`): where it takes more additions than each product sums tokens, a double-float pair
+    """An empty running sum over `count` tokens' (or a vocabulary's columns') gradients taken `tile` a
+    product (`added_to`, `running_total`): where it takes more additions than each product sums terms, a
+    double-float pair
     and the plain sum beside it for an overflowed term's infinity (`compensated_total`) on every
     backend, else `running_sum`'s. Fewer additions than each product's terms round less than that
     product, which a whole head's one product rounds once; more come to dominate it. On an A100, 171
@@ -290,7 +291,10 @@ def _token_sum(shape: tuple[int, ...], dtype, count: int, tile: int) -> jax.Arra
     times unpaired (SF-a100-numerics-diag), and 43 tiles of a 128-token fp32 fused head left its scale
     and bias 1.5 times. A default tile, 1024 or 4096 tokens, pairs nothing: paired at an H100's four
     1024-token tiles, a bf16 Qwen3-0.6B head at 4096 tokens took 51.0 ms against 27.9 unpaired (node
-    receipts SF-time-fix@h100, SF-time2-bf16@h100)."""
+    receipts SF-time-fix@h100, SF-time2-bf16@h100). A state gradient over a 248320-word vocabulary's
+    tiles, paired on every backend, carried its three forms [3, tokens, features] stacked anew each tile,
+    which XLA copied whole each vocabulary tile on an sm103 step (6 GB four times a step); carried apart,
+    as a tuple of its forms, each tile updates its own in place."""
     tiles = -(-count // tile)
     return paired_sum(shape, dtype) if tiles > tile else running_sum(shape, dtype)
 
@@ -682,16 +686,16 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
                     jax.lax.dynamic_slice_in_dim(flat, start, size).astype(operands), precision, work)
             d_tile = jax.tree.map(added_to, d_tile, terms_tile)
             # The state and head gradients run over the vocabulary and token tiles as the whole
-            # head's products sum them (`running_sum`; the forms' axis comes first).
-            prior = jax.lax.dynamic_slice_in_dim(d_states, start, size, axis=1)
-            d_states = jax.lax.dynamic_update_slice_in_dim(
-                d_states, added_to(prior, states_tile), start, axis=1)
+            # head's products sum them (`running_sum`), the state gradient's forms each updated apart.
+            prior = tuple(jax.lax.dynamic_slice_in_dim(form, start, size) for form in d_states)
+            d_states = tuple(jax.lax.dynamic_update_slice_in_dim(form, added, start, axis=0)
+                             for form, added in zip(d_states, added_to(prior, states_tile), strict=True))
             if d_cap is not None and cap_tile is not None:
                 d_cap = added_to(d_cap, cap_tile)
             return d_states, added_to(d_matrix, matrix_tile), d_cap, d_tile
 
         d_states, d_matrix, d_cap, d_tile = _over_tiles(
-            (d_states, _token_sum((width, features), work, count, token_tile), d_cap,
+            (d_states, tuple(_token_sum((width, features), work, count, token_tile)), d_cap,
              jax.tree.map(lambda terms: _token_sum((width,), work, count, token_tile), columns)),
             count, token_tile, tokens)
         # fp32 until every token tile is in, so a bf16 head does not round
@@ -704,8 +708,9 @@ def _bounded_head_bwd(chunks, tile, precision, predict, temperature, picked, gro
         return d_states, d_table, d_cap, d_columns
 
     d_states, d_table, d_cap, d_columns = _over_tiles(
-        # The state gradient over the vocabulary tiles, paired on every backend (`paired_sum`).
-        (paired_sum(flat.shape, work),
+        # The state gradient over the vocabulary tiles, as few additions as each product sums columns
+        # unpaired (`_token_sum`), its forms carried apart.
+        (tuple(_token_sum(flat.shape, work, table.shape[0], vocab_tile)),
          jnp.zeros(table.shape, table.dtype),
          None if softcap is None else running_sum(jnp.shape(softcap), work),
          jax.tree.map(lambda terms: jnp.zeros(terms.shape, work), columns)),
@@ -775,12 +780,15 @@ def _softmax_cotangent(logits, first, excluded, peaks, masses, rests, labels, d_
     d_first * label_entry`, where the loss's cotangents `d_first =
     -d_partition` leave the label entry alone and the partition's alone leaves
     its share. A target outside the tile one-hots to zero rather than to a
-    wrapped column."""
+    wrapped column. The target's entry is taken of its row's one exponential, not of the whole tile's."""
     exponentials = jnp.exp(_without(logits, first, excluded) - peaks[:, None])
     # A target at the excluded column scores a constant +inf, which no logit moves.
     selected = _without(jax.nn.one_hot(labels - first, logits.shape[-1], dtype=bool), first,
                         excluded, value=False)
-    share, target = logits_cotangent(exponentials, masses, rests, d_first, d_partition, picked=picked)
+    share, _ = logits_cotangent(exponentials, masses, rests, d_first, d_partition, picked=picked)
+    at = jnp.clip(labels - first, 0, logits.shape[-1] - 1)[:, None]
+    _, target = logits_cotangent(jnp.take_along_axis(exponentials, at, axis=-1), masses, rests, d_first,
+                                 d_partition, picked=picked)
     return jnp.where(selected, target, share)
 
 
@@ -807,13 +815,14 @@ def _whole_head_terms(hidden, table, targets, excluded, softcap, precision, pred
         from dew.nn.kernels.templates.gemm import linear_ce
 
         with jax.named_scope(HEAD_SCOPE):
-            stored = linear_ce.head_terms(flat, table, labels)
+            stored = linear_ce.head_terms(flat, table, labels, best=predict)
     if stored is not None:
-        loss, peak, mass, rest, held = stored
+        loss, peak, mass, rest, first, held = stored
         with jax.named_scope(HEAD_SCOPE):
             raw = checkpoint_name(held, WHOLE_LOGITS)
-            # The first column holding each row's maximum, as `_row_terms` predicts.
-            best = jnp.argmax(raw, axis=-1).astype(jnp.int32).reshape(targets.shape) if predict else None
+        # The first column holding each row's maximum, as `_row_terms` predicts: the launch's own, which no
+        # reduction reads the stored logits back for.
+        best = None if first is None else first.reshape(targets.shape)
         return raw, (peak, mass, rest), (loss.reshape(targets.shape), best,
                                          (peak + jnp.log(mass)).reshape(targets.shape))
     with jax.named_scope(HEAD_SCOPE):
@@ -902,8 +911,8 @@ def _state_product(d_raw, table, precision, work, width: int | None) -> jax.Arra
             jax.lax.dynamic_slice_in_dim(table, first, size), precision=precision,
             preferred_element_type=work))
 
-    return running_total(_over_tiles(paired_sum((d_raw.shape[0], table.shape[1]), work), table.shape[0],
-                                     width, columns))
+    return running_total(_over_tiles(tuple(_token_sum((d_raw.shape[0], table.shape[1]), work, table.shape[0],
+                                                      width)), table.shape[0], width, columns))
 
 
 def chunked_tile() -> tuple[int, int]:
@@ -1080,12 +1089,14 @@ def _fused_terms(hidden, table, labels, weights, z_loss: float, cap, columns: _C
             from dew.nn.kernels.templates.gemm import linear_ce
 
             # The chunk's bf16 logits stored by the launch that takes its rows' terms of them, where one runs.
-            stored = linear_ce.head_terms(given, product_matrix, targets)
+            stored = linear_ce.head_terms(given, product_matrix, targets, best=predict)
         if stored is not None:
-            loss, peaks, masses, rests, held = stored
+            loss, peaks, masses, rests, first, held = stored
             log_z = peaks + jnp.log(masses)
-            # The first column holding each row's maximum, as `_row_terms` predicts.
-            top = (peaks, jnp.argmax(held, axis=-1).astype(jnp.int32)) if predict else None
+            # The first column holding each row's maximum, as `_row_terms` predicts: the launch's own, which
+            # no reduction reads the stored logits back for (beside the cotangent's, 2 ms of an H100's
+            # 2048-token chunk of a 248320-word head).
+            top = None if first is None else (peaks, first)
             # Its cotangent formed once from the stored logits and read by XLA's products: a prologue forming
             # it in each product forms it again for every tile of the product's columns.
             logits, pullback = _capped(_widened(held), None, columns, 1.0)

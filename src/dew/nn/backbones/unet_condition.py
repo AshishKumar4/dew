@@ -22,7 +22,7 @@ from dew.nn.norms import GroupNorm
 from dew.nn.pass_rules import answers_refined
 from dew.nn.precision import at_least_fp32, float32_dot_general
 
-from .decoder_counts import read_flops
+from .decoder_counts import first_read_flops, read_flops
 from .decoder_stack import (
     DecoderBank,
     Loop,
@@ -104,7 +104,8 @@ class _SpatialAttention(nn.Module):
         total = 2 * projection_flops(lengths, width, width) + self.stage.depth * once
         loop = self.stage.loop
         if loop is not None:
-            total += (loop.steps - 1) * self.refined_flops(lengths, context_lengths, text_features)
+            total += (loop.steps - 1) * self.refined_flops(lengths, context_lengths, text_features) + (
+                first_read_flops(_LoopedLayers(self.stage, self.dtype, parent=None), lengths))
         return total
 
     @nn.nowrap

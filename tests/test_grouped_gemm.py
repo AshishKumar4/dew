@@ -28,7 +28,7 @@ from dew.nn.kernels import (
     tuning,
 )
 from dew.nn.kernels.templates.gemm import allocations, mosaic_gpu, mosaic_tgmm, pricing, tiling
-from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.moe import expert_projection
 
 pytestmark = pytest.mark.kernel
@@ -169,6 +169,32 @@ def _counted_alike(traced, config: tiling.Tiles, walk=None):
             emission.emitted_of(kernel, every), every, math.prod(mesh.grid), emission.buffers_of(kernel),
             mosaic=True), alike
     return alike
+
+
+def test_a_grouped_derivation_weighs_each_tile_once_a_call():
+    """A call's derivations weigh each tile once however many of them ask (its filling areas', its program
+    counts', its splits': a cold hybrid step's 448 grouped derivations weighed 64,000 tiles, 45 s of its
+    trace), the tile derived the same."""
+    import collections
+
+    launch = grouped_matmul.MosaicGmm()
+    operands = (jax.ShapeDtypeStruct((2048, 1024), jnp.bfloat16),
+                jax.ShapeDtypeStruct((1, 1024, 2560), jnp.bfloat16), jax.ShapeDtypeStruct((1,), jnp.int32))
+    bound = launch.bind(*operands, out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=True)
+    weighed = collections.Counter()
+
+    def counted(ba, tile, target) -> bool:
+        weighed[tile] += 1
+        return launch._admits(ba, tile, target)
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        target = generation.gpu_target()
+        alone = launch._derived(bound, target, candidate=counted)
+        weighed.clear()
+        twice = tuning.one_call(lambda: [launch._derived(bound, target, candidate=counted)
+                                         for _ in range(2)])()
+    assert alone is not None and twice == [alone, alone], (alone, twice)
+    assert weighed and max(weighed.values()) == 1, weighed.most_common(2)
 
 
 @lowers("sm90")
@@ -401,6 +427,65 @@ def test_products_joined_along_their_depths_walk_in_place_on_par_with_float64():
     assert walks == [True], launched
     assert_as_exact(jax.jit(joined("mosaic")), jax.jit(joined("xla")), draw, "products joined in place",
                     seeds=SEEDS, truth_fn=joined("xla", jnp.float64))
+
+
+@pytest.mark.parametrize("hooked", [False, True], ids=["plain", "epilogue"])
+def test_an_fp32_products_parts_are_one_joined_launch_on_par_with_float64(hooked):
+    """`gemm._in_parts` (row 16795): an fp32 product asked at the highest precision into twice as many columns
+    as its depth runs its operands' bf16 parts' six terms joined end to end along their depth, one launch of
+    an H100's template, its walk summing them and its epilogue on the whole sum (a launch a term wrote the
+    fp32 sum and read it back each); on par with XLA's fp32 product against float64 (check 1)."""
+    sizes = jnp.asarray([96, 160], jnp.int32)
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        return (jnp.asarray(rng.normal(size=(256, 128)), jnp.float32),
+                jnp.asarray(rng.normal(size=(2, 128, 256)) / 8, jnp.float32))
+
+    def product(kernel, dtype=jnp.float32):
+        def run(x, w):
+            with generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel):
+                return gemm.gemm(x.astype(dtype), w.astype(dtype), sizes, out_dtype=dtype,
+                                 precision=jax.lax.Precision.HIGHEST, interpret_on_cpu=True,
+                                 epilogue=Hook(jnp.tanh) if hooked else NO_HOOK)
+        return run
+
+    with tuning.seen() as launched:
+        jax.eval_shape(product("mosaic"), *draw(0))
+    depths = [each.arguments.arguments["tokens"].shape[1] for each in launched
+              if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert depths == [6 * 128], depths
+    assert_as_exact(jax.jit(product("mosaic")), jax.jit(product("xla")), draw, "fp32 parts joined",
+                    seeds=SEEDS, truth_fn=product("xla", jnp.float64))
+
+
+def test_a_gated_experts_pullback_is_a_blackwell_down_projections_epilogue():
+    """`gemm._prologue_pulled` (row 16796): a gated experts layer's down projection's input gradient (a step's
+    196608 routed rows over 256 experts of 2048 to 512) takes its gated product's pullback as its epilogue on
+    a B200 and a B300, its side tiles staged a read-out chunk at a time (`allocations.side_columns`), its
+    tile the plain product's; on an H100, whose sides it stages whole beside its walk, the 128 x 256 tile
+    falls to 128 x 128 and the pullback runs apart."""
+    from dew.nn import moe
+
+    rows, depth, width, experts = 196608, 2048, 512, 256
+    sizes = jnp.full((experts,), rows // experts, jnp.int32)
+
+    def loss(x, gate, up, down):
+        out = moe.gated_experts(x, gate, up, down, sizes, jnp.bfloat16, "auto", None, "swiglu", None)
+        return jnp.sum(out.astype(jnp.float32))
+
+    shapes = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+              *(jax.ShapeDtypeStruct((experts, depth, width), jnp.bfloat16),) * 2,
+              jax.ShapeDtypeStruct((experts, width, depth), jnp.bfloat16))
+    pulled = {}
+    for target in ("sm90", "sm100", "sm103"):
+        with generation.assumed(target), tuning.seen() as launched:
+            jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2, 3)), *shapes)
+        pulled[target] = [each.arguments.arguments["hooks"].epilogue is not None for each in launched
+                          if isinstance(each.op, grouped_matmul.MosaicGmm)
+                          and each.arguments.arguments["tokens"].shape == (rows, depth)
+                          and each.arguments.arguments["kernel"].shape == (experts, width, depth)]
+    assert pulled == {"sm90": [False], "sm100": [True], "sm103": [True]}, pulled
 
 
 def test_cutlass_eligibility_reads_the_wheels_dispatch_for_a_gpu_no_target_names():

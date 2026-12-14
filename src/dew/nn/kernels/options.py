@@ -1559,6 +1559,15 @@ def _given_tuple(given) -> tuple:
 type TraceContext = tuple[tuple, jax.sharding.Mesh, tuple, tuple, tuple, tuple, bool]
 
 
+def _at_default(variable: contextvars.ContextVar, held: Hashable) -> bool:
+    """Whether `variable`, holding `held` (`stated`), is one of Dew's read only with no fallback
+    (`_cache.elided_at_default`) holding its default, which no reader tells from its being unset: a trace
+    under a block that sets it so (`compiling.read_offline`) is the trace under none (a frontier's ladder of
+    plans, some read offline, traced its 41 written regions 119 times). Any other variable is keyed as it
+    holds."""
+    return variable in _cache.DEFAULTED and stated(_cache.DEFAULTED[variable]) == held
+
+
 def trace_context(*, facts_apart: bool = False) -> TraceContext:
     """This thread's context a trace reads beside its function and argument types: the key of a trace kept
     outside the compile point. What JAX keys a trace on (its configuration's traced states, meshes and
@@ -1566,7 +1575,8 @@ def trace_context(*, facts_apart: bool = False) -> TraceContext:
     concrete mesh in place, read even in a trace, unlike `jax.sharding.get_mesh`; what a model reads from the
     step's own entry, by value (`dew.nn.sharding.trace_context`, not what the entry sets anew,
     `sharding.STATED`); every
-    other context variable set but those no trace reads (`_cache.untraced`); Flax's logical axis rules; Dew's
+    other context variable set but those no trace reads (`_cache.untraced`), one of Dew's read with no
+    fallback holding its default as one unset (`_at_default`); Flax's logical axis rules; Dew's
     environment variables that may change a computation, each by its contents (`dew._environment.KEYED`, no
     store's location); whether XLA's flags ask for deterministic
     operations (`_devices.deterministic_ops_requested`), which no `DEW_` variable holds and kernel selection
@@ -1590,8 +1600,10 @@ def trace_context(*, facts_apart: bool = False) -> TraceContext:
     with _cache.unrecorded():
         traced = jax_config.trace_context()
     apart = _cache.UNTRACED | sharding.STATED | (_cache.READ_AS_FACTS if facts_apart else set())
-    variables = sorted(((variable, stated(value)) for variable, value in contextvars.copy_context().items()
-                        if variable not in apart and not isinstance(value, decimal.Context)),
+    # A variable of Dew's a block set to its default reads as one no block set (`_at_default`).
+    variables = sorted(((variable, held) for variable, value in contextvars.copy_context().items()
+                        if variable not in apart and not isinstance(value, decimal.Context)
+                        and not _at_default(variable, held := stated(value))),
                        key=lambda pair: (pair[0].name, id(pair[0])))
     entry = (sharding.trace_context(), tuple(sorted(sharding.current_boxes().items(), key=repr)),
              sharding.stage_sites())

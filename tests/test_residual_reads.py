@@ -11,7 +11,7 @@ from model_support import TINY_DECODER, decode_steps, model_draw, prefixes_forwa
 from reference_error import as_given, assert_as_exact, dew_path
 
 from dew.nn.attention_blocks import BasicTransformerBlock, Stage
-from dew.nn.attention_residuals import anchored_departure
+from dew.nn.attention_residuals import ReadTables, anchored_departure
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.dit import SimpleDiT
@@ -122,7 +122,9 @@ def test_a_residual_read_loop_refuses_what_moves_or_skips_its_evaluations():
     by_pass, by_time = ResidualReads(1, PassReads(3)), ResidualReads(1, TimeReads(3))
     for steps, rule, fields in ((3, by_pass, {"implicit": True}), (3, by_pass, {"shared_cache": True}),
                                 (4, by_pass, {}), (3, by_pass, {"sampler": "rising"}),
-                                (4, by_time, {"sampler": "heun"})):
+                                (4, by_time, {"sampler": "heun"}),
+                                (3, dataclasses.replace(by_time, core_read=True), {"sampler": "heun"}),
+                                (3, dataclasses.replace(by_time, core_read=True), {"sampler": "euler"})):
         with pytest.raises(ValueError):
             Loop(steps, step_norm=False, rule=rule, **fields)
     with pytest.raises(ValueError):
@@ -282,10 +284,12 @@ def _stepped(model):
 @pytest.mark.parametrize("rows", [1, 2], ids=["one device", "rows split by a data axis"])
 def test_a_streamed_memory_loops_step_runs_its_sinkhorns_and_blend_as_their_launches_where_chosen(rows):
     """The streamed memory loop's step (`_streamed_memory_loop`), lowered for H100s with the fused launches
-    chosen (`FUSED_MIXES`), on one device and on an automatic data axis splitting its rows, runs each comb and
-    lane mixing as the Sinkhorn launch and each pass's lanes' blend as the blend's, forward and reverse: the
-    sites ask their selectors with their logits' and totals' logical axes, by which each launch runs on its
-    shard's rows, where the selectors refused an unnamed placement on the data axis (row 16776)."""
+    chosen (`FUSED_MIXES`) and the fused RMS norm with them, on one device and on an automatic data axis
+    splitting its rows, runs each comb and lane mixing as the Sinkhorn launch, each pass's lanes' blend as the
+    blend's and its depth reads' unweighted norms as the norm's, forward and reverse: the sites ask their
+    selectors with their logits', totals' and sources' logical axes (`sharding.residual_axes`), by which each
+    launch runs on its shard's rows, where the selectors refused an unnamed placement on the data axis
+    (row 16776; the reads' norms after it)."""
     from jax.sharding import PartitionSpec
     from kernel_compile import Expected, lowered_for
 
@@ -298,10 +302,11 @@ def test_a_streamed_memory_loops_step_runs_its_sinkhorns_and_blend_as_their_laun
              jax.ShapeDtypeStruct((*tokens.shape, VOCAB), jnp.float32))
     placed = None if rows == 1 else Expected((("data", rows),), (None, PartitionSpec("data"),
                                                                  PartitionSpec("data")), frozenset())
-    with generation.assumed("sm90"), generation.chosen(**FUSED_MIXES):
+    with generation.assumed("sm90"), generation.chosen(**FUSED_MIXES, rms_norm="pallas"):
         lowered = lowered_for(_stepped(looped), specs, "sm90", placed)
         names = [call.name for call in kernel_calls(lowered, unrun=True)]
-    launches = ("sinkhorn_forward", "sinkhorn_backward", "memory_blend_forward", "memory_blend_backward")
+    launches = ("sinkhorn_forward", "sinkhorn_backward", "memory_blend_forward", "memory_blend_backward",
+                "rms_norm_forward")
     assert all(any(launch in name for name in names) for launch in launches), names
 
 
@@ -329,6 +334,27 @@ def test_a_streamed_memory_loops_fused_sinkhorns_and_blend_are_as_exact_as_xlas(
                     "a streamed memory loop's fused launches", seeds=8,
                     truth_fn=jax.jit(_stepped(looped.clone(dtype=jnp.float64))))
 
+
+def test_a_one_lane_memory_is_a_gated_running_mean():
+    """A loop memory of one lane (`ResidualReads.memory_lanes`, `pass_rules.CrossPassMemory`) reads its lane
+    whole and moves it toward a pass's total at its learned rate, with no other lane to mix: a lane already at
+    the total stays there, where a Sinkhorn of its one-entry mixing, each of its 21
+    divisions carrying its `eps`, shrank the lane's kept share by about 2e-5 a pass. It holds its rate's
+    parameters alone."""
+    from dew.nn.pass_rules import CrossPassMemory
+
+    memory = CrossPassMemory(rows=1, lanes=1, features=64)
+    lanes = jnp.asarray(np.random.default_rng(0).standard_normal((1, 2, 8, 64)), jnp.float32)
+    weights = jnp.ones((2, 8, 1), jnp.float32)
+    variables = memory.init(jax.random.key(0), lanes, weights, method=CrossPassMemory.read)
+    assert set(variables["params"]) == {"q_beta_0", "beta_bias_0"}
+    read = memory.apply(variables, lanes, weights, method=CrossPassMemory.read)
+    np.testing.assert_array_equal(read, lanes[0])
+    # Its rate at its drawn parameters is a half, so a lane at the total keeps every bit.
+    written = memory.apply(variables, lanes, lanes[0], weights, method=CrossPassMemory.update)
+    np.testing.assert_array_equal(written, lanes)
+
+
 WALK_SEEDS = 8
 """Paired sizing for the spread walk against queries and the cached walk against prefixes."""
 
@@ -343,6 +369,8 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
     anchor, first, last, before, estimates = (jnp.asarray(state[REFINEMENT][name][0])
                                               for name in ("anchor", "first", "last", "before", "estimates"))
     assert first.shape == last.shape == (2, *anchor.shape) and first.dtype == jnp.float32
+    # The passes it ran, which an objective's continuation reads beside its ends however the walk ran.
+    assert int(state[REFINEMENT]["total_passes"][0]) == 2
     np.testing.assert_array_equal(before, first)
     np.testing.assert_array_equal(estimates, last[None])
     np.testing.assert_array_equal(looped.apply(variables, anchor, first, 0.0, tokens, method="refined"), last)
@@ -386,29 +414,94 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
         params, forward=forward)))(variables["params"]) for forward in (True, False)))
 
 
+def _zeroed(tree, names):
+    """`tree` with every leaf under a key starting with one of `names` zero."""
+    if not isinstance(tree, dict):
+        return tree
+    return {name: jax.tree.map(jnp.zeros_like, value) if name.startswith(names) else _zeroed(value, names)
+            for name, value in tree.items()}
+
+
+def _dropped(tree, names):
+    """`tree` without the keys starting with one of `names`."""
+    if not isinstance(tree, dict):
+        return tree
+    return {name: _dropped(value, names) for name, value in tree.items() if not name.startswith(names)}
+
+
+@pytest.mark.parametrize("fields", [{"identity_keys": True}, {"core_read": True},
+                                    {"identity_keys": True, "core_read": True}],
+                         ids=["identity keys", "core read", "both"])
+def test_a_reads_identity_keys_and_core_read_start_silent(fields):
+    """A residual-read loop's identity keys (`ResidualReads.identity_keys`) and core read (`core_read`) leave
+    its logits as the loop without them gives them, bit for bit, its reads moved off zero, at their drawn
+    parameters: the identity queries zero, and the core read's departure zero, its weights `ω` the pass's
+    output's own; a one-pass call's core read, its previous pass's sub-blocks masked, alike. A step's
+    gradient reaches the identity queries and the core read's queries, which it trains from there."""
+    tokens = ids()
+    plain = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
+    added = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3), **fields)))
+    silent = ("identity_query_", "loop_core_read")
+    variables = added.init(jax.random.key(0), tokens)
+    variables = {**variables, "params": _zeroed(moved_reads(variables, 3)["params"], silent)}
+    held = {**variables, "params": _dropped(variables["params"], (*silent, "loop_keys", "loop_core_keys"))}
+    for passes in (2, 1):
+        np.testing.assert_array_equal(added.with_passes(passes).apply(variables, tokens),
+                                      plain.with_passes(passes).apply(held, tokens))
+
+    def loss(params):
+        logits = jnp.asarray(added.apply({**variables, "params": params}, tokens), jnp.float32)
+        return jnp.sum(jnp.square(logits))
+
+    grads = jax.tree_util.tree_flatten_with_path(jax.grad(loss)(variables["params"]))[0]
+    for name in (("identity_query_",) if fields.get("identity_keys") else ()) + (
+            ("loop_core_read",) if fields.get("core_read") else ()):
+        reached = [leaf for path, leaf in grads if any(str(getattr(key, "key", "")).startswith(name)
+                                                       for key in path)]
+        assert reached and any(np.any(np.asarray(leaf) != 0) for leaf in reached), name
+
+
 DEPARTURE_SEEDS = 16
 """Check 1's declared draws of the anchored departure against a NumPy reading of its formula."""
 
 
-def _numpy_departure(values, at, queries, bias, starts, dtype):
+def _numpy_departure(values, at, queries, bias, identities, keys, starts, dtype, *, scaled: bool,
+                     mixture: bool):
     values = [np.asarray(value, dtype) for value in values]
-    query = np.asarray(at, dtype) @ np.asarray(queries, dtype)
-    keys = [value / np.sqrt(np.mean(value * value, axis=-1, keepdims=True) + dtype(1e-6)) for value in values]
-    scores = np.stack([np.sum(key * query, axis=-1) for key in keys], axis=-1)
-    scores = scores / np.sqrt(dtype(query.shape[-1]))
+    at = np.asarray(at, dtype)
+    query = at @ np.asarray(queries, dtype)
+    normed = [value / np.sqrt(np.mean(value * value, axis=-1, keepdims=True) + dtype(1e-6))
+              for value in values]
+    scores = np.stack([np.sum(key * query, axis=-1) for key in normed], axis=-1)
+    if scaled:
+        scores = scores / np.sqrt(dtype(query.shape[-1]))
+    scores = scores + (at @ np.asarray(identities, dtype)) @ np.asarray(keys, dtype).T
     shares = np.exp(scores - scores.max(axis=-1, keepdims=True))
-    shares = len(values) * shares / shares.sum(axis=-1, keepdims=True)
-    weights = np.asarray(at, dtype) @ np.asarray(bias, dtype).reshape(bias.shape[0], -1)
+    shares = shares / shares.sum(axis=-1, keepdims=True)
+    if mixture:
+        # The softmax mixture of the sources less the stream they sum to.
+        return sum((shares[..., index, None] - dtype(start)) * value
+                   for index, (value, start) in enumerate(zip(values, starts, strict=True)))
+    shares = len(values) * shares
+    weights = at @ np.asarray(bias, dtype).reshape(bias.shape[0], -1)
     weights = weights.reshape(*np.shape(at)[:-1], len(values), -1)
     return sum(((dtype(start) + weights[..., index, :]) * shares[..., index, None] - dtype(start)) * value
                for index, (value, start) in enumerate(zip(values, starts, strict=True)))
 
 
-def test_an_anchored_departure_reads_its_formula():
+@pytest.mark.parametrize("scaled, mixture", [(True, False), (False, False), (False, True)],
+                         ids=["scaled", "unscaled", "unscaled mixture"])
+def test_an_anchored_departure_reads_its_formula(scaled, mixture):
+    """An anchored site's departure (`attention_residuals.anchored_departure`) of drawn sources, queries,
+    identity queries, keys and biases on par with a NumPy reading of its formula (check 1): each source's
+    score its content query's dot with its normalized rows, over the root of the width where `scaled`, plus
+    its identity query's dot with the source's key (`source_scores`); of no bias, the softmax mixture of
+    the sources less the stream they sum to (`ResidualReads.anchored` False); and a rank-one adapter's maps
+    mixed by their outputs, not their factors."""
     # Orthogonal rank-one maps distinguish mixing their outputs from mixing their factors.
     a, b = jnp.eye(2)[..., None], jnp.eye(2)[:, None]
-    adapted = anchored_departure((jnp.ones((1, 2)),), (1.0,), jnp.array([0.25, 0.75]),
-                                 jnp.zeros((2, 2)), jnp.zeros((2, 1, 2)), a, b, norm_eps=0.0)
+    tables = ReadTables(jnp.zeros((2, 2)), jnp.zeros((2, 1, 2)), a, b)
+    adapted = anchored_departure((jnp.ones((1, 2)),), (1.0,), jnp.array([0.25, 0.75]), tables, norm_eps=0.0)
     np.testing.assert_array_equal(adapted, [[0.25, 0.75]])
     starts = (1.0, 0.5, 0.5, 1.0)
 
@@ -416,15 +509,21 @@ def test_an_anchored_departure_reads_its_formula():
         rng = np.random.default_rng(seed)
         values = tuple(rng.standard_normal((2, 3, 16)).astype(np.float32) for _ in starts)
         at = np.asarray(knot_weights(rng.uniform(size=(2, 3)), 3), np.float32)
-        queries = (0.5 * rng.standard_normal((3, 16))).astype(np.float32)
+        queries, identities = ((0.5 * rng.standard_normal((3, 16))).astype(np.float32) for _ in range(2))
         bias = (0.5 * rng.standard_normal((3, len(starts), 16))).astype(np.float32)
-        return values, at, queries, bias
+        keys = rng.standard_normal((len(starts), 16)).astype(np.float32)
+        return values, at, queries, bias, identities, keys
 
-    assert_as_exact(lambda values, at, queries, bias: anchored_departure(values, starts, at, queries, bias,
-                                                                         norm_eps=1e-6),
-                    as_given(lambda *drawn: _numpy_departure(*drawn, starts, np.float32)), draw,
-                    "an anchored departure", seeds=DEPARTURE_SEEDS,
-                    truth_fn=as_given(lambda *drawn: _numpy_departure(*drawn, starts, np.float64)))
+    def departed(values, at, queries, bias, identities, keys):
+        tables = ReadTables(queries, None if mixture else bias, identities=identities, keys=keys)
+        return anchored_departure(values, starts, at, tables, norm_eps=1e-6, scaled=scaled)
+
+    def formula(dtype):
+        form = {"scaled": scaled, "mixture": mixture}
+        return as_given(lambda *drawn: _numpy_departure(*drawn, starts, dtype, **form))
+
+    assert_as_exact(departed, formula(np.float32), draw, "an anchored departure", seeds=DEPARTURE_SEEDS,
+                    truth_fn=formula(np.float64))
 
 
 def test_a_residual_read_loops_cached_decode_is_its_prefills():
@@ -475,6 +574,22 @@ def test_a_looped_stack_is_its_stack_at_one_pass_and_its_refined_query_reads_its
     anchor, first, last = (jnp.asarray(state[REFINEMENT][name][0]) for name in ("anchor", "first", "last"))
     np.testing.assert_array_equal(
         twice.apply(variables, anchor, first, 0.0, temb=noise, method="refined"), last)
+
+
+@pytest.mark.parametrize("looped", [_dit, _middle], ids=["dit", "u-net middle stage"])
+def test_a_looped_stacks_count_holds_a_core_read_each_pass(looped):
+    """A looped DiT's or U-Net middle stage's count (`image_flops`, `spatial_flops`) holds its core read once
+    a pass, its first pass's among them (`ResidualReads.core_read`, `decoder_counts.first_read_flops`): the
+    count of a loop of three passes with it less the count without it is three of its core reads, which
+    one pass's count with it less one pass's without is one of."""
+    def counted(passes: int, *, core: bool) -> float:
+        model = looped(Loop(passes, step_norm=False, rule=ResidualReads(1, TimeReads(3), core_read=core)))
+        if isinstance(model, SimpleDiT):
+            return model.image_flops(model.image_lengths((8, 8, 4), 2), 4)
+        return model.spatial_flops((8, 8, 4), 2)
+
+    one, three = (counted(passes, core=True) - counted(passes, core=False) for passes in (1, 3))
+    assert one > 0 and three == 3 * one, (one, three)
 
 
 def _unet(loop: Loop | None) -> UNet2DCondition:

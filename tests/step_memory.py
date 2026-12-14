@@ -67,6 +67,7 @@ def step_bytes(kind: str, layers: int, feature: str = "plain", copies: bool = Tr
                       split=1)
     with generation.chosen(**({} if copies else {"narrow_copies": "off"})):
         ahead = compile_ahead(trainer, token_rows(512, MIXER_ROWS, MIXER_LENGTH + 1))
+    widened = widened_alone(trainer.executable) if copies else []
     tokens = jnp.zeros((MIXER_ROWS, MIXER_LENGTH), jnp.int32)
     # The model's tree as the trainer's start drew it (`Objective.drawn_shapes`, recorded by its trace), not
     # traced again (13 s of a 4-block sparse decoder's case, rows 6766 on).
@@ -103,40 +104,56 @@ def step_bytes(kind: str, layers: int, feature: str = "plain", copies: bool = Tr
     unreduced = sum(leaf.size * jnp.dtype(leaf.dtype).itemsize for leaf in jax.tree.leaves(layer))
     return {"live": ahead.live_bytes - ahead.argument_bytes, "temp": ahead.temp_bytes,
             "argument": ahead.argument_bytes, "output": ahead.output_bytes, "alias": ahead.alias_bytes,
-            "saved": saved // devices, "gradients": gradients, "unreduced": unreduced}
+            "saved": saved // devices, "gradients": gradients, "unreduced": unreduced, "widened": widened}
 
 
-FEATURES = ("plain", "sinks", "biases", "ngpt", "experts")
-"""The parameters a block holds beside its mixer's and its MLP's, each through a custom reverse mode of its
-own: none, an attention's sinks (gpt-oss's: `attention_sinks`), its projections' biases stored fp32 (the
-once-rounded biased product's tangent, `dense._widened`), nGPT's rates and gains (`ngpt`) and a mixture of
-experts' expert projections (`moe.expert_projection`)."""
+def widened_alone(executable) -> list[str]:
+    """The kernels of `executable` that widen a copied matrix's gradient to fp32 and do nothing else: the
+    widening its update would read fused (`dew.nn.copies.compute_read`'s, a custom JVP's, traced as
+    `jvp()/convert_element_type`), run as a pass of its own over the matrix, its fp32 result written whole
+    and read back."""
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    return sorted(name for name, instruction in hlo_instructions(executable).items()
+                  if instruction.op == "fusion" and instruction.element == "f32"
+                  and instruction.fused <= {"convert", "parameter", "bitcast"}
+                  and any(traced.op_name.endswith("/jvp()/convert_element_type")
+                          for traced in instruction.traced))
+
+
+FEATURES = ("biased", "ngpt", "experts")
+"""The parameters an attention block holds beside its mixer's and its MLP's, each through a custom reverse
+mode of its own, as many together as one block holds: an attention's sinks (gpt-oss's: `attention_sinks`)
+beside its projections' biases stored fp32 (the once-rounded biased product's tangent, `dense._widened`);
+nGPT's rates and gains (`ngpt`); and a mixture of experts' expert projections (`moe.expert_projection`),
+which take no bias."""
 
 
 def features() -> dict[str, dict]:
-    """Each of `FEATURES`' decoder fields."""
+    """Each of `FEATURES`' decoder fields, and a plain block's (none)."""
     from dew.nn.backbones.decoder_block import Mixture
     from dew.nn.ngpt import NGPT
 
-    return {"plain": {}, "sinks": {"attention_sinks": True},
-            "biases": {"attention_bias": True, "mlp_bias": True},
+    return {"plain": {}, "biased": {"attention_sinks": True, "attention_bias": True, "mlp_bias": True},
             "ngpt": {"ngpt": NGPT(std=0.02, alpha=0.05), "pre_norms": False, "qk_norm": False},
             "experts": {"mixture": Mixture(experts=4, top_k=2)}}
 
 
 def cases() -> list[tuple[str, str]]:
-    """Every registered mixer's plain blocks, and the attention mixer's blocks of each of `FEATURES`'
-    parameters."""
+    """Every registered mixer's plain blocks, the attention mixer's among them as its blocks of each of
+    `FEATURES`' parameters hold it."""
     from dew.registry import mixers
 
-    return ([(kind, "plain") for kind in sorted(mixers.paths)]
-            + [("attention", feature) for feature in FEATURES[1:]])
+    return ([(kind, "plain") for kind in sorted(mixers.paths) if kind != "attention"]
+            + [("attention", feature) for feature in FEATURES])
 
 
 def holds(kind: str, feature: str, copies: bool, *, start: int = 2) -> None:
     """The extra blocks may retain their inputs and parameter gradients. A pipelined backward
     can hold one further layer's unreduced gradients at four layers, but no more at six."""
     shallow, deep = (step_bytes(kind, layers, feature, copies) for layers in (start, start + 2))
+    # The update reads each copied matrix's gradient as its read formed it, widening it as it reads it.
+    assert not shallow.pop("widened") and not deep.pop("widened"), (shallow, deep)
     grown = {key: deep[key] - shallow[key] for key in shallow}
     allowance = deep["unreduced"] if start == 2 else 0
     assert grown["live"] <= grown["saved"] + grown["gradients"] + allowance, grown
