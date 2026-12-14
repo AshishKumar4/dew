@@ -439,11 +439,12 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
     """
     mosaic = generation.gpu_target("sm100")
     triton = generation.gpu_target("sm75")
-    # Each family's chunks: Mosaic's eight slices a pass (`windows.chunk_width`), Triton's sixteen
+    # Each family's chunks: Mosaic's eight slices a pass (`windows.chunk_width`), Triton's thirty-two
     # (`merged_mosaic.TRITON_SLICES`).
     for form in ("fold", "natural"):
         spec = SPECS[form]
-        for slices, width, chunks in ((8, 128, (1, 1)), (32, 128, (4, 2)), (9, 96, (2, 1)), (16, 80, (2, 1))):
+        for slices, width, chunks in ((8, 128, (1, 1)), (32, 128, (4, 1)), (64, 128, (8, 2)), (9, 96, (2, 1)),
+                                      (16, 80, (2, 1))):
             physical = 128 if width == 80 else width
             launch = _state_launch(spec, slices, width, physical=physical)
             for target, columns, chunk_count in ((mosaic, width, chunks[0]), (triton, physical, chunks[1])):
@@ -469,11 +470,12 @@ def test_a_padded_merges_launch_work_counts_common_passes_unmasked_bytes_and_spa
     assert split.device_bytes - single.device_bytes == 8 * 2 * 4
     assert split.operations > single.operations
     # A tail of several chunks in both families, each walk a chunk of its family's width.
-    tail = _state_launch(SPECS["fold"], 24, 80, physical=128)
+    tail = _state_launch(SPECS["fold"], 40, 80, physical=128)
     for roles, active, chunk in (
             (_mosaic_emitted_roles(SPECS["fold"], tail.padded, tail.stacked, 4, 80, 64, target=mosaic),
              (64, 16), 8),
-            (_triton_roles(SPECS["fold"], tail.padded, tail.stacked, 4, 80, 64), (64, 64), 16)):
+            (_triton_roles(SPECS["fold"], tail.padded, tail.stacked, 4, 80, 64), (64, 64),
+             merged_mosaic.TRITON_SLICES)):
         # The merge walks stats once before reading both the values and their statistics.
         for role, columns in zip(roles, active, strict=True):
             assert [walk.device_bytes for walk in role.walks] == [chunk * 2 * 4, chunk * (columns + 2) * 4]
@@ -654,7 +656,7 @@ def test_merge_role_cache_matches_uncached_across_split_counts():
                                          out_dtype=jnp.bfloat16, out_heads=8)
             return merged._launch_for_block(launch, 64, target, family, None)
 
-        cached = {slices: priced(slices) for slices in (2, 4, 8, 16, 32, 64)}
+        cached = {slices: priced(slices) for slices in (2, 4, 8, 16, 32, 64, 128)}
         assert 1 <= len(merged._MERGE_ROLES) < len(cached), target_name
         for slices, expected in cached.items():
             merged._MERGE_ROLES.clear()

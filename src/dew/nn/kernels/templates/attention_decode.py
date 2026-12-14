@@ -70,7 +70,7 @@ def packed(query: jax.Array, spans: KeySpans, kv_heads: int, initial: Initial | 
     rows = grouped_rows(query, kv_heads)
     if spans.form != "full" and spans.query_ids is None and spans.start.ndim == 2:
         spans = KeySpans(spans.start, spans.end, None, spans.key_ids, spans.keys, "spans",
-                         spans.per_span * group, spans.excluded)
+                         spans.per_span * group, spans.excluded, lengths=spans.lengths)
     else:
         start, end = (jnp.repeat(x, group, axis=1) for x in (spans.start, spans.end))
         form = "full" if spans.form == "full" else "spans"
@@ -183,10 +183,13 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
             cfg = _certified_stream(run_op, run_ba, target)
             return None if cfg is None else (cfg, run_op, run_ba)
 
-        # Each slice walks at least twice its ring's stages of key tiles so prologue loads stay hidden;
-        # cap at four programs a multiprocessor so slices do not queue extra waves.
-        longest = math.ceil(spans.keys / config.block_k) // (2 * min(config.stages, 2))
-        most = min(longest, max(2, 4 * processors // programs))
+        # A priced plan's slices walk a key tile each at least, its price weighing a slice's exposed ring
+        # fill against the programs it adds (`_priced_slices`); the unpriced fallback's walk twice its ring's
+        # stages of key tiles each, so their prologue loads stay hidden. Either at four programs a
+        # multiprocessor at most, so slices queue no extra waves.
+        tiles = math.ceil(spans.keys / config.block_k)
+        longest = tiles // (2 * min(config.stages, 2))
+        most = min(longest if chosen_by_caller else tiles, max(2, 4 * processors // programs))
         # Powers of two plus wave-filling counts at 1..4 programs per multiprocessor.
         counts = sorted({count for count in (
             *(1 << power for power in range(1, most.bit_length())),
