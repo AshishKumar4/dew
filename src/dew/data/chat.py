@@ -564,7 +564,8 @@ def render_conversation(tokenizer: PreTrainedTokenizerBase, conversation: Conver
         if whole is None:
             return _Ids(0, _token_ids(tokenizer, rows[:count], tools, generation_prompt=prompt, where=where,
                                       thinking=thinking))
-        return whole.ids_of(text(count, prompt=prompt))
+        # The whole conversation's own render is the whole's, rendered once.
+        return whole.ids_of(whole.text if count == len(rows) and not prompt else text(count, prompt=prompt))
 
     def turn(index: int) -> _Ids:
         # The first `index + 1` messages' render, or the whole's up to where the next message's opens.
