@@ -973,6 +973,50 @@ def test_a_gathered_loops_keys_and_core_read_are_read_whole_as_its_reads(exits):
     assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(loss)), loss
 
 
+@pytest.mark.parametrize("rule", [None, ResidualReads(1, TimeReads(3))], ids=["plain loop", "residual reads"])
+def test_a_loops_routers_change_by_pass_from_their_stored_routing(rule):
+    """A looped MoE decoder whose routers change by pass (`Loop.router_deltas`, `moe.Router.pass_delta`,
+    drawn at zero) routes as the loop without them does, its logits bit for bit, at its drawn parameters,
+    under a plain loop and under residual reads; its changes, moved off zero, move its later passes' routing
+    and its logits, and a step's gradient reaches them, its first pass reading the routers as stored."""
+    from dew.nn.backbones.decoder_block import Mixture
+
+    ids = tokens(jax.random.key(1))
+
+    def model(deltas: bool):
+        loop = Loop(3, layers=(1, 3), step_norm=False, router_deltas=deltas, rule=rule)
+        return tiny(num_layers=4, loop=loop, mixture=Mixture(experts=4, top_k=2, layers=(1, 2)))
+
+    changing, plain = model(True), model(False)
+    variables = changing.init(jax.random.key(0), ids)
+
+    def without(tree):
+        return ({name: without(value) for name, value in tree.items() if name != "pass_delta"}
+                if isinstance(tree, dict) else tree)
+
+    logits = changing.apply(variables, ids)
+    held = {**variables, "params": without(variables["params"])}
+    np.testing.assert_array_equal(logits, plain.apply(held, ids))
+
+    def moved(tree, key):
+        if not isinstance(tree, dict):
+            return tree
+        return {name: (jax.random.normal(jax.random.fold_in(key, index), value.shape, value.dtype)
+                       if name == "pass_delta" else moved(value, jax.random.fold_in(key, index)))
+                for index, (name, value) in enumerate(sorted(tree.items()))}
+
+    params = moved(variables["params"], jax.random.key(2))
+    assert np.any(np.asarray(changing.apply({**variables, "params": params}, ids)) != np.asarray(logits))
+
+    def loss(params):
+        out = jnp.asarray(changing.apply({**variables, "params": params}, ids), jnp.float32)
+        return jnp.sum(jnp.square(out))
+
+    grads = jax.tree_util.tree_flatten_with_path(jax.grad(loss)(variables["params"]))[0]
+    deltas = [leaf for path, leaf in grads if str(getattr(path[-1], "key", "")) == "pass_delta"]
+    assert deltas and any(np.any(np.asarray(leaf) != 0) for leaf in deltas)
+
+
 UNROLLED_SEEDS = 8
 """Paired draws of unrolled training and scanned inference against float64."""
 
