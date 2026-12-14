@@ -208,6 +208,34 @@ def test_a_plain_programs_product_runs_the_template_its_call_names(layer, forms)
     assert any(route.choice == "grouped_matmul" and route.kernel == "mosaic" for route in passed)
 
 
+@lowers("sm90")
+def test_a_region_written_inside_a_certifying_block_is_the_one_written_outside_it(monkeypatch):
+    """A product region the pass writes with its consumers (`chained`'s, the template named on an assumed
+    H100) is traced once: its trace inside a block certifying launches on a compile-only GPU
+    (`report.certifying`) is the one held outside it, as the certifying device is a fact its trace reads
+    (`_cache.read_as_fact`), asked again wherever the held trace is taken, not a key of it; keyed on it, a
+    step's ladder of plans traced its 41 written regions 119 times."""
+    from dew.algebra import fusion
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    traced = []
+    nested = fusion.nested
+
+    def counted(call):
+        traced.append(call)
+        return nested(call)
+
+    monkeypatch.setattr(fusion, "nested", counted)
+    operands = [jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in draw()]
+    (device,) = compile_only_gpus("sm90", 1)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
+        outside = len(traced)
+        with report.certifying(device):
+            jax.make_jaxpr(algebra.rewritten(chained, kernels=True))(*operands)
+    assert outside and len(traced) == outside, (outside, len(traced))
+
+
 def _batched(x):
     """`x`'s 256 rows held in two axes, 2 x 128, as a model's `[batch, sequence, features]`."""
     return x.reshape(2, 128, x.shape[-1])
