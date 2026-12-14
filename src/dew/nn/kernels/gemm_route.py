@@ -13,6 +13,7 @@ from typing import Literal
 import jax
 import jax.numpy as jnp
 
+from dew import _cache
 from dew.nn.kernels import generation, grouped_matmul, selection, tuning, xla_products
 from dew.nn.kernels.gemm import _gemm_call
 from dew.nn.kernels.templates.gemm import launched_whole, sides as hook_sides
@@ -113,34 +114,38 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
     asked above the default precision runs as its bf16 parts' launches, the hook the last part's
     (`_gemm`'s `_in_parts`), so the launches asked about are those parts' (a wide cotangent's chained input
     gradient, `_input_cotangents`)."""
-    interpret = xla_products.interpreted(options['interpret_on_cpu'])
-    group_sizes = DENSE_SIZES if group_sizes is None else group_sizes
-    if part_counts(lhs.dtype, rhs.dtype, options['precision']) is not None:
-        lhs, rhs = lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16)
-    cases = []
-    kernels = []
-    side_axes = (('rows', 'columns'),) * len(sides) if side_axes is None else side_axes
-    for epilogue, after, dtypes in ((None, (), outs[:1]), (hook, sides, outs)):
-        call, product = _gemm_call(lhs, rhs, group_sizes, None, (), (), epilogue, after,
-                                   side_axes if epilogue is not None else (), dtypes, several=len(dtypes) > 1,
-                                   transpose_rhs=options['transpose_rhs'], interpret=interpret,
-                                   precision=options['precision'], dense=options['dense'], paired=None,
-                                   first=options['first'], gather=options['gather'], scatter=None,
-                                   summed_as=summed_as)
-        whole = launched_whole(lhs, rhs, group_sizes, after, options['first'], options['gather'])
-        case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
-        try:
-            kernels.append(selection.selected(grouped_matmul.GROUPED, case).name)
-        except selection.KernelRefused:
-            if epilogue is None:
-                raise
+    # A question its call's launches answer, which no program emits as traced: they certify nothing
+    # (`_cache.trial`), the call `_gemm` makes after it certifying its own.
+    with _cache.trial():
+        interpret = xla_products.interpreted(options['interpret_on_cpu'])
+        group_sizes = DENSE_SIZES if group_sizes is None else group_sizes
+        if part_counts(lhs.dtype, rhs.dtype, options['precision']) is not None:
+            lhs, rhs = lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16)
+        cases = []
+        kernels = []
+        side_axes = (('rows', 'columns'),) * len(sides) if side_axes is None else side_axes
+        for epilogue, after, dtypes in ((None, (), outs[:1]), (hook, sides, outs)):
+            call, product = _gemm_call(lhs, rhs, group_sizes, None, (), (), epilogue, after,
+                                       side_axes if epilogue is not None else (), dtypes,
+                                       several=len(dtypes) > 1,
+                                       transpose_rhs=options['transpose_rhs'], interpret=interpret,
+                                       precision=options['precision'], dense=options['dense'], paired=None,
+                                       first=options['first'], gather=options['gather'], scatter=None,
+                                       summed_as=summed_as)
+            whole = launched_whole(lhs, rhs, group_sizes, after, options['first'], options['gather'])
+            case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
+            try:
+                kernels.append(selection.selected(grouped_matmul.GROUPED, case).name)
+            except selection.KernelRefused:
+                if epilogue is None:
+                    raise
+                return False
+            cases.append(case)
+        if kernels[0] != kernels[1]:
             return False
-        cases.append(case)
-    if kernels[0] != kernels[1]:
-        return False
-    if kernels[0] == grouped_matmul.MOSAIC.name:
-        return _keeps_tile(cases[0], cases[1])
-    return True
+        if kernels[0] == grouped_matmul.MOSAIC.name:
+            return _keeps_tile(cases[0], cases[1])
+        return True
 
 
 def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.GroupedCase) -> bool:

@@ -1593,3 +1593,30 @@ def test_a_binary_states_its_threads_and_the_registers_its_roles_reconfigure_to(
     subprocess.run([str(assemblers("sm90")[0]), "-arch=sm_90a", str(source), "-o", str(cubin)], check=True)
     binary = assembled.binary_of("reconfiguring", cubin.read_bytes(), decoded=True)
     assert (binary.threads, binary.decreased, binary.raised) == (384, 40, 232), binary
+
+
+def test_a_trial_certifies_none_of_the_launches_it_traces():
+    """A trace no program emits as traced (`_cache.trial`: a pass weighing a region's forms, a
+    recognizer's probe of a call) certifies none of its launches, where each was lowered and assembled (a
+    cold hybrid step's 20 grouped launches no program held); the program tracing the same call certifies its
+    launch."""
+    from kernel_compile import lowered_for
+
+    from dew import _cache
+    from dew.nn.kernels import gemm
+
+    shapes = (jax.ShapeDtypeStruct((512, 1024), jnp.bfloat16),
+              jax.ShapeDtypeStruct((1, 1024, 512), jnp.bfloat16))
+
+    def product(rows, matrix):
+        return gemm.gemm(rows, matrix, jnp.asarray([512], jnp.int32), out_dtype=jnp.bfloat16)
+
+    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
+          report.certifying(compile_only_gpus("sm90")[0])):
+        before = len(report.certifications())
+        with _cache.trial():
+            jax.eval_shape(product, *shapes)
+        tried = len(report.certifications())
+        lowered_for(product, shapes, "sm90")
+        emitted = len(report.certifications())
+    assert tried == before < emitted, (before, tried, emitted)
