@@ -709,3 +709,43 @@ def test_three_consumers_issuing_their_logits_ahead_price_below_two_as_an_h100_m
             "two": tiles(64, 256, 3, 2, family="wgmma"), "three": tiles(64, 128, 3, 3, family="wgmma"),
             "three ahead": tiles(64, 128, 3, 3, family="wgmma", ahead=True)}.items()}
     assert price["three ahead"] < min(price["two"], price["three"]), price
+
+
+def test_a_serial_launch_hides_logits_only_where_it_is_the_walk_issuing_them_ahead():
+    """An H100's training forward at three consumers issuing logits ahead (64 x 128, d64) prices each of its
+    launches by what that launch issues (`launch_serial`, read off each launch's name, `Named`): its peaks
+    pass, which issues none ahead, hides nothing, as it is whether or not its config states `ahead`; its walk
+    hides its logits' share, in its natural form too; a launch of a column block of the values, its logits'
+    share of its own columns. A split decode step's launches are named too (`Named.split`)."""
+    import dataclasses
+
+    from dew.nn.kernels.templates import attention_decode, attention_mosaic_derivation
+    from dew.nn.kernels.templates.attention_mosaic_launch import Named
+
+    q, kv = _sd(2, 8192, 32, 64), _sd(2, 8192, 8, 64)
+    spans = template.spans(8192, 8192, 2, causal=True)
+    with generation.assumed("sm90"):
+        op, ba = attention_mosaic.bind_forward(q, kv, kv, spans, None, residuals=template.Kept.SPLIT,
+                                               in_key=False, scale=None, natural=False)
+        target = generation.gpu_target()
+        found = attention_mosaic_derivation.forward_price_work(
+            *op._price_inputs(ba), attention_mosaic.Tiles(64, 128, 3, 3, family="wgmma", ahead=True), target)
+    assert found is not None
+    shares = {named.kind: attention_mosaic.launch_serial(named, consumers=3, ahead=True, query_width=64,
+                                                         value_width=64).ahead for *_, named in found}
+    assert shares == {"peaks": 0.0, "training": 0.5}, shares
+    block = attention_mosaic.launch_serial(Named("forward", natural=False, scaled=False, columns=32),
+                                           consumers=3, ahead=True, query_width=64, value_width=64)
+    assert block.ahead == 64 / 96, block
+    natural = attention_mosaic.launch_serial(Named("forward", natural=True, scaled=False), consumers=3,
+                                             ahead=True, query_width=64, value_width=64)
+    assert natural.ahead == 0.5, natural
+    spans = dataclasses.replace(template.spans(1, 4096, 8, lengths=jnp.full((8,), 4096, jnp.int32)),
+                                per_span=4, form="spans")
+    with generation.assumed("sm90"):
+        op, ba = attention_decode._stream_op(jnp.zeros((8, 4, 8, 64), jnp.bfloat16), _sd(8, 4096, 8, 64),
+                                             _sd(8, 4096, 8, 64), spans, None, scale=None, table=None,
+                                             sources=None, partial=True, splits=2)
+        split = attention_mosaic_derivation.forward_price_work(*op._price_inputs(ba), op.derived(ba, target),
+                                                               target)
+    assert split and all(named is not None and named.split for *_, named in split), split

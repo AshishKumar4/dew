@@ -352,6 +352,17 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
         return max(1, resources.register_model(family, config.consumers, regs,
                                                shared=staged, target=target, tmem=tmem, joined=joined).most)
 
+def launch_serial(named, *, consumers: int, ahead: bool, query_width: int, value_width: int) -> cost.Serial:
+    """A priced launch's chain (`cost.Serial`): the share of its products its consumers may hide, its logits'
+    (the query's width of the two products', at the launch's own value columns, `Named.columns`) where it is
+    the call's walk issuing them ahead (`ahead`, `logits_ahead`, in whichever form the call walks); none for
+    a peaks pass or a scaled walk (`attention_mosaic_launch.Named`), which issue none ahead, or a launch no
+    name states. A price traces no rewalk (`_dispatched`'s pricing: the call's walk and its peaks alone)."""
+    walks = ahead and named is not None and named.kind != "peaks" and not named.scaled
+    columns = value_width if named is None or named.columns is None else named.columns
+    return cost.Serial(consumers, query_width / (query_width + columns) if walks else 0.0)
+
+
 def rescues(dtype, accurate: bool | None = None) -> bool:
     """Whether a forward of `dtype` operands rescues sums or folded logits past fp32's range
     (`MosaicForward.rescued`): in the accurate form, the call's `accurate` where it states one (an
@@ -899,20 +910,21 @@ class MosaicForward(_Mainloop[Tiles]):
         # Softmax waits on logits and PV waits on softmax (`serial`) on shared-memory `WgmmaIssuer`, and
         # non-overlapping families (`not products_overlap`, `mma.sync`) complete each product serially before
         # softmax so co-resident programs overlap turns when `clocks.copy` is stated (`MosaicBackward`). A
-        # walk issuing its logits ahead (`_ahead`) states their share of its products, the query's width of
-        # the two products' widths, which its consumers may hide (`cost.Serial`).
+        # walk issuing its logits ahead (`_ahead`) states their share of each launch's products, which its
+        # consumers may hide (`launch_serial`).
         query, value = ba.arguments["query"], ba.arguments["value"]
         family = self._named(target.generation, query.dtype, query.shape[1]).get(config.family)
-        logits = query.shape[-1] / (query.shape[-1] + value.shape[-1])
-        serial = (cost.Serial(config.consumers, logits if self._ahead(ba, proxy, target) else 0.0)
-                  if isinstance(family, mosaic_sm90.WgmmaIssuer)
-                  or (family is not None and not family.products_overlap) else None)
+        serials = (isinstance(family, mosaic_sm90.WgmmaIssuer)
+                   or (family is not None and not family.products_overlap))
+        ahead = serials and self._ahead(ba, proxy, target)
         # Clamp planned residency to what the compiled kernel can hold (`emission.resident_at`).
         planned = self.resident(ba, proxy, target)
-        return sum(cost.launch_seconds(work, programs, target,
-                                       resident=planned if held is None else max(1, min(planned, held)),
-                                       warps=warps if issued else 0.0, serial=serial)
-                   for work, programs, held, warps in found)
+        return sum(cost.launch_seconds(
+            work, programs, target, resident=planned if held is None else max(1, min(planned, held)),
+            warps=warps if issued else 0.0,
+            serial=launch_serial(named, consumers=config.consumers, ahead=ahead, query_width=query.shape[-1],
+                                 value_width=value.shape[-1]) if serials else None)
+            for work, programs, held, warps, named in found)
 
     def _choose_consumers(self, ba: tokamax.BoundArguments, candidates: list[Tiles], *,
                           target: targets.GpuTarget, launch: Callable[[Tiles], Tiles | None] | None = None
