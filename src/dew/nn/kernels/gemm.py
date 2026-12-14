@@ -1823,13 +1823,9 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                              dtypes, several=False, transpose_rhs=transpose_rhs,
                              interpret_on_cpu=interpret_on_cpu, precision=precision, dense=dense, first=first,
                              gather=gather, summed_as=summed_as or dtypes, visible_epilogue=visible)
-            chain = _parts_chained(lhs, rhs, group_sizes, counts, epilogue, epilogue_arrays, epilogue_axes,
-                                   dtypes, transpose_rhs=transpose_rhs, interpret=interpret, dense=dense,
-                                   interpret_on_cpu=interpret_on_cpu, whole=whole,
-                                   tabled=first is not None or gather is not None)
-            if chain is not None:
-                return chain
-            return _in_parts(part, lhs, rhs, counts, epilogue, epilogue_arrays, epilogue_axes, dtypes)
+            rows, depth_axis = lhs.shape[0] if gather is None else gather.shape[0], 2 if transpose_rhs else 1
+            return _in_parts(part, lhs, rhs, counts, epilogue, epilogue_arrays, epilogue_axes, dtypes,
+                             depth_axis=depth_axis, outputs=rows * rhs.shape[3 - depth_axis])
         call, product = _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue,
                                    epilogue_arrays, epilogue_axes, dtypes, several=several,
                                    transpose_rhs=transpose_rhs, interpret=interpret, precision=precision,
@@ -2236,14 +2232,23 @@ def _in_dtype(prologue, dtype, rows, *sides):
     return prologue(rows.astype(dtype), *sides).astype(dtype)
 
 
-def _in_parts(product, lhs, rhs, counts: tuple[int, int], epilogue, epilogue_arrays, epilogue_axes, dtypes):
+def _in_parts(product, lhs, rhs, counts: tuple[int, int], epilogue, epilogue_arrays, epilogue_axes, dtypes, *,
+              depth_axis: int | None = None, outputs: int = 0):
     """`product(left, right, epilogue, epilogue_arrays, epilogue_axes, dtypes)` of `lhs` and `rhs` as their
     bf16 parts (`counts` of them, `product.formed`): each pair of parts a product issues (`product.terms`,
     smallest first, those under fp32's significand), each exact, the earlier ones' fp32 sum added in the
     next one's epilogue (`_added`), the last one's epilogue `epilogue` on the whole sum; as exact as the fp32
-    product whole, its sums fp32's (an exactly split operand's parts sum to it, row 5405)."""
+    product whole, its sums fp32's (an exactly split operand's parts sum to it, row 5405). Where `depth_axis`
+    names the matrix's depth (a product's, not a kernel gradient's) and its `outputs` entries' fp32 sums
+    written and read back a term outweigh each part repeated a term it takes (`_joined_pays`), one product of
+    the terms joined end to end along it: one walk sums them, one store, `epilogue` its own (row 16795)."""
     left, right = _bf16_parts(lhs, counts[0]), _bf16_parts(rhs, counts[1])
-    *earlier, (i, j) = terms(*counts)
+    pairs = terms(*counts)
+    if depth_axis is not None and _joined_pays(counts, lhs.size, rhs.size, outputs):
+        return product(jnp.concatenate([left[a] for a, _ in pairs], axis=1),
+                       jnp.concatenate([right[b] for _, b in pairs], axis=depth_axis),
+                       epilogue, epilogue_arrays, epilogue_axes, dtypes)
+    *earlier, (i, j) = pairs
     total = None
     for a, b in earlier:
         summed = () if total is None else (total,)
@@ -2256,39 +2261,14 @@ def _in_parts(product, lhs, rhs, counts: tuple[int, int], epilogue, epilogue_arr
                    dtypes)
 
 
-def _parts_chained(lhs, rhs, group_sizes, counts: tuple[int, int], epilogue, epilogue_arrays, epilogue_axes,
-                   dtypes, *, transpose_rhs: bool, interpret: bool, interpret_on_cpu: bool, dense: bool,
-                   whole: bool, tabled: bool):
-    """`_in_parts`' terms as one launch where Mosaic GPU's takes them chained (`gmm_call`'s `chained`, row
-    16795): their bf16 parts end to end over the joined depths, smallest first, one fp32 accumulator and one
-    store, `epilogue` (which no chained launch takes) on the whole sum after it in XLA, as `_apart` runs
-    one. Its sum reassociates the terms' as a product's walk does its depth's: check 1 against float64
-    (`chained.guarded_walk`'s contract). A launch a term read and wrote the fp32 sum each: an fp32 product
-    of 256 deep into 2048 columns wrote its output six times over. None where no launch chains them (a
-    table or a stack's matrix, a family that does not choose its sources, depths of no whole steps)."""
-    from dew.nn.kernels.gemm_route import _mosaic_route
-
-    if tabled:
-        return None
-    left, right = _bf16_parts(lhs, counts[0]), _bf16_parts(rhs, counts[1])
-    (rows, matrix), *rest = [(left[a], right[b]) for a, b in terms(*counts)]
-    wide = (jnp.dtype(jnp.float32),)
-    outs = wide if epilogue is not None else dtypes
-    # Each term's products exact, 16-bit ones, their sum the tensor cores' over the joined depths.
-    options = {'transpose_rhs': transpose_rhs, 'precision': jax.lax.Precision.DEFAULT, 'dense': dense,
-               'summed_as': wide, 'chained': tuple(rest)}
-    call, product = _gemm_call(rows, matrix, group_sizes, None, (), (), None, (), (), outs, several=False,
-                               interpret=interpret, paired=None, first=None, gather=None, scatter=None,
-                               **options)
-    route = _mosaic_route(call, product, whole)
-    if not route:
-        return None
-    total = _gemm(rows, matrix, group_sizes, None, (), (), None, (), (), outs, several=False,
-                  interpret_on_cpu=interpret_on_cpu, selected=route, **options)
-    if epilogue is None:
-        return total
-    sides = hook_sides.rows(epilogue_arrays, epilogue_axes, group_sizes, lhs.shape[0])
-    return _tupled(epilogue, total, *sides)[0].astype(dtypes[0])
+def _joined_pays(counts: tuple[int, int], lhs_size: int, rhs_size: int, outputs: int) -> bool:
+    """Whether `_in_parts`' terms joined end to end move fewer bytes than a launch a term: the joined
+    operands write and read each bf16 part once a term takes it, not once a part; the launches a term write
+    the fp32 sum of `outputs` entries each and read it back but the first's, the joined product writes it
+    once (an fp32 product of 256 deep into 2048 columns wrote its output six times over)."""
+    count = len(terms(*counts))
+    repeated = 2 * ((count - counts[0]) * lhs_size + (count - counts[1]) * rhs_size)
+    return repeated < 4 * 2 * (count - 1) * outputs
 
 
 def _bf16_parts(x, count: int) -> tuple[jax.Array, ...]:

@@ -377,17 +377,17 @@ def the_template_takes_a_gpt_oss_width_as_exactly_as_xla():
 
 @INTERPRETS
 @pytest.mark.parametrize("hooked", [False, True], ids=["plain", "epilogue"])
-def test_an_fp32_products_parts_are_one_chained_launch_on_par_with_float64(hooked):
-    """`gemm._parts_chained` (row 16795): an fp32 product asked at the highest precision runs its operands'
-    bf16 parts' six terms as one launch of an H100's template over their joined depths, one accumulator and
-    one store (a launch a term read and wrote the fp32 sum each), an epilogue on the whole sum after it; on
-    par with XLA's fp32 product against float64 (check 1)."""
+def test_an_fp32_products_parts_are_one_joined_launch_on_par_with_float64(hooked):
+    """`gemm._in_parts` (row 16795): an fp32 product asked at the highest precision into twice as many columns
+    as its depth runs its operands' bf16 parts' six terms joined end to end along their depth, one launch of
+    an H100's template, its walk summing them and its epilogue on the whole sum (a launch a term wrote the
+    fp32 sum and read it back each); on par with XLA's fp32 product against float64 (check 1)."""
     sizes = jnp.asarray([96, 160], jnp.int32)
 
     def draw(seed):
         rng = np.random.default_rng(seed)
         return (jnp.asarray(rng.normal(size=(256, 128)), jnp.float32),
-                jnp.asarray(rng.normal(size=(2, 128, 128)) / 8, jnp.float32))
+                jnp.asarray(rng.normal(size=(2, 128, 256)) / 8, jnp.float32))
 
     def product(kernel, dtype=jnp.float32):
         def run(x, w):
@@ -399,10 +399,10 @@ def test_an_fp32_products_parts_are_one_chained_launch_on_par_with_float64(hooke
 
     with tuning.seen() as launched:
         jax.eval_shape(product("mosaic"), *draw(0))
-    chains = [len(each.arguments.arguments.get("chained") or ()) for each in launched
+    depths = [each.arguments.arguments["tokens"].shape[1] for each in launched
               if isinstance(each.op, grouped_matmul.MosaicGmm)]
-    assert chains == [5], chains
-    assert_as_exact(jax.jit(product("mosaic")), jax.jit(product("xla")), draw, "fp32 parts chained",
+    assert depths == [6 * 128], depths
+    assert_as_exact(jax.jit(product("mosaic")), jax.jit(product("xla")), draw, "fp32 parts joined",
                     seeds=SEEDS, truth_fn=product("xla", jnp.float64))
 
 
