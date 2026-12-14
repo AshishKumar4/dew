@@ -1015,9 +1015,11 @@ def bounded_by_keys(config: "Tiles | BackwardTiles", keys: int | None) -> bool:
 
 def dq_shared(family: mosaic.Family, config: "BackwardTiles", width: int, dtype, *, head: int | None,
               keys: int | None = None) -> bool:
-    """Whether Hopper WGMMA fused d128 consumers exchange dS to split dQ by columns."""
+    """Whether Hopper WGMMA fused d64 and d128 consumers exchange dS to split dQ by columns: each adds its
+    share of a query tile's dQ over every consumer's keys once, where each consumer apart adds a whole tile
+    over its own keys, twice the stores and reductions a step."""
     consumers = config.consumers
-    if head != 128 or family.name != "wgmma" or bounded_by_keys(config, keys):
+    if head not in (64, 128) or family.name != "wgmma" or bounded_by_keys(config, keys):
         return False
     if (consumers < 2 or not config.queries_first or config.shared_keys
             or not (family.adds_through_shared and streams_operands(family))
