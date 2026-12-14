@@ -653,8 +653,8 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
 
     gather = ba.get('gather')
     tables = gather if isinstance(gather, tuple) else (gather,)
-    rows = next((a.shape[0] for a in tables if a is not None), ba['tokens'].shape[0])
-    def bind(name, columns, dtype, accumulators, unit):
+    routed = next((a.shape[0] for a in tables if a is not None), ba['tokens'].shape[0])
+    def bind(name, rows, columns, dtype, accumulators, unit):
         hook = getattr(hooks, name)
         restored, named = getattr(hooks, name + '_broadcast'), getattr(hooks, name + '_axes')
         # A declared hook is bound as it is only where its sides reach it at their own shapes: a side the
@@ -693,15 +693,17 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
             return tuning.prepared_as(ColumnLocal(rule, rows_local=True) if column_local(hook) else rule)
         return tuning.once_a_call(hook, ('grouped fragment',tuple(inputs),tuple(axes),unit), make)
 
-    before = bind('prologue', ba['tokens'].shape[-1], ba['tokens'].dtype, 1, 1)
+    before = bind('prologue', routed, ba['tokens'].shape[-1], ba['tokens'].dtype, 1, 1)
     after, handed = hooks.epilogue, hooks.handed
     if after is not None and (bool(ba.get('dense')) if epilogue is None else epilogue):
-        # A product's output columns its matrix's; a kernel gradient's (`gemm.gemm_t`'s) its cotangent's.
-        width = (ba['kernel'].shape[-2 if ba.get('trans_rhs') else -1] if 'kernel' in ba
-                 else ba['cotangent'].shape[-1])
+        # A product's output its routed rows by its matrix's columns; a kernel gradient's (`gemm.gemm_t`'s)
+        # its tokens' depth by its cotangent's columns, as XLA's program stores it.
+        kernel = 'kernel' in ba
+        extent = routed if kernel else ba['tokens'].shape[-1]
+        width = ba['kernel'].shape[-2 if ba.get('trans_rhs') else -1] if kernel else ba['cotangent'].shape[-1]
         forms = forms_of(hooks.out_forms, hooks.out_dtypes or ())
         unit = math.lcm(*(form.unit for form in forms if form is not None))
-        after = bind('epilogue', width, jnp.float32, hooks.accumulators, unit)
+        after = bind('epilogue', extent, width, jnp.float32, hooks.accumulators, unit)
         if not ba.get('dense') and not _restricts_whole(after):
             # No fragment computes it: bound as handed off whole, never a tiled launch's (row 15319).
             after, handed = None, hooks.epilogue

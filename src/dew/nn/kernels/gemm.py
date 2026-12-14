@@ -792,8 +792,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         counts = part_counts(lhs.dtype, rhs.dtype, precision)
         parted = declared(jnp.bfloat16, precision, outputs=(jnp.float32,))
         sides, axes, broadcast = hook_sides.launchable(prologue_arrays, prologue_axes)
-        # A prologue rewrites the rows as they are, so the rows run whole, one part: their own 16 bits.
-        hooked = Hooks(prologue, axes, prologue_broadcast=broadcast)
+        hooked = Hooks(prologue, axes, prologue_broadcast=broadcast)  # rows rewritten whole: one part
         if (counts is not None and (prologue is None or counts[0] == 1) and _parts_launched(
                 grouped_matmul.tgmm_call(lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), group_sizes,
                                          sides, tables if tabled else None, out_dtype=jnp.float32,
@@ -807,18 +806,19 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
                               prologue_axes, out_dtype=jnp.float32, precision=precision,
                               interpret_on_cpu=interpret_on_cpu, gather=tables if tabled else None)
                 return out + prior[0] if prior else out
-            wide = (jnp.dtype(jnp.float32),)
-            return _stored_through(epilogue, _in_parts(part, lhs, rhs, counts, None, (), (), wide), out_dtype)
+            summed = _in_parts(part, lhs, rhs, counts, None, (), (), (jnp.dtype(jnp.float32),))
+            return _stored_through(epilogue, summed, out_dtype)
         # The rows widen to the product's dtype after the prologue, which reads and rounds them in their own
         # (as the portable program's: `prologue(lhs).astype(lhs.dtype)`, then the product).
         rewrite = (prologue if prologue is None or compute == jnp.dtype(lhs.dtype)
                    else functools.partial(_in_dtype, prologue, jnp.dtype(lhs.dtype)))
         hooks = Hooks(rewrite, axes, prologue_broadcast=broadcast, epilogue=epilogue)
-        product = declared(compute, precision, outputs=(out_dtype,), operands=(lhs.dtype, rhs.dtype))
+        summed = _summed_dtype(epilogue, out_dtype)  # promoted and summed as a rounding epilogue stores
+        product = declared(compute, precision, outputs=(summed,), operands=(lhs.dtype, rhs.dtype))
         call = grouped_matmul.tgmm_call(lhs.astype(compute), rhs.astype(compute), group_sizes, sides,
                                         tables if tabled else None, out_dtype=out_dtype,
                                         hooks=hooks, interpret=interpret, promoted=product.promoted,
-                                        dense=dense, summed_as=_summed_dtype(epilogue, out_dtype))
+                                        dense=dense, summed_as=summed)
         launch = grouped_matmul.launched(*call, product=product, whole=whole)
         # A kernel gradient is one product: no launch takes it apart.
         direct = not interpret and not targets.tpu(generation.gpu_target())
