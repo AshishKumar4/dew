@@ -219,9 +219,26 @@ class Template[Config: Hashable](tuning.KernelOp):
 
     def fits(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> tuple[Config, ...]:
         """The config the launch takes on `target` where it is legal there (`legal`): its generated one
-        (`derived`); none where it is not, which an implementation's eligibility reads."""
-        config = self.derived(ba, target)
-        return () if config is None or not self.legal(ba, config, target) else (config,)
+        (`derived`), past each its certification already refused, here or as the store holds it
+        (`report.refused_before`), its derivation reading them refused (`report.read_past`); none where it
+        is not, which an implementation's eligibility reads. Where the derivation steps past them, each is
+        refused here and a miss (`report.refuse_launch`, `report.missed`), the last stepped down only where
+        another config is taken past it; one it offers again is left to its taking, which keeps or names
+        it."""
+        config, passed = self.derived(ba, target), {}
+        while (config is not None and config not in passed
+               and (refused := report.refused_before(self, ba, config))):
+            passed[config] = refused
+            with report.read_past(self, ba, list(passed.items())):
+                config = self.derived(ba, target)
+        if stepped := config not in passed:
+            # Refused before the config it steps to is judged legal, which reads them as its derivation did.
+            for each, refused in passed.items():
+                report.refuse_launch(self, ba, each, report.spilled(refused))
+        legal = config is not None and self.legal(ba, config, target)
+        for index, (each, refused) in enumerate(passed.items() if stepped else ()):
+            report.missed(self, ba, each, refused, stepped=index + 1 < len(passed) or legal)
+        return (config,) if config is not None and legal else ()
 
     def pinnable(self, ba: tokamax.BoundArguments, config: Hashable) -> bool:
         # A pin may name any legal config of the launch's type.
