@@ -437,6 +437,14 @@ def quantize_stage(equation, shape: tuple[int, ...]) -> QuantizeStage | None:
     return QuantizeStage(kind.format, kind.block, rows_forms(kind.format))
 
 
+def summing(dtypes: tuple, out_forms: tuple | None) -> tuple:
+    """The dtypes among a launch's outputs' (`dtypes`, stored in `out_forms`) that state how it sums its
+    product (`product.declared`'s outputs): each but a summed form's (`Form.summed`), whose fp32 partials sum
+    its epilogue's value over the columns, not the product."""
+    return tuple(dtype for dtype, form in zip(dtypes, forms_of(out_forms, dtypes) or (None,) * len(dtypes),
+                                              strict=True) if form is None or not form.summed)
+
+
 def forms_of(out_forms: tuple | None, dtypes: tuple) -> tuple:
     """Each of a call's outputs' form (`Hooks.out_forms`, each a `Form` or its fields' tuple), the outputs'
     `dtypes` its several outputs' (`out_dtypes`): None for a tile of its own; none stated, every output a

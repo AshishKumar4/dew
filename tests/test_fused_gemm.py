@@ -416,6 +416,23 @@ def test_a_products_row_sum_after_its_epilogue_stores_its_blocks_partials():
     np.testing.assert_array_equal(jax.jit(counts)(x, w), jax.jit(region(integer=True))(x, w))
 
 
+def test_a_16_bit_products_row_sum_sums_the_product_as_its_output_does():
+    """`fused_gemm.Summing` of a bf16 product asked above the default precision (a projection's bf16 output
+    through its bias and activation, summed over its columns in fp32): its launch's fp32 partials sum the
+    epilogue's value, not the product (`quantized.summing`), so the launch declares the product as its bf16
+    output does and the region fuses, not refused for summing it otherwise."""
+    def region(x, w, b):
+        y = fused_gemm.product(x, w, out_dtype=jnp.bfloat16, precision=jax.lax.Precision.HIGHEST)
+        return jnp.sum(jax.nn.relu(y + b).astype(jnp.float32), axis=-1)
+
+    rng = np.random.default_rng(16803)
+    x, w, b = (jnp.asarray(rng.standard_normal(shape), jnp.bfloat16)
+               for shape in ((256, 128), (128, 256), (256,)))
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        found = fused_gemm.analysis(region, x, w, b)
+    assert (found.epilogue.kernel, found.launch.kernel, found.refused) == ("fused", "mosaic", None), found
+
+
 def test_a_fused_norms_launch_is_its_products_prologue():
     """An RMS norm's fused launch (`norms.rms_normalized`'s Pallas kernel) before a product: its meaning
     split as a written norm's (`norm_swiglu.norm_stage`), the rows' statistic in XLA and their scaling the

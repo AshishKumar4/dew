@@ -69,6 +69,7 @@ from dew.nn.kernels.templates.gemm import (
     grouped_shape,
     grouped_spec,
     launched_whole,
+    quantized,
     rows_gathered_wide,
     rows_permuted,
     scattered,
@@ -1297,8 +1298,6 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
     tuple's: the template's step-scaled walk where its selector names it, else XLA's."""
     from dew.nn.kernels import grouped_quantized
 
-    from .templates.gemm import quantized
-
     sizes_spec = jax.ShapeDtypeStruct(group_sizes.shape, jnp.int32)
     launch = grouped_quantized.MosaicStepScaledGmm()
     per = kernel.shape[1] // column_scales.shape[-1]
@@ -1344,7 +1343,6 @@ def _finished(summed: jax.Array, sides: tuple, epilogue: Callable | None, dtypes
     """A scaled product's fp32 sums in XLA through its launch's `epilogue` (none: the sums), each output in
     its dtype and form (`quantized.stored`): the template's epilogue's outputs, the same function of its
     sums (`blockwise_fp8_finished`'s, `nvfp4_block_finished`'s)."""
-    from .templates.gemm import quantized
 
     outputs = summed if epilogue is None else epilogue(summed, *sides)
     outputs = outputs if isinstance(outputs, tuple) else (outputs,)
@@ -1611,8 +1609,6 @@ def _scaled(lhs, matrices, group_blocks: jax.Array, interpret: bool,
     `matrices` arrays or `MxFp8.laid`'s abstract ones), placed `whole`."""
     from dew.nn.kernels import grouped_quantized
     from dew.nn.kernels.templates import mosaic_sm100
-
-    from .templates.gemm import quantized
 
     launch = grouped_quantized.MosaicMxGmm()
     tables = (() if gather is None else (gather,))
@@ -1918,7 +1914,8 @@ def _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, 
     hooks = Hooks(prologue, before_axes, epilogue, after_axes, stated,
                   prologue_broadcast=before_broadcast, epilogue_broadcast=after_broadcast,
                   out_forms=stated_forms(epilogue) if stated else None)
-    product = declared(lhs.dtype, precision, outputs=summed_as or dtypes, operands=(lhs.dtype, rhs.dtype))
+    product = declared(lhs.dtype, precision, outputs=summed_as or quantized.summing(dtypes, hooks.out_forms),
+                       operands=(lhs.dtype, rhs.dtype))
     def cast(matrix):
         # A matrix in the rows' dtype, as the product multiplies it; an abstract one's statement.
         if isinstance(matrix, jax.ShapeDtypeStruct):
@@ -1963,7 +1960,6 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
     # space is float0's, so its zeros join no VJP.
     reached = tuple(at for at, cotangent in enumerate(cotangents)
                     if cotangent is not None and jnp.issubdtype(dtypes[at], jnp.inexact))
-    from .templates.gemm import quantized
 
     forms = stated_forms(epilogue) or (None,) * len(dtypes)
 

@@ -552,15 +552,13 @@ def _launched_epilogue(staged, written, program, values, axes: tuple, names: tup
     declared = _declared(functools.partial(_tiled, staged, treedef, value_types, kept, out_treedef, acc),
                          written, treedef, out_treedef, acc, value_types, kept)
     out_forms, scale = None, ()
-    if isinstance(last, Summing):
+    if isinstance(last, LastStage):
         dtypes = last.stored(dtypes)
-        out_forms = (None,) * last.held + (SUMMED,) + (None,) * len(names)
+        out_forms = last.forms(len(dtypes))
     if isinstance(last, Quantizing):
         # The quantize's values, the consumer's outputs' last, its codes and block scales in its forms;
         # NVFP4's supplied tensor scale a side one a row (`quantized.QuantizedRows`').
         stage, held = last.stage, last.held
-        dtypes = last.stored(dtypes)
-        out_forms = (None,) * held + stage.forms + (None,) * len(names)
         outputs += 1
         if last.scale is not None:
             scale = (bits.nvfp4_given_scale(last.scale(given)),)
@@ -602,6 +600,15 @@ class LastStage:
         """The launch's outputs' dtypes from the head's."""
         raise NotImplementedError
 
+    @property
+    def own(self) -> tuple:
+        """The forms the launch stores the stage's values in (`hooks.Formed`), in the stage's place."""
+        raise NotImplementedError
+
+    def forms(self, count: int) -> tuple:
+        """The launch's `count` outputs' forms (`stored`'s): the stage's own in its place, tiles elsewhere."""
+        return (None,) * self.held + self.own + (None,) * (count - self.held - len(self.own))
+
     def assembled(self, stored: Sequence[jax.Array], *scale: jax.Array):
         """The consumer's outputs from the launch's (`stored`)."""
         raise NotImplementedError
@@ -620,6 +627,10 @@ class Summing(LastStage):
     columns]` value is stored for it (`LastStage`'s head the value's program)."""
 
     dtype: jnp.dtype
+
+    @property
+    def own(self) -> tuple:
+        return (SUMMED,)
 
     def stored(self, dtypes: tuple) -> tuple:
         """The launch's outputs' dtypes from the head's: the summed value's fp32 partials in its place."""
@@ -645,6 +656,10 @@ class Quantizing(LastStage):
 
     stage: quantized.QuantizeStage
     scale: Callable | None
+
+    @property
+    def own(self) -> tuple:
+        return self.stage.forms
 
     def stored(self, dtypes: tuple) -> tuple:
         """The launch's outputs' dtypes from the head's (`dtypes`, the names' values past them, `_named`):
@@ -771,14 +786,15 @@ def _split_before(closed, place: int) -> tuple[Callable, tuple[int, ...], tuple[
 
 def _summed_alike(last, staged, values, acc, summed: Callable[[tuple], bool]):
     """A last stage (`LastStage`) whose launch's outputs, the names' values among them (`staged`'s,
-    `_named`), sum the product as its declared dtype does (`summed` of their dtypes, `product.declared`'s
-    exact sums), as it is; its refusal where they would sum it otherwise (an fp32 product above the default
-    precision read only through the quantize; a 16-bit one an fp32 named value would promote); any other
-    stage as given."""
+    `_named`), sum the product as its declared dtype does (`summed` of their dtypes but a summed value's
+    partials, `quantized.summing`, `product.declared`'s exact sums), as it is; its refusal where they would
+    sum it otherwise (an fp32 product above the default precision read only through the quantize; a 16-bit
+    one an fp32 named value would promote); any other stage as given."""
     if not isinstance(last, LastStage):
         return last
     launched = last.stored(tuple(leaf.dtype for leaf in jax.tree.leaves(jax.eval_shape(staged, values, acc))))
-    if summed((acc.dtype,)) == summed(launched):
+    # A summed value's fp32 partials sum the epilogue's value, not the product (`quantized.summing`).
+    if summed((acc.dtype,)) == summed(quantized.summing(launched, last.forms(len(launched)))):
         return last
     return Refusal('quantized_sums' if isinstance(last, Quantizing) else 'summed_sums',
                    "the launch's outputs would sum the product otherwise than its declared dtype does")
