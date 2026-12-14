@@ -116,8 +116,8 @@ def widened_alone(executable) -> list[str]:
     from dew.telemetry.instrumentation import hlo_instructions
 
     return sorted(name for name, instruction in hlo_instructions(executable).items()
-                  if instruction.op == "fusion" and instruction.element == "f32" and len(instruction.dims) >= 2
-                  and instruction.fused <= {"convert", "parameter", "bitcast"}
+                  if instruction.op == "fusion" and instruction.element == "f32"
+                  and len(instruction.dims) >= 2 and instruction.fused <= {"convert", "parameter", "bitcast"}
                   and any("transpose(" in traced.op_name and "rematted_computation" not in traced.op_name
                           for traced in instruction.traced))
 
