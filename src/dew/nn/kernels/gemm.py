@@ -748,6 +748,14 @@ def gemm_t(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None, *, pro
                    precision=precision, interpret_on_cpu=interpret_on_cpu, gather=gather, epilogue=epilogue)
 
 
+def _summed_dtype(epilogue: Callable | None, dtype):
+    """The dtype a kernel gradient's sums are stored as: its epilogue's result's (a rounding's, which its sums
+    follow as a narrow output's do: `grouped_matmul._summed`), else its output's `dtype`."""
+    if epilogue is None:
+        return dtype
+    return jax.eval_shape(epilogue, jax.ShapeDtypeStruct((8, 8), jnp.float32)).dtype
+
+
 def _stored_through(epilogue: Callable | None, sums: jax.Array, dtype) -> jax.Array:
     """A kernel gradient's `sums` through its `epilogue` where given, in `dtype` (`gemm_t`'s)."""
     return (sums if epilogue is None else epilogue(sums)).astype(dtype)
@@ -810,7 +818,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         call = grouped_matmul.tgmm_call(lhs.astype(compute), rhs.astype(compute), group_sizes, sides,
                                         tables if tabled else None, out_dtype=out_dtype,
                                         hooks=hooks, interpret=interpret, promoted=product.promoted,
-                                        dense=dense)
+                                        dense=dense, summed_as=_summed_dtype(epilogue, out_dtype))
         launch = grouped_matmul.launched(*call, product=product, whole=whole)
         # A kernel gradient is one product: no launch takes it apart.
         direct = not interpret and not targets.tpu(generation.gpu_target())

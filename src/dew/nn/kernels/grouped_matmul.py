@@ -561,7 +561,7 @@ def _summed(promoted: bool, tokens, out_dtype) -> bool | None:
 
 def tgmm_call(tokens, cotangent, sizes, prologue_operands: tuple = (), gather: tuple | None = None, *,
               out_dtype, hooks: Hooks = NO_HOOKS, interpret: bool, promoted: bool = False,
-              dense: bool = False, beside: tuple = ()) -> tuple:
+              dense: bool = False, beside: tuple = (), summed_as=None) -> tuple:
     """The launches, arguments and options of each group's rows of `tokens` transposed times its rows of
     `cotangent`, both of one dtype, with the template's prologue
     (`gemm.gemm_t`); `promoted` and `dense` as `gmm_call`'s; `gather`, a table for either operand
@@ -570,10 +570,12 @@ def tgmm_call(tokens, cotangent, sizes, prologue_operands: tuple = (), gather: t
     they lie), Mosaic GPU's launch's alone; an empty pair of them none (`tgmm_gather`), so the call routes,
     keys and binds as one with none; `beside`, further cotangents of the same rows and dtype side by side
     with `cotangent`, each one's gradient an output of the one launch (`mosaic_tgmm.tgmm`'s `beside`: a gated
-    MLP's gate and up kernel gradients reading the rows once), Mosaic GPU's launch's alone."""
+    MLP's gate and up kernel gradients reading the rows once), Mosaic GPU's launch's alone; `summed_as`, the
+    dtype its sums are stored as where an epilogue rounds them before `out_dtype` (`gemm.gemm_t`'s), which
+    its exact sums follow (`_summed`)."""
     gather = tgmm_gather(gather)
     arguments = (tokens, cotangent, sizes, tuple(prologue_operands),
                  *(() if gather is None and not beside else (gather,)), *((tuple(beside),) if beside else ()))
     options = {'out_dtype': jnp.dtype(out_dtype).name, 'hooks': hooks, 'interpret': interpret,
-               'exact_sums': _summed(promoted, tokens, out_dtype), 'dense': dense}
+               'exact_sums': _summed(promoted, tokens, summed_as or out_dtype), 'dense': dense}
     return _TGMMS, arguments, options
