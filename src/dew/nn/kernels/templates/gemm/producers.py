@@ -11,11 +11,12 @@ from dew.nn.kernels.templates.gemm import pricing, tiling
 
 
 def _stated(op, ba, config: tiling.Tiles, top: int, target) -> tuple[dict[str, int] | None, bool]:
-    """The stated producer cap `{op.KERNEL: cap}` for a tensor-memory family whose consumers exceed `top`,
-    and whether starting above the floor fits (`False` when `stated_producer` is None)."""
+    """The stated producer cap `{op.KERNEL: cap}` where the consumers' model exceeds `top` (the cap leaving
+    them their stated registers, `resources.stated_producer`), and whether starting above the floor fits
+    (`False` when `stated_producer` is None). Either family's: a tensor-memory one's start (`started`), and a
+    climb past a spilling least's first rung (`rungs`), where a warpgroup MMA's consumers, holding their
+    accumulators, need more than the top's share and a producer more than the least."""
     family = pricing.family_of(config, ba.arguments['tokens'].dtype, target)
-    if not family.tensor_columns(pricing.tile_columns(config, family), 1):
-        return None, True
     regs = op.registers(ba, config, target)
     if regs is None or regs <= top:
         return None, True
@@ -69,12 +70,15 @@ def _top(op, ba, config: tiling.Tiles, target=None) -> int | None:
 
 def rungs(op, ba, config: tiling.Tiles, target=None) -> Iterator[tiling.Tiles]:
     """The tiles a refused `config`'s gathering producer (`_top`) steps through where a compile refused it
-    with `op`'s kernel (`op.KERNEL`) spilling: its ladder below it in turn, its top first where `config`
-    states none, then a setmaxnreg step lower each (`resources.Producers.stepped`), each the next rung's
-    whether or not the last spilled, so certification asks them in turn, the first that holds taken
-    (`tuning.KernelOp._climbed`); none where it gathers nothing (a spill beside a producer of TMA copies
-    alone is its consumers', which a raise of the producer starves). The assembler, not a model, finds a
-    producer's registers."""
+    with `op`'s kernel (`op.KERNEL`) spilling: its ladder below it in turn, the cap its consumers' model
+    leaves the producer first where that model passes the top (`_stated`), then its top, then a setmaxnreg
+    step lower each (`resources.Producers.stepped`), each the next rung's whether or not the last spilled,
+    so certification asks them in turn, the first that holds taken (`tuning.KernelOp._climbed`); none where
+    it gathers nothing (a spill beside a producer of TMA copies alone is its consumers', which a raise of
+    the producer starves). The assembler, not a model, finds a producer's registers; the stated rung is the
+    one a derivation's legality holds (`_Mosaic._refused`): an H100's fused gated paired launch at 128 x 128,
+    its producer spilling at the least and its consumers' model 208, walked down from the top spilled at
+    every rung to 128, held at 120 (consumers 192) and, past its model there, stepped down to 128 x 64."""
     target = op.launch_target() if target is None else target
     with generation.as_target(target):
         top = _top(op, ba, config, target)

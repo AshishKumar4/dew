@@ -20,6 +20,70 @@ at its tile's group (`at_group`), the axis indexed away (`held`), and hands its 
 tile's rows (`by_rows`), as the portable program reads it repeated at each row."""
 
 
+RUNS = 'runs'
+"""An epilogue side operand's axis of the runs a narrowed output is computed from (`quantized.Form.narrowed`,
+row 16710): `[rows, runs, columns]`, its columns the narrowed output's, each run's laid as its own matrix's.
+A launch interleaving the runs' matrices a column run at a time (`templates.gemm.wide.interleaved`) reads it a
+run at a time: its runs flattened `[rows, runs * columns]`, each run a side of the launch along its own
+column axis (`run_axis`), its tile `[rows, columns / runs]` of the accumulator's columns at the run's own
+(`run_origins`), its hook taking each run's tile in their order where the operand's was; XLA's program reads
+each run's slice (`templates.gemm.sides.rows`): a hyper-connection's streams read beside the product whose
+columns gate them, none copied out of the streams' layout."""
+
+
+def run_axis(run: int, runs: int) -> str:
+    """The column axis one run of a `RUNS` side operand follows as its launch reads it (`run_of`): `run` of
+    `runs`, its columns the run's span of the operand's flattened runs, its other runs' the same array."""
+    return f'{RUNS} {run}/{runs}'
+
+
+def run_of(axis) -> tuple[int, int] | None:
+    """The run and the runs of a `run_axis`, None for any other axis."""
+    if not isinstance(axis, str) or not axis.startswith(f'{RUNS} '):
+        return None
+    run, runs = axis[len(RUNS) + 1:].split('/')
+    return int(run), int(runs)
+
+
+def runs_in(axes: Sequence[str]) -> int:
+    """The runs a side tile on `axes` is one of (`run_axis`), whose columns are the tile's a `runs`-th: 1 for
+    a side of no runs."""
+    return next((found[1] for found in map(run_of, axes) if found is not None), 1)
+
+
+def run_index(axes: Sequence[str]) -> int:
+    """The run a side on `axes` reads (`run_axis`), 0 for a side of no runs."""
+    return next((found[0] for found in map(run_of, axes) if found is not None), 0)
+
+
+def run_columns(by_axis: Mapping, axes: Sequence[str]) -> dict:
+    """`by_axis` as a side on `axes` reads it: its 'columns' entry (an extent, a slice or a `pl.ds`) a
+    `runs_in`-th of the accumulator's, the narrowed output's columns a run's tile holds (`RUNS`)."""
+    runs = runs_in(axes)
+    if runs == 1 or 'columns' not in by_axis:
+        return dict(by_axis)
+    columns = by_axis['columns']
+    if isinstance(columns, slice):
+        narrowed = slice(columns.start // runs, columns.stop // runs)
+    elif isinstance(columns, pl.Slice):
+        narrowed = pl.ds(columns.start // runs, columns.size // runs)
+    else:
+        narrowed = columns // runs
+    return {**by_axis, 'columns': narrowed}
+
+
+def run_origins(origins: Mapping, axes: Sequence[str], shape: Sequence[int]) -> dict:
+    """A launch's `origins` of a side on `axes` of `shape` as its copy reads its run (`run_axis`): along the
+    run's axis, the narrowed output's columns (`run_columns`) past the run's first, its operand's flattened
+    columns a `runs`-th each; any other side's as given."""
+    found = next(((at, run) for at, axis in enumerate(axes) if (run := run_of(axis)) is not None), None)
+    if found is None:
+        return dict(origins)
+    at, (run, runs) = found
+    columns = run_columns(origins, axes)['columns']
+    return {**origins, axes[at]: pl.ds(run * (shape[at] // runs) + columns.start, columns.size)}
+
+
 def named[T](axes: Sequence[str], by_axis: Mapping[str, T]) -> tuple[T, ...]:
     """`by_axis[axis]` for each of `axes`, in their order: an operand's block extents or origins, every axis
     stated."""
@@ -72,8 +136,9 @@ def placed[T](axes: Sequence[str], by_axis: Mapping[str, T],
 
 def held(axes: Sequence[str]) -> tuple[str, ...]:
     """The axes of a side operand's tile as a launch holds it: all but `GROUPS`, along which it reads one
-    group's."""
-    return tuple(axis for axis in axes if axis != GROUPS)
+    group's; a run's axis (`run_axis`) its tile's columns, a `runs`-th of the accumulator's
+    (`run_columns`)."""
+    return tuple('columns' if run_of(axis) is not None else axis for axis in axes if axis != GROUPS)
 
 
 def at_group(axes: Sequence[str], shape: Sequence[int], group) -> dict:

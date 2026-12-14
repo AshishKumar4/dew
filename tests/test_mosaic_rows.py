@@ -245,3 +245,72 @@ def test_a_norms_reverse_finds_the_programs_its_rows_walk_on_the_warpgroup():
                  rows.whole_programs(target, 4096, 151, 1, 342, mosaic=True),
                  rows.whole_programs(target, 4096, 8192, 1, 342, mosaic=False))
     assert found == (256, None, None, None)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["plain", "stream"])
+def test_an_ungated_norms_wide_rows_take_the_masked_launch_at_their_own_warps(stream):
+    """An ungated norm's training step over bf16 rows on an sm90, one wide row a program, a plain norm's and a
+    stream's seam's (its branch joined, both its outputs read): forward and reverse on Triton's masked launch
+    at the fewest warps whose threads hold at most `norm_swiglu.ROW_SHARE` of the row each, two at 2560 wide
+    and eight at 4096, where four took the row engine's warpgroup walk, which ran slower on an H100 at both;
+    256-wide heads, several rows a program, at four as they were."""
+    from dew.nn.kernels import norm_swiglu
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.norms import rms_normalized, stream_rms_normalized
+
+    def step(x, branch, scale, cotangent):
+        def forward(x, branch, scale):
+            if stream:
+                return stream_rms_normalized(x, branch, scale, 1e-6, jnp.bfloat16, scale_offset=False,
+                                             scale_after_cast=False, fp32_statistics=True,
+                                             implementation="pallas")
+            return (rms_normalized(x, scale, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False,
+                                   fp32_statistics=True, implementation="pallas"),)
+
+        outs, pull = jax.vjp(forward, x, branch, scale)
+        return outs, *pull((cotangent,) * len(outs))
+
+    found = {}
+    for width in (2560, 4096, 256):
+        rows = jax.ShapeDtypeStruct((12288, width), jnp.bfloat16)
+        with generation.assumed("sm90"), tuning.seen() as seen:
+            scale = jax.ShapeDtypeStruct((width,), jnp.float32)
+            lowered = lowered_for(step, (rows, rows, scale, rows), "sm90")
+        configs = (norm_swiglu.RowsConfig, norm_swiglu.ReverseConfig)
+        found[width] = (sorted({(type(each.op).__name__, each.config.warps) for each in seen
+                                if isinstance(each.config, configs)}),
+                        [call.kind for call in kernel_calls(lowered, unrun=True)])
+    assert found[2560] == ([("RmsBackward", 2), ("RmsForward", 2)], ["triton"] * 2), found
+    assert found[4096] == ([("RmsBackward", 8), ("RmsForward", 8)], ["triton"] * 2), found
+    assert found[256] == ([("RmsBackward", 4), ("RmsForward", 4)], ["triton"] * 2), found
+
+
+def test_an_ungated_norms_one_row_reverse_takes_the_programs_its_multiprocessors_hold():
+    """An ungated norm's one-row reverse on the masked launch over 12288 bf16 rows on an sm90: two programs a
+    multiprocessor at eight warps (4096 wide, and 4032, a width the warpgroup walk refuses) and four at two
+    (2560), where 1024 programs, each's fp32 partial row a sixth of the bytes its rows moved, ran 4-10%
+    slower on an H100; a weight a row of each 4 (a hyper-connection's streams' norm), whose launch runs a
+    residue's programs 4 times over, a quarter of them each; over 1024 rows, fewer than such a grid walks
+    twelve each, twelve rows a program as before."""
+    from dew.nn.kernels import norm_swiglu
+    from dew.nn.norms import rms_normalized
+
+    def step(x, scale, cotangent):
+        def forward(x, scale):
+            return rms_normalized(x, scale, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False,
+                                  fp32_statistics=True, implementation="pallas")
+
+        return jax.vjp(forward, x, scale)[1](cotangent)
+
+    found, count = {}, 0
+    for shape, weight in (((12288, 4096), (4096,)), ((12288, 2560), (2560,)), ((1024, 4096), (4096,)),
+                          ((12288, 4032), (4032,)), ((3072, 4, 4096), (4, 4096))):
+        x = jax.ShapeDtypeStruct(shape, jnp.bfloat16)
+        with generation.assumed("sm90"), tuning.seen() as seen:
+            lowered_for(step, (x, jax.ShapeDtypeStruct(weight, jnp.float32), x), "sm90")
+            count = generation.gpu_target().multiprocessors
+        [config] = {each.config for each in seen if isinstance(each.config, norm_swiglu.ReverseConfig)}
+        found[shape] = (config.programs, config.warps)
+    expected = {(12288, 4096): (2 * count, 8), (12288, 2560): (4 * count, 2), (1024, 4096): (86, 8),
+                (12288, 4032): (2 * count, 8), (3072, 4, 4096): (2 * count // 4, 8)}
+    assert found == expected, found

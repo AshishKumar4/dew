@@ -362,7 +362,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     def _epilogue_registers(ba, config: tiling.Tiles, stored: tuple, target=None) -> int:
         """The epilogue's values beyond the mainloop's held set, delegated to `pricing.epilogue_registers`
         (row 11982)."""
-        from .templates.axes import held as held_axes
+        from .templates.axes import held as held_axes, run_index
         from .templates.gemm import pricing, quantized
         from .templates.gemm.hooks import read_out
 
@@ -375,9 +375,10 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                       for side, axes in zip(ba.arguments.get('epilogue_operands', ()), hooks.epilogue_axes,
                                             strict=True) if held_axes(axes) == ('columns',))
         vectors += family.column_registers(columns, jnp.float32) if hooks.accumulators > 1 else 0
+        # A `runs` side's runs together one tile (`axes.run_axis`: each a `runs`-th of its columns).
         tiles = tuple(side.dtype for side, axes in zip(ba.arguments.get('epilogue_operands', ()),
                                                        hooks.epilogue_axes, strict=True)
-                      if len(held_axes(axes)) > 1)
+                      if len(held_axes(axes)) > 1 and run_index(axes) == 0)
         out_dtypes = hooks.out_dtypes or stored
         return pricing.epilogue_registers(family, config.share, columns, out_dtypes, vectors=vectors,
                                           tiles=tiles, has_hook=True, staging=config.staging,
@@ -515,13 +516,14 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         takes the tile so (`candidate`: a grouped call's rows stored from its group's first take whole
         128-byte rows, row 14182); then outputs a form reduces a block a chunk (`quantized.formed`); then, a
         plain walk's, chunks that divide its block's parts (`_parts_staged`)."""
-        from .templates.axes import held as held_axes
+        from .templates.axes import held as held_axes, run_index
         from .templates.gemm import pricing, quantized
         from .templates.gemm.hooks import column_local
 
         hooks = ba.arguments['hooks']
         if hooks.epilogue is not None and column_local(hooks.epilogue):
-            held = hooks.accumulators + sum(len(held_axes(axes)) > 1 for axes in hooks.epilogue_axes)
+            held = hooks.accumulators + sum(len(held_axes(axes)) > 1 and run_index(axes) == 0
+                                            for axes in hooks.epilogue_axes)
             family = pricing.family_of(tile, ba.arguments['tokens'].dtype, target)
             forms = quantized.forms_of(hooks.out_forms, _stored_dtypes(ba))
             if ((staging := pricing.hook_staging(tile, family, held, forms)) is not None
@@ -625,6 +627,14 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         over its waves, its stores and a split's partials."""
         walk = self._priced(ba, tile, target)
         return math.inf if walk is None else walk.seconds(tile.splits)
+
+    def derived_seconds(self, ba, target) -> float | None:
+        """The seconds the launch's walk of `ba` takes at the tile it derives on `target` (`eligible_tile`,
+        `_walk_seconds`), read before the call runs (`fused_gemm.launch_seconds`); None where it derives no
+        tile or the target states no rate."""
+        tile = self.eligible_tile(ba, target)
+        seconds = math.inf if tile is None else self._walk_seconds(ba, tile, target)
+        return None if math.isinf(seconds) else seconds
 
     def sums_exactly(self, ba) -> bool:
         """Whether a call that leaves its sums to the launch (an fp32 output at the default precision,
@@ -942,7 +952,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         copy's extent along its axis (`mosaic.Family.copy_extent`); none a compile of this process found
         spilling (`report.refused`), so the derivation takes the next tile by its own rule."""
         from .templates.axes import held as held_axes
-        from .templates.gemm import mosaic_gpu, pricing, quantized
+        from .templates.gemm import mosaic_gpu, pricing, quantized, sides as hook_sides
         named = next((bundle for group in self._groups(ba, target) for bundle in group
                       if bundle.name == config.family), None)
         family = None if named is None else pricing.turned(named, config)
@@ -970,6 +980,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             return False
         if hooks.out_forms and (not self.STORES_FORMS or quantized.forms_refusal(
                 hooks.out_forms, config, dense=bool(ba.arguments.get('dense')))):
+            return False
+        if hook_sides.runs_refusal(hooks.epilogue_axes, (*config.issued(family), *(config.staging or ())[:1]),
+                                   family):
             return False
         sides = (('prologue_operands', hooks.prologue_axes), ('epilogue_operands', hooks.epilogue_axes))
         vectors = {(axis, jnp.dtype(side.dtype)) for name, axes_of in sides
@@ -2336,7 +2349,7 @@ def _grown(value, dims: dict | tuple, extents: dict):
 
 def _side_dims(sides: tuple, axes_of: tuple, padded: dict[str, str]) -> tuple:
     """Each side operand's dimensions by padded axis (`_grown`'s `dims`): those along a launch axis `padded`
-    maps to one ('depth', or 'columns' to the width)."""
+    maps to one ('depth', or 'columns' to the width; a run's columns, `axes.run_axis`, none)."""
     return tuple({dim: padded[axis] for dim, axis in enumerate(axes) if axis in padded}
                  for side, axes in zip(sides, axes_of, strict=True))
 

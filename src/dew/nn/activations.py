@@ -320,11 +320,17 @@ def gated_hook(activation: str, limit: float | None = None) -> Callable[[jax.Arr
 def rounded_gated(hook: Callable, dtype) -> Callable:
     """A paired product's epilogue (`gemm.gemm`'s): its two accumulators rounded to `dtype` and `hook`'s
     gated product of the rounded pair (`gated_hook`), the three a fused gated MLP keeps
-    (`dew.nn.gated_mlp.fused_products`, `dew.nn.moe.gated_experts`)."""
+    (`dew.nn.gated_mlp.fused_products`, `dew.nn.moe.gated_experts`), declared column-local as `hook` is.
+    Read out whole, the three outputs' registers put a paired launch's 128-column tile over an H100
+    consumer's budget, so its launch took 64 columns, gathering its rows twice as often."""
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+
     def epilogue(first, second):
         first, second = first.astype(dtype), second.astype(dtype)
         return first, second, hook(first, second)
-    return epilogue
+
+    # Entrywise in its two accumulators, so a GEMM reads its tile out a chunk of columns at a time.
+    return ColumnLocal(epilogue, rows_local=True)
 
 
 def _gated(activate: Callable[[jax.Array], jax.Array], rounding: Callable = rounded_to

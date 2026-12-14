@@ -125,7 +125,8 @@ def conv_bias(bias: jax.Array, leading: tuple[int, ...]) -> jax.Array:
     """A conv's bias `[C]` added at every row and token of `leading` `[B, S]` through Dew's one broadcast
     (`precision.broadcast_summed`, as `spread_taps`' taps), its gradient the wide pre-activation cotangent's
     plain fp32 sum over them, as torch's and causal-conv1d's: the one rule of a conv's bias, XLA's conv's
-    (`xla_conv1d`), a decode step's (`recurrence`) and the kernels' (`templates.recurrence.conv`)."""
+    (`xla_conv1d`), a decode step's (`recurrence`) and the kernels' forward (`templates.recurrence.conv`),
+    whose backward sums it as it sums the taps' (`conv._backward_walk`)."""
     return broadcast_summed(bias, (*leading, bias.shape[0]), (len(leading),))
 
 

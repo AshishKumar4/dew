@@ -500,7 +500,7 @@ def test_a_serial_launchs_programs_overlap_their_turns_only_on_a_die_that_measur
     target = generation.gpu_target(part)
     programs = 2 * target.multiprocessors
     work = Work(flops=programs * 4e9, operations=programs * 8e7)
-    one, two = (cost.launch_seconds(work, programs, target, resident=resident, serial=True)
+    one, two = (cost.launch_seconds(work, programs, target, resident=resident, serial=cost.Serial())
                 for resident in (1, 2))
     assert (two < one, two == one) == (overlapped, not overlapped)
 

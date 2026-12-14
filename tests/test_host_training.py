@@ -677,9 +677,12 @@ def test_a_fit_its_devices_hold_only_streamed_trains_as_the_streamed_layout_stat
         stated = streaming_decoder(Layout(), optimizer=STREAMING_ADAM)
         with pytest.raises(PlanRefused):
             stated.fit(streaming_data(), steps=1, log_every=100)
+        # Saved by a run stating the layout the chosen one took, which a resume reads off its checkpoint as it
+        # reads a chosen one's (`streaming.resumed_layout`), without a second search of the devices' plans.
         path = str(tmp_path / "run")
-        streaming_decoder(checkpoints=Checkpoints(path), optimizer=STREAMING_ADAM).fit(
-            streaming_data(), steps=1, checkpoint_every=1, log_every=100)
+        streaming_decoder(Layout(host=("variables",)), checkpoints=Checkpoints(path),
+                          optimizer=STREAMING_ADAM).fit(streaming_data(), steps=1, checkpoint_every=1,
+                                                        log_every=100)
     # The one plan its devices hold: laid out as the streamed layout states, through its construction.
     assert chosen.layout_choice is not None and chosen.layout_choice.streams, chosen.layout_choice
     assert chosen.host_master and chosen.layout == given.layout, chosen.layout_choice

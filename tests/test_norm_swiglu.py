@@ -11,7 +11,9 @@ import numpy as np
 import pytest
 from arm_arithmetic import drawn_on_the_host
 from jax.sharding import Mesh
+from memory_blend_matrix import portable as blend_portable
 from reference_error import assert_as_exact, equations, with_gradients
+from sinkhorn_matrix import portable as sinkhorn_portable
 from tuned import each_config
 
 from dew.nn import attention, norms
@@ -37,6 +39,44 @@ def fused_seam(epsilon: float, dtype, offset: bool, after_cast: bool, *, axes=No
 
     return lambda x, branch, scale: norm_swiglu.stream_rms_norm(x, branch, scale, epsilon, dtype, offset,
                                                                after_cast, portable, axes=axes)
+
+
+def injected_seam(epsilon: float, dtype):
+    """A hyper-connection's write into its streams `x` `[..., groups, width]`, `inject` `[..., groups]` times
+    the branch `[..., width]` rounded to the streams' dtype as it adds, and each stream's norm under a weight
+    a row a stream (`1 + w`), all in XLA: the injected seam's portable path and its truth in float64."""
+    def seam(x, branch, inject, scale):
+        stream = x + (inject[..., None] * branch[..., None, :]).astype(x.dtype)
+        return stream_rms_normalized(stream, None, scale, epsilon, dtype, scale_offset=True,
+                                     scale_after_cast=False, fp32_statistics=True, implementation="xla")
+
+    return seam
+
+
+def fused_injected(epsilon: float, dtype, *, axes=None):
+    """The injected grouped seam fused (`norm_swiglu.injected_stream_rms_norm`), as `fused_seam` is."""
+    return lambda x, branch, inject, scale: norm_swiglu.injected_stream_rms_norm(
+        x, branch, inject, scale, epsilon, dtype, offset=True, after_cast=False,
+        portable=injected_seam(epsilon, dtype), axes=axes)
+
+
+def injected_operands(shape, dtype, draw: int = 0):
+    """A token's streams `[..., groups, width]`, the branch its write joins them `[..., width]`, an injection
+    a stream about 1 (a write's `2 * sigmoid`), a weight a row a stream about 0.7, and the seam's cotangent,
+    the streams' and the norm's side by side (`joined`)."""
+    *lead, groups, width = shape
+    x = jax.random.normal(drawn_key(23, draw), shape).astype(dtype)
+    branch = jax.random.normal(drawn_key(26, draw), (*lead, width)).astype(dtype)
+    inject = (2 * jax.nn.sigmoid(jax.random.normal(drawn_key(27, draw), (*lead, groups)))).astype(dtype)
+    scale = (0.7 + 0.2 * jax.random.normal(drawn_key(24, draw), (groups, width))).astype(jnp.float32)
+    seed = jax.random.normal(drawn_key(25, draw), (*shape[:-1], 2 * width)).astype(dtype)
+    return (x, branch, inject, scale), seed
+
+
+def joined(seam):
+    """`seam`'s two outputs, the stream and its norm, side by side along the features: one output a comparison
+    or a contract pulls back."""
+    return lambda *operands: jnp.concatenate(seam(*operands), axis=-1)
 
 
 def fused_activated(epsilon: float, activation, *, axes=None):
@@ -94,7 +134,8 @@ SEEDS = {(2, 3, 31): 32, (3, 257, 17): 32, (2, 3, 1000): 32, (4099, 256): 8, (24
          "step of distinct rows": 8, (5, 1000): 32, (2, 3, 4, 31): 64, (2, 64, 16, 128): 8,
          (2, 1, 16, 128): 32, (7, 1000): 32, (3, 4096): 32, (5, 37): 32, (24576, 1000): 8, (2, 31): 32,
          "composed": 32, "gates": 8, (25, 9000): 8, "module": 8, "per shard": 8, "c53 rms_norm": 8,
-         "c53 swiglu": 8}
+         "c53 swiglu": 8, "sinkhorn 4": 32, "sinkhorn 8": 32, "blend 64": 32, "blend 1000": 32,
+         "injected 31": 64, "injected 1000": 32}
 """Each shape's declared seeds for check 1 (`assert_as_exact`), sized by `seeds_for`: the fewest for which
 XLA compared with itself resolves the factor in every output and gradient (on armada)."""
 
@@ -411,27 +452,133 @@ def test_a_custom_derivative_activation_after_the_norm_differentiates_on_a_padde
             SEEDS[(2, 3, 31)])
 
 
-@pytest.mark.parametrize("width", [2560, 4096])
-def test_a_pre_norm_seams_forward_and_reverse_each_run_one_warpgroup_launch(width):
-    """A pre-norm's fused seam (`norms.stream_rms_normalized`: the residual stream and its RMS norm) at a 4B's
-    and an 8B's hidden width on an H100, forward and reverse: each a Mosaic GPU launch (`rows.reduce_rows`'
-    warpgroup walk: 2560 wide in five tiles, each row staged in shared memory; 4096 wide in one), no masked
-    Triton tile; the reverse at the walk's own warps and programs (`rows.whole_programs`: eight warps, or a
-    count of programs no rows divided, kept it masked)."""
+@pytest.mark.parametrize("width", [31, 1000])
+def test_a_hyper_connections_write_and_its_streams_norms_hold_the_float64_gate(width):
+    """The streams a hyper-connection's write joins `inject * branch` into and each stream's norm, fused
+    (`norm_swiglu.injected_stream_rms_norm`): the branch a token's row and the injection a stream's value,
+    each read where its stream's row is: the streams, their norms and every operand's gradient on par with
+    XLA's write then grouped norm (check 1), over a masked row and a row of several tiles."""
+    dtype = jnp.bfloat16
+    compare((joined(injected_seam(1e-5, dtype)), joined(fused_injected(1e-5, dtype)),
+             joined(injected_seam(1e-5, jnp.float64))),
+            functools.partial(injected_operands, (2, 3, 4, width), dtype),
+            ("seam", "x", "branch", "inject", "scale"), SEEDS[f"injected {width}"])
+
+
+def test_a_hyper_connections_write_and_its_streams_norms_run_one_launch_each_way():
+    """The injected seam at a hyper-connected 4-stream model's width on an H100, forward and reverse: each one
+    launch, Triton's masked one at the norm's own warps as every ungated norm's wide rows take
+    (`norm_swiglu._row_warps`), the forward reading the branch at its token's row and the injection at its
+    stream's, no `[tokens, streams, width]` product formed before it."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.lowered import kernel_calls
 
-    def step(x, branch, scale, cotangent):
-        def seam(x, branch, scale):
-            return stream_rms_normalized(x, branch, scale, 1e-6, jnp.bfloat16, scale_offset=False,
-                                         scale_after_cast=False, fp32_statistics=True,
-                                         implementation="pallas")
-        _, pull = jax.vjp(seam, x, branch, scale)
+    fused = fused_injected(1e-6, jnp.bfloat16)
+
+    def step(x, branch, inject, scale, cotangent):
+        _, pull = jax.vjp(fused, x, branch, inject, scale)
         return pull((cotangent, cotangent))
 
-    rows = jax.ShapeDtypeStruct((1024, width), jnp.bfloat16)
-    specs = (rows, rows, jax.ShapeDtypeStruct((width,), jnp.float32), rows)
+    streams = jax.ShapeDtypeStruct((256, 4, 2048), jnp.bfloat16)
+    specs = (streams, jax.ShapeDtypeStruct((256, 2048), jnp.bfloat16),
+             jax.ShapeDtypeStruct((256, 4), jnp.bfloat16), jax.ShapeDtypeStruct((4, 2048), jnp.float32),
+             streams)
     with generation.assumed("sm90"):
         lowered = lowered_for(step, specs, "sm90")
-    assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"] * 2
+    assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["triton"] * 2
+
+
+def test_an_injected_seam_refuses_a_mesh_that_splits_its_streams_groups():
+    """The injected seam's kernel runs on shards that hold each token's groups whole: a mesh splitting the
+    streams' group axis would hand each shard part of the groups and the whole branch row, laid as its
+    features were split, so the selector refuses the placement (`norm_case`'s `placed`), whether the weight
+    is a row a group or one row; a split of the tokens alone it takes."""
+    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
+
+    mesh = AbstractMesh((2,), ("tp",), axis_types=(AxisType.Explicit,))
+
+    def placed(spec, scale_shape):
+        def typed(shape, dtype, spec):
+            return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, spec))
+
+        streams = typed((8, 4, 256), jnp.bfloat16, spec)
+        branch = typed((8, 256), jnp.bfloat16, PartitionSpec(spec[0], None))
+        inject = typed((8, 4), jnp.bfloat16, PartitionSpec(*spec[:2]))
+        scale = typed(scale_shape, jnp.float32, PartitionSpec())
+        found = []
+
+        def case(streams, branch, inject, scale):
+            found.append(norm_swiglu.norm_case(streams, scale, jnp.bfloat16, None, branch=branch,
+                                               inject=inject).placed)
+            return streams
+
+        with jax.sharding.use_abstract_mesh(mesh):
+            jax.eval_shape(case, streams, branch, inject, scale)
+        return found[0]
+
+    for scale_shape in ((4, 256), (256,)):
+        assert not placed(PartitionSpec(None, "tp", None), scale_shape), scale_shape
+        assert placed(PartitionSpec("tp", None, None), scale_shape), scale_shape
+
+
+def fused_sinkhorn(*, axes=None):
+    """The Sinkhorn kernel called itself (`norm_swiglu.softmax_sinkhorn`), as `fused_seam` is."""
+    return lambda logits: norm_swiglu.softmax_sinkhorn(logits, 10, 1e-6, sinkhorn_portable, axes=axes)
+
+
+@pytest.mark.parametrize("size", [4, 8])
+def test_a_sinkhorn_normalized_softmax_and_its_gradient_hold_the_float64_gate(size):
+    """Each `[H, H]` matrix's softmax normalized by Sinkhorn's alternating sums, every step in registers
+    (`norm_swiglu.softmax_sinkhorn`): the matrices and the logits' gradient, its reverse recomputing each
+    step, on par with XLA's loop (check 1), over a ragged count of matrices."""
+    def draw(index):
+        logits = 2.0 * jax.random.normal(drawn_key(29, index), (3, 37, size, size))
+        return (logits,), jax.random.normal(drawn_key(30, index), logits.shape)
+
+    compare((sinkhorn_portable, fused_sinkhorn(), sinkhorn_portable), draw, ("mixing", "logits"),
+            SEEDS[f"sinkhorn {size}"])
+
+
+def fused_blend(*, axes=None):
+    """The memory blend's kernel called itself (`norm_swiglu.memory_blend`), as `fused_seam` is."""
+    return lambda lanes, mixing, rate, total: norm_swiglu.memory_blend(lanes, mixing, rate, total,
+                                                                       blend_portable, axes=axes)
+
+
+@pytest.mark.parametrize("width", [64, 1000])
+def test_a_memory_blend_and_every_gradient_hold_the_float64_gate(width):
+    """A cross-pass memory's four lanes mixed by each token's matrix and blended toward the total at their
+    rates, one launch over the tokens' rows (`norm_swiglu.memory_blend`: the lanes planes of their own, the
+    matrix and the rates a token's values): the lanes and every operand's gradient on par with XLA's (check
+    1), over a whole tile and a masked one."""
+    def draw(index):
+        keys = [drawn_key(31 + at, index) for at in range(5)]
+        lanes = jax.random.normal(keys[0], (4, 3, 37, width)).astype(jnp.bfloat16)
+        mixing = jax.nn.softmax(jax.random.normal(keys[1], (3, 37, 4, 4)))
+        rate = jax.nn.sigmoid(jax.random.normal(keys[2], (3, 37, 4)))
+        total = jax.random.normal(keys[3], (3, 37, width)).astype(jnp.bfloat16)
+        return (lanes, mixing, rate, total), jax.random.normal(keys[4], lanes.shape).astype(jnp.bfloat16)
+
+    compare((blend_portable, fused_blend(), blend_portable), draw,
+            ("blended", "lanes", "mixing", "rate", "total"), SEEDS[f"blend {width}"])
+
+
+def test_a_memory_blend_of_three_lanes_lowers_its_launches_for_an_h100():
+    """A memory blend of three lanes, forward and reverse, lowered for an H100 at a width of 2048: each
+    launch's tile a power of two (`norm_swiglu._Blends`, its lanes' count rounded up to one), as Triton's
+    ranges are, not a third of its elements."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import kernel_calls
+
+    def step(lanes, mixing, rate, total, cotangent):
+        blended, pull = jax.vjp(fused_blend(), lanes, mixing, rate, total)
+        return blended, pull(cotangent)
+
+    lanes = jax.ShapeDtypeStruct((3, 256, 2048), jnp.bfloat16)
+    matrices, rates = (jax.ShapeDtypeStruct(shape, jnp.float32) for shape in ((256, 3, 3), (256, 3)))
+    specs = (lanes, matrices, rates, jax.ShapeDtypeStruct((256, 2048), jnp.bfloat16), lanes)
+    with generation.assumed("sm90"):
+        lowered = lowered_for(step, specs, "sm90")
+    assert len(kernel_calls(lowered, unrun=True)) == 2

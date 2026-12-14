@@ -689,3 +689,23 @@ def test_a_blackwell_training_forward_a_compile_refuses_steps_down_to_a_priced_o
     assert isinstance(taken, attention_mosaic.Tiles), taken
     assert taken.main_walk() != first.main_walk() and (
         taken.family != "tcgen05.rows" or taken.relaunch_family is not None), taken
+
+
+@pytest.mark.parametrize("causal", [True, False], ids=["causal", "full"])
+def test_three_consumers_issuing_their_logits_ahead_price_below_two_as_an_h100_measured(causal):
+    """An H100's d64 forward at B2 S8192 32/8 heads ran three consumers issuing their logits ahead (64 x 128
+    tiles) fastest, below the derived two of 64 x 256 (1.155 against 1.230 ms causal, 2.108 against 2.315
+    full), where three not ahead ran no faster than two: the third consumer's chain hides part of the logits
+    issued ahead under the others' softmax (`cost.Serial.hidden`). Priced so: three ahead below two and
+    below three not ahead."""
+    tiles = attention_mosaic.Tiles
+    q, kv = _sd(2, 8192, 32, 64), _sd(2, 8192, 8, 64)
+    spans = template.spans(8192, 8192, 2, causal=causal)
+    with generation.assumed("sm90"):
+        op, ba = attention_mosaic.bind_forward(q, kv, kv, spans, None, residuals=template.Kept.NONE,
+                                               in_key=False, scale=None, natural=False)
+        target = generation.gpu_target()
+        price = {name: op.price_config(ba, config, target) for name, config in {
+            "two": tiles(64, 256, 3, 2, family="wgmma"), "three": tiles(64, 128, 3, 3, family="wgmma"),
+            "three ahead": tiles(64, 128, 3, 3, family="wgmma", ahead=True)}.items()}
+    assert price["three ahead"] < min(price["two"], price["three"]), price

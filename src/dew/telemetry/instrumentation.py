@@ -814,8 +814,8 @@ def _call_counts(instruction: _Instruction, caller: _Computation,
     """
     counts = dict.fromkeys(instruction.called, 1.0)
     if instruction.op == 'while':
-        trip = json.loads(instruction.config or '{}').get('known_trip_count', {}).get('n')
-        counts[_body(instruction)] = (float(trip) if trip is not None
+        stated = hlo.while_trips(instruction.config)
+        counts[_body(instruction)] = (float(stated.steps) if stated is not None
                                       else _counted_trips(instruction, caller, computations))
     return counts
 
@@ -825,7 +825,7 @@ def _bounded_calls(instruction: _Instruction, caller: _Computation,
     """The computations `instruction` runs a number of times that is a stated bound, not its count: a
     loop's body whose condition is a counted bound beside another predicate (`_counted_trips`), which runs
     at most those trips; none for a loop XLA states the trips of, or one its counter alone ends."""
-    if instruction.op != 'while' or json.loads(instruction.config or '{}').get('known_trip_count'):
+    if instruction.op != 'while' or hlo.while_trips(instruction.config) is not None:
         return frozenset()
     root = _root_term(instruction, computations)
     return frozenset({_body(instruction)}) if root is not None and root[0] == 'and' else frozenset()

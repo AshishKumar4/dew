@@ -177,6 +177,45 @@ def test_a_conv_without_an_activation_sums_its_bias_gradient_as_xla_does(dtype, 
                            activation=False)
 
 
+def test_pieces_walking_spans_of_their_own_lengths_hold_one_spans_gradients():
+    """The conv backward with each piece's programs walking spans of their own lengths (`conv.backward`'s
+    `spanned`, each piece's a block longer than the one before; its programs a piece's after another's, its
+    partials joined apart, `conv._joined`) against every piece's one span, normalised and plain pieces over
+    packed documents that cross the spans' edges: the input's gradient bit for bit, each token's walked
+    alike, and the taps' and bias's gradients, its programs' partials summed in another grouping, on par
+    from float64 over seeded draws (check 1)."""
+    from generation_support import interprets
+
+    from dew.nn.kernels.templates.recurrence import conv, mainloop
+
+    shape, parts = (1, 700), ((128, 128), (128, 128), (256, None))
+    segments = documents(*shape)
+    family, _ = mainloop.issued(jnp.float32)
+
+    def gradients(spanned):
+        def backward(x, weights, shift, grads):
+            return conv.backward(x, weights, shift, None, segments, grads, parts=parts, activation=True,
+                                 eps=1e-6, family=family, interpret=interprets(), spanned=spanned)
+        return backward
+
+    def drawn(seed):
+        x, weights, shift, _ = operands(*shape, parts, bias=True, seed=seed)
+        return x, weights, shift, cotangents(x, parts, jnp.bfloat16, seed=seed + 1)
+
+    own = gradients(tuple(conv.TOKENS * (index + 1) for index in range(len(parts))))
+    one = gradients((conv.TOKENS,) * len(parts))
+    x, weights, shift, grads = drawn(0)
+    np.testing.assert_array_equal(np.asarray(own(x, weights, shift, grads)[0]),
+                                  np.asarray(one(x, weights, shift, grads)[0]))
+
+    def exact(x, weights, shift, grads):
+        _, (_, d_taps, d_bias) = truth(x, weights, shift, None, parts, grads, segments=segments)
+        return d_taps.T, d_bias
+
+    assert_as_exact(jax.jit(lambda *given: own(*given)[1:]), jax.jit(lambda *given: one(*given)[1:]), drawn,
+                    f"the conv backward's own spans {parts}", seeds=FP32_SEEDS, truth_fn=exact)
+
+
 def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, *, activation=True):
     """`test_the_kernels_compute_causal_conv1d`'s checks on the route in force, under `activation`."""
     segments = documents(*shape) if packed else None
@@ -275,7 +314,7 @@ def test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least(
         facts = TARGETS[name]
         family = bundles.of(name, jnp.bfloat16)
         _, staged, staging, resident = conv._planned(x, jnp.bfloat16, 4, conv.lanes(pieces, jnp.bfloat16),
-                                                     family, facts, normed=True)
+                                                     family, facts, normed=True, biased=False)
         # Both copy asynchronously: the plan stages at its residency.
         assert staging is not None, (name, staged, resident)
         case = KernelCase(f"short conv backward on {name}", backward)

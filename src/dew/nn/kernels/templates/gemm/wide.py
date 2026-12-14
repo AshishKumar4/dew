@@ -31,38 +31,53 @@ UNIT = 2 * GROUP
 """The columns a tile, or a tcgen05 epilogue's read-out, holds whole pairs of runs in."""
 
 
-def interleaved(gate: jax.Array, up: jax.Array) -> jax.Array:
-    """`gate` and `up` (`[..., in, hidden]` each, `hidden` a multiple of `GROUP`) as one wide matrix
-    `[..., in, 2 * hidden]`, their columns alternating a `GROUP` at a time, gate's first."""
-    if gate.shape != up.shape or gate.shape[-1] % GROUP:
-        raise ValueError(f"a wide matrix interleaves two matrices of one shape whose columns are whole "
-                         f"{GROUP}-column runs, not {gate.shape} and {up.shape}")
-    *lead, depth, hidden = gate.shape
-    runs = (*lead, depth, hidden // GROUP, 1, GROUP)
-    return jnp.concatenate((gate.reshape(runs), up.reshape(runs)), axis=-2).reshape(*lead, depth, 2 * hidden)
+def run_columns(ways: int) -> int:
+    """The columns of each run of a wide matrix of `ways` matrices (`interleaved`): `UNIT` over `ways`, so
+    every `UNIT` columns of a tile, and of a tcgen05 epilogue's 64-column read-out, hold each matrix's same
+    run; a gated MLP's two `GROUP`, a hyper-connection read's four streams 16. A run is whole 8-column tiles
+    of an accumulator's layout (`inline_forms.split_groups`)."""
+    if ways < 2 or UNIT % ways or (UNIT // ways) % 8:
+        raise ValueError(f"a wide matrix interleaves 2, 4 or 8 matrices, whole 8-column runs of {UNIT}, "
+                         f"not {ways}")
+    return UNIT // ways
 
 
-def deinterleaved(wide: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """A wide matrix's gate and up matrices (`interleaved`'s inverse), its columns' runs apart."""
+def interleaved(*matrices: jax.Array) -> jax.Array:
+    """`matrices` (two or more `[..., in, hidden]`, `hidden` whole runs of `run_columns`: a gated MLP's gate
+    and up, a hyper-connection's streams' gates) as one wide matrix `[..., in, ways * hidden]`, their columns
+    taking turns a run at a time in their order, so a tile's every `UNIT` columns hold each one's same run."""
+    shape, run = matrices[0].shape, run_columns(len(matrices))
+    if any(matrix.shape != shape for matrix in matrices) or shape[-1] % run:
+        raise ValueError(f"a wide matrix interleaves matrices of one shape whose columns are whole "
+                         f"{run}-column runs, not {[matrix.shape for matrix in matrices]}")
+    *lead, depth, hidden = shape
+    runs = (*lead, depth, hidden // run, 1, run)
+    return jnp.concatenate([matrix.reshape(runs) for matrix in matrices], axis=-2).reshape(
+        *lead, depth, len(matrices) * hidden)
+
+
+def deinterleaved(wide: jax.Array, ways: int = 2) -> tuple[jax.Array, ...]:
+    """A wide matrix's `ways` matrices (`interleaved`'s inverse), its columns' runs apart."""
     *lead, depth, width = wide.shape
+    run = run_columns(ways)
     if width % UNIT:
-        raise ValueError(f"a wide matrix's {width} columns are no whole pairs of {GROUP}-column runs")
-    runs = wide.reshape(*lead, depth, width // UNIT, 2, GROUP)
-    halves = (*lead, depth, width // 2)
-    return runs[..., 0, :].reshape(halves), runs[..., 1, :].reshape(halves)
+        raise ValueError(f"a wide matrix's {width} columns are no whole {ways}-way runs of {run} columns")
+    runs = wide.reshape(*lead, depth, width // UNIT, ways, run)
+    apart = (*lead, depth, width // ways)
+    return tuple(runs[..., way, :].reshape(apart) for way in range(ways))
 
 
-def split(acc: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """An accumulator tile of a wide product (`[rows, columns]`, whole `UNIT`s) as its gate's and up's
-    columns (`[rows, columns / 2]` each): in a compiled GPU epilogue the registers holding each run selected
-    where they lie (`inline_forms.split_groups`), elsewhere (interpreted, XLA's form of the product) its runs'
-    view."""
+def split(acc: jax.Array, ways: int = 2) -> tuple[jax.Array, ...]:
+    """An accumulator tile of a wide product of `ways` matrices (`[rows, columns]`, whole `UNIT`s) as each
+    one's columns (`[rows, columns / ways]` each; a gated MLP's gate and up): in a compiled GPU epilogue the
+    registers holding each run selected where they lie (`inline_forms.split_groups`), elsewhere
+    (interpreted, XLA's form of the product) its runs' view."""
     from dew.nn.kernels.templates import inline_forms
 
     layout = quantized.epilogue_register_layout() if launches.interpreting() is False else None
     if layout is not None:
-        return inline_forms.split_groups(acc, GROUP, layout)
-    return deinterleaved(acc)
+        return inline_forms.split_groups(acc, run_columns(ways), layout, ways)
+    return deinterleaved(acc, ways)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -106,6 +121,31 @@ class Gated:
         """Each output's form (`Hooks.out_forms`): the rounded product a tile of its own, the gated product
         narrowed to half its tile (`quantized.Form.narrowed`)."""
         return (*((None,) if self.saved else ()), quantized.Form(2, narrowed=GROUP))
+
+
+@dataclasses.dataclass(frozen=True)
+class Narrowed:
+    """The epilogue of a wide product of `ways` matrices (`interleaved`) whose one output is `combine` of
+    each matrix's product (`split`'s parts, `[rows, columns / ways]` each, fp32) and the side tiles it reads,
+    in `dtype`, a `ways`-th of its tile's width (`quantized.Form.narrowed`): a hyper-connection's read of its
+    streams (`combine(*gates, *streams)`: each stream's tile its run of a `runs` side, `axes.RUNS`, the
+    streams' own layout read in place), no product of the matrices' stored. `combine` is entrywise over the
+    rows and the narrowed columns, which a launch reads out a piece of its tile at a time."""
+
+    combine: Callable
+    ways: int
+    dtype: jnp.dtype
+    rows_local: ClassVar[bool] = True
+    """Each row and run of columns of its output its own (`locality.bound` binds it as it is)."""
+
+    def __call__(self, acc: jax.Array, *sides: jax.Array) -> jax.Array:
+        return self.combine(*split(acc, self.ways), *sides).astype(self.dtype)
+
+    @property
+    def out_forms(self) -> tuple:
+        """Its output's form (`Hooks.out_forms`): narrowed to a `ways`-th of its tile, each `ways` runs of
+        `run_columns` one stored run."""
+        return (quantized.Form(self.ways, narrowed=run_columns(self.ways)),)
 
 
 def gated_product(rows: jax.Array, wide: jax.Array, hook: Callable, *, out_dtype, saved: bool = False,

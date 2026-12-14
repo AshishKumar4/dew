@@ -90,7 +90,8 @@ def test_a_frontier_decoder_trains_evaluates_saves_resumes_and_scores_on_its_mes
     """A run as a user starts one (`prepare_process`), two steps evaluated after each, the second's state
     saved, then resumed for a third: the first evaluation warms the validation programs beside training
     (`Trainer._warmed`), every loss and score is finite, the checkpoint holds the step it saved, and the
-    resumed third step computes what a run that never stopped computes, its parameters and its loss. The
+    resumed third step computes what a run that never stopped computes, the first run trained on from its
+    own state, its parameters and its loss (its programs its own, as a third run's compiled anew were). The
     fully sharded run gathers its loop. A run compared with itself resumed takes the library's own CPU
     arithmetic, none of the tests' wide sums (`precision.WIDE_CPU_ARITHMETIC`), whose pullback lowers a
     float64 product outside x64 in a gathered region until the JAX pin with row 16545's fix."""
@@ -109,25 +110,26 @@ def test_a_frontier_decoder_trains_evaluates_saves_resumes_and_scores_on_its_mes
     def run(steps, tracker, directory=None, **fit):
         checkpoints = None if directory is None else Checkpoints(str(directory))
         trainer = trainer_of(model, spec, tracker=tracker, checkpoints=checkpoints)
-        return trainer.fit(data, steps=steps, log_every=1, eval_every=1, **fit)
+        return trainer, trainer.fit(data, steps=steps, log_every=1, eval_every=1, **fit)
 
-    first, resumed, whole = RecordingTracker(), RecordingTracker(), RecordingTracker()
-    state = run(2, first, tmp_path)
+    first, resumed = RecordingTracker(), RecordingTracker()
+    trainer, state = run(2, first, tmp_path)
     assert int(state.step) == 2 and Checkpoints(str(tmp_path)).latest == 2
-    later = run(3, resumed, tmp_path, resume="require")
-    unbroken = run(3, whole)
+    _, later = run(3, resumed, tmp_path, resume="require")
+    # The run that never stopped: the first trained on from the state it holds.
+    unbroken = trainer.fit(data, state=state, steps=3, log_every=1, eval_every=1)
     assert int(later.step) == 3 == int(unbroken.step)
 
     def logged(tracker, name):
         return {step: scalars[name] for step, scalars in tracker.scalars if name in scalars}
 
     trained, scored = logged(first, "train/loss"), logged(first, "val/loss")
-    assert sorted(trained) == [1, 2] and sorted(scored) == [1, 2], first.scalars
+    assert sorted(trained) == [1, 2, 3] and sorted(scored) == [1, 2, 3], first.scalars
     assert sorted(logged(resumed, "train/loss")) == [3] and 3 in logged(resumed, "val/loss"), resumed.scalars
     values = [*trained.values(), *scored.values(), *logged(resumed, "val/loss").values()]
     assert all(np.isfinite(value) for value in values), values
-    assert logged(resumed, "train/loss")[3] == logged(whole, "train/loss")[3]
-    assert logged(resumed, "val/loss")[3] == logged(whole, "val/loss")[3]
+    assert logged(resumed, "train/loss")[3] == trained[3]
+    assert logged(resumed, "val/loss")[3] == scored[3]
     same = jax.tree.map(lambda one, other: bool(np.array_equal(one, other)), *jax.device_get(
         (later.variables["params"], unbroken.variables["params"])))
     assert all(jax.tree.leaves(same))
@@ -170,13 +172,21 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     shards, so the collective fills the GPU's multiprocessors, and moves back over its own runs, no
     all-to-all of their offsets; no reordering of the experts' rows scatters back with atomic adds, a
     scatter onto as many rows as it scatters (row 16616); and the slots sort by expert under an unsigned key,
-    a radix sort's, never a signed 16-bit one's bitonic network (row 16639)."""
+    a radix sort's, never a signed 16-bit one's bitonic network (row 16639); and every expert MLP's fused
+    form is weighed by its price, never refused unpriced (row 16713), whatever its launches then admit on the
+    expert-split mesh."""
     from moe_support import exchange_read
 
+    from dew.nn.kernels import generation
     from dew.nn.kernels.lowered import read_operations, typed
     from dew.training import MeshSpec
 
-    lowered = lowered_step(frontier(1, 1, 1, dtype="bfloat16"), "sm90", 4, MeshSpec(expert=2, fsdp=2))
+    with generation.routes() as routes:
+        lowered = lowered_step(frontier(1, 1, 1, dtype="bfloat16"), "sm90", 4, MeshSpec(expert=2, fsdp=2))
+    # The step's own routes: its variables' shapes are drawn on the host first, which runs no kernel.
+    experts = [route for route in routes if route.choice == "gated_mlp" and route.target == "sm90"
+               and route.site.endswith(":fuses_grouped")]
+    assert experts and {route.preferred for route in experts} == {"fused"}, experts
 
     def read(operation):
         # A product of the vocabulary head's table or forming its gradient, and the experts' exchange's

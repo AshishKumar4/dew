@@ -316,12 +316,13 @@ def normed_twice(x, w):
     return rows @ w, rows @ w[:, ::-1]
 
 
-def module_normed(x, w):
-    """An RMSNorm's rows through a model's own norm on its XLA path, projected."""
+def module_normed(x, w, implementation="xla"):
+    """An RMSNorm's rows through a model's own norm on its XLA path (or its fused kernel's,
+    `implementation`), projected."""
     from dew.nn.norms import rms_normalized
 
     return rms_normalized(x, w[:, 0], 1e-6, x.dtype, scale_offset=False, scale_after_cast=False,
-                          fp32_statistics=True, implementation="xla") @ w
+                          fp32_statistics=True, implementation=implementation) @ w
 
 
 @pytest.mark.parametrize("layer", [normed, normed_twice, module_normed], ids=lambda layer: layer.__name__)
@@ -347,6 +348,78 @@ def test_a_norms_normalization_runs_in_its_projections_prologue(layer):
         fused = [r for r in found if r.choice == "gemm_prologue" and r.kernel == "fused"]
         assert len(fused) == len(leaves), found
         assert_gradients(f"{layer.__name__} under the pass", rewritten, layer, drawn)
+
+
+@lowers("sm90")
+def test_a_norm_kernels_launch_is_read_as_its_projections_prologue():
+    """A model's norm launched as its fused kernel on an H100 (the launch's body the kernel's, which the pass
+    formed no region across: row 16710) is read by its statement, so its normalization runs in the
+    projection's prologue as its XLA path's does (`module_normed`, whose program holds check 1 so)."""
+    shapes = tuple(jax.ShapeDtypeStruct(s, jnp.bfloat16) for s in ((256, 512), (512, 256)))
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), generation.routes() as found:
+        jax.jit(algebra.rewritten(functools.partial(module_normed, implementation="pallas"),
+                                  kernels=True)).trace(*shapes)
+    assert [r for r in found if r.choice == "rms_norm" and r.kernel == "pallas"], found
+    assert [r for r in found if r.choice == "gemm_prologue" and r.kernel == "fused"], found
+
+
+def launched_twice(x, w, v, other):
+    """One value's rows through two of a model's projections (`dense.plain_product`: the template's bound
+    launch, its derivative the binder's), one's product scaled after it, the other's summed with `other`,
+    both added: in reverse, the rows' cotangent is the sum of the two launches' input gradients."""
+    from dew.nn.dense import plain_product
+
+    product, numbers = plain_product(), (((2,), (0,)), ((), ()))
+    rows = _batched(x)
+    return product(rows, w, numbers) * jnp.bfloat16(2) + (product(rows, v, numbers) + _batched(other))
+
+
+def launched_permuted(x, w, other):
+    """A model's projection (`dense.plain_product`'s bound launch) over rows flattened from two axes, its
+    product laid out by a permuting reshape (`dimensions`) before a sum: no laying back of its rows, whose
+    order the permutation changes."""
+    from dew.nn.dense import plain_product
+
+    made = plain_product()(_batched(x).reshape(256, 512), w, (((1,), (0,)), ((), ())))
+    return jax.lax.reshape(made, (2, 128, 256), dimensions=(1, 0)) + _batched(other)
+
+
+def _stepped(layer, sizes, salt: int):
+    """`layer`'s training step (its value and its operands' gradients) under the pass on an H100 naming the
+    template, the program it writes, once the step holds check 1 against it as written, gradients too."""
+    from contract_support import normal_drawn
+    from reference_error import assert_as_exact, with_gradients
+
+    stepped = with_gradients(layer)
+
+    def wide(*arguments):
+        # The truth in float64, which no template launch takes: XLA's products.
+        with generation.chosen(grouped_matmul="xla"):
+            return stepped(*(each.astype(jnp.float64) for each in arguments))
+
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        rewritten = algebra.rewritten(stepped, kernels=True)
+        assert_as_exact(jax.jit(rewritten), jax.jit(stepped), normal_drawn(salt, *sizes, dtype=jnp.bfloat16),
+                        f"{layer.__name__} under the pass", seeds=8, truth_fn=wide)
+        return jax.make_jaxpr(rewritten)(*(jax.ShapeDtypeStruct(size, jnp.bfloat16) for size in sizes))
+
+
+@lowers("sm90")
+def test_a_models_launched_projections_take_their_neighbours_forward_and_in_reverse():
+    """A model's projections, each a bound launch of the template (row 16710: a training step's pass formed no
+    region around one), take their neighbours on an H100 naming the template: differentiated, each forward's
+    consumers are its launch's epilogue and the sum of the rows' two input gradients one launch's, no sum
+    left to XLA apart; the step holds check 1, its gradients too."""
+    program = _stepped(launched_twice, ((256, 512), (512, 256), (512, 256), (256, 256), (2, 128, 256)), 16710)
+    # Each sum the step writes (the forward's two, the rows' cotangent) runs in a launch's epilogue.
+    assert not [e for e in program.jaxpr.eqns if str(e.primitive) in ("add", "add_any")], program
+
+
+@lowers("sm90")
+def test_a_launched_products_permuted_rows_stay_in_their_order():
+    """A launched projection's product a permuting reshape lays out (`launched_permuted`) is no laying back of
+    its rows: the pass reads it as written, and the step holds check 1, its gradients too."""
+    _stepped(launched_permuted, ((256, 512), (512, 256), (256, 256), (2, 128, 256)), 16711)
 
 
 def named_gate(x, w, up):

@@ -17,6 +17,7 @@ from flax.training.dynamic_scale import DynamicScale
 from jax.typing import DTypeLike
 
 from dew.batch import FROZEN, Batch, Variables, at_path, merge, placed_at, without
+from dew.held_updates import holds_back
 from dew.optim import parameter_name
 
 if TYPE_CHECKING:
@@ -52,6 +53,14 @@ def started_fields(state, mutable: Iterable[str] | None) -> WindowStart:
     written = {name: state.variables[name] for name in mutable or ()}
     return WindowStart(step=state.step, microstep=state.microstep, consumed=state.consumed, scale=state.scale,
                        deferred=state.deferred, mutable=written or None)
+
+
+def replays_window(state) -> bool:
+    """Whether a save inside `state`'s update writes the update's start, from which its resume replays the
+    update's steps (`dew.training._written.window_started`): not DiLoCo's groups' windows, nor an optimizer
+    holding updates back, its sum in its own state. A window whose start no save writes holds none
+    (`dew.training._windows.window_shapes`)."""
+    return state.inner is None and not holds_back(state.opt_state)
 
 
 def refuse_unreplayed(state, use: str) -> None:

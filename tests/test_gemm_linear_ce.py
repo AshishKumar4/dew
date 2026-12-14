@@ -15,7 +15,7 @@ from jax.extend import core as jcore
 from kernel_compile import compile_mosaic_kernels, mosaic_failures
 from reference_error import as_given, assert_as_exact, with_gradients
 
-from dew.nn.kernels import generation, selection, tuning
+from dew.nn.kernels import generation, grouped_matmul, selection, tuning
 from dew.nn.kernels.templates.gemm import linear_ce
 from dew.nn.kernels.templates.gemm.pricing import family_of, tile_columns
 from dew.nn.kernels.templates.gemm.tiling import Tiles
@@ -151,9 +151,10 @@ def test_a_bf16_heads_gradients_on_the_templates_products_hold_check_1(biased, t
     (`linear_ce.head_tile_gradients`, its logits' cotangent formed in the first's epilogue), a head that
     keeps its whole logits and a biased one on XLA's cotangent and products, each on par with the whole
     head's logits over drawn heads (check 1) against the float64 head whose logits round to bf16
-    (`rounded_to`, its cotangent rounding with them). Which ran is the loss's routes': the plain tiled head
-    launches its products on the template, the others none; its backward takes the fused choice its forward
-    takes, the biased one's its forward's alone. Operands of eighths, so every product's sum is exact in
+    (`rounded_to`, its cotangent rounding with them). Which ran is the launches the step took: a tiled head's
+    fused loss and the plain whole head's one launch storing its logits (`linear_ce.head_terms`), the plain
+    tiled head's backward its products on the template, the others none; its routes report those alone, the
+    backward's question of the fused choice none. Operands of eighths, so every product's sum is exact in
     any order."""
     tokens, features, vocab = 96, 64, 97
 
@@ -194,13 +195,15 @@ def test_a_bf16_heads_gradients_on_the_templates_products_hold_check_1(biased, t
 
         return with_gradients(loss)(hidden, table, cotangent)
 
-    with generation.routes() as routes:
+    with generation.routes() as routes, tuning.seen() as launched:
         jax.eval_shape(fused, *draw(0))
-    if tile is not None:
-        taken = [route.kernel for route in routes if route.choice == "linear_ce"]
-        assert taken == ["mosaic"] * (1 if biased else 2), taken
-    products = {route.kernel for route in routes if route.choice == "grouped_matmul"}
-    assert products == (set() if biased or tile is None else {"mosaic"}), products
+    losses = [each for each in launched if isinstance(each.op, linear_ce.MosaicLinearCE)]
+    assert len(losses) == (0 if biased and tile is None else 1), losses
+    reported = [route.kernel for route in routes if route.choice == "linear_ce"]
+    assert reported == ["mosaic"] * len(losses), routes
+    template = (grouped_matmul.MosaicGmm, grouped_matmul.MosaicTgmm)
+    products = [each for each in launched if isinstance(each.op, template)]
+    assert bool(products) == (not biased and tile is not None), products
     label = f"bf16 head{' biased' if biased else ''} {'whole' if tile is None else 'tiled'} fused"
     assert_as_exact(jax.jit(fused), jax.jit(whole), draw, label, seeds=32, truth_fn=as_given(truth))
 
@@ -222,9 +225,10 @@ def test_a_named_fused_heads_gradients_run_interpreted_on_a_host_of_no_gpu():
         losses = chunked.chunked_cross_entropy(hidden, head, targets, 2, tile=(32, 48), predict=False)[0]
         return losses.sum()
 
-    with generation.chosen(linear_ce="mosaic"), generation.routes() as routes:
+    with generation.chosen(linear_ce="mosaic"), tuning.seen() as launched:
         d_hidden, d_table = jax.grad(loss, argnums=(0, 1))(hidden, table)
-    assert [route.kernel for route in routes if route.choice == "linear_ce"] == ["mosaic", "mosaic"], routes
+    assert sum(isinstance(each.op, linear_ce.MosaicLinearCE) for each in launched) == 1, launched
+    assert any(isinstance(each.op, grouped_matmul.MosaicTgmm) for each in launched), launched
     assert (d_hidden.shape, d_table.shape) == (hidden.shape, table.shape)
 
 
@@ -266,9 +270,36 @@ def test_a_bf16_heads_terms_and_stored_logits_from_one_launch_hold_check_1(vocab
 
     with tuning.seen() as launched:
         jax.eval_shape(fused, *draw(0))
-    assert {type(each.op).__name__ for each in launched} == {"MosaicLinearCE"}, launched
+    [stored] = launched
+    assert isinstance(stored.op, linear_ce.MosaicLinearCE) and stored.arguments.arguments["logits"], stored
     assert_as_exact(jax.jit(fused), jax.jit(whole), draw, "bf16 head's terms and stored logits", seeds=32,
                     truth_fn=as_given(truth))
+
+
+def test_a_heads_row_summaries_scale_with_its_rows_in_a_steps_memory_plan():
+    """`MOSAIC_LINEAR_CE`'s four fp32 row summaries a column tile, beside a whole head's stored logits
+    (`head_terms`'), descend from its rows' axis in a step's memory plan (`live_buffers.provenance` of the
+    module XLA compiles for an H100, its custom call's `OUTPUT_DIMS`), as the logits do: a batch-sized plan
+    scales them with the batch, where a constant extent held 74 MiB of a 4B head's at 8192 rows fixed."""
+    from live_buffers_support import descended, instruction_ids, module_bytes
+
+    x = jax.ShapeDtypeStruct((256, 64), jnp.bfloat16)
+    w = jax.ShapeDtypeStruct((512, 64), jnp.bfloat16)
+    t = jax.ShapeDtypeStruct((256,), jnp.int32)
+
+    def fn(x, w, t):
+        return linear_ce.MOSAIC_LINEAR_CE(x, w, t, None, transpose_rhs=True, interpret=False, logits=True)
+
+    with generation.assumed("sm90"):
+        module = jax.jit(fn).trace(x, w, t).lower(lowering_platforms=("cuda",)).as_text(dialect="hlo")
+    found = descended(module)
+    calls = instruction_ids(module_bytes(module)).items()
+    [launch] = [found[name] for name, each in calls if each.opcode == "custom-call"
+                and isinstance(found.get(name), list) and len(found[name]) >= 5]
+    # The summaries `[column tiles, rows]`, then the logits `[rows, columns]`: each one's rows the rows'
+    # (argument 0, axis 0), its column tiles the head's, of no argument's batch.
+    rows = [summary[1] for summary in launch[:4]] + [launch[4][0]]
+    assert rows == [frozenset({(0, 0)})] * 5, launch
 
 
 def test_a_4b_heads_terms_compile_with_their_stored_logits_on_sm90():
@@ -367,10 +398,10 @@ def _padded(jaxpr, shape: tuple[int, ...]) -> list:
 def test_a_4b_heads_fused_loss_takes_whole_products_over_its_unpadded_head_on_sm90():
     """`MOSAIC_LINEAR_CE` at a 4B model's head (8192 tokens of 2560 features into 151936 words, bf16) for a
     compile-only sm90: its derivation weighs every width one warpgroup MMA spans, not only those dividing
-    the vocabulary (151936 is 593.5 tiles of 256), and takes 256 columns, which its walk prices below
-    128's; its launch reads the head's matrix as it is, the last column tile partial
-    (`linear_ce._width_partial`), no padded copy of the head made; no compile refusing it (spilling, or its
-    warpgroup MMAs serialized: `report.refused`)."""
+    the vocabulary (151936 is 593.5 tiles of 256), and takes one whose last column tile is partial, its walk
+    pricing every column tile's row summaries beside its products; its launch reads the head's matrix as it
+    is, the last column tile partial (`linear_ce._width_partial`), no padded copy of the head made; no
+    compile refusing it (spilling, or its warpgroup MMAs serialized: `report.refused`)."""
     x = jax.ShapeDtypeStruct((8192, 2560), jnp.bfloat16)
     w = jax.ShapeDtypeStruct((151936, 2560), jnp.bfloat16)
     t = jax.ShapeDtypeStruct((8192,), jnp.int32)
@@ -381,7 +412,7 @@ def test_a_4b_heads_fused_loss_takes_whole_products_over_its_unpadded_head_on_sm
     with generation.assumed("sm90"), tuning.seen() as derived:
         program = jax.make_jaxpr(fn)(x, w, t)
     widths = {tile_columns(each.config, family_of(each.config, jnp.bfloat16)) for each in derived}
-    assert widths == {256}, widths
+    assert widths and all(w.shape[0] % width for width in widths), widths
     assert not _padded(program.jaxpr, w.shape), "the head's matrix padded"
     with generation.assumed("sm90"):
         records = compile_mosaic_kernels([KernelCase("4b head", lambda: (fn, (x, w, t)))], "sm90")
