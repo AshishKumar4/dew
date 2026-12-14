@@ -290,7 +290,10 @@ def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_t
         jax.eval_shape(step, variables, streams)
     products = [each for each in seen
                 if isinstance(each.op, (grouped_matmul.MosaicGmm, grouped_matmul.MosaicTgmm))]
-    up = [each for each in products if each.arguments.arguments.get("kernel") is not None
+    # The up projection's product: the rank's rows into the four streams' columns (its input gradient takes
+    # the same matrix, transposed, from the streams' columns).
+    up = [each for each in products if each.arguments.arguments["tokens"].shape[-1] == rank
+          and each.arguments.arguments.get("kernel") is not None
           and each.arguments.arguments["kernel"].shape[-1] == hc * width]
     assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"mosaic"}, routes
     assert all(str(value.dtype) == "bfloat16" for each in products
