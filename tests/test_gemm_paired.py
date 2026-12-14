@@ -395,3 +395,26 @@ def test_a_vmapped_grouped_pairs_kernel_gradients_take_each_batches_own_groups()
                          *(each[batch] for each in cotangents))
         for found, expected in zip(got, want, strict=True):
             np.testing.assert_array_equal(np.asarray(found[batch]), np.asarray(expected))
+
+
+@pytest.mark.parametrize("generation_name", ["sm90", "sm100"])
+def test_matrices_side_by_side_derive_the_tile_of_one_matrix_of_their_columns(generation_name):
+    """A dense product of two matrices side by side (`gemm.gemm`'s `beside`: a 4B's and a 9B's gate and up
+    over 12288 rows) derives the tile a plain product of one matrix of their columns does, its walk ranking
+    its tiles as that product's (`_walks_alone`), where an H100's 4B gate and up derived 128 x 256 side by
+    side and 128 x 192 as one matrix."""
+    def tile(product, *shapes):
+        with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
+              tuning.seen() as seen):
+            jax.eval_shape(product, *shapes)
+        [config] = {each.config for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)}
+        return config
+
+    bf16 = jnp.bfloat16
+    for depth, width in ((2560, 9216), (4096, 12288)):
+        rows = jax.ShapeDtypeStruct((12288, depth), bf16)
+        half = jax.ShapeDtypeStruct((depth, width), bf16)
+        whole = jax.ShapeDtypeStruct((depth, 2 * width), bf16)
+        beside = tile(lambda x, gate, up: gemm.gemm(x, gate, beside=(up,), out_dtype=bf16), rows, half, half)
+        plain = tile(lambda x, matrix: gemm.gemm(x, matrix, out_dtype=bf16), rows, whole)
+        assert beside == plain, (depth, width, beside, plain)

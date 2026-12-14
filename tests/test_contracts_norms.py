@@ -281,6 +281,26 @@ def test_a_declared_derivative_holds_every_order(declare):
                     without=() if declare.endswith("tangent") else REVERSE_ONLY)
 
 
+@pytest.mark.parametrize("tap", ["_tap", "_tapped", "_relayed"])
+def test_a_loops_gradient_taps_hold_every_order(tap):
+    """A looped decoder's gradient taps (`dew.nn.pass_rules.gradient_taps`, a drawn count's passes): a
+    parameter's zero tap, a read through a tap and a tap's relay each hold every order they take finite
+    wherever float64 is a normal float32 and the plain formula is, their derivatives the plain formula's;
+    the read a reverse-mode rule, which takes no forward order (`REVERSE_ONLY`)."""
+    from jax.lax import stop_gradient
+
+    from dew.nn import pass_rules
+
+    plain = {"_tap": lambda value: value - stop_gradient(value),
+             "_tapped": lambda value, tap: stop_gradient(value) + tap - stop_gradient(tap),
+             "_relayed": lambda tap: tap}[tap]
+    shapes = [(5,)] * (2 if tap == "_tapped" else 1)
+    primals, direction = normal_draw(4031, *shapes), normal_draw(4032, *shapes)
+    (cotangent,) = normal_draw(4033, (5,))
+    assert_contract(getattr(pass_rules, tap), primals, direction, cotangent, f"a loop's {tap}",
+                    plain_fn=plain, without=REVERSE_ONLY if tap == "_tapped" else ())
+
+
 @pytest.mark.parametrize("mode", ["alone", "reads", "differentiated"],
                          ids=["its meaning alone", "its meaning reading its value", "its meaning's value"])
 def test_a_bound_meaning_holds_every_order(mode):

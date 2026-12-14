@@ -44,9 +44,15 @@ class SyrkCase:
     no_x64: bool = True
     no_auto: bool = True
     precision_ok: bool = True
+    empty: bool = False
+    """Whether the product's batch, side or depth is empty: XLA's zeros, its launch walking no step."""
 
 SYRK: selection.Op[SyrkCase] = selection.Op(generation.Choice.SYRK, (
     selection.Kernel('mosaic', (
+        selection.Requirement(
+            'extent', lambda case: not case.empty,
+            "an empty symmetric product is XLA's zeros: a launch of no steps would store its accumulators "
+            "unwritten", SYRK_ROW, kind='handoff'),
         selection.Requirement(
             'dtype', lambda case: case.dtype in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16)),
             lambda case: f"a symmetric product of {case.dtype} operands, where Mosaic SYRK takes 16-bit "
@@ -64,8 +70,8 @@ SYRK: selection.Op[SyrkCase] = selection.Op(generation.Choice.SYRK, (
             "automatic mesh axes keep XLA's dot outside per-shard launch", SYRK_ROW),
         selection.Requirement(
             'measured', lambda case: case.measured(), "no receipt has Mosaic SYRK beat XLA's batched dot at "
-            "this product's generation, dtype and shape class (`syrk.measured`: whole-tile "
-            "bf16 Grams and polynomials on sm80, sm90 and sm100)", SYRK_ROW, kind='measured'),
+            "this product's dtype and shape class (`syrk.measured`: whole-tile bf16 Grams and "
+            "polynomials)", SYRK_ROW, kind='measured'),
         selection.Requirement(
             'launch', lambda case: case.certified(),
             "no legal square super-tile holds this symmetric product on the target", SYRK_ROW))),
@@ -183,7 +189,8 @@ def _syrk_select(operand: jax.Array, coeffs: jax.Array | None = None, *, transpo
             return syrk_mod.MOSAIC_SYRK.holding(bound, target, plan()) is not None
 
         case = SyrkCase(op_dtype, out_dtype, measured, certified, no_x64=not jax.config.jax_enable_x64,
-                        no_auto=launched_whole(*launched), precision_ok=exact_products(precision, op_dtype))
+                        no_auto=launched_whole(*launched), precision_ok=exact_products(precision, op_dtype),
+                        empty=0 in operand.shape)
         return selection.select(SYRK, case).kernel == 'mosaic'
 
 

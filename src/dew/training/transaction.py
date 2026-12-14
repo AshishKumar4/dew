@@ -73,7 +73,7 @@ from dew.state import Accumulation, TokenCount, TrainState, apart, occupancy, st
 from dew.training.distributed import microbatch
 from dew.training.inspection import Inspection, Summaries, stacked, summaries
 from dew.training.model_flops import step_counts
-from dew.training.narrow import HandedCopies, dict_keys, forward_copies, forward_variables
+from dew.training.narrow import HandedCopies, dict_keys, forward_copies, forward_variables, held_copies
 from dew.training.staging import fetched, in_device, staged
 
 Loss = TypeVar("Loss", default=Ratio | jax.Array | float)
@@ -190,6 +190,24 @@ def _reset(acc: Accumulation) -> Accumulation:
     """Keep the large buffers the first microbatch overwrites, on commit and rejection alike."""
     empty = cleared(dataclasses.replace(acc, gradient=None, batch_statistics=None))
     return dataclasses.replace(empty, gradient=acc.gradient, batch_statistics=acc.batch_statistics)
+
+
+def _computed(aux: Aux, pending: PendingAttempt, copied: Mapping[tuple[str, ...], jnp.dtype]
+              ) -> tuple[Aux, PendingAttempt]:
+    """`aux` and `pending` as a commit reads them, computed already: each leaf through a barrier of its own
+    (a resident step's commit, which compiles as a host-master step's does), but the gradient of a parameter
+    the step reads through compute copies (`copied`, a one-microbatch window's, which no loss scale divides):
+    its reads' cotangents, each held in the copy's dtype as its read formed it (`dew.nn.copies.compute_read`),
+    widened exactly and summed in its own dtype, which the update reads widening it as it reads it. Held
+    here, past its widening, it was widened in a pass of its own over the whole matrix, written in fp32 and
+    read back by the update."""
+    def held(path, leaf):
+        return leaf if dict_keys(path) in copied else jax.lax.optimization_barrier(leaf)
+
+    gradient = jax.tree_util.tree_map_with_path(held, pending.gradient)
+    rest = dataclasses.replace(pending, gradient=None)
+    aux, rest = jax.tree.map(jax.lax.optimization_barrier, (aux, rest))
+    return aux, dataclasses.replace(rest, gradient=gradient)
 
 
 def _only_when(due, taken, kept, operand):
@@ -2241,7 +2259,8 @@ class Transaction:
                 # otherwise than the host's compiled commit on the same platform.
                 # One barrier a leaf, so each leaf's update can start as soon as
                 # its own gradient is ready.
-                aux, pending = jax.tree.map(jax.lax.optimization_barrier, (realized.aux, pending))
+                copied = held_copies(state.compute) if self.size == 1 else {}
+                aux, pending = _computed(realized.aux, pending, copied)
                 return finish(state, batch, aux, pending, attempt, tokens, probed)
             moving, held = apart(state, frozen)
             advanced, loss, aux, committed = finish(

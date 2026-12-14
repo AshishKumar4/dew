@@ -21,6 +21,7 @@ SiLU's sigmoid one quotient, the norm's root and inverse each rounded once.
 """
 
 import functools
+import math
 from collections.abc import Callable
 
 import jax
@@ -348,10 +349,14 @@ def forward(x, taps, bias, valid, documents, *, parts: tuple, activation: bool, 
     out_type = tuple(outputs.output(dtype, outputs.axis(x, 0), outputs.axis(x, 1), width)
                      for width, _ in parts)
     grid = (rows, pl.cdiv(length, tokens), x.shape[-1] // lanes_)
+    # A program a step, its body counted (`emission.costed`): the cost XLA's analysis reads of the call. Its
+    # pieces' walks, each a channel range's under its own predicate, are each counted whole, a program
+    # running one: a bound where there are several (`Stated.bounded`).
     launched = mosaic.kernel(entry, out_type=out_type, grid=grid,
                              grid_names=("rows", "tokens", "channels"), warpgroups=1, interpret=interpret,
                              family=family.name, compiled=mosaic.compiler_params(),
-                             name=_named("short_conv", parts), scratch=(scan.scratch(),))
+                             name=_named("short_conv", parts), scratch=(scan.scratch(),),
+                             cost=cost.Stated(math.prod(grid), bounded=len(parts) > 1))
     return tuple(launched(*(operand for operand in operands if operand is not None)))
 
 
@@ -733,6 +738,7 @@ def _backward(x, taps, bias, valid, documents, *dys, parts: tuple, activation: b
                              grid_names=("rows", "programs"), warpgroups=1, interpret=interpret,
                              family=family.name, compiled=mosaic.compiler_params(resident=resident),
                              name=_named("short_conv_backward", parts),
+                             cost=cost.Stated(rows * programs, bounded=len(parts) > 1),
                              scratch=tuple(_scratch(staging, normed, staged, count, lanes_,
                                                     biased=bias is not None)))
     dx, dw, db = launched(*(operand for operand in operands if operand is not None), *dys)

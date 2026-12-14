@@ -82,13 +82,20 @@ from ..pass_rules import (
     core_read,
     draw_reads,
     evaluation_plan,
+    exit_buffers,
+    exits_filled,
     first_core_read,
+    gradient_taps,
     later_times,
     loop_keys,
     over_streams,
     plan_steps,
     refuse_refined,
+    scan_left,
     state_times,
+    taps_read,
+    taps_relayed,
+    taps_stopped,
     theta_moved,
     walk,
     walked_moved,
@@ -2221,7 +2228,7 @@ class _Passes:
                                                        exits=exits)
                 return (x, walked_moved(row, first, latest, slope, offsets)), exited
             if passes is not None:
-                return self.counted_step(module, carry, theta, step, passes, exits=exits)
+                return self.counted_step(module, carry, theta, step, passes, steps.start, exits=exits), None
             if entering_cache is None:
                 return self.stepped(module, carry, theta, step=step, exit_stop=exit_stop,
                                     enter_stop=enter_stop, exits=exits)[:2]
@@ -2243,6 +2250,10 @@ class _Passes:
             thetas = reads.row_weights(index=jnp.arange(steps.start - 1, steps.stop - 1), tau=rows.tau)
             bank = (latest, slope)
         xs = (thetas, jnp.arange(steps.start, steps.stop, dtype=jnp.int32), rows)
+        carry = (x, bank) if passes is None or walk is not None else (x, bank, exit_buffers(
+            model, x, len(steps), *(exits and kept for kept in (self.exit_states, self.exit_outputs,
+                                                                 self.gates_block))),
+            gradient_taps(model, self.pass_stack(steps, stacked=True)[0].views))
         if self.estimates is not None or self.mid is not None:
             # Carry the midpoint only for a shortcut query. The optional static
             # history contains the points that a best-pass target compares.
@@ -2254,12 +2265,12 @@ class _Passes:
                     take = step_inputs[1] == self.mid_step
                     mid = jax.tree.map(lambda new, old: jnp.where(take, new, old), current, mid)
                 return (ran, mid), (exited, current if self.estimates is not None else None)
-            ((x, bank), self.mid), (exited, estimates) = self.scan(keeping, steps, ((x, bank), self.mid), xs)
+            (state, self.mid), (exited, estimates) = self.scan(keeping, steps, (carry, self.mid), xs)
             if self.estimates is not None:
                 self.estimates.append(estimates)
-            leavings, outputs, gated = exited
         else:
-            (x, bank), (leavings, outputs, gated) = self.scan(later, steps, (x, bank), xs)
+            state, exited = self.scan(later, steps, carry, xs)
+        (x, bank), (leavings, outputs, gated) = scan_left(state, exited)
         if exits and (self.exit_outputs or gated is not None):
             ran = None if passes is None else jnp.arange(steps.start, steps.stop) < passes
             self.exited.extend(_sown_exits(model, leavings, outputs, gated, ran, self.valid))
@@ -2279,9 +2290,9 @@ class _Passes:
         return nn.map_variables(scan, mapped_collections=mapped, trans_in_fn=view.inside,
                                 trans_out_fn=view.outside, mutable=True)(self.model, carry, xs)
 
-    def counted_step(self, module, carry, theta, step, passes, *, exits: bool = True):
-        """Execute this pass only below the requested count. The switch also cuts gradients before
-        the requested backpropagation span."""
+    def counted_step(self, module, carry, theta, step, passes, first: int = 1, *, exits: bool = True):
+        """Run this pass below the count, its exit in row `step - first` of the carried exits, its parameters
+        read through their carried taps (`gradient_taps`); the switch cuts gradients before the backprop."""
         # The pass checkpointed whole, its branch among them, not its block within the branch: the scan
         # saves each step's entering carry alone, as a loop of every pass saves its block's. The pass the
         # cut stops exits and enters stopped, where a static cut stops them (`fixed`).
@@ -2290,31 +2301,20 @@ class _Passes:
         def branched(module, carry, step, passes):
             at_cut = False if backprop is None else step == passes - backprop
 
-            def run(module, carry):
-                return self.stepped(module, carry, theta, step=step, exit_stop=at_cut, enter_stop=at_cut,
-                                    block=self.pass_block, exits=exits)[:2]
+            def ran(module, carry, held: bool = False):
+                # A held pass, before the cut, passes no gradient back through its block; its exit, read from
+                # the state stopped where it enters the coda, still trains the coda, norm and gate (`fixed`).
+                state, exited, _ = taps_read(self.stepped, carry[3])(
+                    module, carry[:2], theta, step=step, exit_stop=held or at_cut,
+                    enter_stop=not held and at_cut, block=self.pass_block, exits=exits)
+                state = jax.lax.stop_gradient(state) if held else state
+                return (*state, exits_filled(carry[2], exited, step - first), taps_relayed(carry[3]))
 
-            def skip(module, carry):
-                if not (exits and self.loop.exiting):
-                    return carry, (None, None, None)
-                x, _ = carry
-                zero = jnp.zeros_like(x)
-                output = module.exit_states(zero) if self.exit_outputs else None
-                gated = module.exit_states(zero) if self.gates_block else None
-                return carry, (zero if self.exit_states else None, output, gated)
-
-            if backprop is None:
-                return sown_switch(counted_branch(step, passes, None), (skip, run), module, carry)
-
-            def held_back(module, carry):
-                # A pass before the cut passes no gradient back through its block, its state stopped where
-                # it leaves; its exit, read from the state stopped where it enters the coda, still trains
-                # the coda, the norm and the gate, as the static cut's exits do (`fixed`).
-                state, exited, _ = self.stepped(module, carry, theta, step=step, exit_stop=True,
-                                                enter_stop=False, block=self.pass_block, exits=exits)
-                return jax.lax.stop_gradient(state), exited
-
-            return sown_switch(counted_branch(step, passes, backprop), (skip, held_back, run), module, carry)
+            # A skipped pass hands its carry on: its exits' row as `exit_buffers` wrote it, its taps as is.
+            skip, held = (lambda module, carry: carry), (lambda module, carry: ran(module, carry, held=True))
+            branches = (skip, ran) if backprop is None else (skip, held, ran)
+            return taps_stopped(lambda module, carry: sown_switch(
+                counted_branch(step, passes, backprop), branches, module, carry), carry[3])(module, carry)
 
         stepping = nn.remat(fixed_remat(branched)) if self.loop.remat else branched
         return stepping(module, carry, step, passes)

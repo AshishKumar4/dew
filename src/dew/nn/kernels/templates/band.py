@@ -70,12 +70,3 @@ def band_column(origin: jax.Array, k_first, keys: int | jax.Array, width: int) -
     column = jnp.asarray(k_first, jnp.int32) - origin
     inside = (column >= 0) & (column <= width - keys)
     return jnp.clip(column, 0, width - keys), inside
-
-
-def band_tile(rows: jax.Array, origin: jax.Array, k_first, keys: int) -> jax.Array:
-    """A band's tile `[bq, keys]` of a query tile's band rows `rows` `[bq, Kb]` (its queries' origin
-    `origin`, one a `BAND_GROUP`) at the key tile of `keys` keys from `k_first`: its columns there, zeros
-    where the tile lies past the band (`band_column`)."""
-    column, inside = band_column(origin, k_first, keys, rows.shape[-1])
-    tile = jax.lax.dynamic_slice_in_dim(rows, column, keys, axis=-1)
-    return jnp.where(inside, tile, jnp.zeros((), tile.dtype))
