@@ -478,7 +478,7 @@ def _paired_price(gated: tuple[str, float | None], form: tuple[bool, bool, int],
     from dew.nn.kernels.templates import cost
 
     if cost.rates(target, device=True).tensor is None:
-        return _PairedPrice((None, None), False)
+        return _PairedPrice((None, None), fused=False)
     hooked, retained, outputs = form
     consumers = epilogue = None
     if hooked:
@@ -499,7 +499,7 @@ def _paired_price(gated: tuple[str, float | None], form: tuple[bool, bool, int],
         operand_bytes=float((rows + (groups or 1) * 2 * hidden) * depth * dtype.itemsize),
         consumers=consumers, captured_bytes=0.0, output_bytes=float(outputs * rows * hidden * dtype.itemsize),
         launches=walks)
-    return _PairedPrice(walks, fused_gemm.priced(region, target)[2])
+    return _PairedPrice(walks, fused=fused_gemm.priced(region, target)[2])
 
 
 GATED_MLP: Op[GatedCase] = Op(Choice.GATED_MLP, (FUSED, WIDE, Kernel('apart', (), generic=True)), priced)
