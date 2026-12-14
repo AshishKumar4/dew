@@ -953,6 +953,38 @@ def test_a_tpus_automatic_route_takes_the_template_and_each_launch_compiles_nati
 
 @COMPILES_FOR_TPU
 @pytest.mark.usefixtures("libtpu_shared")
+@pytest.mark.parametrize("form, narrowed", [(0, False), (1, True)], ids=["gated-delta", "kimi-delta"])
+def test_a_forked_delta_rule_on_a_tpus_automatic_route_compiles_natively(form, narrowed):
+    """A forked delta rule (documents taking up and storing a table's slots, `Chunk.loads`), its decay a
+    head's in fp32 or a key dimension's in 16 bits (as the template's fast backward trains one), on a
+    compile-only v5e's automatic route, the template's: its table walk reads its entries through the core's
+    scalar memory (`Issuer.entry_of`), its slots through its vector memory, and keeps the slots its
+    documents store with no thread barrier (`VmemRings.kept`), its forward and training step Mosaic TPU
+    kernels libtpu compiles (row 16585: the walk loaded its table's entries where they lie in HBM, which
+    Mosaic TPU refuses, and ordered its kept slots by a GPU warpgroup's barrier)."""
+    from kernel_compile import lower_tpu_case
+    from test_recurrence_chunk import FORKED_TEMPLATE_FORMS, entered_draw, entering_documents, narrowed_draw
+
+    from dew.nn.kernels.lowered import kernel_calls
+
+    _, hooks = FORKED_TEMPLATE_FORMS[form]
+    forked = entering_documents((narrowed_draw if narrowed else entered_draw)(hooks, 0)[0])
+
+    def trained(query, key, value):
+        out, final = recurrence_chunk.chunk(hooks, dataclasses.replace(forked, query=query, key=key,
+                                                                       value=value), chunk_size=64)
+        return out.astype(jnp.float32).sum() + final.sum()
+
+    given = tuple(jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (forked.query, forked.key, forked.value))
+    for step in (trained, jax.grad(trained, argnums=(0, 1, 2))):
+        lowered = lower_tpu_case(step, given, 'v5e')
+        calls = [call for call in kernel_calls(lowered) if call.name.startswith('recurrence')]
+        assert calls and all(call.kind == 'mosaic_tpu' for call in calls), calls
+        lowered.compile()
+
+
+@COMPILES_FOR_TPU
+@pytest.mark.usefixtures("libtpu_shared")
 def test_kimis_delta_attention_on_a_tpus_automatic_route_compiles_natively():
     """Kimi delta attention (a decay a key dimension, the delta rule) on a compile-only v5e's automatic
     route, the template's (`recurrence_chunk._template_device`): its intra, own pairs' and key backward's

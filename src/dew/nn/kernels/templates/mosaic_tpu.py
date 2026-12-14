@@ -250,6 +250,11 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
 
     column_scratch = 0  # its column sums take no scratch
 
+    def fenced[T](self, values: T, interpret: bool) -> T:
+        # Natively, Mosaic TPU lowers each operation as written, reassociating no floating-point arithmetic,
+        # and refuses a barrier over values (it has no fence for one); interpreted, XLA's.
+        return lax.optimization_barrier(values) if interpret else values
+
     _VALUES = "a TPU core holds no register layout: its values are Mosaic TPU's, in vregs or VMEM"
 
     @property
@@ -878,6 +883,12 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
             else:
                 smem[...] = part.astype(smem.dtype)
             pltpu.sync_copy(smem, view)
+
+    def kept(self, parts, views, interpret: bool, *, smem) -> None:
+        # Stored whole by the program's one thread of control, each copy waited (`stored`), so its own later
+        # copies read it back: no thread of its own to order past them, as a GPU's warpgroup barrier does.
+        del interpret
+        self.stored(parts, views, smem=smem)
 
     def added(self, value: jax.Array, view, interpret: bool, *, smem, pending: int = 0) -> None:
         # No atomic into HBM: the view read into VMEM, added to and written back, the launch's programs in
