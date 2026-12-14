@@ -170,15 +170,23 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     shards, so the collective fills the GPU's multiprocessors, and moves back over its own runs, no
     all-to-all of their offsets; no reordering of the experts' rows scatters back with atomic adds, a
     scatter onto as many rows as it scatters (row 16616); the slots sort by expert under an unsigned key,
-    a radix sort's, never a signed 16-bit one's bitonic network (row 16639); and each expert bank's gradient
+    a radix sort's, never a signed 16-bit one's bitonic network (row 16639); each expert bank's gradient
     sums across its shards in bf16, the dtype its dispatch reads the bank in, as a dense kernel's does,
-    never widened to fp32 for its derivative, twice the bytes over the wire (row 16705)."""
+    never widened to fp32 for its derivative, twice the bytes over the wire (row 16705); and every expert
+    MLP's fused form is weighed by its price, never refused unpriced (row 16713), whatever its launches then
+    admit on the expert-split mesh."""
     from moe_support import exchange_read
 
+    from dew.nn.kernels import generation
     from dew.nn.kernels.lowered import read_operations, typed
     from dew.training import MeshSpec
 
-    lowered = lowered_step(frontier(1, 1, 1, dtype="bfloat16"), "sm90", 4, MeshSpec(expert=2, fsdp=2))
+    with generation.routes() as routes:
+        lowered = lowered_step(frontier(1, 1, 1, dtype="bfloat16"), "sm90", 4, MeshSpec(expert=2, fsdp=2))
+    # The step's own routes: its variables' shapes are drawn on the host first, which runs no kernel.
+    experts = [route for route in routes if route.choice == "gated_mlp" and route.target == "sm90"
+               and route.site.endswith(":fuses_grouped")]
+    assert experts and {route.preferred for route in experts} == {"fused"}, experts
 
     def read(operation):
         # A product of the vocabulary head's table or forming its gradient, an expert bank's gradient summed

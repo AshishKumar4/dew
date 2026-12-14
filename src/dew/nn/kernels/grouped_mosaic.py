@@ -626,6 +626,14 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         walk = self._priced(ba, tile, target)
         return math.inf if walk is None else walk.seconds(tile.splits)
 
+    def derived_seconds(self, ba, target) -> float | None:
+        """The seconds the launch's walk of `ba` takes at the tile it derives on `target` (`eligible_tile`,
+        `_walk_seconds`), read before the call runs (`fused_gemm.launch_seconds`); None where it derives no
+        tile or the target states no rate."""
+        tile = self.eligible_tile(ba, target)
+        seconds = math.inf if tile is None else self._walk_seconds(ba, tile, target)
+        return None if math.isinf(seconds) else seconds
+
     def sums_exactly(self, ba) -> bool:
         """Whether a call that leaves its sums to the launch (an fp32 output at the default precision,
         `grouped_matmul.gmm_call`) sums exactly: on a part where a paired A/B measured its exactly summed
