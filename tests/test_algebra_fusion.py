@@ -1495,6 +1495,25 @@ def test_a_neighbour_costing_the_launch_a_program_stays_outside_it():
             (route.choice, route.kernel) for route in found]
 
 
+@pytest.mark.parametrize("named", [True, False], ids=["named", "as traced"])
+def test_a_declined_regions_equations_are_named_by_the_decision_that_left_them(named):
+    """Under `region_names.named_decisions()`, a projection's float32 term on an H100 whose call names XLA's
+    for a product's epilogue (its launch the template's) keeps each equation of the epilogue in a name scope
+    naming that decision, `region[epilogue.xla]`, which a compiled program's op names carry past every
+    enclosing call (the custom-call boundaries' census joins its rows by it); outside it, no equation's names
+    change."""
+    from dew.algebra import region_names
+
+    x, w = jax.ShapeDtypeStruct((2048, 2560), jnp.bfloat16), jax.ShapeDtypeStruct((2560, 9216), jnp.bfloat16)
+    term = jax.ShapeDtypeStruct((2048, 9216), jnp.float32)
+    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic", gemm_epilogue="xla"),
+          region_names.named_decisions() if named else contextlib.nullcontext()):
+        traced = jax.jit(algebra.rewritten(one_float32_term, kernels=True)).trace(x, w, term)
+    scopes = [str(equation.source_info.name_stack) for equation in traced.jaxpr.jaxpr.eqns
+              if equation.primitive in (jax.lax.add_p, jax.lax.convert_element_type_p)]
+    assert scopes and all(("region[epilogue.xla]" in scope) == named for scope in scopes), scopes
+
+
 @lowers("sm90")
 def test_a_gated_sites_narrowed_read_is_xlas_where_its_call_names_xlas_epilogue():
     """Row 16905: a bf16 gated site's read on an H100 under the pass (four streams of 512 read through a rank
