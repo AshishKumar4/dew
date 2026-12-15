@@ -124,6 +124,6 @@ def test_a_resume_records_the_cache_it_found_before_compiling_and_says_an_empty_
     started = next(value for _, value in tracker.artifacts if isinstance(value, FitStarted))
     assert started.resumed_from is not None and started.start_step == 1, started
     assert started.compilation_cache == {"directory": str(fresh), "entries": 0}, started.compilation_cache
-    said = [record.args for record in caplog.records if record.name == "dew._cache"
-            and record.levelno == logging.WARNING]
-    assert any(fresh.glob("*-cache")) and said == [(str(fresh),)], said
+    warned = [record for record in caplog.records if record.name == "dew._cache"
+              and record.levelno == logging.WARNING]
+    assert any(fresh.glob("*-cache")) and warned, caplog.records

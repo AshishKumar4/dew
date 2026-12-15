@@ -9,7 +9,9 @@ summed loss may take its gradient in the forward (`head_fused`, `chunked.fused_h
 the tiled backward but holding a chunk of the whole vocabulary's logits beside it. The trainer's fit ladder
 moves a step from the whole logits to the fused tile to the tiled backward before it recomputes
 more (`dew.training.memory.recompute_more`), reading the head the objective reports
-(`Objective.program_key`), and a resumed run climbs to the rung it recorded.
+(`Objective.program_key`), and a resumed run climbs to the rung it recorded. A cold search starts a head
+its run did not name at the fused tile where its tiled gradients take the template
+(`dew.training.memory.tiled_start`).
 """
 
 from __future__ import annotations
@@ -57,9 +59,14 @@ class HeadedObjective(Objective[Loss, Effects]):
     executed: ClassVar[tuple[str, ...]] = ("head_chunks", "head_tile", "head_fused")
 
     untraced: ClassVar[Mapping[str, str]] = {
+        "_head_named": "whether the run named its head, which only a fit search's start reads "
+                       "(`tiles_first`), the head it starts at keyed as `head_tile`",
         "_head_matrix": "the model its head's last trace read and whether it found its output table one "
                         "matrix (`_read_head`), whose fusing the key holds as its programs run it "
                         "(`program_key`'s `head_fused`)"}
+
+    _head_named: bool = True
+    """Whether the run named its head (`use_head`), which a fit search keeps (`tiles_first`)."""
 
     head_fused: bool = True
     """Whether a tiled head scored for its weighted sums takes their gradient in its forward
@@ -72,6 +79,7 @@ class HeadedObjective(Objective[Loss, Effects]):
         default (`keeps_whole_logits`), 'whole' and 'tiled' naming the choice, or a tile."""
         self.head_chunks = head_chunks
         self.head_tile = _head_tile(head_tile, self.keeps_whole_logits)
+        self._head_named = head_tile is not None
         # The model a trace last read the head of and whether that head was one matrix
         # (`chunked.head_table`): past a nonlinear head transform, beside an adapter's factors or in place
         # of a frozen FP8 kernel no matrix is, and no head is fused. A model no trace read, one set in
@@ -181,6 +189,12 @@ class HeadedObjective(Objective[Loss, Effects]):
         self.head_tile = chunked_tile() if tile is None else tile
         self.head_fused = True
         return f"the head tiled {self.head_tile}"
+
+    def tiles_first(self, templated: bool) -> bool:
+        """Whether a cold fit search starts this head at its tile: where its whole head's tiled gradients take
+        the template (`templated`), its whole logits the class's default (`keeps_whole_logits`), no head its
+        run named, and none tiled yet."""
+        return templated and self.head_tile is None and not self._head_named
 
     def unfuse_head(self) -> str | None:
         """Move a tiled head to take its gradient in the backward, and report the move; None where

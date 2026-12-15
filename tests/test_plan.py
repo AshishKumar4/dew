@@ -1181,6 +1181,47 @@ def windows(corpus, *, seq_len: int = 4):
                    loading=Loading(workers=0, threads=1, read_buffer=1))
 
 
+
+class _TemplatedHead(LMObjective):
+    """An LM whose whole head's tiled gradients take the template, as a GPU's plain bf16 head's do
+    (`chunked.head_products`), which no CPU's selector takes."""
+
+    def tiles_first(self, templated: bool) -> bool:
+        return super().tiles_first(templated=True)
+
+
+@pytest.mark.parametrize(("objective", "tiled", "ahead"), [
+    (_TemplatedHead, True, False), (functools.partial(_TemplatedHead, head_tile="whole"), False, False),
+    (LMObjective, False, False), (_TemplatedHead, True, True)],
+    ids=["templated", "named whole", "untemplated", "templated ahead"])
+def test_a_cold_plan_starts_a_head_at_its_tile_where_its_tiled_gradients_take_the_template(objective, tiled,
+                                                                                           ahead):
+    """A cold fit search lowers its start, and where the head that start scores whole would take the
+    template's gradients tiled (`memory.tiled_start`: the objective's say, `Objective.tiles_first`, of what
+    its trace noted), its first compile is the head at its tile, never its whole logits (row 16822); a head
+    its run named whole stays whole, and one whose tiled gradients take no template (a CPU's) starts
+    whole. A search compiled ahead for a GPU, whose forecast lowers its start first
+    (`FitSearch.prospective`), starts there alike."""
+    from dew.objectives.lm import chunked
+
+    if ahead:
+        from token_support import token_rows
+
+        from dew.nn.kernels.generation import compile_only_gpus
+        from dew.training.ahead import compile_ahead
+
+        model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
+                                  max_seq_len=SEQ)
+        trainer = Trainer(objective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
+                          mesh=MeshSpec().build(compile_only_gpus("sm90", 1, 2**36)))
+        compile_ahead(trainer, token_rows(64, 2, SEQ + 1))
+    else:
+        trainer = lm(objective=objective)
+        stepped(trainer, steps=1)
+    heads = [probe["head_tile"] for probe in trainer.plan["probes"]]
+    assert heads[0] == (list(chunked.chunked_tile()) if tiled else None), heads
+
+
 def windowed(directory, split, remat=None, objective=LMObjective, accumulation=1, *,
              seq_len: int = 4, num_layers: int = 2):
     model = CausalTransformer(vocab_size=32, emb_features=8, num_layers=num_layers, num_heads=1,

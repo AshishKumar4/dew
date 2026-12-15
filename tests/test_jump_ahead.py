@@ -150,7 +150,9 @@ def looped_decoder(limit: int, policy=None, *, heavy: bool = False, gathered: bo
              else {"vocab_size": VOCAB, "emb_features": 128, "num_heads": 2, "mlp_features": 512})
     model = Sourced(num_layers=4, max_seq_len=SEQ, loop=Loop(2, layers=(1, 3), gathered=gathered), **shape)
     model = model if policy is None else model.with_remat(policy)
-    objective = LMObjective(model, seq_len=SEQ, pass_weights="mean")
+    # Its head named whole, as its rooms were sized: a cold search starts a head the template takes at its
+    # tile (`memory.tiled_start`), which holds less than these loops' tight starts are measured against.
+    objective = LMObjective(model, seq_len=SEQ, pass_weights="mean", head_tile="whole")
     trainer = Trainer(objective, optax.sgd(1e-2), key=jax.random.key(0),
                       mesh=MeshSpec(fsdp=2).build(gpus("sm90", 2, limit=limit)), split=1)
     return trainer, HEAVY_TEXT if heavy else TEXT
