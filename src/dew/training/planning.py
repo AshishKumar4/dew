@@ -34,13 +34,7 @@ from dew._records import JSON
 from dew.algebra.records import Recorded, recording
 from dew.batch import FROZEN, Batch, at_path
 from dew.data.dataset import rows_of
-from dew.distributed.placement import (
-    Layout,
-    MeshSpec,
-    device_bytes,
-    explicit_axes,
-    parameter_axes,
-)
+from dew.distributed.placement import Layout, MeshSpec, device_bytes, explicit_axes, parameter_axes
 from dew.mesh import FSDP_AXIS, LayoutRefused, kept_axes
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels.options import compiler_options, program_key
