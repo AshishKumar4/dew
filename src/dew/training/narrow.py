@@ -24,7 +24,7 @@ update (an expert bank's, read by the norm, the clip and Muon's stack).
 
 Which weights: the trainable parameters some of whose reads in the loss are
 that cast, all to one dtype (`program_reads`' `casts`,
-`dew.nn.programs.narrow_reads`), followed through calls, loops, branches,
+`dew.nn.programs.narrowed_reads`), followed through calls, loops, branches,
 per-shard maps and custom derivatives' primals (an expert bank's dispatch);
 their other reads read the master as they do without copies (a tied table's
 lookup gathers its fp32 rows, their cotangents summed in fp32). A parameter its
@@ -54,7 +54,7 @@ from jax.extend import core
 
 from dew.batch import FROZEN, Variables, merge, select, under_roots
 from dew.nn.kernels.options import OuterProgram, owned_program
-from dew.nn.programs import mixed_reads, narrow_reads, read_once, readers
+from dew.nn.programs import mixed_reads, narrowed_reads, readers
 from dew.nn.protocols import COPIES, COPIES_SCOPE, GATHERED_COPY, NARROW_READ
 from dew.optim import widens
 
@@ -65,8 +65,8 @@ class Reads(NamedTuple):
     with that dtype (`casts`), every one it reads at all (`read`), and, where asked, those a value of its
     other inputs meets outside a product (`mixed`, `programs.mixed_reads`: a Mamba layer's `A_log` decaying
     each step of its rows), in its live equations alone; and of the casts, those each of whose elements one
-    narrowing read reads once (`once`, `programs.read_once`), whose gradient a step takes at its copy
-    (`at_copies`)."""
+    narrowing read reads once (`once`, `programs.narrowed_reads`' `once`), whose gradient a step takes at its
+    copy (`at_copies`)."""
 
     casts: dict[tuple[str, ...], jnp.dtype]
     read: frozenset[tuple[str, ...]]
@@ -86,15 +86,14 @@ def program_reads(closed: core.Jaxpr, tree: Variables, within: tuple[str, ...] =
             if under_roots(path, (within,))
             and all(isinstance(key, jax.tree_util.DictKey) for key in path)]
     matrices = [var for _, _, var in held]
-    dtypes = narrow_reads(live, matrices, taken=read_through)
-    casts = {path: dtype for (path, _, _), dtype in zip(held, dtypes, strict=True) if dtype is not None}
+    narrowed = dict(zip((path for path, _, _ in held), narrowed_reads(live, matrices, taken=read_through),
+                        strict=True))
+    casts = {path: read.dtype for path, read in narrowed.items() if read.dtype is not None}
     used = readers(live)
     met = mixed_reads(live, matrices, live.invars[len(leaves):]) if mixed else [False] * len(held)
-    cast = [(path, var) for path, _, var in held if path in casts]
-    single = read_once(live, [var for _, var in cast], taken=read_through)
     return Reads(casts, frozenset(path for path, _, var in held if var in used),
                  frozenset(path for (path, _, _), mixes in zip(held, met, strict=True) if mixes),
-                 frozenset(path for (path, _), alone in zip(cast, single, strict=True) if alone))
+                 frozenset(path for path, read in narrowed.items() if read.dtype is not None and read.once))
 
 
 def read_through(cast: core.JaxprEqn) -> bool:

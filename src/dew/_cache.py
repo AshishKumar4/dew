@@ -533,29 +533,48 @@ UNPRICED_STATES: set[int] = set()
 `priced`): a model's placement, remat and projection roles, which its code reads as it chooses its launches
 and no launch's body reads, so a kernel launched alike under two of them is one kernel."""
 
+STATE_LABELS: dict[int, str] = {}
+"""Each of Dew's contexts (`_CONTEXTS`) by its place in JAX's trace context, as a price states it
+(`dew.nn.kernels.options.price_states`): by its order among them, the same in every process. JAX names every
+user context alike ("user_context"), and places each state at its registration, so a process that imported
+Pallas before Dew placed its states before Dew's contexts and a lowering worker after them: named by place,
+every kernel a worker lowered was named apart from its parent's and lowered again."""
+
 
 def _context(default_value=None, *, priced: bool = True):
     """A context of Dew's that JAX keys its trace and compile caches on (`jax.make_user_context`), each one
-    registered, so the contexts a trace reads are carried whole to a trace in another thread (`carried`):
-    each holds per thread, which a copied context does not carry. One not `priced` is left out of a price's
-    and a kernel's name's context (`UNPRICED_STATES`), found at its place by a value of its own."""
-    from jax._src import config as jax_config
-
+    registered (`_registered`)."""
     context = jax.make_user_context(default_value)
-    _CONTEXTS.append(context)
-    if not priced:
-        marker = object()
-        with context(marker):
-            states = jax_config.trace_context()
-        UNPRICED_STATES.add(next(at for at, value in enumerate(states) if value is marker))
+    _registered(context, priced=priced)
     return context
 
 
-KERNEL_TUNES = _context(0)
+def _registered(context, *, priced: bool) -> None:
+    """`context`, a JAX user context of Dew's or of a library Dew carries, carried whole to a trace in
+    another thread (`_CONTEXTS`, `carried`: each holds per thread, which a copied context does not carry) and
+    labeled at its place in JAX's trace context (`STATE_LABELS`), found there by a value of its own. One not
+    `priced` is left out of a price's and a kernel's name's context (`UNPRICED_STATES`)."""
+    from jax._src import config as jax_config
+
+    marker = object()
+    with context(marker):
+        states = jax_config.trace_context()
+    at = next(at for at, value in enumerate(states) if value is marker)
+    STATE_LABELS[at] = f"dew context {len(_CONTEXTS)}"
+    _CONTEXTS.append(context)
+    if not priced:
+        UNPRICED_STATES.add(at)
+
+
+KERNEL_TUNES = _context(0, priced=False)
 """How many times this process's kernel picks changed (`dew.nn.kernels.tuning.tune`):
 a context JAX keys its trace and compile caches on, so a program lowered
 after picks change traces again. Made at `import dew`, as JAX makes a user
-context only beside no other JAX call."""
+context only beside no other JAX call. A count no other process shares, it states
+nothing a store keeps (`priced=False`): a launch's picks are its configs, which its
+program and its kernels' names hold; counted in a price's context, a tuned cold
+start kept every body the pass left as written under names its warm restart never
+read (a B300 step walking its 450 bodies again before each compile-cache hit)."""
 
 @dataclasses.dataclass(frozen=True)
 class Passes:
@@ -725,10 +744,12 @@ KERNEL_PINS = _context(())
 """The `(kernel, config)` pairs `dew.nn.kernels.tuning.pinned` holds in this
 thread, keyed on as `KERNEL_TUNES` is."""
 
-KERNEL_ASSUMED = _context(None)
+KERNEL_ASSUMED = _context(None, priced=False)
 """The device `dew.nn.kernels.generation.assumed` stands in for in this thread (`generation.Assumption`:
 its generation and its facts where given them), keyed on as `KERNEL_TUNES` is, so a program traced for one
-device's launches traces again for another's."""
+device's launches traces again for another's. No price or kernel's name states it: its lowering mode is the
+price context's own (`dew.nn.kernels.options._lowering_mode`), the same for a GPU's own unassumed lowering
+and an assumption of that GPU, which a lowering worker lowering its parent's launch makes."""
 
 KERNEL_JUDGED = _context(None)
 """The CUDA build and the judge certification remakes its launches' kernels by in this thread
@@ -919,8 +940,9 @@ def _tokamax_contexts() -> None:
     beside no other JAX call. Its two modules alone, which Dew's build of tokamax lets import without its
     autotuner and ops (0.0.15.post1): those took about 1.3 s of `import dew` (row 5556's cost)."""
     # An assumed GPU lifts tokamax's host check. Carry its JAX context into compiler threads,
-    # including the default sentinel where no target is assumed.
-    _CONTEXTS.append(importlib.import_module("tokamax._src.config").cross_compile.config)
+    # including the default sentinel where no target is assumed. No kernel's body reads it, so no price or
+    # kernel's name states it: a GPU's own unassumed lowering and an assumption of it name kernels alike.
+    _registered(importlib.import_module("tokamax._src.config").cross_compile.config, priced=False)
     importlib.import_module("tokamax._src.contexts")
 
 

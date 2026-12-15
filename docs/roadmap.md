@@ -36,14 +36,14 @@ This page groups open public references under theme subjects or, when unthemed, 
 - P2 findings. [16796, 16806]
 - MoE transport, role-aware low precision and observability. [4515]
 - Carried upstream fixes, deleted with their releases. [15044, 15062, 15083]
-- Other findings. [16854, 16857, 16941]
+- Other findings. [16857]
 
 ## Models and interop
 
+- Generalized residual-write loop refinement and continuous endpoint fields across backbones and objectives. [16804, 16805, 16971, 16972, 16973]
 - Every recurrence transition and state family. [1300, 1450, 1451, 1452, 1456, 1457, 1459, 1460, 1646]
 - The suite's wall. [5478, 15245, 15248, 15253, 15254]
 - Stacks, scans and looped models. [15351]
-- Generalized residual-write loop refinement and continuous endpoint fields across backbones and objectives. [16804, 16805]
 - Formats read and written. [871, 2548, 2534, 2535, 13744]
 - The remaining releases' media towers. [851, 879]
 - Looped residuals: InfiLoop on Dory. [1314]
@@ -52,9 +52,10 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Training and parallelism
 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
-- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16062, 16011, 16107, 16109, 16222, 16230, 16551]
+- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16062, 16011, 16107, 16109, 16222, 16230, 16551, 16953, 16954, 16955]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
+- P1 findings. [16975]
 - Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617]
 - The first compile fits. [4090]
 - Diffusion solvers on par with their sources under check 1. [13657]
@@ -75,10 +76,10 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Algebra
 
-- P0 findings. [16803]
+- P0 findings. [16968]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
+- algebra.md and the engine agree. [15694, 16969, 16970]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
-- algebra.md and the engine agree. [15694]
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
 - Dory: the release qualified and its tests' oracles. [638]
 - Qwix's quantized convolution from its fork alone. [783]
@@ -96,7 +97,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 16549]
 - XLA:CPU edges. [14456, 14606]
 - dew-ops: the land queue, the GPU fleet and its tier. [15773, 15400, 15403, 15404, 15406]
+- CI cache reuse and wall back to the targets, against the setup trains flowed on. [16117, 16978, 16979]
 - P0 findings. [16588]
 - Dew's CI, test cache and compile-ahead tests. [6421, 11756, 15436, 5670, 14356]
 - Delivery and verification follow-ups: CI, test suite, models and fleet. [15564, 15565, 15569, 15572, 15574, 15575, 15576, 15579, 15580, 15633]
-- CI cache reuse and wall back to the targets, against the setup trains flowed on. [16117]
