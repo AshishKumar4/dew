@@ -59,7 +59,7 @@ from dew.training import keeping
 from dew.training.ahead import handed, stepping_whole
 from dew.training.distributed import batch_divisor
 from dew.training.guided import guided_compile
-from dew.training.live_buffers import Fused
+from dew.training.live_buffers import STATED_ROWS, Fused
 from dew.training.memory import (
     LIMIT_EXIT,
     CodeBounded,
@@ -942,10 +942,11 @@ class Lower(Protocol):
 def batch_rows(candidate: Candidate) -> frozenset[tuple[int, int]]:
     """The (argument, axis) pairs of the batch's rows among `candidate`'s step's arguments (its state's moving
     and frozen trees, its batch, its part, `step_program`): each batch leaf's leading axis, by its flat index
-    among them."""
+    among them; and the rows a value states of the call it serves (`live_buffers.STATED_ROWS`)."""
     moving, frozen = apart(candidate.prepared)
     offset = len(jax.tree.leaves(moving)) + len(jax.tree.leaves(frozen))
-    return frozenset((offset + index, 0) for index in range(len(jax.tree.leaves(candidate.micro))))
+    leaves = len(jax.tree.leaves(candidate.micro))
+    return frozenset({STATED_ROWS, *((offset + index, 0) for index in range(leaves))})
 
 
 type Restoring = Callable[[], tuple[TrainState, bytes | None]]
