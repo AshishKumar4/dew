@@ -304,20 +304,25 @@ class _Workers:
             self.jobs.put((taken, future))
 
     def _served(self, worker: _isolated.Isolated) -> None:
-        """Send `worker` each launch shipped, one at a time, until the workers end or it is lost: every
-        future resolved, a launch it lowered not lowered here."""
-        lost = None
+        """Send `worker` each launch shipped, one at a time, until the workers end: every future resolved, a
+        launch it lowered not lowered here. A worker found ended (killed or crashed, while it lowered or
+        idle: `IsolatedFailure`) is sent nothing more; one that lowered launches before is replaced by a new
+        one (`_replaced`), one that lowered none ends its thread, counted no more (`offer`'s `most`)."""
+        served = 0
         while (job := self._next()) is not None:
             taken, future = job
             try:
                 lowered = _sent(worker, taken)
             except _isolated.IsolatedFailure as ended:
-                # Its process ended before replying (killed, crashed): no later launch is sent to it.
                 _told("failed")
                 _log.warning("a Mosaic GPU lowering worker ended: %s", ended)
                 future.set_exception(NotLowered(f"its worker ended: {ended}"))
-                lost = ended
-                break
+                worker.__exit__(RuntimeError, None, None)
+                if not served:
+                    self._retired(worker)
+                    return
+                worker, served = self._replaced(worker), 0
+                continue
             except NotLowered as unlowered:
                 future.set_exception(unlowered)
                 continue
@@ -327,13 +332,28 @@ class _Workers:
                              exc_info=True)
                 future.set_exception(NotLowered(f"shipping it raised {failed!r}"))
                 continue
+            served += 1
             kept_lowerings.received(lowered.made)
             _told("lowered", len(lowered.made))
             if lowered.read:
                 _told("read", len(lowered.read))
             future.set_result(lowered)
-        # Ended as its loop's end asks, or reaped where its process is gone.
-        worker.__exit__(None if lost is None else RuntimeError, None, None)
+        worker.__exit__(None, None, None)
+        self._ended()
+
+    def _replaced(self, ended: _isolated.Isolated) -> _isolated.Isolated:
+        """A new worker in `ended`'s place, served by the thread that served it."""
+        worker = _isolated.Isolated(_ON_THE_CPU)
+        with self.lock:
+            self.workers[self.workers.index(ended)] = worker
+        return worker
+
+    def _retired(self, ended: _isolated.Isolated) -> None:
+        """`ended` and the thread serving it counted no more, so a launch offered later may start another in
+        its place (`offer`)."""
+        with self.lock:
+            self.workers.remove(ended)
+            self.threads.remove(threading.current_thread())
         self._ended()
 
     def _next(self) -> tuple[_Taken, Future] | None:
@@ -367,13 +387,16 @@ class _Workers:
                 _POOL.remove(self)
         atexit.unregister(self.released)
         with self.lock:
-            self.ended, workers, threads = True, list(self.workers), list(self.threads)
+            self.ended, threads = True, list(self.threads)
             for _ in threads:
                 self.jobs.put(None)
         ending = time.monotonic() + _ENDING
-        for worker, thread in zip(workers, threads, strict=True):
+        for thread in threads:
             thread.join(max(0.0, ending - time.monotonic()))
             if thread.is_alive():
+                # The worker it serves now (`_replaced` may have put a new one in its place).
+                with self.lock:
+                    worker = self.workers[self.threads.index(thread)]
                 worker.kill()
                 thread.join()
 

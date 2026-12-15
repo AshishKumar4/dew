@@ -77,8 +77,14 @@ class Isolated:
     def call(self, function: Callable, *arguments):
         """`function(*arguments)` in the process, its value: `function` a module-level function, which the
         process imports by its module and name, and `arguments` and the value pickled. Raises
-        `IsolatedFailure` naming its error where it raised, or where the process ended before replying."""
-        self._sent.send_bytes(pickle.dumps((function, arguments)))
+        `IsolatedFailure` naming its error where it raised, or where the process ended before taking the call
+        (killed or crashed while idle: its pipe has no reader) or before replying."""
+        asked = pickle.dumps((function, arguments))
+        try:
+            self._sent.send_bytes(asked)
+        except BrokenPipeError as ended:
+            raise IsolatedFailure(f"its process ended with code {self._process.wait()} before taking "
+                                  f"{function.__qualname__}") from ended
         try:
             failed, value = pickle.loads(self._read.recv_bytes())
         except EOFError as ended:

@@ -3,6 +3,7 @@ certifying launches beside its trace ships them to lowering workers, and its cer
 kernel they lowered, lowering none of them again under the interpreter lock its trace runs under."""
 
 import collections
+import time
 
 import jax
 import jax.numpy as jnp
@@ -10,15 +11,12 @@ import kernel_compile as kc
 from generation_support import COMPILES_ON_CPU
 
 from dew.nn.kernels import gemm, generation
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import lowering_workers, report
 
 
-@COMPILES_ON_CPU
-def test_a_block_certifying_launches_beside_its_trace_reads_each_kernel_its_lowering_workers_lowered():
-    """A grouped up and down projection's gradient, certified beside its trace on a compile-only sm90: its
-    block asks for six launches, ships those past its first few to processes of their own, and reads every
-    kernel they lowered, lowering none again (a cold sm103 step lowered each launch here, 57 s of its 171 s,
-    its trace waiting 23 s on them)."""
+def _certified_aside(rows: int) -> collections.Counter:
+    """The lowering workers' and the lowerings' events told as a block certifies a grouped up and down
+    projection's gradient over `rows` rows beside its trace on a compile-only sm90."""
     def loss(lhs, up, down, sizes):
         hidden = gemm.gemm(lhs, up, sizes, out_dtype=jnp.bfloat16)
         return gemm.gemm(hidden, down, sizes, out_dtype=jnp.bfloat16).astype(jnp.float32).sum()
@@ -26,7 +24,7 @@ def test_a_block_certifying_launches_beside_its_trace_reads_each_kernel_its_lowe
     mesh = kc._device("sm90")
     placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
     operands = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=placed) for shape, dtype in (
-        ((4096, 2048), jnp.bfloat16), ((8, 2048, 1024), jnp.bfloat16), ((8, 1024, 2048), jnp.bfloat16),
+        ((rows, 2048), jnp.bfloat16), ((8, 2048, 1024), jnp.bfloat16), ((8, 1024, 2048), jnp.bfloat16),
         ((8,), jnp.int32)))
     told: collections.Counter = collections.Counter()
 
@@ -41,6 +39,33 @@ def test_a_block_certifying_launches_beside_its_trace_reads_each_kernel_its_lowe
             jax.jit(jax.grad(loss, argnums=(0, 1, 2))).trace(*operands)
     finally:
         jax.monitoring.unregister_event_listener(heard)
+    return told
+
+
+@COMPILES_ON_CPU
+def test_a_block_certifying_launches_beside_its_trace_reads_each_kernel_its_lowering_workers_lowered():
+    """A grouped up and down projection's gradient, certified beside its trace on a compile-only sm90: its
+    block asks for six launches, ships those past its first few to processes of their own, and reads every
+    kernel they lowered, lowering none again (a cold sm103 step lowered each launch here, 57 s of its 171 s,
+    its trace waiting 23 s on them)."""
+    told = _certified_aside(4096)
     # Lowered by its workers, or read by them where they or another process lowered it before.
     assert told["workers/shipped"] >= 2 and told["workers/lowered"] + told["workers/read"] >= 2, told
     assert not (told["workers/failed"] or told["workers/unshipped"] or told["lowerings/unshared"]), told
+
+
+@COMPILES_ON_CPU
+def test_lowering_workers_found_ended_while_idle_are_replaced_and_lower_the_next_blocks_launches():
+    """Lowering workers an earlier block's launches started, killed while idle (an out-of-memory kill, a
+    crash): the next block's launch sent to each is told failed and lowered here, its worker replaced, and its
+    other launches lowered by the new workers, none sent to a dead one again (a dead worker's broken pipe left
+    it counted idle, every later launch sent to it and lowered here)."""
+    _certified_aside(4096)
+    dead = [worker for pool in lowering_workers._POOL for worker in pool.workers]
+    for worker in dead:
+        worker.kill()
+    while any(worker.status is None for worker in dead):
+        time.sleep(0.01)
+    told = _certified_aside(2048)
+    assert dead and told["workers/failed"] <= len(dead), told
+    assert told["workers/lowered"] + told["workers/read"] >= 1 and not told["lowerings/unshared"], told
