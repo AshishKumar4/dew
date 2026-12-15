@@ -30,6 +30,7 @@ from flax.linen.dtypes import canonicalize_dtype, promote_dtype
 from flax.typing import PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
+from dew import _cache
 from dew.nn import activations, precision_values
 from dew.nn.copies import read_narrow
 from dew.nn.dense import _rounds_once
@@ -179,8 +180,10 @@ class GatedCase:
         return None
 
 
-_BACKEND_NAMED = contextvars.ContextVar("gated_mlp_backend_named", default=False)
-"""Whether the grouped products' kernel named here is `_template_backend`'s own, no caller's."""
+_BACKEND_NAMED: contextvars.ContextVar[bool] = _cache.outside_pricing(
+    contextvars.ContextVar("gated_mlp_backend_named", default=False))
+"""Whether the grouped products' kernel named here is `_template_backend`'s own, no caller's: a trace reads
+it (`_callers_products`), a kernel's price does not."""
 
 
 @contextlib.contextmanager
