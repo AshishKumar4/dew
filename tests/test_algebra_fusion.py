@@ -632,7 +632,7 @@ def own_offset_steps(*leaves):
 def test_maps_alike_reading_their_own_scalars_run_as_one_launch():
     """Leaves stepped each by a scalar of its own run on an H100 as one launch over them, each scalar carried
     beside its leaf as a 32-bit word and restored bit for bit: bf16 rates (`own_rate_steps`) at check 1,
-    int32 offsets past 2^24 (`own_offset_steps`) exactly."""
+    int32 offsets (`own_offset_steps`) exactly, their words a normal float past 2^24, a NaN and a denormal."""
     from contract_support import normal_drawn
     from kernel_outputs import launched_outputs
     from reference_error import assert_as_exact
@@ -641,18 +641,20 @@ def test_maps_alike_reading_their_own_scalars_run_as_one_launch():
     sizes = [size for shape in shapes for size in (shape, shape, ())]
     drawn = normal_drawn(16806, *sizes, dtype=jnp.bfloat16)
     rng = np.random.default_rng(16807)
-    integers = [jnp.asarray(rng.integers(-2**20, 2**20, size), jnp.int32) if size else
-                jnp.int32(2**30 + int(rng.integers(1, 2**20))) for shape in shapes for size in (shape, ())]
+    # Offsets whose words are a normal float past 2^24, a NaN and a denormal: each carried bit for bit.
+    offsets = [2**29 + int(rng.integers(1, 2**20)), -int(rng.integers(1, 2**20)), int(rng.integers(1, 2**20))]
+    integers = [part for shape, offset in zip(shapes, offsets, strict=True)
+                for part in (jnp.asarray(rng.integers(-2**20, 2**20, shape), jnp.int32), jnp.int32(offset))]
     with generation.assumed("sm90"):
         rewritten = algebra.rewritten(own_rate_steps, kernels=True)
         assert_as_exact(jax.jit(rewritten), jax.jit(own_rate_steps), drawn, "own-rate steps under the pass",
                         seeds=8)
         launches = [label for label, _ in launched_outputs(rewritten, *drawn(0))]
-        offsets = algebra.rewritten(own_offset_steps, kernels=True)
+        moved = algebra.rewritten(own_offset_steps, kernels=True)
         stepped = jax.jit(own_offset_steps)(*integers)
-        for made, written in zip(jax.jit(offsets)(*integers), stepped, strict=True):
+        for made, written in zip(jax.jit(moved)(*integers), stepped, strict=True):
             np.testing.assert_array_equal(made, written)
-        launches += [label for label, _ in launched_outputs(offsets, *integers)]
+        launches += [label for label, _ in launched_outputs(moved, *integers)]
     assert len(launches) == 2 and all("leaf_maps" in label for label in launches), launches
 
 
