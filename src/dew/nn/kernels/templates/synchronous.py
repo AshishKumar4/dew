@@ -8,6 +8,7 @@ of 64 rows by four warps 1.675 ns a column, a restaged warpgroup product's fence
 
 import copy
 import dataclasses
+from typing import Self
 
 import jax.numpy as jnp
 from jax._src import core as jax_core
@@ -79,7 +80,7 @@ class Synchronous:
     refs: set[jax_core.Var] = dataclasses.field(default_factory=set)
     fenced: tuple[float, frozenset] | None = None
 
-    def copied(self) -> "Synchronous":
+    def copied(self) -> Self:
         """Its copy, each field's list, set or dictionary its own, so no two counts share one (a scan's count
         replayed, `scan_counts`)."""
         return type(self)(**{field.name: copy.copy(getattr(self, field.name))
@@ -92,7 +93,7 @@ class Synchronous:
         return tuple(_frozen(getattr(self, field.name)) for field in dataclasses.fields(self)
                      if stores or field.name not in _STORES)
 
-    def apart(self) -> "Synchronous":
+    def apart(self) -> Self:
         """Its stores since its last fence set aside, returned in a state of their own: its count's next
         stores counted from none, `joined` to them after."""
         aside = type(self)(stored=self.stored, refs=self.refs)
