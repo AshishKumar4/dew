@@ -1145,7 +1145,7 @@ def test_a_residual_read_passs_reverse_reaches_what_its_sub_blocks_sow():
     ids = jnp.asarray(rng.integers(0, VOCAB, (2, 16)), jnp.int32)
     variables = moved_reads(nn.unbox(narrow.init(jax.random.key(0), ids)), 0)
     rest = {name: tree for name, tree in variables.items() if name != "params"}
-    with jax.enable_x64(True):
+    with jax.enable_x64(new_val=True):
         given = (*float64_held((variables["params"], rest)), ids,
                  float64_held(rng.standard_normal((2, 16, VOCAB))))
         apart = results(train=False)
