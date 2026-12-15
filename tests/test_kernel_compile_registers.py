@@ -441,12 +441,12 @@ def test_a_kernel_body_storing_through_an_inlined_lane_level_copy_keeps_a_progra
             mosaic_sm90.WGMMA.visible(interpret=False)
             o_ref[...] = smem[...]
         elif store == "transposed columns":
-            syrk._swizzled_columns_out(smem, o_ref, 0, 0, swizzle=swizzling.UNSWIZZLED)
+            syrk._swizzled_columns_out(smem, o_ref, 0, 0, swizzle=128)
         else:
             stores.swizzled_rows_out(smem, o_ref, 0, 0, 64, 0, swizzle=128)
 
     out = jax.ShapeDtypeStruct((64, 64), jnp.bfloat16)
-    staged = swizzling.swizzle_transforms(jnp.bfloat16, 128) if store == "swizzled rows" else ()
+    staged = swizzling.swizzle_transforms(jnp.bfloat16, 128) if gpu == "sm80" else ()
     kernel = plgpu.kernel(body, out_type=out, scratch_types=[plgpu.SMEM((64, 64), jnp.bfloat16,
                                                                         transforms=staged)])
     table = jax.ShapeDtypeStruct((64,), jnp.int32)
