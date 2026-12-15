@@ -632,27 +632,31 @@ pub fn validate_graph_view(g: &GraphView<'_>, root: usize) -> Result<(), CanonEr
     validate_graph_arena(g)
 }
 
-/// Iterative Tarjan SCC across all vertices reachable from any root in `roots`, visiting each
-/// reachable vertex and edge at most once (`O(V + E)` total, explicit flat buffers with zero
-/// inner-loop reallocation).
-pub fn tarjan_multi_root(g: &GraphView<'_>, roots: &[usize]) -> TarjanResult {
+/// Pure slice-only Aeneas-extractable core for iterative multi-root Tarjan SCC (`O(V + E)`,
+/// zero heap allocation). Production `tarjan_multi_root` allocates the flat buffers once and
+/// delegates directly here. Returns `(scc_count, members_len, visited_nodes, visited_edges)`.
+#[allow(clippy::too_many_arguments)]
+fn tarjan_multi_root_core(
+    g: &GraphView<'_>,
+    roots: &[usize],
+    index: &mut [u32],
+    lowlink: &mut [u32],
+    on_stack: &mut [bool],
+    tarjan_stack: &mut [usize],
+    call_node: &mut [usize],
+    call_edge: &mut [usize],
+    scc_offsets: &mut [usize],
+    scc_members: &mut [usize],
+    node_scc: &mut [u32],
+) -> (usize, usize, usize, usize) {
     let n = g.node_count();
-    let mut index: Vec<u32> = vec![u32::MAX; n];
-    let mut lowlink: Vec<u32> = vec![0; n];
-    let mut on_stack: Vec<bool> = vec![false; n];
-    let mut tarjan_stack: Vec<usize> = vec![0; n];
     let mut tarjan_top: usize = 0;
-    let mut scc_offsets: Vec<usize> = vec![0; n + 1];
     let mut scc_count: usize = 0;
-    let mut scc_members: Vec<usize> = vec![0; n];
     let mut members_len: usize = 0;
-    let mut node_scc: Vec<u32> = vec![u32::MAX; n];
-
     let mut next_index: u32 = 0;
     let mut visited_edges: usize = 0;
-    let mut call_node: Vec<usize> = vec![0; n];
-    let mut call_edge: Vec<usize> = vec![0; n];
     let mut call_top: usize = 0;
+    scc_offsets[0] = 0;
     // Every vertex is popped once (<= n steps) and every edge advances edge_pos once (<= E steps).
     let max_dfs_steps = n + g.edges.len();
 
@@ -727,13 +731,45 @@ pub fn tarjan_multi_root(g: &GraphView<'_>, roots: &[usize]) -> TarjanResult {
         }
     }
 
+    (scc_count, members_len, next_index as usize, visited_edges)
+}
+
+/// Iterative Tarjan SCC across all vertices reachable from any root in `roots`, visiting each
+/// reachable vertex and edge at most once (`O(V + E)` total, explicit flat buffers with zero
+/// inner-loop reallocation).
+pub fn tarjan_multi_root(g: &GraphView<'_>, roots: &[usize]) -> TarjanResult {
+    let n = g.node_count();
+    let mut index: Vec<u32> = vec![u32::MAX; n];
+    let mut lowlink: Vec<u32> = vec![0; n];
+    let mut on_stack: Vec<bool> = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = vec![0; n];
+    let mut scc_offsets: Vec<usize> = vec![0; n + 1];
+    let mut scc_members: Vec<usize> = vec![0; n];
+    let mut node_scc: Vec<u32> = vec![u32::MAX; n];
+    let mut call_node: Vec<usize> = vec![0; n];
+    let mut call_edge: Vec<usize> = vec![0; n];
+
+    let (scc_count, members_len, visited_nodes, visited_edges) = tarjan_multi_root_core(
+        g,
+        roots,
+        &mut index,
+        &mut lowlink,
+        &mut on_stack,
+        &mut tarjan_stack,
+        &mut call_node,
+        &mut call_edge,
+        &mut scc_offsets,
+        &mut scc_members,
+        &mut node_scc,
+    );
+
     scc_offsets.truncate(scc_count + 1);
     scc_members.truncate(members_len);
     TarjanResult {
         scc_offsets,
         scc_members,
         node_scc,
-        visited_nodes: next_index as usize,
+        visited_nodes,
         visited_edges,
     }
 }
@@ -780,23 +816,42 @@ pub fn scc_reaches_cyclic_child(
     false
 }
 
-/// Computes `reaches_cycle[scc_id]` in reverse topological SCC order.
-pub fn compute_reaches_cycle(g: &GraphView<'_>, tarjan: &TarjanResult) -> Vec<bool> {
-    let num_sccs = tarjan.scc_count();
-    let mut scc_reaches_cycle = vec![false; num_sccs];
+/// Pure slice-only Aeneas-extractable core computing `scc_reaches_cycle[0..scc_count]`.
+fn compute_reaches_cycle_core(
+    g: &GraphView<'_>,
+    scc_count: usize,
+    scc_offsets: &[usize],
+    scc_members: &[usize],
+    node_scc: &[u32],
+    scc_reaches_cycle: &mut [bool],
+) {
     let mut scc_id = 0usize;
-    while scc_id < num_sccs {
-        let members = tarjan.scc_slice(scc_id);
+    while scc_id < scc_count {
+        let members = &scc_members[scc_offsets[scc_id]..scc_offsets[scc_id + 1]];
         let cyclic = if members.len() > 1 {
             true
         } else if members.len() == 1 && node_has_self_loop(g, members[0]) {
             true
         } else {
-            scc_reaches_cyclic_child(g, members, &tarjan.node_scc, &scc_reaches_cycle)
+            scc_reaches_cyclic_child(g, members, node_scc, scc_reaches_cycle)
         };
         scc_reaches_cycle[scc_id] = cyclic;
         scc_id += 1;
     }
+}
+
+/// Computes `reaches_cycle[scc_id]` in reverse topological SCC order.
+pub fn compute_reaches_cycle(g: &GraphView<'_>, tarjan: &TarjanResult) -> Vec<bool> {
+    let num_sccs = tarjan.scc_count();
+    let mut scc_reaches_cycle = vec![false; num_sccs];
+    compute_reaches_cycle_core(
+        g,
+        num_sccs,
+        &tarjan.scc_offsets,
+        &tarjan.scc_members,
+        &tarjan.node_scc,
+        &mut scc_reaches_cycle,
+    );
     scc_reaches_cycle
 }
 
@@ -1183,7 +1238,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(6)]
     fn verify_tarjan_and_ordered_cyclic_doc_no_panic_2nodes() {
         let kinds = [1u8, 2u8];
         let payload_starts = [0usize, 0];
@@ -1205,13 +1260,44 @@ mod kani_proofs {
             edges: &edges,
         };
         assert!(validate_graph_view(&g, 0).is_ok());
-        let tarjan = tarjan_multi_root(&g, &[0, 1]);
-        assert!(tarjan.visited_nodes == 2);
-        assert!(tarjan.visited_edges == 2);
-        let reaches = compute_reaches_cycle(&g, &tarjan);
+        let mut index = [u32::MAX; 2];
+        let mut lowlink = [0u32; 2];
+        let mut on_stack = [false; 2];
+        let mut tarjan_stack = [0usize; 2];
+        let mut call_node = [0usize; 2];
+        let mut call_edge = [0usize; 2];
+        let mut scc_offsets = [0usize; 3];
+        let mut scc_members = [0usize; 2];
+        let mut node_scc = [u32::MAX; 2];
+        let (scc_count, members_len, visited_nodes, visited_edges) = tarjan_multi_root_core(
+            &g,
+            &[0, 1],
+            &mut index,
+            &mut lowlink,
+            &mut on_stack,
+            &mut tarjan_stack,
+            &mut call_node,
+            &mut call_edge,
+            &mut scc_offsets,
+            &mut scc_members,
+            &mut node_scc,
+        );
+        assert!(scc_count >= 1 && scc_count <= 2);
+        assert_eq!(members_len, 2);
+        assert_eq!(visited_nodes, 2);
+        assert_eq!(visited_edges, 2);
+        let mut reaches = [false; 2];
+        compute_reaches_cycle_core(
+            &g,
+            scc_count,
+            &scc_offsets,
+            &scc_members,
+            &node_scc,
+            &mut reaches,
+        );
         // Every vertex has out-degree 1 in a finite 2-node graph, so every root reaches a cycle.
-        assert!(reaches[tarjan.node_scc[0] as usize]);
-        assert!(reaches[tarjan.node_scc[1] as usize]);
+        assert!(reaches[node_scc[0] as usize]);
+        assert!(reaches[node_scc[1] as usize]);
         let mut local_ord = [u32::MAX; 2];
         let mut order_buf = [0usize; 2];
         let mut stack_buf = [0usize; 4];
@@ -1220,7 +1306,7 @@ mod kani_proofs {
         let order_len = build_ordered_preorder_core(
             &g,
             &[0, 1],
-            &tarjan.node_scc,
+            &node_scc,
             &reaches,
             &mut local_ord,
             &mut order_buf,
