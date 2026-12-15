@@ -43,4 +43,4 @@ build/
 /*.log
 /.scratch/
 # rust/'s Python extension, built or copied in by tools/build_rust.sh
-/src/_dew_core.abi3.so
+/src/_rime.abi3.so

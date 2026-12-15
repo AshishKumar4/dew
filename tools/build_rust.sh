@@ -1,5 +1,5 @@
 #!/bin/sh
-# Puts rust/'s Python extension (dew-py's cdylib, _dew_core.abi3.so) where this checkout imports it, from the root:
+# Puts rust/'s Python extension (rime-py's cdylib, _rime.abi3.so) where this checkout imports it, from the root:
 #   sh tools/build_rust.sh
 # The build is keyed by what it is made of: rust/ as the checkout holds it (in git, its blobs and any change the
 # working tree makes to them), rust-toolchain.toml's text, the flags cargo hands rustc from the environment, this
@@ -11,8 +11,8 @@
 # nothing to do.
 set -eu
 [ -d rust ] || exit 0
-crate=dew-py
-library=_dew_core
+crate=rime-py
+library=_rime
 extension=$library.abi3.so
 destination=${DEW_RUST_DESTINATION:-src}/$extension
 tools=$(cd "$(dirname "$0")" && pwd)
