@@ -475,7 +475,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
     waves over the programs, the last to arrive at a tile adding the partials and storing it (`tail.Tail`,
     `mosaic.Family.fixed_up`); `chained` on: `guarded_walk`'s (a replay: no products of the model's)."""
     family = family_of(tiles, _products_dtype(lhs, {'matrix': rhs}, packed_rows))
-    decode = packed_format or packing.decode_of(lhs.dtype, rhs.dtype)
+    dtype, decode = lhs.dtype, packed_format or packing.decode_of(lhs.dtype, rhs.dtype)
     (prologue, prologue_axes, epilogue, epilogue_axes), (prologue_operands, epilogue_operands) = hooks, sides
     (m, n, k, g), block_m, block_n = shape, tiles.block_m, tile_columns(tiles, family)
     consumers, pair, part = tiles.warpgroups, tiles.cluster, (tiles.share, block_n)
@@ -492,12 +492,11 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
         stores=(m, block_m * pair, dense, scatter is not None), read=reading.columns,
         plain=not exact_sums and all(each is None for each in (tail, beside, chained, scatter)))
     walk = gmm_walk(tiles, family, rows=m, called=rows, width=n, depth=k, groups=None if dense else g)
+    tables, guarded = _body_reads((step_scales, mx_scales, gather, scatter), when, into, flagged)
     def body(*gmems):
         (table_gmem, lhs_gmem, matrix_gmems), (scale_gmems, mx_gmems, gather_gmem), refs = _gmm_refs(
-            gmems, (step_scales, mx_scales, gather, scatter), (len(streamed), len(prologue_operands),
-                                                                len(epilogue_operands)),
-            dense=dense, beside=beside, tail=tail, interpret=bool(interpret), chained=chained,
-            guarded=(when is not None, into is not None, flagged))
+            gmems, tables, (len(streamed), len(prologue_axes), len(epilogue_axes)), dense=dense,
+            beside=beside, tail=tail, interpret=bool(interpret), chained=chained, guarded=guarded)
         prologue_gmems, side_gmems, workspace, out, (chained_gmems, when_gmem, flags_gmem) = refs
         ready = None if tail is None else family.partials_ready((pair, pairs, consumers), bool(interpret))
         schedule = functools.partial(
@@ -510,11 +509,11 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
             when_gmem=when_gmem, chained_gmems=chained_gmems, bounded=bounded, packed_format=packed_format,
             parts=allocations.parts)
         stepped_at = functools.partial(
-            _gmm_stepped_at, family=family, tiles=tiles, dtype=lhs.dtype, prologue=(prologue, prologue_axes),
+            _gmm_stepped_at, family=family, tiles=tiles, dtype=dtype, prologue=(prologue, prologue_axes),
             matrices=matrices, transpose=(transpose_lhs, transpose_rhs), interpret=bool(interpret),
-            mx=mx_scales is not None, packed_rows=packed_rows, packed_format=packed_format, dense=dense,
-            chosen=bounded, scaled=(step_scales is not None, scale_per, block_n), exact_sums=exact_sums,
-            held=prefetch_held(tiles, k, lhs.dtype, generation.gpu_target()))
+            mx=tables[1] is not None, packed_rows=packed_rows, packed_format=packed_format, dense=dense,
+            chosen=bounded, scaled=(tables[0] is not None, scale_per, block_n), exact_sums=exact_sums,
+            held=prefetch_held(tiles, k, dtype, generation.gpu_target()))
         def scope(side_smems, side_barriers, fixed_smems, fixed_barriers, decoded, *, streams):
             sides = tuple(zip(side_gmems, epilogue_axes, side_smems, side_barriers, strict=True))
             awaits = _SideAwaits(family, sides, tailed=tail is not None)
@@ -534,7 +533,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                 return _walked_products(family, walk, step, allocations.held, exact_sums, prefetch)
             def finish(wg, tile, accs, store, *, active):
                 _cleared(family, None if tail is None else (workspace, ready, pairs), wg, pair, *tile[4:6])
-                if (tail is not None or when is not None) and not active:
+                if (tail is not None or guarded[0]) and not active:
                     return  # another program's tile, or one a bounded walk's flags name not (`guarded_walk`)
                 finished = functools.partial(
                     _gmm_finished, accs, wg=wg, store=store, family=family, part=part,
@@ -556,9 +555,9 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
         family.scoped(scope, *allocations.staged,
                       streams=family.streams(allocations.blocks, tiles.stages, tiles.sharing,
                                              multicast=multicast(tiles, family, allocations.shared),
-                                             swizzles=None if step_scales is None else scales_of.SWIZZLES,
+                                             swizzles=None if tables[0] is None else scales_of.SWIZZLES,
                                              joined=operand_streams(rewritten),
-                                             **_gathered(gather, tiles, lhs.dtype, interpret)))
+                                             **_gathered(tables[2], tiles, dtype, interpret)))
     out_type = (*_workspace(tail, (tiles, family, pair * pairs)), *(() if into is not None else (*_declared(
         lhs, rhs, gather, (m, n, stored), tiles.splits, dtypes, transpose_lhs, transpose_rhs, beside,
         beside_matrices, forms), *((flags_declared(walk.grid, tiles),) if flagged else ()))))
@@ -1146,6 +1145,14 @@ def _mx_refused(mx_scales, tiles: Tiles, family: mosaic.Family, *, transpose_rhs
             and all(extent % 128 == 0 for extent in extents)):
         raise ValueError(f"a block-scaled product runs on a family whose products take block scales "
                          f"({family.name}'s do not, or its call or {tiles} is not one it takes)")
+
+
+def _body_reads(tables: tuple, when, into, flagged: bool) -> tuple[tuple, tuple[bool, bool, bool]]:
+    """Dew: what a `gmm` kernel's body reads of its scales', MX scales', gather and scatter tables (`tables`)
+    and of a guarded walk's operands (`when`, `into`; `flagged`): their types and whether each is given, no
+    traced value, as Mosaic GPU's batching rule keeps the body in its program past its trace (a launch
+    record's program held the rows its body closed over: `jax.checking_leaks`)."""
+    return jax.tree.map(jax.typeof, tables), (when is not None, into is not None, flagged)
 
 
 def _gmm_refs(gmems: tuple, tables: tuple, counts: tuple[int, int, int], *, dense: bool,

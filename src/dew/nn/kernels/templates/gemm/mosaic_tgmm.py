@@ -420,14 +420,14 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
     family = family_of(tiles, lhs.dtype)
     rewritten = rewrites(family, k_major, unstaged)
     rows, m, n, g = shape
-    block_n, block_k = tiles.block_n, tiles.block_k
-    consumers = tiles.warpgroups
+    block_n, block_k, consumers = tiles.block_n, tiles.block_k, tiles.warpgroups
     atom, atoms_each = zeroed_atoms(family, rhs.dtype, block_n, consumers)
     # A consumer's accumulators: its share of the rows by its columns (`tile_columns`); a cluster's tiles.
     grid = walk.grid  # `pricing.tgmm_walk`'s, which its planner prices too
     pair, pairs = tiles.cluster, multiprocessors // tiles.cluster
     stepped, read, fixed = stepped_sides(family, prologue_axes, 'rows')
     blocked, scaled = mx_scales is not None, step_scales is not None or mx_scales is not None
+    typed, besides = jax.tree.map(jax.typeof, tables), len(beside_operands)  # the body's: no traced value
     allocations, parts = _tgmm_allocated(
         family, tiles, operands, (prologue_operands, prologue_axes), out_dtype=out_dtype, m=m,
         interpret=bool(interpret), unstaged=unstaged, k_major=k_major, scaled=step_scales is not None,
@@ -439,7 +439,7 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
     def body(held, lhs_gmem, rhs_gmem, *refs):
         sizes_gmem, starts_gmem, ends_gmem, blocks_gmem, block_starts_gmem, order_gmem = _group_refs(held)
         table_gmems, beside_gmems, side_gmems, (scale_gmems, mx_gmems), workspace, o_gmems = _tgmm_refs(
-            tables, refs, tail=tail, scaled=scaled, blocked=blocked, beside=len(beside_operands))
+            typed, refs, tail=tail, scaled=scaled, blocked=blocked, beside=besides)
         ready = None if tail is None else family.partials_ready((pair, pairs, consumers), bool(interpret))
         schedule = functools.partial(
             _tgmm_scheduled, groups=(sizes_gmem, blocks_gmem, block_starts_gmem, order_gmem),
@@ -476,7 +476,7 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
                 staged_at = functools.partial(
                     _tgmm_staged, family=family, stages=names, start=start, group=group, halves=halves,
                     mine=(mine_depth, mine_columns), staging=(rewritten, k_major, unstaged), hook_of=hook_of)
-                scaling = scales_of.scaling(step_scales is not None, 1, block_n, 0, mine_depth)
+                scaling = scales_of.scaling(scaled and not blocked, 1, block_n, 0, mine_depth)
                 return _walked_gradient(family, walk, staged_at, allocations.held, exact_sums,
                                         bool(interpret), scaling, family.summed_window(tiles.block_k),
                                         prefetching=prefetching, blocked=blocked)
@@ -498,9 +498,9 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
         family.scoped(scope, *allocations.staged,
                       streams=family.streams(allocations.blocks, tiles.stages, tiles.sharing,
                                              multicast=multicast(tiles, family, allocations.shared),
-                                             swizzles=None if step_scales is None else scales_of.SWIZZLES,
+                                             swizzles=None if blocked or not scaled else scales_of.SWIZZLES,
                                              joined=operand_streams(rewritten),
-                                             **_tgmm_gathered(tables, allocations.blocks, bool(interpret))))
+                                             **_tgmm_gathered(typed, allocations.blocks, bool(interpret))))
 
     partials_out, out_type = _tgmm_outputs(lhs, (rhs, *beside_operands), groups, (g, m, n), out_dtype,
                                            k_major, beside, tail, (tiles, family, pair * pairs))
