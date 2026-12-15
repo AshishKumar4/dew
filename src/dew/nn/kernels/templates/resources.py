@@ -692,8 +692,11 @@ def register_programs(family: "Family", consumers: int, registers: int | None = 
     most = resident_warpgroups() // groups
     if held:
         most = min(most, facts().registers // held)
+    # A residency whose entry share is below the producer's floor holds none of the launch: its producer's
+    # setmaxnreg.dec raises none (`role_registers` refuses the split), so a lower residency is asked.
     return next((n for n in range(most, 0, -1)
-                 if need <= family.registers(consumers, n, producer, joined=joined)), 0)
+                 if floor <= entry_registers(groups, n)
+                 and need <= family.registers(consumers, n, producer, joined=joined)), 0)
 
 
 @dataclasses.dataclass(frozen=True)
