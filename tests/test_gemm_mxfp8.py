@@ -113,7 +113,7 @@ def test_an_mxfp8_bank_rounded_where_its_quantize_reads_it_projects_as_its_round
     w = jnp.asarray(w)
     cotangent = jnp.asarray(rng.standard_normal((384, 64)), jnp.bfloat16)
 
-    def step(rounded_to, rounded):
+    def step(rounded_to, *, rounded):
         def project(x, w):
             taken = rounded_operand(w, jnp.bfloat16) if rounded else w
             return projections.mxfp8_projection(x, taken, blocks, out_dtype=jnp.float32,
@@ -122,13 +122,14 @@ def test_an_mxfp8_bank_rounded_where_its_quantize_reads_it_projects_as_its_round
         out, pull = jax.vjp(project, x, w)
         return (out, *pull(cotangent.astype(jnp.float32)))
 
-    def run(*args):
+    def run(rounded_to, *, rounded):
+        stepped = functools.partial(step, rounded_to, rounded=rounded)
         with (generation.assumed("sm100", interpreted=True),
               generation.chosen(mx_quantize=quantize, mxfp8="xla")):
-            return jax.jit(functools.partial(step, *args))(), jax.make_jaxpr(functools.partial(step, *args))()
+            return jax.jit(stepped)(), jax.make_jaxpr(stepped)()
 
-    (read, program), (copied, _) = run(jnp.bfloat16, False), run(None, True)
-    unrounded, _ = run(None, False)
+    (read, program), (copied, _) = run(jnp.bfloat16, rounded=False), run(None, rounded=True)
+    unrounded, _ = run(None, rounded=False)
     for got, want in zip(read, copied, strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
     assert read[2].dtype == jnp.float32 and not np.array_equal(np.asarray(read[1]), np.asarray(unrounded[1]))
@@ -136,8 +137,9 @@ def test_an_mxfp8_bank_rounded_where_its_quantize_reads_it_projects_as_its_round
         from dew.nn import programs
 
         narrowed = [eqn for eqn in programs.equations(program.jaxpr)
-                    if eqn.primitive is jax.lax.convert_element_type_p and eqn.invars[0].aval.shape == w.shape
-                    and eqn.outvars[0].aval.dtype == jnp.bfloat16]
+                    if eqn.primitive is jax.lax.convert_element_type_p
+                    and programs.shape_of(eqn.invars[0]) == w.shape
+                    and jnp.dtype(eqn.params["new_dtype"]) == jnp.bfloat16]
         assert not narrowed, narrowed
 
 
