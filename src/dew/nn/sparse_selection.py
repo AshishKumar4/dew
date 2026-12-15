@@ -313,9 +313,13 @@ def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:
 
 
 def _row_selected_bits(chosen, groups, own=None, query_ids=None, key_ids=None):
+    from dew.nn.kernels.templates.attention import bits_words
+
     rows, queries, entries = chosen.shape
     keys = groups.shape[-1]
-    words = -(-keys // 32)
+    # The words the template's walks read, the last past every key none's (`bits_words`): its kernels take
+    # them as written, no pad of them between.
+    words = bits_words(keys)
     places = jnp.arange(32 * words, dtype=jnp.int32)
     entry = jnp.pad(groups.astype(jnp.int32), ((0, 0), (0, 32 * words - keys)), constant_values=-1)
     named = (entry >= 0) & (entry < entries)

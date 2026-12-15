@@ -272,7 +272,7 @@ def test_a_top_k_mask_found_with_no_sort_is_its_selection_and_its_keys_bits_are_
     bits = selected_bits(mask, groups, own)
     runs = selected_runs(top_k_selection(jnp.asarray(scores), jnp.asarray(complete), picks),
                          jnp.asarray(bounds.astype(np.int32)), own=own, causal=False)
-    assert isinstance(bits, KeyBits) and bits.words.shape == (rows, keys // 32, queries)
+    assert isinstance(bits, KeyBits) and bits.words.shape == (rows, keys // 32 + 1, queries)
     np.testing.assert_array_equal(np.asarray(template.dense(template.spans(queries, keys, rows, runs=bits))),
                                   np.asarray(template.dense(template.spans(queries, keys, rows, runs=runs))))
 

@@ -303,8 +303,9 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
     """A bf16 decoder of one QSA attention layer that keeps 71 windows a query, 72 runs with the query's own,
     more than a GPU walk holds in registers: its training step lowered for an H100 packs its selection's
     keys as bits with no runs (`selected_bits`; no bitwise-or scatter of runs into words, row 16707) and
-    hands its attention kernels those bits, a word to 32 keys of each query, never runs' bounds, which a walk
-    would stream from memory every step, forward and back (row 16618)."""
+    hands its attention kernels those bits as it writes them (`bits_words`, no pad between), a word to 32
+    keys of each query, never runs' bounds, which a walk would stream from memory every step, forward and
+    back (row 16618)."""
     from dew.nn.kernels.lowered import kernel_calls, read_operations, typed
     from dew.training import MeshSpec
 
@@ -330,11 +331,13 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
     forward = [call for call in launches if "forward" in call.name]
     backward = [call for call in launches if "forward" not in call.name]
     bits = ((4, keys // 32 + 1, keys), "i32")
+    padded = read_operations(lowered, lambda op: typed(op.results)[0] if op.name == "stablehlo.pad" else None)
     unread = [call.name for call in launches if bits not in call.signature[0]]
     bounded = [(call.name, shape) for call in launches for shape, kind in call.signature[0]
                if kind == "i32" and RUNS in shape]
     assert forward and backward and not unread and not bounded, ([call.name for call in launches], unread,
                                                                  bounded)
+    assert bits not in padded, padded
 
 
 def test_a_release_qsa_layer_over_32k_keys_takes_every_route_an_sm103_gpu_prefers():

@@ -717,6 +717,13 @@ def _bits_tiles(bits: jax.Array, block_k: int, keys: int) -> tuple[jax.Array, ja
     return jnp.moveaxis(seen, 1, 2), jnp.moveaxis(whole, 1, 2)
 
 
+def bits_words(keys: int) -> int:
+    """The words of `keys` keys' bits (`KeyBits`) a call's walks read: each key's word and one past, none set.
+    A selection writing as many (`sparse_selection.selected_bits`) hands a call whose tiles end at its last
+    key its bits with no pad between them and the kernel (`worded`)."""
+    return -(-keys // 32) + 1
+
+
 def worded(bits: jax.Array, words: int) -> jax.Array:
     """Packed keys' bits `[B, W, Q]` at `words` words: their first `words`, or past their own none set."""
     held = bits.shape[1]
