@@ -242,6 +242,8 @@ test = [
     # same weights, and its tolerances were measured against this release;
     # HFLM imports accelerate, which the hf extra brings.
     "lm_eval[hf]==0.4.13",
+    # tests/test_rime_algebra.py discharges rime-algebra's QF_NRA SMT-LIB2 rule obligations with Z3.
+    "z3-solver>=4.13",
 ]
 # The video specs: moviepy reads the clips and brings ffmpeg (lazy imports in dew.data)
 av = ["moviepy"]

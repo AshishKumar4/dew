@@ -1787,27 +1787,18 @@ impl EGraphSession {
         let mut accumulating = Vec::new();
         let mut adding = Vec::new();
         let mut rescaling = Vec::new();
+        let mut part_exprs: Vec<String> = Vec::new();
         for (idx, sh) in step_handles.iter().enumerate() {
             if self.has_value(&format!("(weighed {sh})"))? {
                 accumulating.push(idx);
-            }
-            if self.has_value(&format!("(summand {sh})"))? {
-                adding.push(idx);
-            }
-            if self.has_value(&format!("(rescaled_by {sh})"))? {
-                rescaling.push(idx);
-            }
-        }
-
-        let mut part_exprs: Vec<String> = Vec::new();
-        for (idx, sh) in step_handles.iter().enumerate() {
-            if accumulating.contains(&idx) {
-                if rescaling.contains(&idx) {
+                if self.has_value(&format!("(rescaled_by {sh})"))? {
+                    rescaling.push(idx);
                     part_exprs.push(format!("(rescaled_by {sh})"));
                 }
                 part_exprs.push(format!("(weighed {sh})"));
                 part_exprs.push(format!("(weighted {sh})"));
-            } else if adding.contains(&idx) {
+            } else if self.has_value(&format!("(summand {sh})"))? {
+                adding.push(idx);
                 part_exprs.push(format!("(rescaled_by {sh})"));
                 part_exprs.push(format!("(summand {sh})"));
                 part_exprs.push(format!("(summed_terms {sh})"));

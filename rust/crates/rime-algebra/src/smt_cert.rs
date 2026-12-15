@@ -644,12 +644,12 @@ mod tests {
             .collect();
         assert_eq!(contracted_obs.len(), 1);
 
-        // `linear`'s unguarded division rules (`a*b/c` and `a/(b*c)`) MUST be classified as
+        // `stable`'s unguarded division rules (`a*b/c` and `a/(b*c)`) MUST be classified as
         // `UnprovenDivisorDomain` instead of getting invented `(not (= c 0.0))` guards!
         let unproven_div: Vec<_> = report
             .classified_non_smt
             .iter()
-            .filter(|e| e.ruleset == "linear" && e.reason == NonSmtReason::UnprovenDivisorDomain)
+            .filter(|e| e.ruleset == "stable" && e.reason == NonSmtReason::UnprovenDivisorDomain)
             .collect();
         assert_eq!(unproven_div.len(), 2);
 

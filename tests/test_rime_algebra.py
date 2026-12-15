@@ -16,23 +16,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.core import ShapedArray
 from reference_error import assert_as_exact
 
 import _rime
 from dew import algebra
 from dew._rime.algebra import ProgramBuilder, Term, rewrite, var
-from dew.algebra import (
-    carry,
-    cost,
-    engine,
-    extract,
-    linear_scan,
-    program,
-    rules,
-    setting,
-    stored,
-    terms,
-)
+from dew.algebra import carry, cost, engine, extract, linear_scan, program, rules, setting, stored, terms
 from dew.nn import activations
 
 
@@ -52,7 +42,7 @@ def test_algebra_runs_end_to_end_without_python_egglog():
             jnp.asarray(rng.standard_normal((16,)) * 0.05, jnp.float32),
         )
 
-    assert_as_exact(jax.jit(rewritten), jax.jit(fn), draw, "rime stage2b end-to-end", seeds=4)
+    assert_as_exact(jax.jit(rewritten), jax.jit(fn), draw, "rime stage2b end-to-end", seeds=8)
     assert "egglog" not in sys.modules
 
 
@@ -150,8 +140,10 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
     assert work_chk == greedy["total_work"]
 
     # Native Rust product work, contraction sums planner, and runtime rule compiler.
-    pw = cost.product_work(64, 128, 64, on=target_h100)
-    assert pw.flops > 0.0 and pw.kept_bytes > 0.0
+    pw_f32 = cost.product_work(64, 128, 64, on=target_h100)
+    assert pw_f32.operations == 64 * 128 * 64
+    pw_bf16 = cost.product_work(64, 128, 64, dtype=jnp.bfloat16, on=target_h100)
+    assert pw_bf16.bf16_flops > 0.0
     planned = engine.sums_plan((((1,), (0,)), ((), ())), (16, 32), (32, 8))
     assert planned.extent == (16, 8, 32) and planned.axes == (2,)
     x_var, p_var = var("x", Term), var("p", int)
@@ -200,11 +192,11 @@ def test_algebra_smt_audit_and_mandatory_z3_proofs():
     assert len(marker_entries) == 2
     assert {ob["ruleset"] for ob in obligations} >= {"identities", "contracted", "linear", "reuse"}
 
-    # Linear unguarded division rules MUST NOT receive invented nonzero guards.
+    # Stable unguarded division rules MUST NOT receive invented nonzero guards.
     unproven_divs = [
         entry
         for entry in classified
-        if entry["ruleset"] == "linear" and entry["reason"] == "unproven_divisor_domain"
+        if entry["ruleset"] == "stable" and entry["reason"] == "unproven_divisor_domain"
     ]
     assert len(unproven_divs) == 2
 
@@ -257,7 +249,7 @@ def test_proofs_nan_guard_soundness_and_typed_prng_float0_boundaries():
     def unsound_guard(x):
         t = jnp.sqrt(x)
         d = t - jnp.float32(1.0)
-        return jax.lax.select_n(d != d, jnp.float32(1.0), t)
+        return jax.lax.select_n(d != d, jnp.ones_like(t), t)
 
     bad_out = unsound_guard(jnp.asarray([-1.0, 4.0], jnp.float32))
     assert bool(np.isnan(np.asarray(bad_out)[0]))
@@ -267,11 +259,12 @@ def test_proofs_nan_guard_soundness_and_typed_prng_float0_boundaries():
     assert not out_apart.number
     assert not out_apart.finite
 
-    # Positive witness: when BOTH operands of `u - v` are proven numbers and one is finite, transfer holds.
+    # Positive witness: when BOTH operands of `u - v` are proven numbers and one is finite, transfer refines
+    # `select_n(d != d, 1, exp(x))` from non-finite `exp(x)` to `finite=True` because `d` is provably non-NaN.
     def sound_guard(x):
-        t = jnp.sqrt(jnp.maximum(x, jnp.float32(0.0)))
+        t = jnp.exp(x)
         d = t - jnp.float32(1.0)
-        return jax.lax.select_n(d != d, jnp.float32(1.0), t)
+        return jax.lax.select_n(d != d, jnp.ones_like(t), t)
 
     closed_good = jax.make_jaxpr(sound_guard)(jax.ShapeDtypeStruct((2,), jnp.float32))
     _, apart_good = terms.proven(closed_good.jaxpr, deep=True)
@@ -313,7 +306,7 @@ def test_proofs_nan_guard_soundness_and_typed_prng_float0_boundaries():
         jnp.ones((4,), jnp.float32), jnp.arange(4, dtype=jnp.int32), jnp.ones((4,), jnp.float32)
     )
     out_aval = closed_vjp.jaxpr.outvars[1].aval
-    assert isinstance(out_aval, jax.core.ShapedArray) and out_aval.dtype == jax.dtypes.float0
+    assert isinstance(out_aval, ShapedArray) and out_aval.dtype == jax.dtypes.float0
     assert terms.analyze(closed_vjp) is not None
 
 

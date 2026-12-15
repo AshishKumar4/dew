@@ -456,16 +456,18 @@ def _derived_on(session, tile: _Tile, admitted: tuple[rules.Rules, ...],
     rescaling = set(planned["rescaling"])
     merging = set(planned["merging"])
     held = iter(chosen[len(roots):])
-    accumulated = [
-        ((next(held) if index in rescaling else None), next(held), next(held))
-        if index in accumulating
-        else None
-        for index in range(len(reductions))
-    ]
-    added = [
-        (next(held), next(held), next(held)) if index in adding else None
-        for index in range(len(reductions))
-    ]
+    accumulated: list[tuple[Term | None, Term, Term] | None] = []
+    added: list[tuple[Term, Term, Term] | None] = []
+    for index in range(len(reductions)):
+        if index in accumulating:
+            accumulated.append(((next(held) if index in rescaling else None), next(held), next(held)))
+            added.append(None)
+        elif index in adding:
+            accumulated.append(None)
+            added.append((next(held), next(held), next(held)))
+        else:
+            accumulated.append(None)
+            added.append(None)
     merged = [
         (next(held), next(held)) if index in merging else None
         for index in range(len(reductions))

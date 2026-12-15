@@ -474,6 +474,8 @@ def _equalities(index: fusion.Index, places: tuple[int, ...], members: Sequence[
             continue
         start = len(pairs)
         for offset, (a, b) in enumerate(zip(lhs, rhs, strict=True)):
+            if a is None or b is None:
+                continue
             a_name = f"a_{number}_{offset}"
             b_name = f"b_{number}_{offset}"
             builder.emit_root("rime_root", a_name, a)

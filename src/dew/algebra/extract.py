@@ -9,26 +9,19 @@ import dataclasses
 import functools
 import hashlib
 import importlib
-from collections.abc import Callable, Mapping, Sequence
-from typing import Protocol, Self, TypedDict
+from collections.abc import Callable, Sequence
+from typing import Protocol, Self
 
 import numpy as np
 
 import _rime
 from dew._cache import ALGEBRA
 from dew._rime import algebra as _rime_algebra
-from dew._rime.algebra import ArenaValue
+from dew._rime.algebra import ArenaValue, Chunk
 from dew._rime.facts import Work
 from dew.algebra import records, stored
 
-
-class CostLevelPayload(TypedDict):
-    """One lexicographic level returned by Rust `MultiLevelCost`."""
-
-    summed: list[float]
-    peak: float
-    added: float
-    valued: float
+type CostLevelPayload = _rime.CostLevelDict
 
 
 @dataclasses.dataclass(frozen=True)
@@ -147,7 +140,7 @@ def _drive_milp_session(
 
 
 def resolve_outcome(
-    outcome: Mapping[str, object],
+    outcome: _rime.ExtractedRegionOutcomeDict,
     *,
     exact: bool = False,
     checked: bool = False,
@@ -160,8 +153,7 @@ def resolve_outcome(
     the verified arena natively.
     """
     del exact, checked, carry_mode
-    status = outcome["status"]
-    if status == "complete":
+    if outcome["status"] == "complete":
         return (
             _rime_algebra.decode_arena(outcome["arena"]),
             list(outcome["total_cost"]),
@@ -169,28 +161,25 @@ def resolve_outcome(
             outcome["total_seq_work"],
             float(outcome["total_extra"]),
         )
-    if status != "needs_external_milp":
-        raise ValueError(f"unknown extraction outcome status {status!r}")
-    session = outcome["session"]
-    if not isinstance(session, _rime.RimeMilpSession):
-        raise TypeError(f"expected RimeMilpSession, got {type(session).__name__}")
-    return _drive_milp_session(session)
+    if outcome["status"] == "needs_external_milp":
+        return _drive_milp_session(outcome["session"])
+    raise ValueError(f"unknown extraction outcome status {outcome['status']!r}")
 
 
 def resolve_chunk_outcome(
-    outcome: Mapping[str, object], *, checked: bool = False
-) -> tuple[ArenaValue, Work]:
+    outcome: _rime.ScanChunkOutcomeDict, *, checked: bool = False
+) -> tuple[Chunk, Work]:
     """Resolves a Rust `ChunkDeriveOutcome` dict into `(chunk_node, critical_work)`."""
     del checked
-    status = outcome["status"]
-    if status == "complete":
-        return _rime_algebra.decode_arena(outcome["arena"]), outcome["critical_work"]
-    if status != "needs_external_milp":
-        raise ValueError(f"unknown chunk extraction outcome status {status!r}")
-    session = outcome["session"]
-    if not isinstance(session, _rime.RimeMilpSession):
-        raise TypeError(f"expected RimeMilpSession, got {type(session).__name__}")
-    node, _, critical_work, _, _ = _drive_milp_session(session)
+    if outcome["status"] == "complete":
+        node = _rime_algebra.decode_arena(outcome["arena"])
+        critical_work = outcome["critical_work"]
+    elif outcome["status"] == "needs_external_milp":
+        node, _, critical_work, _, _ = _drive_milp_session(outcome["session"])
+    else:
+        raise ValueError(f"unknown chunk extraction outcome status {outcome['status']!r}")
+    if not isinstance(node, Chunk):
+        raise TypeError(f"expected Chunk root from chunk extraction, got {type(node).__name__}")
     return node, critical_work
 
 

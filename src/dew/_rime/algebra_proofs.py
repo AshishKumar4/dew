@@ -23,7 +23,6 @@ import _rime
 
 type Magnitude = int
 type ProofDType = str | np.dtype | DTypeLike | jax.dtypes.extended
-type HostValue = np.ndarray | jax.Array | jax_core.Tracer | int | float | bool | complex
 
 NOTHING: int = _rime.ALGEBRA_NOTHING
 UNIT: int = _rime.ALGEBRA_UNIT
@@ -74,7 +73,7 @@ def is_opaque_dtype(dtype: ProofDType) -> bool:
     )
 
 
-def typed_key(value: object) -> bool:
+def typed_key(value) -> bool:
     """Whether `value` holds typed PRNG keys (`jax.random.key`), whose bits NumPy cannot read."""
     if not isinstance(value, (jax.Array, jax_core.Tracer, np.ndarray)):
         return False
@@ -90,7 +89,7 @@ def _reduced(equation: jcore.JaxprEqn) -> int:
     return math.prod(shape[axis] for axis in equation.params["axes"])
 
 
-def _host_array(value: object) -> np.ndarray | None:
+def _host_array(value) -> np.ndarray | None:
     if typed_key(value) or isinstance(value, (jax_core.Tracer, jax.Array)):
         return None
     if not isinstance(value, (np.ndarray, np.generic, int, float, bool, complex)):
@@ -108,7 +107,7 @@ def _floor_log2(value: float) -> int:
     return int(_rime.algebra_floor_log2(float(value)))
 
 
-def _magnitude(value: object) -> Magnitude | None:
+def _magnitude(value) -> Magnitude | None:
     array = _host_array(value)
     if array is None or is_opaque_dtype(array.dtype):
         return None
@@ -131,7 +130,7 @@ def _held_apart(apart: Apart, dtype: ProofDType) -> Apart:
     return _rime.algebra_held_apart(apart, _dtype_name(dtype))
 
 
-def _constant_apart(value: object) -> Apart:
+def _constant_apart(value) -> Apart:
     array = _host_array(value)
     if array is None or is_opaque_dtype(array.dtype):
         return NOWHERE

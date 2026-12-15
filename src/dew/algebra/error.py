@@ -130,19 +130,23 @@ def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, sa
         also_extract_stable=True,
         per_root_variants=variants,
     )
-    written_seconds = float(outcome["before_cost"][0]["valued"])
+    before_cost = outcome["before_cost"]
+    if before_cost is None:
+        raise RuntimeError("compute_before=True returned no before_cost")
+    written_seconds = float(before_cost[0]["valued"])
     cheapest_bundle, _, _, _, _ = extract.resolve_outcome(outcome)
     cheapest = engine.extract_bundle_forms(cheapest_bundle)
     proposed_forms: dict[str, list[terms.Term]] = {"cheapest": cheapest}
-    if (stable_pair := outcome.get("stable")) is not None:
-        proposed_forms["stable"] = engine.extract_bundle_forms(decode_arena(stable_pair[0]))
-    for index, root_forms in enumerate(outcome.get("per_root_variants", ())):
-        for number, (form_arena, _form_cost) in enumerate(root_forms):
-            form = decode_arena(form_arena)
-            if isinstance(form, terms.Term):
-                proposed_forms[f"root {index}'s form {number}"] = [
-                    *cheapest[:index], form, *cheapest[index + 1:]
-                ]
+    if outcome["status"] == "complete":
+        if (stable_pair := outcome["stable"]) is not None:
+            proposed_forms["stable"] = engine.extract_bundle_forms(decode_arena(stable_pair[0]))
+        for index, root_forms in enumerate(outcome["per_root_variants"]):
+            for number, (form_arena, _form_cost) in enumerate(root_forms):
+                form = decode_arena(form_arena)
+                if isinstance(form, terms.Term):
+                    proposed_forms[f"root {index}'s form {number}"] = [
+                        *cheapest[:index], form, *cheapest[index + 1:]
+                    ]
     # Each root's quotient with its numerator cancelled over the reals (`factored.normalized`): a quotient
     # rule's `N' D - N D'` exactly, which no rounded rewrite reaches; an operand equal to an output read as
     # that output's computation (a derived tangent's saved forward value, `equal`), each linear operand
@@ -357,7 +361,8 @@ def _priced(region: terms.Region, chosen: list[terms.Term], target) -> float:
         params_payload,
         root_name="main",
     )
-    return float(outcome["total_cost"][0]["valued"])
+    _, levels, _, _, _ = extract.resolve_outcome(outcome)
+    return float(levels[0]["valued"])
 
 
 def _valued(region: terms.Region, consts, chosen: dict[Hashable, terms.Term], tree) -> Callable:

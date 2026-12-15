@@ -97,7 +97,7 @@ def split_rulesets(
 
 
 def report_from_rust(
-    raw: Mapping[str, object],
+    raw: _rime.SaturationReportDict,
     began: float,
     *,
     before: float | None = None,

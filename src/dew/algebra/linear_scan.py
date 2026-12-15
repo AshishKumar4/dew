@@ -65,7 +65,7 @@ from jax.extend import core as jcore
 import _rime
 from dew._rime import op_work as _rime_op_work
 from dew._rime.algebra import Affine, Chunk, ProgramBuilder, Token, decode_arena
-from dew.algebra import cost, engine, extract, records, setting, terms
+from dew.algebra import cost, engine, extract, records, terms
 from dew.algebra.forms import Program, Refused, aval
 
 _MINUS_ONE = Token.scalar(Token.literal(-1.0))
@@ -166,7 +166,9 @@ def parts(update: Program, readout: Program, saturation: engine.Saturation) -> P
                  reader_scale=reader_scale, across=across, before=before is not None, erase=erase)
 
 
-def _extracted(update: Program, readout: Program, saturation: engine.Saturation, *, pair: bool):
+def _extracted(
+    update: Program, readout: Program, saturation: engine.Saturation, *, pair: bool
+) -> tuple[Affine | None, Affine | None, list, str]:
     """Translate both programs against one set of operands and extract their affine forms natively in Rust."""
     atoms: list = []
     made = _translated(update, atoms, pair=pair, outputs=2 if pair else 1)
@@ -187,11 +189,13 @@ def _extracted(update: Program, readout: Program, saturation: engine.Saturation,
     )
     report = engine.report_from_rust(raw["report"], began)
     records.record_rewrite(report)
-    stopped = (f" (its saturation stopped at its limits, {report.node_limit} nodes and "
-               f"{report.iter_limit} iterations, short of its fixpoint)" if report.limited else "")
+    stopped = (f" (its saturation stopped at its limits, {report.limits[0]} nodes and "
+               f"{report.limits[1]} iterations, short of its fixpoint)" if report.limited else "")
     arenas = raw["arenas"]
-    made_affine = None if arenas[0] is None else decode_arena(arenas[0])
-    read_affine = None if arenas[1] is None else decode_arena(arenas[1])
+    made_raw = None if arenas[0] is None else decode_arena(arenas[0])
+    read_raw = None if arenas[1] is None else decode_arena(arenas[1])
+    made_affine = made_raw if isinstance(made_raw, Affine) else None
+    read_affine = read_raw if isinstance(read_raw, Affine) else None
     return made_affine, read_affine, atoms, stopped
 
 

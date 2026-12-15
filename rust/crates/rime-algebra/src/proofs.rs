@@ -442,16 +442,19 @@ fn frexp_pos(x: f64) -> Option<(f64, i32)> {
     Some((f64::from_bits(mant_bits), exp))
 }
 
-/// Checked exact `ceil(log2(|value|))`, returning `NOTHING` for `0.0` and `Err` for non-finite values.
+/// Checked exact `ceil(log2(value))`, returning `NOTHING` for `0.0` and `Err` for negative or non-finite values.
 pub fn log2_ceil_checked(value: f64) -> Result<Magnitude, ProofError> {
-    if !value.is_finite() {
-        return Err(ProofError::InvalidDomain("log2_ceil requires finite value"));
+    if !value.is_finite() || value < 0.0 {
+        return Err(ProofError::InvalidDomain(
+            "log2_ceil requires non-negative finite value",
+        ));
     }
     if value == 0.0 {
         return Ok(NOTHING);
     }
-    let (mantissa, exponent) =
-        frexp_pos(value.abs()).ok_or(ProofError::InvalidDomain("log2_ceil requires finite value"))?;
+    let (mantissa, exponent) = frexp_pos(value).ok_or(ProofError::InvalidDomain(
+        "log2_ceil requires non-negative finite value",
+    ))?;
     Ok(if mantissa == 0.5 {
         exponent as i64 - 1
     } else {
@@ -2756,7 +2759,7 @@ mod kani_proofs {
             assert!(f_res.is_err());
         }
         let c_res = log2_ceil_checked(x);
-        if x.is_finite() {
+        if x.is_finite() && x >= 0.0 {
             assert!(c_res.is_ok());
         } else {
             assert!(c_res.is_err());

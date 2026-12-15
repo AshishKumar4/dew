@@ -15,7 +15,6 @@ import dataclasses
 import enum
 import functools
 import hashlib
-import math
 import types
 import weakref
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
@@ -29,7 +28,6 @@ from jax._src.literals import TypedNdArray
 from jax.core import ShapedArray
 from jax.experimental.layout import Layout
 from jax.extend import core as jcore
-from jax.typing import DTypeLike
 
 from dew import _cache, _records
 from dew._rime import algebra as _rime_algebra, facts as _rime_facts
@@ -37,7 +35,6 @@ from dew._rime.algebra import AlgebraNode, NodeArg, Term
 from dew._rime.algebra_proofs import (
     NOTHING,
     NOWHERE,
-    UNIT,
     WHOLE,
     Apart,
     Magnitude,
@@ -50,7 +47,6 @@ from dew._rime.algebra_proofs import (
     _deep_refine,
     _held_apart,
     _host_array,
-    _log2,
     _magnitude,
     _NormTrack,
     _SoftmaxTrack,
@@ -1523,7 +1519,9 @@ def _prove_equation(equation: jcore.JaxprEqn, name: str, magnitude_of: Callable[
     if name == "dot_general":
         shaped_dtypes = [atom.aval.dtype for atom in equation.invars if isinstance(atom.aval, ShapedArray)]
         if len(shaped_dtypes) == 2:
-            dot_slack = contraction_slack(equation.params.get("precision"), shaped_dtypes[0], shaped_dtypes[1])
+            dot_slack = contraction_slack(
+                equation.params.get("precision"), shaped_dtypes[0], shaped_dtypes[1]
+            )
     return transfer_equation_proof(
         equation, name, aval.dtype, held_apart, operands, dot_slack=dot_slack
     )
@@ -1918,7 +1916,7 @@ def real(argument: object) -> float:
     raise TypeError(f"{argument!r} is no float literal")
 
 
-def integers(argument: NodeArg) -> tuple[int, ...]:
+def integers(argument: object) -> tuple[int, ...]:
     """A tuple of integer literals of a term (`Term.reduce`'s axes or a shape vector)."""
     if isinstance(argument, tuple):
         values: list[int] = []

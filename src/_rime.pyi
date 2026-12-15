@@ -1,7 +1,7 @@
 """Static type stubs for Rime (`_rime`), Dew's native Rust PyO3 compiler core."""
 
 from collections.abc import Iterator, Mapping, Sequence
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 CANON_VERSION: int
 REGION_IR_VERSION: int
@@ -902,10 +902,108 @@ class MilpStepProblemDict(TypedDict):
     var_lower: list[float]
     var_upper: list[float]
 
+class SaturationReportDict(TypedDict):
+    equations: int
+    admitted: list[str]
+    fired: dict[str, int]
+    node_limit: int
+    iter_limit: int
+    iterations: int
+    nodes: int
+    limited: bool
+
+class CostLevelDict(TypedDict):
+    summed: list[float]
+    peak: float
+    added: float
+    valued: float
+
+class ExtractedArenaDict(TypedDict):
+    root: int
+    nodes: list[tuple[str, list[int]]]
+
+class MilpFinishDict(TypedDict):
+    arena: ExtractedArenaDict
+    total_cost: list[CostLevelDict]
+    total_work: Work
+    total_seq_work: Work
+    total_extra: float
+
+class ExtractedRegionCompleteDict(TypedDict):
+    status: Literal["complete"]
+    report: SaturationReportDict
+    before_cost: list[CostLevelDict] | None
+    before_work: Work | None
+    total_cost: list[CostLevelDict]
+    total_work: Work
+    total_seq_work: Work
+    total_extra: float
+    arena: ExtractedArenaDict
+    stable: tuple[ExtractedArenaDict, list[CostLevelDict]] | None
+    variants: list[tuple[ExtractedArenaDict, list[CostLevelDict]]]
+    per_root_variants: list[list[tuple[ExtractedArenaDict, list[CostLevelDict]]]]
+    serialized_nodes: int
+    serialized_classes: int
+
+class ExtractedRegionMilpDict(TypedDict):
+    status: Literal["needs_external_milp"]
+    report: SaturationReportDict
+    before_cost: list[CostLevelDict] | None
+    before_work: Work | None
+    session: RimeMilpSession
+    serialized_nodes: int
+    serialized_classes: int
+
+type ExtractedRegionOutcomeDict = ExtractedRegionCompleteDict | ExtractedRegionMilpDict
+
+class TracedRegionPriceDict(TypedDict):
+    cost: list[CostLevelDict]
+    work: Work
+
+class DerivationPlanDict(TypedDict):
+    report: SaturationReportDict
+    accumulating: list[int]
+    adding: list[int]
+    rescaling: list[int]
+    merging: list[int]
+    outcome: ExtractedRegionOutcomeDict
+
+class MultiExtractOutcomeDict(TypedDict):
+    report: SaturationReportDict
+    outcomes: list[ExtractedRegionOutcomeDict]
+
+class ScanTokenOutcomeDict(TypedDict):
+    report: SaturationReportDict
+    arenas: list[ExtractedArenaDict | None]
+
+class ScanChunkCompleteDict(TypedDict):
+    status: Literal["complete"]
+    report: SaturationReportDict
+    arena: ExtractedArenaDict
+    critical_work: Work
+
+class ScanChunkMilpDict(TypedDict):
+    status: Literal["needs_external_milp"]
+    report: SaturationReportDict
+    session: RimeMilpSession
+
+type ScanChunkOutcomeDict = ScanChunkCompleteDict | ScanChunkMilpDict
+
+class CustomNodeDict(TypedDict):
+    op: str
+    eclass: str
+    children: list[str]
+    cost: float
+
+class CustomSaturationDict(TypedDict):
+    report: SaturationReportDict
+    nodes: dict[str, CustomNodeDict]
+    root_eclasses: list[str]
+
 class RimeMilpSession:
     def next_step(self) -> MilpStepProblemDict | None: ...
     def submit_solution(self, opt_value: float, sol: Sequence[float]) -> None: ...
-    def finish(self) -> dict[str, object]: ...
+    def finish(self) -> MilpFinishDict: ...
 
 class RimeEGraph:
     def __init__(self, header: str) -> None: ...
@@ -923,7 +1021,7 @@ class RimeEGraph:
         always_run_facts: bool = True,
         growth: int = ...,
         iter_depth: int = ...,
-    ) -> dict[str, object]: ...
+    ) -> SaturationReportDict: ...
     def run_walking_closure(self, walking_id: str, moments: bool) -> tuple[bool, int]: ...
     def run_plain_walked(self) -> tuple[bool, int]: ...
     def run_derivation_plan(
@@ -946,7 +1044,7 @@ class RimeEGraph:
         exact: bool = False,
         checked: bool = False,
         exact_step_budget: int = ...,
-    ) -> dict[str, object]: ...
+    ) -> DerivationPlanDict: ...
     def extract_priced(
         self,
         target: object,
@@ -963,8 +1061,8 @@ class RimeEGraph:
         max_variants: int = ...,
         also_extract_stable: bool = False,
         per_root_variants: int = ...,
-    ) -> dict[str, object]: ...
-    def extract_default(self, root_name: str | None = None) -> dict[str, object]: ...
+    ) -> ExtractedRegionOutcomeDict: ...
+    def extract_default(self, root_name: str | None = None) -> ExtractedArenaDict: ...
     def close(self) -> None: ...
     def __enter__(self) -> RimeEGraph: ...
     def __exit__(self, exc_type: object = None, exc_val: object = None, exc_tb: object = None) -> None: ...
@@ -1043,7 +1141,7 @@ def algebra_price_traced_region(
     stable: bool = False,
     forbid_derivation_markers: bool = False,
     forms_kind: str | None = None,
-) -> dict[str, object]: ...
+) -> TracedRegionPriceDict: ...
 def algebra_saturate_and_extract(
     region_program: str,
     equations: int,
@@ -1053,6 +1151,8 @@ def algebra_saturate_and_extract(
     schedule: str,
     leaves: Mapping[int, Mapping[str, object]],
     params: Sequence[Mapping[str, object]],
+    growth: int = ...,
+    iter_depth: int = ...,
     stable: bool = False,
     forbid_derivation_markers: bool = False,
     forms_kind: str | None = None,
@@ -1061,16 +1161,15 @@ def algebra_saturate_and_extract(
     checked: bool = False,
     exact_step_budget: int = ...,
     max_variants: int = ...,
+    extra_rulesets: Sequence[tuple[str, str, str]] = ...,
+    root_name: str | None = None,
     compute_before: bool = False,
     also_extract_stable: bool = False,
     per_root_variants: int = ...,
-    growth: int = ...,
-    iter_depth: int = ...,
-    extra_rulesets: Sequence[tuple[str, str, str]] = ...,
-) -> dict[str, object]: ...
+) -> ExtractedRegionOutcomeDict: ...
 def algebra_saturate_and_extract_batch(
     jobs: Sequence[Mapping[str, object]],
-) -> list[dict[str, object]]: ...
+) -> list[ExtractedRegionOutcomeDict]: ...
 def algebra_saturate_and_extract_multi(
     header: str,
     facts_schedule: str,
@@ -1081,7 +1180,7 @@ def algebra_saturate_and_extract_multi(
     extractions: Sequence[Mapping[str, object]],
     growth: int = ...,
     iter_depth: int = ...,
-) -> dict[str, object]: ...
+) -> MultiExtractOutcomeDict: ...
 def algebra_check_equivalences(
     region_program: str,
     equations: int,
@@ -1100,7 +1199,7 @@ def algebra_derive_scan_token(
     sized_hint: int | None = None,
     growth: int = ...,
     iter_depth: int = ...,
-) -> dict[str, object]: ...
+) -> ScanTokenOutcomeDict: ...
 def algebra_derive_scan_chunk(
     corrects: bool,
     values_read: bool,
@@ -1125,7 +1224,7 @@ def algebra_derive_scan_chunk(
     iter_depth: int = ...,
     checked: bool = False,
     exact_step_budget: int = ...,
-) -> dict[str, object]: ...
+) -> ScanChunkOutcomeDict: ...
 def algebra_run_custom_saturation(
     header: str,
     facts_schedule: str,
@@ -1135,7 +1234,7 @@ def algebra_run_custom_saturation(
     depth: int,
     growth: int = ...,
     iter_depth: int = ...,
-) -> dict[str, object]: ...
+) -> CustomSaturationDict: ...
 def algebra_store_encode(key_hex: str, payload: bytes) -> bytes: ...
 def algebra_store_decode(key_hex: str, raw: bytes) -> bytes: ...
 def algebra_store_write_file(path: str, key_hex: str, payload: bytes) -> None: ...
