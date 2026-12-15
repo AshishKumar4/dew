@@ -625,18 +625,20 @@ def test_an_updates_maps_kept_where_finite_open_the_choice_a_plain_call_makes(pl
 
 
 @lowers("sm90")
-@pytest.mark.parametrize("barred", [False, True], ids=["made", "behind a barrier"])
+@pytest.mark.parametrize("barred", ["nothing", "its flag", "its state"])
 def test_a_steps_guards_over_state_a_barrier_holds_stay_xlas(barred):
     """A step's guards keeping each leaf's new value where the step was finite and taken, else its old one
     (`jnp.where` twice, jits of JAX's own): over new values the maps make (each leaf doubled), one launch
-    writes each in place of its leaf; over new values an optimization barrier holds (`jax.lax.
-    optimization_barrier`, as a step updating in its backward holds its state), no map reads them
-    (`leaves._leaf_map`), and XLA's fusions read each leaf's where the barrier leaves it."""
+    writes each in place of its leaf, its flag through an optimization barrier or not (a scalar, no leaf's
+    state); over new values a barrier holds (`jax.lax.optimization_barrier`, as a step updating in its
+    backward holds its state), no map reads them (`leaves._leaf_map`), and XLA's fusions read each leaf's
+    where the barrier leaves it."""
     sizes = ((8192,), (64, 104), (8, 7, 50))
 
     def guarded(finite, taken, *leaves):
         made = [leaf * 2.0 for leaf in leaves]
-        made = jax.lax.optimization_barrier(made) if barred else made
+        made = jax.lax.optimization_barrier(made) if barred == "its state" else made
+        finite = jax.lax.optimization_barrier(finite) if barred == "its flag" else finite
         return [jnp.where(taken, jnp.where(finite, new, leaf), leaf) for new, leaf in zip(made, leaves,
                                                                                           strict=True)]
 
@@ -644,7 +646,7 @@ def test_a_steps_guards_over_state_a_barrier_holds_stay_xlas(barred):
     with generation.assumed("sm90"):
         program = jax.make_jaxpr(algebra.rewritten(guarded, kernels=True))(
             flag, flag, *(jax.ShapeDtypeStruct(size, jnp.float32) for size in sizes))
-    assert list(leaf_launches(program.jaxpr)) == ([] if barred else [(False, 3)]), program
+    assert list(leaf_launches(program.jaxpr)) == ([] if barred == "its state" else [(False, 3)]), program
 
 
 @lowers("sm90")
