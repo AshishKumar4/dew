@@ -42,3 +42,5 @@ build/
 # run logs a test runner writes where it is started, never part of the tree
 /*.log
 /.scratch/
+# rust/'s Python extension, built or copied in by tools/build_rust.sh
+/src/_rime.abi3.so
