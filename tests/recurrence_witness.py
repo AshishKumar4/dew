@@ -1114,8 +1114,7 @@ def recorded(q, k, v, g, beta, h0, *, starts=None, max_segments: int | None = No
                rounded_prefix=mainloop.prefix_limbs(np.ndim(g) == 4, decay_bound, chunk, dtype,
                                                     rounded=rounded, slope=np.ndim(g) == 1) == 1,
                clamped=mainloop.clamps(np.ndim(g) == 4, decay_bound, chunk, dtype, rounded=rounded),
-               plain_decays=mainloop.plain_decays(dtype, rounded=rounded, slope=np.ndim(g) == 1,
-                                                  per_key=np.ndim(g) == 4, alone=not keeps),
+               plain_decays=rounded,
                c=chunked(c, value_width), o=output.transpose(0, 2, 1, 3), carries=np.stack(carries),
                begins=begins, kept=forward_kept)
 
@@ -1625,7 +1624,8 @@ def back_enclosures(step: BackStep, scale: float, lane: Lane, *, write: str = "d
     - `dq`, `dk`, `dw`: `scale (do h^T) exp2(E) + ds k`, `(c grad^T) exp2(E_last - E) (beta) + ds^T q`,
       `-du h^T` (`algebra.memory_gradients`, the memory and its gradient in their stored parts,
       `BackStep.limbs`; no `dw` without the delta rule);
-    - the delta rule's `d_l`: `-(X^T tril(dX, -1) X^T)` decayed, `dX = dw (k beta exp2 E)^T + du (v beta)^T`,
+    - the delta rule's `d_l`: `-(X^T tril(dX, -1) X^T)` decayed, `dX = (dw k^T) diag(beta exp2 E) + (du v^T)
+      diag(beta)`, each product's sum scaled in fp32,
       `X = I + a` (`algebra.system_gradient`); `values`: `(X^T du) beta` (`algebra.values_gradient`); and
       `keys`: `(X^T dw) exp2(E) beta + (d_l k) beta + (beta d_l)^T k` (`algebra.keys_gradient`)."""
     exponents = Exponents.of(step.g, rounded=lane.rounded_prefix, clamped=lane.clamped)
@@ -1684,11 +1684,12 @@ def back_enclosures(step: BackStep, scale: float, lane: Lane, *, write: str = "d
         return found
     dw = neg(dot(point(step.dv), entered, lane, parts=(held, limbs)))
     lower_t = tr(point(step.a))
+    # Each sum of the keys and of the values as streamed its own, scaled by its columns' scales in fp32.
     weighting = fp32(mul(point(np.asarray(step.beta)), raised), lane)
-    keyed = staged(fp32(mul(k, Iv(weighting.lo[:, None], weighting.hi[:, None])), lane), lane)
-    valued = staged(fp32(mul(v, point(beta)), lane), lane)
-    d_x = dot(point(step.dv), tr(valued), lane, parts=(held, held),
-              into=dot(point(step.dw), tr(keyed), lane, parts=(held, held)))
+    keyed = fp32(mul(dot(point(step.dw), tr(k), lane, parts=(held, given)),
+                     Iv(weighting.lo[None, :], weighting.hi[None, :])), lane)
+    valued = fp32(mul(dot(point(step.dv), tr(v), lane, parts=(held, given)), point(beta.T)), lane)
+    d_x = fp32(add(keyed, valued), lane)
     d_x = staged(where(lag > 0, d_x, zeros), lane)
     d_x = staged(fp32(add(d_x, dot(d_x, lower_t, lane, parts=(held, held))), lane), lane)
     d_x = fp32(add(d_x, dot(lower_t, d_x, lane, parts=(held, held))), lane)
@@ -1711,7 +1712,7 @@ class BackRun(NamedTuple):
     its forward's run (`Run`), the output's and final memory's gradients `do` `[N, H, C, Dv]` and `dfinal`
     `[H, Dk, Dv]`, and each launch's records by name (`Kept`'s: `_local_back`'s `local`, `_reverse`'s `dv`
     and `entering`, `_scores_back`'s `ds`, `_query_key`'s `dq`, `dk` and `dw`, `_system_back`'s `d_l`,
-    `values` and `_keys_back`'s `keys`), `[N, H, ...]` float64 (the gradient
+    `values` and `_keys_back`'s `keys`, a key head's finished), `[N, H, ...]` float64 (the gradient
     of the memory each chunk leaves `dh`, `[N, H, Dk, Dv]`, beside them), with the dtype each is stored in,
     and the step's gradients of its operands `(q, k, v, g, beta, h0)` as the training step returns them."""
 
@@ -1890,8 +1891,9 @@ def back_witnessed(back: BackRun, lane: Lane) -> dict[str, np.ndarray]:
     def stored(iv: Iv, dtype, name: str) -> Iv:
         """An enclosure as its record is stored: fp32 as it is; a 16-bit record its one rounding, or where
         the call holds its values in parts (`Lane.held`), the parts' sum (`staged`); the queries' and keys'
-        sums rounded once whatever the parts (`mainloop_backward._query_key_summed`; staged, a correctly
-        rounded bf16 sum lay outside its unrounded three parts' enclosure, row 11849), and so without the
+        sums and the keys' finished gradient rounded once whatever the parts
+        (`mainloop_backward._query_key_summed`, `_keys_back`; staged, a correctly rounded bf16 sum lay outside
+        its unrounded three parts' enclosure, row 11849), and so without the
         delta rule the values' gradient, the walk's gated one finished in the operands' form
         (`mainloop_backward._local_values`): as three parts, none of a values-gated call's values' gradient
         lay inside (row 11873). The scores' gradient in the held form (`mainloop_backward._score_grads`),
@@ -1901,7 +1903,7 @@ def back_witnessed(back: BackRun, lane: Lane) -> dict[str, np.ndarray]:
         if name == "entering" and run.limbs != run.held:
             # A limbed call's memory gradients in its limbs (`Run.limbs`).
             return staged(iv, dataclasses.replace(lane, held=run.limbs))
-        once = (run.held == 1 or name in ("dq", "dk")
+        once = (run.held == 1 or name in ("dq", "dk", "keys")
                 or (name == "dv" and run.write != "delta"))
         return cast(iv, {"bfloat16": BFLOAT16, "float16": FLOAT16}[str(dtype)]) if once else staged(iv, lane)
 
@@ -1919,13 +1921,16 @@ def back_witnessed(back: BackRun, lane: Lane) -> dict[str, np.ndarray]:
                         found.setdefault("entering_read", []).append(
                             within(back.read[n - 1, head], saturated(steps[head][name], BFLOAT16)))
                 continue
-            # A key head's record the fp32 sum of its value heads', added in their order (`_chunked`).
+            # A key head's record the fp32 sum of its value heads', added in their order (`_chunked`); the
+            # keys' with the queries and keys launch's record added after (`mainloop_backward._keys_back`).
             records = back.records[name]
             group = run.heads // records.shape[1]
             for owner in range(records.shape[1]):
                 summed = steps[owner * group][name]
                 for head in range(owner * group + 1, (owner + 1) * group):
                     summed = fp32(add(summed, steps[head][name]), lane)
+                if name == "keys":
+                    summed = fp32(add(summed, point(back.records["dk"][n, owner])), lane)
                 held = within(records[n, owner], stored(summed, back.dtypes[name], name))
                 found.setdefault(name, []).append(held)
         if back.traced:

@@ -911,19 +911,19 @@ class Mosaic(base.Template[mainloop.Tiles]):
 
     def _issued(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget
                 ) -> mainloop.Tiles:
-        """`tiles` with each launch taking its bundle from its tiles (`mainloop.issuing`: the solve, the
-        weighted keys and values, the query, key, system, score and local gradients, every launch but the
-        walks, whose rings and roles the call's bundle derives) on the device's other issuers' first bundle
-        (`bundles.groups`) where its
-        launch prices less there (`launch_prices`), each product's at its own tiles (`Tiles.product`): where
-        the operands' parts are the same on both (an fp32 call's TF32 on mma.sync one part, two or three on
-        a warpgroup MMA), the product holds the call's resources at its own tiles and at the trial (a training
-        call's backward among them), the product's whole price falls (a launch's
+        """`tiles` with each launch taking its bundle from its tiles (`mainloop.issuing`: every launch, the
+        states and reverse walks among them) on the device's other issuers' first bundle (`bundles.groups`)
+        where its launch prices less there (`launch_prices`), each product's at its own tiles
+        (`Tiles.product`): where the operands' parts are the same on both (an fp32 call's TF32 on mma.sync one
+        part, two or three on a warpgroup MMA), the product holds the call's resources at its own tiles and
+        at the trial (a training call's backward among them), the product's whole price falls (a launch's
         issuer can move another's: the query and key gradients' split decides whether the score gradient
         launches apart) and no compile refused the result. A persistent warpgroup-MMA launch waiting on its
         products' latency a chunk at a time runs where mma.sync's launch of its own programs computes through
         it: on an H100 the Qwen3-Next GDN's query and key gradients ran 801 us on warpgroup MMA, 651 on
-        mma.sync, and its solve 241 against 158 (REC-states-ab3-h100-e81d55e9)."""
+        mma.sync, and its solve 241 against 158 (REC-states-ab3-h100-e81d55e9); on a B200 its reverse walk
+        751 on tcgen05, 469 on mma.sync, and its states walk 396 against 270
+        (REC-states-ab3-b200-162e05ab)."""
         family, dtype = bundle(target, _dtype(ba)), _dtype(ba)
         if family is None or target.multiprocessors is None:
             return tiles

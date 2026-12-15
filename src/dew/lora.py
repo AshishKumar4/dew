@@ -70,6 +70,7 @@ from dew.batch import (
     thaw,
     unboxed,
 )
+from dew.distributed.host import frozen_as_stored
 from dew.interop.safetensors_io import read_file, write_file
 from dew.interop.streaming import WeightLayout
 from dew.nn.backbones.layer_names import (
@@ -498,7 +499,7 @@ class Adapter:
 
         adapted = _adapted(model, _Bound(targets, rslora, dropout, layouts, dict(bases or {})))
         factors = {(*path, factor) for path in targets for factor in FACTORS}
-        split = freeze(variables, lambda path: path in factors or crossing(path))
+        split = frozen_as_stored(variables, lambda path: path in factors or crossing(path))
         return cls(adapted, _fp8_packed(model, split))
 
     @classmethod

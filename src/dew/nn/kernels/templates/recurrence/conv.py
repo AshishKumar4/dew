@@ -256,12 +256,18 @@ class _Piece:
         """`token`'s input and its document, as a window slides over them (`window`)."""
         return self.input(token), self.owner(token)
 
-    @staticmethod
-    def window(read):
+    @property
+    def packed(self) -> bool:
+        """Whether its row packs documents (`owner`'s), whose taps reach no input of another document."""
+        return self.documents_ref is not None
+
+    def window(self, read):
         """A token's window from its `count` tokens' reads (`read`), oldest first, the token last: each input
-        of another document zero. A walk slides it a token at a time, one token's read a step: read anew, a
-        window's `count` inputs and documents a token, `count` times the loads, put the conv's training step
-        well behind the Triton conv's."""
+        of another document zero, a row of one document's as read (`packed`). A walk slides it a token at a
+        time, one token's read a step: read anew, a window's `count` inputs and documents a token, `count`
+        times the loads, put the conv's training step well behind the Triton conv's."""
+        if not self.packed:
+            return [value for value, _ in read]
         document = read[-1][1]
         return [_kept(theirs == document, value) for value, theirs in read]
 
@@ -603,18 +609,21 @@ def _planned(x, dy_dtype, count: int, lanes_: int, family: mosaic.Family, target
     return 1, STAGES[-1], None, 1
 
 
-def span(length: int, rows: int, programs: int, target: targets.GpuTarget, resident: int) -> int:
+def span(length: int, rows: int, programs: int, target: targets.GpuTarget, resident: int,
+         most: int | None = None) -> int:
     """The tokens a backward program of a call of `rows` rows of `length` tokens walks, `programs` a row's
     channels taking: whole walks of the forward's (`_tokens`), the row's spans those whose launch finishes
     soonest as its waves run (`cost.waved_spans`), a wave the device's multiprocessors' `resident` programs
-    each (`_planned`; one where no fact states its multiprocessors). Each program writes its row's and
+    each (`_planned`; one where no fact states its multiprocessors), among those of at most `most` tokens
+    where given (a channel walk's checkpoints' room, `walks.walk`). Each program writes its row's and
     span's tap and bias partials, which a sum joins after the launch: a program to every 64 tokens,
     Qwen3.5-4B's conv's partials at four rows of 12,288 tokens were 100 MB a layer, which XLA held to the
     step's end (row 6027's residual, 2.22 GB of a compile-only GH200's step)."""
     tokens = _tokens(length)
     blocks = -(-length // tokens)
     wave = cost.wave(target.multiprocessors, resident)
-    return -(-blocks // cost.waved_spans(blocks, rows * programs, wave)) * tokens
+    fewest = 1 if most is None else -(-blocks // (most // tokens))
+    return -(-blocks // cost.waved_spans(blocks, rows * programs, wave, fewest)) * tokens
 
 
 NORMED_COST = 1.8
@@ -809,11 +818,17 @@ def _backward_walk(piece: _Piece, dy_ref, outs, stage_refs, *, activation: bool,
             window = piece.window(read_)
             grad, document = gradient(t, window, dy), read_[-1][1]
             owned = (t < piece.start + tokens) & (t < length)
-            # Each tap's product and a bias's gradient itself, the stage's plain sums.
-            terms = [*(grad * x for x in window), *((grad,) if biased else ())]
-            partial = [total + _kept(owned, term) for total, term in zip(partial, terms, strict=True)]
+            # Each tap's product and a bias's gradient itself, the stage's plain sums, of the gradient kept
+            # where the program owns its token: kept once, each tap's term a multiply-add into its sum, not a
+            # product kept and then added.
+            kept = _kept(owned, grad)
+            terms = [*(kept * x for x in window), *((kept,) if biased else ())]
+            partial = [total + term for total, term in zip(partial, terms, strict=True)]
+            # The gradients of the later tokens whose taps read this one, those of another document none (a
+            # row of one document's each, and a later token past the walk's last a zero carried in).
             shifted = enumerate(zip([grad, *later], [document, *owners], strict=True))
-            dx = sum((_kept(theirs == document, g) * piece.taps[-1 - j] for j, (g, theirs) in shifted), zero)
+            dx = sum(((_kept(theirs == document, g) if piece.packed else g) * piece.taps[-1 - j]
+                      for j, (g, theirs) in shifted), zero)
             stored_where(dx_ref, (piece.row, t, piece.columns), dx, owned)
             held, later, owners = read_[:-1], [grad, *later[:-1]], [document, *owners[:-1]]
         return held, later, owners, partial

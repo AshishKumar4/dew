@@ -1,5 +1,10 @@
 """Native JAX cache reuse across fresh interpreters."""
 
+import importlib.util
+
+import pytest
+
+
 def test_real_persistent_cache_events_distinguish_a_cold_compile_from_a_warm_load(tmp_path):
     import json
     import os
@@ -152,6 +157,59 @@ def test_a_directory_the_user_names_keeps_the_kernels_lowerings_for_another_prog
     assert all(program.get("unkeyed") and not program.get("hit") for program in both[1:]), both
 
 
+TRITON_LOWERED = """
+import collections, json, sys
+import jax, jax.numpy as jnp
+from jax._src import monitoring
+from jax.sharding import NamedSharding, PartitionSpec
+from dew.nn.kernels import generation, norm_swiglu
+from dew.nn.kernels.generation import compile_only_gpus
+from dew.training.runtime import ready_process
+
+served = []
+monitoring.register_event_listener(lambda event, **_: served[-1].update([event.rsplit("/", 1)[-1]])
+                                   if "/dew/triton/lowerings/" in event else None)
+ready_process()
+devices = jax.sharding.Mesh(compile_only_gpus("sm90")[:1], ("data",))
+x = jax.ShapeDtypeStruct((96, 1000), jnp.bfloat16, sharding=NamedSharding(devices, PartitionSpec()))
+scale = jax.ShapeDtypeStruct((1000,), jnp.float32, sharding=NamedSharding(devices, PartitionSpec()))
+
+
+def plain(x, scale):
+    wide = x.astype(jnp.float32)
+    return (wide * jax.lax.rsqrt(jnp.mean(wide * wide, -1, keepdims=True) + 1e-6) * scale).astype(x.dtype)
+
+
+with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
+    for at in range(int(sys.argv[1])):
+        served.append(collections.Counter())
+        jax.jit(lambda x, scale: norm_swiglu.rms_norm(x, scale, 1e-6, jnp.bfloat16, offset=False,
+                                                      after_cast=False, portable=plain) + at
+                ).trace(x, scale).lower()
+print(json.dumps([dict(counts) for counts in served]))
+"""
+
+
+@pytest.mark.skipif(importlib.util.find_spec("jax._src.pallas.triton.lowering_provider") is None,
+                    reason="the installed JAX's Pallas Triton asks no lowering provider (before post23)")
+def test_a_directory_the_user_names_keeps_the_triton_lowerings_for_another_program_and_process(tmp_path):
+    """A cache directory the user names keeps each Pallas Triton lowering beside its programs as it keeps
+    Mosaic GPU's (`kept_lowerings.PallasLowerings`): a masked row norm's Triton launch lowered by a second
+    program of the process and by a second process is read back, where every process lowered every Triton
+    kernel again, about a second each."""
+    from process_support import fresh
+
+    def lowered(programs: int) -> list[dict]:
+        return fresh(TRITON_LOWERED, str(programs), cache_dir=tmp_path / "theirs", platforms="cpu",
+                     variables={"XDG_CACHE_HOME": str(tmp_path / "home")})
+
+    first, again = lowered(2)
+    assert first.get("miss") and not first.get("hit") and again.get("hit") and not again.get("miss"), (
+        first, again)
+    (second,) = lowered(1)
+    assert second.get("hit") and not second.get("miss"), second
+
+
 def test_a_lone_process_admits_the_default_cache_unopened_and_runs_uncached_where_it_cannot_be_made(tmp_path):
     """A process alone, named no cache directory, admits the default one without opening its backend, so XLA
     reads the autotuner's flags the cache sets as the backend opens (the review of row 15388: its admission's
@@ -188,6 +246,37 @@ assert int(jax.jit(lambda x: x + 1)(1)) == 2
 """).stderr
     assert sum(str(home) in line for line in said.splitlines()) == 1, said
 
+
+
+def test_a_cache_its_caller_named_keeps_a_program_compiled_in_under_a_second(tmp_path):
+    """A process whose caller named its cache (`JAX_COMPILATION_CACHE_DIR`) and set none of JAX's thresholds
+    keeps a program compiled in under a second there, as Dew's own cache does (`persist_compilations`), so a
+    resumed run takes its kernels' certifying compiles from it (a resumed run on a named cache compiled its
+    31 again, JAX's one-second floor skipping each); a threshold its caller set is kept."""
+    import subprocess
+    import sys
+
+    program = """import jax
+from dew.training.runtime import ready_process
+ready_process()
+config = jax.config
+print(config.jax_persistent_cache_min_compile_time_secs, config.jax_persistent_cache_min_entry_size_bytes)
+assert int(jax.jit(lambda x: x + 1)(1)) == 2
+"""
+
+    def ran(cache, **settings) -> tuple[list[str], list[str]]:
+        env = {**_uncached_environment(tmp_path / cache), "JAX_ENABLE_COMPILATION_CACHE": "true",
+               "JAX_COMPILATION_CACHE_DIR": str(tmp_path / cache), **settings}
+        done = subprocess.run([sys.executable, "-c", program], env=env, capture_output=True, text=True,
+                              timeout=120)
+        assert done.returncode == 0, done.stderr
+        return done.stdout.split(), [path.name for path in (tmp_path / cache).iterdir()
+                                     if path.name.startswith("jit_")]
+
+    said, kept = ran("named")
+    assert said == ["0.0", "-1"] and kept, (said, kept)
+    said, kept = ran("floored", JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS="30")
+    assert said == ["30.0", "-1"] and not kept, (said, kept)
 
 def test_a_process_whose_picks_place_in_its_cache_is_a_file_caches_where_xla_places_the_picks_elsewhere(
         tmp_path):
@@ -287,17 +376,17 @@ def _uncached_environment(tmp_path) -> dict[str, str]:
 
 def test_a_named_cache_keeps_the_settings_its_caller_made_and_a_buckets_is_jaxs_to_make(tmp_path):
     """A cache named by a bucket's URL is JAX's directory as named, no local directory of that name made in
-    the working directory (row 15452: a `gs:` tree was made, or the run stopped where it could make none),
-    and the settings its caller made of JAX's are kept, a compile-time threshold and a kernel cache asked
-    of JAX, where a named cache's set every program cached and took JAX's kernel caches off (row 15453);
-    a named cache sets no threshold of its own: JAX's size threshold stays its default. Dew's own records of
-    the cache, its kernels' derived choices, verdicts and measured picks, are kept in the bucket beside its
+    the working directory (row 15452: a `gs:` tree was made, or the run stopped where it could make none), and
+    the settings its caller made of JAX's are kept, a compile-time threshold and a kernel cache asked of JAX,
+    where a named cache's set every program cached and took JAX's kernel caches off (row 15453); a threshold
+    it left unset keeps every program, its size threshold below every program's. Dew's own records of the
+    cache, its kernels' derived choices, verdicts and measured picks, are kept in the bucket beside its
     executables and read back, so a node new to the cache reads them (they were kept on each host apart, a
-    pool's new node certifying every kernel again), none under the bucket's URL in the working directory
-    (row 15528). Two nodes keeping one record at once keep the first's whole, the store making an object
-    only where none is, and every read sees it whole or none; a store of picks another node replaced since
-    it was read is merged again. fsspec's in-memory filesystem stands for the bucket, as gcsfs stands for a
-    gs:// one. The records are kept on the host until the data layer, which registers the bucket's store
+    pool's new node certifying every kernel again), none under the bucket's URL in the working directory (row
+    15528). Two nodes keeping one record at once keep the first's whole, the store making an object only where
+    none is, and every read sees it whole or none; a store of picks another node replaced since it was read is
+    merged again. fsspec's in-memory filesystem stands for the bucket, as gcsfs stands for a gs:// one. The
+    records are kept on the host until the data layer, which registers the bucket's store
     (`dew._files.publisher`), is imported: the modules below it import none of it."""
     import subprocess
     import sys
@@ -307,6 +396,6 @@ def test_a_named_cache_keeps_the_settings_its_caller_made_and_a_buckets_is_jaxs_
     ran = subprocess.run([sys.executable, "-c", CACHED, "memory://a-bucket/cache"], cwd=work,
                          env=_uncached_environment(tmp_path), capture_output=True, text=True, timeout=120)
     assert ran.returncode == 0, ran.stderr
-    assert ran.stdout.split() == ["memory://a-bucket/cache", "5.0", "0", "all", "True", "True", "True", "3",
+    assert ran.stdout.split() == ["memory://a-bucket/cache", "5.0", "-1", "all", "True", "True", "True", "3",
                                   "True", "True", "True", '["another\'s"]']
     assert not any(work.iterdir())

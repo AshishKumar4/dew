@@ -1,0 +1,133 @@
+"""Certification's Mosaic GPU lowerings made by processes of their own (`lowering_workers`): a block
+certifying launches beside its trace ships them to lowering workers, and its certification of each reads every
+kernel they lowered, lowering none of them again under the interpreter lock its trace runs under."""
+
+import collections
+import subprocess
+import sys
+import time
+
+import jax
+import jax.numpy as jnp
+import kernel_compile as kc
+import numpy as np
+import pytest
+from generation_support import COMPILES_ON_CPU
+
+from dew.nn.kernels import gemm, generation
+from dew.nn.kernels.templates import lowering_workers, report
+
+
+def _certified_aside(rows: int) -> collections.Counter:
+    """The lowering workers' and the lowerings' events told as a block certifies a grouped up and down
+    projection's gradient over `rows` rows beside its trace on a compile-only sm90."""
+    def loss(lhs, up, down, sizes):
+        hidden = gemm.gemm(lhs, up, sizes, out_dtype=jnp.bfloat16)
+        return gemm.gemm(hidden, down, sizes, out_dtype=jnp.bfloat16).astype(jnp.float32).sum()
+
+    mesh = kc._device("sm90")
+    placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    operands = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=placed) for shape, dtype in (
+        ((rows, 2048), jnp.bfloat16), ((8, 2048, 1024), jnp.bfloat16), ((8, 1024, 2048), jnp.bfloat16),
+        ((8,), jnp.int32)))
+    told: collections.Counter = collections.Counter()
+
+    def heard(event, *args, **kwargs):
+        if event.startswith(("/dew/mosaic_gpu/workers/", "/dew/mosaic_gpu/lowerings/")):
+            told[event.rsplit("/", 2)[-2] + "/" + event.rsplit("/", 1)[-1]] += 1
+
+    jax.monitoring.register_event_listener(heard)
+    try:
+        with (generation.chosen(grouped_matmul="mosaic"), kc.compiling_for("sm90", mesh),
+              report.certifying(mesh.devices.flat[0]), report.certifying_aside()):
+            jax.jit(jax.grad(loss, argnums=(0, 1, 2))).trace(*operands)
+    finally:
+        jax.monitoring.unregister_event_listener(heard)
+    return told
+
+
+@COMPILES_ON_CPU
+def test_a_block_certifying_launches_beside_its_trace_reads_each_kernel_its_lowering_workers_lowered():
+    """A grouped up and down projection's gradient, certified beside its trace on a compile-only sm90: its
+    block asks for six launches, ships those past its first few to processes of their own, every state their
+    traces read carried (the device they certify on by its id), and reads every kernel they lowered, lowering
+    none again (a cold sm103 step lowered each launch here, 57 s of its 171 s, its trace waiting 23 s on
+    them)."""
+    told = _certified_aside(4096)
+    # Lowered by its workers, or read by them where they or another process lowered it before.
+    assert told["workers/shipped"] >= 2 and told["workers/lowered"] + told["workers/read"] >= 2, told
+    assert not (told["workers/failed"] or told["workers/unshipped"] or told["lowerings/unshared"]
+                or told["workers/left out"]), told
+
+
+@COMPILES_ON_CPU
+def test_lowering_workers_found_ended_while_idle_are_replaced_and_lower_the_next_blocks_launches():
+    """Lowering workers an earlier block's launches started, killed while idle (an out-of-memory kill, a
+    crash): the next block's launch sent to each is told failed and lowered here, its worker replaced, and its
+    other launches lowered by the new workers, none sent to a dead one again (a dead worker's broken pipe left
+    it counted idle, every later launch sent to it and lowered here)."""
+    _certified_aside(4096)
+    dead = [worker for pool in lowering_workers._POOL for worker in pool.workers.values()]
+    for worker in dead:
+        worker.kill()
+    while any(worker.status is None for worker in dead):
+        time.sleep(0.01)
+    told = _certified_aside(2048)
+    assert dead and told["workers/failed"] <= len(dead), told
+    assert told["workers/lowered"] + told["workers/read"] >= 1 and not told["lowerings/unshared"], told
+
+
+def test_a_launch_offered_where_no_lowering_worker_can_start_is_lowered_here():
+    """A process whose OS refuses it a lowering worker (no memory, no process left): a launch offered to its
+    workers is told not lowered there at once, so it is lowered here, never left waiting on a worker none will
+    be (a start that failed raised out of the pool, or out of the thread replacing a lost worker, leaving the
+    launches queued behind it unresolved)."""
+    from concurrent.futures import Future
+
+    pool = lowering_workers._Workers(2, started=lambda: None)
+    try:
+        offered: Future = Future()
+        pool.offer(None, offered)
+        with pytest.raises(lowering_workers.NotLowered):
+            offered.result(timeout=5)
+    finally:
+        pool.released()
+
+
+def test_a_recipe_carries_its_placements_own_device_and_none_of_another_clients_of_the_same_id():
+    """A shipped launch's states as its recipe carries them (`lowering_workers._recipe`): the compile-only GPU
+    its placement holds as the default device, carried by its id for its worker's device of that id, and a
+    CPU device of the same id, another client's, left out rather than taken for the GPU (a captured CPU 0
+    became the worker's GPU 0 where devices were matched by their ids alone)."""
+    import contextvars
+    import pickle
+    import types
+
+    from jax._src import config as jax_config
+
+    (gpu,) = generation.compile_only_gpus("sm90", 1)
+    cpu = jax.devices("cpu")[0]
+    assert cpu.id == gpu.id
+    mesh = jax.sharding.Mesh(np.array([gpu]), ("data",))
+
+    def carried(device):
+        taken = lowering_workers._Taken(
+            op=None, arguments=types.SimpleNamespace(arguments={}), config=None, reverse=False, target=None,
+            placement=(mesh, frozenset()), states=((jax_config.default_device, device),),
+            context=contextvars.Context(), axes=(), inputs=None)
+        return [pickle.loads(value) for *_, value in lowering_workers._recipe(taken).states]
+
+    assert carried(gpu) == [lowering_workers._Placed(gpu.id)]
+    assert carried(cpu) == []
+
+
+def test_dews_kernels_import_where_the_system_states_no_resource_module():
+    """Dew's dense layers and kernels (a projection's GEMM, its tuning and certification, which reach the
+    lowering workers) import in a process whose system has no `resource` module (Windows, a supported
+    install): only a worker reads its peak memory through it. Imported with the module's, the import
+    failed (`ModuleNotFoundError`) before any kernel ran."""
+    # `None` in `sys.modules` refuses the import, as a system with no such module does.
+    program = ("import sys; sys.modules['resource'] = None; "
+               "import dew.nn.dense, dew.nn.projections, dew.nn.kernels.templates.lowering_workers")
+    ran = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, check=False)
+    assert ran.returncode == 0, ran.stderr[-2000:]

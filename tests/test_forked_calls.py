@@ -258,7 +258,7 @@ def _recurrence_call(layer: str, length: int, documents: int, depth: int = 0, bo
     elif layer == "Mamba-1":
         from functools import partial
 
-        from dew.nn.kernels.recurrence_chunk import selective_scan
+        from dew.nn.kernels.recurrence_selective import selective_scan
         from dew.nn.mixers.mamba import CHUNK_SIZE as MAMBA_CHUNK, selective_scan as portable
 
         memory, chunk = (8, 4), MAMBA_CHUNK

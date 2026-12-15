@@ -27,6 +27,7 @@ from flax.core import meta
 from flax.traverse_util import flatten_dict, unflatten_dict
 from jax.ad_checkpoint import checkpoint_name
 from jax.sharding import PartitionSpec as P
+from typing_extensions import TypeIs
 
 from dew._cache import INTERCEPTED, QUANTIZED_TRACE
 from dew._records import ADDED, RUNS
@@ -81,6 +82,7 @@ from .layer_names import (
     stage_count,
 )
 from .layer_plan import LayerSpec, scan_plan
+from .spanned import spanned_run
 
 if TYPE_CHECKING:
     from .looping import LoopPiece
@@ -248,8 +250,12 @@ class Loop:
     output takes the norm as any decoder's does. `backprop_steps` k trains
     through the last k passes alone: the passes before them run under
     `stop_gradient` (truncated backpropagation, as Huginn trains), so neither
-    they nor the layers before them get a gradient. None trains through
-    every pass. `exit_gate` adds Ouro's hazard head, a biased map of each
+    they nor the layers before them get a gradient; under a count of passes
+    given per call, they run as constants (`loop_window`), what they sow
+    (their routers' loads, their attention's maxima) held, so a router's
+    balance loss trains through the last k passes alone, while their exits
+    still train the coda, the norm and the gate. None trains through every
+    pass. `exit_gate` adds Ouro's hazard head, a biased map of each
     pass's exit state, normed, to one logit (the decoder's `early_exit_gate`,
     drawn at zero where a loaded decoder gains it): a pass's exit state is
     its output where the block ends the stack, and else the coda run on it,
@@ -434,14 +440,16 @@ class Loop:
     Its evaluations' caches are each their own (`PassView`), so a cached decode reads what its prefill
     wrote; it takes no step norm, reinjection, implicit step, messages, Euler pass, several blocks, shared
     cache or exit threshold, each of which moves the state some other way or skips an evaluation."""
-    sampler: Literal["fixed", "spread", "rising", "euler", "heun"] = "fixed"
+    sampler: Literal["fixed", "spread", "exp", "rising", "euler", "heun"] = "fixed"
     """How a residual-read loop (`ResidualReads`) walks its later evaluations (`pass_rules.evaluation_plan`):
     `fixed`, each later evaluation from the last estimate (by time, its second pass at τ = 0 and every later
     one at τ = 1), the walk that trains; reading by time alone, `spread`, each from the last estimate at its
     own time spaced from 0 to 1 over `horizon` (`pass_rules.latest_time`), walking, training, gating and
-    driving in pieces as `fixed` does; `rising`, each estimate read on the chord from
-    the first pass's offsets toward it at a later time; `euler`, steps of the flow `z' = G(z, τ) - X` from the
-    first pass's offsets, the coda reading the block's input plus its endpoint; `heun`, that flow's
+    driving in pieces as `fixed` does; `exp`, so too, each at its own time `1 - 2^-(step - 1)` toward 1,
+    whatever the count of passes, so a count's walk is a prefix of every longer one's; `rising`, each
+    estimate read on the chord from the first pass's offsets toward it at a later time; `euler`, steps of
+    the flow `z' = G(z, τ) - X` from the first pass's offsets, the coda reading the block's input plus its
+    endpoint; `heun`, that flow's
     second-order steps, two evaluations each (an odd count of evaluations). `steps` counts every evaluation,
     the first pass among them, and the times follow from it. Under `euler` and `heun` an evaluation is a step
     of an integration, no estimate, so only the last exits."""
@@ -505,6 +513,11 @@ class Loop:
         """The blocks the loop repeats over a stack of `num_layers` layers, in order: its `blocks`, or its
         one block (`layers`, the whole stack where None)."""
         return self.blocks if self.blocks is not None else (self.layers or (0, num_layers),)
+
+    def repeats(self, index: int, num_layers: int) -> bool:
+        """Whether layer `index` of a stack of `num_layers` layers lies in a block the loop repeats
+        (`schedule`'s), its one block's or each of its `blocks`'."""
+        return any(first <= index < end for first, end in self.schedule(num_layers))
 
     def span(self, num_layers: int) -> tuple[int, int]:
         """The loop's one block over a stack of `num_layers` layers (`layers`, the whole stack where None),
@@ -875,7 +888,8 @@ def _stepped_tied(step: Callable, held: Mapping[str, object] | None, run: nn.Mod
 def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[LayerSpec], x: jax.Array, *,
                   fetching: bool, train: bool, decode: bool, kv_store, per_layer_input, attention_metadata,
                   remats: Sequence[RematPolicy | None],
-                  prior_bank: jax.Array | ReadBank | PeriodReads | SpanReads | None = None) -> jax.Array:
+                  prior_bank: jax.Array | ReadBank | PeriodReads | SpanReads | None = None
+                  ) -> jax.Array | SpanCarry:
     """`run_stack` without the inference prefetch: each run of one layer
     called as the plain loop calls it, and each longer run under flax's
     scan, a periodic run's (a `PipelineStage` of its period) over its repeats. Training, or a
@@ -944,11 +958,9 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                         per_layer_input=per_layer_input, attention_metadata=attention_metadata, **banked)
             if applied is not None:
                 out = unshifted_output(out, applied)
-            if span is not None:
-                out = SpanCarry(out, span.closed(out))
             changes = {} if written is None or store is None else {
                 name: value for name, value in written.items() if value is not store.get(name)}
-            return out, changes
+            return (out if span is None else span.carried(out)), changes
 
         stepped = (functools.partial(step, row=jax.tree.map(lambda leaf: leaf[0], read_rows))
                    if count == 1 and read_rows is not None else step)
@@ -977,6 +989,11 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             # and the call's metadata alone (`_updated_in_backward`).
             x = _updated_in_backward(run, x, attention_metadata=attention_metadata, remat=remat,
                                      first=first, period=len(run.specs) if periodic else 1)
+        elif len(runs) == 1 and _spans_alone(prior_bank, run, periodic=periodic, train=train, decode=decode,
+                                             fetching=fetching, store=store, inputs=inputs):
+            # The pass's one run, each sub-block's offset held once for the reverse (`spanned.spanned_run`).
+            return spanned_run(run, SpanCarry(x, prior_bank.state), prior_bank, read_rows,
+                               attention_metadata=attention_metadata, first=first, period=len(run.specs))
         else:
             # The run's scope is the decoder's own, its iterations' parameters stored at its layers
             # (`scanned_run`).
@@ -1083,6 +1100,21 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
         scanning = nn.map_variables(scanning, ('params', BANKED_EXPERTS), init=False, mutable=False,
                                     trans_in_fn=experts_apart)
     return scanning(run, x, (jnp.arange(repeats), read_rows))[0]
+
+
+def _spans_alone(bank: jax.Array | ReadBank | PeriodReads | SpanReads | PassRead | None, run: nn.Module, *,
+                 periodic: bool, train: bool, decode: bool, fetching: bool, store,
+                 inputs) -> TypeIs[SpanReads]:
+    """Whether a run reads a later residual-read pass's finished offsets (`SpanReads` of a later evaluation)
+    on the write-once reverse (`spanned.spanned_run`): a training forward over its period's repeats, its
+    layers' parameters stacked as its scan reads them, reading no store, per-layer input, host bank or row a
+    layer reads where it lies (`LAYER_ROWS`), under no interceptor (an adapter's, a quantizer's), in no
+    quantized trace and under no capture of its modules' outputs (an `intermediates` collection open: a
+    caller's `capture_layers`), whose scope a layer applied on its own would leave."""
+    return (isinstance(bank, SpanReads) and bank.parameters is not None and periodic and train and not decode
+            and not fetching and store is None and inputs is None and LAYER_ROWS not in run.variables
+            and not INTERCEPTED.value and QUANTIZED_TRACE.value is None
+            and not run.is_mutable_collection('intermediates'))
 
 
 def _updates_in_backward(run: nn.Module, specs: Sequence[LayerSpec], *, train: bool, decode: bool,

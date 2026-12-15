@@ -61,6 +61,7 @@ from dew.nn.kernels import generation, selection, targets, xla_products
 from dew.nn.kernels.formats import PACKED_FORMATS, Bf16Window, Laid, MxFp8, NvFp4, NvFp4Block, TernaryWeights
 from dew.nn.kernels.gemm_xla import XlaConfig, as_tuple, direct_dtype, xla_mainloop
 from dew.nn.kernels.grouped_cells import NVFP4_CELLS, NVFP4_DECODE_ROWS, PackedRows
+from dew.nn.kernels.routed import routes_summed
 from dew.nn.kernels.templates.axes import GROUPS
 from dew.nn.kernels.templates.gemm import (
     as_given,
@@ -133,7 +134,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
          layer: jax.Array | None = None, paired: jax.Array | None = None, gather: jax.Array | None = None,
          scatter: jax.Array | None = None, applied: jax.Array | None = None, applied_name: str | None = None,
          named: tuple = (), beside: tuple = (), selected: generation.Route | None = None,
-         summed_as: tuple = ()):
+         summed_as: tuple = (), gathered: jax.Array | None = None):
     """Each group's rows of `lhs` times its matrix of `rhs`, through the hooks (the module's docstring):
     `[rows, width]` in `out_dtype`, or a tuple in `out_dtypes`. A `precision` above the default (explicitly or
     through `jax_default_matmul_precision`) sums an fp32 output in IEEE fp32, in XLA as in the kernels: the
@@ -147,22 +148,23 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     (`xla_products.portable_projection`); a prologue forms its operand in it. `layer`, where given (a traced
     index), picks one layer of a stacked `rhs` (`[layers, *matrices]`: a layer's groups, or its one matrix for
     a dense product), read in place: the launches take the layer's groups and read their matrices where they
-    lie in the stack, from the layer's first (`_grouped`), so no slice of the stack is made and they tile,
-    split and sum as the call over the layer's matrices alone. Its gradient is the stack's, every other
-    layer's zero. `paired`, a second matrix of `rhs`'s shape (a stack of them at the same `layer`), the rows
-    multiply into a second accumulator the epilogue takes before its side operands (`epilogue(acc, paired_acc,
-    *sides)`: a gate's and an up projection's SwiGLU), else an output. `gather`, int32 `[rows]` of a grouped
-    call (a stack's layer's too), makes the product's rows `lhs[gather]`, read where they lie: a mixture of
-    experts' tokens in their own order, the router's sort fused into the rows' loads where Mosaic GPU's launch
-    takes the call (its producer's gather, row 1376), gathered by XLA elsewhere; the rows' cotangent is summed
-    back into each token's (`lhs`'s, a token every slot reads), wide, rounded once (row 12396; a narrow
-    prologue's routes round at its dtype first, row 13508). With a prologue, its side operands along the rows
-    are the product's rows' (`gather`'s order, a normalized stream's scale gathered with it), and the prologue
-    runs fused on the gathered rows where Mosaic GPU's launch takes both (row 5391: an expert projection over
-    a normalized or scaled token stream). `scatter`, int32 `[rows]` of a grouped call, a permutation, writes
-    the product's row `i` at each output's row `scatter[i]`: the slots in token order, the un-permute fused
-    into Mosaic GPU's stores (`stores.Scattered`), written by XLA elsewhere; the outputs' cotangents are read
-    back through it, a gather. `applied` is the producer's already formed `prologue(lhs, *sides)` rounded to
+    lie in the stack, from the layer's first (`_grouped`), no slice made: they tile, split and sum as over the
+    layer's alone. Its gradient is the stack's, every other layer's zero. `paired`, a second matrix of `rhs`'s
+    shape (a stack of them at the same `layer`), the rows multiply into a second accumulator the epilogue
+    takes before its side operands (`epilogue(acc, paired_acc, *sides)`: a gate's and an up projection's
+    SwiGLU), else an output. `gather`, int32 `[rows]` of a grouped call (a stack's layer's too), makes the
+    product's rows `lhs[gather]`, read where they lie: a mixture of experts' tokens in their own order, the
+    router's sort fused into the rows' loads where Mosaic GPU's launch takes the call (its producer's gather,
+    row 1376), gathered by XLA elsewhere; the rows' cotangent is summed back into each token's (`lhs`'s, a
+    token every slot reads), wide, rounded once (row 12396; a narrow prologue's routes round at its dtype
+    first, row 13508), read at each token's rows and summed once each where `gathered` (int32 `[tokens, k]`)
+    states them (`routed.routes_summed`, row 16705). With a prologue, its side operands along the rows are the
+    product's rows' (`gather`'s order, a normalized stream's scale gathered with it), and the prologue runs
+    fused on the gathered rows where Mosaic GPU's launch takes both (row 5391: an expert projection over a
+    normalized or scaled token stream). `scatter`, int32 `[rows]` of a grouped call, a permutation, writes the
+    product's row `i` at each output's row `scatter[i]`: the slots in token order, the un-permute fused into
+    Mosaic GPU's stores (`stores.Scattered`), written by XLA elsewhere; the outputs' cotangents are read back
+    through it, a gather. `applied` is the producer's already formed `prologue(lhs, *sides)` rounded to
     `lhs`'s dtype. The product multiplies it, but all derivatives are the prologue's; the transposed product's
     epilogue forms its VJP. A retained `applied_name` lets dW read the sorted forward operand even if the
     output is scattered. An NVFP4 `rhs` (possibly a stacked bank, row 4861) is frozen. `named` marks outputs a
@@ -191,12 +193,11 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     several = bool((formed_alone := _formed_alone(after, out_dtypes, beside)) or out_dtypes or beside)
     plain = {'transpose_rhs': transpose_rhs, 'interpret_on_cpu': interpret_on_cpu, 'precision': precision,
              'dense': dense}
-
-    # An epilogue's residual outputs (`Residualized`) written where a derivative is taken alone.
-    residuals = after.residuals if isinstance(after, Residualized) else 0
+    residuals = after.residuals if isinstance(after, Residualized) else 0  # what a derivative alone reads
 
     def value(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
-              applied, beside, epilogue=after, dtypes=dtypes):
+              applied, beside, gathered, epilogue=after, dtypes=dtypes):
+        del gathered  # the rows' cotangent's statement alone (`_pulled`)
         rhs, paired, beside = _matrices_grouped(rhs, paired, beside)
         if applied is not None:
             return _gemm(applied, rhs, held(group_sizes), None, (), (), epilogue, epilogue_arrays,
@@ -208,9 +209,9 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
                      summed_as=summed_as, visible_epilogue=not dense and epilogue is not None, **plain)
 
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
-                 applied, beside):
-        # `applied` is the prologue's operand formed (`gemm`): the derivative forms it from its operands.
-        del applied
+                 applied, beside, gathered):
+        # `applied` (the prologue's operand formed) and `gathered` (a sum's statement) the derivative's alone.
+        del applied, gathered
         rhs, paired, beside = _matrices_grouped(rhs, paired, beside)
         config = XlaConfig(transpose_rhs, precision, compute if straight else None, dense)
         lhs = lhs if gather is None else rows_gathered_wide(lhs, gather)
@@ -242,7 +243,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
         selected_value, launch=True, forward=forward, pulled=_grouped_bound(backward), zero_cotangents=True,
         unread=(9,) if retained is None else (), nested=not any(named), primal=primal))
     outs = differentiable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
-                          scatter, _held_applied(applied, retained), beside)
+                          scatter, _held_applied(applied, retained), beside, gathered)
     return outs[0] if formed_alone else outs
 
 
@@ -342,7 +343,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     dtypes, several, compute, plain = call.dtypes, call.several, call.compute, call.plain
     transpose_rhs = plain['transpose_rhs']
     (tokens, own_rhs, group_sizes, prologue_arrays, epilogue_arrays, own_paired, first, gather, scatter,
-     applied, own_beside) = operands
+     applied, own_beside, gathered) = operands
     # The matrices as the launches read them, each kernel gradient given back in its matrix's own shape.
     rhs, paired, beside = _matrices_grouped(own_rhs, own_paired, own_beside)
     # Gathered rows are read where they lie (row 1376), their cotangent summed back into the tokens.
@@ -381,8 +382,10 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
                                                        emit_operand=not call.keep_applied)
         if gather is not None:
             # Each token's routes summed wide, then rounded once to its dtype, as the packed kernel's
-            # pullback sums them (row 12396: routes' 256 and -255.5, each rounded first, summed 0, not 0.5).
-            d_lhs = jnp.zeros(tokens.shape, d_lhs.dtype).at[gather].add(d_lhs).astype(tokens.dtype)
+            # pullback sums them (row 12396: routes' 256 and -255.5, each rounded first, summed 0, not 0.5):
+            # read at each token's rows where the caller states them (`gathered`), else added in.
+            d_lhs = (jnp.zeros(tokens.shape, d_lhs.dtype).at[gather].add(d_lhs).astype(tokens.dtype)
+                     if gathered is None else routes_summed(d_lhs, gathered, tokens.dtype))
     # Read the retained forward operand if there is one; otherwise use the VJP's side output or form
     # it through the existing prologue when the derivative ran apart.
     formed = applied if call.keep_applied else operand
@@ -411,7 +414,8 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
               *(() if gather is None else (zero_from_primal(gather),)),
               *(() if scatter is None else (zero_from_primal(scatter),)),
               # Held still (`stop_gradient`): its derivative is the prologue's, through `lhs` and the sides.
-              *(() if applied is None else (None,))]
+              *(() if applied is None else (None,)),
+              *(() if gathered is None else (zero_from_primal(gathered),))]
     return tuple(leaves[index] for index in live)
 
 

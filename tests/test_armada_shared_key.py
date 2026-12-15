@@ -222,3 +222,33 @@ def test_a_record_names_the_distributions_owning_each_module_its_run_imported(ci
     imported = {followed.shadowing(name) for name in names}
     assert followed.distributions(imported | {"src/dew/nn.py::<module>"}, owners) == {
         "dist:flax", "dist:protobuf", "dist:googleapis-common-protos", "dist:pyyaml"}
+
+
+def test_a_reading_reads_each_input_once_and_a_slow_read_holds_up_no_other_input(ci, monkeypatch):
+    """The threads sharing a reading (`Reading.part`) read each input once, whichever asks first, and an
+    input slow to read holds up no thread asking for another (a plan's lookup threads once waited on one
+    lock while each input was read in turn under it)."""
+    import threading
+
+    reading, started, slow, reads, found = ci.run_keys.Reading(), threading.Event(), threading.Event(), [], []
+
+    def read(path: str) -> bytes:
+        reads.append(path)
+        if path == "slow":
+            started.set()
+            assert slow.wait(10)
+        return path.encode()
+
+    monkeypatch.setattr(reading, "read", read)
+    asking = [threading.Thread(target=reading.part, args=("slow",)) for _ in range(2)]
+    for thread in asking:
+        thread.start()
+    assert started.wait(10)
+    fast = threading.Thread(target=lambda: found.append(reading.part("fast")))
+    fast.start()
+    fast.join(5)
+    assert found == [b"fast"]
+    slow.set()
+    for thread in asking:
+        thread.join(10)
+    assert sorted(reads) == ["fast", "slow"] and reading.part("slow") == b"slow"

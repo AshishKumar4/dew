@@ -593,8 +593,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return self._derived(ba, target)
 
     def _filling(self, ba, target, tile: tiling.Tiles, completed: Callable) -> list[tiling.Tiles]:
-        """The tiles below `tile`'s area its launch would run (`completed(admits)`: the derivation's tile of
-        those `admits` takes, completed as the launch completes its own, split where its walk takes a split),
+        """The tiles below `tile`'s area its launch would run (`completed(fits)`: the derivation's tile of the
+        shapes `fits` takes, completed as the launch completes its own, split where its walk takes a split),
         each smaller than the last, that load its busiest multiprocessor less than `tile` does (`_busiest`:
         fewer products, and no more operand bytes through its shared memory) and keep two consumers
         resident on it where `tile` does: the walks a launch prices beside its derived tile's
@@ -628,7 +628,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         # hybrid LM's 4096 x 1024 x 32 fused convert at 64 x 64, one consumer and one program, ran behind its
         # 256 x 64 two consumers, where the plain product at 64 x 64, two programs, ran ahead.
         resident = min(2, tile.programs * tile.warpgroups)
-        while (smaller := completed(lambda each, area=area: each.block_m * each.block_n < area)) is not None:
+        while (smaller := completed(lambda rows, columns, area=area: rows * columns < area)) is not None:
             area = smaller.block_m * smaller.block_n
             fewer, bytes_moved = self._busiest(ba, smaller, target)
             kept = smaller.programs * smaller.warpgroups >= resident
@@ -766,17 +766,17 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         del ba
         return None
 
-    def _derived(self, ba, target, admits=None, *, programs: int | None = None,
-                 operands: Callable | None = None, walk: Callable | None = None,
+    def _derived(self, ba, target, admits=None, *, fits: Callable[[int, int], bool] | None = None,
+                 programs: int | None = None, operands: Callable | None = None, walk: Callable | None = None,
                  candidate=None) -> tiling.Tiles | None:
         """The derivation's tile of `ba` on `target` (`derivation.derived`), each candidate also one `admits`
-        takes where given (a swapped call's own rule, `MosaicGmm._left_fits`), on the call padded to whole
-        tiles (`_aligned` given no tile): the tile a launch runs whether its depth and width are padded or
-        run partial (`_partial_axes`); its tiles priced by `operands` where given (a swapped binding's by
-        the call's own swapped walk: `MosaicGmm._tile`), else `ba`'s (`_priced_operands`), and ranked by
-        `walk` where given, else, for one dense product walked alone (`_walks_alone`: the walk its launch
-        prices, no second product a step), its own (`_walk_seconds`: its waves and epilogue,
-        `derivation.derived`'s `walk`)."""
+        takes where given (a swapped call's own rule, `MosaicGmm._left_fits`), of a shape `fits` takes (a
+        tile filling a wave's, `_filling`), on the call padded to whole tiles (`_aligned` given no tile): the
+        tile a launch runs whether its depth and width are padded or run partial (`_partial_axes`); its tiles
+        priced by `operands` where given (a swapped binding's by the call's own swapped walk:
+        `MosaicGmm._tile`), else `ba`'s (`_priced_operands`), and ranked by `walk` where given, else, for one
+        dense product walked alone (`_walks_alone`: the walk its launch prices, no second product a step), its
+        own (`_walk_seconds`: its waves and epilogue, `derivation.derived`'s `walk`)."""
         from .templates import report
         from .templates.gemm import derivation, hooks
 
@@ -789,10 +789,12 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         # Formed once a tile, the one tile its legality, its planned resources, its walk's price and the
         # launch read.
         formed = functools.cache(functools.partial(self._staged, ba, target=target))
-        # Each tile's verdict and launch once a call (`tuning.once_a_call`), however many derivations of it
-        # weigh the tile (its filling areas', its program counts', its splits': a cold hybrid step's 448
-        # weighed 64,000 tiles), where no compile refused the call: a refusal reads the tile's ladder afresh.
+        # Each tile's verdict and launch, and each row its derivations of the call's own tile place however
+        # `fits` bounds them (`derivation.derived`'s `placed`), once a call (`tuning.once_a_call`), where no
+        # compile refused the call: a refusal reads the tile's ladder afresh.
         held = not report.refusals_at(self, call, target) and not report.refusals_at(self, ba, target)
+        placed = (tuning.once_a_call(call, ("placed", candidate, target), dict)
+                  if held and admits is None and operands is None and walk is None else None)
 
         def admitted(tile: tiling.Tiles) -> bool:
             def judged() -> bool:
@@ -832,7 +834,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                               and not ba.arguments['hooks'].out_forms),
                                       operands=self._priced_operands(ba) if operands is None else operands,
                                       walk=quoted, narrower=self._stages_narrower(ba, tried[0]),
-                                      turns_walk=turned)
+                                      turns_walk=turned, fits=fits, placed=placed)
             if tile is not None:
                 return formed(tile)
         return None
@@ -1013,7 +1015,6 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         role_rows = family.rewriting.role_rows if self._prologue_rewritten(ba, family) else config.share
         before = (config.block_k, config.share) if self.STAGED_ROWS else (role_rows, config.block_k)
         return dense_fits(hooks, before, (config.share, read))
-
 
     def candidate(self, ba, config: tiling.Tiles, target) -> bool:
         """Whether `config` is a tile of the call on `target` apart from its resources: of the launch's
@@ -1571,7 +1572,6 @@ class MosaicGmm(_Mosaic):
 
     BLOCKS: ClassVar[dict[str, str]] = {'rows': 'block_m', 'depth': 'block_k', 'columns': 'block_n'}
 
-
     def _swapped_tile(self, ba, target) -> tiling.Tiles | None:
         """The tile `ba` runs swapped (`_swapped`), derived as the swapped call's own and priced as its walk
         is (`_priced`: the call's own operands, swapped); None where it runs as it is."""
@@ -1605,8 +1605,8 @@ class MosaicGmm(_Mosaic):
             # its input gradient's layout split their 128 x 256 tile in two (32 pair tiles a split, 64 of
             # 66 pairs) and ran behind XLA's dot, where its 128 x 128 tile fills the wave unsplit, as the
             # fused forward's did near XLA's.
-            candidates.extend(self._filling(ba, target, derived, lambda admits: self._decode_split(
-                ba, self._derived(ba, target, admits), target)))
+            candidates.extend(self._filling(ba, target, derived, lambda fits: self._decode_split(
+                ba, self._derived(ba, target, fits=fits), target)))
         if plain is not None and plain.warpgroups == 1:
             dtype = ba.arguments['tokens'].dtype
             family = pricing.family_of(plain, dtype, target)
@@ -2150,7 +2150,7 @@ class MosaicTgmm(_Mosaic):
             walk = self._priced(ba, tile, target)
             if walk is None or not walk.underfills(tile.splits):
                 break
-            narrower = self._split_tile(ba, target, lambda each, below=tile.block_n: each.block_n < below)
+            narrower = self._split_tile(ba, target, lambda _, block_n, below=tile.block_n: block_n < below)
             if narrower is None:
                 break
             walked = self._priced(ba, narrower, target)
@@ -2161,7 +2161,7 @@ class MosaicTgmm(_Mosaic):
             return tile
         # A dense walk whose last wave leaves a multiprocessor idle: the least walk of its smaller tiles'
         # that fill them (`_filling`).
-        smaller = self._filling(ba, target, tile, lambda admits: self._split_tile(ba, target, admits))
+        smaller = self._filling(ba, target, tile, lambda fits: self._split_tile(ba, target, fits))
         # Where the derived tile's waves leave multiprocessors idle (`_idles`), its swapped tile besides, each
         # priced as it walks: a balanced tail's merge against the swapped tile's one wave and transpose (the
         # 4B key kernel gradient's at 8,192 to 24,576 rows priced the swapped tile below its balanced pair's).
@@ -2238,21 +2238,20 @@ class MosaicTgmm(_Mosaic):
         return (super()._walk_seconds(swapped, dataclasses.replace(tile, swapped=False), target)
                 + moved / target.memory_rate + (target.launch_seconds or 0.0))
 
-    def _split_tile(self, ba, target, admits: Callable | None = None) -> tiling.Tiles | None:
-        """The derived tile for `ba` at `target` (of those `admits` takes, where given), split across depth
+    def _split_tile(self, ba, target, fits: Callable[[int, int], bool] | None = None) -> tiling.Tiles | None:
+        """The derived tile for `ba` at `target` (of the shapes `fits` takes, where given), split across depth
         where unsplit underfills a wave and the single-pass split walk (`pricing.best_splits`) prices
         cheaper; a rows-contiguous call's never (`mosaic_tgmm.tgmm`: its whole steps of a group unsplit)."""
         from .templates.gemm import pricing
 
-        tile = self._derived(ba, target, admits)
+        tile = self._derived(ba, target, fits=fits)
         # Cotangents side by side run unsplit (`beside.refusal`), as a rows-contiguous call does.
         if (tile is None or self.K_MAJOR or ba.arguments.get('beside') or self.balanced(ba, tile, target)
                 or self._splits(ba, tile, target) == 1):
             return tile
         partials, d = self._partials(ba), ba.arguments['tokens'].dtype
-        sliced = self._derived(partials, target, lambda each: (admits is None or admits(each)) and not (
-            self._pair_refuses(partials, dataclasses.replace(each, splits=2),
-                               pricing.family_of(each, d, target))))
+        sliced = self._derived(partials, target, lambda each: not self._pair_refuses(
+            partials, dataclasses.replace(each, splits=2), pricing.family_of(each, d, target)), fits=fits)
         if sliced is None:
             return tile
         walk = self._priced(ba, sliced, target)
@@ -2402,7 +2401,6 @@ class MosaicTgmm(_Mosaic):
         return beside.refusal(config, family, widths, parts=parts) is None
 
     BLOCKS: ClassVar[dict[str, str]] = {'rows': 'block_k', 'depth': 'block_m'}
-
 
     def _fwd(self, tokens: jax.Array, cotangent: jax.Array, sizes: jax.Array,
              prologue_operands: tuple = (), gather: tuple | None = None, beside: tuple = (), *,

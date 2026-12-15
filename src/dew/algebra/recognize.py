@@ -55,8 +55,9 @@ from dew.nn.programs import (
 from dew.nn.sharding import sequence_shards
 
 REACH = 8
-"""How far from its anchor a family looks for a candidate's operands and results, in equations: past the
-deepest declaration's chain on either side of its anchor."""
+"""How far from its anchor a family looks for a candidate's operands and results, in equations: the radius of
+its search over a program as written (an attention's or a norm's spelling, its casts and reshapes among
+them), a bound on the search as `SPAN` is on a region, not a length any declaration states."""
 
 SPAN = 64
 """The most equations a candidate's region holds (`_between`): a region reaching further reads a value the

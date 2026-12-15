@@ -80,8 +80,7 @@ from ..norms import (
     NormSite,
     OffsetLayerNorm,
     RMSNorm,
-    places_kernel,
-    unweighted_rmsnorm,
+    residual_rmsnorm,
 )
 from ..numerics import projection_role, recipe_role
 from ..precision import at_least_fp32, float32_dot_general, scaled
@@ -213,10 +212,10 @@ class SeamNorm(Protocol):
 
 
 def residual_normed(norm: Callable[..., jax.Array], x: jax.Array) -> jax.Array:
-    """`norm` of the residual-shaped `x`: a seam norm's input placed as the stream is (`RESIDUAL`), which its
-    fused kernel reads to run on each shard of an automatic mesh, where an unplaced call is XLA's (row 822);
-    another norm as it is."""
-    return norm(x, axes=RESIDUAL) if isinstance(norm, SeamNorm) else norm(x)
+    """`norm` of the residual-shaped `x`: a seam norm's input placed as a residual is (`residual_axes`, a
+    token's stack of them too), which its fused kernel reads to run on each shard of an automatic mesh, where
+    an unplaced call is XLA's (row 822); another norm, which has no kernel to place, as it is."""
+    return norm(x, axes=residual_axes(x)) if isinstance(norm, SeamNorm) else norm(x)
 
 
 def prenormed(normed: jax.Array) -> jax.Array:
@@ -226,10 +225,9 @@ def prenormed(normed: jax.Array) -> jax.Array:
 
 
 def _read_prenormed(norm: DecoderNorm, read: jax.Array) -> jax.Array:
-    """`read` through its pre-norm `norm` (`decoder_norm`'s) as its sublayer reads it (`prenormed`): a norm
-    whose fused kernel is placed by its input's logical axes (`RMSNorm.placed`) told the residual's
-    (`residual_axes`), on a mesh as on one device; a layer norm takes no launch to place."""
-    return prenormed(norm(read, axes=residual_axes(read)) if places_kernel(norm) else norm(read))
+    """`read` through its pre-norm `norm` (`decoder_norm`'s) as its sublayer reads it (`prenormed`), placed as
+    a residual (`residual_normed`), on a mesh as on one device."""
+    return prenormed(residual_normed(norm, read))
 
 
 @runtime_checkable
@@ -1180,8 +1178,7 @@ class DecoderBlock(nn.Module):
             return None
         stream = passed.stream(read)
         wide = at_least_fp32(stream.dtype)
-        normed = unweighted_rmsnorm(stream.astype(wide), self._stated_eps('a differential attention'),
-                                    implementation='xla')
+        normed = residual_rmsnorm(stream.astype(wide), self._stated_eps('a differential attention'))
         logits = (jnp.einsum('...d,dh->...h', normed, self.differential_strength.astype(wide))
                   + self.differential_bias.astype(wide))
         start = logistic(jnp.asarray(_STRENGTH_START, wide)) - jnp.asarray(REFERENCE_START, wide)
@@ -1292,8 +1289,7 @@ class DecoderBlock(nn.Module):
                 retained = (Residual.GATED_PRODUCT,)
         remat = (None if self.remat is None or self.remat.recompute or self.is_initializing() or decode
                  else self.remat)
-        with (recomputing(recomputed_inside(self.remat), retained=retained, rematted=remat is not None),
-              jax.named_scope(RUNG_SCOPE)):
+        with recomputing(recomputed_inside(self.remat), retained=retained), jax.named_scope(RUNG_SCOPE):
             if remat is None:
                 return self._forward(x, train, decode, kv_store, per_layer_input, attention_metadata,
                                      prediction_phase, prior_bank)

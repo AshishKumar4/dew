@@ -556,6 +556,18 @@ def sized(entry: dict, heavy: set[str]) -> dict:
     return {**entry, "size": "large"} if runs & heavy else entry
 
 
+def rust_built(deadline: float) -> float:
+    """rust/'s Python extension where this checkout's tests import it (tools/build_rust.sh: a key built once on a
+    fleet, its store's copy taken after, no build where the checkout leaves rust/ as built before), within `deadline`
+    seconds, and the seconds that took, which the task's own deadline loses (ci.py's `main`). A checkout with no
+    rust/ spends none; a build that fails or outlasts `deadline` raises, the task red with its reason, before any
+    test imports what it builds."""
+    began = time.monotonic()
+    if Path("rust").is_dir():
+        subprocess.run(["sh", "tools/build_rust.sh"], check=True, timeout=deadline)
+    return time.monotonic() - began
+
+
 def fetched_absent(python: str, deadline: float, lacking: Mapping[str, object]) -> float:
     """The fixtures this commit pins and its environment's store lacks (`lacking`, fetched_fixtures' `absent`)
     fetched, within `deadline` seconds, and the seconds that took, which the task's own deadline loses

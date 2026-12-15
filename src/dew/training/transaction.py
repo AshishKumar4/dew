@@ -54,7 +54,7 @@ from dew.nn.moe import fixed_routers
 from dew.nn.numerics import Numerics
 from dew.nn.precision import at_least_fp32
 from dew.nn.programs import called, computed
-from dew.nn.protocols import GATHERED_COPY, UPDATE_SCOPE
+from dew.nn.protocols import COPIES, GATHERED_COPY, UPDATE_SCOPE
 from dew.nn.sharding import constrained, manual_map, rows_spec
 from dew.objectives.base import (
     EXAMPLE_STREAM,
@@ -68,7 +68,7 @@ from dew.objectives.base import (
     with_projected,
 )
 from dew.objectives.routing import refuse_fixed_routers
-from dew.optim import clips_qk, pooled_update, post_step_order, stepped
+from dew.optim import clips_qk, pooled_update, post_step_order, stepped, widens
 from dew.state import Accumulation, TokenCount, TrainState, apart, occupancy, started_fields, together
 from dew.training.distributed import microbatch
 from dew.training.inspection import Inspection, Summaries, stacked, summaries
@@ -110,8 +110,8 @@ def refuse_unpassed_progress[L, E](objective: Objective[L, E], *, passes: bool) 
 class Committed:
     """Telemetry from one admitted optimizer commit, not objective metrics or checkpoint state.
 
-    `norm` is optax.global_norm of the native-dtype gradient passed to the
-    optimizer, before its transforms such as clipping. Accumulation takes
+    `norm` is optax.global_norm of the gradient passed to the optimizer, each
+    leaf widened as it reads it, before its transforms such as clipping. Accumulation takes
     the pooled gradient at the window's commit, never each microbatch's
     norm. `tokens` is the real tokens the commit's update trained on, the
     window's accepted microbatches', as two uint32 words. Rejected attempts
@@ -198,9 +198,10 @@ def _computed(aux: Aux, pending: PendingAttempt, copied: Mapping[tuple[str, ...]
     (a resident step's commit, which compiles as a host-master step's does), but the gradient of a parameter
     the step reads through compute copies (`copied`, a one-microbatch window's, which no loss scale divides):
     its reads' cotangents, each held in the copy's dtype as its read formed it (`dew.nn.copies.compute_read`),
-    widened exactly and summed in its own dtype, which the update reads widening it as it reads it. Held
-    here, past its widening, it was widened in a pass of its own over the whole matrix, written in fp32 and
-    read back by the update."""
+    widened exactly and summed in its own dtype, which the update reads widening it as it reads it, or the
+    one read's cotangent itself, in the copy's dtype, where the step differentiates at the copy
+    (`dew.training.narrow.at_copies`). Held here, past its widening, it was widened in a pass of its own
+    over the whole matrix, written in fp32 and read back by the update."""
     def held(path, leaf):
         return leaf if dict_keys(path) in copied else jax.lax.optimization_barrier(leaf)
 
@@ -792,6 +793,17 @@ def _descending(gradient: jax.Array, parameter: jax.Array) -> jax.Array:
     return (jnp.conj(gradient) if jnp.iscomplexobj(gradient) else gradient).astype(parameter.dtype)
 
 
+def _handed(gradient: jax.Array, parameter: jax.Array, *, widening: bool) -> jax.Array:
+    """`gradient` as the optimizer reads it: in its parameter's dtype (`_descending`), or, to one that widens
+    each leaf it reads (`dew.optim.widens`), as it arrived where that widening gives its parameter's dtype (a
+    real bfloat16 gradient of a float32 parameter): the same values, widened in each read, where a float32
+    copy of it stood beside the norm, the clip and the update reading it."""
+    if (widening and not jnp.iscomplexobj(gradient)
+            and jnp.dtype(at_least_fp32(gradient.dtype)) == jnp.dtype(parameter.dtype)):
+        return gradient
+    return _descending(gradient, parameter)
+
+
 def largest_recorded(sown: Variables | None) -> Variables | None:
     """The `nvfp4_amax` collection a step's projections sowed (`Aux.amax`) with each projection's calls'
     records, a tuple, taken to their elementwise largest, its own shape (`[layers]` in a scanned stack):
@@ -1071,7 +1083,8 @@ class Transaction:
                  record: bool = False, resting: Mapping[str, object] | None = None,
                  inspection: Inspection | None = None, examples: int | None = None, placed=None,
                  skip: bool = False, calls: bool = False, apart: bool = False,
-                 handed: HandedCopies | None = None):
+                 handed: HandedCopies | None = None,
+                 copy_gradients: frozenset[tuple[str, ...]] = frozenset()):
         """Hold the objective, the optimizer and the shapes a step traces for.
 
         `accumulation` is the microbatches a window pools, and `split` the
@@ -1104,6 +1117,8 @@ class Transaction:
         scale, no held updates and no skipped steps (`commits_apart`). `handed` is the looped block's copies
         the state holds a window (`narrow.HandedCopies`), each one's gradient a stacked partial sum its
         commit reduces once (`folded_partials`) and the copies made again from the updated parameters.
+        `copy_gradients` are the parameters whose gradient the step takes at their compute copies, in the
+        copy's dtype (`dew.training.narrow.at_copies`).
         """
         if apart and not (accumulation > 1 and pooled_by_mean(shapes[0]) and not skip and inspection is None
                           and examples is None):
@@ -1127,6 +1142,7 @@ class Transaction:
         self.objective = objective
         self.optimizer = optimizer
         self.copies = copies or {}
+        self.copy_gradients = copy_gradients
         self.size = accumulation
         self.split = split
         stats_shape, self.aux_shape = shapes
@@ -1167,10 +1183,22 @@ class Transaction:
         if watched is None or not watched.cotangents:
             def loss(trainable):
                 return self.objective._loss({**variables, "params": trainable}, batch, step_info)
-            stats, back, aux = jax.vjp(loss, variables["params"], has_aux=True)
+            stats, back, aux = jax.vjp(loss, self._at_copies(variables), has_aux=True)
             return Realization(stats, aux, lambda cotangent: back(cotangent)[0])
         stats, back, aux = probed_loss(self.objective, variables, batch, step_info)
         return Realization(stats, aux, lambda cotangent: back(cotangent)[0], back)
+
+    def _at_copies(self, variables: Variables) -> Variables:
+        """The parameters the step differentiates: each of `copy_gradients` as its compute copy (`COPIES`),
+        which its one narrowing read reads as it is (`dew.nn.copies.read_narrow`), so its cotangent, in the
+        copy's dtype, is its gradient, as exact as the master's widening of it; every other as it is."""
+        if not self.copy_gradients:
+            return variables["params"]
+        copies = {dict_keys(path): copy
+                  for path, copy in jax.tree_util.tree_leaves_with_path(variables[COPIES])}
+        return jax.tree_util.tree_map_with_path(
+            lambda path, leaf: copies[keys] if (keys := dict_keys(path)) in self.copy_gradients else leaf,
+            variables["params"])
 
     def local_reduction(self, stats, factor):
         """Reduce one microbatch's statistics to its loss and its cotangent.
@@ -1458,10 +1486,12 @@ class Transaction:
         parameters and optimizer state as well.
         """
         self._refuse_unheld(current)
-        native = jax.tree.map(_descending, self._placed_gradient(gradient), current.variables["params"])
+        native = jax.tree.map(functools.partial(_handed, widening=widens(self.optimizer)),
+                              self._placed_gradient(gradient), current.variables["params"])
         # The gradient's global norm, which the run logs and a clip reads, and its finiteness by it: a value
-        # not finite anywhere makes the norm so, with no pass of its own.
-        norm = optax.global_norm(native)
+        # not finite anywhere makes the norm so, with no pass of its own. Each leaf widened as the optimizer
+        # reads it, in the sum's own read.
+        norm = optax.global_norm(jax.tree.map(lambda leaf: leaf.astype(at_least_fp32(leaf.dtype)), native))
         norm = norm.astype(at_least_fp32(norm.dtype))
         native_finite = jnp.isfinite(norm)
         if applied is not None:
@@ -1546,7 +1576,7 @@ class Transaction:
                     # A reference's histories are its start's, never averaged (`Trainer._fresh_state`).
                     averaged = {**averaged, NVFP4_HISTORY: current.ema[NVFP4_HISTORY]}
             inspected = {} if self.inspection is None else summaries(
-                self.inspection, stored, native, update, params["params"])
+                self.inspection, stored, jax.tree.map(_descending, native, stored), update, params["params"])
             updates = current.updates + done.astype(current.updates.dtype)
             return dataclasses.replace(current, variables=params, opt_state=opt_state, ema=averaged,
                                        updates=updates), inspected

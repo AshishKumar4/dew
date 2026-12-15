@@ -482,6 +482,39 @@ def test_a_weight_a_models_narrowing_read_takes_is_copied_however_often_and_howe
     assert casts(raw) == {}
 
 
+def test_a_narrow_gather_that_reads_the_master_is_planned_no_copy():
+    """A gather moving a matrix in a float narrower than it is stored that reads the master (an expert
+    dispatch's of a bank, `sharding.gathered_whole`: gpt-oss's fp32 banks under bf16) is no narrowing read,
+    and its matrix is planned no copy (row 16824: a copy planned there that no read took, two bytes an
+    element rewritten each update, the master cast all the same); one a step's copy takes the place of once
+    a plan holds it (`sharding.narrowly`'s `copied`: a looped block's gathered read, `gathered_over`) is
+    planned its copy."""
+    from jax.sharding import PartitionSpec as P
+
+    from dew.nn.sharding import gathered_whole, narrowly
+    from dew.training.narrow import program_reads
+
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("fsdp",))
+    params, x = {"bank": jnp.ones((4, 4), jnp.float32)}, jnp.ones((2, 4), jnp.bfloat16)
+
+    def planned(gather) -> dict:
+        def loss(params, x):
+            def local(rows, bank):
+                return rows @ gather(bank).astype(jnp.bfloat16)
+
+            return jax.shard_map(local, mesh=mesh, in_specs=(P(), P("fsdp")), out_specs=P(), check_vma=False)(
+                x, params["bank"]).sum()
+
+        return program_reads(jax.make_jaxpr(loss)(params, x), params).casts
+
+    def read_through_copy(bank):
+        return narrowly(lambda shard: jax.lax.all_gather(shard, "fsdp", axis=0, tiled=True), bank,
+                        jnp.bfloat16, copied=True)
+
+    assert planned(lambda bank: gathered_whole(bank, P("fsdp"), jnp.bfloat16)) == {}
+    assert planned(read_through_copy) == {("bank",): jnp.dtype(jnp.bfloat16)}
+
+
 def test_a_decoder_whose_lookup_and_head_read_one_table_steps_through_its_copy():
     """A decoder whose token lookup and vocabulary head read one table (`tie_embeddings`), its copies on and
     its products at the default precision, where its head rounds its operands to bf16 (`rounds_to_bf16`),
@@ -527,3 +560,75 @@ def test_a_parameter_the_steps_projection_computes_anew_is_planned_no_copy():
         stepped, *_ = trainer.compile(state, batch)(state, batch)
     copies = held_copies(stepped.compute)
     assert copies and not any("q_proj" in path for path in copies), sorted(copies)
+
+
+def test_only_a_weight_one_narrowing_read_reads_once_takes_its_gradient_at_its_copy():
+    """A step takes a weight's gradient at its compute copy, in the copy's dtype, only where one narrowing
+    read reads each of its elements once (`Reads.once`): a matrix read once, a stack each of whose layers a
+    scan reads as its slice, one each branch of a conditional reads once, and one a call returns that its
+    caller reads once. A table read twice (a tied lookup and head), a looped block's matrix each pass of its
+    loop reads, and one read also outside a narrowing read sum two cotangents, which stay fp32, read through
+    the master; and none at all in a window of more than one microbatch, under a loss scale, in a window
+    committed apart, or for an optimizer that reads its gradients as given (a config's without a clip, a
+    caller's own optax transformation)."""
+    from dew.nn.protocols import NARROW_READ
+    from dew.optim import AdamW
+    from dew.training.narrow import at_copies, program_reads
+
+    def read(weight):
+        with jax.named_scope(NARROW_READ):
+            return weight.astype(jnp.bfloat16)
+
+    @jax.custom_jvp
+    def handed(weight):
+        # A program that returns its operand, which JAX inlines no further (a jit of no equation it does).
+        return weight
+
+    handed.defjvp(lambda primals, tangents: (primals[0], tangents[0]))
+
+    def loss(variables, x):
+        params = variables["params"]
+        tied = x @ read(params["tied"]) + x @ read(params["tied"]).T
+        stacked, _ = jax.lax.scan(lambda h, weight: (h @ read(weight), None), x, params["stack"])
+        looped, _ = jax.lax.scan(lambda h, _: (h @ read(params["looped"]), None), x, None, length=3)
+        branch = jax.lax.cond(x[0, 0] > 0, lambda: x @ read(params["branch"]),
+                              lambda: x @ read(params["branch"]).T)
+        mixed = x @ read(params["mixed"]) + x @ params["mixed"].astype(jnp.bfloat16)
+        # Returned by a call its caller reads on.
+        passed = x @ read(handed(params["passed"]))
+        return jnp.sum(x @ read(params["once"]) + tied + stacked + looped + branch + mixed + passed)
+
+    square = jax.ShapeDtypeStruct((8, 8), jnp.float32)
+    stack = jax.ShapeDtypeStruct((2, 8, 8), jnp.float32)
+    variables = {"params": {"once": square, "tied": square, "stack": stack, "looped": square,
+                            "branch": square, "mixed": square, "passed": square}}
+    traced = jax.make_jaxpr(loss)(variables, jax.ShapeDtypeStruct((4, 8), jnp.bfloat16))
+    reads = program_reads(traced, variables, ("params",))
+    assert set(reads.casts) == {(name,) for name in variables["params"]}, reads.casts
+    assert reads.once == {("once",), ("stack",), ("branch",), ("passed",)}, reads.once
+    copies = dict.fromkeys(reads.casts, jnp.dtype(jnp.bfloat16))
+    clipped = OptimConfig(optimizer=AdamW(), lr=1e-3, clip=1.0).build(4)
+    assert at_copies(reads.once, copies, window=1, scaled=False, apart=False, optimizer=clipped) == reads.once
+    unclipped = OptimConfig(optimizer=AdamW(), lr=1e-3).build(4)
+    for window, scaled, apart, optimizer in [(2, False, False, clipped), (1, True, False, clipped),
+                                             (1, False, True, clipped), (1, False, False, unclipped),
+                                             (1, False, False, optax.chain(clipped))]:
+        assert not at_copies(reads.once, copies, window=window, scaled=scaled, apart=apart,
+                             optimizer=optimizer)
+
+
+@pytest.mark.parametrize("optimizer", ["muon", "adamw"])
+def test_a_step_taking_its_gradients_at_its_copies_updates_as_their_widening_did_bit_for_bit(optimizer):
+    """A clipped optimizer's run, whose step takes each weight one narrowing read reads once at its copy
+    (`at_copies`), its gradient held in bfloat16 from the backward to the update, trains bit for bit as the
+    same optimizer handed every gradient widened to fp32 at its read (wrapped in a chain, which reads its
+    gradients as given): three steps of a decoder over its copies, its parameters, moments and copies."""
+    from dew.optim import AdamW, Muon
+
+    config = OptimConfig(optimizer=Muon() if optimizer == "muon" else AdamW(), lr=1e-2, clip=1.0)
+    taken, _, _ = _trained(config, copies=True)
+    widened, _, _ = _trained(optax.chain(config.build(3)), copies=True)
+    for ours, theirs in zip(jax.tree.leaves((taken.variables, taken.compute, taken.opt_state)),
+                            jax.tree.leaves((widened.variables, widened.compute, widened.opt_state)),
+                            strict=True):
+        np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs))

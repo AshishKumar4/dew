@@ -850,16 +850,16 @@ def _check_mosaic_remat_and_output_dims(save_kept):
         saving = jax.checkpoint(att, policy=save_kept)
         replaying = jax.checkpoint(att, policy=jax.checkpoint_policies.nothing_saveable)
 
-        def saved_under(recomputed, retained, *, rematted: bool = False):
-            with recomputing(recomputed, retained=retained, rematted=rematted):
+        def saved_under(recomputed, retained):
+            with recomputing(recomputed, retained=retained):
                 return _saved(saving, spec, spec, spec)
 
-        for rec, retained, rem in (
-                (None, (), False), ((Residual.GATED_PRODUCT,), (), False),
-                ((Residual.GATED_PRODUCT,), (Residual.Q_PROJ, Residual.ATTENTION_KEPT), True)):
-            assert saved_under(rec, retained, rematted=rem) == expected
-        assert ((rows, heads, tokens, width), jnp.dtype(jnp.float32)) in saved_under(
-            (Residual.GATED_PRODUCT,), (Residual.Q_PROJ, Residual.GATE_PROJ), rematted=True)
+        # A rung that retains no `ATTENTION_KEPT` saves the compact output too, never its split form's fp32
+        # transposed copy (row 16844).
+        for rec, retained in ((None, ()), ((Residual.GATED_PRODUCT,), ()),
+                              ((Residual.GATED_PRODUCT,), (Residual.Q_PROJ, Residual.ATTENTION_KEPT)),
+                              ((Residual.GATED_PRODUCT,), (Residual.Q_PROJ, Residual.GATE_PROJ))):
+            assert saved_under(rec, retained) == expected
         hooked_s = _saved(jax.checkpoint(gated, policy=save_kept), spec, spec, spec)
         assert hooked_s == [(s, jnp.dtype(jnp.float32)) for s, _ in expected]
 

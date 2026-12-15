@@ -804,8 +804,8 @@ def keys_gated_writes(keys: Callable[[int, int], Tile], values: Callable[[int], 
 def plain_decay(later: tuple, earlier: tuple = ()):
     """`exp2(later - earlier)` of a decay's prefix at two positions (broadcasting), each its limbs (an
     absent one zero), their differences summed into one fp32 exponent: fla's and mamba_ssm's `exp(g_i -
-    g_j)` of their chunks' one fp32 cumulative sum (`mainloop.Call.plain_decays`: the run's fast forms, and a
-    decay no gradient reaches in a 16-bit call), to the exponent's fp32 rounding at a chunk's span of it,
+    g_j)` of their chunks' one fp32 cumulative sum (`mainloop.Call.plain_decays`: the run's fast forms), to
+    the exponent's fp32 rounding at a chunk's span of it,
     where `range_decay`'s, `between`'s and `raised`'s exact exponents serve the accurate forms. Its range is
     theirs where a caller's exponent is a decay's, at most zero: it flushes where they flush. A pair past
     its token (a tile's upper triangle) may overflow to infinity, which every caller selects away; a factor
@@ -813,24 +813,12 @@ def plain_decay(later: tuple, earlier: tuple = ()):
     the references' (fla's, mamba_ssm's, and the portable math's on a TPU core, whose own exp2 is no
     closer): the accurate forms' exponents alone take fp32's rounding (`exp2`), whose polynomial on a TPU
     core slowed the template's 16-bit SSD forward by more than a third. A GPU's exp2 in a Mosaic launch
-    flushes a result below fp32's least normal to zero (`ex2.approx.ftz`), where the references' (Triton's
-    `ex2.approx`) and `raised`'s power of two keep it subnormal: an exponent below it is lifted into the
-    normals (`LIFT`) and its exp2 scaled back by a multiply, which keeps the subnormal, every other's exp2
-    as it was (row 16686: the rated scan's initial state's gradient under spread gates, its decays past
-    2^-126, flushed whole on an H100)."""
+    flushes a result below fp32's least normal to zero (`ex2.approx.ftz`, one instruction), as fla's
+    kernels' exp2 does: kept subnormal, each decay took four more (a compare, a lift, a select and a
+    multiply), a fifth of Kimi delta attention's weighted and output launches on an A100. A decay past fp32's
+    normals is the accurate forms' to keep, their exact exponents' power of two (`raised`)."""
     differences = [high - low for high, low in itertools.zip_longest(later, earlier, fillvalue=0.0)]
-    exponent = functools.reduce(operator.add, differences)
-    low = exponent < LEAST_NORMAL
-    return jnp.exp2(jnp.where(low, exponent + LIFT, exponent)) * jnp.where(low, 2.0 ** -LIFT, 1.0)
-
-
-LEAST_NORMAL = -126.0
-"""fp32's least normal exponent, below which a GPU's exp2 flushes (`plain_decay`)."""
-
-LIFT = 64.0
-"""The exponent `plain_decay` lifts one below `LEAST_NORMAL` by: every subnormal's exponent, down to fp32's
-least, -149, lifted into the normals and exact there (an exponent of at least 2^6 in fp32 moves by 64 with no
-rounding)."""
+    return jnp.exp2(functools.reduce(operator.add, differences))
 
 
 def raised_decay(limbs: tuple, *, plain: bool):
@@ -1683,30 +1671,29 @@ def memory_gradients(queries: TileLoad, keys: TileLoad, columns: int, values: Ti
 
 def system_gradient(lower, keys: TileLoad, columns: int, values: TileLoad, blocks: int, w_grads: TileLoad,
                     u_grads: TileLoad, beta, prefix: tuple, dtype, issue: Issue,
-                    summed: Callable[..., jax.Array], *, laid: tuple | None = None,
-                    plain: bool = False) -> jax.Array:
+                    summed_all: Callable[[list], tuple[Callable[[], jax.Array], ...]], *,
+                    laid: tuple | None = None, laid_beta=None, plain: bool = False) -> jax.Array:
     """The WY representation's backward (fla's prepare_wy_repr_bwd) under a decay a head, its system's part:
     with the inverse `X = I + lower` (`lower` its strictly lower part, a tile), `w = X (k beta exp2(g))` and
     `u = X (v beta)`, from `w`'s and `u`'s gradients `w_grads(c)` and `u_grads(j)`: `dX = dw (k beta
-    exp2 g)^T + du (v beta)^T` ('inverse_dx', 'inverse_du': a key block's and a value block's, each staged
-    at its own width) and `dL = -X^T tril(dX, -1) X^T` gated by `exp2(g_s - g_t)` ('inverse_t',
-    'inverse_l'), in `dtype`, which `keys_gradient` takes. `X^T dw` and `X^T du` and what
-    they give are `keys_gradient`'s and `values_gradient`'s. `dX`'s key and value blocks issued into one
-    accumulator (`summed`, the mainloop's), not an accumulator a block, which spills wide keys and
-    values. `prefix` is the rows' prefix's limbs, `laid` the columns' (`chunk_scores`', `plain` as its)."""
-    decay = raised_decay(prefix, plain=plain)
-
-    def scaled(load, scale):
-        return lambda: Transposed((load().value().astype(jnp.float32) * scale[:, None]).astype(dtype))
-
-    keyed = [("inverse_dx", w_grads(c), scaled(functools.partial(keys, c), beta * decay))
-             for c in range(columns)]
-    valued = [("inverse_du", u_grads(j), scaled(functools.partial(values, j), beta)) for j in range(blocks)]
-    d_x = summed(keyed + valued, shape=(lower.shape[0],) * 2)
+    exp2 g)^T + du (v beta)^T` and `dL = -X^T tril(dX, -1) X^T` gated by `exp2(g_s - g_t)` ('inverse_t',
+    'inverse_l'), in `dtype`, which `keys_gradient` takes. A token's scales are its column's of `dX`, so
+    `dX = (dw k^T) diag(beta exp2 g) + (du v^T) diag(beta)`: the keys' and the values' products read as
+    they are streamed ('inverse_dx', 'inverse_du', transposed), each summed into one fp32 accumulator of its
+    own, issued together (`summed_all`, the mainloop's `Issuer.summed_together`), and scaled in fp32 by
+    their columns' scales, not each key and value block widened, scaled, rounded and staged for its
+    product (fla's `k_beta_g` in `dtype`). `X^T dw` and `X^T du` and what they give are `keys_gradient`'s
+    and `values_gradient`'s. `prefix` is the rows' prefix's limbs, `laid` the columns' and `laid_beta`
+    beta as a column's vector (`chunk_scores`' `laid`, the rows' where None; `plain` as its)."""
+    laid = prefix if laid is None else laid
+    laid_beta = beta if laid_beta is None else laid_beta
+    keyed, valued = summed_all([[("inverse_dx", w_grads(c), keys(c).T) for c in range(columns)],
+                                [("inverse_du", u_grads(j), values(j).T) for j in range(blocks)]])
+    d_x = (keyed() * (laid_beta * raised_decay(laid, plain=plain))[None, :]
+           + valued() * laid_beta[None, :])
     strict = _lags(d_x.shape) > 0
     d_l = _wy_inverse_adjoint(d_x, lower, dtype, issue, right_label="inverse_l", left_label="inverse_t")
-    return jnp.where(strict, d_l * decayed(prefix, prefix if laid is None else laid, plain=plain),
-                     0.0).astype(dtype)
+    return jnp.where(strict, d_l * decayed(prefix, laid, plain=plain), 0.0).astype(dtype)
 
 
 def selective_step(pre, bias):
@@ -1841,55 +1828,47 @@ def values_gradient(lower, values: TileLoad, blocks: int, u_grads: TileLoad, bet
     return _summed(d_betas)
 
 
-def keys_gradient(lower, keys: TileLoad, columns: int, w_grads: TileLoad, d_l, beta, prefix: tuple, dtype,
-                  issue: Issue, *, emit: Callable[[str, int, jax.Array], None],
-                  reads: TileLoad | None = None, decayed: bool = True,
+def keys_gradient(lower, key, w_grads, d_l, beta, prefix: tuple, dtype, issue: Issue, *,
+                  emit: Callable[[str, jax.Array], None], reads=None, decayed: bool = True,
                   plain: bool = False) -> tuple[jax.Array, jax.Array | None]:
-    """The WY representation's backward under a decay a head, its keys' part, given the system's gradient
-    `d_l` (`system_gradient`'s, a tile its products read as they are, in `dtype`): each key block's gradient,
-    through `w` (`X^T dw` scaled, 'inverse_t') and through the system (`dL k` and `dL^T (k beta)`,
-    'keys_dl', 'keys_dlt'), to `emit('keys', c, dk)` as it is final. Returns beta's gradient through `w` and
-    the system and the decay's range terms through `w` (`summed_ranges`' `after`), fp32. The independent
-    pair terms are `key_decay_pairs`'. Under an erase along reads of their own (`reads(c)`, a key
-    block of them: `recurrence.Hooks.erase` 'read', the system `beta b k^T` and `w = X (b beta exp2 g)`),
-    the system's rows and `w` are the reads': their gradient through `w` and `dL k` to `emit('reads', c,
-    db)`, the keys' through the system's columns `dL^T (b beta)` to `emit('keys', c, dk)`, beta's and the
-    decay's terms through the reads, the pair terms `dL (b k^T) beta`. `prefix` is the rows' prefix's
-    limbs (`mainloop.Call.prefix_limbs`), its decay one fp32 exponent where `plain` (`raised_decay`)."""
+    """The WY representation's backward under a decay a head, its keys' part, of a key block (`key`, its
+    weights' gradient `w_grads`), given the system's gradient `d_l` (`system_gradient`'s, a tile its products
+    read as they are, in `dtype`): the block's gradient, through `w` (`X^T dw` scaled, 'inverse_t') and
+    through the system (`dL k` and `dL^T (k beta)`, 'keys_dl', 'keys_dlt'), to `emit('keys', dk)` as it is
+    final. Returns beta's gradient through `w` and the system and the decay's range terms through `w`
+    (`summed_ranges`' `after`), fp32. The independent pair terms are `key_decay_pairs`'. Under an erase along
+    reads of their own (`reads`, the block of them: `recurrence.Hooks.erase` 'read', the system `beta b k^T`
+    and `w = X (b beta exp2 g)`), the system's rows and `w` are the reads': their gradient through `w` and
+    `dL k` to `emit('reads', db)`, the keys' through the system's columns `dL^T (b beta)` to `emit('keys',
+    dk)`, beta's and the decay's terms through the reads, the pair terms `dL (b k^T) beta`. `prefix` is the
+    rows' prefix's limbs (`mainloop.Call.prefix_limbs`), its decay one fp32 exponent where `plain`
+    (`raised_decay`). The system's gradient weighed by beta is formed as its product takes it, after the
+    products through `w` and the system: formed first, it held a chunk's square of 16-bit words beside
+    them, an A100's keys launch past its 255 registers."""
     decay = raised_decay(prefix, plain=plain)
+    read = key if reads is None else reads
+    w_grad = w_grads.value().astype(jnp.float32)
+    # `X^T dw` decayed, then its sum with `dL k` (each term's own beta its row's): one tile of them live.
+    through_w = (w_grad + issue("inverse_t", lower.T, w_grad.astype(dtype))) * decay[:, None]
+    read_value = read.value().astype(jnp.float32)
+    d_gate = beta * jnp.sum(through_w * read_value, axis=1) if decayed else None
+    combined = through_w + issue("keys_dl", d_l, key)
+    d_beta = jnp.sum(combined * read_value, axis=1)
+    # `dL^T (b beta)` as `(beta dL)^T b`: one operand in registers, the reads a tile.
     narrow = d_l if isinstance(d_l, jax.Array) else d_l.value()
     weighted_l = (narrow.astype(jnp.float32) * beta[:, None]).astype(dtype)
-    rows = keys if reads is None else reads
-    d_betas, d_gate = [], None
-    for c in range(columns):
-        key, read = keys(c), rows(c)
-        w_grad = w_grads(c).value().astype(jnp.float32)
-        # `X^T dw` decayed, then its sum with `dL k` (each term's own beta its row's): one tile of them live.
-        through_w = (w_grad + issue("inverse_t", lower.T, w_grad.astype(dtype))) * decay[:, None]
-        read_value = read.value().astype(jnp.float32)
-        if decayed:
-            d_gate = _added(d_gate, beta * jnp.sum(through_w * read_value, axis=1))
-        combined = through_w + issue("keys_dl", d_l, key)
-        d_betas.append(jnp.sum(combined * read_value, axis=1))
-        # `dL^T (b beta)` as `(beta dL)^T b`: one operand in registers, the reads a tile.
-        columned = issue("keys_dlt", Transposed(weighted_l), read)
-        if reads is None:
-            emit("keys", c, combined * beta[:, None] + columned)
-        else:
-            emit("reads", c, combined * beta[:, None])
-            emit("keys", c, columned)
-    return _summed(d_betas), d_gate
+    columned = issue("keys_dlt", Transposed(weighted_l), read)
+    if reads is None:
+        emit("keys", combined * beta[:, None] + columned)
+    else:
+        emit("reads", combined * beta[:, None])
+        emit("keys", columned)
+    return d_beta, d_gate
 
 
 def key_decay_pairs(d_l, keys, rows, beta, issue: Issue):
     """This key block's part of the system decay gradient, independent of its key and gate adjoints."""
     return d_l.value().astype(jnp.float32) * (issue('keys_dl', rows, keys.T) * beta[:, None])
-
-
-def _added(total, term):
-    """`total + term`, `term` where `total` is None: a sum held as it accumulates, in `_summed`'s order, one
-    tile live rather than every term."""
-    return term if total is None else total + term
 
 
 def _summed(terms) -> jax.Array:

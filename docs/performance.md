@@ -3388,6 +3388,27 @@ above the A100's HBM rate and so came partly from L2 before. Device time fell
 from 697.2 to 684.2 ms a step there, and from 228.2 to 227.0 on the H100. The
 A100's peak rises by the copies' 1.7 GB, which split 4 fits.
 
+A gradient the update reads more than once did not reach it in bf16. Each
+copy's read widened its cotangent to fp32 in the backward, and XLA kept the
+widened value as a buffer of its own wherever several fusions read it. On
+eight compile-only B300s at fsdp 8, a 2048-wide decoder with 256 experts of 512
+under Muon and a clip held each expert bank's reduce-scattered gradient as a
+`wrapped_convert` to f32 per layer (`f32[32,512,2048]` and two of
+`f32[32,2048,512]`, 128 MiB each on each device). The norm, the Newton-Schulz
+stack and the momentum each read it. A weight one narrowing read reads once
+(`dew.training.narrow.Reads.once`: a scanned stack's layer reads its own
+slice) is now differentiated at its copy. In a window of one microbatch under
+no loss scale, an optimizer that widens each gradient itself
+(`dew.optim.widens`: a config's with a clip) receives that read's bf16
+cotangent as the gradient and widens it inside each of its reads. The same
+step then holds none of the three. Its temporaries are 6,013,327,048 bytes
+either way: the widenings lived in the update, after the backward had freed
+its activations, so at two layers the peak does not move. What goes is a
+128 MiB write and three 128 MiB reads per bank and layer, three 64 MiB reads
+in their place. The update is bit for bit the one the widened gradient
+gave, under AdamW and Muon (tests/test_narrow.py). A tied table, a looped
+block's matrix, a split window and any other optimizer keep the fp32 sum.
+
 ### Generations below sm80
 
 A T4 (sm75) rejects the `BF16_BF16_F32` dot algorithm at run time ("UNIMPLEMENTED: Unsupported algorithm on the current device(s): ALG_DOT_BF16_BF16_F32"), cuDNN's fused attention refuses bf16 there ("SDPA FP16/BF16 requires SM80"), and Triton does not compile for it. `dew.nn.kernels.generation.bf16_dot_runs` is the single check for all three. Below sm80, bf16 attention takes the reference path for `auto` and `xla`, the bf16 operand precision keeps the caller's precision, and the grouped matmul runs XLA.

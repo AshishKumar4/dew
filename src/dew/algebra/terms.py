@@ -50,7 +50,7 @@ from egglog.declarations import (
     TypeRefWithVars,
 )
 from egglog.runtime import RuntimeClass, RuntimeFunction
-from jax._src import ad_util, config as jax_config, core as jax_core
+from jax._src import ad_util, config as jax_config, core as jax_core, effects as jax_effects
 from jax._src.literals import TypedNdArray
 from jax.core import ShapedArray
 from jax.experimental.layout import Layout
@@ -1139,6 +1139,20 @@ def _body_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = True,
     def var_key(var: jcore.Var) -> bytes:
         return b"(%b, %b)" % (b"True" if isinstance(var, jcore.DropVar) else b"False", aval_key(var.aval))
 
+    def effects_key(effects) -> bytes:
+        # An effect on an input (a ref's read, write or accumulation, `JaxprInputEffect`) names the input's
+        # variable, which is each trace's own: keyed by that variable's place in the body (`bind`), so like
+        # bodies key alike. The others by their keys, in the order of their spellings (`_ordered`).
+        on_inputs, others = [], []
+        for effect in effects:
+            place = binders.get(effect.input) if isinstance(effect, jax_effects.JaxprInputEffect) else None
+            if place is None:
+                others.append(parameter_key(effect))
+            else:
+                on_inputs.append(b"(%b, %b)" % (_spelled(_named(type(effect))), place))
+        rest = _spelled(_collect_opaque(_ordered(others), opaques)) if others else b"()"
+        return b"(%b, %b)" % (_tupled(sorted(on_inputs)) if on_inputs else b"()", rest)
+
     feed(b"('constvars', %b)\0" % _tupled([var_key(var) for var in jaxpr.constvars]))
     feed(b"('invars', %b)\0" % _tupled([var_key(var) for var in jaxpr.invars]))
     bind(jaxpr.constvars)
@@ -1156,8 +1170,7 @@ def _body_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = True,
             context = contexts[id(ctx)] = _spelled(ctx_key)
         params = (_spelled(_digest_parameters(equation, opaques, in_process, reject_device))
                   if equation.params else b"()")
-        effects = (_spelled(_collect_opaque(parameter_key(equation.effects), opaques))
-                   if equation.effects else b"()")
+        effects = effects_key(equation.effects) if equation.effects else b"()"
         primitive = equation.primitive
         if (called := primitives.get(id(primitive))) is None:
             # Like interned equation contexts, the primitive object is held by every equation.
@@ -1172,7 +1185,7 @@ def _body_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = True,
     feed(b"('outvars', %d)\0" % len(jaxpr.outvars))
     for atom in jaxpr.outvars:
         feed_atom(atom)
-    feed_part(("effects", _collect_opaque(parameter_key(jaxpr.effects), opaques) if jaxpr.effects else ()))
+    feed(b"('effects', %b)\0" % (effects_key(jaxpr.effects) if jaxpr.effects else b"()"))
     return stream.hexdigest(), tuple(opaques)
 
 
@@ -1514,6 +1527,15 @@ def _config_place(name: str) -> int:
 def equation_mesh(ctx: jax_core.JaxprEqnContext):
     """The abstract mesh an equation was traced under (its context's `abstract_mesh_context_manager`)."""
     return ctx.configs[_config_place("abstract_mesh_context_manager")]
+
+
+def meshed_context(ctx: jax_core.JaxprEqnContext, mesh) -> jax_core.JaxprEqnContext:
+    """`ctx` with `mesh` the abstract mesh its equation binds under (`equation_mesh`), its other configs
+    and its metadata its own: a stage bound over a launch's tiles, which hold no placement of the program it
+    was traced in (a map's within the `manual_map` that runs it)."""
+    configs = list(ctx.configs)
+    configs[_config_place("abstract_mesh_context_manager")] = mesh
+    return jax_core.JaxprEqnContext._create(ctx.xla_metadata, tuple(configs))
 
 
 def context_key(ctx: jax_core.JaxprEqnContext) -> tuple:

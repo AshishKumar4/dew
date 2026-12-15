@@ -3,6 +3,7 @@ choice and a program's kept communicators key on (row 10743): an edit outside a 
 records, one inside it computes them again, and a closure holding an import by a computed name no review
 covers is keyed by the whole package."""
 
+import functools
 import shutil
 from pathlib import Path
 
@@ -553,6 +554,80 @@ def test_two_quantized_classes_of_one_model_are_never_stated_alike():
     assert statements[0] is None or statements[0] != statements[1], statements
 
 
+def test_a_deep_graph_of_shared_values_is_stated_once_a_value_and_written_once_a_part():
+    """A closure 40 levels deep whose every level reads the level below through two cells, a list 40 levels
+    deep holding the level below twice, and that list's ladder closed back on its root, each 2**40 paths, are
+    stated in one walk of their values and written as long as their distinct parts
+    (`dew._canonical.canonical`): alike again, alike for a part shared and for equal copies of it, another
+    where the deepest value differs, never a literal for a reference; a list holding itself and a function
+    calling itself are stated too, alike where they unfold alike (a 40-layer model's step, whose every
+    layer's closures read the same shared values, walked each path apart and filled its host's memory before
+    any compile)."""
+    import copy
+    import json
+
+    from dew._stated import stated
+
+    def levels(scale: float):
+        def bottom(x):
+            return x * scale
+
+        read = bottom
+        for _ in range(40):
+            def level(x, left=None, right=None):
+                return left(x) + right(x)
+
+            read = functools.partial(level, left=read, right=read)
+        return read
+
+    def nested(leaf, closed: bool = False):
+        root: list = [leaf]
+        held = root
+        for _ in range(40):
+            held = [held, held]
+        if closed:
+            root.append(held)
+        return held
+
+    def written(value) -> str:
+        return json.dumps(stated(value, "a deep graph"), sort_keys=True)
+
+    deep = written(levels(2.0))
+    assert len(deep) < 100_000, len(deep)
+    assert written(levels(2.0)) == deep and written(levels(3.0)) != deep
+    for closed in (False, True):
+        shared = written(nested("leaf", closed))
+        assert len(shared) < 100_000, len(shared)
+        assert written(nested("leaf", closed)) == shared != written(nested("other", closed))
+    assert written(nested("leaf", closed=True)) != written(nested("leaf"))
+    leaf = ["leaf", 1.5]
+    assert written([leaf, leaf]) == written([copy.deepcopy(leaf), copy.deepcopy(leaf)])
+
+    looped: list = [1]
+    looped.append(looped)
+
+    def countdown(n):
+        return 0 if n == 0 else countdown(n - 1)
+
+    assert written(looped) == written(looped) != written([1, [1]])
+    assert written(countdown) == written(countdown)
+    # A list holding itself and a list holding that list unfold alike; a literal ("same", 1) is no reference
+    # to an earlier part.
+    itself: list = []
+    itself.append(itself)
+    assert written(itself) == written([itself])
+    twice: list = []
+    twice.extend((twice, twice))
+    beside: list = []
+    beside.extend((beside, twice))
+    assert written(twice) == written(beside) != written(itself)
+    assert written(((), ())) != written(((), ("same", 1)))
+
+    from dew.data.plan import by_content, structured
+
+    assert structured(((), ())) != structured(((), ("same", 1)))
+    assert by_content(((), ())) and by_content(((), ("same", 1)))
+
 DISTRIBUTED = """
 import importlib.metadata, json, sys
 
@@ -752,3 +827,26 @@ def test_an_edited_closure_reuses_unchanged_modules_and_rewalks_what_changed(tmp
     shim_after = run("dew._seed_shim_user")
     assert shim_after["digest"] != shim_before["digest"]
 
+
+def countdown(n):
+    return 0 if n <= 0 else countdown(n - 1)
+
+
+def counted(row):
+    return {**row, "x": row["x"] + countdown(2)}
+
+
+def test_a_statement_written_whole_marks_a_function_calling_itself_as_before_shared_parts():
+    """A statement written whole (`stated`'s `whole`, which a data plan before 18 hashes its step's code by)
+    writes a function of the user's that calls itself as statements wrote it before they shared their parts,
+    itself where it is met again within itself, never a reference to an earlier part; written shared, it is
+    such a reference (row 16875's review: a position saved before held that digest of its step's code)."""
+    import json
+
+    from dew._canonical import SAME
+    from dew._stated import stated
+
+    reference = json.dumps(SAME)[1:-1]
+    written = json.dumps(stated(counted, "a step's code", whole=True))
+    assert '"countdown", "itself"]' in written and reference not in written, written
+    assert reference in json.dumps(stated(counted, "a step's code"))

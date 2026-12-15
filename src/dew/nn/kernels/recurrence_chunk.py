@@ -37,7 +37,6 @@ from dew import _cache
 from dew.algebra import scan, setting
 from dew.algebra.derive import FORMS_HELD
 from dew.algebra.scan import Reads
-from dew.batch import document_firsts
 from dew.mesh import mesh_axes
 from dew.nn import norms
 from dew.nn.derivative_kinds import KernelGlue
@@ -58,6 +57,7 @@ from dew.nn.sharding import (
     rows_like,
     rows_spec,
     shard_shapes,
+    varied_alike,
     varying,
     varying_like,
 )
@@ -78,7 +78,7 @@ from .ssd import (
     ssd_kernel_runs,
     unrated_tpu_scan,
 )
-from .templates import base, copies, report as launch_report, scan as block_scan
+from .templates import base, report as launch_report, scan as block_scan
 
 
 def held_chunk(chunk_size: int, key_width: int) -> int:
@@ -767,15 +767,25 @@ class PortCase:
         return fla_gdn.WIDEST_KEYS if self.dtype.itemsize == 2 else fla_gdn.WIDEST
 
 
-_VARYING = ("a shard_map that checks varying axes holds the operands, and a Pallas call states no varying "
-            "type for its results")
+class Varied(Protocol):
+    @property
+    def varying(self) -> bool: ...
+
+
+def _varying[C: Varied]() -> Requirement[C]:
+    """A checked map's varying call, which native launches take (`launches._typed`, `_per_product`)."""
+    return Requirement('varying', lambda case: not case.varying or generation.backend() in ('gpu', 'tpu'),
+                       "a checked shard_map's varying operands, interpreted: Pallas's interpreter traces a "
+                       "launch's body apart from the map, its axes bound to none", row=INHERENT)
+
+
 _TRITON = ("no CUDA GPU Dew's Triton kernels run on (sm80 or later): off one the port's kernels "
            "interpret, as the CPU suite runs them where a call names the port")
 
 
 @dataclasses.dataclass(frozen=True)
 class ChannelCase:
-    """The channel walks take whole warpgroups. A checked map must leave every launch operand invariant."""
+    """A channel walk's call as its selector reads it: varying operands, dtype, channels and device family."""
 
     varying: bool
     dtype: np.dtype
@@ -785,7 +795,7 @@ class ChannelCase:
     @staticmethod
     def selector(choice: Choice, operands: str, row: str) -> Op["ChannelCase"]:
         needs: tuple[Requirement[ChannelCase], ...] = (
-            Requirement('varying', lambda case: not case.varying, _VARYING, row='ledger 822'),
+            _varying(),
             Requirement('gpu', lambda case: case.family is not None,
                         "no GPU of an instruction family the template's bundles cover: off one the template "
                         "interprets, as the CPU suite runs it where a call names it", row=INHERENT,
@@ -873,9 +883,6 @@ TRANSITION: Requirement[PortCase] = Requirement('transition', lambda case: not c
 """A call of a transition of its own handed to the portable math before any kernel's needs are asked: a
 kernel a call names refuses no such call (`selection`'s order)."""
 
-VARYING: Requirement[PortCase] = Requirement('varying', lambda case: not case.varying, _VARYING,
-                                             row='ledger 822')
-
 PORT_SUPPORTS: tuple[Requirement[PortCase], ...] = (
     TRANSITION,
     Requirement('reads', lambda case: not case.reads, READS_HANDOFF, row=INHERENT, kind='handoff'),
@@ -884,7 +891,7 @@ PORT_SUPPORTS: tuple[Requirement[PortCase], ...] = (
                 "chunk_gated_delta_rule and chunk_kda, the template's delta-rule mainloop): no delta rule (a "
                 "gated linear attention, a rated scan with its keys normed or scaled) or no decay (the plain "
                 "delta rule), which the portable math runs", row=INHERENT, kind='handoff'),
-    VARYING,
+    _varying(),
     Requirement('float64', lambda case: case.dtype != jnp.float64,
                 "float64 operands, whose rule is the reference math itself", row=INHERENT),
     Requirement('key_width', lambda case: case.key_width <= case.widest,
@@ -899,17 +906,15 @@ PORT_SUPPORTS: tuple[Requirement[PortCase], ...] = (
                 lambda case: case.product != 'training' or case.per_key or case.family != 'tcgen05',
                 "a gated delta net's gradient on a tcgen05 device, whose dq/dk/dw/dg launch "
                 "(`fla_gdn.ChunkBwdDqkwg`) asked 960 of a B200's 512 columns of tensor memory",
-                row='ledger 16783'),
+                row=INHERENT),
 )
 """What the port (`fla_rule`) needs of a rule's call: the gated delta rule, a decay with the delta rule (the
 other forms hand over to the portable math, the call's route reporting it); a GPU Dew's Triton kernels run on,
 any of them (no target's row names it, so no GPU falls to the portable math's step), and every shape, dtype,
-chunk size and mesh,
-except inside a caller's `shard_map` that checks varying axes over operands that vary, where a Pallas call,
-which states no varying type for its results, cannot run; float64 operands, whose rule is the reference math
-itself; and keys wider than the port takes in their dtype. Packed documents take the port at any bound: it
-stores the memories by where they pass, as many as the tokens' chunks, a row's and one, whatever the bound
-(`chunked_launch.Sequences`)."""
+chunk size and mesh, a caller's `shard_map` that checks varying axes among them where the kernels launch
+natively (`_varying`); not float64 operands, whose rule is the reference math itself, nor keys wider than the
+port takes in their dtype. Packed documents take the port at any bound: it stores the memories by where they
+pass, as many as the tokens' chunks, a row's and one, whatever the bound (`chunked_launch.Sequences`)."""
 
 FLA_PORT = Kernel[PortCase]('fla', PORT_SUPPORTS)
 """Dew's port of fla's kernels (`fla_rule`)."""
@@ -1034,7 +1039,7 @@ TEMPLATE_SUPPORTS: tuple[Requirement[Templated], ...] = (
                 "an fp32 product), which the template's whole products (its accurate parts, or a 16-bit "
                 "operand's own) do not compute; it rounds an fp32 product at the default alone, under the "
                 "run's fast forms (`fast_rounding`)", row=INHERENT, kind='handoff'),
-    Requirement('readout', lambda case: case.readout or case.apart > 0, READOUT_HANDOFF, row='ledger 16678',
+    Requirement('readout', lambda case: case.readout or case.apart > 0, READOUT_HANDOFF, row=INHERENT,
                 kind='handoff'),
 )
 """What the recurrence template's Mosaic GPU mainloop (`templates.recurrence.template.Mosaic`) needs of a
@@ -1049,7 +1054,7 @@ def _unrated(case: PortCase) -> bool:
 
 
 MOSAIC_SUPPORTS: tuple[Requirement[PortCase], ...] = (
-    TRANSITION, VARYING,
+    TRANSITION, _varying(),
     # On a TPU the Pallas scan keeps the unrated scans it takes, each of its requirements read (its chunk's
     # too, row 16596): the template on a TPU core is timed against the portable math on the gated delta rule,
     # not against the scan.
@@ -1072,7 +1077,7 @@ TPU_PORT_SUPPORTS: tuple[Requirement[PortCase], ...] = (
     Requirement('unrated_scan', _unrated,
                 "the TPU Pallas scan takes a scalar-decay recurrence without the delta rule (Mamba-3 and "
                 "unrated scans), not a delta rule or per-key decay", row=INHERENT, kind='handoff'),
-    VARYING,
+    _varying(),
     Requirement('float64', lambda case: case.dtype != jnp.float64,
                 "float64 operands, whose scan is the reference math itself", row=INHERENT),
     Requirement('readout',
@@ -1667,6 +1672,9 @@ def _per_product(kernel_of: Callable[..., str], run, *operands, parameters: tupl
     forward = kernel_of('forward')
     if forward == 'xla' and _portable_training(kernel_of):
         return run(forward, *operands)
+    # Operands varied alike: a varying cast's transpose sums a replicated operand's cotangent over the map.
+    leaves, structure = jax.tree.flatten(operands)
+    operands = jax.tree.unflatten(structure, varied_alike(leaves))
 
     def training(*operands, **held):
         # Selected and certified as reverse mode runs it, its forward and pullback (`launch_report.pulled`),
@@ -1820,8 +1828,8 @@ def fla_rule(query, key, value, g, beta, state=None, *, starts=None, max_segment
     query, key, value, beta = (x.astype(dtype) for x in (query, key, value, beta))
     g = g.astype(jnp.float32)
     B, _, Hv, Dv = value.shape
-    state = (jnp.zeros((B, Hv, key.shape[-1], Dv), jnp.float32) if state is None
-             else state.astype(jnp.float32))
+    state = (varying_like(jnp.zeros((B, Hv, key.shape[-1], Dv), jnp.float32), query, key, value, g, beta)
+             if state is None else state.astype(jnp.float32))
     segments = None if starts is None else query.shape[1] if max_segments is None else max_segments
     starts = jnp.zeros(query.shape[:2], bool) if starts is None else jnp.asarray(starts, bool)
     four, three, memory, decays, resets = _shard_specs(value.shape, key.shape[2], g.ndim)
@@ -2130,7 +2138,8 @@ class ScanCase:
     width and chunk (`widths`, padded, `scan_widths`), the platform the TPU's Pallas scan builds for, None
     where it does not take the scan (`ssd_kernel_platform`), and as the delta rule's case reads them
     (`PortCase`) the recurrence template's implementations bound to the call (`call`), the device's
-    instruction family (`family`), the product (`product`) and whether it is forked (`forked`)."""
+    instruction family (`family`) and generation (`device`), the product (`product`) and whether it is forked
+    (`forked`)."""
 
     varying: bool
     dtype: np.dtype
@@ -2138,6 +2147,7 @@ class ScanCase:
     tpu: str | None
     call: base.Call | None = None
     family: str | None = None
+    device: str | None = None
     product: str = 'forward'
     forked: bool = False
     readout: bool = True
@@ -2145,11 +2155,8 @@ class ScanCase:
     turns: int = 0
 
 
-SCAN_VARYING: Requirement[ScanCase] = Requirement('varying', lambda case: not case.varying, _VARYING,
-                                                  row='ledger 822')
-
 SSD_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
-    SCAN_VARYING,
+    _varying(),
     Requirement('float64', lambda case: case.dtype != jnp.float64,
                 "float64 operands, whose scan is the reference math itself", row=INHERENT),
     Requirement('widths', lambda case: all(width >= 16 and width & (width - 1) == 0 for width in case.widths),
@@ -2159,9 +2166,8 @@ SSD_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
     Requirement('precision', _port_precision, _PORT_PRECISION, row=INHERENT, kind='handoff'),
     Requirement('forked', lambda case: not case.forked, SSD_PORT_FORKED.detail, row=INHERENT),
 )
-"""What mamba_ssm's kernels (`mamba_ssd.ssd_scan`) need of a scan: no caller's `shard_map` that checks
-varying axes over operands that vary,
-where a Pallas call, which states no varying type for its results, cannot run; no float64 operands,
+"""What mamba_ssm's kernels (`mamba_ssd.ssd_scan`) need of a scan: a caller's `shard_map` that checks
+varying axes over operands that vary only where they launch natively (`_varying`); no float64 operands,
 whose scan is the reference math itself; head widths, state widths and chunks that are powers of
 two of at least 16, the smallest block Triton's dot takes (a call's head and state widths padded to them,
 `_rated_scan`); a GPU Dew's Triton kernels run on, any of them; and no forked call."""
@@ -2189,14 +2195,21 @@ TPU_SCAN_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
 TPU_SCAN = Kernel('tpu', TPU_SCAN_SUPPORTS)
 """The TPU's Pallas scan of a rated scan (`TPU_SCAN_SUPPORTS`)."""
 
+FORWARD_TPUS = frozenset({'v5e'})
+"""The TPU generations where the template's rated scan ran a forward alone ahead of the portable math:
+Nemotron-H 4B's SSD at 2,048 tokens on a v5e in 3.80 ms against 7.12. Its training there, 15.13 ms against
+the TPU's Pallas scan's 15.40, is no lead to move it off the scan."""
+
 TPU_RATED: Requirement[ScanCase] = Requirement(
-    'tpu', lambda case: case.family != 'tpu' or (case.product != 'forward'
-                                                  and TPU_SCAN.refused(case) is not None),
-    "a rated scan on a TPU the TPU's Pallas scan trains, or a forward alone: on a v6e the scan trains faster "
-    "than the template and the portable math runs a forward fastest", row='ledger 16586', kind='measured')
-"""The template's rated scan on a TPU core: a training call the TPU's Pallas scan does not take, each of its
-requirements read (its geometry, and its chunk, row 16596), where the template still trains an order of
-magnitude faster than the portable math."""
+    'tpu', lambda case: case.family != 'tpu' or (
+        case.device in FORWARD_TPUS if case.product == 'forward' else TPU_SCAN.refused(case) is not None),
+    "a rated scan on a TPU the TPU's Pallas scan trains, or a forward alone off the TPUs the template's "
+    "forward led (`FORWARD_TPUS`): on a v6e the scan trains faster than the template and the portable math "
+    "runs a forward fastest", row='ledger 16586', kind='measured')
+"""The template's rated scan on a TPU core: a forward alone on a TPU whose timing it led (`FORWARD_TPUS`),
+and a training call the TPU's Pallas scan does not take, each of its requirements read (its geometry, and
+its chunk, row 16596), where the template still trains an order of magnitude faster than the portable
+math."""
 
 
 def scan_case(x, B, chunk_size: int, *, padded: bool = False, call: base.Call | None = None,
@@ -2212,11 +2225,11 @@ def scan_case(x, B, chunk_size: int, *, padded: bool = False, call: base.Call | 
     widths = (x.shape[-1], B.shape[-1], chunk_size)
     if padded:
         widths = (scan_widths(widths[0]), scan_widths(widths[1]), chunk_size)
-    _, family = _template_device()
+    device, family = _template_device()
     tpu = (ssd_kernel_platform(chunk_size, widths[0], widths[1], dtype=at_least_fp32(dtype), tables=tables)
            if generation.backend() == 'tpu' else None)
     return ScanCase(varying=bool(jax.typeof(x).mat.varying), dtype=dtype, widths=widths, tpu=tpu, call=call,
-                    family=family, product=product, forked=forked)
+                    family=family, device=device, product=product, forked=forked)
 
 
 def fast_rounding(dtype) -> bool:
@@ -2291,7 +2304,7 @@ def scan_kernel(query, key, value, g, beta, state=None, starts=None, *, chunk_si
 SSD_PORT = Kernel[ScanCase]('pallas', SSD_SUPPORTS)
 """Dew's port of mamba_ssm's SSD kernels (`mamba_ssd.ssd_scan`)."""
 
-SCAN: Op[ScanCase] = Op(Choice.SSD, (Kernel('mosaic_gpu', (SCAN_VARYING, TPU_RATED, *TEMPLATE_SUPPORTS)),
+SCAN: Op[ScanCase] = Op(Choice.SSD, (Kernel('mosaic_gpu', (_varying(), TPU_RATED, *TEMPLATE_SUPPORTS)),
                                SSD_PORT, TPU_SCAN,
                                Kernel('xla', (), generic=True)))
 """The rated scan's selector: the first of its kernels that takes the call, by what each takes (no table of
@@ -2300,7 +2313,8 @@ and chunks, none of the port's Triton blocks), Dew's port of mamba_ssm's kernels
 any GPU Dew's Triton kernels run on, the TPU's Pallas scan where its tiling covers the geometry, else the
 portable math, which a GPU that names no kernel would otherwise reach at tens of times the port's step.
 The template precedes the port because it trained and ran forward faster than the port on every GPU and
-shape timed against it; on a TPU it takes only the training calls the TPU's scan does not (`TPU_RATED`). It
+shape timed against it; on a TPU it takes the training calls the TPU's scan does not, and a forward alone
+where it led the portable math (`TPU_RATED`). It
 trains the
 rated scan's bf16 calls under either forms, its intermediates in fp32's three parts under the accurate ones,
 and an fp32 call under the fast forms (`mainloop_backward.fast_backward_form`); an fp32 call under the
@@ -2327,167 +2341,3 @@ def _ssd_ported(x, dt, A, B, C, D, state, chunk_size: int, starts):
     operands = (x, dt, A, B, C, D, state, *([] if seq is None else [seq]))
     specs = (four, P(rows, None, heads), P(heads), four, four, P(heads), carried, P(rows, None))
     return manual_map(scan, specs[:len(operands)], (four, carried))(*operands)
-
-
-
-@dataclasses.dataclass(frozen=True)
-class SelectiveCase:
-    """A selective scan (Mamba's, `dew.nn.mixers.mamba.selective_scan`) as its selector reads it
-    (`SELECTIVE`): whether a shard_map that checks varying axes holds its operands, its operands' dtype and
-    its states' rows' (B's and C's, which the forward stages in `selective.STAGED`), its tokens, channels and
-    states, whether the run's forms are the fast ones (its template forms its products whole in fp32
-    whatever the run's precision) and its device's instruction family (None off a GPU); the forward and the
-    training step route alike."""
-
-    varying: bool
-    dtype: np.dtype
-    state_dtypes: tuple[np.dtype, np.dtype]
-    length: int
-    channels: int
-    states: int
-    fast: bool
-    family: str | None = None
-
-
-def _selective():
-    """The template's selective scan (`templates.recurrence.selective`), its least chunk (`CHUNK`) read where
-    a requirement asks."""
-    from .templates.recurrence import selective
-
-    return selective
-
-
-SELECTIVE_STATES = 16
-"""The most states a channel of the template's selective scan carries, each three times in a thread's
-registers (its rates, cotangents and the rates' gradients), within a thread's at Mamba's 16."""
-
-TEMPLATE_DTYPES = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32))
-"""The operand dtypes the selective template takes: its operands' and B's and C's alike."""
-
-SELECTIVE_SUPPORTS: tuple[Requirement[SelectiveCase], ...] = (
-    Requirement('varying', lambda case: not case.varying, _VARYING, row='ledger 822'),
-    Requirement('gpu', lambda case: case.family is not None,
-                "no GPU of an instruction family the template's bundles cover: off one the template "
-                "interprets, as the CPU suite runs it where a call names it", row=INHERENT, kind='measured'),
-    Requirement('dtype', lambda case: case.dtype in TEMPLATE_DTYPES,
-                lambda case: f"{case.dtype} operands; the template takes 16-bit and fp32 ones", row=INHERENT),
-    Requirement('channels', lambda case: case.channels % block_scan.THREADS == 0,
-                lambda case: f"{case.channels} channels, no whole number of the template's blocks of "
-                             f"{block_scan.THREADS}", row='ledger 1300'),
-    Requirement('states', lambda case: case.states <= SELECTIVE_STATES,
-                lambda case: f"{case.states} states, past the {SELECTIVE_STATES} a thread's registers hold "
-                             "three times", row='ledger 1300'),
-    Requirement('state dtypes', lambda case: all(dtype in TEMPLATE_DTYPES for dtype in case.state_dtypes),
-                lambda case: f"B's and C's {case.state_dtypes}, not {TEMPLATE_DTYPES}", row=INHERENT),
-    Requirement('state rows',
-                lambda case: copies.whole_rows(case.states, _selective().STAGED),
-                lambda case: f"{case.states} states, B's and C's rows as the forward stages them "
-                             f"({_selective().STAGED}) no whole number of a bulk copy's {copies.ROW_BYTES} "
-                             "bytes, which its streams copy unpadded",
-                row='ledger 1300'),
-    Requirement('tokens', lambda case: case.length > 0, "a scan of no tokens", row=INHERENT, kind='handoff'),
-    # The template pads a shorter call with neutral steps (`selective`'s forward and backward); whether it
-    # outruns the portable math there is unmeasured, so a named call takes it.
-    Requirement('chunk', lambda case: case.length >= _selective().CHUNK,
-                lambda case: f"{case.length} tokens, fewer than a chunk of {_selective().CHUNK}, whose "
-                             "padded launch no measurement prefers to the portable math", row=INHERENT,
-                kind='measured'),
-    # The template forms its state and products in fp32 whatever its operands' storage.
-    Requirement('precision', lambda case: exact_products(None, at_least_fp32(case.dtype)),
-                "a dot algorithm the run declares that narrows the scan's products, which the template takes "
-                "whole in fp32", row=INHERENT, kind='handoff'),
-    # The accurate forms' compensated sums are the portable math's by design, the opt-in branch beside the
-    # default's (the template's, at the reference's rounding): no template lifts it.
-    Requirement('forms', lambda case: case.fast,
-                "the run's accurate forms, whose sums the portable math compensates (row 1698); the template "
-                "sums at mamba_ssm's rounding, the fast forms' bar", row=INHERENT, kind='measured'),
-)
-"""What the template's selective scan (`templates.recurrence.selective`) needs of a call: no caller's
-`shard_map` that checks varying axes, a GPU of a family its bundles cover, 16-bit or fp32 operands, whole
-blocks of channels, at most `SELECTIVE_STATES` states, a token at least (a call shorter than a chunk, a
-decode step's, the portable math's unless the template is named: its padded launch unmeasured against it),
-and the run's fast forms. Off Hopper too, where it outruns the portable scan in
-every cell, forward and training."""
-
-SELECTIVE: Op[SelectiveCase] = Op(Choice.SELECTIVE_SCAN, (Kernel('mosaic_gpu', SELECTIVE_SUPPORTS),
-                                                     Kernel('xla', (), generic=True)))
-"""The selective scan's selector: the recurrence template's scan (`templates.recurrence.selective`) where
-it takes the call, else the portable math."""
-
-
-def selective_kernel(x, A, B, C) -> str:
-    """The kernel the selective scan's selector (`SELECTIVE`) gives a scan over `x` `[B, S, D]` with rates
-    `A` `[D, N]` and states' rows `B`, `C` `[B, S, N]` on the target, reported as its route."""
-    from .templates import bundles
-
-    # A GPU's family where a bundle claims it (consumer Blackwell's, mma.sync fed by TMA, has one; tcgen05
-    # has none in a route yet).
-    on_gpu = generation.backend() == 'gpu'
-    bundled = on_gpu and bundles.of(generation.device_generation(), x.dtype) is not None
-    family = targets.family(generation.device_generation()) if bundled else None
-    case = SelectiveCase(varying=bool(jax.typeof(x).mat.varying), dtype=jnp.dtype(x.dtype),
-                         state_dtypes=(jnp.dtype(jnp.result_type(B)), jnp.dtype(jnp.result_type(C))),
-                         length=x.shape[1], channels=x.shape[-1], states=A.shape[-1],
-                         fast=generation.numerics().forms == 'fast',
-                         family=family)
-    return select(SELECTIVE, case).kernel
-
-
-def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, loads=None, stores=None,
-                   held: int = 0, dt_bias=None):
-    """Mamba's selective scan (`dew.nn.mixers.mamba.selective_scan`'s operands, `state` `[B, D, N]` or None)
-    on the kernel its selector gives each product (`SELECTIVE`, `_per_product`): the recurrence template's
-    scan, interpreted off a GPU (where a call names it), per shard of rows on a mesh (`manual_map`: B and C
-    serve every channel, so the channels stay whole); or `portable(x, dt, A, B, C, D, state, starts)`,
-    the portable math. A forked call (`loads`, `stores`, `held`, as `Chunk.loads` takes them, `state` `[B,
-    S', D, N]` its table's given states) walks each document in place, taking its state up at its first
-    token, on either: the template's walk over its table (`selective.Documents`) or the portable math's
-    (`portable`'s `forked`); its final state is the row's last. With `dt_bias` `[D]`, `dt` is the step's
-    pre-activation and the step `algebra.selective_step(dt, dt_bias)` (mamba_ssm's `delta_bias` with
-    `delta_softplus`), which the template's walks form as they read it (`selective.Scan.stepped`: no fp32
-    step in memory, row 15339) and the portable math and a forked walk before their scan.
-    """
-    forked = None
-    if dt_bias is not None and loads is not None:
-        # A forked walk takes its step formed.
-        dt, dt_bias = algebra.selective_step(dt, dt_bias), None
-    biased = dt_bias is not None
-    if loads is not None:
-        loads = jnp.asarray(loads, jnp.int32)
-        forked = Forked(document_firsts(starts, loads.shape[1]), loads, jnp.asarray(stores, jnp.int32), None,
-                        held)
-    from .templates.recurrence import selective
-
-    def template(x, dt, A, B, C, D, *rest):
-        bias, (state, *given) = (rest[0], rest[1:]) if biased else (None, rest)
-        if forked is not None:
-            # A forked call's slots a row's (`Forked.walked`), its starts read into their firsts.
-            return selective.SELECTIVE(x, dt, A, B, C, D, state, forked=forked.carrying(*given),
-                                       interpret=generation.backend() != 'gpu')
-        return selective.SELECTIVE(x, dt, A, B, C, D, state, *(given or (None,)), dt_bias=bias,
-                                   interpret=generation.backend() != 'gpu')
-
-    def run(kernel, x, dt, A, B, C, D, *rest):
-        bias, (state, *walked) = (rest[0], rest[1:]) if biased else (None, rest)
-        if kernel != 'mosaic_gpu':
-            laid = {} if forked is None else {'forked': forked.carrying(*walked)}
-            step = dt if bias is None else algebra.selective_step(dt, bias)
-            return portable(x, step, A, B, C, D, state, starts, **laid)
-        rows, _ = grouped_heads((*x.shape[:2], 1, x.shape[-1]), 1)
-        three = P(rows, None, None)
-        if forked is not None:
-            operands = (x, dt, A, B, C, D, state, *walked)
-            specs = (three, three, P(None, None), three, three, P(None), P(rows, None, None, None),
-                     *forked.specs(rows, None))
-            return manual_map(template, specs, (three, three))(*operands)
-        held = state if state is not None else jnp.zeros((x.shape[0], x.shape[-1], A.shape[-1]), x.dtype)
-        biases = (bias,) if biased else ()
-        operands = (x, dt, A, B, C, D, *biases, held, *([] if starts is None else [starts]))
-        specs = (three, three, P(None, None), three, three, P(None), *(P(None),) * len(biases), three,
-                 P(rows, None))
-        return manual_map(template, specs[:len(operands)], (three, three))(*operands)
-
-    # A, D and the step's bias (operands 2, 5 and 6) are the call's parameters.
-    return _per_product(SELECTIVE.bound(lambda product: selective_kernel(x, A, B, C)), run, x, dt, A, B, C, D,
-                        *((dt_bias,) if biased else ()), state, *(() if forked is None else forked.walked),
-                        parameters=(2, 5, 6) if biased else (2, 5))

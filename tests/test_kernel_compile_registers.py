@@ -3,6 +3,7 @@ fails it."""
 
 
 import dataclasses
+import functools
 import re
 
 import compile_evidence
@@ -350,7 +351,7 @@ def _lowered_twice(*contexts) -> list[list[str]]:
     from dew.nn.kernels.templates import kept_lowerings
 
     launch, operands = _grouped_product()
-    previous = lowering_provider.set_provider(kept_lowerings.MosaicLowerings(None, report.kernel_identity))
+    previous = lowering_provider.set_provider(kept_lowerings.PallasLowerings(None, report.kernel_identity))
     events = []
     try:
         for context, program in zip(contexts, (launch, lambda *values: launch(*values)), strict=True):
@@ -407,6 +408,122 @@ def test_a_kernel_body_mapping_its_warps_keeps_a_program_every_process_states():
     def body(x_ref, o_ref):
         plgpu.warp_map(lambda warp: None)
         o_ref[...] = x_ref[...] + 1.0
+
+    kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((128, 128), jnp.float32))
+    closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((128, 128), jnp.float32))
+    launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
+    _, portable = kept_lowerings.hooked_program(launch.params["jaxprs"][0])
+    assert portable
+
+
+def test_a_kernel_body_splitting_its_tiles_runs_keeps_a_program_every_process_states_by_its_runs():
+    """A kernel's body splitting a tile's registers into its interleaved runs (`inline_forms.split_groups`: a
+    gated product's gate and up columns) has a program every process states, by its runs: each grouped
+    matmul whose epilogue so split its tile was keyed by none, lowered again at every call (a delta-rule
+    model's gated MLP lowered 4 times in one compile, twice more in the next)."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import inline_forms, kept_lowerings
+
+    def program(group: int) -> tuple[str, bool]:
+        def body(x_ref, o_ref):
+            tile = plgpu.layout_cast(x_ref[...], plgpu.Layout.WGMMA)
+            first, second = inline_forms.split_groups(tile, group, plgpu.Layout.WGMMA)
+            o_ref[...] = first + second
+
+        kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((64, 64), jnp.float32))
+        closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((64, 128), jnp.float32))
+        launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
+        return kept_lowerings.hooked_program(launch.params["jaxprs"][0])
+
+    (eights, portable), (sixteens, also) = program(8), program(16)
+    assert portable and also and eights != sixteens, (eights, sixteens)
+
+
+def test_a_kernel_body_inlining_a_closure_of_dews_keeps_a_program_every_process_states_by_its_values():
+    """A kernel's body inlining a function of Dew's that closes over its values (an accumulator's rows
+    shifted within their groups, `Issuer.row_shifted`, over its period) has a program every process states,
+    by those values: a function keyed by its name alone was kept by none, every hooked kernel holding one
+    lowered again at every call."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import bundles, kept_lowerings
+
+    family = bundles.of("sm90", jnp.bfloat16)
+
+    def program(period: int) -> tuple[str, bool]:
+        def body(x_ref, o_ref):
+            tile = plgpu.layout_cast(x_ref[...], family.layout)
+            o_ref[...] = family.row_shifted(tile, 1, period=period, interpret=False)
+
+        kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((64, 64), jnp.float32))
+        closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((64, 64), jnp.float32))
+        launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
+        return kept_lowerings.hooked_program(launch.params["jaxprs"][0])
+
+    (twos, portable), (fours, also) = program(2), program(4)
+    assert portable and also and twos != fours, (twos, fours)
+
+
+def _users_inline(ctx, tile):
+    """A user's own inline body, its code in no module of Dew's, reaching a helper of Dew's."""
+    from dew.nn.kernels.templates import inline_forms
+
+    return inline_forms.TF32_PRODUCT(ctx, tile, tile)
+
+
+class _UsersPartial(functools.partial):
+    """A user's own partial, its call its own: a wrapper of a function of Dew's whose code is the user's."""
+
+    def __call__(self, *args, **kwargs):
+        return super().__call__(*args, **kwargs)
+
+
+@pytest.mark.parametrize("held", ["directly", "by a partial", "in a list", "in a mapping",
+                                  "by a user's partial"])
+def test_a_kernel_body_inlining_a_users_own_function_keeps_its_program_local(held):
+    """A kernel's body inlining a user's own function, which reaches a helper of Dew's, held directly, by a
+    partial, or in a list or a mapping a partial of Dew's takes, is a program no other process states: its
+    code is the user's, which neither Dew's digest nor a library's release states, so its name and the
+    values it holds would name one program for two of its bodies (an edit of it between runs read the other
+    body's lowering)."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import bundles, inline_forms, kept_lowerings
+
+    family = bundles.of("sm90", jnp.bfloat16)
+    typed = plgpu.ShapeDtypeStruct((64, 64), jnp.dtype(jnp.float32), layout=family.layout)
+    reaching = {"directly": _users_inline, "by a partial": functools.partial(_users_inline),
+                "in a list": functools.partial(inline_forms.TF32_PRODUCT, [_users_inline]),
+                "in a mapping": functools.partial(inline_forms.TF32_PRODUCT, {"held": _users_inline}),
+                "by a user's partial": _UsersPartial(inline_forms.TF32_PRODUCT)}[held]
+
+    def body(x_ref, o_ref):
+        tile = plgpu.layout_cast(x_ref[...], family.layout)
+        inlined = plgpu.inline_mgpu(arg_types=(family.layout,), return_type=typed)
+        o_ref[...] = inlined(inline_forms.RegisterForm(reaching))(tile)
+
+    kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((64, 64), jnp.float32))
+    closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((64, 64), jnp.float32))
+    launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
+    _, portable = kept_lowerings.hooked_program(launch.params["jaxprs"][0])
+    assert not portable
+
+
+def test_a_kernel_body_holding_a_custom_derivative_keeps_a_program_every_process_states():
+    """A kernel's body holding a function of a custom derivative (`jnp.logaddexp`'s, a gated delta rule's
+    softplus gate in a grouped matmul's epilogue) has a program every process states: its derivative's rule
+    is none of what its lowering reads, where its closure kept the kernel's lowering keyed by none."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import kept_lowerings
+
+    def body(x_ref, o_ref):
+        o_ref[...] = jnp.logaddexp(x_ref[...], 0.0)
 
     kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((128, 128), jnp.float32))
     closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((128, 128), jnp.float32))

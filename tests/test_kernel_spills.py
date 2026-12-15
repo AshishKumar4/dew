@@ -1099,7 +1099,7 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_p
 
     from dew.algebra import terms
     from dew.nn.kernels.lowered import compiled_alone, kernel_calls
-    from dew.nn.kernels.templates.kept_lowerings import MosaicLowerings
+    from dew.nn.kernels.templates.kept_lowerings import PallasLowerings
 
     written = []
 
@@ -1131,7 +1131,7 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_p
     changed = first.update(layout=Layout(tuple(reversed(range(first.ndim)))))
     # TwoKernels is defined outside Dew. Fix its code identity for the isolated store,
     # leaving the actual program's types, device facts and artifact unchanged.
-    stored = MosaicLowerings(str(tmp_path), identity=str)
+    stored = PallasLowerings(str(tmp_path), identity=str)
     stored.store(request, artifact)
     assert stored.lookup(request) == artifact
     assert stored.lookup(dataclasses.replace(request, in_shapes=(changed, *rest))) is None
@@ -1516,12 +1516,13 @@ def test_the_compile_gate_reads_machine_code_or_fails_a_kernel_it_could_not_read
     assert found.failure(232448, 0) is not None
 
 
-def test_an_older_disassembler_is_passed_over_and_reads_no_newer_cubin(tmp_path, monkeypatch):
+def test_an_older_disassembler_is_passed_over_and_one_reading_no_cubin_fails(tmp_path, monkeypatch):
     """The SASS rules read machine code through the newest nvdisasm installed, JAX's CUDA directory's over a
-    host's older one on the PATH; where the only one predates a kernel's architecture (CUDA 12.8's of an
-    sm_103a cubin) its machine code is unread, as with no disassembler, while one stating no release, or a
-    cubin no nvdisasm reads (no ELF), still fails (row 16549: an older host nvdisasm failed a Blackwell Ultra
-    compile)."""
+    host's older one on the PATH (row 16549: an older host nvdisasm failed a Blackwell Ultra compile); where
+    the only one predates a kernel's architecture (CUDA 12.8's of an sm_103a cubin) its failure raises, as
+    one stating no release does and a cubin no nvdisasm reads (no ELF): every lock installs a release that
+    reads every architecture Dew compiles for (the `ci` extra's), so no kernel's machine code goes unread
+    unsaid."""
     import importlib.util
 
     import jax._src.lib
@@ -1549,7 +1550,8 @@ def test_an_older_disassembler_is_passed_over_and_reads_no_newer_cubin(tmp_path,
             assert sass.disassembler() == newer.resolve()
             hidden.setattr(jax._src.lib, "cuda_path", None)
             sass.disassembler.cache_clear()
-            assert sass.sass_listing(elf) is None
+            with pytest.raises(subprocess.CalledProcessError):
+                sass.sass_listing(elf)
             hidden.setenv("PATH", str(broken.parent))
             sass.disassembler.cache_clear()
             with pytest.raises(subprocess.CalledProcessError):

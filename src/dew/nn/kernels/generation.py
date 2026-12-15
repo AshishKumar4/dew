@@ -168,6 +168,9 @@ class Choice(enum.StrEnum):
     PAGED_DECODE = 'paged_decode'
     QKV = 'qkv'
     RMS_NORM = 'rms_norm'
+    ROUTED_SUM = 'routed_sum'
+    """A token's routes' rows read at their slots and summed in route order, weighed or not: an expert
+    dispatch's combine and its routes' reverse (`dew.nn.kernels.routed.ROUTED`)."""
     ROUTER = 'router'
     SELECTIVE_SCAN = 'selective_scan'
     SHORT_CONV = 'short_conv'
@@ -476,7 +479,8 @@ device_description_str: "{target.device_kind}"
 
 
 def compile_only_gpus(generation: str, count: int = 1, memory: int | None = None,
-                      multiprocessors: int | None = None, share: float | None = None) -> tuple:
+                      multiprocessors: int | None = None, share: float | None = None,
+                      device_kind: str | None = None) -> tuple:
     """`count` compile-only devices of the CUDA `generation`, none attached: XLA's CUDA backend compiles a
     program over them, a mesh's collectives included, as for that many of the generation's GPUs, of the
     `multiprocessors` a build states where it states them (`built_target`). `memory` states each GPU's
@@ -488,14 +492,16 @@ def compile_only_gpus(generation: str, count: int = 1, memory: int | None = None
     process's (`pool_share`). Devices of two shares are two (each its record), however alike otherwise.
     Absent `memory`, the devices state no memory to an admission (a step is compiled ahead for them only where
     it is stated, `compile_ahead`), and XLA compiles for the least of the generation's parts
-    (`target_config`)."""
+    (`target_config`). Of `device_kind` where given, a part of the generation (`built_target`): the stand-in
+    for an attached GPU of that kind whose devices, and the kernels lowered over them, state its kind
+    (`lowering_workers`)."""
     from dew._devices import DEW_SHARE, STATED_GPUS, StatedGpu
 
     if memory is not None:
         positive_memory(memory)
     held = DEW_SHARE if share is None else share
     stated = built_target(generation, multiprocessors).multiprocessors
-    devices = _compile_only_gpus(generation, count, memory, stated, held)
+    devices = _compile_only_gpus(generation, count, memory, stated, held, device_kind)
     if memory is not None:
         STATED_GPUS.update(dict.fromkeys(devices, StatedGpu(memory, held)))
     return devices
@@ -509,13 +515,13 @@ def positive_memory(memory: int) -> None:
 
 @functools.cache
 def _compile_only_gpus(generation: str, count: int, memory: int | None,
-                       multiprocessors: int | None, share: float) -> tuple:
+                       multiprocessors: int | None, share: float, device_kind: str | None = None) -> tuple:
     """`compile_only_gpus`, one topology for each GPU however a caller states it (the generation's own
     multiprocessors as None or as their count), and for each `share` its loading run takes, which the
     topology does not read: devices of their own, so each holds its own record (`StatedGpu`)."""
     import jax.experimental.topologies as topologies
 
-    config = target_config(built_target(generation, multiprocessors), memory)
+    config = target_config(built_target(generation, multiprocessors, device_kind=device_kind), memory)
     topology = topologies.get_topology_desc("dew-compile", "cuda", target_config=config,
                                             topology=f"1x1x{count}")
     return tuple(topology.devices[:count])

@@ -302,14 +302,15 @@ def test_an_exchanges_rounds_sum_a_16_bit_matrixs_gradient_wide_and_round_it_onc
 
 def test_an_exchanges_step_lowered_for_gpus_moves_its_rows_over_their_own_runs():
     """`moe._exchange_shard` over bf16 tokens lowered for four H100s. Its forward gathers the tokens' rows as
-    they are, no fp32 copy of them (`rows_gathered_wide`), and reorders rows twice, the slots sorted by
+    they are, no fp32 copy of them (`moe._routes`), and reorders rows twice, the slots sorted by
     expert and then back in their own order: a round's rows land on their shard grouped by expert
     (`moe._landed`), projected as they lie. Its gradient: every exchange, each round's and its reverse's, cuts
     its runs into more updates than the shards (`exchange_updates`, two blocks on every multiprocessor) and
     moves back over the runs each device holds, with no all-to-all of their offsets (`moe._exchanged`); its
     one sort orders the slots by expert under an unsigned key (`moe.expert_order`); and every reordering of
-    the rows reverses by its inverse's gather (`moe._permute`): its one scatter of float rows sums each
-    token's routes into its row in fp32, none a permutation's atomic adds (rows 16616, 16639)."""
+    the rows reverses by its inverse's gather (`moe._permute`), as does the tokens' gather into their routes,
+    each token's routes summed in fp32 at their slots (`moe._routes`): no scatter of float rows, none an
+    atomic add (rows 16616, 16639, 16826)."""
     from jax.sharding import PartitionSpec as P
     from kernel_compile import Expected, lowered_for
     from moe_support import exchange_read
@@ -343,9 +344,9 @@ def test_an_exchanges_step_lowered_for_gpus_moves_its_rows_over_their_own_runs()
     found = read_operations(lowered_for(jax.grad(loss, argnums=(0, 2, 3)), shapes, "sm90", placed), read)
     updates = [count for kind, count, *_ in found if kind == "exchange"]
     assert updates and all(count > 4 for count in updates), found
-    # One sort, of an unsigned key; one scatter of float rows, onto each token's row; no all-to-all.
+    # One sort, of an unsigned key; no scatter of float rows; no all-to-all.
     assert [key for kind, *key in found if kind == "sort"] == [["ui16"]], found
-    assert [entry[1] for entry in found if entry[0] == "float scatter"] == [(16, 16)], found
+    assert not [entry for entry in found if entry[0] == "float scatter"], found
     assert not [entry for entry in found if entry[0] == "all-to-all"], found
 
 

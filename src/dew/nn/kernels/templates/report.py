@@ -32,7 +32,14 @@ from dew._devices import deterministic_ops_requested
 from dew.algebra import records
 from dew.algebra.records import RECORDS_HELD
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import assemblers, compiling, kept_lowerings, kernel_names, lowerings
+from dew.nn.kernels.templates import (
+    assemblers,
+    compiling,
+    kept_lowerings,
+    kernel_names,
+    lowering_workers,
+    lowerings,
+)
 from dew.nn.kernels.templates.assembled import (
     SERIALIZED,
     Binary,
@@ -993,6 +1000,8 @@ class _AsideLaunch:
     lowers it on (`_alone`)."""
     kernels: Future | None = None
     owned: bool = False
+    shipped: Future | None = None
+    """What a lowering worker made of it (`lowering_workers.shipped`), which its lowering here reads."""
 
 
 @dataclasses.dataclass
@@ -1080,7 +1089,7 @@ def _aside_block() -> Iterator[Aside]:
 @contextlib.contextmanager
 def unblocked() -> Iterator[None]:
     """Within it, none of a block's state (launch tracing, aside, settle), as a launch's certification
-    traced alone holds (`_lowered_launch`, `replay.replayed`): its trace neither drains the block's pending
+    traced alone holds (`lowered_launch`, `replay.replayed`): its trace neither drains the block's pending
     launches nor steps past its misses."""
     with (_records.scoped(_TRACING, None), _records.scoped(_ASIDE, None), _records.scoped(_SETTLING, None)):
         yield
@@ -1132,9 +1141,9 @@ def _unreached(aside: Aside) -> None:
 def _alone(each: _AsideLaunch) -> tuple[dict, str | None, bool]:
     """`each`'s launch lowered alone where its call was taken and its kernels assembled (`certified`'s, for a
     launch no trace's call is replayed for), for the GPU it was queued for."""
-    with generation.as_target(each.target):
+    with generation.as_target(each.target), lowering_workers.awaited(each.shipped):
         return _assembled_launch(
-            _lowered_launch(each.op, each.arguments, each.config, each.placement, each.reverse), each.device)
+            lowered_launch(each.op, each.arguments, each.config, each.placement, each.reverse), each.device)
 
 
 def _settled_captures(aside: Aside, captured: list[tuple[tuple, _AsideLaunch]], settlement: "_Settlement"
@@ -1394,8 +1403,11 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
     # A refusal's next rung depends on the previous verdict. A judge also owns the process's PTX
     # dumps until it has read them. Other launches can compile independently beside the trace.
     if aside is not None and _cache.KERNEL_JUDGED.value is None and not refusals_of(key[0]):
+        target, placement = generation.gpu_target(), _certifying_placement(device)
+        asked = len(aside.pending) + 1
+        shipped = lowering_workers.shipped(op, arguments, config, reverse, target, placement, asked)
         each = aside.pending[key] = _AsideLaunch(op, arguments, config, reverse, device, stored, [reporting],
-                                                 generation.gpu_target(), _certifying_placement(device))
+                                                 target, placement, shipped=shipped)
         if _traced_for(device):
             aside.awaiting[(_launched(key[0], config, reverse), reverse)] = key
         else:
@@ -1413,7 +1425,7 @@ def certified(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tupl
             with contextlib.nullcontext() if judged is None else judged[1].compiling():
                 pass
             return dict(compiled[0]), compiled[1], False
-        lowered = _lowered_launch(op, arguments, config, placement, reverse)
+        lowered = lowered_launch(op, arguments, config, placement, reverse)
         kernels, lowered_key, read = _assembled_launch(lowered, device)
         if alike is not None and not read:
             alike[alike_key] = (dict(kernels), lowered_key)
@@ -1458,7 +1470,7 @@ def _traced_for(device) -> bool:
     Mosaic GPU infers where the trace runs (`mosaic.gpu.utils.get_arch`, from its abstract mesh's device or
     the default device, Hopper's where neither states one) is the device's capability, so its call is
     replayed for `device` (`capture`). A trace lowering for another needs a fresh trace on the target
-    (`_lowered_launch`)."""
+    (`lowered_launch`)."""
     from jax.experimental.mosaic.gpu import utils as mosaic_utils
 
     capability = targets.capability(generation.device_target(device).generation)
@@ -1720,10 +1732,12 @@ def _certifying_device():
     return devices[0]
 
 
-def _lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
-                    placement: tuple[jax.sharding.Mesh, frozenset], reverse: bool
-                    ) -> jax.stages.Lowered:
-    """Lower the launch alone at the caller's placement, including its pullback in reverse mode."""
+def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
+                   placement: tuple[jax.sharding.Mesh, frozenset], reverse: bool,
+                   lowering: contextlib.AbstractContextManager | None = None) -> jax.stages.Lowered:
+    """Lower the launch alone at the caller's placement, including its pullback in reverse mode, its lowering
+    (its trace's past) within `lowering` where given (a lowering worker's process facts, which no trace
+    reads)."""
     from dew.nn.kernels.options import owned_program
     from dew.nn.programs import meshless
 
@@ -1749,11 +1763,13 @@ def _lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
         # Of no block (`unblocked`): its trace drains none of the block's captures while its caller holds
         # its lowering (`lowerings`), which one of them may read.
         with unblocked():
-            return owned_program(certified).trace(*specs).lower()
+            traced = owned_program(certified).trace(*specs)
+            with contextlib.nullcontext() if lowering is None else lowering:
+                return traced.lower()
 
 
 def reversed_run(launch: Callable) -> Callable:
-    """`launch` as reverse mode runs it, the one construction certification compiles (`_lowered_launch`) and
+    """`launch` as reverse mode runs it, the one construction certification compiles (`lowered_launch`) and
     the tuner times (`tuning._measured`) a launch whose call carries its derivative by: its forward and its
     pullback at unit cotangents, differentiated along its inexact operands alone, the others closed over.
     Its outputs too, as a step reads them: dropped, the kernels writing only them would be dead code to XLA
@@ -1855,7 +1871,11 @@ def capture(key: tuple, closed) -> None:
             _UNCERTIFIED[key] = "its trace placed its operands on meshes of two shapes"
         return
     name = _certification_name(type(each.op).__name__, key[0], each.config, each.reverse)
-    aside.submit(key, lambda: _assembled_launch(replayed(closed, mesh, each.reverse, name), each.device))
+    def replayed_here() -> tuple[dict, str | None, bool]:
+        with lowering_workers.awaited(each.shipped):
+            return _assembled_launch(replayed(closed, mesh, each.reverse, name), each.device)
+
+    aside.submit(key, replayed_here)
 
 
 _COMPILING_ALONE: list[Callable] = []
@@ -1891,7 +1911,7 @@ def _add_entry(entries: dict, modules: dict, binary: Binary) -> None:
 
 def _launch_binaries(lowered: jax.stages.Lowered, modules: dict, triton: set[str]
                      ) -> dict[str, tuple[str, "Binary"]]:
-    """A launch `_lowered_launch` lowered, compiled: its kernels' modules (`modules`) and binaries, by name
+    """A launch `lowered_launch` lowered, compiled: its kernels' modules (`modules`) and binaries, by name
     and launch, none for a launch of none. A launch XLA refuses for a Pallas-Triton kernel asking more shared
     memory than a block (XLA names Triton's figure, no kernel): each of its kernels refused at those bytes
     (`Binary.blocked`), so its derivation steps down as from a spill before its program's compile, which
@@ -1925,11 +1945,11 @@ def _launch_binaries(lowered: jax.stages.Lowered, modules: dict, triton: set[str
 
 def _certifying_placement(device) -> tuple[jax.sharding.Mesh, frozenset]:
     """The mesh certification places a launch's operands on `device` on and sets its program on
-    (`_lowered_launch`), and the axes its launch holds manual: its program's mesh (`jax.set_mesh`'s; its
+    (`lowered_launch`), and the axes its launch holds manual: its program's mesh (`jax.set_mesh`'s; its
     axes manual where the call is in a `sharding.manual_map` holding them) where that holds `device` and the
     call holds every axis of more than one device manual, as a kernel's launch needs (`sharding.per_shard`),
     so the launch lowers to the jaxpr and mesh its program's call does and the program reads its kernels'
-    lowerings back (`kept_lowerings.MosaicLowerings` keys both); else a mesh of its own on `device`."""
+    lowerings back (`kept_lowerings.PallasLowerings` keys both); else a mesh of its own on `device`."""
     from jax._src import mesh as mesh_lib
 
     placed = mesh_lib.get_concrete_mesh()

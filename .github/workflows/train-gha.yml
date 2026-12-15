@@ -126,6 +126,23 @@ jobs:
         with:
           path: tests/fixtures/fetched
           key: fixtures-${{ hashFiles('tools/armada/fixtures.epoch') }}
+      # rust/'s extension built once for every shard, kept by what it is made of (tools/build_rust.sh); a commit
+      # that leaves rust/ alone restores it and builds nothing.
+      - id: restore-rust
+        if: hashFiles('rust/**') != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/dew/rust-artifacts
+          key: rust-${{ runner.os }}-${{ hashFiles('rust/**', 'rust-toolchain.toml') }}
+      - name: Build rust/'s extension
+        if: hashFiles('rust/**') != '' && steps.restore-rust.outputs.cache-hit != 'true'
+        shell: bash
+        run: sh tools/build_rust.sh
+      - uses: actions/cache/save@v4
+        if: hashFiles('rust/**') != '' && steps.restore-rust.outputs.cache-hit != 'true'
+        with:
+          path: ~/.cache/dew/rust-artifacts
+          key: rust-${{ runner.os }}-${{ hashFiles('rust/**', 'rust-toolchain.toml') }}
 
   lint-plan:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'lint'
@@ -621,6 +638,11 @@ jobs:
           key: fixtures-${{ hashFiles('tools/armada/fixtures.epoch') }}
           restore-keys: |
             fixtures-
+      - uses: actions/cache/restore@v4
+        if: hashFiles('rust/**') != ''
+        with:
+          path: ~/.cache/dew/rust-artifacts
+          key: rust-${{ runner.os }}-${{ hashFiles('rust/**', 'rust-toolchain.toml') }}
       - id: pythons
         name: Choose the shard's Pythons
         env:

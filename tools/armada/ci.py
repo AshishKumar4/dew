@@ -477,6 +477,7 @@ def main() -> int:
     args = parser.parse_args()
     if args.operation in ("task", "pytest", "gpu-tier"):  # each collects tests: the pins they read, fetched
         args.deadline -= session.fetched_absent(args.python, args.deadline, digests.fetched.absent(Path()))
+        args.deadline -= session.rust_built(args.deadline)
     if args.operation == "pythons":
         return pythons(check=args.check)
     if args.operation == "gangs":

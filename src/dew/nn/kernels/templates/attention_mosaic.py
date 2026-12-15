@@ -470,7 +470,8 @@ class MosaicForward(_Mainloop[Tiles]):
         # Only memory-bound walks (`streams`) and paged/quantized cache walks decide in-kernel; compute-bound
         # prefill/training forwards use `algebra.may_scale`'s single native-dtype max pass so the hot forward
         # inner loop pays no per-tile `keys_read`, cross-warp barrier, `_bounded` reduction, or extra regs.
-        if (not config.natural_form and residuals is not Kept.SPLIT and not self.scaled
+        # A call that rescues none (`rescued`: a fast form's 16-bit one) decides none, as it guards none.
+        if (self.rescued and not config.natural_form and residuals is not Kept.SPLIT and not self.scaled
                 and self.rounds is None and algebra.headroom(computed)
                 and family.budgets_registers and not family.places_on_role
                 and (streams(query, resolved) or scales is not None or table is not None)):
@@ -518,7 +519,7 @@ class MosaicForward(_Mainloop[Tiles]):
         form = {"scale": self.scale, "natural": self.natural, "rescued": self.rescued, "tiles": config,
                 "interpret": interpret, "counts": True if pricing else not self.scaled,
                 "registered": registered, "tmem_columns": target.tmem_columns}
-        scaled = (self.scaled or (self.cached(table, sources, scales) and not self.bounded)) and not decides
+        scaled = self._scaled_walk(table, sources, scales) and not decides
         if not pricing and (reason := refused(query.dtype, query.shape[3], value.shape[3], hooks,
                                              backward=False, family=family)):
             raise NotImplementedError(reason)
@@ -1383,9 +1384,15 @@ class MosaicForward(_Mainloop[Tiles]):
         return self._scales(arguments.get("table"), arguments.get("sources"), arguments.get("scales"),
                             _computed(ba))
 
+    def _scaled_walk(self, table, sources, scales) -> bool:
+        """Whether the walk scales its sums: a scaled op's, or a memory-bound cache walk's (`cached`) that
+        rescues them (`rescued`: the accurate form's and fp32's) and its caller bounds none (`bounded`); a
+        fast form's 16-bit cache walk scales none, as it guards none."""
+        return self.scaled or (self.rescued and self.cached(table, sources, scales) and not self.bounded)
+
     def _scales(self, table, sources, scales, computed) -> bool:
-        return ((self.scaled or (self.cached(table, sources, scales) and not self.bounded))
-                and self.rounds is None and algebra.headroom(computed))
+        return (self._scaled_walk(table, sources, scales) and self.rounds is None
+                and algebra.headroom(computed))
 
     def registers(self, ba: tokamax.BoundArguments, config: Tiles, *, peaks: bool = False,
                   columns: int | None = None, decides: bool | None = None,

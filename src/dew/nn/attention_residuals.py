@@ -60,9 +60,9 @@ from flax import linen as nn, struct
 from .dense import watched_or_owned
 from .derivatives import Realization, Statement, bind
 from .flops import projection_flops
-from .norms import unweighted_rmsnorm
+from .norms import residual_rmsnorm
 from .precision import at_least_fp32, computed_einsum, rms_statistics
-from .sharding import constrained, declared, residual_axes
+from .sharding import constrained, declared
 
 
 @dataclasses.dataclass(frozen=True)
@@ -494,6 +494,10 @@ class SpanState:
             self.finished, (out - self.opened).astype(self.finished.dtype), index, 0)
         return SpanState(out, finished, written, index + 1)
 
+    def carried(self, out: jax.Array) -> SpanCarry:
+        """The stream past the sub-block that ends at `out` beside the state past it (`closed`)."""
+        return SpanCarry(out, self.closed(out))
+
 
 class SpanCarry(NamedTuple):
     """The stream and its `SpanState`, what a scan over a residual-read pass's sub-blocks carries and returns
@@ -538,12 +542,22 @@ class SpanReads:
         if self.parameters is None:
             return None
         assert state.finished is not None
-        slots = state.finished.shape[0] - 1
-        sources = (*self.fixed, *(state.finished[slot] for slot in range(slots)))
-        valid = jnp.concatenate([jnp.ones((len(self.fixed),), jnp.float32),
-                                 (jnp.arange(slots) < state.index).astype(jnp.float32)])
-        return PeriodReads(sources, state.opened, jnp.asarray(self.weights, jnp.float32), valid, parameters,
-                           0, self.eps, self.scaled, self.differential)
+        return span_reading(self, self.fixed, self.weights, state.opened, state.finished, state.index,
+                            parameters)
+
+
+def span_reading(bank: SpanReads, fixed: tuple[jax.Array, ...], weights: jax.Array | None, opened: jax.Array,
+                 finished: jax.Array, index: jax.Array, parameters) -> PeriodReads:
+    """The reads of a sub-block of `bank`'s pass (its form: `eps`, `scaled`, `differential`), the
+    `index`th, opened at `opened`, over the stream's `fixed` sources and the pass's `finished` sub-blocks'
+    offsets `[blocks, ...]` (those from `index` on read as none) under the reads' row `weights`, its
+    layers' rows `parameters`: its sources the fixed ones and every finished slot but the last."""
+    slots = finished.shape[0] - 1
+    sources = (*fixed, *(finished[slot] for slot in range(slots)))
+    valid = jnp.concatenate([jnp.ones((len(fixed),), jnp.float32),
+                             (jnp.arange(slots) < index).astype(jnp.float32)])
+    return PeriodReads(sources, opened, jnp.asarray(weights, jnp.float32), valid, parameters, 0, bank.eps,
+                       bank.scaled, bank.differential)
 
 
 @struct.dataclass
@@ -605,7 +619,7 @@ def depth_rectified(values: jax.Array, scale: jax.Array, kernel: jax.Array, bias
     dtype. A zero kernel with a unit bias sums the sources as they are."""
     wide = at_least_fp32(values.dtype)
     query = scale.astype(wide) * kernel[:, 0].astype(wide)
-    keys = unweighted_rmsnorm(values, norm_eps, implementation='xla', axes=residual_axes(values))
+    keys = residual_rmsnorm(values, norm_eps)
     scores = computed_einsum('bsnd,dq->bsnq', keys, query[:, None], dtype=values.dtype)[..., 0].astype(wide)
     if scaled:
         scores = scores * jnp.asarray(keys.shape[-1] ** -0.5, wide)
@@ -623,7 +637,7 @@ def depth_read(values: jax.Array, queries: jax.Array, *, norm_eps: float,
     (`dew.nn.precision.computed_einsum`: a bf16 run's Tensor Cores, `ACCURATE`'s exact float32; row 12918).
     With `normalize_values` the mixture sums the sources as their keys read them; with `scaled` each score
     is over the root of the width."""
-    keys = unweighted_rmsnorm(values, norm_eps, implementation='xla', axes=residual_axes(values))
+    keys = residual_rmsnorm(values, norm_eps)
     mixed = depth_mixed(keys, queries, keys if normalize_values else values, scaled=scaled)
     return mixed.astype(values.dtype)
 
@@ -734,7 +748,7 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
         # instead would introduce cross terms between neighbouring rows.
         stream = sum(jnp.asarray(start, wide) * value.astype(wide)
                      for value, start in zip(values, starts, strict=True))
-        normalized = unweighted_rmsnorm(stream, norm_eps, implementation='xla', axes=residual_axes(stream))
+        normalized = residual_rmsnorm(stream, norm_eps)
         low = jnp.einsum('...d,rdk->...rk', normalized, tables.adapter_a.astype(wide))
         departed += jnp.einsum('...rk,rkd->...d', low * at[..., None], tables.adapter_b.astype(wide))
     return departed

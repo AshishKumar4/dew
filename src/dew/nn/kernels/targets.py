@@ -77,6 +77,10 @@ class Architecture:
     """The bytes a multiprocessor's TMA reductions reduce into global memory a clock (`Work.bulk_reductions`):
     whole sectors at L2's reduction input, its peak. None where unmeasured (a part with no TMA, or one no
     counter has read), where those reductions are work at no rate."""
+    l2_shares_reductions: bool = False
+    """Whether its L2's slices take a launch's device traffic and its reductions into L2 one after the other,
+    as measured (`cost.grouped`): an H100's every multiprocessor loading from HBM beside reducing into tiles
+    L2 holds took near the sum of either's time. Unmeasured, the longer."""
     control: Control | None = None
     """Its Mosaic GPU kernels' control primitives' instructions a warp (`Control`), as their lowering emits
     them here; None where no SASS has been read (a walk's control unpriced, its issue its arithmetic's and its
@@ -219,9 +223,14 @@ _HOPPER = Architecture(('wgmma', 'mma.sync'), {'16bit': 4096, 'tf32': 2048, '8bi
                        # sector, whole sectors, eight a warp's instruction, 1.116G of them over 35.76M cycles
                        # on each of its 132 multiprocessors, lg_throttle its first stall.
                        pair_reduction_requests_per_clock=1.1157e9 / (35.76e6 * 132),
-                       # TMA reductions: L2's reduction input at its peak, whole 32-byte sectors, a
-                       # multiprocessor a clock; a whole kernel's TMA reduce ran well below it.
-                       l2_reduction_bytes_per_clock=21.7,
+                       # TMA reductions (cp.reduce.async.bulk add of fp32 tiles) into tiles L2 holds (a
+                       # program's own one or four in turn, as a walk adds into its gradient's), every
+                       # multiprocessor streaming them: 3.01 to 3.18 TB/s on an H100 at 1980 MHz, at one or
+                       # two programs a multiprocessor, one or four in flight, 16 or 32 KiB tiles alike, 80%
+                       # of its TMA stores' into them; its input's peak, 21.7, priced them at half their time.
+                       # A fresh tile's reduction reads its lines from HBM: 1.1 TB/s, which device memory's
+                       # bytes price.
+                       l2_reduction_bytes_per_clock=11.8, l2_shares_reductions=True,
                        # Hopper's, from a GH200's executed SASS at Dew's 0.12.1 build (ncu source counts, each
                        # loop's address group): the attention forward's consumer step at 64 x 64, 64 x 128 and
                        # 64 x 256 (past its arithmetic and HGMMAs: four waits on ring slots and their four
@@ -241,11 +250,19 @@ _HOPPER = Architecture(('wgmma', 'mma.sync'), {'16bit': 4096, 'tf32': 2048, '8bi
 # Blackwell's tcgen05 family: tcgen05 (sm_100a) and mma.sync, no wgmma; tensor memory, a pair's 2-CTA
 # products and multicast, block-scaled operands (PTX ISA, tcgen05.mma's kind::mxf8f6f4 and mxf4nvf4).
 _BLACKWELL = Architecture(('tcgen05', 'mma.sync'), {'16bit': 8192, 'tf32': 4096, '8bit': 16384},
-                          Multiprocessor(resident_threads=2048, resident_blocks=32),
+                          # A warp's issue interval in a walk Hopper's (4.6 clocks, `_HOPPER`), its schedulers
+                          # alike (four a multiprocessor, a warp's instruction a clock each); unstated, a
+                          # B200's one-warpgroup walks priced no latency, their issuers ranked by throughput.
+                          Multiprocessor(resident_threads=2048, resident_blocks=32, issue_interval=4.6),
                           vector_per_clock=256, exponentials_per_clock=CUDA_EXPONENTIALS, tmem_columns=512,
                           integer_per_clock=INTEGER_PER_CLOCK,
                           integer_multiply_adds_per_clock=INTEGER_PER_CLOCK, tma=True, dependent_launch=True,
                           cluster=2, block_scales=True)
+
+
+_B200_CLOCKS = 1965 / 2032
+"""A B200's in-kernel seconds at a B300's clock: its clocks (1965 MHz) at the B300's 2,032 MHz, the same
+multiprocessors (`GpuTarget('sm103')`'s latencies, until a B300 measures its own)."""
 
 
 # HGX B200 and B300 state 36 dense PF8 per eight GPUs. Dense NVFP4 doubles that rate on
@@ -429,6 +446,13 @@ class Clocked:
     """A warpgroup's stores to shared memory made visible to its next product (`commit_smem`) and waited on
     (`templates.cost.Chain.fences`): its fixed seconds and its seconds a byte stored since its last fence (an
     accumulator restaged as the next product's operand), past the product and barrier it sits between."""
+    store: tuple[float, float] | None = None
+    """A tile one warpgroup stores from shared memory to device memory by TMA (`plgpu.copy_smem_to_gmem`),
+    waited on (`wait_smem_to_gmem`, whole or for its reads alike; `templates.cost.Chain.stores`): its fixed
+    seconds and its seconds a byte."""
+    store_reduce: tuple[float, float] | None = None
+    """The same store reducing into its destination (`reduction_op`, cp.reduce.async.bulk;
+    `templates.cost.Chain.reduced_stores`), waited on: its fixed seconds and its seconds a byte."""
 
 
 UNCLOCKED = Clocked()
@@ -732,6 +756,18 @@ class GpuTarget:
         return self.clocks.mma
 
     @property
+    def store_latency(self) -> tuple[float, float] | None:
+        """A waited TMA store's fixed seconds and seconds a byte on this die at its clock (`Clocked.store`);
+        None where unmeasured."""
+        return self.clocks.store
+
+    @property
+    def store_reduce_latency(self) -> tuple[float, float] | None:
+        """A waited TMA reduction's fixed seconds and seconds a byte on this die at its clock
+        (`Clocked.store_reduce`); None where unmeasured."""
+        return self.clocks.store_reduce
+
+    @property
     def fence_latency(self) -> tuple[float, float] | None:
         """A warpgroup's shared-memory fence's fixed seconds and seconds a byte stored since its last on this
         die at its clock (`Clocked.fence`); None where unmeasured."""
@@ -921,10 +957,15 @@ TARGETS = {target.generation: target for target in (
               # (from device memory past an L2 eviction 461 ns and 4.67 ps a byte, from the L2 209 ns at 4 KiB
               # to 502 at 64 KiB), are stated for neither: a walk's whole-waited copies are priced at none
               # until a walk tells the copies its working set holds in the L2 from the cold ones, whose cold
-              # line priced a recurrence's reverse, its reloads in the L2, at 1.37x its time.
+              # line priced a recurrence's reverse, its reloads in the L2, at 1.37x its time. A tile stored
+              # from shared memory by TMA and waited, 32.5 ns and 15.8 ps a byte, a reduction into device
+              # memory 36.7 ns and 19.74 ps a byte, over 4 to 64 KiB, fresh or one place and whole or for its
+              # reads alike (two rounds within 3 ns, its clock at 1980 MHz).
               clocked={'NVIDIA H100 80GB HBM3': Clocked(step=4.93e-6, kernel_step=142.7e-9,
                                                         product=(25.6e-9, 1.099e-9), barrier=62.8e-9,
-                                                        mma=(0.0, 1.675e-9), fence=(47e-9, 5.2e-12)),
+                                                        mma=(0.0, 1.675e-9), fence=(47e-9, 5.2e-12),
+                                                        store=(32.5e-9, 15.8e-12),
+                                                        store_reduce=(36.7e-9, 19.74e-12)),
                        'NVIDIA GH200 480GB': Clocked(step=3.00e-6, kernel_step=153.7e-9,
                                                      product=(20.6e-9, 1.156e-9), barrier=85.0e-9)},
               # tools/device_facts.py on an H100 SXM and a GH200: their streams, launches and hand-offs; the
@@ -960,10 +1001,16 @@ TARGETS = {target.generation: target for target in (
               # A B200's steps: on XLA's path a loop iteration, 5.41 us (a one-element loop's slope over 64
               # to 1024 iterations, its rounds within a few percent of the line); in-kernel a dependent lane
               # reduction's 144.0 ns.
-              # Its waited copy from the L2: one CTA's TMA copy into shared memory, issue to its barrier's
-              # completion.
+              # In-kernel at 1965 MHz, a chained step each (the H100's probes, two rounds within 1%): a
+              # tcgen05 product's 198, 259 and 398 ns at 64, 128 and 256 columns, 131.3 ns and 1.042 ns a
+              # column; mma.sync's 145 and 311 ns at 64 and 128, 2.397 ns a column; a barrier's hand-off
+              # 63 ns; a TMA copy from L2 into shared memory, issue to its barrier's completion, 221 to 474
+              # ns over 4 to 64 KiB, 204.1 ns and 4.118 ps a byte; a product restaged (its accumulator loaded
+              # from tensor memory, stored to shared memory and fenced before the next reads it) 238, 406 and
+              # 705 ns past an unrestaged one at 64, 128 and 256 columns of bf16, 82.3 ns and 9.50 ps a byte.
               clocked={'NVIDIA B200': Clocked(step=5.41e-6, kernel_step=144.0e-9,
-                                             copy=(175.4e-9, 4.032e-12))},
+                                             product=(131.3e-9, 1.042e-9), mma=(0.0, 2.397e-9), barrier=63e-9,
+                                             fence=(82.3e-9, 9.50e-12), copy=(204.1e-9, 4.118e-12))},
               # tools/device_facts.py on a B200: its stream's line over 1 MiB to 1 GiB, matching the dram
               # read of its 1 GiB; its launch a kernel after another with no programmatic dependent
               # launch (1.20 us); its hand-off device_facts' (0.651 us a round trip). Its multiprocessors'
@@ -984,6 +1031,15 @@ TARGETS = {target.generation: target for target in (
     GpuTarget('sm103', 'NVIDIA B300', 227 * 1024,
               dense_peaks={'NVIDIA B300': {'bf16': 2.25e15, 'fp8': 4.5e15}}, multiprocessors=148,
               clock_hz=2032e6, memory_bandwidth=7.67232e12, memory=287428640768,
+              # Its steps and waited copy a B200's (above), its multiprocessors Blackwell's alike: XLA's loop
+              # iteration as measured, in-kernel the reduction's and the copy's clocks at its own 2,032 MHz,
+              # until a B300 measures its own. Unstated, every walk's path on it priced nothing, its issuers
+              # ranked by throughput alone (its gated delta solve, its GDN step's longest launch).
+              clocked={'NVIDIA B300': Clocked(step=5.41e-6, kernel_step=144.0e-9 * _B200_CLOCKS,
+                                             product=(131.3e-9 * _B200_CLOCKS, 1.042e-9 * _B200_CLOCKS),
+                                             mma=(0.0, 2.397e-9 * _B200_CLOCKS), barrier=63e-9 * _B200_CLOCKS,
+                                             fence=(82.3e-9 * _B200_CLOCKS, 9.50e-12 * _B200_CLOCKS),
+                                             copy=(204.1e-9 * _B200_CLOCKS, 4.118e-12 * _B200_CLOCKS))},
               # PCIe Gen5 x16 a GPU: "Eight Gen5 x16 links ... per NVIDIA HGX B300 baseboard" (NVIDIA's
               # Enterprise Reference Architecture, HGX AI Factory, Components).
               host_links={'NVIDIA B300': 64e9}),

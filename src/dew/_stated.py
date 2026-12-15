@@ -35,6 +35,7 @@ from jaxlib import xla_client
 from jaxlib._jax import PjitFunction
 
 from dew import _hashing, _sources
+from dew._canonical import Graph, Marker, canonical, whole as written_whole
 from dew._records import JSON
 
 
@@ -167,12 +168,21 @@ _NONE_KNOWN: Mapping[int, JSON] = types.MappingProxyType({})
 """No value known by its `id` (`stated`'s default)."""
 
 
+_GRAPH: contextvars.ContextVar[Graph | None] = contextvars.ContextVar("graph", default=None)
+_MARKERS: contextvars.ContextVar[list[tuple[int, Marker | None]]] = contextvars.ContextVar("markers")
+"""Each node's value (its `id`) and marker of the statement in the making (`_mark`), by its number in its
+graph."""
+_NODE: contextvars.ContextVar[int] = contextvars.ContextVar("node")
+"""The node whose statement is in the making (`_stated`)."""
+"""The statement in progress's graph (`stated`, `dew._canonical.Graph`), None outside one."""
+
 _INSTALLED = contextvars.ContextVar("installed", default=False)
 """Whether the statement in progress walks an installed distribution's code as a user's own (`stated`'s
 `installed`)."""
 
+
 def _walked(name: str | None) -> bool:
-    """Whether the module `name`'s code is stated with what it reads (`_own`, `_module_state`): a user's own
+    """Whether the module `name`'s code is stated with what it reads (`_own`, `_members`): a user's own
     (`dew._sources.own_source`), and under a statement walking installed code (`stated`'s `installed`) an
     installed distribution's (its top-level package a distribution's) unless every distribution whose
     installed files hold its file (`_owners`) is one of Dew's own dependencies (`_dependencies`: their
@@ -269,7 +279,8 @@ def _normalized(name: str) -> str:
     return "-".join(part for part in name.lower().replace("_", "-").replace(".", "-").split("-") if part)
 
 
-def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed: bool = False) -> JSON:
+def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed: bool = False,
+           whole: bool = False) -> JSON:
     """`value` as an identity states it: a JSON value equal in every process that holds an equal value.
 
     A class, a module's function or any object its module holds under its own name is that name (`_named`:
@@ -277,7 +288,7 @@ def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed
     a function no module holds (a lambda, a local one) is its code (`_code`) with what it reads (`reads`); a
     dataclass its type and fields; a number its type and bits, an array of NumPy's its dtype, shape and
     bytes; a mapping's pairs and a set's members in the order it holds them, which a trace may read; a
-    module of the user's everything it holds (`_module_state`); an enumeration's member,
+    module of the user's everything it holds (`_members`); an enumeration's member,
     a mesh, a sharding and a partition as the algebra's structural key states them
     (`dew.algebra.terms.parameter_key`, the one owner of a placement as plain data); JAX's other values of
     a call's key (an abstract value, a tree's structure node by node, a format, a device) by their parts. A
@@ -291,20 +302,35 @@ def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed
     With `installed`, an installed distribution's code is walked as a user's own is (`_walked`): its
     functions' closures and globals, its modules' state, its classes' members, and a dependency no statement
     holds refused, where a statement names it alone as its version's (a policy plugin whose module data a
-    process set apart, the decoding boundary's, `dew.sampling.text.policy_identity`)."""
-    token = _INSTALLED.set(installed)
+    process set apart, the decoding boundary's, `dew.sampling.text.policy_identity`).
+
+    With `whole`, each part is written wherever it is met, as statements were before they shared their parts
+    (`dew._canonical.whole`): a function met again within itself is itself, a container a reference back up
+    its path (`_mark`), which a position a data plan before 18 saved hashed its step's code by."""
+    graph, markers = Graph(), []
+    token, held, marking = _INSTALLED.set(installed), _GRAPH.set(graph), _MARKERS.set(markers)
     try:
-        return _stated(value, at, known, ())
+        root = _stated(value, at, known)
+        return written_whole(root, graph, markers) if whole else canonical(root, graph)
     finally:
+        _MARKERS.reset(marking)
+        _GRAPH.reset(held)
         _INSTALLED.reset(token)
 
 
-def _stated(value, at: str, known: Mapping[int, JSON], walking: tuple[int, ...]) -> JSON:
-    """`stated`, within the functions and containers `walking` whose reads or parts are being stated, the
-    path to `value` in order: a function among them met again (one that names itself) is that function,
-    stated once; a container among them met again is a reference back to it, by how far up the path it
-    stands (`met_again`)."""
-    again = functools.partial(_stated, known=known, walking=walking)
+def _mark(marker: Marker) -> None:
+    """What the value in the making (`_NODE`) is, written whole (`stated`'s `whole`), where met again on its
+    own path, given how many marked parts stand from it up the path."""
+    markers, node = _MARKERS.get(), _NODE.get()
+    markers[node] = (markers[node][0], marker)
+
+
+def _stated(value, at: str, known: Mapping[int, JSON]) -> JSON:
+    """`stated` within its graph (`_GRAPH`): a value of no parts as itself, any other a node of the graph by
+    its `id` and the entry a method's receiver is walked under (`_ENTRY`), stated once however many paths
+    reach it (a closure every layer reads), one met again within its own statement (a mapping holding
+    itself, a function calling itself) a reference to the node in the making; the graph is written once
+    whole (`dew._canonical.canonical`)."""
     if id(value) in known:
         return known[id(value)]
     if (plain := _data(value, at)) is not None:
@@ -312,16 +338,36 @@ def _stated(value, at: str, known: Mapping[int, JSON], walking: tuple[int, ...])
     # A value of exactly Python's own type; a subclass (an enumeration's member) is stated as what it is.
     if value is None or type(value) in (bool, int, str):
         return value
+    graph, markers = _GRAPH.get(), _MARKERS.get()
+    assert graph is not None, "a statement's parts are stated within its graph (`stated`)"
+
+    def made() -> JSON:
+        token = _NODE.set(len(markers))
+        markers.append((id(value), None))
+        try:
+            return _statement(value, at, known)
+        finally:
+            _NODE.reset(token)
+
+    return graph.node((id(value), _ENTRY.get()), made)
+
+
+def _statement(value, at: str, known: Mapping[int, JSON]) -> JSON:
+    """`_stated`'s statement of `value`, each part it holds stated in turn (`again`)."""
+    again = functools.partial(_stated, known=known)
     if (computed := _computed(value, at, again)) is not None:
         return computed
     if isinstance(value, types.ModuleType):
         # A module of the user's is everything it holds: code that names it may read any of it.
-        held = _module_state(value, at, known, walking) if _walked(value.__name__) else None
-        return ["module", _coded(value.__name__, at), held]
+        module = _coded(value.__name__, at)
+        if not _walked(value.__name__):
+            return ["module", module, None]
+        _mark(lambda steps: ["module", module, "itself"])
+        return ["module", module, _members(value, at, known)]
     if isinstance(value, logging.Logger):
         return ["logger", value.name]
     if isinstance(value, (types.FunctionType, type)) and _walked(value.__module__):
-        return _own(value, at, known, walking)
+        return _own(value, at, known)
     if (wrapping := _wrapping(value, at, again) or _made_class(value, at, again)) is not None:
         return wrapping
     if (named := _named(value, at)) is not None:
@@ -336,15 +382,9 @@ def _stated(value, at: str, known: Mapping[int, JSON], walking: tuple[int, ...])
         return ["class", module, value.__qualname__]
     if isinstance(value, (tuple, list, set, frozenset, Mapping, functools.partial, types.MethodType)) or (
             _sources.generated_instance(value)):
-        # A container met again within itself (a mapping one of whose values is that mapping, a registry
-        # holding a function that reads it) is a reference back to where the path met it, as a function
-        # met again is itself: finite, where walking it recursed past Python's limit and crashed the read
-        # (the base review of b4cabd6c0), and stated, where refusing it refused an unchanged step's exact
-        # resume (train 947's review). One met twice apart, in two branches, is stated twice: `walking` is
-        # the path's alone.
-        if id(value) in walking:
-            return met_again(value, walking)
-        again = functools.partial(_stated, known=known, walking=(*walking, id(value)))
+        # Written whole, a container met again within itself is a reference back up its path (`stated`).
+        kind = f"{type(value).__module__}.{type(value).__qualname__}"
+        _mark(lambda steps: ["again", kind, steps])
     if isinstance(value, (tuple, list)):
         # A named tuple's type names its fields, which its parts take in order.
         return ["sequence", again(type(value), at=at),
@@ -384,11 +424,10 @@ def _stated(value, at: str, known: Mapping[int, JSON], walking: tuple[int, ...])
             held.append(again(function, at=f"{at}.{value.__name__}"))
         return held
     if isinstance(value, types.FunctionType):
-        if id(value) in walking:
-            return ["itself", value.__qualname__]
         module = _coded(value.__module__, at)
+        _mark(lambda steps: ["itself", value.__qualname__])
         return ["function", module, value.__qualname__, _code(value.__code__),
-                reads(value, at, known, walking)]
+                reads(value, at, known)]
     if _sources.generated_instance(value):
         # An instance of a class a generator made (a dataclass's, attrs', its validators' among them) by its
         # fields: one unset (an attrs field with no init) is None.
@@ -640,8 +679,7 @@ def _plain(key: Hashable, at: str) -> JSON:
                         "form an identity can state")
 
 
-def reads(function: types.FunctionType, at: str, known: Mapping[int, JSON] = _NONE_KNOWN,
-          walking: tuple[int, ...] = ()) -> JSON:
+def reads(function: types.FunctionType, at: str, known: Mapping[int, JSON] = _NONE_KNOWN) -> JSON:
     """What `function`'s body reads outside its arguments (`dew._sources.function_reads`), as an identity
     states it (`stated`): the cells it closed over, its defaults, and each name its code or the code nested
     in it reads that its globals hold or that is a loaded module of the user's. A trace bakes each such
@@ -651,7 +689,6 @@ def reads(function: types.FunctionType, at: str, known: Mapping[int, JSON] = _NO
     names), so they are not walked (`library_function`): its closure and defaults are, a user's function
     among them (rows 10064 on: a library's caches among its globals, no arm holding Dew's SwiGLU had a
     statement)."""
-    within = (*walking, id(function))
     named = function.__qualname__
     library = library_function(function)
     cells, read = _sources.function_reads(function)
@@ -661,13 +698,13 @@ def reads(function: types.FunctionType, at: str, known: Mapping[int, JSON] = _NO
             # A library's sentinel (`jax.vmap`'s axis name when none is given, its module's `object()`): no
             # state but its identity, which its module's record and its cell's name state.
             return ["a library's sentinel", function.__module__, named, name]
-        return _stated(value, f"{at} ({named}'s closure, {name})", known, within)
+        return _stated(value, f"{at} ({named}'s closure, {name})", known)
 
     return {"closure": {name: closed(name, value) for name, value in sorted(cells.items())},
-            "globals": {name: _stated(value, f"{at} ({named}'s global {name})", known, within)
+            "globals": {name: _stated(value, f"{at} ({named}'s global {name})", known)
                         for name, value in sorted(read.items())} if not library else {},
             "defaults": _stated((function.__defaults__, function.__kwdefaults__),
-                                f"{at} ({named}'s defaults)", known, within)}
+                                f"{at} ({named}'s defaults)", known)}
 
 
 def library_function(function: types.FunctionType) -> bool:
@@ -680,13 +717,13 @@ def library_function(function: types.FunctionType) -> bool:
     return module not in (None, "__main__") and not _walked(module)
 
 
-def _own(value, at: str, known: Mapping[int, JSON], walking: tuple[int, ...]) -> JSON:
+def _own(value, at: str, known: Mapping[int, JSON]) -> JSON:
     """A function or a class of a user's own code (`dew._sources.own_source`) by its name there, with what
     it reads: a function's reads (`reads`); a class's data, each attribute its body or other code set on
     it, and its members' reads (`_members`), its bases' of the user's code among them. Such code reaches
     the program through a name alone, and what it reads at run time (a module's setting another module
     assigned) is nothing its source states, so it is walked, through every function, class and module of
-    the user's it names in turn; one met again within its own walk is itself, stated once. A class's
+    the user's it names in turn, each once (`_stated`'s graph). A class's
     classes are its MRO's in order, each whole (`_class`: its members, its dataclass fields with their
     defaults and factories, a metaclass of the user's; keyed by name alone, a base's members replaced its
     child's of the same name, the child's edit unseen, the base review of 201a04c58). No file's digest is
@@ -696,24 +733,22 @@ def _own(value, at: str, known: Mapping[int, JSON], walking: tuple[int, ...]) ->
     kept program back over an edit of them, train 947's review)."""
     module = _coded(value.__module__, at)
     stated_name = ["own", module, value.__qualname__]
-    if id(value) in walking:
-        return [*stated_name, "itself"]
+    _mark(lambda steps: [*stated_name, "itself"])
     if isinstance(value, types.FunctionType):
         # A function made inside another (`<locals>`) among them: its code and what it reads, its closure's
         # cells too, are all it is, however many its maker made.
-        return [*stated_name, _code(value.__code__), reads(value, at, known, walking)]
+        return [*stated_name, _code(value.__code__), reads(value, at, known)]
     if "<locals>" in value.__qualname__:
         raise Unestablished(f"{at}: the class {value.__module__}.{value.__qualname__}, made inside a "
                             "function")
-    within = (*walking, id(value))
     # Every class of its MRO whose code is walked (`_walked`: a user's own, an installed plugin's under
     # `installed`), what a call of its methods runs, an inherited method's class among them; an installed
     # plugin's by the members a call reaches alone (`_reached`).
     classes = [held for held in value.__mro__ if _walked(held.__module__)]
     if _sources.own_source(value.__module__):
-        return [*stated_name, [_class(held, at, known, within) for held in classes]]
+        return [*stated_name, [_class(held, at, known) for held in classes]]
     kept = _reached(value)
-    return [*stated_name, [_class(held, at, known, within, kept.get(held, frozenset())) for held in classes]]
+    return [*stated_name, [_class(held, at, known, kept.get(held, frozenset())) for held in classes]]
 
 
 _ENTRY: contextvars.ContextVar[tuple[type | None, frozenset[str]]] = contextvars.ContextVar(
@@ -815,19 +850,18 @@ def _dispatched(code: types.CodeType) -> tuple[set[str], set[str]]:
     return plain, above
 
 
-def _class(held: type, at: str, known: Mapping[int, JSON], walking: tuple[int, ...],
-           kept: frozenset[str] | None = None) -> JSON:
+def _class(held: type, at: str, known: Mapping[int, JSON], kept: frozenset[str] | None = None) -> JSON:
     """One class of a user's own class's MRO, completely: its module and name, its members (`_members`), its
     generated fields (`_field`: a dataclass's or an attrs class's), and its
     metaclass where that is the user's own code too (which runs as the class is made and may set what it
     holds)."""
-    fields: list[JSON] = [_field(held, field, at, known, walking)
+    fields: list[JSON] = [_field(held, field, at, known)
                           for field in _sources.generated_fields(held)]
     maker = type(held)
-    made = (_stated(maker, f"{at} ({held.__name__}'s metaclass)", known, walking)
+    made = (_stated(maker, f"{at} ({held.__name__}'s metaclass)", known)
             if _walked(maker.__module__) else None)
     entry: list[JSON] = [_coded(held.__module__, at), held.__qualname__,
-                         _members(held, at, known, walking, kept), fields, made]
+                         _members(held, at, known, kept), fields, made]
     # How its generator made it, as it records its options (`generation_options`).
     options = _sources.generation_options(held)
     return [*entry, dict(options)] if options else entry
@@ -845,49 +879,30 @@ def _converter(value, at: str, again: Callable[..., JSON]) -> JSON | None:
     return ["converter", again(value.converter, at=f"{at}'s converter"), value.takes_self, value.takes_field]
 
 
-def _field(held: type, field: _sources.GeneratedField, at: str, known: Mapping[int, JSON],
-           walking: tuple[int, ...]) -> JSON:
+def _field(held: type, field: _sources.GeneratedField, at: str, known: Mapping[int, JSON]) -> JSON:
     """A generated field (`dew._sources.generated_fields`) as an identity states it: its name, default and
     default factory, and every other part its generator recorded of it, each by its part's name."""
     stated: list[JSON] = [field.name,
-                          _field_part(field.default, f"{at} ({held.__name__}.{field.name})", known, walking),
-                          _field_part(field.factory, f"{at} ({held.__name__}.{field.name} factory)", known,
-                                      walking)]
+                          _field_part(field.default, f"{at} ({held.__name__}.{field.name})", known),
+                          _field_part(field.factory, f"{at} ({held.__name__}.{field.name} factory)", known)]
     if field.parts:
-        stated.append({part: _stated(value, f"{at} ({held.__name__}.{field.name} {part})", known, walking)
+        stated.append({part: _stated(value, f"{at} ({held.__name__}.{field.name} {part})", known)
                        for part, value in field.parts})
     return stated
 
 
-def _field_part(value, at: str, known: Mapping[int, JSON], walking: tuple[int, ...]) -> JSON:
+def _field_part(value, at: str, known: Mapping[int, JSON]) -> JSON:
     """A generated field's default or default factory as an identity states it, `"missing"` where it has
     none (`dew._sources.MISSING`)."""
-    return "missing" if value is _sources.MISSING else _stated(value, at, known, walking)
+    return "missing" if value is _sources.MISSING else _stated(value, at, known)
 
 
-def met_again(value, walking: tuple[int, ...]) -> JSON:
-    """A container met again on its own path (`walking`), as a reference back to it: its type and how many
-    steps up the path it stands, the same wherever the path began."""
-    return ["again", f"{type(value).__module__}.{type(value).__qualname__}",
-            len(walking) - walking.index(id(value))]
-
-
-def _members(held, at: str, known: Mapping[int, JSON], walking: tuple[int, ...],
-             kept: frozenset[str] | None = None) -> JSON:
+def _members(held, at: str, known: Mapping[int, JSON], kept: frozenset[str] | None = None) -> JSON:
     """What a class or a module of the user's holds, each under its name (`dew._sources.members`), as an
     identity states it (`stated`): a method by the function its descriptor wraps, anything else by its
     value, a partial or a bound method whole; those `kept` names alone where given (`_reached`)."""
-    return {name: _stated(member, f"{at} ({held.__name__}.{name})", known, walking)
+    return {name: _stated(member, f"{at} ({held.__name__}.{name})", known)
             for name, member in _sources.members(held, _walked) if kept is None or name in kept}
-
-
-def _module_state(module: types.ModuleType, at: str, known: Mapping[int, JSON],
-                  walking: tuple[int, ...]) -> JSON:
-    """Everything a module of the user's holds (`_members`), for code that names the module itself and so
-    may read any of it; a module met again within its own walk is itself."""
-    if id(module) in walking:
-        return "itself"
-    return _members(module, at, known, (*walking, id(module)))
 
 
 def tree_shape(tree, at: str, again: Callable[..., JSON]) -> JSON:

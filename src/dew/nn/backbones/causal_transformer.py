@@ -206,8 +206,9 @@ class CausalTransformer(LinearProducts):
     max_seq_len: int = dataclasses.field(default=2048, metadata={RUNS: True})
     context_length: int | None = None
     """The context a checkpoint states (max_position_embeddings), which an export writes back;
-    None for `max_seq_len`. The model computes nothing from it: `max_seq_len` is its decode cache's
-    capacity, which a loader caps below a long context (`decoder_parts.DEFAULT_MAX_SEQ_LEN`)."""
+    None for `max_seq_len`. The model computes nothing from it: `max_seq_len` is the decode cache it
+    opens by default, which a loader caps below a long context (`decoder_parts.DEFAULT_MAX_SEQ_LEN`), and a
+    request's cache may grow to this context (`longest_cache`)."""
     position_embedding: Literal['rotary', 'learned', 'alibi'] = 'rotary'
     """How a layer whose kind names no mixer places its tokens (`layer_mixer`): rotary attention,
     or unrotated attention after a learned table the embedding adds ('learned') or with ALiBi's
@@ -505,6 +506,15 @@ class CausalTransformer(LinearProducts):
         rotary or ALiBi positions, which cover any (`PositionCapacity`)."""
         learned = self.position_embedding == 'learned'
         return self.position_rows - self.position_embedding_offset if learned else None
+
+    @property
+    def longest_cache(self) -> int:
+        """The largest cache it computes over (`dew.nn.protocols.StatesContext`): the context its checkpoint
+        states (`context_length`) where it passes its default cache (`max_seq_len`, which a loader opens
+        below a long context), within the places its learned positions cover (`position_capacity`); else
+        its default cache."""
+        longest = max(self.max_seq_len, self.context_length or 0)
+        return longest if self.position_capacity is None else min(longest, self.position_capacity)
 
     @property
     def kv_heads(self) -> int:
@@ -949,8 +959,7 @@ class CausalTransformer(LinearProducts):
         """Whether layer `index` is in a looped block that passes messages (`Loop.messages`)."""
         if self.loop is None or self.loop.messages is None:
             return False
-        first, end = self.loop.span(self.num_layers)
-        return first <= index < end
+        return self.loop.repeats(index, self.num_layers)
 
     @nn.nowrap
     def _refuse_unreferenced(self) -> None:
@@ -976,20 +985,18 @@ class CausalTransformer(LinearProducts):
         reads = residual_reads(loop)
         if loop is None or reads is None or not reads.differential_attention:
             return False
-        first, end = loop.span(self.num_layers)
-        return first <= index < end
+        return loop.repeats(index, self.num_layers)
 
     @nn.nowrap
     def _pass_rows(self, index: int) -> int:
         """The rows of layer `index`'s router's change by pass (`Loop.router_deltas`): the loop's router rows
-        where the layer is in its block, none else."""
+        where a block the loop repeats holds the layer (`Loop.repeats`), none else."""
         if self.loop is None or not self.loop.router_deltas:
             return 0
         if self.mixture is None or self.mixture.parallel:
             raise ValueError("a loop's routers change by pass (router_deltas) in its block's sparse "
                              "feed-forward layers (moe.SparseMLP): this decoder holds none")
-        first, end = self.loop.span(self.num_layers)
-        return self.loop.router_rows if first <= index < end else 0
+        return self.loop.router_rows if self.loop.repeats(index, self.num_layers) else 0
 
     @nn.nowrap
     def _block(self, specs: tuple[LayerSpec, ...], mixer_spec, factories, wiring: BlockWiring,

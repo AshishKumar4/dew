@@ -234,6 +234,7 @@ def a_norm_with_dews_silu_after_it_holds_the_float64_gate():
             SEEDS[(2, 3, 31)])
 
 
+@pytest.mark.check1_shards(seeds=8, per_task=4)
 @pytest.mark.parametrize("rows", ["repeated", "distinct", "periodic"])
 def test_rms_weight_gradient_accumulates_a_full_step_of_rows(rows):
     """`full_step`'s repeated tokens fix the row arithmetic over a Qwen3.5-0.8B-sized column sum, isolating
@@ -597,6 +598,7 @@ def fused_blend(*, axes=None):
                                                                        blend_portable, axes=axes)
 
 
+@pytest.mark.check1_shards(seeds=32, per_task=8)
 @pytest.mark.parametrize("width", [64, 1000])
 def test_a_memory_blend_and_every_gradient_hold_the_float64_gate(width):
     """A cross-pass memory's four lanes mixed by each token's matrix and blended toward the total at their

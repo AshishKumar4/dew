@@ -28,8 +28,14 @@ from dew.inputs import Field, InputSpec
 from dew.nn.inputs import rotate_rows
 from dew.nn.precision import at_least_fp32, fp32_sum, weighted_total
 from dew.nn.progress import END, Progress
+from dew.nn.protocols import head_table
 from dew.objectives.base import Aux, EMASpec, Pooled, Ratio, Shown
-from dew.objectives.lm.chunked import final_read
+from dew.objectives.lm.chunked import (
+    final_read,
+    logits_oprd_surrogate_loss,
+    model_logits,
+    oprd_surrogate_loss,
+)
 from dew.objectives.routing import ExpertBalance
 from dew.rl import behavior_importance_weights, k3_kl, masked_mean, sequence_log_ratio, token_log_ratio
 from dew.rl.surrogate import (
@@ -47,6 +53,7 @@ from ..lm.objective import Scores, TokenScorer, _unpadded
 from .sessions import (
     ADVANTAGES_KEY,
     BEHAVIOR_LOG_PROBS_KEY,
+    DISTILLED_SUPPORT_KEY,
     IDS_KEY,
     OLD_LOG_PROBS_KEY,
     POSITIONS_KEY,
@@ -56,6 +63,7 @@ from .sessions import (
     SESSION_WEIGHTS_KEY,
     SUPPORT_COLUMNS_KEY,
     SUPPORT_KEY,
+    TEACHER_LOG_PROBS_KEY,
     packed_coordinates,
     routing_of,
 )
@@ -77,7 +85,8 @@ class _Terms(NamedTuple):
     old and behavior log-probabilities, advantages, the trainable mask, chain
     ids, the per-session weights when the batch carries them, and whether the
     old policy was rescored rather than standing in for behavior. The policy's
-    live QK collection and routers' choices come with them where the step asks."""
+    live QK collection and routers' choices come with them where the step asks,
+    and the states its head scored where a reverse distillation reads them."""
 
     policy: jax.Array
     old: jax.Array
@@ -91,6 +100,7 @@ class _Terms(NamedTuple):
     routing: Variables | None
     inspected: Variables | None = None
     amax: Variables | None = None
+    hidden: jax.Array | None = None
 
 
 def onto_ids(batch, scores: jax.Array) -> jax.Array:
@@ -178,6 +188,15 @@ class GRPOObjective(TokenScorer):
     with a filtered behavior likelihood (DeepSeek-V3.2 section 3.1). Set
     `sampling_temperature` to the engine's when the engine reports processed
     likelihoods; raw ones need 1.0.
+
+    `oprd_lambda` adds on-policy reverse distillation's projected surrogate at that weight
+    (`chunked.oprd_surrogate_loss`): within each trained token's student top-K support
+    (`oprd_ids`), the policy term's own ascent in the logits moves further along the unit
+    reverse-KL descent toward the teacher (`oprd_teacher_log_probs`) wherever the two agree,
+    and not at all where they do not. Its sum over the tokens is reduced as the policy term's
+    is, over the same mass, at `sampling_temperature`. `oprd_decay_steps` takes the weight
+    linearly to zero over that many committed updates, so the run ends on the policy term
+    alone; None holds it.
     """
 
     # The loss is a policy-gradient surrogate: its value is no measure of
@@ -202,10 +221,16 @@ class GRPOObjective(TokenScorer):
                  geometric_mask: tuple[float, float] | None = None,
                  sampling_temperature: float = 1.0, balance: ExpertBalance | None = None,
                  aggregation_tokens: int | None = None, kl_term: str = "k3", reward_kl: float = 0.0,
-                 **options):
+                 oprd_lambda: float = 0.0, oprd_decay_steps: int | None = None, **options):
         if beta < 0 or reward_kl < 0:
             raise ValueError(f"beta and reward_kl scale a KL penalty, so they are non-negative, got {beta} "
                              f"and {reward_kl}")
+        if not oprd_lambda >= 0:
+            raise ValueError(f"oprd_lambda weighs a distillation term, so it is non-negative, got "
+                             f"{oprd_lambda}")
+        if oprd_decay_steps is not None and (type(oprd_decay_steps) is not int or oprd_decay_steps < 1):
+            raise ValueError(f"oprd_decay_steps is a positive number of updates or None, got "
+                             f"{oprd_decay_steps}")
         if policy_loss not in POLICY_LOSSES:
             raise ValueError(f"policy_loss must be one of {POLICY_LOSSES}, got {policy_loss!r}")
         if aggregation not in AGGREGATIONS:
@@ -220,6 +245,8 @@ class GRPOObjective(TokenScorer):
         self.aggregation_tokens = aggregation_tokens
         self.kl_term = kl_term
         self.reward_kl = reward_kl
+        self.oprd_lambda = float(oprd_lambda)
+        self.oprd_decay_steps = oprd_decay_steps
         super().__init__(model, seq_len, balance=balance, **options)
         # The reference is the starting policy, frozen at unit decay, where a KL term reads it.
         self.ema = EMASpec.constant(1.0 if beta > 0 or reward_kl > 0 else None)
@@ -313,13 +340,15 @@ class GRPOObjective(TokenScorer):
         # collection MuonClip reads and the routers the balance reads come from the
         # same live forward when asked for.
         routed = self.balance is not None
-        if qk_stats or routed or watched or amax:
+        distilled = self.oprd_lambda > 0
+        if qk_stats or routed or watched or amax or distilled:
             policy, scores = self._packed_scores(params, batch, qk_stats=qk_stats, routing=routed,
                                                  watched=watched, progress=progress, amax=amax)
             qk, sown, inspected, recorded = scores.qk, scores.routing, scores.inspected, scores.amax
+            hidden = scores.hidden if distilled else None
         else:
             policy = self.packed_log_probs(params, batch, progress=progress)
-            qk, sown, inspected, recorded = None, None, None, None
+            qk, sown, inspected, recorded, hidden = None, None, None, None, None
         dtype = at_least_fp32(policy.dtype)
         real = self.real_rows(batch, shape[0])[:, None]
         mask = jnp.where(real, jnp.asarray(batch[RESPONSE_MASK_KEY], dtype), 0)
@@ -331,7 +360,7 @@ class GRPOObjective(TokenScorer):
         weights = batch.get(SESSION_WEIGHTS_KEY)
         kept_weights = None if weights is None else jnp.where(real, jnp.asarray(weights, dtype), 0)
         return _Terms(policy, old, behavior, advantages, mask, segments, kept_weights, proximal, qk, sown,
-                      inspected, recorded)
+                      inspected, recorded, hidden)
 
     def loss(self, variables, batch, step):
         """Compute the policy surrogate over the trainable tokens, plus the KL to the reference.
@@ -380,6 +409,7 @@ class GRPOObjective(TokenScorer):
         effective = mask * keep
         pg, weights, mass, aux = self.policy_ratio(terms, effective, keep, importance)
         metrics = {"pg": pg, **{f"actor/{k}": v for k, v in aux.items()}, **metrics}
+        objective = pg
         if self.beta > 0:
             if step.ema is None:
                 raise ValueError(
@@ -388,9 +418,13 @@ class GRPOObjective(TokenScorer):
             reference = self.packed_log_probs(step.ema, batch, progress=self.progress(step))
             kl = self.reference_penalty(terms.policy, reference, weights, mass)
             metrics["kl"] = kl
-            objective = Ratio(pg.total + self.beta * kl.total, mass)
-        else:
-            objective = pg
+            objective = Ratio(objective.total + self.beta * kl.total, mass)
+        if self.oprd_lambda > 0:
+            distilled, distillation = self.reverse_distillation(variables, batch, terms, effective, keep,
+                                                                importance)
+            weight = self.oprd_weight(step.updates)
+            metrics.update({"oprd": Ratio(distilled, mass), "oprd/lambda": weight, **distillation})
+            objective = Ratio(objective.total + weight * distilled, mass)
         statistics, effects = objective, None
         if self.balance is not None:
             # The router positions that count are the response tokens the policy's forward reads: a token's
@@ -402,6 +436,48 @@ class GRPOObjective(TokenScorer):
             metrics.update(router_metrics)
         return statistics, Aux[Variables](metrics, qk_stats=terms.qk_stats, effects=effects,
                                           inspected=terms.inspected, amax=terms.amax)
+
+    def oprd_weight(self, updates) -> jax.Array:
+        """The reverse distillation's weight after `updates` committed updates: `oprd_lambda`, taken
+        linearly to zero over `oprd_decay_steps` where set."""
+        if self.oprd_decay_steps is None:
+            return jnp.asarray(self.oprd_lambda, jnp.float32)
+        left = 1.0 - jnp.asarray(updates, jnp.float32) / self.oprd_decay_steps
+        return self.oprd_lambda * jnp.maximum(left, 0.0)
+
+    def reverse_distillation(self, variables: Variables, batch, terms: _Terms, effective: jax.Array,
+                             keep: jax.Array, importance=None) -> tuple[jax.Array, dict[str, jax.Array]]:
+        """On-policy reverse distillation's projected surrogate summed over the trained tokens and its
+        stats (`chunked.oprd_surrogate_loss`, over the full logits of a head no matrix gives): each token's
+        ascent the policy term's (`policy_ratio`'s total's) negative derivative in its log-probability,
+        so each moves as its method, aggregation, masks and importance weigh it."""
+        missing = [key for key in (DISTILLED_SUPPORT_KEY, TEACHER_LOG_PROBS_KEY) if key not in batch]
+        if missing:
+            raise ValueError(f"oprd_lambda distills within each token's student top-K support toward its "
+                             f"teacher, which the batch's {missing} columns carry")
+        ids = jnp.asarray(batch[IDS_KEY], jnp.int32)
+        shapes = {key: jnp.shape(batch[key]) for key in (DISTILLED_SUPPORT_KEY, TEACHER_LOG_PROBS_KEY)}
+        # One teacher log-probability an entry: a column of another K would broadcast against the support.
+        if len(set(shapes.values())) != 1 or any(len(shape) != 3 or shape[:2] != ids.shape
+                                                 for shape in shapes.values()):
+            raise ValueError(f"the support columns are each [rows, width, K] beside {IDS_KEY}, {ids.shape}, "
+                             f"one teacher log-probability an id; got {shapes}")
+
+        def total(policy):
+            return self.policy_ratio(terms._replace(policy=policy), effective, keep, importance)[0].total
+
+        # The state at column t - 1 predicts the id at t (`onto_ids`).
+        ascent = jax.lax.stop_gradient(-jax.grad(total)(terms.policy))[:, 1:]
+        targets = jnp.where(effective[:, 1:] != 0, ids[:, 1:], -1)
+        support = jnp.asarray(batch[DISTILLED_SUPPORT_KEY], jnp.int32)[:, 1:]
+        teacher = jnp.asarray(batch[TEACHER_LOG_PROBS_KEY])[:, 1:]
+        params = thaw(variables)
+        head = head_table(self.model, params)
+        if head is not None:
+            return oprd_surrogate_loss(terms.hidden, head, targets, support, teacher, ascent,
+                                       temperature=self.sampling_temperature)
+        return logits_oprd_surrogate_loss(model_logits(self.model, params, terms.hidden), targets, support,
+                                          teacher, ascent, temperature=self.sampling_temperature)
 
     def policy_ratio(self, terms: _Terms, effective: jax.Array, keep: jax.Array, importance=None
                      ) -> tuple[Ratio, jax.Array, jax.Array, dict[str, jax.Array]]:
