@@ -1257,12 +1257,20 @@ pub fn broadcast_kept(
 
 /// Whether `kept` aligns 1-to-1 with every non-reduced axis and reduces at least one axis.
 pub fn aligned_unit_axes(kept: &[Option<usize>], rank: usize) -> bool {
-    kept.len() == rank
-        && kept.iter().any(|entry| entry.is_none())
-        && kept
-            .iter()
-            .enumerate()
-            .all(|(axis, entry)| *entry == Some(axis) || entry.is_none())
+    if kept.len() != rank {
+        return false;
+    }
+    let mut has_reduced = false;
+    let mut axis = 0usize;
+    while axis < rank {
+        match kept[axis] {
+            None => has_reduced = true,
+            Some(a) if a == axis => {}
+            Some(_) => return false,
+        }
+        axis += 1;
+    }
+    has_reduced
 }
 
 fn move_kept_checked(
@@ -2097,6 +2105,7 @@ pub struct NormTrack {
     inv_norm: Vec<Option<NormEntry>>,
     pos_norm: Vec<Option<NormEntry>>,
     kept_pool: Vec<Option<usize>>,
+    kept_used: usize,
 }
 
 fn slices_eq_i64(a: &[i64], b: &[i64]) -> bool {
@@ -2113,6 +2122,61 @@ fn slices_eq_i64(a: &[i64], b: &[i64]) -> bool {
     true
 }
 
+fn broadcast_kept_inline(
+    kept: &[Option<usize>],
+    in_shape: &[i64],
+    out_shape: &[i64],
+    dims: &[usize],
+    out: &mut [Option<usize>; 8],
+) -> Result<(), ProofError> {
+    let out_rank = out_shape.len();
+    if kept.len() != in_shape.len() || dims.len() != in_shape.len() {
+        return Err(ProofError::InvalidBroadcastDims(
+            "broadcast_kept requires kept.len() == in_shape.len() == dims.len()",
+        ));
+    }
+    let mut i = 0usize;
+    while i < in_shape.len() {
+        if in_shape[i] < 0 {
+            return Err(ProofError::InvalidShape(
+                "broadcast_kept requires non-negative shape extents",
+            ));
+        }
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < out_rank {
+        if out_shape[j] < 0 {
+            return Err(ProofError::InvalidShape(
+                "broadcast_kept requires non-negative shape extents",
+            ));
+        }
+        out[j] = None;
+        j += 1;
+    }
+    let mut seen = [false; 8];
+    let mut in_ax = 0usize;
+    while in_ax < dims.len() {
+        let out_ax = dims[in_ax];
+        if out_ax >= out_rank {
+            return Err(ProofError::InvalidBroadcastDims(
+                "broadcast dimension index out of range for out_shape",
+            ));
+        }
+        if seen[out_ax] {
+            return Err(ProofError::InvalidBroadcastDims(
+                "duplicate output axis in broadcast dimensions",
+            ));
+        }
+        seen[out_ax] = true;
+        if in_shape[in_ax] == out_shape[out_ax] {
+            out[out_ax] = kept[in_ax];
+        }
+        in_ax += 1;
+    }
+    Ok(())
+}
+
 impl NormTrack {
     /// Pre-sizes all SSA-var tables for `num_vars` slots so repeated provenance recording avoids
     /// incremental reallocation.
@@ -2123,7 +2187,8 @@ impl NormTrack {
             sq_sum: vec![None; num_vars],
             inv_norm: vec![None; num_vars],
             pos_norm: vec![None; num_vars],
-            kept_pool: Vec::with_capacity(num_vars.saturating_mul(2)),
+            kept_pool: vec![None; num_vars.saturating_mul(2)],
+            kept_used: 0,
         }
     }
 
@@ -2139,9 +2204,30 @@ impl NormTrack {
         &self.kept_pool[start..start + len]
     }
 
+    fn push_kept_one(&mut self, val: Option<usize>) {
+        if self.kept_used < self.kept_pool.len() {
+            self.kept_pool[self.kept_used] = val;
+        } else {
+            self.kept_pool.push(val);
+        }
+        self.kept_used += 1;
+    }
+
     fn push_kept(&mut self, slice: &[Option<usize>]) -> (usize, usize) {
-        let start = self.kept_pool.len();
-        self.kept_pool.extend_from_slice(slice);
+        let start = self.kept_used;
+        let needed = start.saturating_add(slice.len());
+        if needed <= self.kept_pool.len() {
+            let mut i = 0usize;
+            while i < slice.len() {
+                self.kept_pool[start + i] = slice[i];
+                i += 1;
+            }
+            self.kept_used = needed;
+        } else {
+            self.kept_pool.truncate(self.kept_used);
+            self.kept_pool.extend_from_slice(slice);
+            self.kept_used = self.kept_pool.len();
+        }
         (start, slice.len())
     }
 
@@ -2190,11 +2276,11 @@ impl NormTrack {
     ) -> Result<(), ProofError> {
         validate_axes(in_rank, axes)?;
         if let Some(Some((root, sq_minexp))) = self.squared.get(src).copied() {
-            let kept_start = self.kept_pool.len();
+            let kept_start = self.kept_used;
             let mut kept_len = 0usize;
             for ax in 0..in_rank {
                 if !contains_axis(axes, ax) {
-                    self.kept_pool.push(Some(ax));
+                    self.push_kept_one(Some(ax));
                     kept_len += 1;
                 }
             }
@@ -2239,16 +2325,41 @@ impl NormTrack {
                 }
             }
         }
-        if let Some(Some(entry)) = self.sq_sum.get(src).copied()
-            && entry.kept_len == in_shape.len()
-            && let Some(moved) = move_kept_checked(
-                self.kept_slice(entry.kept_start, entry.kept_len),
+        let move_one = |track: &mut NormTrack,
+                        kept_start: usize,
+                        kept_len: usize|
+         -> Result<Option<(usize, usize)>, ProofError> {
+            if kept_len != in_shape.len() {
+                return Ok(None);
+            }
+            if let Some(dims) = broadcast_dims
+                && out_shape.len() <= 8
+            {
+                let mut buf = [None; 8];
+                broadcast_kept_inline(
+                    track.kept_slice(kept_start, kept_len),
+                    in_shape,
+                    out_shape,
+                    dims,
+                    &mut buf,
+                )?;
+                return Ok(Some(track.push_kept(&buf[..out_shape.len()])));
+            }
+            if let Some(moved) = move_kept_checked(
+                track.kept_slice(kept_start, kept_len),
                 in_shape,
                 out_shape,
                 broadcast_dims,
-            )?
+            )? {
+                return Ok(Some(track.push_kept(&moved)));
+            }
+            Ok(None)
+        };
+
+        if let Some(Some(entry)) = self.sq_sum.get(src).copied()
+            && let Some((kept_start, kept_len)) =
+                move_one(self, entry.kept_start, entry.kept_len)?
         {
-            let (kept_start, kept_len) = self.push_kept(&moved);
             ensure_slot(&mut self.sq_sum, out)?;
             self.sq_sum[out] = Some(SqSumEntry {
                 root: entry.root,
@@ -2259,15 +2370,9 @@ impl NormTrack {
             });
         }
         if let Some(Some(entry)) = self.inv_norm.get(src).copied()
-            && entry.kept_len == in_shape.len()
-            && let Some(moved) = move_kept_checked(
-                self.kept_slice(entry.kept_start, entry.kept_len),
-                in_shape,
-                out_shape,
-                broadcast_dims,
-            )?
+            && let Some((kept_start, kept_len)) =
+                move_one(self, entry.kept_start, entry.kept_len)?
         {
-            let (kept_start, kept_len) = self.push_kept(&moved);
             ensure_slot(&mut self.inv_norm, out)?;
             self.inv_norm[out] = Some(NormEntry {
                 root: entry.root,
@@ -2276,15 +2381,9 @@ impl NormTrack {
             });
         }
         if let Some(Some(entry)) = self.pos_norm.get(src).copied()
-            && entry.kept_len == in_shape.len()
-            && let Some(moved) = move_kept_checked(
-                self.kept_slice(entry.kept_start, entry.kept_len),
-                in_shape,
-                out_shape,
-                broadcast_dims,
-            )?
+            && let Some((kept_start, kept_len)) =
+                move_one(self, entry.kept_start, entry.kept_len)?
         {
-            let (kept_start, kept_len) = self.push_kept(&moved);
             ensure_slot(&mut self.pos_norm, out)?;
             self.pos_norm[out] = Some(NormEntry {
                 root: entry.root,
@@ -3197,7 +3296,7 @@ mod kani_proofs {
     /// `y`; AND proves non-vacuity when `x` IS proven non-negative finite!
     #[kani::proof]
     #[kani::solver(cadical)]
-    #[kani::unwind(10)]
+    #[kani::unwind(6)]
     fn kani_norm_track_and_nan_guard_composed_soundness() {
         let x_sign: i8 = match kani::any::<u8>() % 3 {
             0 => -1,

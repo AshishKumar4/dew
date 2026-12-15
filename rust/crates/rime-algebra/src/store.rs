@@ -127,19 +127,26 @@ pub(crate) fn decode_entry_parts<'a>(
     decode_frame_body(expected_key, body).map_err(StoreError::from)
 }
 
+/// Splits and validates the minimum frame length of a raw `RIMEDER1` buffer into `(body, checksum)`
+/// without panicking on any slice length.
+pub(crate) fn split_entry_frame(raw: &[u8]) -> Result<(&[u8], &[u8; CHECKSUM_BYTES]), FrameDecodeError> {
+    if raw.len() < HEADER_BYTES + CHECKSUM_BYTES {
+        return Err(FrameDecodeError::TruncatedHeader);
+    }
+    let body_len = raw.len() - CHECKSUM_BYTES;
+    let checksum: &[u8; CHECKSUM_BYTES] = raw[body_len..]
+        .try_into()
+        .map_err(|_| FrameDecodeError::TruncatedHeader)?;
+    Ok((&raw[..body_len], checksum))
+}
+
 /// Decodes and BLAKE3-verifies a `RIMEDER1` binary frame against the expected `key_digest`.
 pub fn decode_entry<'a>(
     expected_key: &[u8; 32],
     raw: &'a [u8],
 ) -> Result<&'a [u8], StoreError> {
-    if raw.len() < HEADER_BYTES + CHECKSUM_BYTES {
-        return Err(StoreError::Torn("truncated entry header/trailer".into()));
-    }
-    let body_len = raw.len() - CHECKSUM_BYTES;
-    let checksum: &[u8; CHECKSUM_BYTES] = raw[body_len..]
-        .try_into()
-        .map_err(|_| StoreError::Torn("truncated BLAKE3 trailer".into()))?;
-    decode_entry_parts(expected_key, &raw[..body_len], checksum)
+    let (body, checksum) = split_entry_frame(raw).map_err(StoreError::from)?;
+    decode_entry_parts(expected_key, body, checksum)
 }
 
 /// Generates a 128-bit hex nonce mixing OS CSPRNG entropy (`/dev/urandom` when available) with
@@ -382,17 +389,25 @@ mod kani_proofs {
         assert_eq!(decoded, &payload);
     }
 
-    /// Verifies that ANY symbolic truncation below the minimum 84-byte `RIMEDER1` frame size
-    /// (52-byte header + 32-byte BLAKE3 trailer) is rejected cleanly by `decode_entry` without
-    /// panicking or attempting an out-of-bounds slice.
+    /// Verifies that `split_entry_frame` (called directly by `decode_entry`) rejects EVERY
+    /// symbolic truncation `< 84` bytes without panicking and splits EVERY length `>= 84` bytes
+    /// into exact non-overlapping `(body, 32-byte checksum)` slices.
     #[kani::proof]
     #[kani::unwind(4)]
     fn verify_decode_entry_truncated_never_panics() {
-        let key = [0xA5u8; 32];
-        let raw = [0u8; HEADER_BYTES + CHECKSUM_BYTES - 1];
-        let trunc_len: usize = kani::any();
-        kani::assume(trunc_len <= raw.len());
-        assert!(decode_entry(&key, &raw[..trunc_len]).is_err());
+        let raw = [0u8; HEADER_BYTES + CHECKSUM_BYTES + 12];
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        match split_entry_frame(&raw[..len]) {
+            Err(FrameDecodeError::TruncatedHeader) => {
+                assert!(len < HEADER_BYTES + CHECKSUM_BYTES);
+            }
+            Ok((body, checksum)) => {
+                assert!(len >= HEADER_BYTES + CHECKSUM_BYTES);
+                assert_eq!(body.len() + checksum.len(), len);
+            }
+            Err(_) => unreachable!("split_entry_frame only emits TruncatedHeader"),
+        }
     }
 
     /// Verifies that ANY symbolic single-bit mismatch in the expected 32-byte key is rejected by

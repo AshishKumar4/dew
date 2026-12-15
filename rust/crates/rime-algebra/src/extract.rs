@@ -424,6 +424,50 @@ impl MultiLevelCost {
         false
     }
 
+    /// Exact lexicographic comparison of `self`'s valued levels against precomputed scalar `best_vals`.
+    pub fn cmp_against_vals(&self, best_vals: &[f64]) -> Ordering {
+        let len = best_vals.len();
+        for i in 0..len {
+            let a = self.levels.get(i).map_or(0.0, Level::valued);
+            let b = best_vals[i];
+            if a.is_infinite() && b.is_infinite() && a.is_sign_positive() == b.is_sign_positive() {
+                continue;
+            }
+            if a < b {
+                return Ordering::Less;
+            }
+            if a > b {
+                return Ordering::Greater;
+            }
+        }
+        Ordering::Equal
+    }
+
+    /// Exact conservative lexicographic lower-bound pruning check against precomputed scalar `best_vals`.
+    pub fn strictly_worse_lower_bound_vals(&self, best_vals: &[f64]) -> bool {
+        let len = best_vals.len();
+        for i in 0..len {
+            let cur = self.levels.get(i).map_or(0.0, Level::valued);
+            let lim = best_vals[i];
+            if cur.is_nan() || lim.is_nan() {
+                return false;
+            }
+            if cur.is_infinite()
+                && lim.is_infinite()
+                && cur.is_sign_positive() == lim.is_sign_positive()
+            {
+                continue;
+            }
+            if cur > lim {
+                return true;
+            }
+            if cur < lim {
+                return false;
+            }
+        }
+        false
+    }
+
     /// Exact conservative lexicographic lower-bound pruning check for branch-and-bound.
     ///
     /// Assumes `self` is a true order-independent lower bound (`self.level[i] <= full.level[i]`
@@ -666,10 +710,18 @@ impl ExtractGraph {
         for lvl_idx in 0..self.num_levels {
             let start = level_offsets[lvl_idx];
             let end = level_offsets[lvl_idx + 1];
-            let mut summed = Vec::with_capacity(end - start);
-            for acc in &summed_acc[start..end] {
-                summed.push(acc.finish());
-            }
+            let width = end - start;
+            let summed = if width == 0 {
+                Vec::new()
+            } else if width == 1 {
+                vec![summed_acc[start].finish()]
+            } else {
+                let mut v = Vec::with_capacity(width);
+                for acc in &summed_acc[start..end] {
+                    v.push(acc.finish());
+                }
+                v
+            };
             let added = if self.level_has_added[lvl_idx] {
                 added_acc[lvl_idx].finish()
             } else {
@@ -1257,7 +1309,7 @@ fn extract_exact_dag_dense_core<F>(
     root: usize,
     step_budget: usize,
     mut best_choices: Vec<Option<usize>>,
-    mut best_cost: MultiLevelCost,
+    seed_cost: MultiLevelCost,
     mut price_nodes: F,
 ) -> Option<(Vec<Option<usize>>, MultiLevelCost)>
 where
@@ -1265,8 +1317,17 @@ where
 {
     let num_classes = graph.num_classes;
     if num_classes == 0 || root >= num_classes {
-        return Some((best_choices, best_cost));
+        return Some((best_choices, seed_cost));
     }
+
+    // Cache scalar valued levels of the incumbent in a fixed-length flat Vec<f64> so B&B
+    // pruning and incumbent updates never clone/merge nested `Vec<Level { Vec<f64> }>` objects.
+    let val_levels = graph.num_levels.max(seed_cost.levels.len());
+    let mut best_vals = vec![0.0f64; val_levels];
+    for (i, slot) in best_vals.iter_mut().enumerate() {
+        *slot = seed_cost.levels.get(i).map_or(0.0, Level::valued);
+    }
+    let mut improved = false;
 
     // Sort candidate nodes per class by immediate cost ascending so optimal branches appear first.
     let mut sorted_nodes: Vec<Vec<usize>> = graph.class_nodes.clone();
@@ -1389,7 +1450,7 @@ where
         let mut evaluated_cost: Option<MultiLevelCost> = None;
         if can_prune {
             let partial_cost = price_nodes(&chosen_buf[..chosen_len]);
-            if partial_cost.strictly_worse_lower_bound(&best_cost) {
+            if partial_cost.strictly_worse_lower_bound_vals(&best_vals) {
                 chosen_len -= 1;
                 chosen[cls] = None;
                 if frames[top_idx].next_cand >= cands.len() {
@@ -1462,9 +1523,12 @@ where
             // passed `is_partial_acyclic_dense` on insertion, so `chosen` is a complete acyclic
             // DAG rooted at `root` whose exact node set is `&chosen_buf[..chosen_len]`.
             let leaf_cost = evaluated_cost.unwrap_or_else(|| price_nodes(&chosen_buf[..chosen_len]));
-            if leaf_cost.cmp_exact(&best_cost) == Ordering::Less {
-                best_cost = leaf_cost;
+            if leaf_cost.cmp_against_vals(&best_vals) == Ordering::Less {
+                for (i, slot) in best_vals.iter_mut().enumerate() {
+                    *slot = leaf_cost.levels.get(i).map_or(0.0, Level::valued);
+                }
                 best_choices.copy_from_slice(&chosen);
+                improved = true;
             }
             let mut i = prev_needed_len;
             while i < num_classes && i < needed_len {
@@ -1480,7 +1544,21 @@ where
         }
     }
 
-    Some((best_choices, best_cost))
+    let final_cost = if improved {
+        let mut final_len = 0usize;
+        let mut ci = 0usize;
+        while ci < num_classes {
+            if let Some(nid) = best_choices[ci] {
+                chosen_buf[final_len] = nid;
+                final_len += 1;
+            }
+            ci += 1;
+        }
+        price_nodes(&chosen_buf[..final_len])
+    } else {
+        seed_cost
+    };
+    Some((best_choices, final_cost))
 }
 
 /// Exact multi-level DAG extraction via native Rust branch-and-bound sharing the exact same
