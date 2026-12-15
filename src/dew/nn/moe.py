@@ -1686,6 +1686,9 @@ def expert_dispatch[Parameters](
         raise ValueError(f"routing {indices.shape} does not describe tokens {x.shape}")
     if combined and input_weights is None:
         raise ValueError("a combined dispatch sums each token's slots by their weights, `input_weights`")
+    if initial is not None and (not combined or initial.shape[:-1] != x.shape[:-1]):
+        raise ValueError(f"an initial term {initial.shape} starts a combined dispatch's sum of each of the "
+                         f"tokens {x.shape} (`combined`)")
     mesh = jax.sharding.get_abstract_mesh()
     shards = mesh.shape.get(EXPERT_AXIS, 1)
     dispatch = resolved_dispatch(dispatch, num_experts, shards)
