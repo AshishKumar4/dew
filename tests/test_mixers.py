@@ -183,16 +183,21 @@ def test_a_qsa_layer_turning_more_dims_than_its_indexer_heads_hold_refuses_them(
 
 def test_a_qsa_indexer_reads_its_keys_at_their_own_site():
     """QSA's indexer under a layer reading its keys at a site of their own (`protocols.InputSites`, a looped
-    pass's cross-pass merge): its query heads its projection of the query's input and its keys its
-    projection of the keys' input, each as it projects that input alone."""
+    pass's cross-pass merge): its query heads those of the query's input and its keys those of the keys'
+    input, each as it reads that input alone, bit for bit (small integer rows and weights: every sum
+    exact)."""
     from dew.nn.qsa import QSA, QSAIndexer
 
     indexer = QSAIndexer(QSA(2, 16, 256, 4))
-    x, keys = jax.random.normal(jax.random.key(0), (2, 1, 8, 32))
-    params = indexer.init(jax.random.key(1), x)
-    query, key = indexer.apply(params, x, keys)
-    np.testing.assert_allclose(query, indexer.apply(params, x)[0], rtol=1e-6, atol=1e-6)
-    np.testing.assert_allclose(key, indexer.apply(params, keys)[1], rtol=1e-6, atol=1e-6)
+    rng = np.random.default_rng(15)
+    x, keys = (jnp.asarray(rng.integers(-3, 4, size=(1, 8, 32)), jnp.float32) for _ in range(2))
+    variables = indexer.init(jax.random.key(1), x)
+    projection = jax.tree.map(lambda leaf: jnp.asarray(rng.integers(-3, 4, size=leaf.shape), leaf.dtype),
+                              variables["params"]["index_qk_proj"])
+    variables = {**variables, "params": {**variables["params"], "index_qk_proj": projection}}
+    query, key = indexer.apply(variables, x, keys)
+    np.testing.assert_array_equal(query, indexer.apply(variables, x)[0])
+    np.testing.assert_array_equal(key, indexer.apply(variables, keys)[1])
 
 
 @pytest.mark.check1_shards(seeds=64, per_task=8)
