@@ -1,0 +1,106 @@
+"""Product regions the algebra pass weighs and writes on each device's own rows: where a mesh axis the
+context does not hold manual splits a region's rows alone, no launch reads its operands whole
+(`gemm.launched_whole`: the template's `placement` refused), so a step-level product under fully sharded
+data parallelism (a hyper-connection's mixes and their input gradient) stayed XLA's, each consumer a fusion
+of its own beside it. Such a region runs as each device's own call over its own rows (`sharding.on_shards`),
+its matrix and its rowless sides whole on every device, as a model's projection runs per shard
+(`projections.rows_split`, `mapped_shards`): weighed at a device's rows with the mesh's axes manual
+(`weighed`), as the launch then sees them, and replayed there (`fusion._Laid.local`)."""
+
+from __future__ import annotations
+
+import contextlib
+import math
+from collections.abc import Callable, Iterator, Sequence
+from typing import TYPE_CHECKING, NamedTuple
+
+import jax
+from jax.extend import core as jcore
+
+from dew.algebra import forms
+from dew.nn.programs import shape_of
+
+if TYPE_CHECKING:
+    from dew.algebra.fusion import Region
+
+
+class Shards(NamedTuple):
+    """How a region runs on each device's rows (`of`): its flattened rows' split (`spec`), the places among
+    its inputs each device reads whole (`whole`: its matrix, a column's or a scalar side), and its flattened
+    rows' extent on one device (`local`)."""
+
+    spec: jax.sharding.PartitionSpec
+    whole: tuple[int, ...]
+    local: int
+
+
+def of(jaxpr: jcore.Jaxpr, region: Region) -> Shards | None:
+    """How `region` of `jaxpr` runs on each device's rows (`Shards`), where an axis the context does not
+    hold manual splits its product's rows along their first axis alone (`projections.rows_split`: the
+    layout's batch axes, or an Explicit placement) and its replay lays them flat (`fusion._Laid`); None
+    where none does (a launch reads them whole already), where its rows are contracted (a kernel
+    gradient's, whose sums a split leaves partial) or grouped (group sizes counted over every device's
+    rows), for a narrowed read (its own call), and where a value of it is neither led by the rows nor
+    rowless (a scalar's or a column's), or is held reduced."""
+    from dew.nn.kernels.projections import rows_split
+    from dew.nn.sharding import automatic_axes, shard_shapes
+
+    form = region.form
+    if (form.transpose_lhs or form.grouped or region.narrowed is not None or region.laid is None
+            or not automatic_axes()):
+        return None
+    lhs, matrix = jaxpr.eqns[region.product].invars[:2]
+    split = rows_split(forms.typed(lhs, placed=True))
+    if split is None or not split or any(entry is not None for entry in split[1:]):
+        return None
+    rows = shape_of(lhs)[:-1]
+    held = [forms.aval(var).sharding.spec for var in (*region.inputs, *region.outputs)]
+    if any(spec.reduced or spec.unreduced for spec in held):
+        return None
+    if not all(shape_of(var)[:len(rows)] == rows for var in region.outputs):
+        return None
+    whole = []
+    for place, var in enumerate(region.inputs):
+        shape = shape_of(var)
+        if var is matrix or not shape or (len(shape) == 1 and shape[0] not in rows):
+            whole.append(place)
+        elif shape[:len(rows)] != rows:
+            return None
+    spec = jax.sharding.PartitionSpec(split[0])
+    (first,) = shard_shapes((jax.ShapeDtypeStruct(rows[:1], forms.aval(lhs).dtype),), (spec,))
+    return Shards(spec, tuple(whole), first.shape[0] * math.prod(rows[1:]))
+
+
+@contextlib.contextmanager
+def weighed(shards: Shards | None, shapes: Sequence[jax.ShapeDtypeStruct]
+            ) -> Iterator[list[jax.ShapeDtypeStruct]]:
+    """Within the block, `shapes` (a region's inputs as its replay reads them, `fusion._shapes`) as each
+    device's call reads them (`sharding.shard_shapes`), the context mesh's axes manual as within that call's
+    map, so a launch is weighed as it runs there (a launch's certification on its map's axes alike,
+    `templates.recurrence`); as they are where `shards` is None."""
+    if shards is None:
+        yield list(shapes)
+        return
+    from dew.nn.sharding import shard_shapes
+
+    specs = [jax.sharding.PartitionSpec() if place in shards.whole else shards.spec
+             for place in range(len(shapes))]
+    local = list(shard_shapes(shapes, specs))
+    mesh = jax.sharding.get_abstract_mesh()
+    manual = mesh.update(axis_types=(jax.sharding.AxisType.Manual,) * len(mesh.axis_names))
+    with jax.sharding.use_abstract_mesh(manual):
+        yield local
+
+
+def mapped(shards: Shards | None, call: Callable) -> Callable:
+    """`call`, a region's over its flattened inputs, run as each device's own call over its rows
+    (`sharding.on_shards`, the inputs at `shards.whole` whole on every device) where `shards` maps it;
+    `call` itself elsewhere."""
+    if shards is None:
+        return call
+    from dew.nn.sharding import on_shards
+
+    def on_rows(*inputs):
+        return on_shards(lambda *own: tuple(call(*own)), shards.spec, inputs, whole=shards.whole)
+
+    return on_rows

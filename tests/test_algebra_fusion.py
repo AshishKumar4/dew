@@ -1190,6 +1190,43 @@ def test_a_plain_programs_gradient_runs_the_template_in_either_order_through_dew
         assert_equal(ran(inside, "the compiled gradient", *operands), expected)
 
 
+def projected_with_a_float32_term(x, w, term):
+    """A projection of rows held in batch and sequence axes, a float32 term of its product's shape added and
+    the sum narrowed to bf16: a step-level product's epilogue (a hyper-connection's mixes' input gradient
+    summed with the streams' other cotangents)."""
+    return (jnp.einsum("bsk,kn->bsn", x, w, preferred_element_type=jnp.float32) + term).astype(jnp.bfloat16)
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("axis_type", ["Auto", "Explicit"])
+def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_type):
+    """An H100's projection with its epilogue, its batch split by an fsdp axis the step leaves to the
+    partitioner or places Explicit (a step-level product under fully sharded data parallelism), which no
+    launch reads whole (the template's `placement`), is the template's on each device's 128 rows with its
+    epilogue fused (`algebra.shards`: one map over the region, its matrix whole on each device), and computes
+    as written, bit for bit."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, NamedSharding
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels import tuning
+    from dew.nn.programs import equations
+
+    mesh = jax.make_mesh((2,), ("fsdp",), axis_types=(getattr(AxisType, axis_type),),
+                         devices=jax.devices()[:2])
+    x, w, _, term = draw()
+    rows = NamedSharding(mesh, P("fsdp")) if axis_type == "Explicit" else None
+    operands = (jax.device_put(x.reshape(2, 128, 512), rows), w,
+                jax.device_put(term.reshape(2, 128, 256).astype(jnp.float32), rows))
+    with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), generation.assumed("sm90"),
+          generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches):
+        found = _compare(projected_with_a_float32_term, *operands)
+        program = jax.make_jaxpr(algebra.rewritten(projected_with_a_float32_term, kernels=True))(*operands)
+    assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
+    assert any(equation.primitive.name == "shard_map" for equation in equations(program.jaxpr))
+    assert {observed.arguments.arguments["tokens"].shape[0] for observed in launches} == {128}, launches
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_mapped_products_written_casts_are_replayed_as_written():
     """A manual mesh's product of cast operands replays each as typed (row 6578) and computes as written."""
@@ -1313,7 +1350,7 @@ converted_gradient = functools.partial(converted, transposed=True)
     (converted_gradient, ((4096, 8192), (2560, 8192)), "apart")])
 def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too(program, operands, outcome):
     """An XLA epilogue leaves a bare product to price (row 15741). At sm90's lagging cells, which a measured
-    cell gives XLA's dot: a forward whose receipt times the template within `fusion.BEHIND` of it (1.099x,
+    cell gives XLA's dot: a forward whose receipt times the template within `step_ab.BEHIND` of it (1.099x,
     its fp32 sum cast to bf16 read as the bf16-out receipt's) and whose fused price at that ratio is the less
     is the template's, its launch named so; an input gradient further behind (1.208x) is the whole step's
     A/B to decide, listed; one whose fused price at its ratio (1.163x) is no less stays apart."""
