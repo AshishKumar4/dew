@@ -669,10 +669,11 @@ def _program_part(part) -> tuple | NotImplementedType:
     if isinstance(part, jcore.Literal):
         return jcore.Literal, (part.val, part.aval)
     if isinstance(part, TypedNdArray):
-        # A literal's value by its array and its whole type, as Dew makes one (`folded`'s, its sharding's
-        # and varying axes' among it). JAX's own reduce passes its weak type where its constructor takes
-        # its type, so its value comes back typed `True` or `False`.
-        return TypedNdArray, (np.asarray(part), part.aval)
+        # A literal's value by its array and its weak type (`_typed_array`), as JAX's own pickle means to
+        # carry it: its reduce passes the weak type where its constructor takes a type, so the value came
+        # back typed `True`. Its type's mesh is the tracing context's (a manual map's), which the process
+        # reading it states: a worker's kernel bound the parent's manual mesh beside its own automatic one.
+        return _typed_array, (np.asarray(part), part.aval.weak_type)
     if isinstance(part, jcore.Primitive):
         return _bound_primitive, (part.name, *_primitive_place(part))
     return NotImplemented
@@ -683,6 +684,11 @@ class _ProgramPickler(pickle.Pickler):
     pickle takes it."""
 
     reducer_override = staticmethod(_program_part)
+
+
+def _typed_array(array: np.ndarray, weak_type: bool) -> TypedNdArray:
+    """A literal's value `pickled` carried: `array`, weakly typed where `weak_type`, of no mesh."""
+    return TypedNdArray(array, ShapedArray(array.shape, array.dtype, weak_type=weak_type))
 
 
 def _rebuilt_program(constvars: list, invars: list, outvars: list, eqns: list, consts: list,
