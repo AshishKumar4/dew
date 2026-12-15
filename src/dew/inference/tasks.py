@@ -82,11 +82,11 @@ from dew.nn.numerics import Numerics
 from dew.nn.progress import END, Progress
 from dew.nn.projections import packed_like, packed_owned, staged_owned, training_split
 from dew.nn.protocols import (
-    Bounded,
     CacheCapacity,
     Layered,
     StatesVocabulary,
     TokenModel,
+    cache_ceiling,
     logits_width,
     refuse_prefix,
 )
@@ -136,9 +136,11 @@ left, behind the attention mask, to the smallest bucket that holds it and is
 at least 64. It rounds the budget up to the next power of two and trims the
 extra decode steps off the result. The call's cache is the padded prompt plus
 the rounded budget, rounded up again, and the call uses it in place of the
-model's whole `max_seq_len`. The number of rows is not bucketed. A request
-whose buckets would exceed `max_seq_len` keeps its own shapes, so the model
-refuses exactly the requests it would refuse without buckets. A request with
+model's whole `max_seq_len`, up to the longest cache it admits (`cache_ceiling`:
+the context its checkpoint states, past the cache it opens by default). The
+number of rows is not bucketed. A request whose buckets would exceed that
+ceiling keeps its own shapes, so the model refuses exactly the requests it
+would refuse without buckets. A request with
 media or multi-axis positions also keeps its own shapes.
 """
 
@@ -257,17 +259,6 @@ def shape_bucket(value: int, smallest: int) -> int:
         if bucket >= value and bucket >= smallest:
             return bucket
     return value
-
-
-def cache_ceiling(model: nn.Module) -> int | None:
-    """Return the largest cache the model admits, or None where it declares none.
-
-    A `Bounded` decoder declares `max_seq_len`, and a wrapper answers for
-    the decoder it holds; `dew.sampling.text._validated` reads the same
-    field to refuse a request too large for it.
-    """
-    declared = model.max_seq_len if isinstance(model, Bounded) else None
-    return declared if type(declared) is int else None
 
 
 def _bucketed(inputs: ModelInputs, budget: int, ceiling: int | None

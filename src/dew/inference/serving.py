@@ -131,7 +131,6 @@ from dew.inference.serving_kernel import (
 from dew.inference.tasks import (
     Processor,
     TextGeneration,
-    cache_ceiling,
     cache_sized,
     generation_budget,
     prepared_inputs,
@@ -157,7 +156,7 @@ from dew.nn.kv_cache import GROUPS, POOLED, ROUNDING_KEYS, KVCache, is_paged, le
 from dew.nn.numerics import Numerics
 from dew.nn.progress import END, Progress
 from dew.nn.projections import pack_projections, packed_layout
-from dew.nn.protocols import CrossAttending, Layered, ProjectionGroup, Serving, StagedStacks
+from dew.nn.protocols import CrossAttending, Layered, ProjectionGroup, Serving, StagedStacks, cache_ceiling
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import FORWARD, placing, whole
 from dew.nn.visibility import with_served_blocks
@@ -668,11 +667,11 @@ class PagedKV:
     (`dew.inference.pages`)."""
     shared: bool = False
     """Pages only where they pay (`_pages_pay`): where a server over them keeps a prefix cache, its caller's
-    requests repeating prompts (a group's samples of one, a session's turns), the model's max_seq_len holds a
-    row in whole pages (`_holds`), and, where the server chooses pages over whole rows, its rows are at least
-    the measured crossover's capacity (`SHARED_PAGES_FROM`): a stated `prefix_cache` or `host_pages`, or
-    pages a layout declares, hold at any capacity (`_measured`, row 13278); the model's own layout elsewhere
-    (rows 5374, 5375, 7420, `PAGE_SIZE`)."""
+    requests repeating prompts (a group's samples of one, a session's turns), the model's longest cache
+    (`cache_ceiling`) holds a row in whole pages (`_holds`), and, where the server chooses pages over whole
+    rows, its rows are at least the measured crossover's capacity (`SHARED_PAGES_FROM`): a stated
+    `prefix_cache` or `host_pages`, or pages a layout declares, hold at any capacity (`_measured`, row
+    13278); the model's own layout elsewhere (rows 5374, 5375, 7420, `PAGE_SIZE`)."""
 
     def __post_init__(self) -> None:
         if self.layout is not None and (self.page_size is not None or self.pages is not None):
@@ -2004,17 +2003,17 @@ of that workload: matched sweeps by device, concurrency, context and sharing wou
 def _pages_pay(model: nn.Module, paged: KVCache, capacity: int, strategy: Strategy,
                prefill_mesh: Mesh | None, *, measured: bool = True) -> bool:
     """Whether shared pages (`PagedKV.shared`) pay over whole rows of `capacity` slots: a server over
-    `paged` keeps a prefix cache (`_reuses_prefixes`), the model's max_seq_len holds a row in whole pages
-    (`_holds`), and, where `measured` (pages chosen over whole rows, not a model's own), the row is at
-    least the measured crossover's (`SHARED_PAGES_FROM`)."""
+    `paged` keeps a prefix cache (`_reuses_prefixes`), the model's longest cache (`cache_ceiling`) holds a
+    row in whole pages (`_holds`), and, where `measured` (pages chosen over whole rows, not a model's own),
+    the row is at least the measured crossover's (`SHARED_PAGES_FROM`)."""
     return ((not measured or (type(capacity) is int and capacity >= SHARED_PAGES_FROM))
             and _holds(model, capacity, paged.page_size)
             and _reuses_prefixes(model, paged, strategy, prefill_mesh))
 
 
 def _holds(model: nn.Module, capacity: int, page_size: int | None) -> bool:
-    """Whether `model`'s max_seq_len holds a row of `capacity` slots in whole pages of `page_size`
-    (`_rounded`), which `_served_layout` refuses where it does not."""
+    """Whether `model`'s longest cache (`cache_ceiling`) holds a row of `capacity` slots in whole pages of
+    `page_size` (`_rounded`), which `_served_layout` refuses where it does not."""
     ceiling = cache_ceiling(model)
     return (ceiling is not None and type(capacity) is int and capacity > 0
             and _rounded(capacity, ceiling, page_size) >= capacity)
@@ -2081,11 +2080,12 @@ def _moved[T](tree: T, sharding: jax.sharding.Sharding | Callable[[jax.Array], j
 def _served_layout(model: nn.Module, kv_cache: KVCache | None,
                    capacity: int) -> tuple[nn.Module, KVCache, int]:
     """The served model over the layout `kv_cache` (`_laid`), the model's own where it is, its cache
-    layout, and its rows' `capacity` rounded (`_rounded`), refused where the model's max_seq_len holds it in
-    no whole pages."""
+    layout, and its rows' `capacity` rounded (`_rounded`), refused where the model's longest cache
+    (`cache_ceiling`: the context its checkpoint states, past the cache it opens by default) holds it in no
+    whole pages."""
     ceiling = cache_ceiling(model)
     if ceiling is None:
-        raise ValueError("a server needs a model that declares max_seq_len for its cache")
+        raise ValueError("a server needs a model that declares its cache (max_seq_len)")
     if type(capacity) is not int or capacity < 1:
         raise ValueError("capacity must be a positive number of cache slots per row")
     if kv_cache is not None and not (isinstance(model, Layered) and kv_cache == model.kv_cache):
@@ -2095,17 +2095,17 @@ def _served_layout(model: nn.Module, kv_cache: KVCache | None,
     layout = model.kv_cache if isinstance(model, Layered) else KVCache()
     rounded = _rounded(capacity, ceiling, layout.page_size)
     if rounded < capacity:
-        raise ValueError(f"a capacity of {capacity} passes the model's max_seq_len of {ceiling}"
+        raise ValueError(f"a capacity of {capacity} passes the model's longest cache of {ceiling}"
                          + ("" if layout.page_size is None else f" in whole pages of {layout.page_size}"))
     return model, layout, rounded
 
 
 def _rounded(capacity: int, ceiling: int, page_size: int | None) -> int:
     """A row's `capacity` slots rounded up to whole 64-slot tiles and whole pages of `page_size` within the
-    model's max_seq_len `ceiling`, below `capacity` where the ceiling holds it in no whole pages: one
+    model's longest cache `ceiling`, below `capacity` where the ceiling holds it in no whole pages: one
     program serves one capacity, so the cache holds whole tiles of it rather than a power-of-two bucket
     (every decode step's attention reads each slot, and a capacity of 384 bucketed to 512 read a third
-    more), and a model shorter than the tiles keeps whole pages within its max_seq_len, which no row
+    more), and a model shorter than the tiles keeps whole pages within its longest cache, which no row
     passes."""
     unit = math.lcm(64, page_size or 64)
     page = page_size or 1
