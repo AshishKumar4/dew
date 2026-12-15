@@ -485,8 +485,13 @@ def raised_registers(consumers: int, programs: int = 1, producer: int | None = N
     lowers to `producer` a thread (`producer_floor`, a model's own where it states another,
     `RegisterModel.cap`) and the `joined` roles: `role_registers` of the consumers' equal weights beside
     theirs (one consumer's 248 at one program and 232 at two; two consumers' 240 at one)."""
-    weights = (1,) * consumers + tuple(weight for weight, count in joined for _ in range(count))
-    return role_registers((*weights, 0), programs, floor=producer)[0]
+    return role_registers(_raised_weights(consumers, joined), programs, floor=producer)[0]
+
+
+def _raised_weights(consumers: int, joined: JoinedShares) -> tuple[float, ...]:
+    """The weights of a program of `consumers` consumer warpgroups beside the `joined` roles and its producer
+    (`raised_registers`'s split)."""
+    return (*(1,) * consumers, *(weight for weight, count in joined for _ in range(count)), 0)
 
 
 def joined_warpgroups(joined: JoinedShares) -> int:
@@ -496,15 +501,26 @@ def joined_warpgroups(joined: JoinedShares) -> int:
 
 def role_registers(weights: tuple[float, ...], programs: int = 1,
                    floor: int | None = None) -> tuple[int, ...]:
-    """The registers a thread of each of a program's warpgroups is moved to by setmaxnreg: `_role_registers`
+    """The registers a thread of each of a program's warpgroups is moved to by setmaxnreg: `_role_split`
     on the multiprocessor the launches derive for (`facts`), the floor a producer lowers to `producer_floor`
     where none is given."""
-    return _role_registers(weights, programs, producer_floor() if floor is None else floor, facts())
+    floor = producer_floor() if floor is None else floor
+    if (split := _role_split(weights, programs, floor, facts())) is None:
+        raise ValueError(f"warpgroups of weights {weights} at floor {floor} split past setmaxnreg's range, "
+                         f"or lower a warpgroup past the {entry_registers(len(weights), programs)} registers "
+                         f"a thread launches with: setmaxnreg.dec lowers, never raises")
+    return split
+
+
+def role_split_holds(weights: tuple[float, ...], programs: int = 1, floor: int | None = None) -> bool:
+    """Whether a program's warpgroups of `weights` split its registers at `programs` a multiprocessor
+    (`role_registers`, which refuses a split that does not)."""
+    return _role_split(weights, programs, producer_floor() if floor is None else floor, facts()) is not None
 
 
 @functools.lru_cache(maxsize=1024)
-def _role_registers(weights: tuple[float, ...], programs: int, floor: int,
-                    multiprocessor: Multiprocessor) -> tuple[int, ...]:
+def _role_split(weights: tuple[float, ...], programs: int, floor: int,
+                multiprocessor: Multiprocessor) -> tuple[int, ...] | None:
     """The registers a thread of each of a program's warpgroups is moved to by setmaxnreg
     (`handoffs.Schedule`'s roles), `programs` programs held by a multiprocessor at once: a warpgroup of weight
     0 lowers to `floor` (`producer_floor`), and the rest of the program's launch pool is shared among the
@@ -514,15 +530,14 @@ def _role_registers(weights: tuple[float, ...], programs: int, floor: int,
     cannot exceed the initial CTA launch", NVIDIA forums 302068): four consumers' 640 threads launch at 96 a
     thread, so they hold 104, where the multiprocessor's share would ask 112 and wait for registers no warp
     gives back. Each warpgroup's move one way from the entry share (`handoffs.Schedule.run`: setmaxnreg.inc
-    to a count at or above it, .dec to one at or below it, PTX ISA 9.7.21.5), so a lowered warpgroup's
-    `floor` past the entry share, or a share outside setmaxnreg's range, is refused, not clamped."""
+    to a count at or above it, .dec to one at or below it, PTX ISA 9.7.21.5); None where no split holds: a
+    lowered warpgroup's `floor` past the entry share, or a share outside setmaxnreg's range."""
     # The facts `role_registers` keys this call on are the context's (`facts`), which `raise_ceiling` and
     # `entry_registers` read.
     steps, ceiling, entry = multiprocessor.raises(), raise_ceiling(), entry_registers(len(weights), programs)
     step = steps.step
     if 0 in weights and floor > entry:
-        raise ValueError(f"a lowered warpgroup's floor of {floor} registers passes the {entry} a thread of "
-                         f"{len(weights)} warpgroups launches with: setmaxnreg.dec lowers, never raises")
+        return None
     pool = (entry * len(weights) - floor * weights.count(0)) * THREADS
     raised = {index: weight for index, weight in enumerate(weights) if weight}
     held = {}
@@ -537,9 +552,8 @@ def _role_registers(weights: tuple[float, ...], programs: int, floor: int,
             pool -= ceiling * THREADS
             del raised[index]
     budgets = tuple(held.get(index, floor) for index in range(len(weights)))
-    if outside := [budget for budget in budgets if not steps.lowest <= budget <= steps.highest]:
-        raise ValueError(f"warpgroups of weights {weights} at floor {floor} split {budgets}: {outside} "
-                         f"outside setmaxnreg's {steps.lowest} to {steps.highest}")
+    if any(not steps.lowest <= budget <= steps.highest for budget in budgets):
+        return None
     return budgets
 
 
@@ -692,10 +706,11 @@ def register_programs(family: "Family", consumers: int, registers: int | None = 
     most = resident_warpgroups() // groups
     if held:
         most = min(most, facts().registers // held)
-    # A residency whose entry share is below the producer's floor holds none of the launch: its producer's
-    # setmaxnreg.dec raises none (`role_registers` refuses the split), so a lower residency is asked.
+    # A residency whose registers no split of its roles holds (`role_split_holds`: a producer's floor past its
+    # entry share, a joined role's share below setmaxnreg's least) holds none of the launch, so a lower
+    # residency is asked; a program with no producer (`floor` 0) holds the entry share, splitting nothing.
     return next((n for n in range(most, 0, -1)
-                 if floor <= entry_registers(groups, n)
+                 if (not floor or role_split_holds(_raised_weights(consumers, shares), n, producer))
                  and need <= family.registers(consumers, n, producer, joined=joined)), 0)
 
 

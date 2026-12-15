@@ -178,6 +178,18 @@ def test_a_producer_floor_past_a_residencys_entry_share_takes_a_lower_residency(
         assert mosaic_sm90.WGMMA.programs(2, registers=64, producer=88) == 1
 
 
+def test_a_joined_roles_share_below_setmaxnregs_least_takes_a_lower_residency():
+    """An H100's warpgroup MMA launch of one consumer at 32 registers beside a quarter-weight joined role and
+    its producer at 24: five and four programs a multiprocessor leave the joined role 8 and 16 a thread,
+    below setmaxnreg's least, so its residency search asks three, whose split holds (row 16925's review)."""
+    from dew.nn.kernels.templates import mosaic_sm90
+
+    joined = ((handoffs.Role("reader", weight=0.25), 1),)
+    with generation.assumed("sm90"):
+        assert mosaic_sm90.WGMMA.programs(1, registers=32, producer=24, joined=joined) == 3
+        assert not any(resources.role_split_holds((1, 0.25, 0), programs, floor=24) for programs in (4, 5))
+
+
 @pytest.mark.parametrize("target", ["sm90", "sm100"])
 def test_a_programs_register_split_moves_each_warpgroup_one_way_within_its_launch(target):
     """Each split of a program's registers among its roles (`resources.role_registers`: consumers, a
