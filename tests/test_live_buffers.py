@@ -139,6 +139,94 @@ def test_a_residual_states_the_named_values_its_readers_make_inside_their_fusion
         (interval.instruction, interval.op_name, interval.names, interval.fused) for interval in intervals]
 
 
+
+def test_routed_rows_sorted_and_summed_on_a_gpu_scale_with_the_rows():
+    """Rows routed by a sort of their keys (an expert dispatch's argsort, which XLA's GPU compile makes a CUB
+    sort custom call) and summed cumulatively (a gated delta net's cumulative decay, a `scan`) keep the rows
+    they descend from: no buffer of the step's leaves unknown whether a microbatch's rows scale it, where
+    those two read as unknown and every routed projection behind them did too (a looped hybrid's experts'
+    buffers, most of its unknown bytes, which a fit search's forecast priced as freed). Compiled for a
+    compile-only GPU, whose heap simulation states each buffer's interval."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    placed = NamedSharding(Mesh(compile_only_gpus("sm90", 1), ("x",)), PartitionSpec())
+    rows = jax.ShapeDtypeStruct((65536, 64), jnp.float32, sharding=placed)
+    keys = jax.ShapeDtypeStruct((65536,), jnp.float32, sharding=placed)
+    weight = jax.ShapeDtypeStruct((64, 64), jnp.float32, sharding=placed)
+
+    def routed(rows, keys, weight):
+        order = jnp.argsort(keys)
+        projected = jnp.tanh(rows[order] @ weight)
+        return jnp.cumsum(projected, axis=0) @ weight.T
+
+    with uncached():
+        compiled = jax.jit(routed).lower(rows, keys, weight).compile()
+    intervals = live_intervals(compiled)
+    assert intervals is not None
+    scaled = frozenset({(0, 0), (1, 0)})
+    unknown = [(interval.instruction, interval.op_name, interval.shape, interval.dims)
+               for interval in intervals if interval.kind != "parameter" and interval.scales(scaled) is None]
+    assert not unknown, unknown
+
+
+def test_a_gather_through_a_generated_table_keeps_the_rows_its_caller_states():
+    """A gather through a slot table its program generates (an expert dispatch's slots, an iota's, whose
+    count its trace computed from the rows) leaves its slots' extent unknown, unless its caller states their
+    rows as a launch states its outputs' (`output_dims`, through `set_xla_metadata`): then it reads as
+    stated. One stated unknown (an output's null), or stated at another rank than the gather's, is read as
+    any gather."""
+    from live_buffers_support import descended
+
+    def gathered(stated: str | None) -> tuple:
+        attributes = "" if stated is None else f", frontend_attributes={{output_dims=\"{stated}\"}}"
+        return descended(
+            "HloModule m, entry_computation_layout={(f32[8,4]{1,0})->f32[16,4]{1,0}}\n\n"
+            "ENTRY e {\n"
+            "  rows = f32[8,4]{1,0} parameter(0)\n"
+            "  slots = s32[16,1]{1,0} iota(), iota_dimension=0\n"
+            "  ROOT g = f32[16,4]{1,0} gather(rows, slots), offset_dims={1}, collapsed_slice_dims={0},\n"
+            "    start_index_map={0}, index_vector_dim=1, slice_sizes={1,4}" + attributes + "\n"
+            "}\n")["g"]
+
+    assert gathered(None) == (None, frozenset({(0, 1)}))
+    assert gathered("[null]") == gathered("[[[[0,0]]]]") == (None, frozenset({(0, 1)}))
+    assert gathered("[[[[0,0]],[[0,1]]]]") == (frozenset({(0, 0)}), frozenset({(0, 1)}))
+
+
+def test_a_loops_condition_reads_its_state_as_its_body_does():
+    """A while loop's condition, whose parameter XLA may allocate apart from the loop's state (a ragged dot's
+    groups loop on a GPU), reads that state as its body does: its parameter descends from the rows the state
+    holds, where the condition was never read and every buffer of its own was unknown."""
+    from live_buffers_support import descended
+
+    found = descended(
+        "HloModule m, entry_computation_layout={(f32[8,4]{1,0})->(s32[], f32[8,4]{1,0})}\n\n"
+        "body {\n"
+        "  p = (s32[], f32[8,4]{1,0}) parameter(0)\n"
+        "  i = s32[] get-tuple-element(p), index=0\n"
+        "  x = f32[8,4]{1,0} get-tuple-element(p), index=1\n"
+        "  one = s32[] constant(1)\n"
+        "  j = s32[] add(i, one)\n"
+        "  y = f32[8,4]{1,0} add(x, x)\n"
+        "  ROOT t = (s32[], f32[8,4]{1,0}) tuple(j, y)\n"
+        "}\n\n"
+        "cond {\n"
+        "  state = (s32[], f32[8,4]{1,0}) parameter(0)\n"
+        "  k = s32[] get-tuple-element(state), index=0\n"
+        "  n = s32[] constant(3)\n"
+        "  ROOT lt = pred[] compare(k, n), direction=LT\n"
+        "}\n\n"
+        "ENTRY e {\n"
+        "  rows = f32[8,4]{1,0} parameter(0)\n"
+        "  zero = s32[] constant(0)\n"
+        "  init = (s32[], f32[8,4]{1,0}) tuple(zero, rows)\n"
+        "  ROOT w = (s32[], f32[8,4]{1,0}) while(init), condition=cond, body=body\n"
+        "}\n")
+    assert found.get("state") == [(), (frozenset({(0, 0)}), frozenset({(0, 1)}))], found.get("state")
+
+
 def test_a_value_named_past_a_nested_fusions_result_is_kept_inside():
     """Walk nested fusions through the output slot read by the caller."""
     from live_buffers_support import read

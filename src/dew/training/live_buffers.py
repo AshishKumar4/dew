@@ -1157,8 +1157,9 @@ def provenance(module, argument: Callable[[int], int | None] | None = None):
     list of its elements'. Read through the dimension maps each op states (a dot's and a cuBLAS call's
     dimension numbers, a reduce's, broadcast's and transpose's dimensions, a reshape's and bitcast's merges, a
     gather's and a convolution's dimension numbers), into fusion, call and conditional bodies from their
-    callers' operands, and over a while loop's body to a fixed point; a custom call states its own in its
-    `output_dims` frontend attribute, else its dimensions are unknown. An instruction a computation called
+    callers' operands, and over a while loop's body to a fixed point, a sort's and a scan's outputs their
+    operands' positions; a custom call states its own in its `output_dims` frontend attribute (XLA's CUB sort
+    read as a sort), else its dimensions are unknown. An instruction a computation called
     from several places reaches holds them all. `argument` maps an entry parameter to the call's argument it
     holds (`Assignment`)."""
     computations = {computation.id: computation for computation in module.computations}
@@ -1200,8 +1201,8 @@ def _of(instruction, operands, operand_shapes, parameters,
         return operands[0][instruction.tuple_index]
     if opcode in _SAME_POSITIONS:
         return _same_positions(shape, operands)
-    if opcode in ("sort", "scatter"):
-        return _reordered(opcode, shape, operands)
+    if opcode in ("sort", "scatter", "scan"):
+        return _reordered(opcode, shape, operands, operand_shapes)
     if opcode == "broadcast":
         dims: list[Any] = [frozenset()] * len(shape.dimensions)
         for axis, placed in enumerate(instruction.dimensions):
@@ -1247,14 +1248,30 @@ def _of(instruction, operands, operand_shapes, parameters,
     return _filled(shape, None)
 
 
-def _reordered(opcode, shape, operands):
+def _reordered(opcode, shape, operands, operand_shapes):
     """Scatter updates each destination independently. Sort permutes arrays of a common shape.
-    An argsort's iota and every gather it indexes shrink with the keys."""
+    An argsort's iota and every gather it indexes shrink with the keys. A scan's outputs keep their
+    operands' positions (`_scanned`)."""
+    if opcode == "scan":
+        return _scanned(shape, operands, operand_shapes)
     if not shape.tuple_shapes:
         return operands[0]
     if opcode == "scatter":
         return list(operands[:len(shape.tuple_shapes)])
     return [_same_positions(shape.tuple_shapes[0], operands)] * len(shape.tuple_shapes)
+
+
+def _scanned(shape, operands, operand_shapes):
+    """A scan's provenance (a cumulative sum's): each output its operands' of its own shape at their positions
+    (an output its input's, a carry its initial value's), unknown where no operand has its shape."""
+    def alike(element):
+        held = [operand for operand, given in zip(operands, operand_shapes, strict=True)
+                if not given.tuple_shapes and list(given.dimensions) == list(element.dimensions)]
+        return _same_positions(element, held) if held else _filled(element, None)
+
+    if shape.tuple_shapes:
+        return [alike(element) for element in shape.tuple_shapes]
+    return alike(shape)
 
 
 def _parameter(number: int | None, shape, index: tuple[int, ...]):
@@ -1412,7 +1429,14 @@ def _reduced(instruction, operands, shape):
 
 def _gathered(instruction, operands) -> Dims:
     """A gather's provenance: its offset dimensions the operand's it keeps, in order; its batch dimensions the
-    start indices', in order, with an operand batching dimension's beside its indices' own."""
+    start indices', in order, with an operand batching dimension's beside its indices' own; or as its
+    `output_dims` frontend attribute states it, as a custom call's (`_custom`): a gather through a slot
+    table its program generates, whose rows its caller proves (an expert dispatch's routes). One stated
+    unknown (null) states nothing, nor one of another rank than the gather XLA compiled (its own,
+    canonicalized past what its caller stated, a unit index dimension added): it is read as any gather."""
+    stated = json.loads(instruction.frontend_attributes.map.get("output_dims") or "[null]")
+    if stated and stated[0] is not None and len(stated[0]) == len(instruction.shape.dimensions):
+        return _stated_dims(stated[0], operands)
     numbers, (operand, indices) = instruction.gather_dimension_numbers, operands[:2]
     offsets = list(numbers.offset_dims)
     dropped = set(numbers.collapsed_slice_dims) | set(numbers.operand_batching_dims)
@@ -1442,14 +1466,22 @@ def _gathered(instruction, operands) -> Dims:
 
 def _loop(initial, called, evaluate):
     """A while loop's provenance: its state's, its body's output joined into it until the body adds nothing
-    (sets only grow, so it ends)."""
-    body = called[0]  # XLA's while names its body first, its condition second.
+    (sets only grow, so it ends); its condition reads that state too, so its own buffers (its parameter, a
+    view of the loop's state XLA allocates apart: a ragged dot's groups loop's) descend as the state does."""
+    body, condition = called[0], called[1:]  # XLA's while names its body first, its condition second.
     state = initial
     while True:
         joined = _joined(state, evaluate(body, {0: state}))
         if joined == state:
+            for reading in condition:
+                evaluate(reading, {0: state})
             return state
         state = joined
+
+
+_SORTS = frozenset(("xla.gpu.ext.cub_sort_keys", "xla.gpu.ext.cub_sort_pairs"))
+"""XLA's GPU sorts as custom calls (CUB's radix sort, which a large `sort` becomes): its sorted keys, and
+values where it sorts pairs, then its scratch."""
 
 
 def _custom(instruction, operands, shape):
@@ -1458,7 +1490,7 @@ def _custom(instruction, operands, shape):
     one unknown; `dew.nn.kernels.templates.outputs`), an output it updates in place its operand's, as its
     `operand_dims` attribute states that operand where it does (a buffer a launch fills, whose own provenance
     is a constant's: `outputs.OPERAND_DIMS`); a cuBLAS call's from its dot's dimension numbers, its
-    workspace's from none; else unknown."""
+    workspace's from none; a CUB sort's as a sort's (`_SORTS`); else unknown."""
     attributes = instruction.frontend_attributes.map
     stated, filled = attributes.get("output_dims"), attributes.get("operand_dims")
     # An output's alias by its place among the call's results: a lone result's index empty, its place first.
@@ -1481,6 +1513,13 @@ def _custom(instruction, operands, shape):
             else:
                 # Stated unknown (null), or past the outputs stated (a kernel's scratch): unknown.
                 outputs.append(_filled(element, None))
+        return outputs if shape.tuple_shapes else outputs[0]
+    if instruction.custom_call_target in _SORTS:
+        # Each sorted output its operands' positions, as a `sort`'s (`_reordered`); its trailing scratch
+        # none's.
+        elements = list(shape.tuple_shapes) if shape.tuple_shapes else [shape]
+        outputs = [_same_positions(element, operands) if index < len(operands)
+                   else _filled(element, frozenset()) for index, element in enumerate(elements)]
         return outputs if shape.tuple_shapes else outputs[0]
     if xla_gemm(instruction.custom_call_target):
         config = json.loads(instruction.backend_config or "{}")
