@@ -27,11 +27,13 @@ from dew.objectives.rl import GRPOObjective, RolloutScheduler
 from dew.objectives.rl.sessions import (
     ADVANTAGES_KEY,
     BEHAVIOR_LOG_PROBS_KEY,
+    DISTILLED_SUPPORT_KEY,
     IDS_KEY,
     OLD_LOG_PROBS_KEY,
     POSITIONS_KEY,
     RESPONSE_MASK_KEY,
     SEGMENT_IDS_KEY,
+    TEACHER_LOG_PROBS_KEY,
 )
 from dew.sampling import Sampling
 from dew.training import TrainerAdvanced
@@ -287,7 +289,8 @@ def test_a_grpo_policy_rewarded_for_its_language_learns_it():
 
 
 OPRD_SEEDS = 32
-"""Check 1's declared seeds for on-policy reverse distillation's projected surrogate against its dense formula."""
+"""Check 1's declared seeds for on-policy reverse distillation's projected surrogate against its dense
+formula."""
 
 
 def _oprd_drawn(seed):
@@ -302,15 +305,16 @@ def _oprd_drawn(seed):
     targets[1, 0] = -1
     return (jnp.asarray(rng.standard_normal((rows, width, features)), jnp.float32),
             jnp.asarray(rng.standard_normal((features, vocab)), jnp.float32), jnp.asarray(ids, jnp.int32),
-            jnp.asarray(targets, jnp.int32), jnp.asarray(rng.standard_normal((rows, width, kept)), jnp.float32),
+            jnp.asarray(targets, jnp.int32),
+            jnp.asarray(rng.standard_normal((rows, width, kept)), jnp.float32),
             jnp.asarray(rng.standard_normal((rows, width)), jnp.float32),
             jnp.asarray(rng.standard_normal(()), jnp.float32))
 
 
-def _oprd_dense(hidden, matrix, ids, targets, teacher, ascent):
-    """The surrogate's formula over the full vocabulary's logits read at each support (the plain arm), and
+def _oprd_dense(logits, ids, targets, teacher, ascent):
+    """The surrogate's formula over the full vocabulary's `logits` read at each support (the plain arm), and
     each token's projection of its ascent on its descent."""
-    z = jnp.take_along_axis(jnp.einsum("bsd,dv->bsv", hidden, matrix), jnp.maximum(ids, 0), axis=-1)
+    z = jnp.take_along_axis(logits, jnp.maximum(ids, 0), axis=-1)
     valid = (ids >= 0) & (targets >= 0)[..., None] & (ascent != 0)[..., None]
     log_pi = jax.nn.log_softmax(jnp.where(valid, z, -jnp.inf), axis=-1, where=valid)
     log_teacher = jax.nn.log_softmax(jnp.where(valid, teacher, -jnp.inf), axis=-1, where=valid)
@@ -334,16 +338,94 @@ def test_on_policy_reverse_distillations_surrogate_is_its_dense_formula_over_eac
 
     def blocked(hidden, matrix, ids, targets, teacher, ascent, cotangent):
         return with_gradients(lambda hidden: oprd_surrogate_loss(
-            hidden, OutputTable(matrix, vocab_major=False), targets, ids, teacher, ascent)[0])(hidden, cotangent)
-
-    def dense(hidden, matrix, ids, targets, teacher, ascent, cotangent):
-        return with_gradients(lambda hidden: _oprd_dense(hidden, matrix, ids, targets, teacher, ascent)[0])(
+            hidden, OutputTable(matrix, vocab_major=False), targets, ids, teacher, ascent)[0])(
             hidden, cotangent)
 
-    assert_as_exact(blocked, dense, _oprd_drawn, "on-policy reverse distillation's surrogate", seeds=OPRD_SEEDS)
+    def dense(hidden, matrix, ids, targets, teacher, ascent, cotangent):
+        return with_gradients(lambda hidden: _oprd_dense(
+            jnp.einsum("bsd,dv->bsv", hidden, matrix), ids, targets, teacher, ascent)[0])(hidden, cotangent)
+
+    assert_as_exact(blocked, dense, _oprd_drawn, "on-policy reverse distillation's surrogate",
+                    seeds=OPRD_SEEDS)
     hidden, matrix, ids, targets, teacher, ascent, _ = _oprd_drawn(0)
-    _, projection = _oprd_dense(hidden, matrix, ids, targets, teacher, ascent)
+    _, projection = _oprd_dense(jnp.einsum("bsd,dv->bsv", hidden, matrix), ids, targets, teacher, ascent)
     gradient = jax.grad(lambda hidden: oprd_surrogate_loss(
         hidden, OutputTable(matrix, vocab_major=False), targets, ids, teacher, ascent)[0])(hidden)
     still = np.asarray(projection) <= 0
     assert still.any() and (~still).any() and not np.any(np.asarray(gradient)[still]), projection
+
+
+OPRD_GRPO_SEEDS = 16
+"""Check 1's declared seeds for a GRPO step with on-policy reverse distillation against its policy term plus
+the surrogate's dense formula."""
+
+
+def _distilled_batch(seed):
+    """Three rows of twelve ids over a vocabulary of 16, each trained after its fourth (a row's last three
+    not), its old and behavior log-probabilities left to the policy's, and each id's student top-4
+    support, most holding the id, with its teacher's log-probabilities."""
+    rng = np.random.default_rng([0x0B7E, seed])
+    rows, width, vocab, kept = 3, 12, 16, 4
+    ids = rng.integers(1, vocab, (rows, width))
+
+    def support_of(token, inside: bool):
+        others = rng.choice(np.setdiff1d(np.arange(vocab), [token]), kept - inside, replace=False)
+        return np.concatenate([[token], others]) if inside else others
+
+    support = np.stack([np.stack([support_of(token, rng.random() < 0.7) for token in row]) for row in ids])
+    mask = np.zeros((rows, width), np.float32)
+    mask[:, 4:] = 1
+    mask[-1, -3:] = 0
+    return {IDS_KEY: ids.astype(np.int32), SEGMENT_IDS_KEY: np.ones((rows, width), np.int32),
+            POSITIONS_KEY: np.broadcast_to(np.arange(width, dtype=np.int32), (rows, width)).copy(),
+            RESPONSE_MASK_KEY: mask,
+            ADVANTAGES_KEY: np.repeat(rng.standard_normal((rows, 1)), width, axis=1).astype(np.float32),
+            DISTILLED_SUPPORT_KEY: support.astype(np.int32),
+            TEACHER_LOG_PROBS_KEY: rng.standard_normal((rows, width, kept)).astype(np.float32)}
+
+
+def test_a_grpo_step_distilling_on_policy_adds_the_surrogate_of_its_policy_terms_own_ascent():
+    """A GRPO step with `oprd_lambda` (its old and behavior likelihoods the policy's, so each trained token's
+    ascent in its log-probability is its advantage) is its policy term plus that weight times the projected
+    surrogate's dense formula over the policy's full logits at each id's support, tempered as the sampler's,
+    reduced over the policy term's tokens, in its loss and its parameters' gradient (check 1); and past its
+    decay's updates it is its policy term alone."""
+    from dew.objectives.base import Step
+
+    vocab, width, weight, temperature = 16, 12, 0.5, 0.7
+    model = TinyHead(vocab_size=vocab)
+    plain = GRPOObjective(model, width - 1, sampling_temperature=temperature)
+    distilling = GRPOObjective(model, width - 1, sampling_temperature=temperature, oprd_lambda=weight,
+                               oprd_decay_steps=4)
+    initialize = jax.jit(plain.init)
+
+    def drawn(seed):
+        params = initialize(jax.random.key(seed))
+        batch = _distilled_batch(seed)
+        policy = np.asarray(plain.packed_log_probs(params, batch))
+        return params, {**batch, OLD_LOG_PROBS_KEY: policy, BEHAVIOR_LOG_PROBS_KEY: policy}
+
+    def loss(objective, params, batch, updates=0):
+        step = Step(step=jnp.asarray(updates), key=jax.random.key(0), ema=None)
+        return objective.loss(params, batch, step)[0].mean()[0]
+
+    def surrogate(params, batch):
+        mask = jnp.asarray(batch[RESPONSE_MASK_KEY])
+        ids = jnp.asarray(batch[IDS_KEY])
+        logits = model.apply(params, ids)[:, :-1] / temperature
+        targets = jnp.where(mask[:, 1:] != 0, ids[:, 1:], -1)
+        ascent = (jnp.asarray(batch[ADVANTAGES_KEY]) * mask)[:, 1:]
+        total, _ = _oprd_dense(logits, jnp.asarray(batch[DISTILLED_SUPPORT_KEY])[:, 1:], targets,
+                               jnp.asarray(batch[TEACHER_LOG_PROBS_KEY])[:, 1:], ascent)
+        return total / jnp.sum(mask)
+
+    def distilled(params, batch):
+        return jax.value_and_grad(lambda params: loss(distilling, params, batch))(params)
+
+    def formula(params, batch):
+        return jax.value_and_grad(
+            lambda params: loss(plain, params, batch) + weight * surrogate(params, batch))(params)
+
+    assert_as_exact(distilled, formula, drawn, "a GRPO step distilling on-policy", seeds=OPRD_GRPO_SEEDS)
+    params, batch = drawn(0)
+    assert float(loss(distilling, params, batch, updates=4)) == float(loss(plain, params, batch))

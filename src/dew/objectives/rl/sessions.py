@@ -109,6 +109,13 @@ SUPPORT_COLUMNS_KEY = "support_columns"
 """`[rows, capacity]`: for each `support_ids` entry, the column of the sampled
 id whose support it belongs to; -1 on padding. A sampled id with no entry was
 drawn from the whole vocabulary."""
+DISTILLED_SUPPORT_KEY = "oprd_ids"
+"""`[rows, width, K]`: the student's top-K ids at each id's prediction, which on-policy reverse distillation
+moves the policy within (`GRPOObjective.oprd_lambda`), aligned with `input_ids` as the policy's
+log-probabilities are (`onto_ids`); -1 on padding."""
+TEACHER_LOG_PROBS_KEY = "oprd_teacher_log_probs"
+"""`[rows, width, K]`: the teacher's log-probabilities of each `oprd_ids` entry, renormalized on them where
+they are read."""
 
 Layout = Mapping[str, tuple[tuple[int, ...], np.dtype]]
 """A batch's routing records laid out by their batch keys (`_layout`): each one's `[layers, top_k]`

@@ -1648,37 +1648,56 @@ def oprd_surrogate_loss(hidden, head: OutputTable, targets, support_ids, teacher
     @jax.checkpoint
     def chunk(carried, piece):
         states, labels, ids, teacher, ascent = piece
-        valid = (ids >= 0) & (labels >= 0)[..., None] & (ascent != 0)[..., None]
-        moving = jnp.any(valid, axis=-1)
         chosen = jnp.maximum(ids, 0)
         logits = head_product('btd,btkd->btk', states, table[chosen], head.precision, compute=head.compute)
         scale, bias = (None if terms is None else terms[chosen] for terms in (head.scale, head.bias))
         z = capped_logits(scaled_logits(logits, scale, bias), head.softcap, temperature)
-        wide = at_least_fp32(z.dtype)
-        log_pi = jax.nn.log_softmax(jnp.where(valid, z.astype(wide), -jnp.inf), axis=-1, where=valid)
-        log_teacher = jax.nn.log_softmax(jnp.where(valid, teacher.astype(wide), -jnp.inf), axis=-1,
-                                         where=valid)
-        pi = jnp.where(valid, jnp.exp(log_pi), 0.0)
-        ratio = jnp.where(valid, log_pi - log_teacher, 0.0)
-        raw = jnp.where(valid, -pi * (ratio - jnp.sum(pi * ratio, axis=-1, keepdims=True)), 0.0)
-        direction = raw / jnp.sqrt(jnp.sum(raw * raw, axis=-1, keepdims=True) + jnp.finfo(wide).tiny)
-        target = valid & (ids == labels[..., None])
-        ascending = jnp.where(valid, ascent.astype(wide)[..., None] * (target.astype(wide) - pi), 0.0)
-        projection = jnp.where(moving, jnp.sum(ascending * direction, axis=-1), 0.0)
-        agreeing = jnp.maximum(projection, 0.0)
-        coefficient = jax.lax.stop_gradient(agreeing[..., None] * direction)
-        loss = -jnp.sum(coefficient * jnp.where(valid, z.astype(wide), 0.0))
-        total, agree, active, projected = carried
-        return (total + loss, agree + jnp.sum(moving & (projection > 0)), active + jnp.sum(moving),
-                projected + jnp.sum(agreeing)), None
+        sums = _projected_descent(z, labels, ids, teacher, ascent)
+        return tuple(each + value.astype(each.dtype) for each, value in zip(carried, sums, strict=True)), None
 
-    zero = jnp.zeros((), jnp.float32)
-    (total, agree, active, projected), _ = jax.lax.scan(
-        chunk, (zero, jnp.zeros((), jnp.int32), jnp.zeros((), jnp.int32), zero),
-        (pieces(hidden, 0), pieces(targets, -1), pieces(support_ids, -1), pieces(teacher_log_probs, 0),
-         pieces(ascent_weights, 0)))
-    moved = jnp.maximum(active, 1).astype(jnp.float32)
-    return total, {"oprd/agree_frac": agree.astype(jnp.float32) / moved, "oprd/proj_mean": projected / moved}
+    # The sums carried at the logits' width, at least float32 (a float64 twin's in float64).
+    zero = jnp.zeros((), at_least_fp32(jnp.result_type(hidden, table)))
+    read = (pieces(hidden, 0), pieces(targets, -1), pieces(support_ids, -1), pieces(teacher_log_probs, 0),
+            pieces(ascent_weights, 0))
+    sums, _ = jax.lax.scan(chunk, (zero,) * 4, read)
+    return _projected_result(*sums)
+
+
+def logits_oprd_surrogate_loss(logits, targets, support_ids, teacher_log_probs, ascent_weights, *,
+                               temperature: float = 1.0) -> tuple[jax.Array, dict[str, jax.Array]]:
+    """`oprd_surrogate_loss` over a head no matrix gives: `[B, S, vocab]` logits, the model's exact head's
+    (`LogitsFromHidden`) or its own (`Logits`), whose support entries are read and tempered in at least
+    float32, as `logits_support_log_probs` reads them."""
+    z = jnp.take_along_axis(logits, jnp.maximum(support_ids, 0), axis=-1)
+    return _projected_result(*_projected_descent(z.astype(at_least_fp32(z.dtype)) / temperature, targets,
+                                                 support_ids, teacher_log_probs, ascent_weights))
+
+
+def _projected_descent(z, labels, ids, teacher, ascent):
+    """The projected surrogate's sums over `[..., K]` support logits `z` (`oprd_surrogate_loss`): its loss,
+    the tokens whose ascent agrees with the descent, the tokens it moves, and their projections' sum."""
+    valid = (ids >= 0) & (labels >= 0)[..., None] & (ascent != 0)[..., None]
+    moving = jnp.any(valid, axis=-1)
+    wide = at_least_fp32(z.dtype)
+    log_pi = jax.nn.log_softmax(jnp.where(valid, z.astype(wide), -jnp.inf), axis=-1, where=valid)
+    log_teacher = jax.nn.log_softmax(jnp.where(valid, teacher.astype(wide), -jnp.inf), axis=-1, where=valid)
+    pi = jnp.where(valid, jnp.exp(log_pi), 0.0)
+    ratio = jnp.where(valid, log_pi - log_teacher, 0.0)
+    raw = jnp.where(valid, -pi * (ratio - jnp.sum(pi * ratio, axis=-1, keepdims=True)), 0.0)
+    direction = raw / jnp.sqrt(jnp.sum(raw * raw, axis=-1, keepdims=True) + jnp.finfo(wide).tiny)
+    target = valid & (ids == labels[..., None])
+    ascending = jnp.where(valid, ascent.astype(wide)[..., None] * (target.astype(wide) - pi), 0.0)
+    projection = jnp.where(moving, jnp.sum(ascending * direction, axis=-1), 0.0)
+    agreeing = jnp.maximum(projection, 0.0)
+    coefficient = jax.lax.stop_gradient(agreeing[..., None] * direction)
+    loss = -jnp.sum(coefficient * jnp.where(valid, z.astype(wide), 0.0))
+    return loss, jnp.sum(moving & (projection > 0)), jnp.sum(moving), jnp.sum(agreeing)
+
+
+def _projected_result(loss, agree, active, projected) -> tuple[jax.Array, dict[str, jax.Array]]:
+    """The projected surrogate's loss and its stats over the tokens it moves (`oprd_surrogate_loss`)."""
+    moved = jnp.maximum(active, 1).astype(loss.dtype)
+    return loss, {"oprd/agree_frac": agree.astype(loss.dtype) / moved, "oprd/proj_mean": projected / moved}
 
 
 def logits_support_log_probs(logits, targets, support_ids, support_columns, *, temperature: float = 1.0):
