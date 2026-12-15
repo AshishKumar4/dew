@@ -746,8 +746,8 @@ mod tests {
                 name: "double negation",
                 rules: vec![RuleSpec::rewrite(
                     x.clone()
-                        .term_unary(Expr::str("neg"), p.clone())
-                        .term_unary(Expr::str("neg"), p),
+                        .term_unary(Expr::str_lit("neg"), p.clone())
+                        .term_unary(Expr::str_lit("neg"), p),
                     x,
                     vec![],
                 )],
