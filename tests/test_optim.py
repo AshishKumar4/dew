@@ -393,7 +393,7 @@ def test_a_clipped_run_of_bfloat16_parameters_keeps_its_parameter_typed_moments_
                       advanced=TrainerAdvanced(param_dtype="bfloat16"))
     trainer._horizon(2)
     state = trainer.initial_state()
-    batch = {TEXT_KEY: jnp.asarray(np.random.default_rng(0).integers(1, 64, (4, 9)), jnp.int32)}
+    batch = {TEXT_KEY: jnp.asarray(np.random.default_rng(0).integers(1, 64, (16, 9)), jnp.int32)}
     step = trainer.compile(state, batch)
     for _ in range(4):
         state, loss, *_ = step(state, batch)
