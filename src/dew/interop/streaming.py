@@ -111,6 +111,11 @@ class SourceLeaf:
         experts, rest = (index[0], index[1:]) if index else (slice(None), ())
         return np.stack([self._member(member, rest) for member in self.members[experts]])
 
+    @property
+    def stored(self) -> np.dtype:
+        """The dtype its stored tensors keep, which a read in it casts nothing."""
+        return np.dtype(self.members[0].dtype)
+
     def astype(self, dtype: np.dtype) -> SourceLeaf:
         """The leaf read into `dtype`, which casts only the read part."""
         return replace(self, dtype=np.dtype(dtype))
