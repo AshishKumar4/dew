@@ -5,6 +5,7 @@ names it (`mosaic`), a Pallas-Triton kernel's, XLA's, by its ptxas build and the
 
 import contextlib
 import functools
+import hashlib
 import importlib
 import importlib.metadata
 import logging
@@ -81,11 +82,14 @@ ones among them)."""
 def nvjitlink_libraries() -> list[str] | None:
     """Each libnvJitLink the process's dynamic loader could open by soname, as XLA's nvJitLink stub opens
     one: those in `LD_LIBRARY_PATH`'s directories (split as the loader splits it), the linker cache's
-    (`ldconfig -p`) and the loader's default directories, each by the name it is found by, the file that
-    name resolves to, and that file's size and modification, so a system library updated in place where no
-    wheel provides one, or a soname pointed at another file, keys its launches afresh (row 12166). None where
-    the linker cache cannot be listed (no `ldconfig`) or a directory is one the loader expands: the
-    inventory unknown, no verdict of a Triton launch is stored."""
+    (`ldconfig -p`) and the loader's default directories, each by the file name it is found by and the
+    contents of the file that name resolves to (`_contents_digest`), so a system library updated in place
+    where no wheel provides one, or a soname pointed at another file, keys its launches afresh (row 12166),
+    while the same bytes found elsewhere or written later (a container restarted over a shared cache, its
+    environment reinstalled or moved) key them alike: its directory, its size and its modification keyed
+    every verdict afresh across an H100 run's restart. None where the linker cache cannot be listed (no
+    `ldconfig`) or a directory is one the loader expands: the inventory unknown, no verdict of a Triton
+    launch is stored."""
     ldconfig = shutil.which("ldconfig") or "/sbin/ldconfig"
     try:
         listed = subprocess.run([ldconfig, "-p"], capture_output=True, text=True, timeout=60,
@@ -108,8 +112,17 @@ def nvjitlink_libraries() -> list[str] | None:
         resolved = os.path.realpath(path)
         with contextlib.suppress(OSError):
             held = os.stat(resolved)
-            named.append(f"{path}->{resolved}:{held.st_size}:{held.st_mtime_ns}")
+            named.append(f"{Path(path).name}:{_contents_digest(resolved, held.st_size, held.st_mtime_ns)}")
     return named
+
+
+@functools.cache
+def _contents_digest(resolved: str, size: int, modified: int) -> str:
+    """The SHA-256 of the file at `resolved`, read once a process for each size and modification it has (a
+    file rewritten in place is read again)."""
+    del size, modified
+    with open(resolved, "rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 class PtxasIdentity(NamedTuple):
