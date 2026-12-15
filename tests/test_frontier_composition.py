@@ -262,6 +262,36 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     assert banks and {dtype for dtype, _ in banks} == {"bf16"}, banks
 
 
+def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_prices():
+    """The frontier decoder in bf16, its QSA attention's heads 256 wide, its training step of next-token loss
+    compiled as a run compiles it before it starts (`compile_ahead`) for eight
+    compile-only sm103 GPUs under fully sharded weights, its loop gathered in a manual region: it compiles,
+    no value made concrete where a compile-only device runs nothing (a fused GEMM's filled operand in a
+    manual region on a compile-only client); every route takes the kernel its target prefers
+    (`Route.kernel == Route.preferred`), none generic for a refusal no one named; and no float scatter onto
+    as many rows as it scatters adds atomically, and no all-to-all moves its rows
+    (`moe_support.exchange_read`)."""
+    from moe_support import exchange_read
+
+    from dew.nn.kernels.generation import compile_only_gpus, routes
+    from dew.nn.kernels.lowered import read_operations
+    from dew.training import MeshSpec
+    from dew.training.ahead import compile_ahead
+
+    model = frontier(1, 1, 1, gathered=True, dtype="bfloat16", head_dim=256)
+    trainer = trainer_of(model, MeshSpec(fsdp=8).build(compile_only_gpus("sm103", 8, 2**36)), steps=4)
+    with routes() as taken:
+        ahead = compile_ahead(trainer, token_rows(VOCAB, ROWS, SEQ + 1))
+    assert ahead.starts
+    generic = [(route.site, route.kernel, route.preferred, route.refusal) for route in taken
+               if route.target == "sm103" and route.kernel != route.preferred]
+    assert taken and not generic, generic
+    found = read_operations(lowered_step(model, "sm103", 8, MeshSpec(fsdp=8)), exchange_read)
+    permuted = [entry for entry in found
+                if entry[0] == "float scatter" and entry[1] == entry[2] and not entry[3]]
+    assert not permuted and not [entry for entry in found if entry[0] == "all-to-all"], found
+
+
 RUNS = 72
 """Runs a query past what a GPU walk holds in registers (`attention_mosaic_program.streamed_runs`): a QSA
 query's 71 windows and its own run."""
