@@ -200,7 +200,8 @@ def _portable_inline(fn) -> bool:
         operation = fn.body
         return (inspect.isfunction(operation) and operation.__module__ == inline_forms.__name__
                 and vars(inline_forms).get(operation.__name__) is operation
-                and not (operation.__closure__ or operation.__defaults__ or operation.__kwdefaults__))
+                and not (operation.__closure__ or operation.__defaults__ or operation.__kwdefaults__)
+                and all(type(value) in (int, str) for _, value in fn.given))
     params = vars(type(fn)).get("__dataclass_params__")
     return bool(params is not None and params.frozen and _code.provenance([fn])
                 and _code.states_its_code([fn]) and tuning.holdable(fn))

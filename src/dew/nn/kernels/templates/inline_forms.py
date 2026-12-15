@@ -30,12 +30,15 @@ class RegisterForm:
     alone, each lane's own in and out, no barrier, wait or memory access, which a reader of a kernel's
     synchronization (the ring protocol's checker) skips by its type. `inline_work.body_work` holds a body's
     count while its form lives (row 12991), so a body every call shares has one form every call shares (a
-    module's, a cached body's)."""
+    module's, a cached body's). Its body a function of this module's, whatever it takes besides its tiles
+    `given` by name: plain values a kernel's lowering key states (`kept_lowerings._portable_inline`), where a
+    closure's are keyed by none, its kernel lowered afresh at every call."""
 
     body: Callable
+    given: tuple[tuple[str, int | str], ...] = ()
 
     def __call__(self, ctx, *tiles):
-        return self.body(ctx, *tiles)
+        return self.body(ctx, *tiles, **dict(self.given))
 
 
 def _inlined(form: RegisterForm, arg_types: tuple, return_type: tuple) -> Callable:
@@ -49,11 +52,14 @@ def registers(form: bits.BitForm, words, layout) -> tuple:
     (`BitForm.ptx_registers`), each step once, which a kernel's emission counts as emitted
     (`inline_work.body_work`)."""
     typed = plgpu.ShapeDtypeStruct(words.shape, jnp.dtype(jnp.uint32), layout=layout)
+    decoded = RegisterForm(_decoded, (("ptx", form.ptx_registers()), ("outputs", len(form.outputs))))
+    return _inlined(decoded, (layout,), (typed,) * len(form.outputs))(words)
 
-    def decoded(ctx, words):
-        return _asm((words,), form.ptx_registers(), len(form.outputs))
 
-    return _inlined(RegisterForm(decoded), (layout,), (typed,) * len(form.outputs))(words)
+def _decoded(ctx, words, *, ptx: str, outputs: int) -> tuple:
+    """`registers`' inline body: `ptx` on each word, its `outputs` registers."""
+    del ctx
+    return _asm((words,), ptx, outputs)
 
 
 def quotients(numerator, denominator, layout):
@@ -67,13 +73,14 @@ def quotients(numerator, denominator, layout):
     constant = isinstance(denominator, (int, float))
     divisor = f"0f{int(np.float32(denominator).view(np.uint32)):08X}" if constant else "$2"
     operands = (numerator,) if constant else (numerator, denominator)
-
-    def divided(ctx, *tiles):
-        del ctx
-        return _asm(tiles, f"div.rn.f32 $0, $1, {divisor};", 1, kind="f")
-
-    inlined = _inlined(RegisterForm(divided), (layout,) * len(operands), (typed,))
+    inlined = _inlined(RegisterForm(_divided, (("divisor", divisor),)), (layout,) * len(operands), (typed,))
     return inlined(*operands)[0]
+
+
+def _divided(ctx, *tiles, divisor: str) -> tuple:
+    """`quotients`' inline body: each numerator over `divisor` (an immediate, or `$2`, the second tile's)."""
+    del ctx
+    return _asm(tiles, f"div.rn.f32 $0, $1, {divisor};", 1, kind="f")
 
 
 def paired(codes, layout):
@@ -124,18 +131,19 @@ def split_groups(tile, group: int, layout, ways: int = 2) -> tuple:
 
 @functools.cache
 def _split_runs(per: int, ways: int = 2) -> RegisterForm:
-    """The inline body splitting a tile's registers into its `ways` interleaved runs of `per` of its layout's
+    """The inline form splitting a tile's registers into its `ways` interleaved runs of `per` of its layout's
     column tiles (`split_groups`), one form a `per` and `ways`: `inline_work.body_work` holds a body's count
     by its form, so equal calls reuse it (row 12991)."""
+    return RegisterForm(_split, (("per", per), ("ways", ways)))
 
-    def split(ctx, tile):
-        del ctx
-        runs = np.arange(tile.registers.shape[1]).reshape(-1, ways, per)
-        return tuple(mgpu_fragments.FragmentedArray(_registers=tile.registers[:, runs[:, way].ravel()],
-                                                    _layout=tile.layout, _is_signed=tile.is_signed)
-                     for way in range(ways))
 
-    return RegisterForm(split)
+def _split(ctx, tile, *, per: int, ways: int) -> tuple:
+    """`_split_runs`' inline body."""
+    del ctx
+    runs = np.arange(tile.registers.shape[1]).reshape(-1, ways, per)
+    return tuple(mgpu_fragments.FragmentedArray(_registers=tile.registers[:, runs[:, way].ravel()],
+                                                _layout=tile.layout, _is_signed=tile.is_signed)
+                 for way in range(ways))
 
 
 def satfinite_bf16(value, layout):
