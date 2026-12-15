@@ -361,7 +361,7 @@ def test_a_biased_wide_mlp_adds_its_interleaved_biases_in_its_epilogue_and_holds
             return wide_products(r, (g, u, d), "swiglu", interpret_on_cpu=True,
                                  biases=_epilogues((gate_bias, up_bias, down_bias), r.dtype))
 
-    with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
+    with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic", swiglu="xla"),
           generation.routes() as routes):
         _biased_held_to_check_1(biased, stored, f"biased {form} wide swiglu mosaic on {generation_name}",
                                 up=up)
@@ -718,10 +718,11 @@ def test_a_biased_fused_mlp_in_a_gathered_loop_runs_per_shard_and_sums_each_bias
         return jax.sharding.reshard(out, PartitionSpec())
 
     def under(kernel: str):
+        # Traced within the harness's own program, the mesh set around it.
         def arm(*operands):
-            with (jax.set_mesh(mesh), placing(Layout(min_shard=1)),
+            with (placing(Layout(min_shard=1)),
                   generation.chosen(gated_mlp=kernel, grouped_matmul="mosaic", swiglu="xla")):
-                return jax.jit(with_gradients(looped))(*operands)
+                return with_gradients(looped)(*operands)
         return arm
 
     def truth(params, rows, cotangent):
@@ -729,8 +730,8 @@ def test_a_biased_fused_mlp_in_a_gathered_loop_runs_per_shard_and_sums_each_bias
             return with_gradients(lambda p, x: layer.clone(dtype=jnp.float64).apply({"params": p}, x))(
                 params, rows, cotangent)
 
-    with generation.assumed("sm90", interpreted=True):
-        with (jax.set_mesh(mesh), placing(Layout(min_shard=1)), generation.routes() as routes,
+    with generation.assumed("sm90", interpreted=True), jax.set_mesh(mesh):
+        with (placing(Layout(min_shard=1)), generation.routes() as routes,
               generation.chosen(gated_mlp="fused", grouped_matmul="mosaic", swiglu="xla")):
             jax.eval_shape(with_gradients(looped), *draw(0))
         assert [route.kernel for route in routes if route.choice == "gated_mlp"] == ["fused"], routes
