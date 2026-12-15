@@ -465,9 +465,9 @@ def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
         assert counted.tiled.unpriced_operations == 0.0
 
 
-def test_rime_source_digest_in_code_digest_and_target_handle_single_owner(monkeypatch) -> None:
-    """`dew._code.code_digest` includes `_rime`'s content-derived Rust source digest, and
-    `GpuTarget` delegates `part`/`memory_rate`/`tensor_rate`/`shared_budget` to one Rust owner."""
+def test_rime_source_digest_in_code_digest_and_target_handle_single_owner() -> None:
+    """`dew._code.code_digest` includes `_rime`'s content-derived Rust source digest, `TARGETS`
+    preserves exact canonical insertion order, and `GpuTarget` delegates to one Rust owner."""
     import _rime
     from dew import _code
     from dew.algebra.stored import DERIVING
@@ -476,30 +476,30 @@ def test_rime_source_digest_in_code_digest_and_target_handle_single_owner(monkey
     int(_rime.RIME_SOURCE_DIGEST, 16)
     assert len(_rime.RIME_ALGEBRA_SOURCE_DIGEST) == 64
 
-    before_targets = _code.code_digest("dew.nn.kernels.targets")
-    before_stored = _code.code_digest("dew.algebra.derive", within=DERIVING)
-    before_whole = _code.whole_digest()
-    before_pure = _code.code_digest("dew._records")
+    targets_mods = _code.closure("dew.nn.kernels.targets")[0]
+    stored_mods = [
+        m
+        for m in _code.closure("dew.algebra.derive")[0]
+        if any(m == name or m.startswith(f"{name}.") for name in DERIVING)
+    ]
+    pure_mods = _code.closure("dew._records")[0]
+    alt_digest = "0" * 64
+    assert _code.code_digest("dew.nn.kernels.targets") == _code._digest(targets_mods)
+    assert _code._digest(targets_mods, rust_digest=alt_digest) != _code._digest(targets_mods)
+    assert _code._digest(stored_mods, rust_digest=alt_digest) != _code._digest(stored_mods)
+    assert _code._whole_digest(rust_digest=alt_digest) != _code.whole_digest()
+    assert _code._digest(pure_mods, rust_digest=alt_digest) == _code._digest(pure_mods)
 
-    _code._closure_digest.cache_clear()
-    _code.code_digest.cache_clear()
-    _code.whole_digest.cache_clear()
-    monkeypatch.setattr(_code, "_rime_source_digest", lambda: "0" * 64)
-    try:
-        assert _code.code_digest("dew.nn.kernels.targets") != before_targets
-        assert _code.code_digest("dew.algebra.derive", within=DERIVING) != before_stored
-        assert _code.whole_digest() != before_whole
-        assert _code.code_digest("dew._records") == before_pure
-    finally:
-        _code._closure_digest.cache_clear()
-        _code.code_digest.cache_clear()
-        _code.whole_digest.cache_clear()
-
+    assert list(targets.TARGETS) == [
+        "sm75", "sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120",
+        "v2", "v3", "v4", "v5e", "v5p", "v6e", "tpu7x",
+    ]
     h100 = targets.TARGETS["sm90"]
     handle = h100._rime_handle
     assert h100.memory_rate == handle.memory_rate()
     assert h100.loaded_clock_hz == handle.loaded_clock_hz()
     assert h100.tensor_rate("16bit") == handle.tensor_rate("16bit")
+    assert generation.gpu_facts("sm90").dense_peaks == h100.peaks
     assert targets.shared_budget(h100) == handle.shared_budget()
     zero_limit = dataclasses.replace(h100, shared_limit=0)
     assert targets.shared_budget(zero_limit) == targets.SHARED_BUDGET
