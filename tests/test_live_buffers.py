@@ -62,6 +62,89 @@ def test_an_assignment_of_no_buffer_states_no_live_set():
     assert live_intervals(Stopped()) is None
 
 
+def test_a_module_read_an_instruction_at_a_time_states_what_its_whole_serialization_does(monkeypatch):
+    """A compiled module is read through XLA's bindings an instruction at a time (`hlo.walk`), never
+    serialized whole, which a large program's module passes the 2 GiB one protobuf holds (rows 16549,
+    16947): a module no reader may serialize whole states its live set, instructions and settled reads as
+    before; and its computations, roots, entry, schedule and the parameters its outputs alias read as its
+    whole serialization states them, each instruction after its operands and each computation after those
+    it calls."""
+    from dew.nn.kernels.templates import compiling
+    from dew.telemetry.instrumentation import hlo_instructions
+
+    def step(state, rows):
+        def body(carry, row):
+            carry = carry + ad_checkpoint.checkpoint_name(jnp.tanh(row @ carry), "mixed")
+            return carry, carry.sum()
+
+        return jax.lax.scan(body, state, rows)
+
+    with uncached():
+        compiled = jax.jit(step, donate_argnums=0).lower(
+            jax.ShapeDtypeStruct((8, 8), jnp.float32), jax.ShapeDtypeStruct((4, 8, 8), jnp.float32)).compile()
+    live, described = peak_live(compiled), hlo_instructions(compiled)
+    runtime = jax.stages.Compiled.runtime_executable
+
+    class Held:
+        def __init__(self, held):
+            self.held = held
+
+        def __getattr__(self, name):
+            return getattr(self.held, name)
+
+    class Unserialized(Held):
+        """A module that refuses to serialize whole, as one past 2 GiB does."""
+
+        def as_serialized_hlo_module_proto(self, *_, **__):
+            raise AssertionError("a reader serialized a compiled module whole")
+
+    class Executable(Held):
+        def hlo_modules(self):
+            return [Unserialized(each) for each in self.held.hlo_modules()]
+
+    monkeypatch.setattr(jax.stages.Compiled, "runtime_executable", lambda self: Executable(runtime(self)))
+    assert live and peak_live(compiled) == live
+    assert hlo_instructions(compiled) == described
+    compiling.settled_reads(compiled)
+    assert not compiling.left_at_run(compiled)
+    monkeypatch.undo()
+
+    (module,) = hlo.compiled_modules(compiled)
+    whole: Any = hlo.message_class("xla.HloModuleProto").FromString(module.as_serialized_hlo_module_proto())
+    walked = hlo.walk(module)
+
+    def read(computations) -> dict[str, tuple[str, dict[str, tuple]]]:
+        names = {each.id: each.name for each in computations}
+        held = {}
+        for computation in computations:
+            ops = {each.id: each.name for each in computation.instructions}
+            held[computation.name] = (ops[computation.root_id], {
+                each.name: (each.opcode, [ops[operand] for operand in each.operand_ids],
+                            [names[called] for called in each.called_computation_ids])
+                for each in computation.instructions})
+        return held
+
+    assert read(walked.computations) == read(whole.computations)
+    assert walked.entry_computation_name == whole.entry_computation_name
+    named = {each.id: each.name for computation in whole.computations for each in computation.instructions}
+    assert hlo.scheduled(walked) == {
+        next(each.name for each in whole.computations if each.id == number):
+        tuple(named[each] for each in sequence.instruction_ids)
+        for number, sequence in whole.schedule.sequences.items()}
+    aliases = [(entry.parameter_number, list(entry.output_shape_index))
+               for entry in walked.input_output_alias.entries]
+    assert aliases and aliases == [(entry.parameter_number, list(entry.output_shape_index))
+                                   for entry in whole.input_output_alias.entries]
+    walked_before: set[int] = set()
+    for computation in walked.computations:
+        made: set[int] = set()
+        for each in computation.instructions:
+            assert set(each.operand_ids) <= made and set(each.called_computation_ids) <= walked_before, (
+                computation.name, each.name)
+            made.add(each.id)
+        walked_before.add(computation.id)
+
+
 def test_a_residual_states_the_named_values_its_readers_make_inside_their_fusions():
     """A projection's output, unnamed, whose readers make a named value from it inside their fusions
     (`checkpoint_name`, as a short convolution XLA fuses into its projection's readers): its interval states
