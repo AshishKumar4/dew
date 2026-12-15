@@ -2422,6 +2422,39 @@ def test_a_persistent_tiles_finish_is_counted_once_whether_it_walks_the_tile_or_
 
 
 @INTERPRETS
+@pytest.mark.parametrize("stated", [{}, {1: 0}], ids=["none-stated", "an-array-stated"])
+def test_a_launch_stating_its_own_aliases_takes_a_ref_in_place_beside_them(stated):
+    """A Mosaic GPU launch stating its own `input_output_aliases` (none, or its array operand aliased to its
+    output) called with a ref it adds into, interpreted: it runs, the ref holding what it added and its
+    output what it wrote, the stated aliases taken beside the ref's (`launches.InPlace`); passed again
+    beside the ref's, they raised a duplicate keyword (`TypeError`, row 16920). A ref its caller states an
+    alias of is refused."""
+    def added(acc_ref, x_ref, out_ref):
+        plgpu.store(acc_ref, acc_ref[...] + x_ref[...], optimized=False)
+        plgpu.store(out_ref, x_ref[...] + 1.0, optimized=False)
+
+    shape = jax.ShapeDtypeStruct((128, 64), jnp.float32)
+    launch = launches.kernel(added, name="added_beside", out_type=shape, input_output_aliases=stated,
+                             interpret=plgpu.InterpretGPUParams())
+
+    @jax.jit
+    def run(x, start):
+        held = jax.new_ref(start)
+        out = launch(held, x)
+        return jax.freeze(held), out
+
+    x = np.arange(128 * 64, dtype=np.float32).reshape(128, 64)
+    start = np.full((128, 64), 2.0, np.float32)
+    held, out = run(x, start)
+    np.testing.assert_array_equal(held, start + x)
+    np.testing.assert_array_equal(out, x + 1.0)
+    refused = launches.kernel(added, name="added_refused", out_type=shape, input_output_aliases={0: 0},
+                              interpret=plgpu.InterpretGPUParams())
+    with pytest.raises(ValueError):
+        jax.jit(lambda x, start: refused(jax.new_ref(start), x))(x, start)
+
+
+@INTERPRETS
 def test_a_launch_adding_into_a_ref_that_varies_over_a_manual_axis_runs_under_check_vma():
     """A Mosaic GPU launch adding a pair of operands (one operand, a tuple: a pytree of arrays) into a buffer
     it is handed in place (a ref, `jax.new_ref`: an accumulator's zeros, a replay's rows) within a check_vma
