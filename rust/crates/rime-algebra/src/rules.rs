@@ -30,12 +30,10 @@ pub fn declare_term_language() -> String {
     let mut out = String::with_capacity(4096);
     out.push_str(
         r#"(sort I64Vec (Vec i64))
-(sort TermVec (Vec Term))
 
 (datatype Term
   (TermLeaf i64)
   (TermLiteral i64)
-  (TermBundle TermVec)
   (TermBinary Term String Term i64)
   (TermCompare Term String Term i64)
   (TermUnary Term String i64)
@@ -50,6 +48,9 @@ pub fn declare_term_language() -> String {
   (TermStepped Term)
   (TermMerged Term)
   (TermFinished Term))
+
+(sort TermVec (Vec Term))
+(constructor TermBundle (TermVec) Term)
 
 (function shape (Term) I64Vec :merge old)
 (function dtype (Term) String :merge old)
@@ -93,7 +94,7 @@ pub fn declare_term_language() -> String {
 (function swap_of (i64) i64 :merge old)
 
 ; Non-extractable named root anchors (supports multi-root carry/derive/recognize queries).
-(function rime_root (String) Term :merge old)
+(function rime_root (String) Term)
 "#,
     );
     out

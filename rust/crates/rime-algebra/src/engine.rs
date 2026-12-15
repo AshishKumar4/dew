@@ -1522,4 +1522,64 @@ mod tests {
             assert_eq!(ext.total_cost.levels[0].valued(), 2.0);
         }
     }
+
+    #[test]
+    fn all_term_derive_and_scan_headers_parse_cleanly_in_egglog() {
+        use crate::derive_rules;
+        use crate::rules::{carry_rulesets, declare_term_language, facts_ruleset, sourced_rulesets};
+        use crate::scan_rules::{
+            ChunkSpec, chunk_rulesets, chunk_stateful_ruleset, declare_chunk_language,
+            declare_token_language, token_affine_ruleset,
+        };
+
+        let mut term_hdr = declare_term_language();
+        facts_ruleset().write_egglog(&mut term_hdr);
+        for rs in sourced_rulesets() {
+            rs.write_egglog(&mut term_hdr);
+        }
+        let (c1, c2) = carry_rulesets();
+        c1.write_egglog(&mut term_hdr);
+        c2.write_egglog(&mut term_hdr);
+        EGraphSession::open(&term_hdr).unwrap();
+
+        let mut derive_hdr = term_hdr.clone();
+        derive_hdr.push_str(&derive_rules::declare_derive_language());
+        derive_rules::walking_ruleset(true).write_egglog(&mut derive_hdr);
+        derive_rules::derived_shapes_ruleset().write_egglog(&mut derive_hdr);
+        let (plain, floored) = derive_rules::plain_and_floored_rulesets();
+        plain.write_egglog(&mut derive_hdr);
+        floored.write_egglog(&mut derive_hdr);
+        derive_rules::decoupled_ruleset(true).write_egglog(&mut derive_hdr);
+        let (m1, m2, m3) = derive_rules::moment_rulesets();
+        m1.write_egglog(&mut derive_hdr);
+        m2.write_egglog(&mut derive_hdr);
+        m3.write_egglog(&mut derive_hdr);
+        EGraphSession::open(&derive_hdr).unwrap();
+
+        for coupled in [false, true] {
+            let mut tok_hdr = declare_token_language();
+            token_affine_ruleset(coupled).write_egglog(&mut tok_hdr);
+            EGraphSession::open(&tok_hdr).unwrap();
+        }
+
+        let spec = ChunkSpec {
+            corrects: true,
+            scalar: false,
+            values_read: false,
+            apart: 1,
+            across: false,
+            before: false,
+            erased: false,
+            tokens: 64,
+            keys: 64,
+            values: 64,
+            readout_stride: 1,
+        };
+        let (id_rs, sh_rs) = chunk_rulesets(spec).unwrap();
+        let mut chunk_hdr = declare_chunk_language();
+        id_rs.write_egglog(&mut chunk_hdr);
+        sh_rs.write_egglog(&mut chunk_hdr);
+        chunk_stateful_ruleset().write_egglog(&mut chunk_hdr);
+        EGraphSession::open(&chunk_hdr).unwrap();
+    }
 }

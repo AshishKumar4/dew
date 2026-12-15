@@ -33,9 +33,9 @@ pub fn declare_token_language() -> String {
   (AffineReadout Token Token)
   (AffineApplied Token Token))
 
-(function form_of (Token) Affine :cost 1099511627776)
+(constructor form_of (Token) Affine :cost 1099511627776)
 (relation free (Token))
-(function rime_token_root (String) Affine :merge old)
+(function rime_token_root (String) Affine)
 "#,
     )
 }
@@ -74,7 +74,7 @@ pub fn declare_chunk_language() -> String {
 (function rows_of (Chunk) i64 :merge old)
 (function columns_of (Chunk) i64 :merge old)
 (function stateful (Chunk) i64 :merge old)
-(function rime_chunk_root (String) Chunk :merge old)
+(function rime_chunk_root (String) Chunk)
 "#,
     )
 }
