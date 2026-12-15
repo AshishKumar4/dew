@@ -13,6 +13,7 @@ import enum
 import functools
 import importlib
 import io
+import itertools
 import math
 import pickle
 import sys
@@ -481,6 +482,86 @@ def live(equations: Sequence[jcore.JaxprEqn], outvars: Sequence) -> list[jcore.J
             kept.append(equation)
             wanted.update(value for value in equation.invars if computed(value))
     return kept[::-1]
+
+
+LEAST_HELD_ROOTS = 4
+"""The most outputs' producers `least_held` tries every order of; past them, their order and its reverse."""
+
+
+def least_held(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
+    """`jaxpr` without its dead equations (`live`), each equation then placed just before its first reader:
+    of its post-orders from its outputs (each order of its outputs' producers, up to `LEAST_HELD_ROOTS` of
+    them, else theirs as they lie and reversed; each equation's operands' producers as they lie or reversed),
+    the one holding the fewest bytes live at once (`held_bytes`), its own order where none holds fewer. A
+    kernel's body is emitted in its program's order, which the register allocator past it largely keeps:
+    a pullback's values a forward made early (a sigmoid's `s(1 - s)`, a linearization's residual) held
+    across the other output's work raised a GEMM epilogue's live fp32 tiles from six to seven. A program
+    with an effect keeps its order whole, its dead equations too."""
+    if any(equation.effects for equation in jaxpr.eqns):
+        return jaxpr
+    kept = live(jaxpr.eqns, jaxpr.outvars)
+    producer = {var: equation for equation in kept for var in equation.outvars}
+    roots = list({id(producer[var]): producer[var] for var in jaxpr.outvars
+                  if computed(var) and var in producer}.values())
+    orders = (itertools.permutations(roots) if len(roots) <= LEAST_HELD_ROOTS
+              else (roots, roots[::-1]))
+    best, least = kept, held_bytes(jaxpr, kept)
+    for ordered in orders:
+        for reverse in (False, True):
+            placed = _post_order(ordered, producer, reverse)
+            if (held := held_bytes(jaxpr, placed)) < least:
+                best, least = placed, held
+    return with_equations(jaxpr, best)
+
+
+def _post_order(roots: Iterable[jcore.JaxprEqn], producer: Mapping[jcore.Var, jcore.JaxprEqn],
+                reverse: bool) -> list[jcore.JaxprEqn]:
+    """The equations `roots` read, each after the producers of its operands (`producer`), taken as its
+    operands lie or `reverse`d, each once: a depth-first post-order."""
+    placed: list[jcore.JaxprEqn] = []
+    seen: set[int] = set()
+    for root in roots:
+        stack = [(root, False)]
+        while stack:
+            equation, expanded = stack.pop()
+            if expanded:
+                placed.append(equation)
+                continue
+            if id(equation) in seen:
+                continue
+            seen.add(id(equation))
+            stack.append((equation, True))
+            operands = [producer[value] for value in equation.invars if computed(value) and value in producer]
+            # Popped last-in first: the producer read first is pushed last.
+            stack.extend((operand, False) for operand in (operands if reverse else operands[::-1]))
+    return placed
+
+
+def held_bytes(jaxpr: jcore.Jaxpr, eqns: Sequence[jcore.JaxprEqn]) -> int:
+    """The most bytes of arrays `eqns`, run in order over `jaxpr`'s inputs into its outputs, hold live at
+    once: each value from its making (an input or a value it captures, a hook's tile its launch made, from
+    the start) to its last reader (an output to the end), an equation's operands and results both held while
+    it runs."""
+    last: dict[jcore.Var, int] = {}
+    for at, equation in enumerate(eqns):
+        last.update((value, at) for value in equation.invars if computed(value))
+    last.update((value, len(eqns)) for value in jaxpr.outvars if computed(value))
+    held = {var: _nbytes(var) for var in (*jaxpr.constvars, *jaxpr.invars) if var in last}
+    peak = sum(held.values())
+    for at, equation in enumerate(eqns):
+        made = {var: _nbytes(var) for var in equation.outvars if var in last}
+        peak = max(peak, sum(held.values()) + sum(made.values()))
+        for value in equation.invars:
+            if computed(value) and last.get(value) == at:
+                held.pop(value, None)
+        held.update(made)
+    return peak
+
+
+def _nbytes(var: jcore.Var) -> int:
+    """`var`'s bytes, an array's; none for a value of no shape and dtype (a token)."""
+    aval = var.aval
+    return int(aval.size) * aval.dtype.itemsize if isinstance(aval, ShapedArray) else 0
 
 
 def flattened(jaxpr: jcore.Jaxpr, opened: Callable | None = None

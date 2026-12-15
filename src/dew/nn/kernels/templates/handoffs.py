@@ -27,11 +27,14 @@ class Role:
     last warpgroup (`places`), each running the body `Schedule.run` binds to `name` at its index among them;
     `weight` its warpgroups' share of the registers the program's raises divide (`resources.role_registers`),
     a fraction of a consumer's where a role holds fewer, 0 lowering them to setmaxnreg's least (the last
-    warpgroup's). Warp roles share their warpgroup, so its least too."""
+    warpgroup's). Warp roles share their warpgroup, so its least too. `registers` the registers a thread of
+    its warpgroups needs where the role states them (a dQ reader's: its block of dQ twice and a step), which
+    its program's register move reads (`resources.moves_registers`)."""
     name: str
     count: int = 1
     warp: bool = False
     weight: float = 1
+    registers: int | None = None
 
     @property
     def arrivals(self) -> int:
@@ -46,6 +49,12 @@ Joined = tuple[tuple[Role, int], ...]
 `Family.programs`) and its schedule runs (`Family.scheduled`), a body named for each (stated to the two
 apart, a warpgroup launched beside no body runs nothing and its hand-offs wait)."""
 
+
+DQ_READER = Role("dq_reader", weight=0.25)
+"""A fused placed walk's dQ reader: a warpgroup (its four warps the tensor memory's four lane quarters)
+reading each step's dQ from tensor memory once its products are done, freeing the step's turn for the
+issuer's next products and staging it for its role's reducer, so no compute warpgroup waits on dQ's
+products (`attention_mosaic_dkv._PlacedDq.read`); its registers a quarter of a compute warpgroup's share."""
 
 REDUCER = Role("reducer", warp=True, weight=0)
 """A launch's reducers: a warp of its last warpgroup a compute role, each issuing the TMA adds its role stages
@@ -348,15 +357,30 @@ class Schedule:
             role = self.roles[0]
             return bodies[role.name](0 if self.axis is None else lax.axis_index(self.axis))
         wg = lax.axis_index(self.axis)
-        budgets = self.registers(RESIDENT.get())
+        programs = RESIDENT.get()
+        # The registers its warps launch with in setmaxnreg's steps: two warpgroups' 255 a thread launch at
+        # the 248 their consumers' raise asks, which ptxas states as the kernel's count.
+        entry = resources.facts().raises().below(resources.entry_registers(self.warpgroups(), programs))
         # Registers move between the roles only where the consumers need more than the program's entry share
-        # (`MOVES`): a drop that buys nothing holds the values both sides of it form across it.
+        # (`MOVES`): a drop that buys nothing holds the values both sides of it form across it. A program
+        # moving none splits nothing, so a split that would not hold refuses none of it.
         moving = MOVES.get()
+        budgets = self.registers(programs) if moving else {}
+
+        def moved(name: str) -> None:
+            # Each warpgroup moves one way from the share it launches with, to its own budget: setmaxnreg.inc
+            # to one at or above it, .dec to one below (PTX ISA 9.7.21.5: an increase below a warp's count is
+            # undefined, as is a decrease above it), whichever role holds it: a correction warpgroup's or a dQ
+            # reader's fraction of a consumer's share below it, a lowered warpgroup whose warps hold more
+            # above it (a fused pair's issuer under cuda13's assembler).
+            if moving:
+                action = "increase" if budgets[name] >= entry else "decrease"
+                plgpu.set_max_registers(budgets[name], action=action)
+
         branches, bounds, first = [], [], 0
         for role in self.raised:
             def raised(role=role, first=first, index=None):
-                if moving:
-                    plgpu.set_max_registers(budgets[role.name], action="increase")
+                moved(role.name)
                 # The first role's warpgroups are those below its count, each its own index: no bound and no
                 # shift is traced for it (keeps an attention forward's registers spill-free on an H100).
                 bodies[role.name]((wg if first == 0 else wg - first) if index is None else index)
@@ -371,8 +395,7 @@ class Schedule:
         lowered = [role for role in self.roles if not role.weight]
 
         def lower():
-            if moving:
-                plgpu.set_max_registers(budgets[lowered[0].name], action="decrease")
+            moved(lowered[0].name)
             if not lowered[0].warp:
                 bodies[lowered[0].name](0)
                 return

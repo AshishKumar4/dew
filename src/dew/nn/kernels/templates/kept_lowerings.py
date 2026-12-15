@@ -4,6 +4,7 @@ its kernel's identity as its launch named it (`report.kernel_identity`), what th
 and the installed JAX (`_builds`)."""
 
 import collections
+import contextlib
 import contextvars
 import dataclasses
 import functools
@@ -16,7 +17,7 @@ import sys
 import threading
 import types
 import weakref
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Callable, Hashable, Iterator, Mapping
 
 import jax
 from jax.core import ShapedArray
@@ -47,17 +48,45 @@ def _kind(request) -> str:
     return next(kind for kind, module in _PROVIDERS.items() if type(request).__module__ == module)
 
 
+_HELD: list["PallasLowerings"] = []
+"""The provider a lowering worker gives Mosaic GPU's lowerings while it lowers a launch (`holding`), which an
+install meanwhile leaves them: the launch's trace installs its process's own at its first kernel
+(`dew._cache.keep_lowerings`), which took every lowering the worker made from it, none sent back."""
+
+_HOLDING = threading.Lock()
+"""`_HELD`'s guard, held as a provider is given or installed, so none is given past a hold."""
+
+
 def install(directory: str | None, *, identity: Callable[[str], str | None]) -> None:
     """Give each of JAX's lowerings that asks one (`_PROVIDERS`) the provider for this process's current cache
     directory, or its memory alone where none is named (`dew._cache.lowering_store`, the one registration):
-    one, its lowerings of every kind held alike."""
+    one, its lowerings of every kind held alike, Mosaic GPU's past a lowering worker's hold (`holding`)."""
     from jax._src.pallas.mosaic_gpu import lowering_provider as mosaic_gpu
     from jax._src.pallas.triton import lowering_provider as triton
 
     provider = PallasLowerings(directory, identity)
-    _INSTALLED[:] = [provider]
-    for module in (mosaic_gpu, triton):
-        module.set_provider(provider)
+    with _HOLDING:
+        _INSTALLED[:] = [provider]
+        mosaic_gpu.set_provider(_HELD[-1] if _HELD else provider)
+        triton.set_provider(provider)
+
+
+@contextlib.contextmanager
+def holding(provider: "PallasLowerings") -> Iterator[None]:
+    """Within the block, Mosaic GPU's lowerings ask `provider` (a lowering worker's), whatever this process
+    installs meanwhile (`install`); after it, the provider installed last, or the one given before where none
+    is."""
+    from jax._src.pallas.mosaic_gpu import lowering_provider as mosaic_gpu
+
+    with _HOLDING:
+        _HELD.append(provider)
+        previous = mosaic_gpu.set_provider(provider)
+    try:
+        yield
+    finally:
+        with _HOLDING:
+            _HELD.remove(provider)
+            mosaic_gpu.set_provider(_HELD[-1] if _HELD else _INSTALLED[0] if _INSTALLED else previous)
 
 
 def installed_directory() -> str | None:

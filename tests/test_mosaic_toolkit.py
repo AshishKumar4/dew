@@ -4,6 +4,7 @@ is coverage, not proof (its waits are no-ops); each kernel also lowers here and 
 import contextlib
 import dataclasses
 import functools
+import itertools
 from collections.abc import Callable
 
 import jax
@@ -141,6 +142,84 @@ def _check_ring(consumers, *, native):
 @pytest.mark.parametrize("consumers", [1, 2])
 def test_a_ring_streams_tiles_of_their_own_trip_counts(consumers):
     _check_ring(consumers, native=False)
+
+
+@pytest.mark.parametrize("floor", [None, 144], ids=["lowered", "raised-lowered"])
+def test_each_warpgroup_moves_one_way_to_its_own_budget(floor):
+    """Each of a schedule's warpgroups moves one way from the registers its program launches with to its own
+    budget: a weighted role's fraction of a consumer's share (a dQ reader's) below them by setmaxnreg.dec, a
+    lowered warpgroup holding more (`floor`) by .inc; PTX leaves a raise below a warp's count undefined, as
+    a drop above it (ISA 9.7.21.5)."""
+    roles = (handoffs.Role("consumer", 2), handoffs.Role("reader", weight=0.25),
+             handoffs.Role("producer", weight=0))
+    schedule = handoffs.Schedule(roles, floor=floor)
+
+    def body(out_gmem):
+        del out_gmem
+        schedule.run(**{role.name: lambda index: None for role in roles})
+
+    with generation.assumed("sm100"):
+        traced = jax.make_jaxpr(_warp_groups(body, (8, 128), interpret=False, groups=4))()
+        entry, budgets = resources.entry_registers(4), schedule.registers()
+    assert budgets["reader"] < entry <= budgets["consumer"], budgets
+    assert (budgets["producer"] > entry) is (floor is not None), budgets
+    moves = sorted((equation.params["n"], equation.params["action"])
+                   for equation in equations(traced.jaxpr) if equation.primitive.name == "set_max_registers")
+    assert moves == sorted((budgets[name], "increase" if budgets[name] >= entry else "decrease")
+                           for name in budgets), moves
+
+
+def test_a_producer_floor_past_a_residencys_entry_share_raises_its_producer_there():
+    """An H100's warpgroup MMA launch of two consumers at 64 registers beside a producer held at 88: two
+    programs launch each thread at 80, so the producer raises to 88 and the consumers give back to 72, which
+    holds their 64; its residency search takes two and its model moves registers there."""
+    from dew.nn.kernels.templates import mosaic_sm90
+
+    with generation.assumed("sm90"):
+        assert resources.entry_registers(3, 2) < 88
+        assert resources.role_registers((1, 1, 0), 2, floor=88) == (72, 72, 88)
+        assert mosaic_sm90.WGMMA.programs(2, registers=64, producer=88) == 2
+        model = resources.register_model(mosaic_sm90.WGMMA, 2, 64, target=generation.gpu_target(),
+                                         producer=88, programs=2)
+        assert model.moves, model
+
+
+def test_a_residency_holding_its_roles_unmoved_is_taken_though_no_split_of_them_holds():
+    """An H100's warpgroup MMA launch of one consumer at 32 registers beside a quarter-weight joined role and
+    its producer at 24 moves no registers at five programs, each entering at 32, though a split there leaves
+    the joined role 8, below setmaxnreg's least; forced to move, it runs a split, which three hold. Two
+    consumers at 100 split 104/104/24 at two programs, which a launch forcing no moves enters at 80."""
+    from dew.nn.kernels.templates import mosaic_sm90
+
+    joined = ((handoffs.Role("reader", weight=0.25), 1),)
+    with generation.assumed("sm90"):
+        assert mosaic_sm90.WGMMA.programs(1, registers=32, producer=24, joined=joined) == 5
+        assert not resources.role_split_holds((1, 0.25, 0), 5, floor=24)
+        assert resources.register_model(mosaic_sm90.WGMMA, 1, 32, target=generation.gpu_target("sm90"),
+                                        producer=24, moves=True, joined=joined).most == 3
+        assert [mosaic_sm90.WGMMA.programs(2, 100, 24, moves=m) for m in (None, False)] == [2, 1]
+
+
+@pytest.mark.parametrize("target", ["sm90", "sm100"])
+def test_a_programs_register_split_holds_within_its_launch(target):
+    """Each split of a program's registers among consumers, a correction's half share and a lowered floor
+    from setmaxnreg's least to four steps past the entry share holds within the registers the program
+    launches with, each a setmaxnreg count; one leaving a role below the least is refused, not clamped."""
+    with generation.assumed(target):
+        steps = resources.facts().raises()
+        for consumers, joined in itertools.product((1, 2, 3), ((), (0.5,))):
+            weights = (1,) * consumers + joined + (0,)
+            entry = resources.entry_registers(len(weights))
+            for floor in range(steps.lowest, min(entry + 4 * steps.step, steps.highest) + 1, steps.step):
+                budgets = resources.role_registers(weights, floor=floor)
+                assert budgets[-1] == floor, (weights, floor, budgets)
+                assert sum(budgets) <= entry * len(weights), (weights, floor, budgets)
+                assert all(steps.lowest <= budget <= steps.highest and budget % steps.step == 0
+                           for budget in budgets), (weights, floor, budgets)
+        # A reader's 64 of 144 beside a lowered 160, split as the ratio it states (floats gave 136 and 56).
+        assert resources.role_registers((1, 1, 64 / 144, 0), floor=160) == (144, 144, 64, 160)
+        with pytest.raises(ValueError):
+            resources.role_registers((1, 1, 0.1, 0))
 
 
 @pytest.mark.parametrize("consumers", [1, 2])
