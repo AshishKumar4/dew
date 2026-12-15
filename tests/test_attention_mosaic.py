@@ -850,8 +850,9 @@ def test_qsa_selected_windows_and_unfinished_tail(interpret):
         return (qsa_bits(spec, qi, ki, docs, None, turn, indexer, kept=x.size * x.dtype.itemsize),
                 qsa_selection(spec, qi, ki, visible, turn, indexer))
 
-    # Its selection found on the host: a GPU tier's prepare computes on no device (`on_the_host`).
-    with on_the_host():
+    # Its selection found on the host: a GPU tier's prepare computes on no device (`on_the_host`), and its
+    # top-k mask there XLA's, the kernel's a GPU's alone (`sparse_selection.TOP_K`).
+    with on_the_host(), generation.chosen(top_k="xla"):
         x = jax.random.normal(jax.random.key(22), (1, 512, 64))
         (bits, expected), _ = QSAIndexer(spec).init_with_output(jax.random.key(9), x, method=choose)
         selected = template.spans(512, 512, 1, causal=True, segment_ids=docs, runs=bits)
