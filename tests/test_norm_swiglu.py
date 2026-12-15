@@ -134,7 +134,7 @@ SEEDS = {(2, 3, 31): 32, (3, 257, 17): 32, (2, 3, 1000): 32, (4099, 256): 8, (24
          "step of distinct rows": 8, (5, 1000): 32, (2, 3, 4, 31): 64, (2, 64, 16, 128): 8,
          (2, 1, 16, 128): 32, (7, 1000): 32, (3, 4096): 32, (5, 37): 32, (24576, 1000): 8, (2, 31): 32,
          "composed": 32, "gates": 8, (25, 9000): 8, "module": 8, "per shard": 8, "c53 rms_norm": 8,
-         "c53 swiglu": 8, "sinkhorn 4": 32, "sinkhorn 6": 32, "blend 64": 32, "blend 1000": 32,
+         "c53 swiglu": 8, "sinkhorn 4": 32, "sinkhorn 5": 32, "blend 64": 32, "blend 1000": 32,
          "injected 31": 64, "injected 1000": 32}
 """Each shape's declared seeds for check 1 (`assert_as_exact`), sized by `seeds_for`: the fewest for which
 XLA compared with itself resolves the factor in every output and gradient (on armada)."""
@@ -578,12 +578,12 @@ def fused_sinkhorn(*, axes=None):
     return lambda logits: norm_swiglu.softmax_sinkhorn(logits, 10, 1e-6, sinkhorn_portable, axes=axes)
 
 
-@pytest.mark.parametrize("size", [4, 6])
+@pytest.mark.parametrize("size", [4, 5])
 def test_a_sinkhorn_normalized_softmax_and_its_gradient_hold_the_float64_gate(size):
     """Each `[H, H]` matrix's softmax normalized by Sinkhorn's alternating sums, every step in registers
     (`norm_swiglu.softmax_sinkhorn`): the matrices and the logits' gradient, its reverse recomputing each
-    step from the states it keeps (every third at [4, 4], its first alone at [6, 6]: `sinkhorn_checkpoints`),
-    on par with XLA's loop (check 1), over a ragged count of matrices."""
+    round from the states it keeps (every third round's at [4, 4], its first alone at [5, 5]:
+    `sinkhorn_checkpoints`), on par with XLA's loop (check 1), over a ragged count of matrices."""
     def draw(index):
         logits = 2.0 * jax.random.normal(drawn_key(29, index), (3, 37, size, size))
         return (logits,), jax.random.normal(drawn_key(30, index), logits.shape)

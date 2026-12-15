@@ -65,13 +65,13 @@ def supported(case: dict[str, str]) -> bool:
 
 CASES = (
     ('sm90', 'float32', '4'),
-    ('sm90', 'float32', '6'),
+    ('sm90', 'float32', '5'),
     ('sm90', 'bfloat16', '4'),
-    ('sm90', 'bfloat16', '6'),
+    ('sm90', 'bfloat16', '5'),
     ('sm80', 'float32', '4'),
-    ('sm80', 'float32', '6'),
+    ('sm80', 'float32', '5'),
     ('sm80', 'bfloat16', '4'),
-    ('sm80', 'bfloat16', '6'),
+    ('sm80', 'bfloat16', '5'),
 )
 """The cells' cases, each its axis values in `AXES`' order: every combination the route serves."""
 
