@@ -249,13 +249,13 @@ def test_a_rung_keeping_a_fused_named_value_is_priced_holding_it():
     start, keeping = at(None), at(REMAT_POLICIES["minimal_with_conv"])
     # The start's peak, both at once: 2500; the conv-saving rung's, the backward beside the conv kept, made at
     # the projection's last forward read (position 1) and held to its end: 1900.
-    assert priced(keeping, start, profile(scaled=True), 0, None) == 600
+    assert priced(keeping, start, profile(scaled=True), None) == 600
     # A rung saving no conv holds the backward alone: 1500.
-    assert priced(at(REMAT_POLICIES["minimal"]), start, profile(scaled=True), 0, None) == 1000
+    assert priced(at(REMAT_POLICIES["minimal"]), start, profile(scaled=True), None) == 1000
     # At twice the microbatches, against the start's 2500: the conv kept at its share, 200, where the rows
     # scale it, whole where they do not.
-    assert priced(keeping, start, profile(scaled=True), 0, None, ratio=2) == 2500 - 1700
-    assert priced(keeping, start, profile(scaled=False), 0, None, ratio=2) == 2500 - 1900
+    assert priced(keeping, start, profile(scaled=True), None, ratio=2) == 2500 - 1700
+    assert priced(keeping, start, profile(scaled=False), None, ratio=2) == 2500 - 1900
     # A later fixed peak limits the relief the forecast can claim, even at a finer split.
     projection, backward = profile(scaled=True).held
     later = dataclasses.replace(backward, bytes=2100, start=10, end=12)
