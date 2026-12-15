@@ -170,7 +170,7 @@ class Choice(enum.StrEnum):
     RMS_NORM = 'rms_norm'
     ROUTED_SUM = 'routed_sum'
     """A token's routes' rows read at their slots and summed in route order, weighed or not: an expert
-    dispatch's combine and its routes' reverse (`dew.nn.moe.ROUTED`)."""
+    dispatch's combine and its routes' reverse (`dew.nn.kernels.routed.ROUTED`)."""
     ROUTER = 'router'
     SELECTIVE_SCAN = 'selective_scan'
     SHORT_CONV = 'short_conv'

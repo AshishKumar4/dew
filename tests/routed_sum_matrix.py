@@ -1,13 +1,13 @@
 """The MoE routed sums' check-1 matrix, a family of the kernels' matrices: a token's routes gathered into the
 experts' order and their rows weighed and summed back to it, on the rows' launches on par with XLA's.
 
-Its cells run generation.CHOICES' `routed_sum` (`moe.ROUTED`), its kernel named (`generation.chosen`,
+Its cells run generation.CHOICES' `routed_sum` (`routed.ROUTED`), its kernel named (`generation.chosen`,
 'pallas'): `moe._routes`, each slot's token row in the experts' order, whose reverse sums a token's routes'
 cotangents (`rows.gather_sum`); or `moe._combined_routes`, each token's routes' rows weighed and summed
 (`rows.gather_sum` weighted), whose weights' reverse dots each route's row with its token's cotangent
 (`rows.gather_dot`). Each site's value and its operands' gradients are held to the same site on XLA's
 ('xla', check 1), the site in float64 the truth. Interpreted off a GPU, as the case's GPU. What it serves is
-its selector's (`moe.ROUTED`, as the dispatch asks it).
+its selector's (`routed.ROUTED`, as the dispatch asks it).
 """
 
 import contextlib
@@ -21,16 +21,17 @@ from kernel_matrix import AXES, matrix_cell
 from reference_error import FEWEST_SEEDS, assert_as_exact, with_gradients
 
 from dew.nn import moe
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, routed
 
-CHOICES = frozenset({moe.ROUTED.choice})
+CHOICES = frozenset({routed.ROUTED.choice})
 """The generation.CHOICES entries the family's cells run (row 184): the routed sums' selector's."""
 
-KERNELS = {moe.ROUTED.choice: frozenset(kernel.name for kernel in moe.ROUTED.kernels if not kernel.generic)}
+KERNELS = {routed.ROUTED.choice: frozenset(kernel.name for kernel in routed.ROUTED.kernels
+                                            if not kernel.generic)}
 """The kernels each choice's cells run under test (row 4513), its selector's every kernel but the generic
 one each is held to: the rows' launches."""
 
-(KERNEL,) = KERNELS[moe.ROUTED.choice]
+(KERNEL,) = KERNELS[routed.ROUTED.choice]
 """The routed sums' kernel each cell holds to XLA's (`rows.gather_sum`, `rows.gather_dot`)."""
 
 TOKENS = 96
@@ -58,7 +59,9 @@ def _site(case: dict[str, str], kernel: str):
 
     if case["site"] == "routes":
         def routes(tokens, order, inverse, cotangent):
-            out, pull = taken(lambda: jax.vjp(lambda tokens: moe._routes(tokens, order, inverse), tokens))
+            top_k = order.size // tokens.shape[0]
+            table = inverse.reshape(-1, top_k)
+            out, pull = taken(lambda: jax.vjp(lambda rows: moe._routes(rows, order // top_k, table), tokens))
             return out, taken(lambda: pull(cotangent))
 
         return routes
@@ -105,7 +108,7 @@ def _taken(case: tuple[tuple[str, str], ...]) -> bool:
     named = dict(case)
     with generation.routes() as found:
         jax.eval_shape(_site(named, KERNEL), *_drawn(named)(0))
-    return (moe.ROUTED.choice, KERNEL) in {(route.choice, route.kernel) for route in found}
+    return (routed.ROUTED.choice, KERNEL) in {(route.choice, route.kernel) for route in found}
 
 
 def supported(case: dict[str, str]) -> bool:
@@ -121,7 +124,7 @@ def _dispatched(module, params, x, weights, *, indices):
 def per_shard(choice: str, kernel: str) -> dict:
     """`kernel`'s per-shard cells (`sharded.Shard`, tests/test_per_shard.py): an expert layer's dispatch
     (`moe.ExpertMLP`, its slots combined) over rows a data axis splits, each device's routes summed where
-    they lie, the dispatch's map holding them whole on each shard (`moe.ROUTED`'s placement), its experts
+    they lie, the dispatch's map holding them whole on each shard (`routed.ROUTED`'s placement), its experts
     whole and their gradients summed across the rows' devices."""
     from flax import linen as nn
     from jax.sharding import PartitionSpec
@@ -190,5 +193,5 @@ def on_par(case: tuple[str, ...]) -> None:
     draw = _drawn(named)
     with generation.routes() as found:
         jax.eval_shape(_site(named, KERNEL), *draw(0))
-    assert {route.kernel for route in found if route.choice == moe.ROUTED.choice} == {KERNEL}, found
+    assert {route.kernel for route in found if route.choice == routed.ROUTED.choice} == {KERNEL}, found
     assert_as_exact(_site(named, KERNEL), _site(named, "xla"), draw, "-".join(case), seeds=FEWEST_SEEDS)
