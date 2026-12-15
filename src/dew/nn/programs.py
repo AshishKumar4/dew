@@ -1405,9 +1405,10 @@ def _converted(value, dtype: jax.typing.DTypeLike) -> np.generic:
     """`value` as `dtype` holds it, a scalar: as it is where it is held at `dtype`, else converted as JAX
     folds a constant's conversion (`convert_element_type`'s constant-folding rule,
     `partial_eval.const_fold_rules`: NumPy's cast, an integer wrapped at its width), no program traced."""
-    kind = ShapedArray((), np.dtype(dtype))
-    if np.result_type(value) == kind.dtype:
+    held = np.dtype(dtype)
+    if np.result_type(value) == held:
         return np.asarray(value).reshape(-1)[0]
+    kind = ShapedArray((), held)
     folded = partial_eval.const_fold_rules[jax.lax.convert_element_type_p](
         [np.asarray(value)], {"new_dtype": kind.dtype, "weak_type": False, "sharding": None}, [kind])
     # JAX's rule folds every host value of a numeric dtype, none of an extended one, which none admits.
@@ -1533,8 +1534,11 @@ _READ = frozenset({"new_dtype", "out_dtype", "weak_type", "sharding", "out_shard
 (its caller's `dtype`), and a placement, which states nothing of a scalar's value; a primitive given any
 other one set is folded by none."""
 
+@functools.cache
 def _integral(dtype) -> bool:
-    """Whether `dtype` is an integer or boolean one (JAX's 4-bit integers among them)."""
+    """Whether `dtype` is an integer or boolean one (JAX's 4-bit integers among them), each dtype asked once,
+    as a kernel's count asks it of every scalar it folds (`admitted`): keyed as given, a PRNG key's extended
+    dtype among them, which no NumPy dtype is."""
     return jnp.issubdtype(dtype, jnp.integer) or jnp.issubdtype(dtype, jnp.bool_)
 
 
