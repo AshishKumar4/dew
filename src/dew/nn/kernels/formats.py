@@ -122,11 +122,13 @@ class NvFp4(_Packed):
     scale (`scales`, `[width, depth / 16]`, in the depths' own order), and the tensor's fp32 scale
     (`scale`, a scalar, or one a column, `[width]`: matrices side by side each its own, a ModelOpt source's
     gate and up members fused, row 13743): each value its code times its block's scale times its tensor's.
-    Its depth is whole stages (`NVFP4_STAGE`): the mainloop's stage decode reads each column's words and
-    scales as rows a TMA copy takes, at least 16 bytes. A bank of experts' matrices (`[groups, depth,
-    width]`, row 4516) leads each field with its group axis: `words` `[groups, width, depth / 8]`, `scales`
-    `[groups, width, depth / 16]`, `scale` `[groups]` or `[groups, width]`, each expert's matrix its own
-    tensor scale. Its fields are NumPy arrays where it was packed on the host (`of`)."""
+    Its words and scales hold whole stages (`NVFP4_STAGE`): the mainloop's stage decode reads each column's
+    words and scales as rows a TMA copy takes, at least 16 bytes; a matrix of another depth (gpt-oss's
+    2880) holds its depth past its own in zero codes under zero scales (`of`), whose products are zeros,
+    its own its `depth`. A bank of experts' matrices (`[groups, depth, width]`, row 4516) leads each field
+    with its group axis: `words` `[groups, width, depth / 8]`, `scales` `[groups, width, depth / 16]`,
+    `scale` `[groups]` or `[groups, width]`, each expert's matrix its own tensor scale. Its fields are NumPy
+    arrays where it was packed on the host (`of`)."""
 
     words: jax.Array | np.ndarray
     scales: jax.Array | np.ndarray
@@ -134,6 +136,9 @@ class NvFp4(_Packed):
     form: bytes = _form_field(FORM)
     """The version of the form its words were packed by (`FORM`'s bytes, a stack of banks' one), stored with
     them, so a checkpoint's words carry the encoder that packed them (`checked`, `stored`)."""
+    depth: int | None = dataclasses.field(default=None, metadata={"static": True})
+    """The depth of the matrix it stands for where its words hold more (whole stages past it, zero: `of`),
+    None where they hold it whole. Its type's structure, as its form is: a restore's template states it."""
     FORM_OF: ClassVar[bytes] = FORM
     FACTORY: ClassVar[str] = "NvFp4.of"
 
@@ -170,31 +175,42 @@ class NvFp4(_Packed):
         `scales` (`[..., depth / 16, width]` float8_e4m3fn) and its tensor scale `scale` (one a matrix, or one
         a column, `[..., width]`): a checkpoint's NVFP4 weight, its codes packed in the staged order, K-major.
         NumPy codes, scales and scale give a NumPy matrix (packed on the host, nothing copied to a device: a
-        load places each expert shard's itself)."""
-        if (why := unstaged(codes.shape[-2])) is not None:
-            raise ValueError(f"an NVFP4 matrix: {why}")
+        load places each expert shard's itself). A depth of no whole stages (`NVFP4_STAGE`) is held to the
+        next whole stage in zero codes under zero scales, its own its `depth`."""
         host = isinstance(codes, np.ndarray) and isinstance(scales, np.ndarray)
         xp = np if host and not isinstance(scale, jax.Array) else jnp
+        depth = codes.shape[-2]
+        if past := -depth % NVFP4_STAGE:
+            codes, scales = (xp.pad(field, [(0, 0)] * (field.ndim - 2) + [(0, rows), (0, 0)])
+                             for field, rows in ((codes, past), (scales, past // formats_of.NVFP4.depth)))
         words = _staged_words(codes, xp)
-        return cls(xp.swapaxes(words, -1, -2), xp.swapaxes(scales, -1, -2), xp.asarray(scale, xp.float32))
+        return cls(xp.swapaxes(words, -1, -2), xp.swapaxes(scales, -1, -2), xp.asarray(scale, xp.float32),
+                   depth=depth if past else None)
 
     def codes(self, dtype: DTypeLike = jnp.float32) -> jax.Array:
         """Its codes' values (`[..., depth, width]` in `dtype`, float32 by default, each code's E2M1 value) in
-        the depths' own order."""
+        the depths' own order, its own depth's (`shape`)."""
         words = jnp.swapaxes(self.words, -1, -2)
         staged = functools.partial(_codes, dtype=dtype)
         # Each matrix's own, over every leading axis: a bank's groups, a stack of banks' layers before them.
         for _ in range(words.ndim - 2):
             staged = jax.vmap(staged)
-        return staged(words)
+        return staged(words)[..., :self.shape[-2], :]
+
+    @property
+    def block_scales(self) -> jax.Array | np.ndarray:
+        """Its block scales of its own depth (`[..., width, depth / 16]`, `scales` short of a stage's held
+        past it)."""
+        return self.scales[..., :self.shape[-2] // formats_of.NVFP4.depth]
 
     def decoded(self) -> jax.Array:
         """Its values over `bits.NVFP4_OWED` and the tensor scale, exactly, in bfloat16 (`[..., depth,
         width]`): each code times its block's scale over 2^8, as the mainloop's stage decode forms it."""
         from dew.nn.sharding import explicit_spec
 
-        owed = bits.scales_decoded(jax.lax.bitcast_convert_type(jnp.swapaxes(self.scales, -1, -2), jnp.uint8)
-                                   ) * jnp.float32(1 / bits.NVFP4_OWED)
+        held = jnp.swapaxes(jnp.asarray(self.block_scales), -1, -2)
+        owed = bits.scales_decoded(jax.lax.bitcast_convert_type(held, jnp.uint8)) * jnp.float32(
+            1 / bits.NVFP4_OWED)
         codes = self.codes()
         # Each block's scale over its depths; a split depth's placement stated (JAX asks it of a repeat along
         # a split axis), any other JAX keeps itself (row 14097).
@@ -205,9 +221,10 @@ class NvFp4(_Packed):
 
     @property
     def shape(self) -> tuple[int, ...]:
-        """The shape of the matrix it stands for: `[depth, width]`, a bank's `[groups, depth, width]`."""
+        """The shape of the matrix it stands for: `[depth, width]`, a bank's `[groups, depth, width]`, its own
+        depth where its words hold more (`depth`)."""
         *groups, width, words = self.words.shape
-        return (*groups, 8 * words, width)
+        return (*groups, 8 * words if self.depth is None else self.depth, width)
 
     def leaf_axes(self, axes: Sequence[str | None]) -> dict[str, tuple[str | None, ...]]:
         """The logical axes of each of its leaves, in their order, where the matrix it stands for is laid out
@@ -235,14 +252,7 @@ class NvFp4(_Packed):
         """A stack of banks' bank at layer `index` (a traced index): its fields led by a layers axis before
         their group axis (a scanned load's stacked banks, row 4861), each field's slice at it."""
         return NvFp4(*(jax.lax.dynamic_index_in_dim(jnp.asarray(field), index, keepdims=False)
-                       for field in (self.words, self.scales, self.scale)), form=self.form)
-
-
-def unstaged(depth: int) -> str | None:
-    """Why a matrix of `depth` inputs is no NVFP4 matrix (`NvFp4`: its depth whole `NVFP4_STAGE`s), or None:
-    what a load asks of a weight's shape before it reads any of its values (row 11643: an MXFP4
-    bank's powers and conversion, gigabytes on a host, were made for banks no stage holds)."""
-    return f"its depth {depth} is no whole {NVFP4_STAGE}-deep stages" if depth % NVFP4_STAGE else None
+                       for field in (self.words, self.scales, self.scale)), form=self.form, depth=self.depth)
 
 
 def columns_of(leaf: jax.Array | np.ndarray, spans: Sequence[tuple[int, int]],
@@ -635,7 +645,7 @@ class NvFp4Block:
         matrix.admitted()
         if matrix.columned:
             raise ValueError("a block-scaled NVFP4 product takes one tensor scale a matrix, not one a column")
-        return cls(matrix.codes().T.astype(jnp.float4_e2m1fn)[None], jnp.asarray(matrix.scales)[None],
+        return cls(matrix.codes().T.astype(jnp.float4_e2m1fn)[None], jnp.asarray(matrix.block_scales)[None],
                    jnp.asarray(matrix.scale))
 
     def decoded(self, dtype=jnp.float32) -> jax.Array:
