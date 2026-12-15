@@ -381,18 +381,17 @@ def _laid_call(equation: jcore.JaxprEqn, epilogued: set[jcore.Var]
     shape before its select), which a region cannot take whole (`_entrywise_called`): its body and operands,
     opened where a region the pass takes replays it (`_opened_where_fused`), each broadcast then a captured
     layout of the region (`CAPTURED`), as a bias's; None for any other equation."""
-    if (equation.primitive is not jcore.primitives.jit_p or equation.effects or not _plain(equation)
-            or not forms.one_mesh(equation)
+    if (equation.primitive is not jcore.primitives.jit_p
             or not any(not isinstance(var, jcore.Literal) and var in epilogued for var in equation.invars)):
         return None
-    body = _called_body(equation)
+    body = plain_call(equation)
     if body is None:
         return None
     laid = False
     for inner in body.eqns:
         if inner.primitive is jax.lax.broadcast_in_dim_p:
             laid = True
-        elif not (entrywise(inner.primitive) and not inner.effects and _plain(inner)):
+        elif not (entrywise(inner.primitive) and not inner.effects):
             return None
     return (body, list(equation.invars)) if laid else None
 
@@ -1217,10 +1216,10 @@ def _entrywise_called(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
     alone (row 15741: the SiLU's call ended its product's region where GELU's tanh form, traced inline, was
     its epilogue). A call kept apart past lowering (`Inline.XLA_LATE`) or placed apart is its region's
     boundary."""
-    body = _called_body(equation)
-    if body is None or equation.effects or not _plain(equation) or not forms.one_mesh(equation):
+    body = plain_call(equation)
+    if body is None:
         return False
-    return (all(entrywise(inner.primitive) and not inner.effects and _plain(inner) for inner in body.eqns)
+    return (all(entrywise(inner.primitive) and not inner.effects for inner in body.eqns)
             and all(map(forms.is_array, (*body.invars, *body.outvars)))
             and all(shape_of(var) == shape for var in equation.outvars)
             and all(_follows(shape_of(var), shape) for var in equation.invars))
@@ -1262,6 +1261,17 @@ def _called_body(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
             or any(layout is not None for layout in layouts)):
         return None
     return params["jaxpr"].jaxpr
+
+
+def plain_call(equation: jcore.JaxprEqn) -> jcore.Jaxpr | None:
+    """The body of a call a launch may run opened over its tiles (`_called_body`'s, `stages_bound`), placed
+    as its caller is, it and each equation of its body (`_plain`), of no effect on one mesh; None for any
+    other equation."""
+    body = _called_body(equation)
+    if (body is None or equation.effects or not forms.one_mesh(equation) or not _plain(equation)
+            or not all(map(_plain, body.eqns))):
+        return None
+    return body
 
 
 def _plain(equation: jcore.JaxprEqn) -> bool:

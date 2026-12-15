@@ -521,6 +521,21 @@ def placed_momentum_updates(rate, *leaves):
                                     for at, each in enumerate(leaves)))
 
 
+def leaf_launches(jaxpr, within=False):
+    """Each leaf-maps launch `jaxpr` runs (`leaves.leaf_maps`), at any depth: whether within a `shard_map`,
+    and how many of its outputs it writes in place of its operands."""
+    from jax.extend.core import jaxprs_in_params
+
+    from dew.nn.programs import NATIVE_KERNELS
+
+    for equation in jaxpr.eqns:
+        named = equation.params.get("name_and_src_info", equation.params.get("name", ""))
+        if equation.primitive in NATIVE_KERNELS and "leaf_maps" in str(named):
+            yield within, len(equation.params.get("input_output_aliases", ()))
+        for body in jaxprs_in_params(equation.params):
+            yield from leaf_launches(body, within or equation.primitive.name == "shard_map")
+
+
 @lowers("sm90")
 @pytest.mark.parametrize("devices", [1, pytest.param(8, marks=pytest.mark.mesh(devices=8))],
                          ids=["one device", "fsdp"])
@@ -532,18 +547,9 @@ def test_an_updates_maps_alike_over_its_leaves_run_as_one_launch(devices):
     gradient), each map's outputs written in place of the arrays it reads last; and the same maps in a
     program returning their old leaves too as one launch at its end, holding only what it returns."""
     from contract_support import normal_drawn
-    from jax.extend.core import jaxprs_in_params
     from reference_error import assert_as_exact
 
-    from dew.nn.programs import NATIVE_KERNELS, entrywise
-
-    def launched(jaxpr, within=False):
-        for equation in jaxpr.eqns:
-            named = equation.params.get("name_and_src_info", equation.params.get("name", ""))
-            if equation.primitive in NATIVE_KERNELS and "leaf_maps" in str(named):
-                yield within, len(equation.params.get("input_output_aliases", ()))
-            for body in jaxprs_in_params(equation.params):
-                yield from launched(body, within or equation.primitive.name == "shard_map")
+    from dew.nn.programs import entrywise
 
     update = momentum_updates if devices == 1 else placed_momentum_updates
     sizes = ((), *[(8192,)] * 3, *[(64, 104)] * 3, *[(8, 7, 50)] * 3)
@@ -565,8 +571,124 @@ def test_an_updates_maps_alike_over_its_leaves_run_as_one_launch(devices):
         program = jax.make_jaxpr(rewritten)(*shapes)
     assert not [each for each in program.jaxpr.eqns if entrywise(each.primitive)], program
     # Each map's new parameter and moment written over its old ones: no second copy of the state.
-    assert list(launched(held.jaxpr)) == [(devices > 1, 3 if devices > 1 else 0)], held
-    assert list(launched(program.jaxpr)) == [(devices > 1, 6)], program
+    assert list(leaf_launches(held.jaxpr)) == [(devices > 1, 3 if devices > 1 else 0)], held
+    assert list(leaf_launches(program.jaxpr)) == [(devices > 1, 6)], program
+
+
+def guarded_momentum_updates(rate, finite, *leaves, chosen=None):
+    """`momentum_updates` each of whose new parameters and moments a step keeps only where it was `finite`,
+    else the old one, leaf by leaf (`jnp.where`, a jit of JAX's own, as `transaction` keeps a step's
+    state), by `chosen` where given."""
+    def kept(new, old):
+        return jnp.where(finite, new, old)
+
+    return [(chosen or kept)(new, old) for at in range(0, len(leaves), 3)
+            for new, old in zip(momentum_updates(rate, *leaves[at:at + 3]), (leaves[at], leaves[at + 1]),
+                                strict=True)]
+
+
+@lowers("sm90")
+@pytest.mark.parametrize("placed", [False, True], ids=["plain", "placed"])
+def test_an_updates_maps_kept_where_finite_open_the_choice_a_plain_call_makes(placed):
+    """An update whose new parameters and moments a step keeps only where it was finite
+    (`guarded_momentum_updates`: `jnp.where` of a flag, a jit of JAX's own) runs on H100s as one launch
+    over its leaves, the choice opened within each leaf's map (`fusion.plain_call`) and the flag read as a
+    word beside each leaf, each output written in place of an array its map reads last, two a leaf, and
+    holds check 1 against the update as written; where the choice is a call stating its own placement (a
+    jit's `out_shardings`), it stays outside each map, reading the old leaves past it, so no launch can
+    write over them and the maps stay XLA's."""
+    from contract_support import normal_draw
+    from reference_error import assert_as_exact
+
+    sizes = ((), (), *[(8192,)] * 3, *[(64, 104)] * 3, *[(8, 7, 50)] * 3)
+    shapes = [jax.ShapeDtypeStruct((), jnp.float32), jax.ShapeDtypeStruct((), jnp.bool_),
+              *(jax.ShapeDtypeStruct(size, jnp.float32) for size in sizes[2:])]
+    choice = jax.jit(lambda new, old, finite: jnp.where(finite, new, old),
+                     out_shardings=jax.sharding.make_single_device_sharding(jax.devices()[0]))
+
+    def update(rate, finite, *leaves):
+        def placed_choice(new, old):
+            return choice(new, old, finite)
+
+        return guarded_momentum_updates(rate, finite, *leaves, chosen=placed_choice if placed else None)
+
+    def draw(seed):
+        rate, *leaves = normal_draw([16803, seed], (), *sizes[2:])
+        return rate, jnp.asarray(seed % 2 == 0), *leaves
+
+    with generation.assumed("sm90"):
+        rewritten = algebra.rewritten(update, kernels=True)
+        if not placed:
+            assert_as_exact(jax.jit(rewritten), jax.jit(update), draw, "an update kept where finite", seeds=8)
+        program = jax.make_jaxpr(rewritten)(*shapes)
+    assert list(leaf_launches(program.jaxpr)) == ([] if placed else [(False, 6)]), program
+
+
+@lowers("sm90")
+@pytest.mark.parametrize("barred", ["nothing", "its flag", "its state"])
+def test_a_steps_guards_over_state_a_barrier_holds_stay_xlas(barred):
+    """A step's guards keeping each leaf's new value where the step was finite and taken, else its old one
+    (`jnp.where` twice, jits of JAX's own): over new values the maps make (each leaf doubled), one launch
+    writes each in place of its leaf, its flag through an optimization barrier or not (a scalar, no leaf's
+    state); over new values a barrier holds (`jax.lax.optimization_barrier`, as a step updating in its
+    backward holds its state), no map reads them (`leaves._leaf_map`), and XLA's fusions read each leaf's
+    where the barrier leaves it."""
+    sizes = ((8192,), (64, 104), (8, 7, 50))
+
+    def guarded(finite, taken, *leaves):
+        made = [leaf * 2.0 for leaf in leaves]
+        made = jax.lax.optimization_barrier(made) if barred == "its state" else made
+        finite = jax.lax.optimization_barrier(finite) if barred == "its flag" else finite
+        return [jnp.where(taken, jnp.where(finite, new, leaf), leaf) for new, leaf in zip(made, leaves,
+                                                                                          strict=True)]
+
+    flag = jax.ShapeDtypeStruct((), jnp.bool_)
+    with generation.assumed("sm90"):
+        program = jax.make_jaxpr(algebra.rewritten(guarded, kernels=True))(
+            flag, flag, *(jax.ShapeDtypeStruct(size, jnp.float32) for size in sizes))
+    assert list(leaf_launches(program.jaxpr)) == ([] if barred == "its state" else [(False, 3)]), program
+
+
+@lowers("sm90")
+def test_a_steps_adamw_update_kept_where_finite_runs_as_one_launch_written_in_place():
+    """A step's AdamW update (`dew.optim.AdamW` as `OptimConfig` builds it, its gradients clipped by their
+    global norm) of three leaves, each new parameter and moment kept only where the step was finite
+    (`jnp.where` of a flag, a jit of JAX's own, as `transaction` keeps a step's state), runs on H100s as
+    one launch over its leaves, the choice opened within each leaf's map: each old parameter and moment
+    dies within it, so its three outputs are written in place of arrays it reads last; and holds check 1
+    against the update as written."""
+    import optax
+    from contract_support import normal_draw
+    from reference_error import assert_as_exact
+
+    from dew.optim import AdamW, OptimConfig
+    from dew.training.transaction import optimizer_update
+
+    optimizer = OptimConfig(optimizer=AdamW(), lr=1e-3).build(None)
+    params = {name: jax.ShapeDtypeStruct(size, jnp.float32)
+              for name, size in {"a": (128, 64), "b": (64, 104), "c": (8, 7, 50)}.items()}
+    leaves, tree = jax.tree.flatten((params, params, jax.eval_shape(optimizer.init, params)))
+
+    def update(finite, *flat):
+        params, gradients, state = jax.tree.unflatten(tree, flat)
+        updates, moved = optimizer_update(optimizer, gradients, state, params)
+        return jax.tree.leaves(jax.tree.map(lambda new, old: jnp.where(finite, new, old),
+                                            (optax.apply_updates(params, updates), moved), (params, state)))
+
+    def draw(seed):
+        # Parameters, gradients and moments drawn (a second moment's magnitude), each count a step's.
+        floats = iter(normal_draw([16803, seed], *(leaf.shape for leaf in leaves
+                                                   if jnp.issubdtype(leaf.dtype, jnp.floating))))
+        drawn = [jnp.abs(next(floats)) if jnp.issubdtype(leaf.dtype, jnp.floating)
+                 else jnp.full(leaf.shape, seed + 1, leaf.dtype) for leaf in leaves]
+        return jnp.asarray(seed % 2 == 0), *drawn
+
+    shapes = [jax.ShapeDtypeStruct((), jnp.bool_), *leaves]
+    with generation.assumed("sm90"):
+        rewritten = algebra.rewritten(update, kernels=True)
+        assert_as_exact(jax.jit(rewritten), jax.jit(update), draw, "AdamW kept where finite", seeds=8)
+        program = jax.make_jaxpr(rewritten)(*shapes)
+    assert list(leaf_launches(program.jaxpr)) == [(False, 3 * len(params))], program
 
 
 def crossed_maps(first, second, shared=None):
