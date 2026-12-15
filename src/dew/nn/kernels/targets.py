@@ -337,15 +337,17 @@ class GpuTarget:
     def part(self) -> Measured | None:
         return self._part(self.measured)
 
+    def _measured_or(self, field: str, fallback: float | None) -> float | None:
+        measured = None if self.part is None else getattr(self.part, field)
+        return fallback if measured is None else measured
+
     @property
     def memory_rate(self) -> float | None:
-        measured = None if self.part is None else self.part.bytes_per_second
-        return self.memory_bandwidth if measured is None else measured
+        return self._measured_or("bytes_per_second", self.memory_bandwidth)
 
     @property
     def loaded_clock_hz(self) -> float | None:
-        measured = None if self.part is None else self.part.loaded_clock
-        return self.clock_hz if measured is None else measured
+        return self._measured_or("loaded_clock", self.clock_hz)
 
     @property
     def step_seconds(self) -> float | None:

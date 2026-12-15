@@ -28,11 +28,16 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from process_support import fresh
+from rime_abi_helpers import (
+    assert_gemm_leaf_check1,
+    compile_and_verify_single_bundle,
+    make_repeated_gemm_chain,
+    run_raw_export_sidecar_roundtrip,
+)
 
 from dew import _rime
 from dew._cache import uncached
 from dew.training import ahead
-from tests.reference_error import assert_as_exact
 
 pytestmark = pytest.mark.gpu(reason="proves Rime CUDA XLA FFI base ABI directly on NVIDIA GPU hardware")
 
@@ -304,15 +309,9 @@ def test_gpu_abi_32site_dedup_and_extension_probe(tmp_path, monkeypatch) -> None
         assert not compiled_img.sass.has_spills, f"{target_sm} SASS spilled: {compiled_img.sass}"
 
     n_sites = 32
-
-    @jax.jit
-    def cuda_32site(a: jax.Array, b: jax.Array) -> jax.Array:
-        acc = _rime.gemm_bf16_leaf(a, b, target_sm=target_sm, platform="cuda", compiled_image=compiled_img)
-        for _ in range(n_sites - 1):
-            acc = _rime.gemm_bf16_leaf(
-                a, b, c_init=acc, target_sm=target_sm, platform="cuda", compiled_image=compiled_img
-            )
-        return acc
+    cuda_32site = make_repeated_gemm_chain(
+        n_sites, target_sm=target_sm, platform="cuda", compiled_image=compiled_img
+    )
 
     _rime.reset_ffi_probe()
     lowered = cuda_32site.lower(
@@ -325,15 +324,9 @@ def test_gpu_abi_32site_dedup_and_extension_probe(tmp_path, monkeypatch) -> None
     assert stats.image_digests == (compiled_img.image_digest,)
     assert stats.ir_bytes < n_sites * len(compiled_img.cubin) // 4
 
-    with uncached():
-        compiled = lowered.compile()
-    # Prove GPU bundling never depends on compiled.as_text().
-    monkeypatch.setattr(compiled, "as_text", lambda *_a, **_kw: None)
-    exec_pkg = ahead.Executable.of(compiled)
-    assert exec_pkg.kernel_bundle is not None
-    schema_ver, bundle_digests = _rime.inspect_kernel_bundle(exec_pkg.kernel_bundle)
-    assert schema_ver == _rime.BUNDLE_SCHEMA_VERSION
-    assert bundle_digests == [compiled_img.image_digest]
+    compiled, exec_pkg, bundle_digests = compile_and_verify_single_bundle(
+        lowered, compiled_img.image_digest, monkeypatch, uncached
+    )
 
     rng = np.random.default_rng(11)
     a = jnp.asarray(rng.standard_normal((_M, _K)), dtype=jnp.bfloat16)
@@ -385,68 +378,15 @@ def test_gpu_abi_donate_transpose_repeated_and_check1(tmp_path) -> None:
         target_sm, ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
     )
 
-    for trans_a, trans_b, donate in (
-        (False, False, False),
-        (True, False, False),
-        (False, True, False),
-        (True, True, False),
-        (False, False, True),
-        (True, True, True),
-    ):
-        if donate:
-            def _dew_don(a, b, c0, ta=trans_a, tb=trans_b):
-                return _rime.gemm_bf16_leaf(
-                    a, b, c_init=c0, transpose_a=ta, transpose_b=tb,
-                    target_sm=target_sm, platform="cuda", compiled_image=compiled_img,
-                )
-
-            def _ref_don(a, b, c0):
-                acc_dtype = jnp.result_type(a.dtype, jnp.float32)
-                return (
-                    jnp.matmul(a, b, preferred_element_type=acc_dtype) + c0.astype(acc_dtype)
-                ).astype(a.dtype)
-
-            def _draw_don(seed: int):
-                r = np.random.default_rng(seed)
-                ramp_a = np.linspace(-0.4, 0.6, _M * _K, dtype=np.float32).reshape(_M, _K)
-                ramp_b = np.linspace(0.5, -0.3, _K * _N, dtype=np.float32).reshape(_K, _N)
-                ramp_c = np.linspace(-0.2, 0.3, _M * _N, dtype=np.float32).reshape(_M, _N)
-                return (
-                    jnp.asarray(r.standard_normal((_M, _K)) + ramp_a, dtype=jnp.bfloat16),
-                    jnp.asarray(r.standard_normal((_K, _N)) + ramp_b, dtype=jnp.bfloat16),
-                    jnp.asarray(r.standard_normal((_M, _N)) + ramp_c, dtype=jnp.bfloat16),
-                )
-
-            dew_fn, ref_fn, draw_fn = _dew_don, _ref_don, _draw_don
-        else:
-            def _dew_plain(a, b, ta=trans_a, tb=trans_b):
-                return _rime.gemm_bf16_leaf(
-                    a, b, transpose_a=ta, transpose_b=tb,
-                    target_sm=target_sm, platform="cuda", compiled_image=compiled_img,
-                )
-
-            def _ref_plain(a, b):
-                acc_dtype = jnp.result_type(a.dtype, jnp.float32)
-                return jnp.matmul(a, b, preferred_element_type=acc_dtype).astype(a.dtype)
-
-            def _draw_plain(seed: int):
-                r = np.random.default_rng(seed)
-                ramp_a = np.linspace(-0.4, 0.6, _M * _K, dtype=np.float32).reshape(_M, _K)
-                ramp_b = np.linspace(0.5, -0.3, _K * _N, dtype=np.float32).reshape(_K, _N)
-                return (
-                    jnp.asarray(r.standard_normal((_M, _K)) + ramp_a, dtype=jnp.bfloat16),
-                    jnp.asarray(r.standard_normal((_K, _N)) + ramp_b, dtype=jnp.bfloat16),
-                )
-
-            dew_fn, ref_fn, draw_fn = _dew_plain, _ref_plain, _draw_plain
-
-        assert_as_exact(
-            dew_fn,
-            ref_fn,
-            draw_fn,
-            f"rime_gpu_slice1_{target_sm}_ta{int(trans_a)}_tb{int(trans_b)}_don{int(donate)}",
-            seeds=16,
-        )
+    assert_gemm_leaf_check1(
+        _M,
+        _K,
+        _N,
+        target_sm=target_sm,
+        platform="cuda",
+        compiled_image=compiled_img,
+        label_prefix=f"rime_gpu_slice1_{target_sm}",
+    )
 
 
 def test_gpu_abi_command_buffer_capture_and_relocated_replay(tmp_path) -> None:
@@ -591,21 +531,16 @@ def test_gpu_abi_fresh_rank_empty_cache_ahead_and_raw_export(tmp_path) -> None:
     exported_bytes = exported.serialize()
     export_bundle = _rime.bundle_for_exported(exported_bytes)
     assert export_bundle is not None
-    exp_file = tmp_path / "gpu_raw.jaxexport"
-    exp_bundle_file = tmp_path / "gpu_raw.rimekb"
-    exp_out_file = tmp_path / "gpu_raw_out.npy"
-    exp_file.write_bytes(exported_bytes)
-    exp_bundle_file.write_bytes(export_bundle)
-
-    raw_res = fresh(
-        _GPU_RAW_EXPORT_LOAD,
-        str(exp_file),
-        str(exp_bundle_file),
-        str(a_file),
-        str(b_file),
-        str(exp_out_file),
+    raw_res, exp_out_file = run_raw_export_sidecar_roundtrip(
+        tmp_path,
+        prefix="gpu_raw",
+        fresh_runner=fresh,
+        consumer_script=_GPU_RAW_EXPORT_LOAD,
+        exported_bytes=exported_bytes,
+        export_bundle=export_bundle,
+        a_file=a_file,
+        b_file=b_file,
         platforms="cuda",
-        cache_dir=tmp_path / "xla_fresh_gpu_export",
     )
     print(f"[GPU RAW EXPORT RECEIPT] {raw_res}")
     assert raw_res["shape"] == [_M, _N]

@@ -4,6 +4,7 @@ and content-addressed XLA FFI ABI proof tests."""
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import pickle
 import sys
@@ -13,13 +14,20 @@ import jax.export
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.core import ShapedArray
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
 from process_support import ProcessGroup, coordinator_port, fresh, fresh_environment, output, owned
+from rime_abi_helpers import (
+    assert_gemm_leaf_check1,
+    compile_and_verify_single_bundle,
+    make_repeated_gemm_chain,
+    run_raw_export_sidecar_roundtrip,
+    save_ab_inputs,
+)
 
 from dew import _rime, _stated
 from dew._cache import uncached
 from dew.training import ahead
-from tests.reference_error import assert_as_exact
 
 _M, _K, _N = 48, 64, 32
 
@@ -474,9 +482,9 @@ def test_region_aval_placement_and_typed_axes() -> None:
         ("data", "x", "m"),
         axis_types=(AxisType.Explicit, AxisType.Explicit, AxisType.Manual),
     )
-    base_aval = jax.core.ShapedArray((4, 8), jnp.bfloat16, sharding=NamedSharding(m2, P("data", None)))
+    base_aval = ShapedArray((4, 8), jnp.bfloat16, sharding=NamedSharding(m2, P("data", None)))
 
-    def _capture_aval(aval: jax.core.ShapedArray) -> str:
+    def _capture_aval(aval: ShapedArray) -> str:
         v_in = jcore.Var(aval)
         jpr = jcore.Jaxpr([], [v_in], [v_in], [])
         return _rime.capture_closed_jaxpr(jpr).semantic_key
@@ -525,29 +533,37 @@ def test_region_aval_placement_and_typed_axes() -> None:
     assert k_axis_bytes != k_axis_sbytes
 
 
+def _capture_single_param(prim_name: str, param_value) -> _rime.CapturedRegion:
+    from jax.extend import core as jcore
+
+    base_aval = ShapedArray((4, 8), jnp.bfloat16)
+    v_in = jcore.Var(base_aval)
+    v_out = jcore.Var(base_aval)
+    eqn = jcore.new_jaxpr_eqn(
+        [v_in], [v_out], jcore.Primitive(prim_name), {"meta": param_value}, jcore.no_effects
+    )
+    return _rime.capture_closed_jaxpr(jcore.Jaxpr([], [v_in], [v_out], [eqn]))
+
+
 def test_region_capture_param_dag_and_nested_frozenset_diamond() -> None:
     """Equation parameters use ONE CanonSession DAG/SCC codec: depth-60 tuple diamond, self-ref
     cycles, N=1000 bulk params, and d=40 nested frozenset diamond stay strictly linear in BOTH
     Python visits and Rust arena visits (zero mini-encoder re-traversal)."""
     from jax.extend import core as jcore
 
-    base_aval = jax.core.ShapedArray((4, 8), jnp.bfloat16)
+    base_aval = ShapedArray((4, 8), jnp.bfloat16)
     dummy_prim = jcore.Primitive("rime_test_param_dag")
 
-    def _capture_with_param(param_value) -> _rime.CapturedRegion:
-        v_in = jcore.Var(base_aval)
-        v_out = jcore.Var(base_aval)
-        eqn = jcore.new_jaxpr_eqn([v_in], [v_out], dummy_prim, {"meta": param_value}, jcore.no_effects)
-        return _rime.capture_closed_jaxpr(jcore.Jaxpr([], [v_in], [v_out], [eqn]))
+    _cap = functools.partial(_capture_single_param, "rime_test_param_dag")
 
     diamond_a: object = ("leaf_a",)
     diamond_b: object = ("leaf_b",)
     for _ in range(60):
         diamond_a = (diamond_a, diamond_a)
         diamond_b = (diamond_b, diamond_b)
-    cap_da1 = _capture_with_param(diamond_a)
-    cap_da2 = _capture_with_param(diamond_a)
-    cap_db = _capture_with_param(diamond_b)
+    cap_da1 = _cap(diamond_a)
+    cap_da2 = _cap(diamond_a)
+    cap_db = _cap(diamond_b)
     assert cap_da1.portable and cap_db.portable
     assert cap_da1.semantic_key == cap_da2.semantic_key and cap_da1.semantic_key != cap_db.semantic_key
 
@@ -560,8 +576,8 @@ def test_region_capture_param_dag_and_nested_frozenset_diamond() -> None:
     for _ in range(depth):
         set_fwd = frozenset(((0, set_fwd), (1, set_fwd)))
         set_rev = frozenset(((1, set_rev), (0, set_rev)))
-    cap_sf = _capture_with_param(set_fwd)
-    cap_sr = _capture_with_param(set_rev)
+    cap_sf = _cap(set_fwd)
+    cap_sr = _cap(set_rev)
     assert cap_sf.portable and cap_sr.portable
     assert cap_sf.semantic_key == cap_sr.semantic_key
     assert cap_sf.python_objects_visited <= 6 * depth, cap_sf.python_objects_visited
@@ -578,9 +594,7 @@ def test_region_capture_param_dag_and_nested_frozenset_diamond() -> None:
     set_ba = {collide_b, collide_a}
     assert set_ab == set_ba and list(set_ab) != list(set_ba)
     assert _stated.stated(set_ab, "pretrace_set") != _stated.stated(set_ba, "pretrace_set")
-    assert _capture_with_param(frozenset(set_ab)).semantic_key == _capture_with_param(
-        frozenset(set_ba)
-    ).semantic_key
+    assert _cap(frozenset(set_ab)).semantic_key == _cap(frozenset(set_ba)).semantic_key
 
     cyc_a: list[object] = ["head"]
     cyc_a.append(cyc_a)
@@ -588,10 +602,10 @@ def test_region_capture_param_dag_and_nested_frozenset_diamond() -> None:
     cyc_b.append(cyc_b)
     cyc_dict: dict[str, object] = {"tag": "ring"}
     cyc_dict["self"] = cyc_dict
-    cap_ca1 = _capture_with_param(cyc_a)
-    cap_ca2 = _capture_with_param(cyc_a)
-    cap_cb = _capture_with_param(cyc_b)
-    cap_cd = _capture_with_param(cyc_dict)
+    cap_ca1 = _cap(cyc_a)
+    cap_ca2 = _cap(cyc_a)
+    cap_cb = _cap(cyc_b)
+    cap_cd = _cap(cyc_dict)
     assert cap_ca1.portable and cap_cb.portable and cap_cd.portable
     assert cap_ca1.semantic_key == cap_ca2.semantic_key
     assert len({cap_ca1.semantic_key, cap_cb.semantic_key, cap_cd.semantic_key}) == 3
@@ -619,14 +633,8 @@ def test_region_capture_overlapping_ring_and_cayley4_topology() -> None:
     exact cyclic topology while staying allocation-order invariant in `_stated` and `capture_closed_jaxpr`."""
     from jax.extend import core as jcore
 
-    base_aval = jax.core.ShapedArray((4, 8), jnp.bfloat16)
+    base_aval = ShapedArray((4, 8), jnp.bfloat16)
     dummy_prim = jcore.Primitive("rime_test_param_cyclic")
-
-    def _capture_with_param(param_value) -> _rime.CapturedRegion:
-        v_in = jcore.Var(base_aval)
-        v_out = jcore.Var(base_aval)
-        eqn = jcore.new_jaxpr_eqn([v_in], [v_out], dummy_prim, {"meta": param_value}, jcore.no_effects)
-        return _rime.capture_closed_jaxpr(jcore.Jaxpr([], [v_in], [v_out], [eqn]))
 
     n_ring = 256
     ring_nodes: list[list[object]] = [["anchor"] if i == 0 else [] for i in range(n_ring)]
@@ -673,10 +681,10 @@ def test_region_capture_overlapping_ring_and_cayley4_topology() -> None:
     assert _stated.stated(b_fwd, "cayley") == _stated.stated(b_perm, "cayley")
     assert _stated.stated(a_fwd, "cayley") != _stated.stated(b_fwd, "cayley")
 
-    cap_af = _capture_with_param(a_fwd)
-    cap_ap = _capture_with_param(a_perm)
-    cap_bf = _capture_with_param(b_fwd)
-    cap_bp = _capture_with_param(b_perm)
+    cap_af = _capture_single_param("rime_test_param_cyclic", a_fwd)
+    cap_ap = _capture_single_param("rime_test_param_cyclic", a_perm)
+    cap_bf = _capture_single_param("rime_test_param_cyclic", b_fwd)
+    cap_bp = _capture_single_param("rime_test_param_cyclic", b_perm)
     assert cap_af.semantic_key == cap_ap.semantic_key
     assert cap_bf.semantic_key == cap_bp.semantic_key
     assert cap_af.semantic_key != cap_bf.semantic_key
@@ -687,16 +695,7 @@ def test_region_capture_unordered_cyclic_key_portability() -> None:
     regardless of insertion order; ambiguous cyclic keys, nested unordered cyclic frozensets, and
     equal acyclic (`nan`) keys with cyclic values refuse portable keying; N distinct string keys
     sharing one degree-N cyclic list scale linearly (`O(V + E)` via memoized discriminators)."""
-    from jax.extend import core as jcore
-
-    base_aval = jax.core.ShapedArray((4, 8), jnp.bfloat16)
-    dummy_prim = jcore.Primitive("rime_test_param_cyclic_map")
-
-    def _capture_with_param(param_value) -> _rime.CapturedRegion:
-        v_in = jcore.Var(base_aval)
-        v_out = jcore.Var(base_aval)
-        eqn = jcore.new_jaxpr_eqn([v_in], [v_out], dummy_prim, {"meta": param_value}, jcore.no_effects)
-        return _rime.capture_closed_jaxpr(jcore.Jaxpr([], [v_in], [v_out], [eqn]))
+    _capture_with_param = functools.partial(_capture_single_param, "rime_test_param_cyclic_map")
 
     @dataclasses.dataclass(frozen=True)
     class _LabeledCyclicKey:
@@ -854,15 +853,9 @@ def test_abi_proof_multi_site_dedup_and_hlo_manifest(tmp_path, monkeypatch) -> N
     assert cubin_size > 1_000
 
     n_sites = 32
-
-    @jax.jit
-    def multi_site_gemm(a: jax.Array, b: jax.Array) -> jax.Array:
-        acc = _rime.gemm_bf16_leaf(a, b, target_sm="sm_90a", platform="cpu", compiled_image=img_a)
-        for _ in range(n_sites - 1):
-            acc = _rime.gemm_bf16_leaf(
-                a, b, c_init=acc, target_sm="sm_90a", platform="cpu", compiled_image=img_a
-            )
-        return acc
+    multi_site_gemm = make_repeated_gemm_chain(
+        n_sites, target_sm="sm_90a", platform="cpu", compiled_image=img_a
+    )
 
     shape_a = jax.ShapeDtypeStruct((_M, _K), jnp.bfloat16)
     shape_b = jax.ShapeDtypeStruct((_K, _N), jnp.bfloat16)
@@ -872,15 +865,9 @@ def test_abi_proof_multi_site_dedup_and_hlo_manifest(tmp_path, monkeypatch) -> N
     assert stats.ir_bytes < n_sites * cubin_size // 4
     assert stats.image_digests == (img_a.image_digest,)
 
-    with uncached():
-        compiled = lowered.compile()
-    # Executable.of inspects serialized executable bytes directly, never compiled.as_text().
-    monkeypatch.setattr(compiled, "as_text", lambda *_a, **_kw: None)
-    exec_pkg = ahead.Executable.of(compiled)
-    assert exec_pkg.kernel_bundle is not None
-    schema_ver, bundle_digests = _rime.inspect_kernel_bundle(exec_pkg.kernel_bundle)
-    assert schema_ver == _rime.BUNDLE_SCHEMA_VERSION
-    assert bundle_digests == [img_a.image_digest]
+    compiled, exec_pkg, bundle_digests = compile_and_verify_single_bundle(
+        lowered, img_a.image_digest, monkeypatch, uncached
+    )
     print(
         f"[RECEIPT] cpu_32site ir_bytes={stats.ir_bytes} cubin_bytes={cubin_size} "
         f"bundle_bytes={len(exec_pkg.kernel_bundle)} multiplicity={len(bundle_digests)}"
@@ -1107,15 +1094,9 @@ def test_abi_proof_donate_transpose_repeated_and_fresh_rank_ahead(tmp_path) -> N
         "sm_90a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
     )
     n_sites = 8
-
-    @jax.jit
-    def donated_chain(a: jax.Array, b: jax.Array) -> jax.Array:
-        acc = _rime.gemm_bf16_leaf(a, b, target_sm="sm_90a", platform="cpu", compiled_image=compiled_img)
-        for _ in range(n_sites - 1):
-            acc = _rime.gemm_bf16_leaf(
-                a, b, c_init=acc, target_sm="sm_90a", platform="cpu", compiled_image=compiled_img
-            )
-        return acc
+    donated_chain = make_repeated_gemm_chain(
+        n_sites, target_sm="sm_90a", platform="cpu", compiled_image=compiled_img
+    )
 
     with uncached():
         compiled = donated_chain.lower(
@@ -1148,84 +1129,22 @@ def test_abi_proof_donate_transpose_repeated_and_fresh_rank_ahead(tmp_path) -> N
     assert snap["donated_alias_verified_calls"] >= 2 * (n_sites - 1)
     assert np.array_equal(np.asarray(out1), np.asarray(out2))
 
-    # Rectangular M != K != N (48x64 @ 64x32) with nonsymmetric values across all 4 transpose pairs
-    # plus donated accumulation.
-    for trans_a, trans_b, donate in (
-        (False, False, False),
-        (True, False, False),
-        (False, True, False),
-        (True, True, False),
-        (False, False, True),
-        (True, True, True),
-    ):
-        if donate:
-            def _dew_don(a, b, c0, ta=trans_a, tb=trans_b):
-                return _rime.gemm_bf16_leaf(
-                    a, b, c_init=c0, transpose_a=ta, transpose_b=tb,
-                    target_sm="sm_90a", platform="cpu", compiled_image=compiled_img,
-                )
-
-            def _ref_don(a, b, c0):
-                acc_dtype = jnp.result_type(a.dtype, jnp.float32)
-                return (
-                    jnp.matmul(a, b, preferred_element_type=acc_dtype) + c0.astype(acc_dtype)
-                ).astype(a.dtype)
-
-            def _draw_don(seed: int):
-                r = np.random.default_rng(seed)
-                ramp_a = np.linspace(-0.4, 0.6, _M * _K, dtype=np.float32).reshape(_M, _K)
-                ramp_b = np.linspace(0.5, -0.3, _K * _N, dtype=np.float32).reshape(_K, _N)
-                ramp_c = np.linspace(-0.2, 0.3, _M * _N, dtype=np.float32).reshape(_M, _N)
-                return (
-                    jnp.asarray(r.standard_normal((_M, _K)) + ramp_a, dtype=jnp.bfloat16),
-                    jnp.asarray(r.standard_normal((_K, _N)) + ramp_b, dtype=jnp.bfloat16),
-                    jnp.asarray(r.standard_normal((_M, _N)) + ramp_c, dtype=jnp.bfloat16),
-                )
-
-            dew_fn, ref_fn, draw_fn = _dew_don, _ref_don, _draw_don
-        else:
-            def _dew_plain(a, b, ta=trans_a, tb=trans_b):
-                return _rime.gemm_bf16_leaf(
-                    a, b, transpose_a=ta, transpose_b=tb,
-                    target_sm="sm_90a", platform="cpu", compiled_image=compiled_img,
-                )
-
-            def _ref_plain(a, b):
-                acc_dtype = jnp.result_type(a.dtype, jnp.float32)
-                return jnp.matmul(a, b, preferred_element_type=acc_dtype).astype(a.dtype)
-
-            def _draw_plain(seed: int):
-                r = np.random.default_rng(seed)
-                ramp_a = np.linspace(-0.4, 0.6, _M * _K, dtype=np.float32).reshape(_M, _K)
-                ramp_b = np.linspace(0.5, -0.3, _K * _N, dtype=np.float32).reshape(_K, _N)
-                return (
-                    jnp.asarray(r.standard_normal((_M, _K)) + ramp_a, dtype=jnp.bfloat16),
-                    jnp.asarray(r.standard_normal((_K, _N)) + ramp_b, dtype=jnp.bfloat16),
-                )
-
-            dew_fn, ref_fn, draw_fn = _dew_plain, _ref_plain, _draw_plain
-
-        assert_as_exact(
-            dew_fn,
-            ref_fn,
-            draw_fn,
-            f"rime_slice1_gemm_ta{int(trans_a)}_tb{int(trans_b)}_don{int(donate)}",
-            seeds=16,
-        )
+    assert_gemm_leaf_check1(
+        _M,
+        _K,
+        _N,
+        target_sm="sm_90a",
+        platform="cpu",
+        compiled_image=compiled_img,
+        label_prefix="rime_slice1_gemm",
+    )
 
 
 def test_compiler_free_persistent_cache_hit_and_tamper(tmp_path) -> None:
     """Proves ordinary-jit XLA persistent-cache HIT on a truly compiler-free consumer (assembler
     dist metadata AND package specs absent, `compiled.as_text()` absent) plus pre-launch refusal
     on tampered or missing cached blobs/refs."""
-    rng = np.random.default_rng(41)
-    a_file = tmp_path / "a.npy"
-    b_file = tmp_path / "b.npy"
-    a_np = rng.standard_normal((_M, _K), dtype=np.float32) + np.linspace(-0.3, 0.7, _M * _K).reshape(_M, _K)
-    b_np = rng.standard_normal((_K, _N), dtype=np.float32) + np.linspace(0.4, -0.5, _K * _N).reshape(_K, _N)
-    np.save(a_file, a_np)
-    np.save(b_file, b_np)
-
+    a_file, b_file, _, _ = save_ab_inputs(tmp_path, _M, _K, _N, seed=41)
     pcache = tmp_path / "xla_pcache"
     prod_out = tmp_path / "prod_out.npy"
     hit_out = tmp_path / "hit_out.npy"
@@ -1298,14 +1217,7 @@ def test_compiler_free_persistent_cache_hit_and_tamper(tmp_path) -> None:
 def test_persistent_cache_dir_switch_write_through(tmp_path) -> None:
     """Switching `jax_compilation_cache_dir` A -> B within one process writes through the reused
     image + schedule ref into B so a truly compiler-free fresh consumer pointed ONLY at B hits."""
-    rng = np.random.default_rng(42)
-    a_file = tmp_path / "a.npy"
-    b_file = tmp_path / "b.npy"
-    a_np = rng.standard_normal((_M, _K), dtype=np.float32) + np.linspace(-0.3, 0.7, _M * _K).reshape(_M, _K)
-    b_np = rng.standard_normal((_K, _N), dtype=np.float32) + np.linspace(0.4, -0.5, _K * _N).reshape(_K, _N)
-    np.save(a_file, a_np)
-    np.save(b_file, b_np)
-
+    a_file, b_file, _, _ = save_ab_inputs(tmp_path, _M, _K, _N, seed=42)
     switch_a = tmp_path / "xla_switch_a"
     switch_b = tmp_path / "xla_switch_b"
     switch_out_a = tmp_path / "switch_a_out.npy"
@@ -1367,13 +1279,7 @@ print(json.dumps({"ok": True, "digest": entry["image_digest"]}))
 def test_compiler_free_raw_jax_export(tmp_path) -> None:
     """Proves explicit sidecar raw `jax.export.export(...).serialize()` + atomic `KernelBundle`
     reload in a compiler-free fresh process."""
-    rng = np.random.default_rng(43)
-    a_file = tmp_path / "a.npy"
-    b_file = tmp_path / "b.npy"
-    a_np = rng.standard_normal((_M, _K), dtype=np.float32) + np.linspace(-0.3, 0.7, _M * _K).reshape(_M, _K)
-    b_np = rng.standard_normal((_K, _N), dtype=np.float32) + np.linspace(0.4, -0.5, _K * _N).reshape(_K, _N)
-    np.save(a_file, a_np)
-    np.save(b_file, b_np)
+    a_file, b_file, a_np, b_np = save_ab_inputs(tmp_path, _M, _K, _N, seed=43)
 
     ptxas_path, _ = _rime.resolve_cuda_tools()
     compiled_img = _rime.compile_gemm_bf16_leaf(
@@ -1400,21 +1306,16 @@ def test_compiler_free_raw_jax_export(tmp_path) -> None:
     _, export_digests = _rime.inspect_kernel_bundle(export_bundle)
     assert export_digests == [compiled_img.image_digest]
 
-    exp_file = tmp_path / "raw.jaxexport"
-    exp_bundle_file = tmp_path / "raw.rimekb"
-    exp_out_file = tmp_path / "raw_out.npy"
-    exp_file.write_bytes(exported_bytes)
-    exp_bundle_file.write_bytes(export_bundle)
-
-    raw_res = fresh(
-        _RAW_EXPORT_CONSUMER,
-        str(exp_file),
-        str(exp_bundle_file),
-        str(a_file),
-        str(b_file),
-        str(exp_out_file),
+    raw_res, exp_out_file = run_raw_export_sidecar_roundtrip(
+        tmp_path,
+        prefix="raw",
+        fresh_runner=fresh,
+        consumer_script=_RAW_EXPORT_CONSUMER,
+        exported_bytes=exported_bytes,
+        export_bundle=export_bundle,
+        a_file=a_file,
+        b_file=b_file,
         platforms="cpu",
-        cache_dir=tmp_path / "xla_raw_export",
     )
     print(f"[RECEIPT] raw_jax_export={raw_res}")
     assert raw_res["shape"] == [_M, _N] and raw_res["registry"] == 1
