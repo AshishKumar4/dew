@@ -111,6 +111,15 @@ def test_a_run_whose_validation_cannot_compile_beside_training_compiles_it_at_it
     assert any(name.startswith("val/") for name in names), sorted(names)
 
 
+class RowMeanRegression(Regression):
+    """`Regression` whose loss is a mean over the batch's real rows (`Objective.row_mean`), which adds across
+    a batch's parts as across a step's microbatches."""
+
+    def loss(self, variables, batch, step):
+        errors = jnp.mean((self.model.apply(variables, batch["x"]) - batch["y"]) ** 2, axis=-1)
+        return self.row_mean(errors, batch), Aux({"probe": jnp.asarray(1.0)})
+
+
 def test_a_run_scores_its_validation_a_training_microbatch_at_a_time(monkeypatch):
     """A run whose step reads its 16-row batch in two microbatches (`split=2`) scores each 16-row validation
     batch a microbatch at a time (`Evaluator.microbatch`), in the shape its step trains in: every program a
@@ -133,7 +142,8 @@ def test_a_run_scores_its_validation_a_training_microbatch_at_a_time(monkeypatch
             if not cut:
                 patched.setattr(RunShape, "microbatch", property(lambda shape: None))
             data = dataset(train=lambda: Counting(16), val=validated, batch=16)
-            make_trainer(tracker=tracker, split=2).fit(data, steps=4, log_every=1, eval_every=2)
+            make_trainer(objective=RowMeanRegression(), tracker=tracker, split=2).fit(
+                data, steps=4, log_every=1, eval_every=2)
         return seen, [scalars["val/loss"] for _, scalars in tracker.scalars if "val/loss" in scalars]
 
     def validated():
@@ -143,7 +153,7 @@ def test_a_run_scores_its_validation_a_training_microbatch_at_a_time(monkeypatch
 
     (cut, losses), (whole, given) = scored(cut=True), scored(cut=False)
     assert cut == {8} and whole == {16}, (cut, whole)
-    # Each loss a mean of three 16-row batches' squared errors, each row's two: two orders of one sum.
+    # Each loss a mean over three 16-row batches' rows of their squared errors: two orders of one sum.
     assert len(losses) == len(given) == 2
     assert_fp32_reduction_bound(losses, given, np.abs(given), terms=3 * 16 * 2)
 

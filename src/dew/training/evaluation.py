@@ -770,8 +770,9 @@ class _Microbatches:
     microbatch's rows on this data share, `_local_rows`): a batch of more rows cut along them, its last part
     filled out to that shape with its own last row again marked no record (`VALID_ROWS` False), so the split
     scores in the per-device shape, programs and memory the step trains in, each of its records once and its
-    metrics and loss over its real rows alone; a batch of no more rows, whole. Closed, it closes its
-    batches."""
+    metrics and loss over its real rows alone; a batch of no more rows, whole. Its loss statistics add across
+    the parts as a step's microbatches' do (`Objective.loss`): a mean over rows (`Ratio`) is the whole
+    batch's, a unit-mass scalar a term a part. Closed, it closes its batches."""
 
     def __init__(self, batches: Iterator[Batch], rows: int | None) -> None:
         self.batches, self.rows = batches, rows
