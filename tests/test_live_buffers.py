@@ -139,6 +139,37 @@ def test_a_residual_states_the_named_values_its_readers_make_inside_their_fusion
         (interval.instruction, interval.op_name, interval.names, interval.fused) for interval in intervals]
 
 
+
+def test_routed_rows_sorted_and_summed_on_a_gpu_scale_with_the_rows():
+    """Rows routed by a sort of their keys (an expert dispatch's argsort, which XLA's GPU compile makes a CUB
+    sort custom call) and summed cumulatively (a gated delta net's cumulative decay, a `scan`) keep the rows
+    they descend from: no buffer of the step's leaves unknown whether a microbatch's rows scale it, where
+    those two read as unknown and every routed projection behind them did too (a looped hybrid's experts'
+    buffers, most of its unknown bytes, which a fit search's forecast priced as freed). Compiled for a
+    compile-only GPU, whose heap simulation states each buffer's interval."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    placed = NamedSharding(Mesh(compile_only_gpus("sm90", 1), ("x",)), PartitionSpec())
+    rows = jax.ShapeDtypeStruct((65536, 64), jnp.float32, sharding=placed)
+    keys = jax.ShapeDtypeStruct((65536,), jnp.float32, sharding=placed)
+    weight = jax.ShapeDtypeStruct((64, 64), jnp.float32, sharding=placed)
+
+    def routed(rows, keys, weight):
+        order = jnp.argsort(keys)
+        projected = jnp.tanh(rows[order] @ weight)
+        return jnp.cumsum(projected, axis=0) @ weight.T
+
+    with uncached():
+        compiled = jax.jit(routed).lower(rows, keys, weight).compile()
+    intervals = live_intervals(compiled)
+    assert intervals is not None
+    scaled = frozenset({(0, 0), (1, 0)})
+    unknown = [(interval.instruction, interval.op_name, interval.shape, interval.dims)
+               for interval in intervals if interval.kind != "parameter" and interval.scales(scaled) is None]
+    assert not unknown, unknown
+
 def test_a_value_named_past_a_nested_fusions_result_is_kept_inside():
     """Walk nested fusions through the output slot read by the caller."""
     from live_buffers_support import read
