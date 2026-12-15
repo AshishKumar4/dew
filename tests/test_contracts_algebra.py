@@ -644,7 +644,7 @@ def test_a_stated_reverses_unnested_forward_keeps_the_values_it_names_under_an_e
         bound = bind(Statement("test_a_stated_reverse_holds_every_order", meaning=jnp.exp),
                      Realization(jnp.exp, pulled=pulled, forward=forward, nested=nested))
         loss = jax.checkpoint(lambda x, bound=bound: (3.0 * bound(x)).sum(), policy=policy)
-        np.testing.assert_allclose(np.asarray(jax.grad(loss)(x)), np.asarray(3.0 * jnp.exp(x)), rtol=1e-6)
+        np.testing.assert_array_equal(np.asarray(jax.grad(loss)(x)), np.asarray(jnp.exp(x) * 3.0))
         program = jax.make_jaxpr(jax.grad(loss))(x)
         runs[nested] = sum(equation.primitive.name == "exp" for equation in programs.equations(program.jaxpr))
     assert runs == {False: 1, True: 2}, runs
