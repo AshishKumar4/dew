@@ -219,7 +219,7 @@ def test_an_mx_quantization_writes_the_scale_tiles_its_products_read():
     untiled ones; and a B200's MX step, lowered, transposes no scales, its quantizations writing the tiles
     its three products read (the XLA pass laying a 2048-row bank's scales out took 143 us on a B200)."""
     from dew.algebra import bits
-    from dew.nn.kernels import lowered as lowered_ops, mx_quantize, nvfp4_quantize
+    from dew.nn.kernels import mx_quantize, nvfp4_quantize
     from dew.nn.kernels.templates import mosaic_sm100
 
     rng = np.random.default_rng(17007)
@@ -261,11 +261,7 @@ def test_an_mx_quantization_writes_the_scale_tiles_its_products_read():
         lowered = jax.jit(step).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
     assert [r.kernel for r in routes if r.choice == generation.Choice.MXFP8] == ["mosaic"] * 3, routes
     # The step as a B200 runs it (its launches' branch alone): no scale laid out by a pass of its own.
-    def swizzle(operation):
-        moved = lowered_ops.typed(operation.operands)
-        return moved if operation.name == "stablehlo.transpose" and moved[0][1] == "f8E8M0FNU" else None
-
-    swizzles = lowered_ops.read_operations(lowered, swizzle)
+    swizzles = _scale_swizzles(lowered)
     assert not swizzles, swizzles
 
 
@@ -307,6 +303,18 @@ def test_a_joined_products_gated_activation_quantizes_in_one_launch():
                                           np.asarray(want_each).view(np.uint8))
     np.testing.assert_array_equal(np.asarray(launched[True][1]).view(np.uint8),
                                   np.asarray(mosaic_sm100.scales_tiled(launched[False][1])).view(np.uint8))
+
+
+def _scale_swizzles(lowered) -> list:
+    """A lowered program's transposes of E8M0 scales (each one's operands' shapes and types), read as its
+    StableHLO's operations: an XLA pass laying a block-scaled product's scales out."""
+    from dew.nn.kernels import lowered as lowered_ops
+
+    def swizzle(operation):
+        moved = lowered_ops.typed(operation.operands)
+        return moved if operation.name == "stablehlo.transpose" and moved[0][1] == "f8E8M0FNU" else None
+
+    return lowered_ops.read_operations(lowered, swizzle)
 
 
 def _gated_experts(sizes):
@@ -353,7 +361,6 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
     """A B200's grouped MX chain, lowered: its three products the template's, its hidden activation the gated
     quantize launch's (`mx_gated_quantize`), no scale transposed apart, as the down product reads them."""
     from dew.nn import programs
-    from dew.nn.kernels import lowered as lowered_ops
 
     sizes = jnp.asarray([256, 128, 384], jnp.int32)
     (rows, gate, up, down, _), activation = _gated_experts(sizes)
@@ -372,11 +379,7 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
              for eqn in programs.equations(program.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS]
     assert sum("mx_gated_quantize" in name for name in names) == 1, names
 
-    def swizzle(operation):
-        moved = lowered_ops.typed(operation.operands)
-        return moved if operation.name == "stablehlo.transpose" and moved[0][1] == "f8E8M0FNU" else None
-
-    assert not lowered_ops.read_operations(lowered, swizzle)
+    assert not _scale_swizzles(lowered)
 
 
 def test_a_stated_block_scaled_quantize_is_a_products_quantizing_epilogue_stage():

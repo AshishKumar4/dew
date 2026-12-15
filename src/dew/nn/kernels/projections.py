@@ -335,8 +335,9 @@ def recipe_chain(rows: jax.Array, up: jax.Array, down: jax.Array, activation: Ca
     (`up` and `gate` `[groups, in, hidden]`, `down` `[groups, hidden, out]`, the sizes counting each
     group's leading rows as `recipe_projection`'s): its rows laid in each group's whole blocks
     (`_laid_groups`), under MXFP8 alone (`_mx_gated_chain_value`: the hidden activation quantized in one
-    launch reading the gate's and up's products), its activation taking zero rows (a group's padding) to
-    zero; the rows each device's own (an expert layer's map), None where a mesh splits them."""
+    launch reading the gate's and up's products), its activation one taking a zero up product to zero (a
+    gated MLP's, as its groups' padding rows need); the rows each device's own (an expert layer's map), None
+    where a mesh splits them."""
     from dew.nn.numerics import recipe_role
 
     held = recipe_role()
@@ -390,13 +391,9 @@ def _grouped_chain(rows, up, down, gate, activation, group_sizes, *, out_dtype, 
     """`recipe_chain`'s grouped MXFP8 chain of a gated expert MLP: its rows laid in each group's whole blocks
     (`_laid_groups`), the chain run over them (`_chained`, its groups' blocks), its output's rows read back
     from their places, a row outside every group zero. Every row the chain reads is live (`_chain_pulled`):
-    a group's padding rows are zero, their products zero and, its activation taking zero to zero, their
-    hidden activation zero, as the projections apart lay it; their cotangent is the read's own, zero."""
-    with jax.ensure_compile_time_eval():
-        zero = activation(jnp.zeros((), out_dtype), jnp.zeros((), out_dtype))
-    if not bool(zero == 0):
-        raise ValueError(f"a grouped chain's activation takes its groups' zero padding rows to zero, not "
-                         f"{zero}")
+    a group's padding rows are zero, their products zero and, a gated activation taking a zero up product
+    to zero, their hidden activation zero, as the projections apart lay it; their cotangent is the read's
+    own, zero."""
     laid, group_blocks, place, _ = _laid_groups(rows, group_sizes, up.shape[0])
     out = _chained("mxfp8", laid, up, down, activation, out_dtype=out_dtype, gate=gate, live=laid.shape[0],
                    interpret=False, names=names, group_blocks=group_blocks)
