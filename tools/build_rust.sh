@@ -9,6 +9,10 @@
 # A build is this machine's only one at a time, in one source directory and one target directory kept across
 # checkouts (DEW_RUST_HOME's), so cargo recompiles only the crates whose files changed. No checkout holds rust/:
 # nothing to do.
+#
+# DEW_RUST_GLIBC, a glibc version: the extension links against that glibc's symbols alone, through zig's linker
+# (cargo-zigbuild, which the caller puts on PATH with zig), so a wheel carrying it runs wherever that glibc or a
+# later one does, not only where the machine that built it does (tools/ci/package.sh's wheel: 2.28).
 set -eu
 [ -d rust ] || exit 0
 crate=rime-py
@@ -36,6 +40,7 @@ key=$({
   printf 'RUSTFLAGS=%s\nCARGO_ENCODED_RUSTFLAGS=%s\n' "${RUSTFLAGS:-}" "${CARGO_ENCODED_RUSTFLAGS:-}"
   uname -m
   echo abi3-py312
+  echo "glibc=${DEW_RUST_GLIBC:-}"
 } | sha256sum | cut -c1-32)
 kept=$HOME/.cache/dew/rust-artifacts/$key
 
@@ -69,9 +74,17 @@ if [ ! -f "$kept/$extension" ]; then
       if [ -f rust-toolchain.toml ]; then
         cp rust-toolchain.toml "$home/src/rust-toolchain.toml"
       fi
-      (cd "$home/src" && CARGO_TARGET_DIR=$target sh "$tools/rust_toolchain.sh" \
-        cargo build -q --release --locked --manifest-path rust/Cargo.toml -p "$crate")
-      copied "$target/release/lib$library.so" "$kept/$extension"
+      set -- -q --release --locked --manifest-path rust/Cargo.toml -p "$crate"
+      if [ -n "${DEW_RUST_GLIBC:-}" ]; then
+        triple=$(uname -m)-unknown-linux-gnu
+        set -- zigbuild "$@" --target "$triple.$DEW_RUST_GLIBC"
+        built=$target/$triple/release/lib$library.so
+      else
+        set -- build "$@"
+        built=$target/release/lib$library.so
+      fi
+      (cd "$home/src" && CARGO_TARGET_DIR=$target sh "$tools/rust_toolchain.sh" cargo "$@")
+      copied "$built" "$kept/$extension"
       if [ -n "${DEW_RUST_ARTIFACTS:-}" ]; then
         copied "$kept/$extension" "$DEW_RUST_ARTIFACTS/$key/$extension"
       fi
