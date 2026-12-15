@@ -898,6 +898,17 @@ def test_a_streamed_step_one_process_cannot_compile_leaves_every_process_on_the_
     assert [report["choice"]["fits"] for report in reports] == [False, False], reports
 
 
+def test_a_state_one_process_cannot_hold_is_refused_on_every_process_alike_before_it_spills(tmp_path):
+    """Two processes choosing a fresh run's layout on pools that straddle its state between steps, one too
+    small for it, read its overflow alike (`Overfull`, the pool's one reading in `Layout.validate`): both try
+    its optimizer state in the host's memory and end alike, neither waiting on the other, where a process
+    whose own devices held the state raised its peer's failure and its peer tried the spill alone."""
+    from test_multiprocess import run_pool
+
+    reports = run_pool("overfull_straddled", tmp_path / "pool", 2, timeout=900)
+    assert reports[0] == reports[1] and reports[0]["spilled"] == [["opt_state"]], reports
+
+
 @attending("xla")
 def test_a_phased_runs_two_prices_are_at_its_first_phases_pass_count():
     """A fresh bf16 run of a looped decoder whose first phase runs one pass of three (`phase_passes`)
