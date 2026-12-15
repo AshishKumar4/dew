@@ -856,6 +856,81 @@ def test_a_products_mode_prices_it():
     assert product(eight, jnp.float8_e4m3fn).fp8_flops == flops
 
 
+def test_a_launchs_body_runs_its_program_in_the_order_holding_the_fewest_values_live():
+    """A gated MLP's SwiGLU prologue pullback as the transposed down product's epilogue traces it
+    (`gemm._prologue_pulled`'s: the gate's and up's cotangents from the hidden one's, the routed rows' mask
+    beside), rewritten within a launch's body (`launches.tracing_body`), is emitted with its Algebra spans
+    open in the order holding the fewest bytes live (`programs.least_held`), its values its own: the
+    sigmoid's `s (1 - s)` its linearization's span made beside the sigmoid in the forward is made where the
+    up's cotangent reads it, fewer fp32 tiles of a tcgen05 chunk live at once
+    (`attention_mosaic_registers.peak_hook_tiles`, the census a launch's register model reads), five where
+    seven were."""
+    from jax.core import eval_jaxpr
+
+    from dew.nn.activations import gated_hook
+    from dew.nn.kernels import gemm, launches
+    from dew.nn.kernels.templates.attention_mosaic_registers import peak_hook_tiles
+
+    rows, columns, bf16 = 128, 64, jnp.dtype(jnp.bfloat16)
+    meaning = gemm._meaning_of(gated_hook("swiglu"))
+
+    def formed(x, up):
+        return meaning(x.astype(bf16), up).astype(bf16)
+
+    def pulled(acc, gate, up, active):
+        gradients = jax.vjp(formed, gate, up)[1](acc.astype(bf16))
+        return tuple(jnp.where(active[:, None] != 0, each, 0) for each in gradients)
+
+    shapes = (((rows, columns), jnp.float32), ((rows, columns), bf16), ((rows, columns), bf16),
+              ((rows,), jnp.int32))
+    with generation.assumed("sm103"), launches.tracing_body(interpret=False):
+        written, rewritten = (jax.make_jaxpr(fn)(*(jax.ShapeDtypeStruct(*each) for each in shapes))
+                              for fn in (pulled, algebra.rewritten(pulled)))
+
+    def wide(closed) -> list:
+        return [dtype for _, _, dtype in peak_hook_tiles(closed.jaxpr, (rows, columns), chunk=columns)
+                if jnp.dtype(dtype).itemsize >= 4]
+
+    assert len(wide(rewritten)) <= 5 < len(wide(written)), (wide(written), wide(rewritten))
+    generator = np.random.default_rng(0)
+    drawn = (jnp.asarray(generator.standard_normal(shapes[0][0]), jnp.float32),
+             *(jnp.asarray(generator.standard_normal(shape), dtype) for shape, dtype in shapes[1:3]),
+             jnp.asarray(generator.integers(0, 2, shapes[3][0]), jnp.int32))
+    for made, held in zip(*(eval_jaxpr(closed.jaxpr, closed.consts, *drawn)
+                            for closed in (written, rewritten)), strict=True):
+        np.testing.assert_array_equal(np.asarray(made, np.float32), np.asarray(held, np.float32))
+
+
+def test_a_launchs_body_holds_a_tile_it_captures_live_until_its_reader():
+    """A hook's program reading a tile its enclosing launch made (a value it captures, one of its jaxpr's
+    constants) holds that tile live from the start to its reader (`programs.held_bytes`), so its order
+    (`programs.least_held`) reads it first rather than across the other output's temporaries, which the
+    program as traced makes first; its values its own."""
+    from jax.core import eval_jaxpr
+
+    from dew.nn.programs import held_bytes, least_held
+
+    rows, columns = 128, 64
+    hooks = []
+
+    def launch(tile, acc):
+        def hook(acc):
+            spread = jnp.broadcast_to(acc[:, :1], (rows, columns))
+            return jnp.sum(spread * spread + spread, axis=1), jnp.sum(tile, axis=1)
+
+        hooks.append(jax.make_jaxpr(hook)(acc).jaxpr)
+        return acc
+
+    jax.make_jaxpr(launch)(*[jax.ShapeDtypeStruct((rows, columns), jnp.float32)] * 2)
+    program = hooks[0]
+    placed = least_held(program)
+    assert held_bytes(placed, placed.eqns) < held_bytes(program, program.eqns), placed
+    generator = np.random.default_rng(0)
+    tile, acc = (jnp.asarray(generator.standard_normal((rows, columns)), jnp.float32) for _ in range(2))
+    for made, held in zip(*(eval_jaxpr(each, [tile], acc) for each in (program, placed)), strict=True):
+        np.testing.assert_array_equal(np.asarray(made), np.asarray(held))
+
+
 def _bound(jaxpr) -> list:
     """Every primitive `jaxpr` binds, its nested programs' among them."""
     from jax.extend.core import jaxprs_in_params
