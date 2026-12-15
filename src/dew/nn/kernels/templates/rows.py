@@ -190,21 +190,25 @@ def block_shape(block: int) -> tuple[int, int]:
 def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
                code_dtype, pack: int = 1, tensor=None, live=None, decoded: Literal[True],
                tile: tuple[int, int] | None = None, warps: int | None = None,
-               tiled: bool = False) -> jax.Array: ...
+               tiled: bool = False, parts: int = 1) -> jax.Array: ...
 @overload
 def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
                code_dtype, pack: int = 1, tensor=None, live=None, decoded: Literal[False] = False,
                tile: tuple[int, int] | None = None, warps: int | None = None,
-               tiled: bool = False) -> tuple[jax.Array, jax.Array]: ...
+               tiled: bool = False, parts: int = 1) -> tuple[jax.Array, jax.Array]: ...
 def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
                code_dtype, pack: int = 1, tensor=None, live=None, decoded: bool = False,
-               tile: tuple[int, int] | None = None, warps: int | None = None, tiled: bool = False):
+               tile: tuple[int, int] | None = None, warps: int | None = None, tiled: bool = False,
+               parts: int = 1):
     """A masked block map. The hook sees fp32 rows in the blocked orientation and returns
     the codes and scale bytes in that orientation. A decoded hook returns only the values,
     which are placed back in source order. Packed codes occupy one byte per `pack` entries. `tiled`: the
     scale bytes stored in Blackwell's block-scale tiles (`mosaic_sm100.scales_tiled`'s layout, each stored
     at its `scale_tile_place`) as its block-scaled products read them, no pass laying them out after; each
-    matrix's rows of the laid orientation whole 128s and its scales a row whole 4s."""
+    matrix's rows of the laid orientation whole 128s and its scales a row whole 4s. `parts`: the source
+    `[..., rows, parts * depth]` its `parts` equal column ranges side by side (a joined product's gate and
+    up), each tile read in each at its column, the hook given one fp32 tile a part and its codes and scales
+    one part's wide, `depth`; untransposed, its blocks along the columns."""
     from dew.nn.kernels.templates import mosaic_sm100
 
     height, width = block_shape(block) if tile is None else tile
@@ -212,18 +216,23 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
         raise ValueError("a tile must contain whole blocks and each block whole packed units")
     if tiled and decoded:
         raise ValueError("a decoded map stores values in the source's layout, no scales to tile")
-    depth, total = x.shape[-1], math.prod(x.shape[:-1])
+    if parts < 1 or (parts > 1 and (transpose or decoded)) or x.shape[-1] % parts:
+        raise ValueError(f"a map of {parts} column ranges reads whole ranges of a source {x.shape} "
+                         f"(transpose={transpose}, decoded={decoded}): its blocks along its columns, its "
+                         "codes and scales stored")
+    joined, total = x.shape[-1], math.prod(x.shape[:-1])
+    depth = joined // parts
     period = x.shape[-2] if x.ndim > 1 else 1
     along = period if transpose else depth
     if along % block:
         raise ValueError(f"extent {along} leaves a partial block of {block}")
-    source = x.reshape(total, depth)
+    source = x.reshape(total, joined)
     # The rows of each period a load reads, where a caller states fewer than all: none read past them.
     bound = () if live is None else (jnp.reshape(jnp.asarray(live, jnp.int32), (1,)),)
     scale = () if tensor is None else (jnp.asarray(tensor, jnp.float32).reshape(1),)
     source, *rest = varied_alike((source, *bound, *scale))
     bound, scale = rest[:len(bound)], rest[len(bound):]
-    shape = (*x.shape[:-2], depth, period) if transpose else x.shape
+    shape = (*x.shape[:-2], depth, period) if transpose else (*x.shape[:-1], depth)
     across, scales = math.prod(shape[:-1]), along // block
     tiles = _scale_tiles(shape, scales) if tiled else None
     if decoded:
@@ -244,8 +253,10 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
         at = rows[:, None], cols[None, :]
         inside = (at[0] < total) & (at[1] < depth)
         valid = inside if not ends else inside & ((at[0] % period) < ends[0][0])
-        values = triton.load(src.at[at], mask=valid, other=0).astype(jnp.float32)
-        value = transform(values.T if transpose else values, *extra)
+        # Each part's tile at its own columns, one load a part (`parts`); the first at the tile's own.
+        values = [triton.load(src.at[at if not part else (at[0], at[1] + part * depth)], mask=valid,
+                              other=0).astype(jnp.float32) for part in range(parts)]
+        value = transform(*(each.T if transpose else each for each in values), *extra)
         if decoded:
             triton.store(outputs_[0].at[at], value.T if transpose else value, mask=inside)
             return

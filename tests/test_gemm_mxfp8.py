@@ -269,6 +269,116 @@ def test_an_mx_quantization_writes_the_scale_tiles_its_products_read():
     assert not swizzles, swizzles
 
 
+@INTERPRETS
+def test_a_joined_products_gated_activation_quantizes_in_one_launch():
+    """`rows.map_blocks`' `parts` (interpreted): a joined product's column ranges read by one launch, its
+    transform given each part's tile, codes and scales bitwise a one-part map's of their combination, a
+    matrix's leading axis and a ragged live bound too, refused transposed. `mx_quantize.gated_launch`: a
+    gated MLP's hidden activation of the joined product's halves, in the compute dtype, quantized in that one
+    launch (codes and scales, or tiles, bitwise the quantize launch's of the activation XLA forms)."""
+    from dew.nn.kernels import mx_quantize
+    from dew.nn.kernels.templates import mosaic_sm100, rows
+
+    rng = np.random.default_rng(17011)
+    joined = rng.standard_normal((2, 256, 256)) * np.exp2(rng.integers(-6, 6, (2, 256, 1)))
+    joined = jnp.asarray(joined, jnp.float32)
+    gate, up = joined[..., :128], joined[..., 128:]
+    mapped = functools.partial(rows.map_blocks, block=32, name="parts", transpose=False, interpret=True,
+                               code_dtype=jnp.float8_e4m3fn, live=jnp.int32(200))
+    got = mapped(joined, lambda gate, up: mx_quantize._coded(gate * up), parts=2)
+    for got_each, want_each in zip(got, mapped(gate * up, mx_quantize._coded), strict=True):
+        np.testing.assert_array_equal(np.asarray(got_each).view(np.uint8),
+                                      np.asarray(want_each).view(np.uint8))
+    with pytest.raises(ValueError):
+        rows.map_blocks(joined, mx_quantize._coded, block=32, name="parts", transpose=True, interpret=True,
+                        code_dtype=jnp.float8_e4m3fn, parts=2)
+
+    def activation(gate, up):
+        return jax.nn.silu(gate) * up
+
+    joined = joined.astype(jnp.bfloat16)
+    hidden = activation(joined[..., :128], joined[..., 128:]).astype(jnp.bfloat16)
+    launched = {tiled: mx_quantize.gated_launch(joined, activation, out_dtype=jnp.bfloat16, interpret=True,
+                                                tiled=tiled) for tiled in (False, True)}
+    for tiled, (codes, scales) in launched.items():
+        for got_each, want_each in zip((codes, scales), mx_quantize.launch(
+                hidden, transpose=False, interpret=True, tiled=tiled), strict=True):
+            np.testing.assert_array_equal(np.asarray(got_each).view(np.uint8),
+                                          np.asarray(want_each).view(np.uint8))
+    np.testing.assert_array_equal(np.asarray(launched[True][1]).view(np.uint8),
+                                  np.asarray(mosaic_sm100.scales_tiled(launched[False][1])).view(np.uint8))
+
+
+def _gated_experts(sizes):
+    """A gated expert MLP's operands, groups of `sizes` rows (`[rows, 128]` bf16 rows, `[groups, 128, 256]`
+    gate and up banks, a `[groups, 256, 128]` down bank) and a cotangent, and its SwiGLU."""
+    rng = np.random.default_rng(17013)
+    count, groups = int(np.sum(sizes)) + 11, len(sizes)
+
+    def draw(*shape, scale=1.0):
+        return jnp.asarray(rng.standard_normal(shape) * scale, jnp.bfloat16)
+
+    operands = (draw(count, 128), draw(groups, 128, 256, scale=0.1), draw(groups, 128, 256, scale=0.1),
+                draw(groups, 256, 128, scale=0.06), draw(count, 128))
+    return operands, lambda gate, up: jax.nn.silu(gate) * up
+
+
+def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart():
+    """`projections.recipe_chain`'s `group_sizes` under MXFP8: a gated expert MLP's rows laid in each group's
+    blocks once, its gate and up one product, its hidden activation quantized from their halves
+    (`MxFp8.gated`), value and gradients bitwise its projections apart (`recipe_projection` of each, the
+    activation between); a group empty, one ragged, and rows past every group zero."""
+    sizes = jnp.asarray([100, 0, 200, 37], jnp.int32)
+    (rows, gate, up, down, cotangent), activation = _gated_experts(sizes)
+
+    def chained(rows, gate, up, down):
+        return projections.recipe_chain(rows, up, down, activation, out_dtype=jnp.bfloat16, gate=gate,
+                                        group_sizes=sizes)
+
+    def apart(rows, gate, up, down):
+        def projected(rows, matrix):
+            return projections.recipe_projection(rows, matrix, sizes, out_dtype=jnp.bfloat16)
+
+        hidden = activation(projected(rows, gate), projected(rows, up)).astype(jnp.bfloat16)
+        return projected(hidden, down)
+
+    with generation.run_precision(MXFP8), projection_role("mlp"):
+        ran = [jax.jit(with_gradients(form))(rows, gate, up, down, cotangent) for form in (chained, apart)]
+    for mine, theirs in zip(*ran, strict=True):
+        np.testing.assert_array_equal(np.asarray(mine, np.float32), np.asarray(theirs, np.float32))
+    assert not np.any(np.asarray(ran[0][0][int(np.sum(sizes)):], np.float32))
+
+
+def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_launch():
+    """A B200's grouped MX chain, lowered: its three products the template's, its hidden activation the gated
+    quantize launch's (`mx_gated_quantize`), no scale transposed apart, as the down product reads them."""
+    from dew.nn import programs
+    from dew.nn.kernels import lowered as lowered_ops
+
+    sizes = jnp.asarray([256, 128, 384], jnp.int32)
+    (rows, gate, up, down, _), activation = _gated_experts(sizes)
+
+    def step(rows, gate, up, down):
+        return projections.recipe_chain(rows, up, down, activation, out_dtype=jnp.bfloat16, gate=gate,
+                                        group_sizes=sizes)
+
+    specs = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in (rows, gate, up, down))
+    with (generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]),
+          generation.run_precision(MXFP8), projection_role("mlp"), generation.routes() as routes):
+        lowered = jax.jit(step).lower(*specs)
+        program = jax.make_jaxpr(step)(*specs)
+    assert [r.kernel for r in routes if r.choice == generation.Choice.MXFP8] == ["mosaic"] * 2, routes
+    names = [str(eqn.params.get("name_and_src_info") or eqn.params.get("name"))
+             for eqn in programs.equations(program.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS]
+    assert sum("mx_gated_quantize" in name for name in names) == 1, names
+
+    def swizzle(operation):
+        moved = lowered_ops.typed(operation.operands)
+        return moved if operation.name == "stablehlo.transpose" and moved[0][1] == "f8E8M0FNU" else None
+
+    assert not lowered_ops.read_operations(lowered, swizzle)
+
+
 def test_a_stated_block_scaled_quantize_is_a_products_quantizing_epilogue_stage():
     """`formats.MxFp8.quantized` and `NvFp4Block.quantized` trace as one stated span
     (`derivative_kinds.Quantized`) whichever route runs, which `quantized.quantize_stage` takes as a
