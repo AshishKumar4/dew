@@ -123,7 +123,10 @@ def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, v
         staged = transposed_swizzles(config, "logits").get("logits", swizzle) if swizzle is None else swizzle
         scoped += [family.staged_memory((block_q, width), dtype, staged), family.schedule(consumers),
                    family.schedule(consumers)]
-    elif logits:
+    elif logits or family.places_on_role:
+        # A placed walk's ahead product reads its logits' queries from a stream of their own (`KEYS_FIRST`):
+        # the queries by the power, or as the call took them where it takes each score by the power itself
+        # (`_Backward.unscaled_logits`, the folded form's).
         blocks["logits"] = ((block_q, width), dtype)
     if streams_statistics(family):
         blocks |= {name: ((block_q,), statistic) for name, statistic in STATISTICS.items()}
@@ -799,6 +802,13 @@ def _group_dkv_walk(walk: _Backward, streams, named: dict, score_refs, stat_refs
     return swizzling.run_scoped(accumulate, *(family.staged_memory(shape, jnp.float32) for shape in shapes))
 
 
+def _logits_named(family: mosaic.Family, q_ref, l_ref) -> dict:
+    """A keys-first walk's stream of its logits' queries (`_dkv_allocations`' "logits"): by the power where
+    its walk streams them (`l_ref`), else a placed walk's queries as the call took them, none elsewhere."""
+    logits_ref = q_ref if l_ref is None and family.places_on_role else l_ref
+    return {} if logits_ref is None else {"logits": logits_ref}
+
+
 @tuning.lowered_once(("walk", "shares", "name"))
 def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index, spans: _Spans | None,
                  score_params: tuple, drop: Dropout | None, scaled: jax.Array | None, *, walk: _Backward,
@@ -842,7 +852,7 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
         fused_n = ((6 if family.pairs_product else 4) if placing else 2) if walk.fused else 0
         fused_stages, logits_stages = rest[:fused_n], rest[fused_n:]
         row, head = batch_head(family, heads, grid, grid_names)
-        named = {"queries": q_ref, "douts": do_ref, **({} if l_ref is None else {"logits": l_ref})}
+        named = {"queries": q_ref, "douts": do_ref, **_logits_named(family, q_ref, l_ref)}
         views, streams_opened = ({}, streams) if group_dkv else _query_streams(
             family, streams, named, (score_refs, kinds), row, head, heads=heads, shares=shares,
             statistics=tuple(stat_refs))

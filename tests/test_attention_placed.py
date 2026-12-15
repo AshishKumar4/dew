@@ -452,6 +452,18 @@ def test_the_walked_backward_at_width_256_holds_check_1_interpreted():
 
 
 @INTERPRETS
+@pytest.mark.parametrize("form", ["fused", "two launches"])
+def test_a_placed_keys_first_backward_in_the_folded_form_holds_check_1_interpreted(form):
+    """A B200's keys-first dK/dV walk (`KEYS_TILES`), fused and in two launches, at width 128 in the folded
+    fast form (`folds`: each score's weight its power of two less its row's normalizer, its cotangent about
+    its row's centre, two rows' statistics a score of the plain form's four) holds Check 1 interpreted over
+    a causal call of two query heads a key head."""
+    spans = template.spans(256, 256, 1, **CALLS["causal"])
+    _check_spans("causal", spans, (1, 256, 2, 1), interpret=True, backward=True, width=128,
+                 pins=(None, KEYS_TILES[form]), target=generation.gpu_target("sm100"))
+
+
+@INTERPRETS
 def test_the_shared_keys_chunks_backward_at_width_256_holds_check_1_interpreted(without_deterministic_ops):
     """Fused shared-keys `tcgen05.chunks` backward at width 256 with sigmoid gate `output_mod`, GQA shared
     KV rows, and packed document resets crossing tile and consumer boundaries holds Check 1."""
