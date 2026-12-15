@@ -2163,8 +2163,9 @@ def _reverse_walk_certified(op=None) -> list:
 
 
 class PastItsTop(type(template.MOSAIC)):
-    """The template unstarted (no `Mosaic._started`), its ladders' first rung one the assembler rejects, its
-    reverse walk on the device's own bundle (`own_reverse`)."""
+    """The template unstarted (no `Mosaic._started`), its ladders' first rung one that spills (its reverse
+    walk's producer at 232 beside two resident programs, raised past their entry share of 128, its consumer
+    left 24), its reverse walk on the device's own bundle (`own_reverse`)."""
 
     def _started(self, ba, tiles, target):
         return tiles
@@ -2311,15 +2312,14 @@ def test_a_ladders_rung_reads_every_kernel_but_the_raised_one_from_the_lowering_
     rung lowers only the kernel its producer changed: every other kernel of the launch is the module it was
     at the floor (its identity, `report.named`), read back from the lowerings a run keeps
     (`kept_lowerings.PallasLowerings`), whose key holds no caller metadata. Named by their launch's whole
-    config, each rung lowered all nine of the launch's kernels again in Python. A rung the assembler rejects
-    is refused as a spilling one, the template's that holds taken, never the one certification could not
-    read (`report.certified`)."""
+    config, each rung lowered all nine of the launch's kernels again in Python. A rung that spills is
+    refused, never the one kept: the template's that holds taken (`report.certified`)."""
     from process_support import fresh
 
     found = fresh(RUNG_LOWERED, cache_dir=tmp_path / "cache", platforms="cpu")
     assert found["raised"][1:] and found["raised"][-1] is not None, found
     assert found["served"].get("hit", 0) >= found["kernels"][-1] - 1, found
-    assert 232 in found["refused"] and 232 not in found["raised"] and not found["kept"], found
+    assert 232 in found["refused"] and found["raised"][-1] != 232 and not found["kept"], found
 
 
 SHARED_NAME = """
