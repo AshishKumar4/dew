@@ -2,11 +2,13 @@
 # CMD... on emulated GPUs (nvgpu-lean, the bundle tools/nvgpu_lean.json pins), the lifted kernels run on this
 # machine's own GPU (its accelerated mode): the main tier's "emulated" kind runs its tier runner so.
 #   NVGPU_LEAN_CACHE  the emulator's kept cache (the pinned bundle, modules, lifted and compiled kernels)
-#   NVGPU_LEAN_TOOLS  the CUDA compiler tools the bundle's cuda-install.sh puts there (at first use)
+#   NVGPU_LEAN_TOOLS  the CUDA compiler tools the bundle's cuda-install.sh puts there (at first use; the
+#                     user's own cache, this machine's alone, unless set)
 #   NVGPU_LEAN_HOME   an unpacked bundle's nvgpu-lean/ (the pinned one, unpacked into the cache, unless set)
 #   NVGPU_LEAN_GPU    the emulated parts (h100x2 unless set)
 set -euo pipefail
-: "${NVGPU_LEAN_CACHE:?}" "${NVGPU_LEAN_TOOLS:?}"
+: "${NVGPU_LEAN_CACHE:?}"
+NVGPU_LEAN_TOOLS=${NVGPU_LEAN_TOOLS:-${XDG_CACHE_HOME:-$HOME/.cache}/nvgpu-lean-tools}
 mkdir -p "$NVGPU_LEAN_CACHE"
 if [ -z "${NVGPU_LEAN_HOME:-}" ]; then
   pin=$(dirname "$(readlink -f "$0")")/nvgpu_lean.json
