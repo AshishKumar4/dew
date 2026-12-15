@@ -71,11 +71,12 @@ def interpreted() -> bool:
 
 
 def gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = None, *,
-               name: str) -> jax.Array:
-    """`rows.gather_sum` of `rows` at `table`, weighed by `weights` where given (`ROUTED`'s launch)."""
+               name: str, initial: jax.Array | None = None) -> jax.Array:
+    """`rows.gather_sum` of `rows` at `table`, weighed by `weights` where given, each token's sum starting
+    from its `initial` row where given (`ROUTED`'s launch)."""
     from .templates.rows import gather_sum as launched
 
-    return launched(rows, table, weights, name=name, interpret=interpreted())
+    return launched(rows, table, weights, initial=initial, name=name, interpret=interpreted())
 
 
 def routes_summed(cotangent: jax.Array, table: jax.Array, dtype) -> jax.Array:
