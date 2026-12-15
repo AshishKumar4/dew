@@ -1,5 +1,10 @@
 """Native JAX cache reuse across fresh interpreters."""
 
+import importlib.util
+
+import pytest
+
+
 def test_real_persistent_cache_events_distinguish_a_cold_compile_from_a_warm_load(tmp_path):
     import json
     import os
@@ -150,6 +155,59 @@ def test_a_directory_the_user_names_keeps_the_kernels_lowerings_for_another_prog
     assert torn.get("miss") and not torn.get("hit") and all(entry.exists() for entry in entries)
     both = lowered("default,highest,default", cache="both")
     assert all(program.get("unkeyed") and not program.get("hit") for program in both[1:]), both
+
+
+TRITON_LOWERED = """
+import collections, json, sys
+import jax, jax.numpy as jnp
+from jax._src import monitoring
+from jax.sharding import NamedSharding, PartitionSpec
+from dew.nn.kernels import generation, norm_swiglu
+from dew.nn.kernels.generation import compile_only_gpus
+from dew.training.runtime import ready_process
+
+served = []
+monitoring.register_event_listener(lambda event, **_: served[-1].update([event.rsplit("/", 1)[-1]])
+                                   if "/dew/triton/lowerings/" in event else None)
+ready_process()
+devices = jax.sharding.Mesh(compile_only_gpus("sm90")[:1], ("data",))
+x = jax.ShapeDtypeStruct((96, 1000), jnp.bfloat16, sharding=NamedSharding(devices, PartitionSpec()))
+scale = jax.ShapeDtypeStruct((1000,), jnp.float32, sharding=NamedSharding(devices, PartitionSpec()))
+
+
+def plain(x, scale):
+    wide = x.astype(jnp.float32)
+    return (wide * jax.lax.rsqrt(jnp.mean(wide * wide, -1, keepdims=True) + 1e-6) * scale).astype(x.dtype)
+
+
+with generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(devices, "sm90")):
+    for at in range(int(sys.argv[1])):
+        served.append(collections.Counter())
+        jax.jit(lambda x, scale: norm_swiglu.rms_norm(x, scale, 1e-6, jnp.bfloat16, offset=False,
+                                                      after_cast=False, portable=plain) + at
+                ).trace(x, scale).lower()
+print(json.dumps([dict(counts) for counts in served]))
+"""
+
+
+@pytest.mark.skipif(importlib.util.find_spec("jax._src.pallas.triton.lowering_provider") is None,
+                    reason="the installed JAX's Pallas Triton asks no lowering provider (before post23)")
+def test_a_directory_the_user_names_keeps_the_triton_lowerings_for_another_program_and_process(tmp_path):
+    """A cache directory the user names keeps each Pallas Triton lowering beside its programs as it keeps
+    Mosaic GPU's (`kept_lowerings.PallasLowerings`): a masked row norm's Triton launch lowered by a second
+    program of the process and by a second process is read back, where every process lowered every Triton
+    kernel again, about a second each."""
+    from process_support import fresh
+
+    def lowered(programs: int) -> list[dict]:
+        return fresh(TRITON_LOWERED, str(programs), cache_dir=tmp_path / "theirs", platforms="cpu",
+                     variables={"XDG_CACHE_HOME": str(tmp_path / "home")})
+
+    first, again = lowered(2)
+    assert first.get("miss") and not first.get("hit") and again.get("hit") and not again.get("miss"), (
+        first, again)
+    (second,) = lowered(1)
+    assert second.get("hit") and not second.get("miss"), second
 
 
 def test_a_lone_process_admits_the_default_cache_unopened_and_runs_uncached_where_it_cannot_be_made(tmp_path):

@@ -1929,7 +1929,7 @@ def _certifying_placement(device) -> tuple[jax.sharding.Mesh, frozenset]:
     axes manual where the call is in a `sharding.manual_map` holding them) where that holds `device` and the
     call holds every axis of more than one device manual, as a kernel's launch needs (`sharding.per_shard`),
     so the launch lowers to the jaxpr and mesh its program's call does and the program reads its kernels'
-    lowerings back (`kept_lowerings.MosaicLowerings` keys both); else a mesh of its own on `device`."""
+    lowerings back (`kept_lowerings.PallasLowerings` keys both); else a mesh of its own on `device`."""
     from jax._src import mesh as mesh_lib
 
     placed = mesh_lib.get_concrete_mesh()
