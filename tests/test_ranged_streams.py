@@ -209,27 +209,58 @@ def test_a_gated_sites_norm_and_narrowed_read_launch_on_each_shards_rows():
     assert launches(Expected((("data", 2),), (None, rows, rows), frozenset())) == whole
 
 
-def test_a_sites_mixes_differentiate_forward_through_the_chosen_norm_kernel():
-    """Hyper-connections' mixes (`hyper_connections.stream_mixes`, their rows' unweighted RMS norm,
-    `norms.unweighted_rmsnorm`) differentiated forward and lowered for an H100 with the fused norm chosen:
-    the launch's portable path is XLA's arithmetic alone, so the tangent is formed beside the forward's launch
-    and the trace ends, where the portable path asked the selector again, took the chosen kernel and bound
-    its launch inside its own derivative (row 16791)."""
+def test_an_unweighted_norm_differentiates_forward_through_the_chosen_kernel():
+    """Rows' unweighted RMS norm (`norms.unweighted_rmsnorm`, as a DeepSeek V4 query's reads it) in fp32,
+    differentiated forward and lowered for an H100 with the fused norm chosen: the launch's portable path is
+    XLA's arithmetic alone, so the tangent is formed beside the forward's launch and the trace ends, where the
+    portable path asked the selector again, took the chosen kernel and bound its launch inside its own
+    derivative (row 16791)."""
     from kernel_compile import lowered_for
 
-    from dew.nn.hyper_connections import stream_mixes
     from dew.nn.kernels import generation
     from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.norms import unweighted_rmsnorm
+    from dew.nn.sharding import RESIDUAL
 
-    streams = jax.ShapeDtypeStruct((2, 8, 4, 64), jnp.bfloat16)
+    rows = jax.ShapeDtypeStruct((2, 8, 4 * 64), jnp.float32)
 
-    def tangent(streams, fn, direction):
-        return jax.jvp(lambda streams: stream_mixes(streams, fn, 1e-6), (streams,), (direction,))
+    def tangent(rows, direction):
+        return jax.jvp(lambda rows: unweighted_rmsnorm(rows, 1e-6, axes=RESIDUAL), (rows,), (direction,))
 
-    specs = (streams, jax.ShapeDtypeStruct((24, 4 * 64), jnp.float32), streams)
+    specs = (rows, rows)
     with generation.chosen(rms_norm="pallas"):
         names = [call.name for call in kernel_calls(lowered_for(tangent, specs, "sm90"), unrun=True)]
     assert any("rms_norm_forward" in name for name in names), names
+
+
+def test_a_sites_mixes_write_no_fp32_copy_of_its_streams_rows():
+    """A hyper-connection site's mixes (`hyper_connections.stream_mixes`) and their derivative, compiled for an
+    H100: each token's norm scales the mixes' sums, not its row's entries, so the step holds at most one
+    fp32 buffer as large as the bf16 streams' rows (the product's cotangent of them), none of their
+    normalized rows nor their norm's terms."""
+    from kernel_compile import lowered_for
+
+    from dew._cache import uncached
+    from dew.nn.hyper_connections import stream_mixes
+    from dew.training.live_buffers import live_intervals
+
+    batch, length, hc, width = 2, 64, 4, 256
+    streams = jax.ShapeDtypeStruct((batch, length, hc, width), jnp.bfloat16)
+    fn = jax.ShapeDtypeStruct((24, hc * width), jnp.float32)
+    cotangent = jax.ShapeDtypeStruct((batch, length, 24), jnp.float32)
+
+    def step(streams, fn, cotangent):
+        mixes, pull = jax.vjp(lambda streams, fn: stream_mixes(streams, fn, 1e-6), streams, fn)
+        return mixes, pull(cotangent)
+
+    with uncached():
+        compiled = lowered_for(step, (streams, fn, cotangent), "sm90").compile()
+    intervals = live_intervals(compiled)
+    assert intervals is not None
+    rows = batch * length * hc * width
+    wide = [(interval.instruction, interval.shape) for interval in intervals
+            if interval.dtype == "f32" and math.prod(interval.shape) == rows]
+    assert len(wide) <= 1, wide
 
 
 def test_a_gated_sites_projections_captured_are_each_their_own_call():
