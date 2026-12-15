@@ -465,11 +465,9 @@ def epilogue_live_registers(hooks: Hooks, family, tile, dtypes: tuple, target) -
     def live() -> int:
         wide = _wide_bits(peak_hook_tiles(traced.jaxpr, (rows, columns), chunk=columns))
         held = wide - hooks.accumulators * rows * columns * jax.dtypes.itemsize_bits(jnp.float32)
-        # A pair's CTA reads out all the pair's columns of its rows (`mosaic.Family.pairs_product`), ptxas
-        # holding its chunk's traced values whole, none of them interleaved away (`pricing.TRACED_HELD`'s
-        # share is one CTA's): compiled for a B300, its SwiGLU pullback spilled 232 and 308 bytes past 255
-        # at 384 and 320 traced, where one CTA's held 255 and spilled none; its gated forward, 128, held 254.
-        held *= pricing.TRACED_HELD if family.pairs_product else 1
+        # A tile's chunks read out in turn, ptxas interleaving them: its chunk's traced values held across the
+        # tile's columns (`pricing.tile_columns`: a pair's CTA all the pair's columns of its rows).
+        held *= pricing.tile_columns(tile, family) // columns
         return max(0, -(-held // (32 * resources.THREADS)))
 
     with generation.assumed(target):

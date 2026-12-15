@@ -669,16 +669,16 @@ def hook_chunk(family: mosaic.Family, share: int, columns: int, dtypes: tuple = 
     return chunk if chunk < native and native % chunk == 0 else native
 
 
-TRACED_HELD = 2
-"""The share of an epilogue's traced fp32 live registers (`hooks.epilogue_live_registers`: Mosaic's
-program, each operation over its whole chunk in turn) ptxas keeps live at once, as its divisor: its
-scheduler interleaves the chunk's elements' chains. Compiled for a compile-only B300, 64-column chunks,
-traced past the accumulators (modelled with it): a SwiGLU pullback of two bf16 sides, 320 (240), held 255
-and spilled none; a mixture's down projection's input gradient through its gated prologue's pullback
-(`PulledPrologue`, its routed rows' mask beside), 384 (272), spilled 60 to 268 bytes past 255 at every
-tile the stated tiles' model took (176); the paired gated MLP's forward, 128 (240), held 254; for a B200,
-a row's partial sums, 128 (176), held 218; the delayed NVFP4 up projection's quantizer at 32 columns, 96
-(128), held 186."""
+TRACED_HELD = 3
+"""The share of an epilogue's traced fp32 live registers across its tile's chunks
+(`hooks.epilogue_live_registers`: Mosaic's program, each operation over its whole chunk in turn, the chunk's
+peak times the tile's chunks) ptxas keeps live at once, as its divisor: its scheduler interleaves the
+chunks' elements' chains. Compiled for a compile-only B300 at 64-column chunks, traced past the accumulators
+(a chunk's, the tile's, modelled): a mixture's down projection's input gradient through its SwiGLU
+prologue's pullback at one CTA's 64 columns, 384 (384, 208) and 320 (320, 187), held 255 and spilled none;
+at the pair's 256, 384 (1536, 592) and 320 (1280, 507), spilled 232 and 308 bytes past 255; a chunk's 128
+traced, the paired gated MLP's forward held 254; for a B200, a row's partial sums held 218; the delayed
+NVFP4 up projection's quantizer, 96 at 32 columns, held 186."""
 
 
 def epilogue_registers(family: mosaic.Family, share: int, columns: int, stored: tuple, *,
@@ -692,7 +692,7 @@ def epilogue_registers(family: mosaic.Family, share: int, columns: int, stored: 
     `hooked` columns where its kernel takes them so (`hook_chunk`), its issuer's read-out (`chunk_columns`)
     elsewhere, beside the accumulator the mainloop's model holds whole. `traced`, the fp32 registers the
     hook's program holds at once past its accumulators as Mosaic emits it (`hooks.epilogue_live_registers`),
-    half of which ptxas keeps live (`TRACED_HELD`): no fewer than the tiles it states."""
+    a share of which ptxas keeps live (`TRACED_HELD`): no fewer than the tiles it states."""
     from dew.nn.kernels.templates import resources, stores
 
     scalar = family.scalar_registers()
