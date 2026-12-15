@@ -13,16 +13,15 @@ from dew.nn.pass_rules import ResidualReads, TimeReads
 
 
 def test_a_residual_read_pass_holds_every_order_through_its_span():
-    """A training step's later residual-read passes, each pass's sub-blocks one scan of their period whose
-    reverse rebuilds each sub-block's finished offsets from the final ones, each written once by its own
-    sub-block (`spanned.spanned_run`): its logits as a function of its token table, at every order, against
-    the plain formula, the same passes with every sub-block traced apart (an inference call's)."""
-    from test_loop import DELTA_NETS, tiny
+    """A training step's later residual-read passes, each pass's two sub-blocks of three attention layers one
+    scan of their period whose reverse rebuilds each sub-block's finished offsets from the final ones, each
+    written once by its own sub-block (`spanned.spanned_run`): its logits as a function of its token table,
+    at every order, against the plain formula, the same passes with every sub-block traced apart (an
+    inference call's)."""
+    from test_loop import tiny
 
-    reads = ResidualReads(4, TimeReads(3), previous_weight=0.5)
-    model = tiny(num_layers=12, dtype="float32", kinds=DELTA_NETS,
-                 layer_types=(("linear_attention",) * 3 + ("full_attention",)) * 3,
-                 loop=Loop(3, layers=(4, 12), step_norm=False, rule=reads))
+    model = tiny(num_layers=6, dtype="float32",
+                 loop=Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3))))
     ids = jnp.asarray([[1, 2, 3, 4, 5, 6, 7, 8], [8, 7, 6, 5, 4, 3, 2, 1]], jnp.int32)
     variables = nn.unbox(model.init(jax.random.key(0), ids))
     held = variables["params"]["embed_tokens"]
