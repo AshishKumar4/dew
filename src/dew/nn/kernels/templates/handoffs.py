@@ -348,7 +348,8 @@ class Schedule:
             role = self.roles[0]
             return bodies[role.name](0 if self.axis is None else lax.axis_index(self.axis))
         wg = lax.axis_index(self.axis)
-        budgets = self.registers(RESIDENT.get())
+        programs = RESIDENT.get()
+        budgets, entry = self.registers(programs), resources.entry_registers(self.warpgroups(), programs)
         # Registers move between the roles only where the consumers need more than the program's entry share
         # (`MOVES`): a drop that buys nothing holds the values both sides of it form across it.
         moving = MOVES.get()
@@ -356,7 +357,12 @@ class Schedule:
         for role in self.raised:
             def raised(role=role, first=first, index=None):
                 if moving:
-                    plgpu.set_max_registers(budgets[role.name], action="increase")
+                    # A role held below the program's entry share gives registers back: setmaxnreg moves a
+                    # warp's one way (PTX ISA 9.7.21.5: an increase below its count is undefined, as is a
+                    # decrease above it), and a weighted role may hold a fraction of a consumer's share (a
+                    # correction warpgroup's, `corrections.CORRECTION`, under a raised producer floor).
+                    plgpu.set_max_registers(budgets[role.name],
+                                            action="increase" if budgets[role.name] >= entry else "decrease")
                 # The first role's warpgroups are those below its count, each its own index: no bound and no
                 # shift is traced for it (keeps an attention forward's registers spill-free on an H100).
                 bodies[role.name]((wg if first == 0 else wg - first) if index is None else index)

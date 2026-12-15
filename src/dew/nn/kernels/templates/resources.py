@@ -513,11 +513,17 @@ def _role_registers(weights: tuple[float, ...], programs: int, floor: int,
     between a program's warps and never past ("The total number of registers allocated to all warps in the CTA
     cannot exceed the initial CTA launch", NVIDIA forums 302068): four consumers' 640 threads launch at 96 a
     thread, so they hold 104, where the multiprocessor's share would ask 112 and wait for registers no warp
-    gives back."""
+    gives back. Each warpgroup's move one way from the entry share (`handoffs.Schedule.run`: setmaxnreg.inc
+    to a count at or above it, .dec to one at or below it, PTX ISA 9.7.21.5), so a lowered warpgroup's
+    `floor` past the entry share, or a share outside setmaxnreg's range, is refused, not clamped."""
     # The facts `role_registers` keys this call on are the context's (`facts`), which `raise_ceiling` and
     # `entry_registers` read.
-    step, ceiling = multiprocessor.raises().step, raise_ceiling()
-    pool = (entry_registers(len(weights), programs) * len(weights) - floor * weights.count(0)) * THREADS
+    steps, ceiling, entry = multiprocessor.raises(), raise_ceiling(), entry_registers(len(weights), programs)
+    step = steps.step
+    if 0 in weights and floor > entry:
+        raise ValueError(f"a lowered warpgroup's floor of {floor} registers passes the {entry} a thread of "
+                         f"{len(weights)} warpgroups launches with: setmaxnreg.dec lowers, never raises")
+    pool = (entry * len(weights) - floor * weights.count(0)) * THREADS
     raised = {index: weight for index, weight in enumerate(weights) if weight}
     held = {}
     while raised:
@@ -530,7 +536,11 @@ def _role_registers(weights: tuple[float, ...], programs: int, floor: int,
             held[index] = ceiling
             pool -= ceiling * THREADS
             del raised[index]
-    return tuple(held.get(index, floor) for index in range(len(weights)))
+    budgets = tuple(held.get(index, floor) for index in range(len(weights)))
+    if outside := [budget for budget in budgets if not steps.lowest <= budget <= steps.highest]:
+        raise ValueError(f"warpgroups of weights {weights} at floor {floor} split {budgets}: {outside} "
+                         f"outside setmaxnreg's {steps.lowest} to {steps.highest}")
+    return budgets
 
 
 @dataclasses.dataclass(frozen=True)
