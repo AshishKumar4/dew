@@ -68,6 +68,9 @@ REVIEWED = {
         "the module a kernel's stored picks name, an op's class or a hook: a launch's records key on the "
         "code of each (`report.launch_code`)",
     "dew.quantization:_qwix:module": "Qwix's modules, a library's",
+    "dew.nn.kernels.templates.kept_lowerings:_asking:module":
+        "the module of each of JAX's lowerings that asks a provider (`kept_lowerings._PROVIDERS`: Pallas "
+        "Mosaic GPU's and Triton's lowering_provider), JAX's code",
     "dew.nn.kernels.templates.lowering_workers:_variable:module":
         "the module of a context variable a shipped launch's recipe names (Dew's or a library's), a lowering "
         "worker imports to set it: it reaches a kernel's body only as a state its launch's identity holds",
