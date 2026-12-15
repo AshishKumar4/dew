@@ -529,7 +529,9 @@ def test_an_updates_maps_alike_over_its_leaves_run_as_one_launch(devices):
     of whole chunks and two with a tail among them, no map left to XLA, and holds check 1 against the update
     as written: on one device (`momentum_updates`), and on each of an FSDP mesh's eight over its own shards
     of every leaf (`placed_momentum_updates`, the launch within `manual_map`, each map placed as its
-    gradient), each map's outputs written in place of the arrays it reads last."""
+    gradient), each map's outputs written in place of the arrays it reads last; the same maps in a program
+    returning their old leaves too are XLA's, as written: a launch over every leaf would hold a second copy
+    of each leaf's state, every leaf's at once (`leaves.leaf_maps`)."""
     from contract_support import normal_drawn
     from jax.extend.core import jaxprs_in_params
     from reference_error import assert_as_exact
@@ -554,9 +556,8 @@ def test_an_updates_maps_alike_over_its_leaves_run_as_one_launch(devices):
         return update(*leaves), leaves
 
     with placed, generation.assumed("sm90"):
-        # The same maps in a program returning their old leaves too, rewritten first: its launch writes over
-        # none of them (over a placed gradient alone, a value the program makes for the maps), which the
-        # update's own launch does not inherit.
+        # The same maps in a program returning their old leaves too, rewritten first: no launch writes its
+        # outputs over them, so the maps stay XLA's, which the update's own launch does not inherit.
         held = jax.make_jaxpr(algebra.rewritten(kept, kernels=True))(*shapes)
         rewritten = algebra.rewritten(update, kernels=True)
         assert_as_exact(jax.jit(rewritten), jax.jit(update), normal_drawn(16803, *sizes),
@@ -564,7 +565,7 @@ def test_an_updates_maps_alike_over_its_leaves_run_as_one_launch(devices):
         program = jax.make_jaxpr(rewritten)(*shapes)
     assert not [each for each in program.jaxpr.eqns if entrywise(each.primitive)], program
     # Each map's new parameter and moment written over its old ones: no second copy of the state.
-    assert list(launched(held.jaxpr)) == [(devices > 1, 3 if devices > 1 else 0)], held
+    assert not list(launched(held.jaxpr)), held
     assert list(launched(program.jaxpr)) == [(devices > 1, 6)], program
 
 
