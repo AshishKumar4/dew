@@ -18,7 +18,8 @@ pytestmark = pytest.mark.kernel
 @lowers("sm90")
 def test_unforced_syrk_skips_mosaic_certification_while_forced_certifies():
     """Default (unforced) ragged BF16 SYRK prefers XLA's dot (`syrk.measured`) and never certifies
-    `MosaicSyrk`, while forced `syrk='mosaic'` certifies `MosaicSyrk` on the compile-only device (row 11941)."""
+    `MosaicSyrk`, while forced `syrk='mosaic'` certifies `MosaicSyrk` on the compile-only device (row
+    11941)."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.templates import report
