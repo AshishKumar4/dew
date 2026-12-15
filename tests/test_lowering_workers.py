@@ -7,6 +7,7 @@ import contextlib
 import dataclasses
 import subprocess
 import sys
+import tempfile
 import time
 
 import jax
@@ -40,7 +41,9 @@ def _told(gradient, shapes: tuple, *, portable: bool = False, assumed: bool = Tr
     on a compile-only sm90, over operands of `shapes` (each a shape and dtype) placed whole on it; `portable`,
     for any GPU of its generation, as a compile ahead lowers (`dew.training.ahead.lowering_for`); not
     `assumed`, with no GPU assumed, its target read off the device its call is placed on, as a process on
-    its own GPU traces (`generation.gpu_target`)."""
+    its own GPU traces (`generation.gpu_target`). Certified past the verdicts any earlier run kept, in a
+    directory of its own (`tuning.verdicts_kept_in`): read from the host's store, an earlier run's verdicts
+    left the block nothing to certify, so it shipped nothing."""
     mesh = kc._device("sm90")
     placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
     operands = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=placed) for shape, dtype in shapes)
@@ -52,7 +55,8 @@ def _told(gradient, shapes: tuple, *, portable: bool = False, assumed: bool = Tr
 
     jax.monitoring.register_event_listener(heard)
     try:
-        with (kc.compiling_for("sm90", mesh) if assumed else _placed_alone(mesh),
+        with (tempfile.TemporaryDirectory() as verdicts, tuning.verdicts_kept_in(verdicts),
+              kc.compiling_for("sm90", mesh) if assumed else _placed_alone(mesh),
               generation.assumed(generation.gpu_target("sm90"), portable=True) if portable
               else contextlib.nullcontext(),
               report.certifying(mesh.devices.flat[0]), report.certifying_aside()):
@@ -93,14 +97,30 @@ def test_lowering_workers_found_ended_while_idle_are_replaced_and_lower_the_next
     assert told["workers/lowered"] + told["workers/read"] >= 1 and not told["lowerings/unshared"], told
 
 
-def _told_by_fresh_workers(tmp_path, rows: int, **modes) -> collections.Counter:
-    """`_certified_aside`'s events in `modes`, with lowering workers started afresh for it and ended after it,
-    certified past the verdicts an earlier run of this tree kept, which it would read alone."""
+_CERTIFIED_AGAIN = """
+import json
+from test_lowering_workers import _certified_aside
+print(json.dumps(dict(_certified_aside(4096))))
+"""
+
+
+@COMPILES_ON_CPU
+def test_a_block_certifying_aside_ships_its_launches_in_a_run_after_one_that_kept_their_verdicts(tmp_path):
+    """Two runs of one tree certifying a grouped projection's gradient beside its trace over one compilation
+    cache, beside which each keeps its verdicts: the second ships its launches to its lowering workers as the
+    first did. Reading the first run's verdicts from the host's store, it had nothing to certify and shipped
+    nothing (a CI host's second commit over main, `Counter()`)."""
+    first, second = (fresh(_CERTIFIED_AGAIN, cache_dir=tmp_path / "cache") for _ in range(2))
+    assert first.get("workers/shipped", 0) >= 2 and second.get("workers/shipped", 0) >= 2, (first, second)
+
+
+def _told_by_fresh_workers(rows: int, **modes) -> collections.Counter:
+    """`_certified_aside`'s events in `modes`, with lowering workers started afresh for it and ended after
+    it."""
     for pool in list(lowering_workers._POOL):
         pool.released()
     try:
-        with tuning.verdicts_kept_in(str(tmp_path / "verdicts")):
-            return _certified_aside(rows, **modes)
+        return _certified_aside(rows, **modes)
     finally:
         for pool in list(lowering_workers._POOL):
             pool.released()
@@ -181,25 +201,25 @@ def test_a_lowering_worker_lowers_on_its_own_cpu_backend_whatever_backend_its_pa
 
 
 @COMPILES_ON_CPU
-def test_a_portable_compile_aheads_lowering_workers_lower_its_kernels_under_its_own_keys(tmp_path):
+def test_a_portable_compile_aheads_lowering_workers_lower_its_kernels_under_its_own_keys():
     """A grouped up and down projection's gradient certified beside its trace for a portable compile ahead
     (`assumed(..., portable=True)`, `training.ahead.lowering_for`'s), its launches past its first few
     shipped to lowering workers just started: each worker lowers them in its parent's modes, so the parent
     reads each kernel they lowered under its own key, none told unshared. A worker assuming the recipe's
     target afresh dropped the mode, which a kernel's identity reads, and its parent lowered them again."""
-    told = _told_by_fresh_workers(tmp_path, 3072, portable=True)
+    told = _told_by_fresh_workers(3072, portable=True)
     assert told["workers/lowered"] + told["workers/read"] and not told["lowerings/unshared"], told
 
 
 @COMPILES_ON_CPU
-def test_lowering_workers_kernels_are_read_by_a_parent_tracing_on_its_own_gpu(tmp_path):
+def test_lowering_workers_kernels_are_read_by_a_parent_tracing_on_its_own_gpu():
     """A grouped up and down projection's gradient certified beside its trace by a parent with no GPU
     assumed, its target its own device's (a CUDA host's run), its launches past its first few shipped to
     lowering workers just started: each worker, assuming that target, names the kernels it lowers as its
     parent does (`options._lowering_mode`), so the parent reads each under its own key, none told unshared.
     Its unassumed context stated no mode where the worker's assumption stated one, and every kernel it was
     sent was lowered again."""
-    told = _told_by_fresh_workers(tmp_path, 1024, assumed=False)
+    told = _told_by_fresh_workers(1024, assumed=False)
     assert told["workers/lowered"] + told["workers/read"] and not told["lowerings/unshared"], told
 
 
