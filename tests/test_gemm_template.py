@@ -15,6 +15,7 @@ import pytest
 from generation_support import INTERPRETS, generations, lowers, runs
 from jax.experimental.pallas import fuser
 from jax.sharding import Mesh
+from kernel_compile import lowered_for
 from reference_error import assert_as_exact, with_gradients
 from tuned import each_config
 
@@ -1072,6 +1073,21 @@ def test_a_hoppers_input_gradient_into_2560_columns_takes_two_64_by_160_accumula
     assert (derived.block_m, derived.block_n) == (256, 160), derived
     assert forwards.block_n % 64 == 0 or allocations.column_parts(
         pricing.family_of(forwards, jnp.bfloat16), forwards.block_n, jnp.bfloat16) is not None, forwards
+
+
+@pytest.mark.parametrize("shape", [(12288, 2560, 2560), (24576, 2048, 512)])
+def test_an_h100s_dense_product_assembles_at_the_tile_it_derives(shape):
+    """`pricing.entry_floor`: a tile's products assemble within its launch's share, whatever its consumers'
+    raise. Three consumers' 64 x 256 products, at the 128 registers four warpgroups launch with, were
+    refused by ptxas (C7602: 154), raised to 160 before them."""
+    rows, depth, width = shape
+
+    def product(x, w):
+        with generation.chosen(grouped_matmul="mosaic"):
+            return gemm.gemm(x, w, None, out_dtype=jnp.bfloat16)
+
+    lowered_for(product, (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+                          jax.ShapeDtypeStruct((depth, width), jnp.bfloat16)), "sm90").compile()
 
 
 @pytest.mark.parametrize(("compute", "precision", "outputs", "promoted", "refused"), [
