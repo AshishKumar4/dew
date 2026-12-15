@@ -334,23 +334,12 @@ def test_a_training_step_at_the_most_states_its_walk_holds_compiles_spill_free(t
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
-    from dew.nn.mixers import mamba
-
     states = _most_states(target)
     operands = (*_operands(512, states)[:2], jax.ShapeDtypeStruct((256, states), jnp.float32),
                 *_operands(512, states)[3:])
 
     def call():
-        def trained(*given):
-            def scanned(*args):
-                with generation.chosen(selective_scan="mosaic_gpu"):
-                    return recurrence_selective.selective_scan(*args, None, None,
-                                                               portable=mamba.selective_scan)[0]
-
-            out, pull = jax.vjp(scanned, *given)
-            return pull(out)
-
-        return trained, operands
+        return _trained, operands
 
     (record,) = compile_mosaic_kernels([KernelCase(f'selective training, {states} states', call)], target)
     assert not mosaic_failures([record]), mosaic_failures([record])
@@ -807,6 +796,42 @@ def test_a_launchs_backward_kernel_carries_its_launch(split):
     (forward,) = {launched for name, launched in calls if name == 'selective_scan'}
     assert forward is not None
     assert all(launched == forward for _, launched in calls), calls
+
+
+@lowers("sm90")
+def test_a_selective_scans_kernels_keep_programs_every_process_states():
+    """A selective scan's training step's kernels (its forward's channel walk and its backward), lowered for
+    an H100: each kernel's program is one every process states, so a hooked launch of it is kept: each
+    inlined body of its block scans (`templates.scan`: a block's states, released or in their log form,
+    their checkpoints, sums and stripes) a form keyed by its fields, and each loop's flat tree of its
+    operands' parts (a scan's `ft_in`, JAX's `flattree`) keyed by its case's fields. Its scans' bodies
+    functions local to their calls and its loops' flat trees no key's, its launches were keyed by none,
+    lowered again in every process."""
+    from kernel_compile import lowered_for
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import kept_lowerings
+
+    traces: list = []
+    lowered_for(_trained, _operands(512), "sm90", kept=traces)
+    bodies = [equation.params["jaxprs"][0] if "jaxprs" in equation.params else equation.params["jaxpr"]
+              for equation in programs.equations(traces[0].jaxpr.jaxpr)
+              if equation.primitive in programs.NATIVE_KERNELS]
+    assert len(bodies) >= 2 and all(kept_lowerings.hooked_program(body)[1] for body in bodies), [
+        kept_lowerings.hooked_program(body)[1] for body in bodies]
+
+
+def _trained(*given):
+    """A selective scan's training step over `given` operands (`_operands`), the template named: its
+    output's cotangents pulled back through its Mosaic GPU forward and backward."""
+    from dew.nn.mixers import mamba
+
+    def scanned(*args):
+        with generation.chosen(selective_scan="mosaic_gpu"):
+            return recurrence_selective.selective_scan(*args, None, None, portable=mamba.selective_scan)[0]
+
+    out, pull = jax.vjp(scanned, *given)
+    return pull(out)
 
 
 def _operands(length: int, states: int = 16) -> tuple:

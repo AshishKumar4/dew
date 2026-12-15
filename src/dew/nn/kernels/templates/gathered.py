@@ -54,9 +54,8 @@ class Ring(rings.Ring):
         source = tokens.at[:, pl.ds(depth * width, width)]
         bytes_ = swizzled(self.block, tokens.dtype)
         swizzle = swizzling.swizzle_transforms(tokens.dtype, bytes_)
-        copies = functools.partial(gathered_copies, swizzle=bytes_)
         refs = (READ, READ, plgpu.RefType(swizzle), plgpu.RefType())
-        plgpu.inline_mgpu(arg_types=refs)(lambda ctx, *refs: copies(*refs))(
+        plgpu.inline_mgpu(arg_types=refs)(GatheredCopies(bytes_))(
             source, rows.table.at[pl.ds(rows.start, height)], self.smem.at[slot],
             self.full.at[pl.ds(slot, 1)])
 
@@ -212,6 +211,18 @@ class Waited:
         del ctx
         parity = mgpu_arith.trunci(mgpu_ir.IntegerType.get_signless(1), splat_value(rotation))
         barrier_of(barrier).wait_parity(parity)
+
+
+@dataclasses.dataclass(frozen=True)
+class GatheredCopies:
+    """`Ring.load`'s body (`plgpu.inline_mgpu`'s), its copies at `swizzle` (`gathered_copies`): a form of its
+    own type, so a launch holding it is keyed by its fields (`kept_lowerings`), not its identity."""
+
+    swizzle: int
+
+    def __call__(self, ctx, source, rows, slot, barrier) -> None:
+        del ctx
+        gathered_copies(source, rows, slot, barrier, swizzle=self.swizzle)
 
 
 def gathered_copies(source, rows, slot, barrier, *, swizzle: int) -> None:
@@ -673,13 +684,19 @@ def scattered_rows(smem, out: stores.Scattered, row_start, first, stored, column
                 dest[pl.ds(token, 1), :] = smem[pl.ds(row, 1), :]
         return
     scalar = plgpu.Layout.WG_SPLAT(())
-    def pieces(ctx, smem_ref, table_ref, dest_ref, first_value, stored_value):
-        del ctx
-        _scattered_pieces(smem_ref, table_ref, dest_ref, splat_value(first_value), splat_value(stored_value))
-
     plgpu.inline_mgpu(
-        arg_types=(plgpu.RefType(), READ, plgpu.RefType(), scalar, scalar))(pieces)(
+        arg_types=(plgpu.RefType(), READ, plgpu.RefType(), scalar, scalar))(ScatteredPieces())(
         smem, table, dest, jnp.asarray(first, jnp.int32), jnp.asarray(stored, jnp.int32))
+
+
+@dataclasses.dataclass(frozen=True)
+class ScatteredPieces:
+    """`scattered_rows`' body (`plgpu.inline_mgpu`'s, `_scattered_pieces`): a form of its own type, so a
+    launch holding it is keyed by it (`kept_lowerings`), not its identity."""
+
+    def __call__(self, ctx, smem, table, dest, first, stored) -> None:
+        del ctx
+        _scattered_pieces(smem, table, dest, splat_value(first), splat_value(stored))
 
 
 def _scattered_pieces(smem, table, dest, first, stored) -> None:

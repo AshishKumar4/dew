@@ -529,6 +529,41 @@ def test_a_replayed_scans_landings_join_what_was_left_since_its_count():
     assert any(chain.whole_copy_bytes == 64 * 64 * 4 for chain in role.fixed.chains), role.fixed.chains
 
 
+def _storing_stages(o_ref, tile):
+    """A walk of four stages, each storing a tile by TMA and then running the same two-trip scan whose trips
+    add to it and store it again, and draining every store (`plgpu.wait_smem_to_gmem(0)`): its stores in
+    flight before each scan wait past the scan's work, and those it issues are drained after it."""
+    def stage(index, carried):
+        plgpu.copy_smem_to_gmem(tile, o_ref)
+
+        def step(_, inner):
+            tile[...] = tile[...] + 1.0
+            plgpu.copy_smem_to_gmem(tile, o_ref)
+            return inner
+
+        carried = lax.fori_loop(0, 2, step, carried)
+        plgpu.wait_smem_to_gmem(0)
+        return carried
+
+    lax.fori_loop(0, 4, stage, 0)
+
+
+def test_a_replayed_scans_tma_stores_wait_as_its_trips_counted_them():
+    """An H100's walk storing a tile by TMA before each stage's scan, the scan storing it again each trip, and
+    every store drained after: a replay of the scan's count leaves its stores in flight (`StoreGroups`) as
+    its count left them, the store before it waiting past its work and its own enqueued, so the drain waits
+    as counting every trip afresh does. Its replay left the stores in flight as they stood before it (row
+    16937)."""
+    tile = plgpu.SMEM((64, 64), jnp.float32)
+    with generation.assumed("sm90"):
+        with scan_counts.replays() as replayed:
+            counted = _kernel_counted(_storing_stages, tile, out_type=_TILE)
+        with scan_counts.afresh():
+            trip_by_trip = _kernel_counted(_storing_stages, tile, out_type=_TILE)
+    assert replayed
+    assert counted == trip_by_trip
+
+
 def test_a_short_convs_backward_count_replays_its_stages_scans_as_its_trips_count_them():
     """Qwen3.5-4B's short conv's backward (its query, key and value pieces, 2,048, 2,048 and 4,096 channels
     of four taps, the first two l2-normalised) over a row of 1,024 tokens on an H100: its count replays its

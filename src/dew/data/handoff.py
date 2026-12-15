@@ -226,14 +226,26 @@ class _Unspread:
         return tuple(element) if isinstance(element, _Spread) else (element,)
 
 
+@dataclasses.dataclass(frozen=True)
+class Whole:
+    """Values that cross to the reading process as one piece (`Packet`): a field's values that don't stack
+    (a document's token list, a string), or the records of a group whose fields differ. Grain's worker
+    queue walks a group leaf by leaf, each array into shared memory and the rest pickled, so a list of
+    numbers held as a list crossed a number at a time, walked on both sides: a packed read's 30,000 leaves
+    a batch, its four workers' reading process five times slower than reading inline (row 16800). Held
+    whole, it is one leaf, pickled in one call."""
+
+    values: list
+
+
 class Packet(NamedTuple):
     """A loading worker's group of inputs as it crosses to the reading process (`_Grouped` makes it,
     `_Ungrouped` reads it): `held`, the records by field where they hold the same fields, a column a
-    field, else the list of the records as they are; `rows`, how many; `markers`, those of the records
+    field, else the records as they are (`Whole`); `rows`, how many; `markers`, those of the records
     its steps dropped. A named tuple, which Grain's worker queue walks as it walks a batch, its stacked
-    columns crossing in shared memory."""
+    columns crossing in shared memory and every other value whole."""
 
-    held: Mapping[str, np.ndarray | list] | list[Record]
+    held: Mapping[str, np.ndarray | Whole | list] | Whole
     rows: int
     markers: list[Rejected]
 
@@ -263,19 +275,20 @@ class _Grouped:
         # The source examples each row consumes are the run's accounting, no batch column: they cross as
         # the integers they are, which the reading process counts (`_Ungrouped`, `Accepted`).
         held = ({name: [row[name] for row in records] if name in ACCOUNTS else
-                 self.column([row[name] for row in records]) for name in records[0]} if alike else rows)
+                 self.column([row[name] for row in records]) for name in records[0]}
+                if alike else Whole(rows))
         return Packet(held, len(rows), markers)
 
-    def column(self, values: list[Field]) -> np.ndarray | list[Field]:
+    def column(self, values: list[Field]) -> np.ndarray | Whole:
         """One field's values across the group: stacked where they are arrays of one shape and type,
-        else as they are."""
+        else as they are, whole (`Whole`)."""
         # What a batch stacks (`_stacked`), arrays of one shape and type; the rest as it is.
         if not all(_stacked(value) and jax.tree_util.treedef_is_leaf(jax.tree.structure(value))
                    for value in values):
-            return values
+            return Whole(values)
         arrays = [np.asarray(value) for value in values]
         if any(array.shape != arrays[0].shape or array.dtype != arrays[0].dtype for array in arrays):
-            return values
+            return Whole(values)
         stacked = _column(arrays, shared=self.shared and _shareable(arrays))
         if not isinstance(stacked, np.ndarray):
             raise TypeError(f"arrays of one shape stacked into a {type(stacked).__name__}")
@@ -293,14 +306,15 @@ class _Ungrouped:
         markers = [marker for marker in group.markers if not marker.consumed]
         # A marker of the examples the group's last rows were the last of follows its rows.
         trailing = [marker for marker in group.markers if marker.consumed]
-        if isinstance(group.held, list):
-            return [*markers, *group.held, *trailing]
+        if isinstance(group.held, Whole):
+            return [*markers, *group.held.values, *trailing]
         columns: dict[str, np.ndarray | list] = {}
         for name, column in record(group.held, "grouped records").items():
-            # A batch's column: an array, or a list of a field's values that don't stack.
-            if not isinstance(column, (np.ndarray, list)):
+            # A batch's column: an array, a field's values that don't stack (`Whole`), or the run's
+            # accounting's integers.
+            if not isinstance(column, (np.ndarray, Whole, list)):
                 raise TypeError(f"a grouped column {name!r} is a {type(column).__name__}, not a batch column")
-            columns[name] = column
+            columns[name] = column.values if isinstance(column, Whole) else column
         rows = ({name: column[index] for name, column in columns.items()} for index in range(group.rows))
         return [*markers, *rows, *trailing]
 

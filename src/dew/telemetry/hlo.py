@@ -14,18 +14,22 @@
 #
 # Modified by Dew: ported from jax/_src/hlo_reader.py, read as Dew's own
 # (the JAX fork's audit of 2026-11-26, its C03).
-"""A compiled HLO module read through XLA's own schema: its instructions (`instructions`), and its serialized
-records (a module, a buffer assignment) as XLA's messages (`message_class`).
+"""A compiled HLO module read through XLA's own schema: walked an instruction at a time (`walk`, its
+instructions `instructions`), and its serialized records (a buffer assignment) as XLA's messages
+(`message_class`).
 
 The schema is XLA's hlo.proto and what it imports, at the XLA commit `XLA_COMMIT` names, held as one
 serialized FileDescriptorSet beside this module (`xla_protos.binpb`, written by tools/xla_protos.py) in a
 descriptor pool of its own (`pool`): another library's copy of these files (xla/xla_data.proto) in protobuf's
-default pool does not meet it. A module is decoded once per read; protobuf is imported on first use.
+default pool does not meet it. A module is read through XLA's bindings, each instruction its own small
+`xla.HloInstructionProto`, never serialized whole: a large program's module (its kernels' configs) passes the
+2 GiB one protobuf holds. Protobuf is imported on first use.
 """
 
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import importlib
 import importlib.resources
@@ -33,8 +37,7 @@ import itertools
 import json
 import logging
 import re
-import weakref
-from collections.abc import Callable, Iterator, Set as AbstractSet
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Set as AbstractSet
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import jax
@@ -51,19 +54,15 @@ XLA_COMMIT = "97b8433b3ed82b78b742f751d2c7f510e5d78d25"
 change regenerates it at."""
 
 
-class HloModule(Protocol):
-    """An HLO module as XLA's bindings hold one (a compiled executable's `hlo_modules()`, a lowering's
-    `compiler_ir("hlo")`, `module_from_text`'s)."""
-
-    def as_serialized_hlo_module_proto(self) -> bytes: ...
-
-
-class NativeModule(HloModule, Protocol):
-    """An HLO module XLA's bindings hold natively (a compiled executable's `hlo_modules()`,
-    `module_from_text`'s), which names itself; a lowering's `XlaComputation` names itself by a method."""
+class NativeModule(Protocol):
+    """An HLO module XLA's bindings hold (`jaxlib._hlo.HloModule`: a compiled executable's `hlo_modules()`,
+    `module_from_text`'s), read a computation and an instruction at a time (`walk`); serialized whole only
+    where a text wrote it (`module_from_text`)."""
 
     @property
     def name(self) -> str: ...
+
+    def as_serialized_hlo_module_proto(self) -> bytes: ...
 
 
 class Instruction(NamedTuple):
@@ -161,14 +160,15 @@ def module_from_text(text: str) -> NativeModule:
     matches, so a module whose keys hold another character (`a/b`) reads back from no text XLA writes of it
     (JAX's own checkpoint names are keys it reads, `checkpoint_key`). Each such key
     is parsed as `_ENCODED_KEY` and its bytes in hex (`_readable_keys`), and the parsed module is given its
-    own keys back through its proto, so a reader finds the names its program stated."""
+    own keys back through its proto (the text's own module, serialized whole as only a module a text holds
+    is), so a reader finds the names its program stated."""
     # jaxlib's binding of XLA's parser (`jaxlib._hlo`), which no typed module states.
     native = importlib.import_module("jaxlib._hlo")
     readable, written = _readable_keys(text)
     module = native.hlo_module_from_text(readable)
     if not written:
         return module
-    proto: Any = module_proto(module)
+    proto: Any = message_class("xla.HloModuleProto").FromString(module.as_serialized_hlo_module_proto())
     instructions = (instruction.frontend_attributes
                     for computation in proto.computations for instruction in computation.instructions)
     for attributes in itertools.chain((proto.frontend_attributes,), instructions):
@@ -266,18 +266,118 @@ def _value_end(text: str, start: int) -> int:
     return at
 
 
-def collective_groups(module: NativeModule | bytes, collectives: AbstractSet[tuple[str, str]]
+class Computation(NamedTuple):
+    """A computation of a module (`walk`), as XLA's schema states one (`xla.HloComputationProto`'s fields):
+    its id, the one its callers' `called_computation_ids` name it by, its name, its root's id and its
+    instructions, each an `xla.HloInstructionProto`, each after its operands and control predecessors."""
+
+    id: int
+    name: str
+    root_id: int
+    instructions: tuple[Any, ...]
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class Module:
+    """An HLO module read through XLA's bindings an instruction at a time (`walk`), never serialized whole,
+    as its schema states one (`xla.HloModuleProto`'s fields): its name, its computations, each after those it
+    calls, its entry computation's id and name, each scheduled computation's instructions by id in the order
+    XLA's schedule runs them (`schedule`, by computation id: none for a module XLA did not schedule), which
+    entry parameters its outputs alias (`input_output_alias`, an `xla.HloInputOutputAliasProto`) and which
+    its caller donates (`buffer_donor`, an `xla.HloBufferDonorProto`); and the bindings' module it was read
+    from (`native`), whose readers state what no proto does alike (`collective_groups`)."""
+
+    name: str
+    computations: tuple[Computation, ...]
+    entry_computation_id: int
+    entry_computation_name: str
+    schedule: Mapping[int, tuple[int, ...]]
+    input_output_alias: Any
+    buffer_donor: Any
+    native: NativeModule
+
+
+def walk(module: NativeModule | Module | bytes) -> Module:
+    """`module` read (`Module`): a compiled executable's (`compiled_modules`), `module_from_text`'s, or a
+    serialization (`_native`); one read already is itself. Each instruction is its own proto, so a module
+    past the 2 GiB one protobuf holds (a large program's kernels' configs) reads as any other. An
+    executable's module's schedule is one XLA verified: a sequence for each live computation no fusion calls
+    (`make_nonfusion_computations`)."""
+    if isinstance(module, Module):
+        return module
+    native: Any = _native(module)
+    decoded = message_class("xla.HloInstructionProto").FromString
+    computations = []
+    for computation in native.computations():
+        protos: list[Any] = [decoded(instruction.as_serialized_proto())
+                             for instruction in computation.instructions()]
+        root = computation.root_instruction().name
+        ordered = _after_their_own(protos, lambda each: each.id,
+                                   lambda each: (*each.operand_ids, *each.control_predecessor_ids))
+        root_id = next(each.id for each in protos if each.name == root)
+        computations.append(Computation(computation.unique_id, computation.name, root_id, tuple(ordered)))
+    ids = {each.name: each.id for computation in computations for each in computation.instructions}
+    entry = native.entry_computation()
+    # A computation no instruction calls is dead, which XLA's schedule verifier leaves unscheduled: it holds
+    # no sequence to read.
+    called = {entry.unique_id, *(number for computation in computations for each in computation.instructions
+                                 for number in each.called_computation_ids)}
+    schedule = native.schedule()
+    sequences = {} if schedule is None else {
+        computation.unique_id: tuple(ids[each.name] for each in schedule.sequence(computation))
+        for computation in native.make_nonfusion_computations() if computation.unique_id in called}
+    calls = _after_their_own(computations, lambda each: each.id, lambda each: (
+        number for instruction in each.instructions for number in instruction.called_computation_ids))
+    return Module(native.name, tuple(calls), entry.unique_id, entry.name, sequences,
+                  message_class("xla.HloInputOutputAliasProto").FromString(native.input_output_alias_proto()),
+                  message_class("xla.HloBufferDonorProto").FromString(native.buffer_donor_proto()), native)
+
+
+def _native(module: NativeModule | Module | bytes) -> NativeModule:
+    """`module` as XLA's bindings hold it: a read one's (`Module.native`), and a serialization (an
+    `xla.HloModuleProto`'s bytes, as a record keeps it) read as XLA reads it
+    (`XlaComputation.get_hlo_module`)."""
+    if isinstance(module, Module):
+        return module.native
+    if isinstance(module, bytes):
+        return importlib.import_module("jaxlib._hlo").XlaComputation(module).get_hlo_module()
+    return module
+
+
+def _after_their_own[T](unordered: list[T], key: Callable[[T], Hashable],
+                        needs: Callable[[T], Iterable[Hashable]]) -> list[T]:
+    """`unordered` each after those among them it `needs` (by `key`), in their own order otherwise: XLA's
+    post order (`MakeInstructionPostOrder`, `MakeComputationPostOrder`) where they were held so, as a module
+    read whole holds them; a module its compile still holds keeps each instruction where a pass added it."""
+    by_key = {key(each): each for each in unordered}
+    placed: set[Hashable] = set()
+    ordered: list[T] = []
+    for first in unordered:
+        stack = [(first, False)]
+        while stack:
+            each, ready = stack.pop()
+            if key(each) in placed:
+                continue
+            if ready:
+                placed.add(key(each))
+                ordered.append(each)
+                continue
+            stack.append((each, True))
+            stack.extend((by_key[need], False) for need in reversed(tuple(needs(each)))
+                         if need in by_key and need not in placed)
+    return ordered
+
+
+def collective_groups(module: NativeModule | Module | bytes, collectives: AbstractSet[tuple[str, str]]
                       ) -> dict[tuple[str, str], tuple[tuple[int, ...], ...]]:
-    """The device groups of `collectives` (each by its computation's name and its own) in `module`, as XLA's
-    own reader states them: each group the positions in the module's device assignment that take part
-    together, however its schema writes them (listed, an iota, over a mesh's axes:
+    """The device groups of `collectives` (each by its computation's name and its own) in `module`
+    (`_native`'s), as XLA's own reader states them: each group the positions in the module's device
+    assignment that take part together, however its schema writes them (listed, an iota, over a mesh's axes:
     `HloInstruction.replica_groups`), a collective-permute's pairs a group each (`source_target_pairs`), none
-    where every device takes part. A serialization (an `xla.HloModuleProto`'s bytes) is read as XLA reads
-    it (`XlaComputation.get_hlo_module`)."""
+    where every device takes part."""
     if not collectives:
         return {}
-    native: Any = (importlib.import_module("jaxlib._hlo").XlaComputation(module).get_hlo_module()
-                   if isinstance(module, bytes) else module)
+    native: Any = _native(module)
     within = {computation for computation, _ in collectives}
     found = {}
     for computation in native.computations():
@@ -290,85 +390,44 @@ def collective_groups(module: NativeModule | bytes, collectives: AbstractSet[tup
     return found
 
 
-def scheduled(module: HloModule | bytes) -> dict[str, tuple[str, ...]]:
-    """Each computation of `module`, by name, its instructions' names in the order XLA's schedule runs them
-    (`xla.HloModuleProto.schedule`): a compiled executable's module, which XLA scheduled; none for a module it
-    did not (a lowering's), whose schedule holds no sequence."""
-    proto: Any = module_proto(module)
-    named = {computation.id: (computation.name, {instruction.id: instruction.name
-                                                 for instruction in computation.instructions})
-             for computation in proto.computations}
-    return {named[number][0]: tuple(named[number][1][each] for each in sequence.instruction_ids)
-            for number, sequence in proto.schedule.sequences.items() if number in named}
+def scheduled(module: NativeModule | Module | bytes) -> dict[str, tuple[str, ...]]:
+    """Each computation of `module` (`walk`'s), by name, its instructions' names in the order XLA's schedule
+    runs them: a compiled executable's module, which XLA scheduled; none for a module it did not (a
+    lowering's)."""
+    walked = walk(module)
+    names = {each.id: each.name for computation in walked.computations for each in computation.instructions}
+    computations = {computation.id: computation.name for computation in walked.computations}
+    return {computations[number]: tuple(names[each] for each in order)
+            for number, order in walked.schedule.items()}
 
 
-_BEYOND_SERIALIZATION = "supported protobuff size of 2 GiB"
-"""What XLA's PJRT C API says, as a `RESOURCE_EXHAUSTED` error, of an executable's optimized program beyond
-the 2 GiB protobuf serializes (`PJRT_Executable_OptimizedProgram`, spelt as XLA spells it)."""
-
-
-def compiled_modules(compiled: jax.stages.Compiled) -> list[NativeModule] | None:
-    """The optimized HLO modules of `compiled`'s executable, none where its compile holds no executable;
-    None where its program is beyond the 2 GiB protobuf serializes, which a PJRT plugin's client (a GPU's,
-    a TPU's) copies each module through: a large model's step, which no reader of its module reads."""
+def compiled_modules(compiled: jax.stages.Compiled) -> list[NativeModule]:
+    """The optimized HLO modules of `compiled`'s executable, none where its compile holds no executable (a
+    compile-only one's): every reader's, of a program of any size (`walk`)."""
     executable = compiled.runtime_executable()
-    return [] if executable is None else _serialized(compiled, executable.hlo_modules)
+    return [] if executable is None else executable.hlo_modules()
 
 
 def entry_arguments(compiled: jax.stages.Compiled) -> tuple[int | None, ...] | None:
     """For each entry parameter of `compiled`'s module, by its number, the flat index among the call's
     arguments of the one it holds, None for one holding none (an effect's token, a constant JAX hoisted, a
-    mutable array's state): JAX's `Compiled.entry_arguments`, which reads its module. None where the
-    executable states no such map, its module goes unread (`compiled_modules`), or its entry takes its
-    arguments as one tuple (a TPU's call of many), which the map does not count."""
+    mutable array's state): JAX's `Compiled.entry_arguments`, which counts the module's entry parameters in
+    the module itself. None where the executable states no such map, or its entry takes its arguments as one
+    tuple (a TPU's call of many), which the map does not count."""
     try:
-        return _serialized(compiled, compiled.entry_arguments)
+        return compiled.entry_arguments()
     except ValueError as unmapped:  # Its entry parameters are not its tokens, kept arguments and mutables.
         _log.debug("a program's entry parameters map to none of its arguments: %s", unmapped)
         return None
 
 
-def _serialized[T](compiled: jax.stages.Compiled, read: Callable[[], T]) -> T | None:
-    """`read()`, a read of `compiled`'s module; None where its program is beyond what XLA serializes, each
-    tried once (`_UNSERIALIZED`)."""
-    if compiled in _UNSERIALIZED:
-        return None
-    try:
-        return read()
-    except jax.errors.JaxRuntimeError as error:
-        if error.error_code_string != "RESOURCE_EXHAUSTED" or _BEYOND_SERIALIZATION not in str(error):
-            raise
-        _unread_module()
-        _UNSERIALIZED.add(compiled)
-        return None
-
-
-_UNSERIALIZED: weakref.WeakSet[jax.stages.Compiled] = weakref.WeakSet()
-"""The programs whose module is beyond what XLA serializes, each tried once (`compiled_modules`): a try
-serializes it whole before it is refused."""
-
-
-@functools.cache
-def _unread_module() -> None:
-    """Says, once a process, that a compiled program's module is beyond what XLA serializes to read."""
-    _log.warning("a compiled program is beyond the 2 GiB XLA serializes its module in: its live buffers, "
-                 "collectives and kernels' reads go unread from its module")
-
-
-def module_proto(module: HloModule | bytes) -> Message:
-    """`module` as XLA's `xla.HloModuleProto`, decoded once: an HLO module (a compiled executable's
-    `hlo_modules()`, a lowering's `compiler_ir("hlo")`, `module_from_text`'s) or its serialization."""
-    serialized = module if isinstance(module, bytes) else module.as_serialized_hlo_module_proto()
-    return message_class("xla.HloModuleProto").FromString(serialized)
-
-
-def instructions(module: HloModule | bytes) -> Iterator[Instruction]:
-    """Each instruction of `module` (`module_proto`'s), computation by computation in the module's order."""
-    proto: Any = module_proto(module)
-    names = {computation.id: computation.name for computation in proto.computations}
-    for computation in proto.computations:
+def instructions(module: NativeModule | Module | bytes) -> Iterator[Instruction]:
+    """Each instruction of `module` (`walk`'s), computation by computation, each after those it calls."""
+    walked = walk(module)
+    names = {computation.id: computation.name for computation in walked.computations}
+    for computation in walked.computations:
         operands = {instruction.id: instruction.name for instruction in computation.instructions}
-        entry = computation.id == proto.entry_computation_id
+        entry = computation.id == walked.entry_computation_id
         for instruction in computation.instructions:
             yield Instruction(
                 computation.name, instruction.name, instruction.opcode,

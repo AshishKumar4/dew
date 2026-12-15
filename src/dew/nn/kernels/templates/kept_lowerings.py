@@ -95,7 +95,7 @@ trace (`dew._cache.untraced`): the certification's trace keys and names its kern
 def _operand(value) -> Hashable:
     """The Pallas-specific parts of a kernel's structural key. Effects refer to operand indices,
     never to the process's effect objects. Unknown parameters keep a kernel local."""
-    from jax._src import config as jax_config, linear_util
+    from jax._src import config as jax_config, flattree, linear_util
     from jax._src.named_sharding import UNSPECIFIED
     from jax._src.pallas import core as pallas
     from jax._src.pallas.mosaic_gpu import core as gpu
@@ -114,6 +114,10 @@ def _operand(value) -> Hashable:
     if value is jax_config.config_ext.unset:
         # A config an equation's context holds unset (`terms.context_key`), as a price states it.
         return ("jax unset",)
+    if isinstance(value, flattree.FlatTree):
+        # A flat tree a loop states its operands' parts by (a scan's `ft_in`: its constants', carry's and
+        # scanned inputs' counts, as `None`s): its case and the fields that case holds, each part's own.
+        return structural((type(value).__name__, _flat_fields(value)))
     if type(value) in (marks.TileVisit, marks.Streamed, marks.Rare, marks.Issued, marks.Taken,
                        gpu.MemoryEffect, gpu.PdlEffect, gpu._WGMMAPipelineEffect):
         return ()
@@ -145,6 +149,21 @@ def _operand(value) -> Hashable:
     if slot is not None:
         return ("axis", slot)
     raise TypeError(f"no persistent kernel representation for {type(value)}", value)
+
+
+_FLAT_FIELDS = {"FTTuple": ("elts",), "FTDict": ("keys", "_vals"), "FTPyTree": ("xs", "_tree"),
+                "FTSingleton": ("val",), "FTStatic": ("val",), "FTFiltered": ("val",)}
+"""The fields that state each case of JAX's flat trees (`jax._src.flattree`), as its own equality reads them:
+neither a static value's hash (an identity's, where it has none) nor a cached length."""
+
+
+def _flat_fields(value) -> tuple:
+    """A flat tree's own fields (`_FLAT_FIELDS`), by name; a case stating none of them is no key
+    (`TypeError`)."""
+    names = _FLAT_FIELDS.get(type(value).__name__)
+    if names is None:
+        raise TypeError(f"no persistent kernel representation for {type(value)}", value)
+    return tuple((name, getattr(value, name)) for name in names)
 
 
 _PROGRAMS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
