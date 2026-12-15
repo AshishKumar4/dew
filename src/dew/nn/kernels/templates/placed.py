@@ -3,7 +3,6 @@ a step ahead of the consumers that read their results and give them their left o
 in tensor memory, on the toolkit's tcgen05 rings (`mosaic_sm100.Tcgen05Rings`): the attention forward's rows
 (`ROWS`)."""
 
-import copy
 import dataclasses
 import functools
 from collections.abc import Callable, Mapping, Sequence
@@ -949,26 +948,6 @@ class Tcgen05KeysFirst(Tcgen05Walked):
 
 
 
-def by_output(family: mosaic.Family, *, keys: bool) -> Tcgen05KeysFirst:
-    """`family`'s keys-first walk (`Tcgen05KeysFirst`) as one pass of a dK/dV launch apart by output
-    (`BackwardTiles.outputs`), its sums the pass's alone: dK's (`keys`, beside the scores and their
-    cotangents issued ahead) or dV's (beside the scores alone), so either holds its whole width in tensor
-    memory beside its turns (a width-256 head's dK and dV together past it); one walk a pass and family, as
-    the family is one. Raises for any other family."""
-    if not isinstance(family, Tcgen05KeysFirst):
-        raise TypeError(f"{family.name} walks no keys first")
-    return _by_output(family, keys)
-
-
-@functools.cache
-def _by_output(walk: Tcgen05KeysFirst, keys: bool) -> Tcgen05KeysFirst:
-    """`by_output(walk, keys=keys)`, made once."""
-    apart = copy.copy(walk)
-    apart.kept_sums = (DK,) if keys else (DV,)
-    apart.name = f"{walk.name}.{'keys' if keys else 'values'}"
-    return apart
-
-
 class Tcgen05PairedKeys(Tcgen05KeysFirst):
     """tcgen05's keys first over a pair of CTAs (`mosaic_sm100.PAIRED`, FlashAttention 4's 2-CTA backward on
     CUTLASS's 2-SM UMMA): each CTA a key block of its own as `Tcgen05KeysFirst` holds it, the pair's products
@@ -1067,6 +1046,54 @@ KEYS = Tcgen05KeysFirst()
 
 PAIRED_KEYS = Tcgen05PairedKeys()
 """tcgen05's keys first over a pair of CTAs: the dK/dV walk's products spanning the pair (row 16564)."""
+
+
+class Tcgen05KeysPass(Tcgen05KeysFirst):
+    """`Tcgen05KeysFirst`'s pass of dK alone in a dK/dV launch apart by output (`BackwardTiles.outputs`): its
+    scores and their cotangents issued ahead, dK kept, its whole width in tensor memory beside its turns."""
+
+    name = f"{Tcgen05KeysFirst.name}.keys"
+    kept_sums = (DK,)
+
+
+class Tcgen05ValuesPass(Tcgen05KeysFirst):
+    """`Tcgen05KeysFirst`'s pass of dV alone (`Tcgen05KeysPass`'s other): its scores alone issued ahead (no
+    `dPᵀ`, no score cotangents formed), dV kept."""
+
+    name = f"{Tcgen05KeysFirst.name}.values"
+    kept_sums = (DV,)
+
+
+class Tcgen05PairedKeysPass(Tcgen05PairedKeys):
+    """`Tcgen05PairedKeys`'s pass of dK alone (`Tcgen05KeysPass` over a pair of CTAs)."""
+
+    name = f"{Tcgen05PairedKeys.name}.keys"
+    kept_sums = (DK,)
+
+
+class Tcgen05PairedValuesPass(Tcgen05PairedKeys):
+    """`Tcgen05PairedKeys`'s pass of dV alone (`Tcgen05ValuesPass` over a pair of CTAs)."""
+
+    name = f"{Tcgen05PairedKeys.name}.values"
+    kept_sums = (DV,)
+
+
+_BY_OUTPUT = {Tcgen05KeysFirst: (Tcgen05KeysPass(), Tcgen05ValuesPass()),
+              Tcgen05PairedKeys: (Tcgen05PairedKeysPass(), Tcgen05PairedValuesPass())}
+"""Each keys-first walk's passes by output, dK's then dV's: one walk a pass, as the family is one."""
+
+
+def by_output(family: mosaic.Family, *, keys: bool) -> Tcgen05KeysFirst:
+    """`family`'s keys-first walk (`Tcgen05KeysFirst`, one CTA's or a pair's) as one pass of a dK/dV launch
+    apart by output (`BackwardTiles.outputs`): dK's (`keys`) or dV's, its own class (its name and sums its
+    class's, so it states, compares and turns as one), at `family`'s turns. Raises for any other family."""
+    passes = _BY_OUTPUT.get(type(family))
+    if passes is None:
+        raise TypeError(f"{family.name} walks no keys first")
+    turned = passes[0 if keys else 1].turned(family.turns)
+    if not isinstance(turned, Tcgen05KeysFirst):
+        raise ValueError(f"{family.name} takes {family.turns} turns, which no pass takes")
+    return turned
 
 PAIRED_DQ_WIDTH = 128
 """The head width a fused pair's dQᵀ takes as its rows (`Tcgen05PairedKeys.dq_issued`): tcgen05's 2-CTA

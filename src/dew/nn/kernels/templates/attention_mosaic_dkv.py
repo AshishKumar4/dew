@@ -518,15 +518,15 @@ def _placed_step(walk: _Backward, rows_of, coords_of, dq_added, index, slots, ca
     read = walk.places_read(masked=masked)
     for first in range(0, tiles.block_q, PART):
         s = family.read(scores, first=first, columns=PART, layout=mosaic_sm100.TMEM)
+        dp = family.read(cotangents, first=first, columns=PART, layout=mosaic_sm100.TMEM) if keys else None
         coords = coords_of(q_first + first, shape=(tiles.block_k, PART), read=read)
-        rows = rows_of(q_first + first, PART)
-        if not keys:
-            _, alone, _, _ = _score_weights(walk, coords, (), s, rows[0], rows[1], masked=masked)
+        if dp is None:
+            peak, total, *_ = rows_of(q_first + first, PART)
+            _, alone, _, _ = _score_weights(walk, coords, (), s, peak, total, masked=masked)
             family.write(weights, mosaic.unscaled_part(algebra.value_parts(alone, weights.dtype)[0]),
                          first=first)
             continue
-        dp = family.read(cotangents, first=first, columns=PART, layout=mosaic_sm100.TMEM)
-        scored = _scores(walk, coords, (), s, dp, *rows, masked=masked)
+        scored = _scores(walk, coords, (), s, dp, *rows_of(q_first + first, PART), masked=masked)
         (narrowed,), logits, _ = _weighed(walk, coords, scored, (weights.dtype, pulled.dtype), one_part=False)
         if values:
             family.write(weights, mosaic.unscaled_part(narrowed), first=first)
