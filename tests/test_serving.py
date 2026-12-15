@@ -174,6 +174,19 @@ def test_quantized_weights_serve_the_same_greedy_text_as_the_task(dtype):
         assert_same_draws(result, expected)
 
 
+def test_a_server_holds_rows_past_the_cache_its_model_opens_by_default_within_its_stated_context():
+    """A decoder whose default cache (`max_seq_len`, 64 slots) a loader opens below the context its checkpoint
+    states (`context_length`, 256): a server's rows of 128 slots hold within that context
+    (`protocols.cache_ceiling`), each served row the task's own draw."""
+    base = task(capacity=64)
+    bound = TextGeneration(base.model.clone(context_length=256), base.variables, RunProcessor(Digits()),
+                           sampling=base.sampling)
+    server = Server.from_task(bound, slots=2, capacity=128)
+    prompts = ["12", "567"]
+    for result, prompt in zip(server(prompts, 4, key=3), prompts, strict=True):
+        assert_same_draws(result, bound(prompt, 4, key=3))
+
+
 @pytest.mark.parametrize("options", [{}, {"cache": PagedKV(page_size=16, pages=12)}],
                          ids=["dense", "paged"])
 def test_a_multimodal_model_serves_over_its_language_models_cache(options):

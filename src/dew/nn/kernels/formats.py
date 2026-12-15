@@ -589,8 +589,8 @@ class NvFp4Block:
         from dew.nn.kernels import nvfp4_quantize
 
         def quantize(x, tensor_scale, live):
-            # One launch where its selector takes the call (`nvfp4_quantize.QUANTIZE`): the same bytes in the
-            # accurate forms; the fast forms' division may round a quotient at a code's midpoint otherwise.
+            # One launch where its selector takes the call (`nvfp4_quantize.QUANTIZE`), the same bytes in
+            # either forms (the fast ones Transformer Engine's arithmetic, `bits.nvfp4_fast_scaled`).
             launched = nvfp4_quantize.quantized(x, tensor_scale, transpose=transpose, live=live)
             if launched is not None:
                 return cls.packed(*launched)

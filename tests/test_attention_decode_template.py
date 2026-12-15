@@ -125,8 +125,9 @@ def _split_work(form: str, queries: int, keys: int, consumers: int, splits: int)
     key = jnp.zeros((1, keys, 2, 64), jnp.bfloat16)
     spans = template.spans(queries, keys, 1, causal=form == "causal")
     with generation.assumed("sm90"):
+        # The accurate form's walk, which decides its scaling in-kernel split or not alike.
         op, args = attention_mosaic._forward_call(query, key, key, spans, None, scale=None, natural=False,
-                                                  splits=splits, out_dtype=jnp.float32)
+                                                  splits=splits, out_dtype=jnp.float32, accurate=True)
         tiles = attention_mosaic.Tiles(64, 64, 2, consumers, family="wgmma")
         with tuning.pinned({attention_mosaic.MosaicForward: tiles}):
             kept = template.Kept.OUTPUT if splits > 1 else template.Kept.NONE
@@ -148,6 +149,21 @@ def test_a_split_launchs_span_is_its_longest_slice():
         for unit in cost.ISSUED_UNITS:
             shares = getattr(split, unit), getattr(unsplit, unit)
             assert shares[0] == shares[1] if unit == "flops" else shares[0] >= shares[1], (form, unit)
+
+
+@COMPILES_ON_CPU
+def test_a_b200_decode_step_splits_its_keys_until_its_programs_fill_the_device():
+    """A B200's decode step (bf16, B8 K32768 H32/KV8, width 128) prices its slice counts though the B200
+    states no issue interval, among those whose programs fill its multiprocessors: its unpriced fallback
+    split it in 2, 128 programs of 148, and Wave 5 timed that at 336 us against cuDNN's 153."""
+    spans = template.spans(1, 32768, 8, lengths=jnp.full((8,), 32768, jnp.int32))
+    query = jnp.zeros((8, 1, 32, 128), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((8, 32768, 8, 128), jnp.bfloat16)
+    with generation.assumed("sm100"):
+        processors = generation.gpu_target().multiprocessors
+        work, rows, *_ = attention_decode.planned(query, key, key, spans, template.Hooks())
+    (walk,) = work.values()
+    assert attention_decode.launch_programs(rows, walk.config) * walk.slices >= processors, walk
 
 
 @INTERPRETS
@@ -200,10 +216,10 @@ def test_a_decode_step_past_its_cache_reads_its_keys_alone_interpreted():
 
 @COMPILES_ON_CPU
 def test_a_decode_step_of_key_lengths_launches_its_walk_and_merge_alone_on_an_h100():
-    """An H100's grouped decode step over a cache bounded by key lengths (B8, K4096, H32/KV8, d64): its
-    compiled program's entry runs its split walk and its merge and no XLA fusion beside them, its intervals
-    its lengths as given (`KeySpans.lengths`) and its starts a constant, where forming them took a fusion
-    each."""
+    """An H100's grouped decode step over a cache bounded by key lengths (B8, K4096, H32/KV8, d64), the
+    accurate form's, whose deciding walk splits: its compiled program's entry runs its split walk and its
+    merge and no XLA fusion beside them, its intervals its lengths as given (`KeySpans.lengths`) and its
+    starts a constant, where forming them took a fusion each."""
     from kernel_compile import lowered_for
 
     from dew.telemetry import hlo
@@ -213,7 +229,8 @@ def test_a_decode_step_of_key_lengths_launches_its_walk_and_merge_alone_on_an_h1
 
     def step(q, k, v, lengths):
         with generation.chosen(merge="triton"):
-            return attention_decode.attend(q, k, v, template.spans(1, 4096, 8, lengths=lengths))
+            return attention_decode.attend(q, k, v, template.spans(1, 4096, 8, lengths=lengths),
+                                           accurate=True)
 
     compiled = lowered_for(step, (query, key, key, jax.ShapeDtypeStruct((8,), jnp.int32)), "sm90").compile()
     proto: Any = hlo.module_proto(compiled.runtime_executable().hlo_modules()[0])
@@ -250,7 +267,8 @@ def _hooked_step(step):
         initial = (template.sinks(jnp.zeros((8,), jnp.float32), batch, 1, 128)
                    if kind == template.Kind.OUTPUT else None)
         hooks = template.Hooks(initial=initial, output=Hook(gate, (Side(side, kind),)))
-        return attention_decode.attend(q, k, v, spans, hooks)
+        # A split step the accurate form's, whose deciding walk splits its keys.
+        return attention_decode.attend(q, k, v, spans, hooks, accurate=step == "split" or None)
 
     def merges(traced):
         return [(eq.params.get("output_mod") is gate, arg.shape[1]
@@ -322,8 +340,12 @@ def test_decode_and_inference_variants_compile_spill_free(generation_name):
         assert attention_decode.serves(*args[:2], None, natural=False, target=generation.gpu_target("sm90"))
         add("route-decode-cert", functools.partial(attention_route.attend, spans=template.spans(1, 1024, 1),
                                                    natural=False), args)
+    # A packed step that splits, its slices' queries and merge unpadded: the accurate form's on an A100 and an
+    # H100, whose deciding walk splits where the fast form's plain walk prices one slice below four; the fast
+    # form's on sm100 and sm120, whose plain walk splits under every build.
+    accurate = True if generation_name in ("sm80", "sm90") else None
     add("packed", lambda q, k, v, lengths: attention_decode.attend(
-        q, k, v, template.spans(1, 4096, 8, lengths=lengths)),
+        q, k, v, template.spans(1, 4096, 8, lengths=lengths), accurate=accurate),
         (*_operands(8, 1, 4096, 32, 8, 128), _sd(8, dtype=jnp.int32)), _zero_glue_trace_evidence)
 
     with generation.assumed(generation_name):

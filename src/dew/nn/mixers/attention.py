@@ -152,6 +152,15 @@ def paired_heads(own: jax.Array, reference: jax.Array, *, axis: int = -2) -> jax
     return paired.reshape(*own.shape[:axis], 2 * own.shape[axis], *own.shape[axis + 1:])
 
 
+def paired_bias(bias: jax.Array) -> jax.Array:
+    """A logit bias `[..., H, Q, K]` over a call's heads as its paired heads read it (`paired_heads`): a
+    head's bias its own head's and its reference's alike, a bias every head shares (a head axis of one, or
+    none) as it is."""
+    if bias.ndim < 3 or bias.shape[-3] == 1:
+        return bias
+    return paired_heads(bias, bias, axis=-3)
+
+
 def differenced(attention: jax.Array, strength: jax.Array) -> jax.Array:
     """`attention` `[B, S, 2H, Dv]` of paired heads (`paired_heads`) as each of its own heads `M` less `λ`
     (`strength` `[B, S, H]`) times its reference's `R`, over `1 - λ₀` (`REFERENCE_START`), in at least fp32,
@@ -546,12 +555,11 @@ class CausalSelfAttention(nn.Module):
 
     def _refuse_reference(self, metadata: AttentionMetadata | None, decode: bool) -> None:
         """Refuse a reference (`ReadsReference`) where a term of the attention reads its heads apart from
-        their queries, which the reference's pairs double: ALiBi's slopes, a relative bias, a caller's
-        position bias, QSA's selection, nGPT's gains, QK-Clip's sown maxima and a serving step's mixed
-        decode."""
+        their queries, which the reference's pairs double: a relative bias, QSA's selection, nGPT's gains,
+        QK-Clip's sown maxima and a serving step's mixed decode. ALiBi's slopes and a caller's position bias
+        pair with them (`paired_bias`)."""
         held = metadata if metadata is not None else AttentionMetadata()
-        terms = {"alibi": self.alibi, "relative_bias": self.relative_bias is not None,
-                 "position_bias": held.position_bias is not None, "qsa": self.qsa is not None,
+        terms = {"relative_bias": self.relative_bias is not None, "qsa": self.qsa is not None,
                  "ngpt": self.ctx.ngpt is not None, "admitted": decode and held.admitted is not None,
                  "qk_clip": self._sows}
         if read := sorted(name for name, given in terms.items() if given):
@@ -924,7 +932,8 @@ class CausalSelfAttention(nn.Module):
                                 prefix, kv_store, segment_ids, attention_metadata, decode)
         if self.qsa is not None:
             masking = self._selected(masking, x, rotary_positions, counted, append, decode)
-        bias = self._logit_bias(x, masking, positions, places, counted, attention_metadata, decode, indexed)
+        bias = self._logit_bias(x, masking, positions, places, counted, attention_metadata, decode, indexed,
+                                paired=reference is not None)
         # A gate the attention's epilogue applies per head reads its own heads, which a reference's pairs
         # double: it is applied past their difference (`_referenced`).
         apart = self.exclusive_self_attention and own_value is not None
@@ -971,13 +980,17 @@ class CausalSelfAttention(nn.Module):
         return self._tuned(query, places), key, prologues
 
     def _logit_bias(self, x, masking: _Masking, positions, places, counted,
-                    attention_metadata: AttentionMetadata | None, decode: bool, indexed: bool):
-        """Combine ALiBi, caller position_bias, and optional relative bias (`RelativeTerms` or dense)."""
+                    attention_metadata: AttentionMetadata | None, decode: bool, indexed: bool, *,
+                    paired: bool = False):
+        """Combine ALiBi, caller position_bias, and optional relative bias (`RelativeTerms` or dense); over
+        a reference's paired heads (`paired`) each head's bias its pair's (`paired_bias`)."""
         bias = (alibi_bias(masking.key_places, self.ctx.num_heads, dtype=masking.query.dtype)
                 if self.alibi else None)
         if attention_metadata is not None and attention_metadata.position_bias is not None:
             position_bias = attention_metadata.position_bias
             bias = position_bias if bias is None else bias + position_bias
+        if paired and bias is not None:
+            bias = paired_bias(bias)
         if (spec := self.relative_bias) is None:
             return bias
         batch, length, keys = x.shape[0], x.shape[1], masking.key.shape[-3]
@@ -1353,6 +1366,13 @@ class CausalSelfAttention(nn.Module):
         # Every complete block consumes a disjoint set of slots, and QSA always
         # keeps the tail. A decode query sees the cache's extent, not its own.
         assert self.qsa is not None
+        # The indexer's heads turn by the layer's own rotary (`dew.nn.qsa`), its first dims and the rest
+        # passed through (`rotate`), so a layer turning more dims than an indexer head holds builds none.
+        cos, sin = self._rotary_angles(rotary_positions, query)
+        if 2 * cos.shape[-1] > query.shape[-1]:
+            raise ValueError(f"QSA's indexer turns its heads by the layer's own rotary, whose "
+                             f"{2 * cos.shape[-1]} dims are past its indexer_head_dim of {query.shape[-1]}: "
+                             "a partial_rotary_factor within it or a wider indexer_head_dim builds")
         all_visible = keys.shape[1] // self.qsa.indexer_compress_ratio <= self.qsa.blocks
         traced = (observed(self.indexer.k_layernorm) or intercepting(self.indexer)
                   or intercepting(self.indexer.k_layernorm))
@@ -1361,7 +1381,6 @@ class CausalSelfAttention(nn.Module):
                 self.indexer.pooled(keys[:, :1])
             return masking
 
-        cos, sin = self._rotary_angles(rotary_positions, query)
         query = rotate(query, cos, sin)
         def turn(blocks, first):
             at = first.reshape(*first.shape, *(1,) * (key_places.ndim - 2))

@@ -572,36 +572,51 @@ first of them collected, and a lookup whose references no longer reach its calla
 object took) is none."""
 
 
-def _held_key(value, leaves: list, path: frozenset = frozenset()) -> Hashable:
+def _held_key(value, leaves: list, path: frozenset = frozenset(), first: dict | None = None) -> Hashable:
     """`value` as `_TRACED` keys it: a field hook (`FieldHook`) by its class's identity (appended to
     `leaves`) and its fields' keys, or by its own identity where they hold no key (a cycle back to it, an
     array); any other callable by its identity (appended to `leaves`); a tuple's, a list's and a dataclass's
     parts in turn (a launch's hooks bundle, rebuilt each bind around one retained callable); any other value
-    as it hashes, as `jax.jit` reads a static. `TypeError` for a value no hash holds, a graph that reaches
-    a part of itself (`path`) among them."""
+    as it hashes, as `jax.jit` reads a static. A part held again (a bundle sharing a part) keyed whole once
+    and then by its place among those first keyed (`first`, each held there so no freed part lends its id),
+    so a graph sharing its parts keys in time linear in its parts, not its paths. `TypeError` for a value no
+    hash holds, a graph that reaches a part of itself (`path`) among them."""
+    first = {} if first is None else first
     if isinstance(value, Prepared):
         # Keyed as its source, which a launch's layers share however often their ops prepare it.
-        return _held_key(value.source, leaves, path)
+        return _held_key(value.source, leaves, path, first)
     if id(value) in path:
         raise TypeError("a hook's parts reach the hook again")
+    whole = isinstance(value, (tuple, list)) or (dataclasses.is_dataclass(value)
+                                                 and not isinstance(value, type))
+    if whole and (held := first.get(id(value))) is not None:
+        return "again", held[0]
     inner = path | {id(value)}
     if isinstance(value, FieldHook) and dataclasses.is_dataclass(value):
-        held: list = []
+        held_leaves: list = []
+        stated = len(first)
+        first[id(value)] = (stated, value)
         try:
-            fields = tuple((field.name, _held_key(getattr(value, field.name), held, inner))
+            fields = tuple((field.name, _held_key(getattr(value, field.name), held_leaves, inner, first))
                            for field in dataclasses.fields(value))
         except TypeError:
+            # Keyed by its identity: a part first keyed within it states no place any later key reads.
+            for at in [at for at, (place, _) in first.items() if place >= stated]:
+                del first[at]
             leaves.append(value)
             return "callable", id(value)
-        leaves.extend((type(value), *held))
+        leaves.extend((type(value), *held_leaves))
         return "fields", id(type(value)), fields
     if callable(value):
         leaves.append(value)
         return "callable", id(value)
+    if whole:
+        first[id(value)] = (len(first), value)
     if isinstance(value, (tuple, list)):
-        return type(value).__name__, tuple(_held_key(part, leaves, inner) for part in value)
+        return type(value).__name__, tuple(_held_key(part, leaves, inner, first) for part in value)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return _named(type(value)), tuple((field.name, _held_key(getattr(value, field.name), leaves, inner))
+        return _named(type(value)), tuple((field.name, _held_key(getattr(value, field.name), leaves, inner,
+                                                                 first))
                                           for field in dataclasses.fields(value))
     hash(value)
     return type(value).__qualname__, value
@@ -1242,10 +1257,16 @@ class _StaticUse:
         self.path: set[int] = set()
         self.stable = True
         self.unnamed = False
+        # Each part visited whole, held so no freed part lends its id: a shared part visited again adds
+        # nothing (a cycle through it is found on its first visit), so a graph sharing its parts at every
+        # level is visited in time linear in its parts, not its paths.
+        self.visited: dict[int, object] = {}
 
     def visit(self, value) -> None:
         if id(value) in self.path or isinstance(value, (jax.Array, np.ndarray, jax.core.Tracer)):
             self.stable = False
+            return
+        if id(value) in self.visited:
             return
         if isinstance(value, functools.partial):
             parts = (value.func, *value.args, *value.keywords.values())
@@ -1271,6 +1292,7 @@ class _StaticUse:
         for part in parts:
             self.visit(part)
         self.path.remove(id(value))
+        self.visited[id(value)] = value
 
 
 _UNSET = object()

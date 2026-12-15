@@ -21,6 +21,7 @@ import jax
 import numpy as np
 
 from dew import _checkout, _sources
+from dew._canonical import Graph, Marker, canonical, parts, whole
 from dew._hashing import array_header
 from dew._position import PER_SHARE, PlanChanged, unplaced
 from dew._records import (
@@ -34,7 +35,7 @@ from dew._records import (
     moved_spelling,
     record,
 )
-from dew._stated import Unestablished, met_again, stated
+from dew._stated import Unestablished, stated
 from dew.data.compilation import checkout_now
 from dew.data.sources.codec import content_fingerprint
 
@@ -385,7 +386,9 @@ def _code_digest(holder: Callable | type) -> str | Unestablished:
     leaves it as it was (row 5862); where that reaches a value no statement holds, the refusal
     (`Unestablished`)."""
     try:
-        reached = stated(holder, f"the data step code {holder.__module__}.{holder.__qualname__}")
+        # Under a plan before `SHARED`, written whole, as the digest its positions hold was.
+        reached = stated(holder, f"the data step code {holder.__module__}.{holder.__qualname__}",
+                         whole=rule_in_force() < SHARED)
     except Unestablished as refusal:
         return refusal
     return hashlib.sha256(json.dumps(reached, sort_keys=True).encode()).hexdigest()
@@ -497,14 +500,18 @@ def structured(value) -> JSON:
     `dew._records.ADDED`), whatever it computes from beside (`dependencies`, which its
     identity records apart), another configured object by what it computes, a container entry by entry (a
     mapping's in its order), an array by its fingerprint, a callable by its own identity (`StepIdentity`), a
-    scalar as JSON holds it, and anything else by its text, without addresses."""
-    return _described(value)[0]
+    scalar as JSON holds it, and anything else by its text, without addresses. Each part is described once,
+    and one met again, within itself too, is a reference to the first (`dew._canonical.canonical`); under a
+    rule before `SHARED`, each wherever it is met (`_Described.expanded`)."""
+    walk = _Described()
+    root = walk.of(value)
+    return canonical(root, walk.graph) if rule_in_force() >= SHARED else walk.expanded(root)
 
 
 _RULE: contextvars.ContextVar[int] = contextvars.ContextVar("dew.data.plan._RULE")
 """The plan version whose field rule `structured` describes a generated instance by, where one is set: an
 earlier one's, as a plan rebuilt under it reads a position saved under it (`described_under`); this Dew's
-(`ASKED`) otherwise."""
+(`SHARED`) otherwise."""
 
 
 @contextlib.contextmanager
@@ -554,26 +561,68 @@ def by_content(value) -> bool:
     description, not a part described by its text, a function that declares no identity a cache keys
     (`StepIdentity.keyable`), a list (described as a tuple is), a mapping keyed by other than text, or a
     NumPy scalar (described as its Python value is)."""
-    return _described(value)[1]
+    walk = _Described()
+    return walk.by_content(walk.of(value))
 
 
-def _described(value, walking: tuple[int, ...] = ()) -> tuple[JSON, bool]:
-    """`structured`'s description of `value` and whether it is `value`'s alone (`by_content`): one walk, a
-    value met again on its own path (`walking`) stated as a reference back to it (`dew._stated.met_again`), as
-    a step whose fields loop back to it does, where the walk would recurse past Python's limit."""
+class _Described:
+    """One description's graph (`structured`, `by_content`): each value a node once
+    (`dew._canonical.Graph`), however many parts reach it, and whether each node is described by its own
+    content (its parts aside, which are nodes of their own)."""
+
+    def __init__(self) -> None:
+        self.graph = Graph()
+        self.own: list[bool] = []
+        # Each node's value's type, and whether it is a container a walk before `SHARED` held on its path (a
+        # generated instance, a sequence or a mapping: `expanded`).
+        self.kinds: list[tuple[str, bool]] = []
+
+    def of(self, value) -> JSON:
+        """`value`'s description: a scalar's itself, any other value's its node."""
+        if value is None or type(value) in (bool, int, str, float):
+            return _described(self, value)[0]
+
+        def made() -> JSON:
+            number = len(self.own)
+            self.own.append(True)
+            held = _sources.generated_instance(value) or isinstance(value, (list, tuple, Mapping))
+            self.kinds.append((f"{type(value).__module__}.{type(value).__qualname__}", held))
+            described, self.own[number] = _described(self, value)
+            return described
+
+        return self.graph.node(id(value), made)
+
+    def expanded(self, root: JSON) -> JSON:
+        """`root` written as plans before `SHARED` described a value, which their positions hold: each part
+        wherever it is met, a container met again on its own path a reference back to it (its type and how
+        many containers up the path it stands, `["again", type, steps]`; `dew._canonical.whole`)."""
+        def again(name: str) -> Marker:
+            return lambda steps: ["again", name, steps]
+
+        return whole(root, self.graph, [(node, again(name) if held else None)
+                                        for node, (name, held) in enumerate(self.kinds)])
+
+    def by_content(self, root: JSON) -> bool:
+        """Whether `root`'s description is its alone: every node it reaches described by its own content."""
+        reached, pending = set(), list(parts([root]))
+        while pending:
+            if (node := pending.pop()) in reached:
+                continue
+            reached.add(node)
+            pending.extend(parts(self.graph.templates[node]))
+        return all(self.own[node] for node in reached)
+
+
+def _described(walk: _Described, value) -> tuple[JSON, bool]:
+    """`structured`'s description of `value`, each part it holds described by `walk`, and whether it is
+    described by its own content (`by_content`, its parts aside)."""
     generated = _sources.generated_instance(value)
-    if generated or isinstance(value, (list, tuple, Mapping)):
-        if id(value) in walking:
-            return met_again(value, walking), True
-        walking = (*walking, id(value))
     if generated:
         kind = type(value)
         described: dict[str, JSON] = {"class": f"{kind.__module__}.{kind.__qualname__}"}
-        alone = True
         for field in _stated_fields(value):
-            described[field], own = _described(getattr(value, field, None), walking)
-            alone = alone and own
-        return described, alone
+            described[field] = walk.of(getattr(value, field, None))
+        return described, True
     if isinstance(value, _Dependencies):
         return json_value(value.dependencies(), type(value).__qualname__), True
     match value:
@@ -584,15 +633,12 @@ def _described(value, walking: tuple[int, ...] = ()) -> tuple[JSON, bool]:
         case Enum():
             return {"enum": f"{type(value).__module__}.{type(value).__qualname__}", "name": value.name}, True
         case list() | tuple():
-            entries = [_described(entry, walking) for entry in value]
-            alone = isinstance(value, tuple) and all(own for _, own in entries)
-            return [entry for entry, _ in entries], alone
+            return [walk.of(entry) for entry in value], isinstance(value, tuple)
         case Mapping():
             # In its order, which a reader of it may take (a chat template's labels, rendered in turn).
-            entries = [(name, _described(entry, walking)) for name, entry in value.items()]
-            return ({"mapping": [[name if isinstance(name, str) else repr(name), entry]
-                                 for name, (entry, _) in entries]},
-                    all(isinstance(name, str) and own for name, (_, own) in entries))
+            return ({"mapping": [[name if isinstance(name, str) else repr(name), walk.of(entry)]
+                                 for name, entry in value.items()]},
+                    all(isinstance(name, str) for name in value))
         case jax.Array() if jax.numpy.issubdtype(value.dtype, jax.dtypes.prng_key):
             # A typed PRNG key (a transform's seed field), which NumPy cannot read: its key data's bits and
             # its key type, its implementation stated by its parts (`dew._stated`), as a trace closing over
@@ -604,7 +650,7 @@ def _described(value, walking: tuple[int, ...] = ()) -> tuple[JSON, bool]:
         case np.ndarray() | jax.Array():
             return {"array": content_fingerprint(np.asarray(value)).hex()}, True
         case np.generic():
-            return _described(value.item())[0], False
+            return walk.of(value.item()), False
         case np.dtype():
             return {"dtype": str(value)}, True
     if isinstance(value, type):
@@ -612,8 +658,7 @@ def _described(value, walking: tuple[int, ...] = ()) -> tuple[JSON, bool]:
         return _dtype_class(named) or {"class": named}, True
     if inspect.ismethod(value):
         # A bound method computes what its object's configuration says.
-        of, alone = _described(value.__self__, walking)
-        return {"method": callable_name(value), "of": of}, alone
+        return {"method": callable_name(value), "of": walk.of(value.__self__)}, True
     if inspect.isfunction(value):
         identity = StepIdentity.of(value)
         return {"function": identity.semantic()}, identity.keyable(
@@ -1032,12 +1077,18 @@ that decides its equality, a base's of an undecorated subclass among them (`_sta
 omitted those its repr hides (a large table, a reader) and an undecorated subclass's."""
 
 ASKED = 17
-"""The plan version this Dew records: `DECIDED`'s record, a store's order of lengths (`Source.lengths`) among
+"""A plan version this Dew reads too: `DECIDED`'s record, a store's order of lengths (`Source.lengths`) among
 its derived facts only where a step of its pipeline packs by them (`dew.data.compile._derived`), so a store
 whose lengths only its files' schema states (a raw Parquet store's) opens no file to compile a read that
 packs none (row 9009); 16 recorded every store's that stated them."""
 
-PLAN_VERSIONS = (STRUCTURED, REFERENCED, DECIDED, ASKED)
+SHARED = 18
+"""The plan version this Dew records: `ASKED`'s record, each part of a step's description described once and
+one met again, within itself too, a reference to the first (`structured`, `dew._canonical.canonical`), so a
+description is as long as its distinct parts; 17 described each part wherever it was met
+(`_Described.expanded`), a step's equal parts (a normalizer's equal mean and deviation) twice."""
+
+PLAN_VERSIONS = (STRUCTURED, REFERENCED, DECIDED, ASKED, SHARED)
 """The versions this Dew reads a plan of, the latest the one every plan records and every read reads by
 (`read_by`): the current one and those before it, whose records differ, read by a plan rebuilt under their
 field rule (`Plan.under`). A run saved under an earlier
@@ -1118,7 +1169,7 @@ class Plan:
 
     def under(self, version: int) -> Plan:
         """This plan as a plan of `version` described its steps (`described_under`, `rebuilt`), to be read
-        within that rule: itself where `version` is this Dew's (`ASKED`) or it holds no rebuild (one
+        within that rule: itself where `version` is this Dew's (`SHARED`) or it holds no rebuild (one
         rebuilt under an earlier rule holds none, `rule_in_force`)."""
         if version >= PLAN_VERSIONS[-1] or self.rebuilt is None:
             return self

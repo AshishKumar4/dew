@@ -190,6 +190,12 @@ BOUND_ORDERS = ("primal", "jvp", "vjp", "jvp of grad")
 others, the compositions among them, the binder's, held once a realization by its witness (test_contracts_
 algebra's `test_a_launch_bound_to_its_twin_holds_every_order`)."""
 
+PRODUCT_ORDER_SETS = {"first orders": ("primal", "jvp", "vjp"), "jvp of grad": ("jvp of grad",)}
+"""The order sets a recurrence op bound per product (`recurrence_chunk._per_product`) runs, `BOUND_ORDERS`:
+the residuals its realization saves (its training product's forward, which its pullback reads) one
+mechanism for every such op, whose composed orders its witness runs, every order of the template rule
+(test_contracts_recurrence's `test_the_template_rule_holds_its_orders`; docs/design/testing.md)."""
+
 
 INTERPRETED_REMAT = ("jvp of grad, remat", "second jvp, remat") if interprets() else ()
 """The orders a kernel Mosaic GPU's interpreter runs takes on no CPU: JAX's checkpoint takes no ordered

@@ -538,6 +538,27 @@ def test_a_loops_differential_attention_is_its_pass_until_its_reads_move_and_tra
         differenced.clone(attention_dropout_rate=0.1).init(jax.random.key(0), tokens)
 
 
+def test_a_loops_differential_attention_reads_its_alibi_and_position_biases_over_its_paired_heads():
+    """A residual-read loop's differential attention (`ResidualReads.differential_attention`) over ALiBi
+    position biases, its heads each a key/value head's own or grouped: every read at its drawn parameters,
+    the reference reads as the pass does, so its logits are the loop's without it, bit for bit, at two passes
+    (each head's slope its own and its reference's, `paired_bias`, a caller's position bias with them),
+    where ALiBi's slopes were refused (row 16911)."""
+    tokens = ids()
+    reads = ResidualReads(1, TimeReads(3))
+    loop = Loop(2, step_norm=False, rule=reads)
+    for kv_heads in (4, 2):
+        def model(rule, kv_heads=kv_heads):
+            return CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False,
+                                        "num_kv_heads": kv_heads, "position_embedding": "alibi",
+                                        "loop": dataclasses.replace(loop, rule=rule)})
+
+        plain, differenced = model(reads), model(dataclasses.replace(reads, differential_attention=True))
+        variables = differenced.init(jax.random.key(0), tokens)
+        held = {**variables, "params": _dropped(variables["params"], ("differential_",))}
+        np.testing.assert_array_equal(differenced.apply(variables, tokens), plain.apply(held, tokens))
+
+
 def test_differential_attentions_pairs_stay_with_their_heads_split_wider_than_their_key_value_heads():
     """Differential attention's pairs (`paired_heads`) and their difference (`differenced`), each own head
     beside its reference's: 32 query heads over 4 key/value heads, split over an explicit tensor axis of

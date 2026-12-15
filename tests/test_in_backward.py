@@ -138,7 +138,7 @@ def test_a_scanned_step_holds_no_more_than_a_layer_at_a_time(generation, dtype, 
     wider = {} if width is None else {"emb_features": width, "mlp_features": 4 * width,
                                       "num_heads": max(2, width // 64)}
 
-    def built(optimizer: OptimConfig):
+    def built(optimizer: OptimConfig | optax.GradientTransformation):
         gpu = compile_only_gpus(generation, 1, 80 * 2**30)
         model = decoder(dtype=dtype, num_layers=LAYERS, **wider)
         run = Trainer(LMObjective(model, SEQ), optimizer, key=jax.random.key(0), mesh=MeshSpec().build(gpu),
@@ -161,7 +161,10 @@ def test_a_scanned_step_holds_no_more_than_a_layer_at_a_time(generation, dtype, 
         return sum(int(np.prod(leaf.shape)) * np.dtype(leaf.dtype).itemsize for leaf in leaves)
 
     updating = compile_ahead(built(ADAMW), token_rows(VOCAB, 1, SEQ + 1)).temp_bytes
-    run = built(dataclasses.replace(ADAMW, clip=1.0))
+    # Its clipping read through a chain, which reads its gradients as given (`dew.optim.widens`): the step
+    # differentiates the masters, as the step updating in its backward does, and takes no gradient at a
+    # compute copy (`dew.training.narrow.at_copies`), which would hold it narrower than the bound reads.
+    run = built(optax.chain(dataclasses.replace(ADAMW, clip=1.0).build(8)))
     clipped = compile_ahead(run, token_rows(VOCAB, 1, SEQ + 1)).temp_bytes
     executable = run.executable
     assert executable is not None
@@ -179,18 +182,19 @@ LAYERS = 8
 PLANNED_SEEDS = 256
 """Check 1's declared seeds for the scanned steps updating in their backward against a layer at a time's,
 sized by `seeds_for` paired on armada (256 for each update): the two arms share every draw's state and
-batch. Each update a site of its own, drawn in armada's map tasks of 64 (`check1_shards`, its count this
-one): each cell took 466 to 595 s whole (CI 11-14), and one site over the three 173 s a task of 32, each
-task compiling every cell's arms."""
+batch. Each update a site of its own, drawn in armada's map tasks of 128 (`check1_shards`, its count this
+one): each cell took 466 to 595 s whole (CI 11-14), a task of 64 draws 175 s cold, 76 s of it compiling
+its three arms, which a task of 128 compiles once for twice the draws. AdamW's ungrouped state steps in the
+frozen scalar's cell, every layer weight's slice of it updated as a plain AdamW cell's was (595 s a cell,
+CI 1799)."""
 
 
 @pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize(("optimizer", "fields"), [
-    pytest.param(ADAMW, {}, id="adamw", marks=pytest.mark.check1_shards(seeds=256, per_task=64)),
-    pytest.param(GROUPED, {}, id="groups", marks=pytest.mark.check1_shards(seeds=256, per_task=64)),
+    pytest.param(GROUPED, {}, id="groups", marks=pytest.mark.check1_shards(seeds=256, per_task=128)),
     pytest.param(ADAMW, {"layer_scalar": "frozen"}, id="frozen-scalar",
-                 marks=pytest.mark.check1_shards(seeds=256, per_task=64)),
+                 marks=pytest.mark.check1_shards(seeds=256, per_task=128)),
 ])
 def test_a_scanned_step_updating_in_its_backward_trains_as_a_layer_at_a_time(optimizer, fields):
     """Two steps of a decoder whose one stage scans its layers, each updating them in its backward

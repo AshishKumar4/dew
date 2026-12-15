@@ -108,19 +108,22 @@ class Walk:
     estimate, one a pass at its own time (`latest`: the walk a training step, a count of passes given per
     call, a refined query, an exit gate and a scoring call's pieces drive as they drive the plain loop's
     passes; any other walk runs by its plan, `looping._Passes.sampled`), whether its times space over a
-    horizon (`spaced`, `latest_time`), whether its evaluations are steps of an integration of the offsets'
+    horizon (`spaced`, `latest_time`) or halve their distance to 1 a pass whatever the horizon (`halving`),
+    whether its evaluations are steps of an integration of the offsets'
     flow (`integrates`: no estimate, so the coda reads the block's input plus its endpoint and only its last
     evaluation exits), and whether each step takes two evaluations (`paired`: an odd count, the first pass
     among them). A loop's damped passes (`Loop.euler`) move its state, not its offsets: another law."""
 
     latest: bool
     spaced: bool = False
+    halving: bool = False
     integrates: bool = False
     paired: bool = False
 
 
 WALKS: Mapping[str, Walk] = MappingProxyType({
-    "fixed": Walk(latest=True), "spread": Walk(latest=True, spaced=True), "rising": Walk(latest=False),
+    "fixed": Walk(latest=True), "spread": Walk(latest=True, spaced=True),
+    "exp": Walk(latest=True, halving=True), "rising": Walk(latest=False),
     "euler": Walk(latest=False, integrates=True), "heun": Walk(latest=False, integrates=True, paired=True)})
 """Each sampler's walk (`Loop.sampler`, `Loop.walk`)."""
 
@@ -132,8 +135,13 @@ def latest_time(sampler: str, step: int, horizon: int) -> float:
     """The time later pass `step` (1 the second) reads at, from the last estimate, under a sampler walking
     from it (`Walk.latest`): `fixed`, 0 at the second pass and 1 after it; `spread` (`Walk.spaced`),
     `(step - 1) / (horizon - 2)` up to 1, the passes of a walk of `horizon` evaluations spaced from 0 to 1,
-    so a shorter count's walk is a prefix of it."""
-    if not WALKS[sampler].spaced:
+    so a shorter count's walk is a prefix of it; `exp` (`Walk.halving`), `1 - 2^-(step - 1)`, 0, 1/2, 3/4 and
+    on toward 1 whatever the horizon, so every count's walk is a prefix of every longer one's, a count past
+    a trained one reading on toward the same limit."""
+    walk = WALKS[sampler]
+    if walk.halving:
+        return 1.0 - 2.0 ** -(step - 1)
+    if not walk.spaced:
         return 0.0 if step == 1 else 1.0
     return min(1.0, (step - 1) / max(1, horizon - 2))
 

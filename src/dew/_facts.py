@@ -27,22 +27,56 @@ def stated(value) -> Hashable:
     """`value` as a fact's answer or question is held and compared: by its contents, equal wherever they
     are however often its holder is built anew (a reader returning a fresh mapping): a hashable value by
     itself, a mapping, sequence or set by its members, a dataclass by its type and fields; an array, which a
-    program reading it closes over, by itself (`Same`), as an object that states none of these is."""
+    program reading it closes over, by itself (`Same`), as an object that states none of these is. A part
+    it holds again (a graph sharing a part) is stated whole once and then by its place among those first
+    stated (`Again`), so a graph sharing its parts at every level states in time and size linear in its
+    parts, not in its paths (an answer two levels of which shared each part grew exponentially); a part
+    holding itself, which no contents state, by itself (`Same`)."""
     import jax
 
     from dew._cache import Same
 
-    if isinstance(value, jax.Array):
-        return Same(value)
-    if isinstance(value, Mapping):
-        return tuple(sorted(((key, stated(answer)) for key, answer in value.items()), key=repr))
-    if isinstance(value, list | tuple):
-        return tuple(stated(element) for element in value)
-    if isinstance(value, set | frozenset):
-        return frozenset(stated(member) for member in value)
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return type(value), tuple(stated(getattr(value, field.name)) for field in dataclasses.fields(value))
-    return value if isinstance(value, Hashable) else Same(value)
+    # Each part stated whole, by its id, with its place among them, held so no part made and freed within
+    # the statement (a field's fresh value) lends its id to another; those being stated now (`entered`).
+    first: dict[int, tuple[int, object]] = {}
+    entered: set[int] = set()
+
+    def state(value) -> Hashable:
+        if isinstance(value, jax.Array):
+            return Same(value)
+        if not isinstance(value, Mapping | list | tuple | set | frozenset) and (
+                not dataclasses.is_dataclass(value) or isinstance(value, type)):
+            return value if isinstance(value, Hashable) else Same(value)
+        at = id(value)
+        if at in entered:
+            return Same(value)
+        if (held := first.get(at)) is not None:
+            return Again(held[0])
+        first[at] = (len(first), value)
+        entered.add(at)
+        try:
+            # A mapping's entries and a set's members in one order, their keys' and their own, before any is
+            # stated: a part they hold again is numbered alike however they were built.
+            if isinstance(value, Mapping):
+                return tuple((key, state(answer)) for key, answer in sorted(value.items(),
+                                                                            key=lambda entry: repr(entry[0])))
+            if isinstance(value, list | tuple):
+                return tuple(state(element) for element in value)
+            if isinstance(value, set | frozenset):
+                return frozenset(state(member) for member in sorted(value, key=repr))
+            fields = dataclasses.fields(value)
+            return type(value), tuple(state(getattr(value, field.name)) for field in fields)
+        finally:
+            entered.discard(at)
+
+    return state(value)
+
+
+@dataclasses.dataclass(frozen=True)
+class Again:
+    """A part `stated` holds again: the place of its whole statement among the parts first stated."""
+
+    place: int
 
 
 @contextlib.contextmanager

@@ -138,9 +138,6 @@ names, so a block reads it without importing a recurrence's kernels."""
 RETAINED = _cache.RETAINED
 """Names a checkpoint rung explicitly saves or offloads, including values a fused route may not write."""
 
-REMATTED = _cache.REMATTED
-"""Whether an enclosing block checkpoint (`DecoderBlock._rematted`) replays the forward in backward
-(`dew._cache.REMATTED`, which JAX keys traces on alongside `RETAINED`)."""
 
 
 def recurrence_output(x):
@@ -170,12 +167,10 @@ def recomputed_levels() -> bool:
 
 
 @contextlib.contextmanager
-def recomputing(names: tuple[str, ...] | None, *, retained: tuple[str, ...] = (), rematted: bool = False):
-    """Install a rung's recomputed and retained names and whether an enclosing block checkpoint replays
-    the forward (`rematted`); None restores a trace with no rung."""
+def recomputing(names: tuple[str, ...] | None, *, retained: tuple[str, ...] = ()):
+    """Install a rung's recomputed and retained names; None restores a trace with no rung."""
     with (RECOMPUTED(new_value=None if names is None else tuple(names)),
-          RETAINED(new_value=tuple(retained)),
-          REMATTED(new_value=bool(rematted))):
+          RETAINED(new_value=tuple(retained))):
         yield
 
 

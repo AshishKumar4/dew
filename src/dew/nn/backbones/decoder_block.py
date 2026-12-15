@@ -1289,8 +1289,7 @@ class DecoderBlock(nn.Module):
                 retained = (Residual.GATED_PRODUCT,)
         remat = (None if self.remat is None or self.remat.recompute or self.is_initializing() or decode
                  else self.remat)
-        with (recomputing(recomputed_inside(self.remat), retained=retained, rematted=remat is not None),
-              jax.named_scope(RUNG_SCOPE)):
+        with recomputing(recomputed_inside(self.remat), retained=retained), jax.named_scope(RUNG_SCOPE):
             if remat is None:
                 return self._forward(x, train, decode, kv_store, per_layer_input, attention_metadata,
                                      prediction_phase, prior_bank)

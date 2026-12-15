@@ -104,16 +104,18 @@ def _blocks_reduced(values: jax.Array, block: int, fill: jax.Array, reduce=jnp.m
     return [reduce(jnp.where(block_id == group, values, fill), axis=1) for group in range(groups)]
 
 
-def _divided(numerator: jax.Array, denominator: jax.Array | float) -> jax.Array:
-    """The IEEE fp32 quotient of a tile by one of its shape or by a constant: PTX's `div.rn.f32` inline in a
-    compiled GPU epilogue (`inline_forms.quotients`, one instruction where the software rule issued dozens an
-    element), the software rule elsewhere (`precision.lowered_divide`: XLA's arms, interpreted or not, whose
-    own division a CPU flushes and a GPU approximates; row 4023), the same quotient."""
+def _divided(numerator: jax.Array | float, denominator: jax.Array | float) -> jax.Array:
+    """The IEEE fp32 quotient of a tile by one of its shape, of a tile by a constant or of a constant by a
+    tile (an encode scale's one over its tensor scale): PTX's `div.rn.f32` inline in a compiled GPU epilogue
+    (`inline_forms.quotients`, one instruction where the software rule issued dozens an element), the
+    software rule elsewhere (`precision.lowered_divide`: XLA's arms, interpreted or not, whose own division a
+    CPU flushes and a GPU approximates; row 4023), the same quotient."""
     from dew.nn.precision import lowered_divide
 
     layout = _EPILOGUE_LAYOUT.get() if launches.interpreting() is False else None
     if layout is None:
-        return lowered_divide(numerator, jnp.asarray(denominator, jnp.float32), jnp.int32(0))
+        return lowered_divide(jnp.asarray(numerator, jnp.float32), jnp.asarray(denominator, jnp.float32),
+                              jnp.int32(0))
     return inline_forms.quotients(numerator, denominator, layout)
 
 
@@ -145,13 +147,16 @@ def _nvfp4_quantize_epilogue(acc: jax.Array, tensor_scale: jax.Array) -> tuple[j
     E2M1 nibbles and E4M3 block scales (broadcast over each 16-column block), each code its byte (uint8,
     `encode_tile`; the caller's view `float8_e4m3fn`, `gemm_quantized`) via
     `bits.encode_form` inline PTX and IEEE division (`_divided`), bitwise matching
-    `formats.NvFp4Block.quantized` at `tensor_scale` (rows 8547, 12037)."""
+    `formats.NvFp4Block.quantized` at `tensor_scale` (rows 8547, 12037): under the run's fast forms
+    Transformer Engine's arithmetic (`_nvfp4_fast_epilogue`), else the exact rule."""
     from dew.nn.fake_quant import E2M1_MAX
 
     block_max = _block_max(acc, product_formats.NVFP4.depth)
     ts_in = tensor_scale.astype(jnp.float32)
     ts = (jax.lax.broadcast_in_dim(ts_in, acc.shape, (0,)) if ts_in.ndim == 1
           else jnp.broadcast_to(ts_in, acc.shape))
+    if bits.nvfp4_fast(jnp.float32):
+        return _nvfp4_fast_epilogue(acc, block_max, ts)
     ratio = _divided(_divided(block_max, ts), float(E2M1_MAX))
     nearest = encode_tile(ratio, bits.E4M3).astype(jnp.uint32)
     scale_u32 = bits.scales_rounded_up(nearest, ratio)
@@ -160,6 +165,17 @@ def _nvfp4_quantize_epilogue(acc: jax.Array, tensor_scale: jax.Array) -> tuple[j
     safe_each = jnp.where(pos, each, jnp.float32(1.0))
     scaled = jnp.where(pos, _divided(_divided(acc, ts), safe_each), jnp.float32(0.0))
     return encode_tile(scaled, bits.E2M1), scale_u32.astype(jnp.uint8)
+
+
+def _nvfp4_fast_epilogue(acc: jax.Array, block_max: jax.Array, ts: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """`_nvfp4_quantize_epilogue` under the fast forms: `bits.nvfp4_fast_block`'s rule on the tile, its
+    block's largest magnitude `block_max` and tensor scale `ts` broadcast over it, by the epilogue's own
+    conversions (`encode_tile`) and quotients (`_divided`), so its bytes are `formats.NvFp4Block`'s."""
+    codes, positive, inverse = bits.nvfp4_fast_block(
+        jax.lax.bitcast_convert_type(block_max, jnp.uint32), _divided(1.0, ts),
+        convert=lambda ratio: encode_tile(ratio, bits.E4M3).astype(jnp.uint32), divide=_divided)
+    scaled = jnp.where(positive, acc * inverse, jnp.float32(0.0))
+    return encode_tile(scaled, bits.E2M1), codes.astype(jnp.uint8)
 
 
 def _mxfp8_quantize_epilogue(acc: jax.Array) -> tuple[jax.Array, jax.Array]:

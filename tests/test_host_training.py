@@ -69,13 +69,17 @@ def assert_banked_as_resident(objective, draw, label: str, optimizer: optax.Grad
     `layouts_agree`): banked execution runs another compiled module than the resident stack's, which XLA
     holds to no common bits. Each state on its stored layers, the host's banks spread back over them
     (`unbanked`). Each run's trainer starts from an objective of its own, as a placement streams the held tree
-    into place and the step donates it; the one `optimizer` keys every trainer's step of a layout alike
-    (`Trainer._step_key`), so each compiles once."""
+    into place and the step donates it; each layout's step, compiled by its first trainer a precision, steps
+    every later trainer's start (a compile a draw traced the step anew, 13 s of the nested bank's draws)."""
+    steps = {}
+
     def run(layout, batch):
         trainer = Trainer(objective(), optimizer, key=jax.random.key(5),
                           advanced=TrainerAdvanced(layout=layout))
         state = widened_start(trainer)
-        state, *_ = trainer.compile(state, batch)(state, batch)
+        if (key := (layout, x64())) not in steps:
+            steps[key] = trainer.compile(state, batch)
+        state, *_ = steps[key](state, batch)
         stored = trainer.stored(state)
         return dataclasses.replace(stored, variables={**stored.variables,
                                                       FROZEN: unbanked(stored.variables[FROZEN])})

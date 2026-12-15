@@ -99,10 +99,12 @@ def uses_anchor_key(family: mosaic.Family, dropped: bool) -> bool:
 
 def folds(family: mosaic.Family, dtype, *, accurate: bool, dropped: bool, hooked: bool) -> bool:
     """Whether a fused backward takes the folded fast form (`_Backward.folded`,
-    `attention_backward_algebra.folded_rows`): a fast bf16 call of no hook, dropout or anchor key whose
-    consumers issue their own products."""
+    `attention_backward_algebra.folded_rows`): a fast bf16 call of no hook, dropout or anchor key, its weights
+    each score's power of two less its row's normalizer and its cotangents about its row's centre, two rows'
+    statistics a score where the plain form reads four and divides by its total; a placed walk's
+    (`placed.Tcgen05Walked`, its issuer's products ahead) as its consumers' own."""
     return not (accurate or dropped or hooked or jnp.dtype(dtype) != jnp.dtype(jnp.bfloat16)
-                or family.places_on_role or uses_anchor_key(family, dropped))
+                or uses_anchor_key(family, dropped))
 
 
 @dataclasses.dataclass(frozen=True)

@@ -27,8 +27,15 @@ if TYPE_CHECKING:
 BLOCK = 32
 KEY_STEP_BYTES = 8192
 QUERIES = 16
+"""The fewest query rows a paged decode program's products take (Triton's `tl.dot`'s least M): a key head's
+query heads pad to a power of two of at least these (`query_rows`)."""
 WARPS = 4
-MAX_SPLITS = 32
+
+
+def query_rows(group: int) -> int:
+    """The query rows a paged decode program holds for a key head's `group` query heads: a power of two
+    (Triton's tensors') of at least `QUERIES`."""
+    return max(QUERIES, 1 << max(0, group - 1).bit_length())
 
 
 def step_keys(dtype, width: int) -> int:
@@ -41,6 +48,17 @@ def step_pages(pool: jax.Array) -> int:
     return max(1, step_keys(pool.dtype, pool.shape[-1]) // pool.shape[2])
 
 
+def page_steps(pool: jax.Array) -> int:
+    """The steps a page of more keys than a step reads takes (`step_keys`), each a slice of it, both powers
+    of two; one where a step reads whole pages (`step_pages`)."""
+    return max(1, pool.shape[2] // step_keys(pool.dtype, pool.shape[-1]))
+
+
+def step_block(pool: jax.Array) -> int:
+    """The keys a step reads: its whole pages' (`step_pages`), or a slice of one page (`page_steps`)."""
+    return step_pages(pool) * pool.shape[2] // page_steps(pool)
+
+
 @dataclasses.dataclass(frozen=True)
 class Split:
     """Decode launch split count across a row's key steps."""
@@ -48,7 +66,9 @@ class Split:
 
 
 def _widths(head_dim: int) -> bool:
-    return head_dim & (head_dim - 1) == 0 and 16 <= head_dim <= 256
+    """A power-of-two width (Triton's tensors') of at least `tl.dot`'s least depth, its least rows'
+    (`QUERIES`)."""
+    return head_dim & (head_dim - 1) == 0 and head_dim >= QUERIES
 
 
 _Need = Requirement["AttentionCase"]
@@ -109,20 +129,18 @@ def _spans(lengths: jax.Array, starts: jax.Array | None) -> jax.Array:
     return jnp.stack([starts, lengths], axis=1)
 
 
-def _row_sinks(sinks: jax.Array, kv_heads: int) -> jax.Array:
+def _row_sinks(sinks: jax.Array, kv_heads: int, held: int) -> jax.Array:
     rows = sinks.astype(jnp.float32).reshape(kv_heads, -1)
-    return jnp.pad(rows, ((0, 0), (0, QUERIES - rows.shape[1])), constant_values=-jnp.inf)
+    return jnp.pad(rows, ((0, 0), (0, held - rows.shape[1])), constant_values=-jnp.inf)
 
 
 PAGED_GEOMETRY: Requirement["PagedCase"] = Requirement["PagedCase"](
     'geometry',
-    lambda case: (case.heads % case.kv_heads == 0 and case.heads // case.kv_heads <= QUERIES
-                  and _widths(case.head_dim) and case.page_size is not None
-                  and case.page_size & (case.page_size - 1) == 0
-                  and case.page_size <= step_keys(case.pool, case.head_dim)),
-    "the paged decode kernel reads at most `QUERIES` query heads a key head, a power-of-two width from 16 "
-    "to 256 and a power-of-two page of at most a step's keys (`step_keys`)",
-    row='roadmap: decode kernel widths')
+    lambda case: (case.heads % case.kv_heads == 0 and _widths(case.head_dim) and case.page_size is not None
+                  and case.page_size & (case.page_size - 1) == 0),
+    "the paged decode kernel reads a key head's whole query heads, a power-of-two width of at least 16 and "
+    "power-of-two pages: Triton's tensors and `tl.dot`'s least depth",
+    row=INHERENT)
 
 
 def attend_paged(query: jax.Array, key_pages: jax.Array, value_pages: jax.Array, table: jax.Array,
@@ -135,10 +153,11 @@ def attend_paged(query: jax.Array, key_pages: jax.Array, value_pages: jax.Array,
     kv_heads = key_pages.shape[0]
     # The table padded to whole steps of pages (`step_keys`), each read where its padding names page 0.
     group, pages = heads // kv_heads, step_pages(value_pages)
+    held = query_rows(group)
     grouped = jnp.pad(query.reshape(rows, kv_heads, group, width),
-                      ((0, 0), (0, 0), (0, QUERIES - group), (0, 0)))
+                      ((0, 0), (0, 0), (0, held - group), (0, 0)))
     table = jnp.pad(table, ((0, 0), (0, -table.shape[1] % pages)))
-    sunk = None if sinks is None else _row_sinks(sinks, kv_heads)
+    sunk = None if sinks is None else _row_sinks(sinks, kv_heads, held)
     from dew.nn.kernels import decode_launch
 
     out = decode_launch.PAGED_DECODE(grouped, key_pages, value_pages, table, _spans(lengths, starts), sunk,

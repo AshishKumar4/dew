@@ -6,6 +6,7 @@ import functools
 import gc
 import itertools
 import json
+import os
 import weakref
 from pathlib import Path
 
@@ -578,3 +579,27 @@ def test_a_programs_key_holds_what_its_equations_evaluate_under():
     assert partitionable != default
 
 
+def test_a_moved_nvjitlink_of_the_same_bytes_keys_verdicts_alike_and_one_rewritten_afresh(tmp_path,
+                                                                                            monkeypatch):
+    """The nvJitLink libraries a Triton launch's verdict is keyed by (`assemblers.nvjitlink_libraries`), each
+    by the name it is found by and its contents: the same bytes found in another directory and written at
+    another time (a container restarted over a shared cache, its environment reinstalled or moved) key
+    alike, so a restart reads every verdict it stored; the library rewritten in place keys afresh (row
+    12166)."""
+    from dew.nn.kernels.templates import assemblers
+
+    first, moved = tmp_path / "first", tmp_path / "moved"
+    for directory in (first, moved):
+        directory.mkdir()
+        (directory / "libnvJitLink.so.12").write_bytes(b"nvJitLink 12.8")
+    os.utime(moved / "libnvJitLink.so.12", ns=(10**18, 10**18))
+
+    def inventory(directory: Path) -> list[str] | None:
+        monkeypatch.setenv("LD_LIBRARY_PATH", str(directory))
+        return assemblers.nvjitlink_libraries()
+
+    held = inventory(first)
+    assert held is not None and any(entry.startswith("libnvJitLink.so.12:") for entry in held), held
+    assert inventory(moved) == held
+    (moved / "libnvJitLink.so.12").write_bytes(b"nvJitLink 12.9")
+    assert inventory(moved) != held

@@ -33,9 +33,10 @@ some 200 product launches an H100 step (row 16711), for a square of 1.3 MB."""
 @dataclasses.dataclass(frozen=True)
 class SyrkCase:
     """A symmetric Gram or polynomial product as `SYRK` reads it: operand/output dtypes, trace flags
-    (`no_x64`, `no_auto`, `precision_ok`), and its launch's two questions over one derived tile, each asked
-    only once the requirements before it take the call: whether the measured rule admits it (`measured`,
-    `syrk.measured`) and whether the launch certifies it (`certified`, `MosaicSyrk.holding`)."""
+    (`no_x64`, `no_auto`, `precision_ok`), and its launch's two questions over one derived tile: whether the
+    measured rule admits it (`measured`, `syrk.measured`: the selector's preference, its dtypes asked
+    first) and whether the launch certifies it (`certified`, `MosaicSyrk.holding`, asked only once the
+    requirements before it take the call)."""
 
     dtype: jnp.dtype
     out_dtype: jnp.dtype
@@ -69,16 +70,16 @@ SYRK: selection.Op[SyrkCase] = selection.Op(generation.Choice.SYRK, (
             'sharding', lambda case: case.no_auto,
             "automatic mesh axes keep XLA's dot outside per-shard launch", SYRK_ROW),
         selection.Requirement(
-            'measured', lambda case: case.measured(), "no receipt has Mosaic SYRK beat XLA's batched dot at "
-            "this product's dtype and shape class (`syrk.measured`: whole-tile bf16 Grams and "
-            "polynomials)", SYRK_ROW, kind='measured'),
-        selection.Requirement(
             'launch', lambda case: case.certified(),
             "no legal square super-tile holds this symmetric product on the target", SYRK_ROW))),
-    selection.Kernel('xla', (), generic=True)))
+    selection.Kernel('xla', (), generic=True)),
+    preferred=lambda case: 'mosaic' if not case.empty and case.measured() else 'xla')
 """Symmetric Gram/polynomial selector (`symmetric_gram`, `symmetric_polynomial`), its own choice (`syrk`, row
-12485): Mosaic SYRK once measured or when chosen by name (`generation.chosen(syrk='mosaic')`), else XLA;
-naming the grouped products' kernel (`grouped_matmul`) leaves Muon's products alone."""
+12485): its preference Mosaic SYRK where the shape rule its receipts timed it ahead of XLA's batched dot by
+admits the product (`syrk.measured`: whole-tile bf16 Grams and polynomials), XLA's dot elsewhere (an empty
+one's zeros among them), the faster measured, not a refusal of the launch; Mosaic SYRK too when chosen by
+name (`generation.chosen(syrk='mosaic')`); naming the grouped products' kernel (`grouped_matmul`) leaves
+Muon's products alone."""
 
 
 def _syrk_portable(operand: jax.Array, poly: jax.Array | None, *, transpose: bool, conjugate: bool,

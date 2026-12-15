@@ -1,44 +1,101 @@
-"""Dew's Mosaic GPU lowerings kept for every process (`MosaicLowerings`, the provider JAX's lowering asks,
-`dew._cache.keep_lowerings`): each by its full key (`lowering_key`), its kernel's identity as its launch named
-it (`report.kernel_identity`), what the lowering is given and reads, and the installed JAX (`_builds`)."""
+"""Dew's Pallas lowerings kept for every process, Mosaic GPU's and Pallas Triton's (`PallasLowerings`, the
+provider each of JAX's lowerings asks, `dew._cache.keep_lowerings`): each by its full key (`lowering_key`),
+its kernel's identity as its launch named it (`report.kernel_identity`), what the lowering is given and reads,
+and the installed JAX (`_builds`)."""
 
 import collections
 import contextvars
 import dataclasses
+import functools
 import hashlib
 import inspect
 import json
 import logging
 import os
+import sys
 import threading
+import types
 import weakref
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, Mapping
 
 import jax
 from jax.core import ShapedArray
 
-from dew import _builds, _files, _records
+from dew import _builds, _cache, _files, _records
 from dew._records import JSON
 
 _log = logging.getLogger(__name__)
 
 
-_LOWERING_EVENTS = "/dew/mosaic_gpu/lowerings/"
-"""The prefix of the events `MosaicLowerings` records in JAX's monitoring: `hit`, `miss` and `unkeyed`."""
+_EVENTS = {"mosaic gpu lowering": "/dew/mosaic_gpu/lowerings/", "triton lowering": "/dew/triton/lowerings/"}
+"""The prefix of the events `PallasLowerings` records in JAX's monitoring for a lowering of each kind
+(`_kind`): `hit`, `miss`, `unkeyed`, and `unshared`, a miss of a kernel whose launch a lowering worker lowered
+(`SHIPPED`)."""
+
+_INSTALLED: list["PallasLowerings"] = []
+"""The provider `install` gave JAX last, which lowerings made by another process of this one's are held by
+(`received`)."""
+
+_PROVIDERS = {"mosaic gpu lowering": "jax._src.pallas.mosaic_gpu.lowering_provider",
+              "triton lowering": "jax._src.pallas.triton.lowering_provider"}
+"""The module of each JAX lowering that asks a provider, by the kind of lowering it asks for (`_kind`): Pallas
+Triton's from JAX 0.12.2.post23 (its fork's `pallas-triton-lowering-provider`)."""
+
+
+def _kind(request) -> str:
+    """The kind of lowering `request` asks for, by the provider module that made it (`_PROVIDERS`)."""
+    return next(kind for kind, module in _PROVIDERS.items() if type(request).__module__ == module)
 
 
 def install(directory: str | None, *, identity: Callable[[str], str | None]) -> None:
-    """Give JAX the provider for this process's current cache directory, or its memory alone where none is
-    named (`dew._cache.lowering_store`, the one registration)."""
-    from jax._src.pallas.mosaic_gpu import lowering_provider
+    """Give each of JAX's lowerings that asks one (`_PROVIDERS`) the provider for this process's current cache
+    directory, or its memory alone where none is named (`dew._cache.lowering_store`, the one registration):
+    one, its lowerings of every kind held alike."""
+    from jax._src.pallas.mosaic_gpu import lowering_provider as mosaic_gpu
+    from jax._src.pallas.triton import lowering_provider as triton
 
-    lowering_provider.set_provider(MosaicLowerings(directory, identity))
+    provider = PallasLowerings(directory, identity)
+    _INSTALLED[:] = [provider]
+    for module in (mosaic_gpu, triton):
+        module.set_provider(provider)
+
+
+def installed_directory() -> str | None:
+    """The directory the provider `install` gave JAX last keeps lowerings in; None where it keeps none."""
+    return _INSTALLED[0].directory if _INSTALLED else None
+
+
+def received(made: "tuple[Made, ...]") -> None:
+    """Hold each lowering a lowering worker `made` (`lowering_workers`) as this process's own provider holds
+    one it lowered (`PallasLowerings.kept`), so this process asking it by the same key reads it."""
+    for each in made:
+        _INSTALLED[0].kept(each.key, each.artifact)
+
+
+@dataclasses.dataclass(frozen=True)
+class Made:
+    """A lowering another process made and kept (a lowering worker's, `lowering_workers`): its full key
+    (`lowering_key`), its artifact, its kernel's name and the digest of each part of its key (`key_parts`),
+    which a request of this process missing it is told apart from (`SHIPPED`)."""
+
+    key: str
+    artifact: bytes
+    name: str
+    parts: dict[str, str]
+
+
+SHIPPED: contextvars.ContextVar[dict[str, dict[str, str]] | None] = _cache.untraced(contextvars.ContextVar(
+    "shipped_lowerings", default=None))
+"""Within a certification's lowering of a launch a lowering worker lowered (`lowering_workers.awaited`), each
+kernel it lowered by name, beside the digest of each part of its key: a kernel this process then misses is
+lowered twice, reported with the parts its two keys differ in (`PallasLowerings._unshared`). Read by no
+trace (`dew._cache.untraced`): the certification's trace keys and names its kernels as with no worker."""
 
 
 def _operand(value) -> Hashable:
     """The Pallas-specific parts of a kernel's structural key. Effects refer to operand indices,
     never to the process's effect objects. Unknown parameters keep a kernel local."""
-    from jax._src import config as jax_config
+    from jax._src import config as jax_config, linear_util
     from jax._src.named_sharding import UNSPECIFIED
     from jax._src.pallas import core as pallas
     from jax._src.pallas.mosaic_gpu import core as gpu
@@ -57,12 +114,17 @@ def _operand(value) -> Hashable:
     if value is jax_config.config_ext.unset:
         # A config an equation's context holds unset (`terms.context_key`), as a price states it.
         return ("jax unset",)
-    if type(value) in (marks.TileVisit, marks.Streamed, marks.Rare, marks.Issued,
+    if type(value) in (marks.TileVisit, marks.Streamed, marks.Rare, marks.Issued, marks.Taken,
                        gpu.MemoryEffect, gpu.PdlEffect, gpu._WGMMAPipelineEffect):
         return ()
     if type(value) in (state.ReadEffect, state.WriteEffect, state.AccumEffect):
         # The owning equation records the operand positions below in canonical order.
         return ()
+    if type(value) is linear_util.WrappedFun:
+        # A custom derivative's rule (`custom_jvp_call`'s `jvp_jaxpr_fun`, `custom_vjp_call`'s `bwd`: a gated
+        # delta rule's softplus, `jnp.logaddexp`'s), which a kernel's body lowered or counted never reads: its
+        # body is lowered, not differentiated.
+        return ("derivative rule",)
     if type(value) is pallas.AbstractRefUnion:
         return structural((value.refs, value.kind))
     if type(value) in (state.AbstractRef, gpu.WGMMAAbstractAccumulatorRef, gpu.AbstractTMEMRef):
@@ -118,28 +180,53 @@ def _hook_key(body) -> tuple[Hashable, bool]:
     key = terms.parameter_key(body)
     # One walk of each program within the body, however many equations call it (the key states the calls):
     # its accesses, and each mesh axis named by a bare object it binds, by the slot it binds it at (`_AXES`).
-    accesses, axes = [], {}
+    accesses, axes, inlined = [], {}, []
     for position, eqn in enumerate(programs.equations(body, distinct=True)):
         _bind_axes(eqn, axes)
         if eqn.primitive in programs.HOST_CALLS:
-            return terms.opaque(key), False
+            return _local(key, "it calls the host", eqn)
         if refs := [eff for eff in eqn.effects if isinstance(eff, state.RefEffect)]:
             # JAX stores a ref effect's input as a Var, even though the primitive states an
             # operand number. Recover the number before sorting the unordered effect set.
             slots = {id(var): at for at, var in enumerate(eqn.invars)}
             if any(id(eff.input) not in slots for eff in refs):
-                return terms.opaque(key), False
+                return _local(key, "a ref it reads or writes is none of its operands", eqn)
             accesses.extend(sorted((position, type(eff).__name__, slots[id(eff.input)]) for eff in refs))
-        if eqn.primitive is primitives.inline_mgpu_p and not _portable_inline(eqn.params["mgpu_fn"]):
-            return terms.opaque(key), False
+        if eqn.primitive is primitives.inline_mgpu_p:
+            inlined.append(eqn)
     try:
         with _records.scoped(_AXES, axes):
-            return (terms.opaque(key, resolve=_operand), tuple(accesses)), True
+            # Each inline body by what it runs as its kernel lowers, which its equation's key names alone.
+            bodies = []
+            for eqn in inlined:
+                if (found := _inline_key(eqn.params["mgpu_fn"])) is None:
+                    unkept = _named(eqn.params["mgpu_fn"])
+                    return _local(key, f"an inline Mosaic GPU function no key states, {unkept}", eqn)
+                bodies.append(found)
+            return (terms.opaque(key, resolve=_operand), tuple(accesses), tuple(bodies)), True
     except TypeError as unknown:
         if _log.isEnabledFor(logging.DEBUG):
             _log.debug("A hook's kernel is local: %s, held at %s", unknown.args[0],
                        _held_at(body, unknown.args[-1]))
         return terms.opaque(key), False
+
+
+def _named(fn) -> str:
+    """`fn`'s module and qualified name, its form's body's for a `inline_forms.RegisterForm`, a callable
+    object's type's."""
+    from dew.nn.kernels.templates import inline_forms
+
+    named = fn.body if isinstance(fn, inline_forms.RegisterForm) else fn
+    held = named if inspect.isfunction(named) else type(named)
+    return f"{held.__module__}.{held.__qualname__}"
+
+
+def _local(key, why: str, eqn) -> tuple[Hashable, bool]:
+    """`_hook_key`'s key of a body no process keys, logged with why and the equation that makes it so."""
+    from dew.algebra import terms
+
+    _log.debug("A hook's kernel is local: %s (%s, %s)", why, eqn.primitive.name, eqn.source_info.name_stack)
+    return terms.opaque(key), False
 
 
 _AXES: contextvars.ContextVar[dict[int, int] | None] = contextvars.ContextVar("hooked_axes", default=None)
@@ -173,32 +260,102 @@ def _held_at(body, value) -> str:
     return "no equation's parameter leaves or context"
 
 
-def _portable_inline(fn) -> bool:
-    """An inline function runs after tracing. Accept a declared frozen form, including a
-    register operation defined directly in the module whose code is in the lowering key."""
+def _inline_key(fn) -> Hashable | None:
+    """What an inline body (`plgpu.inline_mgpu`'s function, run as its kernel lowers) runs, which its
+    equation's key states by its name alone (`terms.parameter_key`, a function's by its qualified name): the
+    digest of the code of Dew's it can reach (`_code.reached`) and the values it holds (`_held_key`: a
+    frozen form's fields, a function's closure cells and defaults); None where it reaches code no module of
+    Dew's states nor reaches any of Dew's; a function or form of a user's own module it holds raises
+    (`TypeError`, as a value no key states does, `_operand`): its code neither Dew's digest nor a library's
+    release states, and its name and held values alone named one program for two of its bodies."""
     from dew import _code
-    from dew.nn.kernels import tuning
-    from dew.nn.kernels.templates import inline_forms
 
-    if type(fn) is inline_forms.RegisterForm:
-        operation = fn.body
-        return (inspect.isfunction(operation) and operation.__module__ == inline_forms.__name__
-                and vars(inline_forms).get(operation.__name__) is operation
-                and not (operation.__closure__ or operation.__defaults__ or operation.__kwdefaults__))
-    params = vars(type(fn)).get("__dataclass_params__")
-    return bool(params is not None and params.frozen and _code.provenance([fn])
-                and _code.states_its_code([fn]) and tuning.holdable(fn))
+    modules, unread = _code.reached([fn])
+    ours = sorted(module for module in modules if module.partition(".")[0] in _code.PACKAGES)
+    if unread or not ours:
+        return None
+    return _code.code_digest(*ours), _held_key(fn, set())
+
+
+def _stated_code(module: str | None) -> bool:
+    """Whether a key states the code of module `module`: Dew's (its digest, `_code.code_digest`) or a
+    library's release (the installation, `_builds.installation`); none of a user's own module (`own_source`),
+    of the script a process runs, nor of a module no import names."""
+    from dew._sources import own_source
+
+    return (module is not None and module != "__main__" and module in sys.modules
+            and not own_source(module))
+
+
+def _held_key(value, seen: set[int]) -> Hashable:
+    """`value` as `_inline_key` states it: a function by its qualified name and the values its closure's
+    cells and its defaults hold, a partial by its function and arguments, a bound method by its function and
+    receiver, a frozen dataclass by its type and fields, a tuple, list, set or mapping by its members, each
+    so in turn (a function or form held again by its name alone, `seen`), so a function reached through any
+    of them is one held directly; any other value by its structural key (`_operand`'s, which refuses,
+    `TypeError`, what it cannot identify: a mutable value among them). A function, a form or any value of a
+    module whose code no key states (`_stated_code`: a user's own) raises `TypeError` wherever it is held."""
+    from dew.algebra import terms
+
+    # Every value's class first, a wrapper's or a container's among them: a user's subclass of one (a
+    # partial whose own `__call__` runs) is the user's code, which the walk below would key by its parts.
+    kind = value if isinstance(value, type) else type(value)
+    if not _stated_code(kind.__module__):
+        raise TypeError(f"a value of a user's own code, {kind.__module__}.{kind.__qualname__}", value)
+    if isinstance(value, _WALKED) or dataclasses.is_dataclass(value):
+        if id(value) in seen:
+            return ("held", type(value).__qualname__)
+        seen = seen | {id(value)}
+    if isinstance(value, types.FunctionType):
+        if not _stated_code(value.__module__):
+            raise TypeError(f"a function of a user's own code, {value.__module__}.{value.__qualname__}",
+                            value)
+        cells = tuple(_EMPTY if cell == _UNFILLED else cell.cell_contents for cell in value.__closure__ or ())
+        named = tuple(sorted((value.__kwdefaults__ or {}).items()))
+        return ("function", value.__module__, value.__qualname__, _held_key(cells, seen),
+                _held_key(value.__defaults__ or (), seen), _held_key(named, seen))
+    if isinstance(value, functools.partial):
+        return ("partial", _held_key(value.func, seen), _held_key(value.args, seen),
+                _held_key(tuple(sorted(value.keywords.items())), seen))
+    if isinstance(value, types.MethodType):
+        return ("method", _held_key(value.__func__, seen), _held_key(value.__self__, seen))
+    if isinstance(value, tuple):
+        return tuple(_held_key(each, seen) for each in value)
+    if isinstance(value, list):
+        return ("list", tuple(_held_key(each, seen) for each in value))
+    if isinstance(value, Mapping):
+        return ("mapping", tuple(sorted(((_held_key(key, seen), _held_key(entry, seen))
+                                         for key, entry in value.items()), key=repr)))
+    if isinstance(value, set | frozenset):
+        return (type(value).__name__, tuple(sorted((_held_key(each, seen) for each in value), key=repr)))
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        if not (params := vars(type(value)).get("__dataclass_params__")) or not params.frozen:
+            raise TypeError(f"a mutable {type(value)} no key states", value)
+        return (type(value).__module__, type(value).__qualname__,
+                tuple(_held_key(getattr(value, field.name), seen) for field in dataclasses.fields(value)))
+    return terms.opaque(terms.parameter_key(value), resolve=_operand)
+
+
+_WALKED = (types.FunctionType, types.MethodType, functools.partial, tuple, list, set, frozenset, Mapping)
+"""What `_held_key` walks into, each a part of its walk's path (`seen`)."""
+
+
+_UNFILLED = types.CellType()
+"""A closure cell no value fills yet, which a cell its function has yet to fill equals."""
+
+_EMPTY = ("empty cell",)
+"""Such a cell as `_held_key` states it."""
 
 
 HELD_BYTES = 256 << 20
-"""The lowered artifacts' bytes a provider holds in memory (`MosaicLowerings.held`), the least recently
+"""The lowered artifacts' bytes a provider holds in memory (`PallasLowerings.held`), the least recently
 asked for let go past them, its directory keeping each."""
 
 
-class MosaicLowerings:
-    """The Mosaic GPU lowerings of Dew's kernels it holds (`held`) and keeps in `directory` for every process
-    (none where None), as JAX's lowering provider asks for and hands them
-    (`jax._src.pallas.mosaic_gpu.lowering_provider`), each by its full key (`lowering_key`). A kernel no
+class PallasLowerings:
+    """The Pallas lowerings of Dew's kernels it holds (`held`) and keeps in `directory` for every process
+    (none where None), as JAX's lowering providers ask for and hand them (`_PROVIDERS`: Mosaic GPU's and
+    Pallas Triton's), each by its full key (`lowering_key`). A kernel no
     launch named alone is lowered as it is with none kept. An entry holds its artifact's digest, which a read
     checks: one of other bytes (torn, of another version) reads as none, and the lowering then made is
     published over whatever holds its name by then (`_files.write_atomically`), never removed, so a reader
@@ -245,18 +402,21 @@ class MosaicLowerings:
                 self._bytes -= len(self.held.popitem(last=False)[1])
 
     def lookup(self, request) -> bytes | None:
+        events = _EVENTS[_kind(request)]
         if (key := lowering_key(request, self.identity(request.name))) is None:
-            jax.monitoring.record_event(_LOWERING_EVENTS + "unkeyed")
+            jax.monitoring.record_event(events + "unkeyed")
             return None
         if (artifact := self._asked(key)) is not None:
-            jax.monitoring.record_event(_LOWERING_EVENTS + "hit")
+            jax.monitoring.record_event(events + "hit")
             return artifact
         if (artifact := self._read(key)) is not None:
             self._hold(key, artifact)
-            jax.monitoring.record_event(_LOWERING_EVENTS + "hit")
+            jax.monitoring.record_event(events + "hit")
             return artifact
-        jax.monitoring.record_event(_LOWERING_EVENTS + "miss")
+        jax.monitoring.record_event(events + "miss")
         self._said("missed", request)
+        if (shipped := SHIPPED.get()) is not None:
+            self._unshared(request, shipped)
         return None
 
     def _read(self, key: str) -> bytes | None:
@@ -275,21 +435,29 @@ class MosaicLowerings:
         """A lowering missed or kept, logged with a digest of each part of its key, so a reader of two
         programs' logs finds the part a kernel's two requests differ in (a step missing what its
         certification kept)."""
-        if not _log.isEnabledFor(logging.DEBUG):
-            return
-        if (keyed := _keyed(request, self.identity(request.name))) is None:
-            return
-        _, installed, identity, given, read = keyed
-        parts = {"installed": installed, "identity": identity, **given,
-                 **{f"read.{field}": value for field, value in read.items()}}
-        _log.debug("%s the lowering of %s: %s", what, request.name,
-                   {part: _key([value])[:10] for part, value in sorted(parts.items())})
+        if _log.isEnabledFor(logging.DEBUG) and (parts := key_parts(request, self.identity(request.name))):
+            _log.debug("%s the lowering of %s: %s", what, request.name, parts)
+
+    def _unshared(self, request, shipped: dict[str, dict[str, str]]) -> None:
+        """A kernel this process lowers again although a lowering worker lowered its launch (`SHIPPED`), told
+        loudly with the parts of its key the worker's differs in: a state the worker's trace missed."""
+        jax.monitoring.record_event(_EVENTS[_kind(request)] + "unshared")
+        mine, theirs = key_parts(request, self.identity(request.name)), shipped.get(request.name)
+        differing = (f"no kernel of that name (it lowered {sorted(shipped)})" if theirs is None else
+                     sorted(part for part in {*mine, *theirs} if mine.get(part) != theirs.get(part)))
+        _log.warning("the lowering of %s is made again although a lowering worker lowered its launch: its "
+                     "key differs in %s", request.name, differing)
 
     def store(self, request, artifact: bytes) -> None:
         if (key := lowering_key(request, self.identity(request.name))) is None:
             return
-        self._hold(key, artifact)
+        self.kept(key, artifact)
         self._said("kept", request)
+
+    def kept(self, key: str, artifact: bytes) -> None:
+        """`artifact`, a lowering made under `key` here or by another process (`received`), held and kept in
+        the directory for every process."""
+        self._hold(key, artifact)
         if self.directory is None:
             return
         path = os.path.join(self.directory, key[:2], key)
@@ -298,17 +466,27 @@ class MosaicLowerings:
             # Its digest checked as it is read: published with no flush to the disk (`_files.replacing`).
             _files.write_atomically(path, hashlib.sha256(artifact).digest() + artifact, durable=False)
         except OSError as unwritten:
-            _log.debug("the lowering of %s is kept by no process: %s", request.name, unwritten)
+            _log.debug("the lowering kept as %s is kept by no process: %s", key, unwritten)
+
+
+def key_parts(request, identity: str | None) -> dict[str, str]:
+    """A digest of each part of `request`'s full key (`_keyed`), so the logs of two processes, or a lowering
+    worker's lowering and this process's request (`PallasLowerings._unshared`), tell the part two keys of one
+    kernel differ in; none where it keys none."""
+    if (keyed := _keyed(request, identity)) is None:
+        return {}
+    _, installed, identity, given, read = keyed
+    parts = {"installed": installed, "identity": identity, **given,
+             **{f"read.{field}": value for field, value in read.items()}}
+    return {part: _key([value])[:10] for part, value in sorted(parts.items())}
 
 
 
 def lowering_key(request, identity: str | None) -> str | None:
-    """The full key of the Mosaic GPU lowering `request` asks for (`MosaicLowerings`): its kernel's identity
-    (`report.kernel_identity`: the launch that named it, all its body is traced from and Dew's code it
-    runs), what the lowering is given (each field of the request but its body, which the identity holds: its
-    operands' and results' types, its compiler parameters and meshes, the serialization mode JAX
-    0.12.2.post18 states) and reads of the process (`request.inputs`: the GPU it targets, its shared memory,
-    topology and NVSHMEM), and the installed JAX, jaxlib and CUDA plugins (`dew._builds.installation`). None
+    """The full key of the lowering `request` asks for (`PallasLowerings`): its kind (`_kind`), its kernel's
+    identity (`report.kernel_identity`: the launch that named it, all its body is traced from and Dew's code
+    it runs), what the lowering is given and reads of the process (`_given`), and the installed JAX, jaxlib
+    and CUDA plugins (`dew._builds.installation`). None
     where no process may serve it: a kernel no launch named alone, an installation of no identity, a value
     given of no exact form (`_typed`)."""
     keyed = _keyed(request, identity)
@@ -325,13 +503,30 @@ def _keyed(request, identity: str | None) -> list | None:
     if installed is None:
         return None
     try:
-        given, read = ({field.name: _typed(getattr(stated, field.name))
-                        for field in dataclasses.fields(stated) if field.name not in ("jaxpr", "inputs")}
-                       for stated in (request, request.inputs))
+        given, read = _given(request)
     except TypeError as unstated:
         _log.debug("the lowering of %s is kept by no process: %s", request.name, unstated)
         return None
-    return ["mosaic gpu lowering", installed, identity, given, read]
+    return [_kind(request), installed, identity, given, read]
+
+
+def _given(request) -> tuple[dict, dict]:
+    """What a lowering is given beside its body, which its identity holds, and what it reads of the process,
+    each by name (`_typed`). A Mosaic GPU lowering's: each field of its request (its operands' and results'
+    types, its compiler parameters and meshes, the serialization mode JAX 0.12.2.post18 states) and of its
+    inputs (the GPU it targets, its shared memory, topology and NVSHMEM). A Pallas Triton lowering's: the
+    platform and compute capability it lowers for, its grid, and each block's shape and the array it walks;
+    it reads nothing of the process."""
+    if _kind(request) == "triton lowering":
+        mapping = request.grid_mapping
+        blocks = [(str(block.block_shape), _typed(block.array_aval)) for block in mapping.block_mappings]
+        return ({"name": request.name, "platform": request.platform,
+                 "compute_capability": request.compute_capability, "grid": _typed(mapping.grid),
+                 "blocks": _typed(blocks)}, {})
+    given, read = ({field.name: _typed(getattr(stated, field.name))
+                    for field in dataclasses.fields(stated) if field.name not in ("jaxpr", "inputs")}
+                   for stated in (request, request.inputs))
+    return given, read
 
 
 def _key(keyed: list) -> str:

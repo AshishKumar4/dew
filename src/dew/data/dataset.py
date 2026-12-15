@@ -398,30 +398,9 @@ class Host:
     @classmethod
     def current(cls, root: Path = cgroups.ROOT, membership: Path = cgroups.MEMBERSHIP,
                 share: _pool.HostShare | None = None) -> Host:
-        """This process's host, read through the cgroups `membership` (/proc/self/cgroup) names it in under
-        `root`, its own and every ancestor of it: a container's limit on a parent binds an unlimited child,
-        so each level's CPU quota and the memory its limit leaves (`cgroups.memory_limits`, v2's and v1's)
-        bound the host's. Under a memory limit the page cache the kernel reclaims first (`inactive_file`) is
-        room, as the kubelet counts a container's working set: a run that has read its corpus once holds it
-        in cache, charged to its cgroup, and counting that as taken left room for no worker beside it. A
-        level whose charge cannot be read (`cgroups.memory_held`) is bounded by its limit alone. Each is this
-        process's share among its pool's processes on its host (`share`, else as it joined its pool,
-        `dew._pool.HostShare`): the CPUs it is allowed, each over the processes allowed it; each quota and
-        each limit over the processes it bounds; the host's memory over the processes on it; at least one
-        CPU."""
-        import psutil
-
-        share = _pool.SHARE if share is None else share
-        group = cgroups.own(root, membership)
-        cpus = cgroups.allowed_cpus() / share.processes if share.cpus is None else share.cpus
-        for level in cgroups.levels(group, root):
-            if (quota := cgroups.cpus(level)) is not None:
-                cpus = min(cpus, quota / share.bound.get(_pool.level_identity(level), 1))
-        memory = psutil.virtual_memory().available / share.processes
-        for level, limit in cgroups.memory_limits(root, membership):
-            left = max(0, limit - (cgroups.memory_held(level) or 0))
-            memory = min(memory, left / share.bound.get(_pool.level_identity(level), 1))
-        return cls(max(1, int(cpus)), int(memory))
+        """This process's host: the CPUs and memory it may take of it, its share among its pool's processes
+        there (`dew._pool.host_resources`, through the cgroups `membership` names it in under `root`)."""
+        return cls(*_pool.host_resources(root, membership, share))
 
 
 def batch_bytes(batch: Batch) -> int:

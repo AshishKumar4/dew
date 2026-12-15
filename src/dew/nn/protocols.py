@@ -1429,6 +1429,29 @@ class Bounded(StatesVocabulary, Protocol):
 
 
 @runtime_checkable
+class StatesContext(Protocol):
+    """A decoder whose largest cache may pass the one it opens by default (`Bounded.max_seq_len`): the
+    context its checkpoint states, below which a loader opens its default cache
+    (`dew.interop.decoder_parts.context_lengths`), and which a request's cache may take
+    (`cache_ceiling`), the decoder resized to it (`CacheCapacity.with_cache_capacity`); None where it
+    states no cache."""
+
+    @property
+    def longest_cache(self) -> int | None: ...
+
+
+def cache_ceiling(model) -> int | None:
+    """The largest cache `model` admits: the longest it states (`StatesContext`), else its default one
+    (`Bounded`), None where it declares neither; a wrapper answers for the decoder it holds. A request's
+    cache is sized within it (`dew.inference.tasks`, `dew.inference.serving`), and
+    `dew.sampling.text` refuses one past the cache it is given."""
+    if isinstance(model, StatesContext):
+        return model.longest_cache
+    declared = model.max_seq_len if isinstance(model, Bounded) else None
+    return declared if type(declared) is int else None
+
+
+@runtime_checkable
 class Decoding(Protocol):
     """A decoder that continues its rows token by token: `init_cache` opens the
     cache its decode calls (`decode=True`) write, a position a call, as its

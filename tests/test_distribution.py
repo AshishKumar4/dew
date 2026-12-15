@@ -184,7 +184,7 @@ def files(directory):
 
 if mode == 'warm':
     cache = base / 'shared'
-    _cache.enable_compilation_cache(str(cache), implicit=True)
+    _cache.enable_compilation_cache(str(cache))
     jax.config.update('jax_agree_cache_reads_between_hosts', False)
     written = {}
     for name in ROWS:
@@ -196,7 +196,7 @@ else:
     # One CPU: `compiled_at_once` compiles one program at a time, in each process's order (`compile_threads`).
     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     if not route:
-        _cache.enable_compilation_cache(str(base / f'own{rank}'), implicit=True)
+        _cache.enable_compilation_cache(str(base / f'own{rank}'))
     with Compiles(None) as compiles:
         held = compiled(['a', 'b'] if rank == 0 else ['b', 'a'])
     values = {}

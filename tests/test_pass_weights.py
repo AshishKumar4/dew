@@ -26,6 +26,7 @@ from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.pass_rules import ResidualReads, TimeReads
 from dew.objectives.base import Step
 from dew.objectives.lm.objective import LMObjective
+from dew.objectives.passes import exiting, exits_weighed
 from dew.objectives.refinement import RefinementLoss
 from dew.training import TrainerAdvanced
 
@@ -98,18 +99,34 @@ def test_an_objective_names_the_loop_its_step_runs_over_that_decoders_own_variab
     assert part == {"params": "trained", "frozen": "base"}
 
 
+
+class _EveryExit(LMObjective):
+    """An LM whose step runs every pass's exit whatever its weights (`passes.exiting` of none, as a
+    validation's): the reference a zero-weight pass's skipped exit is held against."""
+
+    def _weighing(self, *, train: bool) -> None:
+        return None
+
 @attending("xla")
 def test_a_pass_of_weight_zero_runs_no_exit_and_leaves_the_loss_as_it_was():
     """`pass_weights` with a pass of weight zero runs no exit there (`Loop.exits` naming the earlier passes of
-    a nonzero weight, so its coda is never run), and the loss and every parameter's gradient are on par from
-    float64 with the same weights' over a loop whose every pass exits (check 1; row 16509). A refinement
+    a nonzero weight, so its coda is never run), a loop stating every pass's exit too, and the loss and every
+    parameter's gradient are on par from float64 with the same weights' over a loop whose every pass exits
+    (check 1; row 16509). A refinement
     toward each document's best pass reads every pass's scores, so beside it every pass exits."""
     model = looped()
     weights = (0.25, 0.0, 0.75)
-    skipping, every = (LMObjective(decoder, 16, pass_weights=weights)
-                       for decoder in (model, model.with_passes(exits=True)))
+    skipping, every = (objective(model, 16, pass_weights=weights) for objective in (LMObjective, _EveryExit))
     decoder, _ = skipping.looped({})
     assert isinstance(decoder, CausalTransformer) and decoder.loop.exits == (0,)
+    # A loop stating every pass's exit runs no zero-weight one in training either, and a validation, which
+    # reports each pass, runs every one.
+    stated = LMObjective(model.with_passes(exits=True), 16, pass_weights=weights)
+    decoder, _ = stated.looped({})
+    assert isinstance(decoder, CausalTransformer) and decoder.loop.exits == (0,)
+    validated = exiting(stated.model, exits_weighed(stated.pass_weights, every=True, exit_entropy=None,
+                                                    refinement=None))
+    assert isinstance(validated, CausalTransformer) and validated.loop.exits is True
     # A loop stating its scored passes keeps them, not every pass (train 1734's review F3).
     decoder, _ = LMObjective(model.with_passes(exits=(0,)), 16, pass_weights=weights).looped({})
     assert isinstance(decoder, CausalTransformer) and decoder.loop.exits == (0,)
@@ -123,7 +140,7 @@ def test_a_pass_of_weight_zero_runs_no_exit_and_leaves_the_loss_as_it_was():
     def scored(objective):
         return jax.jit(loss_and_gradient(objective, batch, step))
 
-    truth = LMObjective(float64_twin(model.with_passes(exits=True)), 16, pass_weights=weights)
+    truth = _EveryExit(float64_twin(model), 16, pass_weights=weights)
     assert_as_exact(scored(skipping), dew_path(scored(every)), drawn(every.init), "a zero-weight pass's exit",
                     seeds=PASS_SEEDS, truth_fn=scored(truth))
 

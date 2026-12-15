@@ -244,6 +244,17 @@ def normal_draws(shape: tuple[int, ...], count: int):
     return draw
 
 
+def _pulled_by(implementation, given, documents, valid):
+    """A causal call over `documents` and `valid` keys whose keys `given` (runs or `KeyBits`) bound, on
+    `implementation`, and its pullback of a cotangent: its output and its three operands' gradients."""
+    def pulled(q, k, v, dout):
+        out, pull = jax.vjp(lambda q, k, v: scaled_dot_product_attention(
+            q, k, v, causal=True, segment_ids=documents, key_valid=valid, key_runs=given,
+            implementation=implementation), q, k, v)
+        return out, *pull(dout)
+    return jax.jit(pulled)
+
+
 def test_a_calls_keys_given_as_bits_attend_as_the_runs_they_pack_on_every_route():
     """`key_runs` given packed (`KeyBits`, a selection's) attend as the runs they pack, forward and backward,
     under causality, documents and valid keys: on the template's route (off a GPU its plain-JAX mainloop,
@@ -259,23 +270,42 @@ def test_a_calls_keys_given_as_bits_attend_as_the_runs_they_pack_on_every_route(
     words = template.key_bits(template.spans(tokens, tokens, rows, runs=runs), words=tokens // 32)
     documents = jnp.asarray(np.repeat(np.arange(1, 5), tokens // 4)[None].repeat(rows, 0), jnp.int32)
     valid = jnp.asarray(rng.random((rows, tokens)) < 0.9)
-
-    def pulled_by(implementation, given):
-        def pulled(q, k, v, dout):
-            out, pull = jax.vjp(lambda q, k, v: scaled_dot_product_attention(
-                q, k, v, causal=True, segment_ids=documents, key_valid=valid, key_runs=given,
-                implementation=implementation), q, k, v)
-            return out, *pull(dout)
-        return jax.jit(pulled)
-
     draw = normal_draws((rows, tokens, 2, 32), 4)
 
-    assert_as_exact(pulled_by("template", KeyBits(words)), pulled_by("reference", runs), draw,
+    assert_as_exact(_pulled_by("template", KeyBits(words), documents, valid),
+                    _pulled_by("reference", runs, documents, valid), draw,
                     "packed keys on the template's route", seeds=FEWEST_SEEDS)
     # The reference path's mask of the bits is the runs', so its every result theirs bit for bit.
-    packed, unpacked = (pulled_by("reference", given)(*draw(0)) for given in (KeyBits(words), runs))
+    packed, unpacked = (_pulled_by("reference", given, documents, valid)(*draw(0))
+                        for given in (KeyBits(words), runs))
     for got, want in zip(packed, unpacked, strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+def test_packed_keys_holding_their_documents_still_hide_the_keys_a_call_marks_invalid():
+    """Packed keys holding their documents (`KeyBits.documented`, whose walks read no ids) beside a call's
+    own `key_valid`: the keys it marks invalid stay hidden, the bits narrowed by them (`clipped_bits`),
+    every key of one document selected and the middle one invalid alike; on par with the reference path's
+    call of the runs they pack, forward and backward."""
+    from dew.nn.attention_masks import KeyBits
+
+    every = KeyBits(jnp.full((1, 1, 3), 0b111, jnp.int32), documented=True)
+    middle = template.spans(3, 3, 1, segment_ids=jnp.ones((1, 3), jnp.int32),
+                            valid=jnp.asarray([[True, False, True]]), runs=every)
+    np.testing.assert_array_equal(np.asarray(template.dense(middle))[0], [[True, False, True]] * 3)
+
+    rng = np.random.default_rng(16871)
+    rows, tokens = 2, 96
+    start = rng.integers(0, tokens, (rows, tokens, 8))
+    runs = jnp.asarray(np.stack([start, np.minimum(start + rng.integers(0, 9, start.shape), tokens)],
+                                axis=-1).astype(np.int32))
+    words = template.key_bits(template.spans(tokens, tokens, rows, runs=runs), words=tokens // 32)
+    documents = jnp.ones((rows, tokens), jnp.int32)
+    valid = jnp.asarray(rng.random((rows, tokens)) < 0.8)
+
+    assert_as_exact(_pulled_by("template", KeyBits(words, documented=True), documents, valid),
+                    _pulled_by("reference", runs, documents, valid), normal_draws((rows, tokens, 2, 32), 4),
+                    "documented packed keys beside key validity", seeds=FEWEST_SEEDS)
 
 
 def test_a_filled_call_of_packed_keys_on_the_kernel_dispatch_fills_the_keys_its_bits_hide():
@@ -820,16 +850,16 @@ def _check_mosaic_remat_and_output_dims(save_kept):
         saving = jax.checkpoint(att, policy=save_kept)
         replaying = jax.checkpoint(att, policy=jax.checkpoint_policies.nothing_saveable)
 
-        def saved_under(recomputed, retained, *, rematted: bool = False):
-            with recomputing(recomputed, retained=retained, rematted=rematted):
+        def saved_under(recomputed, retained):
+            with recomputing(recomputed, retained=retained):
                 return _saved(saving, spec, spec, spec)
 
-        for rec, retained, rem in (
-                (None, (), False), ((Residual.GATED_PRODUCT,), (), False),
-                ((Residual.GATED_PRODUCT,), (Residual.Q_PROJ, Residual.ATTENTION_KEPT), True)):
-            assert saved_under(rec, retained, rematted=rem) == expected
-        assert ((rows, heads, tokens, width), jnp.dtype(jnp.float32)) in saved_under(
-            (Residual.GATED_PRODUCT,), (Residual.Q_PROJ, Residual.GATE_PROJ), rematted=True)
+        # A rung that retains no `ATTENTION_KEPT` saves the compact output too, never its split form's fp32
+        # transposed copy (row 16844).
+        for rec, retained in ((None, ()), ((Residual.GATED_PRODUCT,), ()),
+                              ((Residual.GATED_PRODUCT,), (Residual.Q_PROJ, Residual.ATTENTION_KEPT)),
+                              ((Residual.GATED_PRODUCT,), (Residual.Q_PROJ, Residual.GATE_PROJ))):
+            assert saved_under(rec, retained) == expected
         hooked_s = _saved(jax.checkpoint(gated, policy=save_kept), spec, spec, spec)
         assert hooked_s == [(s, jnp.dtype(jnp.float32)) for s, _ in expected]
 

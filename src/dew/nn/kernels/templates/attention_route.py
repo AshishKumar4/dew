@@ -45,7 +45,7 @@ from dew.nn.kernels.templates.attention import (
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side, lowers
 from dew.nn.precision import configured_precision, float32_einsum, two_product
-from dew.nn.residuals import REMATTED, RETAINED, Residual
+from dew.nn.residuals import Residual
 
 if TYPE_CHECKING:
     from dew.nn.kernels.templates import attention_algebra as algebra
@@ -103,9 +103,8 @@ def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, 
     if stats and output.fn is not None:
         raise ValueError("a call returning its softmax's rows takes no output hook: its output is the rows'")
     wide = None if output.fn is None and not stats else jnp.promote_types(query.dtype, jnp.float32).name
-    config = _Config(scale, *run_forms(natural, accurate), narrowed, in_key,
-                     _facts.matmul_precision(), wide,
-                     not REMATTED.value or Residual.ATTENTION_KEPT in RETAINED.value, stats)
+    config = _Config(scale, *run_forms(natural, accurate), narrowed, in_key, _facts.matmul_precision(), wide,
+                     stats)
     return _attend(config, query, key, value, spans, hooks)
 
 
@@ -179,8 +178,6 @@ class _Config:
     in_key: bool = False
     precision: str | None = None
     out_dtype: str | None = None
-    # Part of `_Config` so `_route`'s cache never shares compact `OutputResiduals` across remat rungs.
-    keep_output_residuals: bool = True
     stats: bool = False
 
     def narrowed(self, query: jax.Array, key: jax.Array,
@@ -212,8 +209,10 @@ def _attend_forward(config: _Config, query: jax.Array, key: jax.Array, value: ja
     output = hooks.output
     kept, _, launch = _planned(*config.narrowed(query, key, value), spans, hooks, config, residuals=True)
     out, peak, total, anchors, split = launch()
-    if kept is Kept.OUTPUT and config.keep_output_residuals:
-        # The output as it leaves, a hook's fp32 input too: D and the hook's derivative read the one array.
+    if kept is Kept.OUTPUT:
+        # The output as it leaves, a hook's fp32 input too: D and the hook's derivative read the one array,
+        # under a block's replay too: its split form's transposed fp32 copy cost a looped hybrid's step 7
+        # fusions with no lower peak (row 16844).
         out, peak, total = checkpoint_name((out, peak, total), Residual.ATTENTION_KEPT)
         saved = OutputResiduals(out, peak, total)
     else:
@@ -391,7 +390,7 @@ def _planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
                                             target=generation.gpu_target())):
             return None
         return attention_decode.stepped(query, key, value, spans, taken(), scale=config.scale,
-                                        in_key=config.in_key)
+                                        in_key=config.in_key, accurate=config.accurate)
 
     def mosaic():
         if decode_step() is not None:

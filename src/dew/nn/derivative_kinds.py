@@ -173,6 +173,17 @@ class Activation:
     gated: bool
 
 
+@dataclasses.dataclass(frozen=True)
+class Taken:
+    """A predicate its launch knows the share of its walk's steps it holds at (`share`: a walk's first step
+    its store, the rest each an add into it, `(steps - 1) / steps`), through a marked call, which a count of
+    the kernel's work by emission reads as that share of its arms, the arm it holds in at it and the other at
+    the rest (`templates.emission`), where both were charged each step; its negation the rest; inlined, it
+    lowers to its value."""
+
+    share: float
+
+
 class Rare:
     """A kernel's verdict a rare span of it runs by (a decided walk's second, where its rows' sums passed
     fp32's largest: `templates.after_walk.Decided`), through a marked call, which a count of the kernel's work
@@ -196,7 +207,7 @@ class Quantized:
     masked: bool = False
 
 
-type Kind = (Protected | Surrogate | KernelGlue | Algebra | WalkStep | Streamed | TileVisit | Issued
+type Kind = (Protected | Surrogate | KernelGlue | Algebra | WalkStep | Streamed | TileVisit | Issued | Taken
              | Activation | Rare | Quantized)
 """What a marked span is, read as an object, never a name: to the algebra pass, or to a kernel's count."""
 

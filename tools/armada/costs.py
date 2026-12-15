@@ -123,12 +123,11 @@ class Cost:
         """A task's seconds drawing units `start` to `stop`."""
         return self.setup + sum(self.unit_at(index) for index in range(start, stop))
 
-    def _fits(self, start: int, stop: int, declared: int, most: float, pace: float) -> bool:
-        """Whether drawing units `start` to `stop` fits `most`: within `declared` at the measured rate, past
-        `declared` on the slowest serving class (`pace`), and when `cold_untold` under a conservative cold
-        setup floor (`COLD_SETUP_SHARE`) and draw multiplier (`COLD_UNIT_FACTOR`)."""
-        draws = sum(self.unit_at(index) for index in range(start, stop))
-        if stop - start <= declared:
+    def _fits(self, draws: float, count: int, declared: int, most: float, pace: float) -> bool:
+        """Whether a task of `count` units drawing `draws` seconds fits `most`: within `declared` at the measured
+        rate, past `declared` on the slowest serving class (`pace`), and when `cold_untold` under a conservative
+        cold setup floor (`COLD_SETUP_SHARE`) and draw multiplier (`COLD_UNIT_FACTOR`)."""
+        if count <= declared:
             return self.setup + draws <= most
         if not self.cold_untold:
             return self.setup + draws <= most / pace
@@ -163,11 +162,14 @@ class Cost:
         # A span past `most` whose two units do not fit beside the setup either (`min` of its count and two).
         alone = {index for start, stop_, rate in self.spans
                  if self.setup + rate * min(stop_ - start, 2) > most for index in range(start, stop_)}
+        # Each unit's seconds once: a task grows a unit at a time, and each step weighs all its units again.
+        rates = [self.unit_at(index) for index in range(first, stop)]
         spans, start = [], first
         while start < stop:
             end = start + 1
             while end < stop and (end - start < least or (
-                    self._fits(start, end + 1, declared, most, pace) and not {start, end} & alone)):
+                    self._fits(sum(rates[start - first:end + 1 - first]), end + 1 - start, declared, most, pace)
+                    and not {start, end} & alone)):
                 end += 1
             spans.append((start, end))
             start = end

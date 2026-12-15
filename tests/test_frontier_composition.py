@@ -337,6 +337,29 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
                                                                  bounded)
 
 
+def test_a_release_qsa_layer_over_32k_keys_takes_every_route_an_sm103_gpu_prefers():
+    """A bf16 decoder of one QSA attention layer at a release's widths (heads 256 wide, a quarter
+    turned; four 128-wide indexer heads keeping 2048 keys a query in blocks of four), its training step over
+    32768 keys lowered for a B300 (sm103): every route it prices, its attention's forward and back, its
+    selection's top-k, takes the kernel its target prefers (`Route.kernel == Route.preferred`), none generic
+    for a cap a launch's width or a selection's width named."""
+    from dew.nn.kernels.generation import routes
+    from dew.training import MeshSpec
+
+    keys = 32768
+    release = {"indexer_n_heads": 4, "indexer_head_dim": 128, "indexer_budget": 2048,
+               "indexer_compress_ratio": 4}
+    attention = {"full_attention": {"mixer": {"class": "qsa_attention", "fields": release}}}
+    model = CausalTransformer(**{**SHAPE, "max_seq_len": keys, "dtype": "bfloat16", "head_dim": 256,
+                                 "partial_rotary_factor": 0.25, "partial_rotary_type": "default"},
+                              num_layers=1, layer_types=("full_attention",), kinds=attention)
+    with routes() as taken:
+        lowered_step(model, "sm103", 1, MeshSpec(), keys)
+    generic = [(route.site, route.kernel, route.preferred, route.refusal) for route in taken
+               if route.target == "sm103" and route.kernel != route.preferred]
+    assert any(route.choice == "attention" for route in taken) and not generic, (taken, generic)
+
+
 def explicit_cases() -> dict[str, dict]:
     """Every registered mixer's decoder (`dew.registry.mixers`, its fields `KIND_FIELDS`'), each expert
     dispatch on a mesh splitting experts, each attention arm, and the frontier decoder itself."""

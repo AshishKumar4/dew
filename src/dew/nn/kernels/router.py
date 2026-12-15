@@ -32,11 +32,31 @@ from . import generation
 from .generation import INHERENT, Choice
 from .selection import Kernel, Op, Requirement
 
-WIDEST = 2048
-"""The most experts a program holds in its registers: sixteen a thread."""
+ROUTER_ROWS = 5
+"""The rows of a row's experts a router program holds at once (`_launch`): their logits, their scores, the
+scores still open, their indices and their counts."""
 
-SLOTS = 128
-"""The slots a row's chosen experts and weights are written in, the first `top_k` read: one a thread."""
+SLOT_ROWS = 3
+"""The rows of a row's slots it holds beside them: the chosen experts, their weights and the slots'
+indices."""
+
+
+def slots(top_k: int) -> int:
+    """The slots a row's chosen experts and weights are written in, the first `top_k` read: `top_k` padded to
+    a warpgroup's threads (`rows.padded`), one a thread a row of them."""
+    from .templates import rows
+
+    return rows.padded(top_k)
+
+
+def fits(case: "RouterCase") -> bool:
+    """Whether a router program's threads hold its experts' rows (`ROUTER_ROWS`) and its slots' (`SLOT_ROWS`,
+    as rows of its experts' width) in their registers (`rows.holds`): 2048 experts at sixteen a thread and
+    4096 at 32 compile unspilled on an H100."""
+    from .templates import rows
+
+    experts = rows.padded(case.experts)
+    return rows.holds(experts, ROUTER_ROWS + -(-SLOT_ROWS * slots(case.top_k) // experts))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -72,11 +92,9 @@ SUPPORTS: tuple[Requirement[RouterCase], ...] = (
                 "choices, sigmoid scores)", row=INHERENT),
     Requirement('dtype', lambda case: case.dtype == np.dtype(np.float32),
                 lambda case: f"{case.dtype} logits; the kernel reads the router's float32", row=INHERENT),
-    Requirement('experts', lambda case: case.experts <= WIDEST,
-                lambda case: f"{case.experts} experts; the kernel holds a row's in its registers, at most "
-                             f"{WIDEST}", row=INHERENT),
-    Requirement('top_k', lambda case: case.top_k <= SLOTS,
-                lambda case: f"top-{case.top_k}; the kernel writes {SLOTS} slots a row", row=INHERENT),
+    Requirement('experts', fits,
+                lambda case: f"{case.experts} experts and top-{case.top_k}; the kernel holds a row's experts "
+                             "and slots in its threads' registers, which hold fewer", row=INHERENT),
 )
 """What the kernel needs of a router: a GPU it compiles for, whole rows, the softmax router's arithmetic,
 float32 logits, and the experts and choices it holds."""
@@ -135,7 +153,7 @@ def _differentiated(top_k: int, normalized: bool, counted: bool = False):
 
 def _launch(logits: jax.Array, top_k: int, normalized: bool, counted: bool = False):
     """The kernel over `[T, E]` float32 `logits`, a warpgroup a row (`rows.map_rows`): `(weights, indices,
-    scores)`, the first two `[T, SLOTS]` (the first `top_k` slots read), the scores `[T, E']`, `E'` the
+    scores)`, the first two `[T, S]` (`slots`, the first `top_k` read), the scores `[T, E']`, `E'` the
     experts padded to whole warpgroups with -inf logits, which score zero and are never chosen (the first `E`
     read); with `counted` (one row, `routed`'s), then each expert's count of the row's chosen slots `[E']`
     int32, a padded expert's none."""
@@ -143,12 +161,13 @@ def _launch(logits: jax.Array, top_k: int, normalized: bool, counted: bool = Fal
 
     if counted and logits.shape[0] != 1:
         raise ValueError(f"the router counts one token row's choices, not {logits.shape[0]} rows'")
+    written = slots(top_k)
 
     def choose(row, x):
         width = x.size
         shifted = jnp.exp(x - jnp.max(x))
         scores = shifted / row.sum(shifted)
-        at, slot_at = row.iota(width), row.iota(SLOTS)
+        at, slot_at = row.iota(width), row.iota(written)
 
         def chose(slot, carried):
             # The best open score, a NaN above every number as `lax.top_k` ranks it (a row whose largest logit
@@ -165,7 +184,8 @@ def _launch(logits: jax.Array, top_k: int, normalized: bool, counted: bool = Fal
                     jnp.where(picked, -jnp.inf, open_scores), jnp.where(picked, tally + 1, tally))
 
         # An unused slot's logit -inf, its exponential none of the chosen logits' softmax.
-        empty = (row.full(SLOTS, 0, jnp.int32), row.full(SLOTS, -jnp.inf if normalized else 0.0, jnp.float32))
+        empty = (row.full(written, 0, jnp.int32),
+                 row.full(written, -jnp.inf if normalized else 0.0, jnp.float32))
         tally = row.full(width, 0, jnp.int32)
         chosen, kept, _, tally = lax.fori_loop(0, top_k, chose, (*empty, scores, tally))
         if normalized:
@@ -174,8 +194,8 @@ def _launch(logits: jax.Array, top_k: int, normalized: bool, counted: bool = Fal
         return (kept, chosen, scores, *((tally,) if counted else ()))
 
     def out_type(padded):
-        return (outputs.output(jnp.float32, outputs.axis(padded, 0), SLOTS),
-                outputs.output(jnp.int32, outputs.axis(padded, 0), SLOTS),
+        return (outputs.output(jnp.float32, outputs.axis(padded, 0), written),
+                outputs.output(jnp.int32, outputs.axis(padded, 0), written),
                 outputs.output(jnp.float32, outputs.axis(padded, 0), outputs.axis(padded, 1)),
                 *((outputs.output(jnp.int32, outputs.axis(padded, 1)),) if counted else ()))
 
