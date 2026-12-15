@@ -21,7 +21,7 @@ def make_repeated_gemm_chain(
     *,
     target_sm: str,
     platform: str,
-    compiled_image: _rime.CompiledGemmLeaf,
+    compiled_image: _rime.CompiledKernelImage,
 ):
     """Build a `@jax.jit` chain of `n_sites` Rime GEMM leaf calls sharing one compiled image."""
 
@@ -64,7 +64,7 @@ def assert_gemm_leaf_check1(
     *,
     target_sm: str,
     platform: str,
-    compiled_image: _rime.CompiledGemmLeaf,
+    compiled_image: _rime.CompiledKernelImage,
     label_prefix: str,
     seeds: int = 16,
 ) -> None:
@@ -128,7 +128,9 @@ def assert_gemm_leaf_check1(
         )
 
 
-def save_ab_inputs(tmp_path: Path, m: int, k: int, n: int, seed: int) -> tuple[Path, Path, np.ndarray, np.ndarray]:
+def save_ab_inputs(
+    tmp_path: Path, m: int, k: int, n: int, seed: int
+) -> tuple[Path, Path, np.ndarray, np.ndarray]:
     """Generate and persist nonsymmetric rectangular `(A, B)` float32 test inputs."""
     rng = np.random.default_rng(seed)
     a_file = tmp_path / "a.npy"
