@@ -964,8 +964,9 @@ pub fn build_priced_extract_graph_with_works(
                         .get(&ch_nid.to_string())
                         .is_some_and(|cls| tables.reads_classes.contains(cls))
                 });
+            let cost = spec.work_to_cost(&done, extra, reads_state);
             node_works.push((done, reads_state, extra));
-            spec.work_to_cost(&done, extra, reads_state)
+            cost
         },
     );
     (graph, root_class, class_map, node_works)
@@ -996,17 +997,17 @@ pub fn sum_chosen_work(
         let Some(&nid) = chosen_by_class.get(&cls) else {
             continue;
         };
-        if let Some(&(done, reads_state, extra)) = node_works.get(nid) {
-            if carry_mode && reads_state {
-                let mut w = done;
+        if let Some((done, reads_state, extra)) = node_works.get(nid) {
+            if carry_mode && *reads_state {
+                let mut w = done.clone();
                 if w.span < 1.0 {
                     w.span = 1.0;
                 }
                 seq_work = seq_work.add_parallel(&w);
             } else {
-                main_work = main_work.add_parallel(&done);
+                main_work = main_work.add_parallel(done);
             }
-            total_extra += extra;
+            total_extra += *extra;
         }
         for &child in &graph.nodes[nid].children {
             if child < graph.num_classes && !visited[child] {

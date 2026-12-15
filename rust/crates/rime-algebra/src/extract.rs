@@ -814,8 +814,8 @@ pub fn extract_exact_dag(
     step_budget: usize,
 ) -> Option<ExactExtraction> {
     let greedy = extract_greedy_dag(graph, root)?;
-    let mut best_cost = greedy.total_cost.clone();
-    let mut best_choices = greedy.chosen_by_class.clone();
+    let best_cost = greedy.total_cost.clone();
+    let best_choices = greedy.chosen_by_class.clone();
 
     // Sort candidate nodes per class by immediate cost ascending so optimal branches appear first.
     let mut sorted_nodes: Vec<Vec<usize>> = graph.class_nodes.clone();

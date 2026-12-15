@@ -1893,8 +1893,8 @@ pub fn summed_ruleset() -> RulesetSpec {
                     vec![params.clone(), left.clone(), right.clone()],
                 ),
             ),
-            Fact::eq(multiplied.clone(), stock(Expr::str_lit("mul"))),
-            Fact::eq(wide.clone(), stock(Expr::str_lit("convert_float32"))),
+            Fact::eq(multiplied.clone(), stock("mul")),
+            Fact::eq(wide.clone(), stock("convert_float32")),
             Fact::eq(back.clone(), narrowed(t.clone())),
         ];
         if !laid {
