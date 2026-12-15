@@ -16,7 +16,6 @@ from dew.nn.kernels.templates.operands import Issuer, Parts
 from dew.nn.kernels.templates.recurrence.mainloop import (
     Call,
     Held,
-    Rows,
     Tiles,
     addressed,
     building,
@@ -418,7 +417,7 @@ def _output_types(call: Call, bv: int, out_dtype, normed: Normed | None) -> tupl
     """`output_launch`'s outputs' types and its stores' landing tiles: the output `[R, HV * Dv]` in
     `out_dtype`, landed a block of `Call.pair` rows and a value block at a time, and an emitting epilogue's
     rows' totals `[HV, R]` fp32 (`Normed.emits`), landed a block of rows at a time."""
-    out_type = Rows(call.rows, call.heads * call.value_width, jnp.dtype(out_dtype))
+    out_type = TokenLaid((call.rows, call.heads * call.value_width), 0, jnp.dtype(out_dtype))
     landing = {"out": ((call.pair, bv), out_dtype)}
     if normed is None or not normed.emits:
         return out_type, landing

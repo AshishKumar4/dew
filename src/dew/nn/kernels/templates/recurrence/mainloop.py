@@ -80,7 +80,7 @@ from dew.nn.kernels.templates.cost import Stated, stored
 from dew.nn.kernels.templates.operands import Issuer, Parts
 from dew.nn.kernels.templates.persistent import CLAIMING_REGISTERS, Scheduled
 from dew.nn.kernels.templates.recurrence.table import Table
-from dew.nn.kernels.templates.recurrence.token_outputs import Rows, stated_outputs
+from dew.nn.kernels.templates.recurrence.token_outputs import TokenLaid, stated_outputs
 from dew.nn.kernels.templates.resources import largest_live_set
 
 
@@ -371,9 +371,9 @@ class Operand:
         """A store's `landing` entry (`launch_kernel`): a `[rows, columns]` tile in its stored dtype."""
         return (rows, columns), self.stored
 
-    def shape(self, columns: int) -> "Rows":
-        """An output of its layout `[parts * rows, columns]`, its rows the call's tokens' (`Rows`)."""
-        return Rows(self.parts * self.rows, columns, self.stored)
+    def shape(self, columns: int) -> TokenLaid:
+        """An output of its layout `[parts * rows, columns]`, its rows the call's tokens' (`TokenLaid`)."""
+        return TokenLaid((self.parts * self.rows, columns), 0, self.stored)
 
     def split(self, x):
         """`x` `[rows, columns]` in its dtype as its stacked parts (`product.stacked`)."""
@@ -1451,7 +1451,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
                   after: tuple = (), consumers: int = 1, swizzles: dict[str, int] | None = None,
                   name: str | None = None, issues: bool = True, ringed: bool = False,
                   together: tuple[int, ...] = (), sums: tuple[int, ...] = (), reducing: bool = False,
-                  after_walks: tuple = (), read: Mapping[int, "jax.ShapeDtypeStruct | Rows"] | None = None,
+                  after_walks: tuple = (), read: Mapping[int, jax.ShapeDtypeStruct | TokenLaid] | None = None,
                   block: int | None = None, rows: int | None = None,
                   walks_roles: bool = False, laid: Laid | None = None):
     """`program(at, *refs, streams, staging, landing)` as a kernel over `grid`, `at` a tile's indices by the
@@ -1474,7 +1474,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
     the registers its products assemble at least (`Held.entry`, `resources.Launch.entry`), the planner's
     residency read from them. `rows`, where given,
     is the place among its operands of one laid by the call's tokens (its queries, keys, values or the
-    output's gradient), whose leading axis states its outputs' rows (`Rows`, `outputs.OUTPUT_DIMS`).
+    output's gradient), whose leading axis states its outputs' rows (`TokenLaid`, `outputs.OUTPUT_DIMS`).
 
     A `persistent` launch runs `grid`'s tiles on as many programs as the device's multiprocessors hold at
     once, its streams' rings running on across them (`_planned_launch`): the family's `persist` takes each

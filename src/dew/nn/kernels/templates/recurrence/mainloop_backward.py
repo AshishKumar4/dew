@@ -25,7 +25,6 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     Held,
     Laid,
     Operand,
-    Rows,
     Tiles,
     Walked,
     block_stored,
@@ -1577,10 +1576,10 @@ def _query_key_outputs(call: Call, vq: int, summed: jnp.dtype) -> tuple:
     width = call.width
     splits = call.value_width // vq
     apart = 1 if _walks_splits(call) else splits
-    keyed_out = Rows(call.rows, apart * call.heads // call.group * width, jnp.dtype(summed))
+    keyed_out = TokenLaid((call.rows, apart * call.heads // call.group * width), 0, jnp.dtype(summed))
     terms = TokenLaid((apart * width // call.block, call.heads, call.rows))
     weights = (call.held.shape(call.heads * width) if splits == 1
-               else Rows(call.rows, apart * call.heads * width, jnp.dtype(jnp.float32)))
+               else TokenLaid((call.rows, apart * call.heads * width), 0))
     # The decay's terms where a gradient reaches it (`Call.decayed`).
     decayed = (terms, terms, TokenLaid((apart * width // call.block, call.heads, call.chunks * call.block)))
     return (keyed_out, keyed_out, *((weights,) if call.delta else ()), *(decayed if call.decayed else ()))

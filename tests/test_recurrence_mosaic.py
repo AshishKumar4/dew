@@ -574,8 +574,8 @@ def test_a_ranged_calls_inverse_states_the_fp32_parts_its_merges_issue():
 TOKEN_LED = ("states", "output", "solved", "weighted", "query_key", "keys_back", "reverse", "local_back",
              "scores_back", "prefix", "intra", "key_scores_back", "key_memory_back", "key_values_back",
              "key_pairs_back")
-"""The template's launches whose leading outputs a call's tokens lead (`mainloop.Rows`), by their names past
-`recurrence_`: a step's remat keeper reads their rows through them (`dew.training.keeping`)."""
+"""The template's launches whose leading outputs a call's tokens lead (`token_outputs.TokenLaid`), by their
+names past `recurrence_`: a step's remat keeper reads their rows through them (`dew.training.keeping`)."""
 
 
 def _a_training_call(per_key: bool):
@@ -607,9 +607,10 @@ def _a_training_call(per_key: bool):
 def test_a_training_calls_launches_state_their_outputs_rows_as_their_tokens(per_key):
     """A bf16 gated delta rule's forward and gradient on an H100's template (traced, compile only), its decay
     a head's or a key dimension's: every launch of `TOKEN_LED` it makes states its first output's leading
-    dimension as its token operand's leading axis (`outputs.OUTPUT_DIMS`, `mainloop.Rows`, `launch_kernel`'s
-    `rows`), that operand one its call's tokens lay (`[rows * length, ...]`), and so a step's remat keeper
-    offers the residual the rule names, its memory (`keeping.named_saves`, `Residual.DELTA_MEMORY`): its
+    dimension as its token operand's leading axis (`outputs.OUTPUT_DIMS`, `token_outputs.TokenLaid`,
+    `launch_kernel`'s `rows`), that operand one its call's tokens lay (`[rows * length, ...]`), and so a
+    step's remat keeper offers the residual the rule names, its memory (`keeping.named_saves`,
+    `Residual.DELTA_MEMORY`): its
     rows followed through every launch that makes it (row 15861: they stated none, the name never offered;
     the per-key decay's prefix, whose limbs the memory holds, stated none until its review)."""
     import json
