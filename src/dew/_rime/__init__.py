@@ -1315,8 +1315,12 @@ class _RegionEncoder:
     def _container_meta(self, cur) -> tuple[int, bytes, list[int]] | None:
         import jax
 
-        if type(cur) in (functools.partial, jax.tree_util.Partial):
+        if isinstance(cur, functools.partial):
             kind = type(cur)
+            if kind not in (functools.partial, jax.tree_util.Partial):
+                # Subclasses (including dataclass subclasses of Partial) may carry C-backed
+                # or custom callable state; never let them fall through to dataclass reflection.
+                return None
             tag = f"{kind.__module__}.{kind.__qualname__}".encode()
             children = [
                 self._intern_param(cur.func),
@@ -1356,7 +1360,11 @@ class _RegionEncoder:
                 )
                 entries.append(entry_id)
             return _NK_UNORDERED_MAP, tag, entries
-        if dataclasses.is_dataclass(cur) and not isinstance(cur, type):
+        if (
+            dataclasses.is_dataclass(cur)
+            and not isinstance(cur, type)
+            and all(base is object or dataclasses.is_dataclass(base) for base in type(cur).__mro__)
+        ):
             kind = type(cur)
             tag = f"dc:{kind.__module__}.{kind.__qualname__}".encode()
             field_nodes: list[int] = []

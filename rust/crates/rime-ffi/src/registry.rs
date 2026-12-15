@@ -339,26 +339,12 @@ pub fn count() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bundle::tests::minimal_elf_cubin;
     use rime_facts::TargetSm;
     use std::sync::Mutex;
 
     /// Serializes tests that mutate the process-global persistent cache directory.
     static TEST_CACHE_LOCK: Mutex<()> = Mutex::new(());
-
-    fn minimal_elf_cubin() -> Vec<u8> {
-        let mut elf = vec![0u8; 128];
-        elf[0..4].copy_from_slice(b"\x7fELF");
-        elf[4] = 2; // ELFCLASS64
-        elf[5] = 1; // little-endian
-        elf[6] = 1; // EV_CURRENT
-        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-        elf[18..20].copy_from_slice(&190u16.to_le_bytes()); // EM_CUDA
-        elf[40..48].copy_from_slice(&64u64.to_le_bytes()); // e_shoff
-        elf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
-        elf[60..62].copy_from_slice(&1u16.to_le_bytes()); // e_shnum (SHT_NULL)
-        elf[62..64].copy_from_slice(&0u16.to_le_bytes()); // e_shstrndx
-        elf
-    }
 
     #[test]
     fn schedule_ref_roundtrips_and_detects_tamper() {

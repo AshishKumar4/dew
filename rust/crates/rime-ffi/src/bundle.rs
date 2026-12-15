@@ -645,8 +645,23 @@ impl<'a> Cursor<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn minimal_elf_cubin() -> Vec<u8> {
+        let mut elf = vec![0u8; 128];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // little-endian
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&190u16.to_le_bytes()); // EM_CUDA
+        elf[40..48].copy_from_slice(&64u64.to_le_bytes()); // e_shoff
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        elf[60..62].copy_from_slice(&1u16.to_le_bytes()); // e_shnum (SHT_NULL)
+        elf[62..64].copy_from_slice(&0u16.to_le_bytes()); // e_shstrndx
+        elf
+    }
 
     #[test]
     fn launch_descriptor_roundtrip_is_compact_and_checksummed() {
@@ -680,8 +695,7 @@ mod tests {
     #[test]
     fn ptx_isa_44_percent_and_long_entry_symbols_roundtrip_in_bundle_and_launch() {
         let long_sym = format!("rime_{}", "a".repeat(1500));
-        let mut fake_cubin = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
-        fake_cubin.resize(64, 0);
+        let fake_cubin = minimal_elf_cubin();
         let digest = *blake3::hash(&fake_cubin).as_bytes();
 
         for sym in ["%entry", "_z0$1", "$kern", long_sym.as_str()] {
@@ -703,24 +717,32 @@ mod tests {
             assert_eq!(decoded.entry_symbol, sym);
 
             let mut bundle = KernelBundle::new();
-            bundle.insert(ImageEntry {
-                image_digest: digest,
-                recipe_key: [0x22; 32],
-                target_sm: TargetSm::Sm90a,
-                entry_symbol: sym.to_string(),
-                smem_bytes: 0,
-                uses_pdl: false,
-                required_features: 0,
-                reg_count: 32,
-                frame_bytes: 0,
-                cubin: fake_cubin.clone(),
-            });
+            bundle
+                .insert_verified(ImageEntry {
+                    image_digest: digest,
+                    recipe_key: [0x22; 32],
+                    target_sm: TargetSm::Sm90a,
+                    entry_symbol: sym.to_string(),
+                    smem_bytes: 0,
+                    uses_pdl: false,
+                    required_features: 0,
+                    reg_count: 32,
+                    frame_bytes: 0,
+                    cubin: fake_cubin.clone(),
+                })
+                .expect(sym);
             let dec_bundle = KernelBundle::decode_and_verify(&bundle.encode()).expect(sym);
-            assert_eq!(dec_bundle.get(&digest).expect("entry").entry_symbol, sym);
+            assert_eq!(
+                dec_bundle.entries.get(&digest).expect("entry").entry_symbol,
+                sym
+            );
         }
 
         for invalid in ["", "%", "_", "$", "0bad", "a b", "a.b"] {
-            assert!(!is_valid_ptx_symbol(invalid.as_bytes()), "must reject {invalid:?}");
+            assert!(
+                !is_valid_ptx_symbol(invalid.as_bytes()),
+                "must reject {invalid:?}"
+            );
         }
     }
 }
