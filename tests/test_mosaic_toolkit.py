@@ -2419,3 +2419,40 @@ def test_a_persistent_tiles_finish_is_counted_once_whether_it_walks_the_tile_or_
                      if equation.primitive in programs.NATIVE_KERNELS)
         (role,) = emission.emitted_of(launch, cost.Stated(steps=1, tiles=tiles)).roles
     assert role.tiled.device_bytes == 128 * 4, role.tiled
+
+
+@INTERPRETS
+def test_a_launch_adding_into_a_ref_that_varies_over_a_manual_axis_runs_under_check_vma():
+    """A Mosaic GPU launch adding a pair of operands (one operand, a tuple: a pytree of arrays) into a buffer
+    it is handed in place (a ref, `jax.new_ref`: an accumulator's zeros, a replay's rows) within a check_vma
+    shard_map, the ref varying over the map's manual axis, and a launch summing such a pair into an output
+    of its own, interpreted: each runs, the buffer holding what its program added (`launches.kernel` takes
+    the ref as its value aliased to an output of its own; Mosaic GPU's launch refuses a varying ref, so an
+    A100 GEMM replaying its tiles into the rows it stored could not trace under such a map, row 16841)."""
+    def added(pair, acc_ref):
+        plgpu.store(acc_ref, acc_ref[...] + pair[0][...] + pair[1][...], optimized=False)
+
+    def summed(pair, out_ref):
+        plgpu.store(out_ref, pair[0][...] + pair[1][...], optimized=False)
+
+    interpret = plgpu.InterpretGPUParams()
+    add = launches.kernel(added, name="added_into", out_type=(), interpret=interpret)
+    pair_type = jax.ShapeDtypeStruct((128, 64), jnp.float32)
+    total = launches.kernel(summed, name="summed_pair", out_type=pair_type, interpret=interpret)
+    mesh = jax.make_mesh((1,), ("x",), axis_types=(jax.sharding.AxisType.Explicit,))
+    rows = jax.sharding.PartitionSpec("x")
+
+    @jax.jit
+    @functools.partial(jax.shard_map, mesh=mesh, in_specs=(rows, rows), out_specs=(rows, rows),
+                       check_vma=True)
+    def accumulated(x, start):
+        held = jax.new_ref(start)
+        add((x, x), held)
+        return jax.freeze(held), total((x, start))
+
+    placed = jax.sharding.NamedSharding(mesh, rows)
+    x = np.arange(128 * 64, dtype=np.float32).reshape(128, 64)
+    start = np.full((128, 64), 2.0, np.float32)
+    held, summed_pair = accumulated(jax.device_put(x, placed), jax.device_put(start, placed))
+    np.testing.assert_array_equal(held, start + 2 * x)
+    np.testing.assert_array_equal(summed_pair, x + start)
