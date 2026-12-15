@@ -18,6 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
+from reference_error import assert_as_exact, with_gradients
 from rl_support import TinyHead, assert_filled_batch_invariants
 from steady_state import steady_state
 
@@ -283,3 +284,66 @@ def test_a_grpo_policy_rewarded_for_its_language_learns_it():
         return {"training raises the held-out reward": np.log(after / before)}
 
     assert_learns(gains, "a GRPO policy learning its language", units=COUNT_RUNS)
+
+
+OPRD_SEEDS = 32
+"""Check 1's declared seeds for on-policy reverse distillation's projected surrogate against its dense formula."""
+
+
+def _oprd_drawn(seed):
+    """Two rows of five tokens over a vocabulary of 16, each token's support four of its ids (two padded on
+    one, one token's target ignored), its teacher's log-probabilities, its ascent weight and a cotangent."""
+    rng = np.random.default_rng([0x0B7D, seed])
+    rows, width, features, vocab, kept = 2, 5, 8, 16, 4
+    ids = np.stack([np.stack([rng.choice(vocab, kept, replace=False) for _ in range(width)])
+                    for _ in range(rows)])
+    targets = np.where(rng.random((rows, width)) < 0.5, ids[..., 0], ids[..., 1])
+    ids[0, -1, 2:] = -1
+    targets[1, 0] = -1
+    return (jnp.asarray(rng.standard_normal((rows, width, features)), jnp.float32),
+            jnp.asarray(rng.standard_normal((features, vocab)), jnp.float32), jnp.asarray(ids, jnp.int32),
+            jnp.asarray(targets, jnp.int32), jnp.asarray(rng.standard_normal((rows, width, kept)), jnp.float32),
+            jnp.asarray(rng.standard_normal((rows, width)), jnp.float32),
+            jnp.asarray(rng.standard_normal(()), jnp.float32))
+
+
+def _oprd_dense(hidden, matrix, ids, targets, teacher, ascent):
+    """The surrogate's formula over the full vocabulary's logits read at each support (the plain arm), and
+    each token's projection of its ascent on its descent."""
+    z = jnp.take_along_axis(jnp.einsum("bsd,dv->bsv", hidden, matrix), jnp.maximum(ids, 0), axis=-1)
+    valid = (ids >= 0) & (targets >= 0)[..., None] & (ascent != 0)[..., None]
+    log_pi = jax.nn.log_softmax(jnp.where(valid, z, -jnp.inf), axis=-1, where=valid)
+    log_teacher = jax.nn.log_softmax(jnp.where(valid, teacher, -jnp.inf), axis=-1, where=valid)
+    pi = jnp.where(valid, jnp.exp(log_pi), 0.0)
+    ratio = jnp.where(valid, log_pi - log_teacher, 0.0)
+    raw = jnp.where(valid, -pi * (ratio - jnp.sum(pi * ratio, axis=-1, keepdims=True)), 0.0)
+    direction = raw / jnp.sqrt(jnp.sum(raw * raw, axis=-1, keepdims=True) + jnp.finfo(z.dtype).tiny)
+    ascending = jnp.where(valid, ascent[..., None] * ((ids == targets[..., None]) - pi), 0.0)
+    projection = jnp.where(jnp.any(valid, axis=-1), jnp.sum(ascending * direction, axis=-1), 0.0)
+    coefficient = jax.lax.stop_gradient(jnp.maximum(projection, 0.0)[..., None] * direction)
+    return -jnp.sum(coefficient * jnp.where(valid, z, 0.0)), projection
+
+
+def test_on_policy_reverse_distillations_surrogate_is_its_dense_formula_over_each_support():
+    """`chunked.oprd_surrogate_loss`, the head's support rows scored a block of tokens at a time and
+    rematerialized, is as exact as its formula over the full vocabulary's logits read at each support, in
+    its loss and its derivative in the hidden states (check 1); and a token whose ascent disagrees with the
+    teacher's descent (`<g, d> <= 0`), or that has no support or an ignored target, moves nothing."""
+    from dew.nn.protocols import OutputTable
+    from dew.objectives.lm.chunked import oprd_surrogate_loss
+
+    def blocked(hidden, matrix, ids, targets, teacher, ascent, cotangent):
+        return with_gradients(lambda hidden: oprd_surrogate_loss(
+            hidden, OutputTable(matrix, vocab_major=False), targets, ids, teacher, ascent)[0])(hidden, cotangent)
+
+    def dense(hidden, matrix, ids, targets, teacher, ascent, cotangent):
+        return with_gradients(lambda hidden: _oprd_dense(hidden, matrix, ids, targets, teacher, ascent)[0])(
+            hidden, cotangent)
+
+    assert_as_exact(blocked, dense, _oprd_drawn, "on-policy reverse distillation's surrogate", seeds=OPRD_SEEDS)
+    hidden, matrix, ids, targets, teacher, ascent, _ = _oprd_drawn(0)
+    _, projection = _oprd_dense(hidden, matrix, ids, targets, teacher, ascent)
+    gradient = jax.grad(lambda hidden: oprd_surrogate_loss(
+        hidden, OutputTable(matrix, vocab_major=False), targets, ids, teacher, ascent)[0])(hidden)
+    still = np.asarray(projection) <= 0
+    assert still.any() and (~still).any() and not np.any(np.asarray(gradient)[still]), projection

@@ -1615,6 +1615,72 @@ def support_log_probs(hidden, head: OutputTable, targets, support_ids, support_c
     return _over_supports(jax.lax.map(chunk, pieces).swapaxes(0, 1).reshape(ids.shape), ids, columns, targets)
 
 
+def oprd_surrogate_loss(hidden, head: OutputTable, targets, support_ids, teacher_log_probs, ascent_weights, *,
+                        temperature: float = 1.0) -> tuple[jax.Array, dict[str, jax.Array]]:
+    """On-policy reverse distillation's projected surrogate over each token's top-K support `S_t`: summed over
+    the tokens, `-sum_{k in S_t} sg(max(0, <g_t, d_t>) d_{t,k}) z_{t,k}`, its gradient in the logits `z` the
+    policy's ascent `g_t = c_t (e_{y_t} - pi_t)` (`c_t` the token's `ascent_weights`, the policy loss's
+    `-d total / d log pi_t`) moved along `d_t`, the unit reverse-KL descent toward the teacher on the
+    support, `-pi_t (r_t - E_pi[r_t])` normed, `r = log pi - log pi_teacher`, where the two agree
+    (`<g_t, d_t> > 0`) and not at all where they do not. `pi` and the teacher's `teacher_log_probs` are each
+    renormalized on the support in at least float32; the coefficient is held still, so only `z` carries a
+    derivative.
+
+    `hidden` `[B, S, features]`, `targets` `[B, S]` (a negative id ignored), `support_ids` `[B, S, K]` (-1 on
+    padding), `teacher_log_probs` `[B, S, K]`, `ascent_weights` `[B, S]`. Only the support's head rows are
+    scored, through the head's own product (`head_product`), a block of tokens at a time within
+    `SUPPORT_BLOCK` entries and rematerialized in the backward pass, as `support_log_probs` scores them: no
+    `[B, S, vocab]` logits, nor a `[B, S, K, features]` gather across blocks. Returns the loss and, over the
+    tokens it moves, the share whose ascent agrees with the descent (`oprd/agree_frac`) and the mean
+    projection (`oprd/proj_mean`)."""
+    hidden = head.states(hidden)
+    held = jnp.asarray(head.scored_matrix())
+    table = held if head.vocab_major else held.T
+    rows, width, kept = support_ids.shape
+    block = max(1, min(width, SUPPORT_BLOCK // max(1, rows * kept)))
+    blocks = -(-width // block)
+    pad = blocks * block - width
+
+    def pieces(value, fill):
+        padded = jnp.pad(value, [(0, 0), (0, pad)] + [(0, 0)] * (value.ndim - 2), constant_values=fill)
+        return padded.reshape(rows, blocks, block, *value.shape[2:]).swapaxes(0, 1)
+
+    @jax.checkpoint
+    def chunk(carried, piece):
+        states, labels, ids, teacher, ascent = piece
+        valid = (ids >= 0) & (labels >= 0)[..., None] & (ascent != 0)[..., None]
+        moving = jnp.any(valid, axis=-1)
+        chosen = jnp.maximum(ids, 0)
+        logits = head_product('btd,btkd->btk', states, table[chosen], head.precision, compute=head.compute)
+        scale, bias = (None if terms is None else terms[chosen] for terms in (head.scale, head.bias))
+        z = capped_logits(scaled_logits(logits, scale, bias), head.softcap, temperature)
+        wide = at_least_fp32(z.dtype)
+        log_pi = jax.nn.log_softmax(jnp.where(valid, z.astype(wide), -jnp.inf), axis=-1, where=valid)
+        log_teacher = jax.nn.log_softmax(jnp.where(valid, teacher.astype(wide), -jnp.inf), axis=-1,
+                                         where=valid)
+        pi = jnp.where(valid, jnp.exp(log_pi), 0.0)
+        ratio = jnp.where(valid, log_pi - log_teacher, 0.0)
+        raw = jnp.where(valid, -pi * (ratio - jnp.sum(pi * ratio, axis=-1, keepdims=True)), 0.0)
+        direction = raw / jnp.sqrt(jnp.sum(raw * raw, axis=-1, keepdims=True) + jnp.finfo(wide).tiny)
+        target = valid & (ids == labels[..., None])
+        ascending = jnp.where(valid, ascent.astype(wide)[..., None] * (target.astype(wide) - pi), 0.0)
+        projection = jnp.where(moving, jnp.sum(ascending * direction, axis=-1), 0.0)
+        agreeing = jnp.maximum(projection, 0.0)
+        coefficient = jax.lax.stop_gradient(agreeing[..., None] * direction)
+        loss = -jnp.sum(coefficient * jnp.where(valid, z.astype(wide), 0.0))
+        total, agree, active, projected = carried
+        return (total + loss, agree + jnp.sum(moving & (projection > 0)), active + jnp.sum(moving),
+                projected + jnp.sum(agreeing)), None
+
+    zero = jnp.zeros((), jnp.float32)
+    (total, agree, active, projected), _ = jax.lax.scan(
+        chunk, (zero, jnp.zeros((), jnp.int32), jnp.zeros((), jnp.int32), zero),
+        (pieces(hidden, 0), pieces(targets, -1), pieces(support_ids, -1), pieces(teacher_log_probs, 0),
+         pieces(ascent_weights, 0)))
+    moved = jnp.maximum(active, 1).astype(jnp.float32)
+    return total, {"oprd/agree_frac": agree.astype(jnp.float32) / moved, "oprd/proj_mean": projected / moved}
+
+
 def logits_support_log_probs(logits, targets, support_ids, support_columns, *, temperature: float = 1.0):
     """`support_log_probs` over a head no matrix gives: `[B, S, vocab]`
     logits, the model's exact head's (`LogitsFromHidden`) or its own
