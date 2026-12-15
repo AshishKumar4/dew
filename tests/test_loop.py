@@ -1247,23 +1247,19 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
 def test_a_residual_read_passs_reverse_reaches_what_its_sub_blocks_sow():
     """A training step's later residual-read passes over expert layers, each pass's two sub-blocks of three
     one scan of their period on the write-once reverse (`spanned.spanned_run`), a loss reading what its
-    routers sow (their scores' squares summed beside the logits, a balance loss's input): in float64, its
-    output and its parameters' gradients those of the same passes traced a sub-block at a time (an inference
-    call's) within float64's rounding of their computation (`assert_computes_the_oracle`), its reverse
-    taking the cotangent of what each sub-block sows beside its output's, where it took its output's alone
-    (its experts' gradients off by their own size)."""
-    from arm_arithmetic import float64_held
-    from reference_error import assert_computes_the_oracle, chain_roundings
+    routers sow (their scores' squares summed beside the logits, a balance loss's input): its output and
+    its parameters' gradients on par with the same passes traced a sub-block at a time (an inference call's,
+    check 1), its reverse taking the cotangent of what each sub-block sows beside its output's, where it
+    took its output's alone."""
     from test_residual_reads import moved_reads
 
     from dew.nn.backbones.decoder_block import Mixture
     from dew.nn.moe import ROUTER_COLLECTION
 
-    narrow = tiny(num_layers=6, dtype="float32", mixture=Mixture(experts=4, top_k=2),
-                  loop=Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3))))
-    model = narrow.clone(dtype=jnp.float64)
+    plain = tiny(num_layers=6, dtype="float32", mixture=Mixture(experts=4, top_k=2),
+                 loop=Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3))))
 
-    def results(*, train: bool):
+    def results(model, *, train: bool):
         def output(params, rest, ids):
             variables = {**rest, "params": params}
             logits, sown = model.apply(variables, ids, train=train, mutable=[ROUTER_COLLECTION])
@@ -1276,19 +1272,16 @@ def test_a_residual_read_passs_reverse_reaches_what_its_sub_blocks_sow():
 
         return jax.jit(run)
 
-    rng = np.random.default_rng(16804)
-    ids = jnp.asarray(rng.integers(0, VOCAB, (2, 16)), jnp.int32)
-    variables = moved_reads(nn.unbox(narrow.init(jax.random.key(0), ids)), 0)
-    rest = {name: tree for name, tree in variables.items() if name != "params"}
-    with jax.enable_x64(new_val=True):
-        given = (*float64_held((variables["params"], rest)), ids,
-                 float64_held(rng.standard_normal((2, 16, VOCAB))))
-        apart = results(train=False)
-        roundings = chain_roundings(jax.make_jaxpr(apart)(*given))
-        spanned = jax.tree.leaves(results(train=True)(*given))
-        for ours, traced in zip(spanned, jax.tree.leaves(apart(*given)), strict=True):
-            assert_computes_the_oracle(np.asarray(ours), np.asarray(traced), "a residual-read pass's span",
-                                       roundings=roundings)
+    def draw(seed):
+        rng = np.random.default_rng([16804, seed])
+        ids = jnp.asarray(rng.integers(0, VOCAB, (8, 16)), jnp.int32)
+        variables = moved_reads(nn.unbox(plain.init(jax.random.key(seed), ids)), seed)
+        rest = {name: tree for name, tree in variables.items() if name != "params"}
+        return variables["params"], rest, ids, rng.standard_normal((8, 16, VOCAB)).astype(np.float32)
+
+    assert_as_exact(results(plain, train=True), dew_path(results(plain, train=False)), draw,
+                    "a residual-read pass's span over expert layers", seeds=UNROLLED_SEEDS,
+                    truth_fn=results(plain.clone(dtype=jnp.float64), train=False))
 
 
 def _first_layer_traces(function, *args):
@@ -1376,7 +1369,8 @@ def test_a_looped_hybrids_parts_trace_their_period_once_whatever_its_repeats(exi
 
     three, six = size(3), size(6)
     assert six - three < three / 10, (three, six)
-    assert size(4, "plain") - size(3, "plain") > three / 4, three
+    # A repeat unrolled grows it alike at any count: one more of one or two, the fewest layers to trace.
+    assert size(2, "plain") - size(1, "plain") > three / 4, three
 
 
 @attending("reference")
