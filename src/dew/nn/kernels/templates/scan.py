@@ -50,8 +50,19 @@ def release_states(a, b, entering, exchanged, *, interpret):
     if interpret:
         return _interpreted(a, b, entering, reverse=False, exclusive=False)[0]
     layout, scalar = blocked(a.size), plgpu.Layout.WG_SPLAT(())
+    return plgpu.inline_mgpu(arg_types=(layout, layout, scalar, plgpu.RefType()),
+                             return_type=plgpu.ShapeDtypeStruct(a.shape, a.dtype, layout=layout))(
+                                 Released())(a, b, entering, exchanged)
 
-    def emit(_ctx, aa, bb, h, scratch):
+
+@dataclasses.dataclass(frozen=True)
+class Released:
+    """`release_states`' body (`plgpu.inline_mgpu`'s): a thread's running pairs, the warpgroup's prefix
+    through `scratch`, and each position's state past the state `h` entering the block. A form of its own
+    type, so a launch holding it is keyed by its fields (`kept_lowerings`), not its identity."""
+
+    def __call__(self, ctx, aa, bb, h, scratch):
+        del ctx
         av, bv = aa.registers.flat[0], bb.registers.flat[0]
         count = ir.VectorType(av.type).shape[0]
         f32 = ir.F32Type.get()
@@ -65,10 +76,6 @@ def release_states(a, b, entering, exchanged, *, interpret):
         regs = aa.registers.copy()
         regs.flat[0] = vector.from_elements(av.type, [_fused(left, before, right) for left, right in pairs])
         return fa.FragmentedArray(_registers=regs, _layout=aa.layout, _is_signed=None)
-
-    return plgpu.inline_mgpu(arg_types=(layout, layout, scalar, plgpu.RefType()),
-                             return_type=plgpu.ShapeDtypeStruct(a.shape, a.dtype, layout=layout))(
-                                 emit)(a, b, entering, exchanged)
 
 
 def scratch():
@@ -125,8 +132,22 @@ def linear_scan(decays: jax.Array, writes: jax.Array, carried: jax.Array, exchan
         arg_types=(layout, layout, scalar, plgpu.RefType()),
         return_type=(plgpu.ShapeDtypeStruct((positions,), jnp.dtype(jnp.float32), layout=layout),
                      plgpu.ShapeDtypeStruct((), jnp.dtype(jnp.float32), layout=scalar)),
-    )(lambda ctx, a, b, h, ref: _scanned(a, b, h, ref, reverse, exclusive))
+    )(Scanned(reverse, exclusive))
     return scanned(decays, writes, carried, exchanged)
+
+
+@dataclasses.dataclass(frozen=True)
+class Scanned:
+    """`linear_scan`'s body (`plgpu.inline_mgpu`'s, `_scanned`), its direction and its exclusion its
+    fields. A form of its own type, so a launch holding it is keyed by its fields (`kept_lowerings`), not
+    its identity."""
+
+    reverse: bool
+    exclusive: bool
+
+    def __call__(self, ctx, a, b, h, ref):
+        del ctx
+        return _scanned(a, b, h, ref, self.reverse, self.exclusive)
 
 
 def log_states(log_decays, writes, carried, exchanged, *, final_ref=None, exclusive=False, interpret=False):
@@ -146,9 +167,21 @@ def log_states(log_decays, writes, carried, exchanged, *, final_ref=None, exclus
     refs = () if final_ref is None else (final_ref,)
     args = (layout, layout, scalar, plgpu.RefType(), *(plgpu.RefType() for _ in refs))
     returned = plgpu.ShapeDtypeStruct((positions,), jnp.dtype(jnp.float32), layout=layout)
-    outlined = plgpu.inline_mgpu(arg_types=args, return_type=returned)(
-        lambda ctx, g, b, h, scratch, *dest: _log_scanned(g, b, h, scratch, exclusive, last_to=dest))
+    outlined = plgpu.inline_mgpu(arg_types=args, return_type=returned)(LogScanned(exclusive))
     return outlined(log_decays, writes, carried, exchanged, *refs)
+
+
+@dataclasses.dataclass(frozen=True)
+class LogScanned:
+    """`log_states`' body (`plgpu.inline_mgpu`'s, `_log_scanned`), its exclusion its field, the shared
+    scalar the state past the block is stored in its last operand where given. A form of its own type, so a
+    launch holding it is keyed by its fields (`kept_lowerings`), not its identity."""
+
+    exclusive: bool
+
+    def __call__(self, ctx, g, b, h, scratch, *dest):
+        del ctx
+        return _log_scanned(g, b, h, scratch, self.exclusive, last_to=dest)
 
 
 BANKS = 32
@@ -181,8 +214,18 @@ def to_striped(values: jax.Array, staged) -> jax.Array:
     moved: Callable[..., jax.Array] = plgpu.inline_mgpu(
         arg_types=(blocked(positions), plgpu.RefType()),
         return_type=plgpu.ShapeDtypeStruct((positions,), jnp.dtype(jnp.float32), layout=striped(positions)),
-    )(lambda ctx, x, ref: _to_striped(x, ref))
+    )(Striped())
     return moved(values, staged)
+
+
+@dataclasses.dataclass(frozen=True)
+class Striped:
+    """`to_striped`'s body (`plgpu.inline_mgpu`'s, `_to_striped`). A form of its own type, so a launch
+    holding it is keyed by its fields (`kept_lowerings`), not its identity."""
+
+    def __call__(self, ctx, x, ref):
+        del ctx
+        return _to_striped(x, ref)
 
 
 def _to_striped(x: fa.FragmentedArray, staged):
@@ -220,8 +263,17 @@ def compensated_columns(pairs, running) -> None:
     once when done. The terms staged, and the threads met, before: a Pallas store a row at a time met the
     warpgroup at each, much of a running prefix's warp time an emulated GH200's. Additions alone, so no
     multiply contracts into them."""
-    plgpu.inline_mgpu(arg_types=(plgpu.RefType(),) * 2, return_type=())(
-        lambda ctx, *refs: _compensated_columns(*refs))(pairs, running)
+    plgpu.inline_mgpu(arg_types=(plgpu.RefType(),) * 2, return_type=())(CompensatedColumns())(pairs, running)
+
+
+@dataclasses.dataclass(frozen=True)
+class CompensatedColumns:
+    """`compensated_columns`' body (`plgpu.inline_mgpu`'s, `_compensated_columns`). A form of its own type,
+    so a launch holding it is keyed by its fields (`kept_lowerings`), not its identity."""
+
+    def __call__(self, ctx, pairs, running) -> None:
+        del ctx
+        _compensated_columns(pairs, running)
 
 
 def suffix_columns(terms) -> None:
@@ -232,8 +284,17 @@ def suffix_columns(terms) -> None:
     `THREADS`), its loads and stores its own words, and the warpgroup met once when done. Additions alone, so
     no multiply contracts into them."""
     assert terms.shape[1] <= THREADS, "a column a thread"
-    plgpu.inline_mgpu(arg_types=(plgpu.RefType(),), return_type=())(lambda ctx, ref: _suffix_columns(ref))(
-        terms)
+    plgpu.inline_mgpu(arg_types=(plgpu.RefType(),), return_type=())(SuffixColumns())(terms)
+
+
+@dataclasses.dataclass(frozen=True)
+class SuffixColumns:
+    """`suffix_columns`' body (`plgpu.inline_mgpu`'s, `_suffix_columns`). A form of its own type, so a
+    launch holding it is keyed by its fields (`kept_lowerings`), not its identity."""
+
+    def __call__(self, ctx, ref) -> None:
+        del ctx
+        _suffix_columns(ref)
 
 
 def _suffix_columns(ref) -> None:
@@ -269,8 +330,17 @@ def _column_sums(rows, term, store, pair):
 def zeroed_columns(running) -> None:
     """Each column's running pair in `running`, a plain fp32 shared tile `(2, THREADS)`, set to zero, a column
     a thread in its own words (`compensated_columns`' starting pairs), the warpgroup met once when done."""
-    plgpu.inline_mgpu(arg_types=(plgpu.RefType(),), return_type=())(lambda ctx, ref: _zeroed_columns(ref))(
-        running)
+    plgpu.inline_mgpu(arg_types=(plgpu.RefType(),), return_type=())(ZeroedColumns())(running)
+
+
+@dataclasses.dataclass(frozen=True)
+class ZeroedColumns:
+    """`zeroed_columns`' body (`plgpu.inline_mgpu`'s, `_zeroed_columns`). A form of its own type, so a
+    launch holding it is keyed by its fields (`kept_lowerings`), not its identity."""
+
+    def __call__(self, ctx, ref) -> None:
+        del ctx
+        _zeroed_columns(ref)
 
 
 def _zeroed_columns(running) -> None:
@@ -317,8 +387,18 @@ def summed(values: jax.Array, exchanged, *, interpret: bool = False) -> jax.Arra
     total: Callable[..., jax.Array] = plgpu.inline_mgpu(
         arg_types=(blocked(positions), plgpu.RefType()),
         return_type=plgpu.ShapeDtypeStruct((), jnp.dtype(jnp.float32), layout=plgpu.Layout.WG_SPLAT(())),
-    )(lambda ctx, x, ref: _summed(x, ref))
+    )(Summed())
     return total(values, exchanged)
+
+
+@dataclasses.dataclass(frozen=True)
+class Summed:
+    """`summed`'s body (`plgpu.inline_mgpu`'s, `_summed`). A form of its own type, so a launch holding it
+    is keyed by its fields (`kept_lowerings`), not its identity."""
+
+    def __call__(self, ctx, x, ref):
+        del ctx
+        return _summed(x, ref)
 
 
 def grouped_summed(values: jax.Array, group: int, *, interpret: bool = False) -> jax.Array:
@@ -334,8 +414,21 @@ def grouped_summed(values: jax.Array, group: int, *, interpret: bool = False) ->
     total: Callable[..., jax.Array] = plgpu.inline_mgpu(
         arg_types=(layout,), return_type=plgpu.ShapeDtypeStruct((positions,), jnp.dtype(jnp.float32),
                                                                 layout=layout),
-    )(lambda ctx, x: _grouped_summed(x, group))
+    )(GroupedSummed(group))
     return total(values)
+
+
+@dataclasses.dataclass(frozen=True)
+class GroupedSummed:
+    """`grouped_summed`'s body (`plgpu.inline_mgpu`'s, `_grouped_summed`), its group's threads its field. A
+    form of its own type, so a launch holding it is keyed by its fields (`kept_lowerings`), not its
+    identity."""
+
+    group: int
+
+    def __call__(self, ctx, x):
+        del ctx
+        return _grouped_summed(x, self.group)
 
 
 def _grouped_summed(x: fa.FragmentedArray, group: int):
