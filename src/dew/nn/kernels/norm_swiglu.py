@@ -1494,14 +1494,15 @@ def sinkhorn_checkpoints(size: int, iters: int, warps: int) -> int | None:
     """The fewest rounds between the states a Sinkhorn reverse keeps (`_sinkhorn_pulled`: each round a row
     and a column normalization, past the first's columns) of an `[size, size]` matrix normalized `iters`
     times, a matrix a thread of `warps` warps, so its live fp32 values fit the thread's registers
-    (`rows.thread_registers`): its `WORKING` matrices, two lines' sums and its kept states, each two matrices
-    (carried through the loops that form and read it); None where even one kept state does not fit. A
-    compile-only H100's and B200's reverse: [4, 4] at 20 iterations keeping seven states spilled 648 bytes
-    at 255 registers; [5, 5] keeping four held 234, [6, 6] keeping one 254."""
+    (`rows.thread_registers`): its `WORKING` matrices, two lines' sums and its kept states, each three
+    matrices (the state and the round recomputed from it, which ptxas forms ahead of the cotangent where it
+    unrolls a segment's short loops); None where even one kept state does not fit. A compile-only H100's
+    and B200's reverse at 20 iterations: [3, 3] keeping ten states (two rounds apart) spilled a kilobyte,
+    [4, 4] keeping four held 148 registers; [5, 5] at 5 iterations keeping two spilled 80 bytes."""
     from dew.nn.kernels.templates import rows
 
     rounds = max(iters - 1, 1)
-    kept = ((rows.thread_registers(warps) - 2 * size) // (size * size) - WORKING) // 2
+    kept = ((rows.thread_registers(warps) - 2 * size) // (size * size) - WORKING) // 3
     if kept < 1:
         return None
     return -(-rounds // min(kept, rounds))
