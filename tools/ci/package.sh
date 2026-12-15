@@ -26,7 +26,8 @@ trap 'rm -rf "$work"' EXIT
 # compromised CAs (2026-10-20).
 uv venv -q --seed -p "$python" "$work/build"
 "$work/build/bin/python" -m pip install -q -r tools/pip.txt
-"$work/build/bin/python" -m pip install -q build twine
+"$work/build/bin/python" -m pip install -q build twine auditwheel==6.8.2 patchelf==0.19.3.0 ziglang==0.17.1 \
+  cargo-zigbuild==0.25.0
 tree=$work/tree
 mkdir "$tree"
 git archive HEAD | tar -x -C "$tree"
@@ -42,7 +43,17 @@ fi
 (cd "$into" && ls) | sort > "$work/derived.txt"
 rm -rf "$dist"
 dist=$(mkdir -p "$dist" && cd "$dist" && pwd)
-(cd "$tree" && "$work/build/bin/python" -m build --outdir "$dist")
+# Rime's native module (setup.py) links against glibc 2.28's symbols alone, through zig's linker, so the wheel runs
+# where Dew's JAX build runs, not only where this machine's glibc does (tools/build_rust.sh's DEW_RUST_GLIBC).
+zig=$("$work/build/bin/python" -c 'import os, ziglang; print(os.path.dirname(ziglang.__file__))')
+(cd "$tree" && DEW_RUST_GLIBC=2.28 PATH="$zig:$work/build/bin:$PATH" "$work/build/bin/python" -m build --outdir "$dist")
+# A wheel carrying it is tagged for the oldest manylinux its symbols allow (auditwheel), which an index takes and an
+# installer for a manylinux platform resolves; a tree without rust/ builds a pure wheel, left as built.
+for built in "$dist"/*-linux_*.whl; do
+  [ -e "$built" ] || break
+  PATH="$work/build/bin:$PATH" "$work/build/bin/python" -m auditwheel repair -w "$dist" "$built" > /dev/null
+  rm "$built"
+done
 # The wheel's derivations are exactly the staged ones: every one, and none else.
 "$work/build/bin/python" -m zipfile -l "$dist"/*.whl | sed -n 's|.*dew/algebra/derived/\([^/ ]*\.json\) .*|\1|p' \
   | sort > "$work/shipped.txt"

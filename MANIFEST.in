@@ -1,3 +1,8 @@
 # The sdist is the package's source: the tests run from a checkout, where
 # their fixtures and support modules live, so none ship in it.
 prune tests
+# Rime, the wheel's native module's source (setup.py builds it through tools/build_rust.sh), without a build of it.
+graft rust
+prune rust/target
+include rust-toolchain.toml tools/build_rust.sh tools/rust_toolchain.sh
+exclude src/_rime*.so
