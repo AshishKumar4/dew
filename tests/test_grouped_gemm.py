@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from certified import lane
-from generation_support import INTERPRETS, here, lowers, on_the_host
+from generation_support import COMPILES_ON_CPU, INTERPRETS, here, lowers, on_the_host
 from jax.sharding import Mesh
 from native_certificates import forward_products, kernel_gradient_products, native_dot_ends
 from op_certificates import BFLOAT16, FLOAT16, FLOAT32
@@ -195,6 +195,31 @@ def test_a_grouped_derivation_weighs_each_tile_once_a_call():
                                          for _ in range(2)])()
     assert alone is not None and twice == [alone, alone], (alone, twice)
     assert weighed and max(weighed.values()) == 1, weighed.most_common(2)
+
+
+@pytest.mark.parametrize("arch", ["sm90", "sm100"])
+def test_a_grouped_call_bounded_by_its_tiles_shape_derives_the_tile_that_bound_as_a_rule_does(arch):
+    """A call's derivations bounding its tiles' area below the last tile's, as its filling does (`_filling`,
+    `derivation.derived`'s `fits`, each row of tiles placed once a call however many derivations weigh it:
+    a cold hybrid step's fillings took 11.6 s of its trace, 3.6 s so), each derive the tile a derivation
+    taking that bound as its own rule (`admits`, placing its rows afresh) does."""
+    launch = grouped_matmul.MosaicGmm()
+    operands = (jax.ShapeDtypeStruct((2048, 1024), jnp.bfloat16),
+                jax.ShapeDtypeStruct((1, 1024, 2560), jnp.bfloat16), jax.ShapeDtypeStruct((1,), jnp.int32))
+    bound = launch.bind(*operands, out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=True)
+
+    def bounded(target) -> list[tuple]:
+        found, tile = [], launch._derived(bound, target)
+        while tile is not None:
+            area = tile.block_m * tile.block_n
+            tile = launch._derived(bound, target, fits=lambda rows, columns, area=area: rows * columns < area)
+            found.append((tile, launch._derived(bound, target, admits=lambda each, area=area: (
+                each.block_m * each.block_n < area))))
+        return found
+
+    with generation.assumed(arch), generation.chosen(grouped_matmul="mosaic"):
+        found = tuning.one_call(bounded)(generation.gpu_target())
+    assert len(found) > 1 and all(tile == ruled for tile, ruled in found), found
 
 
 @lowers("sm90")
@@ -430,33 +455,67 @@ def test_products_joined_along_their_depths_walk_in_place_on_par_with_float64():
 
 
 @pytest.mark.parametrize("hooked", [False, True], ids=["plain", "epilogue"])
-def test_an_fp32_products_parts_are_one_joined_launch_on_par_with_float64(hooked):
-    """`gemm._in_parts` (row 16795): an fp32 product asked at the highest precision into twice as many columns
-    as its depth runs its operands' bf16 parts' six terms joined end to end along their depth, one launch of
-    an H100's template, its walk summing them and its epilogue on the whole sum (a launch a term wrote the
-    fp32 sum and read it back each); on par with XLA's fp32 product against float64 (check 1)."""
+@pytest.mark.parametrize(("generation_name", "gradient"), [("sm90", False), ("sm100", False), ("sm90", True)],
+                         ids=["sm90", "sm100", "sm90-kernel-gradient"])
+def test_an_fp32_products_parts_are_one_launch_on_par_with_float64(generation_name, gradient, hooked):
+    """An fp32 product asked at the highest precision runs as its operands' bf16 parts in one launch, its
+    epilogue on the whole sum, on par with XLA's fp32 product against float64 (check 1, row 16795): an
+    H100's launch forms them (`mosaic_gpu.formed_count`: its fp32 rows, read once, formed in registers a
+    step beside its matrix's streamed parts; a kernel gradient's, each consumer its share of a step's rows
+    and the whole cotangent, `mosaic_tgmm._formed_stages`); a B200's, whose products issue apart from its
+    consumers, runs their six terms joined end to end along their depth (`gemm._in_parts`; a launch a term
+    had written the fp32 sum and read it back each)."""
     sizes = jnp.asarray([96, 160], jnp.int32)
 
     def draw(seed):
         rng = np.random.default_rng(seed)
         return (jnp.asarray(rng.normal(size=(256, 128)), jnp.float32),
-                jnp.asarray(rng.normal(size=(2, 128, 256)) / 8, jnp.float32))
+                jnp.asarray(rng.normal(size=(256, 256) if gradient else (2, 128, 256)) / 8, jnp.float32))
 
     def product(kernel, dtype=jnp.float32):
         def run(x, w):
-            with generation.assumed("sm90"), generation.chosen(grouped_matmul=kernel):
-                return gemm.gemm(x.astype(dtype), w.astype(dtype), sizes, out_dtype=dtype,
-                                 precision=jax.lax.Precision.HIGHEST, interpret_on_cpu=True,
-                                 epilogue=Hook(jnp.tanh) if hooked else NO_HOOK)
+            options = {"out_dtype": dtype, "precision": jax.lax.Precision.HIGHEST, "interpret_on_cpu": True}
+            with generation.assumed(generation_name), generation.chosen(grouped_matmul=kernel):
+                if gradient:
+                    return gemm.gemm_t(x.astype(dtype), w.astype(dtype), sizes,
+                                       epilogue=jnp.tanh if hooked else None, **options)
+                return gemm.gemm(x.astype(dtype), w.astype(dtype), sizes,
+                                 epilogue=Hook(jnp.tanh) if hooked else NO_HOOK, **options)
         return run
 
     with tuning.seen() as launched:
         jax.eval_shape(product("mosaic"), *draw(0))
-    depths = [each.arguments.arguments["tokens"].shape[1] for each in launched
-              if isinstance(each.op, grouped_matmul.MosaicGmm)]
-    assert depths == [6 * 128], depths
-    assert_as_exact(jax.jit(product("mosaic")), jax.jit(product("xla")), draw, "fp32 parts joined",
+    op = grouped_matmul.MosaicTgmm if gradient else grouped_matmul.MosaicGmm
+    rows = [(each.arguments.arguments["tokens"].shape[1], each.arguments.arguments["tokens"].dtype)
+            for each in launched if isinstance(each.op, op)]
+    assert rows == {"sm90": [(128, jnp.float32)], "sm100": [(6 * 128, jnp.bfloat16)]}[generation_name], rows
+    assert_as_exact(jax.jit(product("mosaic")), jax.jit(product("xla")), draw, "fp32 parts in one launch",
                     seeds=SEEDS, truth_fn=product("xla", jnp.float64))
+
+
+@COMPILES_ON_CPU
+def test_an_fp32_products_formed_parts_compile_within_an_h100s_resources():
+    """`mosaic_gpu.formed_count` on a compile-only H100: a mixture's expert projection at the highest
+    precision and its input and kernel gradients, each one launch forming its fp32 operands' bf16 parts (row
+    16795), within its shared memory and registers."""
+    import fla_gdn_support as support
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    rows, depth, width, experts = 4096, 2048, 512, 8
+    shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.float32)
+
+    def step(x, w, dy):
+        sizes = jnp.full((experts,), rows // experts, jnp.int32)
+        def projected(x, w):
+            return gemm.gemm(x, w, sizes, out_dtype=jnp.float32, precision=jax.lax.Precision.HIGHEST)
+        out, pull = jax.vjp(projected, x, w)
+        return out, *pull(dy)
+
+    operands = shaped((rows, depth)), shaped((experts, depth, width)), shaped((rows, width))
+    with generation.chosen(grouped_matmul="mosaic"):
+        found = compile_mosaic_kernels([support.KernelCase("fp32 parts formed", lambda: (step, operands))],
+                                       "sm90")
+    assert not (failed := mosaic_failures(found)), "\n".join(failed)
 
 
 def test_a_gated_experts_pullback_is_a_blackwell_down_projections_epilogue():

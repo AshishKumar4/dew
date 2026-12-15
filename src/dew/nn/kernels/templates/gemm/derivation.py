@@ -46,7 +46,8 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
             programs: int | None = None, outputs: tuple = (), hooked: bool = False,
             operands: Callable | None = None, walked_rows: int | None = None,
             walk: Callable | None = None, narrower: bool = False,
-            turns_walk: Callable | None = None, gathered: Gathered | None = None) -> Tiles | None:
+            turns_walk: Callable | None = None, gathered: Gathered | None = None,
+            fits: Callable[[int, int], bool] | None = None, placed: dict | None = None) -> Tiles | None:
     """The one tile a GEMM mainloop runs on an instruction family's `layouts` (`bundles.layouts`, its bundles
     in preference order, which share its facts but their loaders and registers) for a call whose output has
     `rows` rows (a group's, on average, where `grouped`: a product's rows split among its groups) and `width`
@@ -68,7 +69,12 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     `walk(tile)`, a dense call's walk's seconds (`pricing.SplitWalk`), ranks a ping-pong family's tiles alone,
     at staged widths too where the launch stages them whole (`narrower`, `_derived_columns`); `turns_walk`,
     where no `walk` is given, the walk a call of one product a step compares its tiles' turns by (a grouped
-    or block-scaled call's, `_fewer_turns`).
+    or block-scaled call's, `_fewer_turns`); `fits(rows, columns)`, where given, the tile shapes it takes (a
+    smaller tile filling a wave's, `grouped_mosaic._filling`), read on a tile's shape alone; `placed`, the
+    rows of tiles it placed (`_held_row`), which a caller holds across its derivations of one call that
+    answer `candidate`, `launch_of`, `operands` and `walk` alike, so each derivation, however its `fits`
+    bounds it, places each row once (a cold hybrid step's derivations placed 43,052 rows, 16.9 s of its
+    trace, where each placed once a call: 5,407, 8.8 s).
 
     - Layout: at each shape and step, the first layout whose planner holds it (`resources.placed`): a
       producer's where its consumers' registers hold the tile, else one whose first consumer issues the
@@ -131,7 +137,8 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
                            multiprocessors=multiprocessors, target=target, candidate=candidate,
                            launch_of=launch_of, grouped=grouped, depths=depths, ragged=ragged, units=units,
                            dense=dense, programs=programs, outputs=outputs, hooked=hooked, operands=operands,
-                           walked_rows=walked_rows, walk=walk, narrower=narrower, gathered=gathered)
+                           walked_rows=walked_rows, walk=walk, narrower=narrower, gathered=gathered,
+                           fits=fits, placed={} if placed is None else placed)
     held = on(layouts)
     turned = None if held is not None and _widest(held, layouts[0]) else _turned(layouts)
     return held if turned is None else _fewer_turns(held, on(turned), walk or turns_walk)
@@ -141,7 +148,8 @@ def _derived_on(layouts: tuple, *, rows: int, depth: int | None, width: int, dty
                 target, candidate, launch_of, grouped: bool, depths: tuple[int, ...] | None, ragged: bool,
                 units: tuple[int, int, int], dense: bool, programs: int | None, outputs: tuple, hooked: bool,
                 operands: Callable | None, walked_rows: int | None, walk: Callable | None,
-                narrower: bool, gathered: Gathered | None) -> Tiles | None:
+                narrower: bool, gathered: Gathered | None, fits: Callable[[int, int], bool] | None,
+                placed: dict) -> Tiles | None:
     """Dew: `derived`'s tile on `layouts` at their accumulator turns."""
     # The facts the layouts share (their instruction family's); each layout's registers bound the shapes.
     family = layouts[0]
@@ -156,6 +164,9 @@ def _derived_on(layouts: tuple, *, rows: int, depth: int | None, width: int, dty
     price_of = functools.cache(functools.partial(  # each tile priced once (`_best_width`, `_scheduled`)
         _tile_cost, family=family, target=target, dtype=dtype, rows=rows, width=width, padded=padded,
         operands=operands, walk=ranked))
+    # What a row of its tiles reads besides the callables its caller answers alike (`derived`'s `placed`).
+    facts = (layouts, rows, depth, width, dtype, multiprocessors, target, grouped, depths, ragged, units,
+             dense, outputs, hooked, walked_rows, narrower, gathered, walk is None, operands is None)
 
     def tiled(consumers: int, programs: int, sharing: int, layouts: tuple) -> tuple[Tiles | None, bool]:
         """The tile `consumers` take at `programs` a multiprocessor on `layouts`, `sharing` of them splitting
@@ -166,11 +177,12 @@ def _derived_on(layouts: tuple, *, rows: int, depth: int | None, width: int, dty
         shaped = functools.partial(_shaped, consumers=consumers, programs=programs, rows=rows, width=width,
                                    multiprocessors=multiprocessors, grouped=padded, walked=walked_rows,
                                    pingpong=sharing < consumers, gathered=gathered)
-        held_tile = functools.partial(_held_tile, role=role, steps=steps, shaped=shaped, depth=depth,
-                                      itemsize=jnp.dtype(dtype).itemsize,
-                                      candidate=candidate, launch_of=launch_of, layouts=layouts,
-                                      target=target, programs=programs, price_of=price_of,
-                                      outputs=outputs, hooked=hooked)
+        row = functools.partial(_held_row, steps=steps, shaped=shaped, depth=depth,
+                                itemsize=jnp.dtype(dtype).itemsize, candidate=candidate, launch_of=launch_of,
+                                layouts=layouts, target=target, programs=programs, price_of=price_of,
+                                outputs=outputs, hooked=hooked)
+        held_tile = functools.partial(_held_tile, role=role, row=row, fits=fits, placed=placed.setdefault(
+            (facts, layouts, consumers, programs, sharing), {}))
         # Qwen3-8B's gate/up so takes 128 x 128, its 192-wide tile's rows shortened to 64 by its stages
         # (64 x 192 ran slower than 128 x 128). Where no width
         # stages busy at its balance, the widest staging busy at all, then the widest that holds.
@@ -360,67 +372,84 @@ def _tile_cost(tile: Tiles, *, family: mosaic.Family, target, dtype, rows: int, 
             1.0 / tile.block_m + 1.0 / columns)
 
 
-def _held_tile(block_n: int, held_rows: int, *, role: int, steps: list[int], shaped: Callable,
-               candidate: Callable, launch_of: Callable, layouts: tuple, target, programs: int,
-               price_of: Callable, outputs: tuple = (), hooked: bool = False, depth: int | None = None,
-               itemsize: int = 2) -> tuple["Tiles | None", bool]:
-    """`derived`'s tile at a width: the rows its registers or VMEM hold there (`held_rows`), shortened where
-    its stages do not fit, at the first step that plans busy, taking the least-priced busy tile under the
-    shared cost model (`_tile_cost`), and whether it stages deep enough to stay busy (those its family loads
-    ahead, beside the one consumed and those it keeps in flight); a column-local epilogue's ring short of
-    that depth, or one its consumers feed at it on a synchronous issuer, deepened where a smaller staging of
-    its outputs leaves room (`_ring_staged`). A deep walk, whose operand panels outgrow what L2 keeps for the
-    walks beside it (`pricing.panel_share` past one), takes the deepest step whose ring holds the depth the
-    shallowest step's busy ring holds: an A100's deep input gradient at 128 x 128 ran far faster at 64-deep
-    steps, two stages, than at 32-deep, five."""
-    family = layouts[0]
-    busy = busy_stages(family)
+def _held_tile(block_n: int, held_rows: int, *, role: int, row: Callable, placed: dict,
+               fits: Callable[[int, int], bool] | None = None) -> tuple["Tiles | None", bool]:
+    """`derived`'s tile at a width: of the rows its registers or VMEM hold there (`held_rows`) and each
+    shorter by a role, those of a shape `fits` takes where given, the least-priced busy tile their rows place
+    (`row`, `_held_row`, each placed once into `placed`) under the shared cost model (`_tile_cost`), and
+    whether it stages deep enough to stay busy; else the first tile a row places short of busy."""
     fallback = None
     best: tuple[tuple[float, float], Tiles] | None = None
     for block_m in range(held_rows, 0, -role):
-        share = pricing.panel_share(block_m, block_n, depth, itemsize, target)
-        deep = share is not None and share > 1
-        for step in steps:
-            def launches_of(layout, block_m=block_m, step=step):
-                shape = shaped(layout, block_m, block_n, step)
-                return [launch_of(shape)] if candidate(shape) else None
-
-            found = resources.placed(launches_of, layouts, target, programs=programs)
-            if found is None:
-                continue
-            layout, planned = found
-            tile = dataclasses.replace(shaped(layout, block_m, block_n, step), stages=planned[0].stages)
-            if not candidate(tile):
-                # A tile a compile of this process found spilling (`report.refused`) gives way to the next.
-                continue
-            if outputs and ((tile.stages < busy and hooked and layout.stores_chunks)
-                            or (tile.stages == busy and layout.feeds_itself and not layout.in_flight)):
-                # A column-local epilogue's ring short of busy where its outputs stage in chunks (its
-                # outputs and side tiles beside it: the paired backward's pulled launch, three outputs and two
-                # sides, row 1958), or one its consumers feed at its least busy depth on a synchronous issuer
-                # (mma.sync's, row 5634's input gradient), deepened by a smaller staging of its outputs. An
-                # epilogue read out whole is not (the lightning flow's paired gate/up, three outputs at
-                # 128 x 128 staged (64, 1), spilled); nor a fed ring whose products
-                # stay in flight (warpgroup MMA's: a swapped NVFP4 decode at 128 x 64 x 256 ran slower at
-                # four stages staged (32, 1) than at three unstaged on a GH200, row 5874).
-                least = mosaic.HOOK_COLUMNS if tile.stages < busy else mosaic.ACCUMULATOR_COLUMNS
-                tile = _ring_staged(tile, layout, outputs, candidate=candidate, launch_of=launch_of,
-                                    target=target, programs=programs, least=least)
-            if tile.stages >= busy or (deep and tile.stages * step >= busy * steps[-1]):
-                price = price_of(tile)
-                if price is None:
-                    return tile, True
-                if best is None or price < best[0]:
-                    best = (price, tile)
-                break
-            fallback = fallback or tile
+        if fits is not None and not fits(block_m, block_n):
+            continue
+        if (block_m, block_n) not in placed:
+            placed[block_m, block_n] = row(block_m, block_n)
+        short, busy = placed[block_m, block_n]
+        if busy is not None:
+            tile, price = busy
+            if price is None:
+                return tile, True
+            if best is None or price < best[0]:
+                best = (price, tile)
+        fallback = fallback or short
     if best is not None:
         return best[1], True
     return fallback, False
 
 
+def _held_row(block_m: int, block_n: int, *, steps: list[int], shaped: Callable, candidate: Callable,
+              launch_of: Callable, layouts: tuple, target, programs: int, price_of: Callable,
+              outputs: tuple = (), hooked: bool = False, depth: int | None = None,
+              itemsize: int = 2) -> tuple["Tiles | None", tuple["Tiles", tuple[float, float] | None] | None]:
+    """`_held_tile`'s row of `block_m` rows at `block_n` columns: the first tile it places short of busy, and
+    the tile at the first step that plans busy with its price (`price_of`, None where the target states no
+    tensor rate), staging deep enough to stay busy (those its family loads ahead, beside the one consumed and
+    those it keeps in flight); a column-local epilogue's ring short of that depth, or one its consumers feed
+    at it on a synchronous issuer, deepened where a smaller staging of its outputs leaves room
+    (`_ring_staged`). A deep walk, whose operand panels outgrow what L2 keeps for the walks beside it
+    (`pricing.panel_share` past one), takes the deepest step whose ring holds the depth the shallowest step's
+    busy ring holds: an A100's deep input gradient at 128 x 128 ran far faster at 64-deep steps, two stages,
+    than at 32-deep, five."""
+    family = layouts[0]
+    busy = busy_stages(family)
+    share = pricing.panel_share(block_m, block_n, depth, itemsize, target)
+    deep = share is not None and share > 1
+    short = None
+    for step in steps:
+        def launches_of(layout, step=step):
+            shape = shaped(layout, block_m, block_n, step)
+            return [launch_of(shape)] if candidate(shape) else None
+
+        found = resources.placed(launches_of, layouts, target, programs=programs)
+        if found is None:
+            continue
+        layout, planned = found
+        tile = dataclasses.replace(shaped(layout, block_m, block_n, step), stages=planned[0].stages)
+        if not candidate(tile):
+            # A tile a compile of this process found spilling (`report.refused`) gives way to the next.
+            continue
+        if outputs and ((tile.stages < busy and hooked and layout.stores_chunks)
+                        or (tile.stages == busy and layout.feeds_itself and not layout.in_flight)):
+            # A column-local epilogue's ring short of busy where its outputs stage in chunks (its
+            # outputs and side tiles beside it: the paired backward's pulled launch, three outputs and two
+            # sides, row 1958), or one its consumers feed at its least busy depth on a synchronous issuer
+            # (mma.sync's, row 5634's input gradient), deepened by a smaller staging of its outputs. An
+            # epilogue read out whole is not (the lightning flow's paired gate/up, three outputs at
+            # 128 x 128 staged (64, 1), spilled); nor a fed ring whose products
+            # stay in flight (warpgroup MMA's: a swapped NVFP4 decode at 128 x 64 x 256 ran slower at
+            # four stages staged (32, 1) than at three unstaged on a GH200, row 5874).
+            least = mosaic.HOOK_COLUMNS if tile.stages < busy else mosaic.ACCUMULATOR_COLUMNS
+            tile = _ring_staged(tile, layout, outputs, candidate=candidate, launch_of=launch_of,
+                                target=target, programs=programs, least=least)
+        if tile.stages >= busy or (deep and tile.stages * step >= busy * steps[-1]):
+            return short, (tile, price_of(tile))
+        short = short or tile
+    return short, None
+
+
 def busy_stages(family: mosaic.Family) -> int:
-    """The ring a tile of `family` stages to keep its products fed (`_held_tile`'s busy tiles): those its
+    """The ring a tile of `family` stages to keep its products fed (`_held_row`'s busy tiles): those its
     family loads ahead, beside the one consumed and those it keeps in flight."""
     return 1 + family.loads_ahead + family.in_flight
 
