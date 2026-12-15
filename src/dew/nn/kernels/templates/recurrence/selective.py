@@ -578,7 +578,7 @@ def _blocked_walk(walk: _BlockedChannel, blocks: int, *, repair: bool) -> None:
             y = (_blocked_exceptional(*arguments) if range_ref is None else
                  lax.cond(range_ref[row, channel, k] != 0, lambda: _blocked_exceptional(*arguments),
                           lambda: _blocked_ordinary(*arguments)))
-        plgpu.store(y_ref.at[row, channel, span], y.astype(y_ref.dtype), optimized=False)
+        block_scan.owned_store(y_ref.at[row, channel, span], y.astype(y_ref.dtype))
         return carry
 
     for n in range(states):
@@ -1021,12 +1021,17 @@ def _added(ref, value, *, layout, staged, plain: bool) -> None:
     mamba_ssm's, and a declared contract (row 4448). A run asking its reductions ordered
     (`--xla_gpu_deterministic_ops`, `deterministic_ops_requested`) takes the fixed order instead: a program
     owns a buffer and walks the channels it holds in their order, adding plainly, every run's bits the same,
-    at a slower step (summed in shared memory instead, slower still)."""
+    at a slower step (summed in shared memory instead, slower still). Either add orders against no other
+    thread's access: a plain one reads and writes the thread's own positions (`block_scan.owned_store`), an
+    atomic one adds into global memory past `to_striped`'s exchange, whose own barriers order its shared
+    memory, so neither waits on Pallas's warpgroup barriers (`unsafe_no_auto_barrier`), two a state a
+    block."""
     if plain:
         held = plgpu.load(ref, layout=layout, optimized=False).astype(jnp.float32)
-        plgpu.store(ref, held + value, optimized=False)
+        block_scan.owned_store(ref, held + value)
         return
-    plgpu.atomic_add(ref, block_scan.to_striped(value, staged), optimized=False)
+    plgpu.atomic_add(ref, block_scan.to_striped(value, staged), optimized=False,
+                     unsafe_no_auto_barrier=True)
 
 
 @tuning.lowered_once(("scan",))
@@ -1125,8 +1130,8 @@ def backward(x, dt, b, c, parameters, entered, resets, dy, dfinal, scan: Scan, t
             dx, ddt = lax.fori_loop(0, states, state, (dx_init, jnp.zeros((positions,), jnp.float32)))
             dx = dx * (1 / room)
             ddt = ddt * jnp.float32(1 / STATE_SCALE)
-            plgpu.store(dx_ref.at[row, channel, span], dx.astype(dx_ref.dtype), optimized=False)
-            plgpu.store(ddt_ref.at[row, channel, span], ddt.astype(ddt_ref.dtype), optimized=False)
+            block_scan.owned_store(dx_ref.at[row, channel, span], dx.astype(dx_ref.dtype))
+            block_scan.owned_store(ddt_ref.at[row, channel, span], ddt.astype(ddt_ref.dtype))
             return d_skip + block_scan.summed(dys * xs, exchanged, interpret=interpret)
 
         def turned(turn, carry):
