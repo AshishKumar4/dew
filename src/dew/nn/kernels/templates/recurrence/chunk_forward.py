@@ -276,11 +276,12 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
     (`mainloop_backward.gradients`' `inverse` and `kept`): each chunk's inverse under a decay a head
     (`_solved`'s, None otherwise or where the call `keeps` none, `forward`'s), as fla's backward keeps its
     `A`, and the launches' weighted keys, memories, corrected values, a forked call's stored slots and under
-    a decay a key dimension its prefix and its scores, `(w, h, corrected, stored, prefix, scores)`, which the
-    port keeps unless a remat rung recomputes them (`residuals.RECOMPUTED`), the caller's choice: the prefix
-    and the scores, kept as fla_kda keeps its decay's cumulative sum and its `Aqk`, spare the backward the
-    prefix's launch and its two intra walks (the walks 218 us of a Kimi Linear layer's 2215 us training step
-    on a B200).
+    a decay a key dimension its prefix, its scores and its keys gated to their chunks' ends, `(w, h,
+    corrected, stored, prefix, scores, keys)`, which the port keeps unless a remat rung recomputes them
+    (`residuals.RECOMPUTED`), the caller's choice: the prefix and the scores, kept as fla_kda keeps its
+    decay's cumulative sum and its `Aqk`, spare the backward the prefix's launch and its two intra walks (the
+    walks 218 us of a Kimi Linear layer's 2215 us training step on a B200), and the keys its keys' launch
+    (`recurrence_decayed_keys`, 34 us there).
     Where `normed` is given (`forward`'s, a forward without a gradient's:
     a training call's norm follows its launches, `recurrence_chunk._normed`), the output is the
     epilogue's."""
@@ -340,8 +341,8 @@ def kept_forward(q, k, v, g, beta, h0=None, *, tiles: Tiles, starts=None, firsts
     elif after is not None:
         read = o.astype(after.read_in or jnp.float32)
         o = norms.output_normed(after, read, gate, weight, returned, jnp.float32)
-    prefix, scores = (run.prefix, run.scores) if call.per_key and after is None else (None, None)
-    return o, run.final, (run.a, (run.w, run.h, run.corrected, run.stored, prefix, scores))
+    keyed = (run.prefix, run.scores, run.keys) if call.per_key and after is None else (None, None, None)
+    return o, run.final, (run.a, (run.w, run.h, run.corrected, run.stored, *keyed))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -492,6 +493,15 @@ def _padded(q, k, v, g, beta, h0, reads, width: int, columns: int, *, dtype, del
     return q, k, v, g, beta, h0, reads
 
 
+def _decayed_keys(k, v, prefix, beta, taken, call: Call):
+    """Under a decay a key dimension, the keys gated to their chunks' ends (`_weighted` without the delta
+    rule, `recurrence_decayed_keys`): the memory's write's keys."""
+    decaying = dataclasses.replace(call, delta=False)
+    keys, = _weighted(k, v, None, prefix, beta, taken,
+                      issuing(decaying, _weighted, name=weighted_kernel(decaying)))
+    return keys
+
+
 def _key_scores(q, k, prefix, beta, taken, call: Call, kept, *, scale: float, solves: bool, reads) -> tuple:
     """Under a decay a key dimension, `(scores, inverse)`: each chunk's scores and, where the call `solves`,
     its system's inverse (`own_pairs.intra_own`, `_intra`), else None; the scores the forward kept where it
@@ -514,9 +524,9 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
              erasing: bool = False) -> _Run:
     """`forward`'s operands checked, padded and laid, and its launches before the output run: under a decay a
     head the solve's but where its `inverse` is given, and the weighted and states launches' but where their
-    `kept` values, `(w, h, corrected, stored, prefix, scores)`, are (`kept_forward`'s; its final memory then
-    None; under a decay a key dimension the prefix's launch where `prefix` is, and its intra walks where
-    `scores` are), its output
+    `kept` values, `(w, h, corrected, stored, prefix, scores, keys)`, are (`kept_forward`'s; its final
+    memory then None; under a decay a key dimension the prefix's launch where `prefix` is, its intra walks
+    where `scores` are and its keys' where `keys` are), its output
     landing in `out_dtype` (the operands' where None), or in fp32 where a skip is added to it after the
     launches (`skipped`, `kept_forward`), so it rounds once (`_Run.landed`). A
     skip is a call's without the delta rule alone (`skipped` with `delta` refused). The solve stores its
@@ -608,16 +618,15 @@ def prepared(q, k, v, g, beta, h0, *, starts, max_segments, scale, delta, tiles,
         if gated and reads is None:
             keys, = gated
     if per_key and (not delta or kept is not None or reads is not None):
-        decaying = dataclasses.replace(call, delta=False)
-        keys, = _weighted(k, v, None, prefix, beta, taken,
-                          issuing(decaying, _weighted, name=weighted_kernel(decaying)))
+        keys = kept[6] if kept is not None and kept[6] is not None else _decayed_keys(k, v, prefix, beta,
+                                                                                      taken, call)
     h0 = h0.reshape(-1, columns)
     run = _Run(call, tiles, dtype, scale, key_width, value_width, batch, q, k, v, prefix, beta, a,
                w, keys, scores, None, None, None, taken, sequences, laid, unlaid, u=u, h0=h0,
                table=table, landed=landed, reads=reads, resets=aligned)
     if kept is not None:
         # The forward's saved states, with the delta rule's weights or without them (`w` None).
-        (w, h, corrected, stored, _, _) = kept
+        (w, h, corrected, stored, *_) = kept
         return dataclasses.replace(run, w=w, h=h, corrected=corrected, stored=stored)
     # The states walk on the bundle its tiles take for it (`mainloop.issuing`).
     h, corrected, final, stored = _states(keys, w, u, prefix, beta, h0, sequences, taken,
