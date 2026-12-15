@@ -654,7 +654,8 @@ def _forward_rows(x, branch, scale, gate, inject=None, collapse=None, *, row_blo
         (x, branch, gate, inject, collapse), terms, finish, name="rms_norm_forward",
         dtypes=(out, None if branch is None and collapse is None else stream_dtype), interpret=interpret,
         weight=scale, row_block=row_block, warps=warps,
-        mosaic=_warpgroup_lowers(epilogue, reverse=False, interpret=interpret), parts=parts)
+        mosaic=_warpgroup_lowers(epilogue, reverse=False, interpret=interpret), parts=parts,
+        parted=() if collapse is None else ("rows", None, None, None, "values"))
     return y, stream, mean_square
 
 
@@ -816,14 +817,16 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, collapse=Non
         # The injection's cotangent's summands: the input's, unrounded, times the branch it was written with.
         return (dx, dgate), dy * normalized, (dx * branch,)
 
+    collapsed = collapse is not None
     dx, dgate, *summed, partial = rows.reduce_rows(
         (x, gate, dy, ds, branch, collapse), terms, finish, name="rms_norm_backward",
-        dtypes=(rows.Parted(x.dtype) if parts > 1 else x.dtype, None if gate is None else gate.dtype),
+        dtypes=(rows.Parted(x.dtype) if collapsed else x.dtype, None if gate is None else gate.dtype),
         interpret=interpret, weight=scale, statistics=mean_square, row_block=row_block, warps=warps,
         programs=programs, mosaic=_warpgroup_lowers(epilogue, reverse=True, interpret=interpret),
-        along=parts if parts > 1 else int(branch is not None), parts=parts)
+        along=parts if collapsed else int(branch is not None), parts=parts,
+        parted=("rows", None, None, None, None, "values") if collapsed else ())
     # A branch's injection's cotangent a value a row, or each stream's weight's (`[rows, parts]`).
-    injected = None if not summed else summed[0] if parts == 1 else jnp.stack(summed, axis=-1)
+    injected = jnp.stack(summed, axis=-1) if collapsed else summed[0] if summed else None
     return dx, dgate, injected, partial
 
 
@@ -1295,9 +1298,12 @@ def collapsed_rms_norm(streams, pre, scale, epsilon: float, dtype, offset: bool,
     if not automatic_axes():
         return local(streams, pre, scale)
     specs = _packed_specs(axes, streams)
-    if specs is None:
-        raise ValueError("a mesh splits a collapsed norm's streams without named logical axes or an explicit "
-                         "placement leaving their own axis whole")
+    # Each shard's rows whole along the streams and their features, whose mean squares the norm takes.
+    entries = (*specs[0], *(None,) * streams.ndim)[:streams.ndim] if specs is not None else ()
+    if specs is None or any(entry is not None for entry in entries[-2:]):
+        raise ValueError(f"a mesh splits a collapsed norm's streams {streams.shape} along their own axis or "
+                         f"features (placed {None if specs is None else specs[0]}), or no named logical axes "
+                         f"or explicit placement states them: its rows' mean squares are each row's whole")
     in_spec, out_spec = specs
     return on_shards(local, in_spec, (streams, pre, _widened(scale)), {2}, out_specs=(out_spec, out_spec))
 

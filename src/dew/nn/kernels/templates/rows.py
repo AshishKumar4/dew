@@ -603,22 +603,30 @@ def leaves(groups, transform: Callable, *, dtypes: tuple, name: str, interpret: 
                                   for start, stop in itertools.pairwise(starts)])
 
 
-def _spread(array, size: int, width: int, parts: int = 1) -> tuple[int, bool, bool]:
+PARTED = ("rows", "values")
+"""How an operand of a row reduction holds a row's parts (`reduce_rows`' `parted`): their columns side by side
+(`[rows, parts * width]`, 'rows') or a value a row a part (`[rows, parts]`, 'values')."""
+
+
+def _spread(array, size: int, width: int, role: str | None = None,
+            parts: int = 1) -> tuple[int, bool, bool]:
     """How a row reduction over `size` rows `width` wide reads `array` (`reduce_rows`): `(n, scalar, parted)`,
     each of its rows `n` consecutive rows', `scalar` where it holds one value a row (`[size // n]`), else the
-    row's own columns (`[size // n, width]`); with `parts` (more than one), `parted` where it holds the row's
-    `parts` columns side by side (`[size // n, parts * width]`) or a value a row a part (`[size // n, parts]`,
-    `scalar` too); `(1, False, False)` for None."""
+    row's own columns (`[size // n, width]`); `parted` where its `role` (`PARTED`) says it holds a row's
+    `parts`, its columns side by side (`[size // n, parts * width]`) or a value a row a part (`[size // n,
+    parts]`, `scalar` too), as its caller states, never read off its shape; `(1, False, False)` for None."""
     if array is None:
         return 1, False, False
+    if role is not None and role not in PARTED:
+        raise ValueError(f"an operand's parts lie as one of {PARTED}, not {role!r}")
     held = array.shape[0] if array.ndim in (1, 2) else 0
-    columns = array.shape[1] if array.ndim == 2 else None
-    parted = parts > 1 and columns in (parts * width, parts)
-    if not held or size % held or (columns is not None and columns != width and not parted):
+    columns = width if role is None else parts * width if role == "rows" else parts
+    if (not held or size % held or (array.ndim == 2 and array.shape[1] != columns)
+            or (role is not None and array.ndim != 2)):
         raise ValueError(f"a row operand of shape {array.shape} spreads over none of {size} rows {width} "
-                         f"wide: its rows divide them, each a row's columns, its {parts} parts' or one value "
-                         f"a row (a part)")
-    return size // held, array.ndim == 1 or (parted and columns == parts), parted
+                         f"wide as {role or 'a row'}: its rows divide them, each a row's columns, its "
+                         f"{parts} parts' or one value a row (a part)")
+    return size // held, array.ndim == 1 or role == "values", role is not None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -632,7 +640,7 @@ class Parted:
 def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str, dtypes: tuple,
                 interpret: bool, weight=None, statistics=None, row_block: int | None = None,
                 warps: int | None = None, programs: int | None = None, mosaic: bool = True, along: int = 0,
-                parts: int = 1):
+                parts: int = 1, parted: tuple[str | None, ...] = ()):
     """Reduce each row and map the result back over its columns.
 
     For each tile, terms(*operands, weight=..., statistic=..., mask=...) returns the fp32
@@ -646,14 +654,20 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     The first operand holds every row. Another may hold fewer, each of its rows the next rows' in turn
     (`[rows // n, width]`: a branch every group of `n` rows of a grouped stream adds), or one value a row
     (`[rows // n]`), spread along it (`_spread`): each read where its row is, never materialized whole.
-    With `parts`, the first operand holds a row's `parts` side by side (`[rows, parts * width]`: a token's
-    streams), as an operand may, or a value a row a part (`[rows, parts]`), each read as a tuple of a tile
-    (a value) a part; an output `Parted` is written alike, `finish` giving its value a tile a part.
+    With `parted`, each operand's role among a row's `parts` (`PARTED`, None for none, as the caller states
+    it): the first's 'rows', its `parts` side by side (`[rows, parts * width]`: a token's streams), as
+    another's may be, or 'values', a value a row a part (`[rows, parts]`), each read as a tuple of a tile (a
+    value) a part; an output `Parted` is written alike, `finish` giving its value a tile a part.
     """
     *arrays, weight, statistics = varied_alike((*operands, weight, statistics))
+    roles = parted or (None,) * len(arrays)
+    if len(roles) != len(arrays) or (roles[0] != "rows" and (parts != 1 or any(roles))):
+        raise ValueError(f"a row reduction of {parts} parts states each operand's role, its first's 'rows': "
+                         f"{roles}")
     x = arrays[0]
     size, width = x.shape[0], x.shape[1] // parts
-    spread = tuple(_spread(array, size, width, parts) for array in arrays)
+    spread = tuple(_spread(array, size, width, role, parts)
+                   for array, role in zip(arrays, roles, strict=True))
     # The operands a row's tiles read, whose rows a program stages; a value a row is read alone.
     rowed = [array for array, (_, scalar, _) in zip(arrays, spread, strict=True)
              if array is not None and not scalar]
