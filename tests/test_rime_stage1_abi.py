@@ -30,7 +30,7 @@ import jax, jax.numpy as jnp, numpy as np
 from dew import _rime
 
 target_sm = sys.argv[1]
-bundle_out = Path(sys.argv[2])
+ref_out = Path(sys.argv[2])
 out_npy = Path(sys.argv[3])
 a_npy = Path(sys.argv[4])
 b_npy = Path(sys.argv[5])
@@ -40,8 +40,14 @@ ptxas_path, _ = _rime.resolve_cuda_tools()
 img = _rime.compile_gemm_bf16_leaf(
     target_sm, ptxas_path=str(ptxas_path), scratch_dir=scratch, with_sass=False
 )
-bundle_bytes = _rime.export_kernel_bundle([img.image_digest])
-bundle_out.write_bytes(bundle_bytes)
+# Write ONLY lightweight metadata (no CUBIN bytes and no manual sidecar bundle file).
+ref_out.write_text(json.dumps({
+    "target_sm": img.ref.target_sm,
+    "recipe_key": img.ref.recipe_key,
+    "image_digest": img.ref.image_digest,
+    "entry_symbol": img.ref.entry_symbol,
+    "smem_bytes": img.ref.smem_bytes,
+}))
 
 @jax.jit
 def fn(a, b):
@@ -72,14 +78,12 @@ _rime.resolve_cuda_tools = _forbid
 _rime.assemble_and_inspect = _forbid
 assert _rime.image_registry_count() == 0
 
-bundle_bytes = Path(sys.argv[1]).read_bytes()
+# Load ONLY metadata ref; ZERO manual install_kernel_bundle or sidecar bundle file.
+ref_meta = json.loads(Path(sys.argv[1]).read_text())
+img_ref = _rime.KernelImageRef(**ref_meta)
 a_npy = Path(sys.argv[2])
 b_npy = Path(sys.argv[3])
 out_npy = Path(sys.argv[4])
-
-refs = _rime.install_bundle_refs(bundle_bytes)
-assert len(refs) == 1
-img_ref = refs[0]
 
 @jax.jit
 def fn(a, b):
@@ -97,7 +101,7 @@ compiled = fn.lower(
     jax.ShapeDtypeStruct((48, 64), jnp.bfloat16),
     jax.ShapeDtypeStruct((64, 32), jnp.bfloat16),
 ).compile()
-# Prove Executable.of extracts manifest strictly from serialized artifact bytes, never compiled.as_text().
+# Prove Executable.of extracts manifest strictly from typed HLO custom-call protos, never as_text().
 compiled.as_text = lambda *_a, **_kw: None  # type: ignore[method-assign]
 exec_pkg = ahead.Executable.of(compiled)
 assert exec_pkg.kernel_bundle is not None
@@ -109,7 +113,51 @@ a = jnp.asarray(np.load(a_npy), dtype=jnp.bfloat16)
 b = jnp.asarray(np.load(b_npy), dtype=jnp.bfloat16)
 res = np.asarray(compiled(a, b), dtype=np.float32)
 np.save(out_npy, res)
-print(json.dumps({"cache_hits": hits[0], "digest": img_ref.image_digest, "shape": list(res.shape)}))
+print(json.dumps({
+    "cache_hits": hits[0],
+    "digest": img_ref.image_digest,
+    "registry": _rime.image_registry_count(),
+    "shape": list(res.shape),
+}))
+"""
+
+_PERSISTENT_CACHE_FAIL_CONSUMER = """
+import json, sys
+from pathlib import Path
+import jax, jax.numpy as jnp, numpy as np
+from dew import _rime
+
+def _forbid(*_args, **_kwargs):
+    raise AssertionError("compiler invoked in compiler-free persistent-cache consumer")
+
+_rime.resolve_cuda_tools = _forbid
+_rime.assemble_and_inspect = _forbid
+assert _rime.image_registry_count() == 0
+
+ref_meta = json.loads(Path(sys.argv[1]).read_text())
+img_ref = _rime.KernelImageRef(**ref_meta)
+a = jnp.asarray(np.load(sys.argv[2]), dtype=jnp.bfloat16)
+b = jnp.asarray(np.load(sys.argv[3]), dtype=jnp.bfloat16)
+
+@jax.jit
+def fn(x, y):
+    return _rime.gemm_bf16_leaf(
+        x, y, target_sm=img_ref.target_sm, platform="cpu", compiled_image=img_ref
+    )
+
+_rime.reset_ffi_probe()
+failed = False
+err_msg = ""
+try:
+    _ = fn(a, b).block_until_ready()
+except Exception as exc:  # noqa: BLE001
+    failed = True
+    err_msg = f"{type(exc).__name__}: {exc}"
+print(json.dumps({
+    "failed": failed,
+    "err": err_msg,
+    "execute_calls": _rime.ffi_probe_snapshot()["execute_calls"],
+}))
 """
 
 _RAW_EXPORT_CONSUMER = """
@@ -400,6 +448,96 @@ def test_post_transform_region_arena_capture() -> None:
     cap_sized = _rime.capture_closed_jaxpr(c_m1, unsized_mesh=False)
     assert cap_unsized.semantic_key != cap_sized.semantic_key
 
+    # Full aval placement identity (terms.py:498-514): distinct layout, memory_space,
+    # PartitionSpec.(unreduced/reduced), and manual_axis_type.(varying/unreduced/reduced) must
+    # all produce distinct SemanticKeys.
+    from jax.experimental.layout import Layout
+    from jax.extend import core as jcore
+
+    m2 = Mesh(
+        np.array(devices[:1]).reshape(1, 1),
+        ("data", "x"),
+        axis_types=(AxisType.Explicit, AxisType.Explicit),
+    )
+    base_aval = jax.core.ShapedArray((4, 8), jnp.bfloat16, sharding=NamedSharding(m2, P("data", None)))
+
+    def _capture_aval(aval: jax.core.ShapedArray) -> str:
+        v_in = jcore.Var(aval)
+        jpr = jcore.Jaxpr([], [v_in], [v_in], [])
+        return _rime.capture_closed_jaxpr(jpr).semantic_key
+
+    k_base = _capture_aval(base_aval)
+    k_host = _capture_aval(base_aval.update(memory_space=jax.memory.Space.Host))
+    k_lay01 = _capture_aval(base_aval.update(layout=Layout((0, 1))))
+    k_lay10 = _capture_aval(base_aval.update(layout=Layout((1, 0))))
+    k_lay_auto = _capture_aval(base_aval.update(layout=Layout.AUTO))
+    k_spec_unred = _capture_aval(
+        base_aval.update(sharding=NamedSharding(m2, P("data", None, unreduced={"x"})))
+    )
+    k_spec_red = _capture_aval(
+        base_aval.update(sharding=NamedSharding(m2, P("data", None, reduced={"x"})))
+    )
+    k_mat_var = _capture_aval(
+        base_aval.update(manual_axis_type=jax.sharding.ManualAxisType(varying=frozenset({"m"})))
+    )
+    k_mat_unred = _capture_aval(
+        base_aval.update(manual_axis_type=jax.sharding.ManualAxisType(unreduced=frozenset({"m"})))
+    )
+    k_mat_red = _capture_aval(
+        base_aval.update(manual_axis_type=jax.sharding.ManualAxisType(reduced=frozenset({"m"})))
+    )
+    distinct_aval_keys = {
+        k_base,
+        k_host,
+        k_lay01,
+        k_lay10,
+        k_lay_auto,
+        k_spec_unred,
+        k_spec_red,
+        k_mat_var,
+        k_mat_unred,
+        k_mat_red,
+    }
+    assert len(distinct_aval_keys) == 10
+
+    # Equation parameters use ONE CanonSession DAG/SCC codec: depth-60 shared diamond (2^60
+    # expanded leaves, 61 objects) and self-referencing cyclic list/dict terminate in O(V+E)
+    # directly through capture_closed_jaxpr.
+    dummy_prim = jcore.Primitive("rime_test_param_dag")
+
+    def _capture_with_param(param_value) -> _rime.CapturedRegion:
+        v_in = jcore.Var(base_aval)
+        v_out = jcore.Var(base_aval)
+        eqn = jcore.new_jaxpr_eqn([v_in], [v_out], dummy_prim, {"meta": param_value}, jcore.no_effects)
+        jpr = jcore.Jaxpr([], [v_in], [v_out], [eqn])
+        return _rime.capture_closed_jaxpr(jpr)
+
+    diamond_a: object = ("leaf_a",)
+    diamond_b: object = ("leaf_b",)
+    for _ in range(60):
+        diamond_a = (diamond_a, diamond_a)
+        diamond_b = (diamond_b, diamond_b)
+    cap_da1 = _capture_with_param(diamond_a)
+    cap_da2 = _capture_with_param(diamond_a)
+    cap_db = _capture_with_param(diamond_b)
+    assert cap_da1.portable and cap_db.portable
+    assert cap_da1.semantic_key == cap_da2.semantic_key
+    assert cap_da1.semantic_key != cap_db.semantic_key
+
+    cyc_a: list[object] = ["head"]
+    cyc_a.append(cyc_a)
+    cyc_b: list[object] = ["tail"]
+    cyc_b.append(cyc_b)
+    cyc_dict: dict[str, object] = {"tag": "ring"}
+    cyc_dict["self"] = cyc_dict
+    cap_ca1 = _capture_with_param(cyc_a)
+    cap_ca2 = _capture_with_param(cyc_a)
+    cap_cb = _capture_with_param(cyc_b)
+    cap_cd = _capture_with_param(cyc_dict)
+    assert cap_ca1.portable and cap_cb.portable and cap_cd.portable
+    assert cap_ca1.semantic_key == cap_ca2.semantic_key
+    assert len({cap_ca1.semantic_key, cap_cb.semantic_key, cap_cd.semantic_key}) == 3
+
 
 def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) -> None:
     # Verify TensorView + GemmLaunchPlan mechanically derive layouts (major-to-minor), dims, and grid.
@@ -530,9 +668,51 @@ def test_abi_proof_multi_site_dedup_and_bundle_integrity(tmp_path) -> None:
         f"bundle_bytes={len(exec_pkg.kernel_bundle)} multiplicity={len(bundle_digests)}"
     )
 
-    # Corrupted artifact referencing a Rime target with no valid launch descriptors fails loudly.
+    # Adversarial non-Rime constant containing target name + valid DWLD launch descriptor bytes
+    # must NEVER trigger bundle emission or false-positive failure (typed custom-call walk only).
+    valid_desc_hex = _rime.encode_launch_descriptor(
+        img_a.image_digest,
+        img_a.recipe_key,
+        "sm_90a",
+        _rime.GEMM_BF16_LEAF_SYMBOL,
+        (1, 1, 1),
+        (16, 16, 1),
+        (0, 0, 0),
+        _rime.GEMM_LEAF_SMEM_BYTES,
+        0,
+        2,
+        1,
+    )
+    poison_payload = (
+        _rime.CUDA_TARGET_NAME.encode("utf-8")
+        + b":"
+        + _rime.CPU_ABI_TARGET_NAME.encode("utf-8")
+        + b":"
+        + valid_desc_hex.encode("utf-8")
+        + bytes.fromhex(valid_desc_hex)
+    )
+    poison_arr = np.frombuffer(poison_payload, dtype=np.uint8).copy()
+
+    @jax.jit
+    def non_rime_with_poison_const(x: jax.Array) -> jax.Array:
+        return x + jnp.asarray(poison_arr, dtype=jnp.uint8)
+
+    with uncached():
+        poison_compiled = non_rime_with_poison_const.lower(
+            jax.ShapeDtypeStruct(poison_arr.shape, jnp.uint8)
+        ).compile()
+    assert _rime.bundle_for_compiled(poison_compiled) is None
+    assert ahead.Executable.of(poison_compiled).kernel_bundle is None
+    poison_exported = jax.export.export(non_rime_with_poison_const)(
+        jax.ShapeDtypeStruct(poison_arr.shape, jnp.uint8)
+    )
+    assert _rime.bundle_for_exported(poison_exported) is None
+
+    # Corrupted launch descriptor checksum fails loudly at typed decode.
+    corrupt_desc = bytearray(bytes.fromhex(valid_desc_hex))
+    corrupt_desc[-1] ^= 0x01
     with pytest.raises(ValueError):
-        _rime.bundle_for_executable(b"custom_call " + _rime.CUDA_TARGET_NAME.encode() + b" corrupt")
+        _rime.decode_launch_descriptor(bytes(corrupt_desc))
 
     # Tampered bundle fails pre-launch.
     tampered = bytearray(exec_pkg.kernel_bundle)
@@ -695,15 +875,16 @@ def test_compiler_free_persistent_cache_hit_and_raw_jax_export(tmp_path) -> None
     np.save(a_file, a_np)
     np.save(b_file, b_np)
 
-    # 1. Persistent-cache HIT in a compiler-free fresh process.
+    # 1. Automatic ordinary-jit persistent-cache HIT in a compiler-free fresh process (zero manual
+    #    sidecar bundle file or install_kernel_bundle call).
     pcache = tmp_path / "xla_pcache"
-    bundle_file = tmp_path / "slice1.rimekb"
+    ref_file = tmp_path / "slice1_ref.json"
     prod_out = tmp_path / "prod_out.npy"
     hit_out = tmp_path / "hit_out.npy"
     prod_res = fresh(
         _PERSISTENT_CACHE_PRODUCER,
         "sm_90a",
-        str(bundle_file),
+        str(ref_file),
         str(prod_out),
         str(a_file),
         str(b_file),
@@ -713,7 +894,7 @@ def test_compiler_free_persistent_cache_hit_and_raw_jax_export(tmp_path) -> None
     )
     hit_res = fresh(
         _PERSISTENT_CACHE_HIT_CONSUMER,
-        str(bundle_file),
+        str(ref_file),
         str(a_file),
         str(b_file),
         str(hit_out),
@@ -722,10 +903,38 @@ def test_compiler_free_persistent_cache_hit_and_raw_jax_export(tmp_path) -> None
     )
     print(f"[RECEIPT] persistent_cache_hit={hit_res}")
     assert hit_res["digest"] == prod_res["digest"]
+    assert hit_res["registry"] == 1
     assert hit_res["shape"] == [_M, _N]
     assert np.array_equal(np.load(hit_out), np.load(prod_out))
 
-    # 2. Raw jax.export.export(...).serialize() + atomic KernelBundle in a compiler-free fresh process.
+    # Tampering or deleting the cached content-addressed image fails loudly BEFORE launch.
+    cached_img_file = pcache / "rime_images" / f"{prod_res['digest']}.rimekb"
+    assert cached_img_file.is_file()
+    orig_cached_bytes = cached_img_file.read_bytes()
+    tampered_cached = bytearray(orig_cached_bytes)
+    tampered_cached[-1] ^= 0x01
+    cached_img_file.write_bytes(bytes(tampered_cached))
+    tamper_res = fresh(
+        _PERSISTENT_CACHE_FAIL_CONSUMER,
+        str(ref_file),
+        str(a_file),
+        str(b_file),
+        platforms="cpu",
+        cache_dir=pcache,
+    )
+    assert tamper_res["failed"] is True and tamper_res["execute_calls"] == 0, tamper_res
+    cached_img_file.unlink()
+    missing_res = fresh(
+        _PERSISTENT_CACHE_FAIL_CONSUMER,
+        str(ref_file),
+        str(a_file),
+        str(b_file),
+        platforms="cpu",
+        cache_dir=pcache,
+    )
+    assert missing_res["failed"] is True and missing_res["execute_calls"] == 0, missing_res
+
+    # 2. Explicit sidecar raw jax.export.export(...).serialize() + atomic KernelBundle interop.
     ptxas_path, _ = _rime.resolve_cuda_tools()
     compiled_img = _rime.compile_gemm_bf16_leaf(
         "sm_90a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
@@ -832,7 +1041,9 @@ def test_cold_deviceless_cuda_aot_and_concurrent_two_rank_distributed_replay(tmp
             prod_pool.running.append(owned(cmd, env))
         prod_logs = [output(proc, timeout=180) for proc in prod_pool.running]
         for rank, proc in enumerate(prod_pool.running):
-            assert proc.returncode == 0, f"producer rank {rank} failed ({proc.returncode}):\n{prod_logs[rank]}"
+            assert proc.returncode == 0, (
+                f"producer rank {rank} failed ({proc.returncode}):\n{prod_logs[rank]}"
+            )
     assert bundle_file.exists() and bundle_file.stat().st_size > 0
 
     rng = np.random.default_rng(19)

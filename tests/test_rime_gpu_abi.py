@@ -134,6 +134,74 @@ np.save(sys.argv[4], out)
 print(json.dumps({"shape": list(out.shape), "probe": _rime.ffi_probe_snapshot()}))
 """
 
+_GPU_PERSISTENT_CACHE_PRODUCER = """
+import json, sys
+from pathlib import Path
+import jax, jax.numpy as jnp, numpy as np
+from dew import _rime
+
+target_sm = sys.argv[1]
+ref_out = Path(sys.argv[2])
+out_npy = Path(sys.argv[3])
+a_npy = Path(sys.argv[4])
+b_npy = Path(sys.argv[5])
+scratch = sys.argv[6]
+
+ptxas_path, _ = _rime.resolve_cuda_tools()
+img = _rime.compile_gemm_bf16_leaf(
+    target_sm, ptxas_path=str(ptxas_path), scratch_dir=scratch, with_sass=False
+)
+ref_out.write_text(json.dumps({
+    "target_sm": img.ref.target_sm,
+    "recipe_key": img.ref.recipe_key,
+    "image_digest": img.ref.image_digest,
+    "entry_symbol": img.ref.entry_symbol,
+    "smem_bytes": img.ref.smem_bytes,
+}))
+
+@jax.jit
+def fn(a, b):
+    return _rime.gemm_bf16_leaf(a, b, target_sm=target_sm, platform="cuda", compiled_image=img.ref)
+
+a = jnp.asarray(np.load(a_npy), dtype=jnp.bfloat16)
+b = jnp.asarray(np.load(b_npy), dtype=jnp.bfloat16)
+res = np.asarray(jax.block_until_ready(fn(a, b)), dtype=np.float32)
+np.save(out_npy, res)
+print(json.dumps({"digest": img.image_digest, "shape": list(res.shape)}))
+"""
+
+_GPU_PERSISTENT_CACHE_CONSUMER = """
+import json, sys
+from pathlib import Path
+import jax, jax.numpy as jnp, numpy as np
+from dew import _rime
+
+def _forbid(*_args, **_kwargs):
+    raise AssertionError("compiler invoked in compiler-free GPU persistent-cache consumer")
+
+_rime.resolve_cuda_tools = _forbid
+_rime.assemble_and_inspect = _forbid
+assert _rime.image_registry_count() == 0
+
+img_ref = _rime.KernelImageRef(**json.loads(Path(sys.argv[1]).read_text()))
+
+@jax.jit
+def fn(a, b):
+    return _rime.gemm_bf16_leaf(
+        a, b, target_sm=img_ref.target_sm, platform="cuda", compiled_image=img_ref
+    )
+
+a = jnp.asarray(np.load(sys.argv[2]), dtype=jnp.bfloat16)
+b = jnp.asarray(np.load(sys.argv[3]), dtype=jnp.bfloat16)
+res = np.asarray(jax.block_until_ready(fn(a, b)), dtype=np.float32)
+np.save(sys.argv[4], res)
+print(json.dumps({
+    "digest": img_ref.image_digest,
+    "registry": _rime.image_registry_count(),
+    "shape": list(res.shape),
+}))
+"""
+
 _GPU_RAW_EXPORT_LOAD = """
 import json, sys
 from pathlib import Path
@@ -392,7 +460,36 @@ def test_gpu_abi_fresh_rank_empty_cache_ahead_and_raw_export(tmp_path) -> None:
     assert loaded_res["shape"] == [_M, _N]
     assert np.array_equal(np.load(out_file), expected)
 
-    # Raw jax.export.export(...).serialize() + atomic KernelBundle on GPU.
+    # Automatic ordinary-jit GPU persistent-cache transport (zero manual sidecar bundle install).
+    gpu_pcache = tmp_path / "xla_gpu_pcache"
+    ref_file = tmp_path / "gpu_ref.json"
+    p_out = tmp_path / "gpu_pcache_prod.npy"
+    c_out = tmp_path / "gpu_pcache_hit.npy"
+    p_res = fresh(
+        _GPU_PERSISTENT_CACHE_PRODUCER,
+        target_sm,
+        str(ref_file),
+        str(p_out),
+        str(a_file),
+        str(b_file),
+        str(tmp_path),
+        platforms="cuda",
+        cache_dir=gpu_pcache,
+    )
+    c_res = fresh(
+        _GPU_PERSISTENT_CACHE_CONSUMER,
+        str(ref_file),
+        str(a_file),
+        str(b_file),
+        str(c_out),
+        platforms="cuda",
+        cache_dir=gpu_pcache,
+    )
+    print(f"[GPU PERSISTENT CACHE HIT RECEIPT] {c_res}")
+    assert c_res["digest"] == p_res["digest"] and c_res["registry"] == 1
+    assert np.array_equal(np.load(c_out), expected)
+
+    # Explicit sidecar raw jax.export.export(...).serialize() + atomic KernelBundle interop on GPU.
     exported = jax.export.export(
         gpu_gemm,
         disabled_checks=(jax.export.DisabledSafetyCheck.custom_call(_rime.CUDA_TARGET_NAME),),

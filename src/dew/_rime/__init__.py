@@ -12,6 +12,7 @@ import dataclasses
 import enum
 import functools
 import importlib.util
+import json
 import math
 import os
 import struct
@@ -54,8 +55,9 @@ assemble_and_inspect = _rime.assemble_and_inspect
 inspect_cubin_bytes = _rime.inspect_cubin_bytes
 install_verified_image = _rime.install_verified_image
 encode_launch_descriptor = _rime.encode_launch_descriptor
-extract_ir_image_digests = _rime.extract_ir_image_digests
-inspect_artifact_bytes = _rime.inspect_artifact_bytes
+decode_launch_descriptor = _rime.decode_launch_descriptor
+set_persistent_cache_dir = _rime.set_persistent_cache_dir
+persistent_cache_dir = _rime.persistent_cache_dir
 export_kernel_bundle = _rime.export_kernel_bundle
 install_kernel_bundle = _rime.install_kernel_bundle
 inspect_kernel_bundle = _rime.inspect_kernel_bundle
@@ -65,6 +67,39 @@ clear_image_registry = _rime.clear_image_registry
 image_registry_count = _rime.image_registry_count
 reset_ffi_probe = _rime.reset_ffi_probe
 ffi_probe_snapshot = _rime.ffi_probe_snapshot
+
+_RIME_TARGETS: frozenset[str] = frozenset({CUDA_TARGET_NAME, CPU_ABI_TARGET_NAME})
+_NAN_BITS: bytes = b"\x00\x00\x00\x00\x00\x00\xf8\x7f"
+_LAST_SYNCED_CACHE_DIR: str | None = None
+
+# NodeKind discriminants matching `rime_canon::graph::NodeKind`.
+_NK_NULL = 0
+_NK_BOOL = 1
+_NK_INT = 2
+_NK_FLOAT = 3
+_NK_COMPLEX = 4
+_NK_STR = 5
+_NK_BYTES = 6
+_NK_DTYPE = 7
+_NK_NDARRAY = 9
+_NK_JAX_ARRAY = 10
+_NK_SEQUENCE = 11
+_NK_SET = 12
+_NK_MAP = 13
+_NK_MAP_ENTRY = 14
+_NK_RECORD = 15
+_NK_NAMED_FIELD = 16
+_NK_NAMED = 17
+_NK_CLASS = 18
+_NK_PARTIAL = 26
+_NK_NATIVE = 30
+_NK_OBJECT = 33
+_NK_FORMAT = 34
+_NK_LAYOUT_AUTO = 35
+_NK_DEVICE = 36
+_NK_DEVICE_SHARDING = 37
+_NK_TREE_NODE = 39
+_NK_TREE_LEAF = 40
 
 
 @dataclasses.dataclass(frozen=True)
@@ -253,7 +288,7 @@ class GemmLaunchPlan:
 
 @dataclasses.dataclass(frozen=True)
 class CompiledArtifactStats:
-    """Structured size, digest, and host-path-leak audit of a lowered/compiled XLA artifact."""
+    """Structured size, digest, and host-path-leak audit of a lowered StableHLO artifact."""
 
     ir_bytes: int
     image_digests: tuple[str, ...]
@@ -304,6 +339,21 @@ def _scratch_dir(explicit: str | Path | None = None) -> Path:
     return Path(tempfile.gettempdir())
 
 
+def sync_persistent_cache_dir() -> str | None:
+    """Syncs Rust `ImageRegistry`'s content-addressed persistent image store with JAX's configured
+    persistent compilation cache (`jax_compilation_cache_dir` / `JAX_COMPILATION_CACHE_DIR`), so
+    ordinary-`jit` cache hits reload verified kernel images automatically with zero paths in HLO."""
+    global _LAST_SYNCED_CACHE_DIR
+    import jax
+
+    base = jax.config.jax_compilation_cache_dir or os.environ.get("JAX_COMPILATION_CACHE_DIR") or None
+    target = str(Path(base) / "rime_images") if base else None
+    if target != _LAST_SYNCED_CACHE_DIR:
+        set_persistent_cache_dir(target)
+        _LAST_SYNCED_CACHE_DIR = target
+    return target
+
+
 _CUDA_RECORD_STAGE_REGISTERED: bool = False
 
 
@@ -334,6 +384,7 @@ def _register_bundle(name: str, platform: str, *, include_record: bool) -> bool:
 def registered() -> None:
     """Registers Dew's Rust XLA FFI targets once per process (`dew.kernel_wheels` entry point)."""
     global _CUDA_RECORD_STAGE_REGISTERED
+    sync_persistent_cache_dir()
     _CUDA_RECORD_STAGE_REGISTERED = _register_bundle(CUDA_TARGET_NAME, "CUDA", include_record=True)
     _register_bundle(CPU_ABI_TARGET_NAME, "cpu", include_record=False)
 
@@ -364,7 +415,8 @@ def compile_gemm_bf16_leaf(
     with_sass: bool = False,
 ) -> CompiledKernelImage:
     """Compiles the Vertical Slice #1 BF16 GEMM leaf to a verified CUBIN once per `(target_sm, ptxas)`
-    and installs it into the process `ImageRegistry`."""
+    and installs it into the process `ImageRegistry` (and persistent image cache if active)."""
+    sync_persistent_cache_dir()
     resolved_ptxas: Path
     resolved_nvdisasm: Path | None = None
     if ptxas_path is None:
@@ -483,6 +535,7 @@ def gemm_bf16_leaf(
     import jax.numpy as jnp
 
     registered()
+    sync_persistent_cache_dir()
     if a.ndim != 2 or b.ndim != 2:
         raise ValueError(f"gemm_bf16_leaf expects rank-2 operands, got {a.shape} and {b.shape}")
     if a.dtype != jnp.bfloat16 or b.dtype != jnp.bfloat16:
@@ -552,42 +605,142 @@ def gemm_bf16_leaf(
     return call(*operands, rime_launch_desc=launch_desc)
 
 
-def bundle_for_executable(executable_bytes: bytes | bytearray) -> bytes | None:
-    """Builds the deduplicated atomic `KernelBundle` (multiplicity == 1 per digest) directly from
-    serialized executable or export artifact bytes via checksum-verified binary scanning (never
-    scraping `compiled.as_text()`). Fails loudly if a Rime FFI target is referenced without valid
-    launch descriptors or if any referenced image digest is missing from `ImageRegistry`."""
-    audit = inspect_artifact_bytes(bytes(executable_bytes))
-    digests = audit["image_digests"]
-    if digests:
-        return export_kernel_bundle(digests)
-    if audit["references_cuda_target"] or audit["references_cpu_target"]:
-        raise ValueError(
-            "serialized artifact references a Rime FFI target with no valid checksummed launch descriptors"
-        )
-    return None
+def _decode_dict_attr_descriptor(dict_attr) -> str:
+    """Extracts and BLAKE3-verifies `rime_launch_desc` from a typed MLIR `DictAttr`."""
+    from jax.extend.mlir import ir
+
+    if "rime_launch_desc" not in dict_attr:
+        raise ValueError("Rime custom call backend_config missing `rime_launch_desc` attribute")
+    raw_attr = dict_attr["rime_launch_desc"]
+    if not ir.StringAttr.isinstance(raw_attr):
+        raise ValueError(f"Rime `rime_launch_desc` must be an MLIR StringAttr, got {raw_attr}")
+    desc = decode_launch_descriptor(ir.StringAttr(raw_attr).value.encode("utf-8"))
+    return desc["image_digest"]
+
+
+def _extract_descriptor_from_hlo_backend_config(raw_cfg: bytes | str) -> str:
+    """Decodes the typed `rime_launch_desc` attribute from an XLA `HloInstructionProto.backend_config`
+    (GPU JSON `custom_call_backend_config.attributes` or CPU MLIR DictAttr string)."""
+    from jax._src.interpreters import mlir
+    from jax.extend.mlir import ir
+
+    text = raw_cfg.decode("utf-8") if isinstance(raw_cfg, (bytes, bytearray)) else str(raw_cfg)
+    stripped = text.strip()
+    if not stripped:
+        raise ValueError("Rime HLO custom-call has empty backend_config")
+    attr_text = stripped
+    if stripped.startswith('{"'):
+        parsed = json.loads(stripped)
+        if not isinstance(parsed, dict):
+            raise ValueError("unexpected non-object JSON in Rime HLO custom-call backend_config")
+        cc_cfg = parsed.get("custom_call_backend_config") or parsed.get("custom_call_config")
+        if not isinstance(cc_cfg, dict) or not isinstance(cc_cfg.get("attributes"), str):
+            raise ValueError("Rime GPU HLO custom-call backend_config missing `attributes` string")
+        attr_text = cc_cfg["attributes"]
+    with mlir.make_ir_context():
+        attr = ir.Attribute.parse(attr_text)
+        if not ir.DictAttr.isinstance(attr):
+            raise ValueError(f"Rime HLO backend_config attributes did not parse as DictAttr: {attr}")
+        return _decode_dict_attr_descriptor(ir.DictAttr(attr))
+
+
+def _manifest_from_mlir_module(module) -> tuple[tuple[str, ...], bool]:
+    """Walks ONLY typed `stablehlo.custom_call` ops in `module` (ignoring all constants/data) and
+    returns `(sorted_unique_image_digests, references_cuda_target)`."""
+    from jax.extend.mlir import ir
+
+    digests: set[str] = set()
+    saw_cuda = False
+    stack = list(module.operation.regions)
+    while stack:
+        region = stack.pop()
+        for block in region.blocks:
+            for op in block.operations:
+                operation = op.operation
+                stack.extend(operation.regions)
+                if operation.name != "stablehlo.custom_call":
+                    continue
+                if "call_target_name" not in operation.attributes:
+                    continue
+                target_name = ir.StringAttr(operation.attributes["call_target_name"]).value
+                if target_name not in _RIME_TARGETS:
+                    continue
+                if target_name == CUDA_TARGET_NAME:
+                    saw_cuda = True
+                if "mhlo.backend_config" in operation.attributes:
+                    cfg_attr = operation.attributes["mhlo.backend_config"]
+                elif "backend_config" in operation.attributes:
+                    cfg_attr = operation.attributes["backend_config"]
+                else:
+                    raise ValueError(
+                        f"Rime stablehlo.custom_call `{target_name}` missing backend_config attribute"
+                    )
+                if ir.DictAttr.isinstance(cfg_attr):
+                    digests.add(_decode_dict_attr_descriptor(ir.DictAttr(cfg_attr)))
+                elif ir.StringAttr.isinstance(cfg_attr):
+                    parsed_attr = ir.Attribute.parse(
+                        ir.StringAttr(cfg_attr).value, context=operation.context
+                    )
+                    if not ir.DictAttr.isinstance(parsed_attr):
+                        raise ValueError("Rime stablehlo.custom_call backend_config is not a DictAttr")
+                    digests.add(_decode_dict_attr_descriptor(ir.DictAttr(parsed_attr)))
+                else:
+                    raise ValueError(
+                        f"unsupported backend_config attribute type on `{target_name}`: {cfg_attr}"
+                    )
+    return tuple(sorted(digests)), saw_cuda
+
+
+def bundle_for_compiled(compiled: jax.stages.Compiled) -> bytes | None:
+    """Builds the deduplicated atomic `KernelBundle` (multiplicity == 1 per digest) from typed
+    `HloInstructionProto` `custom-call` instructions in `compiled` (zero raw byte scanning, zero
+    `as_text()` scraping). Non-Rime constants containing target or magic strings are ignored; any
+    Rime `custom-call` missing a valid checksummed descriptor or missing image fails loudly."""
+    from dew.telemetry import hlo
+
+    modules = hlo.compiled_modules(compiled)
+    if not modules:
+        return None
+    digests: set[str] = set()
+    for module in modules:
+        for inst in hlo.instructions(module):
+            if inst.opcode != "custom-call" or inst.custom_call_target not in _RIME_TARGETS:
+                continue
+            digests.add(_extract_descriptor_from_hlo_backend_config(inst.proto.backend_config))
+    return export_kernel_bundle(sorted(digests)) if digests else None
 
 
 def bundle_for_exported(exported: bytes | bytearray | jax.export.Exported) -> bytes | None:
     """Builds the deduplicated atomic `KernelBundle` for a `jax.export.Exported` artifact (or its
-    already-serialized bytes) without invoking `as_text()`."""
-    raw = bytes(exported) if isinstance(exported, (bytes, bytearray)) else bytes(exported.serialize())
-    return bundle_for_executable(raw)
+    serialized bytes) by walking typed `stablehlo.custom_call` ops (never raw byte scanning)."""
+    import jax.export
+    from jax._src.interpreters import mlir
+    from jax.extend.mlir import ir
+
+    artifact = (
+        jax.export.deserialize(bytes(exported))
+        if isinstance(exported, (bytes, bytearray))
+        else exported
+    )
+    with mlir.make_ir_context():
+        module = ir.Module.parse(artifact.mlir_module())
+        digests, _ = _manifest_from_mlir_module(module)
+    return export_kernel_bundle(list(digests)) if digests else None
 
 
 def lowered_artifact_stats(
     lowered: jax.stages.Lowered,
     forbidden: Sequence[str] = (),
 ) -> CompiledArtifactStats:
-    """Inspects a lowered StableHLO artifact's byte size, referenced image digests, and absence of
-    host filesystem paths."""
+    """Audits a lowered StableHLO artifact's byte size, typed `custom_call` image digests, and
+    absence of host filesystem paths."""
     ir_text = lowered.as_text()
-    ir_bytes = ir_text.encode()
-    audit = inspect_artifact_bytes(ir_bytes)
+    module = lowered.compiler_ir(dialect="stablehlo")
+    digests, saw_cuda = _manifest_from_mlir_module(module)
     return CompiledArtifactStats(
-        ir_bytes=len(ir_bytes),
-        image_digests=tuple(audit["image_digests"]),
-        references_cuda_target=audit["references_cuda_target"],
+        ir_bytes=len(ir_text.encode("utf-8")),
+        image_digests=digests,
+        references_cuda_target=saw_cuda,
         contains_forbidden_substrings=any(token in ir_text for token in forbidden),
     )
 
@@ -609,9 +762,24 @@ def _opaque_kind_for(primitive_name: str) -> int | None:
     }.get(primitive_name)
 
 
-def _sharding_axes(
+def _opt_enum_str(value) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, enum.Enum):
+        return f"{type(value).__qualname__}:{value.name}"
+    return str(value)
+
+
+def _sharding_info(
     sharding: NamedSharding,
-) -> tuple[list[tuple[str, int, int | None]], list[list[str]], str | None]:
+) -> tuple[
+    list[tuple[str, int, int | None]],
+    list[list[str]],
+    list[str],
+    list[str],
+    str | None,
+    str | None,
+]:
     mesh = sharding.mesh
     axis_types = mesh.axis_types
     axis_sizes = tuple(mesh.shape[name] for name in mesh.axis_names)
@@ -621,34 +789,26 @@ def _sharding_axes(
         mode = 2 if "manual" in raw_type else (1 if "explicit" in raw_type else 0)
         size = int(axis_sizes[pos]) if pos < len(axis_sizes) else None
         mesh_axes.append((str(name), mode, size))
+    spec = sharding.spec
     partition_spec: list[list[str]] = []
-    for dim in sharding.spec:
+    for dim in spec.partitions:
         if dim is None:
             partition_spec.append([])
         elif isinstance(dim, tuple):
             partition_spec.append([str(axis) for axis in dim])
         else:
             partition_spec.append([str(dim)])
-    return mesh_axes, partition_spec, sharding.memory_kind
-
-
-def _aval_mesh_info(
-    aval: jax_core.AbstractValue,
-) -> tuple[list[tuple[str, int, int | None]], list[list[str]], list[str], str | None]:
-    from jax.core import ShapedArray
-    from jax.sharding import NamedSharding
-
-    mesh_axes: list[tuple[str, int, int | None]] = []
-    partition_spec: list[list[str]] = []
-    varying_axes: list[str] = []
-    memory_kind: str | None = None
-
-    if isinstance(aval, ShapedArray):
-        if isinstance(aval.sharding, NamedSharding):
-            mesh_axes, partition_spec, memory_kind = _sharding_axes(aval.sharding)
-        if aval.mat is not None:
-            varying_axes = sorted(str(axis) for axis in aval.mat.varying)
-    return mesh_axes, partition_spec, varying_axes, memory_kind
+    spec_unreduced = sorted(str(axis) for axis in spec.unreduced)
+    spec_reduced = sorted(str(axis) for axis in spec.reduced)
+    spec_unreduced_kind = _opt_enum_str(spec.unreduced_kind)
+    return (
+        mesh_axes,
+        partition_spec,
+        spec_unreduced,
+        spec_reduced,
+        spec_unreduced_kind,
+        sharding.memory_kind,
+    )
 
 
 def _write_framed(buf: bytearray, tag: bytes, payload: bytes) -> None:
@@ -657,10 +817,45 @@ def _write_framed(buf: bytearray, tag: bytes, payload: bytes) -> None:
     buf.extend(payload)
 
 
+def _primitive_sort_key(item) -> tuple[int, bytes] | None:
+    """Fast canonical sort key for simple hashable primitives (None/bool/int/float/str/bytes/Enum/
+    dtype/type) so ordinary sets and mappings order deterministically without extra graph passes."""
+    import numpy as np
+
+    if item is None:
+        return (0, b"")
+    if type(item) is bool:
+        return (1, b"\x01" if item else b"\x00")
+    if type(item) is int:
+        # Length-prefixed sign+magnitude so integer sort order is exact and canonical.
+        sign = b"0" if item < 0 else b"1"
+        mag = abs(item)
+        raw = mag.to_bytes((mag.bit_length() + 7) // 8 or 1, "big")
+        key_bytes = sign + struct.pack(">I", len(raw)) + (bytes(b ^ 0xFF for b in raw) if item < 0 else raw)
+        return (2, key_bytes)
+    if type(item) is float:
+        return (3, struct.pack(">d", item) if not math.isnan(item) else _NAN_BITS)
+    if type(item) is str:
+        return (4, item.encode("utf-8"))
+    if isinstance(item, bytes):
+        return (5, item)
+    if isinstance(item, enum.Enum):
+        return (6, f"{type(item).__module__}.{type(item).__qualname__}:{item.name}".encode("utf-8"))
+    if isinstance(item, np.dtype):
+        return (7, str(item).encode("utf-8"))
+    if isinstance(item, type):
+        return (8, f"{item.__module__}.{item.__qualname__}".encode("utf-8"))
+    return None
+
+
 class _RegionEncoder:
-    """Encodes a post-JAX-transform `ClosedJaxpr` directly into Rust `RegionBuilder` in `O(V + E)`
-    with context-qualified subregion memoization, exact replay boundary retention, and collision-free
-    handling of opaque parameters."""
+    """Encodes a post-JAX-transform `ClosedJaxpr` directly into Rust `RegionBuilder` in `O(V + E + B)`.
+
+    Uses ONE `CanonSession` DAG/SCC codec for all structured equation parameters (zero recursive
+    tree expansion, `O(V + E + B)` on shared diamonds and self-referencing cycles), context-qualified
+    subregion memoization, full `ShapedArray` placement identity, exact replay boundary retention,
+    and collision-free opaque parameter tracking.
+    """
 
     def __init__(self) -> None:
         self.builder = RegionBuilder()
@@ -672,221 +867,270 @@ class _RegionEncoder:
         self._keepalive: list = []
         self._session_nonce: int = fresh_local_exec_key()
         self.portable: bool = True
+        self._param_session = CanonSession()
+        self._param_pending: list = []
 
-    def _intern_opaque(self, value) -> bytes:
-        """Assigns a session-unique local slot to an unknown/opaque object, retaining a strong
-        reference and marking the capture nonportable so distinct same-type instances never collide."""
+    def _intern_opaque(self, obj) -> bytes:
+        """Assigns a session-unique local slot to an opaque object, retaining a strong reference
+        and marking the capture nonportable so distinct same-type instances never collide."""
         self.portable = False
-        oid = id(value)
+        oid = id(obj)
         slot = self._opaque_slots.get(oid)
         if slot is None:
             slot = len(self.opaque_params)
             self._opaque_slots[oid] = slot
-            self.opaque_params.append(value)
-        kind = type(value)
-        return f"{self._session_nonce}:{slot}:{kind.__module__}.{kind.__qualname__}".encode()
+            self.opaque_params.append(obj)
+        kind = type(obj)
+        return f"{self._session_nonce}:{slot}:{kind.__module__}.{kind.__qualname__}".encode("utf-8")
 
-    def _encode_scalar(self, out: bytearray, cur) -> bool:
-        """Encodes primitive scalars, bytes, enums, dtypes, and classes. Returns True if handled."""
-        import numpy as np
+    def _intern_param(self, obj) -> int:
+        node_id, is_new = self._param_session.intern_or_alloc(id(obj), 0, _NK_NULL, b"")
+        if is_new:
+            self._keepalive.append(obj)
+            self._param_pending.append((node_id, obj))
+        return node_id
 
-        if cur is None:
-            _write_framed(out, b"N", b"")
-        elif type(cur) is bool:
-            _write_framed(out, b"B", b"\x01" if cur else b"\x00")
-        elif type(cur) is int:
-            _write_framed(out, b"I", str(cur).encode())
-        elif type(cur) is float:
-            nan_bits = b"\x00\x00\x00\x00\x00\x00\xf8\x7f"
-            _write_framed(out, b"F", struct.pack("<d", cur) if not math.isnan(cur) else nan_bits)
-        elif type(cur) is complex:
-            nan_bits = b"\x00\x00\x00\x00\x00\x00\xf8\x7f"
-            re_b = struct.pack("<d", cur.real) if not math.isnan(cur.real) else nan_bits
-            im_b = struct.pack("<d", cur.imag) if not math.isnan(cur.imag) else nan_bits
-            _write_framed(out, b"C", re_b + im_b)
-        elif type(cur) is str:
-            _write_framed(out, b"S", cur.encode())
-        elif isinstance(cur, (bytes, bytearray)):
-            _write_framed(out, b"Y", bytes(cur))
-        elif isinstance(cur, enum.Enum):
-            tag = f"{type(cur).__module__}.{type(cur).__qualname__}:{cur.name}"
-            _write_framed(out, b"E", tag.encode())
-        elif isinstance(cur, np.dtype):
-            _write_framed(out, b"D", str(cur).encode())
-        elif isinstance(cur, type):
-            _write_framed(out, b"K", f"{cur.__module__}.{cur.__qualname__}".encode())
-        else:
-            return False
-        return True
-
-    def _encode_array(self, out: bytearray, cur) -> bool:
-        """Encodes JAX and NumPy arrays/scalars by BLAKE3 content fingerprint. Returns True if handled."""
+    def _array_fingerprint_bytes(self, obj) -> tuple[int, bytes] | None:
         import jax
         import jax.numpy as jnp
         import numpy as np
 
-        if isinstance(cur, jax.Array):
-            if not cur.is_fully_addressable:
-                _write_framed(out, b"O", self._intern_opaque(cur))
-                return True
-            if jnp.issubdtype(cur.dtype, jax.dtypes.prng_key):
-                contiguous = np.ascontiguousarray(np.asarray(jax.random.key_data(cur)))
-                dtype_name = f"prng_key:{cur.dtype}"
+        if isinstance(obj, jax.Array):
+            if not obj.is_fully_addressable:
+                return _NK_OBJECT, self._intern_opaque(obj)
+            if jnp.issubdtype(obj.dtype, jax.dtypes.prng_key):
+                contiguous = np.ascontiguousarray(np.asarray(jax.random.key_data(obj)))
+                dtype_name = f"prng_key:{obj.dtype}"
             else:
-                contiguous = np.ascontiguousarray(np.asarray(cur))
+                contiguous = np.ascontiguousarray(np.asarray(obj))
                 dtype_name = str(contiguous.dtype)
             fp = blake3_array_fingerprint(
                 dtype_name, [int(dim) for dim in contiguous.shape], contiguous.tobytes()
             )
-            _write_framed(out, b"A", fp.encode())
-            return True
-        if isinstance(cur, (np.ndarray, np.generic)):
-            if isinstance(cur, np.ndarray) and cur.dtype.hasobject:
-                _write_framed(out, b"O", self._intern_opaque(cur))
-                return True
-            contiguous = np.ascontiguousarray(np.asarray(cur))
+            return _NK_JAX_ARRAY, fp.encode("utf-8")
+        if isinstance(obj, (np.ndarray, np.generic)):
+            if isinstance(obj, np.ndarray) and obj.dtype.hasobject:
+                return _NK_OBJECT, self._intern_opaque(obj)
+            contiguous = np.ascontiguousarray(np.asarray(obj))
             fp = blake3_array_fingerprint(
                 str(contiguous.dtype), [int(dim) for dim in contiguous.shape], contiguous.tobytes()
             )
-            _write_framed(out, b"A", fp.encode())
-            return True
-        return False
+            return _NK_NDARRAY, fp.encode("utf-8")
+        return None
 
-    def _encode_jax_structural(self, out: bytearray, stack: list, cur) -> bool:
-        """Encodes JAX sharding, layout, abstract-value, PyTreeDef, and pure `jax._src.*` structural
-        metadata containers without opaque collisions. Returns True if handled."""
+    def _leaf_meta(self, cur) -> tuple[int, bytes] | None:
+        import numpy as np
+
+        if cur is None:
+            return _NK_NULL, b""
+        if type(cur) is bool:
+            return _NK_BOOL, b"\x01" if cur else b"\x00"
+        if type(cur) is int:
+            return _NK_INT, str(cur).encode("utf-8")
+        if type(cur) is float:
+            bits = struct.pack("<d", cur) if not math.isnan(cur) else _NAN_BITS
+            return _NK_FLOAT, bits
+        if type(cur) is complex:
+            re_b = struct.pack("<d", cur.real) if not math.isnan(cur.real) else _NAN_BITS
+            im_b = struct.pack("<d", cur.imag) if not math.isnan(cur.imag) else _NAN_BITS
+            return _NK_COMPLEX, re_b + im_b
+        if type(cur) is str:
+            return _NK_STR, cur.encode("utf-8")
+        if isinstance(cur, (bytes, bytearray)):
+            return _NK_BYTES, bytes(cur)
+        if isinstance(cur, np.dtype):
+            return _NK_DTYPE, str(cur).encode("utf-8")
+        if isinstance(cur, enum.Enum):
+            tag = f"enum:{type(cur).__module__}.{type(cur).__qualname__}:{cur.name}"
+            return _NK_NAMED, tag.encode("utf-8")
+        if isinstance(cur, type):
+            return _NK_CLASS, f"{cur.__module__}.{cur.__qualname__}".encode("utf-8")
+        return self._array_fingerprint_bytes(cur)
+
+    def _jax_structural_meta(self, cur) -> tuple[int, bytes, list[int]] | None:
         import jax
+        from jax._src import core as jax_core
         from jax.core import ShapedArray
-        from jax.experimental.layout import Layout
+        from jax.experimental.layout import Format, Layout
         from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec
 
+        from dew._rime import facts as rime_facts
+
         if isinstance(cur, PartitionSpec):
-            _write_framed(out, b"P", b"4")
-            stack.extend((cur.unreduced_kind, cur.reduced, cur.unreduced, cur.partitions))
-            return True
-        if cur is Layout.AUTO:
-            _write_framed(out, b"LY", b"auto")
-            return True
-        if isinstance(cur, Layout):
-            _write_framed(out, b"LY", b"3")
-            stack.extend((cur.sub_byte_element_size_in_bits, cur.tiling, cur.major_to_minor))
-            return True
-        if isinstance(cur, NamedSharding):
-            mesh_axes, pspec, mem_kind = _sharding_axes(cur)
-            _write_framed(out, b"SH", f"{mesh_axes}|{pspec}|{mem_kind}".encode())
-            return True
-        if isinstance(cur, Mesh):
-            axes = [
-                (str(name), str(kind), int(cur.shape[name]))
-                for name, kind in zip(cur.axis_names, cur.axis_types, strict=False)
+            children = [
+                self._intern_param(cur.partitions),
+                self._intern_param(cur.unreduced),
+                self._intern_param(cur.reduced),
+                self._intern_param(cur.unreduced_kind),
             ]
-            _write_framed(out, b"MS", str(axes).encode())
-            return True
+            return _NK_RECORD, b"jax:PartitionSpec", children
+        if cur is Layout.AUTO:
+            return _NK_LAYOUT_AUTO, b"auto", []
+        if isinstance(cur, Layout):
+            children = [
+                self._intern_param(cur.major_to_minor),
+                self._intern_param(cur.tiling),
+                self._intern_param(cur.sub_byte_element_size_in_bits),
+            ]
+            return _NK_RECORD, b"jax:Layout", children
+        if isinstance(cur, Format):
+            return _NK_FORMAT, b"jax:Format", [self._intern_param(cur.layout), self._intern_param(cur.sharding)]
+        if isinstance(cur, NamedSharding):
+            children = [
+                self._intern_param(cur.mesh),
+                self._intern_param(cur.spec),
+                self._intern_param(cur.memory_kind),
+            ]
+            return _NK_DEVICE_SHARDING, b"jax:NamedSharding", children
+        if isinstance(cur, Mesh):
+            sizes_node = self._param_session.alloc_node(_NK_SEQUENCE, b"mesh_sizes")
+            size_children = [
+                self._param_session.alloc_node(_NK_INT, str(int(cur.shape[name])).encode("utf-8"))
+                for name in cur.axis_names
+            ]
+            self._param_session.set_children(sizes_node, size_children)
+            children = [
+                self._intern_param(cur.axis_names),
+                self._intern_param(cur.axis_types),
+                sizes_node,
+            ]
+            return _NK_DEVICE, b"jax:Mesh", children
         if isinstance(cur, AbstractMesh):
-            _write_framed(out, b"AM", b"3")
-            stack.extend((cur.axis_types, cur.axis_names, cur.axis_sizes))
-            return True
+            children = [
+                self._intern_param(cur.axis_sizes),
+                self._intern_param(cur.axis_names),
+                self._intern_param(cur.axis_types),
+            ]
+            return _NK_DEVICE, b"jax:AbstractMesh", children
         if isinstance(cur, ShapedArray):
             aval_id = self.intern_aval(cur)
-            dims = tuple(int(d) for d in cur.shape)
-            _write_framed(out, b"AV", f"{aval_id}:{cur.dtype}:{dims}".encode())
-            return True
+            return _NK_NATIVE, f"jax:ShapedArray:{aval_id}".encode("utf-8"), []
         if isinstance(cur, jax.tree_util.PyTreeDef):
             node = cur.node_data()
-            children = cur.children()
             if node is None:
-                _write_framed(out, b"PT", b"leaf")
-            else:
-                node_kind, aux = node
-                tag = f"{node_kind.__module__}.{node_kind.__qualname__}:{len(children)}"
-                _write_framed(out, b"PT", tag.encode())
-                stack.extend(reversed(children))
-                stack.append(aux)
-            return True
-        return self._encode_jax_internal_struct(out, stack, cur)
-
-    def _encode_jax_internal_struct(self, out: bytearray, stack: list, cur) -> bool:
-        """Encodes non-callable `jax._src.*` value containers (e.g. `FlatTree` in `scan` `ft_in`/
-        `ft_out`) via their defined slot/dict attributes. Any nested closure or opaque attribute
-        still falls through to `_intern_opaque` and marks the capture nonportable."""
+                return _NK_TREE_LEAF, b"leaf", []
+            node_kind, aux = node
+            tag = f"{node_kind.__module__}.{node_kind.__qualname__}".encode("utf-8")
+            children = [self._intern_param(aux), *(self._intern_param(ch) for ch in cur.children())]
+            return _NK_TREE_NODE, tag, children
+        if isinstance(cur, jax.lax.DotAlgorithm):
+            fields = (
+                cur.lhs_precision_type,
+                cur.rhs_precision_type,
+                cur.accumulation_type,
+                cur.lhs_component_count,
+                cur.rhs_component_count,
+                cur.num_primitive_operations,
+                cur.allow_imprecise_accumulation,
+            )
+            return _NK_RECORD, b"jax:DotAlgorithm", [self._intern_param(part) for part in fields]
+        if isinstance(cur, jax_core.Jaxpr):
+            sub_id = self.encode_jaxpr(cur.jaxpr, cur.consts)
+            return _NK_NATIVE, f"jax:ClosedJaxpr:{sub_id}".encode("utf-8"), []
+        if isinstance(cur, rime_facts.VALUE_TYPES):
+            _, args = cur.__reduce__()
+            tag = f"rime:{type(cur).__qualname__}".encode("utf-8")
+            return _NK_RECORD, tag, [self._intern_param(args)]
         kind = type(cur)
-        if not kind.__module__.startswith("jax._src.") or callable(cur):
-            return False
-        names: set[str] = set()
-        for cls in kind.__mro__:
-            slots = getattr(cls, "__slots__", ())
-            if isinstance(slots, str):
-                slots = (slots,)
-            for slot in slots:
-                if slot not in ("__dict__", "__weakref__"):
-                    names.add(slot)
-        inst_dict = getattr(cur, "__dict__", None)
-        if isinstance(inst_dict, dict):
-            names.update(inst_dict.keys())
-        attrs = [(name, getattr(cur, name)) for name in sorted(names) if hasattr(cur, name)]
-        if not attrs:
-            return False
-        _write_framed(out, b"JX", f"{kind.__module__}.{kind.__qualname__}:{len(attrs)}".encode())
-        for name, val in reversed(attrs):
-            stack.append(val)
-            stack.append(name)
-        return True
+        if kind.__name__ == "FlatTree" and kind.__module__.startswith("jax._src."):
+            unpacked = cur.unpack()
+            return _NK_RECORD, b"jax:FlatTree", [self._intern_param(unpacked)]
+        return None
 
-    def _encode_container(self, out: bytearray, stack: list, cur) -> bool:
-        """Encodes Python containers and dataclasses deterministically. Returns True if handled."""
+    def _ordered_items(self, items: list) -> list:
+        """Orders unordered set members or mapping keys deterministically across processes."""
+        if len(items) < 2:
+            return items
+        prim_keys: list[tuple[int, bytes]] = []
+        for item in items:
+            key = _primitive_sort_key(item)
+            if key is None:
+                break
+            prim_keys.append(key)
+        if len(prim_keys) == len(items):
+            paired = sorted(
+                ((key, idx, item) for idx, (key, item) in enumerate(zip(prim_keys, items, strict=True))),
+                key=lambda row: (row[0], row[1]),
+            )
+            return [row[2] for row in paired]
+        # Compound hashable items: intern & drain so `finalize_digest_bytes` orders by Merkle digest.
+        item_ids = [self._intern_param(item) for item in items]
+        self._drain_param_worklist()
+        paired_digests = sorted(
+            (
+                (self._param_session.finalize_digest_bytes(nid), idx, item)
+                for idx, (nid, item) in enumerate(zip(item_ids, items, strict=True))
+            ),
+            key=lambda row: (row[0], row[1]),
+        )
+        return [row[2] for row in paired_digests]
+
+    def _container_meta(self, cur) -> tuple[int, bytes, list[int]] | None:
         if isinstance(cur, tuple):
             kind = type(cur)
-            if kind is not tuple:
-                _write_framed(out, b"NT", f"{kind.__module__}.{kind.__qualname__}:{len(cur)}".encode())
-            else:
-                _write_framed(out, b"T", str(len(cur)).encode())
-            stack.extend(reversed(cur))
-            return True
+            tag = b"tuple" if kind is tuple else f"nt:{kind.__module__}.{kind.__qualname__}".encode("utf-8")
+            return _NK_SEQUENCE, tag, [self._intern_param(item) for item in cur]
         if isinstance(cur, list):
-            _write_framed(out, b"L", str(len(cur)).encode())
-            stack.extend(reversed(cur))
-            return True
+            return _NK_SEQUENCE, b"list", [self._intern_param(item) for item in cur]
         if isinstance(cur, (set, frozenset)):
-            encoded_members = sorted(self.encode_param_value(member) for member in cur)
-            _write_framed(out, b"Q", str(len(encoded_members)).encode())
-            for item_bytes in encoded_members:
-                _write_framed(out, b"q", item_bytes)
-            return True
+            tag = b"frozenset" if isinstance(cur, frozenset) else b"set"
+            ordered = self._ordered_items(list(cur))
+            return _NK_SET, tag, [self._intern_param(item) for item in ordered]
         if isinstance(cur, Mapping):
-            encoded_pairs = sorted(
-                (self.encode_param_value(k), self.encode_param_value(v)) for k, v in cur.items()
-            )
-            _write_framed(out, b"M", str(len(encoded_pairs)).encode())
-            for kb, vb in encoded_pairs:
-                _write_framed(out, b"k", kb)
-                _write_framed(out, b"v", vb)
-            return True
+            kind = type(cur)
+            tag = f"map:{kind.__module__}.{kind.__qualname__}".encode("utf-8")
+            ordered_keys = self._ordered_items(list(cur.keys()))
+            entries: list[int] = []
+            for key in ordered_keys:
+                entry_id = self._param_session.alloc_node(_NK_MAP_ENTRY, b"")
+                self._param_session.set_children(
+                    entry_id, [self._intern_param(key), self._intern_param(cur[key])]
+                )
+                entries.append(entry_id)
+            return _NK_MAP, tag, entries
+        if isinstance(cur, functools.partial):
+            children = [
+                self._intern_param(cur.func),
+                self._intern_param(cur.args),
+                self._intern_param(cur.keywords),
+            ]
+            return _NK_PARTIAL, b"functools.partial", children
         if dataclasses.is_dataclass(cur) and not isinstance(cur, type):
             kind = type(cur)
-            fields = dataclasses.fields(cur)
-            _write_framed(out, b"DC", f"{kind.__module__}.{kind.__qualname__}:{len(fields)}".encode())
-            for field in reversed(fields):
-                stack.append(getattr(cur, field.name))
-                stack.append(field.name)
-            return True
-        return False
+            tag = f"dc:{kind.__module__}.{kind.__qualname__}".encode("utf-8")
+            field_nodes: list[int] = []
+            for field in dataclasses.fields(cur):
+                fn_id = self._param_session.alloc_node(_NK_NAMED_FIELD, field.name.encode("utf-8"))
+                self._param_session.set_children(fn_id, [self._intern_param(getattr(cur, field.name))])
+                field_nodes.append(fn_id)
+            return _NK_RECORD, tag, field_nodes
+        return None
+
+    def _drain_param_worklist(self) -> None:
+        while self._param_pending:
+            node_id, cur = self._param_pending.pop()
+            leaf = self._leaf_meta(cur)
+            if leaf is not None:
+                kind_code, payload = leaf
+                self._param_session.set_node_meta(node_id, kind_code, payload)
+                self._param_session.set_children(node_id, [])
+                continue
+            # Check JAX structural types BEFORE container check (e.g., PartitionSpec vs tuple).
+            structured = self._jax_structural_meta(cur) or self._container_meta(cur)
+            if structured is not None:
+                kind_code, payload, children = structured
+                self._param_session.set_node_meta(node_id, kind_code, payload)
+                self._param_session.set_children(node_id, children)
+                continue
+            self._param_session.set_node_meta(node_id, _NK_OBJECT, self._intern_opaque(cur))
+            self._param_session.set_children(node_id, [])
 
     def encode_param_value(self, value) -> bytes:
-        """Deterministically encodes an equation parameter or literal value using unambiguous
-        length-delimited framing without relying on `repr()` or colliding opaque class names."""
-        out = bytearray()
-        stack: list = [value]
-        while stack:
-            cur = stack.pop()
-            if (
-                self._encode_scalar(out, cur)
-                or self._encode_array(out, cur)
-                or self._encode_container(out, stack, cur)
-                or self._encode_jax_structural(out, stack, cur)
-            ):
-                continue
-            _write_framed(out, b"O", self._intern_opaque(cur))
-        return bytes(out)
+        """Canonicalizes any equation parameter or literal value via ONE `CanonSession` DAG/SCC
+        codec in `O(V + E + B)` (safe on shared diamonds, deep chains, and self-referencing cycles)."""
+        root_id = self._intern_param(value)
+        self._drain_param_worklist()
+        return self._param_session.finalize_digest_bytes(root_id)
 
     def digest_region_const(self, value) -> tuple[str, bool]:
         import jax
@@ -899,7 +1143,7 @@ class _RegionEncoder:
             return (
                 blake3_domain_bytes(
                     "dew.const.unaddressable.v1",
-                    f"{value.dtype}:{shape}:".encode() + opaque_tag,
+                    f"{value.dtype}:{shape}:".encode("utf-8") + opaque_tag,
                 ),
                 False,
             )
@@ -922,28 +1166,82 @@ class _RegionEncoder:
 
     def intern_aval(self, aval: jax_core.AbstractValue) -> int:
         from jax.core import ShapedArray
+        from jax.sharding import NamedSharding
+
+        mesh_axes: list[tuple[str, int, int | None]] = []
+        partition_spec: list[list[str]] = []
+        spec_unreduced: list[str] = []
+        spec_reduced: list[str] = []
+        spec_unreduced_kind: str | None = None
+        memory_kind: str | None = None
+        memory_space: str | None = None
+        layout_bytes: bytes = b""
+        varying_axes: list[str] = []
+        manual_unreduced: list[str] = []
+        manual_reduced: list[str] = []
+        manual_unreduced_kind: str | None = None
 
         if isinstance(aval, ShapedArray):
             dtype = str(aval.dtype)
             shape = [int(dim) for dim in aval.shape]
             weak_type = bool(aval.weak_type)
+            if isinstance(aval.sharding, NamedSharding):
+                (
+                    mesh_axes,
+                    partition_spec,
+                    spec_unreduced,
+                    spec_reduced,
+                    spec_unreduced_kind,
+                    memory_kind,
+                ) = _sharding_info(aval.sharding)
+            memory_space = _opt_enum_str(aval.memory_space)
+            if aval.layout is not None:
+                layout_bytes = self.encode_param_value(aval.layout)
+            manual = aval.manual_axis_type
+            if manual is not None:
+                varying_axes = sorted(str(axis) for axis in manual.varying)
+                manual_unreduced = sorted(str(axis) for axis in manual.unreduced)
+                manual_reduced = sorted(str(axis) for axis in manual.reduced)
+                manual_unreduced_kind = _opt_enum_str(manual.unreduced_kind)
         else:
             dtype = type(aval).__name__
             shape = []
             weak_type = False
-        mesh_axes, partition_spec, varying_axes, memory_kind = _aval_mesh_info(aval)
+
         key = (
             dtype,
             tuple(shape),
             weak_type,
             tuple(mesh_axes),
             tuple(tuple(dim_axes) for dim_axes in partition_spec),
-            tuple(varying_axes),
+            tuple(spec_unreduced),
+            tuple(spec_reduced),
+            spec_unreduced_kind,
             memory_kind,
+            memory_space,
+            layout_bytes,
+            tuple(varying_axes),
+            tuple(manual_unreduced),
+            tuple(manual_reduced),
+            manual_unreduced_kind,
         )
         if key not in self.aval_cache:
             self.aval_cache[key] = self.builder.add_aval(
-                dtype, shape, weak_type, mesh_axes, partition_spec, varying_axes, memory_kind
+                dtype,
+                shape,
+                weak_type,
+                mesh_axes,
+                partition_spec,
+                varying_axes,
+                memory_kind,
+                spec_unreduced,
+                spec_reduced,
+                spec_unreduced_kind,
+                memory_space,
+                layout_bytes,
+                manual_unreduced,
+                manual_reduced,
+                manual_unreduced_kind,
             )
         return self.aval_cache[key]
 
@@ -991,7 +1289,7 @@ class _RegionEncoder:
             subregions: list[int] = []
             scalar_params = bytearray()
             for pname, pval in sorted(eqn.params.items()):
-                pname_bytes = pname.encode()
+                pname_bytes = pname.encode("utf-8")
                 if isinstance(pval, jax_core.Jaxpr):
                     sub_idx = len(subregions)
                     subregions.append(self.encode_jaxpr(pval.jaxpr, pval.consts))
@@ -1040,11 +1338,12 @@ def capture_closed_jaxpr(
     unsized_mesh: bool = True,
 ) -> CapturedRegion:
     """Captures a post-JAX-transform `ClosedJaxpr` directly into Rust `RegionBuilder` (arena-indexed
-    typed Region DAG) in `O(V + E)` and returns a `CapturedRegion` retaining the exact replay
+    typed Region DAG) in `O(V + E + B)` and returns a `CapturedRegion` retaining the exact replay
     boundary table, opaque parameter table, and portability status.
 
     Preserves closed constant bindings, effects, nested `Manual`/`Explicit`/`Auto` mesh axes,
-    manual variance (`pvary`/VMA), and opaque call/AD boundaries without StableHLO round-tripping.
+    full placement/layout/memory-space/manual-axis identity, and opaque call/AD boundaries without
+    StableHLO round-tripping.
     """
     encoder = _RegionEncoder()
     root_id = encoder.encode_jaxpr(closed.jaxpr, closed.consts)

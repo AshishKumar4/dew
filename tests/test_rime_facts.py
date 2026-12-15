@@ -202,7 +202,7 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     slower_h100 = dataclasses.replace(h100, multiprocessors=1)
     assert facts.launch_seconds(w1, 132, slower_h100) > facts.launch_seconds(w1, 132, h100)
 
-    # Equation operation_work + product_modes seam backed by Rust tables.
+    # Equation operation_work + product_modes seam owned exclusively by Rust rime-facts.
     traced = jax.make_jaxpr(lambda x, y: jnp.exp(x @ y))(
         jax.ShapeDtypeStruct((64, 64), jnp.bfloat16),
         jax.ShapeDtypeStruct((64, 64), jnp.bfloat16),
@@ -219,6 +219,19 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     ]
     assert any(w.flops > 0.0 for w in eq_works)
     assert any(w.exponentials > 0.0 for w in eq_works)
+    f32_arr = jax.ShapeDtypeStruct((128,), jnp.float32)
+    rp_work = op_work.operation_work(
+        jax.lax.reduce_precision_p,
+        [f32_arr],
+        [f32_arr],
+        {"exponent_bits": 8, "mantissa_bits": 7},
+        h100,
+    )
+    assert rp_work.integer_operations == 128.0 * 8.0
+    pow_work = op_work.operation_work(jax.lax.integer_pow_p, [f32_arr], [f32_arr], {"y": -3}, h100)
+    assert pow_work.exponentials == 128.0 and pow_work.operations == 128.0 * 8.0
+    assert op_work.product_mode(jax.lax.Precision.HIGH, jnp.float32, jnp.float32, h100) == ("tf32_flops", 1)
+    assert op_work.product_mode(jax.lax.Precision.HIGHEST, jnp.float32, jnp.float32, v5e) == ("flops", 6)
 
     # Persistence & canonicalization across pickle, tuning JSON, algebra plain_key, and _stated.
     control = h100.architecture.control

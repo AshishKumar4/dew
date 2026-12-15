@@ -10,9 +10,9 @@ use crate::framing::DigestWriter;
 use crate::keys::SemanticKey;
 
 /// Schema version of the post-transform Region DAG IR.
-pub const REGION_IR_VERSION: u32 = 1;
+pub const REGION_IR_VERSION: u32 = 2;
 
-const DOMAIN_REGION_SEMANTIC_V1: &[u8] = b"dew.region.semantic.v1";
+const DOMAIN_REGION_SEMANTIC_V2: &[u8] = b"dew.region.semantic.v2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AvalId(pub u32);
@@ -54,18 +54,29 @@ pub struct MeshAxis {
     pub size: Option<u32>,
 }
 
-/// Abstract value preserving shape, dtype, weak type, sharding partition spec, and manual variance (`pvary`).
+/// Abstract value preserving full JAX placement identity (`terms.py:498-514`): shape, dtype,
+/// weak type, mesh axes, PartitionSpec (partitions + unreduced/reduced/unreduced_kind), memory
+/// kind, memory space, layout, and manual axis type (varying/unreduced/reduced/unreduced_kind).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Aval {
     pub dtype: String,
     pub shape: Vec<i64>,
     pub weak_type: bool,
     pub mesh_axes: Vec<MeshAxis>,
-    /// Partition spec per tensor dimension (empty string = replicated, else axis name(s)).
+    /// Partition spec per tensor dimension (empty vec = replicated, else axis name(s)).
     pub partition_spec: Vec<Vec<String>>,
-    /// Manual axes along which this value varies (`jax_core.pvary_p` / VMA).
-    pub varying_axes: Vec<String>,
+    pub spec_unreduced: Vec<String>,
+    pub spec_reduced: Vec<String>,
+    pub spec_unreduced_kind: Option<String>,
     pub memory_kind: Option<String>,
+    pub memory_space: Option<String>,
+    /// Canonical encoded layout bytes (empty = absent/default).
+    pub layout_bytes: Vec<u8>,
+    /// Manual axes along which this value varies (`jax_core.pvary_p` / `manual_axis_type.varying`).
+    pub varying_axes: Vec<String>,
+    pub manual_unreduced: Vec<String>,
+    pub manual_reduced: Vec<String>,
+    pub manual_unreduced_kind: Option<String>,
 }
 
 /// Closed-over constant binding captured alongside its typed content digest and replay slot.
@@ -264,7 +275,7 @@ impl RegionArena {
                 std::collections::HashMap::new();
             let mut next_slot = 0u32;
 
-            let mut w = DigestWriter::new(DOMAIN_REGION_SEMANTIC_V1);
+            let mut w = DigestWriter::new(DOMAIN_REGION_SEMANTIC_V2);
             w.write_u32(REGION_IR_VERSION);
             w.write_str(numerics_policy);
             w.write_bool(unsized_mesh);
@@ -429,18 +440,34 @@ impl RegionArena {
                 w.write_str(axis);
             }
         }
-        w.write_u64(aval.varying_axes.len() as u64);
-        for axis in &aval.varying_axes {
-            w.write_str(axis);
-        }
-        match &aval.memory_kind {
-            Some(kind) => {
-                w.write_u8(1);
-                w.write_str(kind);
-            }
-            None => w.write_u8(0),
-        }
+        write_str_list(w, &aval.spec_unreduced);
+        write_str_list(w, &aval.spec_reduced);
+        write_opt_str(w, aval.spec_unreduced_kind.as_deref());
+        write_opt_str(w, aval.memory_kind.as_deref());
+        write_opt_str(w, aval.memory_space.as_deref());
+        w.write_bytes(&aval.layout_bytes);
+        write_str_list(w, &aval.varying_axes);
+        write_str_list(w, &aval.manual_unreduced);
+        write_str_list(w, &aval.manual_reduced);
+        write_opt_str(w, aval.manual_unreduced_kind.as_deref());
         Ok(())
+    }
+}
+
+fn write_str_list(w: &mut DigestWriter, items: &[String]) {
+    w.write_u64(items.len() as u64);
+    for item in items {
+        w.write_str(item);
+    }
+}
+
+fn write_opt_str(w: &mut DigestWriter, value: Option<&str>) {
+    match value {
+        Some(text) => {
+            w.write_u8(1);
+            w.write_str(text);
+        }
+        None => w.write_u8(0),
     }
 }
 
@@ -460,8 +487,16 @@ mod tests {
                 size: Some(mesh_size),
             }],
             partition_spec: vec![vec!["fsdp".into()], vec![]],
-            varying_axes: varying,
+            spec_unreduced: vec![],
+            spec_reduced: vec![],
+            spec_unreduced_kind: None,
             memory_kind: None,
+            memory_space: None,
+            layout_bytes: vec![],
+            varying_axes: varying,
+            manual_unreduced: vec![],
+            manual_reduced: vec![],
+            manual_unreduced_kind: None,
         });
         let c = arena.add_var(aval).unwrap();
         let x = arena.add_var(aval).unwrap();

@@ -4,7 +4,7 @@
 mod facts_py;
 
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rime_canon::framing::{DigestWriter, from_hex, to_hex};
 use rime_canon::graph::{CANON_VERSION, CanonArena, NodeId, NodeKind};
@@ -16,7 +16,6 @@ use rime_canon::region::{
 use rime_facts::{AssemblerFingerprint, TargetSm};
 use rime_ffi::bundle::{
     BUNDLE_SCHEMA_VERSION, ImageEntry, KernelBundle, LAUNCH_ABI_VERSION, LaunchDescriptor,
-    extract_digests_from_ir_text, inspect_artifact_bytes as ffi_inspect_artifact_bytes,
     parse_digest_hex,
 };
 use rime_ffi::handler::{
@@ -105,9 +104,16 @@ impl CanonSession {
         stats.set_item("encoded_bytes", res.stats.encoded_bytes)?;
         Ok((res.to_versioned_string(), stats))
     }
+
+    /// Finalizes the canonical `O(V + E + B)` digest rooted at `root` and returns its raw 32-byte
+    /// BLAKE3 digest alongside its `version` tag.
+    fn finalize_digest_bytes<'py>(&self, py: Python<'py>, root: u32) -> PyResult<Bound<'py, PyBytes>> {
+        let res = self.arena.finalize(NodeId(root)).map_err(val_err)?;
+        Ok(PyBytes::new(py, &res.digest))
+    }
 }
 
-/// Arena builder for post-JAX-transform typed Region DAGs (`REGION_IR_VERSION = 1`).
+/// Arena builder for post-JAX-transform typed Region DAGs (`REGION_IR_VERSION = 2`).
 #[pyclass]
 struct RegionBuilder {
     arena: RegionArena,
@@ -122,7 +128,24 @@ impl RegionBuilder {
         }
     }
 
-    #[pyo3(signature = (dtype, shape, weak_type, mesh_axes, partition_spec, varying_axes, memory_kind=None))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        dtype,
+        shape,
+        weak_type,
+        mesh_axes,
+        partition_spec,
+        varying_axes,
+        memory_kind=None,
+        spec_unreduced=vec![],
+        spec_reduced=vec![],
+        spec_unreduced_kind=None,
+        memory_space=None,
+        layout_bytes=vec![],
+        manual_unreduced=vec![],
+        manual_reduced=vec![],
+        manual_unreduced_kind=None,
+    ))]
     fn add_aval(
         &mut self,
         dtype: String,
@@ -132,6 +155,14 @@ impl RegionBuilder {
         partition_spec: Vec<Vec<String>>,
         varying_axes: Vec<String>,
         memory_kind: Option<String>,
+        spec_unreduced: Vec<String>,
+        spec_reduced: Vec<String>,
+        spec_unreduced_kind: Option<String>,
+        memory_space: Option<String>,
+        layout_bytes: Vec<u8>,
+        manual_unreduced: Vec<String>,
+        manual_reduced: Vec<String>,
+        manual_unreduced_kind: Option<String>,
     ) -> PyResult<u32> {
         let mut parsed_axes = Vec::with_capacity(mesh_axes.len());
         for (name, mode_u8, size) in mesh_axes {
@@ -145,8 +176,16 @@ impl RegionBuilder {
             weak_type,
             mesh_axes: parsed_axes,
             partition_spec,
-            varying_axes,
+            spec_unreduced,
+            spec_reduced,
+            spec_unreduced_kind,
             memory_kind,
+            memory_space,
+            layout_bytes,
+            varying_axes,
+            manual_unreduced,
+            manual_reduced,
+            manual_unreduced_kind,
         });
         Ok(id.0)
     }
@@ -527,25 +566,50 @@ fn encode_launch_descriptor(
     Ok(desc.encode_hex())
 }
 
-/// Extracts the deduplicated list of 64-char hex image digests referenced in UTF-8 IR text.
-#[pyfunction]
-fn extract_ir_image_digests(ir_text: &str) -> PyResult<Vec<String>> {
-    let digests = extract_digests_from_ir_text(ir_text).map_err(val_err)?;
-    Ok(digests.iter().map(to_hex).collect())
+fn launch_desc_to_dict<'py>(
+    py: Python<'py>,
+    desc: &LaunchDescriptor,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("abi_version", desc.abi_version)?;
+    d.set_item("image_digest", to_hex(&desc.image_digest))?;
+    d.set_item("recipe_key", to_hex(&desc.recipe_key))?;
+    d.set_item("target_sm", desc.target_sm.to_string())?;
+    d.set_item("entry_symbol", &desc.entry_symbol)?;
+    d.set_item("grid", (desc.grid[0], desc.grid[1], desc.grid[2]))?;
+    d.set_item("block", (desc.block[0], desc.block[1], desc.block[2]))?;
+    d.set_item(
+        "cluster",
+        (desc.cluster[0], desc.cluster[1], desc.cluster[2]),
+    )?;
+    d.set_item("smem_bytes", desc.smem_bytes)?;
+    d.set_item("flags", desc.flags)?;
+    d.set_item("expected_args", desc.expected_args)?;
+    d.set_item("expected_rets", desc.expected_rets)?;
+    Ok(d)
 }
 
-/// Inspects raw serialized artifact bytes (`serialize_executable.serialize`, `jax.export.serialize`,
-/// or StableHLO bytes) directly in Rust with framed checksum verification (zero HLO text scraping).
+/// Decodes and BLAKE3-checksum-verifies a single typed `LaunchDescriptor` attribute value (raw
+/// binary or hex-encoded UTF-8) read from a verified MLIR/HLO `custom_call` site.
 #[pyfunction]
-fn inspect_artifact_bytes<'py>(py: Python<'py>, artifact: &[u8]) -> PyResult<Bound<'py, PyDict>> {
-    let audit = ffi_inspect_artifact_bytes(artifact);
-    let d = PyDict::new(py);
-    let digests: Vec<String> = audit.image_digests.iter().map(to_hex).collect();
-    d.set_item("image_digests", digests)?;
-    d.set_item("references_cuda_target", audit.references_cuda_target)?;
-    d.set_item("references_cpu_target", audit.references_cpu_target)?;
-    d.set_item("descriptor_sites", audit.descriptor_sites)?;
-    Ok(d)
+fn decode_launch_descriptor<'py>(py: Python<'py>, raw: &[u8]) -> PyResult<Bound<'py, PyDict>> {
+    let desc = if raw.starts_with(b"DWLD") {
+        LaunchDescriptor::decode_bytes(raw).map_err(val_err)?
+    } else {
+        LaunchDescriptor::decode_hex_bytes(raw).map_err(val_err)?
+    };
+    launch_desc_to_dict(py, &desc)
+}
+
+#[pyfunction]
+#[pyo3(signature = (dir=None))]
+fn set_persistent_cache_dir(dir: Option<String>) {
+    registry::set_persistent_cache_dir(dir.map(PathBuf::from));
+}
+
+#[pyfunction]
+fn persistent_cache_dir() -> Option<String> {
+    registry::persistent_cache_dir().map(|p| p.to_string_lossy().into_owned())
 }
 
 /// Exports a deduplicated atomic `KernelBundle` (exact multiplicity == 1 per digest) as bytes.
@@ -692,8 +756,9 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(inspect_cubin_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(install_verified_image, m)?)?;
     m.add_function(wrap_pyfunction!(encode_launch_descriptor, m)?)?;
-    m.add_function(wrap_pyfunction!(extract_ir_image_digests, m)?)?;
-    m.add_function(wrap_pyfunction!(inspect_artifact_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_launch_descriptor, m)?)?;
+    m.add_function(wrap_pyfunction!(set_persistent_cache_dir, m)?)?;
+    m.add_function(wrap_pyfunction!(persistent_cache_dir, m)?)?;
     m.add_function(wrap_pyfunction!(export_kernel_bundle, m)?)?;
     m.add_function(wrap_pyfunction!(install_kernel_bundle, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_kernel_bundle, m)?)?;

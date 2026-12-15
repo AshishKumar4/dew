@@ -14,6 +14,7 @@ use rime_facts::catalog::{
     TargetSpec,
 };
 use rime_facts::nvgpu_lean;
+use rime_facts::op_work::{self, DotArithmeticSpec, FormsTable, OpWorkRequest};
 use rime_facts::work::{
     self, Chain, FusedSchedule, KernelFormsKind, Rates, Serial, UnitSeconds, WalkSchedule, Work,
 };
@@ -1908,6 +1909,145 @@ fn facts_mode_work_field(mode: &str) -> &'static str {
     work::mode_work_field(mode)
 }
 
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (target, dot_arith, tpu_preset_name, lhs_dtype, rhs_dtype, precision_names, asks_default))]
+fn facts_product_mode(
+    target: &Bound<'_, PyAny>,
+    dot_arith: Option<(bool, u8, u8, u32)>,
+    tpu_preset_name: Option<&str>,
+    lhs_dtype: &str,
+    rhs_dtype: &str,
+    precision_names: Vec<String>,
+    asks_default: bool,
+) -> PyResult<(&'static str, i64)> {
+    let handle = extract_target(target)?;
+    let arith = dot_arith.map(|(tf32, lhs_bits, rhs_bits, operations)| DotArithmeticSpec {
+        tf32,
+        lhs_bits,
+        rhs_bits,
+        operations,
+    });
+    let prec_refs: Vec<&str> = precision_names.iter().map(String::as_str).collect();
+    op_work::product_mode_rules(
+        &handle.spec,
+        arith,
+        tpu_preset_name,
+        lhs_dtype,
+        rhs_dtype,
+        &prec_refs,
+        asks_default,
+    )
+    .map_err(val_err)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (
+    prim_name,
+    in_dtypes,
+    in_elements,
+    out_dtypes,
+    out_elements,
+    target,
+    forms_kind=None,
+    custom_form_override=None,
+    fp32_override=None,
+    reduce_precision_bits=None,
+    int_pow_exponent=None,
+    convert_new_dtype=None,
+    dot_contracted_elements=None,
+    dot_arith=None,
+    dot_tpu_preset=None,
+    dot_precision_names=vec![],
+    dot_asks_default=false,
+))]
+fn facts_operation_work(
+    prim_name: &str,
+    in_dtypes: Vec<String>,
+    in_elements: Vec<f64>,
+    out_dtypes: Vec<String>,
+    out_elements: Vec<f64>,
+    target: &Bound<'_, PyAny>,
+    forms_kind: Option<&str>,
+    custom_form_override: Option<PyRef<'_, PyWork>>,
+    fp32_override: Option<bool>,
+    reduce_precision_bits: Option<(u32, u32)>,
+    int_pow_exponent: Option<i64>,
+    convert_new_dtype: Option<&str>,
+    dot_contracted_elements: Option<f64>,
+    dot_arith: Option<(bool, u8, u8, u32)>,
+    dot_tpu_preset: Option<&str>,
+    dot_precision_names: Vec<String>,
+    dot_asks_default: bool,
+) -> PyResult<PyWork> {
+    let handle = extract_target(target)?;
+    let in_dt_refs: Vec<&str> = in_dtypes.iter().map(String::as_str).collect();
+    let out_dt_refs: Vec<&str> = out_dtypes.iter().map(String::as_str).collect();
+    let prec_refs: Vec<&str> = dot_precision_names.iter().map(String::as_str).collect();
+    let arith = dot_arith.map(|(tf32, lhs_bits, rhs_bits, operations)| DotArithmeticSpec {
+        tf32,
+        lhs_bits,
+        rhs_bits,
+        operations,
+    });
+    let req = OpWorkRequest {
+        prim_name,
+        in_dtypes: &in_dt_refs,
+        in_elements: &in_elements,
+        out_dtypes: &out_dt_refs,
+        out_elements: &out_elements,
+        forms_table: FormsTable::from_name(forms_kind),
+        custom_form_override: custom_form_override.as_ref().map(|w| &w.inner),
+        fp32_override,
+        reduce_precision_bits,
+        int_pow_exponent,
+        convert_new_dtype,
+        dot_contracted_elements,
+        dot_arith: arith,
+        dot_tpu_preset,
+        dot_precision_names: &prec_refs,
+        dot_asks_default,
+    };
+    let inner = op_work::operation_work_rules(&req, &handle.spec).map_err(val_err)?;
+    Ok(PyWork { inner })
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn facts_laid_reduction(
+    prim_name: &str,
+    dtype_name: &str,
+    capability: Option<(u8, u8)>,
+    warp_spread_in: u64,
+    warp_spread_out: u64,
+    lane_spread_in: u64,
+    lane_spread_out: u64,
+    every_lane: bool,
+    given_elements: u64,
+    kept_elements: u64,
+    kept_registers: u64,
+    reduced_vector_length: u64,
+    threads: u64,
+) -> Option<PyWork> {
+    op_work::laid_reduction_work(
+        prim_name,
+        dtype_name,
+        capability,
+        warp_spread_in,
+        warp_spread_out,
+        lane_spread_in,
+        lane_spread_out,
+        every_lane,
+        given_elements,
+        kept_elements,
+        kept_registers,
+        reduced_vector_length,
+        threads,
+    )
+    .map(|inner| PyWork { inner })
+}
+
 pub fn register_facts(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CUDA_EXPONENTIALS", catalog::CUDA_EXPONENTIALS)?;
     m.add("INTEGER_PER_CLOCK", catalog::INTEGER_PER_CLOCK)?;
@@ -1975,5 +2115,8 @@ pub fn register_facts(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(facts_tpu_passes, m)?)?;
     m.add_function(wrap_pyfunction!(facts_tpu_algorithm_precision, m)?)?;
     m.add_function(wrap_pyfunction!(facts_mode_work_field, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_product_mode, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_operation_work, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_laid_reduction, m)?)?;
     Ok(())
 }

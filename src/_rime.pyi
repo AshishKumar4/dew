@@ -160,11 +160,19 @@ class ReconcileReportDict(TypedDict):
     borrowed_rows: list[tuple[str, str]]
     conflicts: list[FactConflictDict]
 
-class ArtifactManifestDict(TypedDict):
-    image_digests: list[str]
-    references_cuda_target: bool
-    references_cpu_target: bool
-    descriptor_sites: int
+class LaunchDescriptorDict(TypedDict):
+    abi_version: int
+    image_digest: str
+    recipe_key: str
+    target_sm: str
+    entry_symbol: str
+    grid: tuple[int, int, int]
+    block: tuple[int, int, int]
+    cluster: tuple[int, int, int]
+    smem_bytes: int
+    flags: int
+    expected_args: int
+    expected_rets: int
 
 class BundleEntryDict(TypedDict):
     image_digest: str
@@ -474,6 +482,7 @@ class CanonSession:
     def set_node_meta(self, node_id: int, kind: int, payload: bytes) -> None: ...
     def set_children(self, node_id: int, children: Sequence[int]) -> None: ...
     def finalize(self, root_id: int) -> tuple[str, dict[str, int]]: ...
+    def finalize_digest_bytes(self, root_id: int) -> bytes: ...
 
 class RegionBuilder:
     def __init__(self) -> None: ...
@@ -485,7 +494,15 @@ class RegionBuilder:
         mesh_axes: Sequence[tuple[str, int, int | None]],
         partition_spec: Sequence[Sequence[str]],
         varying_axes: Sequence[str],
-        memory_kind: str | None,
+        memory_kind: str | None = None,
+        spec_unreduced: Sequence[str] = ...,
+        spec_reduced: Sequence[str] = ...,
+        spec_unreduced_kind: str | None = None,
+        memory_space: str | None = None,
+        layout_bytes: bytes = ...,
+        manual_unreduced: Sequence[str] = ...,
+        manual_reduced: Sequence[str] = ...,
+        manual_unreduced_kind: str | None = None,
     ) -> int: ...
     def add_var(self, aval_id: int) -> int: ...
     def add_boundary(
@@ -567,8 +584,9 @@ def encode_launch_descriptor(
     num_inputs: int,
     num_outputs: int,
 ) -> str: ...
-def extract_ir_image_digests(ir_text: str) -> list[str]: ...
-def inspect_artifact_bytes(artifact: bytes) -> ArtifactManifestDict: ...
+def decode_launch_descriptor(raw: bytes) -> LaunchDescriptorDict: ...
+def set_persistent_cache_dir(dir: str | None = None) -> None: ...
+def persistent_cache_dir() -> str | None: ...
 def export_kernel_bundle(digest_hexes: Sequence[str]) -> bytes: ...
 def install_kernel_bundle(bundle_bytes: bytes) -> int: ...
 def inspect_kernel_bundle(bundle_bytes: bytes) -> tuple[int, list[str]]: ...
@@ -644,3 +662,46 @@ def facts_software_division(is_cuda_mp: bool, kind: str | None) -> Work: ...
 def facts_tpu_passes(precision_name: str) -> int | None: ...
 def facts_tpu_algorithm_precision(preset_name: str) -> str | None: ...
 def facts_mode_work_field(mode: str) -> str: ...
+def facts_product_mode(
+    target: object,
+    dot_arith: tuple[bool, int, int, int] | None,
+    tpu_preset_name: str | None,
+    lhs_dtype: str,
+    rhs_dtype: str,
+    precision_names: Sequence[str],
+    asks_default: bool,
+) -> tuple[str, int]: ...
+def facts_operation_work(
+    prim_name: str,
+    in_dtypes: Sequence[str],
+    in_elements: Sequence[float],
+    out_dtypes: Sequence[str],
+    out_elements: Sequence[float],
+    target: object,
+    forms_kind: str | None = None,
+    custom_form_override: Work | None = None,
+    fp32_override: bool | None = None,
+    reduce_precision_bits: tuple[int, int] | None = None,
+    int_pow_exponent: int | None = None,
+    convert_new_dtype: str | None = None,
+    dot_contracted_elements: float | None = None,
+    dot_arith: tuple[bool, int, int, int] | None = None,
+    dot_tpu_preset: str | None = None,
+    dot_precision_names: Sequence[str] = ...,
+    dot_asks_default: bool = False,
+) -> Work: ...
+def facts_laid_reduction(
+    prim_name: str,
+    dtype_name: str,
+    capability: tuple[int, int] | None,
+    warp_spread_in: int,
+    warp_spread_out: int,
+    lane_spread_in: int,
+    lane_spread_out: int,
+    every_lane: bool,
+    given_elements: int,
+    kept_elements: int,
+    kept_registers: int,
+    reduced_vector_length: int,
+    threads: int,
+) -> Work | None: ...

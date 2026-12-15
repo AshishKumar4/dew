@@ -7,8 +7,11 @@
 //! `dew._rime.facts`. Target architectures are strictly explicit: `sm90` never silently promotes
 //! to `sm90a`, and unknown future compute capabilities never fall back to consumer Blackwell.
 
+#![forbid(unsafe_code)]
+
 pub mod catalog;
 pub mod nvgpu_lean;
+pub mod op_work;
 pub mod work;
 
 use thiserror::Error;

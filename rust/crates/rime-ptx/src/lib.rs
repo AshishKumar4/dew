@@ -3,6 +3,8 @@
 //! Zero compile-time CUDA linkage: compiles identically on Linux x86-64/aarch64, macOS arm64,
 //! and Windows x86-64.
 
+#![forbid(unsafe_code)]
+
 pub mod cubin;
 pub mod leaf;
 pub mod ptxas;

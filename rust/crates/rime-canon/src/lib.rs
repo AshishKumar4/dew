@@ -3,6 +3,9 @@
 //! - Versioned arena-indexed post-transform typed Region DAG IR (`region`)
 //! - Strictly disjoint `SemanticKey`, `TargetArtifactKey`, and `LocalExecKey` (`keys`)
 
+#![forbid(unsafe_code)]
+
+pub mod cert;
 pub mod framing;
 pub mod graph;
 pub mod keys;
