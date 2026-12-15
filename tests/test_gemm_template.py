@@ -22,7 +22,15 @@ from tuned import each_config
 from dew.nn import programs
 from dew.nn.kernels import fused_gemm, gemm, generation, grouped_launch, grouped_matmul, tuning
 from dew.nn.kernels.templates import bodies, compiling, cost, mosaic_sm90, product, resources, tail
-from dew.nn.kernels.templates.gemm import allocations, hooks, mosaic_tgmm, pricing, quantized, tiling
+from dew.nn.kernels.templates.gemm import (
+    allocations,
+    derivation,
+    hooks,
+    mosaic_tgmm,
+    pricing,
+    quantized,
+    tiling,
+)
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 pytestmark = pytest.mark.kernel
@@ -1057,10 +1065,23 @@ def test_an_a100s_deep_input_gradient_keeps_its_balanced_tile(width):
     assert tile is not None and (tile.block_m, tile.block_n) == (128, 128), tile
 
 
+def _two_consumer_seconds(launch, call, target, block_m: int, block_n: int) -> float:
+    """The walk's seconds of `call` at a two-consumer warpgroup MMA tile `block_m x block_n`, at the stages
+    its launch plans (`resources.plan`), which it holds (`legal`)."""
+    tile = tiling.Tiles(block_m, block_n, 64, 2, 1, warpgroups=2, family="wgmma")
+    family = pricing.family_of(tile, jnp.bfloat16, target)
+    planned = resources.plan((launch.launch_of(call, tile, target),), family, target, programs=1)
+    assert planned is not None, tile
+    tile = dataclasses.replace(tile, stages=planned[0].stages)
+    assert launch.legal(call, tile, target), tile
+    return launch._walk_seconds(call, tile, target)
+
+
 @pytest.mark.parametrize("depth", [9216, 8192, 4096, 10240])
-def test_a_hoppers_input_gradient_into_2560_columns_takes_two_64_by_160_accumulators_a_consumer(depth):
-    """`derivation._derived_columns`'s `staged` (row 15790): 160, no whole swizzle, staged whole and
-    priced under 128 x 256; the swizzled forward's by `allocations.column_parts`: 128 + 32, two streams."""
+def test_a_hoppers_input_gradient_into_2560_columns_prices_two_64_by_160_accumulators_under_128_by_256(depth):
+    """`derivation._derived_columns`'s `staged` (row 15790): 160, no whole swizzle, staged whole, and of two
+    consumers' tiles a 256 x 160 one priced under 128 x 256, as a GH200 measured them; the swizzled forward's
+    by `allocations.column_parts`: 128 + 32, two streams."""
     target = generation.gpu_target("NVIDIA GH200 480GB")
     spec = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     launch, groups = grouped_matmul.MosaicGmm(), jax.ShapeDtypeStruct((1,), jnp.int32)
@@ -1069,8 +1090,13 @@ def test_a_hoppers_input_gradient_into_2560_columns_takes_two_64_by_160_accumula
                                out_dtype="bfloat16", trans_rhs=True, dense=True)
         forward = launch.bind(spec((12288, depth)), spec((1, depth, 2560)), groups, interpret=False,
                               out_dtype="bfloat16", trans_rhs=False, dense=True)
-        derived, forwards = launch.derived(gradient, target), launch.derived(forward, target)
-    assert (derived.block_m, derived.block_n) == (256, 160), derived
+        family = pricing.family_of(tiling.Tiles(256, 160, 64, 2, 1, warpgroups=2, family="wgmma"),
+                                   jnp.bfloat16, target)
+        widths = derivation._derived_columns(family, 2560, jnp.bfloat16, 1, staged=True)
+        narrow = _two_consumer_seconds(launch, gradient, target, 256, 160)
+        wide = _two_consumer_seconds(launch, gradient, target, 128, 256)
+        forwards = launch.derived(forward, target)
+    assert 160 in widths and narrow < wide, (widths, narrow, wide)
     assert forwards.block_n % 64 == 0 or allocations.column_parts(
         pricing.family_of(forwards, jnp.bfloat16), forwards.block_n, jnp.bfloat16) is not None, forwards
 
