@@ -79,7 +79,8 @@ def a_staged_commit_holds_two_layers_of_host_resident_moments_at_once():
 def test_a_staged_commit_over_a_stacked_leaf_takes_it_a_layer_at_a_time_as_the_whole_commit():
     """AdamW's commit over a scanned stack's leaf, its eight layers' moments in pinned host memory beside a
     leaf of no layers, staged (`staged`: the stack's chunk a layer at a time, `layered`) is the commit over
-    the moments fetched whole, bit for bit: its parameters and both moments."""
+    the moments fetched whole, its parameters and both moments, but for float32's rounding of a product and
+    a sum, which XLA may contract into one in either program (the leaf of no layers, staged whole, too)."""
     device = jax.devices()[0]
     host = make_single_device_sharding(device, memory_kind="pinned_host")
     rng = np.random.default_rng(3)
@@ -100,7 +101,7 @@ def test_a_staged_commit_over_a_stacked_leaf_takes_it_a_layer_at_a_time_as_the_w
     taken = chunked(jax.device_put(state, host), gradients, params)
     for held, given in zip(jax.tree.leaves(jax.device_get(taken)), jax.tree.leaves(jax.device_get(whole)),
                            strict=True):
-        np.testing.assert_array_equal(held, given)
+        np.testing.assert_allclose(held, given, rtol=1e-6, atol=0)
 
 
 def a_staged_commit_reads_a_stacked_leaf_a_layer_at_a_time():
