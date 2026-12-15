@@ -186,7 +186,7 @@ def placed_scratch(family: mosaic.Family, walked: int, dtype, fused: tuple[int, 
                    ) -> dict:
     """Product scratch dict for role-placed backward launches, or empty dict elsewhere: `kept` each sum's
     columns its walk could keep (dK's and dV's keys first, dQ's queries first), those it keeps taken (a pass
-    of a launch apart by output its one, `placed.Tcgen05KeysFirst.passed`)."""
+    of a launch apart by output its one, `placed.Tcgen05KeysFirst.by_output`)."""
     if not family.places_on_role:
         return {}
     names = (placed.DK, placed.DV) if placed.walked(family).holds_keys else (placed.DQ,)
@@ -441,9 +441,9 @@ class BackwardTiles:
     """That launch's lowered warpgroup's registers a thread (its issuer's, loaders' and reducers' warps)
     where certification climbed to them; its derivation's own where None."""
     outputs: bool = False
-    """Its dK/dV launch apart by output (`placed.Tcgen05KeysFirst.passed`): a pass of dK, its scores and their
-    cotangents issued ahead, then one of dV, its scores alone, each its sum's whole width in tensor memory
-    (a width-256 head's dK and dV together past it), in place of column launches each walking both."""
+    """Its dK/dV launch apart by output (`placed.Tcgen05KeysFirst.by_output`): a pass of dK, its scores and
+    their cotangents issued ahead, then one of dV, its scores alone, each its sum's whole width in tensor
+    memory (a width-256 head's dK and dV together past it), in place of column launches each walking both."""
 
     @property
     def dq(self) -> "BackwardTiles":
