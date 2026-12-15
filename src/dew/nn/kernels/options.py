@@ -13,9 +13,7 @@ import contextvars
 import dataclasses
 import enum
 import functools
-import hashlib
 import importlib
-import json
 import logging
 import threading
 import types

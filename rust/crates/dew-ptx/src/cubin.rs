@@ -95,9 +95,12 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
 
     struct Section {
         name_off: usize,
+        sh_type: u32,
         offset: usize,
         size: usize,
+        sh_link: u32,
         sh_info: u32,
+        sh_entsize: usize,
     }
 
     let mut sections = Vec::with_capacity(e_shnum);
@@ -105,25 +108,48 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
         let base = e_shoff + i * e_shentsize;
         sections.push(Section {
             name_off: read_u32(bytes, base)? as usize,
+            sh_type: read_u32(bytes, base + 4)?,
             offset: read_u64(bytes, base + 24)? as usize,
             size: read_u64(bytes, base + 32)? as usize,
+            sh_link: read_u32(bytes, base + 40)?,
             sh_info: read_u32(bytes, base + 44)?,
+            sh_entsize: read_u64(bytes, base + 56)? as usize,
         });
     }
 
     let shstr_sec = &sections[e_shstrndx];
     let shstr = slice_checked(bytes, shstr_sec.offset, shstr_sec.size)?;
 
-    let section_name = |off: usize| -> &str {
-        if off >= shstr.len() {
+    let read_cstr = |table: &[u8], off: usize| -> &str {
+        if off >= table.len() {
             return "";
         }
-        let tail = &shstr[off..];
+        let tail = &table[off..];
         let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
         std::str::from_utf8(&tail[..end]).unwrap_or("")
     };
+    let section_name = |off: usize| -> &str { read_cstr(shstr, off) };
 
-    // Map kernel name -> static shared bytes from `.nv.shared.<name>` and register count from `.text.<name>` sh_info.
+    // Parse `.symtab` (`SHT_SYMTAB = 2`) + its linked `.strtab` so global `.nv.info` entries
+    // keyed by `(u32 sym_idx, u32 value)` resolve to the exact kernel symbol name.
+    const SHT_SYMTAB: u32 = 2;
+    let mut sym_names: Vec<String> = Vec::new();
+    if let Some(symtab) = sections.iter().find(|s| s.sh_type == SHT_SYMTAB) {
+        let entsize = if symtab.sh_entsize >= 24 { symtab.sh_entsize } else { 24 };
+        let strtab_bytes = sections
+            .get(symtab.sh_link as usize)
+            .and_then(|s| slice_checked(bytes, s.offset, s.size).ok())
+            .unwrap_or(&[]);
+        let sym_bytes = slice_checked(bytes, symtab.offset, symtab.size)?;
+        let count = sym_bytes.len() / entsize;
+        sym_names.reserve(count);
+        for idx in 0..count {
+            let st_name = read_u32(sym_bytes, idx * entsize)? as usize;
+            sym_names.push(read_cstr(strtab_bytes, st_name).to_string());
+        }
+    }
+
+    // Map kernel name -> static shared bytes from `.nv.shared.<name>` and `.text.<name>` fallback regs.
     let mut static_smem: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     let mut text_regs: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     let mut kernels: std::collections::BTreeMap<String, KernelCubinInfo> =
@@ -134,7 +160,6 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
         if let Some(kname) = name.strip_prefix(".nv.shared.") {
             static_smem.insert(kname.to_string(), sec.size as u32);
         } else if let Some(kname) = name.strip_prefix(".text.") {
-            // NVIDIA encodes per-thread reg count in the high byte of `.text.<func>` sh_info (`sh_info >> 24`).
             let regs = sec.sh_info >> 24;
             text_regs.insert(kname.to_string(), regs);
             kernels.entry(kname.to_string()).or_insert_with(|| KernelCubinInfo {
@@ -148,21 +173,18 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
         }
     }
 
-    // Parse every `.nv.info.<func>` section (and global `.nv.info` if present).
+    // Parse BOTH global `.nv.info` (where CUDA 12/13 `ptxas` places symbol-indexed `EIATTR_REGCOUNT`
+    // and `EIATTR_FRAME_SIZE`) AND per-kernel `.nv.info.<func>` sections.
     for sec in &sections {
         let name = section_name(sec.name_off);
-        let Some(kname) = name.strip_prefix(".nv.info.") else {
+        let section_kernel = if name == ".nv.info" {
+            None
+        } else if let Some(kname) = name.strip_prefix(".nv.info.") {
+            Some(kname)
+        } else {
             continue;
         };
         let data = slice_checked(bytes, sec.offset, sec.size)?;
-        let entry = kernels.entry(kname.to_string()).or_insert_with(|| KernelCubinInfo {
-            name: kname.to_string(),
-            registers: text_regs.get(kname).copied().unwrap_or(0),
-            frame_bytes: 0,
-            min_stack_bytes: 0,
-            static_smem_bytes: 0,
-            max_threads: None,
-        });
 
         let mut pos = 0usize;
         while pos + 4 <= data.len() {
@@ -179,15 +201,46 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
                     }
                     let payload = &data[pos..pos + sz];
                     pos += sz;
+
+                    // Resolve target kernel: per-section name first, else symbol table index in payload[0..4].
+                    let resolved_name: Option<String> = if let Some(k) = section_kernel {
+                        Some(k.to_string())
+                    } else if payload.len() >= 8 {
+                        let sym_idx = read_u32(payload, 0)? as usize;
+                        sym_names
+                            .get(sym_idx)
+                            .filter(|s| !s.is_empty())
+                            .cloned()
+                            .or_else(|| {
+                                (kernels.len() == 1)
+                                    .then(|| kernels.keys().next().cloned())
+                                    .flatten()
+                            })
+                    } else {
+                        None
+                    };
+
+                    let Some(kname) = resolved_name else {
+                        continue;
+                    };
+                    let entry = kernels.entry(kname.clone()).or_insert_with(|| KernelCubinInfo {
+                        name: kname.clone(),
+                        registers: text_regs.get(&kname).copied().unwrap_or(0),
+                        frame_bytes: 0,
+                        min_stack_bytes: 0,
+                        static_smem_bytes: 0,
+                        max_threads: None,
+                    });
+
                     match attr {
                         EIATTR_REGCOUNT if payload.len() >= 8 => {
-                            entry.registers = read_u32(payload, 4)?;
+                            entry.registers = entry.registers.max(read_u32(payload, 4)?);
                         }
                         EIATTR_FRAME_SIZE if payload.len() >= 8 => {
-                            entry.frame_bytes = read_u32(payload, 4)?;
+                            entry.frame_bytes = entry.frame_bytes.max(read_u32(payload, 4)?);
                         }
                         EIATTR_MIN_STACK_SIZE if payload.len() >= 8 => {
-                            entry.min_stack_bytes = read_u32(payload, 4)?;
+                            entry.min_stack_bytes = entry.min_stack_bytes.max(read_u32(payload, 4)?);
                         }
                         EIATTR_MAX_THREADS if payload.len() >= 12 => {
                             entry.max_threads = Some((

@@ -6,6 +6,7 @@ Zero import-time side effects: JAX FFI target registration happens on first call
 
 from __future__ import annotations
 
+import dataclasses
 import enum
 import functools
 import importlib.util
@@ -20,6 +21,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.extend import core as jcore
+from jax.sharding import Mesh, NamedSharding
 
 CANON_VERSION: int = _dew_core.CANON_VERSION
 REGION_IR_VERSION: int = _dew_core.REGION_IR_VERSION
@@ -55,6 +57,60 @@ clear_image_registry = _dew_core.clear_image_registry
 image_registry_count = _dew_core.image_registry_count
 reset_ffi_probe = _dew_core.reset_ffi_probe
 ffi_probe_snapshot = _dew_core.ffi_probe_snapshot
+
+
+@dataclasses.dataclass(frozen=True)
+class KernelCubinRecord:
+    """Per-kernel resource record decoded directly from ELF64 `.nv.info`."""
+
+    name: str
+    registers: int
+    frame_bytes: int
+    min_stack_bytes: int
+    static_smem_bytes: int
+    max_threads: tuple[int, int, int] | None
+
+
+@dataclasses.dataclass(frozen=True)
+class SassAuditRecord:
+    """Structured SASS audit counters decoded from `nvdisasm`."""
+
+    local_loads: int
+    local_stores: int
+    has_spills: bool
+    uses_tmem: bool
+    setmaxnreg_ops: int
+    wgmma_ops: int
+    tcgen05_ops: int
+
+
+@dataclasses.dataclass(frozen=True)
+class CompiledKernelImage:
+    """Verified compiled PTX -> CUBIN image installed in the process `ImageRegistry`."""
+
+    target_sm: str
+    ptx: str
+    cubin: bytes
+    cubin_blake3: str
+    elf_flags: int
+    recipe_key: str
+    image_digest: str
+    assembler_version: tuple[int, int, int]
+    assembler_build_id: str
+    assembler_binary_blake3: str
+    kernels: tuple[KernelCubinRecord, ...]
+    notes: tuple[tuple[str, str], ...]
+    sass: SassAuditRecord | None
+
+
+@dataclasses.dataclass(frozen=True)
+class CompiledArtifactStats:
+    """Structured size, digest, and host-path-leak audit of a lowered/compiled XLA artifact."""
+
+    ir_bytes: int
+    image_digests: tuple[str, ...]
+    references_cuda_target: bool
+    contains_forbidden_substrings: bool
 
 
 def resolve_cuda_tools() -> tuple[Path, Path | None]:
@@ -121,8 +177,9 @@ def compile_gemm_bf16_leaf(
     target_sm: str,
     ptxas_path: str | None = None,
     scratch_dir: str | None = None,
+    *,
     with_sass: bool = False,
-) -> dict[str, object]:
+) -> CompiledKernelImage:
     """Compiles the Vertical Slice #1 BF16 GEMM leaf to a verified CUBIN once per `(target_sm, ptxas)`
     and installs it into the process `ImageRegistry`."""
     resolved_ptxas: Path
@@ -144,7 +201,18 @@ def compile_gemm_bf16_leaf(
         [],
         str(resolved_nvdisasm) if (with_sass and resolved_nvdisasm is not None) else None,
     )
-    kernel_info = assembled["kernels"][0]
+    kernels = tuple(
+        KernelCubinRecord(
+            name=entry["name"],
+            registers=entry["registers"],
+            frame_bytes=entry["frame_bytes"],
+            min_stack_bytes=entry["min_stack_bytes"],
+            static_smem_bytes=entry["static_smem_bytes"],
+            max_threads=entry["max_threads"],
+        )
+        for entry in assembled["kernels"]
+    )
+    primary = kernels[0]
     semantic_key = blake3_domain_bytes("dew.slice1.gemm_bf16_leaf.semantic.v1", b"bf16_matmul_f32acc")
     target_facts_digest = blake3_domain_bytes("dew.slice1.facts.v1", target_sm.encode())
     schedule_digest = blake3_domain_bytes(
@@ -172,17 +240,40 @@ def compile_gemm_bf16_leaf(
         target_sm,
         GEMM_BF16_LEAF_SYMBOL,
         GEMM_LEAF_SMEM_BYTES,
-        kernel_info["registers"],
-        kernel_info["frame_bytes"],
-        False,
-        0,
+        primary.registers,
+        primary.frame_bytes,
+        uses_pdl=False,
+        required_features=0,
     )
-    return {
-        **assembled,
-        "ptx": ptx,
-        "recipe_key": recipe_key,
-        "image_digest": image_digest,
-    }
+    raw_sass = assembled["sass"]
+    sass_record = (
+        None
+        if raw_sass is None
+        else SassAuditRecord(
+            local_loads=raw_sass["local_loads"],
+            local_stores=raw_sass["local_stores"],
+            has_spills=raw_sass["has_spills"],
+            uses_tmem=raw_sass["uses_tmem"],
+            setmaxnreg_ops=raw_sass["setmaxnreg_ops"],
+            wgmma_ops=raw_sass["wgmma_ops"],
+            tcgen05_ops=raw_sass["tcgen05_ops"],
+        )
+    )
+    return CompiledKernelImage(
+        target_sm=target_sm,
+        ptx=ptx,
+        cubin=assembled["cubin"],
+        cubin_blake3=assembled["cubin_blake3"],
+        elf_flags=assembled["elf_flags"],
+        recipe_key=recipe_key,
+        image_digest=image_digest,
+        assembler_version=assembled["assembler_version"],
+        assembler_build_id=assembled["assembler_build_id"],
+        assembler_binary_blake3=assembled["assembler_binary_blake3"],
+        kernels=kernels,
+        notes=tuple(assembled["notes"]),
+        sass=sass_record,
+    )
 
 
 def gemm_bf16_leaf(
@@ -194,14 +285,14 @@ def gemm_bf16_leaf(
     transpose_b: bool = False,
     target_sm: str = "sm_90a",
     platform: str = "cuda",
-    compiled_image: Mapping[str, object] | None = None,
+    compiled_image: CompiledKernelImage | None = None,
     ptxas_path: str | None = None,
     scratch_dir: str | None = None,
 ) -> jax.Array:
     """Invokes the Vertical Slice #1 BF16 GEMM leaf through XLA FFI with content-addressed dedup.
 
     Call sites carry only a ~130 B `dew_launch_desc` attribute (full 32-byte `image_digest` +
-    launch metadata); XLA's `operand_layouts`, `result_layouts`, and `input_output_aliases` remain
+    launch metadata); XLA's `input_layouts`, `output_layouts`, and `input_output_aliases` remain
     authoritative.
     """
     registered()
@@ -215,24 +306,24 @@ def gemm_bf16_leaf(
     if k != k_b:
         raise ValueError(f"gemm_bf16_leaf contracting dimension mismatch: {a.shape} vs {b.shape}")
 
-    info = (
+    image = (
         compiled_image
         if compiled_image is not None
         else compile_gemm_bf16_leaf(target_sm, ptxas_path=ptxas_path, scratch_dir=scratch_dir)
     )
     # Re-ensure the compiled image is installed in case the registry was cleared between builds.
     if image_registry_count() == 0:
-        kinfo = info["kernels"][0]
+        primary = image.kernels[0]
         install_verified_image(
-            info["cubin"],
-            info["recipe_key"],
+            image.cubin,
+            image.recipe_key,
             target_sm,
             GEMM_BF16_LEAF_SYMBOL,
             GEMM_LEAF_SMEM_BYTES,
-            kinfo["registers"],
-            kinfo["frame_bytes"],
-            False,
-            0,
+            primary.registers,
+            primary.frame_bytes,
+            uses_pdl=False,
+            required_features=0,
         )
 
     flags = 0
@@ -254,12 +345,12 @@ def gemm_bf16_leaf(
     a_layout = (0, 1) if transpose_a else (1, 0)
     b_layout = (0, 1) if transpose_b else (1, 0)
     c_layout = (1, 0)
-    operand_layouts = (a_layout, b_layout) if c_init is None else (a_layout, b_layout, c_layout)
+    in_layouts = (a_layout, b_layout) if c_init is None else (a_layout, b_layout, c_layout)
     aliases = {2: 0} if c_init is not None else None
 
     launch_desc = encode_launch_descriptor(
-        info["image_digest"],
-        info["recipe_key"],
+        image.image_digest,
+        image.recipe_key,
         target_sm,
         GEMM_BF16_LEAF_SYMBOL,
         grid,
@@ -274,8 +365,8 @@ def gemm_bf16_leaf(
     call = jax.ffi.ffi_call(
         target_name,
         jax.ShapeDtypeStruct((m, n), jnp.bfloat16),
-        operand_layouts=operand_layouts,
-        result_layouts=c_layout,
+        input_layouts=in_layouts,
+        output_layouts=c_layout,
         input_output_aliases=aliases,
     )
     return call(*operands, dew_launch_desc=launch_desc)
@@ -291,6 +382,21 @@ def bundle_for_compiled(compiled: jax.stages.Compiled) -> bytes | None:
     if not digests:
         return None
     return export_kernel_bundle(digests)
+
+
+def lowered_artifact_stats(
+    lowered: jax.stages.Lowered,
+    forbidden: Sequence[str] = (),
+) -> CompiledArtifactStats:
+    """Inspects a lowered StableHLO artifact's byte size, referenced image digests, and absence of
+    host filesystem paths."""
+    ir_text = lowered.as_text()
+    return CompiledArtifactStats(
+        ir_bytes=len(ir_text.encode()),
+        image_digests=tuple(extract_ir_image_digests(ir_text)),
+        references_cuda_target=CUDA_TARGET_NAME in ir_text,
+        contains_forbidden_substrings=any(token in ir_text for token in forbidden),
+    )
 
 
 def _opaque_kind_for(primitive_name: str) -> int | None:
@@ -310,47 +416,50 @@ def _opaque_kind_for(primitive_name: str) -> int | None:
     }.get(primitive_name)
 
 
-def _aval_mesh_info(aval: object) -> tuple[list[tuple[str, int, int | None]], list[list[str]], list[str], str | None]:
+def _sharding_axes(
+    sharding: NamedSharding,
+) -> tuple[list[tuple[str, int, int | None]], list[list[str]], str | None]:
+    mesh = sharding.mesh
+    axis_types = mesh.axis_types
+    axis_sizes = tuple(mesh.shape[name] for name in mesh.axis_names)
+    mesh_axes: list[tuple[str, int, int | None]] = []
+    for pos, name in enumerate(mesh.axis_names):
+        raw_type = str(axis_types[pos]).lower() if pos < len(axis_types) else "auto"
+        mode = 2 if "manual" in raw_type else (1 if "explicit" in raw_type else 0)
+        size = int(axis_sizes[pos]) if pos < len(axis_sizes) else None
+        mesh_axes.append((str(name), mode, size))
+    partition_spec: list[list[str]] = []
+    for dim in sharding.spec:
+        if dim is None:
+            partition_spec.append([])
+        elif isinstance(dim, tuple):
+            partition_spec.append([str(axis) for axis in dim])
+        else:
+            partition_spec.append([str(dim)])
+    return mesh_axes, partition_spec, sharding.memory_kind
+
+
+def _aval_mesh_info(
+    aval: jcore.AbstractValue,
+) -> tuple[list[tuple[str, int, int | None]], list[list[str]], list[str], str | None]:
     mesh_axes: list[tuple[str, int, int | None]] = []
     partition_spec: list[list[str]] = []
     varying_axes: list[str] = []
     memory_kind: str | None = None
 
-    sharding = getattr(aval, "sharding", None)
-    if sharding is not None:
-        memory_kind = getattr(sharding, "memory_kind", None)
-        mesh = getattr(sharding, "mesh", None)
-        if mesh is not None and hasattr(mesh, "axis_names"):
-            axis_types = getattr(mesh, "axis_types", ())
-            axis_sizes = getattr(mesh, "axis_sizes", ())
-            for idx, name in enumerate(mesh.axis_names):
-                raw_type = str(axis_types[idx]).lower() if idx < len(axis_types) else "auto"
-                mode = 2 if "manual" in raw_type else (1 if "explicit" in raw_type else 0)
-                size = int(axis_sizes[idx]) if idx < len(axis_sizes) else None
-                mesh_axes.append((str(name), mode, size))
-        spec = getattr(sharding, "spec", None)
-        if spec is not None:
-            for dim in spec:
-                if dim is None:
-                    partition_spec.append([])
-                elif isinstance(dim, tuple):
-                    partition_spec.append([str(a) for a in dim])
-                else:
-                    partition_spec.append([str(dim)])
-
-    mat = getattr(aval, "mat", None)
-    if mat is not None and hasattr(mat, "varying"):
-        varying_axes = sorted(str(a) for a in mat.varying)
-    elif hasattr(aval, "vma"):
-        varying_axes = sorted(str(a) for a in aval.vma)
+    if isinstance(aval, jcore.ShapedArray):
+        if isinstance(aval.sharding, NamedSharding):
+            mesh_axes, partition_spec, memory_kind = _sharding_axes(aval.sharding)
+        if aval.mat is not None:
+            varying_axes = sorted(str(axis) for axis in aval.mat.varying)
     return mesh_axes, partition_spec, varying_axes, memory_kind
 
 
-def _encode_param_value(value: object) -> bytes:
+def _encode_param_value(value) -> bytes:
     """Deterministically encodes an equation parameter or literal scalar without relying on `repr()`
     or host object addresses."""
     parts: list[bytes] = []
-    stack: list[object] = [value]
+    stack: list = [value]
     while stack:
         cur = stack.pop()
         if cur is None:
@@ -373,38 +482,34 @@ def _encode_param_value(value: object) -> bytes:
         elif isinstance(cur, np.dtype):
             parts.append(f"D{cur}".encode())
         elif isinstance(cur, (np.ndarray, np.generic)):
-            arr = np.asarray(cur)
+            contiguous = np.ascontiguousarray(np.asarray(cur))
             fp = blake3_array_fingerprint(
-                str(arr.dtype), [int(d) for d in arr.shape], np.ascontiguousarray(arr).tobytes()
+                str(contiguous.dtype), [int(dim) for dim in contiguous.shape], contiguous.tobytes()
             )
             parts.append(f"A{fp}".encode())
         elif isinstance(cur, (tuple, list)):
             tag = b"T" if isinstance(cur, tuple) else b"L"
             parts.append(tag + f"{len(cur)}".encode())
-            for item in reversed(cur):
-                stack.append(item)
+            stack.extend(reversed(cur))
         elif isinstance(cur, (set, frozenset)):
             parts.append(f"Q{len(cur)}".encode())
-            for item in reversed(sorted((_encode_param_value(x) for x in cur))):
-                parts.append(item)
+            parts.extend(sorted((_encode_param_value(member) for member in cur), reverse=True))
         elif isinstance(cur, Mapping):
             parts.append(f"M{len(cur)}".encode())
-            for k, v in reversed(sorted(cur.items(), key=lambda kv: str(kv[0]))):
-                stack.append(v)
-                stack.append(k)
+            for map_key, map_val in sorted(cur.items(), key=lambda pair: str(pair[0]), reverse=True):
+                stack.append(map_val)
+                stack.append(map_key)
         elif isinstance(cur, type):
             parts.append(f"K{cur.__module__}.{cur.__qualname__}".encode())
-        elif hasattr(cur, "mesh") and hasattr(cur, "spec"):
-            mesh_axes, pspec, _, mem_kind = _aval_mesh_info(type("_Holder", (), {"sharding": cur})())
+        elif isinstance(cur, NamedSharding):
+            mesh_axes, pspec, mem_kind = _sharding_axes(cur)
             parts.append(f"SH{mesh_axes}|{pspec}|{mem_kind}".encode())
-        elif hasattr(cur, "axis_names") and hasattr(cur, "axis_types"):
-            axes = [(str(n), str(t)) for n, t in zip(cur.axis_names, cur.axis_types, strict=False)]
+        elif isinstance(cur, Mesh):
+            axes = [(str(name), str(kind)) for name, kind in zip(cur.axis_names, cur.axis_types, strict=False)]
             parts.append(f"MS{axes}".encode())
         else:
-            # Structural type+name identity (never fall back to `<obj at 0x...>` memory addresses).
-            mod = getattr(cur, "__module__", type(cur).__module__)
-            qname = getattr(cur, "__qualname__", getattr(cur, "__name__", type(cur).__qualname__))
-            parts.append(f"O{type(cur).__module__}.{type(cur).__qualname__}:{mod}.{qname}".encode())
+            kind = type(cur)
+            parts.append(f"O{kind.__module__}.{kind.__qualname__}".encode())
     return b"\0".join(parts)
 
 
@@ -421,21 +526,26 @@ def capture_closed_jaxpr(
     manual variance (`pvary`/VMA), and opaque call/AD boundaries without StableHLO round-tripping.
     """
     builder = RegionBuilder()
-    aval_cache: dict[tuple[object, ...], int] = {}
+    aval_cache: dict[tuple, int] = {}
     var_ids: dict[int, int] = {}
-    replay_boundaries: list[object] = []
+    replay_boundaries: list[jcore.JaxprEqn] = []
 
-    def intern_aval(aval: object) -> int:
-        dtype = str(getattr(aval, "dtype", type(aval).__name__))
-        shape = [int(d) for d in getattr(aval, "shape", ())]
-        weak_type = bool(getattr(aval, "weak_type", False))
+    def intern_aval(aval: jcore.AbstractValue) -> int:
+        if isinstance(aval, jcore.ShapedArray):
+            dtype = str(aval.dtype)
+            shape = [int(dim) for dim in aval.shape]
+            weak_type = bool(aval.weak_type)
+        else:
+            dtype = type(aval).__name__
+            shape = []
+            weak_type = False
         mesh_axes, partition_spec, varying_axes, memory_kind = _aval_mesh_info(aval)
         key = (
             dtype,
             tuple(shape),
             weak_type,
             tuple(mesh_axes),
-            tuple(tuple(p) for p in partition_spec),
+            tuple(tuple(dim_axes) for dim_axes in partition_spec),
             tuple(varying_axes),
             memory_kind,
         )
@@ -451,42 +561,42 @@ def capture_closed_jaxpr(
             var_ids[key] = builder.add_var(intern_aval(var.aval))
         return var_ids[key]
 
-    def digest_const(value: object) -> tuple[str, bool]:
+    def digest_const(value) -> tuple[str, bool]:
         if isinstance(value, jax.Array) and not value.is_fully_addressable:
-            shape = [int(d) for d in value.shape]
+            shape = [int(dim) for dim in value.shape]
             return blake3_domain_bytes("dew.const.unaddressable.v1", f"{value.dtype}:{shape}".encode()), False
         if isinstance(value, (jax.Array, np.ndarray, np.generic)):
             if isinstance(value, jax.Array) and jnp.issubdtype(value.dtype, jax.dtypes.prng_key):
-                arr = np.asarray(jax.random.key_data(value))
+                contiguous = np.ascontiguousarray(np.asarray(jax.random.key_data(value)))
                 dtype_name = f"prng_key:{value.dtype}"
             else:
-                arr = np.asarray(value)
-                dtype_name = str(arr.dtype)
+                contiguous = np.ascontiguousarray(np.asarray(value))
+                dtype_name = str(contiguous.dtype)
             return (
                 blake3_array_fingerprint(
                     dtype_name,
-                    [int(d) for d in arr.shape],
-                    np.ascontiguousarray(arr).tobytes(),
+                    [int(dim) for dim in contiguous.shape],
+                    contiguous.tobytes(),
                 ),
                 True,
             )
         return blake3_domain_bytes("dew.const.scalar.v1", _encode_param_value(value)), True
 
-    def encode_atom(atom: object) -> tuple[str, int, str | None]:
+    def encode_atom(atom: jcore.Atom) -> tuple[str, int, str | None]:
         if isinstance(atom, jcore.Var):
             return ("var", intern_var(atom), None)
         aval_id = intern_aval(atom.aval)
         lit_digest, _ = digest_const(atom.val)
         return ("lit", aval_id, lit_digest)
 
-    def encode_jaxpr(jaxpr: jcore.Jaxpr, consts: Sequence[object]) -> int:
+    def encode_jaxpr(jaxpr: jcore.Jaxpr, consts: Sequence) -> int:
         constvars: list[tuple[int, str, bool, int]] = []
         for slot, (cvar, cval) in enumerate(zip(jaxpr.constvars, consts, strict=True)):
             vid = intern_var(cvar)
             cdigest, addressable = digest_const(cval)
             constvars.append((vid, cdigest, addressable, slot))
 
-        invars = [intern_var(v) for v in jaxpr.invars]
+        invars = [intern_var(var) for var in jaxpr.invars]
         eqns_encoded = []
 
         for eqn in jaxpr.eqns:
@@ -498,14 +608,13 @@ def capture_closed_jaxpr(
                     subregions.append(encode_jaxpr(pval.jaxpr, pval.consts))
                 elif isinstance(pval, jcore.Jaxpr):
                     subregions.append(encode_jaxpr(pval, ()))
-                elif isinstance(pval, tuple) and all(isinstance(x, jcore.ClosedJaxpr) for x in pval):
-                    for branch in pval:
-                        subregions.append(encode_jaxpr(branch.jaxpr, branch.consts))
+                elif isinstance(pval, tuple) and all(isinstance(branch, jcore.ClosedJaxpr) for branch in pval):
+                    subregions.extend(encode_jaxpr(branch.jaxpr, branch.consts) for branch in pval)
                 else:
                     scalar_params.append(pname.encode() + b"=" + _encode_param_value(pval))
 
             params_digest = blake3_domain_bytes("dew.eqn.params.v1", b"\0".join(scalar_params))
-            eqn_effects = sorted(str(e) for e in eqn.effects)
+            eqn_effects = sorted(str(eff) for eff in eqn.effects)
             boundary_id: int | None = None
             okind = _opaque_kind_for(prim_name)
             if okind is not None:
@@ -513,14 +622,14 @@ def capture_closed_jaxpr(
                 replay_boundaries.append(eqn)
                 boundary_id = builder.add_boundary(okind, prim_name, params_digest, slot)
 
-            in_atoms = [encode_atom(a) for a in eqn.invars]
-            out_vars = [intern_var(v) for v in eqn.outvars]
+            in_atoms = [encode_atom(atom) for atom in eqn.invars]
+            out_vars = [intern_var(var) for var in eqn.outvars]
             eqns_encoded.append(
                 (prim_name, in_atoms, out_vars, params_digest, eqn_effects, subregions, boundary_id)
             )
 
-        out_atoms = [encode_atom(a) for a in jaxpr.outvars]
-        region_effects = sorted(str(e) for e in jaxpr.effects)
+        out_atoms = [encode_atom(atom) for atom in jaxpr.outvars]
+        region_effects = sorted(str(eff) for eff in jaxpr.effects)
         return builder.add_region(constvars, invars, out_atoms, eqns_encoded, region_effects)
 
     root_id = encode_jaxpr(closed.jaxpr, closed.consts)

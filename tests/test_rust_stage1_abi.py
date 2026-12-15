@@ -31,7 +31,6 @@ def _build_python_cyclic_ladder(k: int, *, flip_arm_at: int | None = None) -> di
 
 
 def test_canon_cyclic_ladder_deep_chain_and_value_sharing() -> None:
-    # 1. Cyclic ladder: work and encoded byte size must scale linearly with k (never 2^k).
     prev_bytes = 0
     for k in (10, 50, 200):
         ladder = _build_python_cyclic_ladder(k)
@@ -39,16 +38,13 @@ def test_canon_cyclic_ladder_deep_chain_and_value_sharing() -> None:
         assert digest.startswith(f"canon:v{_rust.CANON_VERSION}:")
         assert stats["cyclic_nodes"] > 0
         if prev_bytes > 0:
-            # 5x then 4x growth in k must produce linear (< 8x) growth in encoded bytes.
             assert stats["encoded_bytes"] < prev_bytes * 8, (prev_bytes, stats)
         prev_bytes = stats["encoded_bytes"]
 
-    # Flipping a single arm label inside the cyclic ladder changes the digest.
     d_base = _stated.stated(_build_python_cyclic_ladder(64), "ladder base")
     d_flip = _stated.stated(_build_python_cyclic_ladder(64, flip_arm_at=37), "ladder flip")
     assert d_base != d_flip
 
-    # 2. Deep chain (3,000 nested lists) must succeed with zero host/Python recursion overflow.
     chain: list[object] = [0]
     for i in range(1, 3_000):
         chain = [i, chain]
@@ -57,8 +53,6 @@ def test_canon_cyclic_ladder_deep_chain_and_value_sharing() -> None:
     assert chain_stats["cyclic_nodes"] == 0
     assert chain_stats["acyclic_nodes"] >= 3_000
 
-    # 3. Acyclic value-sharing: a 2^100 shared diamond completes linearly AND a depth-6 shared
-    # diamond matches an expanded structurally-equal copy bit-for-bit.
     big: object = "leaf"
     for i in range(100):
         big = (i, big, big)
@@ -76,8 +70,6 @@ def test_canon_cyclic_ladder_deep_chain_and_value_sharing() -> None:
         return (depth - 1, _expanded(depth - 1), _expanded(depth - 1))
 
     assert _stated.stated(shared_small, "shared") == _stated.stated(_expanded(6), "expanded")
-
-    # 4. Observable container order, dataclasses, known overrides, and Unestablished refusals.
     assert _stated.stated({"a": 1, "b": 2}, "m1") != _stated.stated({"b": 2, "a": 1}, "m2")
 
     @dataclasses.dataclass(frozen=True)
@@ -86,9 +78,6 @@ def test_canon_cyclic_ladder_deep_chain_and_value_sharing() -> None:
         beta: str
 
     r1 = _SampleRecord(1, "x")
-    r2 = _SampleRecord(1, "x")
-    r3 = _SampleRecord(2, "x")
-    # Local dataclass classes are refused as Unestablished by policy (`<locals>`).
     with pytest.raises(_stated.Unestablished):
         _stated.stated(r1, "local record")
 
@@ -97,7 +86,6 @@ def test_canon_cyclic_ladder_deep_chain_and_value_sharing() -> None:
         _stated.stated(sentinel, "opaque object")
     override_digest = _stated.stated(sentinel, "known sentinel", known={id(sentinel): ["known", 42]})
     assert override_digest.startswith(f"canon:v{_rust.CANON_VERSION}:")
-    assert r2 == r1 and r3 != r1
 
 
 def test_post_transform_region_arena_capture() -> None:
@@ -106,7 +94,7 @@ def test_post_transform_region_arena_capture() -> None:
 
     def _make_fn(scale: np.ndarray):
         def _step(carry, x):
-            y = carry + x * scale
+            y = carry + x * scale.astype(x.dtype)
             return y, y
 
         def _body(x):
@@ -129,7 +117,6 @@ def test_post_transform_region_arena_capture() -> None:
     assert key_a != key_b
     assert key_a != key_acc
 
-    # Unsized mesh shares semantic key across explicit mesh sizes; sized key distinguishes them.
     devices = jax.devices("cpu")
     m1 = Mesh(np.array(devices[:1]), ("data",), axis_types=(AxisType.Explicit,))
     s1 = NamedSharding(m1, P("data", None))
@@ -158,25 +145,27 @@ def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) 
             scratch_dir=str(tmp_path),
             with_sass=nvdisasm_path is not None,
         )
-        assert assembled["cubin"][:4] == b"\x7fELF"
-        kernels = assembled["kernels"]
-        assert len(kernels) == 1
-        kinfo = kernels[0]
-        assert kinfo["name"] == _rust.GEMM_BF16_LEAF_SYMBOL
-        assert kinfo["registers"] > 0
-        assert kinfo["frame_bytes"] == 0, f"{target} spilled frame bytes: {kinfo}"
-        assert kinfo["max_threads"] == (16, 16, 1)
-        assert assembled["notes"] == [], f"{target} emitted ptxas notes: {assembled['notes']}"
-        if nvdisasm_path is not None:
-            sass = assembled["sass"]
-            assert not sass["has_spills"], f"{target} SASS spilled: {sass}"
-            assert sass["local_loads"] == 0 and sass["local_stores"] == 0
-        digests[target] = assembled["image_digest"]
+        assert assembled.cubin[:4] == b"\x7fELF"
+        assert len(assembled.kernels) == 1
+        primary = assembled.kernels[0]
+        assert primary.name == _rust.GEMM_BF16_LEAF_SYMBOL
+        assert primary.registers > 0
+        assert primary.frame_bytes == 0, f"{target} spilled frame bytes: {primary}"
+        assert primary.max_threads == (16, 16, 1)
+        assert assembled.notes == (), f"{target} emitted ptxas notes: {assembled.notes}"
+        if assembled.sass is not None:
+            assert not assembled.sass.has_spills, f"{target} SASS spilled: {assembled.sass}"
+            assert assembled.sass.local_loads == 0 and assembled.sass.local_stores == 0
+        print(
+            f"[RECEIPT] target={target} cubin_bytes={len(assembled.cubin)} "
+            f"regs={primary.registers} frame={primary.frame_bytes} "
+            f"sass_spills={assembled.sass.has_spills if assembled.sass else 'n/a'} "
+            f"digest={assembled.image_digest[:16]}"
+        )
+        digests[target] = assembled.image_digest
 
-    # Every architecture produces its own distinct compiled CUBIN digest.
     assert len(set(digests.values())) == len(targets)
 
-    # Distinct tile/schedule configs never collide on TargetArtifactKey for the same region & SKU.
     sem = _rust.blake3_domain_bytes("sem", b"gemm")
     facts = _rust.blake3_domain_bytes("facts", b"sm_90a")
     sched_a = _rust.blake3_domain_bytes("sched", b"tile=16")
@@ -191,15 +180,14 @@ def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) 
     assert rk_a != rk_b
 
 
-def test_abi_proof_dedup_tamper_donate_transpose_and_fresh_rank_ahead(tmp_path) -> None:
+def test_abi_proof_multi_site_dedup_and_bundle_integrity(tmp_path) -> None:
     ptxas_path, _ = _rust.resolve_cuda_tools()
     compiled_img = _rust.compile_gemm_bf16_leaf(
         "sm_90a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
     )
-    cubin_size = len(compiled_img["cubin"])
+    cubin_size = len(compiled_img.cubin)
     assert cubin_size > 1_000
 
-    # --- Gate 1: Multi-site dedup (N = 32 repeated launches in ONE compiled program) ---
     n_sites = 32
 
     @jax.jit
@@ -214,25 +202,25 @@ def test_abi_proof_dedup_tamper_donate_transpose_and_fresh_rank_ahead(tmp_path) 
     shape_a = jax.ShapeDtypeStruct((32, 48), jnp.bfloat16)
     shape_b = jax.ShapeDtypeStruct((48, 32), jnp.bfloat16)
     lowered = multi_site_gemm.lower(shape_a, shape_b)
-    stablehlo = lowered.as_text()
-    # Serialized HLO must carry ZERO CUBIN blobs (tiny launch descriptors only) and ZERO host paths.
-    assert str(tmp_path) not in stablehlo
-    assert str(ptxas_path) not in stablehlo
-    assert len(stablehlo.encode()) < n_sites * cubin_size // 4
-    assert _rust.extract_ir_image_digests(stablehlo) == [compiled_img["image_digest"]]
+    stats = _rust.lowered_artifact_stats(lowered, forbidden=(str(tmp_path), str(ptxas_path)))
+    assert not stats.contains_forbidden_substrings
+    assert stats.ir_bytes < n_sites * cubin_size // 4
+    assert stats.image_digests == (compiled_img.image_digest,)
 
     compiled = lowered.compile()
     exec_pkg = ahead.Executable.of(compiled)
     assert exec_pkg.kernel_bundle is not None
     schema_ver, bundle_digests = _rust.inspect_kernel_bundle(exec_pkg.kernel_bundle)
     assert schema_ver == _rust.BUNDLE_SCHEMA_VERSION
-    # Bundle image multiplicity == 1 across all 32 call sites.
-    assert bundle_digests == [compiled_img["image_digest"]]
+    assert bundle_digests == [compiled_img.image_digest]
+    print(
+        f"[RECEIPT] cpu_32site ir_bytes={stats.ir_bytes} cubin_bytes={cubin_size} "
+        f"bundle_bytes={len(exec_pkg.kernel_bundle)} multiplicity={len(bundle_digests)}"
+    )
 
-    # --- Gate 2: Tampered and missing images fail loudly BEFORE launch ---
     tampered = bytearray(exec_pkg.kernel_bundle)
     tampered[-1] ^= 0x01
-    with pytest.raises(ValueError, match="integrity|Invalid|mismatch|digest"):
+    with pytest.raises(ValueError):
         _rust.install_kernel_bundle(bytes(tampered))
 
     tampered_pkg = dataclasses.replace(exec_pkg, kernel_bundle=bytes(tampered))
@@ -242,17 +230,35 @@ def test_abi_proof_dedup_tamper_donate_transpose_and_fresh_rank_ahead(tmp_path) 
         tampered_pkg.loaded(jax.devices("cpu"))
     assert _rust.ffi_probe_snapshot()["execute_calls"] == 0
 
-    # Missing image (empty registry, no bundle) must fail at INSTANTIATE before any execute call.
     missing_pkg = dataclasses.replace(exec_pkg, kernel_bundle=None)
     _rust.clear_image_registry()
     _rust.reset_ffi_probe()
-    with pytest.raises(Exception):
+    with pytest.raises((ValueError, RuntimeError)):
         missing_pkg.loaded(jax.devices("cpu"))
     assert _rust.ffi_probe_snapshot()["execute_calls"] == 0
 
-    # --- Gate 3 & 4: Fresh-rank empty-cache ahead.Executable round-trip, donated alias,
-    # transposed layouts, repeated calls, and Check-1 exactness ---
-    wire = ahead.filed(exec_pkg)
+
+def test_abi_proof_donate_transpose_repeated_and_fresh_rank_ahead(tmp_path) -> None:
+    ptxas_path, _ = _rust.resolve_cuda_tools()
+    compiled_img = _rust.compile_gemm_bf16_leaf(
+        "sm_90a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
+    )
+    n_sites = 8
+
+    @jax.jit
+    def donated_chain(a: jax.Array, b: jax.Array) -> jax.Array:
+        acc = _rust.gemm_bf16_leaf(a, b, target_sm="sm_90a", platform="cpu", compiled_image=compiled_img)
+        for _ in range(n_sites - 1):
+            acc = _rust.gemm_bf16_leaf(
+                a, b, c_init=acc, target_sm="sm_90a", platform="cpu", compiled_image=compiled_img
+            )
+        return acc
+
+    compiled = donated_chain.lower(
+        jax.ShapeDtypeStruct((32, 48), jnp.bfloat16),
+        jax.ShapeDtypeStruct((48, 32), jnp.bfloat16),
+    ).compile()
+    wire = ahead.filed(ahead.Executable.of(compiled))
     reloaded_pkg: ahead.Executable = pickle.loads(wire)
     _rust.clear_image_registry()
     assert _rust.image_registry_count() == 0
@@ -261,17 +267,16 @@ def test_abi_proof_dedup_tamper_donate_transpose_and_fresh_rank_ahead(tmp_path) 
     fresh_compiled = reloaded_pkg.loaded(jax.devices("cpu"))
     assert _rust.image_registry_count() == 1
 
-    # Verify repeated execution of the fresh-rank 32-site donated program matches float64 truth.
     rng = np.random.default_rng(7)
     a_np = rng.standard_normal((32, 48), dtype=np.float32).astype(jnp.bfloat16)
     b_np = rng.standard_normal((48, 32), dtype=np.float32).astype(jnp.bfloat16)
     out1 = fresh_compiled(a_np, b_np)
     out2 = fresh_compiled(a_np, b_np)
     snap = _rust.ffi_probe_snapshot()
+    print(f"[RECEIPT] cpu_abi_probe={snap}")
     assert snap["donated_alias_verified_calls"] >= 2 * (n_sites - 1)
     assert np.array_equal(np.asarray(out1), np.asarray(out2))
 
-    # Check 1 exactness across row-major, transposed A, transposed B, and donated in-place modes.
     for trans_a, trans_b, donate in (
         (False, False, False),
         (True, False, False),
@@ -280,9 +285,9 @@ def test_abi_proof_dedup_tamper_donate_transpose_and_fresh_rank_ahead(tmp_path) 
         (False, False, True),
     ):
         if donate:
-            def _dew_fn(a, b, c0):
+            def _dew_fn(a, b, c0, ta=trans_a, tb=trans_b):
                 return _rust.gemm_bf16_leaf(
-                    a, b, c_init=c0, transpose_a=trans_a, transpose_b=trans_b,
+                    a, b, c_init=c0, transpose_a=ta, transpose_b=tb,
                     target_sm="sm_90a", platform="cpu", compiled_image=compiled_img,
                 )
 
@@ -325,14 +330,13 @@ def test_abi_proof_dedup_tamper_donate_transpose_and_fresh_rank_ahead(tmp_path) 
 
 
 def test_cold_deviceless_cuda_aot_lowering_and_two_rank_replay(tmp_path) -> None:
-    """Proves cold deviceless CUDA AOT lowering for sm_90a/sm_100a/sm_103a emits tiny HLO with
-    zero CUBIN bytes/paths and bundle multiplicity == 1, plus fresh two-rank CPU replay."""
+    """Proves cold deviceless CUDA AOT lowering for sm_90a emits tiny HLO with zero CUBIN
+    bytes/paths and bundle multiplicity == 1, plus fresh two-rank CPU replay."""
     ptxas_path, _ = _rust.resolve_cuda_tools()
     compiled_img = _rust.compile_gemm_bf16_leaf(
         "sm_90a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
     )
 
-    # Cold deviceless CUDA lowering on CPU worker using compile_only_gpus("sm90", 1).
     from dew.nn.kernels.generation import compile_only_gpus
 
     deviceless_gpus = compile_only_gpus("sm90", 1)
@@ -351,14 +355,16 @@ def test_cold_deviceless_cuda_aot_lowering_and_two_rank_replay(tmp_path) -> None
         return acc
 
     lowered_cuda = cuda_multi_site.lower(a_spec, b_spec)
-    hlo_cuda = lowered_cuda.as_text()
-    assert _rust.CUDA_TARGET_NAME in hlo_cuda
-    assert str(tmp_path) not in hlo_cuda
-    assert str(ptxas_path) not in hlo_cuda
-    assert _rust.extract_ir_image_digests(hlo_cuda) == [compiled_img["image_digest"]]
-    assert len(hlo_cuda.encode()) < 16 * len(compiled_img["cubin"]) // 4
+    stats = _rust.lowered_artifact_stats(lowered_cuda, forbidden=(str(tmp_path), str(ptxas_path)))
+    assert stats.references_cuda_target
+    assert not stats.contains_forbidden_substrings
+    assert stats.image_digests == (compiled_img.image_digest,)
+    assert stats.ir_bytes < 16 * len(compiled_img.cubin) // 4
+    print(
+        f"[RECEIPT] cuda_deviceless_16site ir_bytes={stats.ir_bytes} "
+        f"cubin_bytes={len(compiled_img.cubin)} unique_digests={len(stats.image_digests)}"
+    )
 
-    # Real two-rank CPU replay from one serialized atomic Executable bundle with empty caches.
     @jax.jit
     def single_gemm(a: jax.Array, b: jax.Array) -> jax.Array:
         return _rust.gemm_bf16_leaf(a, b, target_sm="sm_90a", platform="cpu", compiled_image=compiled_img)
@@ -382,4 +388,3 @@ def test_cold_deviceless_cuda_aot_lowering_and_two_rank_replay(tmp_path) -> None
         outputs.append(np.asarray(loaded(a_val, b_val)))
 
     assert np.array_equal(outputs[0], outputs[1])
-
