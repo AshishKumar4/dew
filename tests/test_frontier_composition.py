@@ -179,9 +179,8 @@ def test_a_bf16_frontier_steps_through_a_compute_copy_of_each_matrix_it_reads_na
     assert (accumulation > 1) == bool(set(block) & set(handed)), sorted(handed)
 
 
-def lowered_step(model, target: str, devices: int, mesh, length: int = SEQ,
-                 rows: int = 4) -> jax.stages.Lowered:
-    """`model`'s training step, its loss's value and gradient over `rows` rows of `length` tokens, lowered for
+def lowered_step(model, target: str, devices: int, mesh, length: int = SEQ) -> jax.stages.Lowered:
+    """`model`'s training step, its loss's value and gradient over four rows of `length` tokens, lowered for
     `devices` GPUs of `target` split as `mesh` splits them, as their programs are compiled, its parameters
     placed as a run's layout places them (`test_each_..._explicit_region`'s contexts), under
     'tensorfloat32'."""
@@ -195,7 +194,7 @@ def lowered_step(model, target: str, devices: int, mesh, length: int = SEQ,
 
     built = mesh.build(compile_only_gpus(target, devices))
     whole = NamedSharding(built, P())
-    ids = jax.ShapeDtypeStruct((rows, length), jnp.int32, sharding=whole)
+    ids = jax.ShapeDtypeStruct((4, length), jnp.int32, sharding=whole)
     drawn = jax.eval_shape(model.init, jax.random.key(0), ids)
     tree = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=whole),
                         nn.unbox(drawn))
@@ -269,14 +268,11 @@ def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_pric
     compiled as a run compiles it before it starts (`compile_ahead`) for eight
     compile-only sm103 GPUs under fully sharded weights, its loop gathered in a manual region: it compiles,
     no value made concrete where a compile-only device runs nothing (a fused GEMM's filled operand in a
-    manual region on a compile-only client); every route takes the kernel its target prefers
-    (`Route.kernel == Route.preferred`), none generic for a refusal no one named; and no float scatter onto
-    as many rows as it scatters adds atomically, and no all-to-all moves its rows
-    (`moe_support.exchange_read`)."""
-    from moe_support import exchange_read
-
+    manual region on a compile-only client); and every route takes the kernel its target prefers
+    (`Route.kernel == Route.preferred`), none generic for a refusal no one named. Its experts' exchange and
+    scatter cliffs are the H100 step's, which lowers its dispatch alike
+    (`test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs`)."""
     from dew.nn.kernels.generation import compile_only_gpus, routes
-    from dew.nn.kernels.lowered import read_operations
     from dew.training import MeshSpec
     from dew.training.ahead import compile_ahead
 
@@ -296,11 +292,6 @@ def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_pric
     generic = [(route.site, route.kernel, route.preferred, route.refusal) for route in taken
                if route.target == "sm103" and route.kernel != route.preferred]
     assert taken and not generic, generic
-    # A row a device: fully sharded weights' gathered copies sum over the rows their products split.
-    found = read_operations(lowered_step(model, "sm103", 8, MeshSpec(fsdp=8), rows=8), exchange_read)
-    permuted = [entry for entry in found
-                if entry[0] == "float scatter" and entry[1] == entry[2] and not entry[3]]
-    assert not permuted and not [entry for entry in found if entry[0] == "all-to-all"], found
 
 
 RUNS = 72
