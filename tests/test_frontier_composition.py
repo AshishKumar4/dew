@@ -306,7 +306,7 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
 
 
 def test_a_release_qsa_layer_over_32k_keys_takes_every_route_an_sm103_gpu_prefers():
-    """A bf16 decoder of one QSA attention layer as a release builds it (Qwen3.8's: heads 256 wide, a quarter
+    """A bf16 decoder of one QSA attention layer at a release's widths (heads 256 wide, a quarter
     turned; four 128-wide indexer heads keeping 2048 keys a query in blocks of four), its training step over
     32768 keys lowered for a B300 (sm103): every route it prices, its attention's forward and back, its
     selection's top-k, takes the kernel its target prefers (`Route.kernel == Route.preferred`), none generic
