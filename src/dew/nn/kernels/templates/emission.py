@@ -214,6 +214,7 @@ class _Shared:
     lifetimes: dict[tuple, tuple] = dataclasses.field(default_factory=dict)
     scans: dict[Hashable, scan_counts.Counted] = dataclasses.field(default_factory=dict)  # `scanned`'s
     definitions: dict[jax_core.Jaxpr, frozenset] = dataclasses.field(default_factory=dict)  # `defined`'s
+    fencing: dict[jax_core.Jaxpr, bool] = dataclasses.field(default_factory=dict)  # `scan_counts.fences`'s
     touched: set[int] = dataclasses.field(default_factory=set)
     numbering: "_Numbering" = dataclasses.field(default_factory=lambda: _Numbering())
     """Its static values' numbers (`_Counting.number`), every count of it numbering alike."""
@@ -1562,12 +1563,13 @@ class _Counting:
         values carried to the next (so a step's guard on a walk's step index takes its branch): its work
         where it stands, its marks its enclosing loop's; its outputs' concrete carry. A scan counted before
         at the same key replays that count (`scan_counts`), running none of its trips."""
-        key = None if _LIVE_POINTS.get() else scan_counts.key(self, equation, values, given)
-        if key is not None and (counted := self.shared.scans.get(key)) is not None:
-            return counted.replayed(self)
-        recording = None if key is None else scan_counts.Recording(self)
         params = equation.params
         body, length = params["jaxpr"], params["length"]
+        fenced = scan_counts.fences(body, self.shared.fencing)
+        key = None if _LIVE_POINTS.get() else scan_counts.key(self, equation, values, given, fenced)
+        if key is not None and (counted := self.shared.scans.get(key)) is not None:
+            return counted.replayed(self)
+        recording = None if key is None else scan_counts.Recording(self, fenced)
         consts, carried, xs = map(list, params["ft_in"].update(values).unpack())
         # Its constants keep their provenance; its carry, which the count holds concretely trip by trip, has
         # none.
