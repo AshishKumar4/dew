@@ -14,6 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.experimental import pallas as pl
 
+from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels import recurrence_algebra as algebra, tables
 from dew.nn.kernels.chunked_launch import zero_padded
 from dew.nn.kernels.templates import cost, mosaic, operands, product, resources
@@ -1635,6 +1636,7 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, prefix: tuple, taken, beta, c
         def step(index, slots, carry, accumulators, *, scores: bool = True):
             # A step a value head's split, its splits in turn (`_query_key_views`), or the program's split.
             split = program_split if walked == 1 else index % splits
+            marks = _step_marks(call, index, split, splits, steps, walked, scores=scores)
             h = first + (index if walked == 1 else index // splits)
             issue = Issuer(call)
             ds = stream_tile(slots, "ds", grads) if scores and ds_ref is not None else None
@@ -1655,7 +1657,7 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, prefix: tuple, taken, beta, c
                 block_sums, sums, stored = _query_key_sinks(
                     call, (dq_ref, dk_ref, *weights_ref), h, row, c, split, splits,
                     key_columns if walked > 1 else split * keyed_width + key_columns,
-                    held_sums=held_sums, rows=rows, first=index == 0, landing=landing, steps=steps)
+                    held_sums=held_sums, rows=rows, marks=marks, landing=landing, steps=steps)
                 scored = None if pairs == 1 or ds is None else _scored_products(call, slots, r)
                 rowed = tuple(family.rows_of(ref.at[h, span]) for ref in prefix_refs)
                 block_ds = ds if ds_ref is not None else _fused_score(
@@ -1675,13 +1677,13 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, prefix: tuple, taken, beta, c
                     memory_scale=load_scale, plain=call.plain_decays)
                 if splits > 1 and block_ds is not None:
                     # The scores' gradient's products the first split's alone, after its memory products.
-                    pl.when(split == 0)(functools.partial(
+                    pl.when(marks.split_first)(functools.partial(
                         _scores_summed, call, issue, block_ds, tile("keys", given, None)(0),
                         tile("queries", given, None)(0), sums=sums, landing=landing, held_sums=block_sums,
                         scored=scored))
                 ranges.emitted(span, (after_ref, after), (leaving_ref, leaving))
                 if block_sums is not None:
-                    _sums_stored(call, block_sums, sums, landing["sums"], index == steps - 1)
+                    _sums_stored(call, block_sums, sums, landing["sums"], marks.last)
             _rows_walked(call, row_block)
             if memory_ref is not None:
                 ranges.emitted(pl.ds(n * call.block, call.block), (memory_ref, _memory_traced(
@@ -1701,9 +1703,8 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, prefix: tuple, taken, beta, c
         live=chunk_liveness(7 + (ds is not None) + len(prefix)),
         grid_names=("blocks", "chunks", "heads") if walked > 1 or splits == 1 else ("values", "blocks",
                                                                                      "chunks", "heads"),
-        steps=steps,
-        model=(_query_key_model(call) * walked / splits
-               + (2 * chunk * chunk * value_width if ds is None else 0)),
+        steps=steps, model=(_query_key_model(call) * walked / splits
+                            + (2 * chunk * chunk * value_width if ds is None else 0)),
         block=vb if family.operands_in_registers else None, laid=launched.laid, **launched.arguments)(
         q, k, corrected, do, dv, h, dh, *((ds,) if ds is not None else ()), *prefix, taken, beta,
         *(() if turn_loads is None else (turn_loads,)))
@@ -1770,13 +1771,46 @@ def _scored_products(call: Call, slots, r: int | jax.Array) -> tuple:
             [product.Blocks("scores_dq", column, queries, call.pair_blocks - r)])
 
 
+class _StepMarks(NamedTuple):
+    """A `_query_key` step's predicates (`_step_marks`): the walk's first step, its value head's first split
+    and the walk's last step."""
+
+    first: jax.Array
+    split_first: jax.Array
+    last: jax.Array
+
+
+def _step_marks(call: Call, index, split, splits: int, steps: int, walked: int, *,
+                scores: bool) -> _StepMarks:
+    """`_query_key`'s predicates of its walk's step `index` (`_StepMarks`; the program's `split` its value
+    head's first where a program takes one, `walked` 1), each held at its share of the steps it is one of
+    (`_step_held`): the walk's, or without the delta rule (its `mosaic.Walk.segments`) its first alone, which
+    `scores`, and the rest."""
+    lo, hi = (0, steps) if call.delta else (0, 1) if scores else (1, steps)
+    held = functools.partial(_step_held, index, lo=lo, hi=hi)
+    return _StepMarks(held(lambda step: step == 0),
+                      split == 0 if walked == 1 else held(lambda step: step % splits == 0),
+                      held(lambda step: step == steps - 1))
+
+
+def _step_held(index, holds: Callable, lo: int, hi: int):
+    """`holds(index)` of a walk's step `index`, one of its steps `lo` to `hi`, marked as holding at the share
+    of those steps it holds at (`derivative_kinds.Taken`): a count of the launch's work charges what it guards
+    at that share and what its negation guards at the rest, where it charged both every step. Each tile's
+    first store and later adds counted every step, an H100's Qwen3-Next query and key gradient counted 2 GB
+    of reductions where its walk adds 1.2."""
+    share = sum(bool(holds(step)) for step in range(lo, hi)) / max(hi - lo, 1)
+    return derivatives.marked(derivative_kinds.Taken(share), holds)(index)
+
+
 def _query_key_sinks(call: Call, refs: tuple, h, row, c, split, splits: int, columns, *, held_sums, rows,
-                     first, landing, steps: int) -> tuple:
+                     marks: _StepMarks, landing, steps: int) -> tuple:
     """`_query_key`'s step's sinks at value head `h`, key block `c` and value split `split` of `splits` for
-    its block of rows from `row` (`Call.pair`, `rows` of the walk's tiles), the walk's step `first` its first
-    of `steps`: `(held sums, sums, stored)`, its held sums' rows where it holds them, the queries' and keys'
-    sums at `columns`, and its gradients' store (`_gradient_stored`; the weights' gradient's views none
-    without the delta rule, a value head's at its columns, in fp32 where its splits sum it)."""
+    its block of rows from `row` (`Call.pair`, `rows` of the walk's tiles), at its walk's step of `steps`
+    (`marks`: its first, its value head's first split): `(held sums, sums, stored)`, its held sums' rows
+    where it holds them, the queries' and keys' sums at `columns`, and its gradients' store
+    (`_gradient_stored`; the weights' gradient's views none without the delta rule, a value head's at its
+    columns, in fp32 where its splits sum it)."""
     dq_ref, dk_ref, *weights_ref = refs
     span, block = pl.ds(row, call.pair), pl.ds(columns, call.block)
     weights_at, held = h * call.width + c * call.block, call.held
@@ -1789,10 +1823,10 @@ def _query_key_sinks(call: Call, refs: tuple, h, row, c, split, splits: int, col
     block_sums = None if held_sums is None else {
         kind: tile if rows is None else tile.at[rows] for kind, tile in held_sums.items()}
     sums = {"dq": dq_ref.at[span, block], "dk": dk_ref.at[span, block]}
+    split_first = None if splits == 1 or apart else marks.split_first
     return block_sums, sums, functools.partial(_gradient_stored, call, weights=weights, sums=sums,
-                                               first=first, landing=landing, held_sums=block_sums,
-                                               steps=steps,
-                                               split_first=None if splits == 1 or apart else split == 0,
+                                               first=marks.first, landing=landing, held_sums=block_sums,
+                                               steps=steps, split_first=split_first,
                                                split=splits > 1 and bool(apart))
 
 

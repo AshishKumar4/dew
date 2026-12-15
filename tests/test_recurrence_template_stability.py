@@ -71,10 +71,16 @@ def forms_of(hooks) -> tuple[str | None, ...]:
     return ('accurate',) if hooks.l2norm else (None,)
 
 
+FLUSHED = frozenset({('rated', 'spread gates', 'gradient', 'fast')})
+"""The cases past what the fast forms hold, the accurate forms' alone: the rated scan's gradient under spread
+gates, its initial state's row reached through decays below fp32's least normal, which the fast forms' exp2
+flushes, as fla's does (`recurrence_algebra.plain_decay`), and the accurate forms' exact exponents keep."""
+
 CASES = [(name, regime, product, forms) for name in SITES for forms in forms_of(SITES[name])
-         for regime in REGIMES for product in ('forward', 'gradient')]
-"""Every form's regimes, forward and gradient, under each of its forms: the GPU flow's alone
-(tests/test_gpu_recurrence.py)."""
+         for regime in REGIMES for product in ('forward', 'gradient')
+         if (name, regime, product, forms) not in FLUSHED]
+"""Every form's regimes, forward and gradient, under each of its forms, but those past the fast forms
+(`FLUSHED`): the GPU flow's alone (tests/test_gpu_recurrence.py)."""
 
 INTERPRETED = ('aligned keys', 'decays near zero')
 """The regimes the CPU interprets each form's forward under: where the template's tiles grow most, the

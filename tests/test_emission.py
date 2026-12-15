@@ -423,6 +423,62 @@ def test_a_cp_async_wait_prices_the_groups_it_drains_and_a_partial_one_none():
     assert _waits(partial, plgpu.SMEM((2, 128), jnp.float32)) == ((),)
 
 
+def test_a_tma_stores_wait_prices_the_groups_it_drains_whole_or_for_their_reads():
+    """A wait for every TMA store group (`plgpu.wait_smem_to_gmem(0)`) waits out its stores on the path, their
+    bytes, a reduction's apart (`reduced_stores`), whole or for their shared-memory reads alike (an H100 waits
+    either out in one step; its query/key gradient's awaited tile reductions priced none of their
+    round trips: 399 us against 801 measured); a wait leaving the newest group in flight prices the older
+    alone; a store under its own predicate is waited out where a drain after it waits, and one its predicate
+    skips waits out nothing."""
+    def drained(o_ref, tile, *, read_only: bool, reduce: bool):
+        plgpu.copy_smem_to_gmem(tile, o_ref, reduction_op="add" if reduce else None)
+        plgpu.wait_smem_to_gmem(0, wait_read_only=read_only)
+
+    def partial(o_ref, tile):
+        plgpu.copy_smem_to_gmem(tile, o_ref)
+        plgpu.copy_smem_to_gmem(tile, o_ref)
+        plgpu.wait_smem_to_gmem(1)
+
+    def branched(o_ref, tile):
+        @pl.when(tile[0] > 0)
+        def _():
+            plgpu.copy_smem_to_gmem(tile, o_ref)
+
+        plgpu.wait_smem_to_gmem(0)
+
+    def skipped(o_ref, tile):
+        plgpu.copy_smem_to_gmem(tile, o_ref, predicate=jnp.zeros((), jnp.bool_))
+        plgpu.wait_smem_to_gmem(0)
+
+    tile = plgpu.SMEM((128,), jnp.float32)
+    # A store under its own predicate, drained after it, waited out as the most its arms left; one its
+    # predicate is known to skip, none.
+    assert _waits(branched, tile) == ((Chain(stores=1, store_bytes=512),),)
+    assert _waits(skipped, tile) == ((),)
+    for read_only in (False, True):
+        assert _waits(functools.partial(drained, read_only=read_only, reduce=False), tile) == (
+            (Chain(stores=1, store_bytes=512),),)
+        assert _waits(functools.partial(drained, read_only=read_only, reduce=True), tile) == (
+            (Chain(reduced_stores=1, reduced_store_bytes=512),),)
+    assert _waits(partial, tile) == ((Chain(stores=1, store_bytes=512),),)
+
+
+def test_a_predicate_of_a_stated_share_charges_each_arm_its_share_of_the_steps():
+    """A walk's first step storing its tile and every later step adding into it, each under a predicate its
+    launch states the share of (`derivative_kinds.Taken`), counts each arm at its share of the steps and its
+    negation's at the rest, where both were charged every step (an H100 query/key gradient's adds counted
+    once a step, its first's store beside them: 2 GB of reductions where its walk adds 0.2)."""
+    from dew.nn import derivative_kinds, derivatives
+
+    def body(o_ref, tile):
+        first = derivatives.marked(derivative_kinds.Taken(0.25), lambda value: value > 0)(tile[0])
+        pl.when(first)(lambda: plgpu.copy_smem_to_gmem(tile, o_ref))
+        pl.when(jnp.logical_not(first))(lambda: plgpu.copy_smem_to_gmem(tile, o_ref, reduction_op="add"))
+
+    (role,) = _kernel_counted(body, plgpu.SMEM((128,), jnp.float32)).roles
+    assert (role.fixed.bulk_reductions, role.fixed.device_bytes) == (0.75 * 512, 512), role.fixed
+
+
 def _one_slot(body, warpgroups: int = 1, alike=None) -> tuple:
     """The paths each warpgroup of a kernel of `body` waits through outside its walks, as an A100 counts them:
     over a one-slot ring of 16384 floats (its output's size, which a copy refills it from) and two 64 x 64
@@ -448,6 +504,33 @@ def _refilled(products: int):
         plgpu.wait_gmem_to_smem(0)
         a[...] = acc.astype(a.dtype)
     return body
+
+
+def _stored_under(products: int):
+    """A TMA store committed, `products` products issued, then the store waited."""
+    def body(o_ref, slot, a, b):
+        plgpu.copy_smem_to_gmem(slot, o_ref)
+        acc = _producted(a, b, products)
+        plgpu.wait_smem_to_gmem(0)
+        a[...] = acc.astype(a.dtype)
+    return body
+
+
+def test_a_tma_store_waits_out_only_what_it_outlasts_the_work_issued_before_its_wait():
+    """A TMA store runs under the work issued past its commit, so its wait exposes only what its latency
+    outlasts that work by (`Chain.exposed`), as a cp.async copy's does: an H100's keys-first fused backward,
+    reducing each step's dQ strips under its next products, priced each reduction whole and ranked below its
+    queries-first launch."""
+    def waits(products: int) -> tuple:
+        copied = jax.ShapeDtypeStruct((16384,), jnp.float32)
+        tile = plgpu.SMEM((64, 64), jnp.bfloat16)
+        with generation.assumed("sm90"):
+            return _waits(_stored_under(products), plgpu.SMEM(copied.shape, copied.dtype), tile, tile,
+                          out_type=copied)
+
+    ((one,),), ((many,),) = waits(1), waits(64)
+    assert one.exposed > 0 and not one.stores, one
+    assert many == Chain(), many
 
 
 def test_a_one_slot_copy_waits_out_only_what_it_outlasts_the_work_issued_before_its_wait():
@@ -561,6 +644,43 @@ def test_a_serial_launchs_programs_overlap_their_turns_only_on_a_die_that_measur
     one, two = (cost.launch_seconds(work, programs, target, resident=resident, serial=cost.Serial())
                 for resident in (1, 2))
     assert (two < one, two == one) == (overlapped, not overlapped)
+
+
+def test_an_h100_launchs_device_traffic_and_its_reductions_into_l2_take_their_sum():
+    """A launch's device traffic and its TMA reductions into tiles L2 holds share L2's slices: an H100 doing
+    both from every multiprocessor took near the sum of either's time alone, where a launch priced the
+    longer (a gated delta query/key gradient's 0.40 GB of adds beside its 0.42 GB of device traffic at half
+    the time it ran)."""
+    target = generation.gpu_target("NVIDIA H100 80GB HBM3")
+    traffic, reduced = Work(device_bytes=4e8), Work(bulk_reductions=4e8)
+    alone = cost.seconds(traffic, target), cost.seconds(reduced, target)
+    assert cost.seconds(traffic + reduced, target) == alone[0] + alone[1], alone
+
+
+@pytest.mark.parametrize("part", ["NVIDIA H100 80GB HBM3", "NVIDIA B200"])
+def test_a_one_warpgroup_program_waits_out_its_path_after_its_own_issue(part):
+    """A program of one warpgroup, no more warps than its multiprocessor's schedulers, has no warp of its own
+    to issue while its dependent path waits: each wave its own issue and then its path (an H100's gated delta
+    solve, 241 us measured where the longer of them priced 157), where a program of two warpgroups hides the
+    path behind its other warps' issue; a B200's alike, whose walks priced no latency, its solve's issuer
+    ranked by throughput where mma.sync's ran it in a third of tcgen05's time."""
+    target = generation.gpu_target(part)
+    programs = 2 * target.multiprocessors
+    own = Work(operations=4e7, span=200)
+    walked = cost.path(own, target)
+    issue = cost.latency_bound(own, cost.core_rates(target), target, held=4)
+    launch = Work(operations=programs * own.operations, span=own.span)
+    lone, wide = (cost.launch_seconds(launch, programs, target, resident=2, warps=warps) for warps in (4, 8))
+    assert 0 < walked < issue, (walked, issue)
+    assert lone >= issue + walked > wide, (lone, issue, walked, wide)
+
+
+def test_a_b300s_walk_prices_its_dependent_path_as_a_b200s_does():
+    """A B300's walk waits out its dependent steps and its waited copies as a B200's does, its
+    multiprocessors Blackwell's alike: unstated, every walk's path on it priced nothing (a gated delta
+    solve's issuer ranked by its throughput alone)."""
+    walk = Work(span=200, chains=(Chain(whole_copies=4, whole_copy_bytes=4 * 32768),))
+    assert cost.path(walk, generation.gpu_target("NVIDIA B300")) > 0
 
 
 def test_an_a100s_resident_programs_hide_a_sixth_of_each_others_issue_intervals():

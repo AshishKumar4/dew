@@ -1,4 +1,5 @@
-"""The short conv's kernels (dew.nn.kernels.short_conv) against `causal_conv1d`'s XLA arithmetic.
+"""The short conv's kernels (dew.nn.kernels.short_conv) against `causal_conv1d`'s XLA arithmetic, and the
+channel walks that take its layout (`templates.recurrence.walks`: the diagonal scan's, RWKV4's).
 
 Host tests interpret the kernels at small shapes, where they hold the runs a program walks, the pieces
 it writes and each gradient to `xla_conv1d`, with the float64 conv as the truth. The GPU
@@ -375,6 +376,55 @@ def test_the_kernels_take_every_conv_whose_taps_their_backward_walk_holds():
     launched = [k["kernel"] for k in record["kernels"]]
     backward = [kernel for kernel in launched if "short_conv_backward" in kernel]
     assert backward and any("short_conv" in kernel for kernel in set(launched) - set(backward)), launched
+
+
+@pytest.mark.parametrize("walk", ["diagonal scan", "rwkv4"])
+def test_a_channel_walks_spans_are_as_long_as_their_checkpoints_fit(walk):
+    """A channel walk (the diagonal scan's, RWKV4's) over a row of 8,192 tokens and 4,096 channels on an H100
+    walks the spans its waves finish soonest at among those whose checkpoints its backward keeps a turn fit
+    each resident program's share of a multiprocessor's shared memory (`walks.walk`), past the 256 and 128
+    tokens that once capped them; its training step, its template named and compiled for an H100
+    (compile-only), holds that memory and spills nothing (`mosaic_failures`)."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    from dew.nn.kernels.diagonal import diagonal_scan
+    from dew.nn.kernels.rwkv4 import wkv4
+    from dew.nn.kernels.templates import bundles
+    from dew.nn.kernels.templates.recurrence import diagonal, wkv4 as wkv4_walk
+
+    rows, length, channels = 1, 8192, 4096
+    bf16, f32, S = jnp.bfloat16, jnp.float32, jax.ShapeDtypeStruct
+    family = bundles.of("sm90", f32)
+    with generation.assumed("sm90"):
+        if walk == "diagonal scan":
+            shape = diagonal.walk(rows, length, channels, bf16, family, interpret=False)
+        else:
+            shape = wkv4_walk.walk(rows, length, channels, family, interpret=False)
+    assert shape.span > (256 if walk == "diagonal scan" else 128), shape
+
+    def call():
+        tokens = S((rows, length, channels), bf16)
+        if walk == "diagonal scan":
+            operands, choice = (tokens, S((rows, length, channels), f32)), "diagonal_scan"
+
+            def scanned(x, g):
+                return diagonal_scan(x, g)[0]
+        else:
+            operands, choice = (S((channels,), f32), S((channels,), f32), tokens, tokens), "wkv4"
+
+            def scanned(decay, first, key, value):
+                return wkv4(decay, first, key, value)[0]
+
+        def trained(*given):
+            with generation.chosen(**{choice: "mosaic_gpu"}):
+                out, pull = jax.vjp(scanned, *given)
+                return pull(out)
+
+        return trained, operands
+
+    found = compile_mosaic_kernels([KernelCase(f"{walk}'s walk over {length} tokens", call)], "sm90")
+    assert not mosaic_failures(found), mosaic_failures(found)
 
 
 FORKED_GRADIENT_SEEDS = {"permuted": 16, "one token each": 32, "tree": 32}
