@@ -39,6 +39,7 @@ from dew.nn.kernels.templates.gemm.mosaic_gpu import (
 )
 from dew.nn.kernels.templates.gemm.pricing import (
     TilesTemplate,
+    entry_floor,
     epilogue_registers,
     family_of,
     step_seconds,
@@ -135,7 +136,8 @@ def linear_ce_launch_of(tiles: Tiles, shape: tuple[int, int, int], dtype, *, tra
     most = min(shared // ((tiles.block_m + tiles.block_n) * tiles.block_k), max(2, steps))
     most = family.ring_slots or most
     regs = linear_ce_registers(tiles, dtype, has_bias=has_bias, target=target, best=best)
-    return resources.Launch(scope, tiles.warpgroups, regs, most=most, producer=tiles.producers.of(LINEAR_CE))
+    return resources.Launch(scope, tiles.warpgroups, regs, most=most, producer=tiles.producers.of(LINEAR_CE),
+                            entry=entry_floor(tiles, family))
 
 
 def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smems, side_barriers,

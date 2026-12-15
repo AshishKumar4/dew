@@ -963,7 +963,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         # Its producer at the registers its tile states, as its kernel lowers it: a derived tile's its
         # ladder's first rung (`producers.started`), a pin's as pinned, no fewer than a rewriting producer's.
         producer = mosaic_gpu.producer_registers(config, family, rewritten, self.KERNEL)
-        return resources.Launch(scope, roles, registers, most=most, producer=producer)
+        return resources.Launch(scope, roles, registers, most=most, producer=producer,
+                                entry=pricing.entry_floor(config, family))
 
     def rewritten(self, ba, family: mosaic.Family) -> bool:
         """Whether the launch's staged rows are rewritten by `family`'s own role (`rewrites_in_persist`): its

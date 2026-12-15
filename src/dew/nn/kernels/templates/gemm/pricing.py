@@ -51,6 +51,14 @@ def tile_columns(tiles: "Tiles", family: mosaic.Family) -> int:
     return cluster_columns(tiles.block_n, tiles.cluster, family)
 
 
+def entry_floor(tiles: "Tiles", family: mosaic.Family) -> int:
+    """The registers a thread of a launch at `tiles` launches with at least (`resources.Launch.entry`): its
+    consumers' products into their fp32 accumulators assemble within the program's launch share, whatever a
+    consumer's raise (`Issuer.entry_floor`): an H100's 192 x 256 tile over three consumers, each product 64
+    x 256, took 154 registers of the 128 its four warpgroups launch with, and ptxas refused it (C7602)."""
+    return family.entry_floor([(tiles.share, tile_columns(tiles, family), jnp.float32)])
+
+
 def cluster_columns(block_n: int, cluster: int, family: mosaic.Family) -> int:
     """The output columns the accumulators of a tile `block_n` wide on a cluster of `cluster` CTAs hold: its
     `block_n`, or both CTAs' of a pair whose family's products span it (`mosaic.Transport.pairs_product`,

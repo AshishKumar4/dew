@@ -43,6 +43,7 @@ from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, op
 from dew.nn.kernels.templates.gemm.mosaic_gpu import APPROX_MATH, MOVES
 from dew.nn.kernels.templates.gemm.pricing import (
     TilesTemplate,
+    entry_floor,
     epilogue_registers,
     family_of,
     tile_columns,
@@ -543,7 +544,8 @@ def syrk_launch_of(tiles: Tiles, shape: tuple[int, int, int], dtype, out_dtype, 
     most = min(shared // ((tiles.block_m + tiles.block_n) * tiles.block_k), max(2, steps))
     most = family.ring_slots or most
     regs = syrk_registers(tiles, dtype, out_dtype, transpose=transpose, polynomial=polynomial, target=target)
-    return resources.Launch(scope, tiles.warpgroups, regs, most=most, producer=tiles.producers.of(SYRK))
+    return resources.Launch(scope, tiles.warpgroups, regs, most=most, producer=tiles.producers.of(SYRK),
+                            entry=entry_floor(tiles, family))
 
 
 def derive_syrk(shape: tuple[int, int, int], dtype, out_dtype, target, *, transpose: bool = False,
