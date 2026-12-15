@@ -494,10 +494,14 @@ def _narrowed_read(up_proj: Dense, gates: jax.Array, normed: jax.Array, shape: t
     kernel = read_narrow(up_proj, 'kernel', meta.unbox(up_proj.get_variable('params', 'kernel')), dtype)
 
     def read(gates, kernel, normed):
+        # The product in `dtype`, its sums rounded once to it as the projection's own call rounds them: an
+        # fp32 product rounded after made its cotangent fp32, so a step forming the read again in its
+        # reverse (a rematerialized layer's) wrote the fp32 product and ran its reverse's products in fp32
+        # (`precision`'s note).
         up = jax.lax.dot_general(gates.astype(dtype), kernel, (((gates.ndim - 1,), (0,)), ((), ())),
-                                 precision=up_proj.precision, preferred_element_type=jnp.float32)
+                                 precision=up_proj.precision, preferred_element_type=dtype)
         streams = (*gates.shape[:-1], hc, width)
-        return jnp.mean(logistic(up.astype(dtype)).reshape(streams) * normed.reshape(streams), axis=-2)
+        return jnp.mean(logistic(up).reshape(streams) * normed.reshape(streams), axis=-2)
 
     if not placement:
         return read(gates, kernel, normed)
