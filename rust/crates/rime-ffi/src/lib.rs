@@ -28,8 +28,6 @@ pub enum FfiError {
     InvalidLaunchDescriptor(Cow<'static, str>),
     #[error("unsupported launch abi_version {got} (expected {expected})")]
     UnsupportedLaunchAbi { got: u32, expected: u32 },
-    #[error("entry symbol length {len} exceeds limit {max}")]
-    EntrySymbolTooLong { len: usize, max: usize },
     #[error("image digest {digest} failed integrity verification (computed {computed})")]
     DigestMismatch { digest: String, computed: String },
     #[error("required kernel image {0} is not installed in verified registry")]

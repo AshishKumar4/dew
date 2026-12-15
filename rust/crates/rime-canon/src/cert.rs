@@ -342,15 +342,22 @@ fn heapsort_edge_keys(arr: &mut [EdgeSortKey], sort_comparisons: &mut usize) {
     }
 }
 
-/// O(1) order-independent tag for a single child vertex `ch` used inside 1-hop discriminators.
+/// Memoized O(1) order-independent tag for a single child vertex `ch` used inside 1-hop
+/// discriminators so each vertex's raw payload bytes are hashed at most once across the graph.
+#[allow(clippy::too_many_arguments)]
 fn shallow_node_tag(
     g: &GraphView<'_>,
     ch: usize,
     node_scc: &[u32],
     scc_reaches_cycle: &[bool],
     dag_hashes: &[[u8; 32]],
+    shallow_computed: &mut [bool],
+    shallow_cache: &mut [[u8; 32]],
     encoded_bytes: &mut u64,
 ) -> [u8; 32] {
+    if shallow_computed[ch] {
+        return shallow_cache[ch];
+    }
     let mut w = DigestWriter::new(DOMAIN_CHILD_TAG_V4);
     if !scc_reaches_cycle[node_scc[ch] as usize] {
         w.write_u8(0);
@@ -363,6 +370,8 @@ fn shallow_node_tag(
     }
     let (h, b) = w.finalize();
     *encoded_bytes += b;
+    shallow_cache[ch] = h;
+    shallow_computed[ch] = true;
     h
 }
 
@@ -380,6 +389,8 @@ fn get_cyclic_discriminator(
     node_scc: &[u32],
     scc_reaches_cycle: &[bool],
     dag_hashes: &[[u8; 32]],
+    shallow_computed: &mut [bool],
+    shallow_cache: &mut [[u8; 32]],
     disc_computed: &mut [bool],
     disc_cache: &mut [[u8; 32]],
     work_edges: &mut usize,
@@ -413,6 +424,8 @@ fn get_cyclic_discriminator(
                     node_scc,
                     scc_reaches_cycle,
                     dag_hashes,
+                    shallow_computed,
+                    shallow_cache,
                     encoded_bytes,
                 );
                 let vt = shallow_node_tag(
@@ -421,6 +434,8 @@ fn get_cyclic_discriminator(
                     node_scc,
                     scc_reaches_cycle,
                     dag_hashes,
+                    shallow_computed,
+                    shallow_cache,
                     encoded_bytes,
                 );
                 let mut pw = DigestWriter::new(DOMAIN_CHILD_TAG_V4);
@@ -431,7 +446,16 @@ fn get_cyclic_discriminator(
                 *encoded_bytes += pb;
                 ph
             } else {
-                shallow_node_tag(g, ch, node_scc, scc_reaches_cycle, dag_hashes, encoded_bytes)
+                shallow_node_tag(
+                    g,
+                    ch,
+                    node_scc,
+                    scc_reaches_cycle,
+                    dag_hashes,
+                    shallow_computed,
+                    shallow_cache,
+                    encoded_bytes,
+                )
             };
             tags.push(tag);
             ci += 1;
@@ -447,15 +471,17 @@ fn get_cyclic_discriminator(
         while ci < children.len() {
             *work_edges += 1;
             let ch = children[ci] as usize;
-            if !scc_reaches_cycle[node_scc[ch] as usize] {
-                w.write_u8(0);
-                w.write_hash32(&dag_hashes[ch]);
-            } else {
-                w.write_u8(1);
-                w.write_u8(g.kinds[ch]);
-                w.write_bytes(g.payload_of(ch));
-                w.write_u64(g.children_of(ch).len() as u64);
-            }
+            let tag = shallow_node_tag(
+                g,
+                ch,
+                node_scc,
+                scc_reaches_cycle,
+                dag_hashes,
+                shallow_computed,
+                shallow_cache,
+                encoded_bytes,
+            );
+            w.write_hash32(&tag);
             ci += 1;
         }
     }
@@ -482,6 +508,8 @@ fn sorted_unordered_children(
     node_scc: &[u32],
     scc_reaches_cycle: &[bool],
     dag_hashes: &[[u8; 32]],
+    shallow_computed: &mut [bool],
+    shallow_cache: &mut [[u8; 32]],
     disc_computed: &mut [bool],
     disc_cache: &mut [[u8; 32]],
     work_edges: &mut usize,
@@ -512,6 +540,8 @@ fn sorted_unordered_children(
                     node_scc,
                     scc_reaches_cycle,
                     dag_hashes,
+                    shallow_computed,
+                    shallow_cache,
                     disc_computed,
                     disc_cache,
                     work_edges,
@@ -528,6 +558,8 @@ fn sorted_unordered_children(
                     node_scc,
                     scc_reaches_cycle,
                     dag_hashes,
+                    shallow_computed,
+                    shallow_cache,
                     disc_computed,
                     disc_cache,
                     work_edges,
@@ -555,6 +587,8 @@ fn sorted_unordered_children(
                     node_scc,
                     scc_reaches_cycle,
                     dag_hashes,
+                    shallow_computed,
+                    shallow_cache,
                     disc_computed,
                     disc_cache,
                     work_edges,
@@ -725,7 +759,6 @@ fn tarjan_multi_root_core(
     scc_members: &mut [usize],
     node_scc: &mut [u32],
 ) -> (usize, usize, usize, usize) {
-    let n = g.node_count();
     let mut tarjan_top: usize = 0;
     let mut scc_count: usize = 0;
     let mut members_len: usize = 0;
@@ -733,8 +766,6 @@ fn tarjan_multi_root_core(
     let mut visited_edges: usize = 0;
     let mut call_top: usize = 0;
     scc_offsets[0] = 0;
-    // Every vertex is popped once (<= n steps) and every edge advances edge_pos once (<= E steps).
-    let max_dfs_steps = n + g.edges.len();
 
     let mut ri = 0usize;
     while ri < roots.len() {
@@ -751,9 +782,7 @@ fn tarjan_multi_root_core(
             call_edge[call_top] = 0;
             call_top += 1;
 
-            let mut dfs_steps = 0usize;
-            while call_top > 0 && dfs_steps < max_dfs_steps {
-                dfs_steps += 1;
+            while call_top > 0 {
                 let top = call_top - 1;
                 let u_node = call_node[top];
                 let edge_pos = call_edge[top];
@@ -779,16 +808,14 @@ fn tarjan_multi_root_core(
                     call_top -= 1;
                     if lowlink[u_node] == index[u_node] {
                         let scc_id = scc_count as u32;
-                        let mut popped = 0usize;
                         let mut done = false;
-                        while !done && popped < n && tarjan_top > 0 {
+                        while !done && tarjan_top > 0 {
                             tarjan_top -= 1;
                             let w = tarjan_stack[tarjan_top];
                             on_stack[w] = false;
                             node_scc[w] = scc_id;
                             scc_members[members_len] = w;
                             members_len += 1;
-                            popped += 1;
                             if w == u_node {
                                 done = true;
                             }
@@ -933,7 +960,8 @@ pub fn compute_reaches_cycle(g: &GraphView<'_>, tarjan: &TarjanResult) -> Vec<bo
 
 /// Fast-path ordered cyclic document preorder (`O(V_cyc + E_cyc)`, zero `blake3`, zero sorting,
 /// zero inner-loop heap allocations) used whenever no visited vertex is an unordered container.
-/// `order_buf` must have length >= cyclic node count; `stack_buf` must have length >= `V + E`.
+/// Uses an explicit `(call_node, call_edge)` cursor stack of length `n` (each cyclic vertex is
+/// pushed at most once), so shared CSR adjacency slices never overflow or truncate traversal.
 #[allow(clippy::too_many_arguments)]
 fn build_ordered_preorder_core(
     g: &GraphView<'_>,
@@ -942,43 +970,47 @@ fn build_ordered_preorder_core(
     scc_reaches_cycle: &[bool],
     local_ord: &mut [u32],
     order_buf: &mut [usize],
-    stack_buf: &mut [usize],
+    call_node: &mut [usize],
+    call_edge: &mut [usize],
     work_nodes: &mut usize,
     work_edges: &mut usize,
 ) -> usize {
     let mut order_len = 0usize;
-    let mut stack_top = 0usize;
-    let max_pops = g.node_count() + g.edges.len();
+    let mut call_top = 0usize;
     let mut ri = 0usize;
     while ri < roots.len() {
         let root = roots[ri];
         ri += 1;
         let root_scc = node_scc[root] as usize;
         if scc_reaches_cycle[root_scc] && local_ord[root] == u32::MAX {
-            stack_buf[stack_top] = root;
-            stack_top += 1;
-            let mut pops = 0usize;
-            while pops < max_pops && stack_top > 0 {
-                pops += 1;
-                stack_top -= 1;
-                let u = stack_buf[stack_top];
-                if local_ord[u] == u32::MAX {
-                    local_ord[u] = order_len as u32;
-                    order_buf[order_len] = u;
-                    order_len += 1;
-                    *work_nodes += 1;
-                    let children = g.children_of(u);
-                    let mut rev_idx = children.len();
-                    while rev_idx > 0 {
-                        rev_idx -= 1;
-                        *work_edges += 1;
-                        let ci = children[rev_idx] as usize;
-                        let c_scc = node_scc[ci] as usize;
-                        if scc_reaches_cycle[c_scc] && local_ord[ci] == u32::MAX {
-                            stack_buf[stack_top] = ci;
-                            stack_top += 1;
-                        }
+            local_ord[root] = order_len as u32;
+            order_buf[order_len] = root;
+            order_len += 1;
+            *work_nodes += 1;
+            call_node[call_top] = root;
+            call_edge[call_top] = 0;
+            call_top += 1;
+            while call_top > 0 {
+                let top = call_top - 1;
+                let u = call_node[top];
+                let edge_pos = call_edge[top];
+                let children = g.children_of(u);
+                if edge_pos < children.len() {
+                    call_edge[top] = edge_pos + 1;
+                    *work_edges += 1;
+                    let ci = children[edge_pos] as usize;
+                    let c_scc = node_scc[ci] as usize;
+                    if scc_reaches_cycle[c_scc] && local_ord[ci] == u32::MAX {
+                        local_ord[ci] = order_len as u32;
+                        order_buf[order_len] = ci;
+                        order_len += 1;
+                        *work_nodes += 1;
+                        call_node[call_top] = ci;
+                        call_edge[call_top] = 0;
+                        call_top += 1;
                     }
+                } else {
+                    call_top -= 1;
                 }
             }
         }
@@ -996,6 +1028,8 @@ fn build_ordered_cyclic_document_preorder(
     node_scc: &[u32],
     scc_reaches_cycle: &[bool],
     dag_hashes: &[[u8; 32]],
+    shallow_computed: &mut [bool],
+    shallow_cache: &mut [[u8; 32]],
     disc_computed: &mut [bool],
     disc_cache: &mut [[u8; 32]],
     local_ord: &mut [u32],
@@ -1030,6 +1064,8 @@ fn build_ordered_cyclic_document_preorder(
                             node_scc,
                             scc_reaches_cycle,
                             dag_hashes,
+                            shallow_computed,
+                            shallow_cache,
                             disc_computed,
                             disc_cache,
                             work_edges,
@@ -1107,6 +1143,8 @@ pub fn canonicalize_graph_many(
     let scc_reaches_cycle = compute_reaches_cycle(g, &tarjan);
 
     let mut dag_hashes: Vec<[u8; 32]> = vec![[0u8; 32]; n];
+    let mut shallow_computed: Vec<bool> = vec![false; n];
+    let mut shallow_cache: Vec<[u8; 32]> = vec![[0u8; 32]; n];
     let mut disc_computed: Vec<bool> = vec![false; n];
     let mut disc_cache: Vec<[u8; 32]> = vec![[0u8; 32]; n];
     let mut acyclic_nodes = 0usize;
@@ -1140,6 +1178,8 @@ pub fn canonicalize_graph_many(
                     &tarjan.node_scc,
                     &scc_reaches_cycle,
                     &dag_hashes,
+                    &mut shallow_computed,
+                    &mut shallow_cache,
                     &mut disc_computed,
                     &mut disc_cache,
                     &mut work_edges,
@@ -1196,6 +1236,8 @@ pub fn canonicalize_graph_many(
                 &tarjan.node_scc,
                 &scc_reaches_cycle,
                 &dag_hashes,
+                &mut shallow_computed,
+                &mut shallow_cache,
                 &mut disc_computed,
                 &mut disc_cache,
                 &mut local_ord,
@@ -1210,7 +1252,8 @@ pub fn canonicalize_graph_many(
             );
         } else {
             order.resize(cyclic_nodes, 0);
-            let mut stack_buf = vec![0usize; n + g.edges.len()];
+            let mut call_node = vec![0usize; n];
+            let mut call_edge = vec![0usize; n];
             let order_len = build_ordered_preorder_core(
                 g,
                 roots,
@@ -1218,7 +1261,8 @@ pub fn canonicalize_graph_many(
                 &scc_reaches_cycle,
                 &mut local_ord,
                 &mut order,
-                &mut stack_buf,
+                &mut call_node,
+                &mut call_edge,
                 &mut work_nodes,
                 &mut work_edges,
             );
@@ -1302,6 +1346,68 @@ pub fn canonicalize_graph(g: &GraphView<'_>, root: usize) -> Result<CanonDigest,
     })
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_csr_edge_ranges_match_expanded_csr_exact_digest() {
+        let payloads: [u8; 0] = [];
+        let p_starts = [0usize, 0];
+        let p_ends = [0usize, 0];
+
+        // Shared CSR adjacency: both vertex 0 and vertex 1 read `edges[0..2] = [0, 1]`.
+        let kinds_a = [1u8, 2u8];
+        let shared_edges = [0u32, 1u32];
+        let shared_starts = [0usize, 0];
+        let shared_ends = [2usize, 2];
+        let g_shared = GraphView {
+            kinds: &kinds_a,
+            payload_starts: &p_starts,
+            payload_ends: &p_ends,
+            payloads: &payloads,
+            edge_starts: &shared_starts,
+            edge_ends: &shared_ends,
+            edges: &shared_edges,
+        };
+
+        // Expanded CSR adjacency: disjoint slices `[0, 1]` and `[0, 1]`.
+        let exp_edges = [0u32, 1u32, 0u32, 1u32];
+        let exp_starts = [0usize, 2];
+        let exp_ends = [2usize, 4];
+        let g_expanded = GraphView {
+            kinds: &kinds_a,
+            payload_starts: &p_starts,
+            payload_ends: &p_ends,
+            payloads: &payloads,
+            edge_starts: &exp_starts,
+            edge_ends: &exp_ends,
+            edges: &exp_edges,
+        };
+
+        let d_shared = canonicalize_graph(&g_shared, 0).expect("shared CSR must canonicalize");
+        let d_expanded = canonicalize_graph(&g_expanded, 0).expect("expanded CSR must canonicalize");
+        assert_ne!(d_shared.digest, [0u8; 32], "must never return uninitialized zero digest");
+        assert_eq!(d_shared.digest, d_expanded.digest);
+        assert_eq!(d_shared.stats.cyclic_nodes, 2);
+        assert_eq!(d_shared.stats.acyclic_nodes, 0);
+
+        // Mutating vertex B's kind must change the digest on the shared-range GraphView.
+        let kinds_b = [1u8, 3u8];
+        let g_shared_b = GraphView {
+            kinds: &kinds_b,
+            payload_starts: &p_starts,
+            payload_ends: &p_ends,
+            payloads: &payloads,
+            edge_starts: &shared_starts,
+            edge_ends: &shared_ends,
+            edges: &shared_edges,
+        };
+        let d_shared_b = canonicalize_graph(&g_shared_b, 0).expect("mutated shared CSR");
+        assert_ne!(d_shared.digest, d_shared_b.digest);
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -1314,7 +1420,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(8)]
     fn verify_tarjan_and_ordered_cyclic_doc_no_panic_2nodes() {
         let kinds = [1u8, 2u8];
         let payload_starts = [0usize, 0];
@@ -1323,9 +1429,11 @@ mod kani_proofs {
         let dst0: u32 = kani::any();
         let dst1: u32 = kani::any();
         kani::assume(dst0 < 2 && dst1 < 2);
+        let shared: bool = kani::any();
         let edges = [dst0, dst1];
-        let edge_starts = [0usize, 1];
-        let edge_ends = [1usize, 2];
+        let edge_starts = if shared { [0usize, 0] } else { [0usize, 1] };
+        let edge_ends = if shared { [2usize, 2] } else { [1usize, 2] };
+        let expected_edges = if shared { 4usize } else { 2usize };
         let g = GraphView {
             kinds: &kinds,
             payload_starts: &payload_starts,
@@ -1361,7 +1469,7 @@ mod kani_proofs {
         assert!(scc_count >= 1 && scc_count <= 2);
         assert_eq!(members_len, 2);
         assert_eq!(visited_nodes, 2);
-        assert_eq!(visited_edges, 2);
+        assert_eq!(visited_edges, expected_edges);
         let mut reaches = [false; 2];
         compute_reaches_cycle_core(
             &g,
@@ -1371,12 +1479,13 @@ mod kani_proofs {
             &node_scc,
             &mut reaches,
         );
-        // Every vertex has out-degree 1 in a finite 2-node graph, so every root reaches a cycle.
+        // Every vertex has out-degree >= 1 in a finite 2-node graph, so every root reaches a cycle.
         assert!(reaches[node_scc[0] as usize]);
         assert!(reaches[node_scc[1] as usize]);
         let mut local_ord = [u32::MAX; 2];
         let mut order_buf = [0usize; 2];
-        let mut stack_buf = [0usize; 4];
+        let mut pre_call_node = [0usize; 2];
+        let mut pre_call_edge = [0usize; 2];
         let mut work_nodes = 0usize;
         let mut work_edges = 0usize;
         let order_len = build_ordered_preorder_core(
@@ -1386,13 +1495,14 @@ mod kani_proofs {
             &reaches,
             &mut local_ord,
             &mut order_buf,
-            &mut stack_buf,
+            &mut pre_call_node,
+            &mut pre_call_edge,
             &mut work_nodes,
             &mut work_edges,
         );
         assert_eq!(order_len, 2);
         assert_eq!(work_nodes, 2);
-        assert_eq!(work_edges, 2);
+        assert_eq!(work_edges, expected_edges);
         assert!(local_ord[0] < 2 && local_ord[1] < 2);
     }
 

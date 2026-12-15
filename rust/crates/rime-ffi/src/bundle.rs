@@ -27,7 +27,6 @@ const LAUNCH_MAGIC: &[u8; 4] = b"DWLD";
 /// Fixed byte header before `entry_symbol` in `LaunchDescriptor` (magic + abi + 2x32B digests + sm + args/rets + 3x12B dims + smem + flags + u32 sym_len).
 const LAUNCH_HEADER_BYTES: usize = 4 + 4 + 32 + 32 + 2 + 1 + 1 + 12 + 12 + 12 + 4 + 4 + 4;
 const LAUNCH_CHECKSUM_BYTES: usize = 4;
-const MAX_ENTRY_SYMBOL_BYTES: usize = 1024;
 
 /// One deduplicated compiled kernel binary inside a `KernelBundle`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +57,6 @@ enum WireDecodeError {
     InvalidBundlePtxSymbol,
     BadLaunchMagic,
     UnsupportedLaunchAbi { got: u32, expected: u32 },
-    EntrySymbolTooLong { len: usize, max: usize },
     InvalidLaunchPtxSymbol,
     TrailingLaunchBytes,
 }
@@ -88,9 +86,6 @@ impl From<WireDecodeError> for FfiError {
             WireDecodeError::UnsupportedLaunchAbi { got, expected } => {
                 FfiError::UnsupportedLaunchAbi { got, expected }
             }
-            WireDecodeError::EntrySymbolTooLong { len, max } => {
-                FfiError::EntrySymbolTooLong { len, max }
-            }
             WireDecodeError::InvalidLaunchPtxSymbol => {
                 FfiError::InvalidLaunchDescriptor(Cow::Borrowed("invalid PTX entry symbol"))
             }
@@ -103,16 +98,23 @@ impl From<WireDecodeError> for FfiError {
     }
 }
 
-/// Validates a PTX kernel entry symbol name (non-empty printable ASCII PTX identifier per PTX ISA
-/// §4.3: `[A-Za-z0-9_$.]+`). Single-pass O(L) with zero nested SWAR loops and guaranteed UTF-8.
+/// Validates a PTX entry identifier per NVIDIA PTX ISA §4.4 ("Identifiers"):
+/// `followsym = [a-zA-Z0-9_$]`, `identifier = [a-zA-Z]{followsym}* | [_$%]{followsym}+`.
+/// PTX defines no maximum identifier length; bounds come directly from checked wire framing.
 fn is_valid_ptx_symbol(bytes: &[u8]) -> bool {
-    if bytes.is_empty() || bytes.len() > MAX_ENTRY_SYMBOL_BYTES {
+    if bytes.is_empty() {
         return false;
     }
-    let mut i = 0usize;
+    let first = bytes[0];
+    let starts_alpha = first.is_ascii_alphabetic();
+    let starts_prefix = first == b'_' || first == b'$' || first == b'%';
+    if !starts_alpha && !(starts_prefix && bytes.len() >= 2) {
+        return false;
+    }
+    let mut i = 1usize;
     while i < bytes.len() {
         let b = bytes[i];
-        let ok = b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b == b'.';
+        let ok = b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
         if !ok {
             return false;
         }
@@ -434,12 +436,6 @@ impl<'a> LaunchDescriptorRef<'a> {
         let smem_bytes = cur.read_u32()?;
         let flags = cur.read_u32()?;
         let sym_len = cur.read_u32()? as usize;
-        if sym_len > MAX_ENTRY_SYMBOL_BYTES {
-            return Err(WireDecodeError::EntrySymbolTooLong {
-                len: sym_len,
-                max: MAX_ENTRY_SYMBOL_BYTES,
-            });
-        }
         let entry_symbol = cur.read_exact(sym_len)?;
         if !is_valid_ptx_symbol(entry_symbol) {
             return Err(WireDecodeError::InvalidLaunchPtxSymbol);
@@ -680,6 +676,53 @@ mod tests {
         assert!(LaunchDescriptor::decode_bytes(&bad_raw).is_err());
         assert!(LaunchDescriptor::decode_bytes(&raw[..raw.len() - 1]).is_err());
     }
+
+    #[test]
+    fn ptx_isa_44_percent_and_long_entry_symbols_roundtrip_in_bundle_and_launch() {
+        let long_sym = format!("rime_{}", "a".repeat(1500));
+        let mut fake_cubin = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
+        fake_cubin.resize(64, 0);
+        let digest = *blake3::hash(&fake_cubin).as_bytes();
+
+        for sym in ["%entry", "_z0$1", "$kern", long_sym.as_str()] {
+            let desc = LaunchDescriptor {
+                abi_version: LAUNCH_ABI_VERSION,
+                image_digest: digest,
+                recipe_key: [0x22; 32],
+                target_sm: TargetSm::Sm90a,
+                grid: [1, 1, 1],
+                block: [32, 1, 1],
+                cluster: [0, 0, 0],
+                smem_bytes: 0,
+                flags: 0,
+                expected_args: 1,
+                expected_rets: 1,
+                entry_symbol: sym.to_string(),
+            };
+            let decoded = LaunchDescriptor::decode_bytes(&desc.encode_bytes()).expect(sym);
+            assert_eq!(decoded.entry_symbol, sym);
+
+            let mut bundle = KernelBundle::new();
+            bundle.insert(ImageEntry {
+                image_digest: digest,
+                recipe_key: [0x22; 32],
+                target_sm: TargetSm::Sm90a,
+                entry_symbol: sym.to_string(),
+                smem_bytes: 0,
+                uses_pdl: false,
+                required_features: 0,
+                reg_count: 32,
+                frame_bytes: 0,
+                cubin: fake_cubin.clone(),
+            });
+            let dec_bundle = KernelBundle::decode_and_verify(&bundle.encode()).expect(sym);
+            assert_eq!(dec_bundle.get(&digest).expect("entry").entry_symbol, sym);
+        }
+
+        for invalid in ["", "%", "_", "$", "0bad", "a b", "a.b"] {
+            assert!(!is_valid_ptx_symbol(invalid.as_bytes()), "must reject {invalid:?}");
+        }
+    }
 }
 
 #[cfg(kani)]
@@ -772,11 +815,11 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(18)]
     fn verify_kernel_bundle_frames_arbitrary_header_no_panic() {
         // Exercises exact production `KernelBundle::decode_header` + `ImageEntryFrame::decode_from`
-        // (magic, schema_version, count, target_sm, `checked_add` cursor bounds, PTX symbol,
-        // and cubin length checks) with zero heap allocations.
+        // (magic, schema_version, count, target_sm, `checked_add` cursor bounds, PTX ISA §4.4 symbol,
+        // and cubin length checks) across all `sym_len: u64` with zero heap allocations.
         let mut buf = [0u8; 124];
         buf[0] = BUNDLE_MAGIC[0];
         buf[1] = BUNDLE_MAGIC[1];
@@ -792,8 +835,7 @@ mod kani_proofs {
         write_u32_le(&mut buf, 12, entry_count);
         let sm_code: u16 = kani::any();
         write_u16_le(&mut buf, 80, sm_code);
-        let sym_len: u64 = if kani::any() { 2 } else { kani::any() };
-        kani::assume(sym_len <= 4 || sym_len > MAX_ENTRY_SYMBOL_BYTES as u64);
+        let sym_len: u64 = kani::any();
         let sb = sym_len.to_le_bytes();
         buf[100] = sb[0];
         buf[101] = sb[1];

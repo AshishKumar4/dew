@@ -470,6 +470,43 @@ def test_post_transform_region_arena_capture() -> None:
     assert cap_unsized.semantic_key != cap_sized.semantic_key
 
 
+def test_region_capture_partial_and_unknown_jax_opaque() -> None:
+    """`jax.tree_util.Partial` with extra attributes preserves func/args/keywords and attributes;
+    arbitrary JAX-namespace objects exposing a nonempty `__dict__` stay nonportable."""
+    import operator
+
+    spec_cb = jax.ShapeDtypeStruct((4,), jnp.float32)
+    p_add1 = jax.tree_util.Partial(operator.add, 1)
+    p_add1.__dict__["label"] = "offset"
+    p_add2 = jax.tree_util.Partial(operator.add, 2)
+    p_add2.__dict__["label"] = "offset"
+    p_add1_other = jax.tree_util.Partial(operator.add, 1)
+    p_add1_other.__dict__["label"] = "other"
+
+    c_p1 = jax.make_jaxpr(lambda x: jax.pure_callback(p_add1, spec_cb, x))(spec_cb)
+    c_p2 = jax.make_jaxpr(lambda x: jax.pure_callback(p_add2, spec_cb, x))(spec_cb)
+    c_p1_other = jax.make_jaxpr(lambda x: jax.pure_callback(p_add1_other, spec_cb, x))(spec_cb)
+    cap_p1 = _rime.capture_closed_jaxpr(c_p1)
+    cap_p2 = _rime.capture_closed_jaxpr(c_p2)
+    cap_p1_other = _rime.capture_closed_jaxpr(c_p1_other)
+    assert not cap_p1.portable and not cap_p2.portable and not cap_p1_other.portable
+    assert cap_p1.semantic_key != cap_p2.semantic_key
+    assert cap_p1.semantic_key != cap_p1_other.semantic_key
+
+    class _PseudoJaxNative:
+        __module__ = "jax._src.synthetic_native"
+
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+    n1 = _PseudoJaxNative("same")
+    n2 = _PseudoJaxNative("same")
+    cap_n1 = _capture_single_param("opaque_native", n1)
+    cap_n2 = _capture_single_param("opaque_native", n2)
+    assert not cap_n1.portable and not cap_n2.portable
+    assert cap_n1.semantic_key != cap_n2.semantic_key
+
+
 def test_region_aval_placement_and_typed_axes() -> None:
     """Full aval placement identity (`layout`, `memory_space`, `PartitionSpec.(unreduced/reduced)`,
     `manual_axis_type`) and injective typed mesh axes (`1` vs `'1'` vs `True`) never collide."""
@@ -1037,6 +1074,24 @@ def test_abi_proof_bundle_tampering_and_idempotent_install(tmp_path) -> None:
     corrupt_desc[-1] ^= 0x01
     with pytest.raises(ValueError):
         _rime.decode_launch_descriptor(bytes(corrupt_desc))
+
+    # PTX ISA §4.4 permits leading `%` and places no upper limit on entry symbol length.
+    for ptx_sym in ("%entry", f"rime_{'k' * 1500}"):
+        sym_hex = _rime.encode_launch_descriptor(
+            img_a.image_digest,
+            img_a.recipe_key,
+            "sm_90a",
+            ptx_sym,
+            (1, 1, 1),
+            (16, 16, 1),
+            (0, 0, 0),
+            _rime.GEMM_LEAF_SMEM_BYTES,
+            0,
+            2,
+            1,
+        )
+        decoded_sym = _rime.decode_launch_descriptor(bytes.fromhex(sym_hex))
+        assert decoded_sym["entry_symbol"] == ptx_sym
 
     @jax.jit
     def single_site_gemm(a: jax.Array, b: jax.Array) -> jax.Array:

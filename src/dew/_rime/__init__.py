@@ -1197,12 +1197,23 @@ class _RegionEncoder:
     def _jax_structural_meta(self, cur) -> tuple[int, bytes, list[int]] | None:
         import jax
         from jax._src import core as jax_core
+        from jax._src.sharding_impls import UNSPECIFIED
         from jax.core import ShapedArray
         from jax.experimental.layout import Format, Layout
-        from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec
+        from jax.sharding import AbstractMesh, ManualAxisType, Mesh, NamedSharding, PartitionSpec
 
         from dew._rime import facts as rime_facts
 
+        if cur is UNSPECIFIED:
+            return _NK_NATIVE, b"jax:UNSPECIFIED", []
+        if isinstance(cur, ManualAxisType):
+            children = [
+                self._intern_param(cur.varying),
+                self._intern_param(cur.unreduced),
+                self._intern_param(cur.reduced),
+                self._intern_param(cur.unreduced_kind),
+            ]
+            return _NK_RECORD, b"jax:ManualAxisType", children
         if isinstance(cur, PartitionSpec):
             children = [
                 self._intern_param(cur.partitions),
@@ -1299,42 +1310,30 @@ class _RegionEncoder:
         if kind.__name__ == "FlatTree" and kind.__module__.startswith("jax._src."):
             unpacked = cur.unpack()
             return _NK_RECORD, b"jax:FlatTree", [self._intern_param(unpacked)]
-        return self._jax_slotted_meta(cur)
-
-    def _jax_slotted_meta(self, cur) -> tuple[int, bytes, list[int]] | None:
-        kind = type(cur)
-        if kind.__module__.partition(".")[0] not in ("jax", "jaxlib"):
-            return None
-        slots: list[str] = []
-        for held in kind.__mro__:
-            raw_slots = held.__dict__.get("__slots__", ())
-            if isinstance(raw_slots, str):
-                if raw_slots not in ("__weakref__", "__dict__"):
-                    slots.append(raw_slots)
-            else:
-                slots.extend(s for s in raw_slots if s not in ("__weakref__", "__dict__"))
-        inst_dict = None
-        with contextlib.suppress(TypeError):
-            inst_dict = vars(cur)
-        names = [*slots, *inst_dict] if inst_dict is not None else slots
-        if not names:
-            return None
-        missing = object()
-        attrs: list[tuple[str, object]] = []
-        for name in sorted(dict.fromkeys(names)):
-            attr = getattr(cur, name, missing)
-            if attr is missing:
-                return None
-            attrs.append((name, attr))
-        tag = f"jax:{kind.__module__}.{kind.__qualname__}".encode()
-        field_nodes: list[int] = []
-        for name, attr in attrs:
-            fn_id = self._param_session.alloc_node(_NK_NAMED_FIELD, name.encode())
-            self._param_session.set_children(fn_id, [self._intern_param(attr)])
-            field_nodes.append(fn_id)
-        return _NK_RECORD, tag, field_nodes
+        return None
 
     def _container_meta(self, cur) -> tuple[int, bytes, list[int]] | None:
+        import jax
+
+        if type(cur) in (functools.partial, jax.tree_util.Partial):
+            kind = type(cur)
+            tag = f"{kind.__module__}.{kind.__qualname__}".encode()
+            children = [
+                self._intern_param(cur.func),
+                self._intern_param(cur.args),
+                self._intern_param(cur.keywords),
+            ]
+            extra = cur.__dict__
+            if extra:
+                extra_nodes: list[int] = []
+                for attr_name, attr_val in sorted(extra.items()):
+                    fn_id = self._param_session.alloc_node(_NK_NAMED_FIELD, str(attr_name).encode())
+                    self._param_session.set_children(fn_id, [self._intern_param(attr_val)])
+                    extra_nodes.append(fn_id)
+                attrs_node = self._param_session.alloc_node(_NK_RECORD, b"partial_attrs")
+                self._param_session.set_children(attrs_node, extra_nodes)
+                children.append(attrs_node)
+            return _NK_PARTIAL, tag, children
         if isinstance(cur, tuple):
             kind = type(cur)
             tag = b"tuple" if kind is tuple else f"nt:{kind.__module__}.{kind.__qualname__}".encode()
@@ -1357,13 +1356,6 @@ class _RegionEncoder:
                 )
                 entries.append(entry_id)
             return _NK_UNORDERED_MAP, tag, entries
-        if isinstance(cur, functools.partial):
-            children = [
-                self._intern_param(cur.func),
-                self._intern_param(cur.args),
-                self._intern_param(cur.keywords),
-            ]
-            return _NK_PARTIAL, b"functools.partial", children
         if dataclasses.is_dataclass(cur) and not isinstance(cur, type):
             kind = type(cur)
             tag = f"dc:{kind.__module__}.{kind.__qualname__}".encode()
