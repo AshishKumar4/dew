@@ -89,10 +89,12 @@ class Projections:
 @dataclasses.dataclass(frozen=True)
 class Leaves:
     """Projections' leaves as their own calls declare them (`_leaves`), unboxed: each one's kernel `[depth,
-    features]` and its bias as stored (None where it takes none)."""
+    features]` and its bias as stored (None where it takes none), beside the plain Dense holding them
+    (`layers`), whose call they stand in for."""
 
     kernels: tuple[jax.Array, ...]
     stored: tuple[jax.Array | None, ...]
+    layers: tuple[Dense, ...]
 
 
 def plain_denses(projections: Sequence[nn.Module]) -> TypeGuard[Sequence[Dense]]:
@@ -138,7 +140,7 @@ def _leaves(projections: Sequence[Dense], depth: int | None) -> Leaves | None:
             return None
         kernels.append(kernel)
         stored.append(bias)
-    return Leaves(tuple(kernels), tuple(stored))
+    return Leaves(tuple(kernels), tuple(stored), tuple(projections))
 
 
 def projection_requirements[C](of: Callable[[C], Projections], stands_in: str, *,
