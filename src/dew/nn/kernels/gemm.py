@@ -80,6 +80,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
     NO_HOOKS,
     ColumnLocal,
     Hooks,
+    PulledPrologue,
     Residualized,
     StatedPrologue,
     column_local,
@@ -2129,24 +2130,7 @@ def _prologue_pulled(prologue, lhs, arrays: tuple, d, matrix, group_sizes, prior
 
     dtype = jnp.dtype(compute)
     grouped = not options['dense']
-    meaning = _meaning_of(prologue)
-
-    def formed(x, *sides):
-        return meaning(x.astype(dtype), *sides).astype(dtype)
-
-    def pulled(acc, *tiles):
-        if prior is not None:
-            acc, tiles = acc + tiles[0], tiles[1:]
-        live = None
-        if grouped:
-            # Unrouted rows have not passed through the prologue, even if their sides hold NaN.
-            *tiles, active = tiles
-            live = active[:, None] != 0
-        operand, pull = jax.vjp(formed, *tiles)
-        gradients = pull(acc.astype(dtype))
-        outputs = (*gradients, operand) if emit_operand else gradients
-        return outputs if live is None else tuple(jnp.where(live, each, 0) for each in outputs)
-
+    pulled = PulledPrologue(_meaning_of(prologue), dtype, prior is not None, grouped, emit_operand)
     # As its prologue is declared: column-local, each row its own where the prologue's is (a grouped call's,
     # `_entrywise`), so a launch binds it on its tiles whole (`locality.bound`), never handed off.
     rows_local = isinstance(prologue, ColumnLocal) and prologue.rows_local

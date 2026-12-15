@@ -316,6 +316,37 @@ class ColumnLocal:
         return self.hook(*tiles)
 
 
+@dataclasses.dataclass(frozen=True)
+class PulledPrologue:
+    """`gemm._prologue_pulled`'s epilogue: the accumulator (plus a paired product's prior, the first tile,
+    where `prior`) pulled back through the prologue's `meaning` at its tiles of the rows and the sides,
+    rounded to `dtype`, one output each, and the operand it formed where `emit_operand`; a grouped call's
+    unrouted rows (`grouped`: its last tile, each row's mask) zeros, since no prologue formed them even where
+    their sides hold NaN. A value, not a closure: a lowering keyed by it holds, and a worker process takes it
+    (`tuning.lowered_once`, `dew-certify`)."""
+
+    meaning: Callable
+    dtype: jnp.dtype
+    prior: bool
+    grouped: bool
+    emit_operand: bool
+
+    def _formed(self, x, *sides):
+        return self.meaning(x.astype(self.dtype), *sides).astype(self.dtype)
+
+    def __call__(self, acc, *tiles):
+        if self.prior:
+            acc, tiles = acc + tiles[0], tiles[1:]
+        live = None
+        if self.grouped:
+            *tiles, active = tiles
+            live = active[:, None] != 0
+        operand, pull = jax.vjp(self._formed, *tiles)
+        gradients = pull(acc.astype(self.dtype))
+        outputs = (*gradients, operand) if self.emit_operand else gradients
+        return outputs if live is None else tuple(jnp.where(live, each, 0) for each in outputs)
+
+
 def column_local(hook) -> bool:
     """Whether `hook` is declared column-local (`ColumnLocal`) as a launch holds it: through the form every
     launch takes it in (`tuning.Prepared`'s source; the algebra's rewrite computes its function) and its side
