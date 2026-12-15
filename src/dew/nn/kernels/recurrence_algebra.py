@@ -1828,55 +1828,47 @@ def values_gradient(lower, values: TileLoad, blocks: int, u_grads: TileLoad, bet
     return _summed(d_betas)
 
 
-def keys_gradient(lower, keys: TileLoad, columns: int, w_grads: TileLoad, d_l, beta, prefix: tuple, dtype,
-                  issue: Issue, *, emit: Callable[[str, int, jax.Array], None],
-                  reads: TileLoad | None = None, decayed: bool = True,
+def keys_gradient(lower, key, w_grads, d_l, beta, prefix: tuple, dtype, issue: Issue, *,
+                  emit: Callable[[str, jax.Array], None], reads=None, decayed: bool = True,
                   plain: bool = False) -> tuple[jax.Array, jax.Array | None]:
-    """The WY representation's backward under a decay a head, its keys' part, given the system's gradient
-    `d_l` (`system_gradient`'s, a tile its products read as they are, in `dtype`): each key block's gradient,
-    through `w` (`X^T dw` scaled, 'inverse_t') and through the system (`dL k` and `dL^T (k beta)`,
-    'keys_dl', 'keys_dlt'), to `emit('keys', c, dk)` as it is final. Returns beta's gradient through `w` and
-    the system and the decay's range terms through `w` (`summed_ranges`' `after`), fp32. The independent
-    pair terms are `key_decay_pairs`'. Under an erase along reads of their own (`reads(c)`, a key
-    block of them: `recurrence.Hooks.erase` 'read', the system `beta b k^T` and `w = X (b beta exp2 g)`),
-    the system's rows and `w` are the reads': their gradient through `w` and `dL k` to `emit('reads', c,
-    db)`, the keys' through the system's columns `dL^T (b beta)` to `emit('keys', c, dk)`, beta's and the
-    decay's terms through the reads, the pair terms `dL (b k^T) beta`. `prefix` is the rows' prefix's
-    limbs (`mainloop.Call.prefix_limbs`), its decay one fp32 exponent where `plain` (`raised_decay`)."""
+    """The WY representation's backward under a decay a head, its keys' part, of a key block (`key`, its
+    weights' gradient `w_grads`), given the system's gradient `d_l` (`system_gradient`'s, a tile its products
+    read as they are, in `dtype`): the block's gradient, through `w` (`X^T dw` scaled, 'inverse_t') and
+    through the system (`dL k` and `dL^T (k beta)`, 'keys_dl', 'keys_dlt'), to `emit('keys', dk)` as it is
+    final. Returns beta's gradient through `w` and the system and the decay's range terms through `w`
+    (`summed_ranges`' `after`), fp32. The independent pair terms are `key_decay_pairs`'. Under an erase along
+    reads of their own (`reads`, the block of them: `recurrence.Hooks.erase` 'read', the system `beta b k^T`
+    and `w = X (b beta exp2 g)`), the system's rows and `w` are the reads': their gradient through `w` and
+    `dL k` to `emit('reads', db)`, the keys' through the system's columns `dL^T (b beta)` to `emit('keys',
+    dk)`, beta's and the decay's terms through the reads, the pair terms `dL (b k^T) beta`. `prefix` is the
+    rows' prefix's limbs (`mainloop.Call.prefix_limbs`), its decay one fp32 exponent where `plain`
+    (`raised_decay`). The system's gradient weighed by beta is formed as its product takes it, after the
+    products through `w` and the system: formed first, it held a chunk's square of 16-bit words beside
+    them, an A100's keys launch past its 255 registers."""
     decay = raised_decay(prefix, plain=plain)
+    read = key if reads is None else reads
+    w_grad = w_grads.value().astype(jnp.float32)
+    # `X^T dw` decayed, then its sum with `dL k` (each term's own beta its row's): one tile of them live.
+    through_w = (w_grad + issue("inverse_t", lower.T, w_grad.astype(dtype))) * decay[:, None]
+    read_value = read.value().astype(jnp.float32)
+    d_gate = beta * jnp.sum(through_w * read_value, axis=1) if decayed else None
+    combined = through_w + issue("keys_dl", d_l, key)
+    d_beta = jnp.sum(combined * read_value, axis=1)
+    # `dL^T (b beta)` as `(beta dL)^T b`: one operand in registers, the reads a tile.
     narrow = d_l if isinstance(d_l, jax.Array) else d_l.value()
     weighted_l = (narrow.astype(jnp.float32) * beta[:, None]).astype(dtype)
-    rows = keys if reads is None else reads
-    d_betas, d_gate = [], None
-    for c in range(columns):
-        key, read = keys(c), rows(c)
-        w_grad = w_grads(c).value().astype(jnp.float32)
-        # `X^T dw` decayed, then its sum with `dL k` (each term's own beta its row's): one tile of them live.
-        through_w = (w_grad + issue("inverse_t", lower.T, w_grad.astype(dtype))) * decay[:, None]
-        read_value = read.value().astype(jnp.float32)
-        if decayed:
-            d_gate = _added(d_gate, beta * jnp.sum(through_w * read_value, axis=1))
-        combined = through_w + issue("keys_dl", d_l, key)
-        d_betas.append(jnp.sum(combined * read_value, axis=1))
-        # `dL^T (b beta)` as `(beta dL)^T b`: one operand in registers, the reads a tile.
-        columned = issue("keys_dlt", Transposed(weighted_l), read)
-        if reads is None:
-            emit("keys", c, combined * beta[:, None] + columned)
-        else:
-            emit("reads", c, combined * beta[:, None])
-            emit("keys", c, columned)
-    return _summed(d_betas), d_gate
+    columned = issue("keys_dlt", Transposed(weighted_l), read)
+    if reads is None:
+        emit("keys", combined * beta[:, None] + columned)
+    else:
+        emit("reads", combined * beta[:, None])
+        emit("keys", columned)
+    return d_beta, d_gate
 
 
 def key_decay_pairs(d_l, keys, rows, beta, issue: Issue):
     """This key block's part of the system decay gradient, independent of its key and gate adjoints."""
     return d_l.value().astype(jnp.float32) * (issue('keys_dl', rows, keys.T) * beta[:, None])
-
-
-def _added(total, term):
-    """`total + term`, `term` where `total` is None: a sum held as it accumulates, in `_summed`'s order, one
-    tile live rather than every term."""
-    return term if total is None else total + term
 
 
 def _summed(terms) -> jax.Array:
