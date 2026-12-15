@@ -140,6 +140,7 @@ from .loop_stopping import (
     sown_switch,
     stopped_on,
 )
+from .loop_window import counted_branch, cut_window, window_taken
 
 
 def _preamble(model, loop: Loop, x, injected, *, stop: bool, normed=None, theta=None):
@@ -1666,10 +1667,18 @@ class _Passes:
         else:
             # A count given per call runs every later pass the loop's `steps` allow under one scan, each where
             # its step is below the count (`counted_step`): one program for every count, a scan a run of
-            # passes alike in whether the pass before each exits (`exit_runs`).
-            for steps, exits in self.exit_runs(range(1, loop.steps)):
-                x, bank = self.scanned(x, bank, steps, exit_stop=False, enter_stop=False, passes=passes,
-                                       exits=exits)
+            # passes alike in whether the pass before each exits (`exit_runs`); under a cut, its held passes
+            # and the window it trains apart (`loop_window`).
+            runs = self.exit_runs(range(1, loop.steps))
+            if window_taken(self, runs):
+                thetas = _theta(module, loop, runs[0][0], rows=True)
+                shared = None if thetas is not None else _theta(module, loop, range(1, 2))
+                state, _ = cut_window(self, x, bank, passes, thetas, shared, exits=runs[0][1])
+                x, bank = self.left_exits(state, None, runs[0][0], passes, runs[0][1])
+            else:
+                for steps, exits in runs:
+                    x, bank = self.scanned(x, bank, steps, exit_stop=False, enter_stop=False, passes=passes,
+                                           exits=exits)
         if sows and bank is not None:
             self.sow_walk(module, bank, passes)
         if self.refining is not None and not module.is_initializing():
@@ -2200,7 +2209,8 @@ class _Passes:
                      else jax.tree.map(lambda row, index=index: row[index], rows))
             run = nn.map_variables(program, mapped_collections=mapped, trans_in_fn=view.inside,
                                    trans_out_fn=view.outside, mutable=True)
-            (x, bank), exited = run(model, (x, bank), theta, (self.inputs, self.prelude, self.injected))
+            (x, bank), exited = run(model, (x, bank), theta, (self.inputs, self.prelude, self.injected),
+                                    jnp.asarray(step, jnp.int32))
             passed.append(exited)
             self.remember(bank, step)
         # Each pass's exit sown in pass order as an unrolled pass sows its own (`sown`), its gate reading
@@ -2277,17 +2287,24 @@ class _Passes:
                 self.estimates.append(estimates)
         else:
             state, exited = self.scan(later, steps, carry, xs)
+        return self.left_exits(state, exited, steps, passes, exits)
+
+    def left_exits(self, state, exited, steps: range, passes, exits: bool):
+        """The state and bank a scan of the later passes `steps` left (`scanned`, `loop_window.cut_window`),
+        their exits sown where `exits` reads them (`_sown_exits`), each beside whether it ran under a count
+        `passes` given per call."""
         (x, bank), (leavings, outputs, gated) = scan_left(state, exited)
         if exits and (self.exit_outputs or gated is not None):
             ran = None if passes is None else jnp.arange(steps.start, steps.stop) < passes
-            self.exited.extend(_sown_exits(model, leavings, outputs, gated, ran, self.valid))
+            self.exited.extend(_sown_exits(self.model, leavings, outputs, gated, ran, self.valid))
         return x, bank
 
-    def scan(self, later, steps: range, carry, xs, *, exits_after: bool = False):
+    def scan(self, later, steps: range, carry, xs, *, exits_after: bool = False, kept=None):
         """`later(module, carry, x)` over the later passes `steps` under one scan of their collections
         (`pass_stack`, stacked; the coda each exit runs after it with `exits_after`), each pass's `x` its row
         of `xs`, a shared cache carried from pass to pass: the scan every scanning driver runs (`scanned`,
-        `stop_scanned`). The carry the last pass left, and the passes' outputs stacked."""
+        `stop_scanned`). The carry the last pass left, and the passes' outputs stacked; with `kept(view,
+        variables)`, what they write is its to keep (`loop_window._scanned`), not appended (`PassStack`)."""
         view, mapped = self.pass_stack(steps, stacked=True, exits_after=exits_after)
         shared = self.shared is not None
         stacked = tuple(collection for collection in mapped if not shared or collection != 'cache')
@@ -2295,7 +2312,8 @@ class _Passes:
                        variable_broadcast=DenyList(mapped), split_rngs={'params': False, 'dropout': True},
                        length=len(steps), metadata_params={nn.PARTITION_NAME: None})
         return nn.map_variables(scan, mapped_collections=mapped, trans_in_fn=view.inside,
-                                trans_out_fn=view.outside, mutable=True)(self.model, carry, xs)
+                                trans_out_fn=view.outside if kept is None else functools.partial(kept, view),
+                                mutable=True)(self.model, carry, xs)
 
     def counted_step(self, module, carry, theta, step, passes, first: int = 1, *, exits: bool = True):
         """Run this pass below the count, its exit in row `step - first` of the carried exits, its parameters
@@ -2327,16 +2345,6 @@ class _Passes:
         return stepping(module, carry, step, passes)
 
 
-def counted_branch(step, passes, backprop_steps: int | None) -> jax.Array:
-    """The branch later pass `step` of a count `passes` given per call takes (`_Passes.counted_step`, and
-    tier 3's, `torchax_fallback._Seam.replayed`): 0, skipped, at or past `passes`; without
-    `backprop_steps`, 1, run; with it, 1, run passing no gradient back, before the last `backprop_steps`
-    passes the count allows, else 2, run."""
-    if backprop_steps is None:
-        return (step < passes).astype(jnp.int32)
-    return jnp.where(step >= passes, 0, jnp.where(step < passes - backprop_steps, 1, 2)).astype(jnp.int32)
-
-
 def _draws(module: nn.Module) -> int:
     """How many keys `module` and every module below it have drawn from the call's streams but `params`
     (an initialization's, which draws parameters) so far (`make_rng`): Flax counts each scope's draws by
@@ -2350,39 +2358,39 @@ def _draws(module: nn.Module) -> int:
 
 def _traced_once(passes: _Passes, *, exit_stop: bool, enter_stop: bool, exits: bool) -> Callable:
     """A later pass of `passes` (its scan's body, `_Passes.stepped`) as a Flax module function
-    `(module, carry, theta, operands)`, each call of which runs one nested program (`dew.nn.nested`, a jit
-    within the step's trace) traced once for every call of the same form, as Flax's lifted jit runs a
-    module's function: the module's collections, the carry, θ and the operands every pass reads (the
-    block's per-layer inputs, the prelude's publications, its injected input) its arguments, so the
-    program holds no value of the trace around it and each pass's call reuses the first's trace. A pass
-    draws no randomness here (`_Passes.fixed`: a step whose block draws from any stream keeps the scan, one
-    rounding its quantized gradients stochastically traces its passes apart), so the program takes no
-    PRNG."""
+    `(module, carry, theta, operands, step)`, each call of which runs one nested program (`dew.nn.nested`, a
+    jit within the step's trace) traced once for every call of the same form, as Flax's lifted jit runs a
+    module's function: the module's collections, the carry, θ, the operands every pass reads (the block's
+    per-layer inputs, the prelude's publications, its injected input) and its step (its routers' rows,
+    `Loop.router_weights`) its arguments, so the program holds no value of the trace around it and each
+    pass's call reuses the first's trace. A pass draws no randomness here (`_Passes.fixed`: a step whose
+    block draws from any stream keeps the scan, one rounding its quantized gradients stochastically traces
+    its passes apart), so the program takes no PRNG."""
     held: dict[str, Callable] = {}
 
-    def program(variable_groups, carry, theta, operands):
+    def program(variable_groups, carry, theta, operands, step):
         scope = held["scope"](variable_groups, ())
-        return held["pass"](scope, carry, theta, operands), held["repack"](scope)
+        return held["pass"](scope, carry, theta, operands, step), held["repack"](scope)
 
     # Its equations inlined where each call binds them, from the one trace: the step's program is the passes'
     # straight run, as XLA compiles it once a pass, where calls of one program each partitioned at their
     # boundary compiled slower than the passes traced apart.
     traced = nested(program, inline=True)
 
-    def one_pass(module, carry, theta, operands):
-        return passes.stepped(module, carry, theta, exit_stop=exit_stop, enter_stop=enter_stop,
+    def one_pass(module, carry, theta, operands, step):
+        return passes.stepped(module, carry, theta, step=step, exit_stop=exit_stop, enter_stop=enter_stop,
                               operands=operands, exits=exits)[:2]
 
-    def transform(each_pass, scope, carry, theta, operands):
+    def transform(each_pass, scope, carry, theta, operands, step):
         def inner(scope_fn, repack_fn, variable_groups, rng_groups):
             # The call's own scope functions, which the program reads where it is traced: the first call.
             held.update({"scope": scope_fn, "repack": repack_fn, "pass": each_pass})
-            return traced(variable_groups, carry, theta, operands)
+            return traced(variable_groups, carry, theta, operands, step)
 
         return lift.pack(inner, (True,), (True,), (False,), name='once')(scope)
 
-    def run(module, carry, theta, operands):
-        return lift_direct_transform(transform, (one_pass,), module, carry, theta, operands)
+    def run(module, carry, theta, operands, step):
+        return lift_direct_transform(transform, (one_pass,), module, carry, theta, operands, step)
 
     return run
 

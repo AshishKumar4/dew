@@ -248,8 +248,12 @@ class Loop:
     output takes the norm as any decoder's does. `backprop_steps` k trains
     through the last k passes alone: the passes before them run under
     `stop_gradient` (truncated backpropagation, as Huginn trains), so neither
-    they nor the layers before them get a gradient. None trains through
-    every pass. `exit_gate` adds Ouro's hazard head, a biased map of each
+    they nor the layers before them get a gradient; under a count of passes
+    given per call, they run as constants (`loop_window`), what they sow
+    (their routers' loads, their attention's maxima) held, so a router's
+    balance loss trains through the last k passes alone, while their exits
+    still train the coda, the norm and the gate. None trains through every
+    pass. `exit_gate` adds Ouro's hazard head, a biased map of each
     pass's exit state, normed, to one logit (the decoder's `early_exit_gate`,
     drawn at zero where a loaded decoder gains it): a pass's exit state is
     its output where the block ends the stack, and else the coda run on it,
