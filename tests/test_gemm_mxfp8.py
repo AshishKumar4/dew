@@ -64,9 +64,9 @@ def test_a_b300_recipe_step_runs_every_planned_product_on_the_template():
               tuning.seen() as seen):
             jax.eval_shape(trained, *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
         assert [r.kernel for r in routes if r.choice == generation.Choice.MXFP8] == ["mosaic"] * 3, routes
-        gradients = [each for each in seen if isinstance(each.op, grouped_quantized.MosaicMxTgmm)
-                     and isinstance(each.config, tiling.Tiles)]
-        assert gradients and all(each.config.splits == 1 for each in gradients), seen
+        gradients = [each for each in seen if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
+        configs = [each.config for each in gradients if isinstance(each.config, tiling.Tiles)]
+        assert configs and all(config.splits == 1 for config in configs), seen
         stored = {jnp.dtype(each.arguments.arguments["out_dtype"]) for each in gradients}
         assert stored == {jnp.dtype(jnp.bfloat16)}, stored
 
