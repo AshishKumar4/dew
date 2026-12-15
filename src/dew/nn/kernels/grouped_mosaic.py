@@ -793,16 +793,19 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         # weigh the tile (its filling areas', its program counts', its splits': a cold hybrid step's 448
         # weighed 64,000 tiles), where no compile refused the call: a refusal reads the tile's ladder afresh.
         held = not report.refusals_at(self, call, target) and not report.refusals_at(self, ba, target)
+        # Keyed by the call's identity (its arguments as described), never by its bound arguments, whose
+        # arrays are a trace's tracers, which a call's table would hold past it.
+        identity = report._identity(self, call, target)
 
         def admitted(tile: tiling.Tiles) -> bool:
             def judged() -> bool:
                 return candidate(ba, tile, target) and not self._refused(call, tile, target)
             # By its rule: a bound method equals another of its object and function.
-            return (tuning.once_a_call(call, ("admitted", candidate, target, tile), judged) if held
-                    else judged())
+            return (tuning.once_a_call(self, ("admitted", identity, candidate, target, tile), judged)
+                    if held else judged())
 
         def launched(tile: tiling.Tiles) -> resources.Launch:
-            return tuning.once_a_call(call, ("launched", target, tile),
+            return tuning.once_a_call(self, ("launched", identity, target, tile),
                                       lambda: self.launch_of(ba, tile, target))
         if walk is None and self._walks_alone(call):
             walk = functools.partial(self._walk_seconds, call, target=target)

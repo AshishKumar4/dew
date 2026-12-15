@@ -2035,7 +2035,7 @@ def once_a_call[R](held, key: tuple, build: Callable[[], R]) -> R:
     return found[1]
 
 
-def _referenced(held) -> Callable[[], object]:
+def _referenced[T](held: T) -> Callable[[], T | None]:
     """`held` as `once_a_call` keeps it: by a weak reference, so a call's table holds none of an inner trace's
     values past that trace (a launch's bound arguments, whose arrays are its tracers: a call outlasting the
     branch of a `lax.switch` it traced held them, which `jax.checking_leaks` reports)."""
