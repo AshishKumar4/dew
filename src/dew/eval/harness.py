@@ -42,10 +42,11 @@ from lm_eval.models.utils import handle_stop_sequences, normalize_gen_kwargs, po
 from dew.batch import BLOCKS_FIELD, COORDINATES_FIELD
 from dew.data.forked_rows import ForkedRows
 from dew.distributed.placement import Layout, MeshSpec
-from dew.inference.tasks import TextGeneration, cache_ceiling
+from dew.inference.tasks import TextGeneration
 from dew.interop.generation_config import source_cache, source_decoding
 from dew.nn.inputs import ModelInputs
 from dew.nn.kernels.options import program
+from dew.nn.protocols import cache_ceiling
 from dew.nn.visibility import served_blocks
 from dew.objectives.lm.objective import LMObjective, TokenScorer
 
