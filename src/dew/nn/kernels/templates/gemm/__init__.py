@@ -117,14 +117,21 @@ def _wide_rows():
                 Realization(value, pulled=pulled))
 
 
-def scattered(outs, scatter: jax.Array | None):
+def scattered(outs, scatter):
     """`outs` (one output or a tuple), each row `i` written at row `scatter[i]` (a product's `scatter`, a
     permutation, so every row is written once), as XLA's program and a launch's stores give them; as they
     are without one. An output an Explicit axis splits along its rows is read at the inverse permutation
     instead, placed as it was (`rows_permuted`): the same rows, where JAX takes no scatter into a split axis
-    without its output's placement."""
+    without its output's placement; a `kernels.combined.Combined`'s rows weighed and summed into their
+    tokens."""
     if scatter is None:
         return outs
+    # A combined product's rows summed into their tokens as XLA sums them, a meaning no launch differentiates
+    # (`kernels.combined.weighted`; that module imports this package).
+    from dew.nn.kernels.combined import Combined, weighted
+
+    if isinstance(scatter, Combined):
+        return weighted(outs, scatter.table, scatter.weights)
 
     def written(out):
         if explicit_spec(out) is None:

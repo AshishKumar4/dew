@@ -54,17 +54,21 @@ def test_gpt_oss_logits_match_the_reference_implementation():
 
 PACKED_CONFIG = {**fixture_config("gpt-oss-tiny"), "hidden_size": 256, "intermediate_size": 256,
                  "num_attention_heads": 4, "head_dim": 64, "quantization_config": {"quant_method": "mxfp4"}}
-"""A GPT-OSS whose experts are whole NVFP4 stages deep (256, `formats.NVFP4_STAGE`): the tiny fixture's 32
-wide is not, so its banks would stay dense."""
+"""A GPT-OSS whose experts are whole NVFP4 stages deep (256, `formats.NVFP4_STAGE`), the packed products'
+own step."""
+
+UNSTAGED_CONFIG = {**PACKED_CONFIG, "hidden_size": 288, "intermediate_size": 288}
+"""A GPT-OSS whose experts are no whole NVFP4 stages deep (288, nine MXFP4 groups; the released 2880 is none
+either), each bank holding its depth to the next whole stage in zeros (`formats.NvFp4.of`)."""
 
 
-def _mxfp4_gpt_oss(directory: Path) -> Path:
-    """A GPT-OSS checkpoint in the released MXFP4 layout under `directory`, `PACKED_CONFIG`'s geometry,
-    its weights a draw of the model exported (`PretrainedDecoder.save`) and its experts packed by the
-    released encoder (`quantize_mxfp4`)."""
+def _mxfp4_gpt_oss(directory: Path, config: dict = PACKED_CONFIG) -> Path:
+    """A GPT-OSS checkpoint in the released MXFP4 layout under `directory`, `config`'s geometry, its weights
+    a draw of the model exported (`PretrainedDecoder.save`) and its experts packed by the released encoder
+    (`quantize_mxfp4`)."""
     from safetensors.numpy import load_file, save_file
 
-    dense = {key: value for key, value in PACKED_CONFIG.items() if key != "quantization_config"}
+    dense = {key: value for key, value in config.items() if key != "quantization_config"}
     model = translate_config(dense).value
     variables = nn.unbox(model.init(jax.random.key(0), np.zeros((1, 4), np.int32)))
     PretrainedDecoder.from_model(model, variables).save(directory / "dense")
@@ -77,7 +81,7 @@ def _mxfp4_gpt_oss(directory: Path) -> Path:
             packed[name] = tensor
     (directory / "mxfp4").mkdir()
     save_file(packed, str(directory / "mxfp4" / "model.safetensors"))
-    (directory / "mxfp4" / "config.json").write_text(json.dumps(PACKED_CONFIG))
+    (directory / "mxfp4" / "config.json").write_text(json.dumps(config))
     return directory / "mxfp4"
 
 
@@ -136,6 +140,27 @@ def test_an_mxfp4_gpt_oss_served_packed_is_on_par_with_it_decoded(tmp_path):
         np.testing.assert_array_equal(
             np.asarray(dequantize_mxfp4(exported[stem + "_blocks"], exported[stem + "_scales"])),
             np.asarray(dequantize_mxfp4(stored[stem + "_blocks"], stored[stem + "_scales"])))
+
+
+@attending("xla")
+def test_an_mxfp4_gpt_oss_of_no_whole_stages_loads_its_experts_packed(tmp_path):
+    """Experts 288 deep, no whole NVFP4 stages (`UNSTAGED_CONFIG`; the released 2880 is none either), loaded
+    packed (`packed_weights`): every expert matrix a bank (`NvFp4.of` holding its depth to the next stage in
+    zeros), its values its dense load's to the bit; such a depth's banks loaded dense, the load logging why
+    (`formats.unstaged`, row 11643)."""
+    from dew.nn.kernels.formats import NvFp4
+    from dew.quantization import QUANTIZATION
+
+    source = _mxfp4_gpt_oss(tmp_path, UNSTAGED_CONFIG)
+    packed, dense = (Pretrained.load(str(source), dtype="float32", packed_weights=flag)
+                     for flag in (True, False))
+    banks = {".".join(path): bank for path, bank in flatten_dict(
+        dict(packed.variables[QUANTIZATION]), is_leaf=lambda _, leaf: isinstance(leaf, NvFp4)).items()}
+    held = flat_tree(dense.variables["params"])
+    assert sorted(banks) == sorted(path for path in held if path.endswith(("gate_up_proj", "down_proj")))
+    for path, bank in banks.items():
+        np.testing.assert_array_equal(np.asarray(packed_values(bank), np.float32).view(np.uint32),
+                                      np.asarray(held[path], np.float32).view(np.uint32), err_msg=path)
 
 
 @attending("xla")

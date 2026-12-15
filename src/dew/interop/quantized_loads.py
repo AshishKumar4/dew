@@ -115,12 +115,13 @@ def packed_banks(tensors: Mapping[str, unread.Stored], quantization: SourceQuant
     out of the source's decoding, and those weights by their source names as NVFP4 banks
     (`dew.nn.kernels.formats.NvFp4`, built on the host, exactly the values the source's codes state), each
     as its format reads it (`SourceQuantization.as_nvfp4`: an MXFP4 source's expert banks, ModelOpt's
-    W4A16_NVFP4 Linears). In each one's place an unread leaf
+    W4A16_NVFP4 Linears), of any depth (`NvFp4.of`). In each one's place an unread leaf
     of its decoded shape and dtype, which the decoder's translation binds as it binds a load without weights
-    (`unread.Unread`), and `with_banks` replaces. A weight its format reads as no NVFP4 (its reason: its
-    depth no whole NVFP4 stages, `formats.unstaged`, among them) is decoded as the source states it, and
-    named in the load's log with why, once a load. `quantization` is the source's (`source_quantization`),
-    which `Pretrained.load` refuses a source of none for."""
+    (`unread.Unread`), and `with_banks` replaces. A weight its format reads as no NVFP4 (its reason: a 2-D
+    MXFP4 weight, its experts' powers past one tensor scale's reach, a ModelOpt FP8 product) is decoded as
+    the source states it, its values exactly, and named in the load's log with why, once a load.
+    `quantization` is the source's (`source_quantization`), which `Pretrained.load` refuses a source of none
+    for."""
     tensors, banks = dict(tensors), {}
     for name in quantization.names(tensors):
         packed = quantization.as_nvfp4(tensors, name)
