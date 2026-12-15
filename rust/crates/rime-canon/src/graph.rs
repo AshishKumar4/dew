@@ -751,5 +751,94 @@ mod tests {
         sym.set_children(smap, &[se1, se2]).unwrap();
         let sres = sym.finalize(smap).unwrap();
         assert!(sres.stats.unordered_cyclic_tie);
+
+        // Nested unordered cyclic frozenset keys (`F_a={0, K_a}`, `F_b={0, K_b}`): raw child
+        // order `[0, K_a]/[K_b, 0]` vs `[K_a, 0]/[0, K_b]` MUST normalize order-independently
+        // and BOTH trigger `unordered_cyclic_tie = true` (never silently portable!).
+        for flip_raw in [false, true] {
+            let mut na = CanonArena::new();
+            let zero = na.alloc_node(NodeKind::Int, b"0");
+            let mut mk_deep = |lbl_b: &[u8]| -> NodeId {
+                let rec = na.alloc_node(NodeKind::Record, b"dc:DeepKey");
+                let cyc = na.alloc_node(NodeKind::Sequence, b"list");
+                let lbl = na.alloc_node(NodeKind::Str, lbl_b);
+                na.set_children(lbl, &[]).unwrap();
+                na.set_children(cyc, &[lbl, cyc]).unwrap();
+                na.set_children(rec, &[cyc]).unwrap();
+                rec
+            };
+            let ka = mk_deep(b"a");
+            let kb = mk_deep(b"b");
+            let fa = na.alloc_node(NodeKind::UnorderedSet, b"frozenset");
+            let fb = na.alloc_node(NodeKind::UnorderedSet, b"frozenset");
+            if flip_raw {
+                na.set_children(fa, &[ka, zero]).unwrap();
+                na.set_children(fb, &[zero, kb]).unwrap();
+            } else {
+                na.set_children(fa, &[zero, ka]).unwrap();
+                na.set_children(fb, &[kb, zero]).unwrap();
+            }
+            let entry_a = na.alloc_node(NodeKind::MapEntry, b"");
+            let entry_b = na.alloc_node(NodeKind::MapEntry, b"");
+            na.set_children(entry_a, &[fa, zero]).unwrap();
+            na.set_children(entry_b, &[fb, zero]).unwrap();
+            let outer = na.alloc_node(NodeKind::UnorderedMap, b"dict");
+            na.set_children(outer, &[entry_a, entry_b]).unwrap();
+            let nres = na.finalize(outer).unwrap();
+            assert!(nres.stats.unordered_cyclic_tie);
+        }
+
+        // Equal acyclic keys (e.g. two distinct `float("nan")` dict keys) paired with cyclic
+        // values whose 1-hop discriminators coincide MUST also trigger `unordered_cyclic_tie`.
+        let mut nan_a = CanonArena::new();
+        let nan1 = nan_a.alloc_node(NodeKind::Float, b"nan");
+        let nan2 = nan_a.alloc_node(NodeKind::Float, b"nan");
+        let mut mk_val = |lbl_b: &[u8]| -> NodeId {
+            let outer = nan_a.alloc_node(NodeKind::Sequence, b"list");
+            let inner = nan_a.alloc_node(NodeKind::Sequence, b"list");
+            let lbl = nan_a.alloc_node(NodeKind::Str, lbl_b);
+            nan_a.set_children(lbl, &[]).unwrap();
+            nan_a.set_children(inner, &[lbl, outer]).unwrap();
+            nan_a.set_children(outer, &[inner]).unwrap();
+            outer
+        };
+        let va = mk_val(b"a");
+        let vb = mk_val(b"b");
+        let ne1 = nan_a.alloc_node(NodeKind::MapEntry, b"");
+        let ne2 = nan_a.alloc_node(NodeKind::MapEntry, b"");
+        nan_a.set_children(ne1, &[nan1, va]).unwrap();
+        nan_a.set_children(ne2, &[nan2, vb]).unwrap();
+        let nmap = nan_a.alloc_node(NodeKind::UnorderedMap, b"dict");
+        nan_a.set_children(nmap, &[ne1, ne2]).unwrap();
+        assert!(nan_a.finalize(nmap).unwrap().stats.unordered_cyclic_tie);
+
+        // N distinct acyclic keys all sharing ONE degree-N cyclic list value MUST scale as
+        // O(V + E + N log N) via memoized per-vertex discriminators (NOT Theta(N^2)).
+        let n_keys = 500usize;
+        let mut lin = CanonArena::new();
+        let zero = lin.alloc_node(NodeKind::Int, b"0");
+        let shared = lin.alloc_node(NodeKind::Sequence, b"list");
+        let mut shared_children = Vec::with_capacity(n_keys + 1);
+        shared_children.push(shared);
+        for _ in 0..n_keys {
+            shared_children.push(zero);
+        }
+        lin.set_children(shared, &shared_children).unwrap();
+        let mut entries = Vec::with_capacity(n_keys);
+        for i in 0..n_keys {
+            let k = lin.alloc_node(NodeKind::Str, format!("k{i}").as_bytes());
+            let e = lin.alloc_node(NodeKind::MapEntry, b"");
+            lin.set_children(e, &[k, shared]).unwrap();
+            entries.push(e);
+        }
+        let lmap = lin.alloc_node(NodeKind::UnorderedMap, b"dict");
+        lin.set_children(lmap, &entries).unwrap();
+        let lres = lin.finalize(lmap).unwrap();
+        assert!(!lres.stats.unordered_cyclic_tie);
+        assert!(
+            lres.stats.edges_visited < 20 * n_keys,
+            "shared cyclic value discriminator regressed to quadratic: {:?}",
+            lres.stats
+        );
     }
 }

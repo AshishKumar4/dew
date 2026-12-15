@@ -678,8 +678,9 @@ def test_region_capture_overlapping_ring_and_cayley4_topology() -> None:
 
 def test_region_capture_unordered_cyclic_key_portability() -> None:
     """Unordered maps with cyclic frozen-dataclass keys separate portably via acyclic label fields
-    regardless of insertion order; genuinely symmetric 1-hop cyclic keys never promote iteration
-    order into a portable key (marked non-portable / local-only)."""
+    regardless of insertion order; ambiguous cyclic keys, nested unordered cyclic frozensets, and
+    equal acyclic (`nan`) keys with cyclic values refuse portable keying; N distinct string keys
+    sharing one degree-N cyclic list scale linearly (`O(V + E)` via memoized discriminators)."""
     from jax.extend import core as jcore
 
     base_aval = jax.core.ShapedArray((4, 8), jnp.bfloat16)
@@ -696,7 +697,7 @@ def test_region_capture_unordered_cyclic_key_portability() -> None:
         label: str
         cyc: list[object] = dataclasses.field(compare=False, hash=False)
 
-    @dataclasses.dataclass(frozen=True)
+    @dataclasses.dataclass(frozen=True, eq=False)
     class _DeepCyclicKey:
         cyc: list[object] = dataclasses.field(compare=False, hash=False)
 
@@ -716,9 +717,42 @@ def test_region_capture_unordered_cyclic_key_portability() -> None:
     deep_a.append(deep_a)
     deep_b: list[object] = ["b"]
     deep_b.append(deep_b)
-    cap_tie = _capture_with_param({_DeepCyclicKey(deep_a): 0, _DeepCyclicKey(deep_b): 0})
+    dk_a, dk_b = _DeepCyclicKey(deep_a), _DeepCyclicKey(deep_b)
+    tie_map = {dk_a: 0, dk_b: 0}
+    assert len(tie_map) == 2
+    cap_tie = _capture_with_param(tie_map)
     assert cap_tie.param_canon_stats["unordered_cyclic_tie"] == 1
     assert not cap_tie.portable
+
+    # Nested unordered cyclic frozensets `{0, K_a}` vs `{0, K_b}` normalize order-independently
+    # and refuse portable keying rather than letting raw set order pick DFS ordinals.
+    fa, fb = frozenset({0, dk_a}), frozenset({0, dk_b})
+    nested_map = {fa: 0, fb: 0}
+    assert len(nested_map) == 2
+    cap_nested = _capture_with_param(nested_map)
+    assert cap_nested.param_canon_stats["unordered_cyclic_tie"] == 1
+    assert not cap_nested.portable
+
+    # Two distinct `float('nan')` keys (identical acyclic digest) paired with 1-hop-tied cyclic
+    # values MUST also refuse portable keying.
+    val_a: list[object] = []
+    val_a.append(["a", val_a])
+    val_b: list[object] = []
+    val_b.append(["b", val_b])
+    nan_map = {float("nan"): val_a, float("nan"): val_b}
+    assert len(nan_map) == 2
+    cap_nan = _capture_with_param(nan_map)
+    assert cap_nan.param_canon_stats["unordered_cyclic_tie"] == 1
+    assert not cap_nan.portable
+
+    # Linearity: N distinct string keys sharing one degree-N cyclic list must visit O(N) edges.
+    n_keys = 500
+    shared_cyc: list[object] = [0] * n_keys
+    shared_cyc.insert(0, shared_cyc)
+    cap_shared = _capture_with_param({f"k{i}": shared_cyc for i in range(n_keys)})
+    assert cap_shared.portable
+    assert cap_shared.param_canon_stats["unordered_cyclic_tie"] == 0
+    assert cap_shared.param_canon_stats["edges_visited"] < 20 * n_keys, cap_shared.param_canon_stats
 
 
 def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) -> None:

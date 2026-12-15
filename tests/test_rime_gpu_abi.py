@@ -48,6 +48,46 @@ _CC_TO_TARGET_SM: dict[str, str] = {
     "12.0": "sm_120a",
 }
 
+_GPU_DIRECT_BASELINE = """
+import json, sys
+import jax, jax.numpy as jnp, numpy as np
+from dew import _rime
+
+target_sm = sys.argv[1]
+scratch = sys.argv[2]
+inputs_a = np.load(sys.argv[3])
+inputs_b = np.load(sys.argv[4])
+out_path = sys.argv[5]
+M, K, N = 48, 64, 32
+ptxas_path, _ = _rime.resolve_cuda_tools()
+img = _rime.compile_gemm_bf16_leaf(
+    target_sm, ptxas_path=str(ptxas_path), scratch_dir=scratch, with_sass=False
+)
+
+@jax.jit
+def chain(a, b):
+    acc = _rime.gemm_bf16_leaf(a, b, target_sm=target_sm, platform="cuda", compiled_image=img)
+    for _ in range(7):
+        acc = _rime.gemm_bf16_leaf(
+            a, b, c_init=acc, target_sm=target_sm, platform="cuda", compiled_image=img
+        )
+    return acc
+
+_rime.reset_ffi_probe()
+compiled = chain.lower(
+    jax.ShapeDtypeStruct((M, K), jnp.bfloat16),
+    jax.ShapeDtypeStruct((K, N), jnp.bfloat16),
+).compile()
+
+outputs = []
+for idx in range(inputs_a.shape[0]):
+    a = jnp.asarray(inputs_a[idx], dtype=jnp.bfloat16)
+    b = jnp.asarray(inputs_b[idx], dtype=jnp.bfloat16)
+    outputs.append(np.asarray(jax.block_until_ready(compiled(a, b)), dtype=np.float32))
+np.save(out_path, np.stack(outputs, axis=0))
+print(json.dumps({"probe": _rime.ffi_probe_snapshot()}))
+"""
+
 _GPU_CMD_BUFFER_REPLAY = """
 import json, sys
 import jax, jax.numpy as jnp, numpy as np
@@ -411,46 +451,36 @@ def test_gpu_abi_donate_transpose_repeated_and_check1(tmp_path) -> None:
 
 def test_gpu_abi_command_buffer_capture_and_relocated_replay(tmp_path) -> None:
     _, target_sm = _active_gpu_target_sm()
-    ptxas_path, _ = _rime.resolve_cuda_tools()
-    compiled_img = _rime.compile_gemm_bf16_leaf(
-        target_sm, ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
-    )
-
-    @jax.jit
-    def direct_chain(a: jax.Array, b: jax.Array) -> jax.Array:
-        acc = _rime.gemm_bf16_leaf(a, b, target_sm=target_sm, platform="cuda", compiled_image=compiled_img)
-        for _ in range(7):
-            acc = _rime.gemm_bf16_leaf(
-                a, b, c_init=acc, target_sm=target_sm, platform="cuda", compiled_image=compiled_img
-            )
-        return acc
-
-    compiled_direct = direct_chain.lower(
-        jax.ShapeDtypeStruct((_M, _K), jnp.bfloat16),
-        jax.ShapeDtypeStruct((_K, _N), jnp.bfloat16),
-    ).compile()
     ramp_a = np.linspace(-0.4, 0.6, _M * _K, dtype=np.float32).reshape(_M, _K)
     ramp_b = np.linspace(0.5, -0.3, _K * _N, dtype=np.float32).reshape(_K, _N)
     inputs_a = []
     inputs_b = []
-    expected = []
     for seed in range(8):
         r = np.random.default_rng(seed)
-        a_np = (r.standard_normal((_M, _K)) + ramp_a).astype(np.float32)
-        b_np = (r.standard_normal((_K, _N)) + ramp_b).astype(np.float32)
-        inputs_a.append(a_np)
-        inputs_b.append(b_np)
-        out = jax.block_until_ready(
-            compiled_direct(jnp.asarray(a_np, dtype=jnp.bfloat16), jnp.asarray(b_np, dtype=jnp.bfloat16))
-        )
-        expected.append(np.asarray(out, dtype=np.float32))
+        inputs_a.append((r.standard_normal((_M, _K)) + ramp_a).astype(np.float32))
+        inputs_b.append((r.standard_normal((_K, _N)) + ramp_b).astype(np.float32))
 
     a_file = tmp_path / "cmdbuf_a.npy"
     b_file = tmp_path / "cmdbuf_b.npy"
     exp_file = tmp_path / "cmdbuf_expected.npy"
     np.save(a_file, np.stack(inputs_a, axis=0))
     np.save(b_file, np.stack(inputs_b, axis=0))
-    np.save(exp_file, np.stack(expected, axis=0))
+
+    # Explicitly disable command buffers for the direct EXECUTE baseline and verify zero RECORD calls.
+    baseline = fresh(
+        _GPU_DIRECT_BASELINE,
+        target_sm,
+        str(tmp_path),
+        str(a_file),
+        str(b_file),
+        str(exp_file),
+        platforms="cuda",
+        cache_dir=tmp_path / "xla_direct",
+        flags="--xla_gpu_enable_command_buffer=",
+    )
+    print(f"[GPU DIRECT BASELINE RECEIPT] {baseline}")
+    assert baseline["probe"]["record_calls"] == 0, baseline
+    assert baseline["probe"]["execute_calls"] >= 64, baseline
 
     report = fresh(
         _GPU_CMD_BUFFER_REPLAY,
