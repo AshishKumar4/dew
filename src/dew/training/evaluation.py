@@ -1107,21 +1107,19 @@ class Evaluator[L, E]:
 
     def preparable(self, plan: FitPlan) -> bool:
         """A validation executable can be built over shapes when the objective never reads results
-        on the host. Previews, episodes and host-staged models warm with their usual scoring pass."""
+        on the host. Previews, episodes and host-staged models compile at their first evaluation."""
         return not self.layout.host and not plan.preview and all(
             not episodic(suite.data) and self.objective._reports_by_program(
                 loss=loss, evaluate=bool(suite.metrics) or plan.keep_scores)
             for _, suite, loss in self.scored(plan, plan.midway_suites()))
 
     def warm(self, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
-             links: Mapping[str, Link], batches: Mapping[str, list[Batch]] | None) -> None:
-        """Compile an admitted pass. A pool confirms every local program before any rank runs it."""
+             links: Mapping[str, Link], batches: Mapping[str, list[Batch]]) -> None:
+        """Compile an admitted pass over its batches' shapes, beside training (`Trainer._warmed`). A pool
+        confirms every local program before any rank runs it."""
         with region("evaluate"):
-            if batches is None:
-                self.evaluation(plan, state, shardings, links, {}, plan.midway_suites(), warm=True)
-            else:
-                _admitting(self.mesh, "evaluation admission", lambda: self.warmed_ahead(
-                    plan, state, shardings, links, batches=batches))
+            _admitting(self.mesh, "evaluation admission", lambda: self.warmed_ahead(
+                plan, state, shardings, links, batches=batches))
         noted_outside(self.mesh, "the evaluations' programs warmed")
 
     def warmed_ahead(self, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
@@ -1177,54 +1175,50 @@ class Evaluator[L, E]:
 
     def evaluation(self, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
                    links: Mapping[str, Link], training: Mapping[str, jax.Array],
-                   names: Sequence[str] | None = None, *, warm: bool = False,
+                   names: Sequence[str] | None = None, *,
                    joined: Mapping[str, float] | None = None, examples: int | None = None,
                    cooled: bool = False) -> Evaluation:
         """Score the suites in `names`, every suite when None, as one evaluation, joined to the scores
         the step's earlier evaluation of the others recorded (`joined`).
 
         With no suite at all, the evaluation carries the training values a
-        ranking or a stopping rule reads. `warm` warms those suites instead and
-        reports nothing (`warm`)."""
+        ranking or a stopping rule reads."""
         ranks = self.ranks or plan.best or plan.stop or plan.held_best
-        reports = training if ranks and not warm else None
+        reports = training if ranks else None
         chosen = self.scored(plan, names)
         if not chosen:
             return self.evaluate(state, shardings, links, None, (), plan.preview, split="val",
-                                 training=reports, warm=warm, examples=examples, cooled=cooled)
+                                 training=reports, examples=examples, cooled=cooled)
         evaluations = []
         for split, suite, loss in chosen:
             evaluations.append(self.evaluate(state, shardings, links, suite.data, suite.metrics, plan.preview,
-                                             loss=loss, split=split, training=reports, warm=warm,
+                                             loss=loss, split=split, training=reports,
                                              scored_to=plan.scored_to, examples=examples, cooled=cooled))
         scores = {**(joined or {}),
                   **{name: value for report in evaluations for name, value in report.scores.items()}}
         # Each summary is formed once a step, here, by the evaluation that completes the splits it weighs.
-        formed = {} if warm else {name: value for summary in plan.summaries
-                                  for name, value in summary.formed(scores).items() if name not in scores}
+        formed = {name: value for summary in plan.summaries
+                  for name, value in summary.formed(scores).items() if name not in scores}
         if formed:
             replace(evaluations[0], split=Summary.SPLIT, scores=formed, previews=(),
                     coordinated_batches=0)._report(self.display, self.tracker)
-        if not warm:
-            noted_outside(self.mesh, "the evaluation")
+        noted_outside(self.mesh, "the evaluation")
         return replace(evaluations[0], scores={**scores, **formed},
                        elapsed_seconds=sum(report.elapsed_seconds for report in evaluations))
 
     def evaluate(self, state: TrainState, shardings: Placement[TrainState], links: Mapping[str, Link],
                  reader: Split | None, metrics: Sequence[Metric], preview: bool, *, loss: bool = False,
                  split: str = "val", training: Mapping[str, jax.Array] | None = None,
-                 warm: bool = False,
                  scored_to: str | None = None, examples: int | None = None,
                  cooled: bool = False) -> Evaluation:
         """Score the validation split with this state's variables and report
         it, returning the seconds it took: the run's, but not its steps', which is what the goodput fraction
-        is measured against. `warm` warms the split (`Evaluation.run`'s `warm`) and reports nothing.
+        is measured against.
 
         A CPU-owned run evaluates on the accelerator, over the same snapshot
         a step realizes, so validation reads the weights where the loss does."""
         paused = time.perf_counter()
-        if not warm:
-            self.display.status("evaluating")
+        self.display.status("evaluating")
         mesh, params = self.mesh, state.variables
         averaged = self.averaged(state, shardings)
         key = state.key
@@ -1244,7 +1238,7 @@ class Evaluator[L, E]:
                 self.objective, params, reader, metrics=metrics, key=key,
                 step=state.step, schedule_step=schedule_step(state, self.accumulation),
                 averaged=averaged, preview=preview, mesh=mesh, loss=loss, split=split, training=training,
-                warm=warm, updates=state.updates,
+                updates=state.updates,
                 # A cooldown branch's beside the run's at the step it branched at (`COOLDOWN`).
                 scored_to=None if scored_to is None else os.path.join(
                     scored_to, f"step-{int(state.step)}", *((COOLDOWN,) if cooled else ())))
@@ -1254,10 +1248,9 @@ class Evaluator[L, E]:
             evaluation = replace(evaluation, examples=examples)
         # A cooldown branch's scores, named under `cooldown/` as its report and its ranking read them.
         evaluation = evaluation.branched() if cooled else evaluation
-        if not warm:
-            # The training values ride along for ranking (`_ranking`); the log interval reports
-            # them, so the evaluation's own report leaves them out.
-            replace(evaluation, scores={
-                name: value for name, value in evaluation.scores.items() if name not in (training or {})}
-            )._report(self.display, self.tracker)
+        # The training values ride along for ranking (`_ranking`); the log interval reports
+        # them, so the evaluation's own report leaves them out.
+        replace(evaluation, scores={
+            name: value for name, value in evaluation.scores.items() if name not in (training or {})}
+        )._report(self.display, self.tracker)
         return replace(evaluation, elapsed_seconds=time.perf_counter() - paused)

@@ -95,6 +95,21 @@ class Warming(Features):
         return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
 
 
+def test_a_run_whose_validation_cannot_compile_beside_training_compiles_it_at_its_first_evaluation():
+    """A run whose validation programs cannot compile beside its training (its kernels tuned, as a GPU's
+    autotuned launches are; a preview's live pass, several processes or a profiler alike) holds no step
+    for them: its first result is followed by no validation compile or pass in the step's place, no
+    warming reported, and its first scheduled evaluation compiles and scores as any does (an 8 x B300
+    run's step 1 waited on a live validation pass right after its first, which ran out of the memory
+    NCCL's and the collectives' buffers had left outside XLA's pool)."""
+    tracker = RecordingTracker()
+    trainer = make_trainer(tracker=tracker, advanced=dataclasses.replace(LOOSE, tune_kernels=True))
+    trainer.fit(dataset(val=val_batches(3)), steps=4, log_every=1, eval_every=3)
+    names = {name for _, scalars in tracker.scalars for name in scalars}
+    assert not {name for name in names if name.startswith("warm/") or name == "startup/warm_seconds"}, names
+    assert any(name.startswith("val/") for name in names), sorted(names)
+
+
 def test_a_runs_start_reports_each_phase_it_took_once(monkeypatch, tmp_path):
     """Compare phase offsets with the first dispatch and with the first result before warming."""
     from affine_run import FEATURES
