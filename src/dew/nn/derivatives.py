@@ -47,6 +47,7 @@ from jax.extend import core as jax_core
 
 from dew import _cache
 from dew._facts import Held
+from dew.algebra import records
 from dew.nn import programs, widening
 from dew.nn.derivative_kinds import (
     Algebra,
@@ -458,6 +459,7 @@ class Statement:
                 return json.dumps(stated(self, "a protected span's declaration"), sort_keys=True)
             except Unestablished as unstated:
                 _log.debug("a protected span keys by its identity alone: %s", unstated)
+                records.record_span("identified")
                 return object()
         return self
 
@@ -617,6 +619,7 @@ def _called(kind: Protected, statics: tuple[tuple[int, object], ...], plain: boo
         held = copy.deepcopy(statics)
     except (Unestablished, TypeError, copy.Error) as unheld:
         _log.debug("a protected span's statics no statement holds: its statement left out: %s", unheld)
+        records.record_span("undeclared")
         return undeclared
     return dataclasses.replace(kind, statics=held)
 
@@ -1160,6 +1163,7 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
         statement = json.dumps(stated(function, f"a marked span of {kind!r}"), sort_keys=True)
     except Unestablished as unstated:
         _log.debug("a marked span no statement holds is traced at each call: %s", unstated)
+        records.record_span("unkeyed")
         return None
     return (kind, structure, statement, tuple(jax.typeof(leaf) for leaf in flat),
             options.trace_context(facts_apart=True), tuple(sorted(np.geterr().items())))

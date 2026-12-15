@@ -117,6 +117,27 @@ def test_a_marked_span_reading_a_parameters_axes_holds_across_tables_that_box_it
     assert (otherwise, remade is made) == (3.0, False)
 
 
+def test_a_marked_span_no_statement_holds_is_traced_at_each_call_and_counted():
+    """A marked span of a function no statement holds (one reading a lock) computes its value, traced at each
+    call, each counted where the algebra's records are read (`records.spans`)."""
+    import threading
+
+    from dew.algebra import records
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Algebra
+
+    lock = threading.Lock()
+
+    def scaled(x):
+        with lock:
+            return x * 2.0
+
+    span = derivatives.marked(Algebra(), scaled)
+    with records.scope():
+        made = [float(jax.jit(lambda value: span(value))(jnp.ones(3, jnp.float32))[0]) for _ in range(2)]
+        assert (made, records.spans()) == ([2.0, 2.0], {"unkeyed": 2})
+
+
 @pytest.mark.parametrize("copied", [False, True], ids=["under its caller's table", "under its copy"])
 def test_a_marked_span_binding_its_own_table_holds_on_the_table_it_was_called_under(copied):
     """A marked span reading a parameter's axes under its caller's table, or under a copy of it it binds

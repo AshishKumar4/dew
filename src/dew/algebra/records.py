@@ -1,7 +1,8 @@
 """What the algebra did, recorded as it is done: each region's rewrite (`engine.AlgebraReport`: a window's, a
 derivation's, a scan's token or chunk programs'), each program's whole pass in seconds (`program._passed`),
-each stored derivation's lookup by its outcome (`dew.algebra.stored`) and each exact extraction's solve by
-its verdict's (`dew.algebra.extract._solved`, `verdicts`, which a session's receipt reads). The kernel report
+each stored derivation's lookup by its outcome (`dew.algebra.stored`), each exact extraction's solve by
+its verdict's (`dew.algebra.extract._solved`, `verdicts`, which a session's receipt reads) and each marked
+span that falls short of being shared (`dew.nn.derivatives`, `spans`). The kernel report
 reads them beside the kernels' misses (`dew.nn.kernels.templates.report.rewrites`, `passes`, `stored`) and
 holds them apart in its scopes (`scope`, `recording`, `proposing`): recorded here, where the derivations' code
 reads none of the report's, so a change to the kernels' report keys no derivation afresh
@@ -31,6 +32,12 @@ StoredOutcome = Literal["hit", "miss", "unstorable"]
 derived afresh past an entry that failed to read, or derived afresh and not written (a program or a value
 its key or codec does not state)."""
 
+SpanOutcome = Literal["unkeyed", "identified", "undeclared"]
+"""A marked span that falls short of being shared (`dew.nn.derivatives`): traced at each call, no statement
+holding its function (`_span_key`); a protected statement keyed by its identity alone, so no equal one shares
+its span (`Statement.key`); or a protected span's statics no statement holds, its declaration left out
+(`_called`). Each keeps its result right and loses work, so each is counted where the records are read."""
+
 VerdictOutcome = Literal["held", "solved", "refused", "unkeyable"]
 """An exact extraction's integer program at its solve (`dew.algebra.extract._solved`): its verdict read from
 the store, no solve made; solved, none held; solved again past a verdict the store held but refused (not its
@@ -49,6 +56,7 @@ class Records:
         default_factory=lambda: collections.deque(maxlen=RECORDS_HELD))
     stored: collections.Counter[StoredOutcome] = dataclasses.field(default_factory=collections.Counter)
     verdicts: collections.Counter[VerdictOutcome] = dataclasses.field(default_factory=collections.Counter)
+    spans: collections.Counter[SpanOutcome] = dataclasses.field(default_factory=collections.Counter)
 
 
 @dataclasses.dataclass
@@ -60,6 +68,7 @@ class Recorded:
     passes: list[float] = dataclasses.field(default_factory=list)
     stored: collections.Counter[StoredOutcome] = dataclasses.field(default_factory=collections.Counter)
     verdicts: collections.Counter[VerdictOutcome] = dataclasses.field(default_factory=collections.Counter)
+    spans: collections.Counter[SpanOutcome] = dataclasses.field(default_factory=collections.Counter)
 
 
 _PROCESS = Records()
@@ -117,6 +126,12 @@ def record_verdict(outcome: VerdictOutcome) -> None:
     _count(outcome, VerdictOutcome, lambda held: held.verdicts)
 
 
+def record_span(outcome: SpanOutcome) -> None:
+    """Record one marked span that falls short of being shared by its `outcome` (`SpanOutcome`), as
+    `record_stored` records a derivation's lookup."""
+    _count(outcome, SpanOutcome, lambda held: held.spans)
+
+
 def _count(outcome: str, outcomes, counter: Callable[[Records | Recorded], collections.Counter]) -> None:
     """One `outcome` (one of the `outcomes` literal's) counted in this context's records and every `recording`
     a stored outcome reaches (`_STORED_RECORDING`), in the `counter` each holds."""
@@ -155,6 +170,13 @@ def verdicts(*, process: bool = False) -> Mapping[VerdictOutcome, int]:
         return dict((_TOTAL if process else _current()).verdicts)
 
 
+def spans(*, process: bool = False) -> Mapping[SpanOutcome, int]:
+    """Each marked span that fell short of being shared, by its outcome (`record_span`): a `scope`'s own
+    within it; with `process`, every one the process made, each scope's too."""
+    with _GUARD:
+        return dict((_TOTAL if process else _current()).spans)
+
+
 @contextlib.contextmanager
 def recording[Into: Recorded](recorded: Into) -> Iterator[Into]:
     """Within the block, every rewrite, pass timing and stored lookup this context records, in `recorded` (a
@@ -187,7 +209,8 @@ def proposing[Into: Recorded](proposal: Into) -> Iterator[Into]:
     `proposal`'s alone until it is kept (`commit`), none reaching the records or a `recording` before; its
     stored lookups and verdicts, the store's work done either way, counted in the records' count and every
     `recording` open at once."""
-    token = _SCOPE.set(Records(stored=_current().stored, verdicts=_current().verdicts))
+    held_by = _current()
+    token = _SCOPE.set(Records(stored=held_by.stored, verdicts=held_by.verdicts, spans=held_by.spans))
     held = _RECORDING.set((proposal,))
     try:
         yield proposal
