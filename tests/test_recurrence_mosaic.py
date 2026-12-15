@@ -642,6 +642,35 @@ def test_a_training_calls_launches_state_their_outputs_rows_as_their_tokens(per_
     assert Residual.DELTA_MEMORY in named_saves(traced, 0.5), named_saves(traced, 0.5)
 
 
+@pytest.mark.parametrize("per_key", [False, True], ids=["decay a head", "decay a key dimension"])
+def test_a_training_calls_launches_state_every_outputs_dimensions(per_key):
+    """A bf16 gated delta rule's forward and gradient on an H100's template (traced, compile only), its decay
+    a head's or a key dimension's: every output of every launch it makes states each of its dimensions
+    (`outputs.OUTPUT_DIMS`, no output and no dimension null), a value a token a head (`[HV, R]`), a key
+    block's (`[blocks, HV, R]`) and the memories a sequence's (`[B HV Dk, Dv]`) theirs as the token operand
+    leads them (`token_outputs.TokenLaid`), so the live buffers' provenance of a step that trains it reads
+    none of them, nor any value made of one after, unknown (`live_buffers._custom` reads a null one so)."""
+    import json
+
+    from jax._src.pallas.mpmd import mpmd_map_p
+    from reference_error import equations
+
+    from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
+
+    traced, _ = _a_training_call(per_key)
+    launches, unstated = 0, []
+    for eqn in equations(traced):
+        name = str(eqn.params.get("name", "")) if eqn.primitive is mpmd_map_p else ""
+        if not name.startswith("recurrence_"):
+            continue
+        launches += 1
+        declared = json.loads((eqn.ctx.xla_metadata or {}).get(OUTPUT_DIMS, "null"))
+        if declared is None or any(output is None or None in output for output in declared):
+            unstated.append((name, declared))
+    assert launches, "the call makes no launch of the template"
+    assert not unstated, unstated
+
+
 def test_each_launch_lowers_once_however_many_layers_call_it():
     """Two layers' bf16 gated delta rules of one shape, their forward and gradient, lowered for the GPU the
     test runs on, or off one an H100: each of the template's distinct launches is one Mosaic GPU call in the

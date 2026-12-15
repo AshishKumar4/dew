@@ -36,6 +36,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     triangle,
 )
 from dew.nn.kernels.templates.recurrence.table import turn_load_scale
+from dew.nn.kernels.templates.recurrence.token_outputs import TokenLaid
 from dew.nn.kernels.templates.resources import largest_live_set
 
 
@@ -421,7 +422,7 @@ def _output_types(call: Call, bv: int, out_dtype, normed: Normed | None) -> tupl
     landing = {"out": ((call.pair, bv), out_dtype)}
     if normed is None or not normed.emits:
         return out_type, landing
-    return ((out_type, jax.ShapeDtypeStruct((call.heads, call.rows), jnp.float32)),
+    return ((out_type, TokenLaid((call.heads, call.rows))),
             {**landing, "totals": ((call.pair,), jnp.float32)})
 
 
