@@ -618,7 +618,8 @@ def test_maps_alike_placed_two_ways_each_read_their_own_shards():
 def own_rate_steps(*leaves):
     """Leaves each stepped by its own bf16 rate, as a per-parameter learning rate steps them: a scalar each
     leaf reads its own of."""
-    return [parameter - rate * gradient for parameter, gradient, rate in zip(*(iter(leaves),) * 3)]
+    return [parameter - rate * gradient
+            for parameter, gradient, rate in zip(leaves[0::3], leaves[1::3], leaves[2::3], strict=True)]
 
 
 @lowers("sm90")
