@@ -33,8 +33,11 @@ def spanned_run(run: nn.Module, carry: SpanCarry, bank: SpanReads, rows, *, atte
     reading `bank`'s reads over the pass's finished offsets at its row of `rows` (`SpanReads.reading`), as
     the run's scan steps them (`decoder_stack._scanned_runs`), bound with the write-once reverse (the
     module's docstring): the stream past the last sub-block and the state past it, each sub-block's offset
-    written in the state's dtypes (`SpanState.closed`'s). What the layers sow, each sub-block's, is stacked
-    on the run's iteration axis, as the run's scan stacks it."""
+    written in the state's dtypes (`SpanState.closed`'s). What the layers sow, each sub-block's (a caller's
+    capture of their states among it), is stacked on the run's iteration axis, as the run's scan stacks it.
+    The reverse reaches every operand a sub-block's derivative moves: what it sows takes its own cotangent
+    (a router's scores a balance loss reads), and the metadata's floats (a cross-attention's context) sum
+    theirs over the sub-blocks."""
     held = run.variables
     weights = held["params"]
     others = {name: tree for name, tree in held.items() if name != "params"}
@@ -49,14 +52,15 @@ def spanned_run(run: nn.Module, carry: SpanCarry, bank: SpanReads, rows, *, atte
         reads = span_reading(bank, fixed, row_weights, opened, finished, index, row_i)
         rngs = None if key_i is None else {"dropout": key_i}
         # Applied over its own row, the run's parameters stored where the run is (`stored_at`), at its
-        # layers (`scanned_run`), as `decoder_stack._updated_in_backward` applies a run's layer.
+        # layers (`scanned_run`), as `decoder_stack._updated_in_backward` applies a run's layer; bound, not
+        # applied, so the caller's capture of its layers' states takes it (`decoder_stack._applied`).
         with scanned_remat(), scanned_run(path, first, period), stored_at(*path):
-            out, written = alone.apply({"params": weights_i, **others_i}, opened, train=True, decode=False,
-                                       kv_store=None, per_layer_input=None,
-                                       attention_metadata=metadata_of(metadata), prior_bank=reads, rngs=rngs,
-                                       mutable=sowing)
+            bound = alone.bind({"params": weights_i, **others_i}, rngs=rngs, mutable=sowing)
+            out = bound(opened, train=True, decode=False, kv_store=None, per_layer_input=None,
+                        attention_metadata=metadata_of(metadata), prior_bank=reads)
         # What it sowed, its parameters, which it writes none of, apart.
-        return out, {name: tree for name, tree in written.items() if name != "params"}
+        return out, {name: tree for name, tree in bound.variables.items()
+                     if name != "params" and bound.is_mutable_collection(name)}
 
     def scanned(weights, others, keys, rows, stream, initial, fixed, row_weights, metadata, *, keeping: bool):
         def step(carried, xs):
@@ -85,13 +89,18 @@ def spanned_run(run: nn.Module, carry: SpanCarry, bank: SpanReads, rows, *, atte
     def pulled(saved, operands, cotangent, live):
         opened_all, final = saved
         weights, others, keys, rows, stream, initial, fixed, row_weights, metadata = operands
-        d_stream, d_final, d_written, _ = cotangent
+        d_stream, d_final, d_written, d_sown = cotangent
         sdt = stream.dtype
         slot = jnp.arange(count).reshape(-1, *(1,) * (final.ndim - 1))
+        # The metadata a sub-block reads that a derivative moves (a cross-attention's context), and what its
+        # sub-blocks sow each its own cotangent, a placeholder where a value takes none (an integer's).
+        moving = [place for place, leaf in enumerate(metadata) if _differentiable(leaf)]
+        d_sown = jax.tree.map(
+            lambda leaf: leaf if _differentiable(leaf) else jnp.zeros((count,), jnp.float32), d_sown)
 
         def back(carried, xs):
-            d_out, d_finished, d_initial, d_fixed, d_row_weights = carried
-            index, weights_i, others_i, key_i, row_i, opened = xs
+            d_out, d_finished, d_initial, d_fixed, d_row_weights, d_moving = carried
+            index, weights_i, others_i, key_i, row_i, opened, d_sown_i = xs
             before = slot < index
             # Its finished offsets, as the forward held them when it read them: the final ones before its
             # own slot, each written by its own sub-block alone, and the initial ones from it.
@@ -101,27 +110,41 @@ def spanned_run(run: nn.Module, carry: SpanCarry, bank: SpanReads, rows, *, atte
             own = jax.lax.dynamic_index_in_dim(d_finished, index, 0, keepdims=False).astype(sdt)
             mine = jax.lax.dynamic_index_in_dim(d_written, index, 0, keepdims=False).astype(sdt)
 
-            def run_i(weights_i, row_i, opened, finished, fixed, row_weights):
+            def run_i(weights_i, row_i, opened, finished, fixed, row_weights, read):
+                held = list(metadata)
+                for place, leaf in zip(moving, read, strict=True):
+                    held[place] = leaf
                 return sub_block(weights_i, others_i, key_i, row_i, opened, finished, index, fixed,
-                                 row_weights, metadata)[0]
+                                 row_weights, held)
 
-            _, pull = jax.vjp(run_i, weights_i, row_i, opened, finished, fixed, row_weights)
-            d_weights_i, d_row_i, d_opened, d_read, d_fixed_i, d_row_weights_i = pull(d_out + own + mine)
+            (_, sown), pull = jax.vjp(run_i, weights_i, row_i, opened, finished, fixed, row_weights,
+                                      [metadata[place] for place in moving])
+            # What it sowed takes its own cotangent (a router's scores a balance loss reads).
+            d_sown_i = jax.tree.map(lambda value, cotangent: cotangent.astype(value.dtype)
+                                    if _differentiable(value) else zero_from_primal(value), sown, d_sown_i)
+            d_weights_i, d_row_i, d_opened, d_read, d_fixed_i, d_row_weights_i, d_moving_i = pull(
+                (d_out + own + mine, d_sown_i))
             carried = (d_opened - own - mine,
                        d_finished + jnp.where(before, d_read, jnp.zeros_like(d_read)),
                        d_initial + jnp.where(before, jnp.zeros_like(d_read), d_read),
                        jax.tree.map(jnp.add, d_fixed, d_fixed_i),
-                       jax.tree.map(jnp.add, d_row_weights, d_row_weights_i))
+                       jax.tree.map(jnp.add, d_row_weights, d_row_weights_i),
+                       jax.tree.map(jnp.add, d_moving, d_moving_i))
             return carried, (d_weights_i, d_row_i)
 
         start = (d_stream, d_final, jnp.zeros_like(initial), jax.tree.map(jnp.zeros_like, fixed),
-                 jax.tree.map(jnp.zeros_like, row_weights))
-        (d_stream, _, d_initial, d_fixed, d_row_weights), (d_weights, d_rows) = jax.lax.scan(
-            back, start, (jnp.arange(count, dtype=jnp.int32), weights, others, keys, rows, opened_all),
-            reverse=True)
+                 jax.tree.map(jnp.zeros_like, row_weights),
+                 [jnp.zeros_like(metadata[place]) for place in moving])
+        steps = (jnp.arange(count, dtype=jnp.int32), weights, others, keys, rows, opened_all, d_sown)
+        (d_stream, _, d_initial, d_fixed, d_row_weights, d_moving), (d_weights, d_rows) = jax.lax.scan(
+            back, start, steps, reverse=True)
+        # The metadata's cotangents, the moving leaves' summed over the sub-blocks, every other's zero.
+        d_metadata = [zero_from_primal(leaf) for leaf in metadata]
+        for place, summed in zip(moving, d_moving, strict=True):
+            d_metadata[place] = summed
         # Each operand's cotangent, its leaves in the operands' order, those of the `live` leaves returned.
         formed = (d_weights, _zeros(others), _zeros(keys), d_rows, d_stream, d_initial, d_fixed,
-                  d_row_weights, _zeros(metadata))
+                  d_row_weights, d_metadata)
         leaves = jax.tree.leaves(formed)
         return tuple(leaves[index] for index in live)
 
@@ -141,6 +164,11 @@ def _sowing(run: nn.Module) -> CollectionFilter:
     assert run.scope is not None, "a bound run's"
     mutable = run.scope.mutable
     return [] if mutable is False else mutable
+
+
+def _differentiable(leaf) -> bool:
+    """Whether a derivative moves `leaf`: a float's, an integer's or a boolean's not."""
+    return jnp.issubdtype(leaf.dtype, jnp.inexact)
 
 
 def _zeros[T](operand: T) -> T:
