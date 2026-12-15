@@ -655,7 +655,8 @@ def _chain_backward(recipe, activation, out_dtype, interpret, live, names, round
     # (`recipe_joined`): their reverse mode that one's (`_Chain.joined`).
     chained, rounding = _CHAINS[recipe], ({} if rounded is None else {"rounded": rounded})
     backward = functools.partial(chained.backward, **rounding)
-    joined = functools.partial(chained.joined, **rounding) if grouped else None
+    joined = (functools.partial(chained.joined, **rounding) if grouped and chained.joined is not None
+              else None)
     return (*_chain_pulled(backward, activation, out_dtype, interpret, live, residuals, cotangent,
                            joined=joined), None, None)
 
