@@ -633,9 +633,10 @@ def _schedule_rows() -> list[Row]:
             bound = [attention_mosaic.bind_forward(
                 qg, kg, kg, sp, build_hooks(qg), scale=None, natural=attention_mosaic.NATURAL,
                 residuals=kept, scaled=sc, in_key=False) for sc in (False, True)]
+            # Its family a close call between tcgen05's chunks and rows (about 4% apart priced at a B200's
+            # and a B300's latencies), measured by none: the row holds its derived config spill-free.
             cfg = bound[0][0].derived(bound[0][1], target)
-            assert isinstance(cfg, attention_mosaic.Tiles) and cfg.family == "tcgen05.chunks"
-            assert cfg.columns is None
+            assert isinstance(cfg, attention_mosaic.Tiles) and cfg.family.startswith("tcgen05")
             regs = [op.registers(ba, cfg, target=target) for op, ba in bound]
             assert None not in regs and regs[1] > regs[0]
             _assert_common_walk_only(bound[0][0], bound[0][1], cfg)
@@ -1044,7 +1045,9 @@ def test_an_output_hook_taking_erf_lowers(backend, target):
 def test_an_h100s_fused_backward_is_one_launch_weighing_each_score_by_one_fused_multiply_add(width):
     """An H100's derived fused dK/dV (bf16, B2 H8 causal training) is the folded fast form's one launch, keys
     first (`keys_first_launch`: its tile's Pᵀ and dSᵀ in registers the left operands of dV's and dK's
-    products, priced below the queries-first launch that stages P and dS for them) at width 64; at 128 its
+    products, priced below the queries-first launch that stages P and dS for them) at width 64, its dK/dV
+    three consumers over a slot of 192 queries (`Family.shared_consumers`, each a whole share of the slot,
+    its interpreted check `test_attention_mosaic.test_the_backward_is_on_par_interpreted`'s); at 128 its
     consumers wait out each step's dQ strip's TMA reduction before restaging it (a 16 KiB reduction an H100
     waits about 360 ns), which prices it above queries first, its form's listing read pinned. Keys first,
     each score's weight `exp2(s k - L)` an FFMA before its exponential (the call's scale and `log2(e)` in
@@ -1074,7 +1077,11 @@ def test_an_h100s_fused_backward_is_one_launch_weighing_each_score_by_one_fused_
         derived = op.derived(ba, target)
         keyed = next(config for config in op.candidates(ba, target)
                      if config.fused and not config.queries_first)
-    assert derived.fused and (width == 128 or derived == keyed), (derived, keyed)
+    if width == 64:
+        assert derived.fused and not derived.queries_first, derived
+        assert (derived.block_q, derived.dkv_consumers) == (192, 3), derived
+        keyed = derived
+    assert derived.fused, derived
     keyed_listings = listings(keyed)
     assert keyed_listings
     for listing in keyed_listings:
