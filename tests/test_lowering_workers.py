@@ -3,6 +3,8 @@ certifying launches beside its trace ships them to lowering workers, and its cer
 kernel they lowered, lowering none of them again under the interpreter lock its trace runs under."""
 
 import collections
+import subprocess
+import sys
 import time
 
 import jax
@@ -117,3 +119,15 @@ def test_a_recipe_carries_its_placements_own_device_and_none_of_another_clients_
 
     assert carried(gpu) == [lowering_workers._Placed(gpu.id)]
     assert carried(cpu) == []
+
+
+def test_dews_kernels_import_where_the_system_states_no_resource_module():
+    """Dew's dense layers and kernels (a projection's GEMM, its tuning and certification, which reach the
+    lowering workers) import in a process whose system has no `resource` module (Windows, a supported
+    install): only a worker reads its peak memory through it. Imported with the module's, the import
+    failed (`ModuleNotFoundError`) before any kernel ran."""
+    # `None` in `sys.modules` refuses the import, as a system with no such module does.
+    program = ("import sys; sys.modules['resource'] = None; "
+               "import dew.nn.dense, dew.nn.projections, dew.nn.kernels.templates.lowering_workers")
+    ran = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, check=False)
+    assert ran.returncode == 0, ran.stderr[-2000:]
