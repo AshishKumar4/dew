@@ -27,6 +27,7 @@ from flax.core import meta
 from flax.traverse_util import flatten_dict, unflatten_dict
 from jax.ad_checkpoint import checkpoint_name
 from jax.sharding import PartitionSpec as P
+from typing_extensions import TypeIs
 
 from dew._cache import INTERCEPTED, QUANTIZED_TRACE
 from dew._records import ADDED, RUNS
@@ -81,6 +82,7 @@ from .layer_names import (
     stage_count,
 )
 from .layer_plan import LayerSpec, scan_plan
+from .spanned import spanned_run
 
 if TYPE_CHECKING:
     from .looping import LoopPiece
@@ -977,6 +979,11 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             # and the call's metadata alone (`_updated_in_backward`).
             x = _updated_in_backward(run, x, attention_metadata=attention_metadata, remat=remat,
                                      first=first, period=len(run.specs) if periodic else 1)
+        elif _spans_alone(prior_bank, run, periodic=periodic, train=train, decode=decode, fetching=fetching,
+                          store=store, inputs=inputs):
+            # A later pass's sub-blocks, each one's offset held once for the reverse (`spanned.spanned_run`).
+            x = spanned_run(run, SpanCarry(x, prior_bank.state), prior_bank, read_rows,
+                            attention_metadata=attention_metadata, first=first, period=len(run.specs))
         else:
             # The run's scope is the decoder's own, its iterations' parameters stored at its layers
             # (`scanned_run`).
@@ -1083,6 +1090,18 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
         scanning = nn.map_variables(scanning, ('params', BANKED_EXPERTS), init=False, mutable=False,
                                     trans_in_fn=experts_apart)
     return scanning(run, x, (jnp.arange(repeats), read_rows))[0]
+
+
+def _spans_alone(bank: object, run: nn.Module, *, periodic: bool, train: bool, decode: bool, fetching: bool,
+                 store, inputs) -> TypeIs[SpanReads]:
+    """Whether a run reads a later residual-read pass's finished offsets (`SpanReads` of a later evaluation)
+    on the write-once reverse (`spanned.spanned_run`): a training forward over its period's repeats, its
+    layers' parameters stacked as its scan reads them, reading no store, per-layer input, host bank or row a
+    layer reads where it lies (`LAYER_ROWS`), under no interceptor (an adapter's, a quantizer's) and in no
+    quantized trace, whose scope a layer applied on its own would leave."""
+    return (isinstance(bank, SpanReads) and bank.parameters is not None and periodic and train and not decode
+            and not fetching and store is None and inputs is None and LAYER_ROWS not in run.variables
+            and not INTERCEPTED.value and QUANTIZED_TRACE.value is None)
 
 
 def _updates_in_backward(run: nn.Module, specs: Sequence[LayerSpec], *, train: bool, decode: bool,

@@ -1246,6 +1246,39 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_com
                     truth_fn=_logits_and_gradients(model(3, jnp.float64)))
 
 
+def test_a_residual_read_passs_reverse_keeps_each_sub_blocks_offset_once():
+    """A training step of a loop whose later passes read their residuals a sub-block at a time, each pass's
+    sub-blocks one scan of their period (`spanned.spanned_run`): the scans' forwards keep, a sub-block,
+    what does not grow with the pass's sub-blocks (the stream it opened at, its written offset), at four
+    sub-blocks a pass as at six; JAX's reverse of the scan carrying the finished offsets kept every source
+    at every sub-block, n times n of them, and copied the carried offsets at each write (row 16804)."""
+    import math
+
+    from dew.nn.programs import equations
+
+    reads = ResidualReads(4, TimeReads(3), previous_weight=0.5)
+
+    def kept(blocks: int) -> int:
+        layers = 4 * (blocks + 1)
+        model = tiny(num_layers=layers, dtype="float32", kinds=DELTA_NETS,
+                     layer_types=(("linear_attention",) * 3 + ("full_attention",)) * (blocks + 1),
+                     loop=Loop(3, layers=(4, layers), step_norm=False, rule=reads))
+        ids = jnp.zeros((2, 8), jnp.int32)
+        tree = jax.eval_shape(model.init, jax.random.key(0), ids)
+
+        def loss(params):
+            return jnp.sum(model.apply({**tree, "params": params}, ids, train=True))
+
+        scans = [equation for equation in equations(jax.make_jaxpr(jax.grad(loss))(tree["params"]).jaxpr)
+                 if equation.primitive is jax.lax.scan_p and equation.params["length"] == blocks
+                 and not equation.params["reverse"]]
+        assert scans
+        return sum(math.prod(out.aval.shape[1:]) for equation in scans
+                   for out in equation.outvars[equation.params["num_carry"]:])
+
+    assert kept(4) == kept(6)
+
+
 @pytest.mark.parametrize("form", ["plain", "adapted", "watched"])
 def test_a_training_step_traces_its_later_passes_once(form):
     """Inspect the same trace that counts the initial and repeated calls."""
