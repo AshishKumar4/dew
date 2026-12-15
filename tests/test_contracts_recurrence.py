@@ -19,6 +19,7 @@ from contract_support import (
     INTERPRETED_REMAT,
     LEAST,
     ORDER_SETS,
+    PRODUCT_ORDER_SETS,
     REVERSE_ONLY,
     SCALES,
     assert_contract,
@@ -158,12 +159,6 @@ rule twice it, the wkv4 scan's by order set (`WKV4_SEEDS`)."""
 CHECK1_SHARDS = {
     "test_the_selective_scan_holds_its_orders[first-orders]": {"seeds": 8, "per_task": 8},
     "test_the_selective_scan_holds_its_orders[jvp-of-grad]": {"seeds": 8, "per_task": 8},
-    "test_the_selective_scan_holds_its_orders[second-jvp]": {"seeds": 8, "per_task": 8},
-    "test_the_selective_scan_holds_its_orders[grad-of-grad]": {"seeds": 8, "per_task": 8},
-    "test_the_selective_scan_holds_its_orders[jvp-of-grad-remat]": {"seeds": 8, "per_task": 8},
-    "test_the_selective_scan_holds_its_orders[second-jvp-remat]": {"seeds": 8, "per_task": 8},
-    "test_the_selective_scan_holds_its_orders[jvp-of-grad-nested-jit]": {"seeds": 8, "per_task": 8},
-    "test_the_selective_scan_holds_its_orders[jvp-of-grad-scanned]": {"seeds": 8, "per_task": 8},
 }
 """The normal-draw sites' shards by node id, a literal the CI plan reads as it reads a mark's
 (tools/armada/ci.py): the selective scan's order sets, eight draws in one map task."""
@@ -185,6 +180,9 @@ def _order_cells(label, cases, check):
 
 DELTA_UNITS = tuple(itertools.product((False, True), ORDER_SETS))
 """Two forms of a call over each group of orders. A shard compiles its programs once across edges."""
+
+PORT_UNITS = tuple(itertools.product((False, True), PRODUCT_ORDER_SETS))
+"""The delta rule ports' forms over the order sets an op bound per product runs (`PRODUCT_ORDER_SETS`)."""
 
 
 @pytest.mark.shards(units=16, per_task=2)
@@ -311,7 +309,9 @@ exceed a task's budget (row 9776)."""
 
 @pytest.mark.parametrize("taken", list(TEMPLATE_ORDER_SETS))
 def test_the_template_rule_holds_its_orders(taken):
-    """Train a bounded bf16 delta rule on the template at the least normal edge."""
+    """Train a bounded bf16 delta rule on the template at the least normal edge, every order: the witness of
+    the realization every op bound per product shares (`recurrence_chunk._per_product`), whose others run its
+    own orders alone (`contract_support.PRODUCT_ORDER_SETS`)."""
     edge = "near the least normal"
 
     def draw(seed, scale):
@@ -337,7 +337,7 @@ def _selective_order(taken):
     return pytest.param(taken, id=ident, marks=pytest.mark.check1_shards(**CHECK1_SHARDS[site]))
 
 
-@pytest.mark.parametrize("taken", [_selective_order(taken) for taken in ORDER_SETS])
+@pytest.mark.parametrize("taken", [_selective_order(taken) for taken in PRODUCT_ORDER_SETS])
 def test_the_selective_scan_holds_its_orders(taken, request):
     """Mamba's selective scan and the portable scan from the same empty state."""
     edge = "normal"
@@ -352,8 +352,8 @@ def test_the_selective_scan_holds_its_orders(taken, request):
     scanned, plain = _selective_arms()
     assert_drawn_contract(scanned, draw, SCALES[edge], f"the selective scan {edge}",
                           truth_fn=plain, plain_fn=plain,
-                          taking=order_set(taken, INTERPRETED_REMAT), without=INTERPRETED_REMAT,
-                          seeds=marked_seeds(request))
+                          taking=order_set(taken, INTERPRETED_REMAT, PRODUCT_ORDER_SETS),
+                          without=INTERPRETED_REMAT, seeds=marked_seeds(request))
 
 
 @functools.cache
@@ -445,7 +445,7 @@ def _short_conv_plain(x, taps, bias):
     return jax.nn.silu(summed)
 
 
-@pytest.mark.parametrize("taken", list(ORDER_SETS))
+@pytest.mark.parametrize("taken", list(PRODUCT_ORDER_SETS))
 def test_the_diagonal_scan_holds_its_orders(taken):
     """Two spans of HGRN, with each token and the final state checked against a token walk."""
     def draw(seed, scale):
@@ -457,16 +457,16 @@ def test_the_diagonal_scan_holds_its_orders(taken):
 
     kernel, plain = _channel_arms(diagonal.diagonal_scan, diagonal.DIAGONAL_SCAN.choice)
     assert_drawn_contract(kernel, draw, 1.0, "the diagonal scan", truth_fn=plain,
-                          plain_fn=plain, taking=order_set(taken, INTERPRETED_REMAT),
+                          plain_fn=plain, taking=order_set(taken, INTERPRETED_REMAT, PRODUCT_ORDER_SETS),
                           without=INTERPRETED_REMAT, seeds=SIZED_SEEDS)
 
 
-WKV4_SEEDS = {"jvp of grad": 256, "jvp of grad, nested jit": 256, "jvp of grad, scanned": 256}
-"""The wkv4 scan's declared draws by order set where they are not `SIZED_SEEDS`: each jvp of its gradient
+WKV4_SEEDS = {"jvp of grad": 256}
+"""The wkv4 scan's declared draws by order set where they are not `SIZED_SEEDS`: the jvp of its gradient
 sized 256 on the mesh."""
 
 
-@pytest.mark.parametrize("taken", list(ORDER_SETS))
+@pytest.mark.parametrize("taken", list(PRODUCT_ORDER_SETS))
 def test_the_wkv4_scan_holds_its_orders(taken):
     """RWKV4's WKV from a given carry. The matrix also checks the joins across spans."""
     def draw(seed, scale):
@@ -480,7 +480,7 @@ def test_the_wkv4_scan_holds_its_orders(taken):
 
     kernel, plain = _channel_arms(rwkv4.wkv4, rwkv4.WKV4.choice)
     assert_drawn_contract(kernel, draw, SCALES["normal"], "the wkv4 scan normal", truth_fn=plain,
-                          plain_fn=plain, taking=order_set(taken, INTERPRETED_REMAT),
+                          plain_fn=plain, taking=order_set(taken, INTERPRETED_REMAT, PRODUCT_ORDER_SETS),
                           without=INTERPRETED_REMAT, seeds=WKV4_SEEDS.get(taken, SIZED_SEEDS))
 
 
@@ -979,13 +979,13 @@ def test_a_guarded_product_holds_every_order():
     assert overflowed[1][0, 10, 0, 0] != 0 and overflowed[2][0, 10, 0, 0] != 0
 
 
-@pytest.mark.shards(units=16, per_task=4)
+@pytest.mark.shards(units=4, per_task=2)
 def test_the_delta_rule_ports_hold_their_orders():
     def check(per_key, taken):
         for edge in ("normal", "near the least normal"):
             assert_delta_rule_port_contract(per_key, edge, taken, SIZED_SEEDS)
 
-    _order_cells("the delta rule ports' units", DELTA_UNITS, check)
+    _order_cells("the delta rule ports' units", PORT_UNITS, check)
 
 
 def assert_delta_rule_port_contract(per_key: bool, edge: str, taken: str, seeds: int) -> None:
@@ -1002,7 +1002,8 @@ def assert_delta_rule_port_contract(per_key: bool, edge: str, taken: str, seeds:
 
     ported, recurrent = _delta_arms("fla")
     assert_drawn_contract(ported, draw, SCALES[edge], f"the {'kda' if per_key else 'gdn'} port {edge}",
-                          truth_fn=recurrent, plain_fn=recurrent, taking=ORDER_SETS[taken], seeds=seeds)
+                          truth_fn=recurrent, plain_fn=recurrent, taking=PRODUCT_ORDER_SETS[taken],
+                          seeds=seeds)
 
 
 @pytest.mark.check1_shards(seeds=8, per_task=8)
@@ -1035,14 +1036,14 @@ def _skip_draw(salt, seed, fixture):
                  for i in range(2))
 
 
-@pytest.mark.parametrize("taken", list(ORDER_SETS))
+@pytest.mark.parametrize("taken", list(PRODUCT_ORDER_SETS))
 def test_the_ssd_port_holds_its_orders(taken):
     """Every order of Mamba-2's SSD through the port and its portable derivatives."""
     def draw(seed, scale):
         return ssd_draw(2674 + 4096 * seed, scale, heads=1)
 
     assert_drawn_contract(_ported_ssd, draw, 1.0, "the ssd port", truth_fn=plain_ssd,
-                          plain_fn=plain_ssd, taking=ORDER_SETS[taken], seeds=SIZED_SEEDS)
+                          plain_fn=plain_ssd, taking=PRODUCT_ORDER_SETS[taken], seeds=SIZED_SEEDS)
 
 
 @jax.jit
