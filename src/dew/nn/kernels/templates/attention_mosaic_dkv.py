@@ -210,6 +210,19 @@ def fused_dq_columns(family: mosaic.Family, config: BackwardTiles, width: int, v
     return width if whole <= limit else DQ_STRIP
 
 
+def dkv_launches(family: mosaic.Family, tiles: BackwardTiles, width: int, value_width: int, dtype, *,
+                 key_grads: int, **allocated) -> list[tuple]:
+    """The dK/dV launches `MosaicBackward._scopes_with_bytes` prices and bounds, each `(False, family, tiles,
+    allocations, summed)` (`dkv_allocations` at `allocated`, `_dkv_summed_allocations`): one, or a launch
+    apart by output (`BackwardTiles.outputs`) each pass's, its streams what its products read alone."""
+    summed = _dkv_summed_allocations(family, tiles, width, value_width, columns=tiles.columns,
+                                     key_grads=key_grads)
+    walks = ((placed.walked(family).passed(keys=True), placed.walked(family).passed(keys=False))
+             if tiles.outputs else (family,))
+    return [(False, each, tiles, dkv_allocations(each, tiles, width, value_width, dtype, **allocated), summed)
+            for each in walks]
+
+
 def dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, value_width: int, dtype, *,
                     stages: int, limit: int | None = None, tiled: bool = False, params: tuple = (),
                     logits: bool = True, reduces: bool = False) -> tuple[list, dict, list]:

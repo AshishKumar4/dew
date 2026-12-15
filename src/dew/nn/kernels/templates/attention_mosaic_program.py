@@ -412,7 +412,7 @@ def _dkv_tiles(tiles: "BackwardTiles") -> "BackwardTiles":
         tiles.fused, family=tiles.dkv_family or tiles.family,
         columns=tiles.columns if tiles.dkv_columns is None else tiles.dkv_columns,
         staged_logits=tiles.staged_logits, shared_keys=tiles.shared_keys, narrow=tiles.narrow,
-        reader=tiles.reader, lowered=tiles.lowered)
+        reader=tiles.reader, lowered=tiles.lowered, outputs=tiles.outputs)
 
 
 @dataclasses.dataclass(frozen=True, order=True)

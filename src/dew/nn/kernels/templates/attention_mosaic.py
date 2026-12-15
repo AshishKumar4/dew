@@ -2251,13 +2251,11 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             elif self.query_only:
                 launches = []
             else:
-                summed = dkv_launch._dkv_summed_allocations(
-                    dkv_family, dkv, width, value_width, columns=dkv.columns,
-                    key_grads=sum(kind == Kind.KEY for kind in self.score_kinds))
-                launches = [(False, dkv_family, dkv, dkv_launch.dkv_allocations(
+                launches = dkv_launch.dkv_launches(
                     dkv_family, dkv, width, value_width, dtype, stages=dkv_stages, params=self.score_types,
-                    limit=targets.shared_budget(target), logits=logits, reduces=self.score_reduces,
-                    tiled=any(kind in TILED for kind in self.score_kinds)), summed)]
+                    key_grads=sum(kind == Kind.KEY for kind in self.score_kinds), logits=logits,
+                    limit=targets.shared_budget(target), reduces=self.score_reduces,
+                    tiled=any(kind in TILED for kind in self.score_kinds))
             if not config.fused:
                 dq = _dq_allocations(family, config, width, value_width, dtype, dq_stages,
                                      params=self.score_types)
