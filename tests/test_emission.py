@@ -475,7 +475,8 @@ def test_a_short_convs_backward_count_replays_its_stages_scans_as_its_trips_coun
     cotangents = tuple(jax.ShapeDtypeStruct((1, 1024, width), jnp.bfloat16) for width, _ in parts)
 
     def backward(x, taps, *cotangents):
-        return short_conv._backward(x, taps, None, None, None, cotangents, parts, True, 1e-6, False)
+        return short_conv._backward(x, taps, None, None, None, cotangents, parts, activation=True, eps=1e-6,
+                                    interpret=False)
 
     with generation.assumed("sm90"):
         kernel = _native(backward, x, taps, *cotangents)
