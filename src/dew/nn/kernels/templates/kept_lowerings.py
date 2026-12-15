@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import threading
+import types
 import weakref
 from collections.abc import Callable, Hashable
 
@@ -123,7 +124,7 @@ def _hook_key(body) -> tuple[Hashable, bool]:
     key = terms.parameter_key(body)
     # One walk of each program within the body, however many equations call it (the key states the calls):
     # its accesses, and each mesh axis named by a bare object it binds, by the slot it binds it at (`_AXES`).
-    accesses, axes = [], {}
+    accesses, axes, inlined = [], {}, []
     for position, eqn in enumerate(programs.equations(body, distinct=True)):
         _bind_axes(eqn, axes)
         if eqn.primitive in programs.HOST_CALLS:
@@ -135,12 +136,18 @@ def _hook_key(body) -> tuple[Hashable, bool]:
             if any(id(eff.input) not in slots for eff in refs):
                 return _local(key, "a ref it reads or writes is none of its operands", eqn)
             accesses.extend(sorted((position, type(eff).__name__, slots[id(eff.input)]) for eff in refs))
-        if eqn.primitive is primitives.inline_mgpu_p and not _portable_inline(eqn.params["mgpu_fn"]):
-            unkept = _named(eqn.params["mgpu_fn"])
-            return _local(key, f"an inline Mosaic GPU function of no portable form, {unkept}", eqn)
+        if eqn.primitive is primitives.inline_mgpu_p:
+            inlined.append(eqn)
     try:
         with _records.scoped(_AXES, axes):
-            return (terms.opaque(key, resolve=_operand), tuple(accesses)), True
+            # Each inline body by what it runs as its kernel lowers, which its equation's key names alone.
+            bodies = []
+            for eqn in inlined:
+                if (found := _inline_key(eqn.params["mgpu_fn"])) is None:
+                    unkept = _named(eqn.params["mgpu_fn"])
+                    return _local(key, f"an inline Mosaic GPU function no key states, {unkept}", eqn)
+                bodies.append(found)
+            return (terms.opaque(key, resolve=_operand), tuple(accesses), tuple(bodies)), True
     except TypeError as unknown:
         if _log.isEnabledFor(logging.DEBUG):
             _log.debug("A hook's kernel is local: %s, held at %s", unknown.args[0],
@@ -197,22 +204,54 @@ def _held_at(body, value) -> str:
     return "no equation's parameter leaves or context"
 
 
-def _portable_inline(fn) -> bool:
-    """An inline function runs after tracing. Accept a declared frozen form, including a
-    register operation defined directly in the module whose code is in the lowering key."""
+def _inline_key(fn) -> Hashable | None:
+    """What an inline body (`plgpu.inline_mgpu`'s function, run as its kernel lowers) runs, which its
+    equation's key states by its name alone (`terms.parameter_key`, a function's by its qualified name): the
+    digest of the code of Dew's it can reach (`_code.reached`) and the values it holds (`_held_key`: a
+    frozen form's fields, a function's closure cells and defaults); None where it reaches code neither Dew's
+    modules nor a library's release states (a user's own); a value it holds that no key states raises
+    (`TypeError`, as `_operand` does)."""
     from dew import _code
-    from dew.nn.kernels import tuning
-    from dew.nn.kernels.templates import inline_forms
+    from dew._sources import own_source
 
-    if type(fn) is inline_forms.RegisterForm:
-        operation = fn.body
-        return (inspect.isfunction(operation) and operation.__module__ == inline_forms.__name__
-                and vars(inline_forms).get(operation.__name__) is operation
-                and not (operation.__closure__ or operation.__defaults__ or operation.__kwdefaults__)
-                and all(type(value) in (int, str) for _, value in fn.given))
-    params = vars(type(fn)).get("__dataclass_params__")
-    return bool(params is not None and params.frozen and _code.provenance([fn])
-                and _code.states_its_code([fn]) and tuning.holdable(fn))
+    modules, unread = _code.reached([fn])
+    ours = sorted(module for module in modules if module.partition(".")[0] in _code.PACKAGES)
+    if unread or not ours or any(own_source(module) for module in modules):
+        return None
+    return _code.code_digest(*ours), _held_key(fn, set())
+
+
+def _held_key(value, seen: set[int]) -> Hashable:
+    """`value` as `_inline_key` states it: a function by its qualified name and the values its closure's
+    cells and its defaults hold, a frozen dataclass by its type and fields, a tuple by its members, each
+    so in turn (a function or form held again by its name alone, `seen`); any other value by its structural
+    key (`_operand`'s, which refuses, `TypeError`, what it cannot identify: a mutable value among them)."""
+    from dew.algebra import terms
+
+    if isinstance(value, types.FunctionType | tuple) or dataclasses.is_dataclass(value):
+        if id(value) in seen:
+            return ("held", type(value).__qualname__)
+        seen = seen | {id(value)}
+    if isinstance(value, types.FunctionType):
+        cells = tuple(_EMPTY if cell == _UNFILLED else cell.cell_contents for cell in value.__closure__ or ())
+        named = tuple(sorted((value.__kwdefaults__ or {}).items()))
+        return ("function", value.__module__, value.__qualname__, _held_key(cells, seen),
+                _held_key(value.__defaults__ or (), seen), _held_key(named, seen))
+    if isinstance(value, tuple):
+        return tuple(_held_key(each, seen) for each in value)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        if not (params := vars(type(value)).get("__dataclass_params__")) or not params.frozen:
+            raise TypeError(f"a mutable {type(value)} no key states", value)
+        return (type(value).__module__, type(value).__qualname__,
+                tuple(_held_key(getattr(value, field.name), seen) for field in dataclasses.fields(value)))
+    return terms.opaque(terms.parameter_key(value), resolve=_operand)
+
+
+_UNFILLED = types.CellType()
+"""A closure cell no value fills yet, which a cell its function has yet to fill equals."""
+
+_EMPTY = ("empty cell",)
+"""Such a cell as `_held_key` states it."""
 
 
 HELD_BYTES = 256 << 20

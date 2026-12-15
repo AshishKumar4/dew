@@ -440,6 +440,32 @@ def test_a_kernel_body_splitting_its_tiles_runs_keeps_a_program_every_process_st
     assert portable and also and eights != sixteens, (eights, sixteens)
 
 
+def test_a_kernel_body_inlining_a_closure_of_dews_keeps_a_program_every_process_states_by_its_values():
+    """A kernel's body inlining a function of Dew's that closes over its values (an accumulator's rows
+    shifted within their groups, `Issuer.row_shifted`, over its period) has a program every process states,
+    by those values: a function keyed by its name alone was kept by none, every hooked kernel holding one
+    lowered again at every call."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import bundles, kept_lowerings
+
+    family = bundles.of("sm90", jnp.bfloat16)
+
+    def program(period: int) -> tuple[str, bool]:
+        def body(x_ref, o_ref):
+            tile = plgpu.layout_cast(x_ref[...], family.layout)
+            o_ref[...] = family.row_shifted(tile, 1, period=period, interpret=False)
+
+        kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((64, 64), jnp.float32))
+        closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((64, 64), jnp.float32))
+        launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
+        return kept_lowerings.hooked_program(launch.params["jaxprs"][0])
+
+    (twos, portable), (fours, also) = program(2), program(4)
+    assert portable and also and twos != fours, (twos, fours)
+
+
 def test_a_kernel_body_holding_a_custom_derivative_keeps_a_program_every_process_states():
     """A kernel's body holding a function of a custom derivative (`jnp.logaddexp`'s, a gated delta rule's
     softplus gate in a grouped matmul's epilogue) has a program every process states: its derivative's rule
