@@ -112,9 +112,9 @@ def test_a_run_whose_validation_cannot_compile_beside_training_compiles_it_at_it
 
 
 def test_a_run_scores_its_validation_a_training_microbatch_at_a_time(monkeypatch):
-    """A run whose step reads its batch in two microbatches (`split=2`) scores each eight-row validation
+    """A run whose step reads its 16-row batch in two microbatches (`split=2`) scores each 16-row validation
     batch a microbatch at a time (`Evaluator.microbatch`), in the shape its step trains in: every program a
-    validation pass dispatches reads four rows; its loss is the whole batches', every row once, as a run
+    validation pass dispatches reads eight rows; its loss is the whole batches', every row once, as a run
     scoring each batch whole reads it. An 8 x B300 run's validation read twice a microbatch's rows a
     device."""
     from dew.data.dataset import rows_of
@@ -132,12 +132,17 @@ def test_a_run_scores_its_validation_a_training_microbatch_at_a_time(monkeypatch
             patched.setattr(evaluation, "_dispatched", recorded)
             if not cut:
                 patched.setattr(RunShape, "microbatch", property(lambda shape: None))
-            make_trainer(tracker=tracker, split=2).fit(dataset(val=val_batches(3)), steps=4, log_every=1,
-                                                       eval_every=2)
+            data = dataset(train=lambda: Counting(16), val=validated, batch=16)
+            make_trainer(tracker=tracker, split=2).fit(data, steps=4, log_every=1, eval_every=2)
         return seen, [scalars["val/loss"] for _, scalars in tracker.scalars if "val/loss" in scalars]
 
+    def validated():
+        source = Counting(16)
+        for _ in range(3):
+            yield next(source)
+
     (cut, losses), (whole, given) = scored(True), scored(False)
-    assert cut == {4} and whole == {8}, (cut, whole)
+    assert cut == {8} and whole == {16}, (cut, whole)
     np.testing.assert_allclose(losses, given, rtol=1e-6)
     assert len(losses) == 2
 
