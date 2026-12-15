@@ -38,7 +38,7 @@ import jax
 from jax._src import ad_checkpoint
 
 from dew.telemetry import hlo
-from dew.telemetry.instrumentation import HOST_MEMORY_SPACE, array_bytes, call_scratch, xla_gemm
+from dew.telemetry.instrumentation import array_bytes, call_scratch, xla_gemm
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1113,10 +1113,9 @@ def _scalar(constant) -> int | None:
 
 
 def _kind(allocation) -> str | None:
-    """What `allocation` holds of a device's memory: an entry parameter's, an output's or temporaries; None
-    for a constant's, a thread-local one or one in the host's memory (`HOST_MEMORY_SPACE`: a pinned bank's,
-    which no device allocator holds)."""
-    if allocation.is_constant or allocation.is_thread_local or allocation.color == HOST_MEMORY_SPACE:
+    """What `allocation` holds: an entry parameter's, an output's or temporaries; None for a constant's or a
+    thread-local one."""
+    if allocation.is_constant or allocation.is_thread_local:
         return None
     if allocation.is_entry_computation_parameter:
         return "parameter"

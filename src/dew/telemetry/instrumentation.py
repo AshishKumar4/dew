@@ -1132,27 +1132,20 @@ _ANALYSED: weakref.WeakKeyDictionary[jax.stages.Compiled, CompiledMemory | None]
 GRANULE = 256
 """The bytes a GPU's allocator (XLA's BFC) rounds each allocation up to."""
 
-HOST_MEMORY_SPACE = 5
-"""The color a buffer assignment gives an allocation in the host's memory (XLA's `Layout::kHostMemorySpace`,
-which `CompiledMemoryStats` counts apart as `host_*`): a pinned bank's (`Layout(host=...)`), which no device
-allocator holds."""
-
 
 def placed_outputs(executable: jax.stages.Compiled) -> int | None:
     """The bytes the allocations `executable` places its outputs in take (`CompiledMemory.placed`), each
     rounded up to the allocator's granule (`GRANULE`), as its buffer assignment states them (JAX's
-    `Compiled.buffer_assignment()`, an `xla.BufferAssignmentProto` of no module's size limit), the device's
-    alone: an output in the host's memory (`HOST_MEMORY_SPACE`, a spilled commit's moments) takes none of
-    it; None where it states none. XLA's output bytes count each output's own size and none of the granules a
-    step of many small outputs (its scalars, its norms' gradients) is placed in."""
+    `Compiled.buffer_assignment()`, an `xla.BufferAssignmentProto` of no module's size limit); None where it
+    states none. XLA's output bytes count each output's own size and none of the granules a step of many small
+    outputs (its scalars, its norms' gradients) is placed in."""
     stated = executable.buffer_assignment()
     if stated is None:
         return None
     assignment: Any = hlo.message_class("xla.BufferAssignmentProto").FromString(stated)
     return sum(-(-allocation.size // GRANULE) * GRANULE for allocation in assignment.buffer_allocations
-               if allocation.maybe_live_out and allocation.color != HOST_MEMORY_SPACE
-               and not (allocation.is_entry_computation_parameter or allocation.is_constant
-                        or allocation.is_thread_local))
+               if allocation.maybe_live_out and not (allocation.is_entry_computation_parameter
+                                                     or allocation.is_constant or allocation.is_thread_local))
 
 
 def compiled_memory(executable: jax.stages.Compiled) -> CompiledMemory | None:
