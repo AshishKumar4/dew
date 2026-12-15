@@ -50,7 +50,9 @@ def test_a_b300_recipe_step_runs_every_planned_product_on_the_template():
             quantized = [r.kernel for r in routes if r.choice == generation.Choice.MX_QUANTIZE]
             assert scales or (len(quantized) >= 4 and set(quantized) == {"pallas"}), routes
     # A mixture of experts' grouped projection: its kernel gradient over each group's tokens the template's
-    # grouped launch (`MosaicMxTgmm`), unnamed and unsplit, a long reduction over two output tiles too.
+    # grouped launch (`MosaicMxTgmm`), unnamed and unsplit, a long reduction over two output tiles too, its
+    # sums stored in the matrices' bf16 by the launch, never fp32 converted after (a B200 expert layer's
+    # 0.57 ms of 2.1).
     for sizes, (rows, depth, width) in (([32, 0, 64], (12288, 2560, 9216)), ([32, 32], (8192, 128, 128))):
         blocks = jnp.asarray(sizes, jnp.int32)
         def trained(x, w, g, blocks=blocks):
@@ -62,9 +64,11 @@ def test_a_b300_recipe_step_runs_every_planned_product_on_the_template():
               tuning.seen() as seen):
             jax.eval_shape(trained, *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
         assert [r.kernel for r in routes if r.choice == generation.Choice.MXFP8] == ["mosaic"] * 3, routes
-        gradients = [each.config for each in seen if isinstance(each.op, grouped_quantized.MosaicMxTgmm)
+        gradients = [each for each in seen if isinstance(each.op, grouped_quantized.MosaicMxTgmm)
                      and isinstance(each.config, tiling.Tiles)]
-        assert gradients and all(config.splits == 1 for config in gradients), seen
+        assert gradients and all(each.config.splits == 1 for each in gradients), seen
+        stored = {jnp.dtype(each.arguments.arguments["out_dtype"]) for each in gradients}
+        assert stored == {jnp.dtype(jnp.bfloat16)}, stored
 
 
 @pytest.mark.parametrize("blocks", [(1, 0, 2), (3,)], ids=["groups", "one group"])
@@ -121,7 +125,8 @@ def test_a_recipes_grouped_kernel_gradient_through_the_template_is_its_decoded_p
     """`gemm.block_scaled_gradient` interpreted as a B200's (`grouped_quantized.MosaicMxTgmm`; its native
     run a Blackwell's): each group's tokens signed powers of two, one or two by each 32-token block and each
     128-feature tile independently, so a group's, a step's or a column tile's scales read wrongly move the
-    sums, every sum exact; one group empty; its kernel gradient bitwise the decoded values' product in XLA."""
+    sums, every sum exact; one group empty; its kernel gradient bitwise the decoded values' product in XLA,
+    stored fp32 or rounded once to bf16 by its stores."""
     blocks = jnp.asarray([1, 0, 2], jnp.int32)
     rng = np.random.default_rng(16507)
 
@@ -136,15 +141,19 @@ def test_a_recipes_grouped_kernel_gradient_through_the_template_is_its_decoded_p
                      }[recipe]
     lhs, rhs = quantized(x), quantized(dy)
 
-    def gradient(kernel):
+    def gradient(kernel, out_dtype):
         with generation.assumed("sm100"), generation.chosen(**{op.choice: kernel}), tuning.seen() as seen:
-            out = jax.jit(lambda lhs, rhs: gemm.block_scaled_gradient(lhs, rhs, blocks, op,
-                                                                     interpret_on_cpu=True))(lhs, rhs)
-        return np.asarray(out), [type(each.op) for each in seen]
+            out = jax.jit(lambda lhs, rhs: gemm.block_scaled_gradient(
+                lhs, rhs, blocks, op, out_dtype=out_dtype, interpret_on_cpu=True))(lhs, rhs)
+        return out, [type(each.op) for each in seen]
 
-    (native, launched), (decoded, _) = gradient("mosaic"), gradient("xla")
-    assert grouped_quantized.MosaicMxTgmm in launched, launched
-    np.testing.assert_array_equal(native, decoded)
+    (native, launched), (decoded, _) = gradient("mosaic", jnp.float32), gradient("xla", jnp.float32)
+    rounded, rounded_launched = gradient("mosaic", jnp.bfloat16)
+    assert grouped_quantized.MosaicMxTgmm in launched and grouped_quantized.MosaicMxTgmm in rounded_launched
+    np.testing.assert_array_equal(np.asarray(native), np.asarray(decoded))
+    assert rounded.dtype == jnp.bfloat16, rounded.dtype
+    np.testing.assert_array_equal(np.asarray(rounded, np.float32),
+                                  np.asarray(decoded.astype(jnp.bfloat16), np.float32))
 
 
 def test_a_stated_block_scaled_quantize_is_a_products_quantizing_epilogue_stage():

@@ -499,12 +499,13 @@ def _projection_backward(out_dtype, interpret, residuals, cotangent):
     dy_t, dy_t_scales = rows_quantized(cotangent.T)
     grouped = block_scaled_gradient_takes(
         MxFp8.laid(x, transpose=True), MxFp8.laid(cotangent, transpose=True), group_blocks, BLOCKWISE_MX,
-        whole=launched_whole(x, cotangent, group_blocks), interpret_on_cpu=interpret)
+        whole=launched_whole(x, cotangent, group_blocks), out_dtype=w.dtype, interpret_on_cpu=interpret)
     if grouped is not None:
         # Blackwell's block-scaled kernel gradient over each group's rows, each 1 x 128 scale its four 32-row
-        # blocks' (`as_mx`), on the recipe's own route.
+        # blocks' (`as_mx`), on the recipe's own route, stored in the matrix's dtype.
         d_w = block_scaled_gradient(as_mx(rows_t, rows_t_scales), as_mx(dy_t, dy_t_scales), group_blocks,
-                                    BLOCKWISE_MX, interpret_on_cpu=interpret, taken=grouped).astype(w.dtype)
+                                    BLOCKWISE_MX, out_dtype=w.dtype, interpret_on_cpu=interpret,
+                                    taken=grouped)
     else:
         d_w = blockwise_fp8_kernel_gradient(rows_t, dy_t, group_blocks, rows_t_scales.T, dy_t_scales.T,
                                             out_dtype=w.dtype, interpret_on_cpu=interpret)
@@ -722,13 +723,13 @@ def _mx_backward(out_dtype, interpret, residuals, cotangent):
     else:
         grouped = block_scaled_gradient_takes(
             MxFp8.laid(x, transpose=True), MxFp8.laid(cotangent, transpose=True), group_blocks, MXFP8,
-            whole=launched_whole(x, cotangent, group_blocks), interpret_on_cpu=interpret)
+            whole=launched_whole(x, cotangent, group_blocks), out_dtype=w.dtype, interpret_on_cpu=interpret)
         if grouped is not None:
             # The template's grouped kernel gradient over each group's tokens, its operands alone quantized
-            # to codes along them, run as decided.
+            # to codes along them, run as decided, its sums stored in the matrix's dtype.
             rows, cotangents = MxFp8.quantized(x, transpose=True), MxFp8.quantized(cotangent, transpose=True)
-            d_w = block_scaled_gradient(rows, cotangents, group_blocks, MXFP8, interpret_on_cpu=interpret,
-                                        taken=grouped).astype(w.dtype)
+            d_w = block_scaled_gradient(rows, cotangents, group_blocks, MXFP8, out_dtype=w.dtype,
+                                        interpret_on_cpu=interpret, taken=grouped)
     if d_w is None:
         d_w = decoded_product(jnp.bfloat16 if one is None else _mx_decoded(x, cotangent))
     return (*with_gradients_formed(d_x, as_given(d_w, w)), None)
