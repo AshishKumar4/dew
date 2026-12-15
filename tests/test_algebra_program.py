@@ -889,15 +889,24 @@ def test_a_mix_of_four_streams_runs_as_its_float32_sums_where_cublas_pads_its_pr
     assert jax.lax.dot_general_p in wide, wide
 
 
-@pytest.mark.parametrize("stated", [{}, {"precision": jax.lax.DotAlgorithmPreset.F16_F16_F16},
-                                    {"reduction_order": "linear"}], ids=["unstated", "f16-sums", "linear"])
-def test_a_mix_of_streams_whose_product_states_its_sums_mode_or_order_stays_a_product(stated):
-    """A four streams' float16 mix, which XLA pads for cuBLAS (`cost.CUBLAS_PADDING`), runs as its float32
-    sums (`rules._summed`) where its product states neither its mode nor its sums' order; one whose
-    algorithm sums in float16 (`F16_F16_F16`) or whose sums take a stated order (`linear`) stays a product,
-    which the unordered float32 sums would not keep (`engine._sums_exactly`)."""
+_PRESETS = jax.lax.DotAlgorithmPreset
+
+
+@pytest.mark.parametrize(("dtype", "stated", "kept"), [
+    pytest.param(jnp.float16, {}, False, id="unstated"),
+    pytest.param(jnp.bfloat16, {"precision": _PRESETS.BF16_BF16_F32}, False, id="own-preset"),
+    pytest.param(jnp.float16, {"precision": _PRESETS.F16_F16_F16}, True, id="f16-sums"),
+    pytest.param(jnp.bfloat16, {"precision": _PRESETS.F16_F16_F32}, True, id="bf16-as-f16"),
+    pytest.param(jnp.float16, {"reduction_order": "linear"}, True, id="linear")])
+def test_a_mix_of_streams_whose_product_states_its_sums_mode_or_order_stays_a_product(dtype, stated, kept):
+    """A four streams' 16-bit mix, which XLA pads for cuBLAS (`cost.CUBLAS_PADDING`), runs as its float32
+    sums (`rules._summed`) where its product states no mode but its own (none, or its float's own preset:
+    BF16_BF16_F32) and no order of its sums; one whose algorithm sums in float16 (`F16_F16_F16`), converts
+    its operands first (`F16_F16_F32` of bfloat16 streams, which rounds them to float16's range) or whose
+    sums take a stated order (`linear`) stays a product, which the float32 sums of its operands as stored, in
+    no order, would not keep (`engine._sums_exactly`)."""
     generator = np.random.default_rng(0)
-    weights, streams = (jnp.asarray(generator.standard_normal(shape), jnp.float16)
+    weights, streams = (jnp.asarray(generator.standard_normal(shape), dtype)
                         for shape in ((2, 64, 4, 4), (2, 64, 4, 256)))
 
     def mixed(weights, streams):
@@ -906,4 +915,4 @@ def test_a_mix_of_streams_whose_product_states_its_sums_mode_or_order_stays_a_pr
 
     with generation.assumed("sm100"):
         program = _bound(jax.make_jaxpr(algebra.rewritten(mixed))(weights, streams).jaxpr)
-    assert (jax.lax.dot_general_p in program) == bool(stated), program
+    assert (jax.lax.dot_general_p in program) == kept, program
