@@ -99,8 +99,7 @@ def test_a_steps_collective_options_reduce_a_scans_stored_gradients_once_after_i
     split over the devices: each trip's all-reduced, 64 KiB stacked over its four trips) is reduced once
     after the scan under the step's collective options (`memory.COLLECTIVES`' code motion bound), where XLA's
     default bound of 10 KiB kept an all-reduce a trip inside it (row 16816)."""
-    from jax.sharding import NamedSharding
-    from jax.sharding import PartitionSpec as P
+    from jax.sharding import NamedSharding, PartitionSpec as P
     from sharded import between_devices
 
     from dew.telemetry.trace import collective
