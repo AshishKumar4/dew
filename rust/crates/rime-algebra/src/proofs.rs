@@ -2739,7 +2739,6 @@ mod tests {
             None,
         )
         .is_err());
-    }
         assert!(!within(Some(NOTHING), &DtypeInfo::OPAQUE));
         assert_eq!(held_apart(WHOLE, Some(DtypeInfo::OPAQUE)), NOWHERE);
     }
