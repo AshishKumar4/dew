@@ -39,6 +39,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax._src import util as jax_util
+from jax._src.api import VJP
 from jax._src.ad_checkpoint import name_p
 from jax._src.core import InternalMutableArrayEffect, NamedAxisEffect
 from jax.ad_checkpoint import checkpoint_name
@@ -1161,8 +1162,9 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
     trace reads (`options.trace_context`: JAX's configuration, meshes, logical axes and environment,
     excluding facts such as the certifying device and launch refusals that `_cache.holding` rechecks
     individually) and NumPy's error policy,
-    which a host split reads. None for a function no statement holds (a value of the enclosing trace among its
-    reads) or within a launch's trace, whose span is traced at every call."""
+    which a host split reads; each pullback of JAX's the call holds by its program's identity
+    (`_pullbacks`). None for a function no statement holds (a value of the enclosing trace among its reads)
+    or within a launch's trace, whose span is traced at every call."""
     from dew._stated import Unestablished, stated
     from dew.nn.kernels import options
     from dew.nn.kernels.templates import report
@@ -1173,14 +1175,48 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
         # frames (row 11002's review, F4). Asked without the launch's digest, whose identity traces the
         # launch's body, this span within it among its steps (a norm's activation glue recursed without end).
         return None
+    pullbacks = _pullbacks(function, structure)
+    known = {id(program): ["a pullback's program", index] for index, program in enumerate(pullbacks)}
     try:
-        statement = json.dumps(stated(function, f"a marked span of {kind!r}"), sort_keys=True)
+        statement = json.dumps(stated(function, f"a marked span of {kind!r}", known), sort_keys=True)
     except Unestablished as unstated:
         _log.debug("a marked span no statement holds is traced at each call: %s", unstated)
         records.record_span("unkeyed")
         return None
     return (kind, structure, statement, tuple(jax.typeof(leaf) for leaf in flat),
-            options.trace_context(facts_apart=True), tuple(sorted(np.geterr().items())))
+            options.trace_context(facts_apart=True), tuple(sorted(np.geterr().items())), pullbacks)
+
+
+def _pullbacks(*held) -> tuple[Callable, ...]:
+    """The linearized program (`VJP.fun`, its node data's first) of each pullback of JAX's the trees among
+    `held` hold (`jax.vjp`'s: a launch's forward saving one for its stated pullback, `Realization.pulled`),
+    each a tree's structure or a bound span's (`bound_span`'s layout, a partial over its call's tree), in the
+    order met: what a span's key states of each by its place among them and holds by its identity
+    (`_span_key`), so an equal key reads the very same programs. No statement states a program linearized
+    through a custom rule (its `bwd`, a callable whose digest is its identity); a held forward's calls hold
+    its first trace's structure (`_HeldSpan.structure`), so a pullback of it is held across them."""
+    found: list[Callable] = []
+
+    def walk(value) -> None:
+        if isinstance(value, jax.tree_util.PyTreeDef):
+            node = value.node_data()
+            if node is None:
+                return
+            kind, data = node
+            if kind is VJP and not any(program is data[0] for program in found):
+                found.append(data[0])
+            for child in value.children():
+                walk(child)
+        elif isinstance(value, functools.partial):
+            for part in (value.func, *value.args, *value.keywords.values()):
+                walk(part)
+        elif isinstance(value, tuple):
+            for part in value:
+                walk(part)
+
+    for value in held:
+        walk(value)
+    return tuple(found)
 
 
 _UNHELD_WHILE: list[contextvars.ContextVar] = []
