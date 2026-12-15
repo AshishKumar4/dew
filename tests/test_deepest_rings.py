@@ -7,11 +7,11 @@ import jax.numpy as jnp
 import pytest
 from fla_gdn_support import KernelCase
 from generation_support import COMPILES_ON_CPU
-from kernel_compile import capability, compile_mosaic_kernels, gate_generations, mosaic_failures
+from kernel_compile import compile_mosaic_kernels, gate_generations, mosaic_failures
 from test_attention_mosaic import _residuals
 from test_recurrence_mosaic import resource_operands
 
-from dew.nn.kernels import generation, targets
+from dew.nn.kernels import generation
 from dew.nn.kernels.templates import attention as template, attention_mosaic, attention_mosaic_program
 from dew.nn.kernels.templates.recurrence import template as recurrence
 
@@ -54,29 +54,21 @@ def _attention(pass_: str, width: int):
 
 
 def _recurrence(name: str, dtype):
+    """The recurrence launch's cell, None on a generation whose mainloop takes no such call (`eligible`):
+    read as the cell runs, where a gate's `needs` derived every generation's tile as the module imported (40 s
+    of every collection of the file)."""
     ba = recurrence.MOSAIC.bind(*resource_operands(name, dtype, 1, 4096), None, bound=1.0)
-    return recurrence.MOSAIC, ba, recurrence.MOSAIC.derived(ba, recurrence.Mosaic.launched())
-
-
-def _named(architecture) -> str:
-    return min((name for name in targets.TARGETS if capability(name) is not None
-                and targets.architecture(name) == architecture), key=capability)
-
-
-def _takes(name: str):
-    def needs(family, architecture) -> bool:
-        del family
-        with generation.assumed(_named(architecture)):
-            op, ba, _ = _recurrence(name, jnp.bfloat16)
-            return op.eligible(ba, recurrence.Mosaic.launched())
-    return needs
+    target = recurrence.Mosaic.launched()
+    if not recurrence.MOSAIC.eligible(ba, target):
+        return None
+    return recurrence.MOSAIC, ba, recurrence.MOSAIC.derived(ba, target)
 
 
 ATTENTION = gate_generations(scoped=True, tpu=True, by_facts=True,
                              needs=lambda family, _: attention_mosaic_program.qualified(family))
 ATTENTION_BACKWARD = gate_generations(tpu=True, by_facts=True,
                                       needs=lambda family, _: attention_mosaic_program.runs_backward(family))
-RECURRENCE = {name: gate_generations(scoped=True, by_facts=True, needs=_takes(name))
+RECURRENCE = {name: gate_generations(scoped=True, by_facts=True)
               for name in ("qwen3.5-27b-gdn", "kimi-linear-kda")}
 CELLS = {
     "attention forward 128": (lambda: _attention("forward", 128), ATTENTION),
@@ -105,7 +97,9 @@ def test_a_launch_at_its_deepest_ring_compiles_within_its_resources(generation_n
         target = generation.gpu_target()
         cases = []
         for cell in cells:
-            op, ba, config = CELLS[cell][0]()
+            if (made := CELLS[cell][0]()) is None:
+                continue
+            op, ba, config = made
             assert config is not None, f"{cell} derives no config on {generation_name}"
             _, shapes = op.lowering(ba, config)
 
@@ -117,6 +111,8 @@ def test_a_launch_at_its_deepest_ring_compiles_within_its_resources(generation_n
 
             cases.append(KernelCase(f"{cell} at its certified tile's deepest ring",
                                     lambda launch=launch, shapes=shapes: (launch, shapes)))
+        if not cases:
+            pytest.skip(f"no cell's launch runs on {generation_name}")
         found = compile_mosaic_kernels(cases, generation_name)
     failed = mosaic_failures(found)
     assert not failed, "\n".join(failed)
