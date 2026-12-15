@@ -1095,7 +1095,8 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
 
 
 def _spans_alone(bank: jax.Array | ReadBank | PeriodReads | SpanReads | None, run: nn.Module, *,
-                 periodic: bool, train: bool, decode: bool, fetching: bool, store, inputs) -> TypeIs[SpanReads]:
+                 periodic: bool, train: bool, decode: bool, fetching: bool, store,
+                 inputs) -> TypeIs[SpanReads]:
     """Whether a run reads a later residual-read pass's finished offsets (`SpanReads` of a later evaluation)
     on the write-once reverse (`spanned.spanned_run`): a training forward over its period's repeats, its
     layers' parameters stacked as its scan reads them, reading no store, per-layer input, host bank or row a
