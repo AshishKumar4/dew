@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU
 
-from dew.nn.kernels import gemm, generation
+from dew.nn.kernels import gemm, generation, tuning
 from dew.nn.kernels.templates import lowering_workers, report
 
 
@@ -25,11 +25,18 @@ def _certified_aside(rows: int) -> collections.Counter:
         hidden = gemm.gemm(lhs, up, sizes, out_dtype=jnp.bfloat16)
         return gemm.gemm(hidden, down, sizes, out_dtype=jnp.bfloat16).astype(jnp.float32).sum()
 
+    with generation.chosen(grouped_matmul="mosaic"):
+        return _told(jax.grad(loss, argnums=(0, 1, 2)), (
+            ((rows, 2048), jnp.bfloat16), ((8, 2048, 1024), jnp.bfloat16), ((8, 1024, 2048), jnp.bfloat16),
+            ((8,), jnp.int32)))
+
+
+def _told(gradient, shapes: tuple) -> collections.Counter:
+    """The lowering workers' and the lowerings' events told as a block certifies `gradient` beside its trace
+    on a compile-only sm90, over operands of `shapes` (each a shape and dtype) placed whole on it."""
     mesh = kc._device("sm90")
     placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-    operands = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=placed) for shape, dtype in (
-        ((rows, 2048), jnp.bfloat16), ((8, 2048, 1024), jnp.bfloat16), ((8, 1024, 2048), jnp.bfloat16),
-        ((8,), jnp.int32)))
+    operands = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=placed) for shape, dtype in shapes)
     told: collections.Counter = collections.Counter()
 
     def heard(event, *args, **kwargs):
@@ -38,9 +45,9 @@ def _certified_aside(rows: int) -> collections.Counter:
 
     jax.monitoring.register_event_listener(heard)
     try:
-        with (generation.chosen(grouped_matmul="mosaic"), kc.compiling_for("sm90", mesh),
-              report.certifying(mesh.devices.flat[0]), report.certifying_aside()):
-            jax.jit(jax.grad(loss, argnums=(0, 1, 2))).trace(*operands)
+        with (kc.compiling_for("sm90", mesh), report.certifying(mesh.devices.flat[0]),
+              report.certifying_aside()):
+            jax.jit(gradient).trace(*operands)
     finally:
         jax.monitoring.unregister_event_listener(heard)
     return told
@@ -75,6 +82,45 @@ def test_lowering_workers_found_ended_while_idle_are_replaced_and_lower_the_next
     told = _certified_aside(2048)
     assert dead and told["workers/failed"] <= len(dead), told
     assert told["workers/lowered"] + told["workers/read"] >= 1 and not told["lowerings/unshared"], told
+
+
+class _Kept:
+    """A process's lowering workers as a test stands for them: each launch shipped kept (`taken`) and lowered
+    by the process itself (`NotLowered`)."""
+
+    def __init__(self) -> None:
+        self.taken: list = []
+
+    def offer(self, taken, future) -> None:
+        self.taken.append(taken)
+        future.set_exception(lowering_workers.NotLowered("kept by the test"))
+
+
+@COMPILES_ON_CPU
+def test_a_lowering_worker_sends_back_the_kernels_of_its_first_launch_whose_trace_sets_up_its_lowerings(
+        tmp_path, monkeypatch):
+    """An attention gradient's launch sent to a worker just started, whose environment names JAX's
+    compilation cache (JAX_COMPILATION_CACHE_DIR, as a launcher's does): each kernel it made or read is sent
+    back. The launch's trace sets its process's lowerings up at its first kernel (`mosaic.kernel`,
+    `dew._cache.keep_lowerings`), which took Mosaic GPU's lowerings from the worker's provider for its first
+    launch: none sent back, the launch lowered by its parent again (a cold recurrent step's one worker
+    lowered its backward's ten kernels for nothing)."""
+    from dew.nn.attention import scaled_dot_product_attention
+
+    def loss(query, key, value):
+        attended = scaled_dot_product_attention(query, key, value, causal=True, implementation="template")
+        return attended.astype(jnp.float32).sum()
+
+    kept = _Kept()
+    # Certified afresh, past the verdicts an earlier run of this tree kept, which it would read alone.
+    with monkeypatch.context() as shipping, tuning.verdicts_kept_in(str(tmp_path / "verdicts")):
+        shipping.setattr(lowering_workers, "_workers", lambda asked: kept)
+        _told(jax.grad(loss, argnums=(0, 1, 2)), tuple(
+            ((1, 512, heads, 64), jnp.bfloat16) for heads in (4, 2, 2)))
+    monkeypatch.setenv("JAX_COMPILATION_CACHE_DIR", str(tmp_path))
+    with lowering_workers._started() as worker:
+        lowered = lowering_workers._sent(worker, kept.taken[0])
+    assert lowered.parts and not lowered.unkeyed, lowered.notes
 
 
 def test_a_launch_offered_where_no_lowering_worker_can_start_is_lowered_here():

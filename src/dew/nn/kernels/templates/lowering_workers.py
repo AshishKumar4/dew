@@ -571,7 +571,6 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
 
     import tokamax
     from flax import linen as nn
-    from jax._src.pallas.mosaic_gpu import lowering_provider
 
     from dew.nn.kernels.templates import report
 
@@ -595,13 +594,10 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
             report.lowered_launch(recipe.op, arguments, recipe.config, (mesh, recipe.placement.manual),
                                   recipe.reverse, _facts(recipe.inputs, mesh))
 
-    previous = lowering_provider.set_provider(provider)
     noted = _Noted()
-    try:
-        with noted.held():
-            contextvars.copy_context().run(lower)
-    finally:
-        lowering_provider.set_provider(previous)
+    # Held past the trace's install of this process's own store at its first kernel (`mosaic.kernel`).
+    with noted.held(), kept_lowerings.holding(provider):
+        contextvars.copy_context().run(lower)
     return Lowered(tuple(provider.made), provider.read, time.perf_counter() - began,
                    unkeyed=tuple(provider.unkeyed), notes=tuple(noted.lines) if provider.unkeyed else (),
                    peak=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss << 10)
