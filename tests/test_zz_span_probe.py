@@ -1,6 +1,8 @@
 """Probe (not for landing): the residual-read pass's period scan in a training step's gradient, its saved
 residuals' shapes by the scan that stacks them."""
 
+import math
+
 import jax
 import jax.numpy as jnp
 import pytest
@@ -31,8 +33,9 @@ def test_probe(blocks):
             if eqn.primitive.name == "scan":
                 length = eqn.params["length"]
                 outs = [tuple(v.aval.shape) for v in eqn.outvars]
-                big = sorted({shape for shape in outs if len(shape) >= 4}, key=lambda s: -len(s))[:8]
-                print(f"PROBE blocks={blocks} depth={depth} scan length={length} reverse={eqn.params['reverse']}"
+                big = sorted({shape for shape in outs if len(shape) >= 3 and shape[:2] == (length, length)})
+                total = sum(math.prod(shape) for shape in outs)
+                print(f"PROBE blocks={blocks} depth={depth} scan length={length} reverse={eqn.params['reverse']} total={total}"
                       f" outs={len(outs)} big={big}")
             for param in eqn.params.values():
                 for each in param if isinstance(param, tuple | list) else (param,):
