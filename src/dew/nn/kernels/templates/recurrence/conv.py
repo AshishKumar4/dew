@@ -91,6 +91,24 @@ def backward_unrolled(lanes_: int, count: int, *, registers: int, normed: bool =
                  <= registers), None)
 
 
+def forward_registers(lanes_: int, count: int, unrolled: int, dtype, *, normed: bool, biased: bool,
+                      packed: bool) -> int:
+    """The registers a forward walk's thread holds at its turn's peak (`_walked`), a thread's
+    `lanes_ // THREADS` channels a value: its carry, the window's `count - 1` inputs, and its `count` taps and
+    its bias in fp32; the turn's `unrolled` inputs as loaded, `dtype`'s words (two 16-bit channels a
+    register, widened as each token's products read them: ptxas held a B300's and a B200's forward of
+    Qwen3.5's conv in 64 registers unspilled, its instructions as at 108); at a token, its pre-activation,
+    sigmoid and activation and a `normed` piece's head's sum; and its scalars, its window's and turn's
+    documents where `packed`, and `WALK_SCALARS`. The forward runs as many programs a multiprocessor as a
+    thread's share of its register file holds this (`resources.thread_programs`), each thread's registers
+    capped for that many: a program walks its tokens a turn at a time, each turn's loads waited for, which
+    the multiprocessor's other programs' turns hide; compiled uncapped, ptxas took 108 registers, four
+    programs a B300's multiprocessor, where 64 held the same instructions unspilled at eight."""
+    carried = (2 * count - 1 + biased) * lanes_ + unrolled * lanes_ * jnp.dtype(dtype).itemsize / 4
+    scalars = (count - 1 + unrolled) * packed + WALK_SCALARS
+    return resources.peak_registers(carried, (3 + normed) * lanes_, overhead=scalars)
+
+
 def lanes(parts, dtype, taps: int | None = None) -> int:
     """The channels a program of a conv of `parts` (`(width, head)` each) of `dtype` takes, a vector of
     `lanes // THREADS` a thread: the narrowest whose warp's transfer fills an L1 line (`scan.LINE`: two
@@ -370,6 +388,11 @@ def forward(x, taps, bias, valid, documents, *, parts: tuple, activation: bool, 
     rows, length, _ = x.shape
     count, tokens, lanes_ = taps.shape[1], _tokens(length), lanes(parts, x.dtype, taps.shape[1])
     operands = [x, taps, bias, valid, documents]
+    target = generation.interpreted_target() if interpret else generation.gpu_target()
+    registers = forward_registers(lanes_, count, _unrolled(tokens), x.dtype, biased=bias is not None,
+                                  normed=any(head is not None for _, head in parts),
+                                  packed=documents is not None)
+    resident = max(1, resources.thread_programs(target, scan.THREADS, registers))
 
     def walk(piece: _Piece, out_ref, exchanged, head: int | None):
         group = _group(head, lanes_)
@@ -397,7 +420,8 @@ def forward(x, taps, bias, valid, documents, *, parts: tuple, activation: bool, 
     # running one: a bound where there are several (`Stated.bounded`).
     launched = mosaic.kernel(entry, out_type=out_type, grid=grid,
                              grid_names=("rows", "tokens", "channels"), warpgroups=1, interpret=interpret,
-                             family=family.name, compiled=mosaic.compiler_params(approx_math=approx_math),
+                             family=family.name,
+                             compiled=mosaic.compiler_params(approx_math=approx_math, resident=resident),
                              name=_named("short_conv", parts), scratch=(scan.scratch(),),
                              cost=cost.Stated(math.prod(grid), bounded=len(parts) > 1))
     return tuple(launched(*(operand for operand in operands if operand is not None)))
