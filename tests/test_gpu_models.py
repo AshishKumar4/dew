@@ -20,6 +20,8 @@ of its own, run through it in one process (`gpu_flow`), each cell its own file's
   par with its host's (test_models: a device whose compiler is not the host's, which a CPU lane is not).
 - The MoE router's fused kernel chooses and weighs on par with XLA's router, its gradients too, every cell
   of the GPU's generation (router_matrix).
+- The MoE routed sums on the rows' launches gather and combine a token's routes on par with XLA's, their
+  gradients too, every cell of the GPU's generation (routed_sum_matrix).
 - A gathered loop's experts train over NCCL, each step on par with one GPU's (test_loop): over FSDP on two
   GPUs each bank gathered once in bf16 and its gradient reduce-scattered once in fp32, an expert exchange's
   ragged all-to-all on two, and on four an exchange of a copy gathered whole over the expert axis.
@@ -151,6 +153,15 @@ def test_the_router_matrix_holds_on_this_gpu(part):
                       Cell("the fused router holds every order",
                            contracts_gemm.test_the_fused_router_holds_every_order, at_run=CONTRACT_AT_RUN)],
                      part, ROUTER_PARTS))
+
+
+@pytest.mark.generations("sm80", "sm90")
+def test_the_routed_sum_matrix_holds_on_this_gpu():
+    """The routed sums' check-1 matrix run natively (`routed_sum_matrix`), each cell of this GPU's generation:
+    a token's routes gathered into the experts' order, and their rows weighed and summed back, on the rows'
+    launches on par with XLA's, their gradients too. The routed sums' selector gives a GPU's whole routes the
+    launches, which only this run checks natively."""
+    run_cells(cells_of(kernel_matrix.check("routed_sum")))
 
 
 CONTRACT_AT_RUN = ("a derivative contract runs its programs at every order and holds them to each other, no "

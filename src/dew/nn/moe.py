@@ -72,8 +72,9 @@ from .blocks import normal_kernel
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product
 from .kernels import formats, gemm, generation, projections
+from .kernels.generation import INHERENT
 from .kernels.router import ROUTER, RouterCase, routed
-from .kernels.selection import select
+from .kernels.selection import Kernel, Op, Requirement, select
 from .numerics import projection_role, recipe_role
 from .precision import (
     at_least_fp32,
@@ -280,6 +281,69 @@ def _inverted(order: jax.Array) -> jax.Array:
     return jnp.zeros_like(order).at[order].set(jnp.arange(order.size, dtype=order.dtype), unique_indices=True)
 
 
+@dataclasses.dataclass(frozen=True)
+class RoutedCase:
+    """A routed sum as its selector reads it (`ROUTED`): whether the target's generation is a CUDA GPU of
+    sm80 or later, which the rows' launches lower for (`placed`, an interpreted check's assumed one among
+    them), whether every device reads the routes whole (`whole`: no mesh axis splits them, as a token's
+    table reads its rows across one), and the dtype its floating operands promote to."""
+
+    placed: bool
+    whole: bool
+    dtype: jnp.dtype
+
+
+ROUTED_DTYPES = frozenset(jnp.dtype(dtype) for dtype in (jnp.bfloat16, jnp.float16, jnp.float32))
+"""The rows the routed sums' launches read (`rows.gather_sum`, `rows.gather_dot`)."""
+
+ROUTED_SUPPORTS: tuple[Requirement[RoutedCase], ...] = (
+    Requirement('capability', lambda case: case.placed,
+                "the rows' launches need a CUDA GPU of sm80 or later", row=INHERENT),
+    Requirement('placement', lambda case: case.whole,
+                "a mesh axis splits the routes, across which a token's table reads its rows", row=INHERENT,
+                kind='handoff'),
+    Requirement('dtype', lambda case: case.dtype in ROUTED_DTYPES,
+                lambda case: f"the launches read bf16, fp16 or fp32 rows, not {case.dtype}", row=INHERENT,
+                kind='handoff'),
+)
+"""What the routed sums' launches need of a call: routes a mesh splits, and rows of another dtype (a float64
+truth's), handed to XLA's sums even where the launches are named."""
+
+ROUTED: Op[RoutedCase] = Op(
+    generation.Choice.ROUTED_SUM, (Kernel('pallas', ROUTED_SUPPORTS), Kernel('xla', (), generic=True)),
+    lambda case: 'pallas' if case.whole and generation.backend() == 'gpu' else 'xla')
+"""The routed sums' selector: a token's routes' rows read at their slots and summed in route order by the
+rows' launches (`rows.gather_sum`, each output row written once by the program owning it, no atomics)
+on a GPU whose devices each hold the routes whole, else XLA's gather and reduction of the same terms: the
+routes' reverse (`_routes_pulled`), the combine (`_combined_value`) and its weights' cotangent
+(`_combined_pulled`)."""
+
+
+def _routed_launch(rows: jax.Array, *operands: jax.Array) -> bool:
+    """Whether a routed sum over `rows` (and its table and weights, `operands`) runs on the rows' launch, as
+    its selector decides (`ROUTED`), its route reported."""
+    cuda = generation.capability(generation.device_generation())
+    case = RoutedCase(cuda is not None and cuda >= (8, 0), launched_whole(rows, *operands),
+                      jnp.result_type(rows, *(operand for operand in operands
+                                              if jnp.issubdtype(operand.dtype, jnp.floating))))
+    return select(ROUTED, case).kernel == 'pallas'
+
+
+def _interpreted() -> bool:
+    """Whether the rows' launches interpret: where the platform their code is chosen for is no GPU's
+    (`generation.backend`: an interpreted assumption's placed CPU), not where a step traces for an assumed
+    GPU on a CPU, which lowers them for that GPU as every other launch."""
+    return generation.backend() != 'gpu'
+
+
+def _gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = None, *,
+                name: str) -> jax.Array:
+    """`rows.gather_sum` of `rows` at `table`, weighed by `weights` where given (`ROUTED`'s launch)."""
+    from dew.nn.kernels.templates.rows import gather_sum
+
+    return gather_sum(rows, table, weights, name=name, interpret=_interpreted())
+
+
 def _routes(tokens: jax.Array, order: jax.Array, inverse: jax.Array) -> jax.Array:
     """Each slot's token row in the experts' order (`tokens[order // top_k]`, `order` the sorted slots of
     `[tokens, top_k]` routes and `inverse` its inverse), bound with a reverse that reads each route's
@@ -314,6 +378,9 @@ def _routes_pulled(saved, operands, cotangent, live) -> tuple:
     def cotangent_of(index: int):
         if index:
             return zero_from_primal(operands[index])
+        table = inverse.reshape(rows, _per_token(tokens, order))
+        if _routed_launch(cotangent, table):
+            return _gather_sum(cotangent, table, name="routes_pulled").astype(tokens.dtype)
         slots = cotangent[inverse].astype(at_least_fp32(tokens.dtype))
         return jnp.sum(slots.reshape(rows, _per_token(tokens, order), width), axis=1).astype(tokens.dtype)
 
@@ -343,12 +410,22 @@ def _weighted_slots(slots: jax.Array, weights: jax.Array) -> jax.Array:
     return jnp.sum(slots.astype(wide) * weights.astype(wide)[..., None], axis=-2).astype(slots.dtype)
 
 
-def _combined_value(projected: jax.Array, weights: jax.Array, order: jax.Array,
-                    inverse: jax.Array) -> jax.Array:
-    """`_combined_routes`' value and meaning: the routes' rows at their slots, weighed and summed wide."""
+def _combined_meaning(projected: jax.Array, weights: jax.Array, order: jax.Array,
+                      inverse: jax.Array) -> jax.Array:
+    """`_combined_routes`' meaning: the routes' rows at their slots, weighed and summed wide."""
     del order
     rows, top_k = weights.shape
     return _weighted_slots(projected[inverse].reshape(rows, top_k, projected.shape[-1]), weights)
+
+
+def _combined_value(projected: jax.Array, weights: jax.Array, order: jax.Array,
+                    inverse: jax.Array) -> jax.Array:
+    """`_combined_routes`' value: its meaning, summed by the rows' launch where its selector takes it
+    (`ROUTED`)."""
+    table = inverse.reshape(weights.shape)
+    if _routed_launch(projected, table, weights):
+        return _gather_sum(projected, table, weights, name="combined_routes")
+    return _combined_meaning(projected, weights, order, inverse)
 
 
 def _combined_pulled(saved, operands, cotangent, live) -> tuple:
@@ -365,6 +442,12 @@ def _combined_pulled(saved, operands, cotangent, live) -> tuple:
             return (summed[order // top_k] * weights.astype(wide).ravel()[order][:, None]).astype(
                 projected.dtype)
         if index == 1:
+            table = inverse.reshape(rows, top_k)
+            if _routed_launch(projected, table, cotangent):
+                from dew.nn.kernels.templates.rows import gather_dot
+
+                return gather_dot(projected, table, cotangent, dtype=weights.dtype, name="combined_weights",
+                                  interpret=_interpreted())
             slots = projected[inverse].reshape(rows, top_k, projected.shape[-1]).astype(wide)
             return jnp.sum(slots * summed[:, None, :], axis=-1).astype(weights.dtype)
         return zero_from_primal(operands[index])
@@ -372,7 +455,7 @@ def _combined_pulled(saved, operands, cotangent, live) -> tuple:
     return tuple(cotangent_of(index) for index in live)
 
 
-_combined = bind(Statement("test_an_expert_routes_combine_holds_every_order", meaning=_combined_value),
+_combined = bind(Statement("test_an_expert_routes_combine_holds_every_order", meaning=_combined_meaning),
                  Realization(_combined_value, pulled=_combined_pulled))
 
 
