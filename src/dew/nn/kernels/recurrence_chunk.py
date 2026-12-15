@@ -906,7 +906,7 @@ PORT_SUPPORTS: tuple[Requirement[PortCase], ...] = (
                 lambda case: case.product != 'training' or case.per_key or case.family != 'tcgen05',
                 "a gated delta net's gradient on a tcgen05 device, whose dq/dk/dw/dg launch "
                 "(`fla_gdn.ChunkBwdDqkwg`) asked 960 of a B200's 512 columns of tensor memory",
-                row='ledger 16783'),
+                row=INHERENT),
 )
 """What the port (`fla_rule`) needs of a rule's call: the gated delta rule, a decay with the delta rule (the
 other forms hand over to the portable math, the call's route reporting it); a GPU Dew's Triton kernels run on,
