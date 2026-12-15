@@ -10,6 +10,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import dataclasses
+import itertools
 import math
 import threading
 import time
@@ -299,6 +300,85 @@ def counts_exactly(region: terms.Region, operand: terms.Term, dtype, length: int
             and 2 * length <= 2 ** min(limits.nmant + 1, limits.maxexp - 1))
 
 
+def _summed(region: terms.Region, handle: terms.Term, args: tuple, params: Mapping,
+            product: terms.Product) -> list:
+    """The facts a product's sums read (`rules._summed`), its parameters added to the region's table: where
+    its operands are of one float every product of which float32 holds exactly (twice its significand's
+    bits within float32's), the extent of every axis either holds (`rules.summed_extent`) in an order both
+    operands and its result keep where one exists (`summed_direct`, `_sums_order`), else each operand laid
+    out as batch, free and contracted axes (`summed_laid`); the broadcast of each to it, and the sum over its
+    contracted axes. None for any other product."""
+    dtypes = set(product.operands)
+    dtype = dtypes.pop() if len(dtypes) == 1 else None
+    if dtype is None or not jnp.issubdtype(dtype, jnp.floating) or (
+            2 * (jnp.finfo(dtype).nmant + 1) > jnp.finfo(jnp.float32).nmant + 1):
+        return []
+    holds, sets, shape_vec = _bind.holds, _bind.sets, _bind.shape_vec
+    shapes = [region.shape(operand) for operand in args[:2]]
+    contracting, batches = jax.tree.map(int, params["dimension_numbers"])
+    # Each operand's axes by what they are to the product: a batch axis and a contracted one by their place
+    # among the product's own, which both operands share, a free one by its operand and its place in it.
+    named = [[("batch", batch.index(axis)) if axis in batch else
+              ("contracted", contracted.index(axis)) if axis in contracted else (side, axis)
+              for axis in range(len(shape))]
+             for side, shape, contracted, batch in zip((0, 1), shapes, contracting, batches, strict=True)]
+    sizes = {axis: size for operand, shape in zip(named, shapes, strict=True)
+             for axis, size in zip(operand, shape, strict=True)}
+    result = ([("batch", place) for place in range(len(batches[0]))]
+              + [axis for operand in named for axis in operand if axis[0] in (0, 1)])
+    order = _sums_order(*named, result)
+    facts = []
+    if order is None:
+        # Each operand laid out as batch, free and contracted axes, an order each of them and the result keep.
+        laid = [[axis for kind in ("batch", side, "contracted")
+                 for axis in sorted(each for each in operand if each[0] == kind)]
+                for side, operand in enumerate(named)]
+        order = [*result, *(axis for axis in laid[0] if axis[0] == "contracted")]
+        for side, operand in enumerate(laid):
+            permutation = tuple(named[side].index(axis) for axis in operand)
+            facts += [sets(rules.summed_laid, handle, side,
+                           to=region.interned(jax.lax.transpose_p, {"permutation": permutation})),
+                      sets(rules.summed_laid_extent, handle, side,
+                           to=shape_vec(tuple(sizes[axis] for axis in operand)))]
+        named = laid
+    else:
+        facts.append(holds(rules.summed_direct, handle))
+    extent = tuple(sizes[axis] for axis in order)
+    for side, operand in enumerate(named):
+        spread = region.interned(jax.lax.broadcast_in_dim_p, {
+            "shape": extent, "broadcast_dimensions": tuple(order.index(axis) for axis in operand),
+            "sharding": None})
+        facts.append(sets(rules.summed_spread, handle, side, to=spread))
+    axes = tuple(place for place, axis in enumerate(order) if axis[0] == "contracted")
+    total = region.interned(jax.lax.reduce_sum_p, {"axes": axes, "out_sharding": None})
+    return [*facts, sets(rules.summed_extent, handle, to=shape_vec(extent)),
+            sets(rules.summed_axes, handle, to=shape_vec(axes)), sets(rules.summed_sum, handle, to=total)]
+
+
+def _sums_order(left: list, right: list, result: list) -> list | None:
+    """An order of every axis a product's sums hold (`_summed`) that keeps the order of each operand's axes
+    and of its result's, where one exists: each sequence's succession a precedence, taken in topological
+    order, ties to the axis met first; None where they cycle (an operand holding its contracted axis before
+    a batch one the other holds after it)."""
+    axes = list(dict.fromkeys([*result, *left, *right]))
+    later: dict[tuple, set[tuple]] = {axis: set() for axis in axes}
+    for sequence in (left, right, result):
+        for first, then in itertools.pairwise(sequence):
+            later[first].add(then)
+    waiting = collections.Counter(then for successors in later.values() for then in successors)
+    ready = [axis for axis in axes if not waiting[axis]]
+    order = []
+    while ready:
+        taken = min(ready, key=axes.index)
+        ready.remove(taken)
+        order.append(taken)
+        for then in later[taken]:
+            waiting[then] -= 1
+            if not waiting[then]:
+                ready.append(then)
+    return order if len(order) == len(axes) else None
+
+
 def _products(region: terms.Region, bound: Callable[[terms.Term], terms.Term]) -> list:
     """The facts a region's products state, each of a mode whose rounding is stated
     (`terms.contraction_slack`): which compute in their operands' dtype (`rules.plain`: no
@@ -315,6 +395,7 @@ def _products(region: terms.Region, bound: Callable[[terms.Term], terms.Term]) -
         handle = bound(term)
         index = terms.integer(args[2])
         _, params = region.params[index]
+        facts += _summed(region, handle, args, params, region.products[index])
         left, right = (region.dtypes.get(terms.key(operand)) for operand in args[:2])
         # Its mode's powers (`terms.product_slack`): a product whose rounding nothing states has no
         # bound, so nothing here says what a rule would need to factor it or to make another in its mode.

@@ -155,6 +155,51 @@ def _product(left: tuple[int, ...], right: tuple[int, ...], params, product,
     return done, math.prod(extents)
 
 
+CUBLAS_PADDING: tuple[tuple[tuple[int, int], np.dtype, int], ...] = (
+    ((7, 0), np.dtype(np.int8), 4), ((7, 0), np.dtype(np.float16), 8), ((8, 0), np.dtype(jnp.bfloat16), 8))
+"""XLA's padding of a product cuBLAS runs (`CublasPadForGemms`'s `CublasPaddingRequirements`,
+xla/backends/gpu/hlo/transforms/cublas_pad_for_gemms.cc): on a GPU of at least the compute capability, a
+product of two operands of the dtype has its operands' and its result's two matrix axes padded to a multiple
+of the count, each padded value a copy, the result sliced back."""
+
+
+def _cublas(left: tuple[int, ...], right: tuple[int, ...], params, product,
+            on: GpuTarget) -> tuple[tuple[int, ...], tuple[int, ...], dict, Work] | None:
+    """The product cuBLAS runs where XLA pads a product's operands for it on `on` (`CUBLAS_PADDING`): its
+    operands as XLA's canonical dot holds them, the batch's axes, the free ones' and the contracted ones' each
+    merged into one, the two matrix axes padded; their dimension numbers; and the copies the padding makes,
+    each operand whose matrix axes are no multiple of the count and the result where its own are not, each a
+    kernel that writes it and read once after. None where XLA pads none: a target of no CUDA capability,
+    operands of another dtype or of two, matrix axes already multiples, or a vector's product, which cuBLAS
+    takes as it is (`IsCublasSupportedMatMul`)."""
+    from dew.nn.kernels import targets
+
+    capability = targets.capability(on.generation)
+    dtypes = set(product.operands)
+    multiple = next((count for least, dtype, count in CUBLAS_PADDING
+                     if capability is not None and capability >= least and dtypes == {dtype}), None)
+    (contracted, right_contracted), (batch, right_batch) = params["dimension_numbers"]
+    rows = math.prod(size for axis, size in enumerate(left) if axis not in (*contracted, *batch))
+    columns = math.prod(size for axis, size in enumerate(right)
+                        if axis not in (*right_contracted, *right_batch))
+    if multiple is None or 1 in (rows, columns):
+        return None
+    batched, depth = math.prod(left[axis] for axis in batch), math.prod(left[axis] for axis in contracted)
+
+    def padded(size: int) -> int:
+        return -(-size // multiple) * multiple
+
+    (operand,) = dtypes
+    copies = [batched * padded(first) * padded(second) * itemsize for first, second, itemsize in (
+        (rows, depth, operand.itemsize), (depth, columns, operand.itemsize),
+        (rows, columns, product.made.itemsize)) if (padded(first), padded(second)) != (first, second)]
+    if not copies:
+        return None
+    return ((batched, padded(rows), padded(depth)), (batched, padded(depth), padded(columns)),
+            {**params, "dimension_numbers": (((2,), (1,)), ((0,), (0,)))},
+            Work(device_bytes=2.0 * sum(copies), kernels=float(len(copies))))
+
+
 def work(graph: EGraph, node, region: Region, held: dict | None, on: GpuTarget) -> Work:
     """`node`'s work alone (the cost vocabulary, the module's account): its arithmetic the kernels' counter's
     for its primitive (`_operation_work`, the one rule: a product's FLOPs in its mode and passes, a
@@ -209,10 +254,16 @@ def work(graph: EGraph, node, region: Region, held: dict | None, on: GpuTarget) 
         index = integer(args[2])
         _, params = region.params[index]
         product = region.products[index]
+        done, elements = _product(left, right, params, product, on)
+        copies = Work()
+        # Where XLA pads its operands for cuBLAS, the padded product cuBLAS runs and the copies beside it.
+        if (padded := _cublas(left, right, params, product, on)) is not None:
+            left, right, params, copies = padded
+            done, _ = _product(left, right, params, product, on)
         read = sum(math.prod(extent) * np.dtype(dtype).itemsize
                    for extent, dtype in zip((left, right), product.operands, strict=True))
-        done, elements = _product(left, right, params, product, on)
-        return done + Work(shared_bytes=read, kernels=1.0, kept_bytes=kept(elements, product.made.itemsize))
+        return done + copies + Work(shared_bytes=read, kernels=1.0,
+                                    kept_bytes=kept(elements, product.made.itemsize))
     binary = args_of(node, Term.binary)
     if (paired := binary if binary is not None else args_of(node, Term.compare)) is not None:
         operation = text(paired[1]) if binary is not None else None

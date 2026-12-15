@@ -854,3 +854,36 @@ def test_a_products_mode_prices_it():
     # An FP8 dot algorithm's products are the 8-bit mode's, as FP8 operands' are.
     eight = jax.lax.DotAlgorithm(jnp.float8_e4m3fn, jnp.float8_e4m3fn, jnp.float32)
     assert product(eight, jnp.float8_e4m3fn).fp8_flops == flops
+
+
+def _bound(jaxpr) -> list:
+    """Every primitive `jaxpr` binds, its nested programs' among them."""
+    from jax.extend.core import jaxprs_in_params
+
+    return [bound for equation in jaxpr.eqns for bound in (
+        equation.primitive, *(inner for body in jaxprs_in_params(equation.params) for inner in _bound(body)))]
+
+
+def test_a_mix_of_four_streams_runs_as_its_float32_sums_where_cublas_pads_its_product():
+    """A hyper-connections write's mix of four streams (`mix_streams`' `bsjk,bsjd->bskd` over bfloat16
+    streams), which XLA pads to eight streams for cuBLAS on a Blackwell GPU (`cost.CUBLAS_PADDING`), runs as
+    its float32 sums (`rules._summed`), no product left, and holds check 1; the same contraction over float32
+    streams, whose products float32 rounds, stays a product."""
+    from dew.nn.hyper_connections import mix_streams
+
+    shapes = ((2, 64, 4), (2, 64, 4, 4), (2, 64, 256), (2, 64, 4, 256))
+
+    def drawn(seed: int, wide=jnp.bfloat16) -> tuple:
+        generator = np.random.default_rng(seed)
+        post, comb, output, streams = (generator.standard_normal(shape) for shape in shapes)
+        return (jnp.asarray(post, jnp.float32), jnp.asarray(comb, jnp.float32), jnp.asarray(output, wide),
+                jnp.asarray(streams, wide))
+
+    with generation.assumed("sm100"):
+        rewritten = algebra.rewritten(mix_streams)
+        narrow = _bound(jax.make_jaxpr(rewritten)(*drawn(0)).jaxpr)
+        wide = _bound(jax.make_jaxpr(rewritten)(*drawn(0, jnp.float32)).jaxpr)
+        assert_as_exact(jax.jit(rewritten), jax.jit(mix_streams), drawn, "four streams mixed as sums",
+                        seeds=8)
+    assert jax.lax.dot_general_p not in narrow and jax.lax.reduce_sum_p in narrow, narrow
+    assert jax.lax.dot_general_p in wide, wide

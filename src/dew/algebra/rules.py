@@ -11,6 +11,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import dataclasses
+import itertools
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Literal
 
@@ -107,6 +108,45 @@ product's parameters hold whatever its operands' ranks."""
 def lifted(extent: Vec[i64], axis: i64Like) -> i64: ...
 """The parameters of a broadcast of a vector to a matrix of `extent`, the vector along `axis`
 (`engine.stated` states each the region's matrices take)."""
+
+
+@function(merge=lambda old, new: old)
+def summed_extent(product: Term) -> Vec[i64]: ...
+"""The extent a product's sums multiply its operands over (`engine._summed`, `_summed`): every axis either
+operand holds, batch, free and contracted, once each."""
+
+
+@function(merge=lambda old, new: old)
+def summed_axes(product: Term) -> Vec[i64]: ...
+"""The axes of `summed_extent` a product's sums add over: its contracted ones."""
+
+
+@function(merge=lambda old, new: old)
+def summed_sum(product: Term) -> i64: ...
+"""The parameters of the sum over `summed_axes` a product's sums take (a `reduce_sum`'s)."""
+
+
+@function(merge=lambda old, new: old)
+def summed_spread(product: Term, side: i64Like) -> i64: ...
+"""The parameters of the broadcast of a product's operand `side` (0 its left, 1 its right) to its sums'
+extent, the operand as it lies (`summed_direct`) or laid out (`summed_laid`)."""
+
+
+@function
+def summed_direct(product: Term) -> Unit: ...
+"""Holds where each of a product's operands broadcasts to its sums' extent as it lies, its axes in an order
+both operands and the product's result keep."""
+
+
+@function(merge=lambda old, new: old)
+def summed_laid(product: Term, side: i64Like) -> i64: ...
+"""The parameters of the transpose that lays a product's operand `side` out as batch, free and contracted
+axes in turn, where its operands' axes keep no common order (`summed_direct` holds of none such)."""
+
+
+@function(merge=lambda old, new: old)
+def summed_laid_extent(product: Term, side: i64Like) -> Vec[i64]: ...
+"""The extent of a product's operand `side` laid out (`summed_laid`)."""
 
 
 @function
@@ -673,6 +713,58 @@ def _widened() -> tuple[RuleFamily, ...]:
         (lambda x: jnp.sum(x, -1), lambda x: jnp.sum(x.astype(jnp.float32), -1).astype(x.dtype), _NARROW)),)
 
 
+def _summed() -> tuple[RuleFamily, ...]:
+    """A product of operands whose every product float32 holds exactly (a 16-bit or 8-bit float's, summed in
+    float32), as its sums (`engine._summed`'s plan): each operand widened to float32, laid out first where its
+    axes keep no order the other's and the result's keep (`summed_laid`), broadcast to the extent of every
+    axis either holds, the two multiplied and summed over the contracted axes, narrowed back to the product's
+    dtype where it makes a narrow float (`narrowed`). The same products, each exact, summed in float32 in an
+    order the product states none of, as XLA's own strength reduction writes a vector's product
+    (`DotStrengthReduction`, xla/backends/gpu/hlo/transforms/dot_strength_reduction.cc): it rounds as the
+    product does. Taken where it prices cheaper than the product as XLA runs it, its operands and result
+    padded for cuBLAS where their matrix axes ask it (`cost.CUBLAS_PADDING`): a mix of a few streams."""
+    x, y, t = vars_("x y t", Term)
+    params, reduced, multiplied, wide, back = vars_("params reduced multiplied wide back", i64)
+    extent, axes, made = vars_("extent axes made", Vec[i64])
+    spreads, lays = vars_("left_spread right_spread", i64), vars_("left_lay right_lay", i64)
+    laid_extents = vars_("left_laid right_laid", Vec[i64])
+    written_rules = []
+    for laid, narrowing in itertools.product((False, True), repeat=2):
+        facts = [eq(t).to(x.dot(y, params)), eq(made).to(shape(t)),
+                 eq(extent).to(summed_extent(t)), eq(axes).to(summed_axes(t)), eq(reduced).to(summed_sum(t)),
+                 eq(multiplied).to(stock("mul")), eq(wide).to(stock("convert_float32"))]
+        facts += ([eq(back).to(narrowed(t))] if narrowing else [eq(dtype(t)).to(String("float32"))])
+        actions, spread = [], []
+        for side, operand in ((0, x), (1, y)):
+            facts.append(eq(spreads[side]).to(summed_spread(t, i64(side))))
+            value = operand.convert(wide)
+            if laid:
+                facts += [eq(lays[side]).to(summed_laid(t, i64(side))),
+                          eq(laid_extents[side]).to(summed_laid_extent(t, i64(side)))]
+                value = value.shaped(String("transpose"), lays[side])
+                actions.append(set_(shape(value)).to(laid_extents[side]))
+            value = value.shaped(String("broadcast_in_dim"), spreads[side])
+            actions.append(set_(shape(value)).to(extent))
+            spread.append(value)
+        if not laid:
+            facts.append(summed_direct(t))
+        product = spread[0].binary("mul", spread[1], multiplied)
+        summed = product.reduce("sum", axes, reduced)
+        written = summed.convert(back) if narrowing else summed
+        written_rules.append(rule(*facts).then(
+            union(t).with_(written), *actions, set_(shape(product)).to(extent), set_(shape(summed)).to(made)))
+    return (RuleFamily(
+        "a product of narrow floats as its float32 sums", tuple(written_rules),
+        (lambda x, y: jax.lax.dot_general(x, y, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32),
+         lambda x, y: jnp.sum(x.astype(jnp.float32)[:, None, :] * y.astype(jnp.float32)[None, :, :], axis=-1),
+         _FEW_STREAMS)),)
+
+
+_FEW_STREAMS = Drawn(((64, 4), (1024, 4)), dtype=jnp.bfloat16)
+"""Rows of four streams' weights and the streams they mix, in bfloat16: a contraction of four elements a
+product, which cuBLAS takes padded to eight."""
+
+
 _FLOORED = Drawn(((64, 1024), (64, 1024)), scale=lambda rng, shape, drawn: (
     rng.standard_normal(shape) if not drawn else np.maximum(np.abs(rng.standard_normal(shape)), 1e-3)))
 """A dividend and a divisor held away from zero (a norm floored by its epsilon, `max(|y|, 1e-3)`)."""
@@ -1113,6 +1205,11 @@ register(Rules.declared("reuse", "reorders", _reuse(),
 register(Rules.declared("joined", "reorders", _joined(),
                         "docs/design/algebra.md §1; ledger 1308; a survey of the rule sets: it changes no "
                         "shipped program, and the pass runs slower without it"))
+register(Rules.declared("summed", "exact", _summed(),
+                        "a hyper-connections step's mix of four streams (`bsjk,bsjd->bskd`) went to cuBLAS "
+                        "on an sm103, which XLA pads to multiples of eight (CublasPadForGemms): three [2, "
+                        "4096, 8, 2048] bfloat16 copies a call, as many elements as its streams' twice over; "
+                        "as its sums, one fusion reading the streams once"))
 
 
 def head_primitives(*, post_ad: bool = False) -> frozenset[str]:
