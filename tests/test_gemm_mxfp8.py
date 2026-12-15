@@ -230,6 +230,15 @@ def test_block_scaled_products_of_no_whole_scale_tiles_run_on_the_template(recip
                          "nvfp4": (gemm.NVFP4_BLOCK_OP, formats.NvFp4Block, gemm.nvfp4_block_product)}[recipe]
     rows, matrices = form.quantized(x, tiled=tiled), form.quantized(w, transpose=True, tiled=tiled)
     np.testing.assert_array_equal(np.asarray(rows.decoded()), np.asarray(form.quantized(x).decoded()))
+    # A vector's untiled quantization asks no tile of its scales: its one row's.
+    np.testing.assert_array_equal(np.asarray(form.quantized(x[0, :32]).decoded()),
+                                  np.asarray(form.quantized(x[:1, :32]).decoded())[0])
+    if recipe == "mxfp8":
+        # Rows joined whose tiles pad their depth alone (eighteen scales a row): the depth's padding theirs
+        # in common, which their decode drops.
+        halves = formats.MxFp8.concatenated([form.quantized(x[:128], tiled=tiled),
+                                             form.quantized(x[128:], tiled=tiled)])
+        np.testing.assert_array_equal(np.asarray(halves.decoded()), np.asarray(rows.decoded()))
     tokens, pulled = (form.quantized(each, transpose=True, tiled=tiled) for each in (x, cotangent))
 
     def ran(kernel):

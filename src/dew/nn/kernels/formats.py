@@ -473,7 +473,8 @@ def _in_whole_tiles(x, block: int, *, transpose: bool) -> bool:
 
 def _laid(scales, tiled: bool, whole: bool):
     """A quantize launch's scales as its caller asks for them (`tiled`): as it stored them where they lie in
-    whole tiles or rows are asked for, else in rows and padded to tiles now (`scales_in_tiles`)."""
+    whole tiles (`whole`, asked only of tiled scales) or rows are asked for, else in rows and padded to tiles
+    now (`scales_in_tiles`)."""
     return scales_in_tiles(scales) if tiled and not whole else scales
 
 
@@ -511,7 +512,7 @@ class MxFp8:
         def quantize(x, live):
             # One launch where its selector takes the call (`mx_quantize.QUANTIZE`): the same bytes, its
             # scales stored in their tiles where they lie in whole ones.
-            whole = _in_whole_tiles(x, formats_of.MXFP8.depth, transpose=transpose)
+            whole = tiled and _in_whole_tiles(x, formats_of.MXFP8.depth, transpose=transpose)
             launched = mx_quantize.quantized(x, transpose=transpose, live=live, rounded_to=rounded,
                                              tiled=tiled and whole)
             if launched is not None:
@@ -535,7 +536,8 @@ class MxFp8:
         from dew.nn.kernels import mx_quantize
 
         joined = jnp.asarray(joined)
-        whole = _in_whole_tiles(joined[..., :joined.shape[-1] // 2], formats_of.MXFP8.depth, transpose=False)
+        hidden = jax.ShapeDtypeStruct((*joined.shape[:-1], joined.shape[-1] // 2), joined.dtype)
+        whole = tiled and _in_whole_tiles(hidden, formats_of.MXFP8.depth, transpose=False)
         launched = mx_quantize.gated(joined, activation, out_dtype=out_dtype, tiled=tiled and whole)
         if launched is not None:
             codes, scales = launched
@@ -574,15 +576,18 @@ class MxFp8:
         their depths (one count of rows): each block's codes and scale its own, so a quantization of several
         sources joined is their quantizations' (matrices side by side along their columns, quantized
         transposed or along their width), joined after quantizing rather than before. Tiled scales joined
-        at their tiles, each part's whole ones (`tiled`)."""
+        at their tiles (`tiled`), every part's but the last whole along the joined axis."""
         if len({part.tiled for part in parts}) != 1:
             raise ValueError("operands joined lay their scales alike (`MxFp8.tiled`)")
         if len(parts) == 1:
             return parts[0]
         tiled = parts[0].tiled
+        # Every part but the last whole tiles along the joined axis: a padded tile there would lie inside the
+        # joined operand; the other axis's padding, common to them all, the decoder drops.
+        axis = 1 if depth else 0
         extents = [scale_extents(part) for part in parts]
-        if tiled and any(_tiled_extents(*each) != each for each in extents):
-            raise ValueError(f"operands of scales {extents} pad their tiles, which join as no operand's")
+        if tiled and any(_tiled_extents(*each)[axis] != each[axis] for each in extents[:-1]):
+            raise ValueError(f"operands of scales {extents} pad their tiles along the axis they join on")
         codes, scales = (-1, -3 if tiled else -1) if depth else (-2, -4 if tiled else -2)
         return cls(jnp.concatenate([part.codes for part in parts], axis=codes),
                    jnp.concatenate([part.scales for part in parts], axis=scales), tiled)
@@ -763,7 +768,7 @@ class NvFp4Block:
         def quantize(x, tensor_scale, live):
             # One launch where its selector takes the call (`nvfp4_quantize.QUANTIZE`), the same bytes in
             # either forms (the fast ones Transformer Engine's arithmetic, `bits.nvfp4_fast_scaled`).
-            whole = _in_whole_tiles(x, formats_of.NVFP4.depth, transpose=transpose)
+            whole = tiled and _in_whole_tiles(x, formats_of.NVFP4.depth, transpose=transpose)
             launched = nvfp4_quantize.quantized(x, tensor_scale, transpose=transpose, live=live,
                                                 tiled=tiled and whole)
             if launched is not None:
