@@ -1210,15 +1210,16 @@ def expert_projection(x: jax.Array | Gathered, kernel: jax.Array | formats.NvFp4
     compute = canonicalize_dtype(x.tokens if isinstance(x, Gathered) else x, _held(stack),
                                  *(() if bias is None else (bias,)), dtype=dtype)
     # The run's low-precision recipe takes the experts' product where their role takes it, the matrices'
-    # values the compute dtype's held in the master's, so their gradient keeps the master dtype. A stack's
-    # layer is cut only for it: elsewhere the grouped matmul reads the layer in place. A packed bank is its
-    # checkpoint's own codes, frozen, its product the NVFP4 one (`gemm.nvfp4_product`) under any recipe.
+    # values the compute dtype's, rounded where the recipe's quantization reads the master
+    # (`recipe_projection`'s `rounded_to`: no copy of a bank made), so their gradient keeps the master
+    # dtype. A stack's layer is cut only for it: elsewhere the grouped matmul reads the layer in place. A
+    # packed bank is its checkpoint's own codes, frozen, its product the NVFP4 one (`gemm.nvfp4_product`)
+    # under any recipe.
     with projection_role("experts"):
         recipe = (None if recipe_role() is None or packed else projections.recipe_projection(
-            jnp.asarray(gathered(x), compute),
-            rounded_operand(stack if layer is None else stack[layer], compute), group_sizes,
+            jnp.asarray(gathered(x), compute), stack if layer is None else stack[layer], group_sizes,
             out_dtype=compute, bias=None if bias is None else rounded_operand(bias, compute),
-            tensor_scale=tensor_scale))
+            tensor_scale=tensor_scale, rounded_to=compute))
     if recipe is not None:
         if isinstance(scatter, Combined):
             return _combined_with(recipe, scatter)
@@ -1381,8 +1382,9 @@ def _recipe_joined(x: jax.Array | Gathered, kernels: tuple, group_sizes: jax.Arr
                    compute: Dtype) -> tuple[jax.Array, ...] | None:
     """`expert_projection`'s recipe product of `x` through every one of `kernels` as one product of their
     columns side by side (`projections.recipe_joined`): the rows gathered, laid in whole blocks and quantized
-    once for them all (an expert MLP's gate and up), where the run's recipe takes them; None elsewhere (no
-    recipe, one it leaves, a packed bank's own product), each then its own projection."""
+    once for them all (an expert MLP's gate and up), the masters' values the compute dtype's where the
+    quantization reads them (`rounded_to`), where the run's recipe takes them; None elsewhere (no recipe, one
+    it leaves, a packed bank's own product), each then its own projection."""
     if recipe_role() is None:
         return None
     matrices = []
@@ -1391,10 +1393,10 @@ def _recipe_joined(x: jax.Array | Gathered, kernels: tuple, group_sizes: jax.Arr
         if isinstance(stack, formats.NvFp4):
             return None
         layer = stack[kernel.layer] if isinstance(kernel, Layered) else stack
-        matrices.append(rounded_operand(layer, compute))
+        matrices.append(layer)
     with projection_role("experts"):
         joined = projections.recipe_joined(jnp.asarray(gathered(x), compute), tuple(matrices), group_sizes,
-                                           out_dtype=compute)
+                                           out_dtype=compute, rounded_to=compute)
     return None if joined is None else tuple(_computed(each, compute) for each in joined)
 
 
