@@ -188,8 +188,9 @@ def test_a_gather_through_a_generated_table_keeps_the_rows_its_caller_states():
     placed = NamedSharding(Mesh(compile_only_gpus("sm90", 1), ("x",)), PartitionSpec())
     rows = jax.ShapeDtypeStruct((4096, 64), jnp.float32, sharding=placed)
 
-    def gathered(rows, stated: str | None):
-        slots = jnp.arange(2 * rows.shape[0], dtype=jnp.int32) * 7919 % rows.shape[0]
+    def gathered(rows, shift, stated: str | None):
+        # Slots of an iota and a scalar the program reads: no argument's axis states their count.
+        slots = (jnp.arange(2 * rows.shape[0], dtype=jnp.int32) + shift) % rows.shape[0]
         with set_xla_metadata(output_dims=stated) if stated else contextlib.nullcontext():
             routed = rows[slots]
         return jnp.tanh(routed) * 2.0
@@ -199,7 +200,8 @@ def test_a_gather_through_a_generated_table_keeps_the_rows_its_caller_states():
     # Unstated, stated unknown (an output's null, as a launch states a scratch's) and stated its rows.
     for stated in (None, json.dumps([None]), json.dumps([[[[0, 0]], [[0, 1]]]])):
         with uncached():
-            compiled = jax.jit(gathered, static_argnums=1).lower(rows, stated).compile()
+            compiled = jax.jit(gathered, static_argnums=2).lower(
+                rows, jax.ShapeDtypeStruct((), jnp.int32, sharding=placed), stated).compile()
         intervals = live_intervals(compiled)
         assert intervals is not None
         unknown[stated] = [(interval.instruction, interval.shape) for interval in intervals
