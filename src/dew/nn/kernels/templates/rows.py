@@ -112,6 +112,8 @@ class Row:
 
     held: Any
     interpret: bool
+    exchanged: Any = None
+    """The shared memory its rank decisions' counts are exchanged through (`map_rows`' `ranked`), or None."""
 
     def _laid(self, values):
         return values if self.interpret else gpu.layout_cast(values, scan.blocked(values.size))
@@ -132,10 +134,16 @@ class Row:
         """Reduce with the same lane layout and scratch as a warpgroup scan."""
         return scan.summed(values.astype(jnp.float32), self.held, interpret=self.interpret)
 
+    def ranked(self, held, threshold, base, bound, decision: "scan.Ranked"):
+        """How many of a rank decision's candidates meet `bound` (`scan.ranked`), every position the same,
+        through the shared memory `map_rows` allocated for its decisions (`ranked`)."""
+        return scan.ranked(held, threshold, base, bound, self.exchanged, decision, interpret=self.interpret)
 
-def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: float = 0):
+
+def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: float = 0, ranked: int = 0):
     """Map one warpgroup per row. `out_type` receives the padded operand for axis provenance.
-    A vector result is a whole-program output, so exactly one row can write it."""
+    A vector result is a whole-program output, so exactly one row can write it. With `ranked`, the bits a
+    rank decision of its transform's takes (`Row.ranked`), the shared memory they exchange through."""
     rows, size = x.shape
     width = padded(size)
     if width != size:
@@ -146,16 +154,17 @@ def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: floa
     interpret = generation.backend() != "gpu"
 
     def entry(source, *refs):
-        *destinations, held = refs
+        destinations, (held, *exchanged) = refs[:len(declared)], refs[len(declared):]
         index = lax.axis_index("rows")
         values = gpu.load(source.at[index], layout=scan.blocked(width), optimized=False)
-        answer = transform(Row(held, interpret), values)
+        answer = transform(Row(held, interpret, *exchanged), values)
         for output, value in zip(destinations, answer, strict=True):
             dest = output.at[index] if len(output.shape) == 2 else output
             gpu.store(dest, value, optimized=False)
 
+    scratch = (scan.scratch(), *((scan.ranked_scratch(ranked),) if ranked else ()))
     return tuple(_warpgroup(entry, (x,), declared, name=name, grid=(rows,), width=width,
-                            vectors=1 + len(declared), interpret=interpret, scratch=(scan.scratch(),)))
+                            vectors=1 + len(declared), interpret=interpret, scratch=scratch))
 
 
 def _masked(entry, operands, out_type, *, name, grid, warps, interpret):

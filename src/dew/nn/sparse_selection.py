@@ -252,13 +252,29 @@ def _top_k_found(keys, *, top_k: int) -> jax.Array:
     return kept.reshape(count, blocks * width)[:, :entries]
 
 
+TOP_K_BITS = 3
+"""The bits of its threshold (and of its last tie's index) a top-k mask kernel decides at once (`_top_k_rows`,
+`scan.Ranked`): their `2^3 - 1` candidates counted together, one barrier and exchange of the warpgroup's
+four warps' counts a decision (16 for a row of 8192 entries), against one each bit (45)."""
+
+
+def _decisions(bits: int, first: int = 0) -> tuple:
+    """The decisions of a `bits`-bit search from its top bit down, `TOP_K_BITS` at a time (the last the rest),
+    their parities alternating from `first`'s."""
+    from dew.nn.kernels.templates import scan
+
+    shifts = range(bits - TOP_K_BITS, -TOP_K_BITS, -TOP_K_BITS)
+    return tuple(scan.Ranked(max(shift, 0), TOP_K_BITS + min(shift, 0), ties=False,
+                             parity=(first + index) % 2) for index, shift in enumerate(shifts))
+
+
 def _top_k_rows(keys, *, top_k: int) -> jax.Array:
     """`top_k_keys` of 32-bit order keys `[R, T]` on the Mosaic GPU row template (`rows.map_rows`), a
-    warpgroup a row in its registers, its padding the least key: the k-th largest key, built a bit at a time
-    from the top as the largest whose count of keys at or above it reaches `top_k` (a bit set in the keys'
-    offset order is that bit flipped in their signed one), then the ties at it, the last one taken the
-    largest index whose count of ties before it falls short of what the row has left; 32 + log2(T) of the
-    warpgroup's counts (`Row.sum`, exact in fp32), no sort. Interpreted off a GPU."""
+    warpgroup a row in its registers, its padding the least key: the k-th largest key, built from the top as
+    the largest whose count of keys at or above it reaches `top_k` (a bit set in the keys' offset order is
+    that bit flipped in their signed one), `TOP_K_BITS` bits a decision (`Row.ranked`: their candidates
+    counted together); then the ties at it, the last one taken the largest index whose count of ties before
+    it falls short of what the row has left, as many bits a decision; no sort. Interpreted off a GPU."""
     from dew.nn.kernels.templates import outputs, rows
 
     least = jnp.iinfo(jnp.int32).min
@@ -266,30 +282,28 @@ def _top_k_rows(keys, *, top_k: int) -> jax.Array:
     def choose(row, held):
         width = held.size
         at = row.iota(width)
-
-        # A count and each search's bound held in every lane, laid as the row is: a warpgroup's select
-        # broadcasts no scalar predicate.
-        def counted(taken):
-            return row.full(width, row.sum(jnp.where(taken, 1.0, 0.0)), jnp.float32)
-
-        # The k-th largest key a bit at a time from the sign down, its steps unrolled with constant bits.
+        # Each search's bound held in every lane, laid as the row is: a warpgroup's select broadcasts no
+        # scalar predicate.
+        bound = row.full(width, top_k, jnp.int32)
         threshold = row.full(width, least, jnp.int32)
-        for bit in (least, *(1 << shift for shift in range(30, -1, -1))):
-            candidate = threshold ^ bit
-            threshold = jnp.where(counted(held >= candidate) >= top_k, candidate, threshold)
+        keyed = _decisions(32)
+        for decision in keyed:
+            taken = row.ranked(held, threshold, threshold, bound, decision)
+            threshold = threshold ^ jnp.left_shift(taken, decision.shift)
         above, tied = held > threshold, held == threshold
-        left = top_k - counted(above)
+        left = bound - row.full(width, row.sum(jnp.where(above, 1.0, 0.0)), jnp.float32).astype(jnp.int32)
         # The last tied entry taken, the lowest-indexed `left` of them.
         last = row.full(width, 0, jnp.int32)
-        for shift in range(max(width - 1, 1).bit_length() - 1, -1, -1):
-            candidate = last | (1 << shift)
-            last = jnp.where(counted(tied & (at < candidate)) < left, candidate, last)
+        for decision in _decisions(max(width - 1, 1).bit_length(), len(keyed)):
+            tie = dataclasses.replace(decision, ties=True)
+            last = last | jnp.left_shift(row.ranked(held, threshold, last, left, tie), decision.shift)
         return (jnp.where(above | (tied & (at <= last)), 1, 0).astype(jnp.int8),)
 
     def out_type(padded):
         return (outputs.output(jnp.int8, outputs.axis(padded, 0), outputs.axis(padded, 1)),)
 
-    (chosen,) = rows.map_rows(keys, choose, out_type=out_type, name="top_k_mask", pad=least)
+    (chosen,) = rows.map_rows(keys, choose, out_type=out_type, name="top_k_mask", pad=least,
+                              ranked=TOP_K_BITS)
     return chosen[:, :keys.shape[1]] != 0
 
 
