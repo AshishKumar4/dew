@@ -348,29 +348,6 @@ def test_a_wide_heads_terms_and_predictions_keep_their_pair_tile_on_sm100():
     assert {each.config for each in compiled} == taken, (taken, [each.config for each in compiled])
 
 
-def test_a_fused_loss_whose_tile_leaves_its_lead_issuer_runs_on_xla():
-    """`LINEAR_CE_OP` hands a B200 step's head (`B200_HEAD`) to XLA where its launch's tile steps down past
-    the device's lead matrix issuer (an mma.sync tile, every tcgen05 tile refused), and takes the launch at
-    a tcgen05 tile; a call naming the launch takes it at either."""
-    tokens, features, vocab = B200_HEAD
-    with generation.assumed("sm100"):
-        target = generation.gpu_target()
-        lead = linear_ce.derive_linear_ce((tokens, vocab, features), jnp.bfloat16, target, logits=True)
-        stepped = linear_ce.derive_linear_ce((tokens, vocab, features), jnp.bfloat16, target, logits=True,
-                                             refused=lambda tile: tile.family.startswith("tcgen05"))
-    assert lead is not None and stepped is not None and stepped.family.startswith("mma.sync"), stepped
-
-    def kernel(tile):
-        case = linear_ce.LinearCECase(whole=True, exact_products=True, dtype_ok=True, plan=lambda: tile,
-                                      on_gpu=True,
-                                      leads=lambda each: linear_ce.issued_first(each, jnp.bfloat16, target))
-        return selection.decided(linear_ce.LINEAR_CE_OP, case).kernel
-
-    assert (kernel(lead), kernel(stepped)) == ("mosaic", "xla")
-    with generation.chosen(linear_ce="mosaic"):
-        assert kernel(stepped) == "mosaic"
-
-
 def test_a_fused_bf16_heads_gradients_taken_in_its_forward_on_the_templates_products_hold_check_1():
     """`fused_head_loss`'s weighted sum of a bf16 head's cross entropies and z-loss, its gradients taken in
     its forward (`linear_ce='mosaic'`, an sm90's launches interpreted): a plain head's chunk logits held as

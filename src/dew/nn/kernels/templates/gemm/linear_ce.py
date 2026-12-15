@@ -645,8 +645,6 @@ class LinearCECase:
     on_gpu: bool
     """Whether the call's code is chosen for a GPU (`generation.backend`), read before an interpreted host
     call assumes the interpreted target's."""
-    leads: Callable[[Tiles], bool]
-    """Whether a tile runs on its target's lead matrix issuer (`issued_first`)."""
 
     @functools.cached_property
     def tile(self) -> Tiles | None:
@@ -671,12 +669,6 @@ LINEAR_CE_OP: selection.Op[LinearCECase] = selection.Op(generation.Choice.LINEAR
         selection.Requirement(
             "launch", lambda case: case.tile is not None,
             "no legal Mosaic linear-CE tile holds this shape/dtype on the target", generation.INHERENT),
-        selection.Requirement(
-            "issuer", lambda case: case.tile is not None and case.leads(case.tile),
-            "the launch's tile steps down past its target's lead matrix issuer, every tile of which its "
-            "compile refused (a spill): a B200's mma.sync tile ran a 248320-word head's fused loss 2.4x "
-            "behind XLA's product and reduction",
-            "measured: the fastest measured route (kernel-templates.md §7)", kind="measured"),
     )),
     selection.Kernel("xla", (), generic=True),
 ))
@@ -739,19 +731,8 @@ def _fused(x, weight, targets, bias, *, transpose_rhs: bool, precision: jax.lax.
             *gemm._abstract(bias), transpose_rhs=transpose_rhs, round_logits=precision is BF16_HEAD,
             interpret=False, logits=logits, best=best))
 
-    def leads(tile: Tiles) -> bool:
-        return issued_first(tile, x.dtype, generation.interpreted_target() if interpreting
-                            else generation.gpu_target())
-
-    route = selection.decided(LINEAR_CE_OP, LinearCECase(whole, exact, dtype_ok, plan, on_gpu, leads))
+    route = selection.decided(LINEAR_CE_OP, LinearCECase(whole, exact, dtype_ok, plan, on_gpu))
     return (generation.published(route) if published else route).kernel == "mosaic"
-
-
-def issued_first(tile: Tiles, dtype, target) -> bool:
-    """Whether `tile` runs on `target`'s lead matrix issuer for `dtype` (`bundles.groups`' first group, the
-    one a derivation offers first): a tile of a later group is a step down, every lead tile refused."""
-    groups = bundles.groups(target.generation, dtype, stated=True, tpu=targets.tpu(target))
-    return bool(groups) and tile.family in {family.name for family in groups[0]}
 
 
 def takes_head_gradients(states: jax.Array, table: jax.Array, targets: jax.Array, *, dtype,
