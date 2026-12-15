@@ -199,14 +199,10 @@ def leaf_maps(index: Index, claimed: set[int]) -> list[Written]:
     one launch over all their leaves (`rows.leaves`: each leaf cut into chunks, one program a chunk, the map
     its transform over each leaf's tiles, a scalar every leaf reads alike one the launch reads once, one
     each reads its own a leaf's scalar), where each device maps its own shards (`_placements`); written
-    before the first of their outputs is read, a map whose inputs are made past that left to XLA; and every
-    output written in place of an array its map reads last (`_aliases`), else the key's maps left to XLA:
-    one launch over every leaf frees none of its inputs until it ends, so each output it writes beside them
-    is a second copy of its leaf held with every other leaf's at once (a step's update writing its moments
-    apart, a cast of each gradient made at the first one's place and held to its reader), where XLA's per-leaf
-    fusions free each leaf's in turn (row 6027's ordering rule: a 4-layer MLP's step held 72 MB more live).
-    No equation another region holds (`claimed`) is a map's. A Pallas Triton launch
-    (`fusion.fused_program` asks `generation.triton_runs`)."""
+    before the first of their outputs is read, a map whose inputs are made past that left to XLA; and held
+    no wider than XLA's per-leaf fusions hold them (`_held_alike`), else the key's maps left to XLA. No
+    equation another region holds (`claimed`) is a map's. A Pallas Triton launch (`fusion.fused_program`
+    asks `generation.triton_runs`)."""
     from dew.nn.kernels import launches
 
     jaxpr, seen, lowered = index.jaxpr, set(claimed), launches.triton_rules()
@@ -227,7 +223,7 @@ def leaf_maps(index: Index, claimed: set[int]) -> list[Written]:
         own = [place for place, var in enumerate(maps[0].scalars)
                if any(leaf.scalars[place] != var for leaf in maps)]
         aliases = _aliases(index, maps, at)
-        if len(aliases) < len(maps[0].outputs):
+        if not _held_alike(index, maps, at, aliases):
             continue
         if all(forms.aval(maps[0].scalars[place]).dtype == jnp.float32 for place in own) and (
                 placements := _placements(index, maps)) is not None:
@@ -256,6 +252,23 @@ def _aliases(index: Index, maps: Sequence[_LeafMap], at: int) -> tuple[tuple[int
                 taken.add(operand)
                 break
     return tuple(pairs)
+
+
+def _held_alike(index: Index, maps: Sequence[_LeafMap], at: int,
+                aliases: tuple[tuple[int, int], ...]) -> bool:
+    """Whether `maps`' one launch at `at` holds no more at once than XLA's per-leaf fusions: each output
+    written in place of an array its leaf reads last (`aliases`), one buffer either way; or the launch at the
+    program's end (no output read, each one returned) with every array it does not write over returned too,
+    each buffer it holds one the program holds to its end. Otherwise the launch, which frees none of its
+    inputs until it ends, holds each output it writes apart beside its leaf's arrays, every leaf's at once,
+    where XLA's fusions free each leaf's in turn: a step's update writing its moments apart for a guard
+    reading old and new, or a cast of each gradient (a 4-layer MLP's step held 72 MB more live)."""
+    if len(aliases) == len(maps[0].outputs):
+        return True
+    written_over = {operand for operand, _ in aliases}
+    return at == len(index.jaxpr.eqns) and all(
+        var in index.escaping for leaf in maps for operand, var in enumerate(leaf.arrays)
+        if operand not in written_over)
 
 
 def _leaves_written(index: Index, maps: Sequence[_LeafMap], own: tuple[int, ...], at: int,
