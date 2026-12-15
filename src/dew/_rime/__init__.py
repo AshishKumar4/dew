@@ -1194,10 +1194,57 @@ class _RegionEncoder:
             return _NK_CLASS, f"{cur.__module__}.{cur.__qualname__}".encode()
         return self._array_fingerprint_bytes(cur)
 
+    def _jax_flattree_or_literal_meta(self, cur) -> tuple[int, bytes, list[int]] | None:
+        from jax._src import flattree, literals
+
+        if isinstance(cur, flattree.FTTuple):
+            return _NK_RECORD, b"jax:FTTuple", [self._intern_param(e) for e in cur.elts]
+        if isinstance(cur, flattree.FTSingleton):
+            return _NK_RECORD, b"jax:FTSingleton", [self._intern_param(cur.val)]
+        if isinstance(cur, flattree.FTStatic):
+            return _NK_RECORD, b"jax:FTStatic", [self._intern_param(cur.val)]
+        if isinstance(cur, flattree.FTFiltered):
+            return _NK_RECORD, b"jax:FTFiltered", [self._intern_param(cur.val)]
+        if isinstance(cur, flattree.FTDict):
+            return _NK_RECORD, b"jax:FTDict", [
+                self._intern_param(cur.keys),
+                self._intern_param(cur._vals),
+            ]
+        if isinstance(cur, flattree.FTPyTree):
+            return _NK_RECORD, b"jax:FTPyTree", [
+                self._intern_param(cur.tree),
+                self._intern_param(tuple(cur.vals)),
+            ]
+        if isinstance(cur, literals.TypedInt):
+            return _NK_RECORD, b"jax:TypedInt", [
+                self._intern_param(int(cur)),
+                self._intern_param(cur.dtype),
+            ]
+        if isinstance(cur, literals.TypedFloat):
+            return _NK_RECORD, b"jax:TypedFloat", [
+                self._intern_param(float(cur)),
+                self._intern_param(cur.dtype),
+            ]
+        if isinstance(cur, literals.TypedComplex):
+            return _NK_RECORD, b"jax:TypedComplex", [
+                self._intern_param(complex(cur)),
+                self._intern_param(cur.dtype),
+            ]
+        kind = type(cur)
+        if kind.__module__ in ("jax._src.flattree", "jax._src.util") and kind.__name__ in (
+            "Either",
+            "Left",
+            "Right",
+        ):
+            if cur.is_left:
+                return _NK_RECORD, b"jax:Either.Left", [self._intern_param(cur.from_left())]
+            return _NK_RECORD, b"jax:Either.Right", [self._intern_param(cur.from_right())]
+        return None
+
     def _jax_structural_meta(self, cur) -> tuple[int, bytes, list[int]] | None:
         import jax
         from jax._src import core as jax_core
-        from jax._src.sharding_impls import UNSPECIFIED
+        from jax._src.named_sharding import UNSPECIFIED
         from jax.core import ShapedArray
         from jax.experimental.layout import Format, Layout
         from jax.sharding import AbstractMesh, ManualAxisType, Mesh, NamedSharding, PartitionSpec
@@ -1306,11 +1353,7 @@ class _RegionEncoder:
             _, args = cur.__reduce__()
             tag = f"rime:{type(cur).__qualname__}".encode()
             return _NK_RECORD, tag, [self._intern_param(args)]
-        kind = type(cur)
-        if kind.__name__ == "FlatTree" and kind.__module__.startswith("jax._src."):
-            unpacked = cur.unpack()
-            return _NK_RECORD, b"jax:FlatTree", [self._intern_param(unpacked)]
-        return None
+        return self._jax_flattree_or_literal_meta(cur)
 
     def _container_meta(self, cur) -> tuple[int, bytes, list[int]] | None:
         import jax
