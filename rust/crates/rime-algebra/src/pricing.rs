@@ -708,7 +708,11 @@ fn cublas_padding_work(
         _ => return Work::default(),
     };
     let checked_prod = |iter: &mut dyn Iterator<Item = usize>| -> Option<usize> {
-        iter.try_fold(1usize, |acc, d| acc.checked_mul(d))
+        let mut acc = 1usize;
+        for d in iter {
+            acc = acc.checked_mul(d)?;
+        }
+        Some(acc)
     };
     let Some(rows) = checked_prod(
         &mut left

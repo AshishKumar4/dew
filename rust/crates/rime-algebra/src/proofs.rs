@@ -1262,27 +1262,27 @@ pub fn merge_proven(
     (if merged.finite { best } else { None }, merged)
 }
 
-const fn is_bounded_op(name: &str) -> bool {
+fn is_bounded_op(name: &str) -> bool {
     matches!(name, "tanh" | "logistic" | "sin" | "cos" | "erf")
 }
 
-const fn is_integral_op(name: &str) -> bool {
+fn is_integral_op(name: &str) -> bool {
     matches!(name, "floor" | "ceil" | "round")
 }
 
-const fn is_bitwise_op(name: &str) -> bool {
+fn is_bitwise_op(name: &str) -> bool {
     matches!(name, "and" | "or" | "xor" | "not")
 }
 
-const fn is_comparison_op(name: &str) -> bool {
+fn is_comparison_op(name: &str) -> bool {
     matches!(name, "lt" | "le" | "eq" | "ne" | "ge" | "gt")
 }
 
-const fn is_apart_bounded_op(name: &str) -> bool {
+fn is_apart_bounded_op(name: &str) -> bool {
     matches!(name, "div" | "sqrt" | "rsqrt" | "log" | "log2" | "pow")
 }
 
-const fn keeps_magnitude_op(name: &str) -> bool {
+fn keeps_magnitude_op(name: &str) -> bool {
     matches!(
         name,
         "neg"
@@ -1297,7 +1297,7 @@ const fn keeps_magnitude_op(name: &str) -> bool {
     )
 }
 
-const fn keeps_sign_op(name: &str) -> bool {
+fn keeps_sign_op(name: &str) -> bool {
     matches!(
         name,
         "broadcast_in_dim"
