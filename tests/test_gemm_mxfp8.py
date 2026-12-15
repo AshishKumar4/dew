@@ -433,9 +433,44 @@ def test_a_gated_expert_mx_chain_of_rows_an_explicit_axis_splits_is_each_devices
         np.testing.assert_array_equal(np.asarray(got), np.sum([leaves[index] for leaves in alone], axis=0))
 
 
+@pytest.mark.parametrize("tiled", [False, True], ids=["rows", "tiles"])
+def test_mx_quantizations_of_matrices_side_by_side_join_as_the_joined_matrixs(tiled):
+    """`MxFp8.concatenated`: matrices' transposed quantizations (each column's blocks its own) joined along
+    their rows, bitwise the quantization of the matrices side by side, scales in rows or in their tiles, one
+    master fp32 beside a bf16 one, both rounded to bf16; refused where their scales lie unalike."""
+    rng = np.random.default_rng(41)
+    gate = jnp.asarray(rng.standard_normal((2, 256, 128)), jnp.float32)
+    up = jnp.asarray(rng.standard_normal((2, 256, 256)), jnp.bfloat16)
+
+    def quantized(x, *, tiled=tiled):
+        return formats.MxFp8.quantized(x, transpose=True, rounded_to=jnp.bfloat16, tiled=tiled)
+
+    got = formats.MxFp8.concatenated([quantized(gate), quantized(up)])
+    want = quantized(jnp.concatenate([gate, up.astype(jnp.float32)], axis=-1))
+    assert got.tiled == tiled
+    for mine, theirs in ((got.codes, want.codes), (got.scales, want.scales)):
+        np.testing.assert_array_equal(np.asarray(mine).view(np.uint8), np.asarray(theirs).view(np.uint8))
+    with pytest.raises(ValueError):
+        formats.MxFp8.concatenated([quantized(gate), quantized(up, tiled=not tiled)])
+
+
+def _wide_concatenations(lowered) -> list:
+    """A lowered program's concatenations of 16-bit or wider floats (each one's operands' shapes and types):
+    values copied whole to be joined, where only their codes need be."""
+    from dew.nn.kernels import lowered as lowered_ops
+
+    def wide(operation):
+        joined = lowered_ops.typed(operation.operands)
+        return (joined if operation.name == "stablehlo.concatenate"
+                and any(dtype in ("bf16", "f16", "f32") for _, dtype in joined) else None)
+
+    return lowered_ops.read_operations(lowered, wide)
+
+
 def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_launch():
     """A B200's grouped MX chain, lowered: its three products the template's, its hidden activation the gated
-    quantize launch's (`mx_gated_quantize`), no scale transposed apart, as the down product reads them."""
+    quantize launch's (`mx_gated_quantize`), no scale transposed apart, as the down product reads them, and
+    its gate and up banks joined as their codes alone (`MxFp8.concatenated`), never copied whole."""
     from dew.nn import programs
 
     sizes = jnp.asarray([256, 128, 384], jnp.int32)
@@ -456,6 +491,7 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
     assert sum("mx_gated_quantize" in name for name in names) == 1, names
 
     assert not _scale_swizzles(lowered)
+    assert not _wide_concatenations(lowered)
 
 
 def test_a_stated_block_scaled_quantize_is_a_products_quantizing_epilogue_stage():

@@ -747,23 +747,31 @@ def mxfp8_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out
 
 
 def _mx_value(x, w, group_blocks, out_dtype, interpret, rounded=None):
-    return _mx_quantized_product(x, as_groups(w), group_blocks, transpose=True, rounded=rounded,
+    return _mx_quantized_product(x, (as_groups(w),), group_blocks, transpose=True, rounded=rounded,
                                  out_dtype=out_dtype, interpret=interpret,
                                  decoded=_mx_decoded(x.dtype, w.dtype))
 
 
-def _mx_quantized_product(x, matrices, group_blocks, *, transpose: bool, rounded, out_dtype, interpret,
+def _mx_quantized_product(x, matrices: tuple, group_blocks, *, transpose: bool, rounded, out_dtype, interpret,
                           decoded) -> jax.Array:
-    """`mxfp8_product` of `x`'s rows and `matrices` (`[groups, ..., ...]`, blocked along their rows with
+    """`mxfp8_product` of `x`'s rows and `matrices` (each `[groups, ..., ...]`, blocked along their rows with
     `transpose`, their values first rounded to `rounded` where given) quantized, as its selector decides the
     call from their shapes (`mxfp8_takes`): where it runs the template, their scales written in its tiles by
-    the quantizations themselves (`MxFp8.tiled`), no pass laying them out after."""
-    taken = mxfp8_takes(MxFp8.laid(x), MxFp8.laid(matrices, transpose=transpose), group_blocks,
-                        out_dtype=out_dtype, whole=launched_whole(x, matrices, group_blocks),
+    the quantizations themselves (`MxFp8.tiled`), no pass laying them out after. Several matrices, transposed
+    (a gated MLP's gate and up), one product of them side by side along their columns: each quantized apart
+    and their codes joined (`MxFp8.concatenated`), no copy of the matrices themselves made."""
+    if len(matrices) > 1 and not transpose:
+        raise ValueError(f"{len(matrices)} matrices side by side along their columns join as the rows of "
+                         "their transposed quantizations alone")
+    lead = matrices[0].shape[:-1]
+    joined = jax.ShapeDtypeStruct((*lead, sum(each.shape[-1] for each in matrices)), matrices[0].dtype)
+    taken = mxfp8_takes(MxFp8.laid(x), MxFp8.laid(joined, transpose=transpose), group_blocks,
+                        out_dtype=out_dtype, whole=launched_whole(x, *matrices, group_blocks),
                         interpret_on_cpu=interpret)
     tiled = taken is not None
     rows = MxFp8.quantized(x, tiled=tiled)
-    banks = MxFp8.quantized(matrices, transpose=transpose, rounded_to=rounded, tiled=tiled)
+    banks = MxFp8.concatenated([MxFp8.quantized(each, transpose=transpose, rounded_to=rounded, tiled=tiled)
+                                for each in matrices])
     return mxfp8_product(rows, banks, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret,
                          decoded=decoded, taken=taken)
 
@@ -794,7 +802,7 @@ def _one_group_tokens(x: jax.Array, group_blocks: jax.Array) -> tuple[jax.Array,
 def _mx_backward(out_dtype, interpret, residuals, cotangent, rounded=None):
     del out_dtype
     x, w, group_blocks = residuals
-    d_x = _mx_quantized_product(cotangent, as_groups(w), group_blocks, transpose=False, rounded=rounded,
+    d_x = _mx_quantized_product(cotangent, (as_groups(w),), group_blocks, transpose=False, rounded=rounded,
                                 out_dtype=x.dtype, interpret=interpret,
                                 decoded=_mx_decoded(cotangent.dtype, w.dtype))
     # Each group's tokens quantized along the tokens (the kernel gradient's contraction), every 32 of them a
@@ -852,15 +860,16 @@ _mx_projection = bind(
 def _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype, interpret, rounded=None):
     """`_mx_chain_value` of several groups' rows (a gated expert MLP's, `recipe_chain`'s `group_sizes`), whose
     up epilogue would store the hidden activation's scales transposed from each group's first row, which a
-    dense call's stores take alone: the gate's and up's products one product of their matrices side by
-    side, the activation of its halves quantized in one launch reading both (`MxFp8.gated`), never stored,
-    its scales in the tiles the down product reads where the template takes it, then the down product. Its
-    first projections' rounded products the joined product's halves."""
+    dense call's stores take alone: the gate's and up's products one product of their matrices side by side
+    (their quantizations joined, `_mx_quantized_product`), the activation of its halves quantized in one
+    launch reading both (`MxFp8.gated`), never stored, its scales in the tiles the down product reads where
+    the template takes it, then the down product. Its first projections' rounded products the joined product's
+    halves."""
     gate, up = (as_groups(each) for each in w_ins)
     width = up.shape[-1]
-    joined = _mx_quantized_product(x, jnp.concatenate([gate, up], axis=-1), group_blocks, transpose=True,
-                                   rounded=rounded, out_dtype=out_dtype, interpret=interpret,
-                                   decoded=_mx_decoded(x.dtype, up.dtype))
+    joined = _mx_quantized_product(x, (gate, up), group_blocks, transpose=True, rounded=rounded,
+                                   out_dtype=out_dtype, interpret=interpret,
+                                   decoded=_mx_decoded(x.dtype, gate.dtype, up.dtype))
     down = as_groups(w_down)
     hidden_laid = MxFp8.laid(jax.ShapeDtypeStruct((x.shape[0], width), out_dtype))
     taken = mxfp8_takes(hidden_laid, MxFp8.laid(down, transpose=True), group_blocks, out_dtype=out_dtype,

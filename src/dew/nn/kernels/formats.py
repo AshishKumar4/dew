@@ -528,6 +528,21 @@ class MxFp8:
         return cls(fake_quant.fp8_codes(scaled, stored=True), scales_in_tiles(scales) if tiled else scales,
                    tiled)
 
+    @classmethod
+    def concatenated(cls, parts: Sequence["MxFp8"]) -> "MxFp8":
+        """Operands' rows one operand's (`[..., rows, depth]` each, one depth): each row's codes and scales
+        its own, its blocks within it, so the rows of a quantization of several sources joined are their
+        quantizations' (a transposed quantization's: matrices side by side along their columns), joined
+        after quantizing rather than before. Tiled scales joined at their row tiles, each part's whole ones
+        (`tiled`)."""
+        if len({part.tiled for part in parts}) != 1:
+            raise ValueError("operands joined along their rows lay their scales alike (`MxFp8.tiled`)")
+        if len(parts) == 1:
+            return parts[0]
+        tiled = parts[0].tiled
+        return cls(jnp.concatenate([part.codes for part in parts], axis=-2),
+                   jnp.concatenate([part.scales for part in parts], axis=-4 if tiled else -2), tiled)
+
     @staticmethod
     def laid(x, *, transpose: bool = False) -> "Laid":
         """`quantized`'s operand of `x` abstract: its codes and scales as shapes and dtypes alone, what a
