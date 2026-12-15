@@ -1179,14 +1179,23 @@ def windows(corpus, *, seq_len: int = 4):
 
 
 
-def kept_by_fit(objective) -> int:
-    """How many steps one tiny fit of `objective` leaves kept whole for a trainer built anew
-    (`_candidates.candidate_for`'s), their lowerings held, from none kept."""
+def compiled_ahead(objective) -> tuple[Trainer, int]:
+    """A tiny LM of `objective` compiled ahead for an H100 from no step kept, and how many steps its search
+    leaves kept whole for a trainer built anew (`_candidates.candidate_for`'s), their lowerings held."""
+    from token_support import token_rows
+
+    from dew.nn.kernels.generation import compile_only_gpus
     from dew.training import _candidates
+    from dew.training.ahead import compile_ahead
 
     _candidates.forget_unplanned([held.candidate.lowered for held in list(_candidates._CANDIDATES.values())])
-    stepped(lm(objective=objective), steps=1)
-    return len(_candidates._CANDIDATES)
+    model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
+                              max_seq_len=SEQ)
+    trainer = Trainer(objective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
+                      mesh=MeshSpec().build(compile_only_gpus("sm90", 1, 2**36)))
+    compile_ahead(trainer, token_rows(64, 2, SEQ + 1))
+    return trainer, len(_candidates._CANDIDATES)
+
 
 class _TemplatedHead(LMObjective):
     """An LM whose whole head's tiled gradients take the template, as a GPU's plain bf16 head's do
@@ -1211,24 +1220,14 @@ def test_a_cold_plan_starts_a_head_at_its_tile_where_its_tiled_gradients_take_th
     from dew.objectives.lm import chunked
 
     if ahead:
-        from token_support import token_rows
-
-        from dew.nn.kernels.generation import compile_only_gpus
-        from dew.training.ahead import compile_ahead
-
-        model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
-                                  max_seq_len=SEQ)
-        trainer = Trainer(objective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
-                          mesh=MeshSpec().build(compile_only_gpus("sm90", 1, 2**36)))
-        compile_ahead(trainer, token_rows(64, 2, SEQ + 1))
+        trainer, kept = compiled_ahead(objective)
+        # The whole head's lowering let go with its kernels' modules as the search moved past it: the steps
+        # kept for a trainer built anew are as many as an untemplated search's (row 16858).
+        assert kept == compiled_ahead(LMObjective)[1] > 0
     else:
         trainer = lm(objective=objective)
         stepped(trainer, steps=1)
     heads = [probe["head_tile"] for probe in trainer.plan["probes"]]
-    if tiled and not ahead:
-        # The whole head's lowering let go with its kernels' modules as the search moved past it: the steps
-        # kept for a trainer built anew are as many as an untemplated fit's (row 16858).
-        assert kept_by_fit(objective) == kept_by_fit(LMObjective)
     assert heads[0] == (list(chunked.chunked_tile()) if tiled else None), heads
 
 
