@@ -635,11 +635,12 @@ def test_the_paired_keys_walk_holds_check_1_natively():
 @pytest.mark.generations("sm100", "sm103")
 @pytest.mark.skipif(here() not in ("sm100", "sm103"),
                     reason="a pair of CTAs' tensor memory is a B200's or a B300's")
-def test_the_fused_paired_keys_walk_holds_check_1_natively():
+def test_the_fused_paired_keys_walk_holds_check_1_natively(without_deterministic_ops):
     """A causal width-128 training backward fused over a pair of CTAs as the derivation offers it (pinned:
     its dQᵀ a product over the pair, each CTA its half of the head's columns, the step's score cotangents
     exchanged between the pair) holds Check 1 on a B200 or a B300 over several steps past each diagonal,
-    distinct keys and values, two query heads a key head."""
+    distinct keys and values, two query heads a key head. Its atomic dQ is offered outside deterministic
+    ops alone: a cuda lane's `REPEATABLE_GPU_FLAGS` refuse it, and Wave 6's B200 found no fused offer."""
     tokens = 1024
     spans = template.spans(tokens, tokens, 1, **CALLS["causal"])
     tiles = _paired_offer(_sd(1, tokens, 4, 128), _sd(1, tokens, 2, 128), spans, here(), fused=True)
