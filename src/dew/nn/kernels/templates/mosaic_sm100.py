@@ -396,17 +396,45 @@ def scales_tileable(scales) -> bool:
     return rows % SCALE_ROWS == 0 and columns % SCALES_A_ROW == 0
 
 
+_TILE_ORDER = (0, 3, 2, 1, 4)
+"""`scales_tiled`'s order of a row's split axes `(i // 128, (i // 32) % 4, i % 32, j // 4, j % 4)`: the
+tile's row of tiles, its column of tiles, its lane, then the lane's 16 bytes (each quarter of 128 rows' four
+scales a row). Its own inverse, so `scales_untiled` undoes it with the same order."""
+
+
+def _in_tile_order(split: jax.Array, lead: int) -> jax.Array:
+    """`split`'s five tile axes past its `lead` ones in `_TILE_ORDER`."""
+    return jnp.transpose(split, (*range(lead), *(lead + axis for axis in _TILE_ORDER)))
+
+
 def scales_tiled(scales: jax.Array) -> jax.Array:
     """Block scales `[..., rows, scales]` laid out in their tiles (`scale_tiles`): row `i`'s scale `j` at
-    `[i // 128, j // 4, i % 32, (i // 32) % 4 * 4 + j % 4]`, as `async_copy_scales_to_tmem` documents their
-    preparation."""
+    `[i // 128, j // 4, i % 32, (i // 32) % 4 * 4 + j % 4]` (`scale_tile_place`), as
+    `async_copy_scales_to_tmem` documents their preparation."""
     *lead, rows, columns = scales.shape
     lanes = SCALE_TILE[0]
-    tiled = scales.reshape(*lead, rows // SCALE_ROWS, SCALE_ROWS // lanes, lanes, columns // SCALES_A_ROW,
+    split = scales.reshape(*lead, rows // SCALE_ROWS, SCALE_ROWS // lanes, lanes, columns // SCALES_A_ROW,
                            SCALES_A_ROW)
-    order = tuple(range(len(lead)))
-    tiled = jnp.transpose(tiled, (*order, *(len(lead) + axis for axis in (0, 3, 2, 1, 4))))
-    return tiled.reshape(*lead, *scale_tiles(rows, columns))
+    return _in_tile_order(split, len(lead)).reshape(*lead, *scale_tiles(rows, columns))
+
+
+def scales_untiled(tiled: jax.Array) -> jax.Array:
+    """Block scales laid out in their tiles (`scales_tiled`'s `[..., rows // 128, scales // 4, 32, 16]`)
+    back in their rows, `[..., rows, scales]`: the same order undone."""
+    *lead, row_tiles, column_tiles, lanes, _ = tiled.shape
+    split = tiled.reshape(*lead, row_tiles, column_tiles, lanes, SCALE_ROWS // lanes, SCALES_A_ROW)
+    rows = _in_tile_order(split, len(lead))
+    return rows.reshape(*lead, row_tiles * SCALE_ROWS, column_tiles * SCALES_A_ROW)
+
+
+def scale_tile_place(row, scale, scales: int):
+    """Where row `row`'s scale `scale` (ints or index arrays, broadcast together) of rows of `scales` scales
+    each lies in their tiles (`scales_tiled`) read as rows of a tile's lane width, `[rows // 128 * scales //
+    4 * 32, 16]`: its row and its column there, as a launch stores them (`rows.map_blocks`' `tiled`)."""
+    lanes = SCALE_TILE[0]
+    tile = row // SCALE_ROWS * (scales // SCALES_A_ROW) + scale // SCALES_A_ROW
+    return (tile * lanes + row % lanes,
+            row // lanes % (SCALE_ROWS // lanes) * SCALES_A_ROW + scale % SCALES_A_ROW)
 
 
 def scale_memory(tiles: tuple[int, ...], stages: int) -> tuple[int, int]:

@@ -1587,8 +1587,10 @@ def test_block_scaled_steps_charge_the_emitted_instruction_lengths(platform):
         for choice in ("nvfp4", "mxfp8"):
             run, args = _block_scaled(choice, (2,))
             body = jax.make_jaxpr(run)(*args).jaxpr
-            [kernel] = [eqn for eqn in programs.equations(body)
-                        if eqn.primitive in programs.NATIVE_KERNELS and eqn.params.get("cost_estimate")]
+            # The product's launch: the one native kernel stating FLOPs (its quantize launch, a row launch,
+            # states none, or no cost at all).
+            [kernel] = [eqn for eqn in programs.equations(body) if eqn.primitive in programs.NATIVE_KERNELS
+                        and (estimate := eqn.params.get("cost_estimate")) is not None and estimate.flops]
             flops = 2 * 256 * 2048 * 768
             assert kernel.params["cost_estimate"].flops == flops
             work = emission.work_of(kernel)
