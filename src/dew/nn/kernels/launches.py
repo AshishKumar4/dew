@@ -5,7 +5,9 @@ axis splits, where every device would run the whole batch (rows 1897, 1923, 4077
 import contextlib
 import contextvars
 import functools
+import itertools
 import math
+import operator
 import threading
 from collections.abc import Callable, Mapping, Sequence
 
@@ -152,23 +154,29 @@ launch past one is refused (`CUDA_ERROR_INVALID_VALUE`)."""
 def launch_order(grid: tuple[int, ...], names: tuple[str, ...], cluster: tuple[int, ...] = ()
                  ) -> tuple[tuple[int, ...], tuple[str, ...]]:
     """`grid` and its axes' `names` in an order Mosaic GPU launches within CUDA's grid (`CUDA_GRID`):
-    their own where it fits, which its caller laid for its cache; else with each axis past a grid's y and z
-    bound moved last, the rest in their order. Mosaic GPU pads a grid to three axes at its front, folds those
+    their own where it fits, which its caller laid for its cache; else the order of them that fits moving
+    fewest axes, then the earliest such. Mosaic GPU pads a grid to three axes at its front, folds those
     before its last two into one, and reverses it, its cluster alike (Pallas iterates row-major, CUDA
     column-major: `lower_jaxpr_to_module`), so a grid's last axis is its blocks' x, the one CUDA takes past
-    65,535 blocks: a routed combine's 65,536 tokens, its first axis, launched along y, which CUDA refused. A
-    body reads its coordinates by name (`lax.axis_index`, `block_reads.fresh_index` through `grid`), so the
-    order moves which blocks issue first, never what a block does, and a block issues after each before it
-    along every axis still. Refused, naming the grid, where no such order fits."""
+    65,535 blocks, and the product of all but its last two its z: a routed combine's 65,536 tokens, its first
+    axis, launched along y, and a packed recurrence walk's 16,392 sequences times its 8 heads (131,136)
+    folded into z, which CUDA refuses. A body reads its coordinates by name (`lax.axis_index`,
+    `block_reads.fresh_index` through `grid`), so the order moves which blocks issue first, never what a
+    block does, and a block issues after each before it along every axis still. Refused, naming the grid,
+    where no order fits."""
     if _launches_within(grid, cluster):
         return grid, names
-    order = sorted(range(len(grid)), key=lambda axis: grid[axis] > CUDA_GRID[1])
-    moved = tuple(grid[axis] for axis in order)
-    if len(names) != len(grid) or not _launches_within(moved, cluster):
+    axes = range(len(grid))
+    # Fewest axes moved first, then the earliest order: the caller's layout kept as nearly as fits.
+    orders = sorted(itertools.permutations(axes),
+                    key=lambda order: (sum(map(operator.ne, order, axes)), order))
+    order = next((order for order in orders
+                  if _launches_within(tuple(grid[axis] for axis in order), cluster)), None)
+    if order is None or len(names) != len(grid):
         named = dict(zip(names, grid, strict=True)) if len(names) == len(grid) else grid
         raise ValueError(f"no order of a Mosaic GPU grid {named} (cluster {cluster}) launches within CUDA's "
                          f"grid of {CUDA_GRID} blocks along x, y and z")
-    return moved, tuple(names[axis] for axis in order)
+    return tuple(grid[axis] for axis in order), tuple(names[axis] for axis in order)
 
 
 def _launches_within(grid: tuple[int, ...], cluster: tuple[int, ...]) -> bool:
