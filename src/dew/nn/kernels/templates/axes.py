@@ -187,7 +187,8 @@ def at_rows(array: jax.Array, axes: Sequence[str], group_sizes: jax.Array, rows:
 def _rows_groups(sizes: jax.Array, rows: int) -> jax.Array:
     """Each of `rows` rows' group among `sizes` (`jnp.repeat`'s table): a one at each group's first row (one
     past the rows dropped), their running count less one, a row past the groups' the last's: every one
-    within `[0, G)`, an empty group's first row its successor's."""
+    within `[0, G)`, an empty group's first row its successor's, of at least one group (a bank's experts, a
+    matrix's groups)."""
     marks = jnp.zeros((rows,), jnp.int32).at[jnp.cumsum(sizes) - sizes].add(1, mode="drop")
     return jnp.cumsum(marks) - 1
 
