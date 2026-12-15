@@ -286,7 +286,7 @@ class RoutedCase:
     """A routed sum as its selector reads it (`ROUTED`): whether the target's generation is a CUDA GPU of
     sm80 or later, which the rows' launches lower for (`placed`, an interpreted check's assumed one among
     them), whether every device reads the routes whole (`whole`: no mesh axis splits them, as a token's
-    table reads its rows across one), and the rows' dtype."""
+    table reads its rows across one), and the dtype its floating operands promote to."""
 
     placed: bool
     whole: bool
@@ -302,9 +302,11 @@ ROUTED_SUPPORTS: tuple[Requirement[RoutedCase], ...] = (
     Requirement('placement', lambda case: case.whole,
                 "a mesh axis splits the routes, across which a token's table reads its rows", row=INHERENT),
     Requirement('dtype', lambda case: case.dtype in ROUTED_DTYPES,
-                lambda case: f"the launches read bf16, fp16 or fp32 rows, not {case.dtype}", row=INHERENT),
+                lambda case: f"the launches read bf16, fp16 or fp32 rows, not {case.dtype}", row=INHERENT,
+                kind='handoff'),
 )
-"""What the routed sums' launches need of a call."""
+"""What the routed sums' launches need of a call: rows of another dtype (a float64 truth's) handed to XLA's
+sums even where the launches are named."""
 
 ROUTED: Op[RoutedCase] = Op(
     generation.Choice.ROUTED_SUM, (Kernel('pallas', ROUTED_SUPPORTS), Kernel('xla', (), generic=True)),
@@ -321,7 +323,8 @@ def _routed_launch(rows: jax.Array, *operands: jax.Array) -> bool:
     its selector decides (`ROUTED`), its route reported."""
     cuda = generation.capability(generation.device_generation())
     case = RoutedCase(cuda is not None and cuda >= (8, 0), launched_whole(rows, *operands),
-                      jnp.dtype(rows.dtype))
+                      jnp.result_type(rows, *(operand for operand in operands
+                                              if jnp.issubdtype(operand.dtype, jnp.floating))))
     return select(ROUTED, case).kernel == 'pallas'
 
 
