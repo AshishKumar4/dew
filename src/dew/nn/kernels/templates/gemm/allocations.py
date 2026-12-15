@@ -203,9 +203,10 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
     staged = side_columns(family, part[1], read, epilogue_axes)
     sides = family.staging('side', [(axes.named(axes.held(side_axes), axes.run_columns(
                                          {'rows': part[0], 'columns': staged}, side_axes)), typed(side))
-                                    for side_axes, side in zip(epilogue_axes, epilogue_dtypes, strict=True)])
+                                    for side_axes, side in zip(epilogue_axes, epilogue_dtypes, strict=True)],
+                            tiles.warpgroups)
     held = family.staging('fixed', [(axes.named(axes.held(prologue_axes[i]), extent),
-                                     typed(prologue_dtypes[i])) for i in fixed])
+                                     typed(prologue_dtypes[i])) for i in fixed], tiles.warpgroups)
     shared = packing.shared_decode(tiles, interpret=interpret)
     # A swapped call's rows of codes beside a 16-bit matrix, each consumer's converted on its own (row 5387).
     own_rows = packing.converted(rhs_dtype, dtype)
@@ -321,7 +322,7 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
               **{f'ring_{2 + position}': (axes.named(axes.held(prologue_axes[i]), extent),
                                           prologue_dtypes[i]) for position, i in enumerate(stepped)}}
     held = family.staging('fixed', [(axes.named(axes.held(prologue_axes[i]), extent),
-                                     typed(prologue_dtypes[i])) for i in fixed])
+                                     typed(prologue_dtypes[i])) for i in fixed], tiles.warpgroups)
     # Two consumers meet at their halves' boundaries (`_staged_halves`); one meets none, nor do two reading
     # their stages as loaded.
     meeting = (family.meeting(tiles.warpgroups),) if tiles.warpgroups > 1 and not unstaged else ()

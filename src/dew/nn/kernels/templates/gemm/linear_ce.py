@@ -87,7 +87,7 @@ def linear_ce_allocations(tiles: Tiles, family: mosaic.Family, *, dtype, transpo
     side_specs = [((tiles.share,), typed(jnp.int32))]
     if has_bias:
         side_specs.append(((columns,), typed(jnp.float32)))
-    sides = family.staging("side", side_specs)
+    sides = family.staging("side", side_specs, tiles.warpgroups)
     stored = (((tiles.share, columns), dtype),) if logits else ()
     return Allocations(blocks, (sides["side_smems"], sides["side_barriers"]), stored,
                        (((tiles.share, columns), jnp.float32),), ("matrix",), (), copied=('rows',))
@@ -401,7 +401,7 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
         side_specs = [((tiles.share,), targets_gmem)]
         if bias_gmem is not None:
             side_specs.append(((block_n,), bias_gmem))
-        sides = family.staging("side", side_specs)
+        sides = family.staging("side", side_specs, tiles.warpgroups)
         family.scoped(scope, sides["side_smems"], sides["side_barriers"],
                       streams=family.streams(allocations.blocks, tiles.stages, tiles.sharing,
                                              multicast=multicast(tiles, family, allocations.shared)))
