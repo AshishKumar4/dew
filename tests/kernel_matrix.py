@@ -96,7 +96,7 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
     "sinkhorn": {
         "generation": ("sm90", "sm80"),
         "dtype": ("float32", "bfloat16"),
-        "size": ("4", "8"),
+        "size": ("4", "6"),
     },
     "memory_blend": {
         "generation": ("sm90", "sm80"),

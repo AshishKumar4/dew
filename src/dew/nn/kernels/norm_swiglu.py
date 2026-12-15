@@ -1438,19 +1438,11 @@ def packed_swiglu(gate_up, portable, *, axes=None):
     return manual_map(local, (in_spec,), out_spec)(gate_up)
 
 
-SINKHORN_SIZE = 8
-"""The widest `[H, H]` matrix the Sinkhorn kernel holds in registers, its `H * H` entries a row of its own."""
-
-SINKHORN_ROWS = 128
-"""The Sinkhorn launches' heuristic matrices a program: the forward holds each one's entries, the reverse
-each step's results and line sums beside them, every entry an fp32 register."""
-
-
 @dataclasses.dataclass(frozen=True)
 class SinkhornCase:
     """A softmax normalized by Sinkhorn's alternating sums as its selector reads it (`SINKHORN`): its logits'
-    `dtypes`, whether they hold nonempty square matrices the kernel's registers take (`size_fits`) and whether
-    their mesh placement fits (`placed`)."""
+    `dtypes`, whether they hold nonempty square matrices whose launches hold each in one thread's registers
+    (`size_fits`, `sinkhorn_checkpoints`) and whether their mesh placement fits (`placed`)."""
     dtypes: tuple[np.dtype, ...]
     size_fits: bool
     placed: bool
@@ -1461,30 +1453,52 @@ SINKHORN_SUPPORTS: tuple[Requirement[SinkhornCase], ...] = (
                 "the Sinkhorn kernel needs a Pallas Triton lowering", row=INHERENT),
     *_dtype_requirements('Sinkhorn', SinkhornCase),
     Requirement('size', lambda case: case.size_fits,
-                f"the Sinkhorn kernel holds nonempty square [..., H, H] matrices of H up to {SINKHORN_SIZE}, "
-                "each in registers", row=INHERENT),
+                "the Sinkhorn kernel holds nonempty square [..., H, H] matrices whose reverse fits a "
+                "thread's registers at one kept state (`sinkhorn_checkpoints`)", row=INHERENT),
     Requirement('placement', lambda case: case.placed,
                 "a mesh splits the Sinkhorn logits by automatic axes the caller does not name, or across a "
                 "matrix", row='ledger 822'),
 )
-"""The Sinkhorn kernel's requirements: fp32, bf16 or fp16 square matrices small enough for its registers,
+"""The Sinkhorn kernel's requirements: fp32, bf16 or fp16 square matrices whose launches hold one a thread,
 placed as it reads them, each matrix whole on a shard."""
 
 SINKHORN: Op[SinkhornCase] = Op(Choice.SINKHORN, (Kernel[SinkhornCase]('pallas', SINKHORN_SUPPORTS),
-                                                  Kernel('xla', (), generic=True)), lambda case: 'xla')
-"""The Sinkhorn selector: XLA's arithmetic (its loop of small fusions) until a receipt measures the kernel's
-one launch a pass against it; a kernel named per call or by `chosen` runs as named."""
+                                                  Kernel('xla', (), generic=True)))
+"""The Sinkhorn selector: the fused launches wherever they take the call (one a pass, each matrix's every
+step in a thread's registers, where XLA runs a loop of small fusions over the whole tensor a step); a kernel
+named per call or by `chosen` runs as named."""
 
 
-def sinkhorn_kernel(implementation: str, logits, *, axes=None) -> str:
-    """Resolve a softmax normalized by Sinkhorn's sums over `logits` `[..., H, H]` (`softmax_sinkhorn`).
-    `axes`, the logits' logical axes, places the kernel on a mesh, each matrix whole (`_placed`)."""
+def sinkhorn_kernel(implementation: str, logits, iters: int, *, axes=None) -> str:
+    """Resolve a softmax normalized by Sinkhorn's sums `iters` times over `logits` `[..., H, H]`
+    (`softmax_sinkhorn`). `axes`, the logits' logical axes, places the kernel on a mesh, each matrix whole
+    (`_placed`)."""
     size = logits.shape[-1] if logits.ndim >= 2 else 0
     case = SinkhornCase(dtypes=(jnp.dtype(logits.dtype),),
-                        size_fits=logits.shape[-2:] == (size, size) and 0 < size <= SINKHORN_SIZE
-                        and logits.size > 0,
+                        size_fits=logits.shape[-2:] == (size, size) and size > 0 and logits.size > 0
+                        and sinkhorn_checkpoints(size, iters, WARP_MATRICES) is not None,
                         placed=_placed((logits,), _shard_spec(axes, logits), whole_last=2))
     return _selected(SINKHORN, case, implementation)
+
+
+WARP_MATRICES = 4
+"""The warps of a Sinkhorn launch's heuristic program, a matrix a thread."""
+
+
+def sinkhorn_checkpoints(size: int, iters: int, warps: int) -> int | None:
+    """The fewest normalizations between the states a Sinkhorn reverse keeps (`_sinkhorn_pulled`) of an
+    `[size, size]` matrix normalized `iters` times, a matrix a thread of `warps` warps, so its live fp32
+    values fit the thread's registers (`rows.thread_registers`): its kept states, its softmax, the state it
+    recomputes and the line sums it divides by, and its result's cotangent and the one it forms, each a
+    matrix (its forward holds two and the sums, fewer); None where even one kept state does not fit."""
+    from dew.nn.kernels.templates import rows
+
+    entries, steps = size * size, len(_sinkhorn_order(iters))
+    held = rows.thread_registers(warps)
+    kept = (held - size) // entries - 4
+    if kept < 1:
+        return None
+    return -(-steps // min(kept, steps))
 
 
 def _softmaxed(cells: list, size: int) -> list:
@@ -1507,39 +1521,59 @@ def _lines(size: int, columns: bool) -> list[list[int]]:
     return [[at * size + line if columns else line * size + at for at in range(size)] for line in range(size)]
 
 
-def _sinkhorn_steps(cells: list, size: int, iters: int, eps: float) -> tuple[list, list]:
+def _sinkhorn_order(iters: int) -> list[bool]:
+    """Each normalization of a Sinkhorn pass `iters` long, whether it normalizes the columns: its columns
+    first, then `iters - 1` times its rows and its columns (`hyper_connections.sinkhorn`)."""
+    return [True] + [False, True] * max(iters - 1, 0)
+
+
+def _normalized(cells: list, size: int, columns: bool, eps: float) -> tuple[list, list]:
+    """A tile of matrices (`cells`, `size * size` entries) with each entry over its line's sum plus `eps`
+    (its column's where `columns`, else its row's), and those sums, a line each (`_lines`)."""
+    lines = _lines(size, columns)
+    sums = [functools.reduce(jnp.add, [cells[at] for at in line]) + eps for line in lines]
+    found = list(cells)
+    for line, total in zip(lines, sums, strict=True):
+        for at in line:
+            found[at] = cells[at] / total
+    return found, sums
+
+
+def _sinkhorn_steps(cells: list, size: int, iters: int, eps: float) -> list:
     """A tile of matrices (`cells`, `_softmaxed`'s plus `eps`) normalized as `hyper_connections.sinkhorn`
-    normalizes one: its columns, then `iters - 1` times its rows and its columns, each entry over its line's
-    sum plus `eps`. The result and each step's lines' places, their sums plus `eps` and its entries, which the
-    reverse reads (`_sinkhorn_pulled`)."""
-    steps = []
-
-    def normalized(cells: list, columns: bool) -> list:
-        lines = _lines(size, columns)
-        sums = [functools.reduce(jnp.add, [cells[at] for at in line]) + eps for line in lines]
-        found = list(cells)
-        for line, total in zip(lines, sums, strict=True):
-            for at in line:
-                found[at] = cells[at] / total
-        steps.append((lines, sums, found))
-        return found
-
-    cells = normalized(cells, columns=True)
-    for _ in range(max(iters - 1, 0)):
-        cells = normalized(normalized(cells, columns=False), columns=True)
-    return cells, steps
+    normalizes one (`_sinkhorn_order`), each entry over its line's sum plus `eps`."""
+    for columns in _sinkhorn_order(iters):
+        cells, _ = _normalized(cells, size, columns, eps)
+    return cells
 
 
-def _sinkhorn_pulled(cotangent: list, softmax: list, steps: list, size: int) -> list:
-    """The logits' cotangent of a tile of matrices from their result's (`cotangent`): back through each step
-    of `_sinkhorn_steps` (an entry over its line's sum `s`, `y = x / s`: `(dy - sum(dy * y)) / s` along the
-    line), then the softmax's rows (`softmax`, `_softmaxed`'s: `p * (dp - sum(dp * p))` along each row)."""
-    for lines, sums, found in reversed(steps):
+def _sinkhorn_pulled(cotangent: list, softmax: list, size: int, iters: int, eps: float, every: int,
+                     kept_apart: Callable[[list], list]) -> list:
+    """The logits' cotangent of a tile of matrices from their result's (`cotangent`): back through each
+    normalization of `_sinkhorn_steps` (an entry over its line's sum `s`, `y = x / s`: `(dy - sum(dy * y)) /
+    s` along the line), then the softmax's rows (`softmax`, `_softmaxed`'s: `p * (dp - sum(dp * p))` along
+    each row). Each normalization's input recomputed from the state kept before it (`every` normalizations
+    apart, `sinkhorn_checkpoints`), so a thread holds those states, not every step's: the reverse's
+    arithmetic and result the same at every `every`. Each recomputation starts from its kept state as
+    `kept_apart` returns it (`_kept_apart`: an opaque copy in a launch), so no compiler merges it with the
+    forward's or another's and holds every state again."""
+    order = _sinkhorn_order(iters)
+    kept, state = [], [each + eps for each in softmax]
+    for at, columns in enumerate(order):
+        if at % every == 0:
+            kept.append(state)
+        if at < len(order) - 1:
+            state, _ = _normalized(state, size, columns, eps)
+    for at in reversed(range(len(order))):
+        state = kept_apart(kept[at // every])
+        for earlier in range(at - at % every, at):
+            state, _ = _normalized(state, size, order[earlier], eps)
+        found, sums = _normalized(state, size, order[at], eps)
         pulled = list(cotangent)
-        for line, total in zip(lines, sums, strict=True):
-            along = functools.reduce(jnp.add, [cotangent[at] * found[at] for at in line])
-            for at in line:
-                pulled[at] = (cotangent[at] - along) / total
+        for line, total in zip(_lines(size, order[at]), sums, strict=True):
+            along = functools.reduce(jnp.add, [cotangent[place] * found[place] for place in line])
+            for place in line:
+                pulled[place] = (cotangent[place] - along) / total
         cotangent = pulled
     found = list(cotangent)
     for line in _lines(size, columns=False):
@@ -1549,26 +1583,43 @@ def _sinkhorn_pulled(cotangent: list, softmax: list, steps: list, size: int) -> 
     return found
 
 
-@tuning.lowered_once(('name', 'size', 'iters', 'eps', 'reverse', 'config', 'interpret'))
-def _sinkhorn_rows(*operands, name: str, size: int, iters: int, eps: float, reverse: bool,
+def _kept_apart(state: list, *, interpret: bool) -> list:
+    """A kept Sinkhorn state (`_sinkhorn_pulled`) as a recomputation reads it: in a launch each entry an
+    opaque copy (inline PTX, which no compiler merges or moves: Pallas Triton lowers it impure), so the
+    recomputation is its own values, as `jax.checkpoint`'s barrier keeps a rematerialization apart; as it is
+    where interpreted."""
+    if interpret:
+        return state
+    from jax.experimental.pallas import triton as pltriton
+
+    def copied(each):
+        typed = jax.ShapeDtypeStruct(each.shape, each.dtype)
+        return pltriton.elementwise_inline_asm("mov.b32 $0, $1;", args=[each], constraints="=r,r", pack=1,
+                                               result_shape_dtypes=[typed])[0]
+
+    return [copied(each) for each in state]
+
+
+@tuning.lowered_once(('name', 'size', 'iters', 'eps', 'reverse', 'every', 'config', 'interpret'))
+def _sinkhorn_rows(*operands, name: str, size: int, iters: int, eps: float, reverse: bool, every: int,
                    config: BlockConfig, interpret: bool):
     """A Sinkhorn launch (`rows.pointwise`) over `[matrices, size * size]` operands, a matrix a row, each of
-    its entries a column range of its own, every program `config`'s matrices: the forward the logits' softmax
-    plus `eps` normalized `iters` times (`_sinkhorn_steps`), or with `reverse` the logits' cotangent from the
-    result's, its forward recomputed in registers (`_sinkhorn_pulled`). Lowered once a configuration."""
+    its entries a column range of its own, every program `config`'s matrices, one a thread: the forward the
+    logits' softmax plus `eps` normalized `iters` times (`_sinkhorn_steps`), or with `reverse` the logits'
+    cotangent from the result's, its forward recomputed in registers from the states kept `every`
+    normalizations apart (`_sinkhorn_pulled`). Lowered once a configuration."""
     from dew.nn.kernels.templates import rows
 
     entries = size * size
 
     def forward(*cells):
         softmax = _softmaxed([each.astype(jnp.float32) for each in cells], size)
-        return tuple(_sinkhorn_steps([each + eps for each in softmax], size, iters, eps)[0])
+        return tuple(_sinkhorn_steps([each + eps for each in softmax], size, iters, eps))
 
     def backward(*cells):
         softmax = _softmaxed([each.astype(jnp.float32) for each in cells[:entries]], size)
-        _, steps = _sinkhorn_steps([each + eps for each in softmax], size, iters, eps)
-        return tuple(_sinkhorn_pulled([each.astype(jnp.float32) for each in cells[entries:]], softmax, steps,
-                                      size))
+        return tuple(_sinkhorn_pulled([each.astype(jnp.float32) for each in cells[entries:]], softmax, size,
+                                      iters, eps, every, functools.partial(_kept_apart, interpret=interpret)))
 
     (found,) = rows.pointwise(operands, backward if reverse else forward, name=name,
                               parts=(entries,) * len(operands), output_parts=(entries,),
@@ -1579,14 +1630,30 @@ def _sinkhorn_rows(*operands, name: str, size: int, iters: int, eps: float, reve
 
 @dataclasses.dataclass(frozen=True)
 class _Matrices(_Rows):
-    """A Sinkhorn launch over `[matrices, H * H]` operands (`_sinkhorn_rows`): `SINKHORN_ROWS` matrices a
-    program, four warps."""
+    """A Sinkhorn launch over `[matrices, H * H]` operands (`_sinkhorn_rows`): a matrix a thread, its warps'
+    threads' matrices a program (`WARP_MATRICES` warps' at its heuristic)."""
 
     def _get_heuristics_config(self, ba) -> BlockConfig:
-        return BlockConfig(SINKHORN_ROWS, 4)
+        return _matrices_a_program(WARP_MATRICES)
 
     def variants(self, ba) -> tuple[BlockConfig, ...]:
-        return _neighbours(ba.heuristics_config, block=(32, 4 * SINKHORN_ROWS), warps=WARPS)
+        warps = (WARP_MATRICES // 2, WARP_MATRICES, WARP_MATRICES * 2)
+        return tuple(dict.fromkeys(_matrices_a_program(each) for each in warps))
+
+
+def _matrices_a_program(warps: int) -> BlockConfig:
+    """A Sinkhorn program of `warps` warps, a matrix each of their threads."""
+    from dew.nn.kernels.templates import rows
+
+    return BlockConfig(warps * rows.warp_threads(), warps)
+
+
+def _checkpoints(size: int, iters: int, config: BlockConfig) -> int:
+    """`sinkhorn_checkpoints` at `config`'s warps, a launch's own (its selector asked first)."""
+    every = sinkhorn_checkpoints(size, iters, config.warps)
+    if every is None:
+        raise ValueError(f"a Sinkhorn reverse of {size} x {size} matrices fits no thread's registers")
+    return every
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1598,19 +1665,21 @@ class SinkhornForward(_Matrices):
     def _fwd(self, logits: jax.Array, *, size: int, iters: int, eps: float, interpret: bool,
              config: BlockConfig, return_residuals: bool = False):
         return _sinkhorn_rows(logits, name="sinkhorn_forward", size=size, iters=iters, eps=eps, reverse=False,
-                              config=config, interpret=interpret), None
+                              every=1, config=config, interpret=interpret), None
 
 
 @dataclasses.dataclass(frozen=True)
 class SinkhornBackward(_Matrices):
-    """The Sinkhorn reverse launch: the logits' cotangent, each matrix's forward recomputed in registers."""
+    """The Sinkhorn reverse launch: the logits' cotangent, each matrix's forward recomputed in registers from
+    the states it keeps (`sinkhorn_checkpoints`)."""
 
     ROWS: ClassVar[tuple[str, ...]] = ('logits', 'cotangent')
 
     def _fwd(self, logits: jax.Array, cotangent: jax.Array, *, size: int, iters: int, eps: float,
              interpret: bool, config: BlockConfig, return_residuals: bool = False):
         return _sinkhorn_rows(logits, cotangent, name="sinkhorn_backward", size=size, iters=iters, eps=eps,
-                              reverse=True, config=config, interpret=interpret), None
+                              reverse=True, every=_checkpoints(size, iters, config), config=config,
+                              interpret=interpret), None
 
 
 _SINKHORN_FORWARD = SinkhornForward()
@@ -1646,17 +1715,14 @@ def softmax_sinkhorn(logits, iters: int, eps: float, portable, *, axes=None):
     return _per_shard(local, axes, (logits,), (False,))
 
 
-BLEND_LANES = 8
-"""The most lanes the memory blend's launch mixes, each lane and each of its matrix's entries a range a
-program holds of its own."""
-
-
 @dataclasses.dataclass(frozen=True)
 class BlendCase:
     """A cross-pass memory's blend as its selector reads it (`MEMORY_BLEND`): the `dtypes` it reads, whether
-    its operands are laid as the kernel reads them (`shape_fits`) and whether their mesh placement fits."""
+    its operands are laid as the kernel reads them (`shape_fits`), whether its launches' live values fit a
+    thread's registers (`lanes_fit`, `blend_fits`) and whether their mesh placement fits."""
     dtypes: tuple[np.dtype, ...]
     shape_fits: bool
+    lanes_fit: bool
     placed: bool
 
 
@@ -1665,18 +1731,22 @@ BLEND_SUPPORTS: tuple[Requirement[BlendCase], ...] = (
                 "the memory blend needs a Pallas Triton lowering", row=INHERENT),
     *_dtype_requirements('the memory blend', BlendCase),
     Requirement('shape', lambda case: case.shape_fits,
-                f"the memory blend takes lanes [H, ..., D] of H up to {BLEND_LANES}, a mixing [..., H, H], "
-                "rates [..., H] and a total [..., D] over the same rows", row=INHERENT),
+                "the memory blend takes nonempty lanes [H, ..., D], a mixing [..., H, H], rates [..., H] and "
+                "a total [..., D] over the same rows", row=INHERENT),
+    Requirement('lanes', lambda case: case.lanes_fit,
+                "the memory blend's launches hold each row's mixing, its rates and their elements' lanes in "
+                "a thread's registers (`blend_fits`), more lanes than fit", row=INHERENT),
     Requirement('placement', lambda case: case.placed,
                 "a mesh splits the memory blend's operands by automatic axes the caller does not name, or "
                 "across its features", row='ledger 822'),
 )
-"""The memory blend's requirements: fp32, bf16 or fp16 operands laid as its launch reads them, placed so."""
+"""The memory blend's requirements: fp32, bf16 or fp16 operands laid as its launch reads them, its live
+values a thread's registers, placed so."""
 
 MEMORY_BLEND: Op[BlendCase] = Op(Choice.MEMORY_BLEND, (Kernel[BlendCase]('pallas', BLEND_SUPPORTS),
-                                                       Kernel('xla', (), generic=True)), lambda case: 'xla')
-"""The memory blend's selector: XLA's arithmetic until a receipt measures the kernel's one launch a pass
-against it; a kernel named per call or by `chosen` runs as named."""
+                                                       Kernel('xla', (), generic=True)))
+"""The memory blend's selector: the fused launch wherever it takes the call (one launch over the tokens' rows,
+where XLA forms the mixed lanes apart); a kernel named per call or by `chosen` runs as named."""
 
 
 def blend_kernel(implementation: str, lanes, mixing, rate, total, *, axes=None) -> str:
@@ -1684,11 +1754,21 @@ def blend_kernel(implementation: str, lanes, mixing, rate, total, *, axes=None) 
     logical axes (`[..., D]`), place the kernel on a mesh, each token's lanes and features whole."""
     size, rows = (lanes.shape[0], lanes.shape[1:-1]) if lanes.ndim >= 2 else (0, ())
     case = BlendCase(dtypes=tuple(jnp.dtype(each.dtype) for each in (lanes, mixing, rate, total)),
-                     shape_fits=(0 < size <= BLEND_LANES and lanes.size > 0
-                                 and mixing.shape == (*rows, size, size) and rate.shape == (*rows, size)
-                                 and total.shape == lanes.shape[1:]),
+                     shape_fits=(size > 0 and lanes.size > 0 and mixing.shape == (*rows, size, size)
+                                 and rate.shape == (*rows, size) and total.shape == lanes.shape[1:]),
+                     lanes_fit=size > 0 and blend_fits(size, _blend_config(size)),
                      placed=_placed((total, mixing, rate), _shard_spec(axes, total), whole_last=1))
     return _selected(MEMORY_BLEND, case, implementation)
+
+
+def blend_fits(size: int, config: BlockConfig) -> bool:
+    """Whether a memory blend's launch of `size` lanes at `config` holds its live fp32 values in a thread's
+    registers (`rows.thread_registers`): a row's mixing and rates, and a thread's share of the program's
+    elements (`config.block` over its threads) of each lane read and each lane formed, and of the total."""
+    from dew.nn.kernels.templates import rows
+
+    share = max(1, config.block // (config.warps * rows.warp_threads()))
+    return size * size + size + (2 * size + 1) * share <= rows.thread_registers(config.warps)
 
 
 def _blend_arithmetic(size: int) -> tuple[Callable, Callable]:
@@ -1747,9 +1827,15 @@ class _Blends(_Rows):
     rounded up to a power of two, as Triton's ranges are) of its rows' elements, four warps."""
 
     def _get_heuristics_config(self, ba) -> BlockConfig:
-        from dew.nn.kernels.templates import scan
+        return _blend_config(ba.arguments['size'])
 
-        return BlockConfig(max(scan.THREADS, ROW_BLOCK // pl.next_power_of_2(ba.arguments['size'])), 4)
+
+def _blend_config(size: int) -> BlockConfig:
+    """A memory blend's heuristic program of `size` lanes: `ROW_BLOCK` over its lanes (their count rounded up
+    to a power of two, as Triton's ranges are) of its rows' elements, at least a warpgroup's, four warps."""
+    from dew.nn.kernels.templates import scan
+
+    return BlockConfig(max(scan.THREADS, ROW_BLOCK // pl.next_power_of_2(size)), 4)
 
 
 @dataclasses.dataclass(frozen=True)
