@@ -481,9 +481,10 @@ class Realization:
     backward forms constrained to its own (`dew.nn.sharding.constrained`), so the partitioner reduce-scatters
     it to the parameter's placement rather than summing it whole (row 15877), a launch stating its own
     pullback placing its own; without `launch`, a meaning's own first-order reverse beside its value,
-    `pulled` and `forward` as a launch's (a stated reverse: an inverse's transpose, a spread's compensated
-    sum), its forward mode and every order above the first the meaning's, its span its realization's kind
-    (`Protected` where None), no launch's barriers;
+    `pulled`, `forward` and `nested` as a launch's (a stated reverse: an inverse's transpose, a spread's
+    compensated sum; unnested, a value its forward names, `checkpoint_name`, a residual an enclosing remat
+    policy keeps, never replayed), its forward mode and every order above the first the meaning's, its span
+    its realization's kind (`Protected` where None), no launch's barriers;
     `layout` its operands' layout (`dew.algebra.tangents.tangent`), a rows layout reducing `axes(*static)`
     (every axis where None); `schedule(*tangents)` the operands' tangents as the derivative takes them,
     values unchanged, its reverse mode the dual's (a formation barrier, `with_tangents_formed`);
@@ -523,10 +524,12 @@ class Realization:
     logical one's, and every order of it the meaning's derivative evaluated alike (`_tiled`)."""
 
     def __post_init__(self):
-        policy = (self.unread, not self.nested, self.primal, self.live_forward, self.traced, self.placed)
+        policy = (self.unread, self.primal, self.live_forward, self.traced, self.placed)
         if not self.launch and any(policy):
-            raise ValueError("a launch's policy (unread, nested, primal, live_forward, traced, placed) is a "
-                             "launch's")
+            raise ValueError("a launch's policy (unread, primal, live_forward, traced, placed) is a launch's")
+        if not self.nested and not self.launch and self.pulled is None:
+            raise ValueError("a forward run unnested (nested=False) is a launch's or a stated reverse's "
+                             "(pulled): a meaning's derivative runs no forward of its own")
         if self.live_forward and (self.nested or self.forward is None):
             raise ValueError("a forward told its live leaves is its own (forward), never nested: a nested "
                              "level's forward, or the value saving nothing, is called without them")
@@ -826,9 +829,9 @@ def _stated[Value](meaning: Callable[..., Value], realization: Realization, pull
     """`realization`'s value with its own first-order reverse (`pulled`, `Realization.pulled`, reading what
     its `forward` saves, `pulled(saved, operands, cotangent, live)` the cotangents of the `live` leaves), its
     forward mode and every order above the first `meaning`'s, its spans `kind`, through
-    `linear_tangent` without a launch's barriers (`bind`'s, a stated reverse). Where no
-    derivative is taken its value is the realization's own (`primal`), its forward's saving only a
-    derivative's."""
+    `linear_tangent` without a launch's barriers (`bind`'s, a stated reverse), its forward nested or not as
+    the realization's (`Realization.nested`). Where no derivative is taken its value is the realization's
+    own (`primal`), its forward's saving only a derivative's."""
     def saving_nothing(*operands):
         return realization.value(*operands), ()
 
@@ -836,7 +839,7 @@ def _stated[Value](meaning: Callable[..., Value], realization: Realization, pull
     return contracted("test_a_stated_reverse_holds_every_order")(linear_tangent(
         forward, pulled, meaning, kind=kind, live_cotangents=True,
         zero_cotangents=realization.zero_cotangents,
-        primal=None if realization.forward is None else realization.value))
+        primal=None if realization.forward is None else realization.value, nested=realization.nested))
 
 
 def _placed(static: Sequence, operands: Sequence, fixed: Sequence[int]) -> list:
