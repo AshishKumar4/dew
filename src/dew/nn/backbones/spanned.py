@@ -121,8 +121,8 @@ def spanned_run(run: nn.Module, carry: SpanCarry, bank: SpanReads, rows, *, atte
             back, start, (jnp.arange(count, dtype=jnp.int32), weights, others, keys, rows, opened_all),
             reverse=True)
         # Each operand's cotangent, its leaves in the operands' order, those of the `live` leaves returned.
-        formed = (d_weights, _zeros(others), _zeros(keys), d_rows, d_stream, d_initial, d_fixed, d_row_weights,
-                  _zeros(metadata))
+        formed = (d_weights, _zeros(others), _zeros(keys), d_rows, d_stream, d_initial, d_fixed,
+                  d_row_weights, _zeros(metadata))
         leaves = jax.tree.leaves(formed)
         return tuple(leaves[index] for index in live)
 
