@@ -151,7 +151,7 @@ def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, v
     hooked = score_streams(family, params, "queries", block_k, block_q)
     products = keys_first(family)
     if family.places_on_role:
-        # A pass of a launch apart by output streams what its products read (`Tcgen05KeysFirst.by_output`:
+        # A pass of a launch apart by output streams what its products read (`placed.by_output`:
         # dV's no queries for dK, dK's every other) beside its rows' statistics.
         read = {product.right for product in products}
         blocks = {name: block for name, block in blocks.items() if name in read or name in STATISTICS}
@@ -217,7 +217,7 @@ def dkv_launches(family: mosaic.Family, tiles: BackwardTiles, width: int, value_
     apart by output (`BackwardTiles.outputs`) each pass's, its streams what its products read alone."""
     summed = _dkv_summed_allocations(family, tiles, width, value_width, columns=tiles.columns,
                                      key_grads=key_grads)
-    walks = ((placed.walked(family).by_output(keys=True), placed.walked(family).by_output(keys=False))
+    walks = ((placed.by_output(family, keys=True), placed.by_output(family, keys=False))
              if tiles.outputs else (family,))
     return [(False, each, tiles, dkv_allocations(each, tiles, width, value_width, dtype, **allocated), summed)
             for each in walks]
@@ -460,7 +460,8 @@ def walked_held(family: mosaic.Family, tiles: BackwardTiles, walked: int, dtype,
     apart = tiles.outputs and family.holds_keys
     if apart and (fused or tiles.columns != 1):
         return False
-    walks = (family.by_output(keys=True), family.by_output(keys=False)) if apart else (family,)
+    walks = ((placed.by_output(family, keys=True), placed.by_output(family, keys=False)) if apart
+             else (family,))
     return all(each.product_columns(placed_scratch(each, walked, dtype, halves, widths if each.holds_keys
                                                    else widths[:1])["products"]) <= (target.tmem_columns or 0)
                for each in walks)
@@ -489,13 +490,13 @@ product, the output cotangents' two ways (`DOUT_COLUMNS`)."""
 
 def kept_outputs(family: mosaic.Family) -> tuple[str, ...]:
     """The sums of dK and dV `family`'s walk keeps: a pass's of a launch apart by output its one
-    (`placed.Tcgen05KeysFirst.by_output`), any other's both."""
+    (`placed.by_output`), any other's both."""
     return placed.walked(family).kept_sums if family.places_on_role else (placed.DK, placed.DV)
 
 
 def keys_first(family: mosaic.Family) -> tuple[mosaic.Product, ...]:
     """The products of `family`'s keys-first walk (`placed.Tcgen05KeysFirst`), over a pair's or one CTA's: a
-    pass's of a launch apart by output its kept sums' (`Tcgen05KeysFirst.by_output`), dV's reading the scores
+    pass's of a launch apart by output its kept sums' (`placed.by_output`), dV's reading the scores
     alone, so its score cotangents are issued for dK's alone."""
     kept = kept_outputs(family)
     return tuple(product for product in (PAIRED_KEYS_FIRST if family.pairs_product else KEYS_FIRST)
@@ -507,7 +508,7 @@ def _placed_step(walk: _Backward, rows_of, coords_of, dq_added, index, slots, ca
                  masked: bool = True):
     """Placed-role keys-first dK/dV (and optional fused dQ) consumer step over `PART`-wide TMEM slices."""
     family, tiles = placed.walked(walk.program.family), walk.program.tiles
-    # The sums its pass keeps (`Tcgen05KeysFirst.by_output`): dV's reads the weights it writes, dK's the score
+    # The sums its pass keeps (`placed.by_output`): dV's reads the weights it writes, dK's the score
     # cotangents, which a pass of dV alone neither reads (its scores alone issued ahead) nor forms.
     keys, values = (name in kept_outputs(family) for name in (placed.DK, placed.DV))
     q_first = index * tiles.block_q
@@ -810,7 +811,7 @@ def _dkv_stored(family: mosaic.Family, sums: tuple, views: tuple, stages: tuple,
     out_smem, dv_smem, rows_smem = stages
     dk, dv, *key_sums = sums
     dk_view, dv_view, *key_views = views
-    # A pass of a launch apart by output its one sum (`Tcgen05KeysFirst.by_output`), the other None.
+    # A pass of a launch apart by output its one sum (`placed.by_output`), the other None.
     if dk is None:
         family.stored((dv,), (dv_view,), smem=(out_smem.at[index, pl.ds(0, dv.shape[0])]
                                                if dv_smem is out_smem else dv_smem.at[index]))
@@ -934,7 +935,7 @@ def _dkv_kernel(walk: _Backward, entry, query, key, value, dout, shares: tuple, 
     tile_walk = TileWalk((queries, keys_padded), (tiles.block_q, tiles.block_k),
                          holders(family, consumers), keyed=True,
                          common=family.feeds_itself or tiles.staged_logits or family.pairs_product)
-    # A pass of a launch apart by output its one sum's products (`Tcgen05KeysFirst.by_output`): dV's beside
+    # A pass of a launch apart by output its one sum's products (`placed.by_output`): dV's beside
     # its scores alone, dK's beside them and their cotangents.
     keys, values = (name in kept_outputs(family) for name in (placed.DK, placed.DV))
     widths = ((width if walk.fused else 0) + shares[0][1] * keys + shares[1][1] * values
@@ -976,19 +977,21 @@ def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, 
     logits' queries by the power where its walk streams them (`_Backward.streams_logits`)."""
     name = "attention_dkv_fused" if walk.fused else "attention_dkv"
 
-    def launched(shares, col, at: _Backward = walk):
+    def launched(shares, col, at: _Backward = walk) -> tuple[jax.Array, ...]:
         return _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index, spans,
                             score_params, drop, scaled, walk=at, shares=shares, name=col)
+
+    def by_output(*, keys: bool) -> _Backward:
+        family = placed.by_output(walk.program.family, keys=keys)
+        return dataclasses.replace(walk, program=dataclasses.replace(walk.program, family=family))
 
     widths = (query.shape[-1], value.shape[-1])
     if not walk.program.tiles.outputs:
         return column_launches(walk.program.tiles.columns, widths, name, launched)
     # Apart by output (`BackwardTiles.outputs`): dK's pass, its hook gradients and key sums its, then dV's.
-    walked = placed.walked(walk.program.family)
-    keyed, valued = (launched(tuple((0, width) for width in widths), f"{name}_{'keys' if keys else 'values'}",
-                              dataclasses.replace(walk, program=dataclasses.replace(
-                                  walk.program, family=walked.by_output(keys=keys))))
-                     for keys in (True, False))
+    whole = tuple((0, width) for width in widths)
+    keyed = launched(whole, f"{name}_keys", by_output(keys=True))
+    valued = launched(whole, f"{name}_values", by_output(keys=False))
     return keyed[0], valued[1], *keyed[2:]
 
 
@@ -1109,7 +1112,7 @@ def _heads_walked(walk: _Backward, streams, views: tuple, step_of: Callable, hea
     views at any other (`_query_views`), `step_of` a head's step (`_consumer_step`)."""
     family, program, block_k = walk.program.family, walk.program, walk.program.tiles.block_k
     (first_views, viewed), (head, walked) = views, heads
-    # Its sums the walk keeps (a pass of a launch apart by output its one, `Tcgen05KeysFirst.by_output`), dK
+    # Its sums the walk keeps (a pass of a launch apart by output its one, `placed.by_output`), dK
     # and dV in turn, an absent one None.
     kept = kept_outputs(family)
     shapes = tuple((block_k, share) for name, (_, share) in zip((placed.DK, placed.DV), shares, strict=True)

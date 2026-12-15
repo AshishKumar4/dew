@@ -596,7 +596,7 @@ class HandOffs:
 def walked_products(products: Sequence[mosaic.Product], kept: tuple[str, ...]) -> WalkedProducts:
     """`products` as a walk tcgen05 places (`WalkedProducts`) whose sums are `kept`; raises for any other set:
     fresh products issued ahead from tiles of the program's into `SCORES` and `COTANGENTS` (`SCORES` alone
-    where no kept product reads their cotangents: a dK/dV launch's dV pass, `Tcgen05KeysFirst.by_output`), a
+    where no kept product reads their cotangents: a dK/dV launch's dV pass, `by_output`), a
     product onto each of `kept`'s sums from an ahead product's narrowed turn, at most one fused `DQ`."""
     ahead = tuple(product for product in products if product.ahead)
     summed = tuple(product for product in products if product.accumulate)
@@ -947,17 +947,22 @@ class Tcgen05KeysFirst(Tcgen05Walked):
     holds_keys = True
     kept_sums = (DK, DV)
 
-    def by_output(self, *, keys: bool) -> "Tcgen05KeysFirst":
-        """This walk as one pass of a dK/dV launch apart by output (`BackwardTiles.outputs`), its sums the
-        pass's alone: dK's (`keys`, beside the scores and their cotangents issued ahead) or dV's (beside the
-        scores alone), so either holds its whole width in tensor memory beside its turns (a width-256 head's
-        dK and dV together past it); one walk a pass and family, as the family is one."""
-        return _by_output(self, keys)
+
+
+def by_output(family: mosaic.Family, *, keys: bool) -> Tcgen05KeysFirst:
+    """`family`'s keys-first walk (`Tcgen05KeysFirst`) as one pass of a dK/dV launch apart by output
+    (`BackwardTiles.outputs`), its sums the pass's alone: dK's (`keys`, beside the scores and their
+    cotangents issued ahead) or dV's (beside the scores alone), so either holds its whole width in tensor
+    memory beside its turns (a width-256 head's dK and dV together past it); one walk a pass and family, as
+    the family is one. Raises for any other family."""
+    if not isinstance(family, Tcgen05KeysFirst):
+        raise TypeError(f"{family.name} walks no keys first")
+    return _by_output(family, keys)
 
 
 @functools.cache
 def _by_output(walk: Tcgen05KeysFirst, keys: bool) -> Tcgen05KeysFirst:
-    """`walk.by_output(keys=keys)`, made once."""
+    """`by_output(walk, keys=keys)`, made once."""
     apart = copy.copy(walk)
     apart.kept_sums = (DK,) if keys else (DV,)
     apart.name = f"{walk.name}.{'keys' if keys else 'values'}"
