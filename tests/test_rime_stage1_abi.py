@@ -514,11 +514,15 @@ def test_region_aval_placement_and_typed_axes() -> None:
     assert k_axis_int != k_axis_str
 
     bool_axis = True
-    mesh_bool = AbstractMesh((1,), (bool_axis,))
-    mesh_one = AbstractMesh((1,), (1,))
-    k_axis_bool = _capture_aval(base_aval.update(sharding=NamedSharding(mesh_bool, P(bool_axis))))
-    k_axis_one = _capture_aval(base_aval.update(sharding=NamedSharding(mesh_one, P(1))))
-    assert k_axis_bool != k_axis_one
+    typed_mesh_bool_str = AbstractMesh((1, 1), (bool_axis, "True"))
+    k_axis_bool = _capture_aval(base_aval.update(sharding=NamedSharding(typed_mesh_bool_str, P(bool_axis))))
+    k_axis_bstr = _capture_aval(base_aval.update(sharding=NamedSharding(typed_mesh_bool_str, P("True"))))
+    assert k_axis_bool != k_axis_bstr
+
+    typed_mesh_bytes_str = AbstractMesh((1, 1), (b"1", "1"))
+    k_axis_bytes = _capture_aval(base_aval.update(sharding=NamedSharding(typed_mesh_bytes_str, P(b"1"))))
+    k_axis_sbytes = _capture_aval(base_aval.update(sharding=NamedSharding(typed_mesh_bytes_str, P("1"))))
+    assert k_axis_bytes != k_axis_sbytes
 
 
 def test_region_capture_param_dag_and_nested_frozenset_diamond() -> None:

@@ -1320,17 +1320,17 @@ class _RegionEncoder:
         if not names:
             return None
         missing = object()
-        values: list[tuple[str, object]] = []
+        attrs: list[tuple[str, object]] = []
         for name in sorted(dict.fromkeys(names)):
-            val = getattr(cur, name, missing)
-            if val is missing:
+            attr = getattr(cur, name, missing)
+            if attr is missing:
                 return None
-            values.append((name, val))
+            attrs.append((name, attr))
         tag = f"jax:{kind.__module__}.{kind.__qualname__}".encode()
         field_nodes: list[int] = []
-        for name, val in values:
+        for name, attr in attrs:
             fn_id = self._param_session.alloc_node(_NK_NAMED_FIELD, name.encode())
-            self._param_session.set_children(fn_id, [self._intern_param(val)])
+            self._param_session.set_children(fn_id, [self._intern_param(attr)])
             field_nodes.append(fn_id)
         return _NK_RECORD, tag, field_nodes
 

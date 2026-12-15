@@ -39,8 +39,10 @@ pub struct GemmLeafMeta {
     pub _pad: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<GemmLeafMeta>() == 32);
-const _: () = assert!(std::mem::align_of::<GemmLeafMeta>() == 16);
+const _: () = {
+    assert!(std::mem::size_of::<GemmLeafMeta>() == 32);
+    assert!(std::mem::align_of::<GemmLeafMeta>() == 16);
+};
 
 /// Emits pure-Rust PTX source for `rime_gemm_bf16_leaf` targeting an explicit CUDA `TargetSm`.
 pub fn emit_gemm_bf16_leaf_ptx(target: TargetSm) -> Result<String, PtxError> {

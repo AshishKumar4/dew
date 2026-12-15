@@ -44,6 +44,40 @@ pub struct ImageEntry {
 }
 
 impl ImageEntry {
+    /// Decodes a single `ImageEntry` frame from `cur` without running BLAKE3/ELF verification.
+    pub(crate) fn decode_frame(cur: &mut Cursor<'_>) -> Result<Self, FfiError> {
+        let image_digest = cur.read_array32()?;
+        let recipe_key = cur.read_array32()?;
+        let sm_code = cur.read_u16()?;
+        let target_sm = TargetSm::from_u16(sm_code).ok_or_else(|| {
+            FfiError::InvalidBundle(format!("unknown target_sm code {sm_code}"))
+        })?;
+        let uses_pdl = cur.read_u8()? != 0;
+        let _reserved = cur.read_u8()?;
+        let smem_bytes = cur.read_u32()?;
+        let required_features = cur.read_u32()?;
+        let reg_count = cur.read_u32()?;
+        let frame_bytes = cur.read_u32()?;
+        let sym_bytes = cur.read_len_bytes()?;
+        let entry_symbol = std::str::from_utf8(sym_bytes)
+            .map_err(|_| FfiError::InvalidBundle("non-utf8 entry symbol".into()))?
+            .to_string();
+        let cubin = cur.read_len_bytes()?.to_vec();
+
+        Ok(Self {
+            image_digest,
+            recipe_key,
+            target_sm,
+            entry_symbol,
+            smem_bytes,
+            uses_pdl,
+            required_features,
+            reg_count,
+            frame_bytes,
+            cubin,
+        })
+    }
+
     /// Verifies that `self.cubin` hashes to `self.image_digest` and is a valid ELF64 CUBIN.
     pub fn verify(&self) -> Result<(), FfiError> {
         let computed = *blake3::hash(&self.cubin).as_bytes();
@@ -103,11 +137,8 @@ impl KernelBundle {
         out
     }
 
-    /// Decodes the binary wire framing of a bundle without running cryptographic BLAKE3/ELF checks.
-    /// Production callers MUST use `decode_and_verify`, which calls `decode_frames` and verifies
-    /// every entry before returning.
-    pub(crate) fn decode_frames(bytes: &[u8]) -> Result<Self, FfiError> {
-        let mut cur = Cursor::new(bytes);
+    /// Decodes and validates the 16-byte `KernelBundle` header (`magic`, `schema_version`, `count`).
+    pub(crate) fn decode_header(cur: &mut Cursor<'_>) -> Result<(u32, usize), FfiError> {
         let magic = cur.read_exact(8)?;
         if magic != BUNDLE_MAGIC {
             return Err(FfiError::InvalidBundle("bad magic header".into()));
@@ -119,39 +150,19 @@ impl KernelBundle {
             )));
         }
         let count = cur.read_u32()? as usize;
+        Ok((schema_version, count))
+    }
+
+    /// Decodes the binary wire framing of a bundle without running cryptographic BLAKE3/ELF checks.
+    /// Production callers MUST use `decode_and_verify`, which calls `decode_frames` and verifies
+    /// every entry before returning.
+    pub(crate) fn decode_frames(bytes: &[u8]) -> Result<Self, FfiError> {
+        let mut cur = Cursor::new(bytes);
+        let (schema_version, count) = Self::decode_header(&mut cur)?;
         let mut entries = BTreeMap::new();
 
         for _ in 0..count {
-            let image_digest = cur.read_array32()?;
-            let recipe_key = cur.read_array32()?;
-            let sm_code = cur.read_u16()?;
-            let target_sm = TargetSm::from_u16(sm_code).ok_or_else(|| {
-                FfiError::InvalidBundle(format!("unknown target_sm code {sm_code}"))
-            })?;
-            let uses_pdl = cur.read_u8()? != 0;
-            let _reserved = cur.read_u8()?;
-            let smem_bytes = cur.read_u32()?;
-            let required_features = cur.read_u32()?;
-            let reg_count = cur.read_u32()?;
-            let frame_bytes = cur.read_u32()?;
-            let sym_bytes = cur.read_len_bytes()?;
-            let entry_symbol = std::str::from_utf8(sym_bytes)
-                .map_err(|_| FfiError::InvalidBundle("non-utf8 entry symbol".into()))?
-                .to_string();
-            let cubin = cur.read_len_bytes()?.to_vec();
-
-            let entry = ImageEntry {
-                image_digest,
-                recipe_key,
-                target_sm,
-                entry_symbol,
-                smem_bytes,
-                uses_pdl,
-                required_features,
-                reg_count,
-                frame_bytes,
-                cubin,
-            };
+            let entry = ImageEntry::decode_frame(&mut cur)?;
             if entries.insert(entry.image_digest, entry).is_some() {
                 return Err(FfiError::InvalidBundle(
                     "duplicate image_digest in bundle (multiplicity must be 1)".into(),
@@ -520,25 +531,32 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(12)]
     fn verify_kernel_bundle_frames_arbitrary_header_no_panic() {
-        // Exercises exact production `KernelBundle::decode_frames` header, count, target_sm,
-        // `checked_add` cursor bounds, UTF-8 symbol parsing, duplicate digest rejection, and
-        // trailing-byte rejection over symbolic wire fields without SAT-blasting BLAKE3.
-        let mut buf = [0u8; 144];
+        // Exercises exact production `KernelBundle::decode_header` + `ImageEntry::decode_frame`
+        // (magic, schema_version, count, target_sm, `checked_add` cursor bounds, UTF-8 symbol,
+        // and cubin length checks) without BTreeMap rebalancing blowup in CBMC.
+        let mut buf = [0u8; 136];
         buf[0..8].copy_from_slice(BUNDLE_MAGIC);
-        buf[8..12].copy_from_slice(&BUNDLE_SCHEMA_VERSION.to_le_bytes());
+        let ver: u32 = kani::any();
+        buf[8..12].copy_from_slice(&ver.to_le_bytes());
         let entry_count: u32 = kani::any();
-        kani::assume(entry_count <= 1);
         buf[12..16].copy_from_slice(&entry_count.to_le_bytes());
         let sm_code: u16 = kani::any();
         buf[80..82].copy_from_slice(&sm_code.to_le_bytes());
         let sym_len: u64 = kani::any();
         buf[100..108].copy_from_slice(&sym_len.to_le_bytes());
+        buf[108] = kani::any();
+        buf[109] = kani::any();
         let cubin_len: u64 = kani::any();
         buf[112..120].copy_from_slice(&cubin_len.to_le_bytes());
         let len: usize = kani::any();
         kani::assume(len <= buf.len());
-        let _ = KernelBundle::decode_frames(&buf[..len]);
+        let mut cur = Cursor::new(&buf[..len]);
+        if let Ok((_schema, count)) = KernelBundle::decode_header(&mut cur)
+            && count > 0
+        {
+            let _ = ImageEntry::decode_frame(&mut cur);
+        }
     }
 }
