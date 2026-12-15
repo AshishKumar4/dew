@@ -1154,7 +1154,7 @@ class _RegionEncoder:
             fp = blake3_array_fingerprint(
                 dtype_name, [int(dim) for dim in contiguous.shape], contiguous.tobytes()
             )
-            return _NK_JAX_ARRAY, fp.encode("utf-8")
+            return _NK_JAX_ARRAY, fp.encode()
         if isinstance(array_like, np.ndarray | np.generic):
             if isinstance(array_like, np.ndarray) and array_like.dtype.hasobject:
                 return _NK_OBJECT, self._intern_opaque(array_like)
@@ -1162,7 +1162,7 @@ class _RegionEncoder:
             fp = blake3_array_fingerprint(
                 str(contiguous.dtype), [int(dim) for dim in contiguous.shape], contiguous.tobytes()
             )
-            return _NK_NDARRAY, fp.encode("utf-8")
+            return _NK_NDARRAY, fp.encode()
         return None
 
     def _leaf_meta(self, cur) -> tuple[int, bytes] | None:
@@ -1173,7 +1173,7 @@ class _RegionEncoder:
         if type(cur) is bool:
             return _NK_BOOL, b"\x01" if cur else b"\x00"
         if type(cur) is int:
-            return _NK_INT, str(cur).encode("utf-8")
+            return _NK_INT, str(cur).encode()
         if type(cur) is float:
             bits = struct.pack("<d", cur) if not math.isnan(cur) else _NAN_BITS
             return _NK_FLOAT, bits
@@ -1182,16 +1182,16 @@ class _RegionEncoder:
             im_b = struct.pack("<d", cur.imag) if not math.isnan(cur.imag) else _NAN_BITS
             return _NK_COMPLEX, re_b + im_b
         if type(cur) is str:
-            return _NK_STR, cur.encode("utf-8")
+            return _NK_STR, cur.encode()
         if isinstance(cur, bytes | bytearray):
             return _NK_BYTES, bytes(cur)
         if isinstance(cur, np.dtype):
-            return _NK_DTYPE, str(cur).encode("utf-8")
+            return _NK_DTYPE, str(cur).encode()
         if isinstance(cur, enum.Enum):
             tag = f"enum:{type(cur).__module__}.{type(cur).__qualname__}:{cur.name}"
-            return _NK_NAMED, tag.encode("utf-8")
+            return _NK_NAMED, tag.encode()
         if isinstance(cur, type):
-            return _NK_CLASS, f"{cur.__module__}.{cur.__qualname__}".encode("utf-8")
+            return _NK_CLASS, f"{cur.__module__}.{cur.__qualname__}".encode()
         return self._array_fingerprint_bytes(cur)
 
     def _jax_structural_meta(self, cur) -> tuple[int, bytes, list[int]] | None:
@@ -1235,7 +1235,7 @@ class _RegionEncoder:
         if isinstance(cur, Mesh):
             sizes_node = self._param_session.alloc_node(_NK_SEQUENCE, b"mesh_sizes")
             size_children = [
-                self._param_session.alloc_node(_NK_INT, str(int(cur.shape[name])).encode("utf-8"))
+                self._param_session.alloc_node(_NK_INT, str(int(cur.shape[name])).encode())
                 for name in cur.axis_names
             ]
             self._param_session.set_children(sizes_node, size_children)
@@ -1274,7 +1274,7 @@ class _RegionEncoder:
             if node is None:
                 return _NK_TREE_LEAF, b"leaf", []
             node_kind, aux = node
-            tag = f"{node_kind.__module__}.{node_kind.__qualname__}".encode("utf-8")
+            tag = f"{node_kind.__module__}.{node_kind.__qualname__}".encode()
             children = [self._intern_param(aux), *(self._intern_param(ch) for ch in cur.children())]
             return _NK_TREE_NODE, tag, children
         if isinstance(cur, jax.lax.DotAlgorithm):
@@ -1290,10 +1290,10 @@ class _RegionEncoder:
             return _NK_RECORD, b"jax:DotAlgorithm", [self._intern_param(part) for part in fields]
         if isinstance(cur, jax_core.Jaxpr):
             sub_slot = self._scan_jaxpr(cur.jaxpr, cur.consts)
-            return _NK_NATIVE, f"jax:ClosedJaxpr:{sub_slot}".encode("utf-8"), []
+            return _NK_NATIVE, f"jax:ClosedJaxpr:{sub_slot}".encode(), []
         if isinstance(cur, rime_facts.VALUE_TYPES):
             _, args = cur.__reduce__()
-            tag = f"rime:{type(cur).__qualname__}".encode("utf-8")
+            tag = f"rime:{type(cur).__qualname__}".encode()
             return _NK_RECORD, tag, [self._intern_param(args)]
         kind = type(cur)
         if kind.__name__ == "FlatTree" and kind.__module__.startswith("jax._src."):
@@ -1333,10 +1333,10 @@ class _RegionEncoder:
             return _NK_PARTIAL, b"functools.partial", children
         if dataclasses.is_dataclass(cur) and not isinstance(cur, type):
             kind = type(cur)
-            tag = f"dc:{kind.__module__}.{kind.__qualname__}".encode("utf-8")
+            tag = f"dc:{kind.__module__}.{kind.__qualname__}".encode()
             field_nodes: list[int] = []
             for field in dataclasses.fields(cur):
-                fn_id = self._param_session.alloc_node(_NK_NAMED_FIELD, field.name.encode("utf-8"))
+                fn_id = self._param_session.alloc_node(_NK_NAMED_FIELD, field.name.encode())
                 self._param_session.set_children(fn_id, [self._intern_param(getattr(cur, field.name))])
                 field_nodes.append(fn_id)
             return _NK_RECORD, tag, field_nodes
@@ -1372,7 +1372,7 @@ class _RegionEncoder:
             shape = [int(dim) for dim in value.shape]
             digest = blake3_domain_bytes(
                 "dew.const.unaddressable.v1",
-                f"{value.dtype}:{shape}:".encode("utf-8") + opaque_tag,
+                f"{value.dtype}:{shape}:".encode() + opaque_tag,
             )
             return ("d", digest, False), ("d", digest, False)
         if isinstance(value, jax.Array | np.ndarray | np.generic):
@@ -1523,7 +1523,7 @@ class _RegionEncoder:
             subregion_slots: list[int] = []
             param_entries: list[_ParamEntry] = []
             for pname, pval in sorted(eqn.params.items()):
-                pname_bytes = pname.encode("utf-8")
+                pname_bytes = pname.encode()
                 if isinstance(pval, jax_core.Jaxpr):
                     sub_idx = len(subregion_slots)
                     subregion_slots.append(self._scan_jaxpr(pval.jaxpr, pval.consts))
