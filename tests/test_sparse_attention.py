@@ -249,13 +249,19 @@ def test_a_top_k_mask_found_with_no_sort_is_its_selection_and_its_keys_bits_are_
     complete[1, 0] = np.arange(windows) % 16 == 0
     complete[1, 1] = False
     signed = np.asarray([[[-0.0, 0.0, 1.0, np.nan, -0.0, 0.0] + [-1.0] * 122]], np.float32)
+    # Rows wider than an H100's threads hold (8192 entries), found in blocks, their ties across blocks.
+    wide = rng.integers(-40, 41, (1, 2, 20000)).astype(np.float32)
+    allowed = rng.random(wide.shape) < 0.7
     assumed = generation.assumed("sm90", interpreted=True) if kernel == "mosaic" else contextlib.nullcontext()
     with assumed, generation.chosen(top_k=kernel):
         mask = top_k_keys(jnp.asarray(scores), jnp.asarray(complete), picks)
         edges = top_k_keys(jnp.asarray(signed), jnp.ones(signed.shape, bool), 3)
+        blocked = top_k_keys(jnp.asarray(wide), jnp.asarray(allowed), 700)
     expected = selection_mask(top_k_selection(jnp.asarray(scores), jnp.asarray(complete), picks), windows)
     np.testing.assert_array_equal(np.asarray(mask), np.asarray(expected))
     np.testing.assert_array_equal(np.asarray(edges)[0, 0, :6], [True, False, True, True, False, False])
+    np.testing.assert_array_equal(np.asarray(blocked), np.asarray(selection_mask(
+        top_k_selection(jnp.asarray(wide), jnp.asarray(allowed), 700), wide.shape[-1])))
 
     bounds = np.stack([np.arange(windows) * ratio, np.arange(windows) * ratio + ratio], axis=-1)
     keys = windows * ratio
@@ -272,12 +278,13 @@ def test_a_top_k_mask_found_with_no_sort_is_its_selection_and_its_keys_bits_are_
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("entries", [1024, 8192])
-def test_a_top_k_mask_compiles_for_an_h100_as_one_launch_without_a_spill(entries):
+@pytest.mark.parametrize(("entries", "launches"), [(1024, 1), (8192, 1), (32768, 2)])
+def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, launches):
     """`top_k_keys` of a QSA layer's window scores (`[2, 512, entries]`, its top 256; 8192 a 32768-token
-    call's 4-token blocks) compiled for a compile-only H100 (`kernel_compile.lowered_for`): its one Mosaic
-    launch (`top_k_mask`) spilling nothing, and no sort in the program; a row its threads' registers hold no
-    three rows of (`sparse_selection.TOP_K_ROWS`, 16384 entries, which spilled) XLA's."""
+    call's 4-token blocks, 32768 a 131072-token one's) compiled for a compile-only H100
+    (`kernel_compile.lowered_for`): its Mosaic launches (`top_k_mask`, one a row its threads' registers
+    hold, a wider row's blocks and their candidates one more) spilling nothing, and no sort in the program;
+    a block's top k past half the widest row they hold (`sparse_selection.TOP_K_ROWS`) XLA's."""
     from kernel_compile import lowered_for
 
     from dew.nn import programs, sparse_selection
@@ -293,9 +300,9 @@ def test_a_top_k_mask_compiles_for_an_h100_as_one_launch_without_a_spill(entries
     with generation.assumed("sm90"):
         equations = list(programs.equations(jax.make_jaxpr(chosen)(scores, keep).jaxpr))
         widest = selection.select(sparse_selection.TOP_K,
-                                  sparse_selection.TopKCase(16384, wide=False, whole=True))
+                                  sparse_selection.TopKCase(16384, 8192, wide=False, whole=True))
     assert [eq.params.get("name") for eq in equations if eq.primitive in programs.NATIVE_KERNELS] == [
-        "top_k_mask"] and not any(eq.primitive is jax.lax.sort_p for eq in equations), equations
+        "top_k_mask"] * launches and not any(eq.primitive is jax.lax.sort_p for eq in equations), equations
     assert widest.kernel == "xla", widest
     compiled = lowered_for(chosen, (scores, keep), "sm90").compile()
     found = [binary for binary in assembled.binaries(compiled) if "top_k_mask" in binary.kernel]

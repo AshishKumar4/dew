@@ -129,17 +129,21 @@ compile at 255 registers unspilled on an H100 and a B200, 16384 spill 1.2-1.4 KB
 
 
 def _top_k_fits(case: "TopKCase") -> bool:
+    """Whether the kernel finds the case's mask: a row its threads hold (`rows.holds`), or a wider one in
+    blocks of the widest they hold, each block's top k at most half of it (`_top_k_found`)."""
     from dew.nn.kernels.templates import rows
 
-    return rows.holds(case.entries, TOP_K_ROWS)
+    return rows.holds(case.entries, TOP_K_ROWS) or 2 * case.top_k <= rows.widest(TOP_K_ROWS)
 
 
 @dataclasses.dataclass(frozen=True)
 class TopKCase:
-    """A top-k mask as its selector reads it (`TOP_K`): its rows' `entries`, whether their order keys are
-    64-bit (`wide`, a float64 score's) and whether each shard holds whole rows (`whole`)."""
+    """A top-k mask as its selector reads it (`TOP_K`): its rows' `entries` and the `top_k` they keep,
+    whether their order keys are 64-bit (`wide`, a float64 score's) and whether each shard holds whole rows
+    (`whole`)."""
 
     entries: int
+    top_k: int
     wide: bool
     whole: bool
 
@@ -154,8 +158,9 @@ TOP_K_SUPPORTS: tuple[Requirement[TopKCase], ...] = (
     Requirement('keys', lambda case: not case.wide,
                 "a float64 score's 64-bit order keys; the kernel compares 32-bit ones", row=INHERENT),
     Requirement('entries', _top_k_fits,
-                lambda case: f"{case.entries} entries a row; the kernel holds {TOP_K_ROWS} rows of them in a "
-                             f"thread's registers, which hold fewer", row=INHERENT),
+                lambda case: f"{case.entries} entries a row keeping {case.top_k}; the kernel holds "
+                             f"{TOP_K_ROWS} rows of them in a thread's registers, which hold fewer, and a "
+                             f"block's top k past half the widest they hold", row=INHERENT),
 )
 """What the top-k mask kernel needs: a GPU it compiles for, a shard's rows whole, 32-bit order keys and a
 row it holds."""
@@ -173,7 +178,8 @@ def top_k_keys(scores, keep, top_k: int) -> jax.Array:
     every allowed entry where fewer are. Its scores' order keys (`_order_keys`: IEEE totalOrder, -0 taken as 0
     and a NaN above every number, a forbidden entry below them all) hold the k-th largest a row, and the
     ties at it the row takes are those lowest in index while its count lasts. On a GPU a warpgroup a row
-    finds both by a search of the keys' 32 bits and of the ties' indices (`_top_k_rows`); elsewhere XLA's
+    finds both by a search of the keys' 32 bits and of the ties' indices (`_top_k_rows`), a row wider than
+    its registers hold in blocks (`_top_k_found`); elsewhere XLA's
     `top_k` of the keys finds the k-th and a prefix count the ties (`_top_k_xla`); each row by its own
     (`row_shards`). No gradient."""
     entries = scores.shape[-1]
@@ -185,10 +191,10 @@ def top_k_keys(scores, keep, top_k: int) -> jax.Array:
     # A mesh's automatic axes splitting the rows as their layout does map the kernel on each shard's own,
     # as the router's (`moe.Router.counted`).
     rows = projections.rows_split(keys)
-    case = TopKCase(entries, keys.dtype.itemsize > 4, rows is not None or not automatic_axes())
+    case = TopKCase(entries, count, keys.dtype.itemsize > 4, rows is not None or not automatic_axes())
     if select(TOP_K, case).kernel == 'xla':
         return row_shards(functools.partial(_top_k_held, found=_top_k_xla, top_k=count), keys) & keep
-    held = functools.partial(_top_k_held, found=_top_k_rows, top_k=count)
+    held = functools.partial(_top_k_held, found=_top_k_found, top_k=count)
     return (row_shards(held, keys) if rows is None else on_shards(held, rows, (keys,))) & keep
 
 
@@ -217,6 +223,33 @@ def _top_k_xla(keys, *, top_k: int) -> jax.Array:
     above, tied = keys > threshold, keys == threshold
     quota = top_k - jnp.sum(above, axis=-1, keepdims=True, dtype=jnp.int32)
     return above | (tied & (jnp.cumsum(tied, axis=-1, dtype=jnp.int32) <= quota))
+
+
+def _top_k_found(keys, *, top_k: int) -> jax.Array:
+    """`top_k_keys` of 32-bit order keys `[R, T]` on the kernel (`_top_k_rows`): a row its threads hold
+    whole, else in blocks of the widest they hold, padded with the least key. Each block's own top k holds
+    every entry of its row's (fewer of the block's entries than the row's beat it, ties to the lower entry
+    alike); their candidates, each block's in index order, its row's top k found again among them, in
+    blocks while they too are wider (`_top_k_fits`: a block's top k at most half of it, so each pass at
+    least halves the row). No sort; a scatter of the candidates and a gather of their choice."""
+    from dew.nn.kernels.templates import rows
+
+    count, entries = keys.shape
+    if rows.holds(entries, TOP_K_ROWS):
+        return _top_k_rows(keys, top_k=top_k)
+    width = rows.widest(TOP_K_ROWS)
+    blocks = -(-entries // width)
+    padded = jnp.pad(keys, ((0, 0), (0, blocks * width - entries)), constant_values=jnp.iinfo(jnp.int32).min)
+    each = padded.reshape(count * blocks, width)
+    chosen = _top_k_rows(each, top_k=top_k)
+    # Each block's candidates at their rank among its `top_k`, in index order; a block's others dropped.
+    slot = jnp.where(chosen, jnp.cumsum(chosen, axis=-1, dtype=jnp.int32) - 1, top_k)
+    candidates = jax.vmap(lambda block, at: jnp.zeros(top_k, keys.dtype).at[at].set(block, mode="drop"))(
+        each, slot)
+    taken = _top_k_found(candidates.reshape(count, blocks * top_k), top_k=top_k)
+    kept = chosen & jnp.take_along_axis(taken.reshape(count * blocks, top_k), jnp.minimum(slot, top_k - 1),
+                                        axis=1)
+    return kept.reshape(count, blocks * width)[:, :entries]
 
 
 def _top_k_rows(keys, *, top_k: int) -> jax.Array:
