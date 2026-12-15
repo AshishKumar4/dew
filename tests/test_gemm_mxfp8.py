@@ -210,6 +210,59 @@ def test_a_recipes_grouped_kernel_gradient_through_the_template_is_its_decoded_p
                                       np.asarray(decoded))
 
 
+@pytest.mark.parametrize("recipe", ["mxfp8", "nvfp4"])
+@pytest.mark.parametrize("tiled", [False, True], ids=["rows", "tiles"])
+def test_block_scaled_products_of_no_whole_scale_tiles_run_on_the_template(recipe, tiled):
+    """Row 16994: block-scaled products 576 deep and wide (SmolLM2-135M's hidden width: eighteen MX scales
+    a row, four and a half tiles of rows) on the template, interpreted as a B200's: their scales' tiles
+    padded with unit scales, which the codes past the operands' own (zeros) multiply
+    (`formats.scales_in_tiles`); the forward and the kernel gradient bitwise the decoded values' products in
+    XLA, the operands' scales in rows or quantized into their tiles, read back to their own extents."""
+    rng = np.random.default_rng(16994)
+    blocks = jnp.asarray([1, 1], jnp.int32)
+    x, cotangent = (jnp.asarray(rng.normal(size=(256, 576)), jnp.float32) for _ in range(2))
+    w = jnp.asarray(rng.normal(size=(2, 576, 576)) * 0.05, jnp.float32)
+    op, form, product = {"mxfp8": (gemm.MXFP8, formats.MxFp8, gemm.mxfp8_product),
+                         "nvfp4": (gemm.NVFP4_BLOCK_OP, formats.NvFp4Block, gemm.nvfp4_block_product)}[recipe]
+    rows, matrices = form.quantized(x, tiled=tiled), form.quantized(w, transpose=True, tiled=tiled)
+    np.testing.assert_array_equal(np.asarray(rows.decoded()), np.asarray(form.quantized(x).decoded()))
+    tokens, pulled = (form.quantized(each, transpose=True, tiled=tiled) for each in (x, cotangent))
+
+    def ran(kernel):
+        def both():
+            return (product(rows, matrices, blocks, out_dtype=jnp.float32, interpret_on_cpu=True),
+                    gemm.block_scaled_gradient(tokens, pulled, blocks, op, out_dtype=jnp.float32,
+                                               interpret_on_cpu=True))
+
+        with (generation.assumed("sm100"), generation.chosen(**{op.choice: kernel}),
+              generation.routes() as routes):
+            out = jax.jit(both)()
+        assert {route.kernel for route in routes if route.choice == op.choice} == {kernel}, routes
+        return out
+
+    for native, decoded in zip(ran("mosaic"), ran("xla"), strict=True):
+        np.testing.assert_array_equal(np.asarray(native), np.asarray(decoded))
+
+
+def test_a_b200s_mx_projections_of_no_whole_scale_tiles_lower_on_the_template():
+    """Row 16994: SmolLM2-135M's MX projections (576 to 1536 and back), lowered for a B200: every product
+    of their training step, forward, input and kernel gradient, the template's, none refused to XLA for a
+    width of no whole scale tiles."""
+    def trained(x, up, down, cotangent):
+        def mlp(x, up, down):
+            hidden = projections.recipe_projection(x, up, out_dtype=x.dtype)
+            return projections.recipe_projection(jax.nn.silu(hidden), down, out_dtype=x.dtype)
+
+        return jax.vjp(mlp, x, up, down)[1](cotangent)
+
+    shapes = ((1024, 576), (576, 1536), (1536, 576), (1024, 576))
+    with (generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]),
+          generation.run_precision(MXFP8), projection_role("mlp"), generation.routes() as routes):
+        jax.jit(trained).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
+    taken = [route.kernel for route in routes if route.choice == generation.Choice.MXFP8]
+    assert len(taken) == 6 and set(taken) == {"mosaic"}, taken
+
+
 @INTERPRETS
 def test_an_mx_quantization_writes_the_scale_tiles_its_products_read():
     """A block-scaled quantization's `tiled` (`MxFp8.tiled`): each quantize launch (interpreted) stores its

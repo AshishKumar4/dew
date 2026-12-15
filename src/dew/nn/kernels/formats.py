@@ -407,39 +407,74 @@ def scales_in_tiles(scales: jax.Array) -> jax.Array: ...
 def scales_in_tiles(scales: jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct: ...
 def scales_in_tiles(scales):
     """Block scales `[..., rows, scales]`, an array or its spec, in their block-scale tiles as the template's
-    block-scaled products read them (`mosaic_sm100.scales_tiled`; a spec, `scale_tiles`' shape): refused
-    where they lie in no whole tiles (`mosaic_sm100.scales_tileable`)."""
+    block-scaled products read them (`mosaic_sm100.scales_tiled`; a spec, `scale_tiles`' shape): rows and
+    scales a row padded to whole tiles (`_tiled_extents`) with unit scales, which multiply the codes the
+    products read past the operand's own (zeros: their launch's padding, a bounded load's fill), so a
+    projection of any whole blocks (SmolLM2's 576, eighteen scales a row) takes the template's products."""
     from dew.nn.kernels.templates import mosaic_sm100
 
-    if not mosaic_sm100.scales_tileable(scales):
-        raise ValueError(f"block scales {tuple(scales.shape)} lie in no whole tiles of "
-                         f"{mosaic_sm100.SCALE_ROWS} rows and {mosaic_sm100.SCALES_A_ROW} scales a row")
+    *lead, rows, columns = scales.shape
+    padded = _tiled_extents(rows, columns)
     if isinstance(scales, jax.ShapeDtypeStruct):
-        *lead, rows, columns = scales.shape
-        return jax.ShapeDtypeStruct((*lead, *mosaic_sm100.scale_tiles(rows, columns)), scales.dtype)
+        return jax.ShapeDtypeStruct((*lead, *mosaic_sm100.scale_tiles(*padded)), scales.dtype)
+    if padded != (rows, columns):
+        grown = [(0, 0)] * len(lead) + [(0, padded[0] - rows), (0, padded[1] - columns)]
+        scales = jnp.pad(scales, grown, constant_values=jnp.ones((), scales.dtype))
     return mosaic_sm100.scales_tiled(scales)
 
 
-@overload
-def scales_in_rows(scales: jax.Array) -> jax.Array: ...
-@overload
-def scales_in_rows(scales: jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct: ...
-def scales_in_rows(scales):
-    """Block scales in their tiles (`scales_in_tiles`'), an array or its spec, back in rows `[..., rows,
-    scales]` (`mosaic_sm100.scales_untiled`): what reads a row's scales reads, a decode or a gather."""
+def _tiled_extents(rows: int, scales: int) -> tuple[int, int]:
+    """Block scales' rows and scales a row as their tiles hold them (`scales_in_tiles`): whole 128s of rows
+    (`mosaic_sm100.SCALE_ROWS`) and fours of scales a row (`SCALES_A_ROW`)."""
     from dew.nn.kernels.templates import mosaic_sm100
 
+    return (-(-rows // mosaic_sm100.SCALE_ROWS) * mosaic_sm100.SCALE_ROWS,
+            -(-scales // mosaic_sm100.SCALES_A_ROW) * mosaic_sm100.SCALES_A_ROW)
+
+
+@overload
+def scales_in_rows(scales: jax.Array, extents: tuple[int, int]) -> jax.Array: ...
+@overload
+def scales_in_rows(scales: jax.ShapeDtypeStruct, extents: tuple[int, int]) -> jax.ShapeDtypeStruct: ...
+def scales_in_rows(scales, extents):
+    """Block scales in their tiles (`scales_in_tiles`'), an array or its spec, back in rows `[..., rows,
+    scales]` (`mosaic_sm100.scales_untiled`), the operand's own `extents` (its rows and scales a row: its
+    codes'), their tiles' padding dropped: what reads a row's scales reads, a decode or a gather."""
+    from dew.nn.kernels.templates import mosaic_sm100
+
+    rows, columns = extents
     if isinstance(scales, jax.ShapeDtypeStruct):
-        *lead, row_tiles, column_tiles, _, _ = scales.shape
-        return jax.ShapeDtypeStruct((*lead, row_tiles * mosaic_sm100.SCALE_ROWS,
-                                     column_tiles * mosaic_sm100.SCALES_A_ROW), scales.dtype)
-    return mosaic_sm100.scales_untiled(scales)
+        return jax.ShapeDtypeStruct((*scales.shape[:-4], rows, columns), scales.dtype)
+    return mosaic_sm100.scales_untiled(scales)[..., :rows, :columns]
+
+
+def scale_extents(operand) -> tuple[int, int]:
+    """A block-scaled operand's rows and scales a row (`scales_in_rows`' `extents`; an `NvFp4Block`'s, else
+    an MX one's, `MxFp8` or its `Laid`): its codes' rows and their depth in its blocks."""
+    *_, rows, depth = operand.codes.shape
+    return rows, depth // (formats_of.NVFP4 if isinstance(operand, NvFp4Block) else formats_of.MXFP8).depth
 
 
 def _row_scales(operand) -> jax.Array:
     """A block-scaled operand's scales (`MxFp8`'s, `NvFp4Block`'s) a row of its codes each, `[..., rows,
     depth / block]`, wherever they lie (`tiled`'s tiles, `scales_in_rows`)."""
-    return scales_in_rows(operand.scales) if operand.tiled else operand.scales
+    return scales_in_rows(operand.scales, scale_extents(operand)) if operand.tiled else operand.scales
+
+
+def _in_whole_tiles(x, block: int, transpose: bool) -> bool:
+    """Whether a quantization of `x` (blocks of `block` along its last axis, along its rows where
+    `transpose`) lays its scales in whole tiles (`mosaic_sm100.scales_tileable`), which its launch stores as
+    it quantizes them (`rows.map_blocks`' `tiled`); else they are padded to tiles after it (`_laid`)."""
+    from dew.nn.kernels.templates import mosaic_sm100
+
+    rows, depth = (x.shape[-1], x.shape[-2]) if transpose else x.shape[-2:]
+    return mosaic_sm100.scales_tileable(jax.ShapeDtypeStruct((rows, depth // block), jnp.uint8))
+
+
+def _laid(scales, tiled: bool, whole: bool):
+    """A quantize launch's scales as its caller asks for them (`tiled`): as it stored them where they lie in
+    whole tiles or rows are asked for, else in rows and padded to tiles now (`scales_in_tiles`)."""
+    return scales_in_tiles(scales) if tiled and not whole else scales
 
 
 @jax.tree_util.register_dataclass
@@ -465,8 +500,8 @@ class MxFp8:
         `live`, an int32 scalar: the rows (the last axis but one) from it on read as zeros. `rounded_to`, a
         dtype each value is first rounded to (a wider master's values in the compute dtype, as
         `precision.rounded_operand` holds them), where the quantization reads it: no copy of them made.
-        `tiled`, its scales written in their block-scale tiles (`MxFp8.tiled`), its rows (the codes' last
-        axis but one) whole 128s and its scales a row whole 4s."""
+        `tiled`, its scales in their block-scale tiles (`MxFp8.tiled`), padded to whole ones
+        (`scales_in_tiles`)."""
         from dew.nn import derivative_kinds
         from dew.nn.derivatives import marked
         from dew.nn.kernels import mx_quantize
@@ -474,11 +509,14 @@ class MxFp8:
         rounded = _rounding(x, rounded_to)
 
         def quantize(x, live):
-            # One launch where its selector takes the call (`mx_quantize.QUANTIZE`): the same bytes.
+            # One launch where its selector takes the call (`mx_quantize.QUANTIZE`): the same bytes, its
+            # scales stored in their tiles where they lie in whole ones.
+            whole = _in_whole_tiles(x, formats_of.MXFP8.depth, transpose)
             launched = mx_quantize.quantized(x, transpose=transpose, live=live, rounded_to=rounded,
-                                             tiled=tiled)
+                                             tiled=tiled and whole)
             if launched is not None:
-                return cls(*launched, tiled=tiled)
+                codes, scales = launched
+                return cls(codes, _laid(scales, tiled, whole), tiled=tiled)
             return cls._arithmetic(x, transpose=transpose, live=live, rounded_to=rounded, tiled=tiled)
 
         # One stated span whichever route runs (`derivative_kinds.Quantized`), a product's epilogue to fuse.
@@ -497,9 +535,11 @@ class MxFp8:
         from dew.nn.kernels import mx_quantize
 
         joined = jnp.asarray(joined)
-        launched = mx_quantize.gated(joined, activation, out_dtype=out_dtype, tiled=tiled)
+        whole = _in_whole_tiles(joined[..., :joined.shape[-1] // 2], formats_of.MXFP8.depth, False)
+        launched = mx_quantize.gated(joined, activation, out_dtype=out_dtype, tiled=tiled and whole)
         if launched is not None:
-            return cls(*launched, tiled=tiled)
+            codes, scales = launched
+            return cls(codes, _laid(scales, tiled, whole), tiled=tiled)
         # Both halves in `out_dtype`, as the launch takes them: one arithmetic whichever route runs.
         width = joined.shape[-1] // 2
         hidden = activation(*(each.astype(out_dtype) for each in (joined[..., :width], joined[..., width:])))
@@ -540,6 +580,9 @@ class MxFp8:
         if len(parts) == 1:
             return parts[0]
         tiled = parts[0].tiled
+        extents = [scale_extents(part) for part in parts]
+        if tiled and any(_tiled_extents(*each) != each for each in extents):
+            raise ValueError(f"operands of scales {extents} pad their tiles, which join as no operand's")
         codes, scales = (-1, -3 if tiled else -1) if depth else (-2, -4 if tiled else -2)
         return cls(jnp.concatenate([part.codes for part in parts], axis=codes),
                    jnp.concatenate([part.scales for part in parts], axis=scales), tiled)
@@ -720,9 +763,12 @@ class NvFp4Block:
         def quantize(x, tensor_scale, live):
             # One launch where its selector takes the call (`nvfp4_quantize.QUANTIZE`), the same bytes in
             # either forms (the fast ones Transformer Engine's arithmetic, `bits.nvfp4_fast_scaled`).
-            launched = nvfp4_quantize.quantized(x, tensor_scale, transpose=transpose, live=live, tiled=tiled)
+            whole = _in_whole_tiles(x, formats_of.NVFP4.depth, transpose)
+            launched = nvfp4_quantize.quantized(x, tensor_scale, transpose=transpose, live=live,
+                                                tiled=tiled and whole)
             if launched is not None:
-                return cls.packed(*launched, tiled=tiled)
+                codes, scales, scale = launched
+                return cls.packed(codes, _laid(scales, tiled, whole), scale, tiled=tiled)
             if live is not None:
                 x = jnp.where((jnp.arange(x.shape[-2], dtype=jnp.int32) < live)[:, None], x, 0)
             blocks, axis = _source_blocks(x, formats_of.NVFP4.depth, transpose)

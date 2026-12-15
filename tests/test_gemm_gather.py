@@ -230,8 +230,8 @@ def test_a_blackwells_gathered_block_scaled_product_gathers_its_scales_by_its_ta
     np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
     held = form.quantized(jnp.asarray(rng.normal(size=(384, 256)), jnp.float32), tiled=True)
     picks = jnp.asarray(rng.integers(0, 384, 512), jnp.int32)
-    picked = dataclasses.replace(held, codes=held.codes[picks],
-                                 scales=formats.scales_in_rows(held.scales)[picks], tiled=False)
+    in_rows = formats.scales_in_rows(held.scales, formats.scale_extents(held))
+    picked = dataclasses.replace(held, codes=held.codes[picks], scales=in_rows[picks], tiled=False)
     for kernel in ("mosaic", "xla"):
         with generation.assumed("sm100"), generation.chosen(**{choice: kernel}):
             got, expected = (jax.jit(lambda lhs, table: product(lhs, matrices, blocks, out_dtype=jnp.float32,
