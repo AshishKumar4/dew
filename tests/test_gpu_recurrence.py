@@ -591,6 +591,7 @@ def test_the_recurrence_matrix_holds_on_this_gpu():
 
 
 @pytest.mark.gpu(reason="a Mosaic launch's exp2 flushes a subnormal natively; interpreted it keeps it anyway")
+@pytest.mark.compiles_at_run(reason="its memory's bits on its GPU, no check-1 site")
 def test_an_accurate_inference_keeps_a_decay_below_fp32s_least_normal():
     """Kimi delta attention's bf16 inference on the template under the accurate forms: 32 tokens of key decays
     e^-3 and no writes from a memory of ones leave it e^-96, a subnormal, which the accurate forms' exact
