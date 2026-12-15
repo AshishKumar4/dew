@@ -2347,13 +2347,14 @@ class MosaicTgmm(_Mosaic):
         # past the depth read zeros (TMA's, `Family.bounded_loads`; row 2295: GPT-OSS's 2880, which held one
         # consumer's 64 x 192 tile alone, far behind Triton's time on an H100, where every other model's
         # kernel gradient, a cooperative tile, ran ahead of it).
-        # A depth some cooperative tile divides keeps its whole tiles.
+        # A depth some cooperative tile divides, at any count of consumers the family runs, keeps its whole
+        # tiles.
         from .templates.gemm import mosaic_tgmm
 
         rows, _, _ = self._generated_extents(ba)
-        cooperative = family.role_rows * family.consumers
+        counts = range(min(2, family.consumers), family.consumers + 1)
         prologue = ba.arguments['hooks'].prologue
-        return (family.bounded_loads and rows % cooperative != 0
+        return (family.bounded_loads and all(rows % (family.role_rows * count) for count in counts)
                 and mosaic_tgmm.ragged_rows(rows, prologue=prologue, k_major=self.K_MAJOR))
 
     def _legal(self, ba, config: tiling.Tiles, target) -> bool:
