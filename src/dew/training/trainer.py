@@ -1025,14 +1025,8 @@ class Trainer(Generic[Loss, Effects]):
 
     def _warmed(self, plan: FitPlan, run: FitRun, state: TrainState, shardings: Placement[TrainState],
                 interval: Interval) -> None:
-        """Warm the validation programs over their shapes once a rung: beside training, on a thread of their
-        own, where they compile without device autotuning, a profiler or outstanding rank agreements; else
-        once the run's first checkpoint is saved, in the step's place, its state persisted before any
-        validation compiles on its devices. A pass with no shape-only program (an episode's, a host-staged
-        model's), and a run that saves no checkpoint before its first evaluation, compile at that
-        evaluation. None of it holds a step before then: an 8 x B300 run's step 1 waited on a live
-        validation pass after its first, which ran out of the memory NCCL's and the collectives' buffers had
-        left outside XLA's pool."""
+        """Warm validation over its shapes once a rung: beside training where it may, else once the first
+        checkpoint is saved; one with no shapes, or no save before its first evaluation, compiles there."""
         if not plan.evaluates_midway or (rung := self._compiler.current()) == run.warmed:
             return
         if (batches := run.validation_shapes) is None:
@@ -1056,8 +1050,7 @@ class Trainer(Generic[Loss, Effects]):
         began = time.perf_counter()
         with contextlib.nullcontext() if background else run.held():
             run.startup.warm.start(warm, background=background)
-        blocked = time.perf_counter() - began
-        run.other += blocked
+        run.other += (blocked := time.perf_counter() - began)
         interval.compiling += blocked
 
     def _planned_afresh(self) -> None:
@@ -1496,7 +1489,6 @@ class Trainer(Generic[Loss, Effects]):
                     if not waited:
                         loss.block_until_ready()
                     run.first_step = run.startup.first_step(run.started)
-            # Each step, as a rung's programs change and a first checkpoint lands (`_warmed`).
             self._warmed(plan, run, state, shardings, interval)
             # The step row is complete once its scope exits; the window's last step closes it before the work
             # after it, whose evaluations, saves and cooldowns run outside it (`FitRun.outside_window`).
