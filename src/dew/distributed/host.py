@@ -20,7 +20,7 @@ from jax.experimental.layout import Format
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding, make_single_device_sharding
 from jax.tree_util import KeyPath
 
-from dew.batch import Variables
+from dew.batch import FROZEN, PathFilter, Variables, freeze
 from dew.distributed.pages import evict
 from dew.distributed.placement import Layout, Placement
 from dew.nn.kernels.options import program
@@ -219,6 +219,14 @@ def as_stored(leaf: Leaf) -> Leaf:
             or jnp.promote_types(stored, leaf.dtype) != leaf.dtype):
         return leaf
     return leaf.astype(stored)
+
+
+def frozen_as_stored(variables: Variables, trainable: PathFilter) -> Variables:
+    """`variables` split as `dew.batch.freeze` splits them, each frozen leaf a load streams from its
+    checkpoint read in the dtype the checkpoint keeps it in where that is narrower (`as_stored`): no update
+    reads its master's width, which held a frozen bfloat16 table twice over in float32."""
+    split = freeze(variables, trainable)
+    return {**split, FROZEN: jax.tree.map(as_stored, split[FROZEN])}
 
 
 def host_cast(dtypes: Callable[[KeyPath, np.dtype], np.dtype]) -> Callable[[KeyPath, Leaf], Leaf]:

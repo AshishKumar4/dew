@@ -1066,12 +1066,7 @@ def freeze(variables: Variables, trainable: PathFilter) -> Variables:
     takes from either collection, and keeps the rest frozen: an adapter
     attached over another keeps both training. Raises `ValueError` when the
     split keeps every leaf or none, since then there is nothing to split.
-    A frozen leaf a load streams from its checkpoint is read in the dtype the
-    checkpoint keeps it in where that is narrower (`as_stored`): no update
-    reads its master's width, which held a bfloat16 table twice over in float32.
     """
-    from dew.distributed.host import as_stored
-
     # A leaf is what a dict holds, a parameter's box as its array (as `select` walks it), so a draw
     # splits in the boxes its modules made it in.
     training = (frozenset() if FROZEN not in variables else frozenset(
@@ -1089,7 +1084,7 @@ def freeze(variables: Variables, trainable: PathFilter) -> Variables:
             f"{'freezes' if kept else 'trains'} nothing")
     moving = select(variables, lambda path: path[0] == "params" and trains(path))
     frozen = select(variables, lambda path: path[0] == "params" and not trains(path))
-    return {**variables, "params": moving["params"], FROZEN: jax.tree.map(as_stored, frozen["params"])}
+    return {**variables, "params": moving["params"], FROZEN: frozen["params"]}
 
 
 def thaw(variables: Variables) -> Variables:

@@ -110,12 +110,13 @@ def test_a_host_source_placed_in_another_dtype_is_read_in_it_a_shard_at_a_time()
 
 
 def test_a_frozen_streamed_leaf_is_read_in_the_dtype_its_checkpoint_keeps():
-    """A frozen leaf a load streams from its checkpoint (`dew.batch.freeze` of a `SourceLeaf` read in its
+    """A frozen leaf a load streams from its checkpoint (`frozen_as_stored` of a `SourceLeaf` read in its
     model's float32) is read in the bfloat16 its checkpoint keeps it in: no update reads its master's width,
     which held a frozen table twice over on the devices. A leaf the checkpoint keeps in float32, an array
     already read and a trained leaf stay as they are, as do a bank of experts kept in two widths and a
     float8 tensor."""
-    from dew.batch import FROZEN, freeze
+    from dew.batch import FROZEN
+    from dew.distributed.host import frozen_as_stored
     from dew.interop.streaming import SourceLeaf
 
     narrow = SourceLeaf((np.ones((4, 4), jnp.bfloat16),), np.dtype(np.float32))
@@ -124,7 +125,7 @@ def test_a_frozen_streamed_leaf_is_read_in_the_dtype_its_checkpoint_keeps():
                        np.dtype(np.float32), stacked=True)
     scaled = SourceLeaf((np.ones((4, 4), jnp.float8_e4m3fn),), np.dtype(np.float32))
     read, trained = np.ones((4, 4), np.float32), np.zeros((4,), np.float32)
-    split = freeze({"params": {"table": narrow, "decay": wide, "bank": mixed, "fp8": scaled, "read": read,
+    split = frozen_as_stored({"params": {"table": narrow, "decay": wide, "bank": mixed, "fp8": scaled, "read": read,
                                "head": trained}}, lambda path: path[-1] == "head")
     frozen = split[FROZEN]
     assert frozen["table"].dtype == jnp.bfloat16 and frozen["table"].read(None).dtype == jnp.bfloat16
