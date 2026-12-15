@@ -71,8 +71,10 @@ and Mamba-2's rated scan with its skip."""
 OPS = {op.choice: op for op in (recurrence_chunk.GATED_DELTA, recurrence_chunk.SCAN)}
 """The chunked op's selectors by their choice's name, each declaring its kernels."""
 
-CHOICES = frozenset(OPS)
-"""The generation.CHOICES entries the family's cells run (row 184): the chunked op's selectors'."""
+CHOICES = frozenset({*OPS, generation.Choice.RMS_NORM})
+"""The generation.CHOICES entries the family's cells run (row 184): the chunked op's selectors', and its
+output's gated norm's where its launch does not take the norm (`recurrence_chunk._normed`: Kimi delta
+attention's on a TPU core, after its launches)."""
 
 KERNELS = {choice: frozenset(kernel.name for kernel in op.kernels) for choice, op in OPS.items()}
 """The kernels each choice's cells run under test (row 4513), its selector's every kernel, each taken by its
@@ -453,10 +455,17 @@ def a_recurrences_training_step_is_on_par(case: tuple[str, ...]) -> None:
     _on_par("recurrence", case, SEEDS[case])
 
 
+TPU_SEEDS = {('v5e', 'gated delta net', 'mosaic_gpu', 'bfloat16', 'one'): 256}
+"""The TPU cells' declared draws where `FEWEST_SEEDS` leaves a verdict open: the gated delta net's bf16
+template cell, its write gate's and decay's gradients spread across draws as its H100 sibling's (`SEEDS`),
+inconclusive at 40 on a v5e."""
+
+
 @matrix_cell("recurrence_tpu", TPU_CASES)
 def a_recurrences_training_step_on_a_tpu_is_on_par(case: tuple[str, ...]) -> None:
-    """`_on_par` of a TPU's case (the TPU tier's flow, tests/test_ssd_kernel.py)."""
-    _on_par("recurrence_tpu", case)
+    """`_on_par` of a TPU's case at its declared seeds (`TPU_SEEDS`; the TPU tier's flow,
+    tests/test_ssd_kernel.py)."""
+    _on_par("recurrence_tpu", case, TPU_SEEDS.get(case, FEWEST_SEEDS))
 
 def a_gated_delta_nets_training_step_at_a_models_widths_is_on_par(generation_name: str) -> None:
     """`_on_par` of the gated delta net's 16-bit training step on the template, on `generation_name`'s GPU,
