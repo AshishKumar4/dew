@@ -827,8 +827,14 @@ def test_a_placed_training_walks_peaks_pass_is_priced_on_its_own_family():
         peaks = peaks_tiles(bundle_of(rows, q.dtype, target=target), rows)
         assert peaks.family != "tcgen05.rows", peaks
 
+        # Priced as the derivation prices a walk of the peaks pass's family (`_choose_consumers`): its warps'
+        # issue hidden where the target states its interval and its products overlap none, as the rows walk's
+        # relaunch takes its own.
+        issued = (target.architecture.multiprocessor.issue_interval is not None
+                  and not bundle_of(peaks, q.dtype, target=target).products_overlap)
+
         def pass_price(config):
-            prices = op.launch_prices(ba, config, target)
+            prices = op.launch_prices(ba, config, target, issued=issued)
             assert prices is not None, config
             (price,) = [seconds for named, seconds in prices if named is not None and named.kind == "peaks"]
             return price
