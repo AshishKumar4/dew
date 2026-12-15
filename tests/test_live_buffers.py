@@ -176,7 +176,8 @@ def test_a_gather_through_a_generated_table_keeps_the_rows_its_caller_states():
     """A gather through a slot table its program generates (an expert dispatch's slots, whose count its trace
     computed from the rows) leaves its slots' extent unknown, unless its caller states their rows as a
     custom call states its outputs' (`output_dims`, through `set_xla_metadata`): then it and every value
-    made of it scale with the rows. Compiled for a compile-only GPU."""
+    made of it scale with the rows; one stated unknown is read as any gather. Compiled for a compile-only
+    GPU."""
     import json
 
     from jax.experimental.xla_metadata import set_xla_metadata
@@ -187,23 +188,24 @@ def test_a_gather_through_a_generated_table_keeps_the_rows_its_caller_states():
     placed = NamedSharding(Mesh(compile_only_gpus("sm90", 1), ("x",)), PartitionSpec())
     rows = jax.ShapeDtypeStruct((4096, 64), jnp.float32, sharding=placed)
 
-    def gathered(rows, stated: bool):
+    def gathered(rows, stated: str | None):
         slots = jnp.arange(2 * rows.shape[0], dtype=jnp.int32) * 7919 % rows.shape[0]
-        with set_xla_metadata(output_dims=json.dumps([[[[0, 0]], [[0, 1]]]])) if stated else (
-                contextlib.nullcontext()):
+        with set_xla_metadata(output_dims=stated) if stated else contextlib.nullcontext():
             routed = rows[slots]
         return jnp.tanh(routed) * 2.0
 
     scaled = frozenset({(0, 0)})
     unknown = {}
-    for stated in (False, True):
+    # Unstated, stated unknown (an output's null, as a launch states a scratch's) and stated its rows.
+    for stated in (None, json.dumps([None]), json.dumps([[[[0, 0]], [[0, 1]]]])):
         with uncached():
             compiled = jax.jit(gathered, static_argnums=1).lower(rows, stated).compile()
         intervals = live_intervals(compiled)
         assert intervals is not None
         unknown[stated] = [(interval.instruction, interval.shape) for interval in intervals
                            if interval.kind != "parameter" and interval.scales(scaled) is None]
-    assert unknown[False] and not unknown[True], unknown
+    none, null, proven = unknown.values()
+    assert none and null and not proven, unknown
 
 def test_a_value_named_past_a_nested_fusions_result_is_kept_inside():
     """Walk nested fusions through the output slot read by the caller."""
