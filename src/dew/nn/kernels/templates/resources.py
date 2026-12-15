@@ -797,17 +797,20 @@ def stated_producer(registers: int | None, warpgroups: int, consumers: int, prog
     return None
 
 
-def moves_registers(registers: int | None, warpgroups: int, consumers: int, programs: int = 1) -> bool:
-    """Whether a program of `warpgroups` warpgroups, `consumers` of them its compute roles and `programs` of
-    it a multiprocessor at once, moves registers from its producer to its consumers (setmaxnreg,
-    `handoffs.Schedule.run`): where it has a producer and its consumer thread's `registers` pass the
-    program's entry share (`entry_registers`), or are unstated. A move that buys nothing holds the values
+def moves_registers(registers: int | None, warpgroups: int, consumers: int, programs: int = 1,
+                    needs: Collection[int] = ()) -> bool:
+    """Whether a program of `warpgroups` warpgroups, `consumers` of them its raised roles and `programs` of
+    it a multiprocessor at once, moves registers between its roles (setmaxnreg, `handoffs.Schedule.run`):
+    where it has a producer and its consumer thread's `registers` pass the program's entry share
+    (`entry_registers`), or are unstated, or a joined role's own `needs` pass it (a dQ reader holding its
+    block of dQ twice, `handoffs.Role.registers`). A move that buys nothing holds the values
     formed both sides of the producer's drop across it: a B200's d256 forward over two rows, its consumers
     needing 154 of the 168 a thread launches with, spilled its row's 64-bit offset at the drop under ptxas
     12.9 and held it with no register moved."""
     if warpgroups <= consumers:
         return False
-    return registers is None or registers > entry_registers(warpgroups, programs)
+    entry = entry_registers(warpgroups, programs)
+    return registers is None or registers > entry or any(need > entry for need in needs)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -847,7 +850,8 @@ def register_model(family: "Family", consumers: int, registers: StatedRegisters,
         if not family.issues_in_consumers and entry_registers(groups, programs) >= raise_ceiling():
             moves = False
         elif moves is None:
-            moves = moves_registers(live, groups, raised, programs)
+            needs = [role.registers for role, _ in joined if role.registers is not None]
+            moves = moves_registers(live, groups, raised, programs, needs=needs)
         floor = _producer_registers(groups, raised, producer)
         budget = family.registers(consumers, producer=producer, joined=joined)
         return RegisterModel(live, budget, consumers, most, family.register_step, floor, shared, family,

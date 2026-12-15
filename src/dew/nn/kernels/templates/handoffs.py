@@ -27,11 +27,14 @@ class Role:
     last warpgroup (`places`), each running the body `Schedule.run` binds to `name` at its index among them;
     `weight` its warpgroups' share of the registers the program's raises divide (`resources.role_registers`),
     a fraction of a consumer's where a role holds fewer, 0 lowering them to setmaxnreg's least (the last
-    warpgroup's). Warp roles share their warpgroup, so its least too."""
+    warpgroup's). Warp roles share their warpgroup, so its least too. `registers` the registers a thread of
+    its warpgroups needs where the role states them (a dQ reader's: its block of dQ twice and a step), which
+    its program's register move reads (`resources.moves_registers`)."""
     name: str
     count: int = 1
     warp: bool = False
     weight: float = 1
+    registers: int | None = None
 
     @property
     def arrivals(self) -> int:

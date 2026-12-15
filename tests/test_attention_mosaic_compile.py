@@ -800,10 +800,11 @@ def _runs_and_walked_rows() -> list[Row]:
                                              dkv_columns=2)
                 assert not q_op.legal(q_ba, q_only, target)
 
-            # The launch its certification takes (`MosaicBackward.rungs`: a fused pair's dQ reader and lowered
-            # warpgroup budgets climbed where the derived ones spill under the assembler), spill-free.
+            # The launch its certification takes spill-free: at width 128 past the dQ reader budgets it
+            # refuses (`MosaicBackward.rungs`: one consumer's reader of a whole 64 x 128 dQ block spills at
+            # each, its compute warpgroup reading its own), at width 256 at its derived config.
             def judge(record: dict) -> None:
-                _spill_free_binaries(record, certified="MosaicBackward")
+                _spill_free_binaries(record, certified="MosaicBackward" if width == 256 else None)
 
             return KernelCase(f"4B-step-{width}", lambda: (_training_attention(sp), (qw, kw, kw, qw))), judge
 

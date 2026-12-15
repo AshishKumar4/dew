@@ -169,15 +169,17 @@ def scheduled_roles(family: mosaic.Family, consumers: int, consumer: Callable[[i
                             floor=floor)
 
 
-def dq_joined(reads: bool, weight: float | None = None) -> handoffs.Joined:
+def dq_joined(reads: bool, weight: float | None = None, registers: int | None = None) -> handoffs.Joined:
     """The raised warpgroup a fused placed walk's launch joins where its dQ is read apart from its compute
-    warpgroups (`handoffs.DQ_READER`, `reads`), at `weight` where its launch derives one
-    (`attention_mosaic_dkv.dq_reader_budget`), or none: the one value its schedule (`scheduled_roles`) and
-    its kernel's sizing (`_Backward.kernel`) read."""
+    warpgroups (`handoffs.DQ_READER`, `reads`), at `weight` and needing `registers` where its launch derives
+    them (`attention_mosaic_dkv.dq_reader_budget`), or none: the one value its schedule (`scheduled_roles`)
+    and its kernel's sizing (`_Backward.kernel`) read."""
     if not reads:
         return ()
-    return ((handoffs.DQ_READER if weight is None else dataclasses.replace(handoffs.DQ_READER, weight=weight),
-             1),)
+    role = handoffs.DQ_READER
+    if weight is not None:
+        role = dataclasses.replace(role, weight=weight, registers=registers)
+    return ((role, 1),)
 
 
 def placed_scratch(family: mosaic.Family, walked: int, dtype, fused: tuple[int, ...], kept: tuple[int, ...]
