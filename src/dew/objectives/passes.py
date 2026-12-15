@@ -170,14 +170,17 @@ def exits_weighed(weights: PassWeights | None, *, every: bool, exit_entropy: flo
 def exiting[M](model: M, weights: PassWeights | None = None) -> M:
     """`model` with each pass of its loop a loss scores leaving as the last does (`Loop.exits`), the same
     parameters: every pass where `weights` is None (an exit objective's, a validation's report of each
-    pass), else the passes `weights` weighs (`PassWeights.exits`), so a pass of weight zero runs no coda.
-    The model as it stands where every pass of its loop exits already (`Loop.exiting_passes`: an exit gate, or
-    every pass stated)."""
+    pass), else the passes `weights` weighs (`PassWeights.exits`), so a pass of weight zero runs no coda, a
+    loop stating every pass's exit (`Loop(exits=True)`) among them: its zero-weight exits move no loss and
+    no gradient. The model as it stands under an exit gate, which weighs every pass (`Loop.exit_gate`), or
+    where every pass it is asked for exits already (`Loop.exiting_passes`)."""
     assert isinstance(model, Looped) and isinstance(model, Looping) and model.loop is not None
-    if model.loop.exiting_passes == model.loop.steps - 1:
+    steps = model.loop.steps
+    named = None if weights is None else weights.exits(steps)
+    every = named is None or len(named) == steps - 1
+    if model.loop.exit_gate or (every and model.loop.exiting_passes == steps - 1):
         return model
-    named = None if weights is None else weights.exits(model.loop.steps)
-    passing = model.with_passes(exits=True if named is None or len(named) == model.loop.steps - 1 else named)
+    passing = model.with_passes(exits=True if every else named)
     assert passing is not None, "a model whose loop exits no pass is refused first (`PassWeights.of_model`)"
     return passing
 
