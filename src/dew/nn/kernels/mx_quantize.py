@@ -2,9 +2,10 @@
 magnitude's exponent and their E4M3 codes, the blocks along the source's last axis or, for a product that
 contracts the source's rows (a kernel gradient's tokens, a bank read transposed), along its rows with the
 codes written transposed, as `formats.MxFp8.quantized` states the rule, whose XLA arithmetic takes a pass
-for the block maximum, another for the scale's select and another for the codes' convert. Its selector
-(`QUANTIZE`) takes the launch where the products it feeds run block-scaled (`takes_launch`), else XLA's
-arithmetic."""
+for the block maximum, another for the scale's select and another for the codes' convert; and a gated MLP's
+hidden activation of a joined gate||up product quantized in the same one launch (`gated_launch`), never
+stored. Its selector (`QUANTIZE`) takes the launch where the products it feeds run block-scaled
+(`takes_launch`), else XLA's arithmetic."""
 
 import dataclasses
 import functools
