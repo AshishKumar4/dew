@@ -1278,9 +1278,12 @@ def test_in_place_and_mixed_width_scaled_forward_values_interpreted():
     for columns, keys, width, dv in ((None, 128, 64, 64), (64, 128, 128, 128), (48, 64, 64, 128)):
         tiles = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA, columns=columns)
         q, k, v, gate = _drawn((1, 64, 2, 2), jnp.bfloat16, width, keys, dv)(7)
+        # The accurate form's, which rescues sums past fp32's range (`rescues`); a fast form's 16-bit walk
+        # takes none, FlashAttention's way.
         forward = functools.partial(attention_mosaic.forward, spans=template.spans(64, keys, 1),
                                     hooks=_gated_output(gate) if columns else None, interpret=True,
-                                    residuals=template.Kept.OUTPUT if columns else template.Kept.NONE)
+                                    residuals=template.Kept.OUTPUT if columns else template.Kept.NONE,
+                                    accurate=True)
 
         def output(*args, call=forward, kept=columns, **options):
             result = call(*args, **options)

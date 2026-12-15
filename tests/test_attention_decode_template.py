@@ -325,9 +325,12 @@ def test_decode_and_inference_variants_compile_spill_free(generation_name):
         assert attention_decode.serves(*args[:2], None, natural=False, target=generation.gpu_target("sm90"))
         add("route-decode-cert", functools.partial(attention_route.attend, spans=template.spans(1, 1024, 1),
                                                    natural=False), args)
-    # The accurate form's packed step, whose deciding walk splits: its slices' queries and merge unpadded.
+    # A packed step that splits, its slices' queries and merge unpadded: the accurate form's on an A100 and an
+    # H100, whose deciding walk splits where the fast form's plain walk prices one slice below four; the fast
+    # form's on sm100 and sm120, whose plain walk splits under every build.
+    accurate = True if generation_name in ("sm80", "sm90") else None
     add("packed", lambda q, k, v, lengths: attention_decode.attend(
-        q, k, v, template.spans(1, 4096, 8, lengths=lengths), accurate=True),
+        q, k, v, template.spans(1, 4096, 8, lengths=lengths), accurate=accurate),
         (*_operands(8, 1, 4096, 32, 8, 128), _sd(8, dtype=jnp.int32)), _zero_glue_trace_evidence)
 
     with generation.assumed(generation_name):
