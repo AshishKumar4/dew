@@ -493,11 +493,9 @@ class MosaicForward(_Mainloop[Tiles]):
     def _dispatched(self, query, key, value, start, end, query_ids, key_ids, score_params, output_params,
                     initial, drop=None, table=None, sources=None, scales=None, query_params=(), bits=None, *,
                     residuals: Kept, interpret: bool, config: Tiles, pricing: bool = False):
-        """Prepare a single walk shared by certification, pricing and execution.
-
-        Delay its arrays until the chosen branch traces. Pricing emits the main launch only.
-        A scaled rewalk can take over the raw buffers before the call finishes them.
-        """
+        """Prepare a single walk shared by certification, pricing and execution. Delay its arrays until the
+        chosen branch traces. Pricing emits the main launch only. A scaled rewalk can take over the raw
+        buffers before the call finishes them."""
         hooks = self._hooks(score_params, output_params, initial, drop, query_params)
         spans = self.spans(start, end, query_ids, key_ids, bits)
         target = self.launch_target()
@@ -636,9 +634,8 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def rewalks_in_place(self, family: mosaic.Family, config: Tiles, query, value,
                          target: targets.GpuTarget | None = None) -> bool:
-        """A masked or scaled rewalk uses uniform blocks in place. For a common walk,
-        keep its output buffers where copying them costs more than launching the rewalk.
-        """
+        """A masked or scaled rewalk uses uniform blocks in place. For a common walk, keep its output buffers
+        where copying them costs more than launching the rewalk."""
         if config.mode is not None:
             return config.mode[1]
         width = _width(value.shape[-1], family, query.dtype)
@@ -1031,9 +1028,8 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def _searched(self, ba: tokamax.BoundArguments, family: mosaic.Family, fits: Callable[[Tiles], bool], *,
                   choose: Callable[[list[Tiles]], Tiles] | None = None) -> Tiles | None:
-        """Try the full value width first, then column splits. A shared walk can also use
-        one stage when the same tile didn't fit at two.
-        """
+        """Try the full value width first, then column splits. A shared walk can also use one stage when the
+        same tile didn't fit at two."""
         query = ba.arguments["query"]
         search = functools.partial(
             _candidates, family, query.dtype, query.shape[1], _keys(ba), overlapped=True, walks=self._walked,
@@ -1125,8 +1121,7 @@ class MosaicForward(_Mainloop[Tiles]):
     def _in_flight(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> float | None:
         """The bytes a multiprocessor keeps in flight to stream its share of the device's memory rate for a
         call its memory bounds (`streams`: `GpuTarget.memory_rate` over its multiprocessors, for the part's
-        measured `Measured.fixed`); None where the call is not so bound or the part's stream is
-        unmeasured."""
+        measured `Measured.fixed`); None where the call is not so bound or the part's stream is unmeasured."""
         rate, fixed = target.memory_rate, target.fixed_seconds
         if not (streams(ba.arguments["query"], target) and rate and fixed and target.multiprocessors):
             return None
@@ -2085,7 +2080,6 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         its own shared memory (`resources.register_model`, each term `target`'s whatever GPU is in effect)."""
         dq_regs, dkv_regs = self._launch_registers(ba, config, target=target)
         tmem = self.tmem_columns(ba, config, target)
-        # The dK/dV launch's dQ reader and lowered warpgroup at the budgets its kernel takes.
         joined, floor = self.planned_roles(ba, config, target)
         return tuple(
             (entry.tiles, dq_regs if entry.dq else dkv_regs, resources.register_model(
