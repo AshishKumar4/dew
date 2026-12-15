@@ -74,6 +74,14 @@ def main() -> None:
                 # Its RMS distance from the step in fp32 within check 1's factor of the dispatch's.
                 maxima += held_within(ours, whole, FACTOR, np.asarray(truths[at - 2]).astype(np.float64))
                 continue
+            if at == len(compared) - 2 and jnp.finfo(dtype).bits < 32:
+                # The routes' weights' gradient, each a route's row against its token's cotangent: the
+                # exchange's rows rounded to their dtype, the one-process dispatch's products unrounded
+                # (`combined.pulled`, no row kept), apart by a rounding of each (`weights_rounded_bound`).
+                with jax.default_device(jax.local_devices()[0]):
+                    rows = route_rows(model, parameters_, x_, ids_)
+                    cotangent = np.asarray(jnp.cos(out_.astype(jnp.float32)).astype(out_.dtype), np.float64)
+                allowed = weights_rounded_bound(rows, cotangent, jnp.finfo(dtype).eps / 2)
             if at == len(compared) - 1 and jnp.finfo(dtype).bits < 32:
                 # The input's narrow cotangent, its routes rounded on the wire (`routes_rounded_bound`).
                 with jax.default_device(jax.local_devices()[0]):
@@ -113,6 +121,24 @@ def route_cotangents(model, parameters, x, weights, ids, out) -> np.ndarray:
             return model.apply(parameters, rows, weights[:, k:k + 1], ids[:, k:k + 1])
         routes.append(np.asarray(jax.vjp(routed, x)[1](cotangent)[0], np.float64))
     return np.stack(routes)
+
+
+def route_rows(model, parameters, x, ids) -> np.ndarray:
+    """Each route's row of its expert's output, `[top_k, *out.shape]` float64: the experts' layer of each
+    route alone at the one-process dispatch, its weight one."""
+    ones = jnp.ones((ids.shape[0], 1), jnp.float32)
+    return np.stack([np.asarray(model.apply(parameters, x, ones, ids[:, k:k + 1]), np.float64)
+                     for k in range(ids.shape[-1])])
+
+
+def weights_rounded_bound(rows: np.ndarray, cotangent: np.ndarray, unit: float) -> np.ndarray:
+    """How far the exchange's routes' weights' gradient may lie from the one-process dispatch's, entry by
+    entry (`[tokens, top_k]`): each a route's row against its token's output cotangent, the exchange's row
+    rounded to the rows' dtype (`unit`, its unit roundoff, of each term), the one-process dispatch's formed
+    from its products unrounded, and a token's cotangent a rounding apart where the two outputs round across
+    one (`unit` again), beside fp32's sums (`rows`, `[top_k, tokens, width]`; `cotangent`,
+    `[tokens, width]`)."""
+    return 2 * unit * np.einsum("ktw,tw->tk", np.abs(rows), np.abs(cotangent)) + 3e-5
 
 
 def routes_rounded_bound(routes: np.ndarray, unit: float) -> np.ndarray:

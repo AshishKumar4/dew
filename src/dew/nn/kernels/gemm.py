@@ -58,7 +58,6 @@ from dew.nn import float_bits
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, Tiling, bind, marked, with_gradients_formed
 from dew.nn.kernels import combined, generation, selection, targets, xla_products
-from dew.nn.kernels.combined import Combined
 from dew.nn.kernels.formats import PACKED_FORMATS, Bf16Window, Laid, MxFp8, NvFp4, NvFp4Block, TernaryWeights
 from dew.nn.kernels.gemm_xla import XlaConfig, as_tuple, direct_dtype, xla_mainloop
 from dew.nn.kernels.grouped_cells import NVFP4_CELLS, NVFP4_DECODE_ROWS, PackedRows
@@ -133,7 +132,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
          precision: PrecisionLike = None, interpret_on_cpu: bool = False,
          prologue_meaning: Callable | None = None, prologue_tiling: Tiling | None = None, compute=None,
          layer: jax.Array | None = None, paired: jax.Array | None = None, gather: jax.Array | None = None,
-         scatter: jax.Array | Combined | None = None, applied: jax.Array | None = None,
+         scatter: jax.Array | combined.Combined | None = None, applied: jax.Array | None = None,
          applied_name: str | None = None, named: tuple = (), beside: tuple = (),
          selected: generation.Route | None = None, summed_as: tuple = (), gathered: jax.Array | None = None):
     """Each group's rows of `lhs` times its matrix of `rhs`, through the hooks (the module's docstring):
@@ -376,7 +375,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     d_lhs, d_prologue, operand, d_weights = None, (), None, None
     if wanted & set(range(3 + len(prologue_arrays))) - {1, 2} or combined.weighed(scatter, wanted, tabled):
         pulled_lhs = tokens if (gather is None or prologue is None) else tokens[gather]
-        if isinstance(scatter, Combined):
+        if isinstance(scatter, combined.Combined):
             # The input gradient's product, wide, weighed (`combined.pulled`, the routes' weights' too).
             product = _input_cotangents(pulled_lhs, d_products, matrices, group_sizes, None, (), (), compute,
                                         {**options, 'gather': read}, wide_rows=True)[0]
@@ -401,8 +400,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     formed = applied if call.keep_applied else operand
     multiplied = ((formed, None, (), ()) if formed is not None
                   else (tokens, prologue, prologue_arrays, prologue_axes))
-    # A combined product's rows each weighed, its cotangent read as it lies (`combined.scaled_operand`).
-    multiplied = combined.scaled_operand(multiplied, scatter) if isinstance(scatter, Combined) else multiplied
+    multiplied = combined.scaled_operand(multiplied, scatter)  # a combined product's rows each weighed
     given = (own_rhs, *(() if own_paired is None else (own_paired,)), *own_beside)
     # A pair's or matrices side by side's kernel gradients, every one wanted, one launch where it takes them.
     unnarrowed = tuple(work if not each else None for work, each in zip(works, narrow, strict=True))

@@ -82,10 +82,12 @@ def _scaled_prologue(prologue, rows: jax.Array, *sides: jax.Array) -> jax.Array:
     return scaled(prologue(rows, *sides[:-1]), sides[-1])
 
 
-def scaled_operand(multiplied: tuple, combined: Combined) -> tuple:
+def scaled_operand(multiplied: tuple, combined) -> tuple:
     """The kernel gradient's operand (`multiplied`: its rows, prologue, side operands and their axes) with
     each row times its slot's weight, the slot's weight a side operand along its rows: `(w * x)^T dy` is
-    `x^T (w * dy)`, so its cotangent is read as it lies."""
+    `x^T (w * dy)`, so its cotangent is read as it lies; any other scatter's (`combined`) as it is."""
+    if not isinstance(combined, Combined):
+        return multiplied
     rows, prologue, arrays, axes = multiplied
     formed = scaled if prologue is None else functools.partial(_scaled_prologue, prologue)
     return rows, formed, (*arrays, combined.scales), (*axes, ('rows',))
