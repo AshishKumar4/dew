@@ -2319,7 +2319,7 @@ def _keys_back(a, k, dw, dl, prefix: tuple, beta, taken, call: Call, summed, rea
     grid, (streamed, once) = (blocks, call.chunks, call.heads // group), _walked_once(call, tiles, _KEYED)
     return launch_kernel(program, call, rows=1, out_type=out_type, grid=grid,
                          grid_names=("blocks", "chunks", "heads"), blocks=streamed, once=once or None,
-                         stages=(1, min(2, group)), live=chunk_liveness(5 + len(prefix)), steps=group,
+                         stages=_keys_stages(call), live=chunk_liveness(5 + len(prefix)), steps=group,
                          model=model, held=_keys_back_held(call, block, reading),
                          staging=(staging_tiles(call.family, held,
                                                 *dict.fromkeys(((chunk, chunk), (chunk, block))))
@@ -2328,6 +2328,15 @@ def _keys_back(a, k, dw, dl, prefix: tuple, beta, taken, call: Call, summed, rea
                          block=block)(
         a, k, dw, dl, *prefix, beta, taken, *(() if reads is None else (reads,)),
         summed.astype(jnp.float32))
+
+
+def _keys_stages(call: Call) -> int | tuple[int, int]:
+    """The depth of `_keys_back`'s walk over its key head's value heads: the next head's blocks in flight
+    beside the products where a TMA copy moves each (`Transport.loads_ahead` one), one head's at a time where
+    its consumers' threads issue cp.async's copies between their products (`loads_ahead` past one): two in
+    flight took the last of an A100's registers, its keys launch at a 64-wide key block spilling at 255
+    where one held at 251 to 253 (Qwen3-Next's and Qwen3.5-27B's gated delta nets, a 192-wide value head)."""
+    return (1, min(2, call.group)) if call.family.loads_ahead == 1 else 1
 
 
 _KEYED = ("keys", "reads", "summed")
