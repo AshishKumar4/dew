@@ -20,7 +20,7 @@ from jax.experimental.layout import Format
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P, Sharding, make_single_device_sharding
 from jax.tree_util import KeyPath
 
-from dew.batch import Variables
+from dew.batch import FROZEN, PathFilter, Variables, freeze
 from dew.distributed.pages import evict
 from dew.distributed.placement import Layout, Placement
 from dew.nn.kernels.options import program
@@ -207,6 +207,28 @@ def onto_default_device(tree: Variables, cast: Callable[[KeyPath, Leaf], Leaf] |
     return placed_leaves(tree, put, in_place=True)
 
 
+def as_stored(leaf: Leaf) -> Leaf:
+    """`leaf` read in the floating dtype it is kept in where that is narrower than the one it is read in,
+    which widening it carries nothing more of (a bfloat16 tensor read in float32); any other leaf as it is:
+    one kept wider (a float32 decay a bfloat16 checkpoint keeps so), one kept in float8, which no product
+    reads beside a wider operand without its scale (nor JAX promotes), and any array already read."""
+    if not isinstance(leaf, HostSource):
+        return leaf
+    stored = np.dtype(leaf.stored)
+    if (stored == leaf.dtype or not jnp.issubdtype(stored, jnp.floating) or stored.itemsize < 2
+            or jnp.promote_types(stored, leaf.dtype) != leaf.dtype):
+        return leaf
+    return leaf.astype(stored)
+
+
+def frozen_as_stored(variables: Variables, trainable: PathFilter) -> Variables:
+    """`variables` split as `dew.batch.freeze` splits them, each frozen leaf a load streams from its
+    checkpoint read in the dtype the checkpoint keeps it in where that is narrower (`as_stored`): no update
+    reads its master's width, which held a frozen bfloat16 table twice over in float32."""
+    split = freeze(variables, trainable)
+    return {**split, FROZEN: jax.tree.map(as_stored, split[FROZEN])}
+
+
 def host_cast(dtypes: Callable[[KeyPath, np.dtype], np.dtype]) -> Callable[[KeyPath, Leaf], Leaf]:
     """The one cast a load gives a leaf as it places it: a host array to the dtype `dtypes` gives its path,
     where that is another, a host source read in it a part at a time (`HostSource.astype`: a table kept in
@@ -291,7 +313,8 @@ def target(placement, path: KeyPath) -> Sharding | Format:
 class HostSource(Protocol):
     """A host leaf a placement reads one device shard at a time.
 
-    `read` returns the values at a global index, in `dtype`. `place_leaf` reads
+    `read` returns the values at a global index, in `dtype`; `stored` is the
+    dtype it is kept in, which a read in it casts nothing. `place_leaf` reads
     each distinct shard once, puts it on every device holding it and lets it go
     before it reads the next, so the host holds one device shard of the leaf
     at a time. `astype` is the leaf read in another dtype, each part cast as it
@@ -307,6 +330,9 @@ class HostSource(Protocol):
 
     @property
     def dtype(self) -> np.dtype: ...
+
+    @property
+    def stored(self) -> np.dtype: ...
 
     def read(self, index: tuple[slice, ...] | None) -> np.ndarray: ...
 
@@ -334,7 +360,11 @@ class Held:
 
     @property
     def dtype(self) -> np.dtype:
-        return self.cast if self.cast is not None else next(iter(self.shards.values())).dtype
+        return self.cast if self.cast is not None else self.stored
+
+    @property
+    def stored(self) -> np.dtype:
+        return next(iter(self.shards.values())).dtype
 
     def read(self, index: tuple[slice, ...] | None) -> np.ndarray:
         shard = self.shards[index or ()]
