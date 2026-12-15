@@ -196,11 +196,15 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
         resident = op.resident(ba, config, target)
         tiles = math.ceil(spans.keys / config.block_k)
         longest = tiles // (2 * min(config.stages, 2))
-        most = min(longest if chosen_by_caller else tiles, max(2, resident * processors // programs))
-        # Powers of two plus the counts that fill each of a multiprocessor's resident programs in turn.
+        # At least the slices whose programs fill the multiprocessors once (`fill`), whatever one program's
+        # tile holds of them (a B200's B8 K32768 width-128 step's 210 KB ring holds one: its 2 slices' 128
+        # programs of 148 ran 336 us against cuDNN's 153); a sliced walk's own tile prices its waves.
+        fill = -(-processors // programs)
+        most = min(longest if chosen_by_caller else tiles, max(2, resident * processors // programs, fill))
+        # Powers of two, the counts filling each of a multiprocessor's resident programs in turn, and `fill`.
         counts = sorted({count for count in (
             *(1 << power for power in range(1, most.bit_length())),
-            *(held * processors // programs for held in range(1, resident + 1)))
+            *(held * processors // programs for held in range(1, resident + 1)), fill)
             if 2 <= count <= most})
         if require_decides and not chosen_by_caller and not _split_deciding_feasible(
                 op, ba, config, bound, counts, query.dtype, target):
