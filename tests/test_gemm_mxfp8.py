@@ -335,7 +335,8 @@ def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart():
     """`projections.recipe_chain`'s `group_sizes` under MXFP8: a gated expert MLP's rows laid in each group's
     blocks once, its gate and up one product, its hidden activation quantized from their halves
     (`MxFp8.gated`), value and gradients bitwise its projections apart (`recipe_projection` of each, the
-    activation between); a group empty, one ragged, and rows past every group zero."""
+    activation between); a group empty, one ragged, and rows past every group zero. Its banks' fp32 masters
+    taken in bf16 (`rounded_to`) chain bitwise as their rounded copies, their gradients fp32."""
     sizes = jnp.asarray([100, 0, 200, 37], jnp.int32)
     (rows, gate, up, down, cotangent), activation = _gated_experts(sizes)
 
@@ -355,6 +356,24 @@ def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart():
     for mine, theirs in zip(*ran, strict=True):
         np.testing.assert_array_equal(np.asarray(mine, np.float32), np.asarray(theirs, np.float32))
     assert not np.any(np.asarray(ran[0][0][int(np.sum(sizes)):], np.float32))
+
+    # fp32 masters taken in bf16 (`rounded_to`, an expert layer's): the chain of their rounded copies, value
+    # and gradients, no copy of a bank made.
+    from dew.nn.precision import rounded_operand
+
+    masters = tuple(each.astype(jnp.float32) * (1 + 2.0 ** -12) for each in (gate, up, down))
+
+    def read(rows, gate, up, down):
+        return projections.recipe_chain(rows, up, down, activation, out_dtype=jnp.bfloat16, gate=gate,
+                                        group_sizes=sizes, rounded_to=jnp.bfloat16)
+
+    def copied(rows, gate, up, down):
+        return chained(rows, *(rounded_operand(each, jnp.bfloat16) for each in (gate, up, down)))
+
+    with generation.run_precision(MXFP8), projection_role("mlp"):
+        ran = [jax.jit(with_gradients(form))(rows, *masters, cotangent) for form in (read, copied)]
+    for mine, theirs in zip(*ran, strict=True):
+        np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
 
 
 def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_launch():

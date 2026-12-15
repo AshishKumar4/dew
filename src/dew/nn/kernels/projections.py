@@ -312,8 +312,8 @@ def _laid_groups(rows: jax.Array, group_sizes: jax.Array | None, groups: int) ->
 
 def recipe_chain(rows: jax.Array, up: jax.Array, down: jax.Array, activation: Callable, *, out_dtype,
                  gate: jax.Array | None = None, tensor_scales: tuple | None = None,
-                 names: tuple[str, str] | None = None, group_sizes: jax.Array | None = None
-                 ) -> jax.Array | None:
+                 names: tuple[str, str] | None = None, group_sizes: jax.Array | None = None,
+                 rounded_to: DTypeLike | None = None) -> jax.Array | None:
     """`recipe_projection(activation(recipe_projection(rows, up)), down)` of an ungated MLP's rows (`[rows,
     in]`, any count; `up` `[in, hidden]`, `down` `[hidden, out]`, dense) as one chain where the run trains in
     DeepSeek-V3's blockwise FP8 recipe, MXFP8's, or NVFP4's under delayed tensor scaling, and its role takes
@@ -337,7 +337,9 @@ def recipe_chain(rows: jax.Array, up: jax.Array, down: jax.Array, activation: Ca
     (`_laid_groups`), under MXFP8 alone (`_mx_gated_chain_value`: the hidden activation quantized in one
     launch reading the gate's and up's products), its activation one taking a zero up product to zero (a
     gated MLP's, as its groups' padding rows need); the rows each device's own (an expert layer's map), None
-    where a mesh splits them."""
+    where a mesh splits them. `rounded_to`, `recipe_projection`'s: the matrices' masters taken in that dtype,
+    each rounded as MXFP8's quantizations read it, no copy made, their gradients the masters' dtype; every
+    other recipe's quantization, and a mesh-split chain's, reads them rounded first."""
     from dew.nn.numerics import recipe_role
 
     held = recipe_role()
@@ -366,9 +368,15 @@ def recipe_chain(rows: jax.Array, up: jax.Array, down: jax.Array, activation: Ca
         # or admits them (`_blockwise_rows_product`, each device's rows as the whole's), where the chain's
         # quantizing epilogue is Hopper's step-scaled walk's alone: its projections apart.
         return None
-    if grouped:
-        return _grouped_chain(rows, up, down, gate, activation, group_sizes, out_dtype=out_dtype, names=names)
     along = _recipe_axis(rows)
+    rounded = (None if rounded_to is None or jnp.dtype(rounded_to) == up.dtype else jnp.dtype(rounded_to))
+    if rounded is not None and (chained != "mxfp8" or along is not None):
+        # A quantization that reads no rounding of its own takes the rounded values.
+        up, down = rounded_operand(up, rounded), rounded_operand(down, rounded)
+        gate, rounded = None if gate is None else rounded_operand(gate, rounded), None
+    if grouped:
+        return _grouped_chain(rows, up, down, gate, activation, group_sizes, out_dtype=out_dtype, names=names,
+                              rounded=rounded)
     if along is not None:
         def each(rows, up, down, gate, *scales):
             out = recipe_chain(rows, up, down, activation, out_dtype=out_dtype, gate=gate,
@@ -384,10 +392,10 @@ def recipe_chain(rows: jax.Array, up: jax.Array, down: jax.Array, activation: Ca
     # Its padding zero rows the backward keeps out of every gradient (`_chain_pulled`'s live rows).
     # The matrices as held, each grouped inside the chain's derivative (`as_groups`, row 14192).
     return _chained(chained, laid, up, down, activation, out_dtype=out_dtype, gate=gate, live=count,
-                    interpret=False, tensor_scales=tensor_scales, names=names)[:count]
+                    interpret=False, tensor_scales=tensor_scales, names=names, rounded=rounded)[:count]
 
 
-def _grouped_chain(rows, up, down, gate, activation, group_sizes, *, out_dtype, names) -> jax.Array:
+def _grouped_chain(rows, up, down, gate, activation, group_sizes, *, out_dtype, names, rounded) -> jax.Array:
     """`recipe_chain`'s grouped MXFP8 chain of a gated expert MLP: its rows laid in each group's whole blocks
     (`_laid_groups`), the chain run over them (`_chained`, its groups' blocks), its output's rows read back
     from their places, a row outside every group zero. Every row the chain reads is live (`_chain_pulled`):
@@ -396,7 +404,7 @@ def _grouped_chain(rows, up, down, gate, activation, group_sizes, *, out_dtype, 
     own, zero."""
     laid, group_blocks, place, _ = _laid_groups(rows, group_sizes, up.shape[0])
     out = _chained("mxfp8", laid, up, down, activation, out_dtype=out_dtype, gate=gate, live=laid.shape[0],
-                   interpret=False, names=names, group_blocks=group_blocks)
+                   interpret=False, names=names, group_blocks=group_blocks, rounded=rounded)
     return out.at[place].get(mode="fill", fill_value=0)
 
 
@@ -596,17 +604,24 @@ def _chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_
 
 
 def _chain(recipe, x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret, live,
-           names):
+           names, rounded):
     del live, names  # a padded row's forward is its own row's, which the caller drops; no residuals
     return _CHAINS[recipe].value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype,
-                                 interpret)[0]
+                                 interpret, **_rounding_of(rounded))[0]
+
+
+def _rounding_of(rounded) -> dict:
+    """A chain's `rounded` (the dtype its matrices' masters are taken in where its quantizations read them,
+    MXFP8's alone: `recipe_chain`'s `rounded_to`) as its value's and its backward's keyword, none where
+    None."""
+    return {} if rounded is None else {"rounded": rounded}
 
 
 def _chain_forward(recipe, x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret,
-                   live, names):
+                   live, names, rounded):
     del live
     out, products = _CHAINS[recipe].value(x, w_ins, w_down, group_blocks, tensor_scales, activation,
-                                          out_dtype, interpret)
+                                          out_dtype, interpret, **_rounding_of(rounded))
     if names is not None:
         # The residuals the backward reads, named as the projections apart name their outputs (`names`: the
         # gate's and the up's; an ungated chain's one product the up's), so a remat policy saving them keeps
@@ -616,11 +631,11 @@ def _chain_forward(recipe, x, w_ins, w_down, group_blocks, tensor_scales, activa
     return out, (x, w_ins, w_down, group_blocks, products)
 
 
-def _chain_backward(recipe, activation, out_dtype, interpret, live, names, residuals, cotangent):
+def _chain_backward(recipe, activation, out_dtype, interpret, live, names, rounded, residuals, cotangent):
     del names
     # No gradient through the group blocks or the tensor scales (constants of the step, the run's histories').
-    return (*_chain_pulled(_CHAINS[recipe].backward, activation, out_dtype, interpret, live, residuals,
-                           cotangent), None, None)
+    backward = functools.partial(_CHAINS[recipe].backward, **_rounding_of(rounded))
+    return *_chain_pulled(backward, activation, out_dtype, interpret, live, residuals, cotangent), None, None
 
 
 def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, cotangent) -> tuple:
@@ -680,11 +695,12 @@ def chain(recipe: str, x: jax.Array, w_up: jax.Array, w_down: jax.Array, activat
 
 def _chained(recipe: str, x, w_up, w_down, activation, *, out_dtype, gate, live: int, interpret: bool,
              tensor_scales: tuple | None = None, names: tuple[str, str] | None = None,
-             group_blocks: jax.Array | None = None) -> jax.Array:
+             group_blocks: jax.Array | None = None, rounded: DTypeLike | None = None) -> jax.Array:
     """The `recipe` chain's declared-derivative call (`_recipe_chain`) of `x`'s whole blocks, one group's or
     each group's `group_blocks` of them, its first `live` rows the caller's: a public chain's, every row;
     `recipe_chain`'s, the rows it padded. An NVFP4 chain's `tensor_scales` its operands, no gradient through
-    them; every other recipe's none."""
+    them; every other recipe's none. `rounded`, an MXFP8 chain's matrices' compute dtype where they are
+    masters (`recipe_chain`'s `rounded_to`)."""
     if group_blocks is None:
         group_blocks = jnp.full((1,), x.shape[0] // SCALE_DEPTH, jnp.int32)
     w_ins = (w_up,) if gate is None else (gate, w_up)
@@ -695,7 +711,7 @@ def _chained(recipe: str, x, w_up, w_down, activation, *, out_dtype, gate, live:
     if names is not None and len(names) != 2:
         raise ValueError(f"a chain's names are its gate's and its up projection's, not {names}")
     return _recipe_chain(recipe, x, w_ins, w_down, group_blocks, scales, activation, jnp.dtype(out_dtype),
-                         interpret, live, None if names is None else tuple(names))
+                         interpret, live, None if names is None else tuple(names), rounded)
 
 
 def mxfp8_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out_dtype,
@@ -818,7 +834,7 @@ _mx_projection = bind(
     Realization(_mx_value, kind=Surrogate()))
 
 
-def _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype, interpret):
+def _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype, interpret, rounded=None):
     """`_mx_chain_value` of several groups' rows (a gated expert MLP's, `recipe_chain`'s `group_sizes`), whose
     up epilogue would store the hidden activation's scales transposed from each group's first row, which a
     dense call's stores take alone: the gate's and up's products one product of their matrices side by
@@ -828,7 +844,7 @@ def _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype,
     gate, up = (as_groups(each) for each in w_ins)
     width = up.shape[-1]
     joined = _mx_quantized_product(x, jnp.concatenate([gate, up], axis=-1), group_blocks, transpose=True,
-                                   rounded=None, out_dtype=out_dtype, interpret=interpret,
+                                   rounded=rounded, out_dtype=out_dtype, interpret=interpret,
                                    decoded=_mx_decoded(x.dtype, up.dtype))
     down = as_groups(w_down)
     hidden_laid = MxFp8.laid(jax.ShapeDtypeStruct((x.shape[0], width), out_dtype))
@@ -836,13 +852,14 @@ def _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype,
                         whole=launched_whole(joined, down, group_blocks), interpret_on_cpu=interpret)
     tiled = taken is not None
     hidden = MxFp8.gated(joined, activation, out_dtype=out_dtype, tiled=tiled)
-    out = mxfp8_product(hidden, MxFp8.quantized(down, transpose=True, tiled=tiled), group_blocks,
-                        out_dtype=out_dtype, interpret_on_cpu=interpret,
+    out = mxfp8_product(hidden, MxFp8.quantized(down, transpose=True, tiled=tiled, rounded_to=rounded),
+                        group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret,
                         decoded=_mx_decoded(out_dtype, w_down.dtype), taken=taken)
     return out, (joined[:, :width], joined[:, width:])
 
 
-def _mx_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret):
+def _mx_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret,
+                    rounded=None):
     """The MXFP8 `chain`'s value and its first projections' rounded products: an ungated MLP's up, or a gated
     one's gate and up (the gate's its side tile), the up projection's epilogue quantizing their activation
     as the down projection's rows (`_rows_hook`: E4M3 codes and E8M0 scales `[width / 32, rows]`), read by
@@ -850,19 +867,25 @@ def _mx_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, o
     cell, or the call names the template). Elsewhere the up product apart at its own cell's route and the
     activation quantized by its own selector (`MxFp8.quantized`), as the projections apart run
     (`gemm.mxfp8_finished`'s `apart`): XLA's product and epilogue in place of a measured product and
-    quantizer would be no receipt's route. No tensor scales: each block's is its own."""
+    quantizer would be no receipt's route. No tensor scales: each block's is its own. `rounded`, the dtype
+    the matrices' masters are taken in where their quantizations read them (`recipe_chain`'s `rounded_to`),
+    none where None."""
     from dew.nn.kernels.templates.gemm import quantized
 
     del tensor_scales
     if group_blocks.shape[0] > 1:
-        return _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype, interpret)
+        return _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype, interpret,
+                                     rounded)
     rows = MxFp8.quantized(x)
     *gate, w_up = w_ins
-    gated = tuple(mxfp8_product(rows, MxFp8.quantized(as_groups(matrix), transpose=True), group_blocks,
-                                out_dtype=out_dtype, interpret_on_cpu=interpret,
-                                decoded=_mx_decoded(x.dtype, matrix.dtype))
+
+    def banked(matrix):
+        return MxFp8.quantized(as_groups(matrix), transpose=True, rounded_to=rounded)
+
+    gated = tuple(mxfp8_product(rows, banked(matrix), group_blocks, out_dtype=out_dtype,
+                                interpret_on_cpu=interpret, decoded=_mx_decoded(x.dtype, matrix.dtype))
                   for matrix in gate)
-    up, decoded = MxFp8.quantized(as_groups(w_up), transpose=True), _mx_decoded(x.dtype, w_up.dtype)
+    up, decoded = banked(w_up), _mx_decoded(x.dtype, w_up.dtype)
 
     def apart():
         product = mxfp8_product(rows, up, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret,
@@ -878,8 +901,7 @@ def _mx_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, o
     # The codes and scales cross the launch as their bytes (`quantized.encode_tile`, row 14235).
     hidden = MxFp8(jax.lax.bitcast_convert_type(codes, jnp.float8_e4m3fn),
                    jax.lax.bitcast_convert_type(scales.T, MX_BLOCKS.scale))
-    out = mxfp8_product(hidden, MxFp8.quantized(as_groups(w_down), transpose=True), group_blocks,
-                        out_dtype=out_dtype, interpret_on_cpu=interpret,
+    out = mxfp8_product(hidden, banked(w_down), group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret,
                         decoded=_mx_decoded(out_dtype, w_down.dtype))
     return out, (*gated, product)
 
@@ -1129,7 +1151,7 @@ NVFP4 takes none: an activation's tensor scale its own, known only once it is fo
 # (`Surrogate`), its tensor scales constants of the step.
 _recipe_chain = bind(
     Statement("test_a_recipe_chain_holds_every_reverse_order", law=Reverse(_chain_forward, _chain_backward),
-              nondiff_argnums=(0, 6, 7, 8, 9, 10)),
+              nondiff_argnums=(0, 6, 7, 8, 9, 10, 11)),
     Realization(_chain, kind=Surrogate()))
 
 
