@@ -5,7 +5,7 @@ Declarations: dew.algebra.tangent_cases.compensated_sum, dew.algebra.tangent_cas
   dew.algebra.tangent_cases.softplus, dew.algebra.tangent_cases.logistic,
   dew.algebra.tangent_cases.gelu_exact, dew.algebra.tangent_cases.squash, dew.algebra.tangent_cases.unit_rows.
 Rule sets: identities, contracted, stable, linear, reuse, joined, summed.
-egglog 14.0.0.post2; measured on cpu.
+rime 0.1.0; measured on cpu.
 
 Receipts:
 - identities: docs/design/algebra.md §1; measured on four diffusion training steps (GH200) and on six GPU
@@ -17,15 +17,12 @@ Receipts:
   from the float64 truth before it is taken (dew.algebra.error.choose)
 - linear: docs/design/algebra.md §1; ledger 1308; measured on six GPU flows' training and decode programs
   (GH200 and A100): within each cell's A/A
-- reuse: docs/design/algebra.md §1.4; a suite's divisions often share a divisor, each reciprocal guarded by
-  its divisor's floor and bound (row 9035). Measured on a GH200 diffusion training step (row 9777): check 1
-  holds and the native program changes, but its device time stays within its A/A of without; dev-only, as it
-  buys no speed
+- reuse: docs/design/algebra.md §1.4; guarded reciprocal reuse; measured on GH200 diffusion training (row
+  9777); dev-only
 - joined: docs/design/algebra.md §1; ledger 1308; a survey of the rule sets: it changes no shipped program,
   and the pass runs slower without it
-- summed: a hyper-connections step's mix of four streams (`bsjk,bsjd->bskd`) went to cuBLAS on an sm103,
-  which XLA pads to multiples of eight (CublasPadForGemms): three [2, 4096, 8, 2048] bfloat16 copies a call,
-  as many elements as its streams' twice over; as its sums, one fusion reading the streams once
+- summed: a hyper-connections step's mix of four streams padded by CublasPadForGemms; as its float32 sums,
+  one fusion reading the streams once
 """
 
 import jax.numpy as jnp
@@ -63,7 +60,7 @@ def _largest_peak_0(x1, x2, x3):
 
 
 def _exp_0(x1, x2, x3):
-    v4 = _generated.bound(lax.mul_p, x2, x3, out_dtype=None)
+    v4 = _generated.bound(lax.mul_p, x3, x2, out_dtype=None)
     return (v4,)
 
 
@@ -81,13 +78,13 @@ def _softplus_0(x1, x2, x3):
     v7 = _generated.bound(lax.sub_p, x1, np.array(float.fromhex('0x0.0p+0'), dtype=x1.dtype))
     v8 = activations.logistic(v7)
     v9 = _generated.bound(lax.add_p, v6, v8)
-    v10 = _generated.bound(lax.mul_p, v9, x2, out_dtype=None)
+    v10 = _generated.bound(lax.mul_p, x2, v9, out_dtype=None)
     return (v10,)
 
 
 def _logistic_0(x1, x2, x3):
     v4 = _generated.bound(lax.sub_p, np.array(float.fromhex('0x1.0000000000000p+0'), dtype=x1.dtype), x3)
-    v5 = _generated.bound(lax.mul_p, v4, x3, out_dtype=None)
+    v5 = _generated.bound(lax.mul_p, x3, v4, out_dtype=None)
     v6 = _generated.bound(lax.mul_p, v5, x2, out_dtype=None)
     return (v6,)
 
@@ -101,48 +98,48 @@ def _logistic_1(x1, x2, x3):
 
 
 def _gelu_exact_0(x1, x2, x3):
-    v4 = lax.neg_p.bind(x1)
-    v5 = _generated.bound(
-        lax.mul_p, v4, np.array(float.fromhex('0x1.6a09e60000000p-1'), dtype=x1.dtype), out_dtype=None)
-    v6 = lax.erfc_p.bind(v5, accuracy=None)
-    v7 = _generated.bound(
-        lax.mul_p, v6, np.array(float.fromhex('0x1.0000000000000p-1'), dtype=x1.dtype), out_dtype=None)
-    v8 = lax.broadcast_in_dim_p.bind(
+    v4 = lax.broadcast_in_dim_p.bind(
         np.array(float.fromhex('0x1.0000000000000p+0'), dtype=x1.dtype), shape=(x1.shape[0],),
         broadcast_dimensions=(), sharding=_generated.placed_like(x1))
-    v9 = lax.neg_p.bind(v8)
-    v10 = _generated.bound(
-        lax.mul_p, v9, np.array(float.fromhex('0x1.6a09e60000000p-1'), dtype=x1.dtype), out_dtype=None)
-    v11 = lax.abs_p.bind(v5)
-    v12 = _generated.bound(lax.min_p, v11, np.array(float.fromhex('0x1.6000000000000p+3'), dtype=x1.dtype))
-    v13 = lax.bitcast_convert_type_p.bind(v12, new_dtype=jnp.dtype('int32'))
-    v14 = _generated.bound(lax.and_p, v13, np.array(-4096, dtype=jnp.dtype('int32')))
-    v15 = lax.bitcast_convert_type_p.bind(v14, new_dtype=jnp.dtype('float32'))
-    v16 = _generated.bound(lax.mul_p, v15, v15, out_dtype=None)
-    v17 = lax.neg_p.bind(v16)
-    v18 = lax.exp_p.bind(v17, accuracy=lax.AccuracyMode.HIGHEST)
-    v19 = _generated.bound(lax.sub_p, v12, v15)
-    v20 = _generated.bound(lax.add_p, v12, v15)
-    v21 = _generated.bound(lax.mul_p, v19, v20, out_dtype=None)
-    v22 = lax.neg_p.bind(v21)
-    v23 = _generated.bound(
-        lax.polynomial_p, v22, np.array(float.fromhex('0x1.0000000000000p+0'), dtype=x1.dtype),
+    v5 = lax.neg_p.bind(v4)
+    v6 = _generated.bound(
+        lax.mul_p, np.array(float.fromhex('0x1.6a09e60000000p-1'), dtype=x1.dtype), v5, out_dtype=None)
+    v7 = lax.neg_p.bind(x1)
+    v8 = _generated.bound(
+        lax.mul_p, v7, np.array(float.fromhex('0x1.6a09e60000000p-1'), dtype=x1.dtype), out_dtype=None)
+    v9 = lax.abs_p.bind(v8)
+    v10 = _generated.bound(lax.min_p, v9, np.array(float.fromhex('0x1.6000000000000p+3'), dtype=x1.dtype))
+    v11 = lax.bitcast_convert_type_p.bind(v10, new_dtype=jnp.dtype('int32'))
+    v12 = _generated.bound(lax.and_p, v11, np.array(-4096, dtype=jnp.dtype('int32')))
+    v13 = lax.bitcast_convert_type_p.bind(v12, new_dtype=jnp.dtype('float32'))
+    v14 = _generated.bound(lax.mul_p, v13, v13, out_dtype=None)
+    v15 = lax.neg_p.bind(v14)
+    v16 = lax.exp_p.bind(v15, accuracy=lax.AccuracyMode.HIGHEST)
+    v17 = _generated.bound(lax.add_p, v13, v10)
+    v18 = _generated.bound(lax.sub_p, v10, v13)
+    v19 = _generated.bound(lax.mul_p, v17, v18, out_dtype=None)
+    v20 = lax.neg_p.bind(v19)
+    v21 = _generated.bound(
+        lax.polynomial_p, v20, np.array(float.fromhex('0x1.0000000000000p+0'), dtype=x1.dtype),
         np.array(float.fromhex('0x1.0000000000000p-1'), dtype=x1.dtype),
         np.array(float.fromhex('0x1.5555560000000p-3'), dtype=x1.dtype),
         np.array(float.fromhex('0x1.5555560000000p-5'), dtype=x1.dtype),
         np.array(float.fromhex('0x1.1111120000000p-7'), dtype=x1.dtype))
-    v24 = _generated.bound(lax.mul_p, v22, v23, out_dtype=None)
-    v25 = _generated.bound(lax.mul_p, v18, v24, out_dtype=None)
-    v26 = _generated.bound(lax.add_p, v25, v18)
-    v27 = _generated.bound(lax.mul_p, v10, v26, out_dtype=None)
+    v22 = _generated.bound(lax.mul_p, v20, v21, out_dtype=None)
+    v23 = _generated.bound(lax.mul_p, v16, v22, out_dtype=None)
+    v24 = _generated.bound(lax.add_p, v23, v16)
+    v25 = _generated.bound(lax.mul_p, v6, v24, out_dtype=None)
+    v26 = _generated.bound(
+        lax.mul_p, x1, np.array(float.fromhex('-0x1.20dd760000000p+0'), dtype=x1.dtype), out_dtype=None)
+    v27 = _generated.bound(lax.mul_p, v25, v26, out_dtype=None)
     v28 = _generated.bound(
-        lax.mul_p, x1, np.array(float.fromhex('0x1.0000000000000p-1'), dtype=x1.dtype), out_dtype=None)
-    v29 = _generated.bound(
-        lax.mul_p, v28, np.array(float.fromhex('-0x1.20dd760000000p+0'), dtype=x1.dtype), out_dtype=None)
-    v30 = _generated.bound(lax.mul_p, v27, v29, out_dtype=None)
-    v31 = _generated.bound(lax.add_p, v7, v30)
+        lax.mul_p, v27, np.array(float.fromhex('0x1.0000000000000p-1'), dtype=x1.dtype), out_dtype=None)
+    v29 = lax.erfc_p.bind(v8, accuracy=None)
+    v30 = _generated.bound(
+        lax.mul_p, v29, np.array(float.fromhex('0x1.0000000000000p-1'), dtype=x1.dtype), out_dtype=None)
+    v31 = _generated.bound(lax.add_p, v28, v30)
     v32 = lax.copy_p.bind(v31)
-    v33 = _generated.bound(lax.mul_p, x2, v32, out_dtype=None)
+    v33 = _generated.bound(lax.mul_p, v32, x2, out_dtype=None)
     return (v33,)
 
 
