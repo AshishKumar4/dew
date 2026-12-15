@@ -1536,7 +1536,13 @@ def partial_runs(tiles: Tiles, dtype, interpret, *, transpose_rhs: bool, plain: 
     # its partial depth's untiled view is no whole tile of the half (an H100's 64 x 32 pair over a 200-deep
     # dense forward failed to lower: "a multiple of its tiling 32, but got 200"), so it is padded.
     paired = tiles.cluster > 1
-    return (bounded and not gathered and tiles.block_k == one and not tall and not paired,
+    # The products' two staged operands take one swizzle (`swizzling.swizzle_for`): a matrix lying `[depth,
+    # width]` stages rows its tile's columns wide, so where they are narrower than the widest swizzle's the
+    # rows' block is staged narrower too, a step two of its tiles deep, whose partial last step no copy's
+    # untiled view takes (an H100's one-warpgroup 64 x 32 tile over a 200-deep dense forward: "a multiple of
+    # its tiling 32, but got 200"), so it is padded.
+    narrow = not transpose_rhs and tile_columns(tiles, family) < one
+    return (bounded and not gathered and tiles.block_k == one and not tall and not paired and not narrow,
             bounded and not scattered and (transpose_rhs or tile_columns(tiles, family) == one))
 
 
