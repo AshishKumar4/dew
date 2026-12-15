@@ -165,7 +165,8 @@ def layered(equations: Sequence[jcore.JaxprEqn], fields: Sequence[jcore.Var]) ->
     (layers,) = stacked
 
     def of_layers(value) -> bool:
-        return not isinstance(value.aval, ShapedArray) or not value.aval.shape or value.aval.shape[0] == layers
+        aval = value.aval
+        return not isinstance(aval, ShapedArray) or not aval.shape or aval.shape[0] == layers
 
     for equation in equations:
         spread = equation.primitive is jax.lax.broadcast_in_dim_p and not equation.invars[0].aval.shape
