@@ -161,11 +161,12 @@ def test_deferred_derivation_and_rewalk_invariants():
         ba = op.bind(*args, residuals=template.Kept.NONE, interpret=False)
         cfg = op.derived(ba, target)
         assert isinstance(cfg, attention_mosaic.Tiles) and cfg.ahead is True, cfg
-        # Its anchored training walk defers at width 64, unpinned (`MosaicForward._with_mode`), and not at
-        # width 256 (`DEFERRED_TRAINING_WIDTH`).
+        # Its anchored training walk defers at widths 256 and 64 alike, unpinned (`MosaicForward._with_mode`),
+        # where its registers hold the deferred weights (`_deferring`): no width refuses it ahead of its
+        # compile, which steps a serialized deferred walk down (`_serializes_deferred`).
         trained = op.bind(*args, residuals=template.Kept.SPLIT, interpret=False)
         trained_cfg = op.derived(trained, target)
-        assert isinstance(trained_cfg, attention_mosaic.Tiles) and trained_cfg.ahead is None, trained_cfg
+        assert isinstance(trained_cfg, attention_mosaic.Tiles) and trained_cfg.ahead is True, trained_cfg
         q64, k64 = (jax.ShapeDtypeStruct((1, tokens, heads, 64), jnp.bfloat16) for heads in (16, 4))
         n_op, n_args = attention_mosaic._forward_call(q64, k64, k64, spans, None, scale=None,
                                                       natural=attention_mosaic.NATURAL)

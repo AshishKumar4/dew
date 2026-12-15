@@ -30,6 +30,13 @@ def padded(width: int) -> int:
     return whole(width, scan.THREADS)
 
 
+def holds(width: int, rows: int) -> bool:
+    """Whether a warpgroup holds `rows` rows of `width` 32-bit entries at once in its threads' registers
+    (`map_rows`' layout, padded to its threads) on the target its launches derive for (`_capacity`): what a
+    `map_rows` transform keeping them whole fits unspilled."""
+    return padded(width) <= _capacity(generation.gpu_target(), rows)
+
+
 def _target():
     return generation.gpu_target() if generation.backend() == "gpu" else generation.interpreted_target()
 
