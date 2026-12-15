@@ -739,8 +739,9 @@ def refuse_unexiting_reads(loop: Loop, owner: str) -> None:
 
 def _exit_state(model, x, step: int, *, train: bool, decode: bool, store=None, ran=None, **inputs):
     """A loop's pass `step`'s exit state (from 0): its output, or the coda run on it in the pass's own
-    cache (`exit_offset`), its layers reading the pass's publications (`store`, a copy); what its coda sows
-    of its weights' use (`BY_CALL`) zero where `ran` is false (`sown_where`)."""
+    cache (`exit_offset`), its layers reading the pass's publications (`store`, a copy); what its coda
+    observes (every collection its view maps but its cache: its routers' choices, its attention's maxima, its
+    indexers' KLs) zero where `ran` is false (`sown_where`), as a skipped pass's is."""
     loop, layers = model.loop, model.num_layers
     _, end = loop.span(layers)
     if end == layers:
@@ -752,8 +753,9 @@ def _exit_state(model, x, step: int, *, train: bool, decode: bool, store=None, r
                      kv_store=None if store is None else dict(store), **inputs)
 
     if ran is not None:
-        # Inside the pass's view each collection holds what this coda sows alone (`PassView.inside`).
-        sown = tuple(name for name in BY_CALL if model.is_mutable_collection(name))
+        # Inside the pass's view each collection holds this exit's own entries, which no pass writes
+        # beside it (`PassView.inside`).
+        sown = tuple(name for name in WRITTEN if name != 'cache' and model.is_mutable_collection(name))
         pass_coda = sown_where(pass_coda, sown, ran)
 
     coda = nn.map_variables(pass_coda, mapped_collections=WRITTEN, trans_in_fn=view.inside,
