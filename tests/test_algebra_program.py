@@ -865,21 +865,14 @@ def test_a_launchs_body_runs_its_program_in_the_order_holding_the_fewest_values_
     up's cotangent reads it, fewer fp32 tiles of a tcgen05 chunk live at once
     (`attention_mosaic_registers.peak_hook_tiles`, the census a launch's register model reads), five where
     seven were."""
+    from algebra_support import swiglu_pulled
     from jax.core import eval_jaxpr
 
-    from dew.nn.activations import gated_hook
-    from dew.nn.kernels import gemm, launches
+    from dew.nn.kernels import launches
     from dew.nn.kernels.templates.attention_mosaic_registers import peak_hook_tiles
 
     rows, columns, bf16 = 128, 64, jnp.dtype(jnp.bfloat16)
-    meaning = gemm._meaning_of(gated_hook("swiglu"))
-
-    def formed(x, up):
-        return meaning(x.astype(bf16), up).astype(bf16)
-
-    def pulled(acc, gate, up, active):
-        gradients = jax.vjp(formed, gate, up)[1](acc.astype(bf16))
-        return tuple(jnp.where(active[:, None] != 0, each, 0) for each in gradients)
+    pulled = swiglu_pulled(bf16)
 
     shapes = (((rows, columns), jnp.float32), ((rows, columns), bf16), ((rows, columns), bf16),
               ((rows,), jnp.int32))
