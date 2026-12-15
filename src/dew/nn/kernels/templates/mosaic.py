@@ -11,7 +11,7 @@ import functools
 import math
 import operator
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import Any, NamedTuple, Self
+from typing import Any, ClassVar, NamedTuple, Self
 
 import jax
 from jax import lax, numpy as jnp
@@ -414,7 +414,7 @@ class Issuer[Accumulator](abc.ABC):
     Generic in the accumulator its products issue into in place (`Accumulator`: a warpgroup accumulator ref,
     or a register array)."""
 
-    name: str
+    name: ClassVar[str]
     """The family's name (`bundles.named`), which its refusals state."""
 
     rows: int
@@ -1428,7 +1428,7 @@ class Transport[Allocated, Opened](abc.ABC):
     the issuer's home (`accumulated`, `settled`). Generic in its streams' allocations (`Allocated`,
     `streams`') and its opened streams (`Opened`, `opened`'s)."""
 
-    name: str
+    name: ClassVar[str]
     """The family's name (`bundles.named`), which its refusals state."""
 
     bounded_loads: bool
@@ -2129,6 +2129,7 @@ class Turns(NamedTuple):
         pl.when(self.consumer == next_consumer)(self.take)
 
 
+@dataclasses.dataclass(frozen=True)
 class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allocated, Opened]):
     """An instruction family's bundle (design §6, one mainloop per overlap structure): an issuer and its
     accumulator home (`Issuer`) composed with an execution policy (`Transport`), so a mainloop holds no
@@ -2139,9 +2140,11 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
     step, shared memory, tiles' column unit and depths, a register value's way to a product (`staged`) and the
     programs a multiprocessor holds (`programs`). Generic in its streams' allocations (`Allocated`,
     `streams`'), its opened streams (`Opened`, `opened`'s) and the accumulator its products issue into in
-    place (`Accumulator`: a warpgroup accumulator ref, or a register array)."""
+    place (`Accumulator`: a warpgroup accumulator ref, or a register array). A record of its fields, which
+    only a family made from another holds (`mosaic_sm100.Tcgen05Rings`' turns): stated by its class and
+    them (`dew._stated`), so a span closing over one is keyed, where each was traced again at every call."""
 
-    name: str
+    name: ClassVar[str]
 
     def kernel(self, entry, *, out_type, grid: tuple, grid_names: tuple, consumers: int,
                interpret: bool, approx_math: bool = True, name: str | None = None,
@@ -2188,7 +2191,7 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         loads (ns-regs: a 32-element depth vector on sm86 failed to cast to the 64-row layout)."""
         return 1 if self.copies_vectors else self.role_rows
 
-    consumers: int
+    consumers: ClassVar[int]
     """The compute roles a program may take (sm90 two warpgroups, sm80 one)."""
 
     @property
