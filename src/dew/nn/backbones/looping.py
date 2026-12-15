@@ -69,7 +69,7 @@ from ..attention_residuals import (
 )
 from ..dropout import adapter_dropout
 from ..kv_cache import row_axis
-from ..moe import passed_with
+from ..moe import pass_weighed, passed_with
 from ..nested import nested
 from ..pass_rules import (
     MemoryBank,
@@ -798,9 +798,11 @@ def refuse_unexiting_reads(loop: Loop, owner: str) -> None:
                          "reads as it is: no sublayers or differential_attention")
 
 
-def _exit_state(model, x, step: int, *, train: bool, decode: bool, store=None, **inputs):
+def _exit_state(model, x, step: int, *, train: bool, decode: bool, store=None, ran=None, **inputs):
     """A loop's pass `step`'s exit state (from 0): its output, or the coda run on it in the pass's own
-    cache (`exit_offset`), its layers reading the pass's publications (`store`, a copy)."""
+    cache (`exit_offset`), its layers reading the pass's publications (`store`, a copy). With `ran`
+    (whether a count given per call ran a later pass), what its coda sows of its weights' use (`BY_CALL`)
+    zero where none did, as a skipped pass's is (`sown_switch`), which its readers weigh by (`ROUTER_RAN`)."""
     loop, layers = model.loop, model.num_layers
     _, end = loop.span(layers)
     if end == layers:
@@ -810,6 +812,13 @@ def _exit_state(model, x, step: int, *, train: bool, decode: bool, store=None, *
     def pass_coda(module, x):
         return _part(module, x, span=(end, layers), train=train, decode=decode,
                      kv_store=None if store is None else dict(store), **inputs)
+
+    sown = () if ran is None else tuple(name for name in BY_CALL if model.is_mutable_collection(name))
+    if sown:
+        # Inside the pass's view each collection holds what this coda sows alone (`PassView.inside`).
+        def unpublished(variables):
+            return jax.tree.map(lambda leaf: jnp.where(ran, leaf, jnp.zeros_like(leaf)), variables)
+        pass_coda = nn.map_variables(pass_coda, sown, mutable=True, trans_out_fn=unpublished)
 
     coda = nn.map_variables(pass_coda, mapped_collections=WRITTEN, trans_in_fn=view.inside,
                             trans_out_fn=view.outside, mutable=True)
@@ -922,12 +931,18 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
             # where the passes stopped, what the stop left; each block's later passes keep their collections
             # apart from every other's (`pass_offset`).
             run = _Passes(module, train=train, decode=decode, inputs=inputs, prelude=prelude, driven=driven,
-                          refining=refining, repeated=span, block=index)
+                          refining=refining, repeated=span, block=index, gathered=gathered is not None)
             x = run.ran(module, x, passes)
-            return x, run.exited, run.left, run.stopped
+            return x, run.exited, run.left, run.stopped, run.first_exit
 
-        x, exited, held, stopped = _placed_passes(
+        x, exited, held, stopped, first_exit = _placed_passes(
             model, every_pass, x, inputs, left, (passes, refining), gathered, train=train)
+        if first_exit is not None:
+            # The first pass's exit, outside the passes and their gathered region, over the publications
+            # it left where the coda reads the block's, else the prelude's (`first_exit_apart`).
+            state, published = first_exit
+            _first_exit(model, state, left if published is None else published, passes=passes, train=train,
+                        **inputs)
         left = left if held is None else dict(held)
         if loop.reinject and driven is None:
             x = model.norm(x)
@@ -1105,11 +1120,51 @@ def loop_gathers(loop: Loop, planned: bool | None = None) -> bool:
     return loop.gathered is True or (bool(_cache.LOOP_GATHERED.value) if planned is None else planned)
 
 
+def first_exit_apart(loop: Loop) -> bool:
+    """Whether a call that keeps no cache runs `loop`'s first pass's exit once after its passes, outside them
+    (`run_loop`, `_first_exit`): the one earlier exit it scores (`Loop.exits` of `(0,)`, a loss weighing
+    its first pass beside its last), which reads the state the first pass left before any later one runs.
+    Its coda and final norm then ride none of the later passes' programs, which run as one run alike in
+    their exits (`_Passes.exit_runs`: a count's held passes and window, `loop_window.cut_window`), nor their
+    gathered region (`gathered_span`, `gathered_reads`). One block's loop of later passes."""
+    return loop.exits == (0,) and loop.blocks is None and loop.steps > 1
+
+
+def _exits_inside(loop: Loop) -> bool:
+    """Whether a pass of `loop` before the last exits inside the passes (`Loop.exiting`): every exit but a
+    first pass's run after them (`first_exit_apart`)."""
+    return loop.exiting and not first_exit_apart(loop)
+
+
+def _first_exit(model, x, store, *, passes, train: bool, **inputs) -> None:
+    """The first pass's exit run once after the passes (`first_exit_apart`), from its state `x` over the
+    publications `store` (its own where the coda reads the block's, else the prelude's): its coda in its own
+    collections (`_exit_state`) and its normed state sown as an exit inside the passes sows its own
+    (`_Passes.sown`). Cut from the block's gradient where the cut stops it (`Loop.backprop_steps` of fewer
+    passes than run, a pass at or before the cut exiting stopped: `_Passes.fixed`, `counted_branch`), its
+    coda and norm still trained by it. Under a count given per call (`passes`), an exit where the count runs a
+    later pass, sown beside whether it did (`ran`, `_sown_exits`), its state zero and what its coda sows of
+    its weights' use zero where none ran, as a skipped pass's are."""
+    loop = model.loop
+    count = loop.steps if passes is None else passes
+    ran = None if passes is None else passes > 1
+    stop = loop.backprop_steps is not None and count > loop.backprop_steps
+    leaving = _exit_state(model, _stopped(x, stop), 0, train=train, decode=False, store=store, ran=ran,
+                          **inputs)
+    output = model.exit_states(leaving)
+    if ran is not None:
+        output = jnp.where(ran, output, jnp.zeros_like(output))
+    if not model.is_initializing():
+        model.sow(EXITS, 'states', model.head_states(output))
+        if ran is not None:
+            model.sow(EXITS, 'ran', ran)
+
+
 def gathered_span(loop: Loop, num_layers: int) -> tuple[int, int]:
     """The layers `[first, end)` a gathered loop's passes run over a stack of `num_layers` (`Loop.span`):
-    its block's, and the coda's where every pass exits through it (`Loop.exiting`)."""
+    its block's, and the coda's where a pass exits through it inside the passes (`_exits_inside`)."""
     first, end = loop.span(num_layers)
-    return first, num_layers if loop.exiting else end
+    return first, num_layers if _exits_inside(loop) else end
 
 
 def gathered_passes(model, variables: Mapping[str, Mapping], mesh, *,
@@ -1125,7 +1180,7 @@ def gathered_passes(model, variables: Mapping[str, Mapping], mesh, *,
 
 
 def gathered_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...]) -> bool:
-    """The planner and all passes use the same layer span. Per-pass exits also
+    """The planner and all passes use the same layer span. Exits inside the passes (`_exits_inside`) also
     need the coda and decoder-level parameters. Other passes need only their own
     reads, norms and gates outside the named layers."""
     runs = group_layers(path[0]) if path else None
@@ -1134,7 +1189,7 @@ def gathered_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...]) -> 
     own = path[0] if path else ""
     if _read_leaf(loop, own):
         return True
-    return loop.exiting or (loop.implicit and (own == "loop_theta" or (
+    return _exits_inside(loop) or (loop.implicit and (own == "loop_theta" or (
         loop.rule is not None and own.startswith("loop_rule_")))) or (
         own == "norm" and (loop.step_norm or loop.reinject or loop.exit_gate)) or (
         own == "early_exit_gate" and loop.exit_gate)
@@ -1149,8 +1204,12 @@ def _read_leaf(loop: Loop, own: str) -> bool:
 
 
 def summed_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...], ndim: int) -> bool:
-    """Only matrices accumulate gradients across passes. Read parameters stay replicated."""
-    return ndim >= 2 and gathered_reads(loop, span, path) and not _read_leaf(loop, path[0] if path else "")
+    """Only matrices accumulate gradients across passes, each read by a product beside the pass's tokens.
+    Read parameters stay replicated, and so do a looped router's leaves a later pass reads with its own
+    weights alone (`Loop.router_weights`, `moe.pass_weighed`): a product of no operand the axes split, which
+    JAX types no reduced operand of (`sharding.gathered_over`)."""
+    return (ndim >= 2 and gathered_reads(loop, span, path) and not _read_leaf(loop, path[0] if path else "")
+            and not (loop.router_weights(1) is not None and pass_weighed(path)))
 
 
 _READS: collections.OrderedDict = collections.OrderedDict()
@@ -1518,6 +1577,19 @@ class _Passes:
     """Every later pass's estimate of a walk from the last estimate whose ends are sown, in pass order, each
     a chunk of passes `[n, ...]` cut from the gradient (`REFINEMENT`'s `estimates`); None where none is
     collected."""
+    gathered: bool = False
+    """Whether the passes read their block gathered (`_placed_passes`): each matrix's gradient every device's
+    partial sum, reduced once after them, so no reduction lies in a pass's backward for a switch to hold
+    inside their loop (`loop_window.window_passes`)."""
+    first_exit: tuple | None = None
+    """Under `exits_apart`, what the first pass's exit reads, which `run_loop` runs after the passes
+    (`_first_exit`): the first pass's state, and the publications it left where the coda reads the block's
+    (`_coda_reads_block`), else None."""
+    exits_apart: bool = dataclasses.field(init=False)
+    """Whether the first pass's exit, the one earlier exit, runs after the passes (`first_exit_apart`): a call
+    that keeps no cache, whose exit's cache entries a decode writes in pass order."""
+    exiting: bool = dataclasses.field(init=False)
+    """Whether a pass before the last exits inside the passes (`Loop.exiting`, but an exit run apart)."""
     span: tuple[int, int] = dataclasses.field(init=False)
     """The block the passes repeat (`repeated`)."""
     shared: SharedPassView | None = dataclasses.field(init=False)
@@ -1547,10 +1619,12 @@ class _Passes:
         model, loop = self.model, self.loop
         self.span = loop.span(model.num_layers) if self.repeated is None else self.repeated
         self.shared = SharedPassView(self.span) if loop.shared_cache else None
+        self.exits_apart = first_exit_apart(loop) and not self.decode
+        self.exiting = loop.exiting and not self.exits_apart
         # A pass recomputed whole whatever the rung (`fixed_remat`).
         self.run_block = (nn.remat(fixed_remat(self.pass_block)) if loop.remat and not self.decode
                           else self.pass_block)
-        self.exit_states = (loop.exiting and loop.exit_threshold is not None
+        self.exit_states = (self.exiting and loop.exit_threshold is not None
                             and not model.is_mutable_collection(EXITS))
         self.gates_block = loop.exit_gate and loop.exit_at == "block"
         # Inference under a threshold stops its passes where every real token has exited: scoring, and a
@@ -1579,7 +1653,7 @@ class _Passes:
             raise ValueError("a cached call collecting every pass's exit runs each pass's coda, whose cache "
                              "a gate on the block's output keeps none of: collect its exits uncached")
         # A threshold reading a gate on the block's output runs no pass's coda (`Loop.exit_at`).
-        self.exit_outputs = loop.exiting and (model.is_mutable_collection(EXITS) or model.is_initializing()
+        self.exit_outputs = self.exiting and (model.is_mutable_collection(EXITS) or model.is_initializing()
                                               or (self.exit_states and not self.gates_block))
 
     @property
@@ -1643,6 +1717,8 @@ class _Passes:
         state; what each pass exits stays in `exited`, the publications the last left in `left`."""
         loop = self.loop
         x, bank = self.opened(module, x)
+        if self.exits_apart:
+            self.first_exit = (x, self.left if _coda_reads_block(module, self.span) else None)
         if self.driven is not None:
             # A caller's own later passes in `fixed`'s order, every one traced alone (`unrolled`).
             x, _ = self.fixed(x, bank)
@@ -1869,13 +1945,17 @@ class _Passes:
         return {**inputs, "train": self.train, "decode": self.decode,
                 **({} if store is None else {"kv_store": dict(store)})}
 
+    def exits_before(self, step: int) -> bool:
+        """Whether the pass before later pass `step` exits inside the passes (`Loop.exits_at`, `exiting`)."""
+        return self.exiting and self.loop.exits_at(step - 1)
+
     def exit_runs(self, steps: range) -> list[tuple[range, bool]]:
         """`steps`, later passes, cut into runs alike in whether the pass before each exits
-        (`Loop.exits_at`), each with it: a scan's passes share one program, so a pass whose exit no loss
+        (`exits_before`), each with it: a scan's passes share one program, so a pass whose exit no loss
         scores runs no coda beside one whose exit it does."""
         runs: list[tuple[range, bool]] = []
         for step in steps:
-            exits = self.loop.exits_at(step - 1)
+            exits = self.exits_before(step)
             if runs and runs[-1][1] == exits:
                 runs[-1] = (range(runs[-1][0].start, step + 1), exits)
             else:
@@ -1937,7 +2017,7 @@ class _Passes:
         rounds = trace is not None and trace.rounds_stochastically
         apart = self.train and not dropped and (model.is_initializing() or rounds)
         if (len(steps) <= 1 or apart or self.driven is not None
-                or (loop.exiting and (self.decode or _coda_reads_block(model, self.span)))
+                or (self.exiting and (self.decode or _coda_reads_block(model, self.span)))
                 or captures_any_method(model)):
             # One pass is its own program, as each is where a training step draws its parameters or its
             # rounding; a decode's exits write their codas' caches pass by pass; a capture of any method
@@ -2111,10 +2191,10 @@ class _Passes:
     def unrolled(self, x, bank, step: int, view, *, exit_stop: bool, enter_stop: bool, theta=None):
         """A later pass traced alone over `view`'s collections, the one before it exiting first if all do;
         `theta`, its own where its walk gives it (`sampled`), else its step's (`_theta`)."""
-        model, loop = self.model, self.loop
+        model = self.model
         _, end = self.span
         normed = None
-        if loop.exits_at(step - 1):
+        if self.exits_before(step):
             selected, output, gated = self.exit_of(model, x, step - 1, stop=exit_stop)
             self.sown(model, output, gated, selected)
             normed = output if end == model.num_layers and model.normed_output else None
@@ -2154,7 +2234,7 @@ class _Passes:
         if theta is None and isinstance(step, int):
             theta = _theta(module, self.loop, range(step, step + 1))
         exited = (None, None, None)
-        if exits and self.loop.exiting:
+        if exits and self.exiting:
             # A scan's pass's coda reads the prelude's publications (`coda`), a coda reading the block's
             # having unrolled the passes (`fixed`).
             selected, output, gated = self.exit_of(module, x, None, stop=exit_stop, operands=operands)
@@ -2174,7 +2254,7 @@ class _Passes:
         """What the passes `steps` write, as `PassStack` maps it, and the collections it maps: stacked for a
         scan of them (`scanned`), or unstacked, one pass's alone, for a call of the passes' program
         (`once`). Each pass's collections are its view's (`PassView`), under its coda's where the pass before
-        it exits (`ExitingPass`, `Loop.exits_at`), or with `exits_after`, a stop's, the coda's its own exit
+        it exits (`ExitingPass`, `exits_before`), or with `exits_after`, a stop's, the coda's its own exit
         runs after it."""
         model, loop = self.model, self.loop
         layers = model.num_layers
@@ -2185,9 +2265,9 @@ class _Passes:
             if end < layers:
                 views = [ExitingPass(view, PassView(exit_offset(loop, layers, step), end, layers - end))
                          for view, step in zip(views, steps, strict=True)]
-        elif loop.exiting:
+        elif self.exiting:
             views = [ExitingPass(view, PassView(exit_offset(loop, layers, step - 1), end, layers - end))
-                     if loop.exits_at(step - 1) else view for view, step in zip(views, steps, strict=True)]
+                     if self.exits_before(step) else view for view, step in zip(views, steps, strict=True)]
         # The collections a pass sows into beside those a stack writes, which an unrolled pass appended
         # to: those the first pass made, and captured intermediates, which a capture of a module only the
         # later passes call first makes inside the scan (the final norm `_preamble` reads by).
