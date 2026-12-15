@@ -8,6 +8,7 @@ state `h_t = a_t h_{t+1} + b_t`. A chunked recurrence's backward walks its chunk
 scan's, mamba_ssm's selective_scan_bwd_kernel.cuh, a BlockScan a state forward and a reverse one back).
 Interpreted, the scan is XLA's (`lax.associative_scan`)."""
 
+import dataclasses
 import functools
 import operator
 from collections.abc import Callable
@@ -86,14 +87,25 @@ def checkpoint(states, at: int, destination, *, interpret: bool):
     if interpret:
         destination[()] = states[at]
         return
-    per_thread = states.shape[0] // THREADS
-    def write(_ctx, values, ref):
+    plgpu.inline_mgpu(arg_types=(blocked(states.shape[0]), plgpu.RefType()), return_type=())(
+        Checkpointed(at, states.shape[0] // THREADS))(states, destination)
+
+
+@dataclasses.dataclass(frozen=True)
+class Checkpointed:
+    """`checkpoint`'s body (`plgpu.inline_mgpu`'s): the lane owning state `at` (each thread holding
+    `per_thread` of them) storing it to its ref. A form of its own type, so a launch holding it is keyed by
+    its fields (`kept_lowerings`), not its identity."""
+
+    at: int
+    per_thread: int
+
+    def __call__(self, ctx, values, ref) -> None:
+        del ctx
         thread = arith.remui(utils.thread_idx(), arith.constant(ir.IntegerType.get_signless(32), THREADS))
-        owner, pos = divmod(at, per_thread)
+        owner, pos = divmod(self.at, self.per_thread)
         with utils.when(arith.cmpi(arith.CmpIPredicate.eq, thread, arith.constant(thread.type, owner))):
             memref.store(vector.extract(values.registers.flat[0], [], [pos]), ref, [])
-    plgpu.inline_mgpu(arg_types=(blocked(states.shape[0]), plgpu.RefType()), return_type=())(write)(
-        states, destination)
 
 
 def linear_scan(decays: jax.Array, writes: jax.Array, carried: jax.Array, exchanged, *,
