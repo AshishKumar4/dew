@@ -18,8 +18,16 @@ pub enum FfiError {
     Ptx(#[from] rime_ptx::PtxError),
     #[error("invalid kernel bundle wire format: {0}")]
     InvalidBundle(String),
+    #[error("unsupported bundle schema_version {got} (expected {expected})")]
+    UnsupportedBundleSchema { got: u32, expected: u32 },
+    #[error("unknown target_sm code {0}")]
+    UnknownTargetSm(u16),
     #[error("invalid launch descriptor: {0}")]
     InvalidLaunchDescriptor(String),
+    #[error("unsupported launch abi_version {got} (expected {expected})")]
+    UnsupportedLaunchAbi { got: u32, expected: u32 },
+    #[error("entry symbol length {len} exceeds limit {max}")]
+    EntrySymbolTooLong { len: usize, max: usize },
     #[error("image digest {digest} failed integrity verification (computed {computed})")]
     DigestMismatch { digest: String, computed: String },
     #[error("required kernel image {0} is not installed in verified registry")]

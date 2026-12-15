@@ -744,6 +744,51 @@ pub fn compute_reaches_cycle(
     scc_reaches_cycle
 }
 
+/// Fast-path ordered cyclic document preorder (`O(V_cyc + E_cyc)`, zero `blake3` or sorting)
+/// used whenever no visited vertex is an unordered container.
+#[allow(clippy::too_many_arguments)]
+fn build_ordered_preorder_core(
+    g: &GraphView<'_>,
+    roots: &[usize],
+    node_scc: &[u32],
+    scc_reaches_cycle: &[bool],
+    local_ord: &mut [u32],
+    order: &mut Vec<usize>,
+    stack: &mut Vec<usize>,
+    work_nodes: &mut usize,
+    work_edges: &mut usize,
+) {
+    order.clear();
+    stack.clear();
+    let mut ri = 0usize;
+    while ri < roots.len() {
+        let root = roots[ri];
+        ri += 1;
+        let root_scc = node_scc[root] as usize;
+        if scc_reaches_cycle[root_scc] && local_ord[root] == u32::MAX {
+            stack.push(root);
+            while let Some(u) = stack.pop() {
+                if local_ord[u] == u32::MAX {
+                    local_ord[u] = order.len() as u32;
+                    order.push(u);
+                    *work_nodes += 1;
+                    let children = g.children_of(u);
+                    let mut rev_idx = children.len();
+                    while rev_idx > 0 {
+                        rev_idx -= 1;
+                        *work_edges += 1;
+                        let ci = children[rev_idx] as usize;
+                        let c_scc = node_scc[ci] as usize;
+                        if scc_reaches_cycle[c_scc] && local_ord[ci] == u32::MAX {
+                            stack.push(ci);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Assigns deterministic sequential DFS preorder ordinals `0..C-1` across ALL cyclic-reaching
 /// vertices reachable from the ordered root sequence `roots`, visiting each cyclic-reaching
 /// vertex and edge ONCE (`O(V_cyc + E_cyc)`).
@@ -935,26 +980,49 @@ pub fn canonicalize_graph_many(
     } else {
         let mut local_ord: Vec<u32> = vec![u32::MAX; n];
         let mut order: Vec<usize> = Vec::with_capacity(cyclic_nodes);
-        let mut cached_unordered: Vec<Vec<u32>> = Vec::with_capacity(cyclic_nodes);
+        let mut cached_unordered: Vec<Vec<u32>> = Vec::new();
         let mut stack: Vec<usize> = Vec::with_capacity(cyclic_nodes);
-        build_ordered_cyclic_document_preorder(
-            g,
-            roots,
-            &tarjan.node_scc,
-            &scc_reaches_cycle,
-            &dag_hashes,
-            &mut disc_computed,
-            &mut disc_cache,
-            &mut local_ord,
-            &mut order,
-            &mut cached_unordered,
-            &mut stack,
-            &mut work_nodes,
-            &mut work_edges,
-            &mut encoded_bytes,
-            &mut sort_comparisons,
-            &mut unordered_cyclic_tie,
-        );
+        let mut has_unordered = false;
+        let mut check_i = 0usize;
+        while check_i < n {
+            if is_unordered_kind(g.kinds[check_i]) {
+                has_unordered = true;
+            }
+            check_i += 1;
+        }
+        if has_unordered {
+            cached_unordered.reserve(cyclic_nodes);
+            build_ordered_cyclic_document_preorder(
+                g,
+                roots,
+                &tarjan.node_scc,
+                &scc_reaches_cycle,
+                &dag_hashes,
+                &mut disc_computed,
+                &mut disc_cache,
+                &mut local_ord,
+                &mut order,
+                &mut cached_unordered,
+                &mut stack,
+                &mut work_nodes,
+                &mut work_edges,
+                &mut encoded_bytes,
+                &mut sort_comparisons,
+                &mut unordered_cyclic_tie,
+            );
+        } else {
+            build_ordered_preorder_core(
+                g,
+                roots,
+                &tarjan.node_scc,
+                &scc_reaches_cycle,
+                &mut local_ord,
+                &mut order,
+                &mut stack,
+                &mut work_nodes,
+                &mut work_edges,
+            );
+        }
 
         // Encode the shared cyclic document ONCE reusing cached unordered child orders.
         let mut w = DigestWriter::new(DOMAIN_CYC_DOC_V4);
@@ -1069,42 +1137,43 @@ mod kani_proofs {
         assert!(reaches[tarjan.node_scc[0] as usize]);
         assert!(reaches[tarjan.node_scc[1] as usize]);
         assert!(reaches[tarjan.node_scc[2] as usize]);
-        let dag_hashes = [[0u8; 32]; 3];
-        let mut disc_computed = [false; 3];
-        let mut disc_cache = [[0u8; 32]; 3];
         let mut local_ord = [u32::MAX; 3];
         let mut order = Vec::with_capacity(3);
-        let mut cached_unordered = Vec::with_capacity(3);
         let mut stack = Vec::with_capacity(3);
         let mut work_nodes = 0usize;
         let mut work_edges = 0usize;
-        let mut encoded_bytes = 0u64;
-        let mut sort_comparisons = 0usize;
-        let mut unordered_cyclic_tie = false;
-        build_ordered_cyclic_document_preorder(
+        build_ordered_preorder_core(
             &g,
             &[0, 1, 2],
             &tarjan.node_scc,
             &reaches,
-            &dag_hashes,
-            &mut disc_computed,
-            &mut disc_cache,
             &mut local_ord,
             &mut order,
-            &mut cached_unordered,
             &mut stack,
             &mut work_nodes,
             &mut work_edges,
-            &mut encoded_bytes,
-            &mut sort_comparisons,
-            &mut unordered_cyclic_tie,
         );
         assert_eq!(order.len(), 3);
         assert_eq!(work_nodes, 3);
         assert_eq!(work_edges, 3);
-        assert_eq!(sort_comparisons, 0);
-        assert!(!unordered_cyclic_tie);
         assert!(local_ord[0] < 3 && local_ord[1] < 3 && local_ord[2] < 3);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn verify_heapsort_bytes32_4elems() {
+        let mut arr = [
+            [kani::any::<u8>(); 32],
+            [kani::any::<u8>(); 32],
+            [kani::any::<u8>(); 32],
+            [kani::any::<u8>(); 32],
+        ];
+        let mut cmp_count = 0usize;
+        heapsort_bytes32(&mut arr, &mut cmp_count);
+        assert!(cmp_count > 0);
+        assert!(bytes32_cmp(&arr[0], &arr[1]) != core::cmp::Ordering::Greater);
+        assert!(bytes32_cmp(&arr[1], &arr[2]) != core::cmp::Ordering::Greater);
+        assert!(bytes32_cmp(&arr[2], &arr[3]) != core::cmp::Ordering::Greater);
     }
 
     #[kani::proof]

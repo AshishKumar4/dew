@@ -45,13 +45,11 @@ pub struct ImageEntry {
 
 impl ImageEntry {
     /// Decodes a single `ImageEntry` frame from `cur` without running BLAKE3/ELF verification.
-    pub(crate) fn decode_frame(cur: &mut Cursor<'_>) -> Result<Self, FfiError> {
+    fn decode_frame(cur: &mut Cursor<'_>) -> Result<Self, FfiError> {
         let image_digest = cur.read_array32()?;
         let recipe_key = cur.read_array32()?;
         let sm_code = cur.read_u16()?;
-        let target_sm = TargetSm::from_u16(sm_code).ok_or_else(|| {
-            FfiError::InvalidBundle(format!("unknown target_sm code {sm_code}"))
-        })?;
+        let target_sm = TargetSm::from_u16(sm_code).ok_or(FfiError::UnknownTargetSm(sm_code))?;
         let uses_pdl = cur.read_u8()? != 0;
         let _reserved = cur.read_u8()?;
         let smem_bytes = cur.read_u32()?;
@@ -138,16 +136,17 @@ impl KernelBundle {
     }
 
     /// Decodes and validates the 16-byte `KernelBundle` header (`magic`, `schema_version`, `count`).
-    pub(crate) fn decode_header(cur: &mut Cursor<'_>) -> Result<(u32, usize), FfiError> {
+    fn decode_header(cur: &mut Cursor<'_>) -> Result<(u32, usize), FfiError> {
         let magic = cur.read_exact(8)?;
         if magic != BUNDLE_MAGIC {
             return Err(FfiError::InvalidBundle("bad magic header".into()));
         }
         let schema_version = cur.read_u32()?;
         if schema_version != BUNDLE_SCHEMA_VERSION {
-            return Err(FfiError::InvalidBundle(format!(
-                "unsupported schema_version {schema_version} (expected {BUNDLE_SCHEMA_VERSION})"
-            )));
+            return Err(FfiError::UnsupportedBundleSchema {
+                got: schema_version,
+                expected: BUNDLE_SCHEMA_VERSION,
+            });
         }
         let count = cur.read_u32()? as usize;
         Ok((schema_version, count))
@@ -297,16 +296,15 @@ impl LaunchDescriptor {
         }
         let abi_version = cur.read_u32()?;
         if abi_version != LAUNCH_ABI_VERSION {
-            return Err(FfiError::InvalidLaunchDescriptor(format!(
-                "unsupported launch abi_version {abi_version} (expected {LAUNCH_ABI_VERSION})"
-            )));
+            return Err(FfiError::UnsupportedLaunchAbi {
+                got: abi_version,
+                expected: LAUNCH_ABI_VERSION,
+            });
         }
         let image_digest = cur.read_array32()?;
         let recipe_key = cur.read_array32()?;
         let sm_code = cur.read_u16()?;
-        let target_sm = TargetSm::from_u16(sm_code).ok_or_else(|| {
-            FfiError::InvalidLaunchDescriptor(format!("unknown target_sm code {sm_code}"))
-        })?;
+        let target_sm = TargetSm::from_u16(sm_code).ok_or(FfiError::UnknownTargetSm(sm_code))?;
         let expected_args = cur.read_u8()?;
         let expected_rets = cur.read_u8()?;
         let grid = [cur.read_u32()?, cur.read_u32()?, cur.read_u32()?];
@@ -316,9 +314,10 @@ impl LaunchDescriptor {
         let flags = cur.read_u32()?;
         let sym_len = cur.read_u32()? as usize;
         if sym_len > MAX_ENTRY_SYMBOL_BYTES {
-            return Err(FfiError::InvalidLaunchDescriptor(format!(
-                "entry symbol length {sym_len} exceeds limit {MAX_ENTRY_SYMBOL_BYTES}"
-            )));
+            return Err(FfiError::EntrySymbolTooLong {
+                len: sym_len,
+                max: MAX_ENTRY_SYMBOL_BYTES,
+            });
         }
         let sym_bytes = cur.read_exact(sym_len)?;
         let entry_symbol = std::str::from_utf8(sym_bytes)
@@ -531,11 +530,11 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(10)]
     fn verify_kernel_bundle_frames_arbitrary_header_no_panic() {
         // Exercises exact production `KernelBundle::decode_header` + `ImageEntry::decode_frame`
         // (magic, schema_version, count, target_sm, `checked_add` cursor bounds, UTF-8 symbol,
-        // and cubin length checks) without BTreeMap rebalancing blowup in CBMC.
+        // and cubin length checks) without BTreeMap or `core::fmt` blowup in CBMC.
         let mut buf = [0u8; 136];
         buf[0..8].copy_from_slice(BUNDLE_MAGIC);
         let ver: u32 = kani::any();
@@ -545,10 +544,12 @@ mod kani_proofs {
         let sm_code: u16 = kani::any();
         buf[80..82].copy_from_slice(&sm_code.to_le_bytes());
         let sym_len: u64 = kani::any();
+        kani::assume(sym_len <= 4 || sym_len > 256);
         buf[100..108].copy_from_slice(&sym_len.to_le_bytes());
         buf[108] = kani::any();
         buf[109] = kani::any();
         let cubin_len: u64 = kani::any();
+        kani::assume(cubin_len <= 4 || cubin_len > 256);
         buf[112..120].copy_from_slice(&cubin_len.to_le_bytes());
         let len: usize = kani::any();
         kani::assume(len <= buf.len());

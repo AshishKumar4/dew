@@ -337,6 +337,10 @@ pub fn count() -> usize {
 mod tests {
     use super::*;
     use rime_facts::TargetSm;
+    use std::sync::Mutex;
+
+    /// Serializes tests that mutate the process-global persistent cache directory.
+    static TEST_CACHE_LOCK: Mutex<()> = Mutex::new(());
 
     fn minimal_elf_cubin() -> Vec<u8> {
         let mut elf = vec![0u8; 128];
@@ -368,6 +372,7 @@ mod tests {
 
     #[test]
     fn persist_error_propagates_loudly_on_invalid_cache_dir() {
+        let _guard = TEST_CACHE_LOCK.lock().unwrap();
         let prev = persistent_cache_dir();
         let file_as_dir = std::env::temp_dir().join(format!(
             "rime_not_a_dir_{}.sentinel",
@@ -401,6 +406,7 @@ mod tests {
 
     #[test]
     fn switching_persistent_cache_dir_writes_through_in_memory_ref_and_image() {
+        let _guard = TEST_CACHE_LOCK.lock().unwrap();
         let prev = persistent_cache_dir();
         let pid = std::process::id();
         let dir_a = std::env::temp_dir().join(format!("rime_cache_switch_a_{pid}"));
