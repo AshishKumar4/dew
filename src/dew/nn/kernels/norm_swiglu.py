@@ -1485,17 +1485,25 @@ WARP_MATRICES = 4
 """The warps of a Sinkhorn launch's heuristic program, a matrix a thread."""
 
 
+WORKING = 5
+"""The matrices a Sinkhorn reverse holds beside its kept states (`sinkhorn_checkpoints`): its softmax, the
+state it recomputes, that state normalized, its result's cotangent and the cotangent it forms."""
+
+
 def sinkhorn_checkpoints(size: int, iters: int, warps: int) -> int | None:
     """The fewest normalizations between the states a Sinkhorn reverse keeps (`_sinkhorn_pulled`) of an
     `[size, size]` matrix normalized `iters` times, a matrix a thread of `warps` warps, so its live fp32
     values fit the thread's registers (`rows.thread_registers`): its kept states, its softmax, the state it
-    recomputes and the line sums it divides by, and its result's cotangent and the one it forms, each a
-    matrix (its forward holds two and the sums, fewer); None where even one kept state does not fit."""
+    recomputes and the one it normalizes it to, its result's cotangent and the one it forms (`WORKING`
+    matrices) and the line sums it divides by (its forward holds two matrices and the sums, fewer); None
+    where even one kept state does not fit. A compile-only H100's and B200's reverse at [4, 4], 20
+    iterations: four normalizations apart, ten states kept (live 244 by this count of a thread's 239), 255
+    registers and 3 KB spilled; nine at once, 211 registers."""
     from dew.nn.kernels.templates import rows
 
     entries, steps = size * size, len(_sinkhorn_order(iters))
     held = rows.thread_registers(warps)
-    kept = (held - size) // entries - 4
+    kept = (held - size) // entries - WORKING
     if kept < 1:
         return None
     return -(-steps // min(kept, steps))
