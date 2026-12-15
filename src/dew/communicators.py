@@ -656,7 +656,12 @@ class Resident:
         the GPU lost over it less the communicators its admission charged (`Pending.charged`) and the pool's
         growth (`grown`, signed: a pool that gave regions back grew by less than nothing, which the GPU's
         free bytes gained) is what loading it took, the most of which a program not yet run is charged
-        (`ahead`). A program taken as run before takes nothing again."""
+        (`ahead`). A program taken as run before takes nothing again. A first run that brought up
+        communicators the process held none of, or whose communicators were estimated, measures no load: it
+        made the process's collective memory too (XLA's `GPU_collectivememory_bfc` and NCCL's buffers,
+        outside its pool, once a process), which free memory reads from then on, as it reads the
+        communicators, and which no program loads again (an expert-parallel run's first step over eight
+        B300s read 27 to 37 GiB as its load, and the next program's admission was refused for it)."""
         if key not in self.pending:
             return
         with self.lock:
@@ -665,8 +670,11 @@ class Resident:
             self.settled.add(key)
             if pending is None:
                 return
+            new = pending.made.beyond(self.held)
             if not pending.made.estimated:
                 self.held = self.held | pending.made
+            if pending.made.estimated or new.groups or new.exchanges or new.permutes:
+                return
             for gpu in pending.gpus:
                 if gpu in before and gpu in after:
                     took = before[gpu] - after[gpu] - pending.charged.get(gpu, 0) - grown.get(gpu, 0)
