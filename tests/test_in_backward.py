@@ -138,7 +138,7 @@ def test_a_scanned_step_holds_no_more_than_a_layer_at_a_time(generation, dtype, 
     wider = {} if width is None else {"emb_features": width, "mlp_features": 4 * width,
                                       "num_heads": max(2, width // 64)}
 
-    def built(optimizer: OptimConfig):
+    def built(optimizer: OptimConfig | optax.GradientTransformation):
         gpu = compile_only_gpus(generation, 1, 80 * 2**30)
         model = decoder(dtype=dtype, num_layers=LAYERS, **wider)
         run = Trainer(LMObjective(model, SEQ), optimizer, key=jax.random.key(0), mesh=MeshSpec().build(gpu),
@@ -161,7 +161,10 @@ def test_a_scanned_step_holds_no_more_than_a_layer_at_a_time(generation, dtype, 
         return sum(int(np.prod(leaf.shape)) * np.dtype(leaf.dtype).itemsize for leaf in leaves)
 
     updating = compile_ahead(built(ADAMW), token_rows(VOCAB, 1, SEQ + 1)).temp_bytes
-    run = built(dataclasses.replace(ADAMW, clip=1.0))
+    # Its clipping read through a chain, which reads its gradients as given (`dew.optim.widens`): the step
+    # differentiates the masters, as the step updating in its backward does, and takes no gradient at a
+    # compute copy (`dew.training.narrow.at_copies`), which would hold it narrower than the bound reads.
+    run = built(optax.chain(dataclasses.replace(ADAMW, clip=1.0).build(8)))
     clipped = compile_ahead(run, token_rows(VOCAB, 1, SEQ + 1)).temp_bytes
     executable = run.executable
     assert executable is not None
