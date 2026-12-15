@@ -1005,10 +1005,11 @@ def test_a_loops_routers_change_by_pass_from_their_stored_routing(rule, hashed, 
             loop = Loop(2, step_norm=False, blocks=((0, 1), (3, 4)), router_deltas=deltas)
             return tiny(num_layers=5, loop=loop, mixture=Mixture(experts=4, top_k=2))
         loop = Loop(3, layers=(1, 3), step_norm=False, router_deltas=deltas, rule=rule)
-        fields = {"mlp": "swigluoai"} if shape == "gpt-oss" else {}
+        if shape == "gpt-oss":
+            # GPT OSS's experts on every layer, as its feed-forward is.
+            return tiny(num_layers=4, loop=loop, mixture=Mixture(experts=4, top_k=2), mlp="swigluoai")
         return tiny(num_layers=4, loop=loop, mixture=Mixture(experts=4, top_k=2, layers=(1, 2),
-                                                             hash_layers=(1, 2) if hashed else None),
-                    **fields)
+                                                             hash_layers=(1, 2) if hashed else None))
 
     delta = "router_pass_delta" if shape == "gpt-oss" else "pass_delta"
 
