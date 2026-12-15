@@ -374,14 +374,16 @@ def test_a_biased_wide_mlp_adds_its_interleaved_biases_in_its_epilogue_and_holds
 
 
 def test_a_wide_mlp_takes_a_gate_and_up_whose_biases_round_differently():
-    """Row 16679: a bf16 GatedMLP whose gate's bias is stored at fp32 (rounded once with its product) and
-    whose up's in bf16 (added past its rounding) runs the wide form where it is named: its one epilogue adds
-    the two in turn (`gated_mlp._wide_bias`), no requirement handing it on."""
+    """Row 16679: a bf16 GatedMLP of plain projections (`dense._rounds_once`: no `dot_general` of their own)
+    whose gate's bias is stored at fp32 (rounded once with its product) and whose up's in bf16 (added past
+    its rounding) runs the wide form where it is named: its one epilogue adds the two in turn
+    (`gated_mlp._wide_bias`), no requirement handing it on."""
+    from dew.nn.dense import Dense
     from dew.nn.mlp import GatedMLP
     from dew.nn.residuals import recomputing
 
     layer = GatedMLP(hidden_features=256, out_features=128, activation="swiglu", dtype=jnp.bfloat16,
-                     use_bias=True)
+                     use_bias=True, linear=Dense)
     rows = jax.ShapeDtypeStruct((64, 128), jnp.bfloat16)
 
     def narrowed(path, leaf):
