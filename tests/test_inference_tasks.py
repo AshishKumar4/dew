@@ -166,6 +166,33 @@ def test_a_task_moves_onto_a_mesh_with_the_variables_it_holds():
     assert_same_draws(placed(rows, 5, key=jax.random.key(1)), task(rows, 5, key=jax.random.key(1)))
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_task_on_a_mesh_traces_its_generation_on_that_mesh():
+    """A task whose weights lie on a mesh traces its generation on that mesh, as a server's steps and a
+    scorer's passes do: a layer that maps its kernel over the mesh's shards (attention's
+    `on_attention_shards`) found no mesh in a generation's trace and mapped nothing, the partitioner then
+    placing the kernel's query apart from its cache (cuDNN's attention refused them)."""
+    from dew.inference.loading import place
+    from dew.training import Layout, MeshSpec
+
+    model = decoder()
+    variables = model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
+    task = TextGeneration(model, place(variables, MeshSpec(), Layout(min_shard=1)), sampling=SAMPLING)
+    seen = []
+
+    def observed(next_fun, args, kwargs, context):
+        # The decoder's own calls, which a generation's prefill and each decode step trace.
+        if isinstance(context.module, type(model)):
+            seen.append(jax.sharding.get_abstract_mesh())
+        return next_fun(*args, **kwargs)
+
+    with nn.intercept_methods(observed):
+        task([[1, 2, 3], [4, 5, 6]], 3, key=jax.random.key(1))
+    held = task.mesh
+    assert held is not None and seen, seen
+    assert all(mesh.axis_names == held.axis_names and mesh.shape == held.shape for mesh in seen), seen
+
+
 @attending("xla")
 @pytest.mark.mesh
 def test_a_placed_diffusion_gemma_task_keeps_its_rows_sharded_and_draws_the_same_canvases():
