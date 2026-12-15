@@ -1801,8 +1801,7 @@ def _watcher_ended():
 def _compile_held(monkeypatch, until: threading.Event) -> list[bool]:
     """Hold `jax.stages.Lowered.compile` until `until` fires, recording each wait outcome."""
     waited: list[bool] = []
-    # A compile's result is the lowering it stands in for: an object a compile's record keeps as it keeps an
-    # executable (`compiling._CONVOLVING`), the outcome its waits recorded beside it.
+    # A compile's result is the lowering it stands in for, the outcome its waits recorded beside it.
     monkeypatch.setattr(jax.stages.Lowered, "compile",
                         lambda lowered, *a, **kw: (waited.append(until.wait(30)), lowered)[1])
     return waited
