@@ -217,11 +217,15 @@ def test_block_scaled_products_of_no_whole_scale_tiles_run_on_the_template(recip
     a row, four and a half tiles of rows) on the template, interpreted as a B200's: their scales' tiles
     padded with unit scales, which the codes past the operands' own (zeros) multiply
     (`formats.scales_in_tiles`); the forward and the kernel gradient bitwise the decoded values' products in
-    XLA, the operands' scales in rows or quantized into their tiles, read back to their own extents."""
+    XLA, the operands' scales in rows or quantized into their tiles, read back to their own extents.
+    Integers, each quantized exactly and every sum exact, so neither route's order of adds moves one."""
     rng = np.random.default_rng(16994)
     blocks = jnp.asarray([1, 1], jnp.int32)
-    x, cotangent = (jnp.asarray(rng.normal(size=(256, 576)), jnp.float32) for _ in range(2))
-    w = jnp.asarray(rng.normal(size=(2, 576, 576)) * 0.05, jnp.float32)
+
+    def integers(*shape):
+        return jnp.asarray(rng.integers(-3, 4, size=shape), jnp.float32)
+
+    x, cotangent, w = integers(256, 576), integers(256, 576), integers(2, 576, 576)
     op, form, product = {"mxfp8": (gemm.MXFP8, formats.MxFp8, gemm.mxfp8_product),
                          "nvfp4": (gemm.NVFP4_BLOCK_OP, formats.NvFp4Block, gemm.nvfp4_block_product)}[recipe]
     rows, matrices = form.quantized(x, tiled=tiled), form.quantized(w, transpose=True, tiled=tiled)

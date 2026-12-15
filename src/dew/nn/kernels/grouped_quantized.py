@@ -359,6 +359,7 @@ class _ScaledTgmm(MosaicTgmm):
                               interpret=INTERPRETED if interpret else False, exact_sums=exact_sums,
                               dense=dense, k_major=True, step_scales=tuple(step_scales) or None,
                               mx_scales=tuple(mx_scales) or None, **self._stated(bound, config, target))
+        assert not isinstance(out, tuple)  # one gradient: no cotangents side by side
         return out[:, :tokens.shape[1], :cotangent.shape[1]], None
 
 
