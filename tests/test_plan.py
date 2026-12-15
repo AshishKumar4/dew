@@ -63,7 +63,7 @@ def test_every_process_keeps_or_drops_the_narrow_copies_together():
     from dew.training.planning import FitSearch
 
     for without, peer_kept, drop in ((40, True, False), (40, False, True), (60, False, False)):
-        misses = {("with", 1): MemoryMiss(1, 50, 50, 1), ("without", 1): MemoryMiss(1, 50, without, 1)}
+        misses = {("with", 1): MemoryMiss(1, 50, 50), ("without", 1): MemoryMiss(1, 50, without)}
         search = SimpleNamespace(misses=misses, gather=lambda held, peer=peer_kept: [held, peer])
         assert FitSearch.freed(search, "with", "without") is drop
 
@@ -260,7 +260,7 @@ def test_a_rung_keeping_a_fused_named_value_is_priced_holding_it():
     projection, backward = profile(scaled=True).held
     later = dataclasses.replace(backward, bytes=2100, start=10, end=12)
     measured = LiveProfile((projection, backward, later))
-    miss = MemoryMiss(1, 1000, 450, 1, measured)
+    miss = MemoryMiss(1, 1000, 450, measured)
     assert miss.room_at(2) == miss.room_at(4) == -50
 
 
