@@ -721,11 +721,12 @@ def _down_input_gradients(target: str) -> list:
             and each.arguments.arguments["kernel"].shape == (experts, width, depth)]
 
 
-def _gated_experts_launches(target: str) -> list:
-    """Every launch a gated experts layer's loss and its gradient make on `target` (`GATED_EXPERTS`)."""
+def _gated_experts_launches(target: str, extents: tuple[int, int, int, int] = GATED_EXPERTS) -> list:
+    """Every launch a gated experts layer's loss and its gradient make on `target` (of `extents`, rows, depth,
+    width and experts: `GATED_EXPERTS`)."""
     from dew.nn import moe
 
-    rows, depth, width, experts = GATED_EXPERTS
+    rows, depth, width, experts = extents
     sizes = jnp.full((experts,), rows // experts, jnp.int32)
 
     def loss(x, gate, up, down):
@@ -745,10 +746,14 @@ def test_a_gated_experts_layers_hooks_hold_as_keys_and_travel_to_a_worker():
     (`activations.gated_hook` and `rounded_gated`, `gemm._prologue_pulled`'s `PulledPrologue`,
     `derivatives.bound_span`): each holds as a lowering's key (`tuning.holdable`, so a layer's launch is
     traced and counted once) and pickles (a `dew-certify` worker process takes it). The three were closures,
-    which every layer traced and counted again on the main thread, none shipping to a worker."""
+    which every layer traced and counted again on the main thread, none shipping to a worker. Its experts 64
+    wide, its down projection's input gradient's tile one read-out chunk, whose registers hold its pullback
+    (`pricing.READ_OUTS_HELD`)."""
     import pickle
 
-    stated = [each.arguments.arguments["hooks"] for each in _gated_experts_launches("sm103")
+    rows, depth, _, experts = GATED_EXPERTS
+    launches = _gated_experts_launches("sm103", (rows, depth, 64, experts))
+    stated = [each.arguments.arguments["hooks"] for each in launches
               if isinstance(each.op, grouped_matmul.MosaicGmm)]
     hooks = [hook for held in stated for hook in (held.prologue, held.epilogue) if hook is not None]
     assert len(hooks) >= 2, hooks
