@@ -68,7 +68,7 @@ from dew.nn.kda import KimiDeltaAttention
 from dew.nn.kernels import generation, recurrence, recurrence_chunk, targets
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk, chunk_rounding, fast_rounding, simple_gla
 from dew.nn.kernels.selection import KernelRefused
-from dew.nn.kernels.templates import mosaic, product, report, resources
+from dew.nn.kernels.templates import assembled, emission, mosaic, product, report, resources
 from dew.nn.kernels.templates.base import Unfitted
 from dew.nn.kernels.templates.recurrence import chunk_forward, intra, mainloop, mainloop_backward, template
 from dew.nn.kernels.templates.recurrence.template import mosaic_rule
@@ -1924,6 +1924,40 @@ def test_the_query_key_launch_takes_the_value_split_whose_plan_keeps_most_bytes_
             assert ranks[taken][0] > 0, (target, config.residents, ranks)
             cap = call.residents.of(mainloop.named("recurrence_query_key", call))
             assert cap is None or launch.resident <= cap, (cap, launch)
+
+
+def test_the_query_key_gradients_count_the_reductions_their_walk_adds():
+    """Qwen3-Next's gated delta net layer's training over 12,288 tokens on an H100: its query/key gradient
+    launch, on the bundle its tiles take for it (`mainloop.issuing`), walks each key head's value heads (and
+    their value splits where its products read shared memory, `_walks_splits`), its fp32 queries' and keys'
+    sums stored at its first step and each later step's added, a walked split's scores' products added at a
+    value head's first split and its weights' gradient's later splits added, and its count of the launch's
+    TMA reductions is those adds' bytes (`mainloop_backward._step_held`). Charged at every step, warpgroup
+    MMA's 1.2 GB of adds counted 2, mma.sync's 0.2 counted 0.4."""
+    dtype, f32 = jnp.bfloat16, jnp.float32
+    length, keyed, heads, width = 12288, 16, 32, 128
+    operands = [*(jax.ShapeDtypeStruct((1, length, count, width), dtype) for count in (keyed, keyed, heads)),
+                *(jax.ShapeDtypeStruct((1, length, heads), each) for each in (f32, dtype))]
+
+    def loss(*arrays):
+        with generation.chosen(gated_delta_rule="mosaic_gpu"):
+            return recurrence_chunk.chunk_gated_delta_rule(*arrays)[0].astype(f32).sum()
+
+    with generation.assumed('sm90'), chunk_forward.observed() as calls:
+        traced = jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2)))(*operands)
+        # The backward's call (the last `prepared`), whose tiles name its launches' issuers.
+        call = mainloop_backward.query_key_call(mainloop.issuing(calls[-1], mainloop_backward._query_key))
+        vq, vb, launched = mainloop_backward._query_key_chosen(call)
+        steps, splits = mainloop_backward._query_key_steps(call, vq), call.value_width // vq
+        walked = mainloop_backward._walks_splits(call) and splits > 1
+        # Its sums added into the output, not held in shared memory.
+        assert not launched.holds, (call.family.name, vq, vb)
+    (work,) = [emission.work_of(kernel) for kernel in programs.equations(traced.jaxpr)
+               if kernel.primitive in programs.NATIVE_KERNELS
+               and assembled.kernel_of(kernel.params.get("name") or "")[0] == "recurrence_query_key"]
+    sums, weights = 2 * length * keyed * width * 4, length * heads * width * 4
+    adds = (steps - 1) * sums + walked * (call.group * sums + (splits - 1) * weights)
+    assert work is not None and work.bulk_reductions == adds, (call.family.name, vq, steps, work, adds)
 
 
 def stepped_down(target: str, group: tuple, refused: list, build: str) -> tuple:
