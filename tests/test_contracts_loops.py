@@ -12,7 +12,6 @@ from flax import linen as nn
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.pass_rules import ResidualReads, TimeReads
 
-
 SPAN_CASES = ("attention layers", "experts reading their router's sown scores",
               "a context read by every layer", "its layers' states captured")
 """The span contract's models: two sub-blocks of three attention layers a pass; the same with every layer's

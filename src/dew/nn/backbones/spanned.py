@@ -13,6 +13,8 @@ in place, each slot's reaching its own sub-block's output, and the initial buffe
 they are written. Its forward mode and every order above the first are the plain scan's (`Statement`'s
 meaning)."""
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -86,76 +88,79 @@ def spanned_run(run: nn.Module, carry: SpanCarry, bank: SpanReads, rows, *, atte
                               keeping=True)
         return out, (opened, out[1])
 
-    def pulled(saved, operands, cotangent, live):
-        opened_all, final = saved
-        weights, others, keys, rows, stream, initial, fixed, row_weights, metadata = operands
-        d_stream, d_final, d_written, d_sown = cotangent
-        sdt = stream.dtype
-        slot = jnp.arange(count).reshape(-1, *(1,) * (final.ndim - 1))
-        # The metadata a sub-block reads that a derivative moves (a cross-attention's context), and what its
-        # sub-blocks sow each its own cotangent, a placeholder where a value takes none (an integer's).
-        moving = [place for place, leaf in enumerate(metadata) if _differentiable(leaf)]
-        d_sown = jax.tree.map(
-            lambda leaf: leaf if _differentiable(leaf) else jnp.zeros((count,), jnp.float32), d_sown)
-
-        def back(carried, xs):
-            d_out, d_finished, d_initial, d_fixed, d_row_weights, d_moving = carried
-            index, weights_i, others_i, key_i, row_i, opened, d_sown_i = xs
-            before = slot < index
-            # Its finished offsets, as the forward held them when it read them: the final ones before its
-            # own slot, each written by its own sub-block alone, and the initial ones from it.
-            finished = jnp.where(before, final, initial)
-            # Its output's cotangent: the next sub-block's input's, its slot's of the finished offsets
-            # (`(out - opened).astype(...)`) and its written offset's.
-            own = jax.lax.dynamic_index_in_dim(d_finished, index, 0, keepdims=False).astype(sdt)
-            mine = jax.lax.dynamic_index_in_dim(d_written, index, 0, keepdims=False).astype(sdt)
-
-            def run_i(weights_i, row_i, opened, finished, fixed, row_weights, read):
-                held = list(metadata)
-                for place, leaf in zip(moving, read, strict=True):
-                    held[place] = leaf
-                return sub_block(weights_i, others_i, key_i, row_i, opened, finished, index, fixed,
-                                 row_weights, held)
-
-            (_, sown), pull = jax.vjp(run_i, weights_i, row_i, opened, finished, fixed, row_weights,
-                                      [metadata[place] for place in moving])
-            # What it sowed takes its own cotangent (a router's scores a balance loss reads).
-            d_sown_i = jax.tree.map(lambda value, cotangent: cotangent.astype(value.dtype)
-                                    if _differentiable(value) else zero_from_primal(value), sown, d_sown_i)
-            d_weights_i, d_row_i, d_opened, d_read, d_fixed_i, d_row_weights_i, d_moving_i = pull(
-                (d_out + own + mine, d_sown_i))
-            carried = (d_opened - own - mine,
-                       d_finished + jnp.where(before, d_read, jnp.zeros_like(d_read)),
-                       d_initial + jnp.where(before, jnp.zeros_like(d_read), d_read),
-                       jax.tree.map(jnp.add, d_fixed, d_fixed_i),
-                       jax.tree.map(jnp.add, d_row_weights, d_row_weights_i),
-                       jax.tree.map(jnp.add, d_moving, d_moving_i))
-            return carried, (d_weights_i, d_row_i)
-
-        start = (d_stream, d_final, jnp.zeros_like(initial), jax.tree.map(jnp.zeros_like, fixed),
-                 jax.tree.map(jnp.zeros_like, row_weights),
-                 [jnp.zeros_like(metadata[place]) for place in moving])
-        steps = (jnp.arange(count, dtype=jnp.int32), weights, others, keys, rows, opened_all, d_sown)
-        (d_stream, _, d_initial, d_fixed, d_row_weights, d_moving), (d_weights, d_rows) = jax.lax.scan(
-            back, start, steps, reverse=True)
-        # The metadata's cotangents, the moving leaves' summed over the sub-blocks, every other's zero.
-        d_metadata = [zero_from_primal(leaf) for leaf in metadata]
-        for place, summed in zip(moving, d_moving, strict=True):
-            d_metadata[place] = summed
-        # Each operand's cotangent, its leaves in the operands' order, those of the `live` leaves returned.
-        formed = (d_weights, _zeros(others), _zeros(keys), d_rows, d_stream, d_initial, d_fixed,
-                  d_row_weights, d_metadata)
-        leaves = jax.tree.leaves(formed)
-        return tuple(leaves[index] for index in live)
-
     spanned = bind(Statement("test_a_residual_read_pass_holds_every_order_through_its_span", meaning=value),
-                   Realization(value, forward=forward, pulled=pulled))
+                   Realization(value, forward=forward, pulled=functools.partial(_pulled, sub_block, count)))
     stream, finished, written, sown = spanned(weights, others, keys, rows, carry.stream, state.finished,
                                               bank.fixed, bank.weights, arrays)
     for name, tree in sown.items():
         for key, subtree in tree.items():
             run.put_variable(name, key, subtree)
     return SpanCarry(stream, SpanState(stream, finished, written, jnp.asarray(count, jnp.int32)))
+
+
+def _pulled(sub_block, count: int, saved, operands, cotangent, live) -> tuple:
+    """`spanned_run`'s reverse over its `count` sub-blocks, each `sub_block` recomputed (the module's
+    docstring): every live operand's cotangent, its leaves in the operands' order."""
+    opened_all, final = saved
+    weights, others, keys, rows, stream, initial, fixed, row_weights, metadata = operands
+    d_stream, d_final, d_written, d_sown = cotangent
+    sdt = stream.dtype
+    slot = jnp.arange(count).reshape(-1, *(1,) * (final.ndim - 1))
+    # The metadata a sub-block reads that a derivative moves (a cross-attention's context), and what its
+    # sub-blocks sow each its own cotangent, a placeholder where a value takes none (an integer's).
+    moving = [place for place, leaf in enumerate(metadata) if _differentiable(leaf)]
+    d_sown = jax.tree.map(
+        lambda leaf: leaf if _differentiable(leaf) else jnp.zeros((count,), jnp.float32), d_sown)
+
+    def back(carried, xs):
+        d_out, d_finished, d_initial, d_fixed, d_row_weights, d_moving = carried
+        index, weights_i, others_i, key_i, row_i, opened, d_sown_i = xs
+        before = slot < index
+        # Its finished offsets, as the forward held them when it read them: the final ones before its
+        # own slot, each written by its own sub-block alone, and the initial ones from it.
+        finished = jnp.where(before, final, initial)
+        # Its output's cotangent: the next sub-block's input's, its slot's of the finished offsets
+        # (`(out - opened).astype(...)`) and its written offset's.
+        own = jax.lax.dynamic_index_in_dim(d_finished, index, 0, keepdims=False).astype(sdt)
+        mine = jax.lax.dynamic_index_in_dim(d_written, index, 0, keepdims=False).astype(sdt)
+
+        def run_i(weights_i, row_i, opened, finished, fixed, row_weights, read):
+            held = list(metadata)
+            for place, leaf in zip(moving, read, strict=True):
+                held[place] = leaf
+            return sub_block(weights_i, others_i, key_i, row_i, opened, finished, index, fixed,
+                             row_weights, held)
+
+        (_, sown), pull = jax.vjp(run_i, weights_i, row_i, opened, finished, fixed, row_weights,
+                                  [metadata[place] for place in moving])
+        # What it sowed takes its own cotangent (a router's scores a balance loss reads).
+        d_sown_i = jax.tree.map(lambda value, cotangent: cotangent.astype(value.dtype)
+                                if _differentiable(value) else zero_from_primal(value), sown, d_sown_i)
+        d_weights_i, d_row_i, d_opened, d_read, d_fixed_i, d_row_weights_i, d_moving_i = pull(
+            (d_out + own + mine, d_sown_i))
+        carried = (d_opened - own - mine,
+                   d_finished + jnp.where(before, d_read, jnp.zeros_like(d_read)),
+                   d_initial + jnp.where(before, jnp.zeros_like(d_read), d_read),
+                   jax.tree.map(jnp.add, d_fixed, d_fixed_i),
+                   jax.tree.map(jnp.add, d_row_weights, d_row_weights_i),
+                   jax.tree.map(jnp.add, d_moving, d_moving_i))
+        return carried, (d_weights_i, d_row_i)
+
+    start = (d_stream, d_final, jnp.zeros_like(initial), jax.tree.map(jnp.zeros_like, fixed),
+             jax.tree.map(jnp.zeros_like, row_weights),
+             [jnp.zeros_like(metadata[place]) for place in moving])
+    steps = (jnp.arange(count, dtype=jnp.int32), weights, others, keys, rows, opened_all, d_sown)
+    (d_stream, _, d_initial, d_fixed, d_row_weights, d_moving), (d_weights, d_rows) = jax.lax.scan(
+        back, start, steps, reverse=True)
+    # The metadata's cotangents, the moving leaves' summed over the sub-blocks, every other's zero.
+    d_metadata = [zero_from_primal(leaf) for leaf in metadata]
+    for place, summed in zip(moving, d_moving, strict=True):
+        d_metadata[place] = summed
+    # Each operand's cotangent, its leaves in the operands' order, those of the `live` leaves returned.
+    formed = (d_weights, _zeros(others), _zeros(keys), d_rows, d_stream, d_initial, d_fixed,
+              d_row_weights, d_metadata)
+    leaves = jax.tree.leaves(formed)
+    return tuple(leaves[index] for index in live)
 
 
 def _sowing(run: nn.Module) -> CollectionFilter:
