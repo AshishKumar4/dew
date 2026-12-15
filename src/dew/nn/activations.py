@@ -280,23 +280,6 @@ def _gate_function(activation: str, implementation: str) -> Callable[[jax.Array]
     return gates[activation]
 
 
-@dataclasses.dataclass(frozen=True)
-class _Rounded:
-    """`gated_product`'s rounded arithmetic over `activate`, each rounding `rounding`'s (`rounded_to`, or a
-    kernel's `cast_rounded`). A value, not a closure, as each gated hook of it is: a lowering keyed by it
-    holds, and a worker process takes it (`tuning.lowered_once`, `dew-certify`)."""
-
-    activate: Callable[[jax.Array], jax.Array]
-    rounding: Callable = rounded_to
-
-    def __call__(self, gate: jax.Array, up: jax.Array) -> jax.Array:
-        dtype = jnp.result_type(gate, up)
-        gate_fp32 = self.rounding(gate.astype(jnp.float32), gate.dtype)
-        up_fp32 = self.rounding(up.astype(jnp.float32), up.dtype)
-        activated = self.rounding(self.activate(gate_fp32), gate.dtype)
-        return self.rounding(activated * up_fp32, dtype).astype(dtype)
-
-
 def cast_rounded(x: jax.Array, dtype: Dtype) -> jax.Array:
     """Round a kernel value and its cotangent by casting there and back. Casts preserve the
     target format's subnormal and NaN semantics, which can differ from `reduce_precision`."""
@@ -354,7 +337,9 @@ class _RoundedPair:
 @dataclasses.dataclass(frozen=True)
 class _Gated:
     """`gated_product`'s arithmetic of a gate and an up projection: `activate(gate) * up` at fp32 and wider,
-    else the rounded arithmetic (`_Rounded`, each rounding `rounding`'s)."""
+    else rounded where torch rounds it, each rounding `rounding`'s (`rounded_to`, or a kernel's
+    `cast_rounded`). A value, not a closure, as each gated hook of it is: a lowering keyed by it holds, and a
+    worker process takes it (`tuning.lowered_once`, `dew-certify`)."""
 
     activate: Callable[[jax.Array], jax.Array]
     rounding: Callable = rounded_to
@@ -362,7 +347,11 @@ class _Gated:
     def __call__(self, gate: jax.Array, up: jax.Array) -> jax.Array:
         if _wide(gate, up):
             return self.activate(gate) * up
-        return _Rounded(self.activate, self.rounding)(gate, up)
+        dtype = jnp.result_type(gate, up)
+        gate_fp32 = self.rounding(gate.astype(jnp.float32), gate.dtype)
+        up_fp32 = self.rounding(up.astype(jnp.float32), up.dtype)
+        activated = self.rounding(self.activate(gate_fp32), gate.dtype)
+        return self.rounding(activated * up_fp32, dtype).astype(dtype)
 
 
 def _wide(*operands: jax.Array) -> bool:
@@ -433,7 +422,7 @@ def packed_gated_product(activation: str, *, implementation: str = 'auto',
 def _portable(activate, halves):
     """The XLA product of a gate and up projection that `halves(*operands)` reads from the operands
     (the two projections, or one packed output's two halves): `activate(gate) * up` at fp32 and
-    wider, else rounded where torch rounds it (`_Rounded`) and recomputed from the operands
+    wider, else rounded where torch rounds it (`_Gated`) and recomputed from the operands
     themselves in the backward, so a packed output is never copied into halves."""
     product = _Gated(activate)
     rounded_product = _recomputed(lambda *operands: product(*halves(*operands)))
