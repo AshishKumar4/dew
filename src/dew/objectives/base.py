@@ -2163,13 +2163,11 @@ class Objective(ABC, Generic[Loss, Effects]):
                    processor: Processor | None | Omitted = OMITTED) -> Task | SavedTask:
         """Return the task over `variables`, the trained tree as the run keeps it.
 
-        `processor` encodes and decodes in place of the objective's own, an
-        explicit None included. An objective whose `saved_task` builds from
-        the settings its run records (`SettingsTask`) builds it from its own
-        (`task_settings`) over its model, as a saved run of it loads; any other
-        overrides this, or has no inference task and raises `TypeError`. A
-        plugin objective's task is its own `saved_task` class, so the return
-        type also allows a `SavedTask` besides Dew's own tasks.
+        `processor` encodes and decodes in place of the objective's own, an explicit None included. An
+        objective whose `saved_task` builds from the settings its run records (`SettingsTask`) builds it from
+        its own (`task_settings`) over its model, as a saved run of it loads; any other overrides this, or has
+        no inference task and raises `TypeError`. A plugin objective's task is its own `saved_task` class, so
+        the return type also allows a `SavedTask` besides Dew's own tasks.
         """
         task, settings, model = self.saved_task, self.task_settings(), vars(self).get("model")
         if task is None or settings is None or model is None or not isinstance(task, SettingsTask):
@@ -2181,12 +2179,11 @@ class Objective(ABC, Generic[Loss, Effects]):
                  processor: Processor | None | Omitted = OMITTED) -> Task | SavedTask:
         """Return the trained model as its inference task, over `state`'s weights.
 
-        With `ema` None, the task uses `state.averaged` when the objective keeps an
-        average and the live parameters otherwise, which is how `dew.pipeline` reads a
-        run. True requires the average, and False selects the live parameters. An
-        objective with a reference policy returns the trained policy, never the frozen
-        reference its loss compares against. The arrays keep their placement.
-        `build_task` builds the task, with `processor` in place of the objective's own.
+        With `ema` None, the task uses `state.averaged` when the objective keeps an average and the live
+        parameters otherwise, which is how `dew.pipeline` reads a run. True requires the average, and False
+        selects the live parameters. An objective with a reference policy returns the trained policy, never
+        the frozen reference its loss compares against. The arrays keep their placement. `build_task` builds
+        the task, with `processor` in place of the objective's own.
         """
         return self.build_task(self._pipeline_weights(state, ema), processor=processor)
 
@@ -2206,14 +2203,11 @@ class Objective(ABC, Generic[Loss, Effects]):
                 scored: Artifacts | None = None) -> Artifacts | None:
         """Return one event's display artifacts, reusing the first batch's scores when given.
 
-        The trainer calls this on every process, with a preview key in
-        `step.key` that is separate from the scoring keys. Before any
-        collective inside it, use `agree_process_phase` to agree on local
-        setup and generation failures, so every process reaches the same
-        point. Finish all gathers before decoding on the root process alone.
-        The trainer agrees on the hook's final outcome across processes before
-        it runs any later collective. The default returns `scored` when given,
-        and otherwise the result of `evaluate`.
+        The trainer calls this on every process, with a preview key in `step.key` that is separate from the
+        scoring keys. Before any collective inside it, use `agree_process_phase` to agree on local setup and
+        generation failures, so every process reaches the same point. Finish all gathers before decoding on
+        the root process alone. The trainer agrees on the hook's final outcome across processes before it runs
+        any later collective. The default returns `scored` when given, and otherwise the result of `evaluate`.
         """
         return scored if scored is not None else self.evaluate(params, batch, step)
 

@@ -1009,7 +1009,7 @@ class LiveSet:
             group = groups.setdefault((op_name, names), [0, 0])
             group[0] += size
             group[1] += 1
-        ranked = sorted(groups.items(), key=lambda item: item[1][0], reverse=True)[:count]
+        ranked = sorted(groups.items(), key=lambda grouped: grouped[1][0], reverse=True)[:count]
         return [(size, buffers, op_name, names) for (op_name, names), (size, buffers) in ranked]
 
     def updating(self) -> int:
