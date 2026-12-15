@@ -29,6 +29,7 @@ from test_attention_triton import SCORE_HOOKS, score_hooks
 
 from dew._devices import cuda_builds
 from dew.nn.attention import scaled_dot_product_attention
+from dew.nn.attention_masks import KeyBits
 from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import (
     assembled,
@@ -746,6 +747,21 @@ def _runs_and_walked_rows() -> list[Row]:
         _spill_free_binaries))
     q_runs = _sd(2, 2048, 8, 64)
 
+    def documented_bits():
+        # QSA's keys' bits beside its documents at a B300's 24 over 2 heads, width 256, S32768 B4: bits
+        # holding the documents (`KeyBits.documented`, `qsa_bits`') leave its walks no ids to read beside
+        # them, whose dK/dV consumers spilled 8 B past their 168 registers reading both.
+        tokens, rows = 32768, 4
+        q, k = _sd(rows, tokens, 24, 256), _sd(rows, tokens, 2, 256)
+        ids = jnp.where(jnp.arange(tokens)[None] < tokens // 3, 1, 2).astype(jnp.int32)
+        bits = KeyBits(jnp.zeros((1, tokens // 32, tokens), jnp.int32), documented=True)
+        spans = template.spans(tokens, tokens, rows, causal=True,
+                               segment_ids=jnp.broadcast_to(ids, (rows, tokens)), runs=bits)
+        case = _fast_backward_case("qsa-documented", q, k, spans, _abstract_residuals(q.shape))
+        return case, _spill_free_binaries
+
+    found.append(Row("sm103", "qsa-documented", documented_bits))
+
     def certs_unspilled(record: dict):
         _spill_free(record)
         fwds = [c for c in record.get("certifications", []) if c["op"] == "MosaicForward"]
@@ -1067,6 +1083,30 @@ def test_an_h100s_fused_backward_is_one_launch_weighing_each_score_by_one_fused_
         assert reduces and len(reduces) % 2 == 0, held
         pairs = zip(reduces[::2], reduces[1::2], strict=True)
         assert all(second == first + 1 for first, second in pairs), held
+
+
+@pytest.mark.parametrize("target", ["sm90", "sm100"])
+def test_a_fused_keys_first_backward_sums_each_key_heads_group_in_its_walk(target):
+    """A fused keys-first backward of a GQA call (bf16, B2 S8192 H32/KV8, width 128) walks each key head's
+    group of query heads in turn (`walked_group`), its dK and dV summed across them in its registers on an
+    H100 and in its tensor memory on a B200: the launch returns them a key head's, where it returned each
+    query head's fp32 copy for XLA to sum."""
+    query, key = _sd(2, 8192, 32, 128), _sd(2, 8192, 8, 128)
+    spans = template.spans(8192, 8192, 2, causal=True)
+    step = _training_attention(spans)
+    with generation.assumed(target), report.refusals():
+        # The fused keys-first walk its derivation offers, whichever it prices first.
+        op, ba = _bound_backward(query, key, spans, _abstract_residuals(query.shape), accurate=False)
+        keys_first = next(config for config in op._offered(ba, generation.gpu_target())
+                          if config.fused and not config.queries_first)
+        with tuning.pinned({attention_mosaic.MosaicBackward: keys_first}):
+            lowered = lowered_for(jax.jit(step), (query, key, key, query), target)
+    from dew.nn.kernels.lowered import kernel_launches
+
+    returned = [shape for call, _ in kernel_launches(lowered)
+                if call.kind == "mosaic_gpu" and "attention_dkv" in call.name
+                for shape, _ in call.signature[1] if len(shape) == 4]
+    assert sorted(sorted(shape) for shape in returned) == [[2, 8, 128, 8192]] * 2, returned
 
 
 @COMPILES_ON_CPU

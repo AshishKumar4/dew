@@ -37,6 +37,12 @@ def holds(width: int, rows: int) -> bool:
     return padded(width) <= _capacity(generation.gpu_target(), rows)
 
 
+def widest(rows: int) -> int:
+    """The widest row of 32-bit entries whose `rows` rows a warpgroup holds at once (`holds`) on the target
+    its launches derive for: a power of two times its threads."""
+    return _capacity(generation.gpu_target(), rows)
+
+
 def _target():
     return generation.gpu_target() if generation.backend() == "gpu" else generation.interpreted_target()
 

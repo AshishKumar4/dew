@@ -307,6 +307,16 @@ def test_trigonometric_prologues_in_kernel_and_signed_zero_interpreted():
                     draw_z, "mosaic forward signed zero trig", seeds=SEEDS)
 
 
+def test_a_long_contexts_host_positions_bound_its_trig_prologue():
+    """A query prologue's host side of 8192 positions, a long context's rotary places, bounds at its least and
+    greatest, widened to zero (`host_param_bounds`), so the trig proof reads them where it read none past
+    4096 entries."""
+    from dew.nn.kernels.templates import attention_mosaic_trig
+
+    side = Side(np.arange(8192, dtype=np.int32).reshape(1, 1, 8192) + 1, template.Kind.QUERY)
+    assert attention_mosaic_trig.host_param_bounds((template.Kind.QUERY,), (side,)) == ((0.0, 8192.0),)
+
+
 def test_trigonometric_prologue_domain_proof_and_host_bounds():
     """Row 15338: trig fusion declines unproved/out-of-range/device/traced/non-real ops and proves every
     launch geometry without retaining tracers in `_STAGED_PROLOGUES`."""

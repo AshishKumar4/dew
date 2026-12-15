@@ -107,7 +107,6 @@ from dew.nn.kernels.templates.attention_mosaic_fused import (
     staged_parts,
 )
 from dew.nn.kernels.templates.attention_mosaic_program import (
-    BACKWARD_CONSUMERS,
     ROUNDED,
     BackwardTiles,
     Tiles,
@@ -131,7 +130,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     layouts,
     loads_parts,
     mixed_operands,
-    most_consumers,
     named_layouts,
     peaks_tiles,
     placed_scratch,
@@ -322,7 +320,7 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
         return tuple(dataclasses.replace(config, **change) for change in changes
                      if all(value > 0 for value in change.values())
                      and change.get("stages", 2) >= 2
-                     and change.get("consumers", 1) <= most_consumers(family, config))
+                     and change.get("consumers", 1) <= family.shared_consumers)
 
     def remaining(self, ba: tokamax.BoundArguments) -> Config | None:
         # Its derived config, none where it derives none; a call it refuses refused (`refusal`).
@@ -1811,6 +1809,13 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 return False
         if not queries_first and split_queries(dq_family):
             return False
+        # A keys-first dK/dV launch's consumers split each slot's queries (`split_queries`), each share a
+        # whole number of its products' depth steps (`Family.walked_depth`): three consumers split a 64-query
+        # slot 21 queries a share, an accurate form's error 30 to 290 times the reference's (row 1299). A
+        # queries-first launch's consumers each hold its slot's every query.
+        if (not queries_first and split_queries(dkv_family)
+                and dkv.block_q % (dkv.consumers * dkv_family.walked_depth(jnp.bfloat16))):
+            return False
         if not config.fused and dq_family.places_on_role and not self._walked_legal(
                 ba, config, dq_family, config, target):
             return False
@@ -1976,33 +1981,35 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                     return [self._deepened(ba, config, target)]
             return []
         query = ba.arguments["query"]
-        # The dK/dV launch on the layout whose consumers feed their rings where one is, its two consumers
-        # splitting each slot's queries (`split_queries`); else on the dQ launch's.
+        # The dK/dV launch on the layout whose consumers feed their rings where one is, its consumers
+        # splitting each slot's queries (`split_queries`), each count from two (one alone hides none of its
+        # loads under another's products) to its every consumer, whole shares each (`legal`), priced
+        # against each other; else on the dQ launch's.
         fed = [layout for layout in backward_layouts(target.generation, query.dtype) if split_queries(layout)]
-        # The dK/dV launch's consumers a backward's at most (`BACKWARD_CONSUMERS`), whatever its layout's.
-        dkv = ({"dkv_family": fed[0].name, "dkv_consumers": min(fed[0].consumers, BACKWARD_CONSUMERS)}
-               if fed else {})
+        dkvs = ([{"dkv_family": fed[0].name, "dkv_consumers": count}
+                 for count in range(2, fed[0].shared_consumers + 1)] if fed else [{}])
         key = ba.arguments["key"]
         can_fuse = (family.atomic_adds
                     and fuses(self.accurate, bool(self.score_kinds))
                     and query.shape[-1] == ba.arguments["value"].shape[-1]
                     and not deterministic_ops_requested())
         for stages in (2, 1):
-            if can_fuse:
-                shared = shared_candidates(family, query.dtype, key.shape[1], query.shape[1], stages, fits)
-                fused = one_launch(family, query.dtype, key.shape[1], query.shape[1], fed, dkv, stages=stages,
-                                   raised=producer_raised(family, target), fits=fits)
-                # Its keys-first form (`keys_first_launch`) beside a queries-first one, priced against it.
-                keyed = (keys_first_launch(family, query.dtype, key.shape[1], query.shape[1], dkv,
-                                           stages=stages, fits=fits)
-                         if fused is not None and fused.queries_first else None)
-            else:
-                shared, fused, keyed = [], None, None
-            found = [self._deepened(ba, config, target) for config in (
-                fused,
-                keyed,
-                *shared,
-                self._two_launches(ba, target, family, dkv, stages=stages, fits=fits)) if config is not None]
+            shared = (shared_candidates(family, query.dtype, key.shape[1], query.shape[1], stages, fits)
+                      if can_fuse else [])
+            configs: dict[BackwardTiles, None] = {}
+            for at, dkv in enumerate(dkvs):
+                fused = keyed = None
+                if can_fuse:
+                    fused = one_launch(family, query.dtype, key.shape[1], query.shape[1], fed, dkv,
+                                       stages=stages, raised=producer_raised(family, target), fits=fits)
+                    # Its keys-first form (`keys_first_launch`) beside a queries-first one, priced against it.
+                    keyed = (keys_first_launch(family, query.dtype, key.shape[1], query.shape[1], dkv,
+                                               stages=stages, fits=fits)
+                             if fused is not None and fused.queries_first else None)
+                two = self._two_launches(ba, target, family, dkv, stages=stages, fits=fits)
+                configs.update(dict.fromkeys(config for config in (fused, keyed, *(() if at else shared), two)
+                                             if config is not None))
+            found = [self._deepened(ba, config, target) for config in configs]
             if found:
                 return found + [held for held in (self._shallower(ba, c, target) for c in found) if held]
         return []

@@ -859,3 +859,28 @@ def test_a_b300s_width_256_training_forward_walks_rows_over_causal_spans_and_chu
         prices = (op.price_config(ba, rows, target),
                   op.price_config(ba, op._launchable(ba, chunks, target), target))
     assert rows.family == "tcgen05.rows" and rows.columns is None and prices[0] < prices[1], (rows, prices)
+
+
+def test_a_walks_tiles_reach_the_rows_one_tiled_copy_moves():
+    """A walk's tile extents reach the rows one tiled copy moves (`mosaic.Family.copy_extent` tiles of eight
+    rows, `swizzling.TILE_ROWS`: 2048 on an H100), past the box's 256 elements a dimension, which bound its
+    row tiles, not its rows: its resources and its price choose among them."""
+    from dew.nn.kernels.templates import attention_mosaic_program as program, swizzling
+
+    family = program.bundle("sm90", jnp.bfloat16)
+    extents = program.walked_extents(family, jnp.bfloat16, 1 << 16)
+    assert extents[0] == family.copy_extent * swizzling.TILE_ROWS and 512 in extents, extents
+
+
+def test_a_calls_keys_bits_are_read_while_its_device_holds_them():
+    """A walk streaming runs past its registers reads the call's keys' bits (`reads_bits`) where its device
+    holds them (`generation.device_memory`): an H100's 16 GiB of bits for rows of 128K keys, twice what a
+    fixed 8 GiB took, and not past the device's memory."""
+    from dew.nn.kernels.templates import attention_mosaic_program as program
+
+    words = (1 << 17) // 32 + 1
+    with generation.assumed("sm90"):
+        family, memory = program.bundle("sm90", jnp.bfloat16), generation.device_memory()
+        runs = family.rows
+        assert program.reads_bits(family, runs, words, (1 << 34) // (4 * words))
+        assert not program.reads_bits(family, runs, words, memory // (4 * words) + 1)
