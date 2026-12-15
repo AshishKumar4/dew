@@ -384,10 +384,6 @@ def rewrite(closed: jcore.Jaxpr, arguments: list, *, accurate: bool, saturation:
         fusion.LOWERED_AS_REWRITTEN.reset(token)
 
 
-WINDOW = 3
-"""How deep a window reaches below the head a rule reads (`rules.heads`): a sum of two reductions of
-products under a broadcast, the deepest left side the rule sets hold."""
-
 CLUSTER = 64
 """The most equations windows that share one join into, so no term is deeper than a few hundred frames of
 egglog's recursion however a program chains its heads: windows past it are held apart, the values one reads
@@ -615,10 +611,11 @@ def _placed(window: jcore.Jaxpr, traced: jcore.Jaxpr, kept: list) -> dict[int, l
 def _window_clusters(jaxpr: jcore.Jaxpr, *, post_ad: bool
                      ) -> list[jcore.Jaxpr]:
     """`jaxpr`'s windows, each cluster a jaxpr of its own: each head a rule may lower the price at
-    (`rules.heads`) with the equations of the language that make its operands, `WINDOW` deep, windows that
-    share an equation joined up to `CLUSTER` equations; its inputs each value it reads from outside it, its
-    outputs each value it makes that the program reads outside it (the values the rewrite may compute anew),
-    in program order, with their original binders."""
+    (`rules.heads`) with the equations of the language that make its operands, as deep as the deepest left
+    side of the active rule sets (`rules.window_depth`), windows that share an equation joined up to
+    `CLUSTER` equations; its inputs each value it reads from outside it, its outputs each value it makes
+    that the program reads outside it (the values the rewrite may compute anew), in program order, with
+    their original binders."""
     active = rules.head_primitives(post_ad=post_ad)
     candidates = [(equation, name) for equation in jaxpr.eqns
                   if (name := terms.spoken_as(equation)) is not None
@@ -651,12 +648,13 @@ def _window_clusters(jaxpr: jcore.Jaxpr, *, post_ad: bool
     heads = [equation for equation, name in candidates if starts(equation, name)]
     if not heads:
         return []
+    depth = rules.window_depth(post_ad=post_ad)
     order = {id(equation): index for index, equation in enumerate(jaxpr.eqns)}
     live_clusters: list[dict[int, jcore.JaxprEqn] | None] = []
     owners: dict[int, set[int]] = {}
     capped: set[int] = set()
     for head in heads:
-        window, frontier = {id(head): head}, [(head, WINDOW)]
+        window, frontier = {id(head): head}, [(head, depth)]
         while frontier:
             equation, levels = frontier.pop()
             # A round trip needs both casts and its narrow producer's local witnesses. Do not grow
@@ -668,7 +666,7 @@ def _window_clusters(jaxpr: jcore.Jaxpr, *, post_ad: bool
                 if (len(window) < CLUSTER and (origin := maker(source)) is not None
                         and id(origin) not in window):
                     window[id(origin)] = origin
-                    frontier.append((origin, WINDOW))
+                    frontier.append((origin, depth))
             if levels > 1:
                 for atom in equation.invars:
                     operand = maker(atom)
@@ -804,8 +802,9 @@ def _pull_reuse_siblings(head: jcore.JaxprEqn, maker: Callable,
                          fma_readers: Mapping[jcore.Var, Sequence[jcore.JaxprEqn]],
                          window: dict[int, jcore.JaxprEqn]) -> None:
     """Pull sibling `rsqrt(v)` and `1 / y` equations sharing a division head's radicand or divisor (directly
-    or through chained `broadcast_in_dim`s), connecting chain equations beyond `WINDOW`, and any immediate
-    FMA-eligible `add`/`sub` consumer of a matched division head into `window` up to `CLUSTER`."""
+    or through chained `broadcast_in_dim`s), connecting chain equations beyond a window's depth
+    (`rules.window_depth`), and any immediate FMA-eligible `add`/`sub` consumer of a matched division head
+    into `window` up to `CLUSTER`."""
     div_chain = list(_laid_sources(head.invars[1], maker))
     if not div_chain:
         return

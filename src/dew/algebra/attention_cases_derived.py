@@ -8,7 +8,7 @@ Declarations: dew.algebra.attention_cases.key_dropped_cotangents,
   dew.algebra.attention_cases.sink_state, dew.algebra.attention_cases.sliding_visibility,
   dew.algebra.attention_cases.softcap_tile, dew.algebra.attention_cases.split_kv_merge,
   dew.algebra.attention_cases.values_gradient, dew.algebra.attention_cases.walk_output.
-Rule sets: identities, contracted, stable, linear, reuse, joined.
+Rule sets: identities, contracted, stable, linear, reuse, joined, summed.
 egglog 14.0.0.post2; measured on cpu.
 
 Receipts:
@@ -27,6 +27,9 @@ Receipts:
   buys no speed
 - joined: docs/design/algebra.md §1; ledger 1308; a survey of the rule sets: it changes no shipped program,
   and the pass runs slower without it
+- summed: a hyper-connections step's mix of four streams (`bsjk,bsjd->bskd`) went to cuBLAS on an sm103,
+  which XLA pads to multiples of eight (CublasPadForGemms): three [2, 4096, 8, 2048] bfloat16 copies a call,
+  as many elements as its streams' twice over; as its sums, one fusion reading the streams once
 """
 
 import functools
