@@ -35,8 +35,8 @@ def spanned_run(run: nn.Module, carry: SpanCarry, bank: SpanReads, rows, *, atte
     reading `bank`'s reads over the pass's finished offsets at its row of `rows` (`SpanReads.reading`), as
     the run's scan steps them (`decoder_stack._scanned_runs`), bound with the write-once reverse (the
     module's docstring): the stream past the last sub-block and the state past it, each sub-block's offset
-    written in the state's dtypes (`SpanState.closed`'s). What the layers sow, each sub-block's (a caller's
-    capture of their states among it), is stacked on the run's iteration axis, as the run's scan stacks it.
+    written in the state's dtypes (`SpanState.closed`'s). What the layers sow, each sub-block's, is stacked
+    on the run's iteration axis, as the run's scan stacks it.
     The reverse reaches every operand a sub-block's derivative moves: what it sows takes its own cotangent
     (a router's scores a balance loss reads), and the metadata's floats (a cross-attention's context) sum
     theirs over the sub-blocks."""
@@ -54,15 +54,14 @@ def spanned_run(run: nn.Module, carry: SpanCarry, bank: SpanReads, rows, *, atte
         reads = span_reading(bank, fixed, row_weights, opened, finished, index, row_i)
         rngs = None if key_i is None else {"dropout": key_i}
         # Applied over its own row, the run's parameters stored where the run is (`stored_at`), at its
-        # layers (`scanned_run`), as `decoder_stack._updated_in_backward` applies a run's layer; bound, not
-        # applied, so the caller's capture of its layers' states takes it (`decoder_stack._applied`).
+        # layers (`scanned_run`), as `decoder_stack._updated_in_backward` applies a run's layer.
         with scanned_remat(), scanned_run(path, first, period), stored_at(*path):
-            bound = alone.bind({"params": weights_i, **others_i}, rngs=rngs, mutable=sowing)
-            out = bound(opened, train=True, decode=False, kv_store=None, per_layer_input=None,
-                        attention_metadata=metadata_of(metadata), prior_bank=reads)
+            out, written = alone.apply({"params": weights_i, **others_i}, opened, train=True, decode=False,
+                                       kv_store=None, per_layer_input=None,
+                                       attention_metadata=metadata_of(metadata), prior_bank=reads, rngs=rngs,
+                                       mutable=sowing)
         # What it sowed, its parameters, which it writes none of, apart.
-        return out, {name: tree for name, tree in bound.variables.items()
-                     if name != "params" and bound.is_mutable_collection(name)}
+        return out, {name: tree for name, tree in written.items() if name != "params"}
 
     def scanned(weights, others, keys, rows, stream, initial, fixed, row_weights, metadata, *, keeping: bool):
         def step(carried, xs):

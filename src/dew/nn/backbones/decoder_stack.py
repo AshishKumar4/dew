@@ -1097,11 +1097,13 @@ def _spans_alone(bank: jax.Array | ReadBank | PeriodReads | SpanReads | PassRead
     """Whether a run reads a later residual-read pass's finished offsets (`SpanReads` of a later evaluation)
     on the write-once reverse (`spanned.spanned_run`): a training forward over its period's repeats, its
     layers' parameters stacked as its scan reads them, reading no store, per-layer input, host bank or row a
-    layer reads where it lies (`LAYER_ROWS`), under no interceptor (an adapter's, a quantizer's) and in no
-    quantized trace, whose scope a layer applied on its own would leave."""
+    layer reads where it lies (`LAYER_ROWS`), under no interceptor (an adapter's, a quantizer's), in no
+    quantized trace and under no capture of its modules' outputs (an `intermediates` collection open: a
+    caller's `capture_layers`), whose scope a layer applied on its own would leave."""
     return (isinstance(bank, SpanReads) and bank.parameters is not None and periodic and train and not decode
             and not fetching and store is None and inputs is None and LAYER_ROWS not in run.variables
-            and not INTERCEPTED.value and QUANTIZED_TRACE.value is None)
+            and not INTERCEPTED.value and QUANTIZED_TRACE.value is None
+            and not run.is_mutable_collection('intermediates'))
 
 
 def _updates_in_backward(run: nn.Module, specs: Sequence[LayerSpec], *, train: bool, decode: bool,
