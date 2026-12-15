@@ -538,8 +538,10 @@ def test_a_dense_mx_chains_products_are_each_decided_on_the_operands_they_read(s
         return jax.ShapeDtypeStruct(shapes[name], jnp.bfloat16,
                                     sharding=jax.sharding.NamedSharding(mesh, spec))
 
-    with (jax.set_mesh(mesh), jax.default_device(devices[0]), generation.assumed("sm100"),
-          generation.run_precision(MXFP8), projection_role("mlp"), generation.routes() as routes):
+    # Placed by their types alone, no mesh context: a context's axis of more than one device would leave
+    # every operand to the partitioner (`sharding.automatic_axes`), the template weighed for none.
+    with (jax.default_device(devices[0]), generation.assumed("sm100"), generation.run_precision(MXFP8),
+          projection_role("mlp"), generation.routes() as routes):
         jax.jit(_dense_chain).trace(*(placed(name) for name in shapes)).lower(lowering_platforms=("cuda",))
     taken = [r.kernel for r in routes if r.choice == generation.Choice.MXFP8]
     # The gate's product is the chain's first, the down product its last.
