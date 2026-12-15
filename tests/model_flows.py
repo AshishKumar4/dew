@@ -538,6 +538,57 @@ diffusion run's default model) hold its convolutions', norms' and attention's de
 (row 7941): no native kernel claims a choice of theirs, so they run on every GPU."""
 
 
+APART = frozenset({"delta attention (KDA)", "dense bf16, a user's", "sinks, a user's"})
+"""The flows whose kinds' prepares, one after another, would near a prepare's deadline (490 s): each kind a
+process of its own (`prepares`)."""
+
+JOINED = (("UNet denoiser bf16", "UNet denoiser fp32"),)
+"""Light flows of one variant (`flow_flags`) whose prepares run in one process (`PREPARES`)."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Prepare:
+    """A process's prepares (`prepared_apart`): its programs, each a flow's `(name, kind)`, one after another
+    in one process, every later one's compile reading the certificates and lowerings the earlier ones
+    left (the node's own caches), where each in a process of its own started cold beside the others."""
+
+    programs: tuple[tuple[str, str], ...]
+
+    @property
+    def name(self) -> str:
+        """Its test's id: a program's `<flow> (<kind>)`, a flow's every kind its name, flows joined by `+`."""
+        if len(self.programs) == 1:
+            return "{} ({})".format(*self.programs[0])
+        return " + ".join(dict.fromkeys(name for name, _ in self.programs))
+
+    @property
+    def lane(self) -> bool:
+        """Whether it prepares the lane's variant (`Flow.lane`), a user's else: one variant a process."""
+        return flow_named(self.programs[0][0]).lane
+
+
+def prepares() -> tuple[Prepare, ...]:
+    """Every flow's programs as the processes that prepare them (`Prepare`): a flow's kinds in one process,
+    each apart where they would near a prepare's deadline together (`APART`), and light flows of one
+    variant joined (`JOINED`)."""
+    joined = {name: group for group in JOINED for name in group}
+    seen, out = set(), []
+    for flow in FLOWS:
+        if flow.name in seen:
+            continue
+        if flow.name in APART:
+            out += [Prepare(((flow.name, kind),)) for kind in flow.kinds]
+            continue
+        names = joined.get(flow.name, (flow.name,))
+        seen.update(names)
+        out.append(Prepare(tuple((name, kind) for name in names for kind in flow_named(name).kinds)))
+    return tuple(out)
+
+
+def prepare_named(name: str) -> Prepare:
+    return next(prepare for prepare in prepares() if prepare.name == name)
+
+
 def flow_named(name: str) -> ModelFlow:
     return next(flow for flow in FLOWS if flow.name == name)
 
@@ -805,30 +856,33 @@ def need(flow: ModelFlow, dew, reference, truths: Path) -> dict[str, list[dict[s
 PREPARED_APART = """import sys
 import dew  # before jaxlib loads, so XLA_FLAGS' flags are proven held (`dew._devices.flags_hold`)
 import model_flows
-model_flows.prepared_here(sys.argv[1], sys.argv[2])
+model_flows.prepared_here(sys.argv[1])
 """
-"""A flow's prepare process's program (`prepared_apart`)."""
+"""A prepare process's program (`prepared_apart`)."""
 
 
-def prepared_apart(flow: ModelFlow, kind: str) -> dict | None:
-    """The flow's prepare of its program `kind` (`prepare`) in a process of its own (`PREPARED_APART`),
-    started under its XLA
-    flags (`flow_flags`) and this process's arithmetic, its variant's (`users_process`): XLA parses its flags
-    once a process, as it starts, and the programs it compiles state them (`BuildTarget`). What it took where
-    it prepared (`measured`), None where the node's GPU does not run the flow."""
+def prepared_apart(prepare: Prepare) -> dict[str, dict | None]:
+    """`prepare`'s programs prepared (`prepare`) one after another in a process of their own
+    (`PREPARED_APART`), started under their XLA flags (`flow_flags`, one variant's) and this process's
+    arithmetic, its variant's (`users_process`): XLA parses its flags once a process, as it starts, and the
+    programs it compiles state them (`BuildTarget`). What each took where it prepared (`measured`), by its
+    `<flow> (<kind>)`, None where the node's GPU does not run its flow."""
     from process_support import fresh
 
-    return fresh(PREPARED_APART, flow.name, kind, flags=flow_flags(flow))
+    return fresh(PREPARED_APART, prepare.name, flags=flow_flags(flow_named(prepare.programs[0][0])))
 
 
-def prepared_here(name: str, kind: str) -> None:
-    """The flow `name`'s program `kind` prepared in this process, what it took printed (`measured`), null
-    where the node's GPU does not run it: `PREPARED_APART`'s program."""
+def prepared_here(name: str) -> None:
+    """The prepare `name`'s programs (`prepare_named`) prepared in this process, one after another, what
+    each took printed (`measured`), null where the node's GPU does not run its flow: `PREPARED_APART`'s
+    program."""
     import time
 
-    began = time.perf_counter()
-    flow = flow_named(name)
-    print(json.dumps(measured(flow, kind, began) if prepare(flow, kind) else None))
+    took = {}
+    for flow_name, kind in prepare_named(name).programs:
+        began, flow = time.perf_counter(), flow_named(flow_name)
+        took[f"{flow_name} ({kind})"] = measured(flow, kind, began) if prepare(flow, kind) else None
+    print(json.dumps(took))
 
 
 def loaded(flow: ModelFlow, kind: str) -> dict[str, Callable]:
