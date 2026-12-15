@@ -496,6 +496,12 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
     assert not _wide_concatenations(lowered)
 
 
+def _dense_chain(rows, gate, up, down):
+    """A gated MLP's dense MX chain of `rows` (SwiGLU, bf16 out)."""
+    return projections.recipe_chain(rows, up, down, lambda g, u: jax.nn.silu(g) * u, out_dtype=jnp.bfloat16,
+                                    gate=gate)
+
+
 def test_a_b200s_dense_mx_chain_lays_out_only_its_hidden_activations_scales():
     """A B200's dense MX chain (a gated MLP's), lowered: its rows' and its three matrices' scales written in
     the template's tiles by their quantizations, so the one scale laid out apart is the hidden activation's,
@@ -504,14 +510,10 @@ def test_a_b200s_dense_mx_chain_lays_out_only_its_hidden_activations_scales():
     rows, gate, up, down = (jnp.asarray(rng.standard_normal(shape) * 0.1, jnp.bfloat16)
                             for shape in ((512, 256), (256, 512), (256, 512), (512, 256)))
 
-    def step(rows, gate, up, down):
-        return projections.recipe_chain(rows, up, down, lambda g, u: jax.nn.silu(g) * u,
-                                        out_dtype=jnp.bfloat16, gate=gate)
-
     specs = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in (rows, gate, up, down))
     with (generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]),
           generation.run_precision(MXFP8), projection_role("mlp"), generation.routes() as routes):
-        lowered = jax.jit(step).lower(*specs)
+        lowered = jax.jit(_dense_chain).lower(*specs)
     assert {r.kernel for r in routes if r.choice == generation.Choice.MXFP8} == {"mosaic"}, routes
     # Every scale a swizzle moves is one of the hidden activation's 512 x 16, none of the rows' or a matrix's
     # 4096 (512 x 8, 256 x 16).
@@ -527,7 +529,8 @@ def test_a_dense_mx_chains_products_are_each_decided_on_the_operands_they_read(s
     up forms, is the partitioned route's, the other products the template's."""
     from dew.distributed.placement import MeshSpec
 
-    mesh = MeshSpec(explicit=("data",)).build(generation.compile_only_gpus("sm100", 2))
+    devices = generation.compile_only_gpus("sm100", 2)
+    mesh = MeshSpec(explicit=("data",)).build(devices)
     shapes = {"rows": (512, 256), "gate": (256, 512), "up": (256, 512), "down": (512, 256)}
 
     def placed(name):
@@ -535,13 +538,9 @@ def test_a_dense_mx_chains_products_are_each_decided_on_the_operands_they_read(s
         return jax.ShapeDtypeStruct(shapes[name], jnp.bfloat16,
                                     sharding=jax.sharding.NamedSharding(mesh, spec))
 
-    def step(rows, gate, up, down):
-        return projections.recipe_chain(rows, up, down, lambda g, u: jax.nn.silu(g) * u,
-                                        out_dtype=jnp.bfloat16, gate=gate)
-
-    with (jax.set_mesh(mesh), generation.assumed("sm100"), generation.run_precision(MXFP8),
-          projection_role("mlp"), generation.routes() as routes):
-        jax.jit(step).trace(*(placed(name) for name in shapes)).lower(lowering_platforms=("cuda",))
+    with (jax.set_mesh(mesh), jax.default_device(devices[0]), generation.assumed("sm100"),
+          generation.run_precision(MXFP8), projection_role("mlp"), generation.routes() as routes):
+        jax.jit(_dense_chain).trace(*(placed(name) for name in shapes)).lower(lowering_platforms=("cuda",))
     taken = [r.kernel for r in routes if r.choice == generation.Choice.MXFP8]
     # The gate's product is the chain's first, the down product its last.
     assert taken[0 if split == "gate" else -1] != "mosaic", taken
