@@ -17,14 +17,19 @@ from collections.abc import Callable, Hashable
 import jax
 from jax.core import ShapedArray
 
-from dew import _builds, _files, _records
+from dew import _builds, _cache, _files, _records
 from dew._records import JSON
 
 _log = logging.getLogger(__name__)
 
 
 _LOWERING_EVENTS = "/dew/mosaic_gpu/lowerings/"
-"""The prefix of the events `MosaicLowerings` records in JAX's monitoring: `hit`, `miss` and `unkeyed`."""
+"""The prefix of the events `MosaicLowerings` records in JAX's monitoring: `hit`, `miss`, `unkeyed`, and
+`unshared`, a miss of a kernel whose launch a lowering worker lowered (`SHIPPED`)."""
+
+_INSTALLED: list["MosaicLowerings"] = []
+"""The provider `install` gave JAX last, which lowerings made by another process of this one's are held by
+(`received`)."""
 
 
 def install(directory: str | None, *, identity: Callable[[str], str | None]) -> None:
@@ -32,7 +37,41 @@ def install(directory: str | None, *, identity: Callable[[str], str | None]) -> 
     named (`dew._cache.lowering_store`, the one registration)."""
     from jax._src.pallas.mosaic_gpu import lowering_provider
 
-    lowering_provider.set_provider(MosaicLowerings(directory, identity))
+    provider = MosaicLowerings(directory, identity)
+    _INSTALLED[:] = [provider]
+    lowering_provider.set_provider(provider)
+
+
+def installed_directory() -> str | None:
+    """The directory the provider `install` gave JAX last keeps lowerings in; None where it keeps none."""
+    return _INSTALLED[0].directory if _INSTALLED else None
+
+
+def received(made: "tuple[Made, ...]") -> None:
+    """Hold each lowering a lowering worker `made` (`lowering_workers`) as this process's own provider holds
+    one it lowered (`MosaicLowerings.kept`), so this process asking it by the same key reads it."""
+    for each in made:
+        _INSTALLED[0].kept(each.key, each.artifact)
+
+
+@dataclasses.dataclass(frozen=True)
+class Made:
+    """A lowering another process made and kept (a lowering worker's, `lowering_workers`): its full key
+    (`lowering_key`), its artifact, its kernel's name and the digest of each part of its key (`key_parts`),
+    which a request of this process missing it is told apart from (`SHIPPED`)."""
+
+    key: str
+    artifact: bytes
+    name: str
+    parts: dict[str, str]
+
+
+SHIPPED: contextvars.ContextVar[dict[str, dict[str, str]] | None] = _cache.untraced(contextvars.ContextVar(
+    "shipped_lowerings", default=None))
+"""Within a certification's lowering of a launch a lowering worker lowered (`lowering_workers.awaited`), each
+kernel it lowered by name, beside the digest of each part of its key: a kernel this process then misses is
+lowered twice, reported with the parts its two keys differ in (`MosaicLowerings._unshared`). Read by no
+trace (`dew._cache.untraced`): the certification's trace keys and names its kernels as with no worker."""
 
 
 def _operand(value) -> Hashable:
@@ -257,6 +296,8 @@ class MosaicLowerings:
             return artifact
         jax.monitoring.record_event(_LOWERING_EVENTS + "miss")
         self._said("missed", request)
+        if (shipped := SHIPPED.get()) is not None:
+            self._unshared(request, shipped)
         return None
 
     def _read(self, key: str) -> bytes | None:
@@ -275,21 +316,29 @@ class MosaicLowerings:
         """A lowering missed or kept, logged with a digest of each part of its key, so a reader of two
         programs' logs finds the part a kernel's two requests differ in (a step missing what its
         certification kept)."""
-        if not _log.isEnabledFor(logging.DEBUG):
-            return
-        if (keyed := _keyed(request, self.identity(request.name))) is None:
-            return
-        _, installed, identity, given, read = keyed
-        parts = {"installed": installed, "identity": identity, **given,
-                 **{f"read.{field}": value for field, value in read.items()}}
-        _log.debug("%s the lowering of %s: %s", what, request.name,
-                   {part: _key([value])[:10] for part, value in sorted(parts.items())})
+        if _log.isEnabledFor(logging.DEBUG) and (parts := key_parts(request, self.identity(request.name))):
+            _log.debug("%s the lowering of %s: %s", what, request.name, parts)
+
+    def _unshared(self, request, shipped: dict[str, dict[str, str]]) -> None:
+        """A kernel this process lowers again although a lowering worker lowered its launch (`SHIPPED`), told
+        loudly with the parts of its key the worker's differs in: a state the worker's trace missed."""
+        jax.monitoring.record_event(_LOWERING_EVENTS + "unshared")
+        mine, theirs = key_parts(request, self.identity(request.name)), shipped.get(request.name)
+        differing = (f"no kernel of that name (it lowered {sorted(shipped)})" if theirs is None else
+                     sorted(part for part in {*mine, *theirs} if mine.get(part) != theirs.get(part)))
+        _log.warning("the lowering of %s is made again although a lowering worker lowered its launch: its "
+                     "key differs in %s", request.name, differing)
 
     def store(self, request, artifact: bytes) -> None:
         if (key := lowering_key(request, self.identity(request.name))) is None:
             return
-        self._hold(key, artifact)
+        self.kept(key, artifact)
         self._said("kept", request)
+
+    def kept(self, key: str, artifact: bytes) -> None:
+        """`artifact`, a lowering made under `key` here or by another process (`received`), held and kept in
+        the directory for every process."""
+        self._hold(key, artifact)
         if self.directory is None:
             return
         path = os.path.join(self.directory, key[:2], key)
@@ -298,7 +347,19 @@ class MosaicLowerings:
             # Its digest checked as it is read: published with no flush to the disk (`_files.replacing`).
             _files.write_atomically(path, hashlib.sha256(artifact).digest() + artifact, durable=False)
         except OSError as unwritten:
-            _log.debug("the lowering of %s is kept by no process: %s", request.name, unwritten)
+            _log.debug("the lowering kept as %s is kept by no process: %s", key, unwritten)
+
+
+def key_parts(request, identity: str | None) -> dict[str, str]:
+    """A digest of each part of `request`'s full key (`_keyed`), so the logs of two processes, or a lowering
+    worker's lowering and this process's request (`MosaicLowerings._unshared`), tell the part two keys of one
+    kernel differ in; none where it keys none."""
+    if (keyed := _keyed(request, identity)) is None:
+        return {}
+    _, installed, identity, given, read = keyed
+    parts = {"installed": installed, "identity": identity, **given,
+             **{f"read.{field}": value for field, value in read.items()}}
+    return {part: _key([value])[:10] for part, value in sorted(parts.items())}
 
 
 

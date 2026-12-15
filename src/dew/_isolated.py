@@ -63,6 +63,11 @@ class Isolated:
             self._read.close()
             self._process.wait()
 
+    def kill(self) -> None:
+        """End the process at once, its use broken off: a call it is busy with replies none, its caller
+        reading `IsolatedFailure`; its pipes closed and the process reaped as its use ends (`__exit__`)."""
+        self._process.kill()
+
     @property
     def status(self) -> int | None:
         """The process's exit status once it has ended (killed, crashed or returned; a signal's negative

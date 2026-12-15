@@ -102,7 +102,7 @@ with generation.assumed("sm90"), report.certifying(device):
     from unittest.mock import patch
     from dew.nn.kernels.templates import lowerings
 
-    lowered = report._lowered_launch(op, ba, config, report._certifying_placement(device), False)
+    lowered = report.lowered_launch(op, ba, config, report._certifying_placement(device), False)
     original = lowerings.reserved
     def simultaneous(fail):
         waiting = threading.Event()
