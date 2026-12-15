@@ -1491,22 +1491,18 @@ state it recomputes, that state normalized, its result's cotangent and the cotan
 
 
 def sinkhorn_checkpoints(size: int, iters: int, warps: int) -> int | None:
-    """The fewest normalizations between the states a Sinkhorn reverse keeps (`_sinkhorn_pulled`) of an
-    `[size, size]` matrix normalized `iters` times, a matrix a thread of `warps` warps, so its live fp32
-    values fit the thread's registers (`rows.thread_registers`): its kept states, its softmax, the state it
-    recomputes and the one it normalizes it to, its result's cotangent and the one it forms (`WORKING`
-    matrices) and the line sums it divides by (its forward holds two matrices and the sums, fewer); None
-    where even one kept state does not fit. A compile-only H100's and B200's reverse at [4, 4], 20
-    iterations: four normalizations apart, ten states kept (live 244 by this count of a thread's 239), 255
-    registers and 3 KB spilled; nine at once, 211 registers."""
+    """The fewest rounds between the states a Sinkhorn reverse keeps (`_sinkhorn_pulled`: each round a row
+    and a column normalization, past the first's columns) of an `[size, size]` matrix normalized `iters`
+    times, a matrix a thread of `warps` warps, so its live fp32 values fit the thread's registers
+    (`rows.thread_registers`): its kept states, its `WORKING` matrices and two lines' sums; None where even
+    one kept state does not fit."""
     from dew.nn.kernels.templates import rows
 
-    entries, steps = size * size, len(_sinkhorn_order(iters))
-    held = rows.thread_registers(warps)
-    kept = (held - size) // entries - WORKING
+    rounds = max(iters - 1, 1)
+    kept = (rows.thread_registers(warps) - 2 * size) // (size * size) - WORKING
     if kept < 1:
         return None
-    return -(-steps // min(kept, steps))
+    return -(-rounds // min(kept, rounds))
 
 
 def _softmaxed(cells: list, size: int) -> list:
@@ -1555,49 +1551,54 @@ def _sinkhorn_steps(cells: list, size: int, iters: int, eps: float) -> list:
     return cells
 
 
+def _pulled_line(cotangent: list, found: list, sums: list, size: int, columns: bool) -> list:
+    """`cotangent` back through one normalization (an entry over its line's sum `s`, `y = x / s`: `(dy -
+    sum(dy * y)) / s` along the line), `found` its result and `sums` its lines' sums."""
+    pulled = list(cotangent)
+    for line, total in zip(_lines(size, columns), sums, strict=True):
+        along = functools.reduce(jnp.add, [cotangent[place] * found[place] for place in line])
+        for place in line:
+            pulled[place] = (cotangent[place] - along) / total
+    return pulled
+
+
 def _sinkhorn_pulled(cotangent: list, softmax: list, size: int, iters: int, eps: float, every: int) -> list:
     """The logits' cotangent of a tile of matrices from their result's (`cotangent`): back through each
-    normalization of `_sinkhorn_steps` (an entry over its line's sum `s`, `y = x / s`: `(dy - sum(dy * y)) /
-    s` along the line), then the softmax's rows (`softmax`, `_softmaxed`'s: `p * (dp - sum(dp * p))` along
-    each row). Each normalization's input recomputed from the state kept before it (`every` normalizations
-    apart, `sinkhorn_checkpoints`), so a thread holds those states, not every step's: the reverse's
-    arithmetic and result the same at every `every`. Each recomputation starts from its kept state behind a
-    barrier (`_kept_apart`), so no compiler merges it with the forward's or another's and holds every state
-    again."""
-    order = _sinkhorn_order(iters)
-    kept, state = [], [each + eps for each in softmax]
-    for at, columns in enumerate(order):
-        if at % every == 0:
-            kept.append(state)
-        if at < len(order) - 1:
-            state, _ = _normalized(state, size, columns, eps)
-    for at in reversed(range(len(order))):
-        state = _kept_apart(kept[at // every])
-        for earlier in range(at - at % every, at):
-            state, _ = _normalized(state, size, order[earlier], eps)
-        found, sums = _normalized(state, size, order[at], eps)
-        pulled = list(cotangent)
-        for line, total in zip(_lines(size, order[at]), sums, strict=True):
-            along = functools.reduce(jnp.add, [cotangent[place] * found[place] for place in line])
-            for place in line:
-                pulled[place] = (cotangent[place] - along) / total
-        cotangent = pulled
-    found = list(cotangent)
+    normalization of `_sinkhorn_steps` (`_pulled_line`), then the softmax's rows (`softmax`, `_softmaxed`'s:
+    `p * (dp - sum(dp * p))` along each row). Past the first column normalization the pass is rounds of a
+    row's and a column's; the reverse keeps the state before every `every`th round
+    (`sinkhorn_checkpoints`) and recomputes each round's input from the kept state before it in a loop of
+    its own, so no compiler merges a recomputation with another and holds every state again (ptxas folded
+    straight-line recomputations behind fences into one: a [4, 4] reverse at 20 iterations compiled the same
+    at every distance, 3 KB spilled). Its arithmetic and result are the same at every `every`."""
+    def normalized_round(_, state):
+        state, _ = _normalized(state, size, False, eps)
+        return _normalized(state, size, True, eps)[0]
+
+    first = [each + eps for each in softmax]
+    rounds = iters - 1
+    kept = [_normalized(first, size, True, eps)[0]]
+    for start in range(every, rounds, every):
+        kept.append(jax.lax.fori_loop(start - every, start, normalized_round, kept[-1]))
+    for at in reversed(range(len(kept))):
+        start, stop = at * every, min(at * every + every, rounds)
+
+        def pulled_round(back, cotangent, start=start, stop=stop, at=at):
+            state = jax.lax.fori_loop(start, stop - 1 - back, normalized_round, kept[at])
+            rowed, row_sums = _normalized(state, size, False, eps)
+            columned, column_sums = _normalized(rowed, size, True, eps)
+            cotangent = _pulled_line(cotangent, columned, column_sums, size, True)
+            return _pulled_line(cotangent, rowed, row_sums, size, False)
+
+        cotangent = jax.lax.fori_loop(0, stop - start, pulled_round, cotangent)
+    found, sums = _normalized(first, size, True, eps)
+    cotangent = _pulled_line(cotangent, found, sums, size, True)
+    pulled = list(cotangent)
     for line in _lines(size, columns=False):
         along = functools.reduce(jnp.add, [cotangent[at] * softmax[at] for at in line])
         for at in line:
-            found[at] = softmax[at] * (cotangent[at] - along)
-    return found
-
-
-def _kept_apart(state: list) -> list:
-    """A kept Sinkhorn state (`_sinkhorn_pulled`) as a recomputation reads it: behind an optimization barrier
-    (Pallas Triton fences each value with an impure move, which no compiler merges or moves), so the
-    recomputation is its own values, as `jax.checkpoint`'s barrier keeps a rematerialization apart; its
-    elementwise inline PTX (Pallas Triton's pure) was merged with the forward's and every state held again
-    (a compile-only H100's [4, 4] reverse at 20 iterations: the same 9976 instructions and 3 KB spilled at
-    four and at five normalizations apart)."""
-    return list(jax.lax.optimization_barrier(tuple(state)))
+            pulled[at] = softmax[at] * (cotangent[at] - along)
+    return pulled
 
 
 @tuning.lowered_once(('name', 'size', 'iters', 'eps', 'reverse', 'every', 'config', 'interpret'))
