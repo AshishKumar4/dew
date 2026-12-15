@@ -346,8 +346,10 @@ def _gated_experts(sizes):
 def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart():
     """`projections.recipe_chain`'s `group_sizes` under MXFP8: a gated expert MLP's rows laid in each group's
     blocks once, its gate and up one product, its hidden activation quantized from their halves
-    (`MxFp8.gated`), value and gradients bitwise its projections apart (`recipe_projection` of each, the
-    activation between); a group empty, one ragged, and rows past every group zero. Its banks' masters
+    (`MxFp8.gated`), value and gradients bitwise its projections apart as an expert layer runs them
+    (`recipe_joined` of its gate and up, so the rows' gradient is one product of both cotangents, the
+    activation, `recipe_projection` of its down); a group empty, one ragged, and rows past every group zero.
+    Its banks' masters
     taken in bf16 (`rounded_to`), fp32 but the up bank's, chain bitwise as their rounded copies, each
     gradient its master's dtype."""
     sizes = jnp.asarray([100, 0, 200, 37], jnp.int32)
@@ -358,11 +360,9 @@ def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart():
                                         group_sizes=sizes)
 
     def apart(rows, gate, up, down):
-        def projected(rows, matrix):
-            return projections.recipe_projection(rows, matrix, sizes, out_dtype=jnp.bfloat16)
-
-        hidden = activation(projected(rows, gate), projected(rows, up)).astype(jnp.bfloat16)
-        return projected(hidden, down)
+        joined = projections.recipe_joined(rows, (gate, up), sizes, out_dtype=jnp.bfloat16)
+        hidden = activation(*joined).astype(jnp.bfloat16)
+        return projections.recipe_projection(hidden, down, sizes, out_dtype=jnp.bfloat16)
 
     with generation.run_precision(MXFP8), projection_role("mlp"):
         ran = [jax.jit(with_gradients(form))(rows, gate, up, down, cotangent) for form in (chained, apart)]
@@ -433,19 +433,21 @@ def test_a_gated_expert_mx_chain_of_rows_an_explicit_axis_splits_is_each_devices
         np.testing.assert_array_equal(np.asarray(got), np.sum([leaves[index] for leaves in alone], axis=0))
 
 
+@pytest.mark.parametrize("transpose", [True, False], ids=["along rows", "along width"])
 @pytest.mark.parametrize("tiled", [False, True], ids=["rows", "tiles"])
-def test_mx_quantizations_of_matrices_side_by_side_join_as_the_joined_matrixs(tiled):
-    """`MxFp8.concatenated`: matrices' transposed quantizations (each column's blocks its own) joined along
-    their rows, bitwise the quantization of the matrices side by side, scales in rows or in their tiles, one
-    master fp32 beside a bf16 one, both rounded to bf16; refused where their scales lie unalike."""
+def test_mx_quantizations_of_matrices_side_by_side_join_as_the_joined_matrixs(tiled, transpose):
+    """`MxFp8.concatenated`: matrices' quantizations (each block its own) joined, transposed along their rows,
+    else along their depth (a rows' gradient's product's), bitwise the quantization of the matrices side by
+    side, scales in rows or in their tiles, one master fp32 beside a bf16 one, both rounded to bf16; refused
+    where their scales lie unalike."""
     rng = np.random.default_rng(41)
     gate = jnp.asarray(rng.standard_normal((2, 256, 128)), jnp.float32)
     up = jnp.asarray(rng.standard_normal((2, 256, 256)), jnp.bfloat16)
 
     def quantized(x, *, tiled=tiled):
-        return formats.MxFp8.quantized(x, transpose=True, rounded_to=jnp.bfloat16, tiled=tiled)
+        return formats.MxFp8.quantized(x, transpose=transpose, rounded_to=jnp.bfloat16, tiled=tiled)
 
-    got = formats.MxFp8.concatenated([quantized(gate), quantized(up)])
+    got = formats.MxFp8.concatenated([quantized(gate), quantized(up)], depth=not transpose)
     want = quantized(jnp.concatenate([gate, up.astype(jnp.float32)], axis=-1))
     assert got.tiled == tiled
     for mine, theirs in ((got.codes, want.codes), (got.scales, want.scales)):
