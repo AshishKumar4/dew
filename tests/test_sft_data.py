@@ -226,6 +226,54 @@ def test_a_conversations_speakers_are_the_spans_each_prefixs_render_gives_them(n
 
 
 
+def sorting_template(dropping: bool) -> str:
+    """`TURN_TEMPLATE` rendering each run of consecutive tool responses sorted by `tool_call_id`, as Qwen
+    4's does; where `dropping`, one response of each `tool_call_id` alone."""
+    run = "run.items|sort(attribute='tool_call_id')" + (
+        "|unique(attribute='tool_call_id')" if dropping else "")
+    return (
+        "{{ bos_token }}{% for message in messages %}{% if message.role != 'tool' %}<start_of_turn>"
+        "{{ 'model' if message.role == 'assistant' else message.role }}\n{{ message.content or '' }}"
+        "<end_of_turn>\n{% elif loop.first or loop.previtem.role != 'tool' %}"
+        "{% set run = namespace(items=[], open=true) %}{% for later in messages[loop.index0:] %}"
+        "{% if later.role != 'tool' %}{% set run.open = false %}{% endif %}"
+        "{% if run.open %}{% set run.items = run.items + [later] %}{% endif %}{% endfor %}"
+        "{% for tool in " + run + " %}<start_of_turn>tool\n{{ tool.content }}<end_of_turn>\n{% endfor %}"
+        "{% endif %}{% endfor %}{% if add_generation_prompt %}<start_of_turn>model\n{% endif %}")
+
+
+def tool_run(*ids: str) -> list[dict]:
+    """A tool loop whose responses, to calls named `ids` in that order, each answer their call's name."""
+    calls = [{"id": name, "type": "function", "function": {"name": "add", "arguments": {"a": 1, "b": 2}}}
+             for name in ids]
+    return [{"role": "user", "content": "Add them all."},
+            {"role": "assistant", "content": None, "tool_calls": calls},
+            *({"role": "tool", "tool_call_id": name, "name": "add", "content": f"sum {at} of {name}"}
+              for at, name in enumerate(ids)),
+            {"role": "assistant", "content": "All summed."}, {"role": "user", "content": "Thanks."}]
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["templated", "native"])
+def test_a_tool_run_its_template_reorders_speaks_as_the_run_in_its_rendered_order(native):
+    """A run of tool responses whose template sorts it by `tool_call_id` (Qwen 4's; a member's own prefix
+    then renders the run apart from the whole) is rendered (`render_conversation`) as the same run given in
+    that order: ids and speakers bit for bit, each prefix's render the reference; one that drops a member
+    of its run (renders one response of a `tool_call_id`) is refused, naming the member it drops."""
+    tokenizer = turned(native=native)
+    tokenizer.chat_template = sorting_template(dropping=False)
+    given, ordered = tool_run("call_b", "call_c", "call_a"), tool_run("call_b", "call_c", "call_a")
+    ordered[2:5] = sorted(ordered[2:5], key=lambda message: message["tool_call_id"])
+    expected = prefix_rendered(tokenizer, ordered, [ADD], None)
+    assert expected is not None
+    ids, roles = render_conversation(tokenizer, Conversation.parse(given, [ADD]), "sorting", None)
+    assert ids.tolist() == expected[0] and roles.tolist() == expected[1].tolist()
+
+    tokenizer.chat_template = sorting_template(dropping=True)
+    with pytest.raises(ValueError, match=r"renders message 4 \(tool\) to no tokens"):
+        render_conversation(tokenizer, Conversation.parse(tool_run("call_b", "call_a", "call_b"), [ADD]),
+                            "dropping", None)
+
+
 @pytest.mark.parametrize("thinking", [None, True, False])
 def test_a_rows_enable_thinking_is_its_reasoning_templates_thinking(thinking):
     """A row of conversations stating "enable_thinking" (`RenderChat`) renders as its template renders it

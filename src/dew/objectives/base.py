@@ -2190,6 +2190,12 @@ class Objective(ABC, Generic[Loss, Effects]):
         """
         return self.build_task(self._pipeline_weights(state, ema), processor=processor)
 
+    @property
+    def draws_preview(self) -> bool:
+        """Whether `preview` draws anything (an LM objective's names samples to draw), so a run tracking its
+        validation previews it by default (`dew.config.RunConfig.skipped_preview`)."""
+        return True
+
     def preview_refusal(self) -> str | None:
         """Why this objective's `preview` cannot sample (a model that refuses generation), None where it can:
         a preview a run asks for is refused before its first step, one it takes by default is skipped,
