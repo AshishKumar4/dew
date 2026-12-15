@@ -1,7 +1,8 @@
 """Behavioral and formal-certificate tests for Rime Stage 2b (`rime-algebra`).
 
 Verifies the native Rust e-graph engine, proof analyzer, binary `RIMEDER1` derivation store,
-SMT-LIB2 rule certificates, and complete elimination of Python `egglog`.
+SMT-LIB2 rule audit & mandatory Z3 proofs, panic-free PyO3 ingress, typed PRNG/`float0`
+boundaries, GELU `±FLT_MAX` finite tails, and complete elimination of Python `egglog`.
 """
 
 from __future__ import annotations
@@ -11,36 +12,41 @@ import shutil
 import subprocess
 import sys
 
+import _rime
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
-import _rime
 from dew import algebra
-from dew._rime.algebra import ProgramBuilder
-from dew.algebra import carry, cost, engine, extract, linear_scan, setting, terms
+from dew._rime.algebra import ProgramBuilder, Term, rewrite, var
+from dew.algebra import carry, cost, engine, extract, linear_scan, program, rules, setting, stored, terms
+from dew.nn import activations
+from reference_error import assert_as_exact
 
 
 def test_algebra_runs_end_to_end_without_python_egglog():
     """Importing and running Dew's full algebra pass never loads the Python `egglog` package."""
     def fn(x, w, b):
-        return jnp.sum((x @ w) + b, axis=-1) + jnp.sum(jnp.exp(x - jnp.max(x, axis=-1, keepdims=True)), axis=-1)
+        shifted = x - jnp.max(x, axis=-1, keepdims=True)
+        return jnp.sum((x @ w) + b, axis=-1) + jnp.sum(jnp.exp(shifted), axis=-1)
 
     rewritten = algebra.rewritten(fn)
-    x = jnp.ones((8, 16), jnp.float32) * 0.25
-    w = jnp.ones((16, 16), jnp.float32) * 0.1
-    b = jnp.ones((16,), jnp.float32) * 0.05
-    expected = jax.jit(fn)(x, w, b)
-    actual = jax.jit(rewritten)(x, w, b)
-    np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), rtol=1e-5, atol=1e-5)
+
+    def draw(seed: int):
+        rng = np.random.default_rng(seed)
+        return (
+            jnp.asarray(rng.standard_normal((8, 16)) * 0.25, jnp.float32),
+            jnp.asarray(rng.standard_normal((16, 16)) * 0.1, jnp.float32),
+            jnp.asarray(rng.standard_normal((16,)) * 0.05, jnp.float32),
+        )
+
+    assert_as_exact(jax.jit(rewritten), jax.jit(fn), draw, "rime stage2b end-to-end", seeds=4)
     assert "egglog" not in sys.modules
 
 
-def test_rimeder1_binary_store_roundtrip_and_tamper_rejection(tmp_path):
-    """`RIMEDER1` binary frames power `dew.algebra.stored` directly and reject any bit flip as torn."""
-    from dew.algebra import stored
-
+def test_rimeder1_unified_store_roundtrip_and_tamper_rejection(tmp_path):
+    """One unified `RIMEDER1` atomic file store powers `dew.algebra.stored` and rejects any bit flip."""
     key = hashlib.blake2b(b"rime-stage2b-entry", digest_size=32).hexdigest()
     payload = b"derived-region-payload-v1\x00\xff\x10"
     encoded = _rime.algebra_store_encode(key, payload)
@@ -59,15 +65,18 @@ def test_rimeder1_binary_store_roundtrip_and_tamper_rejection(tmp_path):
 
     primary = tmp_path / "primary"
     shipped = tmp_path / "shipped"
-    _rime.algebra_store_write(str(shipped), key, payload)
-    assert _rime.algebra_store_read(str(primary), key, str(shipped)) == payload
-    assert _rime.algebra_store_read(str(primary), key) is None
+    entry_name = "entry.json"
+    _rime.algebra_store_write_file(str(shipped / entry_name), key, payload)
+    found = _rime.algebra_store_read_from_dirs([str(primary), str(shipped)], entry_name, key)
+    assert found is not None and found[1] == payload
+    assert _rime.algebra_store_read_file(str(primary / entry_name), key) is None
 
     updated = b"updated-primary-payload"
-    _rime.algebra_store_write(str(primary), key, updated)
-    assert _rime.algebra_store_read(str(primary), key, str(shipped)) == updated
+    _rime.algebra_store_write_file(str(primary / entry_name), key, updated)
+    found_primary = _rime.algebra_store_read_from_dirs([str(primary), str(shipped)], entry_name, key)
+    assert found_primary is not None and found_primary[1] == updated
 
-    # Verify production `dew.algebra.stored` uses `RIMEDER1` framing directly (zero parallel Python codec).
+    # Production `dew.algebra.stored` uses the exact same `RIMEDER1` file codec.
     sample_name = "a" * 40
     framed = stored._framed(sample_name, {"format": stored.FORMAT, "ok": True})
     assert framed.startswith(b"RIMEDER1")
@@ -80,53 +89,135 @@ def test_rimeder1_binary_store_roundtrip_and_tamper_rejection(tmp_path):
     assert len(_rime.RIME_SOURCE_DIGEST) == 64
 
 
-def test_native_algebra_exact_milp_and_carry_split_parity():
-    """Native exact extraction (both B&B and forced sparse-CSR MILP) and carry split match reference math."""
-    closed = jax.make_jaxpr(lambda a, b, c: (a * c) + (b * c))(
+def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
+    """Shared-choice extraction agrees bit-for-bit on full reachable `Work` across greedy, B&B, and MILP."""
+    def shared_expr(a, b, c):
+        # Shared subexpression `(a * c) + (b * c)` with a second consumer reusing `(a * c)`
+        # creates a genuine shared-DAG tradeoff under `linear` distributivity.
+        prod_ac = a * c
+        return prod_ac + (b * c), prod_ac + c
+
+    closed = jax.make_jaxpr(shared_expr)(
         *(jax.ShapeDtypeStruct((32, 32), jnp.float32) for _ in range(3))
     )
-    region = terms.region(closed)
-    target = setting.target("sm90")
-    leaves, params = cost.region_payload(region, target)
+    region = terms.region(closed, {0: 4.0, 1: 4.0, 2: 4.0})
+    target_h100 = setting.target("sm90")
+    target_a100 = setting.target("sm80")
+    leaves, params = cost.region_payload(region, target_h100)
     builder = ProgramBuilder()
     engine.emit_bundle(builder, region)
     prog, eqs, depth = builder.build(), region.equations, region.depth
 
+    greedy = _rime.algebra_saturate_and_extract(
+        prog, eqs, depth, ["identities", "linear"], target_h100, "fused", leaves, params,
+        exact=False, checked=True, exact_step_budget=50_000,
+    )
     bnb = _rime.algebra_saturate_and_extract(
-        prog, eqs, depth, ["identities"], target, "fused", leaves, params,
+        prog, eqs, depth, ["identities", "linear"], target_h100, "fused", leaves, params,
         exact=True, exact_step_budget=50_000,
     )
     milp = _rime.algebra_saturate_and_extract(
-        prog, eqs, depth, ["identities"], target, "fused", leaves, params,
+        prog, eqs, depth, ["identities", "linear"], target_h100, "fused", leaves, params,
         exact=True, exact_step_budget=0,
     )
+    checked_milp = _rime.algebra_saturate_and_extract(
+        prog, eqs, depth, ["identities", "linear"], target_h100, "fused", leaves, params,
+        exact=False, checked=True, exact_step_budget=0,
+    )
+    assert greedy["status"] == "complete"
     assert bnb["status"] == "complete"
     assert milp["status"] == "needs_external_milp"
+    assert checked_milp["status"] == "needs_external_milp"
+    assert isinstance(milp["session"], _rime.RimeMilpSession)
+
     node_bnb, levels_bnb, work_bnb, _, _ = extract.resolve_outcome(bnb, exact=True)
     node_milp, levels_milp, work_milp, _, _ = extract.resolve_outcome(milp, exact=True)
-    assert np.isclose(float(levels_bnb[0]["valued"]), float(levels_milp[0]["valued"]), rtol=1e-5)
-    assert node_bnb is not None and node_milp is not None
-    assert work_bnb.operations == work_milp.operations
+    node_chk, _, work_chk, _, _ = extract.resolve_outcome(checked_milp, checked=True)
+    assert node_bnb is not None and node_milp is not None and node_chk is not None
+    assert float(levels_bnb[0]["valued"]) == float(levels_milp[0]["valued"])
+    assert work_bnb == work_milp
+    assert work_chk == greedy["total_work"]
 
-    # Linear scan chunk derivation exercises native Rust scan token + chunk saturation and critical-path work.
+    # Native Rust product work, contraction sums planner, and runtime rule compiler.
+    pw = cost.product_work(64, 128, 64, on=target_h100)
+    assert pw.matrix_ops > 0.0 and pw.kept_bytes > 0.0
+    planned = engine.sums_plan((((1,), (0,)), ((), ())), (16, 32), (32, 8))
+    assert planned.extent == (16, 8, 32) and planned.axes == (2,)
+    x_var, p_var = var("x", Term), var("p", int)
+    runtime_rs = rules.Rules.declared(
+        "test_runtime_compile",
+        "exact",
+        (rules.RuleFamily("double neg", (rewrite(x_var.unary("neg", p_var).unary("neg", p_var)).to(x_var),),
+                          rules.Drawn(((4,),))),),
+        "test",
+    )
+    assert "(ruleset custom_rs_" in str(runtime_rs.egglog_source)
+    assert runtime_rs._rust_roots == frozenset({"neg"})
+
+    # `linear_scan.derive` uses `schedule.facts` (never ambient target) and rejects unknown Schedule types.
     extents = linear_scan.Extents(tokens=64, keys=32, values=32, decay_keys=1)
-    form = linear_scan.derive(
-        extents, corrects=True, schedule=cost.fused(target), precision=None,
+    form_h100 = linear_scan.derive(
+        extents, corrects=True, schedule=cost.fused(target_h100), precision=None,
         saturation=algebra.SATURATION, checked=True,
     )
-    assert form.price.value > 0.0 and np.isfinite(form.price.value)
+    form_a100 = linear_scan.derive(
+        extents, corrects=True, schedule=cost.fused(target_a100), precision=None,
+        saturation=algebra.SATURATION, checked=True,
+    )
+    assert form_h100.price.value > 0.0 and np.isfinite(form_h100.price.value)
+    assert form_h100.price.value != form_a100.price.value
+    with pytest.raises(TypeError):
+        cost.schedule_name(object())  # type: ignore[arg-type]
     assert isinstance(carry.CARRIED.ruleset, str)
 
 
-def test_algebra_smt_obligations_are_valid_and_unsat_under_z3():
-    """Every single-source-of-truth Rust rule lowered to QF_NRA SMT-LIB2 is well-formed and unsat under Z3."""
-    obligations = _rime.algebra_smt_obligations()
+def test_algebra_smt_audit_and_mandatory_z3_proofs():
+    """Every Rust rule action is accounted for, zero reflexivity/invented guards exist, and Z3 proves unsat."""
+    audit = _rime.algebra_smt_audit()
+    obligations = audit["obligations"]
+    classified = audit["classified_non_smt"]
+    assert len(obligations) + len(classified) == int(audit["total_union_actions"])
     assert len(obligations) >= 10
+
+    # Contracted FMA marker-only rules (`x*y+z`, `x*y-z`) are explicitly classified as marker erasure,
+    # never vacuous `(assert (not (= E E)))` obligations, and match actual lowering semantics.
+    marker_entries = [
+        entry
+        for entry in classified
+        if entry["ruleset"] == "contracted" and entry["reason"] == "marker_erasure_identity"
+    ]
+    assert len(marker_entries) == 2
+    assert {ob["ruleset"] for ob in obligations} >= {"identities", "contracted", "linear", "reuse"}
+
+    # Linear unguarded division rules MUST NOT receive invented nonzero guards.
+    unproven_divs = [
+        entry
+        for entry in classified
+        if entry["ruleset"] == "linear" and entry["reason"] == "unproven_divisor_domain"
+    ]
+    assert len(unproven_divs) == 2
+
+    # Reuse rules discharge `(not (= y 0.0))` strictly from `log2_floor(y)` with distinct guard sets.
+    reuse_obs = [ob for ob in obligations if ob["ruleset"] == "reuse"]
+    assert len(reuse_obs) == 2
+    assert all("(not (= y 0.0))" in ob["discharged_facts"] for ob in reuse_obs)
+    assert reuse_obs[0]["discharged_facts"] != reuse_obs[1]["discharged_facts"]
+
+    # Mandatory real Z3 execution (fail loudly if no Z3 solver is installed).
     z3_bin = shutil.which("z3")
+    z3_mod = None
+    if z3_bin is None:
+        try:
+            import z3 as z3_pkg
+
+            z3_mod = z3_pkg
+        except ImportError:
+            pytest.fail("real Z3 verification required: install `z3` binary or `z3-solver` Python package")
+
     for ob in obligations:
+        assert ob["lhs_smt"] != ob["rhs_smt"], f"vacuous reflexivity in {ob}"
         script = str(ob["smtlib2"])
-        assert "(set-logic QF_NRA)" in script
-        assert "(check-sat)" in script
+        assert "(set-logic QF_NRA)" in script and "(check-sat)" in script
         if z3_bin is not None:
             proc = subprocess.run(
                 [z3_bin, "-smt2", "-in"],
@@ -140,3 +231,134 @@ def test_algebra_smt_obligations_are_valid_and_unsat_under_z3():
             assert proc.stdout.strip().splitlines()[-1] == "unsat", (
                 f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}]: {proc.stdout}\n{script}"
             )
+        else:
+            assert z3_mod is not None
+            solver = z3_mod.Solver()
+            solver.from_string(script)
+            assert solver.check() == z3_mod.unsat, (
+                f"{ob['ruleset']}/{ob['family']}[{ob['rule_index']}]: {solver.check()}\n{script}"
+            )
+
+
+def test_proofs_nan_guard_soundness_and_typed_prng_float0_boundaries():
+    """Unsound NaN guards are rejected in Rust; typed PRNG keys and `float0` pass cleanly."""
+    # Exact counterexample from review: `t = sqrt(x), d = t - 1, select_n(d != d, 1, t)` returns NaN at x=-1.
+    def unsound_guard(x):
+        t = jnp.sqrt(x)
+        d = t - jnp.float32(1.0)
+        return jax.lax.select_n(d != d, jnp.float32(1.0), t)
+
+    bad_out = unsound_guard(jnp.asarray([-1.0, 4.0], jnp.float32))
+    assert bool(np.isnan(np.asarray(bad_out)[0]))
+    closed_bad = jax.make_jaxpr(unsound_guard)(jax.ShapeDtypeStruct((2,), jnp.float32))
+    _, apart_bad = terms.proven(closed_bad.jaxpr, deep=True)
+    out_apart = apart_bad[closed_bad.jaxpr.outvars[0]]
+    assert not out_apart.number
+    assert not out_apart.finite
+
+    # Positive witness: when BOTH operands of `u - v` are proven numbers and one is finite, transfer holds.
+    def sound_guard(x):
+        t = jnp.sqrt(jnp.maximum(x, jnp.float32(0.0)))
+        d = t - jnp.float32(1.0)
+        return jax.lax.select_n(d != d, jnp.float32(1.0), t)
+
+    closed_good = jax.make_jaxpr(sound_guard)(jax.ShapeDtypeStruct((2,), jnp.float32))
+    _, apart_good = terms.proven(closed_good.jaxpr, deep=True)
+    good_apart = apart_good[closed_good.jaxpr.outvars[0]]
+    assert good_apart.number and good_apart.finite
+
+    # Typed PRNG key (`jax.random.key`) flows cleanly through `region`, `region_payload`, and `program.priced`.
+    def stochastic(key, x):
+        noise = jax.random.normal(key, x.shape, dtype=jnp.float32)
+        return (x * jnp.float32(2.0)) + noise
+
+    key0 = jax.random.key(0)
+    x0 = jnp.ones((8, 8), jnp.float32)
+    closed_rng = jax.make_jaxpr(stochastic)(key0, x0)
+    region_rng = terms.region(closed_rng)
+    target = setting.target("sm90")
+    leaves_rng, _ = cost.region_payload(region_rng, target)
+    assert leaves_rng[0]["dtype"].startswith("prng_key:")
+    assert leaves_rng[0]["itemsize"] == 8
+    priced_rng = program.priced(closed_rng, target)
+    assert np.isfinite(priced_rng.value)
+
+    # Symbolic `float0` input leaf & mixed-integer VJP cotangent flow cleanly with 0 bytes and `NOWHERE`.
+    closed_f0_in = jax.make_jaxpr(lambda a, z: a + jnp.float32(1.0))(
+        jax.ShapeDtypeStruct((4,), jnp.float32), jax.ShapeDtypeStruct((4,), jax.dtypes.float0)
+    )
+    region_f0 = terms.region(closed_f0_in)
+    leaves_f0, _ = cost.region_payload(region_f0, target)
+    assert leaves_f0[1]["dtype"] == "float0" and leaves_f0[1]["itemsize"] == 0
+    priced_f0 = program.priced(closed_f0_in, target)
+    assert np.isfinite(priced_f0.value)
+    assert terms.input_proof(1.0, jax.dtypes.float0) == (None, _rime.ALGEBRA_NOWHERE)
+
+    def mixed_vjp_cotangent(x, indices, ct_out):
+        _, vjp_fn = jax.vjp(lambda a, i: a + i.astype(jnp.float32), x, indices)
+        return vjp_fn(ct_out)
+
+    closed_vjp = jax.make_jaxpr(mixed_vjp_cotangent)(
+        jnp.ones((4,), jnp.float32), jnp.arange(4, dtype=jnp.int32), jnp.ones((4,), jnp.float32)
+    )
+    assert closed_vjp.jaxpr.outvars[1].aval.dtype == jax.dtypes.float0
+    assert terms.analyze(closed_vjp) is not None
+
+
+def test_pyo3_proof_and_query_boundary_is_panic_free_and_fails_distinctly():
+    """Invalid domains/arities/ranks raise `ValueError` (never panic/hang); malformed queries fail distinctly."""
+    nowhere = _rime.ALGEBRA_NOWHERE
+    for bad in (0.0, -1.0, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            _rime.algebra_floor_log2(bad)
+    for bad in (-1.0, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            _rime.algebra_log2_ceil(bad)
+    with pytest.raises(ValueError):
+        _rime.algebra_extremes("clamp", [nowhere, nowhere], [None, None])
+    with pytest.raises(ValueError):
+        _rime.algebra_shared_sign([nowhere], [None, None])
+    with pytest.raises(ValueError):
+        _rime.algebra_apart_bound("div", [None], [nowhere, nowhere], "float32")
+    with pytest.raises(ValueError):
+        _rime.algebra_reshape_kept([0], [2, 3], [6])
+    with pytest.raises(ValueError):
+        _rime.algebra_broadcast_kept([0], [2], [2, 3], [5])
+    with pytest.raises(ValueError):
+        _rime.algebra_broadcast_kept([0, 1], [2, 2], [2, 2], [0, 0])
+
+    norm = _rime.NormTrack()
+    with pytest.raises(ValueError):
+        norm.record_reduce_sum(0, 1, 2, [5], -126)
+    with pytest.raises(ValueError):
+        norm.propagate_layout(0, 1, [-1], [1], None)
+
+    sm = _rime.SoftmaxTrack()
+    with pytest.raises(ValueError):
+        sm.record_reduce_max(0, 1, 2, [3])
+
+    # Malformed query fails loudly with `ValueError` instead of returning `False`; missing named root fails.
+    header = _rime.algebra_term_header(["identities"])
+    with _rime.RimeEGraph(header) as session:
+        session.run('(let leaf (TermLeaf 0)) (set (rime_root "main") (TermBundle (vec-of leaf)))')
+        assert session.check("(positive leaf)") is False
+        with pytest.raises(ValueError):
+            session.check("(((")
+        target = setting.target("sm90")
+        with pytest.raises(ValueError):
+            session.extract_priced(target, "fused", {}, [], root_name="missing_root")
+
+
+def test_gelu_exact_tangent_stays_finite_at_float32_extremes():
+    """Generated `gelu_exact` tangent stays finite (slopes 1.0 and 0.0, never NaN) at `±FLT_MAX`."""
+    fmax = float(np.finfo(np.float32).max)
+    x = jnp.asarray([fmax, -fmax, 0.0, 100.0, -100.0], jnp.float32)
+    dx = jnp.ones_like(x)
+    y, dy = jax.jvp(activations.exact_gelu, (x,), (dx,))
+    y_np = np.asarray(y)
+    dy_np = np.asarray(dy)
+    assert np.all(np.isfinite(y_np)), y_np
+    assert np.all(np.isfinite(dy_np)), dy_np
+    assert float(dy_np[0]) == 1.0
+    assert float(dy_np[1]) == 0.0
+    assert float(dy_np[2]) == 0.5

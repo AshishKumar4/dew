@@ -1,8 +1,9 @@
 //! Binary content-addressed derivation store (`RIMEDER1`) for Rime's algebra engine.
 //!
-//! Replaces JSON/text derivation persistence in `dew.algebra.stored` with framed, BLAKE3-verified
-//! atomic entries (`RIMEDER1`), distinguishing `Torn` writes (safe to re-derive and overwrite)
-//! from valid entries and supporting writable cache + read-only shipped fallback directories.
+//! Single unified persistence path for `dew.algebra.stored`: self-verifying `RIMEDER1` BLAKE3
+//! frames with atomic temp-file + rename writes, distinguishing `Torn` writes (safe to re-derive
+//! and overwrite) from valid entries and supporting writable cache + read-only shipped fallback
+//! directories.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,14 +32,19 @@ pub enum StoreError {
     Io(String),
 }
 
-/// Encodes one derivation payload into a self-verifying `RIMEDER1` binary frame.
-pub fn encode_entry(key_digest: &[u8; 32], payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HEADER_BYTES + payload.len() + CHECKSUM_BYTES);
+/// Writes the 52-byte `RIMEDER1` header + `payload` into `out` (without the 32-byte BLAKE3 trailer).
+pub(crate) fn encode_frame_body_into(key_digest: &[u8; 32], payload: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(STORE_MAGIC);
     out.extend_from_slice(&STORE_FORMAT_VERSION.to_le_bytes());
     out.extend_from_slice(key_digest);
     out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
     out.extend_from_slice(payload);
+}
+
+/// Encodes one derivation payload into a self-verifying `RIMEDER1` binary frame.
+pub fn encode_entry(key_digest: &[u8; 32], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEADER_BYTES + payload.len() + CHECKSUM_BYTES);
+    encode_frame_body_into(key_digest, payload, &mut out);
     let sum = blake3::hash(&out);
     out.extend_from_slice(sum.as_bytes());
     out
@@ -122,18 +128,18 @@ pub fn decode_entry<'a>(
     decode_frame_body(expected_key, &raw[..body_len]).map_err(StoreError::from)
 }
 
-/// Canonical two-level sharded path `<dir>/<hex[0..2]>/<hex>.rimeder` for `key_digest`.
-pub fn entry_path(dir: &Path, key_digest: &[u8; 32]) -> PathBuf {
-    let hex = to_hex(key_digest);
-    dir.join(&hex[..2]).join(format!("{hex}.rimeder"))
-}
-
-/// Atomically writes one verified `RIMEDER1` derivation entry into `dir`.
-pub fn write_entry(dir: &Path, key_digest: &[u8; 32], payload: &[u8]) -> Result<PathBuf, StoreError> {
-    let final_path = entry_path(dir, key_digest);
-    if let Some(parent) = final_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| StoreError::Io(e.to_string()))?;
-    }
+/// Atomically encodes and writes one verified `RIMEDER1` frame to `final_path` via a unique
+/// sibling temp file + `std::fs::rename` (the ONE persistence writer used by `dew.algebra.stored`).
+pub fn write_framed_file(
+    final_path: &Path,
+    key_digest: &[u8; 32],
+    payload: &[u8],
+) -> Result<(), StoreError> {
+    let parent = final_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| StoreError::Io(e.to_string()))?;
     let encoded = encode_entry(key_digest, payload);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
@@ -142,41 +148,51 @@ pub fn write_entry(dir: &Path, key_digest: &[u8; 32], payload: &[u8]) -> Result<
         std::process::id(),
         seq
     );
-    let tmp_path = final_path
-        .parent()
-        .unwrap_or(dir)
-        .join(tmp_name);
+    let tmp_path = parent.join(tmp_name);
     if let Err(err) = std::fs::write(&tmp_path, &encoded) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(StoreError::Io(err.to_string()));
     }
-    if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
+    if let Err(err) = std::fs::rename(&tmp_path, final_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(StoreError::Io(err.to_string()));
     }
-    Ok(final_path)
+    Ok(())
 }
 
-/// Reads and verifies one `RIMEDER1` derivation entry, checking `primary_dir` before optional
-/// read-only `shipped_dir`.
-pub fn read_entry(
-    primary_dir: &Path,
-    shipped_dir: Option<&Path>,
+/// Reads and BLAKE3-verifies one `RIMEDER1` frame at `path` (returning `StoreError::NotFound` if
+/// absent and `StoreError::Torn` if truncated/corrupted/wrong-key).
+pub fn read_framed_file(path: &Path, key_digest: &[u8; 32]) -> Result<Vec<u8>, StoreError> {
+    let raw = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StoreError::NotFound(path.display().to_string()));
+        }
+        Err(err) => return Err(StoreError::Io(err.to_string())),
+    };
+    Ok(decode_entry(key_digest, &raw)?.to_vec())
+}
+
+/// Searches `dirs` in priority order for `filename`, reading and BLAKE3-verifying the first found
+/// file (`Ok(None)` when absent in every directory; `Err(StoreError::Torn)` if the found entry is
+/// torn/corrupted).
+pub fn read_framed_from_dirs(
+    dirs: &[&Path],
+    filename: &str,
     key_digest: &[u8; 32],
-) -> Result<Vec<u8>, StoreError> {
-    let primary = entry_path(primary_dir, key_digest);
-    if primary.is_file() {
-        let raw = std::fs::read(&primary).map_err(|e| StoreError::Io(e.to_string()))?;
-        return Ok(decode_entry(key_digest, &raw)?.to_vec());
-    }
-    if let Some(shipped) = shipped_dir {
-        let fallback = entry_path(shipped, key_digest);
-        if fallback.is_file() {
-            let raw = std::fs::read(&fallback).map_err(|e| StoreError::Io(e.to_string()))?;
-            return Ok(decode_entry(key_digest, &raw)?.to_vec());
+) -> Result<Option<(PathBuf, Vec<u8>)>, StoreError> {
+    for dir in dirs {
+        let path = dir.join(filename);
+        match std::fs::read(&path) {
+            Ok(raw) => {
+                let payload = decode_entry(key_digest, &raw)?.to_vec();
+                return Ok(Some((path, payload)));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(StoreError::Io(err.to_string())),
         }
     }
-    Err(StoreError::NotFound(to_hex(key_digest)))
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -184,7 +200,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roundtrip_and_torn_detection() {
+    fn roundtrip_and_torn_detection_via_unified_file_store() {
         let key = *blake3::hash(b"sample-derivation-key").as_bytes();
         let payload = b"derived-term-table-bytes";
         let encoded = encode_entry(&key, payload);
@@ -199,6 +215,21 @@ mod tests {
         assert!(matches!(decode_entry(&key, &flipped), Err(StoreError::Torn(_))));
 
         assert!(matches!(decode_entry(&key, &encoded[..10]), Err(StoreError::Torn(_))));
+
+        // Exercise unified atomic file persistence + multi-dir lookup.
+        let base = std::env::temp_dir().join(format!("rime_store_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir_a = base.join("cache");
+        let dir_b = base.join("shipped");
+        let shipped_file = dir_b.join("entry.json");
+        write_framed_file(&shipped_file, &key, payload).unwrap();
+        assert_eq!(read_framed_file(&shipped_file, &key).unwrap(), payload);
+        let found = read_framed_from_dirs(&[&dir_a, &dir_b], "entry.json", &key)
+            .unwrap()
+            .expect("shipped fallback hit");
+        assert_eq!(found.0, shipped_file);
+        assert_eq!(found.1, payload);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 
@@ -227,21 +258,16 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(34)]
-    fn verify_decode_frame_body_exact_roundtrip_and_header_tamper() {
+    fn verify_encode_decode_frame_body_exact_roundtrip_and_header_tamper() {
         let key: [u8; 32] = kani::any();
         let payload_len: usize = kani::any();
         kani::assume(payload_len <= 8);
         let payload: [u8; 8] = kani::any();
 
-        let mut body = [0u8; HEADER_BYTES + 8];
-        body[0..8].copy_from_slice(STORE_MAGIC);
-        body[8..12].copy_from_slice(&STORE_FORMAT_VERSION.to_le_bytes());
-        body[12..44].copy_from_slice(&key);
-        body[44..52].copy_from_slice(&(payload_len as u64).to_le_bytes());
-        body[HEADER_BYTES..HEADER_BYTES + 8].copy_from_slice(&payload);
-
-        let valid = &body[..HEADER_BYTES + payload_len];
-        let decoded = decode_frame_body(&key, valid).expect("valid frame body must decode");
+        // Exercise the REAL production `encode_frame_body_into` encoder + `decode_frame_body`!
+        let mut body = Vec::with_capacity(HEADER_BYTES + 8);
+        encode_frame_body_into(&key, &payload[..payload_len], &mut body);
+        let decoded = decode_frame_body(&key, &body).expect("valid frame body must decode");
         assert_eq!(decoded, &payload[..payload_len]);
 
         // Any single-bit flip anywhere in the 52-byte header must be rejected.
@@ -249,6 +275,36 @@ mod kani_proofs {
         let flip_bit: u8 = kani::any();
         kani::assume(flip_byte < HEADER_BYTES && flip_bit < 8);
         body[flip_byte] ^= 1u8 << flip_bit;
-        assert!(decode_frame_body(&key, &body[..HEADER_BYTES + payload_len]).is_err());
+        assert!(decode_frame_body(&key, &body).is_err());
+    }
+
+    /// Verifies the FULL production `encode_entry` -> `decode_entry` pipeline INCLUDING the real
+    /// BLAKE3 checksum trailer: exact payload recovery and rejection of ANY single-bit flip in the
+    /// header, payload, OR 32-byte checksum trailer, plus wrong-key rejection.
+    #[kani::proof]
+    #[kani::unwind(35)]
+    fn verify_encode_decode_entry_full_blake3_roundtrip_and_tamper() {
+        let mut key = [0xA5u8; 32];
+        key[0] = kani::any();
+        let payload_len: usize = kani::any();
+        kani::assume(payload_len <= 4);
+        let payload: [u8; 4] = kani::any();
+
+        let mut encoded = encode_entry(&key, &payload[..payload_len]);
+        assert_eq!(encoded.len(), HEADER_BYTES + payload_len + CHECKSUM_BYTES);
+        let decoded = decode_entry(&key, &encoded).expect("valid BLAKE3 frame must decode");
+        assert_eq!(decoded, &payload[..payload_len]);
+
+        // Wrong expected key must fail even with a valid BLAKE3 checksum.
+        let mut wrong_key = key;
+        wrong_key[0] ^= 1;
+        assert!(decode_entry(&wrong_key, &encoded).is_err());
+
+        // Any single-bit flip in header, payload, OR BLAKE3 checksum trailer must fail.
+        let flip_byte: usize = kani::any();
+        let flip_bit: u8 = kani::any();
+        kani::assume(flip_byte < encoded.len() && flip_bit < 8);
+        encoded[flip_byte] ^= 1u8 << flip_bit;
+        assert!(decode_entry(&key, &encoded).is_err());
     }
 }

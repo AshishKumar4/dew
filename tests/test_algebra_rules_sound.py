@@ -300,7 +300,7 @@ SETS = {name: _ALL_AST[name] for name in (*rules.qualified(), "facts", "carried"
 def _parts(rule: dict) -> tuple:
     """A rule's matched term, its conditions and its actions: a rewrite's sides as a match and a union."""
     if rule["kind"] in ("rewrite", "birewrite"):
-        return ("", rule["lhs"]), list(rule["when"]), [("union", rule["rhs"])]
+        return ("", rule["lhs"]), list(rule["when"]), [("union", (rule["lhs"], rule["rhs"]))]
     matched, conditions = None, []
     for fact in rule["facts"]:
         if matched is None and fact["kind"] == "eq":
@@ -312,7 +312,7 @@ def _parts(rule: dict) -> tuple:
     actions = []
     for action in rule["actions"]:
         if action["kind"] == "union":
-            actions.append(("union", action["rhs"]))
+            actions.append(("union", (action["lhs"], action["rhs"])))
         elif action["kind"] == "set":
             actions.append(("set", action))
         else:
@@ -620,7 +620,9 @@ def _shape_fact(matched, conditions, actions):
                 builder.emit_set("shape", (term,), shape_sexpr(shape))
                 session.run(builder.build())
                 session.run("(run-schedule (saturate rs_facts))")
-                assert session.check(f"(matrix {builder.handle_of(term)})") == (np.ones(shape).ndim == 2), shape
+                assert session.check(f"(matrix {builder.handle_of(term)})") == (
+                    np.ones(shape).ndim == 2
+                ), shape
             finally:
                 session.close()
         return
@@ -677,7 +679,9 @@ def _dtypes(dtype):
         session.run("(run-schedule (saturate rs_facts))")
         for term, _ in region.shapes:
             expected = np.dtype(region.dtypes[terms.key(term)]).name
-            assert session.check(f'(= (dtype {builder.handle_of(term)}) "{expected}")'), (dtype, term, expected)
+            assert session.check(f'(= (dtype {builder.handle_of(term)}) "{expected}")'), (
+                dtype, term, expected,
+            )
     finally:
         session.close()
 
@@ -763,7 +767,8 @@ def _on_par(label, matched, conditions, unions, admitted, both):
             return Traced(wide, given, named).value(expr)
         return computed
 
-    for dtype in terms.WIDENED if any(map(_converts, (matched[1], *unions))) else (jnp.float32,):
+    union_exprs = [expr for pair in unions for expr in pair]
+    for dtype in terms.WIDENED if any(map(_converts, (matched[1], *union_exprs))) else (jnp.float32,):
         for name in narrow:
             wide.bound[name] = dtype
         for name in rounds:
@@ -778,10 +783,10 @@ def _on_par(label, matched, conditions, unions, admitted, both):
                 wide.params[slot["name"]] = target
         drawn = functools.partial(draw, dtype=dtype)
         case = f"{label} {jnp.dtype(dtype).name}"
-        left = side(matched[1])
-        written = _formats(left, drawn)
-        for action in unions:
-            right = side(action)
+        for lhs_expr, rhs_expr in unions:
+            left = side(lhs_expr)
+            right = side(rhs_expr)
+            written = _formats(left, drawn)
             # The value in the format the program holds it in (a widened sum's returned to its narrow
             # float), which check 1 alone passes where a rewrite returns it wider and finer.
             assert (made := _formats(right, drawn)) == written, (case, made, written)
@@ -822,10 +827,11 @@ def _check_rule(name, index, rule):
         shape = tuple(x.size * 8 ** x.ndim for x in evaluated.arrays.values())
         if largest is None or shape > size:
             largest, size = evaluated, shape
-        for action in unions:
-            other = evaluated.value(action)
-            assert np.shape(value) == np.shape(other), (label, number)
-            for delta in np.asarray(value - other, dtype=object).flat:
+        for lhs_expr, rhs_expr in unions:
+            lhs_val = evaluated.value(lhs_expr)
+            rhs_val = evaluated.value(rhs_expr)
+            assert np.shape(lhs_val) == np.shape(rhs_val), (label, number)
+            for delta in np.asarray(lhs_val - rhs_val, dtype=object).flat:
                 assert delta == 0 or _identity(delta), (label, number, delta)
         if number < 64:
             for action in stated:

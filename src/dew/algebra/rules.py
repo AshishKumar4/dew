@@ -8,7 +8,6 @@ pure-JAX check-1 oracle instances (`Drawn`, `Instance`), runtime-registered test
 
 from __future__ import annotations
 
-import collections
 import contextlib
 import dataclasses
 import itertools
@@ -22,7 +21,7 @@ import numpy as np
 from jax.typing import DTypeLike
 
 from dew._cache import ALGEBRA, Same
-from dew._rime.algebra import AlgebraNode, PatternVar, RuleSpec, Term
+from dew._rime.algebra import RuleSpec
 from dew.algebra import terms
 
 FACTS = "facts"
@@ -84,7 +83,10 @@ class Drawn:
             kept = np.arange(value.shape[-1])[None, :] == (np.arange(len(value)) % value.shape[-1])[:, None]
             return np.where(kept, value, np.zeros((), value.dtype))
 
-        families: dict[str, Draw] = {"rows of zero": changed(zero_rows), "one element a row": changed(one_a_row)}
+        families: dict[str, Draw] = {
+            "rows of zero": changed(zero_rows),
+            "one element a row": changed(one_a_row),
+        }
         if len(values) > 1:
             families["cancelling operands"] = changed(
                 lambda place, value, first: -first if place else value
@@ -124,6 +126,8 @@ class Rules:
     egglog_source: str | None = None
     _rust_depth: int | None = None
     _rust_roots: frozenset[str] | None = None
+    _rust_patterns: Mapping[str, frozenset[tuple[tuple[str, int], ...]]] | None = None
+    _rust_headless: tuple[str, ...] = ()
 
     @property
     def instances(self) -> Mapping[str, Instance]:
@@ -140,14 +144,22 @@ class Rules:
         dev: bool = False,
         aid: bool = False,
     ) -> Rules:
-        """Declares a runtime ruleset from `dew._rime.algebra.RuleSpec` families."""
+        """Compiles a runtime ruleset through Rust `rime_algebra::ast::compile_runtime_ruleset`."""
         egglog_id = f"custom_rs_{next(_CUSTOM_COUNTER)}"
-        lines = [f"(ruleset {egglog_id})"]
+        rules_ast: list[Mapping[str, object]] = []
+        rule_families: list[str] = []
         for family in families:
-            for item in family.rules:
-                if not isinstance(item, RuleSpec):
-                    raise TypeError(f"runtime Rules.declared requires RuleSpec rules, got {item!r}")
-                lines.append(item.to_egglog(egglog_id))
+            for spec in family.rules:
+                if not isinstance(spec, RuleSpec):
+                    raise TypeError(f"runtime Rules.declared requires RuleSpec rules, got {spec!r}")
+                rules_ast.append(spec.to_ast_dict())
+                rule_families.append(family.name)
+        compiled = _rime.algebra_compile_runtime_ruleset(egglog_id, rules_ast)
+        patterns = {
+            str(root): frozenset(tuple((str(sym), int(cnt)) for sym, cnt in pat) for pat in pats)
+            for root, pats in compiled["head_patterns"].items()
+        }
+        headless = tuple(rule_families[int(index)] for index in compiled["headless_rule_indices"])
         return cls(
             name,
             rounding,
@@ -156,7 +168,11 @@ class Rules:
             families,
             dev=dev,
             aid=aid,
-            egglog_source="\n".join(lines),
+            egglog_source=str(compiled["egglog_source"]),
+            _rust_depth=int(compiled["max_lhs_depth"]),
+            _rust_roots=frozenset(str(root) for root in compiled["root_primitives"]),
+            _rust_patterns=patterns,
+            _rust_headless=headless,
         )
 
 
@@ -364,18 +380,18 @@ _FAMILY_ORACLES: Mapping[tuple[str, str], Instance] = {
         _ROW_SCALED,
     ),
     ("reuse", "a quotient by a value whose reciprocal the program holds"): (
-        lambda num, denom: num / jnp.maximum(denom, 1e-3),
-        lambda num, denom: num * (1 / jnp.maximum(denom, 1e-3)),
+        lambda dividend, denom: dividend / jnp.maximum(denom, 1e-3),
+        lambda dividend, denom: dividend * (1 / jnp.maximum(denom, 1e-3)),
         _FLOORED,
     ),
     ("reuse", "a quotient by a broadcast divisor hoisted to a reciprocal product"): (
-        lambda num, denom: num / denom,
-        lambda num, denom: num * jax.lax.integer_pow(denom, -1),
+        lambda dividend, denom: dividend / denom,
+        lambda dividend, denom: dividend * jax.lax.integer_pow(denom, -1),
         _BROADCAST_FLOORED,
     ),
     ("reuse", "a quotient by a root as a reciprocal root product"): (
-        lambda num, rad: num / jnp.sqrt(rad),
-        lambda num, rad: num * jax.lax.rsqrt(rad),
+        lambda dividend, rad: dividend / jnp.sqrt(rad),
+        lambda dividend, rad: dividend * jax.lax.rsqrt(rad),
         _FLOORED,
     ),
     ("joined", "two counts along an axis"): (
@@ -435,8 +451,6 @@ _RECEIPTS: Mapping[str, str] = {
     ),
 }
 
-_OP_TO_CONSTRUCTOR: Mapping[str, str] = {op: name for name, op in Term._CONSTRUCTOR_OPS.items()}
-
 RULES: dict[str, Rules] = {}
 _HEAD_PATTERNS: dict[str, set[tuple[tuple[str, int], ...]]] = {}
 _DEV_PATTERNS: dict[str, dict[str, set[tuple[tuple[str, int], ...]]]] = {}
@@ -444,101 +458,45 @@ _DEPTHS: dict[str, int] = {}
 _ROOTS: dict[str, frozenset[str]] = {}
 
 
-def _spoken_node(pattern: object) -> str | None:
-    if not isinstance(pattern, AlgebraNode) or isinstance(pattern, PatternVar):
-        return None
-    ctor = _OP_TO_CONSTRUCTOR.get(pattern.op)
-    if ctor is None:
-        return None
-    named = pattern.args[1] if len(pattern.args) > 1 and isinstance(pattern.args[1], str) else None
-    return terms.written_as(ctor, named)
-
-
-def _node_depth(pattern: object) -> int:
-    if not isinstance(pattern, AlgebraNode) or isinstance(pattern, PatternVar):
-        return 0
-    if _spoken_node(pattern) is None:
-        return 0
-    return 1 + max((_node_depth(arg) for arg in pattern.args), default=0)
-
-
-def _node_head(written: RuleSpec) -> tuple[str, tuple[str, ...]] | None:
-    left = written.left_side()
-    if not isinstance(left, AlgebraNode) or isinstance(left, PatternVar):
-        return None
-    root = _spoken_node(left)
-    if root is None:
-        return None
-    made = tuple(sorted(sym for arg in left.args if (sym := _spoken_node(arg)) is not None))
-    return root, made
-
-
 def window_depth(*, post_ad: bool = False) -> int:
     """How deep a window reaches from a rule's head, in operations."""
     enabled = ALGEBRA.value.dev if post_ad else ()
-    return max((depth for name, depth in _DEPTHS.items() if not RULES[name].dev or name in enabled), default=1)
+    return max(
+        (depth for name, depth in _DEPTHS.items() if not RULES[name].dev or name in enabled),
+        default=1,
+    )
 
 
 def register(ruleset: Rules) -> None:
-    """Add a ruleset to `RULES` and index its window head patterns and depth."""
+    """Add a Rust-compiled ruleset to `RULES` and index its window head patterns and depth."""
     if ruleset.name in RULES:
         raise ValueError(f"a rule set named {ruleset.name!r} is registered already")
     if not ruleset.families:
         raise ValueError(f"the rule set {ruleset.name!r} declares no rewrites to qualify it by")
-    if ruleset._rust_roots is not None:
-        RULES[ruleset.name] = ruleset
-        _ROOTS[ruleset.name] = ruleset._rust_roots
-        if not ruleset.aid and ruleset._rust_depth is not None:
-            _DEPTHS[ruleset.name] = max(1, ruleset._rust_depth)
-        patterns = _rime.algebra_root_patterns([ruleset.name])
-        if ruleset.dev:
-            _DEV_PATTERNS[ruleset.name] = {
-                root: {tuple((str(sym), int(cnt)) for sym, cnt in pat) for pat in pats}
-                for root, pats in patterns.items()
-            }
-        elif not ruleset.aid:
-            for root, pats in patterns.items():
-                _HEAD_PATTERNS.setdefault(root, set()).update(
-                    tuple((str(sym), int(cnt)) for sym, cnt in pat) for pat in pats
-                )
-        return
-
-    found = (
-        []
-        if ruleset.aid or ruleset.dev
-        else [(family.name, _node_head(written)) for family in ruleset.families for written in family.rules]
-    )
-    headless = [name for name, head in found if head is None]
-    if headless:
+    if ruleset._rust_roots is None or ruleset._rust_depth is None:
+        raise TypeError(f"the rule set {ruleset.name!r} was not compiled through Rust rime-algebra")
+    if not ruleset.aid and not ruleset.dev and ruleset._rust_headless:
         raise ValueError(
-            f"the rule set {ruleset.name!r}: the left side of {headless} heads at no operation "
-            "of the language, so no window of a program opens for it"
+            f"the rule set {ruleset.name!r}: the left side of {list(ruleset._rust_headless)} heads at no "
+            "operation of the language, so no window of a program opens for it"
         )
     RULES[ruleset.name] = ruleset
-    all_heads = [
-        head
-        for family in ruleset.families
-        for written in family.rules
-        if isinstance(written, RuleSpec) and (head := _node_head(written)) is not None
-    ]
-    _ROOTS[ruleset.name] = frozenset(head[0] for head in all_heads)
+    _ROOTS[ruleset.name] = ruleset._rust_roots
     if not ruleset.aid:
-        _DEPTHS[ruleset.name] = max(
-            (
-                _node_depth(written.left_side())
-                for family in ruleset.families
-                for written in family.rules
-                if isinstance(written, RuleSpec)
-            ),
-            default=1,
-        )
-    for root, made in (head for _, head in found if head is not None):
-        _HEAD_PATTERNS.setdefault(root, set()).add(tuple(sorted(collections.Counter(made).items())))
+        _DEPTHS[ruleset.name] = max(1, ruleset._rust_depth)
+    if ruleset._rust_patterns is not None:
+        patterns = {root: set(pats) for root, pats in ruleset._rust_patterns.items()}
+    else:
+        raw_patterns = _rime.algebra_root_patterns([ruleset.name])
+        patterns = {
+            root: {tuple((str(sym), int(cnt)) for sym, cnt in pat) for pat in pats}
+            for root, pats in raw_patterns.items()
+        }
     if ruleset.dev:
-        dev_patterns: dict[str, set[tuple[tuple[str, int], ...]]] = {}
-        for root, made in all_heads:
-            dev_patterns.setdefault(root, set()).add(tuple(sorted(collections.Counter(made).items())))
-        _DEV_PATTERNS[ruleset.name] = dev_patterns
+        _DEV_PATTERNS[ruleset.name] = patterns
+    elif not ruleset.aid:
+        for root, pats in patterns.items():
+            _HEAD_PATTERNS.setdefault(root, set()).update(pats)
 
 
 def _load_sourced_rulesets() -> Rules:
@@ -635,7 +593,9 @@ def reorderable(proof: terms.Analysis) -> bool:
 def enabling_dev(*names: str) -> Iterator[None]:
     """Enable named cost-qualified dev-time rulesets on the compile point's post-AD program."""
     invalid = [
-        name for name in names if name not in RULES or not RULES[name].dev or RULES[name].rounding == "bounded"
+        name
+        for name in names
+        if name not in RULES or not RULES[name].dev or RULES[name].rounding == "bounded"
     ]
     if invalid:
         raise ValueError(f"not cost-qualified dev-time rule sets: {invalid}")

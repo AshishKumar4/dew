@@ -858,10 +858,11 @@ def _region(closed: jcore.Jaxpr, *, accurate: bool, saturation: engine.Saturatio
     schedule = cost.fused(target)
     builder = ProgramBuilder()
     _, roots = engine.emit_bundle(builder, region, root_name="main", include_summed=True)
+    region_program = builder.build()
     leaves_payload, params_payload = cost.region_payload(region, target)
     builtin, extra = engine.split_rulesets(firing)
     outcome = _rime.algebra_saturate_and_extract(
-        builder.build(),
+        region_program,
         region.equations,
         region.depth,
         builtin,
@@ -874,7 +875,7 @@ def _region(closed: jcore.Jaxpr, *, accurate: bool, saturation: engine.Saturatio
         exact_if_fired="reuse",
         extra_rulesets=extra,
         root_name="main",
-        compute_before=True,
+        compute_before=False,
     )
     used_exact = int(outcome["report"]["fired"].get("reuse", 0)) > 0
     chosen_bundle, _, total_work, _, total_extra = extract.resolve_outcome(
@@ -883,8 +884,13 @@ def _region(closed: jcore.Jaxpr, *, accurate: bool, saturation: engine.Saturatio
     forms_out = engine.extract_bundle_forms(chosen_bundle)
     after = cost.Seconds(total_work, schedule, total_extra)
     changed = any(terms.key(form) != terms.key(root) for root, form in zip(roots, forms_out, strict=True))
-    before_work = outcome["before_work"]
-    before = cost.Seconds(before_work, schedule) if changed and before_work is not None else after
+    if changed:
+        traced = _rime.algebra_price_traced_region(
+            region_program, target, "fused", leaves_payload, params_payload, root_name="main"
+        )
+        before = cost.Seconds(traced["work"], schedule)
+    else:
+        before = after
     picked = ({terms.key(root): form for root, form in zip(roots, forms_out, strict=True)}
               if changed and cost.cheaper(after, before) else {})
     report = engine.report_from_rust(

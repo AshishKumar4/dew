@@ -1,8 +1,8 @@
 """The price of a form (docs/design/algebra.md §6.5): each term's work in the one cost vocabulary
 (`dew._rime.facts.Work`), turned into seconds by a schedule over a GPU target's facts (`GpuTarget`,
 their one owner): XLA's fusion for the compile-time pass over a program (`fused`), or a template's
-tile walk for a form a template's algebra takes (`walk`). E-graph node pricing executes natively in
-Rust (`rime_algebra::pricing`) over `rime-facts` with zero Python callbacks."""
+tile walk for a form a template's algebra takes (`walk`). E-graph node pricing and product work
+execute natively in Rust (`rime_algebra::pricing`) over `rime-facts` with zero Python callbacks."""
 
 from __future__ import annotations
 
@@ -10,13 +10,19 @@ import dataclasses
 import functools
 from typing import Protocol
 
+import _rime
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew._rime import algebra as _rime_algebra, facts as kernel_cost, op_work as operation_work
+from dew._rime import (
+    algebra as _rime_algebra,
+    algebra_proofs as _rime_proofs,
+    facts as kernel_cost,
+    op_work as operation_work,
+)
+from dew._rime.algebra import LeafPricePayload, ParamPricePayload
 from dew._rime.facts import Work
-from dew._rime.op_work import product_mode
 from dew.algebra.extract import Level
 from dew.algebra.terms import Region
 from dew.nn import programs
@@ -38,7 +44,7 @@ VALUE = jnp.dtype(jnp.float32)
 own): a vector lane's fp32, as `LANE_BYTES` keeps it."""
 
 CUBLAS_PADDING: tuple[tuple[tuple[int, int], np.dtype, int], ...] = (
-    ((7, 0), np.dtype(np.int8), 4), ((7, 0), np.dtype(np.float16), 8), ((8, 0), np.dtype(jnp.bfloat16), 8))
+    ((7, 0), np.dtype(np.int8), 4), ((7, 0), np.dtype(np.float16), 8), ((8, 0), np.dtype(np.bfloat16), 8))
 """XLA's padding of a product cuBLAS runs (`CublasPadForGemms`'s `CublasPaddingRequirements`)."""
 
 LANE_BYTES = 4
@@ -52,16 +58,39 @@ def kept(elements: float, itemsize: float = LANE_BYTES) -> float:
     return 2.0 * elements * itemsize
 
 
-def product_work(rows: int, depth: int, columns: int, *, count: int = 1, dtype=jnp.float32,
-                 precision: jax.lax.PrecisionLike = None, on: GpuTarget) -> Work:
-    """`count` products of `[rows, depth] @ [depth, columns]` operands of `dtype` at `precision` (the default
-    where unstated), in the mode and passes they multiply in on `on` (backed directly by Rust `rime-facts`)."""
-    field, passes = product_mode(precision, dtype, dtype, on)
-    held = Work(kernels=float(count), kept_bytes=kept(rows * columns * count, np.dtype(dtype).itemsize))
-    return held + kernel_cost.multiplied(field, 2.0 * rows * depth * columns * count * passes)
+def product_work(
+    rows: int,
+    depth: int,
+    columns: int,
+    *,
+    count: int = 1,
+    dtype=jnp.float32,
+    precision: jax.lax.PrecisionLike = None,
+    on: GpuTarget,
+) -> Work:
+    """`count` products of `[rows, depth] @ [depth, columns]` operands of `dtype` at `precision`
+    (the default where unstated), computed natively in Rust (`rime_algebra::pricing::product_work`)."""
+    dot_arith, dot_tpu_preset, prec_names, asks_default = operation_work._dot_mode_inputs(
+        precision, dtype, dtype
+    )
+    dtype_name = _rime_proofs._dtype_name(dtype)
+    return _rime.algebra_product_work(
+        int(rows),
+        int(depth),
+        int(columns),
+        int(count),
+        dtype_name,
+        prec_names,
+        asks_default,
+        dot_arith,
+        on,
+        dot_tpu_preset=dot_tpu_preset,
+    )
 
 
-def region_payload(region: Region, target: GpuTarget) -> tuple[dict[int, dict[str, object]], list[dict[str, object]]]:
+def region_payload(
+    region: Region, target: GpuTarget
+) -> tuple[dict[int, LeafPricePayload], list[ParamPricePayload]]:
     """Serializes `region`'s leaf and parameter pricing tables once for Rust `rime-algebra`."""
     return _rime_algebra.build_region_price_payload(
         region,
@@ -73,7 +102,11 @@ def region_payload(region: Region, target: GpuTarget) -> tuple[dict[int, dict[st
 
 def schedule_name(schedule: Schedule) -> str:
     """Native Rust `PriceSchedule` name for `schedule` (`"walk"` or `"fused"`)."""
-    return "walk" if isinstance(schedule, Walk) else "fused"
+    if isinstance(schedule, Walk):
+        return "walk"
+    if isinstance(schedule, Fused):
+        return "fused"
+    raise TypeError(f"unsupported algebra pricing schedule {type(schedule).__name__}: {schedule!r}")
 
 
 @dataclasses.dataclass(frozen=True, eq=False)

@@ -63,9 +63,13 @@ pub fn product_work(
     )
     .map_err(|err| err.to_string())?;
     let itemsize = f64::from(dtype_itemsize(dtype).unwrap_or(4));
+    let out_elems = rows
+        .checked_mul(columns)
+        .and_then(|v| v.checked_mul(count))
+        .ok_or_else(|| "product_work element count overflow".to_string())?;
     let held = Work {
         kernels: count as f64,
-        kept_bytes: kept_bytes((rows * columns * count) as f64, itemsize),
+        kept_bytes: kept_bytes(out_elems as f64, itemsize),
         ..Work::default()
     };
     let flops =
@@ -90,6 +94,9 @@ pub enum PriceSchedule {
 pub struct LeafPriceInfo {
     pub shape: Vec<usize>,
     pub dtype: String,
+    /// Explicit physical byte size per element for opaque/symbolic dtypes (`prng_key` -> 8/16,
+    /// `float0` -> 0) so pricing never coerces unknown dtypes to 4 bytes.
+    pub itemsize_override: Option<u8>,
     /// Optional precomputed work of an entrywise non-language equation represented by this leaf.
     pub outside_work: Option<Work>,
 }
@@ -700,32 +707,47 @@ fn cublas_padding_work(
         "bfloat16" if cap >= (8, 0) => 8usize,
         _ => return Work::default(),
     };
-    let rows: usize = left
-        .iter()
-        .enumerate()
-        .filter(|(ax, _)| !prod.lhs_contracted.contains(ax) && !prod.lhs_batch.contains(ax))
-        .map(|(_, &d)| d)
-        .product();
-    let cols: usize = right
-        .iter()
-        .enumerate()
-        .filter(|(ax, _)| !prod.rhs_contracted.contains(ax) && !prod.rhs_batch.contains(ax))
-        .map(|(_, &d)| d)
-        .product();
+    let checked_prod = |iter: &mut dyn Iterator<Item = usize>| -> Option<usize> {
+        iter.try_fold(1usize, |acc, d| acc.checked_mul(d))
+    };
+    let Some(rows) = checked_prod(
+        &mut left
+            .iter()
+            .enumerate()
+            .filter(|(ax, _)| !prod.lhs_contracted.contains(ax) && !prod.lhs_batch.contains(ax))
+            .map(|(_, &d)| d),
+    ) else {
+        return Work::default();
+    };
+    let Some(cols) = checked_prod(
+        &mut right
+            .iter()
+            .enumerate()
+            .filter(|(ax, _)| !prod.rhs_contracted.contains(ax) && !prod.rhs_batch.contains(ax))
+            .map(|(_, &d)| d),
+    ) else {
+        return Work::default();
+    };
     if rows == 1 || cols == 1 {
         return Work::default();
     }
-    let batched: usize = prod
-        .lhs_batch
-        .iter()
-        .filter_map(|&ax| left.get(ax).copied())
-        .product();
-    let depth: usize = prod
-        .lhs_contracted
-        .iter()
-        .filter_map(|&ax| left.get(ax).copied())
-        .product();
-    let pad = |s: usize| s.div_ceil(multiple) * multiple;
+    let Some(batched) = checked_prod(
+        &mut prod
+            .lhs_batch
+            .iter()
+            .filter_map(|&ax| left.get(ax).copied()),
+    ) else {
+        return Work::default();
+    };
+    let Some(depth) = checked_prod(
+        &mut prod
+            .lhs_contracted
+            .iter()
+            .filter_map(|&ax| left.get(ax).copied()),
+    ) else {
+        return Work::default();
+    };
+    let pad = |s: usize| s.div_ceil(multiple).saturating_mul(multiple);
     let op_item = f64::from(dtype_itemsize(&prod.lhs_dtype).unwrap_or(2));
     let made_item = f64::from(dtype_itemsize(&prod.made_dtype).unwrap_or(2));
     let mut copy_bytes = 0.0f64;
@@ -791,7 +813,13 @@ pub fn node_work_and_extra(
             let Some(info) = spec.leaves.get(&leaf_idx) else {
                 return (Work::default(), 0.0);
             };
-            let itemsize = f64::from(dtype_itemsize(&info.dtype).unwrap_or(4));
+            let itemsize = match info.itemsize_override {
+                Some(b) => f64::from(b),
+                None => match info.dtype.as_str() {
+                    "float0" | "void" | "token" => 0.0,
+                    other => f64::from(dtype_itemsize(other).unwrap_or(4)),
+                },
+            };
             let stored = num_elements(&info.shape) * itemsize;
             let mut work = Work {
                 device_bytes: stored,
@@ -1041,7 +1069,7 @@ pub fn build_extract_graph_with_map<F>(
     num_levels: usize,
     root_name: Option<&str>,
     mut cost_fn: F,
-) -> (ExtractGraph, Option<usize>, BTreeMap<String, usize>)
+) -> Result<(ExtractGraph, Option<usize>, BTreeMap<String, usize>), String>
 where
     F: FnMut(&egraph_serialize::Node, usize) -> MultiLevelCost,
 {
@@ -1082,12 +1110,29 @@ where
     for (_, node) in ordered {
         let owner = class_map[&node.eclass.to_string()];
         let mut children = Vec::with_capacity(node.children.len());
+        let mut has_non_extractable_vec_child = false;
         for ch_nid in &node.children {
-            if let Some(ch_cls_s) = tables.node_class.get(&ch_nid.to_string())
-                && let Some(&ch_cls) = class_map.get(ch_cls_s)
-            {
-                children.push(ch_cls);
-            }
+            let ch_nid_s = ch_nid.to_string();
+            let Some(ch_cls_s) = tables.node_class.get(&ch_nid_s) else {
+                return Err(format!(
+                    "unresolved child node {ch_nid_s:?} in extractable op {:?}",
+                    node.op
+                ));
+            };
+            let Some(&ch_cls) = class_map.get(ch_cls_s) else {
+                if node.op == "vec-of" {
+                    has_non_extractable_vec_child = true;
+                    break;
+                }
+                return Err(format!(
+                    "unresolved child eclass {ch_cls_s:?} (node {ch_nid_s:?}) in extractable op {:?}",
+                    node.op
+                ));
+            };
+            children.push(ch_cls);
+        }
+        if has_non_extractable_vec_child {
+            continue;
         }
         if node.op == "TermBundle" {
             bundle_class = Some(owner);
@@ -1096,21 +1141,32 @@ where
         graph.add_node(owner, node.op.as_str(), children, cost);
     }
 
-    let named_root = root_name
-        .and_then(|name| tables.named_roots.get(name))
-        .or_else(|| tables.named_roots.get("main"))
-        .and_then(|cls_s| class_map.get(cls_s).copied());
+    // Strict root resolution: when an explicit `root_name` is requested, NEVER silently substitute
+    // `"main"` or another bundle if that named root is absent!
+    let root_class = if let Some(req) = root_name {
+        let cls_s = tables
+            .named_roots
+            .get(req)
+            .ok_or_else(|| format!("requested root {req:?} not found in e-graph"))?;
+        let &cls = class_map
+            .get(cls_s)
+            .ok_or_else(|| format!("requested root {req:?} class {cls_s:?} is not extractable"))?;
+        Some(cls)
+    } else {
+        tables
+            .named_roots
+            .get("main")
+            .and_then(|cls_s| class_map.get(cls_s).copied())
+            .or(bundle_class)
+            .or_else(|| {
+                ser_eg
+                    .root_eclasses
+                    .first()
+                    .and_then(|r| class_map.get(&r.to_string()).copied())
+            })
+    };
 
-    let root_class = named_root
-        .or(bundle_class)
-        .or_else(|| {
-            ser_eg
-                .root_eclasses
-                .first()
-                .and_then(|r| class_map.get(&r.to_string()).copied())
-        });
-
-    (graph, root_class, class_map)
+    Ok((graph, root_class, class_map))
 }
 
 /// Convenience wrapper preserving the 3-tuple `(graph, root_class, num_classes)` signature.
@@ -1119,13 +1175,13 @@ pub fn build_extract_graph_with<F>(
     tables: &EGraphFactTables,
     num_levels: usize,
     cost_fn: F,
-) -> (ExtractGraph, Option<usize>, usize)
+) -> Result<(ExtractGraph, Option<usize>, usize), String>
 where
     F: FnMut(&egraph_serialize::Node, usize) -> MultiLevelCost,
 {
     let (graph, root_class, class_map) =
-        build_extract_graph_with_map(ser_eg, tables, num_levels, None, cost_fn);
-    (graph, root_class, class_map.len())
+        build_extract_graph_with_map(ser_eg, tables, num_levels, None, cost_fn)?;
+    Ok((graph, root_class, class_map.len()))
 }
 
 /// Returns the ordered element e-classes inside a `TermBundle`'s `vec-of` child
@@ -1153,17 +1209,21 @@ pub fn bundle_element_classes(graph: &ExtractGraph, bundle_root: usize) -> Vec<u
 /// Builds a priced `ExtractGraph` directly from `ser_eg` using `rime-facts` `Work` and schedule
 /// rates, also recording each extract node's `(Work, reads_state, extra)` for exact DAG work
 /// aggregation (`sum_chosen_work`).
+#[allow(clippy::type_complexity)]
 pub fn build_priced_extract_graph_with_works(
     ser_eg: &egraph_serialize::EGraph,
     tables: &EGraphFactTables,
     spec: &RegionPriceSpec,
     root_name: Option<&str>,
-) -> (
-    ExtractGraph,
-    Option<usize>,
-    BTreeMap<String, usize>,
-    Vec<(Work, bool, f64)>,
-) {
+) -> Result<
+    (
+        ExtractGraph,
+        Option<usize>,
+        BTreeMap<String, usize>,
+        Vec<(Work, bool, f64)>,
+    ),
+    String,
+> {
     let mut node_works = Vec::new();
     let (graph, root_class, class_map) = build_extract_graph_with_map(
         ser_eg,
@@ -1183,8 +1243,8 @@ pub fn build_priced_extract_graph_with_works(
             node_works.push((done, reads_state, extra));
             cost
         },
-    );
-    (graph, root_class, class_map, node_works)
+    )?;
+    Ok((graph, root_class, class_map, node_works))
 }
 
 /// Sums `(Work, extra)` across every unique node reachable from `root_class` in `chosen_by_class`.
@@ -1242,10 +1302,10 @@ pub fn build_priced_extract_graph_for_root(
     tables: &EGraphFactTables,
     spec: &RegionPriceSpec,
     root_name: Option<&str>,
-) -> (ExtractGraph, Option<usize>, BTreeMap<String, usize>) {
+) -> Result<(ExtractGraph, Option<usize>, BTreeMap<String, usize>), String> {
     let (graph, root_class, class_map, _works) =
-        build_priced_extract_graph_with_works(ser_eg, tables, spec, root_name);
-    (graph, root_class, class_map)
+        build_priced_extract_graph_with_works(ser_eg, tables, spec, root_name)?;
+    Ok((graph, root_class, class_map))
 }
 
 /// Builds a priced `ExtractGraph` directly from `ser_eg` using `rime-facts` `Work` and schedule
@@ -1253,11 +1313,182 @@ pub fn build_priced_extract_graph_for_root(
 pub fn build_priced_extract_graph(
     ser_eg: &egraph_serialize::EGraph,
     spec: &RegionPriceSpec,
-) -> (ExtractGraph, Option<usize>, usize) {
+) -> Result<(ExtractGraph, Option<usize>, usize), String> {
     let tables = extract_fact_tables(ser_eg);
     let (graph, root_class, class_map) =
-        build_priced_extract_graph_for_root(ser_eg, &tables, spec, None);
-    (graph, root_class, class_map.len())
+        build_priced_extract_graph_for_root(ser_eg, &tables, spec, None)?;
+    Ok((graph, root_class, class_map.len()))
+}
+
+// ---------------------------------------------------------------------------
+// Native contraction-as-sums layout planner (`engine.sums_plan` + `_sums_order`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum AxisTag {
+    Batch(usize),
+    LeftFree(usize),
+    RightFree(usize),
+    Contracted(usize),
+}
+
+/// Native contraction-as-sums layout plan (`engine.SumsPlan`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SumsLayoutPlan {
+    pub extent: Vec<usize>,
+    pub axes: Vec<usize>,
+    pub spreads: (Vec<usize>, Vec<usize>),
+    pub laid: Option<(Vec<usize>, Vec<usize>)>,
+}
+
+fn topo_sums_order(left: &[AxisTag], right: &[AxisTag], made: &[AxisTag]) -> Option<Vec<AxisTag>> {
+    let mut axes: Vec<AxisTag> = Vec::new();
+    for seq in [made, left, right] {
+        for &ax in seq {
+            if !axes.contains(&ax) {
+                axes.push(ax);
+            }
+        }
+    }
+    let n = axes.len();
+    let idx_of = |ax: AxisTag| -> usize { axes.iter().position(|&a| a == ax).unwrap() };
+    let mut later: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    let mut waiting: Vec<usize> = vec![0; n];
+    for seq in [left, right, made] {
+        for win in seq.windows(2) {
+            let u = idx_of(win[0]);
+            let v = idx_of(win[1]);
+            if later[u].insert(v) {
+                waiting[v] += 1;
+            }
+        }
+    }
+    let mut ready: Vec<usize> = (0..n).filter(|&i| waiting[i] == 0).collect();
+    let mut order = Vec::with_capacity(n);
+    while !ready.is_empty() {
+        let min_pos = ready
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, &node)| node)
+            .map(|(p, _)| p)
+            .unwrap();
+        let taken = ready.remove(min_pos);
+        order.push(axes[taken]);
+        for &next in &later[taken] {
+            waiting[next] -= 1;
+            if waiting[next] == 0 {
+                ready.push(next);
+            }
+        }
+    }
+    if order.len() == n {
+        Some(order)
+    } else {
+        None
+    }
+}
+
+/// Plans how a contraction (`lhs_contracted`, `rhs_contracted`, `lhs_batch`, `rhs_batch`) over
+/// operands of shapes `left` and `right` executes as broadcast + multiply + `reduce_sum`.
+pub fn plan_contraction_sums(
+    lhs_contracted: &[usize],
+    rhs_contracted: &[usize],
+    lhs_batch: &[usize],
+    rhs_batch: &[usize],
+    left: &[usize],
+    right: &[usize],
+) -> Result<SumsLayoutPlan, String> {
+    if lhs_contracted.len() != rhs_contracted.len() || lhs_batch.len() != rhs_batch.len() {
+        return Err("mismatched contraction or batch dimension numbers".into());
+    }
+    let tag_side = |side: usize,
+                    shape: &[usize],
+                    contracted: &[usize],
+                    batch: &[usize]|
+     -> Result<Vec<AxisTag>, String> {
+        let mut out = Vec::with_capacity(shape.len());
+        for ax in 0..shape.len() {
+            if let Some(bi) = batch.iter().position(|&b| b == ax) {
+                out.push(AxisTag::Batch(bi));
+            } else if let Some(ci) = contracted.iter().position(|&c| c == ax) {
+                out.push(AxisTag::Contracted(ci));
+            } else if side == 0 {
+                out.push(AxisTag::LeftFree(ax));
+            } else {
+                out.push(AxisTag::RightFree(ax));
+            }
+        }
+        Ok(out)
+    };
+    let mut named0 = tag_side(0, left, lhs_contracted, lhs_batch)?;
+    let mut named1 = tag_side(1, right, rhs_contracted, rhs_batch)?;
+
+    let mut sizes: BTreeMap<AxisTag, usize> = BTreeMap::new();
+    for (&tag, &ext) in named0.iter().zip(left.iter()) {
+        sizes.insert(tag, ext);
+    }
+    for (&tag, &ext) in named1.iter().zip(right.iter()) {
+        sizes.insert(tag, ext);
+    }
+
+    let mut made: Vec<AxisTag> = (0..lhs_batch.len()).map(AxisTag::Batch).collect();
+    for &tag in &named0 {
+        if matches!(tag, AxisTag::LeftFree(_)) {
+            made.push(tag);
+        }
+    }
+    for &tag in &named1 {
+        if matches!(tag, AxisTag::RightFree(_)) {
+            made.push(tag);
+        }
+    }
+
+    let (order, laid) = if let Some(ord) = topo_sums_order(&named0, &named1, &made) {
+        (ord, None)
+    } else {
+        let sort_side = |named: &[AxisTag]| -> (Vec<AxisTag>, Vec<usize>) {
+            let mut held = named.to_vec();
+            held.sort();
+            let perm: Vec<usize> = held
+                .iter()
+                .map(|t| named.iter().position(|x| x == t).unwrap())
+                .collect();
+            (held, perm)
+        };
+        let (held0, perm0) = sort_side(&named0);
+        let (held1, perm1) = sort_side(&named1);
+        let mut ord = made.clone();
+        for &tag in &held0 {
+            if matches!(tag, AxisTag::Contracted(_)) {
+                ord.push(tag);
+            }
+        }
+        named0 = held0;
+        named1 = held1;
+        (ord, Some((perm0, perm1)))
+    };
+
+    let spread0: Vec<usize> = named0
+        .iter()
+        .map(|t| order.iter().position(|x| x == t).unwrap())
+        .collect();
+    let spread1: Vec<usize> = named1
+        .iter()
+        .map(|t| order.iter().position(|x| x == t).unwrap())
+        .collect();
+    let axes: Vec<usize> = order
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| matches!(t, AxisTag::Contracted(_)))
+        .map(|(i, _)| i)
+        .collect();
+    let extent: Vec<usize> = order.iter().map(|t| sizes[t]).collect();
+    Ok(SumsLayoutPlan {
+        extent,
+        axes,
+        spreads: (spread0, spread1),
+        laid,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1298,6 +1529,28 @@ impl ChunkPriceSpec {
             &self.target,
         )
         .unwrap_or_default()
+    }
+    /// Sums exact `Work` and `extra` over unique `chosen_nodes` and divides by hardware rates ONCE
+    /// (shared single objective across chunk greedy, exact B&B, checked, and MILP extraction).
+    pub fn sum_nodes_to_cost(
+        &self,
+        node_works: &[(Work, f64)],
+        chosen_nodes: &[usize],
+    ) -> MultiLevelCost {
+        let mut total_work = Work::default();
+        let mut total_extra = 0.0f64;
+        for &nid in chosen_nodes {
+            if let Some((done, extra)) = node_works.get(nid) {
+                total_work = total_work.add_parallel(done);
+                total_extra += *extra;
+            }
+        }
+        match self.schedule {
+            PriceSchedule::Walk => MultiLevelCost::from_walk(&total_work, &self.target, total_extra),
+            PriceSchedule::Fused | PriceSchedule::Carry => {
+                MultiLevelCost::from_fused(&total_work, &self.target, total_extra)
+            }
+        }
     }
 }
 
@@ -1517,34 +1770,36 @@ pub fn chunk_node_work_and_extra(
     }
 }
 
-/// Builds a priced `ExtractGraph` for a `Chunk` e-graph AND returns per-node `Work` so
-/// `linear_scan.derive` can compute exact critical-path `span` (`linear_scan._priced`) directly.
+/// Builds a priced `ExtractGraph` for a `Chunk` e-graph AND returns per-node `(Work, extra)` so
+/// `linear_scan.derive` uses one shared reachable-DAG objective across greedy/B&B/MILP and
+/// computes exact critical-path `span` (`linear_scan._priced`) directly.
+#[allow(clippy::type_complexity)]
 pub fn build_priced_chunk_graph(
     ser_eg: &egraph_serialize::EGraph,
     tables: &EGraphFactTables,
     spec: &ChunkPriceSpec,
     root_name: Option<&str>,
-) -> (ExtractGraph, Option<usize>, Vec<Work>) {
-    let mut node_works: Vec<Work> = Vec::new();
+) -> Result<(ExtractGraph, Option<usize>, Vec<(Work, f64)>), String> {
+    let mut node_works: Vec<(Work, f64)> = Vec::new();
     let (graph, root_class, _map) =
         build_extract_graph_with_map(ser_eg, tables, 2, root_name, |node, _arity| {
             let (done, extra) = chunk_node_work_and_extra(node, spec, tables);
-            node_works.push(done.clone());
+            node_works.push((done.clone(), extra));
             match spec.schedule {
                 PriceSchedule::Walk => MultiLevelCost::from_walk(&done, &spec.target, extra),
                 PriceSchedule::Fused | PriceSchedule::Carry => {
                     MultiLevelCost::from_fused(&done, &spec.target, extra)
                 }
             }
-        });
-    (graph, root_class, node_works)
+        })?;
+    Ok((graph, root_class, node_works))
 }
 
 /// Computes exact deduplicated work + critical-path `span` summed along longest chains
 /// over an extracted `Chunk` DAG (`linear_scan._priced`).
 pub fn chunk_critical_path_work(
     graph: &ExtractGraph,
-    node_works: &[Work],
+    node_works: &[(Work, f64)],
     chosen_by_class: &BTreeMap<usize, usize>,
     root_class: usize,
 ) -> Work {
@@ -1561,7 +1816,7 @@ pub fn chunk_critical_path_work(
         };
         let node = &graph.nodes[nid];
         if ready {
-            let own = &node_works[nid];
+            let own = &node_works[nid].0;
             let mut own_no_span = own.clone();
             own_no_span.span = 0.0;
             total = total.add_parallel(&own_no_span);
@@ -1606,6 +1861,7 @@ mod tests {
                 LeafPriceInfo {
                     shape: vec![1024, 1024],
                     dtype: "float32".to_string(),
+                    itemsize_override: None,
                     outside_work: None,
                 },
             );

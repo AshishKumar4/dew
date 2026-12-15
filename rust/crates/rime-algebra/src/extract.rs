@@ -153,10 +153,16 @@ impl MultiLevelCost {
     }
 
     /// Whether `self` is strictly dearer than `optimum` beyond `FEASIBLE_SLACK` (`extract._dearer`).
+    ///
+    /// Guarantees `self.is_dearer_than(optimum) => self.cmp_exact(optimum) == Ordering::Greater`
+    /// across ALL finite and infinite `f64` values, including differences smaller than `FEASIBLE_SLACK`:
+    /// if `self` is strictly cheaper at level `i` (`ours < theirs`), it immediately returns `false`
+    /// rather than treating level `i` as a tie and deferring to a higher tiebreak level.
     pub fn is_dearer_than(&self, optimum: &Self) -> bool {
-        for (mine, best) in self.levels.iter().zip(optimum.levels.iter()) {
-            let ours = mine.valued();
-            let theirs = best.valued();
+        let len = self.levels.len().max(optimum.levels.len());
+        for i in 0..len {
+            let ours = self.levels.get(i).map_or(0.0, Level::valued);
+            let theirs = optimum.levels.get(i).map_or(0.0, Level::valued);
             if ours.is_infinite()
                 && theirs.is_infinite()
                 && ours.is_sign_positive() == theirs.is_sign_positive()
@@ -166,7 +172,37 @@ impl MultiLevelCost {
             if ours > theirs + FEASIBLE_SLACK * theirs.abs() {
                 return true;
             }
-            if theirs > ours + FEASIBLE_SLACK * ours.abs() {
+            if ours < theirs {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Conservative lower-bound pruning check for branch-and-bound: returns `true` ONLY when
+    /// `self` is guaranteed strictly worse than `best` even after a `1e-12` relative downward
+    /// slack covering any floating-point summation-order ULP rounding between partial and complete
+    /// DAG evaluations.
+    pub fn strictly_worse_with_rounding_slack(&self, best: &Self) -> bool {
+        const ROUNDING_SLACK: f64 = 1e-12;
+        let len = self.levels.len().max(best.levels.len());
+        for i in 0..len {
+            let cur = self.levels.get(i).map_or(0.0, Level::valued);
+            let lim = best.levels.get(i).map_or(0.0, Level::valued);
+            if cur.is_infinite()
+                && lim.is_infinite()
+                && cur.is_sign_positive() == lim.is_sign_positive()
+            {
+                continue;
+            }
+            if cur.is_infinite() && cur.is_sign_positive() && lim.is_finite() {
+                return true;
+            }
+            let slack = ROUNDING_SLACK * lim.abs().max(cur.abs());
+            if cur > lim + slack {
+                return true;
+            }
+            if cur + slack < lim {
                 return false;
             }
         }
@@ -512,7 +548,7 @@ pub fn check_acyclic_dense(
 
 /// Checks acyclicity of a class->node assignment starting at `root` (3-color iterative DFS)
 /// and returns the minimal pruned map containing ONLY classes reachable from `root`.
-fn prune_and_check_acyclic(
+pub(crate) fn prune_and_check_acyclic(
     graph: &ExtractGraph,
     root: usize,
     choices: &BTreeMap<usize, usize>,
@@ -790,6 +826,20 @@ pub fn build_milp_base(graph: &ExtractGraph, root: usize) -> SparseMilpBase {
     }
     push_row(&root_row, 1.0, 1.0);
 
+    // Precompute parent candidate nodes for every non-root reachable class so upward reachability
+    // constraints forbid selecting disconnected orphan classes (`sum_{parents} y_p >= sum_{c} y_n`).
+    let mut parents_of: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &owner in &reachable {
+        for &nid in &reach_classes[&owner] {
+            let npos = node_pos[&nid];
+            for &child in &graph.nodes[nid].unique_children {
+                if child != owner && reach_classes.contains_key(&child) {
+                    parents_of.entry(child).or_default().push(npos);
+                }
+            }
+        }
+    }
+
     for &owner in &reachable {
         let members = &reach_classes[&owner];
         let mut cls_row = BTreeMap::new();
@@ -797,6 +847,22 @@ pub fn build_milp_base(graph: &ExtractGraph, root: usize) -> SparseMilpBase {
             cls_row.insert(node_pos[&nid], 1.0);
         }
         push_row(&cls_row, 0.0, 1.0);
+
+        // Non-root upward reachability: a non-root class can only be selected if at least one
+        // active parent node references it. Together with SCC acyclicity, every active class in
+        // every feasible solution is provably reachable from `root` (zero orphan classes).
+        if owner != root {
+            let mut up_row = BTreeMap::new();
+            if let Some(parents) = parents_of.get(&owner) {
+                for &ppos in parents {
+                    *up_row.entry(ppos).or_insert(0.0) += 1.0;
+                }
+            }
+            for &nid in members {
+                *up_row.entry(node_pos[&nid]).or_insert(0.0) -= 1.0;
+            }
+            push_row(&up_row, 0.0, f64::INFINITY);
+        }
 
         for &nid in members {
             let npos = node_pos[&nid];
@@ -842,18 +908,25 @@ pub fn build_milp_base(graph: &ExtractGraph, root: usize) -> SparseMilpBase {
     }
 }
 
-/// Exact multi-level DAG extraction via native Rust branch-and-bound with greedy upper bound.
+/// Exact multi-level DAG extraction via native Rust branch-and-bound sharing the exact same
+/// reachable-DAG objective `price_nodes` as greedy, checked, and MILP extraction.
 ///
-/// Exploits the fact that monotone additive/peak costs can be pruned immediately whenever the
-/// partial chosen DAG already equals or exceeds the best complete DAG found so far at the first
-/// differing lexicographic level. Falls back to returning `NeedsExternalMilp` cleanly if
-/// `step_budget` is exhausted on an unusually large cyclic e-graph.
-pub fn extract_exact_dag(
+/// When `greedy_seed` is provided (e.g. checked extraction), preserves that exact checked candidate
+/// both as the initial upper bound and as `greedy_fallback` on budget exhaustion.
+pub fn extract_exact_dag_with<F>(
     graph: &ExtractGraph,
     root: usize,
     step_budget: usize,
-) -> Option<ExactExtraction> {
-    let greedy = extract_greedy_dag(graph, root)?;
+    greedy_seed: Option<ExtractionResult>,
+    mut price_nodes: F,
+) -> Option<ExactExtraction>
+where
+    F: FnMut(&[usize]) -> MultiLevelCost,
+{
+    let greedy = match greedy_seed {
+        Some(seed) => seed,
+        None => extract_greedy_dag_with(graph, root, &mut price_nodes)?,
+    };
     let best_cost = greedy.total_cost.clone();
     let best_choices = greedy.chosen_by_class.clone();
 
@@ -874,7 +947,7 @@ pub fn extract_exact_dag(
         })
     });
 
-    struct SearchState<'a> {
+    struct SearchState<'a, F> {
         graph: &'a ExtractGraph,
         sorted_nodes: &'a [Vec<usize>],
         root: usize,
@@ -884,14 +957,17 @@ pub fn extract_exact_dag(
         step_budget: usize,
         exhausted: bool,
         can_prune: bool,
+        price_nodes: F,
     }
 
-    fn dfs(
-        st: &mut SearchState<'_>,
+    fn dfs<F>(
+        st: &mut SearchState<'_, F>,
         chosen: &mut BTreeMap<usize, usize>,
+        chosen_vec: &mut Vec<usize>,
         needed: &mut Vec<usize>,
-        cur_cost: &MultiLevelCost,
-    ) {
+    ) where
+        F: FnMut(&[usize]) -> MultiLevelCost,
+    {
         if st.exhausted {
             return;
         }
@@ -901,9 +977,13 @@ pub fn extract_exact_dag(
             return;
         }
 
-        // Prune: when all node costs are non-negative, `cur_cost` is a valid lower bound on completion.
-        if st.can_prune && cur_cost.cmp_exact(&st.best_cost) != Ordering::Less {
-            return;
+        // Conservative lower-bound prune on the exact reachable-DAG objective (only when all
+        // node costs are non-negative, with 1e-12 downward slack for summation-order ULP safety).
+        if st.can_prune && !chosen_vec.is_empty() {
+            let lb = (st.price_nodes)(chosen_vec);
+            if lb.strictly_worse_with_rounding_slack(&st.best_cost) {
+                return;
+            }
         }
 
         // Find next undecided needed class (prefer classes with smallest branching factor).
@@ -923,12 +1003,17 @@ pub fn extract_exact_dag(
         }
 
         let Some(idx) = pick_idx else {
-            // Complete DAG! Check acyclicity and update incumbent.
-            if is_choice_map_acyclic(st.graph, st.root, chosen)
-                && cur_cost.cmp_exact(&st.best_cost) == Ordering::Less
-            {
-                st.best_cost = cur_cost.clone();
-                st.best_choices = chosen.clone();
+            // Complete DAG! Verify acyclicity, canonicalize reachable chosen nodes, and score with
+            // the EXACT same reachable-DAG objective used by greedy, checked, and MILP.
+            if let Some(pruned) = prune_and_check_acyclic(st.graph, st.root, chosen) {
+                let mut leaf_nodes: Vec<usize> = pruned.values().copied().collect();
+                leaf_nodes.sort_unstable();
+                leaf_nodes.dedup();
+                let leaf_cost = (st.price_nodes)(&leaf_nodes);
+                if leaf_cost.cmp_exact(&st.best_cost) == Ordering::Less {
+                    st.best_cost = leaf_cost;
+                    st.best_choices = pruned;
+                }
             }
             return;
         };
@@ -937,19 +1022,23 @@ pub fn extract_exact_dag(
         let candidates = &st.sorted_nodes[cls];
         for &nid in candidates {
             chosen.insert(cls, nid);
-            let next_cost = cur_cost.add_cost(&st.graph.nodes[nid].cost);
-            if (!st.can_prune || next_cost.cmp_exact(&st.best_cost) == Ordering::Less)
-                && is_partial_acyclic(st.graph, cls, chosen)
-            {
+            chosen_vec.push(nid);
+            let feasible = is_partial_acyclic(st.graph, cls, chosen);
+            let within_bound = feasible
+                && (!st.can_prune
+                    || !(st.price_nodes)(chosen_vec)
+                        .strictly_worse_with_rounding_slack(&st.best_cost));
+            if within_bound {
                 let prev_len = needed.len();
                 for &ch in &st.graph.nodes[nid].unique_children {
                     if !chosen.contains_key(&ch) && !needed.contains(&ch) {
                         needed.push(ch);
                     }
                 }
-                dfs(st, chosen, needed, &next_cost);
+                dfs(st, chosen, chosen_vec, needed);
                 needed.truncate(prev_len);
             }
+            chosen_vec.pop();
             chosen.remove(&cls);
             if st.exhausted {
                 return;
@@ -967,11 +1056,12 @@ pub fn extract_exact_dag(
         step_budget,
         exhausted: false,
         can_prune: all_non_negative,
+        price_nodes,
     };
     let mut chosen = BTreeMap::new();
+    let mut chosen_vec = Vec::new();
     let mut needed = vec![root];
-    let zero = MultiLevelCost::zero(graph.num_levels);
-    dfs(&mut st, &mut chosen, &mut needed, &zero);
+    dfs(&mut st, &mut chosen, &mut chosen_vec, &mut needed);
 
     if st.exhausted {
         let milp = build_milp_base(graph, root);
@@ -989,6 +1079,17 @@ pub fn extract_exact_dag(
         chosen_nodes,
         total_cost: st.best_cost,
     }))
+}
+
+/// Exact multi-level DAG extraction using `ExtractGraph::price_chosen`.
+pub fn extract_exact_dag(
+    graph: &ExtractGraph,
+    root: usize,
+    step_budget: usize,
+) -> Option<ExactExtraction> {
+    extract_exact_dag_with(graph, root, step_budget, None, |nodes| {
+        graph.price_chosen(nodes)
+    })
 }
 
 /// Checks that inserting a choice at `start_cls` does not close any cycle in the partial choice map.
@@ -1115,67 +1216,191 @@ mod tests {
         };
         assert_eq!(exact.chosen_nodes, vec![1]);
     }
+
+    #[test]
+    fn dearer_respects_sub_tolerance_strict_ordering() {
+        // Counterexample from AstraRustReviewer-2:
+        // a = (1 - 2^-25, 2), b = (1, 1): a is STRICTLY cheaper at level 0 so MUST NOT be dearer!
+        let a = MultiLevelCost {
+            levels: vec![
+                Level::new(vec![1.0 - 2.0_f64.powi(-25)], 0.0, 0.0),
+                Level::new(vec![2.0], 0.0, 0.0),
+            ],
+        };
+        let b = MultiLevelCost {
+            levels: vec![
+                Level::new(vec![1.0], 0.0, 0.0),
+                Level::new(vec![1.0], 0.0, 0.0),
+            ],
+        };
+        assert_eq!(a.cmp_exact(&b), Ordering::Less);
+        assert!(!a.is_dearer_than(&b));
+
+        // When a is slightly higher within tolerance at level 0 and strictly higher at level 1,
+        // is_dearer_than is true AND cmp_exact is Greater.
+        let c = MultiLevelCost {
+            levels: vec![
+                Level::new(vec![1.0 + 2.0_f64.powi(-25)], 0.0, 0.0),
+                Level::new(vec![2.0], 0.0, 0.0),
+            ],
+        };
+        assert!(c.is_dearer_than(&b));
+        assert_eq!(c.cmp_exact(&b), Ordering::Greater);
+    }
+
+    #[test]
+    fn milp_base_upward_reachability_forbids_orphan_classes() {
+        // Class 0 -> choice A (leaf 0, cost 1) OR choice B (child class 1, cost 2).
+        // Class 1 -> leaf 1 (cost 0). An orphan selection y_0A=1 AND y_1=1 must violate upward row!
+        let mut g = ExtractGraph::new(2, 1);
+        g.add_node(0, "a", vec![], single_level(1.0));
+        g.add_node(0, "b", vec![1], single_level(2.0));
+        g.add_node(1, "orphan_leaf", vec![], single_level(0.0));
+        let milp = build_milp_base(&g, 0);
+        // Evaluate row residuals for y = [1 (0a), 0 (0b), 1 (1_leaf)]:
+        let y = [1.0, 0.0, 1.0];
+        let mut violated = false;
+        for r in 0..milp.row_lower.len() {
+            let mut sum = 0.0;
+            for k in milp.row_indptr[r]..milp.row_indptr[r + 1] {
+                let col = milp.row_indices[k];
+                if col < y.len() {
+                    sum += milp.row_data[k] * y[col];
+                }
+            }
+            if sum < milp.row_lower[r] - 1e-9 || sum > milp.row_upper[r] + 1e-9 {
+                violated = true;
+            }
+        }
+        assert!(violated, "orphan selection must be infeasible under MILP base constraints");
+    }
 }
 
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
 
-    /// Proves `check_acyclic_dense` rejects every cycle on 3-class graphs and accepts every
-    /// valid acyclic choice map, returning the exact reachable set with zero panics.
+    /// Proves `check_acyclic_dense` on 4-class branching/diamond graphs (outdegree up to 2):
+    /// rejects every reachable cycle and accepts every valid DAG with exact reachability.
     #[kani::proof]
-    #[kani::unwind(8)]
-    fn kani_acyclic_dense_rejects_cycles_and_accepts_dags() {
-        let c0: usize = kani::any();
+    #[kani::unwind(10)]
+    fn kani_acyclic_dense_rejects_cycles_and_accepts_branching_dags() {
+        // Class 0 has 2 outgoing edges (branching root -> c0a, c0b).
+        // Classes 1, 2, 3 each have 0 or 1 outgoing edge (can form diamonds AND cycles).
+        let c0a: usize = kani::any();
+        let c0b: usize = kani::any();
         let c1: usize = kani::any();
         let c2: usize = kani::any();
-        let has0: bool = kani::any();
+        let c3: usize = kani::any();
         let has1: bool = kani::any();
         let has2: bool = kani::any();
-        kani::assume(c0 < 3 && c1 < 3 && c2 < 3);
+        let has3: bool = kani::any();
+        kani::assume(c0a < 4 && c0b < 4 && c1 < 4 && c2 < 4 && c3 < 4);
 
-        let e0_arr = [c0];
-        let e1_arr = [c1];
-        let e2_arr = [c2];
+        let adj0 = [c0a, c0b];
+        let adj1 = [c1];
+        let adj2 = [c2];
+        let adj3 = [c3];
         let empty: [usize; 0] = [];
-        let children_of: [&[usize]; 3] = [
-            if has0 { &e0_arr[..] } else { &empty[..] },
-            if has1 { &e1_arr[..] } else { &empty[..] },
-            if has2 { &e2_arr[..] } else { &empty[..] },
+        let children_of: [&[usize]; 4] = [
+            &adj0[..],
+            if has1 { &adj1[..] } else { &empty[..] },
+            if has2 { &adj2[..] } else { &empty[..] },
+            if has3 { &adj3[..] } else { &empty[..] },
         ];
-        let present = [true, true, true];
+        let present = [true; 4];
 
-        // Ground-truth cycle reachability from root 0 on this 3-vertex functional graph.
-        let mut cur = 0usize;
-        let mut visited = [false; 3];
-        let mut true_cycle = false;
-        for _ in 0..4 {
-            if visited[cur] {
-                true_cycle = true;
-                break;
+        // Ground-truth transitive reachability matrix via Floyd-Warshall (4 vertices).
+        let mut adj = [[false; 4]; 4];
+        adj[0][c0a] = true;
+        adj[0][c0b] = true;
+        if has1 {
+            adj[1][c1] = true;
+        }
+        if has2 {
+            adj[2][c2] = true;
+        }
+        if has3 {
+            adj[3][c3] = true;
+        }
+        let mut reach_mat = adj;
+        let mut k = 0usize;
+        while k < 4 {
+            let mut i = 0usize;
+            while i < 4 {
+                let mut j = 0usize;
+                while j < 4 {
+                    if reach_mat[i][k] && reach_mat[k][j] {
+                        reach_mat[i][j] = true;
+                    }
+                    j += 1;
+                }
+                i += 1;
             }
-            visited[cur] = true;
-            let next = match cur {
-                0 if has0 => Some(c0),
-                1 if has1 => Some(c1),
-                2 if has2 => Some(c2),
-                _ => None,
-            };
-            match next {
-                Some(nx) => cur = nx,
-                None => break,
+            k += 1;
+        }
+        let mut reachable_gt = [false; 4];
+        reachable_gt[0] = true;
+        let mut v = 0usize;
+        while v < 4 {
+            if reach_mat[0][v] {
+                reachable_gt[v] = true;
             }
+            v += 1;
+        }
+        let mut has_reachable_cycle = false;
+        let mut u = 0usize;
+        while u < 4 {
+            if reachable_gt[u] && reach_mat[u][u] {
+                has_reachable_cycle = true;
+            }
+            u += 1;
         }
 
-        let res = check_acyclic_dense(3, 0, &children_of, &present);
-        assert_eq!(res.is_none(), true_cycle);
+        let res = check_acyclic_dense(4, 0, &children_of, &present);
+        assert_eq!(res.is_none(), has_reachable_cycle);
         if let Some(reach) = res {
-            assert_eq!(reach.len(), 3);
-            assert!(reach[0]);
-            for cls in 0..3 {
-                assert_eq!(reach[cls], visited[cls]);
+            let mut idx = 0usize;
+            while idx < 4 {
+                assert_eq!(reach[idx], reachable_gt[idx]);
+                idx += 1;
             }
         }
+    }
+
+    /// Proves that `extract_exact_dag_with` on a 4-class branching shared-diamond e-graph with
+    /// arbitrary non-negative integer costs ALWAYS equals the exhaustive global optimum (never
+    /// falsely prunes a shared-choice diamond optimum).
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn kani_branching_diamond_exact_extraction_matches_exhaustive() {
+        let d1: u8 = kani::any();
+        let u1: u8 = kani::any();
+        let d2: u8 = kani::any();
+        let u2: u8 = kani::any();
+        let sh: u8 = kani::any();
+
+        let single = |v: u8| MultiLevelCost {
+            levels: vec![Level::new(vec![v as f64], 0.0, 0.0)],
+        };
+        let mut g = ExtractGraph::new(4, 1);
+        g.add_node(0, "root", vec![1, 2], single(0));
+        g.add_node(1, "direct1", vec![], single(d1));
+        g.add_node(1, "shared1", vec![3], single(u1));
+        g.add_node(2, "direct2", vec![], single(d2));
+        g.add_node(2, "shared2", vec![3], single(u2));
+        g.add_node(3, "shared", vec![], single(sh));
+
+        let ExactExtraction::Solved(exact) = extract_exact_dag(&g, 0, 1000).unwrap() else {
+            panic!("small 4-class diamond must solve within budget");
+        };
+        // Exhaustive minimum over all 4 combinations of (class 1 choice, class 2 choice):
+        let c_dd = (d1 as u16) + (d2 as u16);
+        let c_ds = (d1 as u16) + (u2 as u16) + (sh as u16);
+        let c_sd = (u1 as u16) + (d2 as u16) + (sh as u16);
+        let c_ss = (u1 as u16) + (u2 as u16) + (sh as u16);
+        let gt_min = c_dd.min(c_ds).min(c_sd).min(c_ss) as f64;
+        assert_eq!(exact.total_cost.levels[0].valued(), gt_min);
     }
 
     /// Proves the monotonicity invariant required by `extract_exact_dag`'s branch-and-bound
@@ -1206,19 +1431,34 @@ mod kani_proofs {
     }
 
     /// Proves that `is_dearer_than` strictly implies `cmp_exact == Ordering::Greater` across
-    /// 2-level lexicographic costs (including tie-break when level 0 is equal or `+inf`).
+    /// 2-level lexicographic costs INCLUDING sub-`1e-6` fractional perturbations (e.g. `1 +/- 2^-25`)
+    /// and rate-derived prices.
     #[kani::proof]
     #[kani::unwind(4)]
     fn kani_dearer_implies_greater() {
-        let a0: u16 = kani::any();
-        let a1: u16 = kani::any();
-        let b0: u16 = kani::any();
-        let b1: u16 = kani::any();
+        // Test fractional perturbations down to 2^-25 around base scale `1.0`, plus `+inf`.
+        let base_a: u8 = kani::any();
+        let base_b: u8 = kani::any();
+        let frac_a: i8 = kani::any();
+        let frac_b: i8 = kani::any();
+        let a1: u8 = kani::any();
+        let b1: u8 = kani::any();
         let a0_inf: bool = kani::any();
         let b0_inf: bool = kani::any();
+        kani::assume(base_a <= 4 && base_b <= 4);
+        kani::assume(frac_a >= -4 && frac_a <= 4 && frac_b >= -4 && frac_b <= 4);
 
-        let va0 = if a0_inf { f64::INFINITY } else { a0 as f64 };
-        let vb0 = if b0_inf { f64::INFINITY } else { b0 as f64 };
+        let step = 2.0_f64.powi(-25); // 2.98e-8 << FEASIBLE_SLACK (1e-6)!
+        let va0 = if a0_inf {
+            f64::INFINITY
+        } else {
+            ((base_a as f64) + (frac_a as f64) * step).max(0.0)
+        };
+        let vb0 = if b0_inf {
+            f64::INFINITY
+        } else {
+            ((base_b as f64) + (frac_b as f64) * step).max(0.0)
+        };
         let ca = MultiLevelCost {
             levels: vec![
                 Level::new(vec![va0], 0.0, 0.0),

@@ -80,7 +80,7 @@ def register_moment_resources(session, builder: ProgramBuilder, region: terms.Re
                               reductions: tuple[Term, ...]) -> None:
     """Registers the moment rules' resources (`comp_gt`, `zero_of`, `one_of`, `filled`, `unreduced`) in
     deterministic first-reached order."""
-    def registered(func_name: str, args: tuple[object, ...], primitive, params: dict) -> None:
+    def registered(func_name: str, args: tuple[int | Term, ...], primitive, params: dict) -> None:
         region.params.append((primitive, params))
         builder.emit_set(func_name, args, len(region.params) - 1)
 

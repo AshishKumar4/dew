@@ -634,6 +634,60 @@ impl RulesetSpec {
     }
 }
 
+/// Output of compiling a runtime-registered ruleset through the exact same `RuleSpec` pipeline as
+/// built-in rulesets (zero duplicate Python rule compiler or head-pattern indexer).
+#[derive(Debug, Clone)]
+pub struct CompiledRuntimeRuleset {
+    pub egglog_source: String,
+    pub head_patterns: BTreeMap<&'static str, Vec<Vec<(&'static str, usize)>>>,
+    pub root_primitives: Vec<&'static str>,
+    pub max_lhs_depth: usize,
+    pub headless_rule_indices: Vec<usize>,
+}
+
+/// Compiles runtime-declared `RuleSpec` rules through the single canonical `ast.rs` pipeline:
+/// emits egglog syntax, derives window-opening head patterns, root primitives, max LHS depth,
+/// and reports any headless rules (`rules.register`).
+pub fn compile_runtime_ruleset(
+    egglog_id: &str,
+    rules: &[RuleSpec],
+) -> CompiledRuntimeRuleset {
+    let mut egglog_source = format!("(ruleset {egglog_id})\n");
+    let mut head_patterns: BTreeMap<&'static str, Vec<Vec<(&'static str, usize)>>> =
+        BTreeMap::new();
+    let mut root_primitives: Vec<&'static str> = Vec::new();
+    let mut max_lhs_depth: usize = 1;
+    let mut headless_rule_indices = Vec::new();
+
+    for (idx, rule) in rules.iter().enumerate() {
+        rule.write_egglog(egglog_id, &mut egglog_source);
+        egglog_source.push('\n');
+        max_lhs_depth = max_lhs_depth.max(rule.lhs_depth());
+        if let Some((root, pattern)) = rule.head_pattern() {
+            root_primitives.push(root);
+            let entry = head_patterns.entry(root).or_default();
+            if !entry.contains(&pattern) {
+                entry.push(pattern);
+            }
+        } else {
+            headless_rule_indices.push(idx);
+        }
+    }
+    for patterns in head_patterns.values_mut() {
+        patterns.sort();
+    }
+    root_primitives.sort_unstable();
+    root_primitives.dedup();
+
+    CompiledRuntimeRuleset {
+        egglog_source,
+        head_patterns,
+        root_primitives,
+        max_lhs_depth,
+        headless_rule_indices,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

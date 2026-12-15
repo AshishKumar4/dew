@@ -1589,8 +1589,7 @@ class _RegionEncoder:
         encoded: list[str] = []
         for eff in effects:
             if isinstance(eff, jax_effects.JaxprInputEffect):
-                inp = getattr(eff, "input", None)
-                place = local_vars.get(id(inp)) if inp is not None else getattr(eff, "input_index", None)
+                place = local_vars.get(id(eff.input))
                 if place is not None:
                     encoded.append(f"in:{type(eff).__module__}.{type(eff).__qualname__}:{place}")
                     continue

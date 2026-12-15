@@ -608,7 +608,7 @@ def derive(extents: Extents, *, corrects: bool, schedule: cost.Schedule, precisi
         extents.values,
         extents.decay_keys,
         extents.readout_stride,
-        setting.target(),
+        schedule.facts,
         cost.schedule_name(schedule),
         precision_names,
         asks_default,

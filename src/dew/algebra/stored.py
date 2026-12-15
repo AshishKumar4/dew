@@ -194,23 +194,20 @@ def loaded(name: str, region: terms.Region, assembled: Callable[..., _Forms], *,
     entry, else from the read-only ones (`shipped`). An entry that fails to open, or of its own text fails to
     decode, raises, its path named: entries are keyed by the code, egglog and JAX that read them (`key`), so
     such an entry is no state a run leaves, and none is ever read in its region's place."""
-    for held in (directory(), shipped()):
-        path = os.path.join(held, f"{name}.json")
-        try:
-            with open(path, "rb") as file:
-                text = file.read()
-            break
-        except FileNotFoundError:
-            continue
-    else:
+    try:
+        found = _rime.algebra_store_read_from_dirs(
+            [directory(), shipped()], f"{name}.json", _store_key(name)
+        )
+    except _rime.StoreTornError:
+        _log.info("the stored derivation %s is torn: derived afresh and written whole", name)
+        return None
+    if found is None:
         _log.debug("no stored derivation %s: derived afresh", name)
         return None
+    path, payload = found
     try:
-        record = _record(name, text)
+        record = _decode_payload(payload)
         made = bound(record, region, assembled, rescaled=rescaled)
-    except Torn:
-        _log.info("the stored derivation %s is torn: derived afresh and written whole", path)
-        return None
     except (KeyError, TypeError, ValueError, IndexError, OverflowError, RecursionError) as failed:
         raise ValueError(f"the stored derivation {path} fails to read: {failed}") from failed
     records.record_stored("hit")
@@ -294,6 +291,13 @@ def _store_key(name: str) -> str:
     return _rime.blake3_domain_bytes("dew.algebra.stored.v1", name.encode("utf-8"))
 
 
+def _decode_payload(payload: bytes, layout: int = FORMAT) -> dict:
+    record = json.loads(payload.decode("utf-8"))
+    if not isinstance(record, dict) or record.get("format") != layout:
+        raise ValueError("an entry of another layout")
+    return record
+
+
 def _record(name: str, text: bytes, layout: int = FORMAT) -> dict:
     """The record an entry `name` of `text` holds, BLAKE3-verified by `rime-algebra` (`RIMEDER1`)
     before JSON decoding (`Torn` on checksum/magic/key failure) and checked against `layout`."""
@@ -301,16 +305,20 @@ def _record(name: str, text: bytes, layout: int = FORMAT) -> dict:
         payload = _rime.algebra_store_decode(_store_key(name), text)
     except _rime.StoreTornError as err:
         raise Torn(str(err)) from None
-    record = json.loads(payload.decode("utf-8"))
-    if not isinstance(record, dict) or record.get("format") != layout:
-        raise ValueError("an entry of another layout")
-    return record
+    return _decode_payload(payload, layout)
 
 
 def _framed(name: str, record: Mapping) -> bytes:
     """`record` encoded as a self-verifying `RIMEDER1` BLAKE3 binary frame bound to `name`."""
     body = json.dumps(record, sort_keys=True).encode("utf-8")
     return _rime.algebra_store_encode(_store_key(name), body)
+
+
+def _write_framed(path: str, name: str, record: Mapping) -> None:
+    if _one_directory(directory(), shipped()):
+        raise Unstated("Dew's cache is the read-only store (`DEW_DERIVATIONS`), never written")
+    body = json.dumps(record, sort_keys=True).encode("utf-8")
+    _rime.algebra_store_write_file(path, _store_key(name), body)
 
 
 def stored(name: str, region: terms.Region, params_from: int, literals_from: int, shapes_from: int,
@@ -356,11 +364,9 @@ def encoded_parameter(primitive: Primitive, params: Mapping) -> list:
 
 
 def written(name: str, record: Mapping) -> None:
-    """`record` written as the entry `name` in Dew's cache; `Unstated` where Dew's cache is the read-only
-    store, `OSError` where it cannot be written. Renamed into place whole but not flushed to the disk first
-    (`durable=False`): an entry is read only where its digest is its own (`_record`), so one a crash leaves
-    torn is a miss, derived again (110 flushes, 1.1 s of a cold laws case's 54 s)."""
-    _write(os.path.join(directory(), f"{name}.json"), _framed(name, record))
+    """`record` written as the entry `name` in Dew's cache via Rust `rime-algebra`'s atomic `RIMEDER1`
+    file store (`Unstated` where Dew's cache is the read-only store, `OSError` on write failure)."""
+    _write_framed(os.path.join(directory(), f"{name}.json"), name, record)
 
 
 def _write(path: str, text: str | bytes) -> None:
@@ -422,15 +428,17 @@ def verdict(name: str, width: int) -> Verdict:
     and whether a file its read found was refused: all of one read, so a verdict another process keeps after
     it found none never reads as refused (row 15830)."""
     try:
-        with open(_verdict_path(name), "rb") as file:
-            text = file.read()
-    except FileNotFoundError:
-        return Verdict(None, refused=False)
+        payload = _rime.algebra_store_read_file(_verdict_path(name), _store_key(name))
+    except _rime.StoreTornError as error:
+        _log.debug("the oracle's verdict %s is torn: %s", name, error)
+        return Verdict(None, refused=True)
     except OSError as error:
         _log.debug("the oracle's verdict %s not read: %s", name, error)
         return Verdict(None, refused=True)
+    if payload is None:
+        return Verdict(None, refused=False)
     try:
-        record = _record(name, text, VERDICT_FORMAT)
+        record = _decode_payload(payload, VERDICT_FORMAT)
         optimum, chosen = float(record["optimum"]), np.asarray(record["chosen"], float)
     except (ValueError, TypeError, KeyError, RecursionError) as error:
         _log.debug("the oracle's verdict %s not read: %s", name, error)
@@ -448,7 +456,7 @@ def keep_verdict(name: str, optimum: float, chosen: np.ndarray) -> None:
     try:
         record = {"format": VERDICT_FORMAT, "optimum": float(optimum),
                   "chosen": np.asarray(chosen, float).tolist()}
-        _write(_verdict_path(name), _framed(name, record))
+        _write_framed(_verdict_path(name), name, record)
     except (OSError, Unstated) as error:
         _log.debug("the oracle's verdict %s not kept: %s", name, error)
 
@@ -473,7 +481,16 @@ def verdict_code(*writers: Callable) -> str | None:
         digest_size=20,
     )
     try:
-        for function in (*writers, verdict, keep_verdict, _verdict_path, _write, _record, _framed, _store_key):
+        codec_fns = (
+            *writers,
+            verdict,
+            keep_verdict,
+            _verdict_path,
+            _write_framed,
+            _decode_payload,
+            _store_key,
+        )
+        for function in codec_fns:
             digest.update(_syntax(function).encode())
     except (OSError, TypeError) as unread:
         _log.info("the oracle's verdicts are neither read nor kept: their code is unread: %s", unread)

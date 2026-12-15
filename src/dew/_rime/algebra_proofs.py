@@ -1,7 +1,8 @@
 """Thin JAX-Var adapter over Rime's native Rust proof analyzer (`rime-algebra::proofs`).
 
-Replaces `dew.algebra._proofs` (805 LOC) by delegating all interval, sign, floor, overflow,
-L2-norm denominator (`NormTrack`), and softmax shift/sum (`SoftmaxTrack`) math to `_rime`.
+Delegates all interval, sign, floor, overflow, equation transfer, NaN-guard refinement,
+proven-entry merging, L2-norm denominator (`NormTrack`), and softmax shift/sum (`SoftmaxTrack`)
+reasoning to `_rime`.
 """
 
 from __future__ import annotations
@@ -20,6 +21,8 @@ from jax.extend import core as jcore
 from jax.typing import DTypeLike
 
 type Magnitude = int
+type ProofDType = str | np.dtype | DTypeLike | jax.dtypes.extended
+type HostValue = np.ndarray | jax.Array | jax_core.Tracer | int | float | bool | complex
 
 NOTHING: int = _rime.ALGEBRA_NOTHING
 UNIT: int = _rime.ALGEBRA_UNIT
@@ -37,29 +40,48 @@ class Proven(NamedTuple):
     apart: Apart
 
 
-def _dtype_name(dtype: object) -> str:
+def dtype_name_and_bytes(dtype: ProofDType) -> tuple[str, int | None]:
+    """Canonical Rust dtype name and physical byte width for any JAX/NumPy dtype.
+
+    Preserves typed PRNG keys (`jax.dtypes.extended`) with their physical byte width and symbolic
+    `float0` tangents with 0 bytes without calling `np.dtype` on extended dtypes or coercing to fp32.
+    """
     if isinstance(dtype, str):
-        return dtype
-    if isinstance(dtype, np.dtype):
-        return dtype.name
-    if getattr(dtype, "name", None) and not isinstance(dtype, type):
-        return str(dtype.name)
-    return np.dtype(dtype).name
+        return dtype, None
+    if dtype == jax.dtypes.float0:
+        return "float0", 0
+    if isinstance(dtype, jax.dtypes.extended) or jnp.issubdtype(dtype, jax.dtypes.extended):
+        physical = jax_core.physical_aval(ShapedArray((), dtype))
+        byte_size = math.prod(physical.shape) * int(physical.dtype.itemsize)
+        return f"prng_key:{dtype}", byte_size
+    resolved = dtype if isinstance(dtype, np.dtype) else np.dtype(dtype)
+    return resolved.name, int(resolved.itemsize)
 
 
-def typed_key(value: object) -> bool:
-    """Whether `value` holds typed PRNG keys (`jax.random.key`), whose bits NumPy cannot read."""
-    dtype = getattr(value, "dtype", None)
+def _dtype_name(dtype: ProofDType) -> str:
+    return dtype_name_and_bytes(dtype)[0]
+
+
+def is_opaque_dtype(dtype: ProofDType) -> bool:
+    """Whether `dtype` is a JAX extended dtype (typed PRNG key) or symbolic `float0` tangent."""
+    if isinstance(dtype, str):
+        return dtype in ("float0", "void", "token") or dtype.startswith(("prng_key", "key<"))
     return (
-        dtype is not None
-        and not isinstance(dtype, (str, np.dtype))
-        and jnp.issubdtype(dtype, jax.dtypes.prng_key)
+        dtype == jax.dtypes.float0
+        or isinstance(dtype, jax.dtypes.extended)
+        or jnp.issubdtype(dtype, jax.dtypes.extended)
     )
 
 
-def _shape_of(atom: object) -> tuple[int, ...]:
-    aval = getattr(atom, "aval", None)
-    return tuple(int(dim) for dim in aval.shape) if isinstance(aval, ShapedArray) else ()
+def typed_key(value: HostValue) -> bool:
+    """Whether `value` holds typed PRNG keys (`jax.random.key`), whose bits NumPy cannot read."""
+    if not isinstance(value, (jax.Array, jax_core.Tracer, np.ndarray)):
+        return False
+    return jnp.issubdtype(value.dtype, jax.dtypes.prng_key)
+
+
+def _shape_of(atom: jcore.Atom) -> tuple[int, ...]:
+    return tuple(int(dim) for dim in atom.aval.shape) if isinstance(atom.aval, ShapedArray) else ()
 
 
 def _reduced(equation: jcore.JaxprEqn) -> int:
@@ -67,8 +89,10 @@ def _reduced(equation: jcore.JaxprEqn) -> int:
     return math.prod(shape[axis] for axis in equation.params["axes"])
 
 
-def _host_array(value: object) -> np.ndarray | None:
+def _host_array(value: HostValue) -> np.ndarray | None:
     if typed_key(value) or isinstance(value, (jax_core.Tracer, jax.Array)):
+        return None
+    if isinstance(value, np.ndarray) and value.dtype == jax.dtypes.float0:
         return None
     return np.asarray(value)
 
@@ -81,9 +105,9 @@ def _floor_log2(value: float) -> int:
     return int(_rime.algebra_floor_log2(float(value)))
 
 
-def _magnitude(value: object) -> Magnitude | None:
+def _magnitude(value: HostValue) -> Magnitude | None:
     array = _host_array(value)
-    if array is None:
+    if array is None or is_opaque_dtype(array.dtype):
         return None
     if not (jnp.issubdtype(array.dtype, jnp.number) or array.dtype == bool):
         return None
@@ -100,13 +124,13 @@ def _declared(declared: float | tuple[float, float] | Proven | None) -> Magnitud
     return _log2(largest) if math.isfinite(largest) else None
 
 
-def _held_apart(apart: Apart, dtype: object) -> Apart:
+def _held_apart(apart: Apart, dtype: ProofDType) -> Apart:
     return _rime.algebra_held_apart(apart, _dtype_name(dtype))
 
 
-def _constant_apart(value: object) -> Apart:
+def _constant_apart(value: HostValue) -> Apart:
     array = _host_array(value)
-    if array is None:
+    if array is None or is_opaque_dtype(array.dtype):
         return NOWHERE
     is_float = jnp.issubdtype(array.dtype, jnp.floating)
     is_int = jnp.issubdtype(array.dtype, jnp.integer)
@@ -120,14 +144,14 @@ def _constant_apart(value: object) -> Apart:
         return NOWHERE
     if values.size == 1:
         scalar = float(values.reshape(()))
-        return _rime.algebra_constant_float_apart(
-            [scalar], bool(array.ndim == 0 and array.dtype == np.float32)
-        )
+        scalar_f32 = bool(array.ndim == 0 and array.dtype == np.float32)
+        return _rime.algebra_constant_float_apart([scalar], scalar_f32)
     low = float(np.min(values))
     high = float(np.max(values))
     least_abs = float(np.min(np.abs(values)))
     signed_least = -least_abs if high <= 0.0 else least_abs
-    return _rime.algebra_constant_float_apart([low, high, signed_least], False)
+    not_scalar_f32 = False
+    return _rime.algebra_constant_float_apart([low, high, signed_least], not_scalar_f32)
 
 
 def _declared_apart(declared: float | tuple[float, float] | Proven | None) -> Apart:
@@ -141,15 +165,17 @@ def _declared_apart(declared: float | tuple[float, float] | Proven | None) -> Ap
     return _rime.algebra_declared_interval_apart(float(low), float(high))
 
 
-def _within(bound: Magnitude | None, dtype: object) -> bool:
+def _within(bound: Magnitude | None, dtype: ProofDType) -> bool:
     return bool(_rime.algebra_within(bound, _dtype_name(dtype)))
 
 
-def _apart_of(atom: object, apart: Mapping[jcore.Var, Apart]) -> Apart:
+def _apart_of(atom: jcore.Atom, apart: Mapping[jcore.Var, Apart]) -> Apart:
     if isinstance(atom, jcore.Literal):
+        if isinstance(atom.aval, ShapedArray) and is_opaque_dtype(atom.aval.dtype):
+            return NOWHERE
         if isinstance(atom.val, (jax_core.Tracer, jax.Array)) and not typed_key(atom.val):
             return _held_apart(WHOLE, atom.aval.dtype) if isinstance(atom.aval, ShapedArray) else NOWHERE
-        dtype = atom.val.dtype if typed_key(atom.val) else np.asarray(atom.val).dtype
+        dtype: ProofDType = atom.val.dtype if typed_key(atom.val) else np.asarray(atom.val).dtype
         return _held_apart(_constant_apart(atom.val), dtype)
     return apart.get(atom, NOWHERE)
 
@@ -162,15 +188,10 @@ def _shared_sign(operands: Sequence[Apart], bounds: Sequence[Magnitude | None]) 
     return int(_rime.algebra_shared_sign(list(operands), list(bounds)))
 
 
-def _keeps_sign(source: object, out: object) -> bool:
+def _keeps_sign(source: jcore.Atom, out: jcore.Var) -> bool:
     if not (isinstance(source.aval, ShapedArray) and isinstance(out.aval, ShapedArray)):
         return False
     return bool(_rime.algebra_keeps_sign(_dtype_name(source.aval.dtype), _dtype_name(out.aval.dtype)))
-
-
-def _integer_range(dtype: object) -> Magnitude:
-    integers = jnp.iinfo(dtype)
-    return int(integers.bits - (integers.min < 0))
 
 
 def _extremes(name: str, operands: list[Apart], bounds: list[Magnitude | None]) -> Apart:
@@ -182,7 +203,7 @@ def _transcendental_apart(name: str, first: Apart, bound: Magnitude | None) -> A
 
 
 def _power_apart(
-    equation: jcore.JaxprEqn, operand: Apart, bound: Magnitude | None, dtype: DTypeLike
+    equation: jcore.JaxprEqn, operand: Apart, bound: Magnitude | None, dtype: ProofDType
 ) -> Apart:
     power = 2 if equation.primitive is jax.lax.square_p else int(equation.params["y"])
     return _rime.algebra_power_apart(power, operand, bound, _dtype_name(dtype))
@@ -193,19 +214,76 @@ def _apart_bound(
     name: str,
     operands: list[Magnitude | None],
     apart: list[Apart],
-    dtype: DTypeLike,
+    dtype: ProofDType,
 ) -> Magnitude | None:
-    if not jnp.issubdtype(dtype, jnp.floating):
+    if is_opaque_dtype(dtype) or not jnp.issubdtype(dtype, jnp.floating):
         return None
     int_power = int(equation.params["y"]) if "y" in equation.params else None
     return _rime.algebra_apart_bound(name, operands, apart, _dtype_name(dtype), int_power)
 
 
-def _lossless_float_cast(source: object, out: object) -> bool:
-    return (
-        isinstance(source.aval, ShapedArray)
-        and isinstance(out.aval, ShapedArray)
-        and bool(_rime.algebra_lossless_float_cast(_dtype_name(source.aval.dtype), _dtype_name(out.aval.dtype)))
+def _lossless_float_cast(source: jcore.Atom, out: jcore.Var) -> bool:
+    if not (isinstance(source.aval, ShapedArray) and isinstance(out.aval, ShapedArray)):
+        return False
+    src_name = _dtype_name(source.aval.dtype)
+    out_name = _dtype_name(out.aval.dtype)
+    return bool(_rime.algebra_lossless_float_cast(src_name, out_name))
+
+
+def transfer_equation_proof(
+    equation: jcore.JaxprEqn,
+    name: str,
+    out_dtype: ProofDType,
+    operands: Sequence[Apart],
+    bounds: Sequence[Magnitude | None],
+    *,
+    dot_slack: int | None = None,
+) -> tuple[Magnitude | None, Apart]:
+    """Transfers `(bound, apart)` across one JAX equation exclusively in Rust `rime-algebra`."""
+    if is_opaque_dtype(out_dtype):
+        return None, NOWHERE
+    src_dtype: str | None = None
+    if equation.invars and isinstance(first_aval := equation.invars[0].aval, ShapedArray):
+        src_dtype = _dtype_name(first_aval.dtype)
+    any_complex = any(
+        isinstance(atom.aval, ShapedArray)
+        and not is_opaque_dtype(atom.aval.dtype)
+        and jnp.issubdtype(atom.aval.dtype, jnp.complexfloating)
+        for atom in equation.invars
+    )
+    reduced_count: int | None = None
+    if "axes" in equation.params and equation.invars:
+        reduced_count = _reduced(equation)
+    int_power = int(equation.params["y"]) if equation.primitive is jax.lax.integer_pow_p else None
+    dot_contracted_len: int | None = None
+    if equation.primitive is jax.lax.dot_general_p and equation.invars:
+        (lhs_contracted, _), _ = equation.params["dimension_numbers"]
+        lhs_shape = _shape_of(equation.invars[0])
+        dot_contracted_len = math.prod(lhs_shape[axis] for axis in lhs_contracted)
+    return _rime.algebra_transfer_equation_proof(
+        name,
+        _dtype_name(out_dtype),
+        list(operands),
+        list(bounds),
+        src_dtype=src_dtype,
+        any_complex_input=any_complex,
+        reduced_count=reduced_count,
+        int_power=int_power,
+        dot_contracted_len=dot_contracted_len,
+        dot_slack=dot_slack,
+    )
+
+
+def merge_proven(
+    out_dtype: ProofDType,
+    local_bound: Magnitude | None,
+    local_apart: Apart,
+    ext_bound: Magnitude | None,
+    ext_raw_apart: Apart,
+) -> tuple[Magnitude | None, Apart]:
+    """Merges local and enclosing `(bound, apart)` facts natively in Rust."""
+    return _rime.algebra_merge_proven(
+        _dtype_name(out_dtype), local_bound, local_apart, ext_bound, ext_raw_apart
     )
 
 
@@ -225,19 +303,55 @@ class _VarTable:
         return found
 
 
-class _NormTrack:
-    """Thin JAX-Var adapter over Rust `_rime.NormTrack`."""
+class _TrackAdapter[Inner: (_rime.NormTrack, _rime.SoftmaxTrack)]:
+    """Shared JAX-Var ID mapping and child-jaxpr boundary projection for Rust proof trackers."""
 
     __slots__ = ("_inner", "_vars")
 
+    def __init__(self, inner: Inner, vars_table: _VarTable | None = None) -> None:
+        self._inner: Inner = inner
+        self._vars: _VarTable = _VarTable() if vars_table is None else vars_table
+
+    def _propagate_layout(self, equation: jcore.JaxprEqn, source: jcore.Var, out: jcore.Var) -> None:
+        in_shape = list(_shape_of(source))
+        out_shape = list(_shape_of(out))
+        if equation.primitive is jax.lax.broadcast_in_dim_p:
+            bdims = [int(ax) for ax in equation.params["broadcast_dimensions"]]
+            self._inner.propagate_layout(
+                self._vars.vid(source), self._vars.vid(out), in_shape, out_shape, bdims
+            )
+        else:
+            dims = equation.params.get("dimensions")
+            if dims is None or tuple(dims) == tuple(range(len(in_shape))):
+                self._inner.propagate_layout(
+                    self._vars.vid(source), self._vars.vid(out), in_shape, out_shape, None
+                )
+
+    def _child_state(
+        self, outer_invars: Sequence[jcore.Atom], inner_invars: Sequence[jcore.Var]
+    ) -> tuple[Inner, _VarTable]:
+        child_vars = _VarTable()
+        pairs: list[tuple[int, int]] = []
+        for outer, inner in zip(outer_invars, inner_invars, strict=True):
+            if isinstance(outer, jcore.Var):
+                pairs.append((self._vars.vid(outer), child_vars.vid(inner)))
+        return self._inner.child(pairs), child_vars
+
+
+class _NormTrack(_TrackAdapter[_rime.NormTrack]):
+    """Thin JAX-Var adapter over Rust `_rime.NormTrack`."""
+
+    __slots__ = ()
+
     def __init__(self, inner: _rime.NormTrack | None = None, vars_table: _VarTable | None = None) -> None:
-        self._inner = _rime.NormTrack() if inner is None else inner
-        self._vars = _VarTable() if vars_table is None else vars_table
+        super().__init__(_rime.NormTrack() if inner is None else inner, vars_table)
 
     def step(
         self, equation: jcore.JaxprEqn, apart_of: Callable[..., Apart]
     ) -> tuple[Magnitude | None, Apart] | None:
         if len(equation.outvars) != 1 or not isinstance(out_aval := equation.outvars[0].aval, ShapedArray):
+            return None
+        if is_opaque_dtype(out_aval.dtype):
             return None
         prim, out, invars = equation.primitive, equation.outvars[0], equation.invars
         vid = self._vars.vid
@@ -264,20 +378,12 @@ class _NormTrack:
                 )
             return None
         if prim in (jax.lax.broadcast_in_dim_p, jax.lax.reshape_p) and isinstance(invars[0], jcore.Var):
-            in_shape = list(_shape_of(invars[0]))
-            out_shape = list(_shape_of(out))
-            if prim is jax.lax.broadcast_in_dim_p:
-                bdims = [int(ax) for ax in equation.params["broadcast_dimensions"]]
-                self._inner.propagate_layout(vid(invars[0]), vid(out), in_shape, out_shape, bdims)
-            else:
-                dims = equation.params.get("dimensions")
-                if dims is None or tuple(dims) == tuple(range(len(in_shape))):
-                    self._inner.propagate_layout(vid(invars[0]), vid(out), in_shape, out_shape, None)
+            self._propagate_layout(equation, invars[0], out)
             return None
         if prim in (jax.lax.add_p, jax.lax.max_p) and len(invars) == 2:
             is_max = prim is jax.lax.max_p
-            for idx in (0, 1):
-                cand, other = invars[idx], invars[1 - idx]
+            for side in (0, 1):
+                cand, other = invars[side], invars[1 - side]
                 if isinstance(cand, jcore.Var):
                     self._inner.record_add_or_max(is_max, vid(cand), apart_of(other), vid(out))
             return None
@@ -303,16 +409,12 @@ class _NormTrack:
                         return hit
         return None
 
-    def child(self, outer_invars: Sequence, inner_invars: Sequence[jcore.Var]) -> _NormTrack:
-        child_vars = _VarTable()
-        pairs: list[tuple[int, int]] = []
-        for outer, inner in zip(outer_invars, inner_invars, strict=True):
-            if isinstance(outer, jcore.Var):
-                pairs.append((self._vars.vid(outer), child_vars.vid(inner)))
-        return _NormTrack(self._inner.child(pairs), child_vars)
+    def child(self, outer_invars: Sequence[jcore.Atom], inner_invars: Sequence[jcore.Var]) -> _NormTrack:
+        child_inner, child_vars = self._child_state(outer_invars, inner_invars)
+        return _NormTrack(child_inner, child_vars)
 
 
-def _is_neg_inf(atom: object) -> bool:
+def _is_neg_inf(atom: jcore.Atom) -> bool:
     if not isinstance(atom, jcore.Literal):
         return False
     values = _host_array(atom.val)
@@ -324,17 +426,18 @@ def _is_neg_inf(atom: object) -> bool:
     )
 
 
-class _SoftmaxTrack:
+class _SoftmaxTrack(_TrackAdapter[_rime.SoftmaxTrack]):
     """Thin JAX-Var adapter over Rust `_rime.SoftmaxTrack`."""
 
-    __slots__ = ("_inner", "_vars")
+    __slots__ = ()
 
     def __init__(self, inner: _rime.SoftmaxTrack | None = None, vars_table: _VarTable | None = None) -> None:
-        self._inner = _rime.SoftmaxTrack() if inner is None else inner
-        self._vars = _VarTable() if vars_table is None else vars_table
+        super().__init__(_rime.SoftmaxTrack() if inner is None else inner, vars_table)
 
-    def _is_neg_inf_atom(self, atom: object) -> bool:
-        return _is_neg_inf(atom) or (isinstance(atom, jcore.Var) and self._inner.is_neg_inf(self._vars.vid(atom)))
+    def _is_neg_inf_atom(self, atom: jcore.Atom) -> bool:
+        if _is_neg_inf(atom):
+            return True
+        return isinstance(atom, jcore.Var) and bool(self._inner.is_neg_inf(self._vars.vid(atom)))
 
     def passthrough(self, src: jcore.Var, out: jcore.Var) -> None:
         self._inner.passthrough(self._vars.vid(src), self._vars.vid(out))
@@ -347,6 +450,8 @@ class _SoftmaxTrack:
         apart_of: Callable[..., Apart],
     ) -> tuple[Magnitude | None, Apart]:
         if len(equation.outvars) != 1 or not isinstance(out_aval := equation.outvars[0].aval, ShapedArray):
+            return bound, proved
+        if is_opaque_dtype(out_aval.dtype):
             return bound, proved
         prim, out, invars = equation.primitive, equation.outvars[0], equation.invars
         vid = self._vars.vid
@@ -374,8 +479,8 @@ class _SoftmaxTrack:
                 )
             return bound, proved
         if prim is jax.lax.max_p and len(invars) == 2:
-            for idx in (0, 1):
-                cand, other = invars[idx], invars[1 - idx]
+            for side in (0, 1):
+                cand, other = invars[side], invars[1 - side]
                 if (
                     isinstance(cand, jcore.Var)
                     and self._is_neg_inf_atom(other)
@@ -384,15 +489,7 @@ class _SoftmaxTrack:
                     self._inner.record_max_with_neg_inf(vid(cand), vid(out))
             return bound, proved
         if prim in (jax.lax.broadcast_in_dim_p, jax.lax.reshape_p) and isinstance(invars[0], jcore.Var):
-            in_shape = list(_shape_of(invars[0]))
-            out_shape = list(_shape_of(out))
-            if prim is jax.lax.broadcast_in_dim_p:
-                bdims = [int(ax) for ax in equation.params["broadcast_dimensions"]]
-                self._inner.propagate_layout(vid(invars[0]), vid(out), in_shape, out_shape, bdims)
-            else:
-                dims = equation.params.get("dimensions")
-                if dims is None or tuple(dims) == tuple(range(len(in_shape))):
-                    self._inner.propagate_layout(vid(invars[0]), vid(out), in_shape, out_shape, None)
+            self._propagate_layout(equation, invars[0], out)
             return bound, proved
         if prim is jax.lax.sub_p and len(invars) == 2:
             left, right = invars
@@ -432,16 +529,12 @@ class _SoftmaxTrack:
             )
         return bound, proved
 
-    def child(self, outer_invars: Sequence, inner_invars: Sequence[jcore.Var]) -> _SoftmaxTrack:
-        child_vars = _VarTable()
-        pairs: list[tuple[int, int]] = []
-        for outer, inner in zip(outer_invars, inner_invars, strict=True):
-            if isinstance(outer, jcore.Var):
-                pairs.append((self._vars.vid(outer), child_vars.vid(inner)))
-        return _SoftmaxTrack(self._inner.child(pairs), child_vars)
+    def child(self, outer_invars: Sequence[jcore.Atom], inner_invars: Sequence[jcore.Var]) -> _SoftmaxTrack:
+        child_inner, child_vars = self._child_state(outer_invars, inner_invars)
+        return _SoftmaxTrack(child_inner, child_vars)
 
 
-def _same_atom(first: object, second: object) -> bool:
+def _same_atom(first: jcore.Atom, second: jcore.Atom) -> bool:
     if first is second:
         return True
     if isinstance(first, jcore.Literal) and isinstance(second, jcore.Literal):
@@ -455,15 +548,19 @@ def _same_atom(first: object, second: object) -> bool:
     return False
 
 
-def _nan_guard_apart(
+def _extract_nan_guard_context(
     equation: jcore.JaxprEqn,
     made_eq: Mapping[jcore.Var, jcore.JaxprEqn],
     magnitude_of: Callable[..., Magnitude | None],
     apart_of: Callable[..., Apart],
-) -> Apart | None:
+) -> tuple[Apart, Magnitude | None, Apart, Magnitude | None, bool] | None:
+    """Structural JAX-equation match for `select_n(ne(u - v, u - v), false_val, true_val)`.
+
+    All soundness checks live exclusively in Rust (`rime_algebra::proofs::nan_guard_apart`).
+    """
     if equation.primitive is not jax.lax.select_n_p or len(equation.invars) != 3:
         return None
-    pred, false_val, true_val = equation.invars
+    pred, _, true_val = equation.invars
     pred_eq = made_eq.get(pred) if isinstance(pred, jcore.Var) else None
     if pred_eq is None or pred_eq.primitive is not jax.lax.ne_p or pred_eq.invars[0] is not pred_eq.invars[1]:
         return None
@@ -472,21 +569,16 @@ def _nan_guard_apart(
     if diff_eq is None or diff_eq.primitive is not jax.lax.sub_p:
         return None
     left, right = diff_eq.invars
-    if not (
-        (apart_of(left).finite and magnitude_of(left) is not None)
-        or (apart_of(right).finite and magnitude_of(right) is not None)
-    ):
-        return None
-    if _same_atom(true_val, left) or _same_atom(true_val, right):
-        return apart_of(false_val)
-    true_eq = made_eq.get(true_val) if isinstance(true_val, jcore.Var) else None
-    if true_eq is not None and true_eq.primitive is jax.lax.add_p and len(true_eq.invars) == 2:
-        lhs, rhs = true_eq.invars
-        if (_same_atom(lhs, left) and _same_atom(rhs, right)) or (
-            _same_atom(lhs, right) and _same_atom(rhs, left)
-        ):
-            return apart_of(false_val)
-    return None
+    true_matches = _same_atom(true_val, left) or _same_atom(true_val, right)
+    if not true_matches:
+        true_eq = made_eq.get(true_val) if isinstance(true_val, jcore.Var) else None
+        if true_eq is not None and true_eq.primitive is jax.lax.add_p and len(true_eq.invars) == 2:
+            lhs, rhs = true_eq.invars
+            true_matches = (
+                (_same_atom(lhs, left) and _same_atom(rhs, right))
+                or (_same_atom(lhs, right) and _same_atom(rhs, left))
+            )
+    return apart_of(left), magnitude_of(left), apart_of(right), magnitude_of(right), true_matches
 
 
 def _deep_refine(
@@ -498,30 +590,39 @@ def _deep_refine(
     apart_of: Callable[..., Apart],
     norm_track: _NormTrack,
 ) -> tuple[Magnitude | None, Apart]:
+    """Structural lookup + single Rust call to `algebra_refine_equation_proof`."""
     out = equation.outvars[0]
     if (unit := norm_track.step(equation, apart_of)) is not None:
         bound, proved = unit
-    if (
-        equation.primitive is jax.lax.convert_element_type_p
-        and proved.finite
-        and apart_of(equation.invars[0]).unit_norm
-        and isinstance(out.aval, ShapedArray)
-        and jnp.issubdtype(out.aval.dtype, jnp.floating)
-        and jnp.dtype(out.aval.dtype).itemsize >= 2
-    ):
-        proved = proved._replace(unit_norm=True)
-    if equation.primitive is jax.lax.select_n_p:
-        guarded = _nan_guard_apart(equation, made_eq, magnitude_of, apart_of)
-        if guarded is not None:
-            proved = _held_apart(guarded, out.aval.dtype) if isinstance(out.aval, ShapedArray) else guarded
-    if (
+    out_dtype = _dtype_name(out.aval.dtype) if isinstance(out.aval, ShapedArray) else None
+    src_apart = apart_of(equation.invars[0]) if equation.invars else None
+    select_false = (
+        apart_of(equation.invars[1])
+        if equation.primitive is jax.lax.select_n_p and len(equation.invars) == 3
+        else None
+    )
+    nan_guard = (
+        _extract_nan_guard_context(equation, made_eq, magnitude_of, apart_of)
+        if equation.primitive is jax.lax.select_n_p
+        else None
+    )
+    src_is_logistic = (
         equation.primitive in (jax.lax.log_p, jax.lax.log2_p)
+        and bool(equation.invars)
         and isinstance(equation.invars[0], jcore.Var)
         and (src_eq := made_eq.get(equation.invars[0])) is not None
         and src_eq.primitive is jax.lax.logistic_p
-    ):
-        proved = proved._replace(sign=-1)
-    return bound, proved
+    )
+    return _rime.algebra_refine_equation_proof(
+        str(equation.primitive.name),
+        bound,
+        proved,
+        out_dtype=out_dtype,
+        src_apart=src_apart,
+        select_false_apart=select_false,
+        nan_guard=nan_guard,
+        src_is_logistic=src_is_logistic,
+    )
 
 
 def _deep_nonlang(
@@ -547,6 +648,9 @@ def _deep_nonlang(
         and isinstance(out_aval := equation.outvars[0].aval, ShapedArray)
     ):
         out = equation.outvars[0]
+        if is_opaque_dtype(out_aval.dtype):
+            held[out], apart[out] = None, NOWHERE
+            return True
         keep_unit = out_aval.ndim > 0 and equation.params.get("dimension") != out_aval.ndim - 1
         held[out], apart[out] = _rime.algebra_concat_facts(
             [apart_of(atom) for atom in equation.invars],

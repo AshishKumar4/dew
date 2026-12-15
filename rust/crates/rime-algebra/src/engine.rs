@@ -10,6 +10,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use egglog::{CommandOutput, EGraph, SerializeConfig};
 use rayon::prelude::*;
@@ -17,9 +18,9 @@ use thiserror::Error;
 
 use crate::ast::RulesetSpec;
 use crate::extract::{
-    ExactExtraction, ExtractGraph, ExtractedTermArena, Level, MultiLevelCost, SparseMilpBase,
-    extract_exact_dag, extract_greedy_dag, extract_greedy_dag_with, extract_multiple_with,
-    reconstruct_term_dag,
+    ExactExtraction, ExtractGraph, ExtractedTermArena, ExtractionResult, FEASIBLE_SLACK, Level,
+    MultiLevelCost, SparseMilpBase, extract_exact_dag_with, extract_greedy_dag,
+    extract_greedy_dag_with, extract_multiple_with, prune_and_check_acyclic, reconstruct_term_dag,
 };
 use crate::pricing::{
     ChunkPriceSpec, EGraphFactTables, PriceSchedule, RegionPriceSpec, build_extract_graph_with,
@@ -33,6 +34,37 @@ use crate::scan_rules::{
     declare_token_language, token_affine_ruleset,
 };
 use rime_facts::work::Work;
+
+/// Canonical immutable built-in `RulesetSpec` catalogue initialized once per process (zero per-call
+/// rebuilding or cloning of rulesets on pooled-header hits).
+static CANONICAL_RULESETS: OnceLock<Vec<RulesetSpec>> = OnceLock::new();
+
+fn canonical_catalogue() -> &'static [RulesetSpec] {
+    CANONICAL_RULESETS.get_or_init(|| {
+        let mut all = sourced_rulesets();
+        let (carrying, carried) = carry_rulesets();
+        all.push(carrying);
+        all.push(carried);
+        all
+    })
+}
+
+/// Resolves active built-in `RulesetSpec` references by name/egglog_id with zero cloning.
+fn resolve_ruleset_refs(names: &[String]) -> Result<Vec<&'static RulesetSpec>, AlgebraError> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let all = canonical_catalogue();
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let found = all
+            .iter()
+            .find(|r| r.name == name.as_str() || r.egglog_id == name.as_str())
+            .ok_or_else(|| AlgebraError::UnknownRuleset(name.clone()))?;
+        out.push(found);
+    }
+    Ok(out)
+}
 
 /// Number of push/pop saturation leases served by one prepared `EGraph` before rebuilding
 /// (matches `dew.algebra.engine.BLOCKS_HELD`).
@@ -141,20 +173,7 @@ pub struct SaturatedRegion {
 /// Looks up active `RulesetSpec` definitions by registered name across all `Term` rulesets
 /// (program-pass, `undifferentiated extrema`, `carrying`, and `carried`).
 pub fn resolve_rulesets(names: &[String]) -> Result<Vec<RulesetSpec>, AlgebraError> {
-    let mut all = sourced_rulesets();
-    let (carrying, carried) = carry_rulesets();
-    all.push(carrying);
-    all.push(carried);
-    let mut out = Vec::with_capacity(names.len());
-    for name in names {
-        let found = all
-            .iter()
-            .find(|r| r.name == name.as_str() || r.egglog_id == name.as_str())
-            .cloned()
-            .ok_or_else(|| AlgebraError::UnknownRuleset(name.clone()))?;
-        out.push(found);
-    }
-    Ok(out)
+    Ok(resolve_ruleset_refs(names)?.into_iter().cloned().collect())
 }
 
 /// Takes a thread-local prepared `EGraph` lease keyed by exact header hash + active ruleset IDs.
@@ -252,7 +271,8 @@ fn run_saturation_on_lease(
                 let pre_ser = lease.egraph.serialize(SerializeConfig::default());
                 let pre_tables = extract_fact_tables(&pre_ser.egraph);
                 let (pre_graph, pre_root, _, pre_works) =
-                    build_priced_extract_graph_with_works(&pre_ser.egraph, &pre_tables, spec, root_name);
+                    build_priced_extract_graph_with_works(&pre_ser.egraph, &pre_tables, spec, root_name)
+                        .map_err(AlgebraError::ExtractionFailed)?;
                 pre_root.and_then(|r| {
                     extract_greedy_dag_with(&pre_graph, r, |nodes| {
                         spec.sum_nodes_to_cost(&pre_works, nodes)
@@ -392,8 +412,525 @@ pub struct ExtractedRegionResult {
     pub serialized_classes: usize,
 }
 
+/// One sparse CSR MILP step ready for an external solver (`scipy.optimize.milp` / HiGHS).
+#[derive(Debug, Clone)]
+pub struct MilpStepProblem {
+    pub width: usize,
+    pub cost_vec: Vec<f64>,
+    pub row_data: Vec<f64>,
+    pub row_indices: Vec<i32>,
+    pub row_indptr: Vec<i32>,
+    pub row_lower: Vec<f64>,
+    pub row_upper: Vec<f64>,
+    pub integrality: Vec<f64>,
+    pub var_lower: Vec<f64>,
+    pub var_upper: Vec<f64>,
+}
+
+/// Final resolved output from `MilpSession::finish`.
+#[derive(Debug, Clone)]
+pub struct ResolvedMilpOutcome {
+    pub arena: ExtractedTermArena,
+    pub total_cost: MultiLevelCost,
+    pub total_work: Work,
+    pub total_seq_work: Work,
+    pub total_extra: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MilpPhase {
+    StartLevel,
+    InfProbe,
+    AfterInfProbe,
+    LevelSolve,
+    FallbackFeasible,
+    Done,
+}
+
+/// Native Rust lexicographic MILP session owning 100% of level objective/constraint construction,
+/// solution reachability/acyclicity validation, exact reachable-DAG pricing (identical to greedy
+/// and B&B), `Dearer` enforcement, and `ExtractedTermArena` reconstruction.
+///
+/// The thin Python seam ONLY passes each `MilpStepProblem`'s CSR arrays to HiGHS (`_solved`) and
+/// feeds `(opt_value, sol)` back into `submit_solution`.
+#[derive(Debug, Clone)]
+pub struct MilpSession {
+    extract_graph: ExtractGraph,
+    region_works: Vec<(Work, bool, f64)>,
+    chunk_works: Vec<(Work, f64)>,
+    region_spec: Option<RegionPriceSpec>,
+    chunk_spec: Option<ChunkPriceSpec>,
+    root_class: usize,
+    carry_mode: bool,
+    exact: bool,
+    checked: bool,
+    greedy_result: ExtractionResult,
+    greedy_cost: MultiLevelCost,
+    greedy_work: Work,
+    greedy_seq_work: Work,
+    greedy_extra: f64,
+    base: SparseMilpBase,
+    extra_row_data: Vec<f64>,
+    extra_row_indices: Vec<i32>,
+    extra_row_indptr: Vec<i32>,
+    extra_row_lower: Vec<f64>,
+    extra_row_upper: Vec<f64>,
+    var_upper: Vec<f64>,
+    depth: usize,
+    phase: MilpPhase,
+    pending_inf_cols: Vec<usize>,
+    pending_objective: Vec<f64>,
+    kept_choices: Option<BTreeMap<usize, usize>>,
+    kept_cost: Option<MultiLevelCost>,
+}
+
+impl MilpSession {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_region(
+        extract_graph: ExtractGraph,
+        region_works: Vec<(Work, bool, f64)>,
+        region_spec: RegionPriceSpec,
+        root_class: usize,
+        exact: bool,
+        checked: bool,
+        greedy_result: ExtractionResult,
+        greedy_cost: MultiLevelCost,
+        greedy_work: Work,
+        greedy_seq_work: Work,
+        greedy_extra: f64,
+        base: SparseMilpBase,
+    ) -> Self {
+        let carry_mode = region_spec.schedule == PriceSchedule::Carry;
+        let var_upper = base.var_upper.clone();
+        Self {
+            extract_graph,
+            region_works,
+            chunk_works: Vec::new(),
+            region_spec: Some(region_spec),
+            chunk_spec: None,
+            root_class,
+            carry_mode,
+            exact,
+            checked,
+            greedy_result,
+            greedy_cost,
+            greedy_work,
+            greedy_seq_work,
+            greedy_extra,
+            base,
+            extra_row_data: Vec::new(),
+            extra_row_indices: Vec::new(),
+            extra_row_indptr: vec![0],
+            extra_row_lower: Vec::new(),
+            extra_row_upper: Vec::new(),
+            var_upper,
+            depth: 0,
+            phase: MilpPhase::StartLevel,
+            pending_inf_cols: Vec::new(),
+            pending_objective: Vec::new(),
+            kept_choices: None,
+            kept_cost: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_chunk(
+        extract_graph: ExtractGraph,
+        chunk_works: Vec<(Work, f64)>,
+        chunk_spec: ChunkPriceSpec,
+        root_class: usize,
+        checked: bool,
+        greedy_result: ExtractionResult,
+        greedy_cost: MultiLevelCost,
+        greedy_work: Work,
+        base: SparseMilpBase,
+    ) -> Self {
+        let var_upper = base.var_upper.clone();
+        Self {
+            extract_graph,
+            region_works: Vec::new(),
+            chunk_works,
+            region_spec: None,
+            chunk_spec: Some(chunk_spec),
+            root_class,
+            carry_mode: false,
+            exact: false,
+            checked,
+            greedy_result,
+            greedy_cost,
+            greedy_work,
+            greedy_seq_work: Work::default(),
+            greedy_extra: 0.0,
+            base,
+            extra_row_data: Vec::new(),
+            extra_row_indices: Vec::new(),
+            extra_row_indptr: vec![0],
+            extra_row_lower: Vec::new(),
+            extra_row_upper: Vec::new(),
+            var_upper,
+            depth: 0,
+            phase: MilpPhase::StartLevel,
+            pending_inf_cols: Vec::new(),
+            pending_objective: Vec::new(),
+            kept_choices: None,
+            kept_cost: None,
+        }
+    }
+
+    fn push_extra_row(&mut self, entries: &[(usize, f64)], low: f64, high: f64) {
+        for &(col, val) in entries {
+            self.extra_row_indices.push(col as i32);
+            self.extra_row_data.push(val);
+        }
+        self.extra_row_indptr.push(self.extra_row_indices.len() as i32);
+        self.extra_row_lower.push(low);
+        self.extra_row_upper.push(high);
+    }
+
+    fn build_step_problem(&self, cost_vec: Vec<f64>) -> MilpStepProblem {
+        let base_nnz = self.base.row_data.len();
+        let extra_nnz = self.extra_row_data.len();
+        let mut row_data = Vec::with_capacity(base_nnz + extra_nnz);
+        row_data.extend_from_slice(&self.base.row_data);
+        row_data.extend_from_slice(&self.extra_row_data);
+
+        let mut row_indices = Vec::with_capacity(base_nnz + extra_nnz);
+        for &c in &self.base.row_indices {
+            row_indices.push(c as i32);
+        }
+        row_indices.extend_from_slice(&self.extra_row_indices);
+
+        let mut row_indptr =
+            Vec::with_capacity(self.base.row_indptr.len() + self.extra_row_indptr.len() - 1);
+        for &p in &self.base.row_indptr {
+            row_indptr.push(p as i32);
+        }
+        let base_off = base_nnz as i32;
+        for &p in self.extra_row_indptr.iter().skip(1) {
+            row_indptr.push(base_off + p);
+        }
+
+        let mut row_lower =
+            Vec::with_capacity(self.base.row_lower.len() + self.extra_row_lower.len());
+        row_lower.extend_from_slice(&self.base.row_lower);
+        row_lower.extend_from_slice(&self.extra_row_lower);
+
+        let mut row_upper =
+            Vec::with_capacity(self.base.row_upper.len() + self.extra_row_upper.len());
+        row_upper.extend_from_slice(&self.base.row_upper);
+        row_upper.extend_from_slice(&self.extra_row_upper);
+
+        let num_nodes = self.base.candidate_node_ids.len();
+        let mut integrality = vec![0.0; self.base.width];
+        for v in &mut integrality[..num_nodes] {
+            *v = 1.0;
+        }
+        MilpStepProblem {
+            width: self.base.width,
+            cost_vec,
+            row_data,
+            row_indices,
+            row_indptr,
+            row_lower,
+            row_upper,
+            integrality,
+            var_lower: vec![0.0; self.base.width],
+            var_upper: self.var_upper.clone(),
+        }
+    }
+
+    fn price_choices_exact(
+        &self,
+        choices: &BTreeMap<usize, usize>,
+    ) -> Result<(BTreeMap<usize, usize>, MultiLevelCost), AlgebraError> {
+        let pruned = prune_and_check_acyclic(&self.extract_graph, self.root_class, choices)
+            .ok_or_else(|| {
+                AlgebraError::ExtractionFailed("MILP solution is cyclic or disconnected from root".into())
+            })?;
+        let mut chosen_nodes: Vec<usize> = pruned.values().copied().collect();
+        chosen_nodes.sort_unstable();
+        chosen_nodes.dedup();
+        let cost = if let Some(ref spec) = self.region_spec {
+            spec.sum_nodes_to_cost(&self.region_works, &chosen_nodes)
+        } else if let Some(ref cspec) = self.chunk_spec {
+            cspec.sum_nodes_to_cost(&self.chunk_works, &chosen_nodes)
+        } else {
+            self.extract_graph.price_chosen(&chosen_nodes)
+        };
+        Ok((pruned, cost))
+    }
+
+    fn decode_mask_choices(&self, sol: &[f64]) -> Result<BTreeMap<usize, usize>, AlgebraError> {
+        let num_nodes = self.base.candidate_node_ids.len();
+        if sol.len() < num_nodes {
+            return Err(AlgebraError::ExtractionFailed(format!(
+                "MILP solution length {} smaller than candidate count {num_nodes}",
+                sol.len()
+            )));
+        }
+        let mut out = BTreeMap::new();
+        for (col, &nid) in self.base.candidate_node_ids.iter().enumerate() {
+            if sol[col] > 0.5 {
+                let owner = self.extract_graph.nodes[nid].owner;
+                out.insert(owner, nid);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns the next sparse CSR MILP problem to pass to HiGHS, or `None` when complete.
+    pub fn next_step(&mut self) -> Option<MilpStepProblem> {
+        loop {
+            if self.phase == MilpPhase::Done {
+                return None;
+            }
+            if self.depth >= self.base.num_levels {
+                if self.kept_choices.is_none() {
+                    self.phase = MilpPhase::FallbackFeasible;
+                    return Some(self.build_step_problem(vec![0.0; self.base.width]));
+                }
+                self.phase = MilpPhase::Done;
+                return None;
+            }
+
+            let depth = self.depth;
+            let num_nodes = self.base.candidate_node_ids.len();
+            let bound_var = num_nodes + self.base.num_order_vars + depth;
+
+            if self.phase == MilpPhase::StartLevel {
+                let mut inf_cols = Vec::new();
+                for (col, &nid) in self.base.candidate_node_ids.iter().enumerate() {
+                    if self.var_upper[col] <= 0.0 {
+                        continue;
+                    }
+                    let lvl = &self.extract_graph.nodes[nid].cost.levels[depth];
+                    if lvl.valued().is_infinite() {
+                        inf_cols.push(col);
+                    }
+                }
+                if !inf_cols.is_empty() {
+                    let mut inf_obj = vec![0.0; self.base.width];
+                    for &col in &inf_cols {
+                        inf_obj[col] = 1.0;
+                    }
+                    self.pending_inf_cols = inf_cols;
+                    self.phase = MilpPhase::InfProbe;
+                    return Some(self.build_step_problem(inf_obj));
+                }
+            }
+
+            // Build level `depth` objective and bounding constraints natively in Rust.
+            let mut objective = vec![0.0; self.base.width];
+            let mut n_summed = 0usize;
+            for &nid in &self.base.candidate_node_ids {
+                n_summed = n_summed.max(self.extract_graph.nodes[nid].cost.levels[depth].summed.len());
+            }
+            let mut summed_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_summed];
+            let mut has_peak = false;
+            let mut peak_rows: Vec<(usize, f64)> = Vec::new();
+
+            for (col, &nid) in self.base.candidate_node_ids.iter().enumerate() {
+                if self.var_upper[col] <= 0.0 {
+                    continue;
+                }
+                let lvl = &self.extract_graph.nodes[nid].cost.levels[depth];
+                if lvl.added != 0.0 && lvl.added.is_finite() {
+                    objective[col] += lvl.added;
+                }
+                for (s_idx, &val) in lvl.summed.iter().enumerate() {
+                    if val != 0.0 && val.is_finite() {
+                        summed_rows[s_idx].push((col, val));
+                    }
+                }
+                if lvl.peak != 0.0 && lvl.peak.is_finite() {
+                    has_peak = true;
+                    peak_rows.push((col, lvl.peak));
+                }
+            }
+
+            let has_summed = summed_rows.iter().any(|r| !r.is_empty());
+            if has_summed || has_peak {
+                objective[bound_var] = 1.0;
+                for mut row in summed_rows {
+                    if !row.is_empty() {
+                        row.push((bound_var, -1.0));
+                        self.push_extra_row(&row, f64::NEG_INFINITY, 0.0);
+                    }
+                }
+                for (col, pk) in peak_rows {
+                    self.push_extra_row(&[(col, pk), (bound_var, -1.0)], f64::NEG_INFINITY, 0.0);
+                }
+            }
+
+            self.pending_objective = objective.clone();
+            self.phase = MilpPhase::LevelSolve;
+            return Some(self.build_step_problem(objective));
+        }
+    }
+
+    /// Consumes the solver output `(opt_value, sol)` for the current `MilpStepProblem`.
+    pub fn submit_solution(&mut self, opt_value: f64, sol: &[f64]) -> Result<(), AlgebraError> {
+        if sol.len() != self.base.width {
+            return Err(AlgebraError::ExtractionFailed(format!(
+                "MILP solution width mismatch: expected {}, got {}",
+                self.base.width,
+                sol.len()
+            )));
+        }
+        match self.phase {
+            MilpPhase::InfProbe => {
+                if opt_value > 0.5 {
+                    if self.kept_choices.is_none() {
+                        let raw = self.decode_mask_choices(sol)?;
+                        let (pruned, cost) = self.price_choices_exact(&raw)?;
+                        self.kept_choices = Some(pruned);
+                        self.kept_cost = Some(cost);
+                    }
+                    self.pending_inf_cols.clear();
+                    self.depth += 1;
+                    self.phase = MilpPhase::StartLevel;
+                } else {
+                    for &col in &self.pending_inf_cols {
+                        self.var_upper[col] = 0.0;
+                    }
+                    self.pending_inf_cols.clear();
+                    self.phase = MilpPhase::AfterInfProbe;
+                }
+                Ok(())
+            }
+            MilpPhase::LevelSolve => {
+                let raw = self.decode_mask_choices(sol)?;
+                let (pruned, cand_cost) = self.price_choices_exact(&raw)?;
+                if let Some(ref prev) = self.kept_cost {
+                    let prev_prefix = MultiLevelCost {
+                        levels: prev.levels[..self.depth.min(prev.levels.len())].to_vec(),
+                    };
+                    let cand_prefix = MultiLevelCost {
+                        levels: cand_cost.levels[..self.depth.min(cand_cost.levels.len())].to_vec(),
+                    };
+                    if cand_prefix.is_dearer_than(&prev_prefix) {
+                        self.phase = MilpPhase::Done;
+                        return Ok(());
+                    }
+                }
+                self.kept_choices = Some(pruned);
+                self.kept_cost = Some(cand_cost);
+
+                let pin_entries: Vec<(usize, f64)> = self
+                    .pending_objective
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|&(_, v)| v != 0.0)
+                    .collect();
+                if !pin_entries.is_empty() && opt_value.is_finite() {
+                    let hi = opt_value + FEASIBLE_SLACK * opt_value.abs().max(1.0);
+                    self.push_extra_row(&pin_entries, f64::NEG_INFINITY, hi);
+                }
+                self.depth += 1;
+                self.phase = MilpPhase::StartLevel;
+                Ok(())
+            }
+            MilpPhase::FallbackFeasible => {
+                let raw = self.decode_mask_choices(sol)?;
+                let (pruned, cand_cost) = self.price_choices_exact(&raw)?;
+                self.kept_choices = Some(pruned);
+                self.kept_cost = Some(cand_cost);
+                self.phase = MilpPhase::Done;
+                Ok(())
+            }
+            _ => Err(AlgebraError::ExtractionFailed(
+                "submit_solution called without a pending MILP step".into(),
+            )),
+        }
+    }
+
+    /// Finalizes the MILP session, enforcing `Dearer` on `checked` mode and reconstructing the
+    /// verified `ExtractedTermArena` natively in Rust.
+    pub fn finish(&mut self) -> Result<ResolvedMilpOutcome, AlgebraError> {
+        let opt_choices = self
+            .kept_choices
+            .clone()
+            .unwrap_or_else(|| self.greedy_result.chosen_by_class.clone());
+        let (pruned_opt, opt_cost) = self.price_choices_exact(&opt_choices)?;
+
+        if let Some(ref spec) = self.region_spec {
+            if self.exact {
+                let (w, sw, me, se) = sum_chosen_work(
+                    &self.extract_graph,
+                    &self.region_works,
+                    &pruned_opt,
+                    self.root_class,
+                    self.carry_mode,
+                );
+                let exact_cost = spec.summed_work_to_cost(&w, &sw, me, se);
+                let mut chosen_nodes: Vec<usize> = pruned_opt.values().copied().collect();
+                chosen_nodes.sort_unstable();
+                chosen_nodes.dedup();
+                let res = ExtractionResult {
+                    chosen_by_class: pruned_opt,
+                    chosen_nodes,
+                    total_cost: exact_cost.clone(),
+                };
+                let arena = reconstruct_term_dag(&self.extract_graph, self.root_class, &res)
+                    .ok_or_else(|| {
+                        AlgebraError::ExtractionFailed("MILP exact DAG reconstruction failed".into())
+                    })?;
+                return Ok(ResolvedMilpOutcome {
+                    arena,
+                    total_cost: exact_cost,
+                    total_work: w,
+                    total_seq_work: sw,
+                    total_extra: me + se,
+                });
+            }
+            if self.checked && self.greedy_cost.is_dearer_than(&opt_cost) {
+                return Err(AlgebraError::GreedyDearerThanExact {
+                    greedy: self.greedy_cost.levels[0].valued(),
+                    exact: opt_cost.levels[0].valued(),
+                });
+            }
+            let arena =
+                reconstruct_term_dag(&self.extract_graph, self.root_class, &self.greedy_result)
+                    .ok_or_else(|| {
+                        AlgebraError::ExtractionFailed(
+                            "retained greedy DAG reconstruction failed".into(),
+                        )
+                    })?;
+            return Ok(ResolvedMilpOutcome {
+                arena,
+                total_cost: self.greedy_cost.clone(),
+                total_work: self.greedy_work.clone(),
+                total_seq_work: self.greedy_seq_work.clone(),
+                total_extra: self.greedy_extra,
+            });
+        }
+
+        // Chunk derivation mode (`linear_scan.derive`): always checked vs exact optimum.
+        if self.checked && self.greedy_cost.is_dearer_than(&opt_cost) {
+            return Err(AlgebraError::GreedyDearerThanExact {
+                greedy: self.greedy_cost.levels[0].valued(),
+                exact: opt_cost.levels[0].valued(),
+            });
+        }
+        let arena =
+            reconstruct_term_dag(&self.extract_graph, self.root_class, &self.greedy_result)
+                .ok_or_else(|| {
+                    AlgebraError::ExtractionFailed("chunk greedy DAG reconstruction failed".into())
+                })?;
+        Ok(ResolvedMilpOutcome {
+            arena,
+            total_cost: self.greedy_cost.clone(),
+            total_work: self.greedy_work.clone(),
+            total_seq_work: Work::default(),
+            total_extra: 0.0,
+        })
+    }
+}
+
 /// Outcome of end-to-end extraction: either completely solved in pure Rust (`Complete`) or
-/// explicitly returning the exact sparse CSR MILP (`NeedsExternalMilp`) with zero silent fallback.
+/// explicitly returning a stateful native `MilpSession` (`NeedsExternalMilp`) with zero silent
+/// fallback and zero duplicated Python MILP/pricing/reconstruction logic.
 #[derive(Debug, Clone)]
 pub enum ExtractedRegionOutcome {
     Complete(ExtractedRegionResult),
@@ -401,15 +938,7 @@ pub enum ExtractedRegionOutcome {
         report: SaturationReport,
         before_cost: Option<MultiLevelCost>,
         before_work: Option<Work>,
-        greedy_arena: ExtractedTermArena,
-        greedy_cost: MultiLevelCost,
-        greedy_work: Work,
-        greedy_seq_work: Work,
-        greedy_extra: f64,
-        extract_graph: ExtractGraph,
-        node_works: Vec<(Work, bool, f64)>,
-        root_class: usize,
-        milp: SparseMilpBase,
+        milp_session: Box<MilpSession>,
         serialized_nodes: usize,
         serialized_classes: usize,
     },
@@ -437,14 +966,17 @@ pub fn extract_from_serialized(
     };
     let carry_mode = price_spec.schedule == PriceSchedule::Carry;
     let (extract_graph, root_opt, class_map, node_works) =
-        build_priced_extract_graph_with_works(ser_eg, tables, price_spec, root_name);
+        build_priced_extract_graph_with_works(ser_eg, tables, price_spec, root_name)
+            .map_err(AlgebraError::ExtractionFailed)?;
     let serialized_nodes = ser_eg.nodes.len();
     let serialized_classes = class_map.len();
     let root_cls = root_opt
         .ok_or_else(|| AlgebraError::ExtractionFailed("missing TermBundle root".into()))?;
     let chosen = if exact {
-        match extract_exact_dag(&extract_graph, root_cls, exact_step_budget)
-            .ok_or_else(|| AlgebraError::ExtractionFailed("exact extraction returned None".into()))?
+        match extract_exact_dag_with(&extract_graph, root_cls, exact_step_budget, None, |nodes| {
+            price_spec.sum_nodes_to_cost(&node_works, nodes)
+        })
+        .ok_or_else(|| AlgebraError::ExtractionFailed("exact extraction returned None".into()))?
         {
             ExactExtraction::Solved(res) => res,
             ExactExtraction::NeedsExternalMilp {
@@ -464,25 +996,25 @@ pub fn extract_from_serialized(
                     greedy_main_ex,
                     greedy_seq_ex,
                 );
-                let greedy_arena = reconstruct_term_dag(&extract_graph, root_cls, &greedy_fallback)
-                    .ok_or_else(|| {
-                        AlgebraError::ExtractionFailed(
-                            "greedy fallback DAG reconstruction failed".into(),
-                        )
-                    })?;
+                let session = MilpSession::new_region(
+                    extract_graph,
+                    node_works,
+                    price_spec.clone(),
+                    root_cls,
+                    true,
+                    checked,
+                    greedy_fallback,
+                    greedy_cost,
+                    greedy_work,
+                    greedy_seq_work,
+                    greedy_main_ex + greedy_seq_ex,
+                    milp,
+                );
                 return Ok(ExtractedRegionOutcome::NeedsExternalMilp {
                     report,
                     before_cost,
                     before_work,
-                    greedy_arena,
-                    greedy_cost,
-                    greedy_work,
-                    greedy_seq_work,
-                    greedy_extra: greedy_main_ex + greedy_seq_ex,
-                    extract_graph,
-                    node_works,
-                    root_class: root_cls,
-                    milp,
+                    milp_session: Box::new(session),
                     serialized_nodes,
                     serialized_classes,
                 });
@@ -494,9 +1026,17 @@ pub fn extract_from_serialized(
         })
         .ok_or_else(|| AlgebraError::ExtractionFailed("greedy extraction returned None".into()))?;
         if checked {
-            match extract_exact_dag(&extract_graph, root_cls, exact_step_budget).ok_or_else(
-                || AlgebraError::ExtractionFailed("oracle exact check returned None".into()),
-            )? {
+            // Pass the ACTUAL checked greedy candidate into `extract_exact_dag_with` so both
+            // B&B and any external MILP compare against and retain THIS exact candidate.
+            match extract_exact_dag_with(
+                &extract_graph,
+                root_cls,
+                exact_step_budget,
+                Some(greedy.clone()),
+                |nodes| price_spec.sum_nodes_to_cost(&node_works, nodes),
+            )
+            .ok_or_else(|| AlgebraError::ExtractionFailed("oracle exact check returned None".into()))?
+            {
                 ExactExtraction::Solved(opt) => {
                     let opt_cost = price_spec.sum_nodes_to_cost(&node_works, &opt.chosen_nodes);
                     if greedy.total_cost.is_dearer_than(&opt_cost) {
@@ -524,26 +1064,25 @@ pub fn extract_from_serialized(
                         greedy_main_ex,
                         greedy_seq_ex,
                     );
-                    let greedy_arena =
-                        reconstruct_term_dag(&extract_graph, root_cls, &greedy_fallback)
-                            .ok_or_else(|| {
-                                AlgebraError::ExtractionFailed(
-                                    "greedy DAG reconstruction failed".into(),
-                                )
-                            })?;
+                    let session = MilpSession::new_region(
+                        extract_graph,
+                        node_works,
+                        price_spec.clone(),
+                        root_cls,
+                        false,
+                        true,
+                        greedy_fallback,
+                        greedy_cost,
+                        greedy_work,
+                        greedy_seq_work,
+                        greedy_main_ex + greedy_seq_ex,
+                        milp,
+                    );
                     return Ok(ExtractedRegionOutcome::NeedsExternalMilp {
                         report,
                         before_cost,
                         before_work,
-                        greedy_arena,
-                        greedy_cost,
-                        greedy_work,
-                        greedy_seq_work,
-                        greedy_extra: greedy_main_ex + greedy_seq_ex,
-                        extract_graph,
-                        node_works,
-                        root_class: root_cls,
-                        milp,
+                        milp_session: Box::new(session),
                         serialized_nodes,
                         serialized_classes,
                     });
@@ -568,7 +1107,8 @@ pub fn extract_from_serialized(
         let mut stable_spec = price_spec.clone();
         stable_spec.stable = true;
         let (st_graph, st_root, _, st_works) =
-            build_priced_extract_graph_with_works(ser_eg, tables, &stable_spec, root_name);
+            build_priced_extract_graph_with_works(ser_eg, tables, &stable_spec, root_name)
+                .map_err(AlgebraError::ExtractionFailed)?;
         if let Some(st_cls) = st_root
             && let Some(st_res) = extract_greedy_dag_with(&st_graph, st_cls, |nodes| {
                 stable_spec.sum_nodes_to_cost(&st_works, nodes)
@@ -846,7 +1386,8 @@ pub fn derive_scan_token(
                 MultiLevelCost {
                     levels: vec![Level::new(vec![c], 0.0, 0.0)],
                 }
-            });
+            })
+            .map_err(AlgebraError::ExtractionFailed)?;
         let mut arenas = Vec::with_capacity(root_names.len());
         for name in root_names {
             let cls_s = tables.named_roots.get(name).ok_or_else(|| {
@@ -895,12 +1436,7 @@ pub enum ChunkDeriveOutcome {
     },
     NeedsExternalMilp {
         report: SaturationReport,
-        greedy_arena: ExtractedTermArena,
-        greedy_cost: MultiLevelCost,
-        critical_work: Work,
-        extract_graph: ExtractGraph,
-        root_class: usize,
-        milp: SparseMilpBase,
+        milp_session: Box<MilpSession>,
     },
 }
 
@@ -982,7 +1518,8 @@ pub fn derive_scan_chunk(
         let serialized = lease.egraph.serialize(SerializeConfig::default());
         let tables = extract_fact_tables(&serialized.egraph);
         let (graph, root_opt, node_works) =
-            build_priced_chunk_graph(&serialized.egraph, &tables, price_spec, Some("root"));
+            build_priced_chunk_graph(&serialized.egraph, &tables, price_spec, Some("root"))
+                .map_err(AlgebraError::ExtractionFailed)?;
         let root_cls = root_opt
             .ok_or_else(|| AlgebraError::ExtractionFailed("missing Chunk root".into()))?;
         let mut fired = BTreeMap::new();
@@ -998,18 +1535,29 @@ pub fn derive_scan_chunk(
             limited,
         };
 
-        let greedy = extract_greedy_dag(&graph, root_cls).ok_or_else(|| {
+        let greedy = extract_greedy_dag_with(&graph, root_cls, |nodes| {
+            price_spec.sum_nodes_to_cost(&node_works, nodes)
+        })
+        .ok_or_else(|| {
             AlgebraError::ExtractionFailed("Chunk greedy extraction returned None".into())
         })?;
         if checked {
-            match extract_exact_dag(&graph, root_cls, exact_step_budget).ok_or_else(|| {
+            match extract_exact_dag_with(
+                &graph,
+                root_cls,
+                exact_step_budget,
+                Some(greedy.clone()),
+                |nodes| price_spec.sum_nodes_to_cost(&node_works, nodes),
+            )
+            .ok_or_else(|| {
                 AlgebraError::ExtractionFailed("Chunk exact oracle returned None".into())
             })? {
                 ExactExtraction::Solved(opt) => {
-                    if greedy.total_cost.is_dearer_than(&opt.total_cost) {
+                    let opt_cost = price_spec.sum_nodes_to_cost(&node_works, &opt.chosen_nodes);
+                    if greedy.total_cost.is_dearer_than(&opt_cost) {
                         return Err(AlgebraError::GreedyDearerThanExact {
                             greedy: greedy.total_cost.levels[0].valued(),
-                            exact: opt.total_cost.levels[0].valued(),
+                            exact: opt_cost.levels[0].valued(),
                         });
                     }
                 }
@@ -1017,24 +1565,27 @@ pub fn derive_scan_chunk(
                     greedy_fallback,
                     milp,
                 } => {
-                    let greedy_arena = reconstruct_term_dag(&graph, root_cls, &greedy_fallback)
-                        .ok_or_else(|| {
-                            AlgebraError::ExtractionFailed("Chunk greedy reconstruction failed".into())
-                        })?;
                     let critical_work = chunk_critical_path_work(
                         &graph,
                         &node_works,
                         &greedy_fallback.chosen_by_class,
                         root_cls,
                     );
+                    let greedy_cost = greedy_fallback.total_cost.clone();
+                    let session = MilpSession::new_chunk(
+                        graph,
+                        node_works,
+                        price_spec.clone(),
+                        root_cls,
+                        true,
+                        greedy_fallback,
+                        greedy_cost,
+                        critical_work,
+                        milp,
+                    );
                     return Ok(ChunkDeriveOutcome::NeedsExternalMilp {
                         report,
-                        greedy_arena,
-                        greedy_cost: greedy_fallback.total_cost,
-                        critical_work,
-                        extract_graph: graph,
-                        root_class: root_cls,
-                        milp,
+                        milp_session: Box::new(session),
                     });
                 }
             }
@@ -1114,18 +1665,197 @@ impl EGraphSession {
         total_table_rows(eg)
     }
 
-    /// Read-only `(check <fact>)` query (never poisons the session on a false check).
+    /// Read-only `(check <fact>)` query: returns `Ok(false)` ONLY for an unproved check
+    /// (`egglog::Error::CheckError`), propagating parse/type/syntax errors as `Err`!
     pub fn check(&mut self, fact_expr: &str) -> Result<bool, AlgebraError> {
-        let eg = self.egraph_mut()?;
         let cmd = format!("(check {fact_expr})");
-        Ok(eg.parse_and_run_program(None, &cmd).is_ok())
+        let res = self.egraph_mut()?.parse_and_run_program(None, &cmd);
+        match res {
+            Ok(_) => Ok(true),
+            Err(egglog::Error::CheckError(..)) => Ok(false),
+            Err(err) => {
+                self.poisoned = true;
+                Err(AlgebraError::Egglog(err.to_string()))
+            }
+        }
     }
 
-    /// Checks whether a function application `call_expr` has a table entry (`(check (= __rime_q <call>))`).
+    /// Checks whether a function application `call_expr` has a table entry: returns `Ok(false)`
+    /// ONLY on `egglog::Error::CheckError`, propagating parse/type/syntax errors as `Err`!
     pub fn has_value(&mut self, call_expr: &str) -> Result<bool, AlgebraError> {
-        let eg = self.egraph_mut()?;
         let cmd = format!("(check (= __rime_exists {call_expr}))");
-        Ok(eg.parse_and_run_program(None, &cmd).is_ok())
+        let res = self.egraph_mut()?.parse_and_run_program(None, &cmd);
+        match res {
+            Ok(_) => Ok(true),
+            Err(egglog::Error::CheckError(..)) => Ok(false),
+            Err(err) => {
+                self.poisoned = true;
+                Err(AlgebraError::Egglog(err.to_string()))
+            }
+        }
+    }
+
+    /// Runs the native walking-closure schedule for `derive.py` (zero Python schedule strings).
+    pub fn run_walking_closure(
+        &mut self,
+        walking_id: &str,
+        moments: bool,
+    ) -> Result<(bool, usize), AlgebraError> {
+        let sched = if moments {
+            format!("(run-schedule (saturate (seq (run {walking_id}) (run rs_moment_walking))))")
+        } else {
+            format!("(run-schedule (saturate {walking_id}))")
+        };
+        self.run_program(&sched)
+    }
+
+    /// Runs `(run-schedule (saturate rs_plain_walked))` natively in Rust.
+    pub fn run_plain_walked(&mut self) -> Result<(bool, usize), AlgebraError> {
+        self.run_program("(run-schedule (saturate rs_plain_walked))")
+    }
+
+    /// Runs the full derivation plan natively in Rust: builds fact/shape/walk schedules,
+    /// closes decoupled readings to fixpoint before saturation, saturates admitted + decoupled
+    /// rulesets, probes step/merge parts, binds `(rime_root "derive")`, and extracts priced forms.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_derivation_plan(
+        &mut self,
+        walking_id: &str,
+        decoupled_name: &str,
+        decoupled_id: &str,
+        moments: bool,
+        admitted_rulesets: &[(String, String)],
+        equations: usize,
+        depth: usize,
+        saturation: Saturation,
+        root_handles: &[String],
+        step_handles: &[String],
+        merge_handles: &[String],
+        price_spec: &RegionPriceSpec,
+        exact: bool,
+        checked: bool,
+        exact_step_budget: usize,
+    ) -> Result<DerivationPlanResult, AlgebraError> {
+        let shapes_inner = if moments {
+            "(saturate (seq (run rs_derived_shapes) (run rs_moment_shapes)))"
+        } else {
+            "(saturate rs_derived_shapes)"
+        };
+        let walk_inner = if moments {
+            format!("(saturate (seq (run {walking_id}) (run rs_moment_walking)))")
+        } else {
+            format!("(saturate {walking_id})")
+        };
+        let facts_sched = format!(
+            "(run-schedule (seq (saturate rs_facts) {shapes_inner} {walk_inner} (saturate rs_floored)))"
+        );
+        let step_cmd = if moments {
+            format!("(run-schedule (seq (run {decoupled_id}) (run rs_moment_decoupled)))")
+        } else {
+            format!("(run-schedule (run {decoupled_id}))")
+        };
+
+        // Close decoupled readings to fixpoint over the traced region before engine rulesets grow
+        // the graph toward limits (preserving exact `_decoupled_through` semantics).
+        let decoupled_limit = 4 * depth.max(1) + 8;
+        for _ in 0..decoupled_limit {
+            self.run_program(&facts_sched)?;
+            let (updated, _) = self.run_program(&step_cmd)?;
+            if !updated {
+                break;
+            }
+        }
+        self.run_program(&facts_sched)?;
+
+        let mut sat_rules: Vec<(&str, &str)> = admitted_rulesets
+            .iter()
+            .map(|(n, id)| (n.as_str(), id.as_str()))
+            .collect();
+        sat_rules.push((decoupled_name, decoupled_id));
+        if moments {
+            sat_rules.push(("moment decoupled", "rs_moment_decoupled"));
+        }
+        let sat_report = self.saturate(
+            &facts_sched,
+            true,
+            &sat_rules,
+            equations,
+            depth,
+            saturation,
+        )?;
+
+        let mut accumulating = Vec::new();
+        let mut adding = Vec::new();
+        let mut rescaling = Vec::new();
+        for (idx, sh) in step_handles.iter().enumerate() {
+            if self.has_value(&format!("(weighed {sh})"))? {
+                accumulating.push(idx);
+            }
+            if self.has_value(&format!("(summand {sh})"))? {
+                adding.push(idx);
+            }
+            if self.has_value(&format!("(rescaled_by {sh})"))? {
+                rescaling.push(idx);
+            }
+        }
+
+        let mut part_exprs: Vec<String> = Vec::new();
+        for (idx, sh) in step_handles.iter().enumerate() {
+            if accumulating.contains(&idx) {
+                if rescaling.contains(&idx) {
+                    part_exprs.push(format!("(rescaled_by {sh})"));
+                }
+                part_exprs.push(format!("(weighed {sh})"));
+                part_exprs.push(format!("(weighted {sh})"));
+            } else if adding.contains(&idx) {
+                part_exprs.push(format!("(rescaled_by {sh})"));
+                part_exprs.push(format!("(summand {sh})"));
+                part_exprs.push(format!("(summed_terms {sh})"));
+            }
+        }
+
+        let mut merging = Vec::new();
+        for (idx, mh) in merge_handles.iter().enumerate() {
+            if self.has_value(&format!("(merge_factors {mh})"))? {
+                merging.push(idx);
+                part_exprs.push(format!("(merge_factors {mh})"));
+                part_exprs.push(format!("(merge_second {mh})"));
+            }
+        }
+
+        let mut all_items: Vec<&str> = Vec::with_capacity(root_handles.len() + part_exprs.len());
+        for h in root_handles {
+            all_items.push(h.as_str());
+        }
+        for p in &part_exprs {
+            all_items.push(p.as_str());
+        }
+        let vec_expr = if all_items.is_empty() {
+            "(vec-empty)".to_string()
+        } else {
+            format!("(vec-of {})", all_items.join(" "))
+        };
+        self.run_program(&format!("(set (rime_root \"derive\") (TermBundle {vec_expr}))"))?;
+
+        let extraction = self.extract_priced(
+            price_spec,
+            Some("derive"),
+            exact,
+            checked,
+            exact_step_budget,
+            1,
+            false,
+            0,
+        )?;
+
+        Ok(DerivationPlanResult {
+            sat_report,
+            accumulating,
+            adding,
+            rescaling,
+            merging,
+            extraction,
+        })
     }
 
     /// Reads an `i64` function table entry if present (returns `Ok(None)` without mutating the graph
@@ -1245,7 +1975,8 @@ impl EGraphSession {
                 MultiLevelCost {
                     levels: vec![Level::new(vec![node.cost.into_inner()], 0.0, 0.0)],
                 }
-            });
+            })
+            .map_err(AlgebraError::ExtractionFailed)?;
         let root_cls = root_opt
             .ok_or_else(|| AlgebraError::ExtractionFailed("missing root in session".into()))?;
         let res = extract_greedy_dag(&graph, root_cls)
@@ -1296,12 +2027,82 @@ fn total_table_rows(egraph: &mut EGraph) -> Result<usize, AlgebraError> {
     Ok(0)
 }
 
+/// Output of `EGraphSession::run_derivation_plan`: native schedule/saturation report, probed
+/// step/merge part indices, and extracted derivation outcome.
+#[derive(Debug, Clone)]
+pub struct DerivationPlanResult {
+    pub sat_report: SaturationReport,
+    pub accumulating: Vec<usize>,
+    pub adding: Vec<usize>,
+    pub rescaling: Vec<usize>,
+    pub merging: Vec<usize>,
+    pub extraction: ExtractedRegionOutcome,
+}
+
+/// Prices a traced region WITHOUT loading or running any rewrite rulesets (lazy `before_cost`,
+/// called only when a rewrite actually changes the chosen form).
+pub fn price_traced_region(
+    region_program: &str,
+    price_spec: &RegionPriceSpec,
+    root_name: Option<&str>,
+) -> Result<(MultiLevelCost, Work), AlgebraError> {
+    let mut lease = take_prepared_custom_lease("term_facts_only_v2".to_string(), || {
+        let mut header = declare_term_language();
+        facts_ruleset().write_egglog(&mut header);
+        header
+    })?;
+    lease
+        .egraph
+        .parse_and_run_program(None, "(push)")
+        .map_err(|err| AlgebraError::Egglog(err.to_string()))?;
+
+    let run_result = (|| -> Result<(MultiLevelCost, Work), AlgebraError> {
+        lease
+            .egraph
+            .parse_and_run_program(None, region_program)
+            .map_err(|err| AlgebraError::Egglog(err.to_string()))?;
+        lease
+            .egraph
+            .parse_and_run_program(None, "(run-schedule (saturate rs_facts))")
+            .map_err(|err| AlgebraError::Egglog(err.to_string()))?;
+        let pre_ser = lease.egraph.serialize(SerializeConfig::default());
+        let pre_tables = extract_fact_tables(&pre_ser.egraph);
+        let (pre_graph, pre_root, _, pre_works) = build_priced_extract_graph_with_works(
+            &pre_ser.egraph,
+            &pre_tables,
+            price_spec,
+            root_name,
+        )
+        .map_err(AlgebraError::ExtractionFailed)?;
+        let root_cls = pre_root
+            .ok_or_else(|| AlgebraError::ExtractionFailed("missing TermBundle root".into()))?;
+        let res = extract_greedy_dag_with(&pre_graph, root_cls, |nodes| {
+            price_spec.sum_nodes_to_cost(&pre_works, nodes)
+        })
+        .ok_or_else(|| AlgebraError::ExtractionFailed("traced region extraction returned None".into()))?;
+        let (w, seq_w, main_ex, seq_ex) = sum_chosen_work(
+            &pre_graph,
+            &pre_works,
+            &res.chosen_by_class,
+            root_cls,
+            price_spec.schedule == PriceSchedule::Carry,
+        );
+        let cost = price_spec.summed_work_to_cost(&w, &seq_w, main_ex, seq_ex);
+        Ok((cost, w))
+    })();
+
+    if run_result.is_ok() && lease.egraph.parse_and_run_program(None, "(pop)").is_ok() {
+        return_prepared_lease(lease);
+    }
+    run_result
+}
+
 fn run_saturation_core_with_before(
     input: &RegionSaturationInput,
     before_price_spec: Option<&RegionPriceSpec>,
     root_name: Option<&str>,
 ) -> Result<(egglog::SerializeOutput, Option<BeforePrice>, SaturationReport), AlgebraError> {
-    let active_sets = resolve_rulesets(&input.admitted_rulesets)?;
+    let active_sets = resolve_ruleset_refs(&input.admitted_rulesets)?;
     let mut key_parts = String::from("term_v2");
     for rs in &active_sets {
         key_parts.push('|');
@@ -1365,7 +2166,7 @@ pub fn saturate_region(
     let (serialized, report) = run_saturation_core(input)?;
     let ser_eg = &serialized.egraph;
     let (extract_graph, root_class, serialized_classes) =
-        build_extract_graph(ser_eg, cost_fn, num_levels);
+        build_extract_graph(ser_eg, cost_fn, num_levels)?;
     let serialized_nodes = ser_eg.nodes.len();
 
     Ok(SaturatedRegion {
@@ -1386,7 +2187,7 @@ pub fn saturate_and_price_region(
     let (serialized, report) = run_saturation_core(input)?;
     let ser_eg = &serialized.egraph;
     let (extract_graph, root_class, serialized_classes) =
-        build_priced_extract_graph(ser_eg, price_spec);
+        build_priced_extract_graph(ser_eg, price_spec).map_err(AlgebraError::ExtractionFailed)?;
     let serialized_nodes = ser_eg.nodes.len();
 
     Ok(SaturatedRegion {
@@ -1425,11 +2226,12 @@ fn build_extract_graph(
     ser_eg: &egraph_serialize::EGraph,
     cost_fn: &(dyn Fn(&str, usize) -> MultiLevelCost + Sync),
     num_levels: usize,
-) -> (ExtractGraph, Option<usize>, usize) {
+) -> Result<(ExtractGraph, Option<usize>, usize), AlgebraError> {
     let tables = extract_fact_tables(ser_eg);
     build_extract_graph_with(ser_eg, &tables, num_levels, |node, arity| {
         cost_fn(&node.op, arity)
     })
+    .map_err(AlgebraError::ExtractionFailed)
 }
 
 #[cfg(test)]

@@ -98,7 +98,7 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     leaves_payload, params_payload = cost.region_payload(region, target)
     header = _rime.algebra_term_header(["carrying", "carried"])
     active = [("carried", "rs_carried")] if rules.admits(CARRIED) else []
-    result = _rime.algebra_saturate_and_extract_multi(
+    extracted_multi = _rime.algebra_saturate_and_extract_multi(
         header,
         "(run-schedule (seq (saturate rs_facts) (saturate rs_carrying)))",
         active,
@@ -128,7 +128,7 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
         growth=saturation.growth,
         iter_depth=saturation.depth,
     )
-    carry_out, emit_out = result["outcomes"]
+    carry_out, emit_out = extracted_multi["outcomes"]
     carry_bundle, _, par_work, seq_work, _ = extract.resolve_outcome(
         carry_out, exact=False, checked=checked, carry_mode=True
     )
@@ -137,7 +137,7 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     emit_forms = engine.extract_bundle_forms(emit_bundle)
     carried_price = Priced(cost.Seconds(seq_work, schedule), cost.Seconds(par_work, schedule))
     after = carried_price.sequential.value + carried_price.parallel.value
-    records.record_rewrite(engine.report_from_rust(result["report"], began, after=after))
+    records.record_rewrite(engine.report_from_rust(extracted_multi["report"], began, after=after))
 
     prepared = list({terms.key(term): term for form in (*carry_forms, *emit_forms)
                      for term in _free(form, reading)}.values())

@@ -1,8 +1,34 @@
 //! Native magnitude, sign, floor, and structural provenance proofs for Rime's algebra engine.
 //!
-//! Replaces Python's `dew.algebra._proofs` with an Aeneas-extractable pure safe sequential Rust
-//! certifying core (plain structs, enums, slices/`Vec`, dense SSA-ID tables, structured loops —
-//! zero `HashMap`/`BTreeMap`/closures) ready for direct Lean 4 extraction via Charon + Aeneas.
+//! Replaces Python's `dew.algebra._proofs` and `terms.py` arithmetic proof transfer with an
+//! Aeneas-extractable pure safe sequential Rust certifying core (plain structs, enums,
+//! slices/`Vec`, dense SSA-ID tables, structured loops — zero `HashMap`/`BTreeMap`/closures)
+//! ready for direct Lean 4 extraction via Charon + Aeneas.
+
+use thiserror::Error;
+
+/// Explicit domain, arity, shape, or arithmetic validation error returned to PyO3 (`ValueError`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ProofError {
+    #[error("invalid proof domain: {0}")]
+    InvalidDomain(&'static str),
+    #[error("invalid operand arity for {op}: expected {expected}, got {got}")]
+    InvalidArity {
+        op: &'static str,
+        expected: usize,
+        got: usize,
+    },
+    #[error("mismatched operand/bound slice lengths: {left} vs {right}")]
+    LengthMismatch { left: usize, right: usize },
+    #[error("invalid shape or axis: {0}")]
+    InvalidShape(&'static str),
+    #[error("invalid broadcast dimensions: {0}")]
+    InvalidBroadcastDims(&'static str),
+    #[error("unknown dtype: {0}")]
+    UnknownDtype(String),
+    #[error("arithmetic or capacity overflow")]
+    ArithmeticOverflow,
+}
 
 /// Power-of-two magnitude bound `|x| <= 2^bound` (`NOTHING` for exact 0).
 pub type Magnitude = i64;
@@ -281,9 +307,22 @@ impl DtypeInfo {
             "uint16" => Some(Self::unsigned_int(16)),
             "uint32" => Some(Self::unsigned_int(32)),
             "uint64" => Some(Self::unsigned_int(64)),
-            other if other.starts_with("key<") || other == "token" => Some(Self::OPAQUE),
+            "float0" | "void" | "token" => Some(Self::OPAQUE),
+            other if other.starts_with("key<") || other.starts_with("prng_key") => {
+                Some(Self::OPAQUE)
+            }
             _ => None,
         }
+    }
+
+    #[inline]
+    pub const fn is_complex(&self) -> bool {
+        !self.is_floating && !self.is_integer && !self.is_bool && self.is_signed && self.bits >= 64
+    }
+
+    #[inline]
+    pub const fn is_opaque(&self) -> bool {
+        !self.is_floating && !self.is_integer && !self.is_bool && !self.is_complex()
     }
 
     /// Largest power of two strictly under `finfo.max`, matching `engine.reach_of`.
@@ -375,39 +414,66 @@ pub struct Proven {
     pub apart: Apart,
 }
 
-/// Exact IEEE-754 `frexp(x)` returning `(mantissa_in_[0.5, 1.0), exponent)` for finite nonzero `|x|`.
-fn frexp_pos(x: f64) -> (f64, i32) {
-    debug_assert!(x > 0.0 && x.is_finite());
+/// Exact IEEE-754 `frexp(x)` returning `(mantissa_in_[0.5, 1.0), exponent)` for finite `x > 0`.
+/// Returns `None` for non-positive, NaN, or infinite inputs (zero panics, zero infinite recursion).
+fn frexp_pos(x: f64) -> Option<(f64, i32)> {
+    if !(x > 0.0 && x.is_finite()) {
+        return None;
+    }
     let bits = x.to_bits();
     let exp_bits = ((bits >> 52) & 0x7ff) as i32;
     if exp_bits == 0 {
-        // Subnormal: normalize by scaling by 2^54.
+        // Subnormal positive value: one scaling by 2^54 always normalizes IEEE-754 f64.
         let scaled = x * f64::from_bits((1023 + 54) << 52);
-        let (m, e) = frexp_pos(scaled);
-        return (m, e - 54);
+        let sbits = scaled.to_bits();
+        let sexp_bits = ((sbits >> 52) & 0x7ff) as i32;
+        if sexp_bits == 0 || sexp_bits == 0x7ff {
+            return None;
+        }
+        let exp = sexp_bits - 1022 - 54;
+        let mant_bits = (sbits & 0x000f_ffff_ffff_ffff) | (1022u64 << 52);
+        return Some((f64::from_bits(mant_bits), exp));
+    }
+    if exp_bits == 0x7ff {
+        return None;
     }
     let exp = exp_bits - 1022;
     let mant_bits = (bits & 0x000f_ffff_ffff_ffff) | (1022u64 << 52);
-    (f64::from_bits(mant_bits), exp)
+    Some((f64::from_bits(mant_bits), exp))
 }
 
-/// Exact `ceil(log2(value))`, returning `NOTHING` for `0.0`, computed directly from IEEE-754 exponent.
-pub fn log2_ceil(value: f64) -> Magnitude {
-    if value == 0.0 {
-        return NOTHING;
+/// Checked exact `ceil(log2(|value|))`, returning `NOTHING` for `0.0` and `Err` for non-finite values.
+pub fn log2_ceil_checked(value: f64) -> Result<Magnitude, ProofError> {
+    if !value.is_finite() {
+        return Err(ProofError::InvalidDomain("log2_ceil requires finite value"));
     }
-    let (mantissa, exponent) = frexp_pos(value.abs());
-    if mantissa == 0.5 {
+    if value == 0.0 {
+        return Ok(NOTHING);
+    }
+    let (mantissa, exponent) =
+        frexp_pos(value.abs()).ok_or(ProofError::InvalidDomain("log2_ceil requires finite value"))?;
+    Ok(if mantissa == 0.5 {
         exponent as i64 - 1
     } else {
         exponent as i64
-    }
+    })
 }
 
-/// Exact `floor(log2(value))` for positive finite `value`, computed directly from IEEE-754 exponent.
+/// Exact `ceil(log2(value))`, returning `NOTHING` for `0.0` (caller ensures finite `value`).
+pub fn log2_ceil(value: f64) -> Magnitude {
+    log2_ceil_checked(value).unwrap_or(NOTHING)
+}
+
+/// Checked exact `floor(log2(value))` for strictly positive finite `value`.
+pub fn floor_log2_checked(value: f64) -> Result<i64, ProofError> {
+    let (_, exponent) = frexp_pos(value)
+        .ok_or(ProofError::InvalidDomain("floor_log2 requires positive finite value"))?;
+    Ok(exponent as i64 - 1)
+}
+
+/// Exact `floor(log2(value))` for positive finite `value`.
 pub fn floor_log2(value: f64) -> i64 {
-    let (_, exponent) = frexp_pos(value);
-    exponent as i64 - 1
+    floor_log2_checked(value).unwrap_or(NOTHING)
 }
 
 /// `ceil(log2(n))` for positive integer count `n` (`0` for `n <= 1`).
@@ -421,6 +487,9 @@ pub const fn count_log2_ceil(n: u64) -> i64 {
 
 /// Whether a float of `dtype` bounded by `2^bound` in the reals is finite as computed.
 pub const fn within(bound: Option<Magnitude>, dtype: &DtypeInfo) -> bool {
+    if !dtype.is_floating {
+        return false;
+    }
     match bound {
         Some(b) => b == NOTHING || b < dtype.maxexp as i64,
         None => false,
@@ -529,18 +598,16 @@ pub fn constant_float_apart(values: &[f64], is_scalar_f32: bool) -> Apart {
     } else {
         0
     };
-    let dyadic_scale = if is_scalar_f32 && values.len() == 1 && values[0] > 0.0 && values[0].is_finite()
-    {
-        let (frac, exp) = frexp_pos(values[0]);
-        frac == 0.5 && (-100..=100).contains(&(exp - 1))
+    let dyadic_scale = if is_scalar_f32 && values.len() == 1 {
+        if let Some((frac, exp)) = frexp_pos(values[0]) {
+            frac == 0.5 && (-100..=100).contains(&(exp - 1))
+        } else {
+            false
+        }
     } else {
         false
     };
-    let floor = if least > 0.0 && least.is_finite() {
-        Some(floor_log2(least))
-    } else {
-        None
-    };
+    let floor = floor_log2_checked(least).ok();
     Apart {
         floor,
         sign,
@@ -558,19 +625,25 @@ pub const fn side_matches(held: Apart, bound: Option<Magnitude>, side: i8) -> bo
 }
 
 /// Common sign (`1` if all `>= 0`, `-1` if all `<= 0`, else `0`).
+pub fn shared_sign_checked(
+    operands: &[Apart],
+    bounds: &[Option<Magnitude>],
+) -> Result<i8, ProofError> {
+    if operands.len() != bounds.len() {
+        return Err(ProofError::LengthMismatch {
+            left: operands.len(),
+            right: bounds.len(),
+        });
+    }
+    Ok(shared_sign(operands, bounds))
+}
+
+/// Common sign (`1` if all `>= 0`, `-1` if all `<= 0`, else `0`).
 pub fn shared_sign(operands: &[Apart], bounds: &[Option<Magnitude>]) -> i8 {
-    debug_assert_eq!(operands.len(), bounds.len());
-    if operands
-        .iter()
-        .zip(bounds.iter())
-        .all(|(&h, &b)| side_matches(h, b, 1))
-    {
+    let n = operands.len().min(bounds.len());
+    if (0..n).all(|i| side_matches(operands[i], bounds[i], 1)) {
         1
-    } else if operands
-        .iter()
-        .zip(bounds.iter())
-        .all(|(&h, &b)| side_matches(h, b, -1))
-    {
+    } else if (0..n).all(|i| side_matches(operands[i], bounds[i], -1)) {
         -1
     } else {
         0
@@ -592,66 +665,113 @@ pub const fn keeps_sign(given: &DtypeInfo, made: &DtypeInfo) -> bool {
 
 /// `Apart` for maximum (`side = 1`) or minimum (`side = -1`).
 pub fn extreme(side: i8, operands: &[Apart], bounds: &[Option<Magnitude>]) -> Apart {
-    debug_assert_eq!(operands.len(), bounds.len());
-    let sign = if operands
+    let n = operands.len().min(bounds.len());
+    let ops = &operands[..n];
+    let bds = &bounds[..n];
+    let sign = if ops
         .iter()
-        .zip(bounds.iter())
+        .zip(bds.iter())
         .any(|(&h, &b)| side_matches(h, b, side))
     {
         side
-    } else if operands
+    } else if ops
         .iter()
-        .zip(bounds.iter())
+        .zip(bds.iter())
         .all(|(&h, &b)| side_matches(h, b, 1))
     {
         1
-    } else if operands
+    } else if ops
         .iter()
-        .zip(bounds.iter())
+        .zip(bds.iter())
         .all(|(&h, &b)| side_matches(h, b, -1))
     {
         -1
     } else {
         0
     };
-    let beyond = operands
+    let beyond = ops
         .iter()
         .filter(|h| h.sign == side)
         .filter_map(|h| h.floor)
         .max();
-    let all_have_floor = operands.iter().all(|h| h.floor.is_some());
+    let all_have_floor = !ops.is_empty() && ops.iter().all(|h| h.floor.is_some());
     let least = if all_have_floor {
-        operands.iter().filter_map(|h| h.floor).min()
+        ops.iter().filter_map(|h| h.floor).min()
     } else {
         None
     };
     Apart {
         floor: beyond.or(least),
         sign,
-        number: operands.iter().all(|h| h.number),
-        finite: operands.iter().all(|h| h.finite),
+        number: !ops.is_empty() && ops.iter().all(|h| h.number),
+        finite: !ops.is_empty() && ops.iter().all(|h| h.finite),
         unit_norm: false,
         dyadic_scale: false,
         nonzero_floor: None,
     }
 }
 
+/// Checked `Apart` for `max`, `min`, or `clamp(lower, operand, upper)` (panic-free).
+pub fn extremes_checked(
+    name: &str,
+    operands: &[Apart],
+    bounds: &[Option<Magnitude>],
+) -> Result<Apart, ProofError> {
+    if operands.len() != bounds.len() {
+        return Err(ProofError::LengthMismatch {
+            left: operands.len(),
+            right: bounds.len(),
+        });
+    }
+    match name {
+        "clamp" => {
+            if operands.len() != 3 {
+                return Err(ProofError::InvalidArity {
+                    op: "clamp",
+                    expected: 3,
+                    got: operands.len(),
+                });
+            }
+            let lower = operands[0];
+            let operand = operands[1];
+            let upper = operands[2];
+            let lb = bounds[0];
+            let ob = bounds[1];
+            let ub = bounds[2];
+            let raised = extreme(1, &[operand, lower], &[ob, lb]);
+            let mut clamped = extreme(-1, &[raised, upper], &[None, ub]);
+            clamped.finite = clamped.number && lower.finite && upper.finite;
+            Ok(clamped)
+        }
+        "max" => {
+            if operands.is_empty() {
+                return Err(ProofError::InvalidArity {
+                    op: "max",
+                    expected: 2,
+                    got: 0,
+                });
+            }
+            Ok(extreme(1, operands, bounds))
+        }
+        "min" => {
+            if operands.is_empty() {
+                return Err(ProofError::InvalidArity {
+                    op: "min",
+                    expected: 2,
+                    got: 0,
+                });
+            }
+            Ok(extreme(-1, operands, bounds))
+        }
+        _ => Err(ProofError::InvalidDomain(
+            "extremes expects 'max', 'min', or 'clamp'",
+        )),
+    }
+}
+
 /// `Apart` for `max`, `min`, or `clamp(lower, operand, upper)`.
 pub fn extremes(name: &str, operands: &[Apart], bounds: &[Option<Magnitude>]) -> Apart {
-    if name == "clamp" {
-        debug_assert_eq!(operands.len(), 3);
-        let lower = operands[0];
-        let operand = operands[1];
-        let upper = operands[2];
-        let lb = bounds[0];
-        let ob = bounds[1];
-        let ub = bounds[2];
-        let raised = extreme(1, &[operand, lower], &[ob, lb]);
-        let mut clamped = extreme(-1, &[raised, upper], &[None, ub]);
-        clamped.finite = clamped.number && lower.finite && upper.finite;
-        return clamped;
-    }
-    extreme(if name == "max" { 1 } else { -1 }, operands, bounds)
+    extremes_checked(name, operands, bounds).unwrap_or(NOWHERE)
 }
 
 /// `Apart` for elementary unary transcendentals and roots.
@@ -772,34 +892,74 @@ pub fn power_apart(power: i64, operand: Apart, bound: Option<Magnitude>, dtype: 
     }
 }
 
-/// Magnitude bound for floor-dependent float ops (`div`, `sqrt`, `rsqrt`, `log`, `log2`, `pow`,
-/// and negative `integer_pow`).
-pub fn apart_bound(
+/// Checked magnitude bound for floor-dependent float ops (`div`, `sqrt`, `rsqrt`, `log`, `log2`,
+/// `pow`, and negative `integer_pow`) — validates lengths and arity before indexing.
+pub fn apart_bound_checked(
     name: &str,
     operands: &[Option<Magnitude>],
     apart: &[Apart],
     dtype: &DtypeInfo,
     int_power: Option<i64>,
-) -> Option<Magnitude> {
+) -> Result<Option<Magnitude>, ProofError> {
+    if operands.len() != apart.len() {
+        return Err(ProofError::LengthMismatch {
+            left: operands.len(),
+            right: apart.len(),
+        });
+    }
+    let required_arity = match name {
+        "div" | "pow" => 2usize,
+        "sqrt" | "rsqrt" | "log" | "log2" | "integer_pow" => 1usize,
+        _ => {
+            return Err(ProofError::InvalidDomain(
+                "apart_bound expects div, pow, sqrt, rsqrt, log, log2, or integer_pow",
+            ));
+        }
+    };
+    if operands.len() < required_arity {
+        return Err(ProofError::InvalidArity {
+            op: match name {
+                "div" => "div",
+                "pow" => "pow",
+                "sqrt" => "sqrt",
+                "rsqrt" => "rsqrt",
+                "log" => "log",
+                "log2" => "log2",
+                _ => "integer_pow",
+            },
+            expected: required_arity,
+            got: operands.len(),
+        });
+    }
     if !dtype.is_floating {
-        return None;
+        return Ok(None);
     }
     let upper = operands[0];
     let held = apart[0];
     let above = held.above();
-    match name {
+    let res = match name {
         "div" => {
-            let floor = apart[1].floor?;
-            let u = upper?;
+            let Some(floor) = apart[1].floor else {
+                return Ok(None);
+            };
+            let Some(u) = upper else {
+                return Ok(None);
+            };
             if !held.finite {
-                return None;
+                return Ok(None);
             }
-            Some(if u == NOTHING { NOTHING } else { u - floor })
+            Some(if u == NOTHING {
+                NOTHING
+            } else {
+                u.saturating_sub(floor)
+            })
         }
         "sqrt" => {
-            let u = upper?;
+            let Some(u) = upper else {
+                return Ok(None);
+            };
             if !held.finite || held.sign <= 0 {
-                return None;
+                return Ok(None);
             }
             Some(if u == NOTHING {
                 NOTHING
@@ -809,37 +969,59 @@ pub fn apart_bound(
         }
         "rsqrt" => above.map(|a| -(a.div_euclid(2)) + 1),
         "log" | "log2" => {
-            let a = above?;
-            let u = upper?;
+            let (Some(a), Some(u)) = (above, upper) else {
+                return Ok(None);
+            };
             if !held.finite || u == NOTHING {
-                return None;
+                return Ok(None);
             }
-            let mag = a.abs().max(u.abs()).max(1) as f64;
-            Some(log2_ceil(mag) + 1)
+            let mag = a.saturating_abs().max(u.saturating_abs()).max(1) as f64;
+            Some(log2_ceil_checked(mag)?.saturating_add(1))
         }
         "pow" => {
-            let a = above?;
-            let u = upper?;
-            let exp = operands[1]?;
+            let (Some(a), Some(u), Some(exp)) = (above, upper, operands[1]) else {
+                return Ok(None);
+            };
             if !held.finite || !apart[1].finite || u == NOTHING || exp > 6 {
-                return None;
+                return Ok(None);
             }
             let factor = 2.0_f64.powi(exp.max(-64) as i32);
-            let span = a.abs().max(u.abs()) as f64;
-            Some((factor * span).ceil() as i64 + 1)
+            let span = a.saturating_abs().max(u.saturating_abs()) as f64;
+            let prod = factor * span;
+            if !prod.is_finite() {
+                return Ok(None);
+            }
+            Some((prod.ceil() as i64).saturating_add(1))
         }
         _ => {
-            let power = int_power?;
+            let Some(power) = int_power else {
+                return Ok(None);
+            };
             if power == 0 {
-                return Some(UNIT);
+                return Ok(Some(UNIT));
             }
-            let floor = held.floor?;
-            if (-power).saturating_mul(floor) < dtype.minexp as i64 {
-                return None;
+            let Some(floor) = held.floor else {
+                return Ok(None);
+            };
+            if power.saturating_neg().saturating_mul(floor) < dtype.minexp as i64 {
+                return Ok(None);
             }
             Some(power.saturating_mul(floor))
         }
-    }
+    };
+    Ok(res)
+}
+
+/// Magnitude bound for floor-dependent float ops (`div`, `sqrt`, `rsqrt`, `log`, `log2`, `pow`,
+/// and negative `integer_pow`).
+pub fn apart_bound(
+    name: &str,
+    operands: &[Option<Magnitude>],
+    apart: &[Apart],
+    dtype: &DtypeInfo,
+    int_power: Option<i64>,
+) -> Option<Magnitude> {
+    apart_bound_checked(name, operands, apart, dtype, int_power).unwrap_or(None)
 }
 
 /// Intersects sign, floor, finiteness, unit-norm, and magnitude bounds across `concatenate`.
@@ -884,12 +1066,22 @@ pub fn concat_facts(
     (if proved.finite { bound } else { None }, proved)
 }
 
-/// Propagates tracked source axes across a reshape that only inserts or drops size-1 axes.
-pub fn reshape_kept(
+/// Checked `reshape_kept` validating `kept.len() == in_shape.len()` and non-negative shapes.
+pub fn reshape_kept_checked(
     kept: &[Option<usize>],
     in_shape: &[i64],
     out_shape: &[i64],
-) -> Option<Vec<Option<usize>>> {
+) -> Result<Option<Vec<Option<usize>>>, ProofError> {
+    if kept.len() != in_shape.len() {
+        return Err(ProofError::InvalidShape(
+            "reshape_kept requires kept.len() == in_shape.len()",
+        ));
+    }
+    if in_shape.iter().any(|&d| d < 0) || out_shape.iter().any(|&d| d < 0) {
+        return Err(ProofError::InvalidShape(
+            "reshape_kept requires non-negative shape extents",
+        ));
+    }
     let in_non1: Vec<(usize, i64)> = in_shape
         .iter()
         .copied()
@@ -908,13 +1100,60 @@ pub fn reshape_kept(
             .zip(out_non1.iter())
             .any(|((_, a), (_, b))| a != b)
     {
-        return None;
+        return Ok(None);
     }
     let mut mapped = vec![None; out_shape.len()];
     for ((in_ax, _), (out_ax, _)) in in_non1.into_iter().zip(out_non1.into_iter()) {
         mapped[out_ax] = kept[in_ax];
     }
-    Some(mapped)
+    Ok(Some(mapped))
+}
+
+/// Propagates tracked source axes across a reshape that only inserts or drops size-1 axes.
+pub fn reshape_kept(
+    kept: &[Option<usize>],
+    in_shape: &[i64],
+    out_shape: &[i64],
+) -> Option<Vec<Option<usize>>> {
+    reshape_kept_checked(kept, in_shape, out_shape).ok().flatten()
+}
+
+/// Checked `broadcast_kept` validating lengths, non-negative shapes, bounds, and distinct target dims.
+pub fn broadcast_kept_checked(
+    kept: &[Option<usize>],
+    in_shape: &[i64],
+    out_shape: &[i64],
+    dims: &[usize],
+) -> Result<Vec<Option<usize>>, ProofError> {
+    if kept.len() != in_shape.len() || dims.len() != in_shape.len() {
+        return Err(ProofError::InvalidBroadcastDims(
+            "broadcast_kept requires kept.len() == in_shape.len() == dims.len()",
+        ));
+    }
+    if in_shape.iter().any(|&d| d < 0) || out_shape.iter().any(|&d| d < 0) {
+        return Err(ProofError::InvalidShape(
+            "broadcast_kept requires non-negative shape extents",
+        ));
+    }
+    let mut seen = vec![false; out_shape.len()];
+    let mut mapped = vec![None; out_shape.len()];
+    for (in_ax, &out_ax) in dims.iter().enumerate() {
+        if out_ax >= out_shape.len() {
+            return Err(ProofError::InvalidBroadcastDims(
+                "broadcast dimension index out of range for out_shape",
+            ));
+        }
+        if seen[out_ax] {
+            return Err(ProofError::InvalidBroadcastDims(
+                "duplicate output axis in broadcast dimensions",
+            ));
+        }
+        seen[out_ax] = true;
+        if in_shape[in_ax] == out_shape[out_ax] {
+            mapped[out_ax] = kept[in_ax];
+        }
+    }
+    Ok(mapped)
 }
 
 /// Propagates tracked source axes across `broadcast_in_dim`.
@@ -924,13 +1163,8 @@ pub fn broadcast_kept(
     out_shape: &[i64],
     dims: &[usize],
 ) -> Vec<Option<usize>> {
-    let mut mapped = vec![None; out_shape.len()];
-    for (in_ax, &out_ax) in dims.iter().enumerate() {
-        if in_shape[in_ax] == out_shape[out_ax] {
-            mapped[out_ax] = kept[in_ax];
-        }
-    }
-    mapped
+    broadcast_kept_checked(kept, in_shape, out_shape, dims)
+        .unwrap_or_else(|_| vec![None; out_shape.len()])
 }
 
 /// Whether `kept` aligns 1-to-1 with every non-reduced axis and reduces at least one axis.
@@ -943,15 +1177,694 @@ pub fn aligned_unit_axes(kept: &[Option<usize>], rank: usize) -> bool {
             .all(|(axis, entry)| *entry == Some(axis) || entry.is_none())
 }
 
-fn move_kept(
+fn move_kept_checked(
     kept: &[Option<usize>],
     in_shape: &[i64],
     out_shape: &[i64],
     broadcast_dims: Option<&[usize]>,
-) -> Option<Vec<Option<usize>>> {
+) -> Result<Option<Vec<Option<usize>>>, ProofError> {
     match broadcast_dims {
-        Some(dims) => Some(broadcast_kept(kept, in_shape, out_shape, dims)),
-        None => reshape_kept(kept, in_shape, out_shape),
+        Some(dims) => Ok(Some(broadcast_kept_checked(kept, in_shape, out_shape, dims)?)),
+        None => reshape_kept_checked(kept, in_shape, out_shape),
+    }
+}
+
+/// Sound transfer for `select_n(ne(u - v, u - v), false_val, true_val)` where `true_val` is
+/// `u`, `v`, or `u + v`.
+///
+/// `u - v` is provably never NaN ONLY when BOTH `u` and `v` are proven numbers AND cannot be
+/// matching infinities (at least one is bounded finite, or their signs are strictly opposite).
+/// Otherwise the guard may fire, so `None` is returned to keep `select_n`'s conservative arm join.
+pub fn nan_guard_apart(
+    left_apart: Apart,
+    left_bound: Option<Magnitude>,
+    right_apart: Apart,
+    right_bound: Option<Magnitude>,
+    false_apart: Apart,
+    true_matches_sub_operand_or_sum: bool,
+) -> Option<Apart> {
+    if !true_matches_sub_operand_or_sum {
+        return None;
+    }
+    if !(left_apart.number && right_apart.number) {
+        return None;
+    }
+    let one_bounded_finite = (left_apart.finite && left_bound.is_some())
+        || (right_apart.finite && right_bound.is_some());
+    let opposite_signs =
+        left_apart.sign != 0 && right_apart.sign != 0 && left_apart.sign != right_apart.sign;
+    if !(one_bounded_finite || opposite_signs) {
+        return None;
+    }
+    Some(false_apart)
+}
+
+/// Joins an equation's locally proven `(bound, apart)` with an enclosing program's proven entry.
+pub fn merge_proven(
+    out_dtype: DtypeInfo,
+    local_bound: Option<Magnitude>,
+    local_apart: Apart,
+    ext_bound: Option<Magnitude>,
+    ext_raw_apart: Apart,
+) -> (Option<Magnitude>, Apart) {
+    let ext_apart = held_apart(ext_raw_apart, Some(out_dtype));
+    let floor = match (local_apart.floor, ext_apart.floor) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let nonzero_floor = match (local_apart.nonzero_floor, ext_apart.nonzero_floor) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let sign = if local_apart.sign != 0 {
+        local_apart.sign
+    } else {
+        ext_apart.sign
+    };
+    let merged = held_apart(
+        Apart {
+            floor,
+            sign,
+            number: local_apart.number || ext_apart.number,
+            finite: local_apart.finite || ext_apart.finite,
+            unit_norm: local_apart.unit_norm || ext_apart.unit_norm,
+            dyadic_scale: local_apart.dyadic_scale || ext_apart.dyadic_scale,
+            nonzero_floor,
+        },
+        Some(out_dtype),
+    );
+    let lb = if local_apart.finite { local_bound } else { None };
+    let eb = if ext_apart.finite { ext_bound } else { None };
+    let best = match (lb, eb) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    (if merged.finite { best } else { None }, merged)
+}
+
+const fn is_bounded_op(name: &str) -> bool {
+    matches!(name, "tanh" | "logistic" | "sin" | "cos" | "erf")
+}
+
+const fn is_integral_op(name: &str) -> bool {
+    matches!(name, "floor" | "ceil" | "round")
+}
+
+const fn is_bitwise_op(name: &str) -> bool {
+    matches!(name, "and" | "or" | "xor" | "not")
+}
+
+const fn is_comparison_op(name: &str) -> bool {
+    matches!(name, "lt" | "le" | "eq" | "ne" | "ge" | "gt")
+}
+
+const fn is_apart_bounded_op(name: &str) -> bool {
+    matches!(name, "div" | "sqrt" | "rsqrt" | "log" | "log2" | "pow")
+}
+
+const fn keeps_magnitude_op(name: &str) -> bool {
+    matches!(
+        name,
+        "neg"
+            | "abs"
+            | "broadcast_in_dim"
+            | "reshape"
+            | "transpose"
+            | "squeeze"
+            | "reduce_max"
+            | "reduce_min"
+            | "convert_element_type"
+    )
+}
+
+const fn keeps_sign_op(name: &str) -> bool {
+    matches!(
+        name,
+        "broadcast_in_dim"
+            | "reshape"
+            | "transpose"
+            | "squeeze"
+            | "reduce_max"
+            | "reduce_min"
+            | "convert_element_type"
+    )
+}
+
+/// Optional NaN-guard subtraction metadata for `select_n(ne(u - v, u - v), false_val, true_val)`.
+#[derive(Debug, Clone, Copy)]
+pub struct NanGuardContext {
+    pub left_apart: Apart,
+    pub left_bound: Option<Magnitude>,
+    pub right_apart: Apart,
+    pub right_bound: Option<Magnitude>,
+    pub true_matches_sub_operand_or_sum: bool,
+}
+
+/// Complete native Rust equation proof transfer (`(bound, apart)`), replacing Python
+/// `_prove_equation`, `_bounded`, `_real_bound`, `_apart`, and `_float_apart`.
+#[allow(clippy::too_many_arguments)]
+pub fn transfer_equation_proof(
+    name: &str,
+    out_dtype: DtypeInfo,
+    src_dtype: Option<DtypeInfo>,
+    any_complex_input: bool,
+    operands: &[Apart],
+    bounds: &[Option<Magnitude>],
+    reduced_count: Option<u64>,
+    int_power: Option<i64>,
+    dot_contracted_len: Option<u64>,
+    dot_slack: Option<i64>,
+) -> Result<(Option<Magnitude>, Apart), ProofError> {
+    if operands.len() != bounds.len() {
+        return Err(ProofError::LengthMismatch {
+            left: operands.len(),
+            right: bounds.len(),
+        });
+    }
+    if out_dtype.is_opaque() {
+        return Ok((None, NOWHERE));
+    }
+
+    // 1. Magnitude bound (`_prove_equation`'s exp-of-nonpositive shortcut + `_bounded` + `_real_bound`).
+    let exponentiated = matches!(name, "exp" | "exp2") && !operands.is_empty() && operands[0].sign < 0;
+    let bound = if exponentiated {
+        Some(UNIT + 1)
+    } else if out_dtype.is_bool {
+        Some(UNIT)
+    } else {
+        let real_bound = compute_real_bound(
+            name,
+            out_dtype,
+            !any_complex_input,
+            operands,
+            bounds,
+            reduced_count,
+            int_power,
+            dot_contracted_len,
+            dot_slack,
+        )?;
+        if out_dtype.is_integer {
+            let full = out_dtype.integer_range();
+            let from_unsigned = src_dtype.is_some_and(|dt| dt.is_integer && !dt.is_signed);
+            let wraps = !out_dtype.is_signed
+                && (matches!(name, "neg" | "sub")
+                    || (name == "convert_element_type" && !from_unsigned));
+            if is_bitwise_op(name) || wraps {
+                Some(full)
+            } else {
+                real_bound.map(|r| r.min(full))
+            }
+        } else {
+            real_bound
+        }
+    };
+
+    // 2. Apart fact (`_apart` + `_float_apart`).
+    let proved = if !out_dtype.is_floating {
+        let kept = keeps_sign_op(name)
+            && !operands.is_empty()
+            && (name != "convert_element_type"
+                || src_dtype.is_some_and(|src| keeps_sign(&src, &out_dtype)))
+            && !(name.starts_with("reduce_") && reduced_count.unwrap_or(0) < 1);
+        let all_finite = operands.iter().all(|h| h.finite);
+        let mut base = if kept { operands[0] } else { WHOLE };
+        base.finite = all_finite;
+        held_apart(base, Some(out_dtype))
+    } else if operands.is_empty() {
+        NOWHERE
+    } else {
+        let raw = compute_float_apart(
+            name,
+            out_dtype,
+            src_dtype,
+            operands,
+            bounds,
+            reduced_count,
+            int_power,
+        )?;
+        let finite = raw.finite && within(bound, &out_dtype);
+        let dyadic_scale = (name == "broadcast_in_dim" && operands[0].dyadic_scale)
+            || (name == "select_n"
+                && operands.len() > 1
+                && operands[1..].iter().all(|h| h.dyadic_scale));
+        let updated = Apart {
+            number: raw.number || finite,
+            finite,
+            dyadic_scale,
+            ..raw
+        };
+        held_apart(updated, Some(out_dtype))
+    };
+
+    Ok((if proved.finite { bound } else { None }, proved))
+}
+
+/// Deep equation proof refinement replacing Python `_deep_refine` + `_nan_guard_apart`.
+#[allow(clippy::too_many_arguments)]
+pub fn refine_equation_proof(
+    name: &str,
+    out_dtype: Option<DtypeInfo>,
+    src_apart: Option<Apart>,
+    select_false_apart: Option<Apart>,
+    bound: Option<Magnitude>,
+    mut proved: Apart,
+    nan_guard: Option<NanGuardContext>,
+    src_is_logistic: bool,
+) -> (Option<Magnitude>, Apart) {
+    if name == "convert_element_type"
+        && proved.finite
+        && src_apart.is_some_and(|a| a.unit_norm)
+        && out_dtype.is_some_and(|dt| dt.is_floating && dt.itemsize >= 2)
+    {
+        proved.unit_norm = true;
+    }
+    if name == "select_n"
+        && let (Some(false_apart), Some(ng)) = (select_false_apart, nan_guard)
+        && let Some(guarded) = nan_guard_apart(
+            ng.left_apart,
+            ng.left_bound,
+            ng.right_apart,
+            ng.right_bound,
+            false_apart,
+            ng.true_matches_sub_operand_or_sum,
+        )
+    {
+        proved = if out_dtype.is_some() {
+            held_apart(guarded, out_dtype)
+        } else {
+            guarded
+        };
+    }
+    if matches!(name, "log" | "log2") && src_is_logistic {
+        proved.sign = -1;
+    }
+    (bound, proved)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_real_bound(
+    name: &str,
+    out_dtype: DtypeInfo,
+    is_real: bool,
+    apart: &[Apart],
+    operands: &[Option<Magnitude>],
+    reduced_count: Option<u64>,
+    int_power: Option<i64>,
+    dot_contracted_len: Option<u64>,
+    dot_slack: Option<i64>,
+) -> Result<Option<Magnitude>, ProofError> {
+    if is_bitwise_op(name) {
+        return Ok(None);
+    }
+    if is_comparison_op(name) || matches!(name, "is_finite" | "sign") {
+        return Ok(Some(UNIT));
+    }
+    if is_bounded_op(name) && is_real {
+        return Ok(Some(UNIT + 1));
+    }
+    if is_apart_bounded_op(name)
+        || (name == "integer_pow" && int_power.is_some_and(|p| p < 1))
+    {
+        return if is_real {
+            apart_bound_checked(name, operands, apart, &out_dtype, int_power)
+        } else {
+            Ok(None)
+        };
+    }
+    if name == "clamp" {
+        if operands.len() != 3 {
+            return Err(ProofError::InvalidArity {
+                op: "clamp",
+                expected: 3,
+                got: operands.len(),
+            });
+        }
+        return Ok(match (operands[0], operands[2]) {
+            (Some(lo), Some(hi)) => Some(lo.max(hi)),
+            _ => None,
+        });
+    }
+    if name == "select_n" {
+        if operands.len() < 2 {
+            return Ok(None);
+        }
+        let cases = &operands[1..];
+        let mut max_b: Option<Magnitude> = None;
+        for &c in cases {
+            let Some(v) = c else {
+                return Ok(None);
+            };
+            max_b = Some(match max_b {
+                Some(m) => m.max(v),
+                None => v,
+            });
+        }
+        return Ok(max_b);
+    }
+    if operands.is_empty() || operands.iter().any(Option::is_none) {
+        return Ok(None);
+    }
+    let given: Vec<Magnitude> = operands.iter().filter_map(|&b| b).collect();
+    match name {
+        "add" | "sub" => {
+            let m = given.iter().copied().max().unwrap_or(NOTHING);
+            Ok(Some(m.saturating_add(1)))
+        }
+        "mul" => {
+            if given.len() < 2 {
+                return Err(ProofError::InvalidArity {
+                    op: "mul",
+                    expected: 2,
+                    got: given.len(),
+                });
+            }
+            Ok(Some(given[0].saturating_add(given[1])))
+        }
+        "max" | "min" => {
+            let losing: i8 = if name == "min" { 1 } else { -1 };
+            let mut best = given.iter().copied().max().unwrap_or(NOTHING);
+            if given.len() == 2 {
+                for at in 0..2 {
+                    if apart[at].sign == losing {
+                        best = best.min(given[1 - at]);
+                    }
+                }
+            }
+            Ok(Some(best))
+        }
+        "reduce_max" | "reduce_min" => {
+            if reduced_count.unwrap_or(0) < 1 {
+                Ok(None)
+            } else {
+                Ok(Some(given[0]))
+            }
+        }
+        n if keeps_magnitude_op(n) => Ok(Some(given[0])),
+        n if is_integral_op(n) => Ok(Some(given[0].max(UNIT))),
+        "square" => Ok(Some(given[0].saturating_mul(2))),
+        "integer_pow" => {
+            if let Some(p) = int_power
+                && p >= 1
+            {
+                Ok(Some(p.saturating_mul(given[0])))
+            } else {
+                Ok(None)
+            }
+        }
+        "exp" | "exp2" => {
+            if given[0] <= 6 {
+                let scale = if name == "exp" {
+                    std::f64::consts::LOG2_E
+                } else {
+                    1.0
+                };
+                let exp_val = 2.0_f64.powi(given[0] as i32) * scale;
+                Ok(Some((exp_val.floor() as i64).saturating_add(1)))
+            } else {
+                Ok(None)
+            }
+        }
+        "log1p" => {
+            if side_matches(apart[0], Some(given[0]), 1) {
+                Ok(Some(if given[0] == NOTHING {
+                    NOTHING
+                } else {
+                    given[0].saturating_add(1)
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+        "reduce_sum" => {
+            let n = reduced_count.unwrap_or(1);
+            Ok(Some(given[0].saturating_add(count_log2_ceil(n))))
+        }
+        "dot_general" => {
+            if given.len() < 2 {
+                return Err(ProofError::InvalidArity {
+                    op: "dot_general",
+                    expected: 2,
+                    got: given.len(),
+                });
+            }
+            let (Some(clen), Some(slack)) = (dot_contracted_len, dot_slack) else {
+                return Ok(None);
+            };
+            Ok(Some(
+                given[0]
+                    .saturating_add(given[1])
+                    .saturating_add(count_log2_ceil(clen))
+                    .saturating_add(slack),
+            ))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn compute_float_apart(
+    name: &str,
+    out_dtype: DtypeInfo,
+    src_dtype: Option<DtypeInfo>,
+    operands: &[Apart],
+    bounds: &[Option<Magnitude>],
+    reduced_count: Option<u64>,
+    int_power: Option<i64>,
+) -> Result<Apart, ProofError> {
+    let first = operands[0];
+    let numbers = operands.iter().all(|h| h.number);
+    let finite = operands.iter().all(|h| h.finite);
+    let all_floors = operands.iter().all(|h| h.floor.is_some());
+    match name {
+        "add" | "sub" => {
+            if operands.len() < 2 {
+                return Err(ProofError::InvalidArity {
+                    op: if name == "add" { "add" } else { "sub" },
+                    expected: 2,
+                    got: operands.len(),
+                });
+            }
+            let shifted = if name == "add" {
+                [operands[0], operands[1]]
+            } else {
+                let mut rhs = operands[1];
+                rhs.sign = -rhs.sign;
+                [operands[0], rhs]
+            };
+            let sign = shared_sign(&shifted, &bounds[..2]);
+            let floor = if sign != 0 {
+                operands[..2].iter().filter_map(|h| h.floor).max()
+            } else {
+                None
+            };
+            Ok(Apart {
+                floor,
+                sign,
+                number: numbers && (finite || sign != 0),
+                finite,
+                ..NOWHERE
+            })
+        }
+        "mul" => {
+            let floor = if all_floors {
+                Some(
+                    operands
+                        .iter()
+                        .filter_map(|h| h.floor)
+                        .fold(0i64, i64::saturating_add),
+                )
+            } else {
+                None
+            };
+            let sign = operands.iter().fold(1i8, |acc, h| acc * h.sign);
+            Ok(Apart {
+                floor,
+                sign,
+                number: numbers && (finite || all_floors),
+                finite,
+                ..NOWHERE
+            })
+        }
+        "div" => {
+            if operands.len() < 2 {
+                return Err(ProofError::InvalidArity {
+                    op: "div",
+                    expected: 2,
+                    got: operands.len(),
+                });
+            }
+            let (dividend, divisor) = (operands[0], operands[1]);
+            let apart = divisor.floor.is_some();
+            let floor = match (dividend.floor, bounds[1]) {
+                (Some(f0), Some(b1)) if divisor.finite && b1 != NOTHING => {
+                    Some(f0.saturating_sub(b1))
+                }
+                _ => None,
+            };
+            Ok(Apart {
+                floor,
+                sign: if apart {
+                    dividend.sign * divisor.sign
+                } else {
+                    0
+                },
+                number: numbers
+                    && (apart || dividend.floor.is_some())
+                    && (dividend.finite || divisor.finite),
+                finite: dividend.finite && divisor.number && apart,
+                ..NOWHERE
+            })
+        }
+        "pow" => {
+            if operands.len() < 2 {
+                return Err(ProofError::InvalidArity {
+                    op: "pow",
+                    expected: 2,
+                    got: operands.len(),
+                });
+            }
+            let (base, exponent) = (operands[0], operands[1]);
+            let held = base.positive() && base.finite && exponent.finite;
+            Ok(Apart {
+                floor: None,
+                sign: if base.positive() { 1 } else { 0 },
+                number: held,
+                finite: held,
+                ..NOWHERE
+            })
+        }
+        "max" | "min" | "clamp" => extremes_checked(name, operands, bounds),
+        "select_n" => {
+            if operands.len() < 2 {
+                return Err(ProofError::InvalidArity {
+                    op: "select_n",
+                    expected: 2,
+                    got: operands.len(),
+                });
+            }
+            let cases = &operands[1..];
+            let case_bounds = &bounds[1..];
+            let floor = if cases.iter().all(|h| h.floor.is_some()) {
+                cases.iter().filter_map(|h| h.floor).min()
+            } else {
+                None
+            };
+            let mut nz_count = 0usize;
+            let mut nz_found = 0usize;
+            let mut nz_min: Option<Magnitude> = None;
+            for (&h, &b) in cases.iter().zip(case_bounds.iter()) {
+                if b != Some(NOTHING) {
+                    nz_count += 1;
+                    if let Some(f) = h.floor.or(h.nonzero_floor) {
+                        nz_found += 1;
+                        nz_min = Some(match nz_min {
+                            Some(cur) => cur.min(f),
+                            None => f,
+                        });
+                    }
+                }
+            }
+            let nonzero_floor = if nz_found == nz_count { nz_min } else { None };
+            Ok(Apart {
+                floor,
+                sign: shared_sign(cases, case_bounds),
+                number: cases.iter().all(|h| h.number),
+                finite: cases.iter().all(|h| h.finite),
+                unit_norm: false,
+                dyadic_scale: false,
+                nonzero_floor,
+            })
+        }
+        "neg" => Ok(Apart {
+            sign: -first.sign,
+            ..first
+        }),
+        "sign" => Ok(Apart {
+            floor: if first.floor.is_some() { Some(0) } else { None },
+            sign: first.sign,
+            number: first.number,
+            finite: first.number,
+            ..NOWHERE
+        }),
+        "abs" => Ok(Apart { sign: 1, ..first }),
+        "square" => Ok(power_apart(2, first, bounds[0], &out_dtype)),
+        "integer_pow" => {
+            let p = int_power.ok_or(ProofError::InvalidDomain(
+                "integer_pow requires int_power parameter",
+            ))?;
+            Ok(power_apart(p, first, bounds[0], &out_dtype))
+        }
+        "exp" | "exp2" | "sqrt" | "rsqrt" | "logistic" | "log" | "log2" | "log1p" => {
+            Ok(transcendental_apart(name, first, bounds[0]))
+        }
+        "dot_general" => Ok(Apart {
+            floor: None,
+            sign: 0,
+            number: false,
+            finite,
+            ..NOWHERE
+        }),
+        n if is_bounded_op(n) => {
+            let held = if matches!(n, "tanh" | "erf") {
+                first.number
+            } else {
+                first.finite
+            };
+            Ok(Apart {
+                floor: None,
+                sign: 0,
+                number: held,
+                finite: held,
+                ..NOWHERE
+            })
+        }
+        n if is_integral_op(n) => Ok(Apart {
+            floor: None,
+            sign: 0,
+            number: first.number,
+            finite: first.finite,
+            ..NOWHERE
+        }),
+        n if keeps_sign_op(n) => {
+            if n.starts_with("reduce_") && reduced_count.unwrap_or(0) < 1 {
+                return Ok(NOWHERE);
+            }
+            if n == "convert_element_type"
+                && !src_dtype.is_some_and(|src| keeps_sign(&src, &out_dtype))
+            {
+                return Ok(Apart {
+                    floor: None,
+                    sign: 0,
+                    unit_norm: false,
+                    ..first
+                });
+            }
+            let src_floating = src_dtype.is_some_and(|src| src.is_floating);
+            Ok(if src_floating {
+                Apart {
+                    unit_norm: false,
+                    ..first
+                }
+            } else {
+                Apart {
+                    floor: None,
+                    unit_norm: false,
+                    ..first
+                }
+            })
+        }
+        "reduce_sum" => {
+            if reduced_count.unwrap_or(0) < 1 {
+                return Ok(WHOLE);
+            }
+            Ok(Apart {
+                floor: if first.sign != 0 { first.floor } else { None },
+                sign: first.sign,
+                number: first.number && first.sign != 0,
+                finite: first.finite,
+                ..NOWHERE
+            })
+        }
+        _ => Ok(NOWHERE),
     }
 }
 
@@ -973,10 +1886,24 @@ fn is_axis_subset(sub: &[usize], sup: &[usize]) -> bool {
     true
 }
 
-fn ensure_slot<T: Clone>(slots: &mut Vec<Option<T>>, idx: usize) {
-    if idx >= slots.len() {
-        slots.resize(idx + 1, None);
+fn ensure_slot<T: Clone>(slots: &mut Vec<Option<T>>, idx: usize) -> Result<(), ProofError> {
+    let needed = idx.checked_add(1).ok_or(ProofError::ArithmeticOverflow)?;
+    if needed > slots.len() {
+        slots
+            .try_reserve(needed - slots.len())
+            .map_err(|_| ProofError::ArithmeticOverflow)?;
+        slots.resize(needed, None);
     }
+    Ok(())
+}
+
+fn validate_axes(in_rank: usize, axes: &[usize]) -> Result<(), ProofError> {
+    for &ax in axes {
+        if ax >= in_rank {
+            return Err(ProofError::InvalidShape("reduction axis out of range for rank"));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1013,28 +1940,30 @@ impl NormTrack {
         }
     }
 
-    pub fn record_lossless_cast(&mut self, src: usize, out: usize) {
+    pub fn record_lossless_cast(&mut self, src: usize, out: usize) -> Result<(), ProofError> {
         let root = self.canon(src);
-        ensure_slot(&mut self.origin, out);
+        ensure_slot(&mut self.origin, out)?;
         self.origin[out] = Some(root);
         if let Some(Some(entry)) = self.sq_sum.get(src).cloned() {
-            ensure_slot(&mut self.sq_sum, out);
+            ensure_slot(&mut self.sq_sum, out)?;
             self.sq_sum[out] = Some(entry);
         }
         if let Some(Some(entry)) = self.inv_norm.get(src).cloned() {
-            ensure_slot(&mut self.inv_norm, out);
+            ensure_slot(&mut self.inv_norm, out)?;
             self.inv_norm[out] = Some(entry);
         }
         if let Some(Some(entry)) = self.pos_norm.get(src).cloned() {
-            ensure_slot(&mut self.pos_norm, out);
+            ensure_slot(&mut self.pos_norm, out)?;
             self.pos_norm[out] = Some(entry);
         }
+        Ok(())
     }
 
-    pub fn record_square(&mut self, src: usize, out: usize, minexp: i64) {
+    pub fn record_square(&mut self, src: usize, out: usize, minexp: i64) -> Result<(), ProofError> {
         let root = self.canon(src);
-        ensure_slot(&mut self.squared, out);
+        ensure_slot(&mut self.squared, out)?;
         self.squared[out] = Some((root, minexp));
+        Ok(())
     }
 
     pub fn record_reduce_sum(
@@ -1044,7 +1973,8 @@ impl NormTrack {
         in_rank: usize,
         axes: &[usize],
         out_minexp: i64,
-    ) {
+    ) -> Result<(), ProofError> {
+        validate_axes(in_rank, axes)?;
         if let Some(Some((root, sq_minexp))) = self.squared.get(src).copied() {
             let mut kept = Vec::new();
             for ax in 0..in_rank {
@@ -1052,7 +1982,7 @@ impl NormTrack {
                     kept.push(Some(ax));
                 }
             }
-            ensure_slot(&mut self.sq_sum, out);
+            ensure_slot(&mut self.sq_sum, out)?;
             self.sq_sum[out] = Some(SqSumEntry {
                 root,
                 kept,
@@ -1064,6 +1994,7 @@ impl NormTrack {
                 },
             });
         }
+        Ok(())
     }
 
     pub fn propagate_layout(
@@ -1073,11 +2004,29 @@ impl NormTrack {
         in_shape: &[i64],
         out_shape: &[i64],
         broadcast_dims: Option<&[usize]>,
-    ) {
+    ) -> Result<(), ProofError> {
+        if in_shape.iter().any(|&d| d < 0) || out_shape.iter().any(|&d| d < 0) {
+            return Err(ProofError::InvalidShape("negative shape extent"));
+        }
+        if let Some(dims) = broadcast_dims {
+            if dims.len() != in_shape.len() {
+                return Err(ProofError::InvalidBroadcastDims(
+                    "broadcast_dims length must match in_shape",
+                ));
+            }
+            for &ax in dims {
+                if ax >= out_shape.len() {
+                    return Err(ProofError::InvalidBroadcastDims(
+                        "broadcast dimension out of range",
+                    ));
+                }
+            }
+        }
         if let Some(Some(entry)) = self.sq_sum.get(src).cloned()
-            && let Some(moved) = move_kept(&entry.kept, in_shape, out_shape, broadcast_dims)
+            && entry.kept.len() == in_shape.len()
+            && let Some(moved) = move_kept_checked(&entry.kept, in_shape, out_shape, broadcast_dims)?
         {
-            ensure_slot(&mut self.sq_sum, out);
+            ensure_slot(&mut self.sq_sum, out)?;
             self.sq_sum[out] = Some(SqSumEntry {
                 root: entry.root,
                 kept: moved,
@@ -1086,35 +2035,44 @@ impl NormTrack {
             });
         }
         if let Some(Some(entry)) = self.inv_norm.get(src).cloned()
-            && let Some(moved) = move_kept(&entry.kept, in_shape, out_shape, broadcast_dims)
+            && entry.kept.len() == in_shape.len()
+            && let Some(moved) = move_kept_checked(&entry.kept, in_shape, out_shape, broadcast_dims)?
         {
-            ensure_slot(&mut self.inv_norm, out);
+            ensure_slot(&mut self.inv_norm, out)?;
             self.inv_norm[out] = Some(NormEntry {
                 root: entry.root,
                 kept: moved,
             });
         }
         if let Some(Some(entry)) = self.pos_norm.get(src).cloned()
-            && let Some(moved) = move_kept(&entry.kept, in_shape, out_shape, broadcast_dims)
+            && entry.kept.len() == in_shape.len()
+            && let Some(moved) = move_kept_checked(&entry.kept, in_shape, out_shape, broadcast_dims)?
         {
-            ensure_slot(&mut self.pos_norm, out);
+            ensure_slot(&mut self.pos_norm, out)?;
             self.pos_norm[out] = Some(NormEntry {
                 root: entry.root,
                 kept: moved,
             });
         }
+        Ok(())
     }
 
-    pub fn record_add_or_max(&mut self, is_max: bool, cand: usize, other_apart: Apart, out: usize) {
+    pub fn record_add_or_max(
+        &mut self,
+        is_max: bool,
+        cand: usize,
+        other_apart: Apart,
+        out: usize,
+    ) -> Result<(), ProofError> {
         if other_apart.sign <= 0 {
-            return;
+            return Ok(());
         }
         if let Some(Some(entry)) = self.sq_sum.get(cand).cloned() {
             let above_ok = match other_apart.above() {
                 Some(a) => a >= entry.minexp,
                 None => false,
             };
-            ensure_slot(&mut self.sq_sum, out);
+            ensure_slot(&mut self.sq_sum, out)?;
             self.sq_sum[out] = Some(SqSumEntry {
                 root: entry.root,
                 kept: entry.kept,
@@ -1123,12 +2081,13 @@ impl NormTrack {
             });
         }
         if is_max && let Some(Some(pos)) = self.pos_norm.get(cand).cloned() {
-            ensure_slot(&mut self.pos_norm, out);
+            ensure_slot(&mut self.pos_norm, out)?;
             self.pos_norm[out] = Some(pos);
         }
+        Ok(())
     }
 
-    pub fn record_root(&mut self, is_rsqrt: bool, src: usize, out: usize) {
+    pub fn record_root(&mut self, is_rsqrt: bool, src: usize, out: usize) -> Result<(), ProofError> {
         if let Some(Some(entry)) = self.sq_sum.get(src).cloned()
             && entry.floored
         {
@@ -1137,13 +2096,14 @@ impl NormTrack {
                 kept: entry.kept,
             };
             if is_rsqrt {
-                ensure_slot(&mut self.inv_norm, out);
+                ensure_slot(&mut self.inv_norm, out)?;
                 self.inv_norm[out] = Some(norm);
             } else {
-                ensure_slot(&mut self.pos_norm, out);
+                ensure_slot(&mut self.pos_norm, out)?;
                 self.pos_norm[out] = Some(norm);
             }
         }
+        Ok(())
     }
 
     pub fn check_unit_scale(
@@ -1166,10 +2126,7 @@ impl NormTrack {
         {
             return None;
         }
-        let last = match entry.kept.last() {
-            Some(None) => true,
-            _ => false,
-        };
+        let last = matches!(entry.kept.last(), Some(None));
         Some((
             UNIT + 1,
             held_apart(
@@ -1188,7 +2145,7 @@ impl NormTrack {
     }
 
     /// Maps tracked norm provenance into a peeled call body (`_NormTrack.child`).
-    pub fn child(&self, pairs: &[(usize, usize)]) -> Self {
+    pub fn child(&self, pairs: &[(usize, usize)]) -> Result<Self, ProofError> {
         let mut by_origin: Vec<(usize, usize)> = Vec::new();
         for &(outer, inner) in pairs {
             let root = self.canon(outer);
@@ -1216,13 +2173,13 @@ impl NormTrack {
             if let Some(Some((root, minexp))) = self.squared.get(outer).copied()
                 && let Some(mapped_root) = lookup_origin(root)
             {
-                ensure_slot(&mut out.squared, inner);
+                ensure_slot(&mut out.squared, inner)?;
                 out.squared[inner] = Some((mapped_root, minexp));
             }
             if let Some(Some(entry)) = self.sq_sum.get(outer).cloned()
                 && let Some(mapped_root) = lookup_origin(entry.root)
             {
-                ensure_slot(&mut out.sq_sum, inner);
+                ensure_slot(&mut out.sq_sum, inner)?;
                 out.sq_sum[inner] = Some(SqSumEntry {
                     root: mapped_root,
                     ..entry
@@ -1231,7 +2188,7 @@ impl NormTrack {
             if let Some(Some(entry)) = self.inv_norm.get(outer).cloned()
                 && let Some(mapped_root) = lookup_origin(entry.root)
             {
-                ensure_slot(&mut out.inv_norm, inner);
+                ensure_slot(&mut out.inv_norm, inner)?;
                 out.inv_norm[inner] = Some(NormEntry {
                     root: mapped_root,
                     ..entry
@@ -1240,14 +2197,14 @@ impl NormTrack {
             if let Some(Some(entry)) = self.pos_norm.get(outer).cloned()
                 && let Some(mapped_root) = lookup_origin(entry.root)
             {
-                ensure_slot(&mut out.pos_norm, inner);
+                ensure_slot(&mut out.pos_norm, inner)?;
                 out.pos_norm[inner] = Some(NormEntry {
                     root: mapped_root,
                     ..entry
                 });
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -1271,39 +2228,52 @@ impl SoftmaxTrack {
         }
     }
 
-    pub fn mark_neg_inf(&mut self, var: usize) {
-        if var >= self.neg_inf.len() {
-            self.neg_inf.resize(var + 1, false);
+    pub fn mark_neg_inf(&mut self, var: usize) -> Result<(), ProofError> {
+        let needed = var.checked_add(1).ok_or(ProofError::ArithmeticOverflow)?;
+        if needed > self.neg_inf.len() {
+            self.neg_inf
+                .try_reserve(needed - self.neg_inf.len())
+                .map_err(|_| ProofError::ArithmeticOverflow)?;
+            self.neg_inf.resize(needed, false);
         }
         self.neg_inf[var] = true;
+        Ok(())
     }
 
     pub fn is_neg_inf(&self, var: usize) -> bool {
         self.neg_inf.get(var).copied().unwrap_or(false)
     }
 
-    pub fn passthrough(&mut self, src: usize, out: usize) {
+    pub fn passthrough(&mut self, src: usize, out: usize) -> Result<(), ProofError> {
         let root = self.canon(src);
-        ensure_slot(&mut self.origin, out);
+        ensure_slot(&mut self.origin, out)?;
         self.origin[out] = Some(root);
         if let Some(Some(entry)) = self.max_of.get(src).cloned() {
-            ensure_slot(&mut self.max_of, out);
+            ensure_slot(&mut self.max_of, out)?;
             self.max_of[out] = Some(entry);
         }
         if let Some(Some(entry)) = self.nonpos_max.get(src).cloned() {
-            ensure_slot(&mut self.nonpos_max, out);
+            ensure_slot(&mut self.nonpos_max, out)?;
             self.nonpos_max[out] = Some(entry);
         }
         if let Some(Some(entry)) = self.unit_exp.get(src).cloned() {
-            ensure_slot(&mut self.unit_exp, out);
+            ensure_slot(&mut self.unit_exp, out)?;
             self.unit_exp[out] = Some(entry);
         }
         if self.is_neg_inf(src) {
-            self.mark_neg_inf(out);
+            self.mark_neg_inf(out)?;
         }
+        Ok(())
     }
 
-    pub fn record_reduce_max(&mut self, src: usize, out: usize, in_rank: usize, axes: &[usize]) {
+    pub fn record_reduce_max(
+        &mut self,
+        src: usize,
+        out: usize,
+        in_rank: usize,
+        axes: &[usize],
+    ) -> Result<(), ProofError> {
+        validate_axes(in_rank, axes)?;
         let mut kept = Vec::new();
         for ax in 0..in_rank {
             if !contains_axis(axes, ax) {
@@ -1311,15 +2281,17 @@ impl SoftmaxTrack {
             }
         }
         let root = self.canon(src);
-        ensure_slot(&mut self.max_of, out);
+        ensure_slot(&mut self.max_of, out)?;
         self.max_of[out] = Some(NormEntry { root, kept });
+        Ok(())
     }
 
-    pub fn record_max_with_neg_inf(&mut self, cand: usize, out: usize) {
+    pub fn record_max_with_neg_inf(&mut self, cand: usize, out: usize) -> Result<(), ProofError> {
         if let Some(Some(entry)) = self.max_of.get(cand).cloned() {
-            ensure_slot(&mut self.max_of, out);
+            ensure_slot(&mut self.max_of, out)?;
             self.max_of[out] = Some(entry);
         }
+        Ok(())
     }
 
     pub fn propagate_layout(
@@ -1329,16 +2301,35 @@ impl SoftmaxTrack {
         in_shape: &[i64],
         out_shape: &[i64],
         broadcast_dims: Option<&[usize]>,
-    ) {
+    ) -> Result<(), ProofError> {
+        if in_shape.iter().any(|&d| d < 0) || out_shape.iter().any(|&d| d < 0) {
+            return Err(ProofError::InvalidShape("negative shape extent"));
+        }
+        if let Some(dims) = broadcast_dims {
+            if dims.len() != in_shape.len() {
+                return Err(ProofError::InvalidBroadcastDims(
+                    "broadcast_dims length must match in_shape",
+                ));
+            }
+            for &ax in dims {
+                if ax >= out_shape.len() {
+                    return Err(ProofError::InvalidBroadcastDims(
+                        "broadcast dimension out of range",
+                    ));
+                }
+            }
+        }
         if let Some(Some(entry)) = self.max_of.get(src).cloned()
-            && let Some(moved) = move_kept(&entry.kept, in_shape, out_shape, broadcast_dims)
+            && entry.kept.len() == in_shape.len()
+            && let Some(moved) = move_kept_checked(&entry.kept, in_shape, out_shape, broadcast_dims)?
         {
-            ensure_slot(&mut self.max_of, out);
+            ensure_slot(&mut self.max_of, out)?;
             self.max_of[out] = Some(NormEntry {
                 root: entry.root,
                 kept: moved,
             });
         }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1352,7 +2343,7 @@ impl SoftmaxTrack {
         out_dtype: DtypeInfo,
         bound: Option<Magnitude>,
         proved: Apart,
-    ) -> (Option<Magnitude>, Apart) {
+    ) -> Result<(Option<Magnitude>, Apart), ProofError> {
         if let Some(Some(entry)) = self.max_of.get(right).cloned()
             && self.canon(left) == entry.root
             && left_shape == out_shape
@@ -1364,7 +2355,7 @@ impl SoftmaxTrack {
                     red.push(ax);
                 }
             }
-            ensure_slot(&mut self.nonpos_max, out);
+            ensure_slot(&mut self.nonpos_max, out)?;
             self.nonpos_max[out] = Some(red);
             let refined = held_apart(
                 Apart {
@@ -1376,16 +2367,17 @@ impl SoftmaxTrack {
                 },
                 Some(out_dtype),
             );
-            return (if refined.finite { bound } else { None }, refined);
+            return Ok((if refined.finite { bound } else { None }, refined));
         }
-        (bound, proved)
+        Ok((bound, proved))
     }
 
-    pub fn record_exp(&mut self, src: usize, out: usize) {
+    pub fn record_exp(&mut self, src: usize, out: usize) -> Result<(), ProofError> {
         if let Some(Some(red)) = self.nonpos_max.get(src).cloned() {
-            ensure_slot(&mut self.unit_exp, out);
+            ensure_slot(&mut self.unit_exp, out)?;
             self.unit_exp[out] = Some(red);
         }
+        Ok(())
     }
 
     pub fn step_reduce_sum(
@@ -1419,7 +2411,7 @@ impl SoftmaxTrack {
     }
 
     /// Maps tracked softmax provenance into a peeled call body (`_SoftmaxTrack.child`).
-    pub fn child(&self, pairs: &[(usize, usize)]) -> Self {
+    pub fn child(&self, pairs: &[(usize, usize)]) -> Result<Self, ProofError> {
         let mut by_origin: Vec<(usize, usize)> = Vec::new();
         for &(outer, inner) in pairs {
             let root = self.canon(outer);
@@ -1447,25 +2439,25 @@ impl SoftmaxTrack {
             if let Some(Some(entry)) = self.max_of.get(outer).cloned()
                 && let Some(mapped_root) = lookup_origin(entry.root)
             {
-                ensure_slot(&mut out.max_of, inner);
+                ensure_slot(&mut out.max_of, inner)?;
                 out.max_of[inner] = Some(NormEntry {
                     root: mapped_root,
                     ..entry
                 });
             }
             if let Some(Some(entry)) = self.nonpos_max.get(outer).cloned() {
-                ensure_slot(&mut out.nonpos_max, inner);
+                ensure_slot(&mut out.nonpos_max, inner)?;
                 out.nonpos_max[inner] = Some(entry);
             }
             if let Some(Some(entry)) = self.unit_exp.get(outer).cloned() {
-                ensure_slot(&mut out.unit_exp, inner);
+                ensure_slot(&mut out.unit_exp, inner)?;
                 out.unit_exp[inner] = Some(entry);
             }
             if self.is_neg_inf(outer) {
-                out.mark_neg_inf(inner);
+                out.mark_neg_inf(inner)?;
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -1495,21 +2487,14 @@ mod tests {
     fn softmax_track_proves_unit_floor_denominator() {
         let mut sm = SoftmaxTrack::default();
         // v0: [4, 16], v1 = reduce_max(v0, [1]) -> [4], v2 = broadcast(v1) -> [4, 16]
-        sm.record_reduce_max(0, 1, 2, &[1]);
-        sm.propagate_layout(1, 2, &[4], &[4, 16], Some(&[0]));
-        let (_, sub_apart) = sm.step_sub(
-            0,
-            &[4, 16],
-            2,
-            3,
-            &[4, 16],
-            DtypeInfo::F32,
-            Some(4),
-            WHOLE,
-        );
+        sm.record_reduce_max(0, 1, 2, &[1]).unwrap();
+        sm.propagate_layout(1, 2, &[4], &[4, 16], Some(&[0])).unwrap();
+        let (_, sub_apart) = sm
+            .step_sub(0, &[4, 16], 2, 3, &[4, 16], DtypeInfo::F32, Some(4), WHOLE)
+            .unwrap();
         assert_eq!(sub_apart.sign, -1);
         assert!(sub_apart.finite);
-        sm.record_exp(3, 4);
+        sm.record_exp(3, 4).unwrap();
         let (_, sum_apart) = sm.step_reduce_sum(4, &[1], DtypeInfo::F32, Some(5), WHOLE);
         assert_eq!(sum_apart.floor, Some(0));
         assert!(sum_apart.positive());
@@ -1519,18 +2504,66 @@ mod tests {
     #[test]
     fn norm_track_proves_unit_norm_last_axis() {
         let mut nt = NormTrack::default();
-        nt.record_square(0, 1, DtypeInfo::F32.minexp as i64);
-        nt.record_reduce_sum(1, 2, 2, &[1], DtypeInfo::F32.minexp as i64);
-        nt.propagate_layout(2, 3, &[8], &[8, 64], Some(&[0]));
+        nt.record_square(0, 1, DtypeInfo::F32.minexp as i64).unwrap();
+        nt.record_reduce_sum(1, 2, 2, &[1], DtypeInfo::F32.minexp as i64)
+            .unwrap();
+        nt.propagate_layout(2, 3, &[8], &[8, 64], Some(&[0])).unwrap();
         let eps_apart = constant_float_apart(&[1e-6], true);
-        nt.record_add_or_max(false, 3, eps_apart, 4);
-        nt.record_root(true, 4, 5);
+        nt.record_add_or_max(false, 3, eps_apart, 4).unwrap();
+        nt.record_root(true, 4, 5).unwrap();
         let res = nt
             .check_unit_scale(true, 0, &[8, 64], 5, &[8, 64], DtypeInfo::F32)
             .expect("unit norm must be proven");
         assert_eq!(res.0, UNIT + 1);
         assert!(res.1.unit_norm);
         assert!(res.1.finite);
+    }
+
+    #[test]
+    fn checked_ingress_rejects_bad_domains_and_arities_without_panic() {
+        assert!(floor_log2_checked(0.0).is_err());
+        assert!(floor_log2_checked(-1.0).is_err());
+        assert!(floor_log2_checked(f64::NAN).is_err());
+        assert!(floor_log2_checked(f64::INFINITY).is_err());
+        assert!(log2_ceil_checked(f64::NAN).is_err());
+        assert!(log2_ceil_checked(f64::NEG_INFINITY).is_err());
+        assert!(extremes_checked("clamp", &[WHOLE], &[Some(0)]).is_err());
+        assert!(apart_bound_checked("div", &[Some(1)], &[WHOLE], &DtypeInfo::F32, None).is_err());
+        assert!(reshape_kept_checked(&[], &[2, 2], &[4]).is_err());
+        assert!(broadcast_kept_checked(&[None], &[4], &[4], &[2]).is_err());
+        assert_eq!(DtypeInfo::from_name("float0"), Some(DtypeInfo::OPAQUE));
+        assert_eq!(DtypeInfo::from_name("prng_key:threefry2x32"), Some(DtypeInfo::OPAQUE));
+        assert!(!within(Some(NOTHING), &DtypeInfo::OPAQUE));
+        assert_eq!(held_apart(WHOLE, Some(DtypeInfo::OPAQUE)), NOWHERE);
+    }
+
+    #[test]
+    fn nan_guard_rejects_unproven_sqrt_operand_and_accepts_proven_numbers() {
+        // Counterexample: t = sqrt(x) (unproven number!), d = t - 1, select(d != d, 1, t).
+        let one = constant_float_apart(&[1.0], true);
+        let sqrt_unknown = Apart {
+            floor: None,
+            sign: 1,
+            number: false,
+            finite: false,
+            ..NOWHERE
+        };
+        assert_eq!(
+            nan_guard_apart(sqrt_unknown, None, one, Some(0), one, true),
+            None
+        );
+        // When both operands are proven numbers and one is bounded finite, u - v cannot be NaN.
+        let num_only = Apart {
+            floor: None,
+            sign: 0,
+            number: true,
+            finite: false,
+            ..NOWHERE
+        };
+        assert_eq!(
+            nan_guard_apart(num_only, None, one, Some(0), one, true),
+            Some(one)
+        );
     }
 
     #[test]
@@ -1662,6 +2695,71 @@ mod kani_proofs {
             assert!(clamped.floor.is_none());
             assert!(!clamped.unit_norm);
             assert!(!clamped.dyadic_scale);
+        }
+    }
+
+    /// Proves `nan_guard_apart` NEVER transfers `false_apart` unless both subtraction operands
+    /// are proven numbers and cannot be matching infinities.
+    #[kani::proof]
+    fn kani_nan_guard_requires_proven_non_nan_diff() {
+        let left_sign: i8 = match kani::any::<u8>() % 3 {
+            0 => -1,
+            1 => 0,
+            _ => 1,
+        };
+        let right_sign: i8 = match kani::any::<u8>() % 3 {
+            0 => -1,
+            1 => 0,
+            _ => 1,
+        };
+        let left = Apart {
+            floor: None,
+            sign: left_sign,
+            number: kani::any(),
+            finite: kani::any(),
+            unit_norm: false,
+            dyadic_scale: false,
+            nonzero_floor: None,
+        };
+        let right = Apart {
+            floor: None,
+            sign: right_sign,
+            number: kani::any(),
+            finite: kani::any(),
+            unit_norm: false,
+            dyadic_scale: false,
+            nonzero_floor: None,
+        };
+        let lb: Option<Magnitude> = if kani::any() { Some(0) } else { None };
+        let rb: Option<Magnitude> = if kani::any() { Some(0) } else { None };
+        let matches_sub: bool = kani::any();
+        if let Some(res) = nan_guard_apart(left, lb, right, rb, WHOLE, matches_sub) {
+            assert!(matches_sub);
+            assert!(left.number && right.number);
+            let safe = (left.finite && lb.is_some())
+                || (right.finite && rb.is_some())
+                || (left.sign != 0 && right.sign != 0 && left.sign != right.sign);
+            assert!(safe);
+            assert_eq!(res, WHOLE);
+        }
+    }
+
+    /// Proves `floor_log2_checked` and `log2_ceil_checked` never panic or loop for any f64 bit pattern.
+    #[kani::proof]
+    fn kani_log2_checked_panic_free_on_all_bits() {
+        let bits: u64 = kani::any();
+        let x = f64::from_bits(bits);
+        let f_res = floor_log2_checked(x);
+        if x > 0.0 && x.is_finite() {
+            assert!(f_res.is_ok());
+        } else {
+            assert!(f_res.is_err());
+        }
+        let c_res = log2_ceil_checked(x);
+        if x.is_finite() {
+            assert!(c_res.is_ok());
+        } else {
+            assert!(c_res.is_err());
         }
     }
 }

@@ -9,25 +9,30 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
-use rime_algebra::ast::{Action, Expr, Fact, RuleFamilySpec, RuleSpec, RulesetSpec};
+use rime_algebra::ast::{
+    Action, Expr, Fact, RuleFamilySpec, RuleSpec, RulesetSpec, compile_runtime_ruleset,
+};
 use rime_algebra::derive_rules;
 use rime_algebra::engine::{
-    AlgebraError, ChunkDeriveOutcome, DEFAULT_SATURATION, EGraphSession, ExtractedRegionOutcome,
-    ExtractedRegionResult, RegionExtractJob, RegionSaturationInput, Saturation, SaturationReport,
-    check_equivalences, derive_scan_chunk, derive_scan_token, resolve_rulesets,
-    run_custom_saturation, saturate_and_extract_multi_roots, saturate_and_extract_region_full,
+    AlgebraError, ChunkDeriveOutcome, DEFAULT_SATURATION, DerivationPlanResult, EGraphSession,
+    ExtractedRegionOutcome, ExtractedRegionResult, MilpSession, MilpStepProblem, RegionExtractJob,
+    RegionSaturationInput, Saturation, SaturationReport, check_equivalences, derive_scan_chunk,
+    derive_scan_token, price_traced_region, resolve_rulesets, run_custom_saturation,
+    saturate_and_extract_multi_roots, saturate_and_extract_region_full,
     saturate_and_extract_regions_parallel,
 };
-use rime_algebra::extract::{ExtractedTermArena, MultiLevelCost, SparseMilpBase};
+use rime_algebra::extract::{ExtractedTermArena, MultiLevelCost};
 use rime_algebra::pricing::{
     ChunkPriceSpec, LeafPriceInfo, ParamPriceInfo, PriceSchedule, ProductParamInfo,
-    RegionPriceSpec, product_work,
+    RegionPriceSpec, plan_contraction_sums, product_work,
 };
-use rime_algebra::proofs::{self, Apart, DtypeInfo, Magnitude, NormTrack, SoftmaxTrack};
+use rime_algebra::proofs::{
+    self, Apart, DtypeInfo, Magnitude, NanGuardContext, NormTrack, SoftmaxTrack,
+};
 use rime_algebra::rules;
 use rime_algebra::scan_rules::{self, ChunkSpec};
 use rime_algebra::smt_cert;
@@ -47,6 +52,7 @@ fn val_err(msg: impl ToString) -> PyErr {
 fn store_err(err: StoreError) -> PyErr {
     match err {
         StoreError::Torn(msg) => StoreTornError::new_err(msg),
+        StoreError::Io(msg) => PyOSError::new_err(msg),
         other => PyValueError::new_err(other.to_string()),
     }
 }
@@ -219,6 +225,191 @@ fn ruleset_to_py<'py>(py: Python<'py>, rs: &RulesetSpec) -> PyResult<Bound<'py, 
     Ok(d)
 }
 
+fn py_to_expr(obj: &Bound<'_, PyAny>) -> PyResult<Expr> {
+    let d = obj.downcast::<PyDict>()?;
+    let kind: String = d
+        .get_item("kind")?
+        .ok_or_else(|| val_err("expr AST dict missing 'kind'"))?
+        .extract()?;
+    match kind.as_str() {
+        "var" => Ok(Expr::Var(
+            d.get_item("name")?
+                .ok_or_else(|| val_err("var expr missing 'name'"))?
+                .extract()?,
+        )),
+        "int" => Ok(Expr::Int(
+            d.get_item("value")?
+                .ok_or_else(|| val_err("int expr missing 'value'"))?
+                .extract()?,
+        )),
+        "float" => Ok(Expr::Float(
+            d.get_item("value")?
+                .ok_or_else(|| val_err("float expr missing 'value'"))?
+                .extract()?,
+        )),
+        "str" => Ok(Expr::Str(
+            d.get_item("value")?
+                .ok_or_else(|| val_err("str expr missing 'value'"))?
+                .extract()?,
+        )),
+        "call" => {
+            let op: String = d
+                .get_item("op")?
+                .ok_or_else(|| val_err("call expr missing 'op'"))?
+                .extract()?;
+            let py_args = d
+                .get_item("args")?
+                .ok_or_else(|| val_err("call expr missing 'args'"))?;
+            let list = py_args.downcast::<PyList>()?;
+            let mut args = Vec::with_capacity(list.len());
+            for item in list.iter() {
+                args.push(py_to_expr(&item)?);
+            }
+            Ok(Expr::Call { op, args })
+        }
+        other => Err(val_err(format!("unknown expr AST kind {other:?}"))),
+    }
+}
+
+fn py_to_fact(obj: &Bound<'_, PyAny>) -> PyResult<Fact> {
+    let d = obj.downcast::<PyDict>()?;
+    let kind: String = d
+        .get_item("kind")?
+        .ok_or_else(|| val_err("fact AST dict missing 'kind'"))?
+        .extract()?;
+    match kind.as_str() {
+        "eq" => Ok(Fact::Eq(
+            py_to_expr(&d.get_item("lhs")?.ok_or_else(|| val_err("eq fact missing 'lhs'"))?)?,
+            py_to_expr(&d.get_item("rhs")?.ok_or_else(|| val_err("eq fact missing 'rhs'"))?)?,
+        )),
+        "expr" => Ok(Fact::Expr(py_to_expr(
+            &d.get_item("expr")?.ok_or_else(|| val_err("expr fact missing 'expr'"))?,
+        )?)),
+        other => Err(val_err(format!("unknown fact AST kind {other:?}"))),
+    }
+}
+
+fn py_to_action(obj: &Bound<'_, PyAny>) -> PyResult<Action> {
+    let d = obj.downcast::<PyDict>()?;
+    let kind: String = d
+        .get_item("kind")?
+        .ok_or_else(|| val_err("action AST dict missing 'kind'"))?
+        .extract()?;
+    match kind.as_str() {
+        "union" => Ok(Action::Union(
+            py_to_expr(
+                &d.get_item("lhs")?
+                    .ok_or_else(|| val_err("union action missing 'lhs'"))?,
+            )?,
+            py_to_expr(
+                &d.get_item("rhs")?
+                    .ok_or_else(|| val_err("union action missing 'rhs'"))?,
+            )?,
+        )),
+        "set" => {
+            let func: String = d
+                .get_item("func")?
+                .ok_or_else(|| val_err("set action missing 'func'"))?
+                .extract()?;
+            let py_args = d
+                .get_item("args")?
+                .ok_or_else(|| val_err("set action missing 'args'"))?;
+            let list = py_args.downcast::<PyList>()?;
+            let mut args = Vec::with_capacity(list.len());
+            for item in list.iter() {
+                args.push(py_to_expr(&item)?);
+            }
+            let rhs = py_to_expr(
+                &d.get_item("rhs")?
+                    .ok_or_else(|| val_err("set action missing 'rhs'"))?,
+            )?;
+            Ok(Action::Set { func, args, rhs })
+        }
+        "expr" => Ok(Action::Expr(py_to_expr(
+            &d.get_item("expr")?
+                .ok_or_else(|| val_err("expr action missing 'expr'"))?,
+        )?)),
+        other => Err(val_err(format!("unknown action AST kind {other:?}"))),
+    }
+}
+
+fn py_to_rule(obj: &Bound<'_, PyAny>) -> PyResult<RuleSpec> {
+    let d = obj.downcast::<PyDict>()?;
+    let kind: String = d
+        .get_item("kind")?
+        .ok_or_else(|| val_err("rule AST dict missing 'kind'"))?
+        .extract()?;
+    match kind.as_str() {
+        "rewrite" | "birewrite" => {
+            let lhs = py_to_expr(
+                &d.get_item("lhs")?
+                    .ok_or_else(|| val_err("rewrite missing 'lhs'"))?,
+            )?;
+            let rhs = py_to_expr(
+                &d.get_item("rhs")?
+                    .ok_or_else(|| val_err("rewrite missing 'rhs'"))?,
+            )?;
+            let mut when = Vec::new();
+            if let Some(w_obj) = d.get_item("when")?
+                && !w_obj.is_none()
+            {
+                for item in w_obj.downcast::<PyList>()?.iter() {
+                    when.push(py_to_fact(&item)?);
+                }
+            }
+            Ok(if kind == "rewrite" {
+                RuleSpec::Rewrite { lhs, rhs, when }
+            } else {
+                RuleSpec::BiRewrite { lhs, rhs, when }
+            })
+        }
+        "rule" => {
+            let mut facts = Vec::new();
+            if let Some(f_obj) = d.get_item("facts")?
+                && !f_obj.is_none()
+            {
+                for item in f_obj.downcast::<PyList>()?.iter() {
+                    facts.push(py_to_fact(&item)?);
+                }
+            }
+            let mut actions = Vec::new();
+            if let Some(a_obj) = d.get_item("actions")?
+                && !a_obj.is_none()
+            {
+                for item in a_obj.downcast::<PyList>()?.iter() {
+                    actions.push(py_to_action(&item)?);
+                }
+            }
+            Ok(RuleSpec::Rule { facts, actions })
+        }
+        other => Err(val_err(format!("unknown rule AST kind {other:?}"))),
+    }
+}
+
+#[pyfunction]
+fn algebra_compile_runtime_ruleset<'py>(
+    py: Python<'py>,
+    egglog_id: &str,
+    rules_ast: &Bound<'_, PyList>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let mut parsed = Vec::with_capacity(rules_ast.len());
+    for item in rules_ast.iter() {
+        parsed.push(py_to_rule(&item)?);
+    }
+    let compiled = compile_runtime_ruleset(egglog_id, &parsed);
+    let out = PyDict::new(py);
+    out.set_item("egglog_source", compiled.egglog_source)?;
+    let hp = PyDict::new(py);
+    for (root, pats) in compiled.head_patterns {
+        hp.set_item(root, pats)?;
+    }
+    out.set_item("head_patterns", hp)?;
+    out.set_item("root_primitives", compiled.root_primitives)?;
+    out.set_item("max_lhs_depth", compiled.max_lhs_depth)?;
+    out.set_item("headless_rule_indices", compiled.headless_rule_indices)?;
+    Ok(out)
+}
+
 #[pyfunction]
 fn algebra_rulesets_ast<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
     let mut all = rules::sourced_rulesets();
@@ -332,9 +523,50 @@ fn algebra_smt_obligations<'py>(py: Python<'py>, exact_only: bool) -> PyResult<B
         d.set_item("ruleset", ob.ruleset)?;
         d.set_item("family", ob.family)?;
         d.set_item("rule_index", ob.rule_index)?;
+        d.set_item("action_index", ob.action_index)?;
+        d.set_item("lhs_smt", ob.lhs_smt)?;
+        d.set_item("rhs_smt", ob.rhs_smt)?;
+        d.set_item("discharged_facts", ob.discharged_facts)?;
         d.set_item("smtlib2", ob.smtlib2)?;
         out.append(d)?;
     }
+    Ok(out)
+}
+
+#[pyfunction]
+fn algebra_smt_audit<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    let sets = rules::sourced_rulesets();
+    let report = smt_cert::audit_rulesets(&sets);
+    let out = PyDict::new(py);
+    out.set_item("total_rules", report.total_rules)?;
+    out.set_item("total_fact_only_rules", report.total_fact_only_rules)?;
+    out.set_item("total_union_actions", report.total_union_actions)?;
+    let obs = PyList::empty(py);
+    for ob in report.obligations {
+        let d = PyDict::new(py);
+        d.set_item("ruleset", ob.ruleset)?;
+        d.set_item("family", ob.family)?;
+        d.set_item("rule_index", ob.rule_index)?;
+        d.set_item("action_index", ob.action_index)?;
+        d.set_item("lhs_smt", ob.lhs_smt)?;
+        d.set_item("rhs_smt", ob.rhs_smt)?;
+        d.set_item("discharged_facts", ob.discharged_facts)?;
+        d.set_item("smtlib2", ob.smtlib2)?;
+        obs.append(d)?;
+    }
+    out.set_item("obligations", obs)?;
+    let non_smt = PyList::empty(py);
+    for entry in report.classified_non_smt {
+        let d = PyDict::new(py);
+        d.set_item("ruleset", entry.ruleset)?;
+        d.set_item("family", entry.family)?;
+        d.set_item("rule_index", entry.rule_index)?;
+        d.set_item("action_index", entry.action_index)?;
+        d.set_item("reason", entry.reason.as_str())?;
+        d.set_item("detail", entry.detail)?;
+        non_smt.append(d)?;
+    }
+    out.set_item("classified_non_smt", non_smt)?;
     Ok(out)
 }
 
@@ -452,6 +684,10 @@ fn parse_leaves(obj: &Bound<'_, PyDict>) -> PyResult<BTreeMap<i64, LeafPriceInfo
             .get_item("dtype")?
             .ok_or_else(|| val_err("leaf entry missing 'dtype'"))?
             .extract()?;
+        let itemsize_override: Option<u8> = match entry.get_item("itemsize")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        };
         let outside_work = match entry.get_item("outside_work")? {
             Some(w) if !w.is_none() => Some(w.extract::<PyRef<'_, PyWork>>()?.inner.clone()),
             _ => None,
@@ -461,6 +697,7 @@ fn parse_leaves(obj: &Bound<'_, PyDict>) -> PyResult<BTreeMap<i64, LeafPriceInfo
             LeafPriceInfo {
                 shape,
                 dtype,
+                itemsize_override,
                 outside_work,
             },
         );
@@ -607,24 +844,54 @@ fn arena_to_py<'py>(py: Python<'py>, arena: &ExtractedTermArena) -> PyResult<Bou
     Ok(d)
 }
 
-fn milp_to_py<'py>(py: Python<'py>, milp: &SparseMilpBase) -> PyResult<Bound<'py, PyDict>> {
+fn milp_step_to_py<'py>(py: Python<'py>, step: &MilpStepProblem) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
-    d.set_item("candidate_node_ids", milp.candidate_node_ids.clone())?;
-    d.set_item("num_order_vars", milp.num_order_vars)?;
-    d.set_item("num_levels", milp.num_levels)?;
-    d.set_item("width", milp.width)?;
-    d.set_item("row_indptr", milp.row_indptr.clone())?;
-    d.set_item("row_indices", milp.row_indices.clone())?;
-    d.set_item("row_data", milp.row_data.clone())?;
-    d.set_item("row_lower", milp.row_lower.clone())?;
-    d.set_item("row_upper", milp.row_upper.clone())?;
-    d.set_item("var_upper", milp.var_upper.clone())?;
+    d.set_item("width", step.width)?;
+    d.set_item("cost_vec", step.cost_vec.clone())?;
+    d.set_item("row_data", step.row_data.clone())?;
+    d.set_item("row_indices", step.row_indices.clone())?;
+    d.set_item("row_indptr", step.row_indptr.clone())?;
+    d.set_item("row_lower", step.row_lower.clone())?;
+    d.set_item("row_upper", step.row_upper.clone())?;
+    d.set_item("integrality", step.integrality.clone())?;
+    d.set_item("var_lower", step.var_lower.clone())?;
+    d.set_item("var_upper", step.var_upper.clone())?;
     Ok(d)
+}
+
+#[pyclass(name = "RimeMilpSession", module = "_rime")]
+pub struct PyRimeMilpSession {
+    inner: MilpSession,
+}
+
+#[pymethods]
+impl PyRimeMilpSession {
+    fn next_step<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        match self.inner.next_step() {
+            Some(step) => Ok(Some(milp_step_to_py(py, &step)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn submit_solution(&mut self, opt_value: f64, sol: Vec<f64>) -> PyResult<()> {
+        self.inner.submit_solution(opt_value, &sol).map_err(alg_err)
+    }
+
+    fn finish<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let resolved = self.inner.finish().map_err(alg_err)?;
+        let d = PyDict::new(py);
+        d.set_item("arena", arena_to_py(py, &resolved.arena)?)?;
+        d.set_item("total_cost", cost_to_py(py, &resolved.total_cost)?)?;
+        d.set_item("total_work", PyWork { inner: resolved.total_work })?;
+        d.set_item("total_seq_work", PyWork { inner: resolved.total_seq_work })?;
+        d.set_item("total_extra", resolved.total_extra)?;
+        Ok(d)
+    }
 }
 
 fn outcome_to_py<'py>(
     py: Python<'py>,
-    outcome: &ExtractedRegionOutcome,
+    outcome: ExtractedRegionOutcome,
 ) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     match outcome {
@@ -644,38 +911,38 @@ fn outcome_to_py<'py>(
             serialized_classes,
         }) => {
             d.set_item("status", "complete")?;
-            d.set_item("report", report_to_py(py, report)?)?;
+            d.set_item("report", report_to_py(py, &report)?)?;
             match before_cost {
-                Some(bc) => d.set_item("before_cost", cost_to_py(py, bc)?)?,
+                Some(ref bc) => d.set_item("before_cost", cost_to_py(py, bc)?)?,
                 None => d.set_item("before_cost", py.None())?,
             }
             match before_work {
-                Some(bw) => d.set_item("before_work", PyWork { inner: bw.clone() })?,
+                Some(bw) => d.set_item("before_work", PyWork { inner: bw })?,
                 None => d.set_item("before_work", py.None())?,
             }
-            d.set_item("total_cost", cost_to_py(py, total_cost)?)?;
-            d.set_item("total_work", PyWork { inner: total_work.clone() })?;
+            d.set_item("total_cost", cost_to_py(py, &total_cost)?)?;
+            d.set_item("total_work", PyWork { inner: total_work })?;
             d.set_item(
                 "total_seq_work",
                 PyWork {
-                    inner: total_seq_work.clone(),
+                    inner: total_seq_work,
                 },
             )?;
-            d.set_item("total_extra", *total_extra)?;
-            d.set_item("arena", arena_to_py(py, arena)?)?;
+            d.set_item("total_extra", total_extra)?;
+            d.set_item("arena", arena_to_py(py, &arena)?)?;
             match stable_arena {
-                Some((sa, sc)) => {
+                Some((ref sa, ref sc)) => {
                     d.set_item("stable", (arena_to_py(py, sa)?, cost_to_py(py, sc)?))?;
                 }
                 None => d.set_item("stable", py.None())?,
             }
             let vars = PyList::empty(py);
-            for (va, vc) in variant_arenas {
+            for (va, vc) in &variant_arenas {
                 vars.append((arena_to_py(py, va)?, cost_to_py(py, vc)?))?;
             }
             d.set_item("variants", vars)?;
             let per_root = PyList::empty(py);
-            for forms in per_root_variants {
+            for forms in &per_root_variants {
                 let fl = PyList::empty(py);
                 for (fa, fc) in forms {
                     fl.append((arena_to_py(py, fa)?, cost_to_py(py, fc)?))?;
@@ -683,67 +950,108 @@ fn outcome_to_py<'py>(
                 per_root.append(fl)?;
             }
             d.set_item("per_root_variants", per_root)?;
-            d.set_item("serialized_nodes", *serialized_nodes)?;
-            d.set_item("serialized_classes", *serialized_classes)?;
+            d.set_item("serialized_nodes", serialized_nodes)?;
+            d.set_item("serialized_classes", serialized_classes)?;
         }
         ExtractedRegionOutcome::NeedsExternalMilp {
             report,
             before_cost,
             before_work,
-            greedy_arena,
-            greedy_cost,
-            greedy_work,
-            greedy_seq_work,
-            greedy_extra,
-            extract_graph,
-            node_works,
-            root_class,
-            milp,
+            milp_session,
             serialized_nodes,
             serialized_classes,
         } => {
             d.set_item("status", "needs_external_milp")?;
-            d.set_item("report", report_to_py(py, report)?)?;
+            d.set_item("report", report_to_py(py, &report)?)?;
             match before_cost {
-                Some(bc) => d.set_item("before_cost", cost_to_py(py, bc)?)?,
+                Some(ref bc) => d.set_item("before_cost", cost_to_py(py, bc)?)?,
                 None => d.set_item("before_cost", py.None())?,
             }
             match before_work {
-                Some(bw) => d.set_item("before_work", PyWork { inner: bw.clone() })?,
+                Some(bw) => d.set_item("before_work", PyWork { inner: bw })?,
                 None => d.set_item("before_work", py.None())?,
             }
-            d.set_item("greedy_arena", arena_to_py(py, greedy_arena)?)?;
-            d.set_item("greedy_cost", cost_to_py(py, greedy_cost)?)?;
-            d.set_item("greedy_work", PyWork { inner: greedy_work.clone() })?;
             d.set_item(
-                "greedy_seq_work",
-                PyWork {
-                    inner: greedy_seq_work.clone(),
-                },
+                "session",
+                Py::new(py, PyRimeMilpSession { inner: *milp_session })?,
             )?;
-            d.set_item("greedy_extra", *greedy_extra)?;
-            d.set_item("root_class", *root_class)?;
-            d.set_item("milp", milp_to_py(py, milp)?)?;
-            let nodes = PyList::empty(py);
-            for (idx, n) in extract_graph.nodes.iter().enumerate() {
-                let nd = PyDict::new(py);
-                nd.set_item("id", n.id)?;
-                nd.set_item("owner", n.owner)?;
-                nd.set_item("op", n.op.as_str())?;
-                nd.set_item("children", n.children.clone())?;
-                nd.set_item("cost", cost_to_py(py, &n.cost)?)?;
-                if let Some((w, reads_state, extra)) = node_works.get(idx) {
-                    nd.set_item("work", PyWork { inner: w.clone() })?;
-                    nd.set_item("reads_state", *reads_state)?;
-                    nd.set_item("extra", *extra)?;
-                }
-                nodes.append(nd)?;
-            }
-            d.set_item("extract_nodes", nodes)?;
-            d.set_item("serialized_nodes", *serialized_nodes)?;
-            d.set_item("serialized_classes", *serialized_classes)?;
+            d.set_item("serialized_nodes", serialized_nodes)?;
+            d.set_item("serialized_classes", serialized_classes)?;
         }
     }
+    Ok(d)
+}
+
+#[pyfunction]
+fn algebra_plan_contraction_sums<'py>(
+    py: Python<'py>,
+    lhs_contracted: Vec<usize>,
+    rhs_contracted: Vec<usize>,
+    lhs_batch: Vec<usize>,
+    rhs_batch: Vec<usize>,
+    left: Vec<usize>,
+    right: Vec<usize>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let plan = plan_contraction_sums(
+        &lhs_contracted,
+        &rhs_contracted,
+        &lhs_batch,
+        &rhs_batch,
+        &left,
+        &right,
+    )
+    .map_err(val_err)?;
+    let d = PyDict::new(py);
+    d.set_item("extent", plan.extent)?;
+    d.set_item("axes", plan.axes)?;
+    d.set_item("spreads", (plan.spreads.0, plan.spreads.1))?;
+    match plan.laid {
+        Some((p0, p1)) => d.set_item("laid", (p0, p1))?,
+        None => d.set_item("laid", py.None())?,
+    }
+    Ok(d)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    region_program,
+    target,
+    schedule,
+    leaves,
+    params,
+    root_name=None,
+    stable=false,
+    forbid_derivation_markers=false,
+    forms_kind=None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn algebra_price_traced_region<'py>(
+    py: Python<'py>,
+    region_program: String,
+    target: &Bound<'_, PyAny>,
+    schedule: &str,
+    leaves: &Bound<'_, PyDict>,
+    params: &Bound<'_, PyList>,
+    root_name: Option<String>,
+    stable: bool,
+    forbid_derivation_markers: bool,
+    forms_kind: Option<&str>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let spec = build_price_spec(
+        target,
+        schedule,
+        stable,
+        forbid_derivation_markers,
+        forms_kind,
+        leaves,
+        params,
+    )?;
+    let (cost, work) = py
+        .allow_threads(move || price_traced_region(&region_program, &spec, root_name.as_deref()))
+        .map_err(alg_err)?;
+    let d = PyDict::new(py);
+    d.set_item("cost", cost_to_py(py, &cost)?)?;
+    d.set_item("work", PyWork { inner: work })?;
     Ok(d)
 }
 
@@ -972,7 +1280,7 @@ fn algebra_saturate_and_extract<'py>(
             )
         })
         .map_err(alg_err)?;
-    outcome_to_py(py, &outcome)
+    outcome_to_py(py, outcome)
 }
 
 #[pyfunction]
@@ -1106,7 +1414,7 @@ fn algebra_saturate_and_extract_batch<'py>(
     let out = PyList::empty(py);
     for res in results {
         let outcome = res.map_err(alg_err)?;
-        out.append(outcome_to_py(py, &outcome)?)?;
+        out.append(outcome_to_py(py, outcome)?)?;
     }
     Ok(out)
 }
@@ -1283,7 +1591,7 @@ fn algebra_saturate_and_extract_multi<'py>(
     let out = PyDict::new(py);
     out.set_item("report", report_to_py(py, &report)?)?;
     let outs = PyList::empty(py);
-    for o in &outcomes {
+    for o in outcomes {
         outs.append(outcome_to_py(py, o)?)?;
     }
     out.set_item("outcomes", outs)?;
@@ -1481,31 +1789,14 @@ fn algebra_derive_scan_chunk<'py>(
         }
         ChunkDeriveOutcome::NeedsExternalMilp {
             report,
-            greedy_arena,
-            greedy_cost,
-            critical_work,
-            extract_graph,
-            root_class,
-            milp,
+            milp_session,
         } => {
             d.set_item("status", "needs_external_milp")?;
             d.set_item("report", report_to_py(py, &report)?)?;
-            d.set_item("greedy_arena", arena_to_py(py, &greedy_arena)?)?;
-            d.set_item("greedy_cost", cost_to_py(py, &greedy_cost)?)?;
-            d.set_item("critical_work", PyWork { inner: critical_work })?;
-            d.set_item("root_class", root_class)?;
-            d.set_item("milp", milp_to_py(py, &milp)?)?;
-            let nodes = PyList::empty(py);
-            for n in &extract_graph.nodes {
-                let nd = PyDict::new(py);
-                nd.set_item("id", n.id)?;
-                nd.set_item("owner", n.owner)?;
-                nd.set_item("op", n.op.as_str())?;
-                nd.set_item("children", n.children.clone())?;
-                nd.set_item("cost", cost_to_py(py, &n.cost)?)?;
-                nodes.append(nd)?;
-            }
-            d.set_item("extract_nodes", nodes)?;
+            d.set_item(
+                "session",
+                Py::new(py, PyRimeMilpSession { inner: *milp_session })?,
+            )?;
         }
     }
     Ok(d)
@@ -1577,6 +1868,98 @@ impl PyRimeEGraph {
         report_to_py(py, &rep)
     }
 
+    fn run_walking_closure(&mut self, walking_id: &str, moments: bool) -> PyResult<(bool, usize)> {
+        self.inner
+            .run_walking_closure(walking_id, moments)
+            .map_err(val_err)
+    }
+
+    fn run_plain_walked(&mut self) -> PyResult<(bool, usize)> {
+        self.inner.run_plain_walked().map_err(val_err)
+    }
+
+    #[pyo3(signature = (
+        walking_id,
+        decoupled_name,
+        decoupled_id,
+        moments,
+        admitted_rulesets,
+        equations,
+        depth,
+        root_handles,
+        step_handles,
+        merge_handles,
+        target,
+        leaves,
+        params,
+        growth=DEFAULT_SATURATION.growth,
+        iter_depth=DEFAULT_SATURATION.depth,
+        exact=false,
+        checked=false,
+        exact_step_budget=50_000,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn run_derivation_plan<'py>(
+        &mut self,
+        py: Python<'py>,
+        walking_id: &str,
+        decoupled_name: &str,
+        decoupled_id: &str,
+        moments: bool,
+        admitted_rulesets: Vec<(String, String)>,
+        equations: usize,
+        depth: usize,
+        root_handles: Vec<String>,
+        step_handles: Vec<String>,
+        merge_handles: Vec<String>,
+        target: &Bound<'_, PyAny>,
+        leaves: &Bound<'_, PyDict>,
+        params: &Bound<'_, PyList>,
+        growth: usize,
+        iter_depth: usize,
+        exact: bool,
+        checked: bool,
+        exact_step_budget: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let sat = Saturation::new(growth, iter_depth).map_err(val_err)?;
+        let spec = build_price_spec(target, "walk", false, true, None, leaves, params)?;
+        let DerivationPlanResult {
+            sat_report,
+            accumulating,
+            adding,
+            rescaling,
+            merging,
+            extraction,
+        } = self
+            .inner
+            .run_derivation_plan(
+                walking_id,
+                decoupled_name,
+                decoupled_id,
+                moments,
+                &admitted_rulesets,
+                equations,
+                depth,
+                sat,
+                &root_handles,
+                &step_handles,
+                &merge_handles,
+                &spec,
+                exact,
+                checked,
+                exact_step_budget,
+            )
+            .map_err(alg_err)?;
+        let d = PyDict::new(py);
+        d.set_item("report", report_to_py(py, &sat_report)?)?;
+        d.set_item("accumulating", accumulating)?;
+        d.set_item("adding", adding)?;
+        d.set_item("rescaling", rescaling)?;
+        d.set_item("merging", merging)?;
+        d.set_item("outcome", outcome_to_py(py, extraction)?)?;
+        Ok(d)
+    }
+
     #[pyo3(signature = (
         target,
         schedule,
@@ -1634,7 +2017,7 @@ impl PyRimeEGraph {
                 per_root_variants,
             )
             .map_err(alg_err)?;
-        outcome_to_py(py, &out)
+        outcome_to_py(py, out)
     }
 
     #[pyo3(signature = (root_name=None))]
@@ -1692,24 +2075,40 @@ fn algebra_store_decode<'py>(
 }
 
 #[pyfunction]
-fn algebra_store_write(dir: &str, key_hex: &str, payload: &[u8]) -> PyResult<String> {
+fn algebra_store_write_file(path: &str, key_hex: &str, payload: &[u8]) -> PyResult<()> {
     let key = parse_key32(key_hex)?;
-    let path = store::write_entry(Path::new(dir), &key, payload).map_err(val_err)?;
-    Ok(path.to_string_lossy().into_owned())
+    store::write_framed_file(Path::new(path), &key, payload).map_err(store_err)
 }
 
 #[pyfunction]
-#[pyo3(signature = (primary_dir, key_hex, shipped_dir=None))]
-fn algebra_store_read<'py>(
+fn algebra_store_read_file<'py>(
     py: Python<'py>,
-    primary_dir: &str,
+    path: &str,
     key_hex: &str,
-    shipped_dir: Option<&str>,
 ) -> PyResult<Option<Bound<'py, PyBytes>>> {
     let key = parse_key32(key_hex)?;
-    match store::read_entry(Path::new(primary_dir), shipped_dir.map(Path::new), &key) {
+    match store::read_framed_file(Path::new(path), &key) {
         Ok(bytes) => Ok(Some(PyBytes::new(py, &bytes))),
         Err(StoreError::NotFound(_)) => Ok(None),
+        Err(err) => Err(store_err(err)),
+    }
+}
+
+#[pyfunction]
+fn algebra_store_read_from_dirs<'py>(
+    py: Python<'py>,
+    dirs: Vec<String>,
+    filename: &str,
+    key_hex: &str,
+) -> PyResult<Option<(String, Bound<'py, PyBytes>)>> {
+    let key = parse_key32(key_hex)?;
+    let path_refs: Vec<&Path> = dirs.iter().map(Path::new).collect();
+    match store::read_framed_from_dirs(&path_refs, filename, &key) {
+        Ok(Some((found_path, bytes))) => Ok(Some((
+            found_path.to_string_lossy().into_owned(),
+            PyBytes::new(py, &bytes),
+        ))),
+        Ok(None) => Ok(None),
         Err(err) => Err(store_err(err)),
     }
 }
@@ -1860,12 +2259,12 @@ impl PyNormTrack {
         }
     }
 
-    fn record_lossless_cast(&mut self, src: usize, out: usize) {
-        self.inner.record_lossless_cast(src, out);
+    fn record_lossless_cast(&mut self, src: usize, out: usize) -> PyResult<()> {
+        self.inner.record_lossless_cast(src, out).map_err(val_err)
     }
 
-    fn record_square(&mut self, src: usize, out: usize, minexp: i64) {
-        self.inner.record_square(src, out, minexp);
+    fn record_square(&mut self, src: usize, out: usize, minexp: i64) -> PyResult<()> {
+        self.inner.record_square(src, out, minexp).map_err(val_err)
     }
 
     fn record_reduce_sum(
@@ -1875,9 +2274,10 @@ impl PyNormTrack {
         in_rank: usize,
         axes: Vec<usize>,
         out_minexp: i64,
-    ) {
+    ) -> PyResult<()> {
         self.inner
-            .record_reduce_sum(src, out, in_rank, &axes, out_minexp);
+            .record_reduce_sum(src, out, in_rank, &axes, out_minexp)
+            .map_err(val_err)
     }
 
     #[pyo3(signature = (src, out, in_shape, out_shape, broadcast_dims=None))]
@@ -1888,14 +2288,16 @@ impl PyNormTrack {
         in_shape: Vec<i64>,
         out_shape: Vec<i64>,
         broadcast_dims: Option<Vec<usize>>,
-    ) {
-        self.inner.propagate_layout(
-            src,
-            out,
-            &in_shape,
-            &out_shape,
-            broadcast_dims.as_deref(),
-        );
+    ) -> PyResult<()> {
+        self.inner
+            .propagate_layout(
+                src,
+                out,
+                &in_shape,
+                &out_shape,
+                broadcast_dims.as_deref(),
+            )
+            .map_err(val_err)
     }
 
     fn record_add_or_max(
@@ -1904,13 +2306,14 @@ impl PyNormTrack {
         cand: usize,
         other_apart: PyRef<'_, PyApart>,
         out: usize,
-    ) {
+    ) -> PyResult<()> {
         self.inner
-            .record_add_or_max(is_max, cand, other_apart.inner, out);
+            .record_add_or_max(is_max, cand, other_apart.inner, out)
+            .map_err(val_err)
     }
 
-    fn record_root(&mut self, is_rsqrt: bool, src: usize, out: usize) {
-        self.inner.record_root(is_rsqrt, src, out);
+    fn record_root(&mut self, is_rsqrt: bool, src: usize, out: usize) -> PyResult<()> {
+        self.inner.record_root(is_rsqrt, src, out).map_err(val_err)
     }
 
     fn check_unit_scale(
@@ -1929,10 +2332,10 @@ impl PyNormTrack {
             .map(|(m, a)| (m, PyApart { inner: a })))
     }
 
-    fn child(&self, pairs: Vec<(usize, usize)>) -> Self {
-        Self {
-            inner: self.inner.child(&pairs),
-        }
+    fn child(&self, pairs: Vec<(usize, usize)>) -> PyResult<Self> {
+        Ok(Self {
+            inner: self.inner.child(&pairs).map_err(val_err)?,
+        })
     }
 }
 
@@ -1950,24 +2353,34 @@ impl PySoftmaxTrack {
         }
     }
 
-    fn mark_neg_inf(&mut self, var: usize) {
-        self.inner.mark_neg_inf(var);
+    fn mark_neg_inf(&mut self, var: usize) -> PyResult<()> {
+        self.inner.mark_neg_inf(var).map_err(val_err)
     }
 
     fn is_neg_inf(&self, var: usize) -> bool {
         self.inner.is_neg_inf(var)
     }
 
-    fn passthrough(&mut self, src: usize, out: usize) {
-        self.inner.passthrough(src, out);
+    fn passthrough(&mut self, src: usize, out: usize) -> PyResult<()> {
+        self.inner.passthrough(src, out).map_err(val_err)
     }
 
-    fn record_reduce_max(&mut self, src: usize, out: usize, in_rank: usize, axes: Vec<usize>) {
-        self.inner.record_reduce_max(src, out, in_rank, &axes);
+    fn record_reduce_max(
+        &mut self,
+        src: usize,
+        out: usize,
+        in_rank: usize,
+        axes: Vec<usize>,
+    ) -> PyResult<()> {
+        self.inner
+            .record_reduce_max(src, out, in_rank, &axes)
+            .map_err(val_err)
     }
 
-    fn record_max_with_neg_inf(&mut self, cand: usize, out: usize) {
-        self.inner.record_max_with_neg_inf(cand, out);
+    fn record_max_with_neg_inf(&mut self, cand: usize, out: usize) -> PyResult<()> {
+        self.inner
+            .record_max_with_neg_inf(cand, out)
+            .map_err(val_err)
     }
 
     #[pyo3(signature = (src, out, in_shape, out_shape, broadcast_dims=None))]
@@ -1978,14 +2391,16 @@ impl PySoftmaxTrack {
         in_shape: Vec<i64>,
         out_shape: Vec<i64>,
         broadcast_dims: Option<Vec<usize>>,
-    ) {
-        self.inner.propagate_layout(
-            src,
-            out,
-            &in_shape,
-            &out_shape,
-            broadcast_dims.as_deref(),
-        );
+    ) -> PyResult<()> {
+        self.inner
+            .propagate_layout(
+                src,
+                out,
+                &in_shape,
+                &out_shape,
+                broadcast_dims.as_deref(),
+            )
+            .map_err(val_err)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2001,21 +2416,24 @@ impl PySoftmaxTrack {
         proved: PyRef<'_, PyApart>,
     ) -> PyResult<(Option<Magnitude>, PyApart)> {
         let dt = parse_dtype(out_dtype)?;
-        let (b, a) = self.inner.step_sub(
-            left,
-            &left_shape,
-            right,
-            out,
-            &out_shape,
-            dt,
-            bound,
-            proved.inner,
-        );
+        let (b, a) = self
+            .inner
+            .step_sub(
+                left,
+                &left_shape,
+                right,
+                out,
+                &out_shape,
+                dt,
+                bound,
+                proved.inner,
+            )
+            .map_err(val_err)?;
         Ok((b, PyApart { inner: a }))
     }
 
-    fn record_exp(&mut self, src: usize, out: usize) {
-        self.inner.record_exp(src, out);
+    fn record_exp(&mut self, src: usize, out: usize) -> PyResult<()> {
+        self.inner.record_exp(src, out).map_err(val_err)
     }
 
     fn step_reduce_sum(
@@ -2033,21 +2451,21 @@ impl PySoftmaxTrack {
         Ok((b, PyApart { inner: a }))
     }
 
-    fn child(&self, pairs: Vec<(usize, usize)>) -> Self {
-        Self {
-            inner: self.inner.child(&pairs),
-        }
+    fn child(&self, pairs: Vec<(usize, usize)>) -> PyResult<Self> {
+        Ok(Self {
+            inner: self.inner.child(&pairs).map_err(val_err)?,
+        })
     }
 }
 
 #[pyfunction]
-fn algebra_log2_ceil(value: f64) -> Magnitude {
-    proofs::log2_ceil(value)
+fn algebra_log2_ceil(value: f64) -> PyResult<Magnitude> {
+    proofs::log2_ceil_checked(value).map_err(val_err)
 }
 
 #[pyfunction]
-fn algebra_floor_log2(value: f64) -> i64 {
-    proofs::floor_log2(value)
+fn algebra_floor_log2(value: f64) -> PyResult<i64> {
+    proofs::floor_log2_checked(value).map_err(val_err)
 }
 
 #[pyfunction]
@@ -2098,11 +2516,8 @@ fn algebra_shared_sign(
     operands: Vec<PyRef<'_, PyApart>>,
     bounds: Vec<Option<Magnitude>>,
 ) -> PyResult<i8> {
-    if operands.len() != bounds.len() {
-        return Err(val_err("operands and bounds must have the same length"));
-    }
     let ops: Vec<Apart> = operands.iter().map(|a| a.inner).collect();
-    Ok(proofs::shared_sign(&ops, &bounds))
+    proofs::shared_sign_checked(&ops, &bounds).map_err(val_err)
 }
 
 #[pyfunction]
@@ -2125,13 +2540,9 @@ fn algebra_extremes(
     operands: Vec<PyRef<'_, PyApart>>,
     bounds: Vec<Option<Magnitude>>,
 ) -> PyResult<PyApart> {
-    if operands.len() != bounds.len() {
-        return Err(val_err("operands and bounds must have the same length"));
-    }
     let ops: Vec<Apart> = operands.iter().map(|a| a.inner).collect();
-    Ok(PyApart {
-        inner: proofs::extremes(name, &ops, &bounds),
-    })
+    let inner = proofs::extremes_checked(name, &ops, &bounds).map_err(val_err)?;
+    Ok(PyApart { inner })
 }
 
 #[pyfunction]
@@ -2169,7 +2580,7 @@ fn algebra_apart_bound(
 ) -> PyResult<Option<Magnitude>> {
     let dt = parse_dtype(dtype)?;
     let ops: Vec<Apart> = apart.iter().map(|a| a.inner).collect();
-    Ok(proofs::apart_bound(name, &operands, &ops, &dt, int_power))
+    proofs::apart_bound_checked(name, &operands, &ops, &dt, int_power).map_err(val_err)
 }
 
 #[pyfunction]
@@ -2194,8 +2605,8 @@ fn algebra_reshape_kept(
     kept: Vec<Option<usize>>,
     in_shape: Vec<i64>,
     out_shape: Vec<i64>,
-) -> Option<Vec<Option<usize>>> {
-    proofs::reshape_kept(&kept, &in_shape, &out_shape)
+) -> PyResult<Option<Vec<Option<usize>>>> {
+    proofs::reshape_kept_checked(&kept, &in_shape, &out_shape).map_err(val_err)
 }
 
 #[pyfunction]
@@ -2204,13 +2615,128 @@ fn algebra_broadcast_kept(
     in_shape: Vec<i64>,
     out_shape: Vec<i64>,
     dims: Vec<usize>,
-) -> Vec<Option<usize>> {
-    proofs::broadcast_kept(&kept, &in_shape, &out_shape, &dims)
+) -> PyResult<Vec<Option<usize>>> {
+    proofs::broadcast_kept_checked(&kept, &in_shape, &out_shape, &dims).map_err(val_err)
 }
 
 #[pyfunction]
 fn algebra_aligned_unit_axes(kept: Vec<Option<usize>>, rank: usize) -> bool {
     proofs::aligned_unit_axes(&kept, rank)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    name,
+    out_dtype,
+    operands,
+    bounds,
+    src_dtype=None,
+    any_complex_input=false,
+    reduced_count=None,
+    int_power=None,
+    dot_contracted_len=None,
+    dot_slack=None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn algebra_transfer_equation_proof(
+    name: &str,
+    out_dtype: &str,
+    operands: Vec<PyRef<'_, PyApart>>,
+    bounds: Vec<Option<Magnitude>>,
+    src_dtype: Option<&str>,
+    any_complex_input: bool,
+    reduced_count: Option<u64>,
+    int_power: Option<i64>,
+    dot_contracted_len: Option<u64>,
+    dot_slack: Option<i64>,
+) -> PyResult<(Option<Magnitude>, PyApart)> {
+    let out_dt = parse_dtype(out_dtype)?;
+    let src_dt = parse_opt_dtype(src_dtype)?;
+    let ops: Vec<Apart> = operands.iter().map(|a| a.inner).collect();
+    let (b, a) = proofs::transfer_equation_proof(
+        name,
+        out_dt,
+        src_dt,
+        any_complex_input,
+        &ops,
+        &bounds,
+        reduced_count,
+        int_power,
+        dot_contracted_len,
+        dot_slack,
+    )
+    .map_err(val_err)?;
+    Ok((b, PyApart { inner: a }))
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    name,
+    bound,
+    proved,
+    out_dtype=None,
+    src_apart=None,
+    select_false_apart=None,
+    nan_guard=None,
+    src_is_logistic=false,
+))]
+#[allow(clippy::too_many_arguments)]
+fn algebra_refine_equation_proof(
+    name: &str,
+    bound: Option<Magnitude>,
+    proved: PyRef<'_, PyApart>,
+    out_dtype: Option<&str>,
+    src_apart: Option<PyRef<'_, PyApart>>,
+    select_false_apart: Option<PyRef<'_, PyApart>>,
+    nan_guard: Option<(
+        PyRef<'_, PyApart>,
+        Option<Magnitude>,
+        PyRef<'_, PyApart>,
+        Option<Magnitude>,
+        bool,
+    )>,
+    src_is_logistic: bool,
+) -> PyResult<(Option<Magnitude>, PyApart)> {
+    let out_dt = parse_opt_dtype(out_dtype)?;
+    let ng = nan_guard.map(
+        |(left_a, left_b, right_a, right_b, true_matches)| NanGuardContext {
+            left_apart: left_a.inner,
+            left_bound: left_b,
+            right_apart: right_a.inner,
+            right_bound: right_b,
+            true_matches_sub_operand_or_sum: true_matches,
+        },
+    );
+    let (b, a) = proofs::refine_equation_proof(
+        name,
+        out_dt,
+        src_apart.map(|a| a.inner),
+        select_false_apart.map(|a| a.inner),
+        bound,
+        proved.inner,
+        ng,
+        src_is_logistic,
+    );
+    Ok((b, PyApart { inner: a }))
+}
+
+#[pyfunction]
+fn algebra_merge_proven(
+    out_dtype: &str,
+    local_bound: Option<Magnitude>,
+    local_apart: PyRef<'_, PyApart>,
+    ext_bound: Option<Magnitude>,
+    ext_raw_apart: PyRef<'_, PyApart>,
+) -> PyResult<(Option<Magnitude>, PyApart)> {
+    let out_dt = parse_dtype(out_dtype)?;
+    let (b, a) = proofs::merge_proven(
+        out_dt,
+        local_bound,
+        local_apart.inner,
+        ext_bound,
+        ext_raw_apart.inner,
+    );
+    Ok((b, PyApart { inner: a }))
 }
 
 pub fn register_algebra(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -2229,17 +2755,22 @@ pub fn register_algebra(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyNormTrack>()?;
     m.add_class::<PySoftmaxTrack>()?;
     m.add_class::<PyRimeEGraph>()?;
+    m.add_class::<PyRimeMilpSession>()?;
 
+    m.add_function(wrap_pyfunction!(algebra_compile_runtime_ruleset, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_rulesets_ast, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_facts_ruleset_ast, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_scan_rulesets_ast, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_root_patterns, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_smt_obligations, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_smt_audit, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_term_header, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_derive_header, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_scan_token_header, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_scan_chunk_header, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_product_work, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_plan_contraction_sums, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_price_traced_region, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_saturate_and_extract, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_saturate_and_extract_batch, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_saturate_and_extract_multi, m)?)?;
@@ -2249,8 +2780,9 @@ pub fn register_algebra(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(algebra_run_custom_saturation, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_store_encode, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_store_decode, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_store_write, m)?)?;
-    m.add_function(wrap_pyfunction!(algebra_store_read, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_store_write_file, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_store_read_file, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_store_read_from_dirs, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_log2_ceil, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_floor_log2, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_count_log2_ceil, m)?)?;
@@ -2270,5 +2802,8 @@ pub fn register_algebra(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(algebra_reshape_kept, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_broadcast_kept, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_aligned_unit_axes, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_transfer_equation_proof, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_refine_equation_proof, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_merge_proven, m)?)?;
     Ok(())
 }

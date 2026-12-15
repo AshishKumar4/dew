@@ -20,6 +20,7 @@ from jax._src import core as jax_core
 
 from dew import _cache
 from dew._facts import Held
+from dew._rime.algebra import PatternVar
 from dew.algebra import derive as derivation, engine, records, rules, setting, terms
 from dew.algebra.forms import Accumulated, Added, Derived, Merged, Refused
 from dew.algebra.terms import Term
@@ -171,7 +172,7 @@ def value_of(term: Term, value: Callable[[Term], jax.Array], region_: terms.Regi
     if (args := terms.args_of(term, Term.literal)) is not None:
         return region_.literals[terms.integer(args[0])]
 
-    def bound(left: Term, right: Term, index: int) -> jax.Array:
+    def bound(left: Term, right: Term, index: int | PatternVar) -> jax.Array:
         primitive, given = region_.params[terms.integer(index)]
         return primitive.bind(*jax_core.auto_insert_reshard(value(left), value(right)), **given)
 

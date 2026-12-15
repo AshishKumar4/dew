@@ -31,7 +31,6 @@ from __future__ import annotations
 import collections
 import dataclasses
 import functools
-import itertools
 import logging
 import math
 import numbers
@@ -158,7 +157,8 @@ def _walked_reductions(session, builder: ProgramBuilder, region: terms.Region) -
         made = terms.made_by(term)
         if made == _DOT:
             named = terms.key(term)
-            if named not in seen and (h := builder.handle_of(term)) is not None and session.check(f"(summed {h})"):
+            handle = builder.handle_of(term)
+            if named not in seen and handle is not None and session.check(f"(summed {handle})"):
                 seen.add(named)
                 found.append(term)
         elif made == _REDUCE:
@@ -385,21 +385,19 @@ def _derived_on(session, tile: _Tile, admitted: tuple[rules.Rules, ...],
     builder = ProgramBuilder()
     _register(session, builder, region, closed, names, walked_axes, moments=plan.moments)
 
-    walking_sched = (
-        f"(run-schedule (saturate (seq (run {plan.walking_id}) (run rs_moment_walking))))"
-        if plan.moments
-        else f"(run-schedule (saturate {plan.walking_id}))"
-    )
-    session.run(walking_sched)
-    _register_local_opaques(session, builder, region, walking_sched)
-    session.run("(run-schedule (saturate rs_plain_walked))")
+    session.run_walking_closure(plan.walking_id, plan.moments)
+    _register_local_opaques(session, builder, region, plan)
+    session.run_plain_walked()
     reductions = _walked_reductions(session, builder, region)
     if tile.declaration.lag is not None and not _lag_cancels(region, reductions, tile.declaration.lag):
-        raise Refused(f"a walk lagging its maximum by {tile.declaration.lag} returns that maximum, or reads "
-                      "it in an output other than a quotient of two of its walked sums, which its lagging "
-                      "anchor leaves stale")
-    _register_reduction_slots(session, builder, region, reductions, moments=plan.moments,
-                              lag=tile.declaration.lag)
+        raise Refused(
+            f"a walk lagging its maximum by {tile.declaration.lag} returns that maximum, or reads "
+            "it in an output other than a quotient of two of its walked sums, which its lagging "
+            "anchor leaves stale"
+        )
+    _register_reduction_slots(
+        session, builder, region, reductions, moments=plan.moments, lag=tile.declaration.lag
+    )
     outputs = list(region.outputs)
     along = [term is not None and _walked(session, builder, term) for term in outputs]
     for term, is_along in zip(outputs, along, strict=True):
@@ -410,117 +408,94 @@ def _derived_on(session, tile: _Tile, admitted: tuple[rules.Rules, ...],
             if not session.check(f"(local {handle})"):
                 raise Refused("an output along the walked axis reads a walked reduction: no tile holds it")
 
+    step_terms = [state.stepped() for state in reductions]
+    merge_terms = [state.merged() for state in reductions]
     roots = [
-        *(state.stepped() for state in reductions),
-        *(state.merged() for state in reductions),
+        *step_terms,
+        *merge_terms,
         *(term.finished() for term, is_along in zip(outputs, along, strict=True)
           if term is not None and not is_along),
     ]
     root_handles = [builder.bind(root) for root in roots]
+    step_handles = [builder.bind(term) for term in step_terms]
+    merge_handles = [builder.bind(term) for term in merge_terms]
     if prog := builder.take_program():
         session.run(prog)
 
     schedule = cost.walk(tile.target)
     floors = _floors(session, builder, region, reductions)
-    shapes_inner = (
-        "(saturate (seq (run rs_derived_shapes) (run rs_moment_shapes)))"
-        if plan.moments
-        else "(saturate rs_derived_shapes)"
-    )
-    walk_inner = (
-        f"(saturate (seq (run {plan.walking_id}) (run rs_moment_walking)))"
-        if plan.moments
-        else f"(saturate {plan.walking_id})"
-    )
-    facts_sched = f"(run-schedule (seq (saturate rs_facts) {shapes_inner} {walk_inner} (saturate rs_floored)))"
-    _decoupled_through(session, region, facts_sched, plan.decoupled_id, plan.moments)
-
-    sat_rules = [
-        *((sets.name, sets.ruleset) for sets in admitted),
-        (plan.decoupled_name, plan.decoupled_id),
-        *(("moment decoupled", "rs_moment_decoupled") for _ in range(int(plan.moments))),
-    ]
-    sat_report = session.saturate(
-        facts_sched,
-        sat_rules,
-        region.equations,
-        region.depth,
-        always_run_facts=True,
-        growth=tile.saturation.growth,
-        iter_depth=tile.saturation.depth,
-    )
-
-    step_handles = [builder.bind(reduction.stepped()) for reduction in reductions]
-    merge_handles = [builder.bind(reduction.merged()) for reduction in reductions]
-    if prog := builder.take_program():
-        session.run(prog)
-
-    accumulating = [idx for idx, sh in enumerate(step_handles) if session.has_value(f"(weighed {sh})")]
-    adding = [idx for idx, sh in enumerate(step_handles) if session.has_value(f"(summand {sh})")]
-    rescaling = [idx for idx, sh in enumerate(step_handles) if session.has_value(f"(rescaled_by {sh})")]
-    part_exprs: list[str] = []
-    for idx, sh in enumerate(step_handles):
-        if idx in accumulating:
-            if idx in rescaling:
-                part_exprs.append(f"(rescaled_by {sh})")
-            part_exprs.append(f"(weighed {sh})")
-            part_exprs.append(f"(weighted {sh})")
-        elif idx in adding:
-            part_exprs.append(f"(rescaled_by {sh})")
-            part_exprs.append(f"(summand {sh})")
-            part_exprs.append(f"(summed_terms {sh})")
-    merging = [idx for idx, mh in enumerate(merge_handles) if session.has_value(f"(merge_factors {mh})")]
-    for idx in merging:
-        mh = merge_handles[idx]
-        part_exprs.append(f"(merge_factors {mh})")
-        part_exprs.append(f"(merge_second {mh})")
-
-    all_items = [*root_handles, *part_exprs]
-    vec_expr = "(vec-empty)" if not all_items else f"(vec-of {' '.join(all_items)})"
-    session.run(f'(set (rime_root "derive") (TermBundle {vec_expr}))')
-
     leaves_payload, params_payload = cost.region_payload(region, tile.target)
     checked = ALGEBRA.value.checked
-    outcome = session.extract_priced(
+    planned = session.run_derivation_plan(
+        plan.walking_id,
+        plan.decoupled_name,
+        plan.decoupled_id,
+        plan.moments,
+        [(sets.name, sets.ruleset) for sets in admitted],
+        region.equations,
+        region.depth,
+        root_handles,
+        step_handles,
+        merge_handles,
         tile.target,
-        "walk",
         leaves_payload,
         params_payload,
-        root_name="derive",
-        forbid_derivation_markers=True,
+        growth=tile.saturation.growth,
+        iter_depth=tile.saturation.depth,
         exact=tile.declaration.exact,
         checked=checked,
     )
     chosen_bundle, _, total_work, _, total_extra = extract.resolve_outcome(
-        outcome, exact=tile.declaration.exact, checked=checked
+        planned["outcome"], exact=tile.declaration.exact, checked=checked
     )
     chosen = engine.extract_bundle_forms(chosen_bundle)
     after = cost.Seconds(total_work, schedule, total_extra)
 
+    accumulating = set(planned["accumulating"])
+    adding = set(planned["adding"])
+    rescaling = set(planned["rescaling"])
+    merging = set(planned["merging"])
     held = iter(chosen[len(roots):])
-    accumulated, added = [], []
-    for index in range(len(reductions)):
-        accumulated.append(((next(held) if index in rescaling else None), next(held), next(held))
-                           if index in accumulating else None)
-        added.append((next(held), next(held), next(held)) if index in adding else None)
-    merged = [(next(held), next(held)) if index in merging else None for index in range(len(reductions))]
+    accumulated = [
+        ((next(held) if index in rescaling else None), next(held), next(held))
+        if index in accumulating
+        else None
+        for index in range(len(reductions))
+    ]
+    added = [
+        (next(held), next(held), next(held)) if index in adding else None
+        for index in range(len(reductions))
+    ]
+    merged = [
+        (next(held), next(held)) if index in merging else None
+        for index in range(len(reductions))
+    ]
     chosen = chosen[:len(roots)]
     if not math.isfinite(after.value):
-        unwritten = next(root for root, form in zip(roots, chosen, strict=True)
-                         if any(terms.made_by(term) in _READINGS for term in terms.subterms(form)))
-        raise Refused(f"no rule writes {unwritten} in the language: a walked reduction read other than by a "
-                      "monoid or a decoupled exponent")
-    report = engine.report_from_rust(sat_report, tile.began, after=after.value)
+        unwritten = next(
+            root
+            for root, form in zip(roots, chosen, strict=True)
+            if any(terms.made_by(term) in _READINGS for term in terms.subterms(form))
+        )
+        raise Refused(
+            f"no rule writes {unwritten} in the language: a walked reduction read other than by a "
+            "monoid or a decoupled exponent"
+        )
+    report = engine.report_from_rust(planned["report"], tile.began, after=after.value)
     count = len(reductions)
     steps, merges, finished = chosen[:count], chosen[count:2 * count], iter(chosen[2 * count:])
-    finishes = tuple(None if term is None or is_along else next(finished)
-                     for term, is_along in zip(outputs, along, strict=True))
+    finishes = tuple(
+        None if term is None or is_along else next(finished)
+        for term, is_along in zip(outputs, along, strict=True)
+    )
     walked_leaves = _walked_leaves(closed, names, walked_axes)
     if (unread := _unread(finishes, merges, walked_leaves)) is not None:
         raise Refused(unread)
-    return _Forms(region, reductions, tuple(steps), tuple(merges), finishes, tuple(along), tuple(outputs),
-                  walked_leaves, tuple(closed.consts), report, tuple(accumulated), tuple(added),
-                  tuple(merged), floors)
+    return _Forms(
+        region, reductions, tuple(steps), tuple(merges), finishes, tuple(along), tuple(outputs),
+        walked_leaves, tuple(closed.consts), report, tuple(accumulated), tuple(added),
+        tuple(merged), floors,
+    )
 
 
 def _walked_leaves(closed, names: tuple[str, ...], walked_axes: Mapping[str, int]) -> frozenset[int]:
@@ -866,24 +841,6 @@ def _checked(record: Mapping, back: Mapping[int, int], tile: _Tile,
              for primitive, values in map(stored.parameter, record["params"])]
     if (fresh["params"], fresh["literals"]) != (bound, record["literals"]):
         raise Diverged(f"a class's tables at {tile.shapes} are not a derivation's there")
-
-
-def _decoupled_through(session, region: terms.Region, facts_sched: str, decoupled_id: str,
-                       moments: bool) -> None:
-    """The derivation's readings run through `region`'s terms alone first (`decoupled`, its facts saturated
-    after each pass): each reading meets the language at the region's depth, before the engine's sets grow
-    the graph toward their limits, so a limit the engine reaches never stops a form."""
-    step_cmd = (
-        f"(run-schedule (seq (run {decoupled_id}) (run rs_moment_decoupled)))"
-        if moments
-        else f"(run-schedule (run {decoupled_id}))"
-    )
-    for _ in range(4 * max(region.depth, 1) + 8):
-        session.run(facts_sched)
-        updated, _ = session.run(step_cmd)
-        if not updated:
-            break
-    session.run(facts_sched)
 
 
 def _register_reduction_slots(session, builder: ProgramBuilder, region: terms.Region,
@@ -1314,7 +1271,7 @@ def _emit_lag_facts(builder: ProgramBuilder, region: terms.Region, term: Term, l
 
 
 def _register_local_opaques(session, builder: ProgramBuilder, region: terms.Region,
-                            walking_sched: str) -> None:
+                            plan: _DerivationPlan) -> None:
     """Registers local, unwalked outputs of equations outside the language in program order."""
     for opaque in region.opaque:
         inputs = [term for term in opaque.inputs if term is not None]
@@ -1326,14 +1283,16 @@ def _register_local_opaques(session, builder: ProgramBuilder, region: terms.Regi
             if prog := builder.take_program():
                 session.run(prog)
             if not (session.check(f"(local {h})") and session.check(f"(unwalked {h})")):
-                raise Refused(f"{name}: an equation outside the language over a value a walked reduction gave")
+                raise Refused(
+                    f"{name}: an equation outside the language over a value a walked reduction gave"
+                )
         for index in opaque.outputs:
             leaf = Term.leaf(index)
             builder.emit_relation("local", leaf)
             builder.emit_relation("unwalked", leaf)
         if prog := builder.take_program():
             session.run(prog)
-            session.run(walking_sched)
+            session.run_walking_closure(plan.walking_id, plan.moments)
 
 
 def _emit_lift_facts(session, builder: ProgramBuilder, region: terms.Region,

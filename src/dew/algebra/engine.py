@@ -5,20 +5,20 @@ per-node callbacks."""
 
 from __future__ import annotations
 
-import collections
 import dataclasses
-import itertools
 import math
 import time
 from collections.abc import Hashable, Mapping, Sequence
 from typing import NamedTuple
 
+import _rime
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax._src import ad_util
 
-from dew._rime.algebra import ProgramBuilder, shape_sexpr
+from dew._rime import algebra_proofs as _rime_proofs
+from dew._rime.algebra import ArenaValue, ProgramBuilder, shape_sexpr
 from dew.algebra import rules, terms
 from dew.nn import programs
 
@@ -88,11 +88,11 @@ def split_rulesets(
     """Splits built-in Rust ruleset names from runtime-declared `Rules.declared(...)` rulesets."""
     builtin: list[str] = []
     extra: list[tuple[str, str, str]] = []
-    for item in admitted:
-        if item.egglog_source is not None:
-            extra.append((item.name, item.ruleset, item.egglog_source))
+    for group in admitted:
+        if group.egglog_source is not None:
+            extra.append((group.name, group.ruleset, group.egglog_source))
         else:
-            builtin.append(item.name)
+            builtin.append(group.name)
     return builtin, extra
 
 
@@ -126,7 +126,7 @@ def report_from_rust(
     )
 
 
-def extract_bundle_forms(node: object) -> list[terms.Term]:
+def extract_bundle_forms(node: ArenaValue) -> list[terms.Term]:
     """Unpacks a decoded `TermBundle` node into its ordered list of root `Term`s."""
     if not isinstance(node, terms.Term) or (args := terms.args_of(node, terms.Term.bundle)) is None:
         raise ValueError(f"extraction chose no bundle of the program's roots: {node}")
@@ -136,7 +136,9 @@ def extract_bundle_forms(node: object) -> list[terms.Term]:
     return list(elems)
 
 
-def dtype_parameter(region: terms.Region, index: int, primitive, params) -> tuple[str, tuple[object, ...], object] | None:
+def dtype_parameter(
+    region: terms.Region, index: int, primitive, params
+) -> tuple[str, tuple[str, int], str | None] | None:
     """What an equation's parameters say about its result dtype, or None if its constructor decides.
 
     Returns `("rel", ("same_dtype", index), None)` or `("set", ("param_dtype", index), dtype_name)`.
@@ -153,11 +155,11 @@ def dtype_parameter(region: terms.Region, index: int, primitive, params) -> tupl
             return ("rel", ("same_dtype", index), None)
     else:
         return None
-    return ("set", ("param_dtype", index), np.dtype(dtype).name)
+    return ("set", ("param_dtype", index), _rime_proofs._dtype_name(dtype))
 
 
 def emit_region(builder: ProgramBuilder, region: terms.Region, *, include_summed: bool = False) -> None:
-    """Emits `region`'s terms and facts into `builder` using iterative O(V+E) postorder `(let ...)` sharing."""
+    """Emits `region`'s terms and facts into `builder` via iterative postorder `(let ...)` sharing."""
     arithmetic = (jax.lax.add_p, ad_util.add_jaxvals_p, jax.lax.mul_p, jax.lax.sub_p, jax.lax.div_p)
     for index, (primitive, params) in enumerate(region.params):
         if primitive in arithmetic and params.get("out_dtype") is None:
@@ -212,7 +214,11 @@ def emit_region(builder: ProgramBuilder, region: terms.Region, *, include_summed
             builder.emit_set("sum_length", (term,), power)
             if counting:
                 builder.emit_relation("counting_sum", term)
-    floating = [dtype for dtype in region.dtypes.values() if jnp.issubdtype(dtype, jnp.floating)]
+    floating = [
+        dtype
+        for dtype in region.dtypes.values()
+        if not _rime_proofs.is_opaque_dtype(dtype) and jnp.issubdtype(dtype, jnp.floating)
+    ]
     if floating:
         builder.emit_set("reach", (), min(map(reach_of, floating)))
         narrowest = max(floating, key=lambda dtype: jnp.finfo(dtype).minexp)
@@ -343,50 +349,21 @@ class SumsPlan(NamedTuple):
 
 
 def sums_plan(dimension_numbers, left: tuple[int, ...], right: tuple[int, ...]) -> SumsPlan:
-    """How a product of `dimension_numbers` over operands of shapes `left` and `right` runs as its sums."""
-    contracting, batches = jax.tree.map(int, dimension_numbers)
-    shapes = (tuple(left), tuple(right))
-    named = [[("batch", batch.index(axis)) if axis in batch else
-              ("contracted", contracted.index(axis)) if axis in contracted else (side, axis)
-              for axis in range(len(shape))]
-             for side, shape, contracted, batch in zip((0, 1), shapes, contracting, batches, strict=True)]
-    sizes = {axis: size for operand, shape in zip(named, shapes, strict=True)
-             for axis, size in zip(operand, shape, strict=True)}
-    made = ([("batch", place) for place in range(len(batches[0]))]
-            + [axis for operand in named for axis in operand if axis[0] in (0, 1)])
-    order, laid = _sums_order(named[0], named[1], made), None
-    if order is None:
-        held = [[axis for kind in ("batch", side, "contracted")
-                 for axis in sorted(each for each in operand if each[0] == kind)]
-                for side, operand in enumerate(named)]
-        order = [*made, *(axis for axis in held[0] if axis[0] == "contracted")]
-        laid = (tuple(named[0].index(axis) for axis in held[0]),
-                tuple(named[1].index(axis) for axis in held[1]))
-        named = held
-    spreads = (tuple(order.index(axis) for axis in named[0]), tuple(order.index(axis) for axis in named[1]))
-    contracted_axes = tuple(place for place, axis in enumerate(order) if axis[0] == "contracted")
-    return SumsPlan(tuple(sizes[axis] for axis in order), contracted_axes, spreads, laid)
-
-
-def _sums_order(left: list, right: list, made: list) -> list | None:
-    """An order of every axis a product's sums hold that keeps each operand's and the result's axis order."""
-    axes = list(dict.fromkeys([*made, *left, *right]))
-    later: dict[tuple, set[tuple]] = {axis: set() for axis in axes}
-    for sequence in (left, right, made):
-        for first, then in itertools.pairwise(sequence):
-            later[first].add(then)
-    waiting = collections.Counter(then for successors in later.values() for then in successors)
-    ready = [axis for axis in axes if not waiting[axis]]
-    order = []
-    while ready:
-        taken = min(ready, key=axes.index)
-        ready.remove(taken)
-        order.append(taken)
-        for then in later[taken]:
-            waiting[then] -= 1
-            if not waiting[then]:
-                ready.append(then)
-    return order if len(order) == len(axes) else None
+    """How a product of `dimension_numbers` over operands of shapes `left` and `right` runs as its sums,
+    planned natively in Rust (`rime_algebra::pricing::plan_contraction_sums`)."""
+    (lhs_c, rhs_c), (lhs_b, rhs_b) = jax.tree.map(int, dimension_numbers)
+    planned = _rime.algebra_plan_contraction_sums(
+        list(lhs_c), list(rhs_c), list(lhs_b), list(rhs_b), list(left), list(right)
+    )
+    spread0, spread1 = planned["spreads"]
+    laid_raw = planned["laid"]
+    laid = None if laid_raw is None else (tuple(laid_raw[0]), tuple(laid_raw[1]))
+    return SumsPlan(
+        tuple(planned["extent"]),
+        tuple(planned["axes"]),
+        (tuple(spread0), tuple(spread1)),
+        laid,
+    )
 
 
 def _emit_products(builder: ProgramBuilder, region: terms.Region) -> None:

@@ -18,7 +18,7 @@ import hashlib
 import math
 import types
 import weakref
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from typing import Literal, NamedTuple, overload
 
 import jax
@@ -33,9 +33,8 @@ from jax.typing import DTypeLike
 
 from dew import _cache, _records
 from dew._rime import algebra as _rime_algebra, facts as _rime_facts
-from dew._rime.algebra import AlgebraNode, Term
+from dew._rime.algebra import AlgebraNode, NodeArg, Term
 from dew._rime.algebra_proofs import (
-    APART_BOUNDED,
     NOTHING,
     NOWHERE,
     UNIT,
@@ -43,28 +42,21 @@ from dew._rime.algebra_proofs import (
     Apart,
     Magnitude,
     Proven,
-    _apart_bound,
     _apart_of,
     _constant_apart,
     _declared,
     _declared_apart,
     _deep_nonlang,
     _deep_refine,
-    _extremes,
     _held_apart,
     _host_array,
-    _integer_range,
-    _keeps_sign,
     _log2,
     _magnitude,
     _NormTrack,
-    _power_apart,
-    _reduced,
-    _shared_sign,
-    _side_matches,
     _SoftmaxTrack,
-    _transcendental_apart,
-    _within,
+    is_opaque_dtype,
+    merge_proven,
+    transfer_equation_proof,
     typed_key,
 )
 from dew.nn import programs
@@ -297,14 +289,14 @@ class Region:
         return list(seen.values())
 
 
-def key(term: object) -> Hashable:
+def key(term: AlgebraNode | NodeArg) -> Hashable:
     """Hash-consed O(1) identity key of `term` (`AlgebraNode` interns structurally equal nodes)."""
     if isinstance(term, AlgebraNode):
         return term
     return (type(term), term)
 
 
-def made_by(term: object) -> str | None:
+def made_by(term: AlgebraNode | NodeArg) -> str | None:
     """The constructor tag `term` is a call of, matching `ref(constructor)`, or None for a scalar value."""
     if not isinstance(term, AlgebraNode):
         return None
@@ -316,7 +308,7 @@ def ref(constructor: Callable | str) -> str:
     return _rime_algebra.ref_of(constructor)
 
 
-def arguments(term: object) -> tuple[object, ...]:
+def arguments(term: AlgebraNode | NodeArg) -> tuple[NodeArg, ...]:
     """`term`'s direct arguments (empty tuple for a scalar value)."""
     if not isinstance(term, AlgebraNode):
         return ()
@@ -324,14 +316,16 @@ def arguments(term: object) -> tuple[object, ...]:
 
 
 @overload
-def args_of(term: object, constructor: Callable | str) -> tuple[object, ...] | None: ...
+def args_of[Made: AlgebraNode, *Read](
+    term: Made, constructor: Callable[[*Read], Made]
+) -> tuple[*Read] | None: ...
 
 
 @overload
-def args_of(term: object, constructor: frozenset[str]) -> tuple[object, ...] | None: ...
+def args_of(term: AlgebraNode, constructor: frozenset[str] | str) -> tuple[NodeArg, ...] | None: ...
 
 
-def args_of(term: object, constructor: Callable | str | frozenset[str]) -> tuple[object, ...] | None:
+def args_of(term: AlgebraNode, constructor: Callable | str | frozenset[str]) -> tuple | None:
     """`term`'s arguments where it matches `constructor` (or a set of `ref` tags), else None."""
     if not isinstance(term, AlgebraNode):
         return None
@@ -1319,23 +1313,7 @@ def _merge_proven(out_var: jcore.Var, bound: Magnitude | None, proved: Apart,
     """Join an equation's locally proven `(bound, apart)` with an enclosing program's proven entry `ext`."""
     if ext is None or not isinstance(out_var.aval, ShapedArray):
         return bound, proved
-    ext_bound = _declared(ext)
-    ext_apart = _held_apart(_declared_apart(ext), out_var.aval.dtype)
-    floors = [f for f in (proved.floor, ext_apart.floor) if f is not None]
-    floor = max(floors) if floors else None
-    nonzero = proved.nonzero_floor
-    if (other := ext_apart.nonzero_floor) is not None and (nonzero is None or other > nonzero):
-        nonzero = other
-    sign = proved.sign if proved.sign != 0 else ext_apart.sign
-    merged = _held_apart(Apart(
-        floor, sign, proved.number or ext_apart.number,
-        proved.finite or ext_apart.finite, proved.unit_norm or ext_apart.unit_norm,
-        proved.dyadic_scale or ext_apart.dyadic_scale, nonzero,
-    ), out_var.aval.dtype)
-    bounds = [b for b in (bound if proved.finite else None,
-                          ext_bound if ext_apart.finite else None) if b is not None]
-    best = min(bounds) if bounds else None
-    return (best if merged.finite else None), merged
+    return merge_proven(out_var.aval.dtype, bound, proved, _declared(ext), _declared_apart(ext))
 
 
 def materialized(proof: Analysis) -> Region:
@@ -1535,19 +1513,20 @@ def _cast_identities(closed: jcore.Jaxpr, env: Mapping[jcore.Var, Term],
 
 def _prove_equation(equation: jcore.JaxprEqn, name: str, magnitude_of: Callable[..., Magnitude | None],
                     apart_of: Callable[..., Apart]) -> tuple[Magnitude | None, Apart]:
-    """The finite magnitude bound and `Apart` proven of `equation`'s single output from its operands'."""
+    """The finite magnitude bound and `Apart` proven of `equation`'s output, transferred natively in Rust."""
+    aval = equation.outvars[0].aval
+    if not isinstance(aval, ShapedArray) or is_opaque_dtype(aval.dtype):
+        return None, NOWHERE
     operands = [magnitude_of(atom) for atom in equation.invars]
     held_apart = [apart_of(atom) for atom in equation.invars]
-    # An exponential of a value at most 0 is at most 1 in the reals, at most 2 as computed: a native
-    # exponential is not certified under 1 (`ex2.approx`'s relative error, 2**-22.5, is more than an ulp
-    # of 1), so it is given one power.
-    exponentiated = name in ("exp", "exp2") and held_apart[0].sign < 0
-    bound = UNIT + 1 if exponentiated else _bounded(equation, name, operands, held_apart)
-    proved = _apart(equation, name, held_apart, operands, bound)
-    # A bound is stated of a value proven finite alone, as a rewrite's side condition reads it (row 5780):
-    # a NaN's tanh is no number, and a product of a value that overflowed reads the
-    # bound its real factors have and computes an infinity.
-    return (bound if proved.finite else None), proved
+    dot_slack: int | None = None
+    if name == "dot_general":
+        shaped_dtypes = [atom.aval.dtype for atom in equation.invars if isinstance(atom.aval, ShapedArray)]
+        if len(shaped_dtypes) == 2:
+            dot_slack = contraction_slack(equation.params.get("precision"), shaped_dtypes[0], shaped_dtypes[1])
+    return transfer_equation_proof(
+        equation, name, aval.dtype, held_apart, operands, dot_slack=dot_slack
+    )
 
 
 def _in_language(equation: jcore.JaxprEqn) -> Operation | None:
@@ -1683,11 +1662,13 @@ def _proven_walk(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | Non
 
 def input_proof(value, dtype) -> tuple[Magnitude | None, Apart]:
     """An explicitly declared interval, in the dtype at which it enters the walk."""
+    if is_opaque_dtype(dtype):
+        return None, NOWHERE
     return _declared(value), _held_apart(_declared_apart(value), dtype)
 
 
 def normal_or_zero(dtype, bound: Magnitude | None, apart: Apart) -> bool:
-    if not jnp.issubdtype(dtype, jnp.floating):
+    if is_opaque_dtype(dtype) or not jnp.issubdtype(dtype, jnp.floating):
         return True
     floor = apart.floor if apart.floor is not None else apart.nonzero_floor
     return apart.finite and (bound == NOTHING or (floor is not None and floor >= jnp.finfo(dtype).minexp))
@@ -1707,288 +1688,6 @@ def proven(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | None = No
     the dependency slice of `targets` without touching tracers or device arrays, peeling called bodies and
     tracking `concatenate`, slicing, NaN guards, and unit-norm denominators."""
     return _proven_walk(jaxpr, consts=consts, targets=targets, deep=deep, init=given)
-
-
-BOUNDED = _symbols(lambda operation: operation.bounded)
-KEEPING_MAGNITUDE = _symbols(lambda operation: operation.keeps_magnitude)
-INTEGRAL = _symbols(lambda operation: operation.integral)
-BITWISE = _symbols(lambda operation: operation.bitwise)
-KEEPING_SIGN = _symbols(lambda operation: operation.keeps_sign)
-"""The symbols whose operations' values prove each fact of their operand's (`Operation`)."""
-
-
-def _apart(equation: jcore.JaxprEqn, name: str, operands: list[Apart], bounds: list[Magnitude | None],
-           bound: Magnitude | None) -> Apart:
-    """What `equation`'s output holds beside its magnitude (`Apart`) from its operands' (`operands`), their
-    magnitudes (`bounds`, each `|x| <= 2**a`) and its own (`bound`), by the real arithmetic over their
-    boxes; a float rounds to nearest, monotone, so a result whose exact value is at least a normal power of
-    two rounds to no less (`_held_apart` keeps such floors alone). An equation with no rule here, and one of
-    an operand nothing is known of, states nothing: its output may be anything.
-
-    A number, and finite. An output is a number where its operands are and its operation makes no NaN of
-    them: a sum or a difference unless infinities of unknown or opposite sides meet; a product unless a
-    value that may be zero meets one that may be infinite; a quotient unless both may be zero or both
-    infinite; a root or a logarithm of a value at least 0; a maximum, a minimum, a selection, a negation, an
-    absolute value, a power of an integer, an exponential, a logistic, a layout, a conversion and a maximum
-    or minimum along an axis of numbers; a sum along axes of numbers on one side of zero. A tanh, an erf and
-    a logistic of a number are finite (an infinity's is its side's limit). It is finite where it is a number
-    made of finite operands (a quotient's divisor, and a negative power's operand, held away
-    from zero) and its own bound is under its dtype's largest power; a contraction, and a sum along axes of
-    either side's values, is a number only so: its partial sums, in whatever order its mode takes them,
-    overflow under no bound within the dtype, and past one two of them may be infinities of opposite sides.
-
-    A side of zero and a floor, a number's alone:
-    - a sum of values on one side of zero stays there, at least the largest of their floors away, and so
-      does a difference of values on either side;
-    - a product's sign is its operands' multiplied and its floor their floors' sum; a square's, and an
-      integer power's of `y >= 1`, likewise; a power's of `y <= -1` of a finite operand is at least
-      `2**(y a)` where `2**(-y a)` is a float (the reciprocal of a power that overflows is zero), and keeps
-      an odd power's sign only of an operand held away from zero (a zero's reciprocal takes the zero's own
-      sign);
-    - a quotient `x / y` of `|x| >= 2**l` and a finite `|y| <= 2**b` is at least `2**(l - b)`, and has a
-      sign where its divisor is held away from zero;
-    - a maximum is at least an operand that is at least 0, a minimum at most one that is at most 0, and
-      each is one of its operands, as a selection is: at least the least of their floors;
-    - `exp`, `exp2` of a finite `|x| <= 2**a <= 64`: at least `e**-(2**a)`, a power under the upper bound's
-      own reciprocal for a native exponential's rounding (`_real_bound`);
-    - `sqrt` of `x >= 2**l` is at least `2**(l // 2)` (correctly rounded); `rsqrt` of a finite
-      `0 <= x <= 2**a` at least `2**-ceil(a / 2)`, less a power for a native reciprocal root's rounding, and
-      above zero only of an operand above it (a negative zero's is negative infinity);
-    - an absolute value, a negation (which turns the sign), a layout change, a conversion between floats, a
-      maximum or minimum along an axis of at least one element keep a floor; a sum along axes of at least
-      one element of values on one side of zero keeps theirs;
-    - a sign of a number is a finite number on its operand's side, 1 away from zero where its operand is
-      held away.
-    A float is at least 0 where its operation makes it so of a number (a square, an even power, an absolute
-    value, an exponential, a root, a logistic). A contraction's sign is not claimed: a mode that splits its
-    operands into parts sums parts of either sign."""
-    aval = equation.outvars[0].aval
-    if not isinstance(aval, ShapedArray):
-        return NOWHERE
-    if not jnp.issubdtype(aval.dtype, jnp.floating):
-        # An integer keeps a sign through the operations that keep one alone: its arithmetic wraps.
-        kept = name in KEEPING_SIGN and (
-            name != "convert_element_type" or _keeps_sign(equation.invars[0], equation.outvars[0])) and not (
-            name.startswith("reduce_") and _reduced(equation) < 1)
-        # An integer's bound holds of it where its operands' hold of them: a float that may be infinite
-        # converts to a value its bound says nothing of (XLA saturates it), which stays so as a float again.
-        proven = all(held.finite for held in operands)
-        return _held_apart((operands[0] if kept else WHOLE)._replace(finite=proven), aval.dtype)
-    if not operands:
-        return NOWHERE
-    made = _float_apart(equation, name, operands, bounds, aval.dtype)
-    # Finite where its operands make it so and its own bound is within its dtype; a finite value is a number.
-    finite = made.finite and _within(bound, aval.dtype)
-    dyadic = ((name == "broadcast_in_dim" and operands[0].dyadic_scale)
-              or (name == "select_n" and all(held.dyadic_scale for held in operands[1:])))
-    made = made._replace(number=made.number or finite, finite=finite, dyadic_scale=dyadic)
-    return _held_apart(made, aval.dtype)
-
-
-def _float_apart(equation: jcore.JaxprEqn, name: str, operands: list[Apart],
-                 bounds: list[Magnitude | None], dtype: DTypeLike) -> Apart:
-    """`_apart` of a float output of `dtype` before its dtype holds it (`_held_apart`), `finite` before its
-    own bound is read: whether its operands make it finite."""
-    first, floors, signs = operands[0], [held.floor for held in operands], [held.sign for held in operands]
-    numbers, finite = all(held.number for held in operands), all(held.finite for held in operands)
-    known = [floor for floor in floors if floor is not None]
-    every = known if len(known) == len(floors) else None
-    if name in ("add", "sub"):
-        shifted = operands if name == "add" else [operands[0], operands[1]._replace(sign=-operands[1].sign)]
-        sign = _shared_sign(shifted, bounds)
-        floor = max((found for found in floors if found is not None), default=None) if sign else None
-        return Apart(floor, sign, numbers and (finite or sign != 0), finite)
-    if name == "mul":
-        return Apart(None if every is None else sum(every), math.prod(signs),
-                     numbers and (finite or every is not None), finite)
-    if name == "div":
-        dividend, divisor = operands
-        apart = divisor.floor is not None
-        floor = (floors[0] - bounds[1] if floors[0] is not None and divisor.finite and bounds[1] is not None
-                 and bounds[1] != NOTHING else None)
-        return Apart(floor, signs[0] * signs[1] if apart else 0,
-                     numbers and (apart or floors[0] is not None) and (dividend.finite or divisor.finite),
-                     dividend.finite and divisor.number and apart)
-    if name == "pow":
-        # A finite base held above zero to a finite exponent is a positive number, finite where its own
-        # bound is within its dtype (`_apart`), the case `_apart_bound` bounds.
-        base, exponent = operands
-        held = base.positive and base.finite and exponent.finite
-        return Apart(None, 1 if base.positive else 0, held, held)
-    if name in ("max", "min", "clamp"):
-        return _extremes(name, operands, bounds)
-    if name == "select_n":
-        cases, case_bounds = operands[1:], bounds[1:]
-        kept = [held.floor for held in cases if held.floor is not None]
-        nonzero = [held.floor if held.floor is not None else held.nonzero_floor
-                   for held, bound in zip(cases, case_bounds, strict=True) if bound != NOTHING]
-        found = [floor for floor in nonzero if floor is not None]
-        return Apart(min(kept) if len(kept) == len(cases) else None, _shared_sign(cases, case_bounds),
-                     all(held.number for held in cases), all(held.finite for held in cases),
-                     nonzero_floor=min(found, default=None) if len(found) == len(nonzero) else None)
-    if name == "neg":
-        return first._replace(sign=-first.sign)
-    if name == "sign":
-        return Apart(0 if first.floor is not None else None, first.sign, first.number, first.number)
-    if name == "abs":
-        return first._replace(sign=1)
-    if name in ("square", "integer_pow"):
-        return _power_apart(equation, first, bounds[0], dtype)
-    if name in ("exp", "exp2", "sqrt", "rsqrt", "logistic", "log", "log2", "log1p"):
-        return _transcendental_apart(name, first, bounds[0])
-    if name == "dot_general":
-        return Apart(None, 0, number=False, finite=finite)
-    if name in BOUNDED:
-        # Finite of a finite operand, each of them; a sine of an infinity is no number, but a tanh's and an
-        # erf's are their side's 1 (XLA clamps the operand before its polynomial), so of a number they are
-        # finite: a product that may overflow, which a window takes as its program proves it, bounds its
-        # tanh still (spec alignment, 8993).
-        held = first.number if name in ("tanh", "erf") else first.finite
-        return Apart(None, 0, held, held)
-    if name in INTEGRAL:
-        return Apart(None, 0, first.number, first.finite)
-    if name in KEEPING_SIGN:
-        source = equation.invars[0]
-        if name.startswith("reduce_") and _reduced(equation) < 1:
-            return NOWHERE
-        if name == "convert_element_type" and not _keeps_sign(source, equation.outvars[0]):
-            return first._replace(floor=None, sign=0, unit_norm=False)
-        floating = isinstance(source.aval, ShapedArray) and jnp.issubdtype(source.aval.dtype, jnp.floating)
-        return first._replace(unit_norm=False) if floating else first._replace(floor=None, unit_norm=False)
-    if name == "reduce_sum":
-        if _reduced(equation) < 1:
-            return WHOLE
-        return Apart(first.floor if first.sign else None, first.sign, first.number and first.sign != 0,
-                     first.finite)
-    return NOWHERE
-
-
-def _bounded(equation: jcore.JaxprEqn, name: str, operands: list[Magnitude | None],
-             apart: list[Apart]) -> Magnitude | None:
-    """A bound on the magnitude of `equation`'s output from its operands' (`operands`, `Magnitude`) and what
-    they hold away from zero (`apart`), None where its primitive proves none (an exponential of a value of any
-    magnitude, a quotient by a value nothing holds apart from zero), as its output's
-    dtype holds it: a boolean at most 1 whatever made it (a tiny float converted is 1); an integer at most
-    its dtype's range (`_integer_range`), within which a sum or a product wraps, and at it where an unsigned
-    result may wrap from below zero (`uint32(0) - 1`, a negation, a conversion of int32's -1: `2**32 - 1`)
-    and for a bitwise operation (int32's `not(-2**31)` is `2**31 - 1`); a float as the real arithmetic
-    bounds it (`_real_bound`)."""
-    aval = equation.outvars[0].aval
-    # An extended dtype's value (a typed key) or symbolic `float0` tangent is no number.
-    if (not isinstance(aval, ShapedArray) or _extended_dtype(aval.dtype) is not None
-            or aval.dtype == jax.dtypes.float0):
-        return None
-    dtype = np.dtype(aval.dtype)
-    if dtype == np.bool_:
-        return UNIT
-    real = _real_bound(equation, name, operands, apart, dtype)
-    if not jnp.issubdtype(dtype, jnp.integer):
-        return real
-    full = _integer_range(dtype)
-    source = equation.invars[0].aval
-    from_unsigned = isinstance(source, ShapedArray) and jnp.issubdtype(source.dtype, jnp.unsignedinteger)
-    wraps = jnp.issubdtype(dtype, jnp.unsignedinteger) and (
-        name in ("neg", "sub") or (name == "convert_element_type" and not from_unsigned))
-    if name in BITWISE or wraps:
-        return full
-    return None if real is None else min(real, full)
-
-
-def _real_bound(equation: jcore.JaxprEqn, name: str, operands: list[Magnitude | None],
-                apart: list[Apart], dtype: DTypeLike) -> Magnitude | None:
-    """`_bounded`'s bound of an output of `dtype` as the real arithmetic on the operands' bounds proves it (a
-    float's, or an integer's before its dtype wraps it), each operand `|x| <= 2**a` (`y`'s `2**b`). Each
-    rule's reason over the box of its operands, and its float rounding's slack (a float rounds to nearest,
-    monotone, so a result whose exact value is under a representable power of two `2**c` rounds to at most it:
-    the rules whose bound is such a power spend no slack):
-    - a comparison, `is_finite`, `sign`: at most 1 by its definition;
-    - `tanh`, `logistic`, `sin`, `cos`, `erf` of a real operand: at most 1 everywhere in the reals, and at
-      most 2 as computed: a native implementation's polynomial is not certified within the real range (an
-      ulp past 1 breaks a bound of exactly 1), so it is given one power; unbounded over a complex operand;
-    - `add`, `sub`: `|x +- y| <= 2**a + 2**b <= 2**(max(a, b) + 1)`, monotone in each operand;
-    - `mul`: `|x y| <= 2**(a + b)`, bilinear, its extreme at the box's corners;
-    - `max`, `min`, a selection, `neg`, `abs`, a conversion, a layout change, a maximum or minimum along an
-      axis: no larger than an operand (`abs` least at its critical point 0, largest at a corner); a `min`
-      with an operand at least 0, and a `max` with one at most 0, no larger than the other (a clamp's);
-    - `floor`, `ceil`, `round`: at most `max(2**a, 1)` (`ceil(2**-126)` is 1);
-    - `square`, `integer_pow` of `y >= 1`: `|x|**y <= 2**(y a)`, monotone in `|x|` (an even power least at
-      its critical point 0);
-    - `exp`, `exp2` of `|x| <= 2**a <= 64`: at most `e**(2**a)`, `2**(2**a log2 e)`, bounded by the power
-      above its floor: one power of slack for XLA's rounding (float16's `exp2(4)` is 16.02);
-    - a sum along axes of `n` elements: each term's range summed, `n 2**a <= 2**(a + ceil(log2 n))`
-      (separable; each partial sum rounds under the power, a float of under `2**p` terms exactly, more
-      rounding back to it);
-    - a contraction of `n` terms: `n 2**(a + b)`, a sum of bilinear terms, separable alike, where its mode
-      rounds each operand once to nearest (a power of two rounds to itself) and accumulates monotonely; a
-      mode that splits its operands into parts (bf16 x3, x6, x9, TF32 x3, `Precision.HIGH`'s bf16 x3 on a
-      TPU) sums their products' rounding too, given one power; a mode whose rounding no source states (FP8
-      fast accumulation) proves none (`contraction_slack`).
-    A quotient, a root, a logarithm and a power are bounded where an operand's floor holds them
-    (`_apart_bound`). Any other equation proves none."""
-    real = not any(isinstance(atom.aval, ShapedArray) and jnp.issubdtype(atom.aval.dtype, jnp.complexfloating)
-                   for atom in equation.invars)
-    if name in BITWISE:
-        # An integer's its dtype's range, a boolean's 1 (`_bounded`).
-        return None
-    if name in COMPARISONS or name in ("is_finite", "sign"):
-        return UNIT
-    if name in BOUNDED and real:
-        # One power past the real range for a native implementation's rounding.
-        return UNIT + 1
-    if name in APART_BOUNDED or (name == "integer_pow" and equation.params["y"] < 1):
-        return _apart_bound(equation, name, operands, apart, dtype) if real else None
-    if name == "clamp":
-        # Its operand where it lies between its bounds, else a bound: no larger than either bound, whatever
-        # its operand is.
-        lower, _, upper = operands
-        return None if lower is None or upper is None else max(lower, upper)
-    if name == "select_n":
-        # The selector chooses an arm but contributes no value to its bound.
-        cases = operands[1:]
-        known = [bound for bound in cases if bound is not None]
-        return max(known) if len(known) == len(cases) else None
-    if any(bound is None for bound in operands):
-        return None
-    given: list[int] = [bound for bound in operands if bound is not None]
-    if name in ("add", "sub"):
-        return max(given) + 1
-    if name == "mul":
-        return given[0] + given[1]
-    if name in ("max", "min"):
-        # Either operand, and no more than the other where one is on the side it loses to: a minimum with a
-        # value at least 0 is the other operand or less than it, a maximum with one at most 0 likewise.
-        losing = 1 if name == "min" else -1
-        within = [given[1 - at] for at in range(len(given)) if len(given) == 2 and apart[at].sign == losing]
-        return min([max(given), *within])
-    if name in ("reduce_max", "reduce_min") and _reduced(equation) < 1:
-        # A maximum or a minimum of no element is its identity, an infinity.
-        return None
-    if name in KEEPING_MAGNITUDE:
-        return given[0]
-    if name in INTEGRAL:
-        return max(given[0], UNIT)
-    if name == "square":
-        return 2 * given[0]
-    if name == "integer_pow" and equation.params["y"] >= 1:
-        return equation.params["y"] * given[0]
-    if name in ("exp", "exp2") and given[0] <= 6:
-        # An exponential of a value under 64: under 2**(64 log2(e)), a power above the exact one's floor, as
-        # XLA's rounds (float16's exp2(4) is 16.02).
-        return math.floor(2 ** given[0] * (math.log2(math.e) if name == "exp" else 1.0)) + 1
-    if name == "log1p" and _side_matches(apart[0], given[0], 1):
-        return given[0] if given[0] == NOTHING else given[0] + 1
-    if name == "reduce_sum":
-        shape = programs.shape_of(equation.invars[0])
-        return given[0] + _log2(math.prod(shape[axis] for axis in equation.params["axes"]))
-    if name == "dot_general":
-        left, right = (atom.aval.dtype for atom in equation.invars if isinstance(atom.aval, ShapedArray))
-        slack = contraction_slack(equation.params.get("precision"), left, right)
-        if slack is None:
-            return None
-        (contracted, _), _ = equation.params["dimension_numbers"]
-        shape = programs.shape_of(equation.invars[0])
-        return given[0] + given[1] + _log2(math.prod(shape[axis] for axis in contracted)) + slack
-    return None
 
 
 def product_slack(region: Region, index: int) -> int | None:
@@ -2219,9 +1918,11 @@ def real(argument: object) -> float:
     raise TypeError(f"{argument!r} is no float literal")
 
 
-def integers(argument: object) -> tuple[int, ...]:
+def integers(argument: NodeArg) -> tuple[int, ...]:
     """A tuple of integer literals of a term (`Term.reduce`'s axes or a shape vector)."""
-    if isinstance(argument, tuple) and all(isinstance(part, int) and not isinstance(part, bool) for part in argument):
+    if isinstance(argument, tuple) and all(
+        isinstance(part, int) and not isinstance(part, bool) for part in argument
+    ):
         return argument
     raise TypeError(f"{argument!r} is no integer vector literal")
 
