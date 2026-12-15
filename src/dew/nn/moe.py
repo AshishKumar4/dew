@@ -1235,7 +1235,7 @@ def expert_projection(x: jax.Array | Gathered, kernel: jax.Array | formats.NvFp4
         out = gemm.gemm(tokens, stack, group_sizes, compute=compute, out_dtype=compute, precision=precision,
                         layer=layer, gather=rows, scatter=None if apart else scatter, **prologue,
                         **_biased(bias, compute))
-        return _combined_with(out, scatter) if apart else out
+        return _combined_with(out, scatter) if isinstance(scatter, Combined) and apart else out
 
 
 def _biased(bias: jax.Array | None, compute) -> dict:
@@ -1361,7 +1361,8 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
                         precision=precision, layer=down_layer, scatter=None if apart else scatter,
                         prologue=Hook(hook, (Side(up_rows, ('rows', 'depth')),)), applied=hidden,
                         applied_name=kept_gated_product(explicit=permutation is not None))
-    return _computed(_combined_with(out, scatter) if apart else out, compute)
+    return _computed(_combined_with(out, scatter) if isinstance(scatter, Combined) and apart else out,
+                     compute)
 
 
 def _apart(x: jax.Array | Gathered, kernels: tuple, group_sizes: jax.Array, compute: Dtype,

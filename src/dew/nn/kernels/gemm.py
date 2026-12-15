@@ -133,9 +133,9 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
          precision: PrecisionLike = None, interpret_on_cpu: bool = False,
          prologue_meaning: Callable | None = None, prologue_tiling: Tiling | None = None, compute=None,
          layer: jax.Array | None = None, paired: jax.Array | None = None, gather: jax.Array | None = None,
-         scatter: jax.Array | None = None, applied: jax.Array | None = None, applied_name: str | None = None,
-         named: tuple = (), beside: tuple = (), selected: generation.Route | None = None,
-         summed_as: tuple = (), gathered: jax.Array | None = None):
+         scatter: jax.Array | Combined | None = None, applied: jax.Array | None = None,
+         applied_name: str | None = None, named: tuple = (), beside: tuple = (),
+         selected: generation.Route | None = None, summed_as: tuple = (), gathered: jax.Array | None = None):
     """Each group's rows of `lhs` times its matrix of `rhs`, through the hooks (the module's docstring):
     `[rows, width]` in `out_dtype`, or a tuple in `out_dtypes`. A `precision` above the default (explicitly or
     through `jax_default_matmul_precision`) sums an fp32 output in IEEE fp32, in XLA as in the kernels: the
