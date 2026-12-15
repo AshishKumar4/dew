@@ -13,7 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::ast::{Action, Expr, Fact, RoundingClass, RuleSpec, RulesetSpec};
-use crate::rules::bound_as;
+use crate::derive_rules;
+use crate::rules::{self, bound_as};
+use crate::scan_rules::{self, ChunkSpec};
 
 /// Explicit classification for any `Action::Union` that is NOT lowered into a `QF_NRA` obligation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -77,11 +79,76 @@ pub struct NonSmtAuditEntry {
 /// Invariant: `obligations.len() + classified_non_smt.len() == total_union_actions`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmtAuditReport {
+    pub rulesets_audited: Vec<String>,
     pub total_rules: usize,
     pub total_fact_only_rules: usize,
     pub total_union_actions: usize,
     pub obligations: Vec<SmtObligation>,
     pub classified_non_smt: Vec<NonSmtAuditEntry>,
+}
+
+/// Collects EVERY built-in compiler ruleset across `rules`, `carry`, `derive_rules` (including
+/// moments), and `scan_rules` (token + chunk variants) so the SMT audit covers 100% of compiler
+/// rewrite rules with zero omitted subsystems.
+pub fn all_compiler_rulesets() -> Vec<RulesetSpec> {
+    let mut all = Vec::new();
+    all.push(rules::facts_ruleset());
+    all.extend(rules::sourced_rulesets());
+    let (carrying, carried) = rules::carry_rulesets();
+    all.push(carrying);
+    all.push(carried);
+
+    all.push(derive_rules::walking_ruleset(true));
+    all.push(derive_rules::walking_ruleset(false));
+    all.push(derive_rules::derived_shapes_ruleset());
+    let (plain, floored) = derive_rules::plain_and_floored_rulesets();
+    all.push(plain);
+    all.push(floored);
+    all.push(derive_rules::decoupled_ruleset(true));
+    all.push(derive_rules::decoupled_ruleset(false));
+    let (m1, m2, m3) = derive_rules::moment_rulesets();
+    all.push(m1);
+    all.push(m2);
+    all.push(m3);
+
+    all.push(scan_rules::token_affine_ruleset(true));
+    all.push(scan_rules::token_affine_ruleset(false));
+    let spec_full = ChunkSpec {
+        corrects: true,
+        scalar: false,
+        values_read: true,
+        apart: 1,
+        across: true,
+        before: true,
+        erased: true,
+        tokens: 64,
+        keys: 64,
+        values: 64,
+        readout_stride: 1,
+    };
+    if let Ok((c_id, c_sh)) = scan_rules::chunk_rulesets(spec_full) {
+        all.push(c_id);
+        all.push(c_sh);
+    }
+    let spec_scalar = ChunkSpec {
+        corrects: false,
+        scalar: true,
+        values_read: false,
+        apart: 1,
+        across: false,
+        before: false,
+        erased: false,
+        tokens: 64,
+        keys: 64,
+        values: 64,
+        readout_stride: 1,
+    };
+    if let Ok((c_id, c_sh)) = scan_rules::chunk_rulesets(spec_scalar) {
+        all.push(c_id);
+        all.push(c_sh);
+    }
+    all.push(scan_rules::chunk_stateful_ruleset());
+    all
 }
 
 /// Outcome of attempting to lower a single equivalence into `QF_NRA` SMT-LIB2.
@@ -520,9 +587,46 @@ fn lower_equivalence_to_smt(
     })
 }
 
+fn audit_family_rules(
+    rs_name: &str,
+    fam_name: &str,
+    rules: &[RuleSpec],
+    total_rules: &mut usize,
+    total_fact_only_rules: &mut usize,
+    total_union_actions: &mut usize,
+    obligations: &mut Vec<SmtObligation>,
+    classified_non_smt: &mut Vec<NonSmtAuditEntry>,
+) {
+    for (idx, rule) in rules.iter().enumerate() {
+        *total_rules += 1;
+        let eqs = extract_equivalences(rule);
+        if eqs.is_empty() {
+            *total_fact_only_rules += 1;
+            continue;
+        }
+        for (act_idx, lhs, rhs, facts) in eqs {
+            *total_union_actions += 1;
+            match lower_equivalence_to_smt(rs_name, fam_name, idx, act_idx, &lhs, &rhs, facts) {
+                SmtLowering::Obligation(ob) => obligations.push(ob),
+                SmtLowering::NonSmt(reason, detail) => {
+                    classified_non_smt.push(NonSmtAuditEntry {
+                        ruleset: rs_name.to_string(),
+                        family: fam_name.to_string(),
+                        rule_index: idx,
+                        action_index: act_idx,
+                        reason,
+                        detail: detail.to_string(),
+                    });
+                }
+            }
+        }
+    }
+}
+
 /// Audits 100% of every rule and `Action::Union` across `rulesets` with zero silently dropped
 /// actions, zero reflexivity tautologies, and zero unbacked divisor guards.
 pub fn audit_rulesets(rulesets: &[RulesetSpec]) -> SmtAuditReport {
+    let mut rulesets_audited = Vec::with_capacity(rulesets.len());
     let mut total_rules = 0usize;
     let mut total_fact_only_rules = 0usize;
     let mut total_union_actions = 0usize;
@@ -530,36 +634,56 @@ pub fn audit_rulesets(rulesets: &[RulesetSpec]) -> SmtAuditReport {
     let mut classified_non_smt = Vec::new();
 
     for rs in rulesets {
+        rulesets_audited.push(rs.name.to_string());
         for fam in &rs.families {
-            for (idx, rule) in fam.rules.iter().enumerate() {
-                total_rules += 1;
-                let eqs = extract_equivalences(rule);
-                if eqs.is_empty() {
-                    total_fact_only_rules += 1;
-                    continue;
-                }
-                for (act_idx, lhs, rhs, facts) in eqs {
-                    total_union_actions += 1;
-                    match lower_equivalence_to_smt(rs.name, fam.name, idx, act_idx, &lhs, &rhs, facts)
-                    {
-                        SmtLowering::Obligation(ob) => obligations.push(ob),
-                        SmtLowering::NonSmt(reason, detail) => {
-                            classified_non_smt.push(NonSmtAuditEntry {
-                                ruleset: rs.name.to_string(),
-                                family: fam.name.to_string(),
-                                rule_index: idx,
-                                action_index: act_idx,
-                                reason,
-                                detail: detail.to_string(),
-                            });
-                        }
-                    }
-                }
-            }
+            audit_family_rules(
+                rs.name,
+                fam.name,
+                &fam.rules,
+                &mut total_rules,
+                &mut total_fact_only_rules,
+                &mut total_union_actions,
+                &mut obligations,
+                &mut classified_non_smt,
+            );
         }
     }
 
     SmtAuditReport {
+        rulesets_audited,
+        total_rules,
+        total_fact_only_rules,
+        total_union_actions,
+        obligations,
+        classified_non_smt,
+    }
+}
+
+/// Checks one runtime-declared ruleset `(ruleset_name, [(family_name, rules)])` through the
+/// exact same SMT-LIB2 lowering and non-SMT accounting pipeline as built-in compiler rulesets.
+pub fn check_runtime_ruleset(
+    ruleset_name: &str,
+    families: &[(String, Vec<RuleSpec>)],
+) -> SmtAuditReport {
+    let mut total_rules = 0usize;
+    let mut total_fact_only_rules = 0usize;
+    let mut total_union_actions = 0usize;
+    let mut obligations = Vec::new();
+    let mut classified_non_smt = Vec::new();
+    for (fam_name, rules) in families {
+        audit_family_rules(
+            ruleset_name,
+            fam_name,
+            rules,
+            &mut total_rules,
+            &mut total_fact_only_rules,
+            &mut total_union_actions,
+            &mut obligations,
+            &mut classified_non_smt,
+        );
+    }
+    SmtAuditReport {
+        rulesets_audited: vec![ruleset_name.to_string()],
         total_rules,
         total_fact_only_rules,
         total_union_actions,
@@ -604,12 +728,52 @@ pub fn all_algebraic_obligations(rulesets: &[RulesetSpec]) -> Vec<SmtObligation>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rules::registered_rulesets;
+    use crate::ast::{RoundingClass, RuleFamilySpec};
 
     #[test]
-    fn audit_accounts_for_every_union_rejects_reflexivity_and_unbacked_divisors() {
-        let sets = registered_rulesets();
+    fn audit_accounts_for_every_union_across_all_compiler_and_runtime_rulesets() {
+        let mut sets = all_compiler_rulesets();
+        // Also verify runtime-declared rulesets flow through the exact same SMT audit!
+        let x = Expr::var("x");
+        let p = Expr::var("p");
+        let runtime_rs = RulesetSpec {
+            name: "runtime_double_neg",
+            egglog_id: "rs_runtime_double_neg",
+            rounding: RoundingClass::Exact,
+            dev: false,
+            aid: false,
+            families: vec![RuleFamilySpec {
+                name: "double negation",
+                rules: vec![RuleSpec::rewrite(
+                    x.clone().term_unary("neg", p.clone()).term_unary("neg", p),
+                    x,
+                    vec![],
+                )],
+            }],
+        };
+        sets.push(runtime_rs);
         let report = audit_rulesets(&sets);
+
+        // Every compiler subsystem (sourced + carry + derive + moments + scan + runtime) is audited.
+        for expected_rs in [
+            "identities",
+            "contracted",
+            "stable",
+            "linear",
+            "reuse",
+            "joined",
+            "summed",
+            "undifferentiated extrema",
+            "carrying",
+            "carried",
+            "runtime_double_neg",
+        ] {
+            assert!(
+                report.rulesets_audited.iter().any(|r| r == expected_rs),
+                "missing audited ruleset {expected_rs:?} in {:?}",
+                report.rulesets_audited
+            );
+        }
 
         // 100% accounting invariant: zero silently dropped actions!
         assert_eq!(
@@ -617,7 +781,7 @@ mod tests {
             report.total_union_actions
         );
         assert!(report.total_union_actions > 0);
-        assert!(report.obligations.len() >= 10);
+        assert!(report.obligations.iter().any(|ob| ob.ruleset == "runtime_double_neg"));
 
         // ZERO reflexivity tautologies (`lhs_smt == rhs_smt`).
         for ob in &report.obligations {

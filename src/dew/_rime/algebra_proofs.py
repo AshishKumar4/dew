@@ -368,7 +368,12 @@ class _NormTrack(_TrackAdapter[_rime.NormTrack]):
             or (prim is jax.lax.mul_p and len(invars) == 2 and invars[0] is invars[1])
         ):
             if isinstance(invars[0], jcore.Var) and jnp.issubdtype(out_aval.dtype, jnp.floating):
-                self._inner.record_square(vid(invars[0]), vid(out), int(jnp.finfo(out_aval.dtype).minexp))
+                self._inner.record_square(
+                    vid(invars[0]),
+                    vid(out),
+                    int(jnp.finfo(out_aval.dtype).minexp),
+                    bool(apart_of(invars[0]).finite),
+                )
             return None
         if prim is jax.lax.reduce_sum_p and isinstance(invars[0], jcore.Var):
             if jnp.issubdtype(out_aval.dtype, jnp.floating):
@@ -404,6 +409,7 @@ class _NormTrack(_TrackAdapter[_rime.NormTrack]):
                         is_mul,
                         vid(scaled),
                         list(_shape_of(scaled)),
+                        bool(apart_of(scaled).finite),
                         vid(divisor),
                         out_shape,
                         out_dt,
@@ -636,35 +642,31 @@ def _deep_nonlang(
     apart_of: Callable[..., Apart],
     norm_track: _NormTrack,
     softmax_track: _SoftmaxTrack,
-    depth: int,
+    seen_jaxprs: frozenset[int],
     walk_fn: Callable,
     called_fn: Callable[[jcore.JaxprEqn], jcore.Jaxpr | None],
 ) -> bool:
-    prim = equation.primitive
-    if prim in (jax.lax.slice_p, jax.lax.dynamic_slice_p) and len(equation.outvars) == 1:
+    if len(equation.outvars) == 1:
         out = equation.outvars[0]
-        held[out], apart[out] = magnitude_of(equation.invars[0]), apart_of(equation.invars[0])
-        return True
-    if (
-        prim is jax.lax.concatenate_p
-        and len(equation.outvars) == 1
-        and isinstance(out_aval := equation.outvars[0].aval, ShapedArray)
-    ):
-        out = equation.outvars[0]
-        if is_opaque_dtype(out_aval.dtype):
-            held[out], apart[out] = None, NOWHERE
-            return True
-        keep_unit = out_aval.ndim > 0 and equation.params.get("dimension") != out_aval.ndim - 1
-        held[out], apart[out] = _rime.algebra_concat_facts(
+        out_aval = out.aval
+        out_dtype = _dtype_name(out_aval.dtype) if isinstance(out_aval, ShapedArray) else None
+        out_rank = out_aval.ndim if isinstance(out_aval, ShapedArray) else 0
+        raw_dim = equation.params.get("dimension")
+        concat_dim = int(raw_dim) if isinstance(raw_dim, int) and not isinstance(raw_dim, bool) else None
+        transferred = _rime.algebra_transfer_nonlang_proof(
+            str(equation.primitive.name),
+            out_dtype,
+            out_rank,
             [apart_of(atom) for atom in equation.invars],
             [magnitude_of(atom) for atom in equation.invars],
-            _dtype_name(out_aval.dtype),
-            keep_unit,
+            concat_dim=concat_dim,
         )
-        return True
+        if transferred is not None:
+            held[out], apart[out] = transferred
+            return True
     if (
-        depth < 6
-        and (body := called_fn(equation)) is not None
+        (body := called_fn(equation)) is not None
+        and id(body.jaxpr) not in seen_jaxprs
         and len(body.consts) == len(body.constvars)
     ):
         sub_init = {
@@ -681,7 +683,7 @@ def _deep_nonlang(
             init=sub_init,
             track=norm_track.child(equation.invars, body.invars),
             softmax=softmax_track.child(equation.invars, body.invars),
-            depth=depth + 1,
+            seen_jaxprs=seen_jaxprs | {id(body.jaxpr)},
         )
         for out_var, body_out in zip(equation.outvars, body.outvars, strict=True):
             if isinstance(body_out, jcore.Literal):

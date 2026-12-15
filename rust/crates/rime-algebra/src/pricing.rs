@@ -13,10 +13,254 @@ use rime_facts::op_work::{
     DotArithmeticSpec, FormsTable, OpWorkRequest, dtype_itemsize, operation_work_rules,
     product_mode_rules,
 };
-use rime_facts::work::{Work, multiplied};
+use rime_facts::work::{
+    Rates, Work, by_buffer_add, grouped, multiplied, parallel_chains, path, rates, spanned,
+    step_latency, UnitSeconds,
+};
 
-use crate::extract::{ExtractGraph, MultiLevelCost};
+use crate::extract::{ExactSum, ExtractGraph, MultiLevelCost};
 use crate::rules::{CONTRACTED_MUL, bound_as};
+
+/// Order-independent exact `Work` + `extra` accumulator built on `ExactSum` (Shewchuk 1997).
+///
+/// Guarantees exact summation of arbitrary integer or floating counts across chosen DAG nodes
+/// regardless of traversal order, and strict subset monotonicity (`A ⊆ B => work(A) <= work(B)`)
+/// for branch-and-bound pruning.
+#[derive(Debug, Clone, Default)]
+pub struct ExactWorkSum {
+    flops: ExactSum,
+    operations: ExactSum,
+    exponentials: ExactSum,
+    conversions: ExactSum,
+    device_bytes: ExactSum,
+    l2_bytes: ExactSum,
+    device_reads: Vec<f64>,
+    shared_bytes: ExactSum,
+    tf32_flops: ExactSum,
+    span: f64,
+    fp8_flops: ExactSum,
+    nvfp4_flops: ExactSum,
+    nvfp4_k96_flops: ExactSum,
+    kernels: ExactSum,
+    kept_bytes: ExactSum,
+    integer_operations: ExactSum,
+    integer_multiply_adds: ExactSum,
+    unpriced_operations: ExactSum,
+    fused_multiply_adds: ExactSum,
+    issue_excess: ExactSum,
+    shuffles: ExactSum,
+    global_reductions: ExactSum,
+    partial_reductions: ExactSum,
+    whole_reductions: ExactSum,
+    pair_reductions: ExactSum,
+    quad_reductions: ExactSum,
+    bulk_reductions: ExactSum,
+    control: ExactSum,
+    chains: Vec<rime_facts::work::Chain>,
+    extra: ExactSum,
+}
+
+impl ExactWorkSum {
+    pub fn add(&mut self, w: &Work, extra: f64) {
+        self.flops.add(w.flops);
+        self.operations.add(w.operations);
+        self.exponentials.add(w.exponentials);
+        self.conversions.add(w.conversions);
+        self.device_bytes.add(w.device_bytes);
+        self.l2_bytes.add(w.l2_bytes);
+        if !w.device_reads.is_empty() {
+            self.device_reads = by_buffer_add(&self.device_reads, &w.device_reads);
+        }
+        self.shared_bytes.add(w.shared_bytes);
+        if w.span > self.span {
+            self.span = w.span;
+        }
+        self.tf32_flops.add(w.tf32_flops);
+        self.fp8_flops.add(w.fp8_flops);
+        self.nvfp4_flops.add(w.nvfp4_flops);
+        self.nvfp4_k96_flops.add(w.nvfp4_k96_flops);
+        self.kernels.add(w.kernels);
+        self.kept_bytes.add(w.kept_bytes);
+        self.integer_operations.add(w.integer_operations);
+        self.integer_multiply_adds.add(w.integer_multiply_adds);
+        self.unpriced_operations.add(w.unpriced_operations);
+        self.fused_multiply_adds.add(w.fused_multiply_adds);
+        self.issue_excess.add(w.issue_excess);
+        self.shuffles.add(w.shuffles);
+        self.global_reductions.add(w.global_reductions);
+        self.partial_reductions.add(w.partial_reductions);
+        self.whole_reductions.add(w.whole_reductions);
+        self.pair_reductions.add(w.pair_reductions);
+        self.quad_reductions.add(w.quad_reductions);
+        self.bulk_reductions.add(w.bulk_reductions);
+        self.control.add(w.control);
+        if !w.chains.is_empty() {
+            self.chains = parallel_chains(&self.chains, &w.chains);
+        }
+        self.extra.add(extra);
+    }
+
+    pub fn finish(self) -> (Work, f64) {
+        let work = Work {
+            flops: self.flops.finish(),
+            operations: self.operations.finish(),
+            exponentials: self.exponentials.finish(),
+            conversions: self.conversions.finish(),
+            device_bytes: self.device_bytes.finish(),
+            l2_bytes: self.l2_bytes.finish(),
+            device_reads: self.device_reads,
+            shared_bytes: self.shared_bytes.finish(),
+            tf32_flops: self.tf32_flops.finish(),
+            span: self.span,
+            fp8_flops: self.fp8_flops.finish(),
+            nvfp4_flops: self.nvfp4_flops.finish(),
+            nvfp4_k96_flops: self.nvfp4_k96_flops.finish(),
+            kernels: self.kernels.finish(),
+            kept_bytes: self.kept_bytes.finish(),
+            integer_operations: self.integer_operations.finish(),
+            integer_multiply_adds: self.integer_multiply_adds.finish(),
+            unpriced_operations: self.unpriced_operations.finish(),
+            fused_multiply_adds: self.fused_multiply_adds.finish(),
+            issue_excess: self.issue_excess.finish(),
+            shuffles: self.shuffles.finish(),
+            global_reductions: self.global_reductions.finish(),
+            partial_reductions: self.partial_reductions.finish(),
+            whole_reductions: self.whole_reductions.finish(),
+            pair_reductions: self.pair_reductions.finish(),
+            quad_reductions: self.quad_reductions.finish(),
+            bulk_reductions: self.bulk_reductions.finish(),
+            control: self.control.finish(),
+            chains: self.chains,
+        };
+        (work, self.extra.finish())
+    }
+}
+
+/// Computes `UnitSeconds` divided once by `rate * unit` directly from raw `Work` counters using
+/// `ExactSum` so MILP rows share the exact raw-work linear model with `FusedSchedule`/`WalkSchedule`.
+fn unit_seconds_scaled(done: &Work, at: &Rates, unit: f64) -> UnitSeconds {
+    let sum_scaled = |items: &[(f64, Option<f64>)]| -> f64 {
+        let mut acc = ExactSum::new();
+        for &(amount, per_second) in items {
+            if let Some(ps) = per_second
+                && amount != 0.0
+            {
+                let denom = ps * unit;
+                if denom.is_finite() && denom > 0.0 {
+                    acc.add(amount / denom);
+                } else {
+                    acc.add((amount / ps) / unit);
+                }
+            }
+        }
+        acc.finish()
+    };
+    UnitSeconds {
+        tensor: sum_scaled(&[
+            (done.flops, at.tensor),
+            (done.tf32_flops, at.tf32),
+            (done.fp8_flops, at.eight),
+            (done.nvfp4_flops, at.nvfp4),
+            (done.nvfp4_k96_flops, at.nvfp4_k96),
+        ]),
+        cuda: sum_scaled(&[
+            (done.operations, at.cuda),
+            (done.conversions, at.cuda),
+            (done.fused_multiply_adds, at.fused),
+            (done.integer_multiply_adds, at.multiply_adds),
+        ]),
+        special: sum_scaled(&[(done.exponentials, at.special)]),
+        on_chip: sum_scaled(&[(done.shared_bytes, at.shared), (done.kept_bytes, at.kept)]),
+        device: sum_scaled(&[(done.device_bytes, at.device), (done.l2_bytes, at.l2)]),
+        integer: sum_scaled(&[(done.integer_operations, at.integer)]),
+        reductions: sum_scaled(&[
+            (done.global_reductions, at.reductions),
+            (done.partial_reductions, Some(at.partial_reductions)),
+            (done.whole_reductions, Some(at.whole_reductions)),
+            (done.pair_reductions, at.pair_reductions),
+            (done.bulk_reductions, at.bulk_reductions),
+        ]),
+        issue: sum_scaled(&[(done.issued(), at.issue)]),
+        unpriced: 0.0,
+    }
+}
+
+/// Linear `(summed_pieces, peak, added)` coefficients for ONE node's raw `Work` at level `depth`,
+/// scaled directly by `1 / unit` with a single division per raw hardware rate.
+pub fn raw_work_milp_level(
+    target: &TargetSpec,
+    schedule: PriceSchedule,
+    done: &Work,
+    reads_state: bool,
+    extra: f64,
+    depth: usize,
+    unit: f64,
+) -> (Vec<f64>, f64, f64) {
+    let eff_unit = if unit > 0.0 && unit.is_finite() {
+        unit
+    } else {
+        1.0
+    };
+    let fused_level = |w: &Work, ex: f64, sub_lvl: usize| -> (Vec<f64>, f64, f64) {
+        if sub_lvl == 0 {
+            let at = rates(target, true);
+            let on_units = unit_seconds_scaled(w, &at, eff_unit);
+            let mut sum = ExactSum::new();
+            for v in on_units.as_array() {
+                sum.add(v);
+            }
+            let fixed = target.fixed_seconds().unwrap_or(0.0);
+            if w.kernels != 0.0 && fixed != 0.0 {
+                sum.add(w.kernels * (fixed / eff_unit));
+            }
+            let pk = spanned(w, step_latency(target, true)).0 / eff_unit;
+            let add = if ex.is_finite() { ex / eff_unit } else { ex };
+            (vec![sum.finish()], pk, add)
+        } else {
+            (vec![0.0], 0.0, 0.0)
+        }
+    };
+    match schedule {
+        PriceSchedule::Fused => fused_level(done, extra, depth),
+        PriceSchedule::Walk => {
+            let at = rates(target, false);
+            let on_units = unit_seconds_scaled(done, &at, eff_unit);
+            if depth == 0 {
+                let pieces = grouped(on_units, target).as_array().to_vec();
+                let pk = path(done, target) / eff_unit;
+                let add = if extra.is_finite() {
+                    extra / eff_unit
+                } else {
+                    extra
+                };
+                (pieces, pk, add)
+            } else {
+                let mut sum = ExactSum::new();
+                for v in on_units.as_array() {
+                    sum.add(v);
+                }
+                (vec![sum.finish()], 0.0, 0.0)
+            }
+        }
+        PriceSchedule::Carry => {
+            if depth < 2 {
+                if reads_state {
+                    let mut seq_w = done.clone();
+                    if seq_w.span < 1.0 {
+                        seq_w.span = 1.0;
+                    }
+                    fused_level(&seq_w, extra, depth)
+                } else {
+                    (vec![0.0], 0.0, 0.0)
+                }
+            } else if !reads_state {
+                fused_level(done, extra, depth - 2)
+            } else {
+                (vec![0.0], 0.0, 0.0)
+            }
+        }
+    }
+}
 
 /// Vector-lane byte width for a reduction's on-chip intermediate (`cost.LANE_BYTES`).
 pub const LANE_BYTES: f64 = 4.0;
@@ -62,7 +306,10 @@ pub fn product_work(
         asks_default,
     )
     .map_err(|err| err.to_string())?;
-    let itemsize = f64::from(dtype_itemsize(dtype).unwrap_or(4));
+    let itemsize = f64::from(
+        dtype_itemsize(dtype)
+            .ok_or_else(|| format!("unknown dtype {dtype:?} in product_work"))?,
+    );
     let out_elems = rows
         .checked_mul(columns)
         .and_then(|v| v.checked_mul(count))
@@ -195,17 +442,46 @@ impl RegionPriceSpec {
         }
     }
 
-    /// Sums exact `Work` over unique `chosen_nodes` and divides by hardware rates ONCE.
+    /// Validates that every leaf (without explicit `itemsize_override`) and every product
+    /// parameter declares a known physical-width dtype, rejecting unknown dtypes loudly instead
+    /// of silently pricing them as 4-byte `float32`.
+    pub fn validate_dtypes(&self) -> Result<(), String> {
+        for (&idx, info) in &self.leaves {
+            if info.itemsize_override.is_none() && dtype_itemsize(&info.dtype).is_none() {
+                return Err(format!(
+                    "unknown dtype {:?} on leaf {idx} (provide explicit itemsize for opaque types)",
+                    info.dtype
+                ));
+            }
+        }
+        for (idx, param) in self.params.iter().enumerate() {
+            if let Some(ref prod) = param.product {
+                for (role, dt) in [
+                    ("lhs", prod.lhs_dtype.as_str()),
+                    ("rhs", prod.rhs_dtype.as_str()),
+                    ("made", prod.made_dtype.as_str()),
+                ] {
+                    if dtype_itemsize(dt).is_none() {
+                        return Err(format!(
+                            "unknown {role} dtype {dt:?} on dot_general parameter {idx}"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sums exact `Work` over unique `chosen_nodes` using `ExactWorkSum` (order-independent
+    /// Shewchuk expansion) and divides by hardware rates ONCE.
     pub fn sum_nodes_to_cost(
         &self,
         node_works: &[(Work, bool, f64)],
         chosen_nodes: &[usize],
     ) -> MultiLevelCost {
         let carry_mode = self.schedule == PriceSchedule::Carry;
-        let mut main_work = Work::default();
-        let mut seq_work = Work::default();
-        let mut main_extra = 0.0f64;
-        let mut seq_extra = 0.0f64;
+        let mut main_acc = ExactWorkSum::default();
+        let mut seq_acc = ExactWorkSum::default();
         for &nid in chosen_nodes {
             if let Some((done, reads_state, extra)) = node_works.get(nid) {
                 if carry_mode && *reads_state {
@@ -213,14 +489,14 @@ impl RegionPriceSpec {
                     if w.span < 1.0 {
                         w.span = 1.0;
                     }
-                    seq_work = seq_work.add_parallel(&w);
-                    seq_extra += *extra;
+                    seq_acc.add(&w, *extra);
                 } else {
-                    main_work = main_work.add_parallel(done);
-                    main_extra += *extra;
+                    main_acc.add(done, *extra);
                 }
             }
         }
+        let (main_work, main_extra) = main_acc.finish();
+        let (seq_work, seq_extra) = seq_acc.finish();
         self.summed_work_to_cost(&main_work, &seq_work, main_extra, seq_extra)
     }
 }
@@ -752,8 +1028,14 @@ fn cublas_padding_work(
         return Work::default();
     };
     let pad = |s: usize| s.div_ceil(multiple).saturating_mul(multiple);
-    let op_item = f64::from(dtype_itemsize(&prod.lhs_dtype).unwrap_or(2));
-    let made_item = f64::from(dtype_itemsize(&prod.made_dtype).unwrap_or(2));
+    let Some(op_item_u32) = dtype_itemsize(&prod.lhs_dtype) else {
+        return Work::default();
+    };
+    let Some(made_item_u32) = dtype_itemsize(&prod.made_dtype) else {
+        return Work::default();
+    };
+    let op_item = f64::from(op_item_u32);
+    let made_item = f64::from(made_item_u32);
     let mut copy_bytes = 0.0f64;
     let mut kernels = 0.0f64;
     for (a, b, item) in [
@@ -819,9 +1101,9 @@ pub fn node_work_and_extra(
             };
             let itemsize = match info.itemsize_override {
                 Some(b) => f64::from(b),
-                None => match info.dtype.as_str() {
-                    "float0" | "void" | "token" => 0.0,
-                    other => f64::from(dtype_itemsize(other).unwrap_or(4)),
+                None => match dtype_itemsize(&info.dtype) {
+                    Some(b) => f64::from(b),
+                    None => return (Work::default(), f64::INFINITY),
                 },
             };
             let stored = num_elements(&info.shape) * itemsize;
@@ -916,9 +1198,16 @@ pub fn node_work_and_extra(
                 .iter()
                 .filter_map(|&ax| left.get(ax))
                 .fold(1.0, |acc, &d| acc * (d as f64));
-            let lhs_item = f64::from(dtype_itemsize(&prod.lhs_dtype).unwrap_or(4));
-            let rhs_item = f64::from(dtype_itemsize(&prod.rhs_dtype).unwrap_or(4));
-            let made_item = f64::from(dtype_itemsize(&prod.made_dtype).unwrap_or(4));
+            let (Some(lhs_u32), Some(rhs_u32), Some(made_u32)) = (
+                dtype_itemsize(&prod.lhs_dtype),
+                dtype_itemsize(&prod.rhs_dtype),
+                dtype_itemsize(&prod.made_dtype),
+            ) else {
+                return (Work::default(), f64::INFINITY);
+            };
+            let lhs_item = f64::from(lhs_u32);
+            let rhs_item = f64::from(rhs_u32);
+            let made_item = f64::from(made_u32);
             let read_bytes = num_elements(left) * lhs_item + num_elements(right) * rhs_item;
             let out_elems_val = num_elements(&out_shape);
             let prec_refs: Vec<&str> = prod.precision_names.iter().map(String::as_str).collect();
@@ -1228,6 +1517,7 @@ pub fn build_priced_extract_graph_with_works(
     ),
     String,
 > {
+    spec.validate_dtypes()?;
     let mut node_works = Vec::new();
     let (graph, root_class, class_map) = build_extract_graph_with_map(
         ser_eg,
@@ -1265,10 +1555,8 @@ pub fn sum_chosen_work(
 ) -> (Work, Work, f64, f64) {
     let mut visited = vec![false; graph.num_classes];
     let mut stack = vec![root_class];
-    let mut main_work = Work::default();
-    let mut seq_work = Work::default();
-    let mut main_extra = 0.0f64;
-    let mut seq_extra = 0.0f64;
+    let mut main_acc = ExactWorkSum::default();
+    let mut seq_acc = ExactWorkSum::default();
     while let Some(cls) = stack.pop() {
         if cls >= graph.num_classes || visited[cls] {
             continue;
@@ -1283,11 +1571,9 @@ pub fn sum_chosen_work(
                 if w.span < 1.0 {
                     w.span = 1.0;
                 }
-                seq_work = seq_work.add_parallel(&w);
-                seq_extra += *extra;
+                seq_acc.add(&w, *extra);
             } else {
-                main_work = main_work.add_parallel(done);
-                main_extra += *extra;
+                main_acc.add(done, *extra);
             }
         }
         for &child in &graph.nodes[nid].children {
@@ -1296,6 +1582,8 @@ pub fn sum_chosen_work(
             }
         }
     }
+    let (main_work, main_extra) = main_acc.finish();
+    let (seq_work, seq_extra) = seq_acc.finish();
     (main_work, seq_work, main_extra, seq_extra)
 }
 
@@ -1587,21 +1875,20 @@ impl ChunkPriceSpec {
         )
         .unwrap_or_default()
     }
-    /// Sums exact `Work` and `extra` over unique `chosen_nodes` and divides by hardware rates ONCE
-    /// (shared single objective across chunk greedy, exact B&B, checked, and MILP extraction).
+    /// Sums exact `Work` and `extra` over unique `chosen_nodes` using `ExactWorkSum` and divides
+    /// by hardware rates ONCE (shared single objective across chunk greedy, B&B, checked, MILP).
     pub fn sum_nodes_to_cost(
         &self,
         node_works: &[(Work, f64)],
         chosen_nodes: &[usize],
     ) -> MultiLevelCost {
-        let mut total_work = Work::default();
-        let mut total_extra = 0.0f64;
+        let mut acc = ExactWorkSum::default();
         for &nid in chosen_nodes {
             if let Some((done, extra)) = node_works.get(nid) {
-                total_work = total_work.add_parallel(done);
-                total_extra += *extra;
+                acc.add(done, *extra);
             }
         }
+        let (total_work, total_extra) = acc.finish();
         match self.schedule {
             PriceSchedule::Walk => MultiLevelCost::from_walk(&total_work, &self.target, total_extra),
             PriceSchedule::Fused | PriceSchedule::Carry => {

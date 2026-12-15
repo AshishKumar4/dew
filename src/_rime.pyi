@@ -792,7 +792,7 @@ class Apart:
 class NormTrack:
     def __init__(self) -> None: ...
     def record_lossless_cast(self, src: int, out: int) -> None: ...
-    def record_square(self, src: int, out: int, minexp: int) -> None: ...
+    def record_square(self, src: int, out: int, minexp: int, src_finite: bool) -> None: ...
     def record_reduce_sum(
         self, src: int, out: int, in_rank: int, axes: Sequence[int], out_minexp: int
     ) -> None: ...
@@ -811,6 +811,7 @@ class NormTrack:
         is_mul: bool,
         scaled: int,
         scaled_shape: Sequence[int],
+        scaled_finite: bool,
         divisor: int,
         out_shape: Sequence[int],
         out_dtype: str,
@@ -894,6 +895,7 @@ class SmtNonSmtDict(TypedDict):
     detail: str
 
 class SmtAuditDict(TypedDict):
+    rulesets_audited: list[str]
     total_rules: int
     total_fact_only_rules: int
     total_union_actions: int
@@ -1105,6 +1107,9 @@ def algebra_scan_rulesets_ast(
 def algebra_root_patterns(admitted: Sequence[str]) -> dict[str, list[list[tuple[str, int]]]]: ...
 def algebra_smt_obligations(exact_only: bool = False) -> list[SmtObligationDict]: ...
 def algebra_smt_audit() -> SmtAuditDict: ...
+def algebra_smt_audit_runtime(
+    name: str, families: Sequence[Mapping[str, object]]
+) -> SmtAuditDict: ...
 def algebra_term_header(admitted: Sequence[str]) -> str: ...
 def algebra_derive_header(
     scaled: bool = True,
@@ -1307,6 +1312,14 @@ def algebra_transfer_equation_proof(
     dot_contracted_len: int | None = None,
     dot_slack: int | None = None,
 ) -> tuple[int | None, Apart]: ...
+def algebra_transfer_nonlang_proof(
+    name: str,
+    out_dtype: str | None,
+    out_rank: int,
+    operands: Sequence[Apart],
+    bounds: Sequence[int | None],
+    concat_dim: int | None = None,
+) -> tuple[int | None, Apart] | None: ...
 def algebra_refine_equation_proof(
     name: str,
     bound: int | None,
@@ -1324,3 +1337,27 @@ def algebra_merge_proven(
     ext_bound: int | None,
     ext_raw_apart: Apart,
 ) -> tuple[int | None, Apart]: ...
+def algebra_axis_moves(
+    prim_name: str,
+    kind: str | None = None,
+    broadcast_dimensions: Sequence[int] | None = None,
+    permutation: Sequence[int] | None = None,
+    squeeze_dimensions: Sequence[int] | None = None,
+    reshape_new_sizes: Sequence[int] | None = None,
+    reshape_dimensions: Sequence[int] | None = None,
+    reduce_axes: Sequence[int] | None = None,
+    dot_lhs_contracted: Sequence[int] | None = None,
+    dot_rhs_contracted: Sequence[int] | None = None,
+    dot_lhs_batch: Sequence[int] | None = None,
+    dot_rhs_batch: Sequence[int] | None = None,
+    layout: Sequence[int] | None = None,
+) -> list[list[int | None]] | None: ...
+def algebra_lag_cancels(
+    nodes_py: Sequence[Mapping[str, object]],
+    literals_py: Sequence[tuple[bool, float | None]],
+    param_moves: Sequence[Sequence[Sequence[int | None]] | None],
+    outputs: Sequence[int],
+    maxima: Sequence[int],
+    sums: Sequence[int],
+    lag_val: float,
+) -> bool: ...

@@ -334,6 +334,41 @@ impl DtypeInfo {
         }
     }
 
+    /// Exact finite maximum value (`jnp.finfo(dtype).max`) for floating dtypes.
+    pub const fn finfo_max(&self) -> Option<f64> {
+        if !self.is_floating {
+            return None;
+        }
+        // Match every declared floating DtypeInfo constant exactly against JAX/ml_dtypes finfo.max.
+        if self.bits == 64 && self.maxexp == 1024 {
+            Some(f64::MAX)
+        } else if self.bits == 32 && self.maxexp == 128 {
+            Some(f32::MAX as f64)
+        } else if self.bits == 16 && self.maxexp == 128 && self.nmant == 7 {
+            // bfloat16: (2 - 2^-7) * 2^127 = 0x7f7f_0000 as f32
+            Some(3.389_531_389_251_535_5e38)
+        } else if self.bits == 16 && self.maxexp == 16 && self.nmant == 10 {
+            Some(65_504.0)
+        } else if self.bits == 8 && self.maxexp == 16 && self.nmant == 2 {
+            Some(57_344.0)
+        } else if self.bits == 8 && self.maxexp == 9 && self.nmant == 3 {
+            Some(448.0)
+        } else if self.bits == 8 && self.maxexp == 8 && self.nmant == 3 {
+            Some(240.0)
+        } else if self.bits == 8 && self.maxexp == 5 && self.nmant == 3 {
+            Some(30.0)
+        } else if self.bits == 8 && self.maxexp == 4 && self.nmant == 4 {
+            Some(15.5)
+        } else if self.bits == 8 && self.maxexp == 128 && self.nmant == 0 {
+            // float8_e8m0fnu: 2^127
+            Some(1.701_411_834_604_692_3e38)
+        } else if self.bits == 4 && self.maxexp == 3 && self.nmant == 1 {
+            Some(6.0)
+        } else {
+            None
+        }
+    }
+
     /// Power of two bounding every integer of this dtype (`2^(bits - 1)` signed, `2^bits` unsigned).
     pub const fn integer_range(&self) -> Magnitude {
         self.bits as i64 - if self.is_signed { 1 } else { 0 }
@@ -391,7 +426,35 @@ pub const WHOLE: Apart = Apart {
     nonzero_floor: None,
 };
 
+/// Validates that an untrusted `Apart.sign` is strictly in `{-1, 0, 1}`.
+pub const fn validate_sign(sign: i8) -> Result<i8, ProofError> {
+    match sign {
+        -1 | 0 | 1 => Ok(sign),
+        _ => Err(ProofError::InvalidDomain("Apart.sign must be -1, 0, or 1")),
+    }
+}
+
+/// Normalizes a sign into `{-1, 0, 1}` so internal negation/multiplication can never overflow `i8`.
+#[inline]
+pub const fn normalize_sign(sign: i8) -> i8 {
+    if sign > 0 {
+        1
+    } else if sign < 0 {
+        -1
+    } else {
+        0
+    }
+}
+
 impl Apart {
+    /// Validates `self.sign ∈ {-1, 0, 1}`.
+    pub const fn validated(self) -> Result<Self, ProofError> {
+        match validate_sign(self.sign) {
+            Ok(_) => Ok(self),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Floor where `x >= 2^floor > 0`, else `None`.
     pub const fn above(&self) -> Option<i64> {
         if self.sign > 0 {
@@ -638,6 +701,9 @@ pub fn shared_sign_checked(
             right: bounds.len(),
         });
     }
+    for op in operands {
+        validate_sign(op.sign)?;
+    }
     Ok(shared_sign(operands, bounds))
 }
 
@@ -726,6 +792,9 @@ pub fn extremes_checked(
             right: bounds.len(),
         });
     }
+    for op in operands {
+        validate_sign(op.sign)?;
+    }
     match name {
         "clamp" => {
             if operands.len() != 3 {
@@ -788,7 +857,7 @@ pub fn transcendental_apart(name: &str, first: Apart, bound: Option<Magnitude>) 
                     } else {
                         1.0
                     };
-                    let exp_val = 2.0_f64.powi(b as i32) * scale;
+                    let exp_val = 2.0_f64.powi(b.clamp(-1074, 6) as i32) * scale;
                     Some(-(exp_val.floor() as i64 + 2))
                 }
                 _ => None,
@@ -814,7 +883,10 @@ pub fn transcendental_apart(name: &str, first: Apart, bound: Option<Magnitude>) 
         "rsqrt" => {
             let real = first.number && first.sign > 0;
             let floor = match bound {
-                Some(b) if real && first.finite && b != NOTHING => Some((-b).div_euclid(2) - 1),
+                Some(b) if real && first.finite && b != NOTHING => {
+                    let wide = (-(b as i128)).div_euclid(2) - 1;
+                    Some(wide.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
+                }
                 _ => None,
             };
             Apart {
@@ -866,7 +938,7 @@ pub fn power_apart(power: i64, operand: Apart, bound: Option<Magnitude>, dtype: 
     let sign = if power.rem_euclid(2) == 0 {
         1
     } else if power > 0 || operand.floor.is_some() {
-        operand.sign
+        normalize_sign(operand.sign)
     } else {
         0
     };
@@ -879,10 +951,16 @@ pub fn power_apart(power: i64, operand: Apart, bound: Option<Magnitude>, dtype: 
             ..NOWHERE
         };
     }
-    let reach = dtype.maxexp as i64;
+    let reach = dtype.maxexp as i128;
     let floor = match bound {
-        Some(b) if operand.finite && b != NOTHING && power.saturating_neg().saturating_mul(b) < reach => {
-            Some(power.saturating_mul(b))
+        Some(b) if operand.finite && b != NOTHING => {
+            let neg_prod = (-(power as i128)) * (b as i128);
+            if neg_prod < reach {
+                let prod = (power as i128) * (b as i128);
+                Some(prod.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
+            } else {
+                None
+            }
         }
         _ => None,
     };
@@ -909,6 +987,9 @@ pub fn apart_bound_checked(
             left: operands.len(),
             right: apart.len(),
         });
+    }
+    for op in apart {
+        validate_sign(op.sign)?;
     }
     let required_arity = match name {
         "div" | "pow" => 2usize,
@@ -967,10 +1048,14 @@ pub fn apart_bound_checked(
             Some(if u == NOTHING {
                 NOTHING
             } else {
-                -((-u).div_euclid(2))
+                let wide = -((-(u as i128)).div_euclid(2));
+                wide.clamp(i64::MIN as i128, i64::MAX as i128) as i64
             })
         }
-        "rsqrt" => above.map(|a| -(a.div_euclid(2)) + 1),
+        "rsqrt" => above.map(|a| {
+            let wide = -(a as i128).div_euclid(2) + 1;
+            wide.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+        }),
         "log" | "log2" => {
             let (Some(a), Some(u)) = (above, upper) else {
                 return Ok(None);
@@ -1006,10 +1091,12 @@ pub fn apart_bound_checked(
             let Some(floor) = held.floor else {
                 return Ok(None);
             };
-            if power.saturating_neg().saturating_mul(floor) < dtype.minexp as i64 {
+            let neg_prod = (-(power as i128)) * (floor as i128);
+            if neg_prod < dtype.minexp as i128 {
                 return Ok(None);
             }
-            Some(power.saturating_mul(floor))
+            let prod = (power as i128) * (floor as i128);
+            Some(prod.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
         }
     };
     Ok(res)
@@ -1323,6 +1410,51 @@ pub struct NanGuardContext {
     pub true_matches_sub_operand_or_sum: bool,
 }
 
+/// Native Rust non-language equation fact transfer (`slice`, `dynamic_slice`, `stop_gradient`,
+/// `concatenate`), keeping 100% of fact-transfer policy in Rust.
+pub fn transfer_nonlang_proof(
+    name: &str,
+    out_dtype: Option<DtypeInfo>,
+    out_rank: usize,
+    concat_dim: Option<usize>,
+    operands: &[Apart],
+    bounds: &[Option<Magnitude>],
+) -> Result<Option<(Option<Magnitude>, Apart)>, ProofError> {
+    if operands.len() != bounds.len() {
+        return Err(ProofError::LengthMismatch {
+            left: operands.len(),
+            right: bounds.len(),
+        });
+    }
+    for op in operands {
+        validate_sign(op.sign)?;
+    }
+    match name {
+        "slice" | "dynamic_slice" | "stop_gradient" => {
+            if operands.is_empty() {
+                return Err(ProofError::InvalidArity {
+                    op: match name {
+                        "slice" => "slice",
+                        "dynamic_slice" => "dynamic_slice",
+                        _ => "stop_gradient",
+                    },
+                    expected: 1,
+                    got: 0,
+                });
+            }
+            Ok(Some((bounds[0], operands[0])))
+        }
+        "concatenate" => {
+            if out_dtype.is_none_or(|dt| dt.is_opaque()) {
+                return Ok(Some((None, NOWHERE)));
+            }
+            let keep_unit = out_rank > 0 && concat_dim != Some(out_rank - 1);
+            Ok(Some(concat_facts(operands, bounds, out_dtype, keep_unit)))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Complete native Rust equation proof transfer (`(bound, apart)`), replacing Python
 /// `_prove_equation`, `_bounded`, `_real_bound`, `_apart`, and `_float_apart`.
 #[allow(clippy::too_many_arguments)]
@@ -1343,6 +1475,9 @@ pub fn transfer_equation_proof(
             left: operands.len(),
             right: bounds.len(),
         });
+    }
+    for op in operands {
+        validate_sign(op.sign)?;
     }
     if out_dtype.is_opaque() {
         return Ok((None, NOWHERE));
@@ -1581,7 +1716,7 @@ fn compute_real_bound(
                 } else {
                     1.0
                 };
-                let exp_val = 2.0_f64.powi(given[0] as i32) * scale;
+                let exp_val = 2.0_f64.powi(given[0].clamp(-1074, 6) as i32) * scale;
                 Ok(Some((exp_val.floor() as i64).saturating_add(1)))
             } else {
                 Ok(None)
@@ -1650,7 +1785,7 @@ fn compute_float_apart(
                 [operands[0], operands[1]]
             } else {
                 let mut rhs = operands[1];
-                rhs.sign = -rhs.sign;
+                rhs.sign = -normalize_sign(rhs.sign);
                 [operands[0], rhs]
             };
             let sign = shared_sign(&shifted, &bounds[..2]);
@@ -1678,7 +1813,9 @@ fn compute_float_apart(
             } else {
                 None
             };
-            let sign = operands.iter().fold(1i8, |acc, h| acc * h.sign);
+            let sign = operands
+                .iter()
+                .fold(1i8, |acc, h| acc * normalize_sign(h.sign));
             Ok(Apart {
                 floor,
                 sign,
@@ -1706,7 +1843,7 @@ fn compute_float_apart(
             Ok(Apart {
                 floor,
                 sign: if apart {
-                    dividend.sign * divisor.sign
+                    normalize_sign(dividend.sign) * normalize_sign(divisor.sign)
                 } else {
                     0
                 },
@@ -1778,7 +1915,7 @@ fn compute_float_apart(
             })
         }
         "neg" => Ok(Apart {
-            sign: -first.sign,
+            sign: -normalize_sign(first.sign),
             ..first
         }),
         "sign" => Ok(Apart {
@@ -1962,7 +2099,16 @@ impl NormTrack {
         Ok(())
     }
 
-    pub fn record_square(&mut self, src: usize, out: usize, minexp: i64) -> Result<(), ProofError> {
+    pub fn record_square(
+        &mut self,
+        src: usize,
+        out: usize,
+        minexp: i64,
+        src_finite: bool,
+    ) -> Result<(), ProofError> {
+        if !src_finite {
+            return Ok(());
+        }
         let root = self.canon(src);
         ensure_slot(&mut self.squared, out)?;
         self.squared[out] = Some((root, minexp));
@@ -2067,7 +2213,8 @@ impl NormTrack {
         other_apart: Apart,
         out: usize,
     ) -> Result<(), ProofError> {
-        if other_apart.sign <= 0 {
+        other_apart.validated()?;
+        if !other_apart.number || other_apart.sign <= 0 {
             return Ok(());
         }
         if let Some(Some(entry)) = self.sq_sum.get(cand).cloned() {
@@ -2109,15 +2256,20 @@ impl NormTrack {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn check_unit_scale(
         &self,
         is_mul: bool,
         scaled: usize,
         scaled_shape: &[i64],
+        scaled_finite: bool,
         divisor: usize,
         out_shape: &[i64],
         out_dtype: DtypeInfo,
     ) -> Option<(Magnitude, Apart)> {
+        if !scaled_finite {
+            return None;
+        }
         let entry = if is_mul {
             self.inv_norm.get(divisor)?.as_ref()?
         } else {
@@ -2507,7 +2659,8 @@ mod tests {
     #[test]
     fn norm_track_proves_unit_norm_last_axis() {
         let mut nt = NormTrack::default();
-        nt.record_square(0, 1, DtypeInfo::F32.minexp as i64).unwrap();
+        nt.record_square(0, 1, DtypeInfo::F32.minexp as i64, true)
+            .unwrap();
         nt.record_reduce_sum(1, 2, 2, &[1], DtypeInfo::F32.minexp as i64)
             .unwrap();
         nt.propagate_layout(2, 3, &[8], &[8, 64], Some(&[0])).unwrap();
@@ -2515,11 +2668,26 @@ mod tests {
         nt.record_add_or_max(false, 3, eps_apart, 4).unwrap();
         nt.record_root(true, 4, 5).unwrap();
         let res = nt
-            .check_unit_scale(true, 0, &[8, 64], 5, &[8, 64], DtypeInfo::F32)
+            .check_unit_scale(true, 0, &[8, 64], true, 5, &[8, 64], DtypeInfo::F32)
             .expect("unit norm must be proven");
         assert_eq!(res.0, UNIT + 1);
         assert!(res.1.unit_norm);
         assert!(res.1.finite);
+
+        // Negative witness: unproven non-finite source (e.g. `t = sqrt(x)` with negative x) MUST
+        // NOT receive `number=true, finite=true, unit_norm=true`.
+        let mut bad = NormTrack::default();
+        bad.record_square(0, 1, DtypeInfo::F32.minexp as i64, false)
+            .unwrap();
+        bad.record_reduce_sum(1, 2, 2, &[1], DtypeInfo::F32.minexp as i64)
+            .unwrap();
+        bad.propagate_layout(2, 3, &[8], &[8, 64], Some(&[0])).unwrap();
+        bad.record_add_or_max(false, 3, eps_apart, 4).unwrap();
+        bad.record_root(true, 4, 5).unwrap();
+        assert!(
+            bad.check_unit_scale(true, 0, &[8, 64], false, 5, &[8, 64], DtypeInfo::F32)
+                .is_none()
+        );
     }
 
     #[test]
@@ -2536,6 +2704,42 @@ mod tests {
         assert!(broadcast_kept_checked(&[None], &[4], &[4], &[2]).is_err());
         assert_eq!(DtypeInfo::from_name("float0"), Some(DtypeInfo::OPAQUE));
         assert_eq!(DtypeInfo::from_name("prng_key:threefry2x32"), Some(DtypeInfo::OPAQUE));
+
+        // Boundary arithmetic: i64::MIN negation/div_euclid and invalid i8 signs must NEVER panic!
+        let pos_fin = Apart {
+            floor: Some(0),
+            sign: 1,
+            number: true,
+            finite: true,
+            ..NOWHERE
+        };
+        assert_eq!(
+            apart_bound_checked("sqrt", &[Some(i64::MIN)], &[pos_fin], &DtypeInfo::F32, None)
+                .unwrap(),
+            Some(-(1i64 << 62))
+        );
+        let rsqrt_min = transcendental_apart("rsqrt", pos_fin, Some(i64::MIN));
+        assert_eq!(rsqrt_min.floor, Some((1i64 << 62) - 1));
+        assert!(validate_sign(-128).is_err());
+        assert!(validate_sign(2).is_err());
+        let bad_sign = Apart {
+            sign: -128,
+            ..WHOLE
+        };
+        assert!(transfer_equation_proof(
+            "neg",
+            DtypeInfo::F32,
+            Some(DtypeInfo::F32),
+            false,
+            &[bad_sign],
+            &[Some(0)],
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_err());
+    }
         assert!(!within(Some(NOTHING), &DtypeInfo::OPAQUE));
         assert_eq!(held_apart(WHOLE, Some(DtypeInfo::OPAQUE)), NOWHERE);
     }
@@ -2763,6 +2967,124 @@ mod kani_proofs {
             assert!(c_res.is_ok());
         } else {
             assert!(c_res.is_err());
+        }
+    }
+
+    /// Proves that EVERY arithmetic/sign boundary (`i64::MIN`..=`i64::MAX` bounds, arbitrary `i8`
+    /// signs) across `transcendental_apart`, `apart_bound_checked`, and `transfer_equation_proof`
+    /// never panics or overflows, and invalid signs outside `{-1, 0, 1}` are rejected loudly.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_boundary_arithmetic_and_sign_validation_no_panic() {
+        let raw_sign: i8 = kani::any();
+        let b0: i64 = kani::any();
+        let b1: i64 = kani::any();
+        let fl: i64 = kani::any();
+        let has_fl: bool = kani::any();
+        let num: bool = kani::any();
+        let fin: bool = kani::any();
+        let a = Apart {
+            floor: if has_fl { Some(fl) } else { None },
+            sign: raw_sign,
+            number: num,
+            finite: fin,
+            unit_norm: false,
+            dyadic_scale: false,
+            nonzero_floor: None,
+        };
+        let valid_sign = matches!(raw_sign, -1 | 0 | 1);
+        assert_eq!(validate_sign(raw_sign).is_ok(), valid_sign);
+
+        // `transcendental_apart` must never overflow even at `i64::MIN` for rsqrt / exp.
+        let _ = transcendental_apart("rsqrt", a, Some(b0));
+        let _ = transcendental_apart("sqrt", a, Some(b0));
+        let _ = transcendental_apart("exp", a, Some(b0));
+
+        // Checked PyO3 entry points MUST reject invalid signs and NEVER panic at `i64::MIN`.
+        let sqrt_b = apart_bound_checked("sqrt", &[Some(b0)], &[a], &DtypeInfo::F32, None);
+        assert_eq!(sqrt_b.is_ok(), valid_sign);
+        let rsqrt_b = apart_bound_checked("rsqrt", &[Some(b0)], &[a], &DtypeInfo::F32, None);
+        assert_eq!(rsqrt_b.is_ok(), valid_sign);
+        let pow_b = apart_bound_checked("integer_pow", &[Some(b0)], &[a], &DtypeInfo::F32, Some(b1));
+        assert_eq!(pow_b.is_ok(), valid_sign);
+
+        let neg_res = transfer_equation_proof(
+            "neg",
+            DtypeInfo::F32,
+            Some(DtypeInfo::F32),
+            false,
+            &[a],
+            &[Some(b0)],
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(neg_res.is_ok(), valid_sign);
+        let mul_res = transfer_equation_proof(
+            "mul",
+            DtypeInfo::F32,
+            Some(DtypeInfo::F32),
+            false,
+            &[a, a],
+            &[Some(b0), Some(b1)],
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(mul_res.is_ok(), valid_sign);
+    }
+
+    /// Composed soundness proof: `t = sqrt(x); y = t * rsqrt(sum(t^2) + 1); select(d != d, 1, y)`.
+    /// Proves that whenever `x` is NOT proven non-negative finite (so `t` can be NaN/inf),
+    /// `NormTrack` NEVER grants `number`/`finite`/`unit_norm` and `nan_guard_apart` NEVER promotes
+    /// `y`; AND proves non-vacuity when `x` IS proven non-negative finite!
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_norm_track_and_nan_guard_composed_soundness() {
+        let x_sign: i8 = match kani::any::<u8>() % 3 {
+            0 => -1,
+            1 => 0,
+            _ => 1,
+        };
+        let x_apart = Apart {
+            floor: None,
+            sign: x_sign,
+            number: kani::any(),
+            finite: kani::any(),
+            unit_norm: false,
+            dyadic_scale: false,
+            nonzero_floor: None,
+        };
+        let t_apart = transcendental_apart("sqrt", x_apart, Some(4));
+
+        let mut track = NormTrack::default();
+        track.record_square(0, 1, DtypeInfo::F32.minexp as i64, t_apart.finite).unwrap();
+        track.record_reduce_sum(1, 2, 2, &[1], DtypeInfo::F32.minexp as i64).unwrap();
+        let one = Apart {
+            floor: Some(0),
+            sign: 1,
+            number: true,
+            finite: true,
+            ..NOWHERE
+        };
+        track.record_add_or_max(false, 2, one, 3).unwrap();
+        track.record_root(true, 3, 4).unwrap();
+        track.propagate_layout(4, 5, &[4], &[4, 1], Some(&[0])).unwrap();
+        let hit = track.check_unit_scale(true, 0, &[4, 8], t_apart.finite, 5, &[4, 8], DtypeInfo::F32);
+
+        if !(x_apart.number && x_apart.finite && x_apart.sign > 0) {
+            // `t = sqrt(x)` is NOT proven finite (may be NaN for negative x or +inf).
+            assert!(!t_apart.finite);
+            assert!(hit.is_none());
+            // Downstream `nan_guard_apart` on `y` (which stays unproven `NOWHERE`) MUST return None.
+            assert!(nan_guard_apart(NOWHERE, None, one, Some(0), one, true).is_none());
+        } else {
+            // Non-vacuity witness: when `x >= 0` is proven finite, unit-norm proof DOES fire!
+            assert!(t_apart.finite);
+            let (_, unit_apart) = hit.expect("finite non-negative sqrt must prove unit_norm");
+            assert!(unit_apart.number && unit_apart.finite && unit_apart.unit_norm);
         }
     }
 }

@@ -1589,9 +1589,11 @@ def _proven_walk(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | Non
                  track: _NormTrack | None = None,
                  softmax: _SoftmaxTrack | None = None, equations: list | None = None,
                  declared: Ranges = None,
-                 depth: int = 0) -> tuple[dict[jcore.Var, Magnitude | None], dict[jcore.Var, Apart]]:
+                 seen_jaxprs: frozenset[int] | None = None
+                 ) -> tuple[dict[jcore.Var, Magnitude | None], dict[jcore.Var, Apart]]:
     """Core walker for `proven`, shared between plain in-language proofs (`deep=False`) and deep slice
     proofs (`deep=True`, peeling calls, `concatenate`/`slice`/`stop_gradient`, NaN guards, and L2 norms)."""
+    active_jaxprs = frozenset({id(jaxpr)}) if seen_jaxprs is None else seen_jaxprs | {id(jaxpr)}
     needed = programs.read_by(jaxpr, targets) if targets is not None else None
     held: dict[jcore.Var, Magnitude | None] = {}
     apart: dict[jcore.Var, Apart] = {}
@@ -1651,7 +1653,7 @@ def _proven_walk(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | Non
                 softmax_track.passthrough(equation.invars[0], out)
             continue
         if deep and norm_track is not None and _deep_nonlang(
-                equation, held, apart, magnitude_of, apart_of, norm_track, softmax_track, depth,
+                equation, held, apart, magnitude_of, apart_of, norm_track, softmax_track, active_jaxprs,
                 _proven_walk, programs.called):
             continue
         for var in equation.outvars:

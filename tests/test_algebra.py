@@ -157,7 +157,7 @@ def _ran_in_a_process(store, *arguments, seed: str = "1", changed: tuple[str, Pa
 
 CHANGED_CODE = '''from dew.algebra import extract
 
-_solved_before, _build_before = extract._solved, extract._build_level_problem
+_solved_before, _drive_before = extract._solved, extract._drive_milp_session
 
 
 def _solved(*arguments):
@@ -165,9 +165,9 @@ def _solved(*arguments):
     return _solved_before(*arguments)
 
 
-def _build_level_problem(*arguments):
-    """The level constraint builder, its code changed and its behaviour not."""
-    return _build_before(*arguments)
+def _drive_milp_session(*arguments):
+    """The MILP session driver, its code changed and its behaviour not."""
+    return _drive_before(*arguments)
 
 
 # The verdict's writer as a sourceless import holds it: its code runs, its source is nowhere to read.
@@ -196,7 +196,7 @@ def test_an_exact_extractions_verdict_is_read_only_where_its_solve_would_be_the_
     assert _extracted_in_a_process(store, "1e6")[0] == programs
     assert _extracted_in_a_process(tmp_path / "elsewhere")[0] == programs
     assert _extracted_in_a_process(store, changed=("_solved", tmp_path))[0] == programs
-    assert _extracted_in_a_process(store, changed=("_build_level_problem", tmp_path)) == [[], form, price]
+    assert _extracted_in_a_process(store, changed=("_drive_milp_session", tmp_path)) == [[], form, price]
     kept = sorted((store / "verdicts").iterdir())
     unsourced = _ran_in_a_process(store, changed=("_solved", tmp_path), changed_as="_solved_unsourced")
     assert unsourced == [*made, {"unkeyable": cold["solved"]}]

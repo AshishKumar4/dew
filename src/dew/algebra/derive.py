@@ -48,6 +48,7 @@ from dew import _cache
 from dew._cache import ALGEBRA, unintercepted
 from dew._facts import Facts, recording, replay
 from dew._rime.algebra import ProgramBuilder, shape_sexpr
+from dew._rime.algebra_proofs import dtype_name_and_bytes
 from dew.algebra import cost, derive_moments, engine, extract, records, rules, stored, terms
 from dew.algebra.forms import Refused, inlined
 from dew.algebra.terms import Term
@@ -876,37 +877,34 @@ def _register_reduction_slots(session, builder: ProgramBuilder, region: terms.Re
 
 
 def _axis_moves(primitive, params: Mapping, layout: tuple | None) -> tuple[list[int | None], ...] | None:
-    """Where each axis of each operand of an equation of `primitive` at `params` lies in its output, its
-    operands' `layout` (`Region.layouts`): a layout's (a broadcast's, a transpose's, a squeeze's or reshape's
-    moving unit axes alone, None for each axis it moves otherwise), a reduction's (None where it reduces), a
-    product's (its batch axes, then each operand's free axes, None where it contracts); None for an operation
-    that moves no axis (an entrywise one's), one stated nowhere, or one whose operands' layout is not held.
-    The one statement of these moves, which the rules' facts (`_param_move_facts`) and a lag's placement of
-    its scales (`_Anchored`) read."""
+    """Delegates axis-movement computation exclusively to Rust `rime_algebra::lag::axis_moves`."""
     declared = terms.OPERATIONS.get(primitive)
     kind = None if declared is None else declared.kind
-    if primitive is jax.lax.broadcast_in_dim_p:
-        return ([int(axis) for axis in params["broadcast_dimensions"]],)
-    if primitive is jax.lax.transpose_p:
-        permutation = list(params["permutation"])
-        return ([permutation.index(axis) for axis in range(len(permutation))],)
-    if layout is None:
-        return None
-    if primitive in (jax.lax.squeeze_p, jax.lax.reshape_p):
-        pairs = dict(_moved(primitive, params, layout))
-        return ([pairs.get(axis) for axis in range(len(layout))],)
-    if kind == "reduction":
-        reduced = {int(axis) for axis in params["axes"]}
-        return ([None if axis in reduced else axis - sum(other < axis for other in reduced)
-                 for axis in range(layout[0])],)
-    if kind == "product":
-        contracted, batch = params["dimension_numbers"]
-        free = [[axis for axis in range(rank) if axis not in contracted[at] and axis not in batch[at]]
-                for at, rank in enumerate(layout)]
-        return tuple([batch[at].index(axis) if axis in batch[at] else None if axis in contracted[at]
-                      else len(batch[at]) + sum(map(len, free[:at])) + free[at].index(axis)
-                      for axis in range(rank)] for at, rank in enumerate(layout))
-    return None
+    dot_dims = params.get("dimension_numbers") if kind == "product" else None
+    moves = _rime.algebra_axis_moves(
+        str(primitive.name),
+        kind=kind,
+        broadcast_dimensions=(
+            [int(axis) for axis in params["broadcast_dimensions"]]
+            if primitive is jax.lax.broadcast_in_dim_p
+            else None
+        ),
+        permutation=[int(axis) for axis in params["permutation"]] if primitive is jax.lax.transpose_p else None,
+        squeeze_dimensions=[int(axis) for axis in params["dimensions"]] if primitive is jax.lax.squeeze_p else None,
+        reshape_new_sizes=[int(size) for size in params["new_sizes"]] if primitive is jax.lax.reshape_p else None,
+        reshape_dimensions=(
+            [int(axis) for axis in params["dimensions"]]
+            if primitive is jax.lax.reshape_p and params.get("dimensions") is not None
+            else None
+        ),
+        reduce_axes=[int(axis) for axis in params["axes"]] if kind == "reduction" else None,
+        dot_lhs_contracted=[int(axis) for axis in dot_dims[0][0]] if dot_dims is not None else None,
+        dot_rhs_contracted=[int(axis) for axis in dot_dims[0][1]] if dot_dims is not None else None,
+        dot_lhs_batch=[int(axis) for axis in dot_dims[1][0]] if dot_dims is not None else None,
+        dot_rhs_batch=[int(axis) for axis in dot_dims[1][1]] if dot_dims is not None else None,
+        layout=None if layout is None else [int(val) for val in layout],
+    )
+    return None if moves is None else tuple(moves)
 
 
 def _emit_param_move_facts(builder: ProgramBuilder, region: terms.Region) -> None:
@@ -991,270 +989,65 @@ def _emit_least_facts(builder: ProgramBuilder, region: terms.Region) -> None:
         builder.emit_set("least_anchor", (term,), floors[dtype])
 
 
-def _moved(primitive, params, before: tuple) -> list[tuple[int, int]]:
-    """The surviving axes of a squeeze or a reshape that only moves unit axes."""
-    if primitive is jax.lax.squeeze_p:
-        kept = [axis for axis in range(len(before)) if axis not in params["dimensions"]]
-        return list(zip(kept, range(len(kept)), strict=True))
-    after = params["new_sizes"]
-    order = params["dimensions"] if params.get("dimensions") is not None else range(len(before))
-    source = [axis for axis in order if before[axis] != 1]
-    target = [axis for axis, size in enumerate(after) if size != 1]
-    if [before[axis] for axis in source] != [after[axis] for axis in target]:
-        return []
-    return list(zip(source, target, strict=True))
-
-
-def _laid_off(term: Term) -> Term:
-    """`term` past the casts and layouts that make it, which change nothing it holds (`_peeled`'s term)."""
-    return _peeled(term)[0]
-
-
-def _guarded_total(term: Term, sums: set[Hashable], zero: Callable[[Term], bool]) -> Term | None:
-    """The total an empty row's guard (`term`) selects: `jnp.where(total == 0, 1, total)` (or `total != 0`,
-    its cases the other way), the total a walked sum (of `sums`, by key) of exponentials alone, which is zero
-    only where its row is empty at any anchor (its largest weight 1 at the true maximum, at least 1 at one
-    lagging within the lag), its exact comparison with zero (`zero`) of the very value it selects, laid out
-    alike (`_peeled`: each entry compares the entry it selects), and the literal taken just where it is
-    zero; None for any other term. A comparison with another value (`total > 2`), of another layout of the
-    total (`where(A.T == 0, 1, A)`: another row's), or a total of other values (a contraction zero over zero
-    values), reads the anchor's scale: the lag would move its rows."""
-    selected = terms.args_of(term, Term.select)
-    if selected is None:
-        return None
-    condition, outer = _peeled(selected[0])
-    compared = terms.args_of(condition, Term.compare)
-    if compared is None:
-        return None
-    otherwise, chosen = selected[1:]
-    left, right = compared[0], compared[2]
-    tested = right if zero(_laid_off(left)) else left if zero(_laid_off(right)) else None
-    taken = {"eq": (chosen, otherwise), "ne": (otherwise, chosen)}.get(terms.text(compared[1]))
-    if tested is None or taken is None or terms.made_by(_laid_off(taken[0])) != terms.ref(Term.literal):
-        return None
-    (total, laid), (held, inner) = _peeled(taken[1]), _peeled(tested)
-    if terms.key(total) not in sums or terms.key(held) != terms.key(total) or laid != outer + inner:
-        return None
-    reduced = terms.args_of(total, Term.reduce)
-    if reduced is None or terms.text(reduced[1]) != "sum":
-        return None
-    exponential = terms.args_of(_laid_off(reduced[0]), Term.unary)
-    return taken[1] if exponential is not None and terms.text(exponential[1]) in ("exp", "exp2") else None
-
-
-def _peeled(term: Term) -> tuple[Term, tuple]:
-    """`term` past the casts and layouts that make it, and each of them, outermost first: two values of one
-    term laid out by the same steps hold it alike at every entry."""
-    steps = []
-    while True:
-        if (converted := terms.args_of(term, Term.convert)) is not None:
-            steps.append(("convert", terms.integer(converted[1])))
-            term = converted[0]
-        elif (laid := terms.args_of(term, Term.shaped)) is not None:
-            steps.append(("shaped", terms.text(laid[1]), terms.integer(laid[2])))
-            term = laid[0]
-        else:
-            return term, tuple(steps)
-
-
 def _lag_cancels(region: terms.Region, reductions: tuple[Term, ...], lag: float) -> bool:
-    """Whether a walk may lag its maxima (`Reduction.lag`): every output that reads one is a quotient of two
-    of its walked sums carrying one scale of the lagging anchor at each entry, which cancels: each side reads
-    the maxima through the same exponentials alone, as factors, each exponential's axes placed alike in the
-    quotient (`_Anchored.scale`), the denominator past an empty row's guard (`_guarded_total`); a maximum
-    returned, read by an output any other way (its log-sum, an unnormalized sum), or sums of different
-    anchors, exponents, scales or rows (`S(x) / S(y)`, `s[:, None] / s[None, :]`) would read the stale
-    anchor. A cast on a side holds its scale where it holds the side's values where the anchor lags (by
-    `lag`, `_Anchored.holds`): a narrowing one of a walked sum would overflow there."""
-    anchored = _Anchored(region, reductions, lag)
+    """Lowers `region` metadata and delegates `Reduction.lag` cancellation legality to Rust `rime_algebra::lag`."""
+    shapes = {terms.key(term): [int(dim) for dim in shape] for term, shape in region.shapes}
+    ids: dict[Hashable, int] = {}
+    nodes: list[dict[str, object]] = []
 
-    def cancels(output: Term) -> bool:
-        if not anchored.reads(output):
-            return True
-        quotient = terms.args_of(_laid_off(output), Term.binary)
-        if quotient is None or terms.text(quotient[1]) != "div":
-            return False
-        numerator = anchored.side(quotient[0], denominator=False)
-        return bool(numerator) and numerator == anchored.side(quotient[2], denominator=True)
-
-    return all(cancels(output) for output in region.outputs if output is not None)
-
-
-def _placed(found: collections.Counter | None, axes: Sequence[int | None]) -> collections.Counter | None:
-    """`found` (`_Anchored.scale`'s), each exponential's axes moved by `axes` (each axis's place after)."""
-    if found is None:
-        return None
-    return collections.Counter({(named, tuple(None if axis is None else axes[axis] for axis in held)): count
-                                for (named, held), count in found.items()})
-
-
-class _Anchored:
-    """What a walk's terms read of its maxima (`_lag_cancels`): whether a term reads one (`reads`), and the
-    scale a lagging anchor leaves on it (`scale`, `side`)."""
-
-    def __init__(self, region: terms.Region, reductions: tuple[Term, ...], lag: float):
-        self.region = region
-        self.lag = lag
-        self.maxima = {terms.key(term) for term in reductions if _role(term) == "max"}
-        self.sums = {terms.key(term) for term in reductions if _role(term) != "max"}
-        self.shapes = {terms.key(term): shape for term, shape in region.shapes}
-        self.layouts = region.layouts
-        self.held: dict[Hashable, bool] = {}
-        self.scales: dict[Hashable, collections.Counter | None] = {}
-
-    def reads(self, term: Term) -> bool:
+    def intern(term: Term) -> int:
         named = terms.key(term)
-        if named not in self.held:
-            self.held[named] = named in self.maxima or any(
-                self.reads(argument) for argument in terms.arguments(term) if isinstance(argument, Term))
-        return self.held[named]
+        found = ids.get(named)
+        if found is not None:
+            return found
+        children: list[int] = []
+        text_arg: str | None = None
+        int_arg: int | None = None
+        int_vec_arg: list[int] = []
+        for arg in terms.arguments(term):
+            if isinstance(arg, Term):
+                children.append(intern(arg))
+            elif isinstance(arg, str):
+                text_arg = arg
+            elif isinstance(arg, int) and not isinstance(arg, bool):
+                int_arg = arg
+            elif isinstance(arg, tuple) and all(isinstance(v, int) and not isinstance(v, bool) for v in arg):
+                int_vec_arg = [int(v) for v in arg]
+        dtype = region.dtypes.get(named)
+        node_id = len(nodes)
+        ids[named] = node_id
+        nodes.append({
+            "op": term.op,
+            "children": children,
+            "text_arg": text_arg,
+            "int_arg": int_arg,
+            "int_vec_arg": int_vec_arg,
+            "shape": shapes.get(named, []),
+            "dtype": None if dtype is None else dtype_name_and_bytes(dtype)[0],
+        })
+        return node_id
 
-    def zero(self, term: Term) -> bool:
-        literal = terms.args_of(term, Term.literal)
-        return literal is not None and not np.any(np.asarray(self.region.literals[terms.integer(literal[0])]))
-
-    def moved(self, term: Term) -> tuple[Term, list[int | None] | None] | None:
-        """A cast's or a layout's operand, with where each of its axes lands in `term` (`_axis_moves`; None
-        where the layout moves one of more than one entry otherwise, or the cast holds not its operand's
-        range scaled by the lag, `holds`); None for any other term."""
-        if (converted := terms.args_of(term, Term.convert)) is not None:
-            axes: list[int | None] = list(range(len(self.shapes[terms.key(term)])))
-            return converted[0], axes if self.holds(converted[0], term) else None
-        if (laid := terms.args_of(term, Term.shaped)) is None:
-            return None
-        operand, (moves,) = laid[0], self.moves(terms.integer(laid[2])) or ([],)
-        before = self.shapes[terms.key(operand)]
-        if len(moves) != len(before) or any(to is None and size != 1
-                                            for to, size in zip(moves, before, strict=True)):
-            return operand, None
-        return operand, moves
-
-    def holds(self, operand: Term, cast: Term) -> bool:
-        """Whether `cast` holds every value `operand` takes where the anchor lags: to a float as wide (its
-        largest value at least the operand's), or `operand` an anchored weight (`weighed`: at most 1 at the
-        true maximum, at most the lag's powers past it where the anchor lags) cast to a float whose reach
-        holds those powers. A walked sum, or any value made of one, is a whole walk's accumulation no tile
-        bounds: a narrowing cast of it may overflow where the anchor lags (`s / s.astype(float16)`)."""
-        source, target = (self.region.dtypes.get(terms.key(each)) for each in (operand, cast))
-        if target is None or not jnp.issubdtype(target, jnp.floating):
-            return False
-        if source is not None and jnp.issubdtype(source, jnp.floating) and (
-                jnp.finfo(target).max >= jnp.finfo(source).max):
-            return True
-        powers = self.weighed(_laid_off(operand))
-        return powers is not None and math.ceil(powers) + 1 <= engine.reach_of(target)
-
-    def weighed(self, term: Term) -> float | None:
-        """The powers of two past 1 the anchored weight `term` reaches where the anchor lags: an exponential
-        of a value less the maximum it is walked against along its own rows (`exp(x - max(x))`, the maximum
-        floored at a literal or not: at most 1 at the true maximum), times a positive literal `c` or not,
-        reaching `lag c` of the exponential's units past 1; None for any other term (`exp((x + 4) -
-        max(x))` reaches past 1 at the true maximum)."""
-        exponential = terms.args_of(term, Term.unary)
-        if exponential is None or terms.text(exponential[1]) not in ("exp", "exp2"):
-            return None
-        argument, factor = _laid_off(exponential[0]), 1.0
-        product = terms.args_of(argument, Term.binary)
-        if product is not None and terms.text(product[1]) == "mul":
-            scaled = [(self.positive(scale), other) for scale, other in ((product[2], product[0]),
-                                                                         (product[0], product[2]))]
-            found, other = next((each for each in scaled if each[0] is not None), (None, argument))
-            if found is None:
-                return None
-            factor, argument = found, _laid_off(other)
-        difference = terms.args_of(argument, Term.binary)
-        if difference is None or terms.text(difference[1]) != "sub":
-            return None
-        value, anchor = difference[0], difference[2]
-        axes: list[int | None] = list(range(len(self.shapes[terms.key(anchor)])))
-        while (step := self.moved(anchor)) is not None and step[1] is not None:
-            anchor, axes = step[0], [None if axis is None else axes[axis] for axis in step[1]]
-        floored = terms.args_of(anchor, Term.binary)
-        if floored is not None and terms.text(floored[1]) == "max":
-            anchor = next((side for side, other in ((floored[0], floored[2]), (floored[2], floored[0]))
-                           if terms.made_by(_laid_off(other)) == terms.ref(Term.literal)), None)
-            if anchor is None:
-                return None
-        reduced = terms.args_of(anchor, Term.reduce)
-        if (reduced is None or terms.key(anchor) not in self.maxima or terms.text(reduced[1]) != "max"
-                or terms.key(reduced[0]) != terms.key(value)):
-            return None
-        summed = set(terms.integers(reduced[2]))
-        if axes != [axis for axis in range(len(self.shapes[terms.key(value)])) if axis not in summed]:
-            return None
-        units = 1.0 if terms.text(exponential[1]) == "exp2" else math.log2(math.e)
-        return self.lag * factor * units
-
-    def positive(self, term: Term) -> float | None:
-        """The largest value of `term`, a literal of positive values alone; None for any other term."""
-        literal = terms.args_of(_laid_off(term), Term.literal)
-        if literal is None:
-            return None
-        values = np.asarray(self.region.literals[terms.integer(literal[0])], np.float64)
-        held = values.size and np.all(values > 0) and np.all(np.isfinite(values))
-        return float(values.max()) if held else None
-
-    def moves(self, index: int) -> tuple[list[int | None], ...] | None:
-        primitive, params = self.region.params[index]
-        return _axis_moves(primitive, params, self.layouts.get(index))
-
-    def scale(self, term: Term) -> collections.Counter | None:
-        """The exponentials of a maximum `term` carries as factors, each with where its axes lie in `term`
-        (None where reduced), counted: the scale a lag leaves on each entry of it, where it reads the maxima
-        through them alone; None where it reads one otherwise."""
-        named = terms.key(term)
-        if named in self.maxima:
-            return None
-        if not self.reads(term):
-            return collections.Counter()
-        if named not in self.scales:
-            self.scales[named] = None
-            self.scales[named] = self._scaled(term, named)
-        return self.scales[named]
-
-    def _scaled(self, term: Term, named: Hashable) -> collections.Counter | None:
-        if (step := self.moved(term)) is not None:
-            return None if step[1] is None else _placed(self.scale(step[0]), step[1])
-        if (unary := terms.args_of(term, Term.unary)) is not None:
-            # An exponential held to 0 at its bound (`exp(where(x < m, x - m, 0))`) holds that bound at every
-            # entry, which a lagging anchor is not: its entries past the anchor would weigh 1.
-            if (terms.text(unary[1]) not in ("exp", "exp2")
-                    or terms.args_of(_laid_off(unary[0]), Term.select) is not None):
-                return None
-            return collections.Counter({(named, tuple(range(len(self.shapes[named])))): 1})
-        if (binary := terms.args_of(term, Term.binary)) is not None:
-            left, right = (None if self.reads(side) and self.shapes[terms.key(side)] != self.shapes[named]
-                           else self.scale(side) for side in (binary[0], binary[2]))
-            if left is None or right is None:
-                return None
-            alike = left if left == right else None
-            return {"mul": left + right, "div": None if right else left, "add": alike,
-                    "sub": alike}.get(terms.text(binary[1]))
-        if (reduced := terms.args_of(term, Term.reduce)) is not None and terms.text(reduced[1]) == "sum":
-            moves = self.moves(terms.integer(reduced[3]))
-            return None if moves is None else _placed(self.scale(reduced[0]), moves[0])
-        if (dotted := terms.args_of(term, Term.dot)) is not None:
-            moves = self.moves(terms.integer(dotted[2]))
-            if moves is None:
-                return None
-            left, right = (_placed(self.scale(side), moves[at]) for at, side in enumerate(dotted[:2]))
-            return None if left is None or right is None else left + right
-        return None
-
-    def side(self, term: Term, *, denominator: bool) -> collections.Counter | None:
-        """A quotient's side's scale as the quotient holds it: a walked sum past its casts and layouts, or the
-        denominator's empty row's guard of one (`_guarded_total`)."""
-        axes: list[int | None] = list(range(len(self.shapes[terms.key(term)])))
-        while (step := self.moved(term)) is not None and step[1] is not None:
-            term, axes = step[0], [None if axis is None else axes[axis] for axis in step[1]]
-        if step is not None:
-            return None
-        if terms.key(term) not in self.sums:
-            total = _guarded_total(term, self.sums, self.zero) if denominator else None
-            if total is None:
-                return None
-            term = total
-        return _placed(self.scale(term), axes)
+    outputs = [intern(out) for out in region.outputs if out is not None]
+    maxima = [intern(term) for term in reductions if _role(term) == "max"]
+    sums = [intern(term) for term in reductions if _role(term) != "max"]
+    literals: list[tuple[bool, float | None]] = []
+    for raw in region.literals:
+        if terms.typed_key(raw):
+            literals.append((False, None))
+            continue
+        arr = np.asarray(raw)
+        all_zero = not bool(np.any(arr))
+        pos_max: float | None = None
+        if arr.size and not (jnp.issubdtype(arr.dtype, jnp.complexfloating) or arr.dtype == jax.dtypes.float0):
+            vals = arr.astype(np.float64)
+            if bool(np.all(vals > 0)) and bool(np.all(np.isfinite(vals))):
+                pos_max = float(vals.max())
+        literals.append((all_zero, pos_max))
+    param_moves = [
+        None if (mv := _axis_moves(prim, params, region.layouts.get(idx))) is None else list(mv)
+        for idx, (prim, params) in enumerate(region.params)
+    ]
+    return bool(_rime.algebra_lag_cancels(nodes, literals, param_moves, outputs, maxima, sums, float(lag)))
 
 
 def _emit_lag_facts(builder: ProgramBuilder, region: terms.Region, term: Term, lag: float | None) -> None:

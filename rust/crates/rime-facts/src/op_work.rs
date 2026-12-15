@@ -63,16 +63,35 @@ pub fn float_format_bits(dtype_name: &str) -> Option<(u32, u32)> {
         "bfloat16" => Some((8, 7)),
         "float16" => Some((5, 10)),
         "float8_e5m2" | "float8_e5m2fnuz" => Some((5, 2)),
-        "float8_e4m3fn" | "float8_e4m3fnuz" => Some((4, 3)),
+        "float8_e4m3fn" | "float8_e4m3fnuz" | "float8_e4m3b11fnuz" => Some((4, 3)),
+        "float8_e3m4" => Some((3, 4)),
+        "float8_e8m0fnu" => Some((8, 0)),
         "float4_e2m1fn" => Some((2, 1)),
         _ => None,
     }
 }
 
+/// Complete physical storage byte width per element matching JAX/NumPy `.itemsize` and
+/// `rime_algebra::proofs::DtypeInfo::from_name` (single source of truth across pricing & proofs).
 pub fn dtype_itemsize(dtype_name: &str) -> Option<u32> {
     match dtype_name {
-        "bool" | "bool_" | "int8" | "uint8" | "float8_e4m3fn" | "float8_e5m2"
-        | "float8_e4m3fnuz" | "float8_e5m2fnuz" | "float4_e2m1fn" => Some(1),
+        "float0" | "void" | "token" => Some(0),
+        "bool"
+        | "bool_"
+        | "int2"
+        | "uint2"
+        | "int4"
+        | "uint4"
+        | "int8"
+        | "uint8"
+        | "float8_e4m3fn"
+        | "float8_e5m2"
+        | "float8_e4m3fnuz"
+        | "float8_e5m2fnuz"
+        | "float8_e8m0fnu"
+        | "float8_e4m3b11fnuz"
+        | "float8_e3m4"
+        | "float4_e2m1fn" => Some(1),
         "int16" | "uint16" | "float16" | "bfloat16" => Some(2),
         "int32" | "uint32" | "float32" => Some(4),
         "int64" | "uint64" | "float64" | "complex64" => Some(8),
@@ -82,25 +101,24 @@ pub fn dtype_itemsize(dtype_name: &str) -> Option<u32> {
 }
 
 pub fn is_integer_or_bool_dtype(dtype_name: &str) -> bool {
-    matches!(
-        dtype_name,
-        "bool"
-            | "bool_"
-            | "int8"
-            | "int16"
-            | "int32"
-            | "int64"
-            | "uint8"
-            | "uint16"
-            | "uint32"
-            | "uint64"
-    )
+    matches!(dtype_name, "bool" | "bool_") || is_integer_dtype(dtype_name)
 }
 
 pub fn is_integer_dtype(dtype_name: &str) -> bool {
     matches!(
         dtype_name,
-        "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16" | "uint32" | "uint64"
+        "int2"
+            | "int4"
+            | "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+            | "uint2"
+            | "uint4"
+            | "uint8"
+            | "uint16"
+            | "uint32"
+            | "uint64"
     )
 }
 
@@ -111,7 +129,12 @@ pub fn is_half_dtype(dtype_name: &str) -> bool {
 pub fn is_fp8_dtype(dtype_name: &str) -> bool {
     matches!(
         dtype_name,
-        "float8_e4m3fn" | "float8_e5m2" | "float8_e4m3fnuz" | "float8_e5m2fnuz"
+        "float8_e4m3fn"
+            | "float8_e5m2"
+            | "float8_e4m3fnuz"
+            | "float8_e5m2fnuz"
+            | "float8_e4m3b11fnuz"
+            | "float8_e3m4"
     )
 }
 
@@ -753,6 +776,18 @@ mod tests {
         // rounds=5, words=2*ceil(8/4)=4, ops=(16-4 + 5*4)*128=4096, shuffles=5*4*128=2560
         assert_eq!(red.operations, 4096.0);
         assert_eq!(red.shuffles, 2560.0);
+
+        // Complete physical-width dtype table covers narrow ints, FP8/FP4 variants, and opaque zero-byte types.
+        assert_eq!(dtype_itemsize("float0"), Some(0));
+        assert_eq!(dtype_itemsize("int2"), Some(1));
+        assert_eq!(dtype_itemsize("uint2"), Some(1));
+        assert_eq!(dtype_itemsize("int4"), Some(1));
+        assert_eq!(dtype_itemsize("uint4"), Some(1));
+        assert_eq!(dtype_itemsize("float8_e8m0fnu"), Some(1));
+        assert_eq!(dtype_itemsize("float8_e4m3b11fnuz"), Some(1));
+        assert_eq!(dtype_itemsize("float8_e3m4"), Some(1));
+        assert_eq!(dtype_itemsize("float4_e2m1fn"), Some(1));
+        assert_eq!(dtype_itemsize("bogus_dtype"), None);
     }
 }
 

@@ -26,6 +26,7 @@ use rime_algebra::engine::{
     saturate_and_extract_regions_parallel,
 };
 use rime_algebra::extract::{ExtractedTermArena, MultiLevelCost};
+use rime_algebra::lag::{self, LagGraph, LagLiteralInfo, LagNode};
 use rime_algebra::pricing::{
     ChunkPriceSpec, LeafPriceInfo, ParamPriceInfo, PriceSchedule, ProductParamInfo,
     RegionPriceSpec, plan_contraction_sums, product_work,
@@ -508,36 +509,12 @@ fn algebra_root_patterns<'py>(
     Ok(out)
 }
 
-#[pyfunction]
-#[pyo3(signature = (exact_only=false))]
-fn algebra_smt_obligations<'py>(py: Python<'py>, exact_only: bool) -> PyResult<Bound<'py, PyList>> {
-    let sets = rules::sourced_rulesets();
-    let obligations = if exact_only {
-        smt_cert::exact_rule_obligations(&sets)
-    } else {
-        smt_cert::all_algebraic_obligations(&sets)
-    };
-    let out = PyList::empty(py);
-    for ob in obligations {
-        let d = PyDict::new(py);
-        d.set_item("ruleset", ob.ruleset)?;
-        d.set_item("family", ob.family)?;
-        d.set_item("rule_index", ob.rule_index)?;
-        d.set_item("action_index", ob.action_index)?;
-        d.set_item("lhs_smt", ob.lhs_smt)?;
-        d.set_item("rhs_smt", ob.rhs_smt)?;
-        d.set_item("discharged_facts", ob.discharged_facts)?;
-        d.set_item("smtlib2", ob.smtlib2)?;
-        out.append(d)?;
-    }
-    Ok(out)
-}
-
-#[pyfunction]
-fn algebra_smt_audit<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-    let sets = rules::sourced_rulesets();
-    let report = smt_cert::audit_rulesets(&sets);
+fn audit_report_to_py<'py>(
+    py: Python<'py>,
+    report: smt_cert::SmtAuditReport,
+) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
+    out.set_item("rulesets_audited", report.rulesets_audited)?;
     out.set_item("total_rules", report.total_rules)?;
     out.set_item("total_fact_only_rules", report.total_fact_only_rules)?;
     out.set_item("total_union_actions", report.total_union_actions)?;
@@ -568,6 +545,65 @@ fn algebra_smt_audit<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     }
     out.set_item("classified_non_smt", non_smt)?;
     Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (exact_only=false))]
+fn algebra_smt_obligations<'py>(py: Python<'py>, exact_only: bool) -> PyResult<Bound<'py, PyList>> {
+    let sets = smt_cert::all_compiler_rulesets();
+    let obligations = if exact_only {
+        smt_cert::exact_rule_obligations(&sets)
+    } else {
+        smt_cert::all_algebraic_obligations(&sets)
+    };
+    let out = PyList::empty(py);
+    for ob in obligations {
+        let d = PyDict::new(py);
+        d.set_item("ruleset", ob.ruleset)?;
+        d.set_item("family", ob.family)?;
+        d.set_item("rule_index", ob.rule_index)?;
+        d.set_item("action_index", ob.action_index)?;
+        d.set_item("lhs_smt", ob.lhs_smt)?;
+        d.set_item("rhs_smt", ob.rhs_smt)?;
+        d.set_item("discharged_facts", ob.discharged_facts)?;
+        d.set_item("smtlib2", ob.smtlib2)?;
+        out.append(d)?;
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+fn algebra_smt_audit<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    let sets = smt_cert::all_compiler_rulesets();
+    let report = smt_cert::audit_rulesets(&sets);
+    audit_report_to_py(py, report)
+}
+
+#[pyfunction]
+fn algebra_smt_audit_runtime<'py>(
+    py: Python<'py>,
+    name: &str,
+    families: &Bound<'py, PyList>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let mut parsed_families: Vec<(String, Vec<RuleSpec>)> = Vec::with_capacity(families.len());
+    for item in families.iter() {
+        let d = item.downcast::<PyDict>()?;
+        let fam_name: String = d
+            .get_item("name")?
+            .ok_or_else(|| val_err("runtime family missing 'name'"))?
+            .extract()?;
+        let py_rules = d
+            .get_item("rules")?
+            .ok_or_else(|| val_err("runtime family missing 'rules'"))?;
+        let list = py_rules.downcast::<PyList>()?;
+        let mut parsed_rules = Vec::with_capacity(list.len());
+        for r in list.iter() {
+            parsed_rules.push(py_to_rule(&r)?);
+        }
+        parsed_families.push((fam_name, parsed_rules));
+    }
+    let report = smt_cert::check_runtime_ruleset(name, &parsed_families);
+    audit_report_to_py(py, report)
 }
 
 #[pyfunction]
@@ -2143,8 +2179,9 @@ impl PyApart {
         unit_norm: bool,
         dyadic_scale: bool,
         nonzero_floor: Option<i64>,
-    ) -> Self {
-        Self {
+    ) -> PyResult<Self> {
+        let sign = proofs::validate_sign(sign).map_err(val_err)?;
+        Ok(Self {
             inner: Apart {
                 floor,
                 sign,
@@ -2154,7 +2191,7 @@ impl PyApart {
                 dyadic_scale,
                 nonzero_floor,
             },
-        }
+        })
     }
 
     #[getter]
@@ -2204,7 +2241,10 @@ impl PyApart {
                 let name: String = k.extract()?;
                 match name.as_str() {
                     "floor" => next.floor = v.extract()?,
-                    "sign" => next.sign = v.extract()?,
+                    "sign" => {
+                        let s: i8 = v.extract()?;
+                        next.sign = proofs::validate_sign(s).map_err(val_err)?;
+                    }
                     "number" => next.number = v.extract()?,
                     "finite" => next.finite = v.extract()?,
                     "unit_norm" => next.unit_norm = v.extract()?,
@@ -2263,8 +2303,16 @@ impl PyNormTrack {
         self.inner.record_lossless_cast(src, out).map_err(val_err)
     }
 
-    fn record_square(&mut self, src: usize, out: usize, minexp: i64) -> PyResult<()> {
-        self.inner.record_square(src, out, minexp).map_err(val_err)
+    fn record_square(
+        &mut self,
+        src: usize,
+        out: usize,
+        minexp: i64,
+        src_finite: bool,
+    ) -> PyResult<()> {
+        self.inner
+            .record_square(src, out, minexp, src_finite)
+            .map_err(val_err)
     }
 
     fn record_reduce_sum(
@@ -2316,11 +2364,13 @@ impl PyNormTrack {
         self.inner.record_root(is_rsqrt, src, out).map_err(val_err)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_unit_scale(
         &self,
         is_mul: bool,
         scaled: usize,
         scaled_shape: Vec<i64>,
+        scaled_finite: bool,
         divisor: usize,
         out_shape: Vec<i64>,
         out_dtype: &str,
@@ -2328,7 +2378,15 @@ impl PyNormTrack {
         let dt = parse_dtype(out_dtype)?;
         Ok(self
             .inner
-            .check_unit_scale(is_mul, scaled, &scaled_shape, divisor, &out_shape, dt)
+            .check_unit_scale(
+                is_mul,
+                scaled,
+                &scaled_shape,
+                scaled_finite,
+                divisor,
+                &out_shape,
+                dt,
+            )
             .map(|(m, a)| (m, PyApart { inner: a })))
     }
 
@@ -2721,6 +2779,143 @@ fn algebra_refine_equation_proof(
 }
 
 #[pyfunction]
+#[pyo3(signature = (name, out_dtype, out_rank, operands, bounds, concat_dim=None))]
+fn algebra_transfer_nonlang_proof(
+    name: &str,
+    out_dtype: Option<&str>,
+    out_rank: usize,
+    operands: Vec<PyRef<'_, PyApart>>,
+    bounds: Vec<Option<Magnitude>>,
+    concat_dim: Option<usize>,
+) -> PyResult<Option<(Option<Magnitude>, PyApart)>> {
+    let dt = parse_opt_dtype(out_dtype)?;
+    let ops: Vec<Apart> = operands.iter().map(|a| a.inner).collect();
+    let res = proofs::transfer_nonlang_proof(name, dt, out_rank, concat_dim, &ops, &bounds)
+        .map_err(val_err)?;
+    Ok(res.map(|(b, a)| (b, PyApart { inner: a })))
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (
+    prim_name,
+    kind=None,
+    broadcast_dimensions=None,
+    permutation=None,
+    squeeze_dimensions=None,
+    reshape_new_sizes=None,
+    reshape_dimensions=None,
+    reduce_axes=None,
+    dot_lhs_contracted=None,
+    dot_rhs_contracted=None,
+    dot_lhs_batch=None,
+    dot_rhs_batch=None,
+    layout=None,
+))]
+fn algebra_axis_moves(
+    prim_name: &str,
+    kind: Option<&str>,
+    broadcast_dimensions: Option<Vec<usize>>,
+    permutation: Option<Vec<usize>>,
+    squeeze_dimensions: Option<Vec<usize>>,
+    reshape_new_sizes: Option<Vec<usize>>,
+    reshape_dimensions: Option<Vec<usize>>,
+    reduce_axes: Option<Vec<usize>>,
+    dot_lhs_contracted: Option<Vec<usize>>,
+    dot_rhs_contracted: Option<Vec<usize>>,
+    dot_lhs_batch: Option<Vec<usize>>,
+    dot_rhs_batch: Option<Vec<usize>>,
+    layout: Option<Vec<usize>>,
+) -> PyResult<Option<Vec<Vec<Option<usize>>>>> {
+    lag::axis_moves(
+        prim_name,
+        kind,
+        broadcast_dimensions.as_deref(),
+        permutation.as_deref(),
+        squeeze_dimensions.as_deref(),
+        reshape_new_sizes.as_deref(),
+        reshape_dimensions.as_deref(),
+        reduce_axes.as_deref(),
+        dot_lhs_contracted.as_deref(),
+        dot_rhs_contracted.as_deref(),
+        dot_lhs_batch.as_deref(),
+        dot_rhs_batch.as_deref(),
+        layout.as_deref(),
+    )
+    .map_err(val_err)
+}
+
+#[pyfunction]
+fn algebra_lag_cancels(
+    nodes_py: &Bound<'_, PyList>,
+    literals_py: Vec<(bool, Option<f64>)>,
+    param_moves: Vec<Option<Vec<Vec<Option<usize>>>>>,
+    outputs: Vec<usize>,
+    maxima: Vec<usize>,
+    sums: Vec<usize>,
+    lag_val: f64,
+) -> PyResult<bool> {
+    let mut nodes = Vec::with_capacity(nodes_py.len());
+    for item in nodes_py.iter() {
+        let d = item.downcast::<PyDict>()?;
+        let op: String = d
+            .get_item("op")?
+            .ok_or_else(|| val_err("lag node missing 'op'"))?
+            .extract()?;
+        let children: Vec<usize> = d
+            .get_item("children")?
+            .ok_or_else(|| val_err("lag node missing 'children'"))?
+            .extract()?;
+        let text_arg: Option<String> = match d.get_item("text_arg")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        };
+        let int_arg: Option<i64> = match d.get_item("int_arg")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        };
+        let int_vec_arg: Vec<usize> = match d.get_item("int_vec_arg")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => Vec::new(),
+        };
+        let shape: Vec<usize> = match d.get_item("shape")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => Vec::new(),
+        };
+        let dtype: Option<String> = match d.get_item("dtype")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        };
+        nodes.push(LagNode {
+            op,
+            children,
+            text_arg,
+            int_arg,
+            int_vec_arg,
+            shape,
+            dtype,
+        });
+    }
+    let literals = literals_py
+        .into_iter()
+        .map(|(all_zero, positive_max)| LagLiteralInfo {
+            all_zero,
+            positive_max,
+        })
+        .collect();
+    let graph = LagGraph {
+        nodes,
+        literals,
+        param_moves,
+        outputs,
+        maxima,
+        sums,
+        lag: lag_val,
+    };
+    lag::lag_cancels(&graph).map_err(val_err)
+}
+
+#[pyfunction]
 fn algebra_merge_proven(
     out_dtype: &str,
     local_bound: Option<Magnitude>,
@@ -2764,6 +2959,7 @@ pub fn register_algebra(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(algebra_root_patterns, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_smt_obligations, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_smt_audit, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_smt_audit_runtime, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_term_header, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_derive_header, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_scan_token_header, m)?)?;
@@ -2803,7 +2999,10 @@ pub fn register_algebra(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(algebra_broadcast_kept, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_aligned_unit_axes, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_transfer_equation_proof, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_transfer_nonlang_proof, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_refine_equation_proof, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_merge_proven, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_axis_moves, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_lag_cancels, m)?)?;
     Ok(())
 }

@@ -5,8 +5,10 @@
 //! and overwrite) from valid entries and supporting writable cache + read-only shipped fallback
 //! directories.
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rime_canon::framing::to_hex;
 use thiserror::Error;
@@ -140,8 +142,35 @@ pub fn decode_entry<'a>(
     decode_entry_parts(expected_key, &raw[..body_len], checksum)
 }
 
-/// Atomically encodes and writes one verified `RIMEDER1` frame to `final_path` via a unique
-/// sibling temp file + `std::fs::rename` (the ONE persistence writer used by `dew.algebra.stored`).
+/// Generates a 128-bit hex nonce mixing OS CSPRNG entropy (`/dev/urandom` when available) with
+/// key digest, PID, process-local sequence counter, timestamp, thread ID, and retry attempt so
+/// concurrent writers across containers/hosts sharing storage and PIDs never share a temp inode.
+fn unique_tmp_nonce_hex(key_digest: &[u8; 32], attempt: u64) -> String {
+    let mut os_entropy = [0u8; 16];
+    if let Ok(mut urandom) = std::fs::File::open("/dev/urandom") {
+        let _ = urandom.read_exact(&mut os_entropy);
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"rime-store-tmp-nonce-v1");
+    hasher.update(&os_entropy);
+    hasher.update(key_digest);
+    hasher.update(&std::process::id().to_le_bytes());
+    hasher.update(&seq.to_le_bytes());
+    hasher.update(&nanos.to_le_bytes());
+    hasher.update(&attempt.to_le_bytes());
+    let tid = format!("{:?}", std::thread::current().id());
+    hasher.update(tid.as_bytes());
+    let digest = hasher.finalize();
+    to_hex(&digest.as_bytes()[..16])
+}
+
+/// Atomically encodes and writes one verified `RIMEDER1` frame to `final_path` via an exclusively
+/// created sibling temp file (`O_CREAT | O_EXCL`, `OpenOptions::create_new(true)`) +
+/// `std::fs::rename` (the ONE persistence writer used by `dew.algebra.stored`).
 pub fn write_framed_file(
     final_path: &Path,
     key_digest: &[u8; 32],
@@ -153,18 +182,33 @@ pub fn write_framed_file(
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).map_err(|e| StoreError::Io(e.to_string()))?;
     let encoded = encode_entry(key_digest, payload);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.{}.{}.tmp",
-        to_hex(key_digest),
-        std::process::id(),
-        seq
-    );
-    let tmp_path = parent.join(tmp_name);
-    if let Err(err) = std::fs::write(&tmp_path, &encoded) {
+    let key_hex = to_hex(key_digest);
+    let mut created: Option<(PathBuf, std::fs::File)> = None;
+    for attempt in 0..64u64 {
+        let nonce = unique_tmp_nonce_hex(key_digest, attempt);
+        let tmp_path = parent.join(format!(".{key_hex}.{nonce}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => {
+                created = Some((tmp_path, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(StoreError::Io(err.to_string())),
+        }
+    }
+    let (tmp_path, mut file) = created.ok_or_else(|| {
+        StoreError::Io("failed to allocate unique exclusive temp file after 64 attempts".into())
+    })?;
+    if let Err(err) = file.write_all(&encoded).and_then(|()| file.flush()) {
+        drop(file);
         let _ = std::fs::remove_file(&tmp_path);
         return Err(StoreError::Io(err.to_string()));
     }
+    drop(file);
     if let Err(err) = std::fs::rename(&tmp_path, final_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(StoreError::Io(err.to_string()));
@@ -249,6 +293,31 @@ mod tests {
             .expect("shipped fallback hit");
         assert_eq!(found.0, shipped_file);
         assert_eq!(found.1, payload);
+
+        // Concurrent writers racing on the exact same key and path must never collide on a shared
+        // temp inode or leave torn bytes / stray `.tmp` files behind.
+        let shared_path = dir_a.join("concurrent.json");
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let p = shared_path.clone();
+            handles.push(std::thread::spawn(move || {
+                let data = format!("concurrent-writer-payload-{tid:02}-{}", "x".repeat(64));
+                for _ in 0..12 {
+                    write_framed_file(&p, &key, data.as_bytes()).unwrap();
+                    let read_back = read_framed_file(&p, &key).unwrap();
+                    assert!(read_back.starts_with(b"concurrent-writer-payload-"));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&dir_a)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "leftover tmp files: {leftover_tmps:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -131,6 +131,30 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
     assert checked_milp["status"] == "needs_external_milp"
     assert isinstance(milp["session"], _rime.RimeMilpSession)
 
+    # Strict MilpSession contract: premature finish, malformed/nonbinary/duplicate/NaN solver
+    # decisions MUST raise `ValueError` rather than silently falling back to greedy or overwriting.
+    adversarial = _rime.algebra_saturate_and_extract(
+        prog, eqs, depth, ["identities", "linear"], target_h100, "fused", leaves, params,
+        exact=True, exact_step_budget=0,
+    )
+    assert adversarial["status"] == "needs_external_milp"
+    adv_sess = adversarial["session"]
+    with pytest.raises(ValueError):
+        adv_sess.finish()
+    adv_step = adv_sess.next_step()
+    assert adv_step is not None
+    adv_w = int(adv_step["width"])
+    nonbin = [0.0] * adv_w
+    nonbin[0] = 0.6
+    with pytest.raises(ValueError):
+        adv_sess.submit_solution(0.0, nonbin)
+    with pytest.raises(ValueError):
+        adv_sess.submit_solution(float("nan"), [0.0] * adv_w)
+    with pytest.raises(ValueError):
+        adv_sess.submit_solution(0.0, [1.0] * adv_w)
+    with pytest.raises(ValueError):
+        adv_sess.finish()
+
     node_bnb, levels_bnb, work_bnb, _, _ = extract.resolve_outcome(bnb, exact=True)
     node_milp, levels_milp, work_milp, _, _ = extract.resolve_outcome(milp, exact=True)
     node_chk, _, work_chk, _, _ = extract.resolve_outcome(checked_milp, checked=True)
@@ -139,11 +163,26 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
     assert work_bnb == work_milp
     assert work_chk == greedy["total_work"]
 
-    # Native Rust product work, contraction sums planner, and runtime rule compiler.
+    # Native Rust product work (including 1-byte/4-bit dtypes and loud rejection of unknown dtypes),
+    # contraction sums planner, and runtime rule compiler.
     pw_f32 = cost.product_work(64, 128, 64, on=target_h100)
     assert pw_f32.operations == 64 * 128 * 64
     pw_bf16 = cost.product_work(64, 128, 64, dtype=jnp.bfloat16, on=target_h100)
     assert pw_bf16.flops > 0.0
+    pw_int4 = cost.product_work(1, 1, 1, dtype=jnp.int4, on=target_h100)
+    assert pw_int4.kept_bytes == 2.0
+    pw_e8m0 = _rime.algebra_product_work(1, 1, 1, 1, "float8_e8m0fnu", [], True, None, target_h100)
+    assert pw_e8m0.kept_bytes == 2.0
+    with pytest.raises(ValueError):
+        _rime.algebra_product_work(1, 1, 1, 1, "unknown_fake_dtype", [], True, None, target_h100)
+    with pytest.raises(ValueError):
+        _rime.algebra_price_traced_region(
+            '(let x (TermLeaf 0)) (set (rime_root "main") (TermBundle (vec-of x)))',
+            target_h100,
+            "fused",
+            {0: {"shape": [4], "dtype": "unknown_fake_dtype"}},
+            [],
+        )
     planned = engine.sums_plan((((1,), (0,)), ((), ())), (16, 32), (32, 8))
     assert (
         planned.extent == (16, 32, 8)
@@ -180,12 +219,39 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
 
 
 def test_algebra_smt_audit_and_mandatory_z3_proofs():
-    """Every Rust rule action is accounted for, no reflexivity/invented guards exist, and Z3 proves unsat."""
+    """Every Rust rule action across all compiler + runtime rulesets is accounted for and proven unsat by Z3."""
     audit = _rime.algebra_smt_audit()
     obligations = audit["obligations"]
     classified = audit["classified_non_smt"]
+    audited_sets = set(audit["rulesets_audited"])
+    assert {
+        "facts",
+        "identities",
+        "contracted",
+        "stable",
+        "linear",
+        "reuse",
+        "joined",
+        "summed",
+        "undifferentiated extrema",
+        "carrying",
+        "carried",
+    } <= audited_sets
+    assert len(audited_sets) >= 16
     assert len(obligations) + len(classified) == int(audit["total_union_actions"])
-    assert len(obligations) >= 10
+    # Exact verified count across all compiler rulesets (no loose `>= 10` lower bound).
+    assert len(obligations) == 16
+
+    # Also audit a runtime-declared ruleset through the exact same Rust SMT-LIB2 pipeline.
+    x_var, p_var = var("x", Term), var("p", int)
+    rt_rule = rewrite(x_var.unary("neg", p_var).unary("neg", p_var)).to(x_var)
+    rt_audit = _rime.algebra_smt_audit_runtime(
+        "runtime_double_neg", [{"name": "double neg", "rules": [rt_rule.to_ast_dict()]}]
+    )
+    assert len(rt_audit["obligations"]) == 1
+    assert len(rt_audit["classified_non_smt"]) == 0
+    assert int(rt_audit["total_union_actions"]) == 1
+    all_obligations = [*obligations, *rt_audit["obligations"]]
 
     # Contracted FMA marker-only rules (`x*y+z`, `x*y-z`) are explicitly classified as marker erasure,
     # never vacuous `(assert (not (= E E)))` obligations, and match actual lowering semantics.
@@ -195,7 +261,7 @@ def test_algebra_smt_audit_and_mandatory_z3_proofs():
         if entry["ruleset"] == "contracted" and entry["reason"] == "marker_erasure_identity"
     ]
     assert len(marker_entries) == 2
-    assert {ob["ruleset"] for ob in obligations} >= {"identities", "contracted", "linear", "reuse"}
+    assert {ob["ruleset"] for ob in obligations} == {"identities", "contracted", "stable", "linear", "reuse"}
 
     # Stable unguarded division rules MUST NOT receive invented nonzero guards.
     unproven_divs = [
@@ -222,7 +288,7 @@ def test_algebra_smt_audit_and_mandatory_z3_proofs():
         except ImportError:
             pytest.fail("real Z3 verification required: install `z3` binary or `z3-solver` Python package")
 
-    for ob in obligations:
+    for ob in all_obligations:
         assert ob["lhs_smt"] != ob["rhs_smt"], f"vacuous reflexivity in {ob}"
         script = str(ob["smtlib2"])
         assert "(set-logic QF_NRA)" in script and "(check-sat)" in script
@@ -268,6 +334,35 @@ def test_proofs_nan_guard_soundness_and_typed_prng_float0_boundaries():
     out_apart = apart_bad[closed_bad.jaxpr.outvars[0]]
     assert not out_apart.number
     assert not out_apart.finite
+
+    # Composed counterexample: `t = sqrt(x); y = t * rsqrt(sum(t^2) + 1); select(d != d, 1, y)`.
+    # Produces NaN at negative x, so `NormTrack` MUST NOT manufacture finiteness/unit_norm on `y`
+    # and downstream `nan_guard_apart` MUST NOT trust `y` as a proven number!
+    def composed_sqrt_norm_guard(x):
+        t = jnp.sqrt(x)
+        y = t * jax.lax.rsqrt(jnp.sum(t * t, axis=-1, keepdims=True) + jnp.float32(1.0))
+        d = y - jnp.float32(1.0)
+        return jax.lax.select_n(d != d, jnp.ones_like(y), y)
+
+    bad_norm_out = composed_sqrt_norm_guard(jnp.asarray([[-1.0, 4.0]], jnp.float32))
+    assert bool(np.isnan(np.asarray(bad_norm_out)[0, 0]))
+    closed_comp = jax.make_jaxpr(composed_sqrt_norm_guard)(jax.ShapeDtypeStruct((1, 2), jnp.float32))
+    _, apart_comp = terms.proven(closed_comp.jaxpr, deep=True)
+    comp_apart = apart_comp[closed_comp.jaxpr.outvars[0]]
+    assert not comp_apart.unit_norm and not comp_apart.finite and not comp_apart.number
+
+    # Positive control + depth-8 nested `jax.jit` propagation (no silent depth-6 cutoff!):
+    # 8 nested `jax.jit` wrappers around unit-norm normalization still prove `unit_norm` & `finite`.
+    def unit_norm_inner(x):
+        return x * jax.lax.rsqrt(jnp.sum(x * x, axis=-1, keepdims=True) + jnp.float32(1.0))
+
+    nested_fn = unit_norm_inner
+    for _ in range(8):
+        nested_fn = jax.jit(nested_fn)
+    closed_deep = jax.make_jaxpr(nested_fn)(jax.ShapeDtypeStruct((2, 4), jnp.float32))
+    _, apart_deep = terms.proven(closed_deep.jaxpr, deep=True)
+    deep_apart = apart_deep[closed_deep.jaxpr.outvars[0]]
+    assert deep_apart.unit_norm and deep_apart.finite and deep_apart.number
 
     # Positive witness: when BOTH operands of `u - v` are proven numbers and one is finite, transfer refines
     # `select_n(d != d, 1, exp(x))` from non-finite `exp(x)` to `finite=True` because `d` is provably non-NaN.
@@ -350,6 +445,30 @@ def test_pyo3_proof_and_query_boundary_is_panic_free_and_fails_distinctly():
         norm.record_reduce_sum(0, 1, 2, [5], -126)
     with pytest.raises(ValueError):
         norm.propagate_layout(0, 1, [-1], [1], None)
+
+    # Boundary arithmetic & sign validation: invalid signs, i64::MIN bounds, huge saturation limits.
+    for bad_sign in (-128, -2, 2, 127):
+        with pytest.raises(ValueError):
+            _rime.Apart(sign=bad_sign)
+        with pytest.raises(ValueError):
+            _rime.ALGEBRA_WHOLE._replace(sign=bad_sign)
+    pos_fin = _rime.Apart(floor=0, sign=1, number=True, finite=True)
+    assert _rime.algebra_apart_bound("sqrt", [-(1 << 63)], [pos_fin], "float32") == -(1 << 62)
+    assert _rime.algebra_transcendental_apart("rsqrt", pos_fin, -(1 << 63)).floor == (1 << 62) - 1
+    with pytest.raises(ValueError):
+        _rime.algebra_lag_cancels([], [], [], [], [], [], -1.0)
+    with pytest.raises(ValueError):
+        _rime.algebra_saturate_and_extract(
+            '(let x (TermLeaf 0)) (set (rime_root "main") (TermBundle (vec-of x)))',
+            4,
+            1,
+            ["identities"],
+            setting.target("sm90"),
+            "fused",
+            {0: {"shape": [4], "dtype": "float32"}},
+            [],
+            growth=(1 << 63) - 1,
+        )
 
     sm = _rime.SoftmaxTrack()
     with pytest.raises(ValueError):

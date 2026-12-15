@@ -14,6 +14,99 @@ use rime_facts::work::{FusedSchedule, WalkSchedule, Work};
 /// Relative slack matching `extract.FEASIBLE` (1e-6) for lexicographic level bounds.
 pub const FEASIBLE_SLACK: f64 = 1e-6;
 
+/// Order-independent exact floating-point accumulator (Shewchuk 1997 `Grow-Expansion` with
+/// exact round-to-nearest finalization matching Python `math.fsum`).
+///
+/// Guarantees that for any finite non-negative summands and any subset `A ⊆ B` summed in any
+/// order, `finish(A) <= finish(B)` with **zero** summation-order ULP drift. Shared across
+/// `ExtractGraph::price_chosen`, `RegionPriceSpec::sum_nodes_to_cost`, `ChunkPriceSpec`, and
+/// `MilpSession` so solving, pruning, and reporting use one exact canonical accumulator.
+#[derive(Debug, Clone, Default)]
+pub struct ExactSum {
+    partials: Vec<f64>,
+    non_finite: f64,
+}
+
+impl ExactSum {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn add(&mut self, mut x: f64) {
+        if x == 0.0 {
+            return;
+        }
+        if !x.is_finite() {
+            self.non_finite += x;
+            self.partials.clear();
+            return;
+        }
+        if self.non_finite != 0.0 || self.non_finite.is_nan() {
+            return;
+        }
+        let mut write = 0usize;
+        let len = self.partials.len();
+        for read in 0..len {
+            let mut y = self.partials[read];
+            if x.abs() < y.abs() {
+                std::mem::swap(&mut x, &mut y);
+            }
+            let hi = x + y;
+            if !hi.is_finite() {
+                self.non_finite += hi;
+                self.partials.clear();
+                return;
+            }
+            let lo = y - (hi - x);
+            if lo != 0.0 {
+                self.partials[write] = lo;
+                write += 1;
+            }
+            x = hi;
+        }
+        self.partials.truncate(write);
+        if x != 0.0 {
+            self.partials.push(x);
+        }
+    }
+
+    #[inline]
+    pub fn finish(&self) -> f64 {
+        if self.non_finite != 0.0 || self.non_finite.is_nan() {
+            return self.non_finite;
+        }
+        let mut n = self.partials.len();
+        if n == 0 {
+            return 0.0;
+        }
+        let mut hi = self.partials[n - 1];
+        n -= 1;
+        while n > 0 {
+            let x = hi;
+            let y = self.partials[n - 1];
+            n -= 1;
+            hi = x + y;
+            let lo = y - (hi - x);
+            if lo != 0.0 {
+                if n > 0 {
+                    let next = self.partials[n - 1];
+                    if (lo < 0.0 && next < 0.0) || (lo > 0.0 && next > 0.0) {
+                        let nudged = lo * 2.0;
+                        let maybe = hi + nudged;
+                        if nudged == maybe - hi {
+                            hi = maybe;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        hi
+    }
+}
+
 /// One lexicographic level of a DAG's price (`extract.Level`):
 /// `valued = max(summed..., peak) + added`.
 #[derive(Debug, Clone, PartialEq)]
@@ -179,30 +272,34 @@ impl MultiLevelCost {
         false
     }
 
-    /// Conservative lower-bound pruning check for branch-and-bound: returns `true` ONLY when
-    /// `self` is guaranteed strictly worse than `best` even after a `1e-12` relative downward
-    /// slack covering any floating-point summation-order ULP rounding between partial and complete
-    /// DAG evaluations.
-    pub fn strictly_worse_with_rounding_slack(&self, best: &Self) -> bool {
-        const ROUNDING_SLACK: f64 = 1e-12;
+    /// Exact conservative lexicographic lower-bound pruning check for branch-and-bound.
+    ///
+    /// Assumes `self` is a true order-independent lower bound (`self.level[i] <= full.level[i]`
+    /// for every level `i`, guaranteed by `ExactSum` over non-negative costs). Returns `true`
+    /// ONLY when every completion is guaranteed lexicographically strictly worse than `best`:
+    /// - If `cur > lim` at level `i`, every completion has `full_i >= cur > lim` -> prune (`true`).
+    /// - If `cur < lim` at level `i` (by ANY amount, even `2^-45`), a completion can strictly beat
+    ///   `best` at level `i` -> NEVER advance to level `i+1` (`false`).
+    /// - Only on exact equality `cur == lim` (where no completion can strictly beat `lim` at level
+    ///   `i`) may level `i+1` decide pruning.
+    pub fn strictly_worse_lower_bound(&self, best: &Self) -> bool {
         let len = self.levels.len().max(best.levels.len());
         for i in 0..len {
             let cur = self.levels.get(i).map_or(0.0, Level::valued);
             let lim = best.levels.get(i).map_or(0.0, Level::valued);
+            if cur.is_nan() || lim.is_nan() {
+                return false;
+            }
             if cur.is_infinite()
                 && lim.is_infinite()
                 && cur.is_sign_positive() == lim.is_sign_positive()
             {
                 continue;
             }
-            if cur.is_infinite() && cur.is_sign_positive() && lim.is_finite() {
+            if cur > lim {
                 return true;
             }
-            let slack = ROUNDING_SLACK * lim.abs().max(cur.abs());
-            if cur > lim + slack {
-                return true;
-            }
-            if cur + slack < lim {
+            if cur < lim {
                 return false;
             }
         }
@@ -356,13 +453,45 @@ impl ExtractGraph {
         cyclic
     }
 
-    /// Evaluates the exact deduplicated DAG cost of a chosen set of node IDs.
+    /// Evaluates the exact order-independent deduplicated DAG cost of `chosen_nodes` using
+    /// `ExactSum` (guaranteeing exact subset monotonicity for branch-and-bound lower bounds).
     pub fn price_chosen(&self, chosen_nodes: &[usize]) -> MultiLevelCost {
-        let mut total = MultiLevelCost::zero(self.num_levels);
+        let mut level_widths = vec![0usize; self.num_levels];
         for &nid in chosen_nodes {
-            total = total.add_cost(&self.nodes[nid].cost);
+            let cost = &self.nodes[nid].cost;
+            for (lvl_idx, lvl) in cost.levels.iter().enumerate() {
+                if lvl_idx < self.num_levels && lvl.summed.len() > level_widths[lvl_idx] {
+                    level_widths[lvl_idx] = lvl.summed.len();
+                }
+            }
         }
-        total
+        let mut summed_acc: Vec<Vec<ExactSum>> = level_widths
+            .iter()
+            .map(|&w| vec![ExactSum::new(); w])
+            .collect();
+        let mut peaks = vec![0.0f64; self.num_levels];
+        let mut added_acc = vec![ExactSum::new(); self.num_levels];
+        for &nid in chosen_nodes {
+            let cost = &self.nodes[nid].cost;
+            for (lvl_idx, lvl) in cost.levels.iter().enumerate() {
+                if lvl_idx >= self.num_levels {
+                    break;
+                }
+                for (s_idx, &v) in lvl.summed.iter().enumerate() {
+                    summed_acc[lvl_idx][s_idx].add(v);
+                }
+                if lvl.peak > peaks[lvl_idx] {
+                    peaks[lvl_idx] = lvl.peak;
+                }
+                added_acc[lvl_idx].add(lvl.added);
+            }
+        }
+        let mut levels = Vec::with_capacity(self.num_levels);
+        for lvl_idx in 0..self.num_levels {
+            let summed: Vec<f64> = summed_acc[lvl_idx].iter().map(ExactSum::finish).collect();
+            levels.push(Level::new(summed, peaks[lvl_idx], added_acc[lvl_idx].finish()));
+        }
+        MultiLevelCost { levels }
     }
 }
 
@@ -1074,8 +1203,7 @@ where
             );
             let within_bound = feasible
                 && (!st.can_prune
-                    || !(st.price_nodes)(chosen_vec)
-                        .strictly_worse_with_rounding_slack(&st.best_cost));
+                    || !(st.price_nodes)(chosen_vec).strictly_worse_lower_bound(&st.best_cost));
             if within_bound {
                 let prev_len = needed.len();
                 for &ch in &st.graph.nodes[nid].unique_children {
@@ -1292,7 +1420,7 @@ mod tests {
 
     #[test]
     fn dearer_respects_sub_tolerance_strict_ordering() {
-        // Counterexample from AstraRustReviewer-2:
+        // Sub-tolerance level-0 improvement must never be flagged dearer via level 1:
         // a = (1 - 2^-25, 2), b = (1, 1): a is STRICTLY cheaper at level 0 so MUST NOT be dearer!
         let a = MultiLevelCost {
             levels: vec![
@@ -1346,6 +1474,53 @@ mod tests {
             }
         }
         assert!(violated, "orphan selection must be infeasible under MILP base constraints");
+    }
+
+    #[test]
+    fn exact_bnb_never_prunes_better_level0_despite_worse_level1_inside_1e12() {
+        // Exact counterexample: incumbent (1.0, 1.0) vs candidate (1.0 - 2^-45, 2.0) with a
+        // zero-cost descendant. Level 0 is strictly cheaper by 2^-45 (< 1e-12) so B&B MUST NOT
+        // prune via level 1 even when seeded with (1.0, 1.0)!
+        let two_level = |l0: f64, l1: f64| MultiLevelCost {
+            levels: vec![Level::new(vec![l0], 0.0, 0.0), Level::new(vec![l1], 0.0, 0.0)],
+        };
+        let eps = 2.0_f64.powi(-45);
+        let mut g = ExtractGraph::new(3, 2);
+        let n_incumbent = g.add_node(0, "incumbent", vec![1], two_level(1.0, 1.0));
+        let n_better = g.add_node(0, "better_l0", vec![2], two_level(1.0 - eps, 2.0));
+        let n_leaf1 = g.add_node(1, "leaf1", vec![], two_level(0.0, 0.0));
+        g.add_node(2, "leaf2", vec![], two_level(0.0, 0.0));
+
+        // Seed B&B with the suboptimal incumbent (1.0, 1.0).
+        let mut seed_map = BTreeMap::new();
+        seed_map.insert(0, n_incumbent);
+        seed_map.insert(1, n_leaf1);
+        let seed = ExtractionResult {
+            chosen_by_class: seed_map,
+            chosen_nodes: vec![n_incumbent, n_leaf1],
+            total_cost: two_level(1.0, 1.0),
+        };
+        let ExactExtraction::Solved(exact) =
+            extract_exact_dag_with(&g, 0, 1024, Some(seed), |nodes| g.price_chosen(nodes)).unwrap()
+        else {
+            panic!("expected exact solution");
+        };
+        assert_eq!(exact.chosen_by_class.get(&0), Some(&n_better));
+        assert_eq!(exact.total_cost.levels[0].valued(), 1.0 - eps);
+        assert_eq!(exact.total_cost.levels[1].valued(), 2.0);
+
+        // ExactSum order independence & subset monotonicity across extreme magnitude ratios.
+        let vals = [1.0, 2.0_f64.powi(-53), 2.0_f64.powi(-53), 2.0_f64.powi(-53)];
+        let mut fwd = ExactSum::new();
+        for &v in &vals {
+            fwd.add(v);
+        }
+        let mut rev = ExactSum::new();
+        for &v in vals.iter().rev() {
+            rev.add(v);
+        }
+        assert_eq!(fwd.finish(), rev.finish());
+        assert!(fwd.finish() > 1.0);
     }
 }
 
@@ -1564,5 +1739,114 @@ mod kani_proofs {
         if ca.is_dearer_than(&cb) {
             assert_eq!(ca.cmp_exact(&cb), Ordering::Greater);
         }
+    }
+
+    /// Proves that across arbitrary 3-level symbolic `f64` costs (including `+inf` and sub-`1e-12`
+    /// `2^-45` perturbations), whenever `partial[i] <= full[i]` at every level,
+    /// `partial.strictly_worse_lower_bound(&best)` strictly implies `full > best` lexicographically.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_multilevel_lower_bound_pruning_soundness() {
+        let p0: f64 = kani::any();
+        let p1: f64 = kani::any();
+        let p2: f64 = kani::any();
+        let f0: f64 = kani::any();
+        let f1: f64 = kani::any();
+        let f2: f64 = kani::any();
+        let b0: f64 = kani::any();
+        let b1: f64 = kani::any();
+        let b2: f64 = kani::any();
+        kani::assume(!p0.is_nan() && !p1.is_nan() && !p2.is_nan());
+        kani::assume(!f0.is_nan() && !f1.is_nan() && !f2.is_nan());
+        kani::assume(!b0.is_nan() && !b1.is_nan() && !b2.is_nan());
+        kani::assume(p0 >= 0.0 && p1 >= 0.0 && p2 >= 0.0);
+        kani::assume(b0 >= 0.0 && b1 >= 0.0 && b2 >= 0.0);
+        kani::assume(f0 >= p0 && f1 >= p1 && f2 >= p2);
+
+        let mk = |x0: f64, x1: f64, x2: f64| MultiLevelCost {
+            levels: vec![
+                Level::new(vec![x0], 0.0, 0.0),
+                Level::new(vec![x1], 0.0, 0.0),
+                Level::new(vec![x2], 0.0, 0.0),
+            ],
+        };
+        let partial = mk(p0, p1, p2);
+        let full = mk(f0, f1, f2);
+        let best = mk(b0, b1, b2);
+        if partial.strictly_worse_lower_bound(&best) {
+            assert_eq!(full.cmp_exact(&best), Ordering::Greater);
+        }
+    }
+
+    /// Proves that `extract_exact_dag_with` on a 2-level 4-class branching shared-diamond e-graph
+    /// (including `2^-45` sub-epsilon level-0 gaps with reversed level-1 tiebreaks, seeded with
+    /// the suboptimal incumbent) ALWAYS equals the exhaustive 2-level lexicographic optimum.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn kani_two_level_diamond_exact_extraction_matches_exhaustive() {
+        let eps = 2.0_f64.powi(-45);
+        let d1_eps: u8 = kani::any();
+        let u1_eps: u8 = kani::any();
+        let d2_eps: u8 = kani::any();
+        let u2_eps: u8 = kani::any();
+        let sh_eps: u8 = kani::any();
+        let d1_l1: u8 = kani::any();
+        let u1_l1: u8 = kani::any();
+        let d2_l1: u8 = kani::any();
+        let u2_l1: u8 = kani::any();
+        let sh_l1: u8 = kani::any();
+        kani::assume(d1_eps <= 3 && u1_eps <= 3 && d2_eps <= 3 && u2_eps <= 3 && sh_eps <= 3);
+        kani::assume(d1_l1 <= 7 && u1_l1 <= 7 && d2_l1 <= 7 && u2_l1 <= 7 && sh_l1 <= 7);
+
+        let two = |l0: f64, l1: f64| MultiLevelCost {
+            levels: vec![Level::new(vec![l0], 0.0, 0.0), Level::new(vec![l1], 0.0, 0.0)],
+        };
+        let v_d1 = 1.0 - (d1_eps as f64) * eps;
+        let v_u1 = 1.0 - (u1_eps as f64) * eps;
+        let v_d2 = 1.0 - (d2_eps as f64) * eps;
+        let v_u2 = 1.0 - (u2_eps as f64) * eps;
+        let v_sh = (sh_eps as f64) * eps;
+
+        let mut g = ExtractGraph::new(4, 2);
+        let n_root = g.add_node(0, "root", vec![1, 2], two(0.0, 0.0));
+        let n_d1 = g.add_node(1, "direct1", vec![], two(v_d1, d1_l1 as f64));
+        let n_u1 = g.add_node(1, "shared1", vec![3], two(v_u1, u1_l1 as f64));
+        let n_d2 = g.add_node(2, "direct2", vec![], two(v_d2, d2_l1 as f64));
+        let n_u2 = g.add_node(2, "shared2", vec![3], two(v_u2, u2_l1 as f64));
+        let n_sh = g.add_node(3, "shared", vec![], two(v_sh, sh_l1 as f64));
+
+        // Seed B&B with the direct1 + direct2 DAG.
+        let mut seed_map = BTreeMap::new();
+        seed_map.insert(0, n_root);
+        seed_map.insert(1, n_d1);
+        seed_map.insert(2, n_d2);
+        let seed_nodes = vec![n_root, n_d1, n_d2];
+        let seed = ExtractionResult {
+            chosen_by_class: seed_map,
+            total_cost: g.price_chosen(&seed_nodes),
+            chosen_nodes: seed_nodes,
+        };
+
+        let ExactExtraction::Solved(exact) =
+            extract_exact_dag_with(&g, 0, 128, Some(seed), |nodes| g.price_chosen(nodes)).unwrap()
+        else {
+            panic!("2-level 4-class diamond must solve within budget");
+        };
+
+        // Exhaustive 2-level lexicographic minimum across all 4 valid DAGs.
+        let dags: [&[usize]; 4] = [
+            &[n_root, n_d1, n_d2],
+            &[n_root, n_d1, n_u2, n_sh],
+            &[n_root, n_u1, n_d2, n_sh],
+            &[n_root, n_u1, n_u2, n_sh],
+        ];
+        let mut gt_best = g.price_chosen(dags[0]);
+        for dag in &dags[1..] {
+            let c = g.price_chosen(dag);
+            if c.cmp_exact(&gt_best) == Ordering::Less {
+                gt_best = c;
+            }
+        }
+        assert_eq!(exact.total_cost.cmp_exact(&gt_best), Ordering::Equal);
     }
 }

@@ -26,7 +26,7 @@ use crate::pricing::{
     ChunkPriceSpec, EGraphFactTables, PriceSchedule, RegionPriceSpec, build_extract_graph_with,
     build_extract_graph_with_map, build_priced_chunk_graph, build_priced_extract_graph,
     build_priced_extract_graph_with_works, bundle_element_classes, chunk_critical_path_work,
-    extract_fact_tables, sum_chosen_work,
+    extract_fact_tables, raw_work_milp_level, sum_chosen_work,
 };
 use crate::rules::{carry_rulesets, declare_term_language, facts_ruleset, sourced_rulesets};
 use crate::scan_rules::{
@@ -100,6 +100,13 @@ pub const DEFAULT_SATURATION: Saturation = Saturation {
 pub enum AlgebraError {
     #[error("invalid saturation limits: growth={growth}, depth={depth} (both must be >= 1)")]
     InvalidSaturation { growth: usize, depth: usize },
+    #[error("saturation limits overflow: growth={growth}, equations={equations}, depth={depth}, chain_depth={chain_depth}")]
+    SaturationOverflow {
+        growth: usize,
+        equations: usize,
+        depth: usize,
+        chain_depth: usize,
+    },
     #[error("unknown ruleset {0:?}")]
     UnknownRuleset(String),
     #[error("egglog execution failed: {0}")]
@@ -118,10 +125,26 @@ impl Saturation {
         Ok(Self { growth, depth })
     }
 
-    pub const fn limits(self, equations: usize, chain_depth: usize) -> (usize, usize) {
+    pub fn checked_limits(
+        self,
+        equations: usize,
+        chain_depth: usize,
+    ) -> Result<(usize, usize), AlgebraError> {
         let eq_n = if equations == 0 { 1 } else { equations };
         let dep_n = if chain_depth == 0 { 1 } else { chain_depth };
-        (self.growth * eq_n, self.depth * dep_n)
+        let node_limit = self.growth.checked_mul(eq_n).ok_or(AlgebraError::SaturationOverflow {
+            growth: self.growth,
+            equations: eq_n,
+            depth: self.depth,
+            chain_depth: dep_n,
+        })?;
+        let iter_limit = self.depth.checked_mul(dep_n).ok_or(AlgebraError::SaturationOverflow {
+            growth: self.growth,
+            equations: eq_n,
+            depth: self.depth,
+            chain_depth: dep_n,
+        })?;
+        Ok((node_limit, iter_limit))
     }
 }
 
@@ -247,7 +270,7 @@ fn run_saturation_on_lease(
     before_price_spec: Option<&RegionPriceSpec>,
     root_name: Option<&str>,
 ) -> Result<(egglog::SerializeOutput, Option<BeforePrice>, SaturationReport), AlgebraError> {
-    let (node_limit, iter_limit) = saturation.limits(equations, depth);
+    let (node_limit, iter_limit) = saturation.checked_limits(equations, depth)?;
 
     lease
         .egraph
@@ -443,13 +466,15 @@ enum MilpPhase {
     InfProbe,
     AfterInfProbe,
     LevelSolve,
+    RetryLevel,
     FallbackFeasible,
     Done,
 }
 
 /// Native Rust lexicographic MILP session owning 100% of level objective/constraint construction,
-/// solution reachability/acyclicity validation, exact reachable-DAG pricing (identical to greedy
-/// and B&B), `Dearer` enforcement, and `ExtractedTermArena` reconstruction.
+/// exact prefix search via binary no-good cuts + bound tightening, strict binary/ownership
+/// solution validation, exact reachable-DAG pricing (identical to greedy and B&B), `Dearer`
+/// enforcement, and `ExtractedTermArena` reconstruction.
 ///
 /// The thin Python seam ONLY passes each `MilpStepProblem`'s CSR arrays to HiGHS (`_solved`) and
 /// feeds `(opt_value, sol)` back into `submit_solution`.
@@ -480,6 +505,9 @@ pub struct MilpSession {
     phase: MilpPhase,
     pending_inf_cols: Vec<usize>,
     pending_objective: Vec<f64>,
+    pending_unit: f64,
+    /// Per-level `(extra_row_index, unit)` for previously pinned lexicographic levels `0..depth`.
+    pinned_levels: Vec<Option<(usize, f64)>>,
     kept_choices: Option<BTreeMap<usize, usize>>,
     kept_cost: Option<MultiLevelCost>,
 }
@@ -528,6 +556,8 @@ impl MilpSession {
             phase: MilpPhase::StartLevel,
             pending_inf_cols: Vec::new(),
             pending_objective: Vec::new(),
+            pending_unit: 1.0,
+            pinned_levels: Vec::new(),
             kept_choices: None,
             kept_cost: None,
         }
@@ -572,12 +602,15 @@ impl MilpSession {
             phase: MilpPhase::StartLevel,
             pending_inf_cols: Vec::new(),
             pending_objective: Vec::new(),
+            pending_unit: 1.0,
+            pinned_levels: Vec::new(),
             kept_choices: None,
             kept_cost: None,
         }
     }
 
-    fn push_extra_row(&mut self, entries: &[(usize, f64)], low: f64, high: f64) {
+    fn push_extra_row(&mut self, entries: &[(usize, f64)], low: f64, high: f64) -> usize {
+        let row_idx = self.extra_row_lower.len();
         for &(col, val) in entries {
             self.extra_row_indices.push(col as i32);
             self.extra_row_data.push(val);
@@ -585,6 +618,57 @@ impl MilpSession {
         self.extra_row_indptr.push(self.extra_row_indices.len() as i32);
         self.extra_row_lower.push(low);
         self.extra_row_upper.push(high);
+        row_idx
+    }
+
+    /// Computes linear level-`depth` `(summed, peak, added)` directly from raw `Work` counters
+    /// divided once by `rate * unit` so MILP rows share the exact raw-work objective with
+    /// `sum_nodes_to_cost`.
+    fn node_level_coeffs(&self, nid: usize, depth: usize, unit: f64) -> (Vec<f64>, f64, f64) {
+        if let Some(ref spec) = self.region_spec
+            && let Some((done, reads_state, extra)) = self.region_works.get(nid)
+        {
+            return raw_work_milp_level(
+                &spec.target,
+                spec.schedule,
+                done,
+                *reads_state,
+                *extra,
+                depth,
+                unit,
+            );
+        }
+        if let Some(ref cspec) = self.chunk_spec
+            && let Some((done, extra)) = self.chunk_works.get(nid)
+        {
+            return raw_work_milp_level(
+                &cspec.target,
+                cspec.schedule,
+                done,
+                false,
+                *extra,
+                depth,
+                unit,
+            );
+        }
+        let eff_unit = if unit > 0.0 && unit.is_finite() {
+            unit
+        } else {
+            1.0
+        };
+        let lvl = &self.extract_graph.nodes[nid].cost.levels[depth];
+        let summed = lvl.summed.iter().map(|&v| v / eff_unit).collect();
+        let peak = if lvl.peak.is_finite() {
+            lvl.peak / eff_unit
+        } else {
+            lvl.peak
+        };
+        let added = if lvl.added.is_finite() {
+            lvl.added / eff_unit
+        } else {
+            lvl.added
+        };
+        (summed, peak, added)
     }
 
     fn build_step_problem(&self, cost_vec: Vec<f64>) -> MilpStepProblem {
@@ -650,9 +734,13 @@ impl MilpSession {
         let mut chosen_nodes: Vec<usize> = pruned.values().copied().collect();
         chosen_nodes.sort_unstable();
         chosen_nodes.dedup();
-        let cost = if let Some(ref spec) = self.region_spec {
+        let cost = if let Some(ref spec) = self.region_spec
+            && !self.region_works.is_empty()
+        {
             spec.sum_nodes_to_cost(&self.region_works, &chosen_nodes)
-        } else if let Some(ref cspec) = self.chunk_spec {
+        } else if let Some(ref cspec) = self.chunk_spec
+            && !self.chunk_works.is_empty()
+        {
             cspec.sum_nodes_to_cost(&self.chunk_works, &chosen_nodes)
         } else {
             self.extract_graph.price_chosen(&chosen_nodes)
@@ -661,6 +749,7 @@ impl MilpSession {
     }
 
     fn decode_mask_choices(&self, sol: &[f64]) -> Result<BTreeMap<usize, usize>, AlgebraError> {
+        const BINARY_TOL: f64 = 1e-4;
         let num_nodes = self.base.candidate_node_ids.len();
         if sol.len() < num_nodes {
             return Err(AlgebraError::ExtractionFailed(format!(
@@ -670,12 +759,57 @@ impl MilpSession {
         }
         let mut out = BTreeMap::new();
         for (col, &nid) in self.base.candidate_node_ids.iter().enumerate() {
-            if sol[col] > 0.5 {
+            let val = sol[col];
+            if !val.is_finite() {
+                return Err(AlgebraError::ExtractionFailed(format!(
+                    "non-finite MILP decision value {val} at column {col}"
+                )));
+            }
+            let rounded = val.round();
+            if (val - rounded).abs() > BINARY_TOL || !(0.0..=1.0).contains(&rounded) {
+                return Err(AlgebraError::ExtractionFailed(format!(
+                    "non-binary MILP decision value {val} at column {col}"
+                )));
+            }
+            if val > self.var_upper[col] + BINARY_TOL {
+                return Err(AlgebraError::ExtractionFailed(format!(
+                    "MILP decision value {val} at column {col} exceeds upper bound {}",
+                    self.var_upper[col]
+                )));
+            }
+            if rounded >= 0.5 {
                 let owner = self.extract_graph.nodes[nid].owner;
-                out.insert(owner, nid);
+                if let Some(prev_nid) = out.insert(owner, nid) {
+                    return Err(AlgebraError::ExtractionFailed(format!(
+                        "MILP solution selected duplicate nodes ({prev_nid} and {nid}) for class {owner}"
+                    )));
+                }
             }
         }
+        if !out.contains_key(&self.root_class) {
+            return Err(AlgebraError::ExtractionFailed(format!(
+                "MILP solution omitted root class {}",
+                self.root_class
+            )));
+        }
         Ok(out)
+    }
+
+    /// Appends an exact binary no-good cut `sum_{col in S(pruned)} y_col <= |S| - 1` excluding
+    /// ONLY the exact reachable DAG `pruned` (no distinct valid reachable DAG is a superset of
+    /// another valid reachable DAG in single-choice-per-class extraction).
+    fn push_nogood_cut(&mut self, pruned: &BTreeMap<usize, usize>) {
+        let mut cols = Vec::with_capacity(pruned.len());
+        for (col, &nid) in self.base.candidate_node_ids.iter().enumerate() {
+            let owner = self.extract_graph.nodes[nid].owner;
+            if pruned.get(&owner) == Some(&nid) {
+                cols.push((col, 1.0));
+            }
+        }
+        if !cols.is_empty() {
+            let high = (cols.len() as f64) - 1.0;
+            self.push_extra_row(&cols, f64::NEG_INFINITY, high);
+        }
     }
 
     /// Returns the next sparse CSR MILP problem to pass to HiGHS, or `None` when complete.
@@ -683,6 +817,10 @@ impl MilpSession {
         loop {
             if self.phase == MilpPhase::Done {
                 return None;
+            }
+            if self.phase == MilpPhase::RetryLevel {
+                self.phase = MilpPhase::LevelSolve;
+                return Some(self.build_step_problem(self.pending_objective.clone()));
             }
             if self.depth >= self.base.num_levels {
                 if self.kept_choices.is_none() {
@@ -719,46 +857,48 @@ impl MilpSession {
                 }
             }
 
-            // Scale level `depth` in units of `greedy_cost`'s level value (matching `extract.py:338`)
-            // so picosecond / nanosecond TPU levels and large byte/FLOP levels are both O(1.0) in
-            // HiGHS rather than tripping HiGHS `small_matrix_value` / primal feasibility tolerances.
-            let unit = self.greedy_cost.levels.get(depth).map_or(1.0, |lvl| {
+            // Scale level `depth` in units of `greedy_cost`'s level value so picosecond / nanosecond
+            // TPU levels and large byte/FLOP levels are both O(1.0) in HiGHS.
+            let raw_unit = self.greedy_cost.levels.get(depth).map_or(1.0, |lvl| {
                 let base = lvl.summed.iter().copied().fold(lvl.peak, f64::max);
                 let add = if lvl.added.is_finite() { lvl.added } else { 0.0 };
                 base + add
             });
-            let scale = if unit > 0.0 && unit.is_finite() {
-                1.0 / unit
+            let unit = if raw_unit > 0.0 && raw_unit.is_finite() {
+                raw_unit
             } else {
                 1.0
             };
 
-            // Build level `depth` objective and bounding constraints natively in Rust.
+            // Build level `depth` objective and bounding constraints directly from raw `Work`
+            // counters divided once by `rate * unit`.
             let mut objective = vec![0.0; self.base.width];
+            let mut per_col_coeffs: Vec<(usize, Vec<f64>, f64, f64)> = Vec::new();
             let mut n_summed = 0usize;
-            for &nid in &self.base.candidate_node_ids {
-                n_summed = n_summed.max(self.extract_graph.nodes[nid].cost.levels[depth].summed.len());
+            for (col, &nid) in self.base.candidate_node_ids.iter().enumerate() {
+                if self.var_upper[col] <= 0.0 {
+                    continue;
+                }
+                let (summed, peak, added) = self.node_level_coeffs(nid, depth, unit);
+                n_summed = n_summed.max(summed.len());
+                per_col_coeffs.push((col, summed, peak, added));
             }
             let mut summed_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_summed];
             let mut has_peak = false;
             let mut peak_rows: Vec<(usize, f64)> = Vec::new();
 
-            for (col, &nid) in self.base.candidate_node_ids.iter().enumerate() {
-                if self.var_upper[col] <= 0.0 {
-                    continue;
+            for (col, summed, peak, added) in per_col_coeffs {
+                if added != 0.0 && added.is_finite() {
+                    objective[col] += added;
                 }
-                let lvl = &self.extract_graph.nodes[nid].cost.levels[depth];
-                if lvl.added != 0.0 && lvl.added.is_finite() {
-                    objective[col] += lvl.added * scale;
-                }
-                for (s_idx, &val) in lvl.summed.iter().enumerate() {
+                for (s_idx, val) in summed.into_iter().enumerate() {
                     if val != 0.0 && val.is_finite() {
-                        summed_rows[s_idx].push((col, -val * scale));
+                        summed_rows[s_idx].push((col, -val));
                     }
                 }
-                if lvl.peak != 0.0 && lvl.peak.is_finite() {
+                if peak != 0.0 && peak.is_finite() {
                     has_peak = true;
-                    peak_rows.push((col, -lvl.peak * scale));
+                    peak_rows.push((col, -peak));
                 }
             }
 
@@ -777,6 +917,7 @@ impl MilpSession {
             }
 
             self.pending_objective = objective.clone();
+            self.pending_unit = unit;
             self.phase = MilpPhase::LevelSolve;
             return Some(self.build_step_problem(objective));
         }
@@ -784,6 +925,11 @@ impl MilpSession {
 
     /// Consumes the solver output `(opt_value, sol)` for the current `MilpStepProblem`.
     pub fn submit_solution(&mut self, opt_value: f64, sol: &[f64]) -> Result<(), AlgebraError> {
+        if !opt_value.is_finite() {
+            return Err(AlgebraError::ExtractionFailed(format!(
+                "non-finite MILP objective value {opt_value}"
+            )));
+        }
         if sol.len() != self.base.width {
             return Err(AlgebraError::ExtractionFailed(format!(
                 "MILP solution width mismatch: expected {}, got {}",
@@ -791,16 +937,22 @@ impl MilpSession {
                 sol.len()
             )));
         }
+        if sol.iter().any(|v| !v.is_finite()) {
+            return Err(AlgebraError::ExtractionFailed(
+                "MILP solution vector contains NaN or infinite values".into(),
+            ));
+        }
         match self.phase {
             MilpPhase::InfProbe => {
                 if opt_value > 0.5 {
+                    let raw = self.decode_mask_choices(sol)?;
+                    let (pruned, cost) = self.price_choices_exact(&raw)?;
                     if self.kept_choices.is_none() {
-                        let raw = self.decode_mask_choices(sol)?;
-                        let (pruned, cost) = self.price_choices_exact(&raw)?;
                         self.kept_choices = Some(pruned);
                         self.kept_cost = Some(cost);
                     }
                     self.pending_inf_cols.clear();
+                    self.pinned_levels.push(None);
                     self.depth += 1;
                     self.phase = MilpPhase::StartLevel;
                 } else {
@@ -815,20 +967,76 @@ impl MilpSession {
             MilpPhase::LevelSolve => {
                 let raw = self.decode_mask_choices(sol)?;
                 let (pruned, cand_cost) = self.price_choices_exact(&raw)?;
-                if let Some(ref prev) = self.kept_cost {
+                if let Some(prev) = self.kept_cost.clone() {
+                    let prefix_len = self.depth.min(prev.levels.len()).min(cand_cost.levels.len());
                     let prev_prefix = MultiLevelCost {
-                        levels: prev.levels[..self.depth.min(prev.levels.len())].to_vec(),
+                        levels: prev.levels[..prefix_len].to_vec(),
                     };
                     let cand_prefix = MultiLevelCost {
-                        levels: cand_cost.levels[..self.depth.min(cand_cost.levels.len())].to_vec(),
+                        levels: cand_cost.levels[..prefix_len].to_vec(),
                     };
-                    if cand_prefix.cmp_exact(&prev_prefix) == std::cmp::Ordering::Greater {
-                        self.phase = MilpPhase::Done;
-                        return Ok(());
+                    match cand_prefix.cmp_exact(&prev_prefix) {
+                        std::cmp::Ordering::Greater => {
+                            // Slack on an earlier pinned level allowed a worse-prefix DAG `C`
+                            // (e.g. `A=(1,9), B=(1,1), C=(1+1e-7,0)`). Exclude `C` via an exact
+                            // reachable-DAG no-good cut, tighten the violated earlier level's upper
+                            // bound while keeping `kept` strictly feasible, and retry THIS level
+                            // instead of abandoning it!
+                            self.push_nogood_cut(&pruned);
+                            for j in 0..prefix_len {
+                                let pv = prev.levels[j].valued();
+                                let cv = cand_cost.levels[j].valued();
+                                if cv > pv {
+                                    if let Some(Some((row_idx, unit))) = self.pinned_levels.get(j).copied() {
+                                        let p_scaled = pv / unit;
+                                        let c_scaled = cv / unit;
+                                        if p_scaled.is_finite() && c_scaled.is_finite() && c_scaled > p_scaled {
+                                            let mid = p_scaled + 0.5 * (c_scaled - p_scaled);
+                                            let safe_floor =
+                                                p_scaled + 1e-9 * p_scaled.abs().max(1.0);
+                                            let tightened = mid.max(safe_floor);
+                                            if tightened < self.extra_row_upper[row_idx] {
+                                                self.extra_row_upper[row_idx] = tightened;
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                            self.phase = MilpPhase::RetryLevel;
+                            return Ok(());
+                        }
+                        std::cmp::Ordering::Less => {
+                            // Strictly improved an earlier exact prefix: accept it, tighten all
+                            // earlier pinned levels to the strictly better prefix, and re-solve
+                            // the current level on this improved prefix.
+                            for j in 0..prefix_len {
+                                if let Some(Some((row_idx, unit))) = self.pinned_levels.get(j).copied() {
+                                    let cv = cand_cost.levels[j].valued() / unit;
+                                    if cv.is_finite() {
+                                        let hi = cv + FEASIBLE_SLACK * cv.abs().max(1.0);
+                                        if hi < self.extra_row_upper[row_idx] {
+                                            self.extra_row_upper[row_idx] = hi;
+                                        }
+                                    }
+                                }
+                            }
+                            self.kept_choices = Some(pruned);
+                            self.kept_cost = Some(cand_cost);
+                            self.phase = MilpPhase::RetryLevel;
+                            return Ok(());
+                        }
+                        std::cmp::Ordering::Equal => {
+                            if cand_cost.cmp_exact(&prev) != std::cmp::Ordering::Greater {
+                                self.kept_choices = Some(pruned);
+                                self.kept_cost = Some(cand_cost);
+                            }
+                        }
                     }
+                } else {
+                    self.kept_choices = Some(pruned);
+                    self.kept_cost = Some(cand_cost);
                 }
-                self.kept_choices = Some(pruned);
-                self.kept_cost = Some(cand_cost);
 
                 let pin_entries: Vec<(usize, f64)> = self
                     .pending_objective
@@ -837,10 +1045,23 @@ impl MilpSession {
                     .enumerate()
                     .filter(|&(_, v)| v != 0.0)
                     .collect();
-                if !pin_entries.is_empty() && opt_value.is_finite() {
-                    let hi = opt_value + FEASIBLE_SLACK * opt_value.abs().max(1.0);
-                    self.push_extra_row(&pin_entries, f64::NEG_INFINITY, hi);
-                }
+                let pinned = if !pin_entries.is_empty() && opt_value.is_finite() {
+                    let kept_scaled = self
+                        .kept_cost
+                        .as_ref()
+                        .and_then(|c| c.levels.get(self.depth))
+                        .map_or(opt_value, |lvl| {
+                            let v = lvl.valued() / self.pending_unit;
+                            if v.is_finite() { v } else { opt_value }
+                        });
+                    let anchor = opt_value.max(kept_scaled);
+                    let hi = anchor + FEASIBLE_SLACK * anchor.abs().max(1.0);
+                    let row_idx = self.push_extra_row(&pin_entries, f64::NEG_INFINITY, hi);
+                    Some((row_idx, self.pending_unit))
+                } else {
+                    None
+                };
+                self.pinned_levels.push(pinned);
                 self.depth += 1;
                 self.phase = MilpPhase::StartLevel;
                 Ok(())
@@ -859,25 +1080,38 @@ impl MilpSession {
         }
     }
 
-    /// Finalizes the MILP session, enforcing `Dearer` on `checked` mode and reconstructing the
-    /// verified `ExtractedTermArena` natively in Rust.
+    /// Finalizes the MILP session, enforcing complete level resolution (never substituting greedy
+    /// on an unfinished session), `Dearer` on `checked` mode, and reconstructing the verified
+    /// `ExtractedTermArena` natively in Rust.
     pub fn finish(&mut self) -> Result<ResolvedMilpOutcome, AlgebraError> {
-        let opt_choices = self
-            .kept_choices
-            .clone()
-            .unwrap_or_else(|| self.greedy_result.chosen_by_class.clone());
+        if self.phase != MilpPhase::Done {
+            return Err(AlgebraError::ExtractionFailed(format!(
+                "MilpSession::finish called before MILP completion (phase={:?}, depth={}/{})",
+                self.phase, self.depth, self.base.num_levels
+            )));
+        }
+        let opt_choices = self.kept_choices.clone().ok_or_else(|| {
+            AlgebraError::ExtractionFailed(
+                "MilpSession::finish called without a verified solved MILP assignment".into(),
+            )
+        })?;
         let (pruned_opt, opt_cost) = self.price_choices_exact(&opt_choices)?;
 
         if let Some(ref spec) = self.region_spec {
             if self.exact {
-                let (w, sw, me, se) = sum_chosen_work(
-                    &self.extract_graph,
-                    &self.region_works,
-                    &pruned_opt,
-                    self.root_class,
-                    self.carry_mode,
-                );
-                let exact_cost = spec.summed_work_to_cost(&w, &sw, me, se);
+                let (w, sw, me, se, exact_cost) = if !self.region_works.is_empty() {
+                    let (w, sw, me, se) = sum_chosen_work(
+                        &self.extract_graph,
+                        &self.region_works,
+                        &pruned_opt,
+                        self.root_class,
+                        self.carry_mode,
+                    );
+                    let c = spec.summed_work_to_cost(&w, &sw, me, se);
+                    (w, sw, me, se, c)
+                } else {
+                    (Work::default(), Work::default(), 0.0, 0.0, opt_cost)
+                };
                 let mut chosen_nodes: Vec<usize> = pruned_opt.values().copied().collect();
                 chosen_nodes.sort_unstable();
                 chosen_nodes.dedup();
@@ -1377,7 +1611,7 @@ pub fn derive_scan_token(
             .parse_and_run_program(None, program)
             .map_err(|err| AlgebraError::Egglog(err.to_string()))?;
         let sized = sized_hint.unwrap_or(total_table_rows(&mut lease.egraph)?);
-        let (node_limit, iter_limit) = saturation.limits(sized, chain_depth);
+        let (node_limit, iter_limit) = saturation.checked_limits(sized, chain_depth)?;
         let label = if coupled {
             "a coupled scan's token"
         } else {
@@ -1488,7 +1722,7 @@ pub fn derive_scan_chunk(
             .parse_and_run_program(None, program)
             .map_err(|err| AlgebraError::Egglog(err.to_string()))?;
         let sized = total_table_rows(&mut lease.egraph)?;
-        let (node_limit, iter_limit) = saturation.limits(sized, root_depth);
+        let (node_limit, iter_limit) = saturation.checked_limits(sized, root_depth)?;
         let label = "a scan's chunk";
         // Match `linear_scan._chunk_rules`: each iteration runs both identities and shape closure.
         let mut iterations = 0usize;
@@ -1896,7 +2130,7 @@ impl EGraphSession {
         depth: usize,
         saturation: Saturation,
     ) -> Result<SaturationReport, AlgebraError> {
-        let (node_limit, iter_limit) = saturation.limits(equations, depth);
+        let (node_limit, iter_limit) = saturation.checked_limits(equations, depth)?;
         let eg = self.egraph_mut()?;
         let res = run_saturation_loop(
             eg,
@@ -2419,5 +2653,149 @@ mod tests {
         sh_rs.write_egglog(&mut chunk_hdr);
         chunk_stateful_ruleset().write_egglog(&mut chunk_hdr);
         EGraphSession::open(&chunk_hdr).unwrap();
+    }
+
+    #[test]
+    fn milp_session_searches_optimal_prefix_with_nogood_cut_and_enforces_contract() {
+        use crate::extract::build_milp_base;
+        use rime_facts::catalog::target_by_generation;
+
+        // Exact counterexample:
+        // A = (1.0, 9.0), B = (1.0, 1.0), C = (1.0 + 1e-7, 0.0).
+        // First solve picks A; second solve under FEASIBLE_SLACK=1e-6 picks C.
+        // MilpSession MUST NOT abandon level 1 and return A; it adds a no-good cut excluding C
+        // and re-emits level 1 so the solver finds exact optimum B = (1.0, 1.0)!
+        let two = |l0: f64, l1: f64| MultiLevelCost {
+            levels: vec![Level::new(vec![l0], 0.0, 0.0), Level::new(vec![l1], 0.0, 0.0)],
+        };
+        let mut g = ExtractGraph::new(1, 2);
+        let na = g.add_node(0, "TermLeaf", vec![], two(1.0, 9.0));
+        let nb = g.add_node(0, "TermLeaf", vec![], two(1.0, 1.0));
+        let nc = g.add_node(0, "TermLeaf", vec![], two(1.0 + 1e-7, 0.0));
+        assert_eq!((na, nb, nc), (0, 1, 2));
+
+        let target = target_by_generation("sm90").unwrap();
+        let spec = RegionPriceSpec {
+            target,
+            schedule: PriceSchedule::Walk,
+            stable: false,
+            forbid_derivation_markers: false,
+            forms_table: rime_facts::op_work::FormsTable::None,
+            leaves: BTreeMap::new(),
+            params: Vec::new(),
+        };
+        let greedy = extract_greedy_dag(&g, 0).unwrap();
+        let base = build_milp_base(&g, 0);
+        let mut sess = MilpSession::new_region(
+            g,
+            Vec::new(),
+            spec,
+            0,
+            true,
+            false,
+            greedy.clone(),
+            greedy.total_cost.clone(),
+            Work::default(),
+            Work::default(),
+            0.0,
+            base,
+        );
+
+        // Premature finish before solving MUST fail (no silent greedy fallback).
+        assert!(sess.finish().is_err());
+
+        // Step 0 (level 0): solver picks A = (1.0, 9.0).
+        let step0 = sess.next_step().expect("level 0 step");
+        let w = step0.width;
+        // Malformed inputs MUST be rejected cleanly before mutating session state.
+        let mut nonbin = vec![0.0; w];
+        nonbin[0] = 0.6;
+        assert!(sess.submit_solution(1.0, &nonbin).is_err());
+        let mut dup = vec![0.0; w];
+        dup[0] = 1.0;
+        dup[1] = 1.0;
+        assert!(sess.submit_solution(1.0, &dup).is_err());
+        let mut sol_a = vec![0.0; w];
+        sol_a[0] = 1.0;
+        assert!(sess.submit_solution(f64::NAN, &sol_a).is_err());
+        // Valid submission of A at level 0.
+        sess.submit_solution(1.0, &sol_a).unwrap();
+
+        // Premature finish after only level 0 MUST fail!
+        assert!(sess.finish().is_err());
+
+        // Step 1 (level 1): solver picks slack-admitted C = (1.0 + 1e-7, 0.0).
+        let step1 = sess.next_step().expect("level 1 step");
+        let rows_before_cut = step1.row_lower.len();
+        let mut sol_c = vec![0.0; w];
+        sol_c[2] = 1.0;
+        sess.submit_solution(0.0, &sol_c).unwrap();
+
+        // Session MUST NOT be Done — it MUST retry level 1 with an added no-good cut excluding C!
+        let step1_retry = sess
+            .next_step()
+            .expect("must retry level 1 with no-good cut instead of abandoning level");
+        assert!(step1_retry.row_lower.len() > rows_before_cut);
+        // Verify C violates the newly added cut row!
+        let last_r = step1_retry.row_lower.len() - 1;
+        let mut lhs_c = 0.0;
+        for k in (step1_retry.row_indptr[last_r] as usize)..(step1_retry.row_indptr[last_r + 1] as usize) {
+            lhs_c += step1_retry.row_data[k] * sol_c[step1_retry.row_indices[k] as usize];
+        }
+        assert!(
+            lhs_c > step1_retry.row_upper[last_r],
+            "no-good cut must exclude C (lhs={lhs_c}, upper={})",
+            step1_retry.row_upper[last_r]
+        );
+
+        // Retry submission picks exact optimum B = (1.0, 1.0).
+        let mut sol_b = vec![0.0; w];
+        sol_b[1] = 1.0;
+        sess.submit_solution(1.0, &sol_b).unwrap();
+        assert!(sess.next_step().is_none());
+
+        let outcome = sess.finish().expect("completed MilpSession finishes cleanly");
+        assert_eq!(outcome.total_cost.levels[0].valued(), 1.0);
+        assert_eq!(outcome.total_cost.levels[1].valued(), 1.0);
+
+        // Saturation::checked_limits rejects usize overflow loudly.
+        let huge = Saturation::new(usize::MAX, 4).unwrap();
+        assert!(huge.checked_limits(2, 1).is_err());
+        assert!(Saturation::new(0, 4).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves `Saturation::checked_limits` never overflows or panics for ANY `(growth, depth,
+    /// equations, chain_depth)` across all `usize` inputs.
+    #[kani::proof]
+    fn kani_saturation_checked_limits_no_overflow() {
+        let growth: usize = kani::any();
+        let depth: usize = kani::any();
+        let equations: usize = kani::any();
+        let chain_depth: usize = kani::any();
+        match Saturation::new(growth, depth) {
+            Err(_) => assert!(growth == 0 || depth == 0),
+            Ok(sat) => {
+                assert!(growth >= 1 && depth >= 1);
+                let eq_n = if equations == 0 { 1 } else { equations };
+                let dep_n = if chain_depth == 0 { 1 } else { chain_depth };
+                match sat.checked_limits(equations, chain_depth) {
+                    Ok((nl, il)) => {
+                        assert_eq!(nl, growth.checked_mul(eq_n).unwrap());
+                        assert_eq!(il, depth.checked_mul(dep_n).unwrap());
+                    }
+                    Err(_) => {
+                        assert!(
+                            growth.checked_mul(eq_n).is_none()
+                                || depth.checked_mul(dep_n).is_none()
+                        );
+                    }
+                }
+            }
+        }
     }
 }
