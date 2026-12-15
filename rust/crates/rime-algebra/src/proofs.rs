@@ -1538,7 +1538,27 @@ pub fn transfer_equation_proof(
             reduced_count,
             int_power,
         )?;
-        let finite = raw.finite && within(bound, &out_dtype);
+        let preserves_finiteness = matches!(
+            name,
+            "neg"
+                | "abs"
+                | "broadcast_in_dim"
+                | "reshape"
+                | "transpose"
+                | "squeeze"
+                | "reduce_max"
+                | "reduce_min"
+                | "max"
+                | "min"
+                | "clamp"
+                | "select_n"
+        ) || (name == "convert_element_type"
+            && src_dtype.is_some_and(|src| {
+                src.is_floating
+                    && (src.maxexp < out_dtype.maxexp
+                        || (src.maxexp == out_dtype.maxexp && src.nmant <= out_dtype.nmant))
+            }));
+        let finite = raw.finite && (within(bound, &out_dtype) || preserves_finiteness);
         let dyadic_scale = (name == "broadcast_in_dim" && operands[0].dyadic_scale)
             || (name == "select_n"
                 && operands.len() > 1
@@ -2044,22 +2064,31 @@ fn validate_axes(in_rank: usize, axes: &[usize]) -> Result<(), ProofError> {
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SqSumEntry {
     root: usize,
-    kept: Vec<Option<usize>>,
+    kept_start: usize,
+    kept_len: usize,
     floored: bool,
     minexp: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NormEntry {
+    root: usize,
+    kept_start: usize,
+    kept_len: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SoftmaxMaxEntry {
     root: usize,
     kept: Vec<Option<usize>>,
 }
 
 /// Verified L2-norm denominator tracker (`sum(x^2, axes) + eps`, `eps > 0`) using dense
-/// SSA-var-indexed tables (pure safe sequential Rust, Aeneas-extractable).
+/// SSA-var-indexed tables and a flat axis pool (pure safe sequential Rust, zero per-entry
+/// nested heap allocations, Aeneas-extractable).
 #[derive(Debug, Clone, Default)]
 pub struct NormTrack {
     origin: Vec<Option<usize>>,
@@ -2067,6 +2096,7 @@ pub struct NormTrack {
     sq_sum: Vec<Option<SqSumEntry>>,
     inv_norm: Vec<Option<NormEntry>>,
     pos_norm: Vec<Option<NormEntry>>,
+    kept_pool: Vec<Option<usize>>,
 }
 
 impl NormTrack {
@@ -2078,19 +2108,29 @@ impl NormTrack {
         }
     }
 
+    fn kept_slice(&self, start: usize, len: usize) -> &[Option<usize>] {
+        &self.kept_pool[start..start + len]
+    }
+
+    fn push_kept(&mut self, slice: &[Option<usize>]) -> (usize, usize) {
+        let start = self.kept_pool.len();
+        self.kept_pool.extend_from_slice(slice);
+        (start, slice.len())
+    }
+
     pub fn record_lossless_cast(&mut self, src: usize, out: usize) -> Result<(), ProofError> {
         let root = self.canon(src);
         ensure_slot(&mut self.origin, out)?;
         self.origin[out] = Some(root);
-        if let Some(Some(entry)) = self.sq_sum.get(src).cloned() {
+        if let Some(Some(entry)) = self.sq_sum.get(src).copied() {
             ensure_slot(&mut self.sq_sum, out)?;
             self.sq_sum[out] = Some(entry);
         }
-        if let Some(Some(entry)) = self.inv_norm.get(src).cloned() {
+        if let Some(Some(entry)) = self.inv_norm.get(src).copied() {
             ensure_slot(&mut self.inv_norm, out)?;
             self.inv_norm[out] = Some(entry);
         }
-        if let Some(Some(entry)) = self.pos_norm.get(src).cloned() {
+        if let Some(Some(entry)) = self.pos_norm.get(src).copied() {
             ensure_slot(&mut self.pos_norm, out)?;
             self.pos_norm[out] = Some(entry);
         }
@@ -2123,16 +2163,19 @@ impl NormTrack {
     ) -> Result<(), ProofError> {
         validate_axes(in_rank, axes)?;
         if let Some(Some((root, sq_minexp))) = self.squared.get(src).copied() {
-            let mut kept = Vec::new();
+            let kept_start = self.kept_pool.len();
+            let mut kept_len = 0usize;
             for ax in 0..in_rank {
                 if !contains_axis(axes, ax) {
-                    kept.push(Some(ax));
+                    self.kept_pool.push(Some(ax));
+                    kept_len += 1;
                 }
             }
             ensure_slot(&mut self.sq_sum, out)?;
             self.sq_sum[out] = Some(SqSumEntry {
                 root,
-                kept,
+                kept_start,
+                kept_len,
                 floored: false,
                 minexp: if sq_minexp > out_minexp {
                     sq_minexp
@@ -2169,36 +2212,57 @@ impl NormTrack {
                 }
             }
         }
-        if let Some(Some(entry)) = self.sq_sum.get(src).cloned()
-            && entry.kept.len() == in_shape.len()
-            && let Some(moved) = move_kept_checked(&entry.kept, in_shape, out_shape, broadcast_dims)?
+        if let Some(Some(entry)) = self.sq_sum.get(src).copied()
+            && entry.kept_len == in_shape.len()
+            && let Some(moved) = move_kept_checked(
+                self.kept_slice(entry.kept_start, entry.kept_len),
+                in_shape,
+                out_shape,
+                broadcast_dims,
+            )?
         {
+            let (kept_start, kept_len) = self.push_kept(&moved);
             ensure_slot(&mut self.sq_sum, out)?;
             self.sq_sum[out] = Some(SqSumEntry {
                 root: entry.root,
-                kept: moved,
+                kept_start,
+                kept_len,
                 floored: entry.floored,
                 minexp: entry.minexp,
             });
         }
-        if let Some(Some(entry)) = self.inv_norm.get(src).cloned()
-            && entry.kept.len() == in_shape.len()
-            && let Some(moved) = move_kept_checked(&entry.kept, in_shape, out_shape, broadcast_dims)?
+        if let Some(Some(entry)) = self.inv_norm.get(src).copied()
+            && entry.kept_len == in_shape.len()
+            && let Some(moved) = move_kept_checked(
+                self.kept_slice(entry.kept_start, entry.kept_len),
+                in_shape,
+                out_shape,
+                broadcast_dims,
+            )?
         {
+            let (kept_start, kept_len) = self.push_kept(&moved);
             ensure_slot(&mut self.inv_norm, out)?;
             self.inv_norm[out] = Some(NormEntry {
                 root: entry.root,
-                kept: moved,
+                kept_start,
+                kept_len,
             });
         }
-        if let Some(Some(entry)) = self.pos_norm.get(src).cloned()
-            && entry.kept.len() == in_shape.len()
-            && let Some(moved) = move_kept_checked(&entry.kept, in_shape, out_shape, broadcast_dims)?
+        if let Some(Some(entry)) = self.pos_norm.get(src).copied()
+            && entry.kept_len == in_shape.len()
+            && let Some(moved) = move_kept_checked(
+                self.kept_slice(entry.kept_start, entry.kept_len),
+                in_shape,
+                out_shape,
+                broadcast_dims,
+            )?
         {
+            let (kept_start, kept_len) = self.push_kept(&moved);
             ensure_slot(&mut self.pos_norm, out)?;
             self.pos_norm[out] = Some(NormEntry {
                 root: entry.root,
-                kept: moved,
+                kept_start,
+                kept_len,
             });
         }
         Ok(())
@@ -2215,20 +2279,18 @@ impl NormTrack {
         if !other_apart.number || other_apart.sign <= 0 {
             return Ok(());
         }
-        if let Some(Some(entry)) = self.sq_sum.get(cand).cloned() {
+        if let Some(Some(entry)) = self.sq_sum.get(cand).copied() {
             let above_ok = match other_apart.above() {
                 Some(a) => a >= entry.minexp,
                 None => false,
             };
             ensure_slot(&mut self.sq_sum, out)?;
             self.sq_sum[out] = Some(SqSumEntry {
-                root: entry.root,
-                kept: entry.kept,
                 floored: entry.floored || above_ok,
-                minexp: entry.minexp,
+                ..entry
             });
         }
-        if is_max && let Some(Some(pos)) = self.pos_norm.get(cand).cloned() {
+        if is_max && let Some(Some(pos)) = self.pos_norm.get(cand).copied() {
             ensure_slot(&mut self.pos_norm, out)?;
             self.pos_norm[out] = Some(pos);
         }
@@ -2236,12 +2298,13 @@ impl NormTrack {
     }
 
     pub fn record_root(&mut self, is_rsqrt: bool, src: usize, out: usize) -> Result<(), ProofError> {
-        if let Some(Some(entry)) = self.sq_sum.get(src).cloned()
+        if let Some(Some(entry)) = self.sq_sum.get(src).copied()
             && entry.floored
         {
             let norm = NormEntry {
                 root: entry.root,
-                kept: entry.kept,
+                kept_start: entry.kept_start,
+                kept_len: entry.kept_len,
             };
             if is_rsqrt {
                 ensure_slot(&mut self.inv_norm, out)?;
@@ -2273,13 +2336,14 @@ impl NormTrack {
         } else {
             self.pos_norm.get(divisor)?.as_ref()?
         };
+        let kept = self.kept_slice(entry.kept_start, entry.kept_len);
         if self.canon(scaled) != entry.root
             || scaled_shape != out_shape
-            || !aligned_unit_axes(&entry.kept, out_shape.len())
+            || !aligned_unit_axes(kept, out_shape.len())
         {
             return None;
         }
-        let last = matches!(entry.kept.last(), Some(None));
+        let last = matches!(kept.last(), Some(None));
         Some((
             UNIT + 1,
             held_apart(
@@ -2329,31 +2393,41 @@ impl NormTrack {
                 ensure_slot(&mut out.squared, inner)?;
                 out.squared[inner] = Some((mapped_root, minexp));
             }
-            if let Some(Some(entry)) = self.sq_sum.get(outer).cloned()
+            if let Some(Some(entry)) = self.sq_sum.get(outer).copied()
                 && let Some(mapped_root) = lookup_origin(entry.root)
             {
+                let (kept_start, kept_len) =
+                    out.push_kept(self.kept_slice(entry.kept_start, entry.kept_len));
                 ensure_slot(&mut out.sq_sum, inner)?;
                 out.sq_sum[inner] = Some(SqSumEntry {
                     root: mapped_root,
+                    kept_start,
+                    kept_len,
                     ..entry
                 });
             }
-            if let Some(Some(entry)) = self.inv_norm.get(outer).cloned()
+            if let Some(Some(entry)) = self.inv_norm.get(outer).copied()
                 && let Some(mapped_root) = lookup_origin(entry.root)
             {
+                let (kept_start, kept_len) =
+                    out.push_kept(self.kept_slice(entry.kept_start, entry.kept_len));
                 ensure_slot(&mut out.inv_norm, inner)?;
                 out.inv_norm[inner] = Some(NormEntry {
                     root: mapped_root,
-                    ..entry
+                    kept_start,
+                    kept_len,
                 });
             }
-            if let Some(Some(entry)) = self.pos_norm.get(outer).cloned()
+            if let Some(Some(entry)) = self.pos_norm.get(outer).copied()
                 && let Some(mapped_root) = lookup_origin(entry.root)
             {
+                let (kept_start, kept_len) =
+                    out.push_kept(self.kept_slice(entry.kept_start, entry.kept_len));
                 ensure_slot(&mut out.pos_norm, inner)?;
                 out.pos_norm[inner] = Some(NormEntry {
                     root: mapped_root,
-                    ..entry
+                    kept_start,
+                    kept_len,
                 });
             }
         }
@@ -2366,7 +2440,7 @@ impl NormTrack {
 #[derive(Debug, Clone, Default)]
 pub struct SoftmaxTrack {
     origin: Vec<Option<usize>>,
-    max_of: Vec<Option<NormEntry>>,
+    max_of: Vec<Option<SoftmaxMaxEntry>>,
     nonpos_max: Vec<Option<Vec<usize>>>,
     unit_exp: Vec<Option<Vec<usize>>>,
     neg_inf: Vec<bool>,
@@ -2435,7 +2509,7 @@ impl SoftmaxTrack {
         }
         let root = self.canon(src);
         ensure_slot(&mut self.max_of, out)?;
-        self.max_of[out] = Some(NormEntry { root, kept });
+        self.max_of[out] = Some(SoftmaxMaxEntry { root, kept });
         Ok(())
     }
 
@@ -2477,7 +2551,7 @@ impl SoftmaxTrack {
             && let Some(moved) = move_kept_checked(&entry.kept, in_shape, out_shape, broadcast_dims)?
         {
             ensure_slot(&mut self.max_of, out)?;
-            self.max_of[out] = Some(NormEntry {
+            self.max_of[out] = Some(SoftmaxMaxEntry {
                 root: entry.root,
                 kept: moved,
             });
@@ -2593,7 +2667,7 @@ impl SoftmaxTrack {
                 && let Some(mapped_root) = lookup_origin(entry.root)
             {
                 ensure_slot(&mut out.max_of, inner)?;
-                out.max_of[inner] = Some(NormEntry {
+                out.max_of[inner] = Some(SoftmaxMaxEntry {
                     root: mapped_root,
                     ..entry
                 });
@@ -2797,6 +2871,62 @@ mod tests {
         );
         assert!(clamp_a.finite);
         assert_eq!(clamp_a.sign, 1);
+    }
+
+    #[test]
+    fn widening_float_cast_preserves_finiteness_while_narrowing_and_nan_do_not() {
+        // Finite unbounded bf16 -> f32 widening preserves finiteness (enabling L2 norm of bf16 inputs).
+        let (b_widen, a_widen) = transfer_equation_proof(
+            "convert_element_type",
+            DtypeInfo::F32,
+            Some(DtypeInfo::BF16),
+            false,
+            &[WHOLE],
+            &[None],
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(b_widen, None);
+        assert!(a_widen.number && a_widen.finite);
+
+        // Narrowing f32 -> bf16 (`nmant 23 > 7`) or f32 -> f16 (`maxexp 128 > 16`) can overflow to inf.
+        for dst in [DtypeInfo::BF16, DtypeInfo::F16] {
+            let (_, a_narrow) = transfer_equation_proof(
+                "convert_element_type",
+                dst,
+                Some(DtypeInfo::F32),
+                false,
+                &[WHOLE],
+                &[None],
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(!a_narrow.finite);
+        }
+
+        // Possibly-NaN `sqrt(x)` widened to f64 stays non-finite and never passes `NormTrack`.
+        let t_apart = transcendental_apart("sqrt", WHOLE, None);
+        assert!(!t_apart.finite);
+        let (_, wide_bad) = transfer_equation_proof(
+            "convert_element_type",
+            DtypeInfo::F64,
+            Some(DtypeInfo::F32),
+            false,
+            &[t_apart],
+            &[None],
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!wide_bad.finite);
     }
 }
 

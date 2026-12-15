@@ -357,15 +357,16 @@ def test_proofs_nan_guard_soundness_and_typed_prng_float0_boundaries():
     comp_apart = apart_comp[closed_comp.jaxpr.outvars[0]]
     assert not comp_apart.unit_norm and not comp_apart.finite and not comp_apart.number
 
-    # Positive control + depth-8 nested `jax.jit` propagation (no silent depth-6 cutoff!):
-    # 8 nested `jax.jit` wrappers around unit-norm normalization still prove `unit_norm` & `finite`.
+    # Positive control + depth-8 nested `jax.jit` propagation (no silent depth-6 cutoff!) +
+    # widening `bf16 -> f32` L2 normalization still proves `unit_norm` & `finite`.
     def unit_norm_inner(x):
-        return x * jax.lax.rsqrt(jnp.sum(x * x, axis=-1, keepdims=True) + jnp.float32(1.0))
+        wide = x.astype(jnp.float32)
+        return (wide * jax.lax.rsqrt(jnp.sum(wide * wide, axis=-1, keepdims=True) + jnp.float32(1e-6))).astype(x.dtype)
 
     nested_fn = unit_norm_inner
     for _ in range(8):
         nested_fn = jax.jit(nested_fn)
-    closed_deep = jax.make_jaxpr(nested_fn)(jax.ShapeDtypeStruct((2, 4), jnp.float32))
+    closed_deep = jax.make_jaxpr(nested_fn)(jax.ShapeDtypeStruct((2, 4), jnp.bfloat16))
     _, apart_deep = terms.proven(closed_deep.jaxpr, deep=True)
     deep_apart = apart_deep[closed_deep.jaxpr.outvars[0]]
     assert deep_apart.unit_norm and deep_apart.finite and deep_apart.number

@@ -106,7 +106,9 @@ impl ExactSum {
         for read in 0..len {
             let mut y = self.get(read);
             if x.abs() < y.abs() {
-                std::mem::swap(&mut x, &mut y);
+                let tmp = x;
+                x = y;
+                y = tmp;
             }
             let hi = x + y;
             if !hi.is_finite() {
@@ -406,7 +408,7 @@ impl ExtractGraph {
         if children.len() <= 8 {
             for &c in &children {
                 assert!(c < self.num_classes, "child class out of bounds");
-                if !unique_children.contains(&c) {
+                if !contains_usize(&unique_children, c) {
                     unique_children.push(c);
                 }
             }
@@ -520,10 +522,14 @@ impl ExtractGraph {
                 }
             }
         }
-        let mut summed_acc: Vec<Vec<ExactSum>> = level_widths
-            .iter()
-            .map(|&w| vec![ExactSum::new(); w])
-            .collect();
+        let mut level_offsets = vec![0usize; self.num_levels + 1];
+        let mut total_summed = 0usize;
+        for lvl_idx in 0..self.num_levels {
+            level_offsets[lvl_idx] = total_summed;
+            total_summed += level_widths[lvl_idx];
+        }
+        level_offsets[self.num_levels] = total_summed;
+        let mut summed_acc = vec![ExactSum::new(); total_summed];
         let mut peaks = vec![0.0f64; self.num_levels];
         let mut added_acc = vec![ExactSum::new(); self.num_levels];
         for &nid in chosen_nodes {
@@ -532,8 +538,9 @@ impl ExtractGraph {
                 if lvl_idx >= self.num_levels {
                     break;
                 }
+                let base = level_offsets[lvl_idx];
                 for (s_idx, &v) in lvl.summed.iter().enumerate() {
-                    summed_acc[lvl_idx][s_idx].add(v);
+                    summed_acc[base + s_idx].add(v);
                 }
                 if lvl.peak > peaks[lvl_idx] {
                     peaks[lvl_idx] = lvl.peak;
@@ -543,7 +550,12 @@ impl ExtractGraph {
         }
         let mut levels = Vec::with_capacity(self.num_levels);
         for lvl_idx in 0..self.num_levels {
-            let summed: Vec<f64> = summed_acc[lvl_idx].iter().map(ExactSum::finish).collect();
+            let start = level_offsets[lvl_idx];
+            let end = level_offsets[lvl_idx + 1];
+            let mut summed = Vec::with_capacity(end - start);
+            for acc in &summed_acc[start..end] {
+                summed.push(acc.finish());
+            }
             levels.push(Level::new(summed, peaks[lvl_idx], added_acc[lvl_idx].finish()));
         }
         MultiLevelCost { levels }
@@ -1106,26 +1118,51 @@ pub fn build_milp_base(graph: &ExtractGraph, root: usize) -> SparseMilpBase {
     }
 }
 
-/// Core dense branch-and-bound solver operating directly on flat `Vec<Option<usize>>` choice
-/// slices (zero `BTreeMap` allocations). Returns `Some((best_choices, best_cost))` when solved
-/// within `step_budget`, or `None` when the step budget is exhausted.
+fn contains_usize(haystack: &[usize], needle: usize) -> bool {
+    let mut i = 0usize;
+    while i < haystack.len() {
+        if haystack[i] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Core iterative dense branch-and-bound solver operating directly on fixed-capacity flat arrays
+/// (zero recursion, zero `BTreeMap` allocations, zero dynamic stack growth during search).
+/// Returns `Some((best_choices, best_cost))` when solved within `step_budget`, or `None` when
+/// the step budget is exhausted.
 fn extract_exact_dag_dense_core<F>(
     graph: &ExtractGraph,
     root: usize,
     step_budget: usize,
-    best_choices: Vec<Option<usize>>,
-    best_cost: MultiLevelCost,
-    price_nodes: F,
+    mut best_choices: Vec<Option<usize>>,
+    mut best_cost: MultiLevelCost,
+    mut price_nodes: F,
 ) -> Option<(Vec<Option<usize>>, MultiLevelCost)>
 where
     F: FnMut(&[usize]) -> MultiLevelCost,
 {
     let num_classes = graph.num_classes;
+    if num_classes == 0 || root >= num_classes {
+        return Some((best_choices, best_cost));
+    }
 
     // Sort candidate nodes per class by immediate cost ascending so optimal branches appear first.
     let mut sorted_nodes: Vec<Vec<usize>> = graph.class_nodes.clone();
     for (cls, members) in sorted_nodes.iter_mut().enumerate() {
-        members.retain(|&nid| !graph.nodes[nid].unique_children.contains(&cls));
+        let mut write = 0usize;
+        let mut read = 0usize;
+        while read < members.len() {
+            let nid = members[read];
+            if !contains_usize(&graph.nodes[nid].unique_children, cls) {
+                members[write] = nid;
+                write += 1;
+            }
+            read += 1;
+        }
+        members.truncate(write);
         if members.len() == 2 {
             if graph.nodes[members[0]]
                 .cost
@@ -1139,7 +1176,7 @@ where
         }
     }
 
-    let all_non_negative = graph.nodes.iter().all(|node| {
+    let can_prune = graph.nodes.iter().all(|node| {
         node.cost.levels.iter().all(|lvl| {
             !lvl.peak.is_nan()
                 && lvl.peak >= 0.0
@@ -1149,164 +1186,182 @@ where
         })
     });
 
-    struct SearchState<'a, F> {
-        graph: &'a ExtractGraph,
-        sorted_nodes: &'a [Vec<usize>],
-        root: usize,
-        best_cost: MultiLevelCost,
-        best_choices: Vec<Option<usize>>,
-        steps: usize,
-        step_budget: usize,
-        exhausted: bool,
-        can_prune: bool,
-        visit_epoch: u32,
-        visited: Vec<u32>,
-        acyc_stack: Vec<usize>,
-        leaf_children: Vec<&'a [usize]>,
-        leaf_present: Vec<bool>,
-        leaf_nodes: Vec<usize>,
-        price_nodes: F,
+    let mut steps = 1usize;
+    if steps > step_budget {
+        return None;
     }
 
-    fn dfs<F>(
-        st: &mut SearchState<'_, F>,
-        chosen: &mut [Option<usize>],
-        chosen_vec: &mut Vec<usize>,
-        needed: &mut Vec<usize>,
-        in_needed: &mut [bool],
-    ) where
-        F: FnMut(&[usize]) -> MultiLevelCost,
-    {
-        if st.exhausted {
-            return;
-        }
-        st.steps += 1;
-        if st.steps > st.step_budget {
-            st.exhausted = true;
-            return;
+    #[derive(Clone, Copy, Default)]
+    struct BnbFrame {
+        cls: usize,
+        next_cand: usize,
+        active: bool,
+        prev_needed_len: usize,
+    }
+
+    let mut chosen = vec![None; num_classes];
+    let mut chosen_buf = vec![0usize; num_classes];
+    let mut chosen_len = 0usize;
+    let mut needed_buf = vec![0usize; num_classes];
+    let mut in_needed = vec![false; num_classes];
+    needed_buf[0] = root;
+    in_needed[root] = true;
+    let mut needed_len = 1usize;
+
+    let mut visit_epoch = 0u32;
+    let mut visited = vec![0u32; num_classes];
+    let mut acyc_stack = vec![0usize; num_classes];
+
+    let mut frames = vec![BnbFrame::default(); num_classes];
+    frames[0] = BnbFrame {
+        cls: root,
+        next_cand: 0,
+        active: false,
+        prev_needed_len: 1,
+    };
+    let mut frame_sp = 1usize;
+
+    while frame_sp > 0 {
+        let top_idx = frame_sp - 1;
+        if frames[top_idx].active {
+            let prev_len = frames[top_idx].prev_needed_len;
+            let mut i = prev_len;
+            while i < needed_len {
+                in_needed[needed_buf[i]] = false;
+                i += 1;
+            }
+            needed_len = prev_len;
+            chosen_len -= 1;
+            chosen[frames[top_idx].cls] = None;
+            frames[top_idx].active = false;
         }
 
-        // Find next undecided needed class (prefer classes with smallest branching factor).
-        let mut pick_idx: Option<usize> = None;
+        let cls = frames[top_idx].cls;
+        let cands = &sorted_nodes[cls];
+        let cand_idx = frames[top_idx].next_cand;
+        if cand_idx >= cands.len() {
+            frame_sp -= 1;
+            continue;
+        }
+        frames[top_idx].next_cand = cand_idx + 1;
+        let nid = cands[cand_idx];
+
+        chosen[cls] = Some(nid);
+        chosen_buf[chosen_len] = nid;
+        chosen_len += 1;
+
+        let feasible = is_partial_acyclic_dense(
+            graph,
+            cls,
+            &chosen,
+            &mut visit_epoch,
+            &mut visited,
+            &mut acyc_stack,
+        );
+        if !feasible {
+            chosen_len -= 1;
+            chosen[cls] = None;
+            if frames[top_idx].next_cand >= cands.len() {
+                frame_sp -= 1;
+            }
+            continue;
+        }
+
+        let mut evaluated_cost: Option<MultiLevelCost> = None;
+        if can_prune {
+            let partial_cost = price_nodes(&chosen_buf[..chosen_len]);
+            if partial_cost.strictly_worse_lower_bound(&best_cost) {
+                chosen_len -= 1;
+                chosen[cls] = None;
+                if frames[top_idx].next_cand >= cands.len() {
+                    frame_sp -= 1;
+                }
+                continue;
+            }
+            evaluated_cost = Some(partial_cost);
+        }
+
+        let prev_needed_len = needed_len;
+        for &ch in &graph.nodes[nid].unique_children {
+            if chosen[ch].is_none() && !in_needed[ch] {
+                in_needed[ch] = true;
+                needed_buf[needed_len] = ch;
+                needed_len += 1;
+            }
+        }
+
+        steps += 1;
+        if steps > step_budget {
+            return None;
+        }
+
+        // Find next undecided needed class (prefer smallest branching factor).
+        let mut pick_cls: Option<usize> = None;
         let mut pick_branch = usize::MAX;
-        for (i, &cls) in needed.iter().enumerate() {
-            if chosen[cls].is_none() {
-                let deg = st.sorted_nodes[cls].len();
+        let mut ni = 0usize;
+        while ni < needed_len {
+            let c = needed_buf[ni];
+            if chosen[c].is_none() {
+                let deg = sorted_nodes[c].len();
                 if deg < pick_branch {
                     pick_branch = deg;
-                    pick_idx = Some(i);
+                    pick_cls = Some(c);
                     if deg <= 1 {
                         break;
                     }
                 }
             }
+            ni += 1;
         }
 
-        let Some(idx) = pick_idx else {
-            // Complete DAG! Verify acyclicity + reachability with preallocated flat arrays.
-            let n = st.graph.num_classes;
-            let empty: &[usize] = &[];
-            for cls in 0..n {
-                if let Some(nid) = chosen[cls] {
-                    st.leaf_present[cls] = true;
-                    st.leaf_children[cls] = st.graph.nodes[nid].unique_children.as_slice();
-                } else {
-                    st.leaf_present[cls] = false;
-                    st.leaf_children[cls] = empty;
+        if let Some(next_cls) = pick_cls {
+            if pick_branch == 0 {
+                let mut i = prev_needed_len;
+                while i < needed_len {
+                    in_needed[needed_buf[i]] = false;
+                    i += 1;
                 }
+                needed_len = prev_needed_len;
+                chosen_len -= 1;
+                chosen[cls] = None;
+                if frames[top_idx].next_cand >= cands.len() {
+                    frame_sp -= 1;
+                }
+                continue;
             }
-            if let Some(reach) =
-                check_acyclic_dense(n, st.root, &st.leaf_children, &st.leaf_present)
-            {
-                st.leaf_nodes.clear();
-                for cls in 0..n {
-                    if reach[cls]
-                        && let Some(nid) = chosen[cls]
-                    {
-                        st.leaf_nodes.push(nid);
-                    }
-                }
-                let leaf_cost = (st.price_nodes)(&st.leaf_nodes);
-                if leaf_cost.cmp_exact(&st.best_cost) == Ordering::Less {
-                    st.best_cost = leaf_cost;
-                    for cls in 0..n {
-                        st.best_choices[cls] = if reach[cls] { chosen[cls] } else { None };
-                    }
-                }
+            frames[top_idx].active = true;
+            frames[top_idx].prev_needed_len = prev_needed_len;
+            frames[frame_sp] = BnbFrame {
+                cls: next_cls,
+                next_cand: 0,
+                active: false,
+                prev_needed_len: needed_len,
+            };
+            frame_sp += 1;
+        } else {
+            // By invariant every chosen class was added via a live root-reachable edge and
+            // passed `is_partial_acyclic_dense` on insertion, so `chosen` is a complete acyclic
+            // DAG rooted at `root` whose exact node set is `&chosen_buf[..chosen_len]`.
+            let leaf_cost = evaluated_cost.unwrap_or_else(|| price_nodes(&chosen_buf[..chosen_len]));
+            if leaf_cost.cmp_exact(&best_cost) == Ordering::Less {
+                best_cost = leaf_cost;
+                best_choices.copy_from_slice(&chosen);
             }
-            return;
-        };
-
-        let cls = needed[idx];
-        let candidates = &st.sorted_nodes[cls];
-        for &nid in candidates {
-            chosen[cls] = Some(nid);
-            chosen_vec.push(nid);
-            let feasible = is_partial_acyclic_dense(
-                st.graph,
-                cls,
-                chosen,
-                &mut st.visit_epoch,
-                &mut st.visited,
-                &mut st.acyc_stack,
-            );
-            let within_bound = feasible
-                && (!st.can_prune
-                    || !(st.price_nodes)(chosen_vec).strictly_worse_lower_bound(&st.best_cost));
-            if within_bound {
-                let prev_len = needed.len();
-                for &ch in &st.graph.nodes[nid].unique_children {
-                    if chosen[ch].is_none() && !in_needed[ch] {
-                        in_needed[ch] = true;
-                        needed.push(ch);
-                    }
-                }
-                dfs(st, chosen, chosen_vec, needed, in_needed);
-                for &ch in &needed[prev_len..] {
-                    in_needed[ch] = false;
-                }
-                needed.truncate(prev_len);
+            let mut i = prev_needed_len;
+            while i < needed_len {
+                in_needed[needed_buf[i]] = false;
+                i += 1;
             }
-            chosen_vec.pop();
+            needed_len = prev_needed_len;
+            chosen_len -= 1;
             chosen[cls] = None;
-            if st.exhausted {
-                return;
+            if frames[top_idx].next_cand >= cands.len() {
+                frame_sp -= 1;
             }
         }
     }
 
-    let empty: &[usize] = &[];
-    let mut st = SearchState {
-        graph,
-        sorted_nodes: &sorted_nodes,
-        root,
-        best_cost,
-        best_choices,
-        steps: 0,
-        step_budget,
-        exhausted: false,
-        can_prune: all_non_negative,
-        visit_epoch: 0,
-        visited: vec![0u32; num_classes],
-        acyc_stack: Vec::with_capacity(num_classes),
-        leaf_children: vec![empty; num_classes],
-        leaf_present: vec![false; num_classes],
-        leaf_nodes: Vec::with_capacity(num_classes),
-        price_nodes,
-    };
-    let mut chosen = vec![None; num_classes];
-    let mut chosen_vec = Vec::with_capacity(num_classes);
-    let mut needed = Vec::with_capacity(num_classes);
-    let mut in_needed = vec![false; num_classes];
-    needed.push(root);
-    in_needed[root] = true;
-    dfs(&mut st, &mut chosen, &mut chosen_vec, &mut needed, &mut in_needed);
-
-    if st.exhausted {
-        None
-    } else {
-        Some((st.best_choices, st.best_cost))
-    }
+    Some((best_choices, best_cost))
 }
 
 /// Exact multi-level DAG extraction via native Rust branch-and-bound sharing the exact same
@@ -1376,14 +1431,14 @@ pub fn extract_exact_dag(
 }
 
 /// Checks that inserting a choice at `start_cls` does not close any cycle in the partial choice slice
-/// using preallocated scratch buffers (zero heap allocations per B&B branch).
+/// using preallocated fixed-capacity scratch buffers (zero heap allocations per B&B branch).
 fn is_partial_acyclic_dense(
     graph: &ExtractGraph,
     start_cls: usize,
     chosen: &[Option<usize>],
     visit_epoch: &mut u32,
     visited: &mut [u32],
-    stack: &mut Vec<usize>,
+    stack: &mut [usize],
 ) -> bool {
     *visit_epoch = visit_epoch.wrapping_add(1);
     if *visit_epoch == 0 {
@@ -1391,7 +1446,7 @@ fn is_partial_acyclic_dense(
         *visit_epoch = 1;
     }
     let epoch = *visit_epoch;
-    stack.clear();
+    let mut sp = 0usize;
     if let Some(nid) = chosen[start_cls] {
         for &ch in &graph.nodes[nid].unique_children {
             if ch == start_cls {
@@ -1399,11 +1454,14 @@ fn is_partial_acyclic_dense(
             }
             if chosen[ch].is_some() && visited[ch] != epoch {
                 visited[ch] = epoch;
-                stack.push(ch);
+                stack[sp] = ch;
+                sp += 1;
             }
         }
     }
-    while let Some(cur) = stack.pop() {
+    while sp > 0 {
+        sp -= 1;
+        let cur = stack[sp];
         if cur == start_cls {
             return false;
         }
@@ -1414,7 +1472,8 @@ fn is_partial_acyclic_dense(
                 }
                 if chosen[ch].is_some() && visited[ch] != epoch {
                     visited[ch] = epoch;
-                    stack.push(ch);
+                    stack[sp] = ch;
+                    sp += 1;
                 }
             }
         }
@@ -1726,7 +1785,7 @@ mod kani_proofs {
     /// optimum even when seeded with the greedy trap).
     #[kani::proof]
     #[kani::solver(cadical)]
-    #[kani::unwind(10)]
+    #[kani::unwind(16)]
     fn kani_branching_diamond_exact_extraction_matches_exhaustive() {
         let d1: u8 = kani::any();
         let u1: u8 = kani::any();
@@ -1887,7 +1946,7 @@ mod kani_proofs {
     /// equals the exhaustive 2-level lexicographic optimum.
     #[kani::proof]
     #[kani::solver(cadical)]
-    #[kani::unwind(10)]
+    #[kani::unwind(16)]
     fn kani_two_level_diamond_exact_extraction_matches_exhaustive() {
         let eps = 2.0_f64.powi(-45);
         let d1_eps: u8 = kani::any();

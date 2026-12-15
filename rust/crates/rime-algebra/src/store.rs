@@ -368,12 +368,11 @@ mod kani_proofs {
     }
 
     /// Verifies the FULL production `encode_entry` -> `decode_entry` pipeline INCLUDING the real
-    /// BLAKE3 checksum trailer: exact payload recovery and truncation rejection for ANY shorter
-    /// symbolic length without panic (header tamper is proven symbolically above).
+    /// BLAKE3 checksum trailer for exact payload recovery.
     #[kani::proof]
     #[kani::solver(cadical)]
     #[kani::unwind(96)]
-    fn verify_encode_decode_entry_full_blake3_roundtrip_and_trunc() {
+    fn verify_encode_decode_entry_full_blake3_roundtrip() {
         let key = [0xA5u8; 32];
         let payload = [0x12u8, 0x34, 0x56, 0x78];
 
@@ -381,11 +380,19 @@ mod kani_proofs {
         assert_eq!(encoded.len(), HEADER_BYTES + payload.len() + CHECKSUM_BYTES);
         let decoded = decode_entry(&key, &encoded).expect("valid BLAKE3 frame must decode");
         assert_eq!(decoded, &payload);
+    }
 
-        // Any symbolic truncation below minimum header+checksum must fail cleanly without panic.
+    /// Verifies that ANY symbolic truncation below the minimum 84-byte `RIMEDER1` frame size
+    /// (52-byte header + 32-byte BLAKE3 trailer) is rejected cleanly by `decode_entry` without
+    /// panicking or attempting an out-of-bounds slice.
+    #[kani::proof]
+    #[kani::unwind(96)]
+    fn verify_decode_entry_truncated_never_panics() {
+        let key = [0xA5u8; 32];
+        let raw = [0u8; HEADER_BYTES + CHECKSUM_BYTES - 1];
         let trunc_len: usize = kani::any();
-        kani::assume(trunc_len < HEADER_BYTES + CHECKSUM_BYTES);
-        assert!(decode_entry(&key, &encoded[..trunc_len]).is_err());
+        kani::assume(trunc_len <= raw.len());
+        assert!(decode_entry(&key, &raw[..trunc_len]).is_err());
     }
 
     /// Verifies that ANY symbolic single-bit mismatch in the expected 32-byte key is rejected by
