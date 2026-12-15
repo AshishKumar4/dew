@@ -1432,9 +1432,10 @@ def _gathered(instruction, operands) -> Dims:
     start indices', in order, with an operand batching dimension's beside its indices' own; or as its
     `output_dims` frontend attribute states it, as a custom call's (`_custom`): a gather through a slot
     table its program generates, whose rows its caller proves (an expert dispatch's routes). One stated
-    unknown (null) states nothing: it is read as any gather."""
+    unknown (null) states nothing, nor one of another rank than the gather XLA compiled (its own,
+    canonicalized past what its caller stated, a unit index dimension added): it is read as any gather."""
     stated = json.loads(instruction.frontend_attributes.map.get("output_dims") or "[null]")
-    if stated and stated[0] is not None:
+    if stated and stated[0] is not None and len(stated[0]) == len(instruction.shape.dimensions):
         return _stated_dims(stated[0], operands)
     numbers, (operand, indices) = instruction.gather_dimension_numbers, operands[:2]
     offsets = list(numbers.offset_dims)
