@@ -624,6 +624,35 @@ def written_price(region: terms.Region, schedule) -> cost.Seconds:
                          cost_model=cost.model(region, schedule))[1]
 
 
+def test_a_body_kept_as_written_is_read_back_whatever_the_process_tuned(tmp_path, monkeypatch):
+    """The bodies the pass leaves as written are kept by what their rewrite reads, never by how many times the
+    process's kernel picks changed (`_cache.KERNEL_TUNES`, a count no other process shares): those a
+    process kept after its tuning changed a pick (a cold start's) are read back where none changed (its
+    warm restart's), each a hit and none walked again."""
+    from dew import _cache
+
+    def stepped(x, step=lambda carry, row: (jnp.tanh(carry + row), carry * 2.0)):
+        return jax.lax.scan(step, x[0], x)[1]
+
+    monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path))
+    x = rows(4, (6, 8))[0]
+
+    def counted(function) -> tuple[int, int]:
+        before = records.stored(process=True)
+        jax.make_jaxpr(algebra.rewritten(function, kernels=True))(x)
+        after = records.stored(process=True)
+        return after.get("hit", 0) - before.get("hit", 0), after.get("miss", 0) - before.get("miss", 0)
+
+    tunes = _cache.KERNEL_TUNES.get_global()
+    _cache.KERNEL_TUNES.set_global(tunes + 1)
+    try:
+        _, kept = counted(stepped)
+    finally:
+        _cache.KERNEL_TUNES.set_global(tunes)
+    program._STRUCTURAL_CLOSED.clear()
+    assert kept >= 1 and counted(lambda x: stepped(x, lambda c, r: (jnp.tanh(c + r), c * 2.0))) == (kept, 0)
+
+
 def test_a_rule_set_registered_after_a_rewrite_reaches_the_programs_rewritten_after_it(tmp_path):
     """A set registered after a rewrite reaches the next rewrite of a window of its structure and of the held
     branch body, and a program whose only math is its left side, read at its own head (`rules.heads`)."""
