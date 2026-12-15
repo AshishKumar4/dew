@@ -22,6 +22,7 @@ UNSTATED = frozenset({
     "dew.algebra.tangents._OVERRIDES",
     "dew.algebra.tangents._STOOD_READ",
     "dew.algebra.terms._RESOLVED",
+    "dew.algebra.terms._PLACED",
     "dew.algebra.terms._SIZED",
     "dew.algebra.terms._UNSIZED_DIGESTS",
     "dew.collective._READS_HOME",
