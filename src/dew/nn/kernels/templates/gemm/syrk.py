@@ -130,18 +130,26 @@ def _swizzled_columns_out(smem, dest, row_start, col_start, *, swizzle: int) -> 
     """Drain already-staged swizzled SMEM `[rows, cols]` transposed into `dest[col_start + c, row_start + r]`
     on `mma.sync` (`sm80`/`sm86`/`sm89`/`sm120`) with 0 bank conflicts and coalesced 128B global stores."""
     scalar = plgpu.Layout.WG_SPLAT(())
+    transforms = ((plgpu.PlainTransform(),) if swizzle == swizzling.UNSWIZZLED
+                  else swizzling.swizzle_transforms(smem.dtype, swizzle))
+    starts = jnp.asarray(row_start, jnp.int32), jnp.asarray(col_start, jnp.int32)
+    plgpu.inline_mgpu(arg_types=(plgpu.RefType(transforms), plgpu.RefType(), scalar, scalar))(
+        TransposedPieces(swizzle))(smem, dest, *starts)
 
-    def emit(ctx, smem_ref, dest_ref, r_start_val, c_start_val):
+
+@dataclasses.dataclass(frozen=True)
+class TransposedPieces:
+    """`_swizzled_columns_out`'s body (`plgpu.inline_mgpu`'s, `_emit_transposed_pieces` at `swizzle`): a form
+    of its own type, so a launch holding it is keyed by its fields (`kept_lowerings`), not its identity."""
+
+    swizzle: int
+
+    def __call__(self, ctx, smem, dest, row_start, col_start) -> None:
         del ctx
         from dew.nn.kernels.templates import gathered
 
-        _emit_transposed_pieces(smem_ref, dest_ref, gathered.splat_value(r_start_val),
-                                gathered.splat_value(c_start_val), swizzle=swizzle)
-
-    transforms = ((plgpu.PlainTransform(),) if swizzle == swizzling.UNSWIZZLED
-                  else swizzling.swizzle_transforms(smem.dtype, swizzle))
-    plgpu.inline_mgpu(arg_types=(plgpu.RefType(transforms), plgpu.RefType(), scalar, scalar))(emit)(
-        smem, dest, jnp.asarray(row_start, jnp.int32), jnp.asarray(col_start, jnp.int32))
+        _emit_transposed_pieces(smem, dest, gathered.splat_value(row_start), gathered.splat_value(col_start),
+                                swizzle=self.swizzle)
 
 
 def _store_transposed_vec4(base, element, row_stride: int, col_stride: int, dest_row, dest_col, words,

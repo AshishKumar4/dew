@@ -20,6 +20,7 @@ arithmetic is
 SiLU's sigmoid one quotient, the norm's root and inverse each rounded once.
 """
 
+import dataclasses
 import functools
 import math
 from collections.abc import Callable
@@ -207,18 +208,26 @@ def read_taps(ref, columns, count: int, lanes_: int, *, interpret: bool) -> tupl
         return tuple(weights[:, tap] for tap in range(count))
     tap_vector = plgpu.ShapeDtypeStruct((lanes_,), jnp.dtype(jnp.float32), layout=scan.blocked(lanes_))
     inline = plgpu.inline_mgpu(arg_types=(side_by_side,), return_type=(tap_vector,) * count)
-    return inline(functools.partial(_split_taps, lanes_=lanes_, count=count))(weights)
+    return inline(SplitTaps(lanes_, count))(weights)
 
 
-def _split_taps(_, held, *, lanes_: int, count: int) -> tuple:
-    """`read_taps`' body (`plgpu.inline_mgpu`'s): a thread's register of its lanes' taps side by side, a
-    vector of its lanes a tap (`vector.shuffle` of every `count`-th element from the tap's)."""
-    width = lanes_ // scan.THREADS
-    (register,) = held.registers.flat
-    lane = fa.WGStridedFragLayout((lanes_,), vec_size=width)
-    return tuple(fa.FragmentedArray(_registers=np.array([vector_dialect.shuffle(
-        register, register, list(range(tap, width * count, count)))], dtype=object), _layout=lane,
-        _is_signed=None) for tap in range(count))
+@dataclasses.dataclass(frozen=True)
+class SplitTaps:
+    """`read_taps`' body (`plgpu.inline_mgpu`'s): a thread's register of its lanes' `count` taps side by side,
+    a vector of its lanes a tap (`vector.shuffle` of every `count`-th element from the tap's). A form of its
+    own type, so a launch holding it is keyed by its fields (`kept_lowerings`), not its identity."""
+
+    lanes: int
+    count: int
+
+    def __call__(self, ctx, held) -> tuple:
+        del ctx
+        width, count = self.lanes // scan.THREADS, self.count
+        (register,) = held.registers.flat
+        lane = fa.WGStridedFragLayout((self.lanes,), vec_size=width)
+        return tuple(fa.FragmentedArray(_registers=np.array([vector_dialect.shuffle(
+            register, register, list(range(tap, width * count, count)))], dtype=object), _layout=lane,
+            _is_signed=None) for tap in range(count))
 
 
 class _Piece:
@@ -376,7 +385,7 @@ def _per_thread(values: jax.Array, *, interpret: bool) -> jax.Array:
     single = plgpu.ShapeDtypeStruct((scan.THREADS,), jnp.dtype(jnp.float32),
                                     layout=scan.blocked(scan.THREADS))
     given = plgpu.Layout.WG_SPLAT(()) if values.ndim == 0 else scan.blocked(values.shape[0])
-    return plgpu.inline_mgpu(arg_types=(given,), return_type=single)(lambda ctx, x: _resized(x, 1))(values)
+    return plgpu.inline_mgpu(arg_types=(given,), return_type=single)(Resized(1))(values)
 
 
 def _spread(values: jax.Array, lanes_: int, *, interpret: bool) -> jax.Array:
@@ -386,8 +395,21 @@ def _spread(values: jax.Array, lanes_: int, *, interpret: bool) -> jax.Array:
     if interpret:
         return jnp.repeat(values, width)
     spread = plgpu.ShapeDtypeStruct((lanes_,), jnp.dtype(jnp.float32), layout=scan.blocked(lanes_))
-    return plgpu.inline_mgpu(arg_types=(scan.blocked(scan.THREADS),), return_type=spread)(
-        lambda ctx, x: _resized(x, width))(values)
+    return plgpu.inline_mgpu(arg_types=(scan.blocked(scan.THREADS),), return_type=spread)(Resized(width))(
+        values)
+
+
+@dataclasses.dataclass(frozen=True)
+class Resized:
+    """`_per_thread`'s and `_spread`'s body (`plgpu.inline_mgpu`'s): a thread's register resized to `width`
+    positions (`_resized`). A form of its own type, so a launch holding it is keyed by its fields
+    (`kept_lowerings`), not its identity."""
+
+    width: int
+
+    def __call__(self, ctx, x: fa.FragmentedArray) -> fa.FragmentedArray:
+        del ctx
+        return _resized(x, self.width)
 
 
 def _resized(x: fa.FragmentedArray, width: int) -> fa.FragmentedArray:

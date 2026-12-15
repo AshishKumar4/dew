@@ -62,12 +62,16 @@ if TYPE_CHECKING:
     from dew.nn.kernels.templates.fed import Feed
 
 
-def _fenced(ctx) -> None:
+@dataclasses.dataclass(frozen=True)
+class Fenced:
     """An inline body (`plgpu.inline_mgpu`) ordering the thread's global writes the async proxy made (TMA's)
     before its generic loads (PTX's `fence.proxy.async.global`); it returns nothing, an inline body's
-    results its returned values alone. A fence alone: no work a count prices."""
-    del ctx
-    nvvm.fence_proxy(nvvm.ProxyKind.async_global)
+    results its returned values alone. A fence alone: no work a count prices. A form of its own type, so a
+    launch holding it is keyed by it (`kept_lowerings`), not its identity."""
+
+    def __call__(self, ctx) -> None:
+        del ctx
+        nvvm.fence_proxy(nvvm.ProxyKind.async_global)
 
 
 def _staged_swizzle(shape: tuple, dtype, consumers: int) -> int | None:
@@ -583,7 +587,7 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         # TMA wrote them in the async proxy; the threads' loads read in the generic one (PTX's proxy fence).
         if interpret:
             return
-        plgpu.inline_mgpu()(_fenced)()
+        plgpu.inline_mgpu()(Fenced())()
 
     def moved_partials(self, summed, partials, opening, opened, first, gathered, store, combine, *,
                        interpret: bool, exchange: PartialBuffers | None) -> tuple[Callable, Callable] | None:
