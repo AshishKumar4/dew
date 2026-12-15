@@ -38,7 +38,7 @@ def install(directory: str | None, *, identity: Callable[[str], str | None]) -> 
 def _operand(value) -> Hashable:
     """The Pallas-specific parts of a kernel's structural key. Effects refer to operand indices,
     never to the process's effect objects. Unknown parameters keep a kernel local."""
-    from jax._src import config as jax_config
+    from jax._src import config as jax_config, linear_util
     from jax._src.named_sharding import UNSPECIFIED
     from jax._src.pallas import core as pallas
     from jax._src.pallas.mosaic_gpu import core as gpu
@@ -63,6 +63,11 @@ def _operand(value) -> Hashable:
     if type(value) in (state.ReadEffect, state.WriteEffect, state.AccumEffect):
         # The owning equation records the operand positions below in canonical order.
         return ()
+    if type(value) is linear_util.WrappedFun:
+        # A custom derivative's rule (`custom_jvp_call`'s `jvp_jaxpr_fun`, `custom_vjp_call`'s `bwd`: a gated
+        # delta rule's softplus, `jnp.logaddexp`'s), which a kernel's body lowered or counted never reads: its
+        # body is lowered, not differentiated.
+        return ("derivative rule",)
     if type(value) is pallas.AbstractRefUnion:
         return structural((value.refs, value.kind))
     if type(value) in (state.AbstractRef, gpu.WGMMAAbstractAccumulatorRef, gpu.AbstractTMEMRef):

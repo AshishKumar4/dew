@@ -440,6 +440,25 @@ def test_a_kernel_body_splitting_its_tiles_runs_keeps_a_program_every_process_st
     assert portable and also and eights != sixteens, (eights, sixteens)
 
 
+def test_a_kernel_body_holding_a_custom_derivative_keeps_a_program_every_process_states():
+    """A kernel's body holding a function of a custom derivative (`jnp.logaddexp`'s, a gated delta rule's
+    softplus gate in a grouped matmul's epilogue) has a program every process states: its derivative's rule
+    is none of what its lowering reads, where its closure kept the kernel's lowering keyed by none."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import kept_lowerings
+
+    def body(x_ref, o_ref):
+        o_ref[...] = jnp.logaddexp(x_ref[...], 0.0)
+
+    kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((128, 128), jnp.float32))
+    closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((128, 128), jnp.float32))
+    launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
+    _, portable = kept_lowerings.hooked_program(launch.params["jaxprs"][0])
+    assert portable
+
+
 @COMPILES_ON_CPU
 def test_a_kernel_named_again_under_other_choices_and_recordings_reads_the_first_lowering():
     """A launch's kernel named first while a compile-only GPU certifies it for its binaries alone and a
