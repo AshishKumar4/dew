@@ -1466,12 +1466,15 @@ def _gathered(instruction, operands) -> Dims:
 
 def _loop(initial, called, evaluate):
     """A while loop's provenance: its state's, its body's output joined into it until the body adds nothing
-    (sets only grow, so it ends)."""
-    body = called[0]  # XLA's while names its body first, its condition second.
+    (sets only grow, so it ends); its condition reads that state too, so its own buffers (its parameter, a
+    view of the loop's state XLA allocates apart: a ragged dot's groups loop's) descend as the state does."""
+    body, condition = called[0], called[1:]  # XLA's while names its body first, its condition second.
     state = initial
     while True:
         joined = _joined(state, evaluate(body, {0: state}))
         if joined == state:
+            for reading in condition:
+                evaluate(reading, {0: state})
             return state
         state = joined
 

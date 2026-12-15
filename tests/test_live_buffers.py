@@ -195,6 +195,38 @@ def test_a_gather_through_a_generated_table_keeps_the_rows_its_caller_states():
     assert gathered("[[[[0,0]],[[0,1]]]]") == (frozenset({(0, 0)}), frozenset({(0, 1)}))
 
 
+def test_a_loops_condition_reads_its_state_as_its_body_does():
+    """A while loop's condition, whose parameter XLA may allocate apart from the loop's state (a ragged dot's
+    groups loop on a GPU), reads that state as its body does: its parameter descends from the rows the state
+    holds, where the condition was never read and every buffer of its own was unknown."""
+    from live_buffers_support import descended
+
+    found = descended(
+        "HloModule m, entry_computation_layout={(f32[8,4]{1,0})->(s32[], f32[8,4]{1,0})}\n\n"
+        "body {\n"
+        "  p = (s32[], f32[8,4]{1,0}) parameter(0)\n"
+        "  i = s32[] get-tuple-element(p), index=0\n"
+        "  x = f32[8,4]{1,0} get-tuple-element(p), index=1\n"
+        "  one = s32[] constant(1)\n"
+        "  j = s32[] add(i, one)\n"
+        "  y = f32[8,4]{1,0} add(x, x)\n"
+        "  ROOT t = (s32[], f32[8,4]{1,0}) tuple(j, y)\n"
+        "}\n\n"
+        "cond {\n"
+        "  state = (s32[], f32[8,4]{1,0}) parameter(0)\n"
+        "  k = s32[] get-tuple-element(state), index=0\n"
+        "  n = s32[] constant(3)\n"
+        "  ROOT lt = pred[] compare(k, n), direction=LT\n"
+        "}\n\n"
+        "ENTRY e {\n"
+        "  rows = f32[8,4]{1,0} parameter(0)\n"
+        "  zero = s32[] constant(0)\n"
+        "  init = (s32[], f32[8,4]{1,0}) tuple(zero, rows)\n"
+        "  ROOT w = (s32[], f32[8,4]{1,0}) while(init), condition=cond, body=body\n"
+        "}\n")
+    assert found.get("state") == [(), (frozenset({(0, 0)}), frozenset({(0, 1)}))], found.get("state")
+
+
 def test_a_value_named_past_a_nested_fusions_result_is_kept_inside():
     """Walk nested fusions through the output slot read by the caller."""
     from live_buffers_support import read
