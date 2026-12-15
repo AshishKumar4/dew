@@ -1139,8 +1139,11 @@ def _fused_terms(hidden, table, labels, weights, z_loss: float, cap, columns: _C
             assert top is not None
             values.append(top[1])
         if gradients:
-            weight = jax.lax.dynamic_slice_in_dim(weights, start, size).astype(work)
-            z_cotangent = (jnp.where(weight != 0, 2 * z_loss * log_z * weight, 0) if z_loss
+            weight, *apart = (jax.lax.dynamic_slice_in_dim(each, start, size).astype(work)
+                              for each in weights)
+            # The z-loss's own weights where its loss gives them apart (`fused_head_loss`'s `z_weights`).
+            z_weight = apart[0] if apart else weight
+            z_cotangent = (jnp.where(z_weight != 0, 2 * z_loss * log_z * z_weight, 0) if z_loss
                            else jnp.zeros_like(weight))
             d_states, d_matrix, terms = backward(peaks, masses, rests, weight, z_cotangent)
             d_columns = jax.tree.map(added_to, d_columns, terms)
@@ -1174,12 +1177,18 @@ def _chunk_gradients(logits, pullback, excluded, targets, matrix, states, operan
     return d_states, d_matrix, terms
 
 
-def _fused_total(losses, log_z, weights, z_loss: float):
-    """The weighted sum of the losses and the z-loss, summed as `Objective.row_mean` sums."""
-    active = weights != 0
+def _fused_total(losses, log_z, weights: tuple[jax.Array, ...], z_loss: float):
+    """The weighted sum of the losses and the z-loss, summed as `Objective.row_mean` sums: the losses'
+    weights and, where given apart, the z-loss's (`fused_head_loss`'s `z_weights`)."""
+    weight, *apart = weights
+    active = weight != 0
     kept_losses = jnp.where(active, losses, 0)
-    terms = (kept_losses + z_loss * jnp.square(jnp.where(active, log_z, 0)) if z_loss else kept_losses)
-    return weighted_total(terms, weights, 0)[0]
+    if not apart:
+        terms = (kept_losses + z_loss * jnp.square(jnp.where(active, log_z, 0)) if z_loss else kept_losses)
+        return weighted_total(terms, weight, 0)[0]
+    (z_weight,) = apart
+    total = weighted_total(kept_losses, weight, 0)[0]
+    return total + z_loss * weighted_total(jnp.square(jnp.where(z_weight != 0, log_z, 0)), z_weight, 0)[0]
 
 
 def _fused(hidden, table, labels, weights, columns, z_loss: float, cap, chunk: int,
@@ -1255,11 +1264,17 @@ def fused_tokens(tokens: int, vocab: int, tile: tuple[int, int] | None = None) -
 
 
 def fused_head_loss(hidden, head: OutputTable, targets, weights, *, z_loss: float = 0.0,
-                    tile: tuple[int, int] | None = None, predict: bool = True, temperature: float = 1.0,
+                    z_weights: jax.Array | None = None, tile: tuple[int, int] | None = None,
+                    predict: bool = True, temperature: float = 1.0,
                     excluded: int | None = None) -> tuple[jax.Array, Terms]:
     """The weighted sum of `head.logits(hidden)`'s cross entropies at
     `targets` and PaLM's z-loss, sum of w (ce + z_loss log Z^2), with each
     token's loss, top-1 column (None unless `predict`) and log Z beside it.
+    `z_weights` weigh the z-loss's terms apart from the cross entropy's, sum of
+    w ce + z_loss sum of v log Z^2 (`[...]` like `targets`, no gradient): a
+    loss that scales one head's cross entropy by a share its z-loss takes whole
+    (the final exit of a looped decoder whose loss weighs its passes); the
+    cross entropy's `weights` where None.
 
     Only the sum carries a gradient, and its gradient is taken in the forward
     pass, Liger's fused linear cross entropy: a chunk of tokens
@@ -1279,8 +1294,10 @@ def fused_head_loss(hidden, head: OutputTable, targets, weights, *, z_loss: floa
     head's gradient leaves reduce-scattered (`_sharded_head`). `excluded` is
     a column the softmax gives no mass, as in `chunked_cross_entropy`.
     """
-    if hidden.shape[:-1] != targets.shape or weights.shape != targets.shape:
-        raise ValueError(f"{hidden.shape[:-1]} states, {targets.shape} targets and {weights.shape} weights")
+    weighing = (weights,) if z_weights is None else (weights, z_weights)
+    if hidden.shape[:-1] != targets.shape or any(each.shape != targets.shape for each in weighing):
+        raise ValueError(f"{hidden.shape[:-1]} states, {targets.shape} targets and "
+                         f"{[each.shape for each in weighing]} weights")
     states = head.states(hidden)
     precision = _observed(_head_product(head, states))
     held = head.product_matrix(states)
@@ -1290,21 +1307,21 @@ def fused_head_loss(hidden, head: OutputTable, targets, weights, *, z_loss: floa
 
     def summed(hidden, table, targets, excluded, cap, columns):
         del excluded, cap  # Static here, closed over below.
-        labels, weights = targets
+        labels, *weighed = targets
         chunk = fused_tokens(labels.size, table.shape[0], tile)
         total, (losses, predicted, log_z) = _fused(
             hidden.reshape(-1, hidden.shape[-1]), table, labels.reshape(-1),
-            jax.lax.stop_gradient(weights.reshape(-1)), columns, *statics, chunk, precision, predict,
-            float(temperature), None if excluded_column is None else int(excluded_column))
+            tuple(jax.lax.stop_gradient(each.reshape(-1)) for each in weighed), columns, *statics, chunk,
+            precision, predict, float(temperature), None if excluded_column is None else int(excluded_column))
         shaped = None if predicted is None else predicted.reshape(labels.shape)
         return total, (losses.reshape(labels.shape), shaped, log_z.reshape(labels.shape))
 
     excluded_column = excluded
     mesh = jax.sharding.get_abstract_mesh()
     if mesh.empty:
-        return summed(states, table, (targets, weights), None, None, columns)
-    shares, terms = _sharded_head(mesh, states, table, (targets, weights), None, None, columns, summed, None,
-                                  predict=predict)
+        return summed(states, table, (targets, *weighing), None, None, columns)
+    shares, terms = _sharded_head(mesh, states, table, (targets, *weighing), None, None, columns, summed,
+                                  None, predict=predict)
     return jnp.sum(shares), terms
 
 
