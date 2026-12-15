@@ -54,12 +54,14 @@ from dew.telemetry.instrumentation import Origins, entry_weights
 from dew.training._lowering import Routed, kernel_report, routed
 from dew.training._windows import window_shapes
 from dew.training.ahead import stepping_whole, whole_steps
+from dew.training.candidate import Candidate
 from dew.training.diloco import group_of
 from dew.training.distributed import microbatch, microbatch_shapes
 from dew.training.memory import layer_gathers, resident_on, step_options, unlimited
 from dew.training.model_flops import batch_consumed, batch_tokens, model_inputs
 from dew.training.narrow import (
     HandedCopies,
+    at_copies,
     dict_keys,
     forward_copies,
     handed_in,
@@ -69,7 +71,7 @@ from dew.training.narrow import (
     state_reads,
     stored_root,
 )
-from dew.training.planning import Candidate, splits
+from dew.training.planning import splits
 from dew.training.stages import StageLocal
 from dew.training.staging import fetched_state
 from dew.training.transaction import (
@@ -190,9 +192,10 @@ class Stepping[LossT, EffectsT]:
     validation: Callable[[TrainState], Validation]
 
     def transaction(self, shapes, split: int, *, sampled: bool = False, separate: bool = False,
-                    copies: dict | None = None, shardings: Placement[TrainState] | None = None
-                    ) -> Transaction:
-        """The host, device and separate commit all apply one update policy."""
+                    copies: dict | None = None, shardings: Placement[TrainState] | None = None,
+                    once: frozenset[tuple[str, ...]] = frozenset()) -> Transaction:
+        """The host, device and separate commit all apply one update policy. `once` are the copies one
+        narrowing read reads once (`Reads.once`), whose gradients the step takes at them (`at_copies`)."""
         settings = self.settings
         resting = {} if shardings is None else {
             field: getattr(shardings, field) for field in COMMIT_FIELDS if field in settings.layout.host}
@@ -201,7 +204,10 @@ class Stepping[LossT, EffectsT]:
                            inspection=settings.inspection if sampled else None, skip=settings.skip_nonfinite,
                            apart=separate, resting=resting, calls=self.sampled_passes,
                            placed=None if shardings is None else shardings.variables["params"],
-                           handed=None if shardings is None else handed_in(shardings.compute))
+                           handed=None if shardings is None else handed_in(shardings.compute),
+                           copy_gradients=at_copies(once, copies or {}, window=split * settings.accumulation,
+                                             scaled=settings.dynamic_scale, apart=separate,
+                                             optimizer=settings.optimizer))
 
     def fetched(self, current, shardings):
         """Custom steps read every field up front. The transaction fetches its own commit fields."""
@@ -476,7 +482,7 @@ def candidate_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: T
     sampled = commit = None
     if stepping.settings.inspection is not None:
         watched = step_program(stepping, candidate.shapes, candidate.copies, candidate.shardings,
-                               placement, replicated, split, sampled=True)
+                               placement, replicated, split, sampled=True, once=candidate.once)
         part = jax.ShapeDtypeStruct((), jnp.int32, sharding=replicated)
         sampled = companion(watched, *apart(candidate.prepared), placed_shapes(batch, placement), part)
     if commits_apart(stepping, candidate.shapes, candidate.shardings, placement, split):
@@ -562,7 +568,7 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     devices, untuned (`lowered_for`)."""
     settings = stepping.settings
     micro = microbatch_shapes(batch, split)
-    shapes, copies, prepared, _ = prepared_for(stepping, state, micro, schedule, split, narrow)
+    shapes, copies, prepared, _, once = prepared_for(stepping, state, micro, schedule, split, narrow)
     shardings = stepping.shardings(prepared)
     if mesh is not None:
         shardings = jax.tree.map(lambda s: NamedSharding(mesh, s.spec, memory_kind=s.memory_kind),
@@ -582,7 +588,7 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     if mesh is None:
         held, built = allocation((made, fresh))
         queued = prefetched_bytes(batch, placement, stepping.shape.prefetch)
-    jitted = step_program(stepping, shapes, copies, shardings, placement, replicated, split)
+    jitted = step_program(stepping, shapes, copies, shardings, placement, replicated, split, once=once)
     part = jax.ShapeDtypeStruct((), jnp.int32, sharding=replicated)
     # The batch as shapes with the placement it is read under, whoever lowers it: a lowering over the host
     # arrays a step compiled ahead reads (`first_step_batch`) and one over the placed arrays a run steps
@@ -629,7 +635,7 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
         kernels = kernel_report(found, lowered)
         traced = _Traced(made, tuple(found))
     candidate = Candidate(micro, shapes, copies, shardings, prepared, held + queued, built, lowered, kernels,
-                          queued=queued,
+                          queued=queued, once=once,
                           joined=max(joined, default=0), head_product=products[-1] if products else None,
                           head_templated=bool(templated) and templated[-1],
                           traced=programs[-1] if programs else None, share=_rows_share(given))
@@ -638,12 +644,14 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
 
 class Prepared(NamedTuple):
     """A step's state prepared over microbatches of a batch's shapes (`prepared_for`): the loss's shapes and
-    its forward program (`traced`; None under a custom step), the narrow copies, and the state."""
+    its forward program (`traced`; None under a custom step), the narrow copies, the state, and the copies
+    one narrowing read reads once (`Reads.once`)."""
 
     shapes: tuple | None
     copies: dict
     prepared: TrainState
     traced: jcore.Jaxpr | None
+    once: frozenset[tuple[str, ...]] = frozenset()
 
 
 def prepared_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: TrainState, batch: Batch,
@@ -657,7 +665,7 @@ def prepared_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Tr
         traced, shapes, records = stepping.loss_shape(view, rows, window, split)
         stepping.staging.refuse_unpipelined(schedule, settings.objective)
         handed = handed_of(stepping, state, records, window, shared=pooled_by_mean(shapes[0]))
-        narrowing, copies = narrow and copies_narrow(settings, state), {}
+        narrowing, copies, once = narrow and copies_narrow(settings, state), {}, frozenset()
         if narrowing or handed is not None:
             # How the loss reads the state's parameters, read once off its trace: its narrow copies, and
             # where a window may hand its looped block's matrices, those it reads beside its rows.
@@ -665,6 +673,7 @@ def prepared_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Tr
             # None of a parameter the step's projection computes anew (`projected_anew`).
             anew = projected_anew(settings.objective, state.variables["params"])
             copies = {path: dtype for path, dtype in reads.casts.items() if narrowing and path not in anew}
+            once = reads.once
             handed = None if handed is None else handed.apart(reads.mixed | anew)
         compute = jax.eval_shape(lambda variables: forward_copies(variables, copies, handed),
                                  state.variables) if copies or handed is not None else None
@@ -679,7 +688,7 @@ def prepared_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Tr
         groups = jax.tree.leaves(state.inner.variables)[0].shape[0]
         prepared = prepared.with_window(jax.tree.map(
             lambda x: jax.ShapeDtypeStruct((groups, *x.shape), x.dtype), held.window))
-    return Prepared(shapes, copies, prepared, traced)
+    return Prepared(shapes, copies, prepared, traced, once)
 
 
 def handed_of[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: TrainState, records: Batch,
@@ -753,7 +762,8 @@ def commits_apart[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes,
 
 def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, copies: dict,
                                   shardings: Placement[TrainState], placement, replicated: NamedSharding,
-                                  split: int, sampled: bool = False):
+                                  split: int, sampled: bool = False,
+                                  once: frozenset[tuple[str, ...]] = frozenset()):
     """The step over one of the `split` microbatches of a batch
     (`microbatch`), which counts the step at its last microbatch. It takes the state apart
     (`apart`): the moving state, which it donates and returns advanced, and the frozen tree, which
@@ -764,7 +774,7 @@ def step_program[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], shapes, c
     if settings.step is None:
         separate = commits_apart(stepping, shapes, shardings, placement, split, sampled)
         body = stepping.transaction(shapes, split, sampled=sampled, separate=separate,
-                                    copies=copies, shardings=shardings).step()
+                                    copies=copies, shardings=shardings, once=once).step()
     else:
         refuse_unpassed_progress(settings.objective, passes=isinstance(settings.step, PassesProgress))
         custom = settings.step(settings.objective, settings.optimizer)

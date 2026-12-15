@@ -301,6 +301,67 @@ def test_a_muon_step_on_fp16_operands_of_a_small_update_is_finite():
     assert bool(jnp.all(jnp.isfinite(stepped["w"]))), stepped["w"]
 
 
+@pytest.mark.parametrize("optimizer", ["muon", "adamw"])
+def test_a_clipped_optimizer_reads_a_bfloat16_gradient_as_its_float32_widening_bit_for_bit(optimizer):
+    """An optimizer a config builds with a clip reads each gradient leaf widened to float32 itself
+    (`dew.optim.widens`, the trainer's wrapper of it too): handed a float32 parameter's bfloat16 gradient as
+    it arrived, its update and state are those the gradient widened first gave it, bit for bit, so a step
+    hands it the gradient unwidened and no float32 copy of it stands beside the reads that widen it (a reduce-
+    scattered expert bank's 128 MiB on a B300); without a clip it reads the gradient as given."""
+    from dew.optim import AdamW, Muon, declaring, widens
+
+    keys = jax.random.split(jax.random.key(16875), 4)
+    params = {"w": jax.random.normal(keys[0], (64, 128), jnp.float32),
+              "b": jax.random.normal(keys[1], (128,), jnp.float32)}
+    gradient = {"w": jax.random.normal(keys[2], (64, 128), jnp.bfloat16) * 4,
+                "b": jax.random.normal(keys[3], (128,), jnp.bfloat16) * 4}
+    made = Muon() if optimizer == "muon" else AdamW()
+    built = OptimConfig(optimizer=made, lr=1e-2, clip=1.0).build(10)
+    assert widens(built) and widens(declaring(built, dict))
+    assert not widens(OptimConfig(optimizer=made, lr=1e-2).build(10))
+    state = built.init(params)
+    widened = jax.tree.map(lambda leaf: leaf.astype(jnp.float32), gradient)
+    for given in (gradient, widened):
+        for leaf, expected in zip(jax.tree.leaves(built.update(given, state, params)),
+                                  jax.tree.leaves(built.update(widened, state, params)), strict=True):
+            np.testing.assert_array_equal(np.asarray(leaf), np.asarray(expected))
+
+
+def test_a_clipped_muon_step_holds_no_float32_copy_of_its_reduce_scattered_expert_gradients():
+    """A mixture-of-experts step under a clipped Muon over eight compile-only B300s split by weights takes
+    its experts' gradients at their compute copies (`dew.training.narrow.at_copies`), reduce-scattered in
+    bfloat16, and its norm, clip and update widen them as they read them (`dew.optim.widens`): no float32
+    value made of one is read again in its program but as the step's result. Widened at its read in the
+    backward, each bank's gradient was a float32 copy of its own (128 MiB a bank a layer on each device at
+    2048 wide, 256 experts), read by the norm, Muon's stack and the momentum apart."""
+    from token_support import token_rows
+
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.objectives.lm import LMObjective
+    from dew.optim import Muon
+    from dew.telemetry.instrumentation import hlo_instructions
+    from dew.training import MeshSpec, Trainer
+    from dew.training.ahead import compile_ahead
+
+    model = CausalTransformer(vocab_size=4096, emb_features=2048, num_heads=16, num_kv_heads=4, head_dim=128,
+                              mlp_features=512, max_seq_len=1024, dtype="bfloat16", num_layers=2,
+                              layer_types=("full_attention", "full_attention"),
+                              mixture=Mixture(experts=256, top_k=8, expert_features=512))
+    devices = compile_only_gpus("sm103", 8, 268 << 30)
+    trainer = Trainer(LMObjective(model, 1024), OptimConfig(optimizer=Muon(), lr=1e-4, clip=1.0).build(100),
+                      key=jax.random.key(0), mesh=MeshSpec(fsdp=8).build(devices), split=1, checkpoints=None,
+                      tracker=None)
+    compile_ahead(trainer, token_rows(4096, 8, 1025))
+    # The backward's widening of an expert bank's read, its cotangent made float32 where it was read: a
+    # fusion of that cast alone.
+    widening = "/experts/jvp()/convert_element_type"
+    widened = [name for name, op in hlo_instructions(trainer.executable).items()
+               if op.op == "fusion" and op.fused <= {"convert", "parameter", "bitcast"}
+               and any(traced.op_name.endswith(widening) for traced in op.traced)]
+    assert not widened, widened
+
+
 def test_a_long_stacks_newton_schulz_of_no_steps_is_its_frobenius_normalized_input():
     """Newton-Schulz of no iterations over a stack more than twice as long as it is short (whose Frobenius
     first step folds its normalization into the step, `newton_schulz`) is the stack divided by its Frobenius
@@ -311,3 +372,31 @@ def test_a_long_stacks_newton_schulz_of_no_steps_is_its_frobenius_normalized_inp
     normalized = stack / (jnp.linalg.norm(stack, axis=(-2, -1), keepdims=True) + 1e-8)
     np.testing.assert_array_equal(np.asarray(newton_schulz(stack, NEWTON_SCHULZ, steps=0, eps=1e-8)),
                                   np.asarray(normalized))
+
+
+def test_a_clipped_run_of_bfloat16_parameters_keeps_its_parameter_typed_moments_over_a_window():
+    """A clipped optimizer whose moments a run keeps in its parameters' dtype (`state_dtype="params"`) over
+    bfloat16 parameters reads each gradient in its parameter's dtype (`dew.optim.widens`, widening a leaf to
+    its parameter's dtype alone): its moments stay bfloat16, so a window of two microbatches, whose commit and
+    idle branches hold one optimizer state, compiles and steps, where a gradient widened to float32 promoted
+    the moments and the two branches' states disagreed."""
+    from dew.batch import TEXT_KEY
+    from dew.objectives.lm import LMObjective
+    from dew.optim import AdamW
+    from dew.training import MeshSpec, Trainer, TrainerAdvanced
+
+    model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=1, num_heads=2, num_kv_heads=1,
+                              mlp_features=64, max_seq_len=16, dtype=jnp.bfloat16)
+    clipped = OptimConfig(optimizer=AdamW(state_dtype="params"), lr=1e-3, clip=1.0)
+    trainer = Trainer(LMObjective(model, seq_len=8), clipped, key=jax.random.key(0), mesh=MeshSpec(),
+                      accumulation=2, checkpoints=None, tracker=None,
+                      advanced=TrainerAdvanced(param_dtype="bfloat16"))
+    trainer._horizon(2)
+    state = trainer.initial_state()
+    batch = {TEXT_KEY: jnp.asarray(np.random.default_rng(0).integers(1, 64, (16, 9)), jnp.int32)}
+    step = trainer.compile(state, batch)
+    for _ in range(4):
+        state, loss, *_ = step(state, batch)
+    moments = {jnp.dtype(leaf.dtype) for leaf in jax.tree.leaves(state.opt_state) if np.ndim(leaf) >= 2}
+    assert moments == {jnp.dtype(jnp.bfloat16)} and np.isfinite(float(loss)), (moments, loss)
+

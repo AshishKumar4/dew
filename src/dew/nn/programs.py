@@ -776,6 +776,96 @@ def narrow_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var], *,
     return [chosen(reads(jaxpr, var)) for var in invars]
 
 
+def read_once(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var], *,
+              taken: Callable[[jcore.JaxprEqn], bool]) -> list[bool]:
+    """For each of `invars`, whether `jaxpr` reads each of its elements once, and through a conversion
+    `taken` takes to a narrower float dtype (a model's narrowing read): that one read's cotangent, in the
+    narrower dtype, is the whole of its derivative, no sum of several (`dew.training.narrow`, a gradient
+    taken at a compute copy). Its reads are followed as `narrow_reads` follows them, through what moves its
+    elements unchanged, into the programs `jaxpr` runs and out of what a call, a branch or a per-shard map
+    returns into what reads its result: a branch's reads the most one branch makes (one runs), a scan's
+    input each iteration's own slice (a layer of a stack), its constant each of its iterations'. A loop's
+    carry or stacked output, a while loop's operand, the program's own result and any other read are no one
+    narrowing read, nor two reads of one value."""
+    @functools.cache
+    def count(body: jcore.Jaxpr, var: jcore.Var) -> _Reads | None:
+        total, returned = 0, frozenset()
+        for equation, positions in readers(body).get(var, ()):
+            if equation is None:
+                returned |= {index for index, out in enumerate(body.outvars) if out is var}
+                continue
+            if equation.primitive is jax.lax.convert_element_type_p:
+                wide, narrow = dtype_of(var), np.dtype(equation.params["new_dtype"])
+                if narrow == wide:
+                    found = count(body, equation.outvars[0])
+                elif wide is not None and narrower(narrow, wide) and taken(equation):
+                    found = _Reads(1, frozenset())
+                else:
+                    return None
+            elif (_is("rearranges", equation.primitive) and equation.primitive is not jax.lax.sort_p) or (
+                    equation.primitive.name in MOVES):
+                moved = ([equation.outvars[index] for index in positions]
+                         if len(equation.outvars) == len(equation.invars) else equation.outvars)
+                found = _joined([count(body, out) for out in moved])
+            elif (inner := _within(equation, positions)) is None:
+                return None
+            else:
+                found = _read_within(equation, positions, [count(program, value) for program, value in inner])
+                if found is not None:
+                    # What the programs return of it their equation's own results, which this one reads on.
+                    found = _joined([_Reads(found.reads, frozenset()), *(
+                        count(body, equation.outvars[index]) for index in sorted(found.returned))])
+            if found is None:
+                return None
+            total, returned = total + found.reads, returned | found.returned
+        return _Reads(total, returned)
+
+    def once(var: jcore.Var) -> bool:
+        found = count(jaxpr, var)
+        return found is not None and found.reads == 1 and not found.returned
+
+    return [once(var) for var in invars]
+
+
+def _read_within(equation: jcore.JaxprEqn, positions: Sequence[int], inner: Sequence[_Reads | None]
+                 ) -> _Reads | None:
+    """The reads `equation`'s programs make of its operands at `positions` (`read_once`), each program's
+    `inner` (`_within`'s order), and the results they return them as: a branch's the most one branch makes,
+    a scan's input once (each iteration its slice) and its constant once an iteration; None where any read
+    is none, or a scan returns it (its carry or its stacked output, read whole)."""
+    found = [read for read in inner if read is not None]
+    if len(found) != len(inner) or (equation.primitive is jax.lax.scan_p
+                                    and any(read.returned for read in found)):
+        return None
+    reads = [read.reads for read in found]
+    if equation.primitive is jax.lax.cond_p:
+        taking = len(positions)
+        made = max(sum(reads[at:at + taking]) for at in range(0, len(reads), taking))
+    elif equation.primitive is jax.lax.scan_p:
+        consts, length = scan_counts(equation)[0], equation.params["length"]
+        made = sum(read * (length if index < consts else 1)
+                   for read, index in zip(reads, positions, strict=True))
+    else:
+        made = sum(reads)
+    return _Reads(made, frozenset().union(*(read.returned for read in found)))
+
+
+class _Reads(NamedTuple):
+    """How often a program reads a value (`read_once`), and the results it returns it as, which its
+    caller reads on."""
+
+    reads: int
+    returned: frozenset[int]
+
+
+def _joined(reads: Sequence[_Reads | None]) -> _Reads | None:
+    """`reads` together, None where any is (`read_once`: a read that is no one narrowing read)."""
+    found = [read for read in reads if read is not None]
+    if len(found) != len(reads):
+        return None
+    return _Reads(sum(read.reads for read in found), frozenset().union(*(read.returned for read in found)))
+
+
 def formed_outputs(equation: jcore.JaxprEqn) -> dict[int, int]:
     """The outputs tied to each operand, empty for an ordinary call."""
     body = called(equation) if own_derivative(equation.primitive) else None
