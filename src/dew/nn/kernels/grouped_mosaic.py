@@ -337,9 +337,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             # One consumer prepares each step whole (`mosaic_tgmm._staged_halves`): beside its rewrite it
             # zeroes the neighbouring groups' rows of the cotangent's every atom, no other consumer to meet
             # halfway (`_zero_neighbours_of`'s aligned skip), the cotangent stage held with the prologue's.
-            # Under JAX 0.12.1.post4 an H100's gated kernel gradient at 64 x 256 so spilled past its
-            # registers' model, where 64 x 128 one consumer, the unhooked 64 x 256 and two consumers'
-            # 128 x 256 (each the same share of rows) compiled spill-free (row 14297).
+            # Under JAX 0.12.1.post4 an H100's gated kernel gradient at 64 x 256 so spilled past its model,
+            # where 64 x 128 one consumer, the unhooked 64 x 256 and two consumers' 128 x 256 (each the same
+            # share of rows) compiled spill-free (row 14297).
             cotangent = jnp.dtype(ba.arguments['cotangent'].dtype).itemsize
             prologue += -(-config.block_k * config.block_n * cotangent // (4 * resources.THREADS))
         merged = min(accumulator, across.MERGED_REGISTERS) if merging else 0
@@ -357,9 +357,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         second = held_second if paired else 0
         # A paired hook read out of tensor memory a chunk at a time (`Tcgen05Issuer.chunks`) runs on one chunk
         # of both accumulators while the next chunk's are loaded: under JAX 0.12.1.post4's ptxas an sm100
-        # SwiGLU pair at 128 x 128 (two chunks of 64) spilled past its register model,
-        # where one chunk (128 x 64), the unhooked pair at two and the pair read out 32 columns at a time
-        # (`pricing.hook_staging`) compiled spill-free.
+        # SwiGLU pair at 128 x 128 (two chunks of 64) spilled past its register model, where one chunk (128 x
+        # 64), the unhooked pair at two and the pair read out 32 columns at a time compiled spill-free.
         loading = 2 * held_second if paired and hooks.epilogue is not None and read < columns else 0
         plain += second + loading
         if ba.arguments.get('exact_sums') and family.sums_in_persist:
@@ -863,12 +862,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return False
 
     def neighbours(self, ba, config: tiling.Tiles) -> tuple[tiling.Tiles, ...]:
-        # The derived tile with one of its choices moved a step either way: a stage more or fewer, the
-        # band halved or doubled, the columns or the rows the next block either side (a column unit, a
-        # role of rows), and its two consumers' schedule the other one (cooperative or ping-pong, where
-        # its family takes both, `Tiles.__post_init__`). A TPU core's (the MXU's) its columns, rows and
-        # depth alone, each the next block either side, the depth's the next of the MXU's doublings
-        # (`Mxu.depths`): it stages a fixed ring (`mosaic_tpu.STAGES`) and walks no band.
+        # The derived tile with one of its choices moved a step either way: a stage more or fewer, the band
+        # halved or doubled, the columns or the rows the next block either side (a column unit, a role of
+        # rows), and its two consumers' schedule the other one (cooperative or ping-pong, where its family
+        # takes both, `Tiles.__post_init__`). A TPU core's its columns, rows and depth alone, the depth's the
+        # next of the MXU's doublings (`Mxu.depths`): it stages a fixed ring (`mosaic_tpu.STAGES`), no band.
         from .templates.gemm import pricing
 
         target = self.launch_target()
@@ -1238,9 +1236,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         # The kernel's own allocations at `config` (`allocations.Allocations`), counted as Mosaic's resource
         # estimate counts them (`resources.shared_bytes`): its streams' stages, its side operands' staging,
         # its outputs' staging as its family stages them, and every barrier (at a block's edge, a Hopper
-        # tile's barriers alone took it 128 bytes past). A scoped walk and the output staged after it
-        # reuse shared memory; persistent rings and output staging remain live together. `planned` and
-        # `tailed`, the call as it runs (`_ran`) and whether its plan's tail is balanced (`_tail`).
+        # tile's barriers alone took it 128 bytes past). A scoped walk and the output staged after it reuse
+        # shared memory; persistent rings and output staging live together. `planned` and `tailed`, the call
+        # as it runs (`_ran`) and whether its plan's tail is balanced (`_tail`).
         from .templates import resources
         from .templates.gemm import pricing
 
@@ -1589,10 +1587,9 @@ class MosaicGmm(_Mosaic):
     def _tile(self, ba, target) -> tiling.Tiles | None:
         # A dense product of fewer rows than a role's (a decode step's) may run swapped: its matrix takes the
         # MMA's rows and its rows the columns, whose unit is narrower, so its tile multiplies no padding rows
-        # (CUTLASS's and cuBLAS's swap of A and B; megabake's 4 x 2048 x 2048 product ran at cuBLAS's time
-        # swapped, row 1762), derived as the swapped call's own tile, and taken where its walk
-        # prices below the unswapped tile's (row 5874: an NVFP4 decode's swap won on wide outputs and lost on
-        # square and narrow ones).
+        # (CUTLASS's and cuBLAS's swap; megabake's 4 x 2048 x 2048 product ran at cuBLAS's time swapped, row
+        # 1762), derived as the swapped call's own tile, taken where its walk prices below the unswapped
+        # tile's (row 5874: an NVFP4 decode's swap won on wide outputs, lost on square and narrow ones).
         from .templates.gemm import pricing
 
         derived = super()._tile(ba, target)
@@ -1601,10 +1598,9 @@ class MosaicGmm(_Mosaic):
         if derived is not None and plain is not None:
             # A dense product's walk at a smaller tile filling the multiprocessors its derived tile leaves
             # idle (`_filling`), each split as its own is, against that tile unsplit: its split filling the
-            # wave instead is a candidate beside them. On a GH200 the 4B's 2048 x 2560 x 1024 forward and
-            # its input gradient's layout split their 128 x 256 tile in two (32 pair tiles a split, 64 of
-            # 66 pairs) and ran behind XLA's dot, where its 128 x 128 tile fills the wave unsplit, as the
-            # fused forward's did near XLA's.
+            # wave instead is a candidate beside them. On a GH200 the 4B's 2048 x 2560 x 1024 forward and its
+            # input gradient's layout split their 128 x 256 tile in two (32 pair tiles a split, 64 of 66)
+            # and ran behind XLA's dot, where its 128 x 128 tile fills the wave unsplit (the fused forward's).
             candidates.extend(self._filling(ba, target, derived, lambda fits: self._decode_split(
                 ba, self._derived(ba, target, fits=fits), target)))
         if plain is not None and plain.warpgroups == 1:
@@ -1864,10 +1860,9 @@ class MosaicGmm(_Mosaic):
         # A split is a decode step's (a dense call's, swapped or not, or a grouped one's), each run some
         # steps, its partials within its scratch budget (`pricing.within_split_budget`, a pinned or cached
         # tile's as a derived one's, row 12850), of no exact sums or pair products
-        # (`mosaic_gpu._pair_refused`): their runs sum exactly (`mosaic_gpu.gmm`), but an A100's exact input
-        # gradient split four ways at 64 x 128 x 32 (six stages, two programs) spilled where its
-        # register model held (the GEMM compile gate), its runs' traced steps beside the running
-        # sum.
+        # (`mosaic_gpu._pair_refused`): their runs sum exactly, but an A100's exact input gradient split four
+        # ways at 64 x 128 x 32 (six stages, two programs) spilled where its register model held, its runs'
+        # traced steps beside the sum.
         depth = ba.arguments['tokens'].shape[1]
         if config.splits > 1 and (
                 not pricing.within_split_budget(target, config.splits * self._slice_bytes(ba, config, target))
@@ -2143,9 +2138,9 @@ class MosaicTgmm(_Mosaic):
         # A call whose programs fill less than a wave (its output tiles, each split as deep as its ring
         # allows) takes as long as its busiest program's walk, not its reads a FLOP, which the derived width
         # balances for a full wave: its width narrows while that walk, its partials' passes and their sum's
-        # launch take less (`pricing.SplitWalk`). An A100's 64 x 256 gradient over 4096 rows split 16
-        # ways at 64 x 128 ran behind its time at 64 x 64 split 11 ways, and four groups' 200 x 100 ones over
-        # 1024 rows a group behind unsplit at 64 x 128 against 64 x 64 split 3 ways.
+        # launch take less (`pricing.SplitWalk`). An A100's 64 x 256 gradient over 4096 rows split 16 ways
+        # at 64 x 128 ran behind 64 x 64 split 11 ways, four groups' 200 x 100 over 1024 rows a group behind
+        # unsplit at 64 x 128 against 64 x 64 split 3 ways.
         while tile is not None and not self.balanced(ba, tile, target):
             walk = self._priced(ba, tile, target)
             if walk is None or not walk.underfills(tile.splits):
