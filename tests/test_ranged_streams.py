@@ -234,8 +234,8 @@ def test_an_unweighted_norm_differentiates_forward_through_the_chosen_kernel():
 
 
 def test_a_sites_mixes_write_no_fp32_copy_of_its_streams_rows():
-    """A hyper-connection site's mixes (`hyper_connections.stream_mixes`) and their derivative, compiled for an
-    H100: each token's norm scales the mixes' sums, not its row's entries, so the step holds at most one
+    """A hyper-connection site's mixes (`hyper_connections.stream_mixes`) and their derivative, compiled for
+    an H100: each token's norm scales the mixes' sums, not its row's entries, so the step holds at most one
     fp32 buffer as large as the bf16 streams' rows (the product's cotangent of them), none of their
     normalized rows nor their norm's terms."""
     from kernel_compile import lowered_for
