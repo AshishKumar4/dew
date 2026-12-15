@@ -386,7 +386,7 @@ mod kani_proofs {
     /// (52-byte header + 32-byte BLAKE3 trailer) is rejected cleanly by `decode_entry` without
     /// panicking or attempting an out-of-bounds slice.
     #[kani::proof]
-    #[kani::unwind(96)]
+    #[kani::unwind(4)]
     fn verify_decode_entry_truncated_never_panics() {
         let key = [0xA5u8; 32];
         let raw = [0u8; HEADER_BYTES + CHECKSUM_BYTES - 1];

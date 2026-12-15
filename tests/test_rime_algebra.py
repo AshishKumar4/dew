@@ -361,7 +361,8 @@ def test_proofs_nan_guard_soundness_and_typed_prng_float0_boundaries():
     # widening `bf16 -> f32` L2 normalization still proves `unit_norm` & `finite`.
     def unit_norm_inner(x):
         wide = x.astype(jnp.float32)
-        return (wide * jax.lax.rsqrt(jnp.sum(wide * wide, axis=-1, keepdims=True) + jnp.float32(1e-6))).astype(x.dtype)
+        denom = jax.lax.rsqrt(jnp.sum(wide * wide, axis=-1, keepdims=True) + jnp.float32(1e-6))
+        return (wide * denom).astype(x.dtype)
 
     nested_fn = unit_norm_inner
     for _ in range(8):

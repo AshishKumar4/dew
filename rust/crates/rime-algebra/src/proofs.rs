@@ -2099,7 +2099,34 @@ pub struct NormTrack {
     kept_pool: Vec<Option<usize>>,
 }
 
+fn slices_eq_i64(a: &[i64], b: &[i64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 impl NormTrack {
+    /// Pre-sizes all SSA-var tables for `num_vars` slots so repeated provenance recording avoids
+    /// incremental reallocation.
+    pub fn with_capacity(num_vars: usize) -> Self {
+        Self {
+            origin: vec![None; num_vars],
+            squared: vec![None; num_vars],
+            sq_sum: vec![None; num_vars],
+            inv_norm: vec![None; num_vars],
+            pos_norm: vec![None; num_vars],
+            kept_pool: Vec::with_capacity(num_vars.saturating_mul(2)),
+        }
+    }
+
     fn canon(&self, var: usize) -> usize {
         if let Some(Some(root)) = self.origin.get(var) {
             *root
@@ -2338,7 +2365,7 @@ impl NormTrack {
         };
         let kept = self.kept_slice(entry.kept_start, entry.kept_len);
         if self.canon(scaled) != entry.root
-            || scaled_shape != out_shape
+            || !slices_eq_i64(scaled_shape, out_shape)
             || !aligned_unit_axes(kept, out_shape.len())
         {
             return None;
@@ -3188,7 +3215,7 @@ mod kani_proofs {
         };
         let t_apart = transcendental_apart("sqrt", x_apart, Some(4));
 
-        let mut track = NormTrack::default();
+        let mut track = NormTrack::with_capacity(6);
         track.record_square(0, 1, DtypeInfo::F32.minexp as i64, t_apart.finite).unwrap();
         track.record_reduce_sum(1, 2, 2, &[1], DtypeInfo::F32.minexp as i64).unwrap();
         let one = Apart {

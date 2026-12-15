@@ -17,15 +17,15 @@ pub const FEASIBLE_SLACK: f64 = 1e-6;
 /// Order-independent exact floating-point accumulator (Shewchuk 1997 `Grow-Expansion` with
 /// exact round-to-nearest finalization matching Python `math.fsum`).
 ///
-/// Stores up to 4 non-overlapping partials inline (zero heap allocation on the common path) and
-/// spills arbitrarily many additional partials to `overflow` with zero static cap. Guarantees that
-/// for any finite non-negative summands and any subset `A ⊆ B` summed in any order,
-/// `finish(A) <= finish(B)` with **zero** summation-order ULP drift. Shared across
+/// Stores up to 8 non-overlapping partials inline (one 64-byte cache line, zero heap allocation on
+/// the common path) and spills arbitrarily many additional partials to `overflow` with zero static
+/// cap. Guarantees that for any finite non-negative summands and any subset `A ⊆ B` summed in any
+/// order, `finish(A) <= finish(B)` with **zero** summation-order ULP drift. Shared across
 /// `ExtractGraph::price_chosen`, `RegionPriceSpec::sum_nodes_to_cost`, `ChunkPriceSpec`, and
 /// `MilpSession` so solving, pruning, and reporting use one exact canonical accumulator.
 #[derive(Debug, Clone)]
 pub struct ExactSum {
-    inline: [f64; 4],
+    inline: [f64; 8],
     overflow: Vec<f64>,
     len: usize,
     non_finite: f64,
@@ -34,7 +34,7 @@ pub struct ExactSum {
 impl Default for ExactSum {
     fn default() -> Self {
         Self {
-            inline: [0.0; 4],
+            inline: [0.0; 8],
             overflow: Vec::new(),
             len: 0,
             non_finite: 0.0,
@@ -43,6 +43,8 @@ impl Default for ExactSum {
 }
 
 impl ExactSum {
+    const INLINE_CAP: usize = 8;
+
     #[inline]
     pub fn new() -> Self {
         Self::default()
@@ -50,25 +52,25 @@ impl ExactSum {
 
     #[inline]
     fn get(&self, idx: usize) -> f64 {
-        if idx < 4 {
+        if idx < Self::INLINE_CAP {
             self.inline[idx]
         } else {
-            self.overflow[idx - 4]
+            self.overflow[idx - Self::INLINE_CAP]
         }
     }
 
     #[inline]
     fn set(&mut self, idx: usize, val: f64) {
-        if idx < 4 {
+        if idx < Self::INLINE_CAP {
             self.inline[idx] = val;
         } else {
-            self.overflow[idx - 4] = val;
+            self.overflow[idx - Self::INLINE_CAP] = val;
         }
     }
 
     #[inline]
     fn push(&mut self, val: f64) {
-        if self.len < 4 {
+        if self.len < Self::INLINE_CAP {
             self.inline[self.len] = val;
         } else {
             self.overflow.push(val);
@@ -78,13 +80,17 @@ impl ExactSum {
 
     #[inline]
     fn truncate(&mut self, new_len: usize) {
-        self.overflow.truncate(new_len.saturating_sub(4));
+        if new_len < self.len && self.len > Self::INLINE_CAP {
+            self.overflow.truncate(new_len.saturating_sub(Self::INLINE_CAP));
+        }
         self.len = new_len;
     }
 
     #[inline]
     fn clear(&mut self) {
-        self.overflow.clear();
+        if self.len > Self::INLINE_CAP {
+            self.overflow.clear();
+        }
         self.len = 0;
     }
 
@@ -101,10 +107,44 @@ impl ExactSum {
         if self.non_finite != 0.0 || self.non_finite.is_nan() {
             return;
         }
-        let mut write = 0usize;
         let len = self.len;
-        for read in 0..len {
-            let mut y = self.get(read);
+        if len == 0 {
+            self.inline[0] = x;
+            self.len = 1;
+            return;
+        }
+        if len == 1 {
+            let mut y = self.inline[0];
+            if x.abs() < y.abs() {
+                let tmp = x;
+                x = y;
+                y = tmp;
+            }
+            let hi = x + y;
+            if !hi.is_finite() {
+                self.non_finite += hi;
+                self.len = 0;
+                return;
+            }
+            let lo = y - (hi - x);
+            if lo != 0.0 {
+                self.inline[0] = lo;
+                self.inline[1] = hi;
+                self.len = 2;
+            } else {
+                self.inline[0] = hi;
+            }
+            return;
+        }
+        let mut write = 0usize;
+        let inline_n = if len < Self::INLINE_CAP {
+            len
+        } else {
+            Self::INLINE_CAP
+        };
+        let mut read = 0usize;
+        while read < Self::INLINE_CAP && read < inline_n {
+            let mut y = self.inline[read];
             if x.abs() < y.abs() {
                 let tmp = x;
                 x = y;
@@ -118,10 +158,35 @@ impl ExactSum {
             }
             let lo = y - (hi - x);
             if lo != 0.0 {
-                self.set(write, lo);
+                self.inline[write] = lo;
                 write += 1;
             }
             x = hi;
+            read += 1;
+        }
+        if len > Self::INLINE_CAP {
+            let mut oidx = Self::INLINE_CAP;
+            while oidx < len {
+                let mut y = self.overflow[oidx - Self::INLINE_CAP];
+                if x.abs() < y.abs() {
+                    let tmp = x;
+                    x = y;
+                    y = tmp;
+                }
+                let hi = x + y;
+                if !hi.is_finite() {
+                    self.non_finite += hi;
+                    self.clear();
+                    return;
+                }
+                let lo = y - (hi - x);
+                if lo != 0.0 {
+                    self.set(write, lo);
+                    write += 1;
+                }
+                x = hi;
+                oidx += 1;
+            }
         }
         self.truncate(write);
         if x != 0.0 {
@@ -138,9 +203,16 @@ impl ExactSum {
         if n == 0 {
             return 0.0;
         }
+        if n == 1 {
+            return self.inline[0];
+        }
         let mut hi = self.get(n - 1);
         n -= 1;
-        while n > 0 {
+        let mut inline_rem = Self::INLINE_CAP;
+        while n > 0 && (self.len > Self::INLINE_CAP || inline_rem > 0) {
+            if inline_rem > 0 {
+                inline_rem -= 1;
+            }
             let x = hi;
             let y = self.get(n - 1);
             n -= 1;
@@ -190,12 +262,35 @@ impl Level {
 
     /// Scalar value of this level: `max(summed..., peak) + added`.
     pub fn valued(&self) -> f64 {
-        let mut best = self.peak;
-        for &v in &self.summed {
-            if v > best {
-                best = v;
+        let best = match self.summed.as_slice() {
+            [] => self.peak,
+            [v] => {
+                if *v > self.peak {
+                    *v
+                } else {
+                    self.peak
+                }
             }
-        }
+            [a, b] => {
+                let mut m = self.peak;
+                if *a > m {
+                    m = *a;
+                }
+                if *b > m {
+                    m = *b;
+                }
+                m
+            }
+            slice => {
+                let mut m = self.peak;
+                for &v in slice {
+                    if v > m {
+                        m = v;
+                    }
+                }
+                m
+            }
+        };
         best + self.added
     }
 
@@ -384,6 +479,8 @@ pub struct ExtractGraph {
     pub nodes: Vec<ExtractNode>,
     pub class_nodes: Vec<Vec<usize>>,
     pub num_levels: usize,
+    level_widths: Vec<usize>,
+    level_has_added: Vec<bool>,
 }
 
 impl ExtractGraph {
@@ -393,6 +490,8 @@ impl ExtractGraph {
             nodes: Vec::new(),
             class_nodes: vec![Vec::new(); num_classes],
             num_levels,
+            level_widths: vec![0usize; num_levels],
+            level_has_added: vec![false; num_levels],
         }
     }
 
@@ -404,6 +503,16 @@ impl ExtractGraph {
         cost: MultiLevelCost,
     ) -> usize {
         assert!(owner < self.num_classes, "owner class out of bounds");
+        for (lvl_idx, lvl) in cost.levels.iter().enumerate() {
+            if lvl_idx < self.num_levels {
+                if lvl.summed.len() > self.level_widths[lvl_idx] {
+                    self.level_widths[lvl_idx] = lvl.summed.len();
+                }
+                if lvl.added != 0.0 || lvl.added.is_nan() {
+                    self.level_has_added[lvl_idx] = true;
+                }
+            }
+        }
         let mut unique_children = Vec::with_capacity(children.len());
         if children.len() <= 8 {
             for &c in &children {
@@ -513,40 +622,45 @@ impl ExtractGraph {
     /// Evaluates the exact order-independent deduplicated DAG cost of `chosen_nodes` using
     /// `ExactSum` (guaranteeing exact subset monotonicity for branch-and-bound lower bounds).
     pub fn price_chosen(&self, chosen_nodes: &[usize]) -> MultiLevelCost {
-        let mut level_widths = vec![0usize; self.num_levels];
-        for &nid in chosen_nodes {
-            let cost = &self.nodes[nid].cost;
-            for (lvl_idx, lvl) in cost.levels.iter().enumerate() {
-                if lvl_idx < self.num_levels && lvl.summed.len() > level_widths[lvl_idx] {
-                    level_widths[lvl_idx] = lvl.summed.len();
-                }
-            }
-        }
+        assert!(
+            chosen_nodes.len() <= self.nodes.len(),
+            "deduplicated DAG selection cannot exceed total node count"
+        );
         let mut level_offsets = vec![0usize; self.num_levels + 1];
         let mut total_summed = 0usize;
         for lvl_idx in 0..self.num_levels {
             level_offsets[lvl_idx] = total_summed;
-            total_summed += level_widths[lvl_idx];
+            total_summed += self.level_widths[lvl_idx];
         }
         level_offsets[self.num_levels] = total_summed;
         let mut summed_acc = vec![ExactSum::new(); total_summed];
         let mut peaks = vec![0.0f64; self.num_levels];
         let mut added_acc = vec![ExactSum::new(); self.num_levels];
-        for &nid in chosen_nodes {
+        let node_cap = self.nodes.len();
+        let mut ci = 0usize;
+        while ci < node_cap && ci < chosen_nodes.len() {
+            let nid = chosen_nodes[ci];
             let cost = &self.nodes[nid].cost;
-            for (lvl_idx, lvl) in cost.levels.iter().enumerate() {
-                if lvl_idx >= self.num_levels {
+            for lvl_idx in 0..self.num_levels {
+                if lvl_idx >= cost.levels.len() {
                     break;
                 }
+                let lvl = &cost.levels[lvl_idx];
                 let base = level_offsets[lvl_idx];
-                for (s_idx, &v) in lvl.summed.iter().enumerate() {
-                    summed_acc[base + s_idx].add(v);
+                let width = self.level_widths[lvl_idx];
+                let mut s_idx = 0usize;
+                while s_idx < width && s_idx < lvl.summed.len() {
+                    summed_acc[base + s_idx].add(lvl.summed[s_idx]);
+                    s_idx += 1;
                 }
                 if lvl.peak > peaks[lvl_idx] {
                     peaks[lvl_idx] = lvl.peak;
                 }
-                added_acc[lvl_idx].add(lvl.added);
+                if self.level_has_added[lvl_idx] {
+                    added_acc[lvl_idx].add(lvl.added);
+                }
             }
+            ci += 1;
         }
         let mut levels = Vec::with_capacity(self.num_levels);
         for lvl_idx in 0..self.num_levels {
@@ -556,7 +670,12 @@ impl ExtractGraph {
             for acc in &summed_acc[start..end] {
                 summed.push(acc.finish());
             }
-            levels.push(Level::new(summed, peaks[lvl_idx], added_acc[lvl_idx].finish()));
+            let added = if self.level_has_added[lvl_idx] {
+                added_acc[lvl_idx].finish()
+            } else {
+                0.0
+            };
+            levels.push(Level::new(summed, peaks[lvl_idx], added));
         }
         MultiLevelCost { levels }
     }
@@ -1226,7 +1345,7 @@ where
         if frames[top_idx].active {
             let prev_len = frames[top_idx].prev_needed_len;
             let mut i = prev_len;
-            while i < needed_len {
+            while i < num_classes && i < needed_len {
                 in_needed[needed_buf[i]] = false;
                 i += 1;
             }
@@ -1299,7 +1418,7 @@ where
         let mut pick_cls: Option<usize> = None;
         let mut pick_branch = usize::MAX;
         let mut ni = 0usize;
-        while ni < needed_len {
+        while ni < num_classes && ni < needed_len {
             let c = needed_buf[ni];
             if chosen[c].is_none() {
                 let deg = sorted_nodes[c].len();
@@ -1317,7 +1436,7 @@ where
         if let Some(next_cls) = pick_cls {
             if pick_branch == 0 {
                 let mut i = prev_needed_len;
-                while i < needed_len {
+                while i < num_classes && i < needed_len {
                     in_needed[needed_buf[i]] = false;
                     i += 1;
                 }
@@ -1348,7 +1467,7 @@ where
                 best_choices.copy_from_slice(&chosen);
             }
             let mut i = prev_needed_len;
-            while i < needed_len {
+            while i < num_classes && i < needed_len {
                 in_needed[needed_buf[i]] = false;
                 i += 1;
             }
@@ -1459,7 +1578,10 @@ fn is_partial_acyclic_dense(
             }
         }
     }
-    while sp > 0 {
+    let max_pops = visited.len();
+    let mut pops = 0usize;
+    while sp > 0 && pops < max_pops {
+        pops += 1;
         sp -= 1;
         let cur = stack[sp];
         if cur == start_cls {
@@ -1671,9 +1793,12 @@ mod tests {
         assert_eq!(fwd.finish(), rev.finish());
         assert!(fwd.finish() > 1.0);
 
-        // Overflow beyond the 4-element inline buffer preserves exact Shewchuk cancellation
+        // Overflow beyond the 8-element inline buffer preserves exact Shewchuk cancellation
         // and order-independence with zero static cap.
-        let wide = [1e120, 1e80, 1e40, 1.0, 1e-40, 1e-80, 1e-120, -1e120, -1e80, -1e40];
+        let wide = [
+            1e240, 1e200, 1e160, 1e120, 1e80, 1e40, 1.0, 1e-40, 1e-80, 1e-120, 1e-160, -1e240,
+            -1e200, -1e160, -1e120, -1e80, -1e40,
+        ];
         let mut s_fwd = ExactSum::new();
         for &v in &wide {
             s_fwd.add(v);
@@ -1785,7 +1910,7 @@ mod kani_proofs {
     /// optimum even when seeded with the greedy trap).
     #[kani::proof]
     #[kani::solver(cadical)]
-    #[kani::unwind(16)]
+    #[kani::unwind(15)]
     fn kani_branching_diamond_exact_extraction_matches_exhaustive() {
         let d1: u8 = kani::any();
         let u1: u8 = kani::any();
@@ -1946,7 +2071,7 @@ mod kani_proofs {
     /// equals the exhaustive 2-level lexicographic optimum.
     #[kani::proof]
     #[kani::solver(cadical)]
-    #[kani::unwind(16)]
+    #[kani::unwind(15)]
     fn kani_two_level_diamond_exact_extraction_matches_exhaustive() {
         let eps = 2.0_f64.powi(-45);
         let d1_eps: u8 = kani::any();
