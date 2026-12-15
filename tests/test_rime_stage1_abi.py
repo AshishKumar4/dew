@@ -11,10 +11,29 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
+from process_support import fresh
 
 from dew import _rime, _stated
 from dew.training import ahead
 from tests.reference_error import assert_as_exact
+
+_FRESH_RANK_REPLAY = """
+import json, pickle, sys
+from pathlib import Path
+import jax, jax.numpy as jnp, numpy as np
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from dew import _rime
+assert _rime.image_registry_count() == 0
+devs = jax.devices("cpu")[:2]
+pkg = pickle.loads(Path(sys.argv[1]).read_bytes())
+loaded = pkg.loaded(devs)
+assert _rime.image_registry_count() == 1
+sharding = NamedSharding(Mesh(np.array(devs), ("rank",)), P())
+a = jax.device_put(jnp.asarray(np.load(sys.argv[2]), dtype=jnp.bfloat16), sharding)
+b = jax.device_put(jnp.asarray(np.load(sys.argv[3]), dtype=jnp.bfloat16), sharding)
+out = np.asarray(loaded(a, b), dtype=np.float32)
+print(json.dumps({"sum": float(out.sum()), "max": float(out.max()), "shape": list(out.shape)}))
+"""
 
 
 def _build_python_cyclic_ladder(k: int, *, flip_arm_at: int | None = None) -> dict[str, object]:
@@ -292,8 +311,9 @@ def test_abi_proof_donate_transpose_repeated_and_fresh_rank_ahead(tmp_path) -> N
                 )
 
             def _ref_fn(a, b, c0):
+                acc_dtype = jnp.result_type(a.dtype, jnp.float32)
                 return (
-                    jnp.matmul(a, b, preferred_element_type=jnp.float32) + c0.astype(jnp.float32)
+                    jnp.matmul(a, b, preferred_element_type=acc_dtype) + c0.astype(acc_dtype)
                 ).astype(a.dtype)
 
             def _draw(seed: int):
@@ -311,7 +331,8 @@ def test_abi_proof_donate_transpose_repeated_and_fresh_rank_ahead(tmp_path) -> N
                 )
 
             def _ref_fn(a, b):
-                return jnp.matmul(a, b, preferred_element_type=jnp.float32).astype(a.dtype)
+                acc_dtype = jnp.result_type(a.dtype, jnp.float32)
+                return jnp.matmul(a, b, preferred_element_type=acc_dtype).astype(a.dtype)
 
             def _draw(seed: int):
                 r = np.random.default_rng(seed)
@@ -365,30 +386,38 @@ def test_cold_deviceless_cuda_aot_lowering_and_two_rank_replay(tmp_path) -> None
         f"cubin_bytes={len(compiled_img.cubin)} unique_digests={len(stats.image_digests)}"
     )
 
+    # Real two-rank fresh-process empty-cache replay: serialize one atomic 2-device ahead.Executable
+    # bundle to disk and load/execute it in two separate fresh Python processes with empty XLA caches
+    # and zero PTX compiler invocation (compiler-free consumer proof).
+    cpu_devices = jax.devices("cpu")[:2]
+    cpu_mesh = Mesh(np.array(cpu_devices), ("rank",))
+    cpu_sharding = NamedSharding(cpu_mesh, P())
+
     @jax.jit
-    def single_gemm(a: jax.Array, b: jax.Array) -> jax.Array:
+    def two_rank_gemm(a: jax.Array, b: jax.Array) -> jax.Array:
         return _rime.gemm_bf16_leaf(a, b, target_sm="sm_90a", platform="cpu", compiled_image=compiled_img)
 
-    compiled_cpu = single_gemm.lower(
-        jax.ShapeDtypeStruct((32, 48), jnp.bfloat16),
-        jax.ShapeDtypeStruct((48, 32), jnp.bfloat16),
+    compiled_cpu = two_rank_gemm.lower(
+        jax.ShapeDtypeStruct((32, 48), jnp.bfloat16, sharding=cpu_sharding),
+        jax.ShapeDtypeStruct((48, 32), jnp.bfloat16, sharding=cpu_sharding),
     ).compile()
-    wire = ahead.filed(ahead.Executable.of(compiled_cpu))
+    bundle_file = tmp_path / "two_rank.dew-aot"
+    bundle_file.write_bytes(ahead.filed(ahead.Executable.of(compiled_cpu)))
 
     rng = np.random.default_rng(19)
-    a_val = jnp.asarray(rng.standard_normal((32, 48)), dtype=jnp.bfloat16)
-    b_val = jnp.asarray(rng.standard_normal((48, 32)), dtype=jnp.bfloat16)
+    a_file = tmp_path / "a.npy"
+    b_file = tmp_path / "b.npy"
+    np.save(a_file, rng.standard_normal((32, 48), dtype=np.float32))
+    np.save(b_file, rng.standard_normal((48, 32), dtype=np.float32))
 
-    cpu_devices = jax.devices("cpu")
-    outputs = []
-    for rank in range(2):
-        _rime.clear_image_registry()
-        assert _rime.image_registry_count() == 0
-        pkg: ahead.Executable = pickle.loads(wire)
-        target_dev = cpu_devices[rank % len(cpu_devices)]
-        loaded = pkg.loaded([target_dev])
-        a_dev = jax.device_put(a_val, target_dev)
-        b_dev = jax.device_put(b_val, target_dev)
-        outputs.append(np.asarray(loaded(a_dev, b_dev)))
-
-    assert np.array_equal(outputs[0], outputs[1])
+    rank0 = fresh(
+        _FRESH_RANK_REPLAY, str(bundle_file), str(a_file), str(b_file),
+        platforms="cpu", cache_dir=tmp_path / "xla_r0",
+        flags="--xla_force_host_platform_device_count=2",
+    )
+    rank1 = fresh(
+        _FRESH_RANK_REPLAY, str(bundle_file), str(a_file), str(b_file),
+        platforms="cpu", cache_dir=tmp_path / "xla_r1",
+        flags="--xla_force_host_platform_device_count=2",
+    )
+    assert rank0 == rank1 and rank0["shape"] == [32, 32]
