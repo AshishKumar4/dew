@@ -419,7 +419,7 @@ class Trainer(Generic[Loss, Effects]):
         self.split = stated = fit.stated_split
         # How a resume treats its data (`DataResume`): relaxed starts it again where its plan differs.
         self.data_resume: DataResume = data_resume
-        self.skip_nonfinite, self.evaluation_faults = advanced.skip_nonfinite, advanced.evaluation_faults
+        self.skip_nonfinite, self.survives = advanced.skip_nonfinite, advanced.evaluation_faults == "continue"
         self._microbatches, self._loss_scale = fit.microbatches, loss_scale(dynamic_scale)
         self.dynamic_scale = self._loss_scale is not None
         # A loss scale stated by a flag alone is a value a step's trace can be kept by (`_step_key`).
@@ -2357,7 +2357,7 @@ class Trainer(Generic[Loss, Effects]):
         """The run's evaluations (`Evaluator`), over what this trainer states of them."""
         return Evaluator(self.objective, self.layout, self.device_mesh, self.state_mesh, self.microbatches,
                          self.accumulation, self._display, self.tracker, self.checkpoints is not None,
-                         self._shape.microbatch, self.evaluation_faults)
+                         self._shape.microbatch, self.survives)
 
     def _consumed(self, *intervals: Interval) -> int | None:
         """The examples a run on the examples clock had consumed, as its host counted them over `intervals`

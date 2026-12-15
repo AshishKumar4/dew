@@ -16,7 +16,7 @@ import types
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import jax
 import numpy as np
@@ -834,9 +834,9 @@ def _answering(mesh: Mesh) -> None:
     admitted to the pool's communicators before it runs (`_admitting`), as every evaluation's is."""
     import jax.numpy as jnp
 
-    placed = NamedSharding(mesh, P(mesh.axis_names))
-    summed = _admitting(mesh, "devices answering past a failed evaluation", lambda: jax.jit(jnp.sum).lower(
-        jax.ShapeDtypeStruct((mesh.size,), np.float32, sharding=placed)).compile())
+    placed, summed = NamedSharding(mesh, P(mesh.axis_names)), program(jnp.sum)
+    _admitting(mesh, "devices answering past a failed evaluation", lambda: summed.executable(
+        jax.ShapeDtypeStruct((mesh.size,), np.float32, sharding=placed)))
 
     def answered() -> None:
         words = np.ones(mesh.size, np.float32)
@@ -1190,16 +1190,16 @@ class Evaluator[L, E]:
     """A training step's microbatch, its rows over every data share (the run's batch over its split,
     `Trainer._evaluator`): what each validation batch is scored a part at a time in (`Evaluation.run`); None,
     a batch whole."""
-    faults: Literal["continue", "raise"] = "continue"
-    """What a midway evaluation's failure does to the run (`midway`): "continue" trains on, the step unscored;
-    "raise" ends it (`TrainerAdvanced(evaluation_faults=)`)."""
+    survives: bool = True
+    """Whether the run trains on past a midway evaluation's failure (`midway`), the step unscored, or ends
+    there (`TrainerAdvanced(evaluation_faults="raise")`)."""
 
     def midway(self, run: FitRun, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
                links: Mapping[str, Link], names: Sequence[str] | None, *, examples: int | None) -> bool:
         """A step's midway evaluation (`evaluation`) into `run` (its evaluation, the suites it scored, its
         seconds): whether it scored. A failure (`Exception`: a device refusing a program, the evaluation's
         memory, a metric, its data), which every process meets alike, as each of an evaluation's failures is
-        agreed before its next collective, ends the run where it says so (`faults`); else the run trains on
+        agreed before its next collective, ends the run where it says so (`survives`); else the run trains on
         once every device of the mesh still answers a collective (`_answering`; one that does not ends the
         run, its failure the cause), the failure said whole (its traceback logged, shown, and counted to the
         tracker, `evaluation/failures`) and the step unscored: no ranking or stopping reads a score its
@@ -1208,7 +1208,7 @@ class Evaluator[L, E]:
             run.evaluation = self.evaluation(plan, state, shardings, links, run.training, names,
                                              examples=examples)
         except Exception as failure:
-            if self.faults == "raise":
+            if not self.survives:
                 raise
             self._survived(failure, run, int(state.step))
             return False

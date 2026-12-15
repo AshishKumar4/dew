@@ -20,7 +20,7 @@ import pytest
 from affine_run import Counting, Features, Regression, dataset, raw_leaf, val_batches
 from flax.core import freeze as frozen_dict
 from recording import RecordingTracker
-from reference_error import as_given, assert_as_exact
+from reference_error import as_given, assert_as_exact, assert_fp32_reduction_bound
 from token_support import write_token_corpus
 
 from dew.data import presets
@@ -121,7 +121,7 @@ def test_a_run_scores_its_validation_a_training_microbatch_at_a_time(monkeypatch
     from dew.training import evaluation
     from dew.training._candidates import RunShape
 
-    def scored(cut: bool) -> tuple[set[int], list[float]]:
+    def scored(*, cut: bool) -> tuple[set[int], list[float]]:
         seen, tracker, dispatched = set(), RecordingTracker(), evaluation._dispatched
 
         def recorded(objective, variables, batch, *arguments, **keywords):
@@ -141,10 +141,11 @@ def test_a_run_scores_its_validation_a_training_microbatch_at_a_time(monkeypatch
         for _ in range(3):
             yield next(source)
 
-    (cut, losses), (whole, given) = scored(True), scored(False)
+    (cut, losses), (whole, given) = scored(cut=True), scored(cut=False)
     assert cut == {8} and whole == {16}, (cut, whole)
-    np.testing.assert_allclose(losses, given, rtol=1e-6)
-    assert len(losses) == 2
+    # Each loss a mean of three 16-row batches' squared errors, each row's two: two orders of one sum.
+    assert len(losses) == len(given) == 2
+    assert_fp32_reduction_bound(losses, given, np.abs(given), terms=3 * 16 * 2)
 
 
 class FailingOnce(Regression):
