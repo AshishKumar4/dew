@@ -193,8 +193,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     several = bool((formed_alone := _formed_alone(after, out_dtypes, beside)) or out_dtypes or beside)
     plain = {'transpose_rhs': transpose_rhs, 'interpret_on_cpu': interpret_on_cpu, 'precision': precision,
              'dense': dense}
-    # An epilogue's residual outputs (`Residualized`) written where a derivative is taken alone.
-    residuals = after.residuals if isinstance(after, Residualized) else 0
+    residuals = after.residuals if isinstance(after, Residualized) else 0  # what a derivative alone reads
 
     def value(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
               applied, beside, gathered, epilogue=after, dtypes=dtypes):
