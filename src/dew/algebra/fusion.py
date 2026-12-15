@@ -2091,7 +2091,13 @@ class _Laid(NamedTuple):
             return jax.make_jaxpr(evaluated)(*(forms.typed(self.aval(aval)) for aval in program.in_avals
                                                if isinstance(aval, ShapedArray)))
 
-        return bound(equation, operands, with_bodies(params, retraced), here=self.local is not None)
+        if self.local is not None:
+            # Under the map's own mesh, the replay's values each device's (`stages_bound`'s tiles alike).
+            from dew.algebra import terms
+
+            mesh = jax.sharding.get_abstract_mesh()
+            equation = equation.replace(ctx=terms.meshed_context(equation.ctx, mesh))
+        return bound(equation, operands, with_bodies(params, retraced))
 
 
 def _laid_plan(jaxpr: jcore.Jaxpr, region: Region, rows: tuple[int, ...]) -> _Laid | None:
