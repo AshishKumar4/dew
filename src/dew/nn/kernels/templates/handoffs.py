@@ -349,7 +349,10 @@ class Schedule:
             return bodies[role.name](0 if self.axis is None else lax.axis_index(self.axis))
         wg = lax.axis_index(self.axis)
         programs = RESIDENT.get()
-        budgets, entry = self.registers(programs), resources.entry_registers(self.warpgroups(), programs)
+        # The registers its warps launch with in setmaxnreg's steps: two warpgroups' 255 a thread launch at
+        # the 248 their consumers' raise asks, which ptxas states as the kernel's count.
+        entry = resources.facts().raises().below(resources.entry_registers(self.warpgroups(), programs))
+        budgets = self.registers(programs)
         # Registers move between the roles only where the consumers need more than the program's entry share
         # (`MOVES`): a drop that buys nothing holds the values both sides of it form across it.
         moving = MOVES.get()
