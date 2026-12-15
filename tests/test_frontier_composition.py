@@ -264,7 +264,7 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
 
 
 def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_prices():
-    """The frontier decoder in bf16, its QSA attention's heads 256 wide, a quarter turned, its training step
+    """The frontier decoder in bf16 at a release's head widths, its training step
     compiled as a run compiles it before it starts (`compile_ahead`) for eight
     compile-only sm103 GPUs under fully sharded weights, its loop gathered in a manual region: it compiles,
     no value made concrete where a compile-only device runs nothing (a fused GEMM's filled operand in a
@@ -279,11 +279,15 @@ def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_pric
     from dew.training import MeshSpec
     from dew.training.ahead import compile_ahead
 
-    # A release's 256-wide head (Qwen3.8's): a quarter of it turned, the indexer's 64-wide heads turned by
-    # the layer's own tables over as many dims (`rope.rotate`).
+    # A release's widths (Qwen3.8's): attention heads 256 wide, a quarter turned, the indexer's 64-wide heads
+    # turned by the layer's own tables over as many dims (`rope.rotate`); the gated delta nets' heads 128
+    # wide, whose short conv's pieces lay whole warpgroups of channels (`short_conv.SUPPORTS`' 'blocks').
     indexed = {"mixer": {"class": "qsa_attention", "fields": {**QSA, "indexer_head_dim": 64}}}
-    model = frontier(1, 1, 1, gathered=True, kinds={**HYBRID, "full_attention": indexed}, dtype="bfloat16",
-                     head_dim=256, partial_rotary_factor=0.25, partial_rotary_type="default")
+    delta = {"mixer": {"class": "gated_delta_net", "fields": {
+        **GATED_DELTA, "linear_key_head_dim": 128, "linear_value_head_dim": 128}}}
+    model = frontier(1, 1, 1, gathered=True, kinds={"linear_attention": delta, "full_attention": indexed},
+                     dtype="bfloat16", head_dim=256, partial_rotary_factor=0.25,
+                     partial_rotary_type="default")
     trainer = trainer_of(model, MeshSpec(fsdp=8).build(compile_only_gpus("sm103", 8, 2**36)), steps=4)
     with routes() as taken:
         ahead = compile_ahead(trainer, token_rows(VOCAB, ROWS, SEQ + 1))
