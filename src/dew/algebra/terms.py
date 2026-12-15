@@ -1516,6 +1516,15 @@ def equation_mesh(ctx: jax_core.JaxprEqnContext):
     return ctx.configs[_config_place("abstract_mesh_context_manager")]
 
 
+def meshed_context(ctx: jax_core.JaxprEqnContext, mesh) -> jax_core.JaxprEqnContext:
+    """`ctx` with `mesh` the abstract mesh its equation binds under (`equation_mesh`), its other configs
+    and its metadata its own: a stage bound over a launch's tiles, which hold no placement of the program it
+    was traced in (a map's within the `manual_map` that runs it)."""
+    configs = list(ctx.configs)
+    configs[_config_place("abstract_mesh_context_manager")] = mesh
+    return jax_core.JaxprEqnContext._create(ctx.xla_metadata, tuple(configs))
+
+
 def context_key(ctx: jax_core.JaxprEqnContext) -> tuple:
     """An equation's context as plain data (`parameter_key`, a key across processes): its XLA metadata and
     each config it was traced under by name (`equation_configs`), a layout mode by its name, as an enum member

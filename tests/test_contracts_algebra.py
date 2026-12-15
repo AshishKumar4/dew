@@ -314,6 +314,28 @@ def test_a_launchs_second_order_is_as_exact_as_its_twins():
                     seeds=seeds_for(orders(eager), draw, label, dew_fn=orders(bound)))
 
 
+def test_a_leaf_maps_launch_holds_every_order():
+    """An update's maps alike over its leaves, the pass's one launch over them on an H100 (`leaves.leaf_maps`,
+    `rows.leaves`, interpreted off a GPU), bound with the maps as written its meaning: every order of the
+    function rewritten, its reverse among them, is the maps', a launch's own transpose none."""
+    from kernel_outputs import launched_outputs
+
+    from dew import algebra
+    from dew.nn.kernels import generation
+
+    def maps(x, y):
+        return jnp.sum(x * x + x) + jnp.sum(y * y + y)
+
+    primals = normal_draw(6513, (4096,), (8192,))
+    along = normal_draw(6514, (4096,), (8192,))
+    (cotangent,) = normal_draw(6515, ())
+    with generation.assumed("sm90"):
+        rewritten = algebra.rewritten(maps, kernels=True)
+        assert ["leaf_maps" in label for label, _ in launched_outputs(rewritten, *primals)] == [True]
+        assert_contract(rewritten, primals, along, cotangent, "an update's leaf maps under the pass",
+                        truth_fn=maps, plain_fn=maps)
+
+
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64], ids=["float32", "float64"])
 def test_a_generated_body_takes_its_float_literal_at_its_operands_width(dtype):
     """The emitted logistic tangent uses literals at the width of its operands."""
