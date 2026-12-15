@@ -167,6 +167,17 @@ def test_a_role_held_below_the_entry_share_gives_its_registers_back():
                             (budgets["producer"], "decrease")]), moves
 
 
+def test_a_producer_floor_past_a_residencys_entry_share_takes_a_lower_residency():
+    """An H100's warpgroup MMA launch of two consumers at 64 registers beside a producer lowered to 88: two
+    programs a multiprocessor launch each thread at 80, below the producer's floor, which no setmaxnreg.dec
+    reaches, so one program holds it (168 a thread)."""
+    from dew.nn.kernels.templates import mosaic_sm90
+
+    with generation.assumed("sm90"):
+        assert resources.entry_registers(3, 2) < 88 <= resources.entry_registers(3, 1)
+        assert mosaic_sm90.WGMMA.programs(2, registers=64, producer=88) == 1
+
+
 @pytest.mark.parametrize("target", ["sm90", "sm100"])
 def test_a_programs_register_split_moves_each_warpgroup_one_way_within_its_launch(target):
     """Each split of a program's registers among its roles (`resources.role_registers`: consumers, a
