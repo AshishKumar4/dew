@@ -598,14 +598,13 @@ def test_an_updates_maps_kept_where_finite_open_the_choice_a_plain_call_makes(pl
     jit's `out_shardings`), it stays outside each map, reading the old leaves past it, so no launch can
     write over them and the maps stay XLA's."""
     from contract_support import normal_draw
-    from jax.sharding import SingleDeviceSharding
     from reference_error import assert_as_exact
 
     sizes = ((), (), *[(8192,)] * 3, *[(64, 104)] * 3, *[(8, 7, 50)] * 3)
     shapes = [jax.ShapeDtypeStruct((), jnp.float32), jax.ShapeDtypeStruct((), jnp.bool_),
               *(jax.ShapeDtypeStruct(size, jnp.float32) for size in sizes[2:])]
     choice = jax.jit(lambda new, old, finite: jnp.where(finite, new, old),
-                     out_shardings=SingleDeviceSharding(jax.devices()[0]))
+                     out_shardings=jax.sharding.make_single_device_sharding(jax.devices()[0]))
 
     def update(rate, finite, *leaves):
         def placed_choice(new, old):
