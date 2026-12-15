@@ -247,8 +247,8 @@ def _wide_bias(biases: tuple[Hook | None, Hook | None]) -> Hook:
         return NO_HOOK
     ways: list[Callable] = []
     for hook in present:
-        if hook.fn not in ways:
-            ways.append(hook.fn)
+        if (added := hook.fn) is not None and added not in ways:
+            ways.append(added)
 
     def held(added: Callable) -> jax.Array:
         return next(hook.sides[0].value for hook in present if hook.fn is added)

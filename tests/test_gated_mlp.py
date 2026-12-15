@@ -385,10 +385,12 @@ def test_a_wide_mlp_takes_a_gate_and_up_whose_biases_round_differently():
     rows = jax.ShapeDtypeStruct((64, 128), jnp.bfloat16)
 
     def narrowed(path, leaf):
-        named = tuple(getattr(key, "key", None) for key in path)
-        return leaf.update(dtype=jnp.bfloat16) if named[-2:] == ("up_proj", "bias") else leaf
+        # The up projection's bias, however its leaf is boxed.
+        named = {getattr(key, "key", None) for key in path}
+        return leaf.update(dtype=jnp.bfloat16) if {"up_proj", "bias"} <= named else leaf
 
     params = jax.tree_util.tree_map_with_path(narrowed, jax.eval_shape(layer.init, jax.random.key(0), rows))
+    assert sorted(str(leaf.dtype) for leaf in jax.tree.leaves(params)).count("bfloat16") == 1, params
     with (generation.assumed(generation.gpu_target("sm80")), generation.chosen(gated_mlp="wide"),
           recomputing(()), generation.routes() as routes):
         jax.eval_shape(layer.apply, params, rows)
