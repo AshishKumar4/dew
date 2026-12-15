@@ -404,12 +404,15 @@ REDUCED = 2
 
 @dataclasses.dataclass(frozen=True)
 class _PlacedDq:
-    """Ringed dQ staging between compute warpgroups and per-role reducer warps on placed fused walks."""
+    """Ringed dQ staging between compute warpgroups and per-role reducer warps on placed fused walks. Where
+    the walk takes its key head's query heads in turn (`walked_group`), `one` is a head's steps: a step past
+    the first head's adds into the next's rows (`located`)."""
 
     walk: _Backward
     dq_ref: Any
     stages: tuple
     place: tuple
+    one: Any = None
 
     def staged(self, turn: int):
         return self.stages[0].at[turn]
@@ -433,8 +436,18 @@ class _PlacedDq:
     def _turn(self, ordinal, piece: int):
         return rings.Turn.of(ordinal * len(self.pieces()) + piece, self.depth)
 
-    def _view(self, q_first, turn: int = 0):
-        row, head = self.place
+    def located(self, lo, index) -> tuple:
+        """Step `index` of a walk from `lo` as `(head, index)`: the head whose rows it adds into and its index
+        among that head's steps (`one` each)."""
+        head = self.place[1]
+        if self.one is None:
+            return head, index
+        passed = lax.div(index - lo, jnp.maximum(self.one, 1))
+        return head + passed, index - passed * self.one
+
+    def _view(self, q_first, turn: int = 0, head=None):
+        row, own = self.place
+        head = own if head is None else head
         family, block_q = self.walk.program.family, self.walk.program.tiles.block_q
         if family.pairs_product:
             # Its CTA's half of the head's columns of dQᵀ (its rows: `_dkv_launched` transposes it).
@@ -490,7 +503,8 @@ class _PlacedDq:
             marked = ordinal
             for _ in range(placed.TURNS):
                 marked = mosaic.step_index(marked)
-            view = self._view((lo + role + placed.TURNS * marked) * block_q)
+            head, index = self.located(lo, lo + role + placed.TURNS * marked)
+            view = self._view(index * block_q, head=head)
             for index, (first, columns) in enumerate(pieces):
                 turn = self._turn(ordinal, index)
                 plgpu.barrier_wait(filled.at[turn.slot], phase=turn.rotation)
@@ -800,6 +814,42 @@ def _group_dkv_walk(walk: _Backward, streams, named: dict, score_refs, stat_refs
     return swizzling.run_scoped(accumulate, *(family.staged_memory(shape, jnp.float32) for shape in shapes))
 
 
+def walked_steps(steps: tuple, passes: int) -> tuple[jax.Array | int, jax.Array | int]:
+    """A walk of `steps` (`(lo, hi)`) taken `passes` times in turn as one walk's steps from `lo`."""
+    lo, hi = steps
+    return (lo, hi) if passes == 1 else (lo, lo + passes * (hi - lo))
+
+
+def _group_streamed(streams: dict, viewed: Callable, heads: tuple, steps: tuple) -> None:
+    """A placed walk's loads of its key head's group (`heads`: the first query head and their count) in
+    turn (`walked_steps`), each step's tiles from its head's views (`_query_views`) at its own index."""
+    (first, count), (lo, hi) = heads, steps
+    keyed = tuple(streams.values())
+
+    def tiles(index):
+        passed = lax.div(index - lo, jnp.maximum(hi - lo, 1))
+        views = viewed(first + passed)
+        return tuple(ring.viewed(views[name], index - passed * (hi - lo))
+                     for name, ring in zip(streams, keyed, strict=True))
+
+    rings.streamed(keyed, tiles, *walked_steps(steps, count))
+
+
+def _keys_first_roles(walk: _Backward, consumer: Callable, streams, views: tuple, heads: tuple,
+                      streamed: tuple, ring: "_PlacedDq | None", *, resident: tuple, staged, shares: tuple):
+    """A keys-first launch's roles (`scheduled_roles`): its `consumer`s; its loader of the walk's query tiles,
+    a placed walk of its key head's group (`heads`: the first query head and the walk's passes,
+    `walked_group`) each head's in turn (`_group_streamed`); and its issuer and its dQ reducer (`ring`) over
+    the whole walk (`walked_steps`), each head's steps in turn."""
+    family, (first_views, viewed), passes = walk.program.family, views, heads[1]
+    whole = lo, hi = walked_steps(streamed, passes)
+    loader = (functools.partial(family.stream, streams, first_views, *streamed) if passes == 1
+              else functools.partial(_group_streamed, streams, viewed, heads, streamed))
+    return scheduled_roles(family, walk.consumers, consumer, loader, functools.partial(
+        _keys_first_issued, walk, streams, whole, resident=resident, staged=staged, shares=shares),
+        reducer=None if ring is None else lambda role: ring.reduced(lo, hi, role))
+
+
 def _heads_walked(walk: _Backward, streams, views: tuple, step_of: Callable, heads: tuple, own: tuple,
                   streamed: tuple, run, index, *, keys: int, shares: tuple) -> tuple[tuple, tuple]:
     """A consumer's walk of its program's query heads (`heads`: the first's index and their count,
@@ -808,6 +858,16 @@ def _heads_walked(walk: _Backward, streams, views: tuple, step_of: Callable, hea
     views at any other (`_query_views`), `step_of` a head's step (`_consumer_step`)."""
     family, program, block_k = walk.program.family, walk.program, walk.program.tiles.block_k
     (first_views, viewed), (head, walked) = views, heads
+    if family.places_on_role and walked > 1:
+        # Its sums in tensor memory, the issuer's: one walk of each head's steps in turn, a step its pass's
+        # head's (`_PlacedSlots.repeat`).
+        def step(index, slots, carry, accumulators, *, masked=True):
+            return step_of(head * walked + slots.repeat)(index, slots, carry, accumulators, masked=masked)
+
+        return family.walk_own(streams, first_views, own, streamed, index, lambda streams, lo, hi, counted: (
+            placed.walked(family).walk(streams, program.segmented(step, run, lo, hi), (),
+                                       tuple((block_k, share) for _, share in shares), walk.interpret,
+                                       first=counted, repeats=walked)))
 
     def walked_at(at: int, held, at_views, sums: tuple | None) -> tuple[tuple, tuple]:
         step = step_of(held)
@@ -879,7 +939,9 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
         # A pair's CTAs walk every tile either's keys read (`TileWalk.common`), its products over both's.
         streamed = _streamed([program.readers(pair_first + index * block_k, q_steps, spans_of, row)[:2]
                               for index in range(holders(family, consumers))], walked=family.pairs_product)
-        ring = _PlacedDq(walk, dq_ref, tuple(fused_stages), (row, head)) if placing and walk.fused else None
+        passes, one = (walked, streamed[1] - streamed[0]) if placing and walked > 1 else (1, None)
+        ring = (_PlacedDq(walk, dq_ref, tuple(fused_stages), (row, head * walked), one)
+                if placing and walk.fused else None)
         def consumer(index):
             holder, kv_head = 0 if split or placing else index, head if by_key else lax.div(head, group)
             # Its keys: a pair's CTA's own block of the pair's, the slot of `holder` (`_query_tile_loaded`).
@@ -910,7 +972,7 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
                         statistics=_stat_rows(family, stat_refs, row, at)),
                     (head, walked), (lo, hi), streamed, run, index, keys=len(key_refs), shares=shares)
             if ring is not None:
-                ring.drained(lo, hi, index)
+                ring.drained(*walked_steps((lo, hi), passes), role=index)
             if stage is not None:
                 family.turn(stage[2], consumers, arrive=False)
             if split or (placing and index):
@@ -921,11 +983,9 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
             _keys_stored(family, (dk, dv, *key_sums), (*outs, *(ref.at[row, head, span] for ref in key_refs)),
                          (out_smem, dv_smem, rows_smem), after, index=index, widths=value_width == width)
             return None
-        return scheduled_roles(family, consumers, consumer, functools.partial(
-            family.stream, streams_opened, views, *streamed), functools.partial(
-            _keys_first_issued, walk, streams_opened, streamed,
-            resident=(k_smem, v_smem, k_loaded, v_loaded), staged=fused_stages, shares=shares),
-            reducer=None if ring is None else lambda role: ring.reduced(streamed[0], streamed[1], role))
+        return _keys_first_roles(walk, consumer, streams_opened, (views, viewed), (head * walked, passes),
+                                 streamed, ring, resident=(k_smem, v_smem, k_loaded, v_loaded),
+                                 staged=fused_stages, shares=shares)
 
     scoped, allocated, after = dkv_allocations(
         family, program.tiles, width, value_width, query.dtype, stages=stages, tiled=tiled,
@@ -1027,14 +1087,16 @@ def _query_views(family: mosaic.Family, named: dict, score: tuple, row, head, *,
 
 
 def walked_group(family: mosaic.Family, walk: _Backward, group: int, kinds: tuple, programs: int) -> int:
-    """The query heads a keys-first program walks in turn, one where it walks its own alone: a fused walk's
-    key head's `group` where its consumers feed their own rings (`split_queries`), its dK/dV summed across
-    them in its registers and stored once a key head, where each head's fp32 copy, summed by XLA past the
-    launch, read and wrote the group's (an H100's width-128 GQA step at H32/KV8, B2 S8192: 1.07 GB a
-    layer), and its key heads' `programs` alone fill the GPU's multiprocessors."""
+    """The query heads a keys-first program walks in turn, one where it walks its own alone: its key head's
+    `group` where a fused walk's consumers feed their own rings (`split_queries`, dK/dV summed across them
+    in its registers) or its products are placed on a role keys first (`placed.Tcgen05KeysFirst`, summed in
+    its tensor memory), stored once a key head, where each head's fp32 copy, summed by XLA past the launch,
+    read and wrote the group's (an H100's width-128 GQA step at H32/KV8, B2 S8192: 1.07 GB a layer), and
+    its key heads' `programs` alone fill the GPU's multiprocessors."""
     target = generation.gpu_target()
-    takes = (walk.fused and family.budgets_registers and split_queries(family) and Kind.KEY not in kinds
-             and programs >= (target.multiprocessors or 0))
+    fed = walk.fused and family.budgets_registers and split_queries(family)
+    keyed = isinstance(family, placed.Tcgen05KeysFirst)
+    takes = (fed or keyed) and Kind.KEY not in kinds and programs >= (target.multiprocessors or 0)
     return group if group > 1 and takes else 1
 
 

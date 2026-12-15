@@ -1069,14 +1069,22 @@ def test_an_h100s_fused_backward_is_one_launch_weighing_each_score_by_one_fused_
         assert all(second == first + 1 for first, second in pairs), held
 
 
-def test_an_h100s_fused_backward_sums_each_key_heads_group_in_its_walk():
-    """An H100's fused keys-first backward of a GQA call (bf16, B2 S8192 H32/KV8, width 128) walks each key
-    head's group of query heads in turn, its dK and dV summed across them in its registers (`walked_group`):
-    the launch returns them a key head's, where it returned each query head's fp32 copy for XLA to sum."""
+@pytest.mark.parametrize("target", ["sm90", "sm100"])
+def test_a_fused_keys_first_backward_sums_each_key_heads_group_in_its_walk(target):
+    """A fused keys-first backward of a GQA call (bf16, B2 S8192 H32/KV8, width 128) walks each key head's
+    group of query heads in turn (`walked_group`), its dK and dV summed across them in its registers on an
+    H100 and in its tensor memory on a B200: the launch returns them a key head's, where it returned each
+    query head's fp32 copy for XLA to sum."""
     query, key = _sd(2, 8192, 32, 128), _sd(2, 8192, 8, 128)
-    step = _training_attention(template.spans(8192, 8192, 2, causal=True))
-    with generation.assumed("sm90"), report.refusals():
-        lowered = lowered_for(jax.jit(step), (query, key, key, query), "sm90")
+    spans = template.spans(8192, 8192, 2, causal=True)
+    step = _training_attention(spans)
+    with generation.assumed(target), report.refusals():
+        # The fused keys-first walk its derivation offers, whichever it prices first.
+        op, ba = _bound_backward(query, key, spans, _abstract_residuals(query.shape), accurate=False)
+        keys_first = next(config for config in op._offered(ba, generation.gpu_target())
+                          if config.fused and not config.queries_first)
+        with tuning.pinned({attention_mosaic.MosaicBackward: keys_first}):
+            lowered = lowered_for(jax.jit(step), (query, key, key, query), target)
     from dew.nn.kernels.lowered import kernel_launches
 
     returned = [shape for call, _ in kernel_launches(lowered)
