@@ -350,7 +350,7 @@ def _lowered_twice(*contexts) -> list[list[str]]:
     from dew.nn.kernels.templates import kept_lowerings
 
     launch, operands = _grouped_product()
-    previous = lowering_provider.set_provider(kept_lowerings.MosaicLowerings(None, report.kernel_identity))
+    previous = lowering_provider.set_provider(kept_lowerings.PallasLowerings(None, report.kernel_identity))
     events = []
     try:
         for context, program in zip(contexts, (launch, lambda *values: launch(*values)), strict=True):

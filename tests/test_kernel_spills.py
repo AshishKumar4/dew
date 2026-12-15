@@ -1099,7 +1099,7 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_p
 
     from dew.algebra import terms
     from dew.nn.kernels.lowered import compiled_alone, kernel_calls
-    from dew.nn.kernels.templates.kept_lowerings import MosaicLowerings
+    from dew.nn.kernels.templates.kept_lowerings import PallasLowerings
 
     written = []
 
@@ -1131,7 +1131,7 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_p
     changed = first.update(layout=Layout(tuple(reversed(range(first.ndim)))))
     # TwoKernels is defined outside Dew. Fix its code identity for the isolated store,
     # leaving the actual program's types, device facts and artifact unchanged.
-    stored = MosaicLowerings(str(tmp_path), identity=str)
+    stored = PallasLowerings(str(tmp_path), identity=str)
     stored.store(request, artifact)
     assert stored.lookup(request) == artifact
     assert stored.lookup(dataclasses.replace(request, in_shapes=(changed, *rest))) is None

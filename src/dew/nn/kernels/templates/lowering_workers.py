@@ -680,7 +680,7 @@ def _states() -> dict[tuple[str, str | int], Callable[..., contextlib.AbstractCo
     return found
 
 
-class _Making(kept_lowerings.MosaicLowerings):
+class _Making(kept_lowerings.PallasLowerings):
     """A worker's provider: its parent's directory read, each lowering it makes held and sent back
     (`made`), none written (its parent keeps what it receives), and the parts of the key of each it reads
     (`read`), which its parent holds already."""
