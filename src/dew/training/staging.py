@@ -157,19 +157,18 @@ def layered(equations: Sequence[jcore.JaxprEqn], fields: Sequence[jcore.Var]) ->
     length, more than one, and each operation reads and makes each layer of it alone (`programs.entrywise`,
     or a scalar broadcast over the stack's shape), with no effect. A reduction over a leaf (a norm of its
     moments) reads every layer at once, and a stack of one is a leaf."""
-    stacked = {value.aval.shape[0] if isinstance(value.aval, ShapedArray) and value.aval.shape else None
-               for value in fields}
-    if len(stacked) != 1 or None in stacked or min(stacked) < 2:
+    if not all(isinstance(value.aval, ShapedArray) and value.aval.shape for value in fields):
+        return None
+    stacked = {value.aval.shape[0] for value in fields}
+    if len(stacked) != 1 or min(stacked) < 2:
         return None
     (layers,) = stacked
 
     def of_layers(value) -> bool:
-        aval = getattr(value, "aval", None)
-        return not isinstance(aval, ShapedArray) or not aval.shape or aval.shape[0] == layers
+        return not isinstance(value.aval, ShapedArray) or not value.aval.shape or value.aval.shape[0] == layers
 
     for equation in equations:
-        spread = (equation.primitive is jax.lax.broadcast_in_dim_p
-                  and not getattr(equation.invars[0].aval, "shape", ()))
+        spread = equation.primitive is jax.lax.broadcast_in_dim_p and not equation.invars[0].aval.shape
         if (equation.effects or not (spread or programs.entrywise(equation.primitive))
                 or not all(map(of_layers, (*equation.invars, *equation.outvars)))
                 or not all(isinstance(value.aval, ShapedArray) and value.aval.shape
@@ -288,8 +287,8 @@ def staged(fn: Callable, resting, shardings, arguments: tuple, after) -> tuple:
         own = phases.get(number, [])
         layers = layered(own, [variables[index] for index in members])
         made_here = [value for equation in own for value in equation.outvars]
-        results = {value for value in returned if computed(value)}
-        leaving = [value for value in made_here if read_later[value] - {number} or value in results]
+        outputs = {value for value in returned if computed(value)}
+        leaving = [value for value in made_here if read_later[value] - {number} or value in outputs]
         banks = {value: index for index, value in enumerate(kept) if computed(value) and value in leaving
                  and stored[index] is None and not read_later[value] - {number}}
         keeping = {value for value in kept if computed(value)}
