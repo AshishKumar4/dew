@@ -645,8 +645,9 @@ def _paired_price(gated: tuple[str, float | None], form: str, biases: tuple[Hook
     fused pair's launch through that epilogue into its outputs and the plain pair's (its biases added alike)
     into its two, each at the tile it derives (`fused_gemm.launch_seconds`, reading each epilogue's sides: a
     fused pair whose epilogue holds narrower columns walks more of them); and whether the fused one prices
-    below the products apart (`fused_gemm.priced`), each arm's launch no faster than its walk. Neither walked
-    nor fused where `target` states no tensor rate, the hook untraced."""
+    below the products
+    apart (`fused_gemm.priced`), each arm's launch no faster than its walk. Neither walked nor fused where
+    `target` states no tensor rate, the hook untraced."""
     from dew.nn.kernels import fused_gemm
     from dew.nn.kernels.templates import cost
 
