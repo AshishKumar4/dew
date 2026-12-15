@@ -52,9 +52,15 @@ def summed(out, combined: Combined | None):
     table, weights = combined.table, combined.weights
     if routed_launch(out, table, weights):
         return gather_sum(out, table, weights, name="combined_routes")
-    wide = jnp.result_type(at_least_fp32(out.dtype), weights.dtype)
-    slots = out[table.ravel()].reshape(*table.shape, out.shape[-1]).astype(wide)
-    return jnp.sum(slots * weights.astype(wide)[..., None], axis=-2).astype(out.dtype)
+    return weighted(out, table, weights)
+
+
+def weighted(rows: jax.Array, table: jax.Array, weights: jax.Array) -> jax.Array:
+    """Each token's `rows` at its slots (`table`, `[tokens, top_k]`) weighed by `weights` and summed, at least
+    fp32 and the weights' width, rounded once to the rows' dtype: a combine's meaning, as XLA sums it."""
+    wide = jnp.result_type(at_least_fp32(rows.dtype), weights.dtype)
+    slots = rows[table.ravel()].reshape(*table.shape, rows.shape[-1]).astype(wide)
+    return jnp.sum(slots * weights.astype(wide)[..., None], axis=-2).astype(rows.dtype)
 
 
 def scaled(rows: jax.Array, scales: jax.Array) -> jax.Array:

@@ -72,7 +72,7 @@ from .blocks import normal_kernel
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product
 from .kernels import formats, gemm, generation, projections
-from .kernels.combined import Combined
+from .kernels.combined import Combined, weighted
 from .kernels.routed import gather_sum, interpreted, routed_launch, routes_summed
 from .kernels.router import ROUTER, RouterCase, routed
 from .kernels.selection import select
@@ -330,6 +330,13 @@ def _combined_routes(projected: jax.Array, weights: jax.Array, order: jax.Array,
     return _combined(projected, weights, order, inverse)
 
 
+def _sums_after(scatter, refused: bool) -> bool:
+    """Whether a down projection given `scatter` sums a `combined.Combined` after its product
+    (`_combined_with`): where its product takes none in its call (`refused`: a packed or recipe's bank, a
+    stacked layer, a bias's epilogue)."""
+    return isinstance(scatter, Combined) and refused
+
+
 def _combined_with(projected: jax.Array, combine: Combined) -> jax.Array:
     """`projected`'s rows weighed and summed into their tokens as `combine` states them (`_combined_routes`):
     a down projection's that takes no `combined.Combined` in its own call."""
@@ -349,8 +356,7 @@ def _combined_meaning(projected: jax.Array, weights: jax.Array, order: jax.Array
                       inverse: jax.Array) -> jax.Array:
     """`_combined_routes`' meaning: the routes' rows at their slots, weighed and summed wide."""
     del order
-    rows, top_k = weights.shape
-    return _weighted_slots(projected[inverse].reshape(rows, top_k, projected.shape[-1]), weights)
+    return weighted(projected, inverse.reshape(weights.shape), weights)
 
 
 def _combined_value(projected: jax.Array, weights: jax.Array, order: jax.Array,
@@ -1231,7 +1237,7 @@ def expert_projection(x: jax.Array | Gathered, kernel: jax.Array | formats.NvFp4
     with _named(implementation):
         # A combined call's product weighs its rows in its own launch's call but where packed, of a stacked
         # layer or biased (`combined.Combined`'s), whose rows are summed after (`_combined_with`).
-        apart = isinstance(scatter, Combined) and (packed or layer is not None or bias is not None)
+        apart = _sums_after(scatter, packed or layer is not None or bias is not None)
         out = gemm.gemm(tokens, stack, group_sizes, compute=compute, out_dtype=compute, precision=precision,
                         layer=layer, gather=rows, scatter=None if apart else scatter, **prologue,
                         **_biased(bias, compute))
@@ -1333,7 +1339,7 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
             precision, None if isinstance(activation, Situ) else (activation, limit),
             paired=paired is not None and down_layer is paired[-1],
             down_prologue=not isinstance(down_stack, formats.NvFp4) and not _recipe_takes_experts(down_stack),
-            whole=launched_whole(paired, down_stack, group_sizes, scatter), group_sizes=group_sizes,
+            whole=launched_whole(paired, down_stack, group_sizes, permutation), group_sizes=group_sizes,
             gather=rows, scatter=permutation, layer=down_layer, prologue=prologue.get('prologue'))
     # The selector fuses a pair alone, of a gated product with a hook (its `paired` and `hook` requirements).
     if paired is None or hook is None or not fused:
@@ -1356,7 +1362,7 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
     gate_rows, up_rows = (checkpoint_name(gate_rows, Residual.GATE_PROJ),
                           checkpoint_name(up_rows, Residual.UP_PROJ))
     with _named(implementation):
-        apart = isinstance(scatter, Combined) and down_layer is not None  # summed after (`_combined_with`)
+        apart = _sums_after(scatter, down_layer is not None)
         out = gemm.gemm(gate_rows, down_stack, group_sizes, compute=compute, out_dtype=compute,
                         precision=precision, layer=down_layer, scatter=None if apart else scatter,
                         prologue=Hook(hook, (Side(up_rows, ('rows', 'depth')),)), applied=hidden,
