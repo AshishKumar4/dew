@@ -147,6 +147,35 @@ def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_r
         [], [(1, pinned.remat), (2, pinned.remat)])
 
 
+def test_a_climb_past_a_walk_whose_gathered_fold_missed_names_each_rung_it_asked():
+    """A walk that asked its looped block gathered at a step down (`FitSearch.fits_folded`) and missed there,
+    gathered and sharded, leaves the climb its start alone among the rungs it asked: each rung the climb asks
+    is named at its place in that history (`asked`, `named`), which a jump reads by its index, where the
+    folded rung in it named none and the next jump read past the names."""
+    from types import SimpleNamespace
+
+    from dew.training.planning import FitSearch, Rung
+
+    model = lm(policy="auto").objective.model
+    start = Rung((model,), None, fused=False, xla_defaults=False, narrow=True)
+    gathered = dataclasses.replace(start, loop_gathered=True)
+    seen = []
+    fake = SimpleNamespace(rung_now=lambda: start, remat_set=True, loop_gathered=False, asked=[],
+                           rung=lambda: "start", ruled_out=lambda split: False, said=lambda named: None)
+
+    def start_walked(candidates, first):
+        fake.folded[2] = gathered  # Asked gathered at two, which missed, as did the block where it lies.
+        return None, None
+
+    def climbed(candidates, rung, resumed, named):
+        seen.append((list(fake.asked), list(named)))
+        return None
+
+    fake.start_walked, fake.climbed = start_walked, climbed
+    assert FitSearch.searched(fake, (1, 2, 4), 0) is None
+    assert seen == [([start], ["start"])], seen
+
+
 def test_a_search_admits_the_plan_its_walk_fitted_past_a_coarser_probe_that_missed():
     """A coarser miss must leave the chosen four-way split and its saved residual installed."""
     from dew.nn.residuals import Residual

@@ -1007,7 +1007,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     folded: dict[int, Rung | None] = dataclasses.field(default_factory=dict)
     """The splits a walk steps down to past a miss whose forecast quotes room for its looped block read
     gathered (`fold_gathered`), each with the gathered rung once asked so (`fits_folded`), in place of the
-    sharded fit's gathered ask after it (`gathered_beside`)."""
+    sharded fit's gathered ask after it (`gathered_beside`); none of the rungs the climb names (`asked`)."""
     executables: HeldExecutables = dataclasses.field(default_factory=HeldExecutables)
     """The run's bounded executable store. Another trainer uses JAX's persistent cache."""
     holding: set[ExecutableKey] = dataclasses.field(default_factory=set)
@@ -1546,8 +1546,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         if split is None and start.loop_gathered:
             start, (split, resumed) = self.sharded(start), self.start_walked(candidates, first)
         # The rungs walked already: none is asked again; and each as its record names it (a start missed read
-        # gathered no place the climb reads, its name the sharded one's), a walk's gathered fold among them.
-        self.asked = [start, *(rung for rung in self.folded.values() if rung is not None)]
+        # gathered no place the climb reads, its name the sharded one's). A walk's gathered fold is none of
+        # the climb's (`folded`).
+        self.asked = [start]
         if split is not None:
             split = self.repriced(candidates, start, split, [])
             return self.gathered_beside(self.rung_now(), split)
@@ -2016,7 +2017,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         fit, rung = self.fits_at.get(self.rung()), self.current()
         gathered = dataclasses.replace(start, loop_gathered=True)
         if (fit is None or fit[0] != split or self.resumed is not None or start.loop_gathered
-                or gathered in self.asked):
+                or gathered in self.asked or gathered in self.folded.values()):
             return split
         (candidate, executable, _), sampled = fit[1], fit[2]
         headroom = next((probe.headroom for probe in reversed(self.probes)
@@ -2073,8 +2074,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         rung, start = self.rung(), self.rung_now()
         miss, candidate = self.misses.get((rung, missed)), self.lowered.get((missed, rung))
         gathered = dataclasses.replace(start, loop_gathered=True)
+        asked = gathered in self.asked or gathered in self.folded.values()
         copy = (None if miss is None or candidate is None or start.loop_gathered or self.resumed is not None
-                or gathered in self.asked else self.gathered_copy(candidate))
+                or asked else self.gathered_copy(candidate))
         room = None if copy is None or miss is None else miss.room_at(split)
         if all(self.gather(room is not None and copy is not None and room >= copy * self.factor)):
             self.folded[split] = None

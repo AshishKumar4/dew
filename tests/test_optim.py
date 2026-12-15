@@ -372,3 +372,31 @@ def test_a_long_stacks_newton_schulz_of_no_steps_is_its_frobenius_normalized_inp
     normalized = stack / (jnp.linalg.norm(stack, axis=(-2, -1), keepdims=True) + 1e-8)
     np.testing.assert_array_equal(np.asarray(newton_schulz(stack, NEWTON_SCHULZ, steps=0, eps=1e-8)),
                                   np.asarray(normalized))
+
+
+def test_a_clipped_run_of_bfloat16_parameters_keeps_its_parameter_typed_moments_over_a_window():
+    """A clipped optimizer whose moments a run keeps in its parameters' dtype (`state_dtype="params"`) over
+    bfloat16 parameters reads each gradient in its parameter's dtype (`dew.optim.widens`, widening a leaf to
+    its parameter's dtype alone): its moments stay bfloat16, so a window of two microbatches, whose commit and
+    idle branches hold one optimizer state, compiles and steps, where a gradient widened to float32 promoted
+    the moments and the two branches' states disagreed."""
+    from dew.batch import TEXT_KEY
+    from dew.objectives.lm import LMObjective
+    from dew.optim import AdamW
+    from dew.training import MeshSpec, Trainer, TrainerAdvanced
+
+    model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=1, num_heads=2, num_kv_heads=1,
+                              mlp_features=64, max_seq_len=16, dtype=jnp.bfloat16)
+    clipped = OptimConfig(optimizer=AdamW(state_dtype="params"), lr=1e-3, clip=1.0)
+    trainer = Trainer(LMObjective(model, seq_len=8), clipped, key=jax.random.key(0), mesh=MeshSpec(),
+                      accumulation=2, checkpoints=None, tracker=None,
+                      advanced=TrainerAdvanced(param_dtype="bfloat16"))
+    trainer._horizon(2)
+    state = trainer.initial_state()
+    batch = {TEXT_KEY: jnp.asarray(np.random.default_rng(0).integers(1, 64, (4, 9)), jnp.int32)}
+    step = trainer.compile(state, batch)
+    for _ in range(4):
+        state, loss, *_ = step(state, batch)
+    moments = {jnp.dtype(leaf.dtype) for leaf in jax.tree.leaves(state.opt_state) if np.ndim(leaf) >= 2}
+    assert moments == {jnp.dtype(jnp.bfloat16)} and np.isfinite(float(loss)), (moments, loss)
+

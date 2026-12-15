@@ -2031,35 +2031,39 @@ _LAYERWISE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
 _WIDENING: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-"""The transformations whose first rule reads each gradient leaf widened to at least float32 itself
+"""The transformations whose first rule reads each gradient leaf widened to its parameter's dtype itself
 (`_widened_clip`): each update function's init function, each kept while its transformation is (`widens`)."""
 
 
 def widens(transformation: optax.GradientTransformation) -> bool:
-    """Whether `transformation` reads each gradient leaf widened to at least float32 before any arithmetic
-    of its own (`OptimConfig.build`'s clip, `_widened_clip`, a wrapper of it that keeps both its functions
-    among them, `declaring`), so a step hands it a bfloat16 gradient of a float32 parameter as it arrived:
-    each reader widens it in its own read, where a float32 copy of it stood beside them, a reduce-scattered
-    expert bank's 128 MiB on a B300 (`dew.training.transaction`)."""
+    """Whether `transformation` reads each gradient leaf widened to its parameter's dtype before any
+    arithmetic of its own (`OptimConfig.build`'s clip, `_widened_clip`, a wrapper of it that keeps both its
+    functions among them, `declaring`), so a step hands it a bfloat16 gradient of a float32 parameter as it
+    arrived: each reader widens it in its own read, where a float32 copy of it stood beside them, a reduce-
+    scattered expert bank's 128 MiB on a B300 (`dew.training.transaction`)."""
     try:
         return _WIDENING.get(transformation.update) is transformation.init
     except TypeError:
         return False
 
 
-def _widened(leaf: jax.Array) -> jax.Array:
-    """`leaf` in at least float32, as a step's gradient is read."""
-    return leaf.astype(at_least_fp32(leaf.dtype))
+def _widened(leaf: jax.Array, parameter: jax.Array) -> jax.Array:
+    """`leaf`, a gradient, in its parameter's dtype where that is wider, as a step's update reads it
+    (`dew.training.transaction._descending`): a bfloat16 parameter's stays bfloat16, so a state the update
+    keeps in its parameters' dtype (`state_dtype="params"`) stays in it."""
+    return leaf.astype(jnp.promote_types(leaf.dtype, parameter.dtype))
 
 
 def _widened_clip(max_norm: float) -> optax.GradientTransformation:
-    """`optax.clip_by_global_norm` over each gradient leaf widened to at least float32 (`_widened`): the norm
-    and the clipped leaves a step's float32 gradient gave it, bit for bit, each widening in the read that
-    takes it, the norm's sum and the clip's select apart."""
+    """`optax.clip_by_global_norm` over each gradient leaf widened to its parameter's dtype (`_widened`): the
+    norm and the clipped leaves the gradient cast to its parameters' dtypes gave it, bit for bit, each
+    widening in the read that takes it, the norm's sum and the clip's select apart; over the leaves as given
+    where no parameters are."""
     clip = optax.clip_by_global_norm(max_norm)
 
     def update_fn(updates, state, params=None):
-        return clip.update(jax.tree.map(_widened, updates), state, params)
+        widened = updates if params is None else jax.tree.map(_widened, updates, params)
+        return clip.update(widened, state, params)
 
     return optax.GradientTransformation(clip.init, update_fn)
 
