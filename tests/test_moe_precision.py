@@ -439,7 +439,8 @@ def test_an_expert_layers_step_over_its_own_slots_scatters_no_float(recipe):
     token's routes in the experts' order, projects them as they lie and sums each token's slots where they
     lie, forward and back: no scatter of a float anywhere in its program, where each route's gather was
     transposed into an atomic add of its row into its token and the down projection wrote each row at its
-    slot (row 16705); under a low-precision recipe too, whose projections read the rows gathered whole."""
+    slot (row 16705); under a low-precision recipe too, whose projections read the rows gathered whole, no
+    float scatter into its tokens (its quantized products place their own rows, padded, apart)."""
     import contextlib
 
     from jax.core import ShapedArray
@@ -465,7 +466,7 @@ def test_an_expert_layers_step_over_its_own_slots_scatters_no_float(recipe):
     scattered = [equation.primitive.name for equation in programs.equations(closed.jaxpr)
                  if equation.primitive.name.startswith("scatter")
                  and isinstance(made := equation.outvars[0].aval, ShapedArray)
-                 and jnp.issubdtype(made.dtype, jnp.floating)]
+                 and jnp.issubdtype(made.dtype, jnp.floating) and (recipe is None or made.shape == x.shape)]
     assert not scattered, scattered
 
 

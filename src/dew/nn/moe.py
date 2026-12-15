@@ -1144,7 +1144,7 @@ def _streamed(x: jax.Array | Gathered, compute, *, hooked: bool = True
     back = {} if x.by_token is None else {'gathered': x.by_token}
     if x.scales is None and (hooked or x.by_token is None):
         return x.tokens, x.rows, back
-    if x.tokens.dtype != compute or not hooked:
+    if x.scales is None or x.tokens.dtype != compute or not hooked:
         return gathered(x), None, {}
     return x.tokens, x.rows, {'prologue': Hook(_scaled, (Side(x.scales.astype(x.tokens.dtype), ('rows',)),)),
                               **back}
