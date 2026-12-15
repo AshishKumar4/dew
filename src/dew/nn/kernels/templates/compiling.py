@@ -14,7 +14,7 @@ import re
 import threading
 import time
 import weakref
-from collections.abc import Callable, Hashable, Iterator, Sequence
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
@@ -174,15 +174,16 @@ def attempted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions |
         return Attempt(None, error)
 
 
-UNTUNED = ("No cached config found for HLO instr:", "Failed to get configs for:",
-           "Missing deviceless CUB scratch size data")
-"""What XLA says where a compile without a device, every tuned choice required from the autotune cache, meets
-an instruction no device run has tuned yet (config_assigner.cc's NotFound, sort_rewriter.cc's CUB scratch)."""
+AUTOTUNE_CACHE_REQUIRED = "https://openxla.org/gpu/autotune_cache_hit_required/"
+"""The payload XLA's NotFound carries where a compile without a device, every tuned choice required from the
+autotune cache, meets an instruction no device run has tuned yet (`kAutotuneCacheRequiredErrorPayloadKey`,
+autotuner_status_key.h; config_assigner.cc's, the instruction its value), kept through the configs' failure
+wrapping it, as JAX's runtime error holds each payload by its key (`JaxRuntimeError.payloads`)."""
 
 
 class Untuned(RuntimeError):
     """A compile without a device for a device to run (`for_devices`: a job's prepare,
-    `dew.training.targets.AheadTarget`) met an instruction no device run has tuned yet (`UNTUNED`): the
+    `dew.training.targets.AheadTarget`) met an instruction no device run has tuned yet (`untuned`): the
     program (`lowered`) is not preparable until one has, and its run compiles it on the device,
     which tunes it for the next. No memory refusal: the plan's search stops at it."""
 
@@ -315,9 +316,10 @@ def _applied(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
     return applied
 
 
-def untuned(code: str, message: str) -> bool:
-    """Whether XLA refused a deviceless compile for want of a tuned result (`UNTUNED`)."""
-    return code == "NOT_FOUND" and any(said in message for said in UNTUNED)
+def untuned(code: str, payloads: Mapping[str, bytes]) -> bool:
+    """Whether XLA refused a deviceless compile for want of a tuned result: its NotFound (`code`) carrying the
+    autotune cache's payload (`AUTOTUNE_CACHE_REQUIRED` among `payloads`), whatever its message says."""
+    return code == "NOT_FOUND" and AUTOTUNE_CACHE_REQUIRED in payloads
 
 
 class CompileSlots:
@@ -378,7 +380,7 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
             with _COMPILE_SLOTS.held(background=background), _IN_FLIGHT.compiling(lowered, compiled_with):
                 compiled = lowered.compile(_applied(lowered, compiled_with))
         except jax.errors.JaxRuntimeError as error:
-            if untuned(error.error_code_string, str(error)):
+            if untuned(error.error_code_string, error.payloads):
                 raise Untuned(str(error), lowered) from error
             raise
         if devices is not None:

@@ -459,6 +459,22 @@ def test_a_kernel_body_storing_through_an_inlined_lane_level_copy_keeps_a_progra
     kc.lowered_for(kernel, (table,), gpu)
 
 
+@COMPILES_ON_CPU
+def test_a_deviceless_compile_meeting_a_product_no_run_tuned_is_untuned_by_xlas_payload():
+    """A program holding a product no device run has tuned (an odd-shaped bf16 GEMM), compiled without its
+    GPU for that GPU to run (`compiling.for_devices`: every tuned choice required from the autotune cache) is
+    refused as untuned (`compiling.Untuned`) by the payload XLA's NotFound carries
+    (`compiling.AUTOTUNE_CACHE_REQUIRED`), whatever its message says: matched by what XLA's messages said,
+    one dropped or reworded raised the compile's failure as any other."""
+    from dew.nn.kernels.templates import compiling
+
+    lhs = jax.ShapeDtypeStruct((1000, 1016), jnp.bfloat16)
+    rhs = jax.ShapeDtypeStruct((1016, 1032), jnp.bfloat16)
+    lowered = kc.lowered_for(lambda a, b: a @ b, (lhs, rhs), "sm90")
+    with compiling.for_devices(), pytest.raises(compiling.Untuned):
+        compiling.xla_compiled(lowered, None)
+
+
 def test_a_kernel_body_splitting_its_tiles_runs_keeps_a_program_every_process_states_by_its_runs():
     """A kernel's body splitting a tile's registers into its interleaved runs (`inline_forms.split_groups`: a
     gated product's gate and up columns) has a program every process states, by its runs: each grouped
