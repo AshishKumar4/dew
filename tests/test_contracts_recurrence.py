@@ -38,6 +38,7 @@ from dew.nn.kernels import (
     recurrence,
     recurrence_chunk,
     recurrence_inner,
+    recurrence_selective,
     rwkv4,
     ssd,
 )
@@ -385,7 +386,7 @@ def _selective_arms() -> tuple:
 
     def scanned(*operands):
         with generation.chosen(selective_scan="mosaic_gpu"):
-            return recurrence_chunk.selective_scan(*operands, None, None, portable=portable)[0]
+            return recurrence_selective.selective_scan(*operands, None, None, portable=portable)[0]
 
     def plain(*operands):
         return portable(*operands, None, None, chunk_size=32)[0]
