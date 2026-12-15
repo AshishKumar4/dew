@@ -165,7 +165,7 @@ def _own_bands(*refs, products: tuple[str, ...], unit_pairs: bool, reads: bool =
     """`own_bands` in Mosaic GPU's terms, a `SPAN` of rows at a time: `refs` its queries (where it forms the
     scores), the staged keys and decays (two tiles), the write strengths (where it forms the system) and the
     bands."""
-    index, i32, f32_type = ir.IndexType.get(), ir.IntegerType.get_signless(32), ir.F32Type.get()
+    f32_type = ir.F32Type.get()
     scored, system = "scores" in products, "system" in products
     queries_ref = refs[0] if scored else None
     keyed_ref, decayed_ref = refs[scored], refs[scored + 1]
@@ -176,14 +176,7 @@ def _own_bands(*refs, products: tuple[str, ...], unit_pairs: bool, reads: bool =
     pad = 0
     sub, run = algebra.SUB, keys // QUARTERS
 
-    def const(value):
-        return arith.constant(i32, value)
-
-    def at(*values):
-        def indexed(value):
-            return (arith.index_cast(index, value) if isinstance(value, ir.Value)
-                    else arith.constant(index, value))
-        return [indexed(value) for value in values]
+    const, at = native.i32, native.indexed
 
     def row_words(name: str, row, columns) -> list:
         """An output's row's run of words: the queries', or each key times its write strength."""
@@ -194,7 +187,7 @@ def _own_bands(*refs, products: tuple[str, ...], unit_pairs: bool, reads: bool =
                 for column in columns)
         return [algebra.gated(key, strength).value for key in keys]
 
-    thread = arith.remui(utils.thread_idx(), const(scan.THREADS))
+    thread = native.warpgroup_thread()
     quad, quarter = arith.divui(thread, const(QUARTERS)), arith.remui(thread, const(QUARTERS))
     pair_rows = sub // 2
     p = arith.remui(quad, const(pair_rows))
@@ -295,13 +288,12 @@ def _leader_added(bands_ref, place: tuple, total, leader) -> None:
     take issue slots in every program; the quad's four
     threads each adding it, a thread's store could precede another's load (independent thread scheduling),
     the total counted twice. `bands_ref` a plain fp32 tile, its rows contiguous."""
-    i32, i64 = ir.IntegerType.get_signless(32), ir.IntegerType.get_signless(64)
     _, rows, columns = ir.MemRefType(bands_ref.type).shape
-    output, row, column = (value if isinstance(value, ir.Value) else arith.constant(i32, value)
-                           for value in place)
-    word = arith.addi(arith.muli(arith.addi(arith.muli(output, arith.constant(i32, rows)), row),
-                                 arith.constant(i32, columns)), column)
-    address = llvm.ptrtoint(i64, utils.getelementptr(utils.memref_ptr(bands_ref), [word], ir.F32Type.get()))
+    output, row, column = map(native.i32, place)
+    word = arith.addi(arith.muli(arith.addi(arith.muli(output, native.i32(rows)), row), native.i32(columns)),
+                      column)
+    pointer = utils.getelementptr(utils.memref_ptr(bands_ref), [word], ir.F32Type.get())
+    address = llvm.ptrtoint(ir.IntegerType.get_signless(64), pointer)
     ptx = "{ .reg .f32 w; @$0 ld.shared.f32 w, [$1]; add.f32 w, w, $2; @$0 st.shared.f32 [$1], w; }"
     llvm.inline_asm(ir.Type.parse("!llvm.void"), [leader, address, total], ptx, "b,l,f,~{memory}",
                     has_side_effects=True)
@@ -493,19 +485,13 @@ def _inverted(source_ref, target_ref, row_off, col_off, *, output: int, parts: i
     sub-chunk `s`'s inverse, `x_i = -sum_{m < i} D_im x_m` past its unit entry, zero above it, an fp32 sum in
     order of `m` (fla's forward substitution), each entry split into the parts it is stored in
     (`_parts_of`)."""
-    index, i32, f32 = ir.IndexType.get(), ir.IntegerType.get_signless(32), ir.F32Type.get()
+    f32 = ir.F32Type.get()
     _, chunk, sub = ir.MemRefType(source_ref.type).shape
     stored = ir.MemRefType(target_ref.type).element_type
-
-    def const(value):
-        return arith.constant(i32, value)
-
-    def at(*values):
-        return [arith.index_cast(index, value) for value in values]
-
+    const, at = native.i32, native.indexed
     zero, one = arith.constant(f32, 0.0), arith.constant(f32, 1.0)
     out_idx = const(output)
-    thread = arith.remui(utils.thread_idx(), const(scan.THREADS))
+    thread = native.warpgroup_thread()
     with utils.when(arith.cmpi(arith.CmpIPredicate.ult, thread, const(chunk))):
         block, column = arith.divui(thread, const(sub)), arith.remui(thread, const(sub))
         base = arith.muli(block, const(sub))

@@ -14,7 +14,6 @@ from collections.abc import Callable, Sequence
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
-from jax.experimental.mosaic.gpu import utils
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import arith, memref
@@ -25,6 +24,7 @@ from dew.nn.kernels.templates import (
     gathered,
     mosaic,
     mosaic_sm80,
+    native,
     operands,
     product,
     resources,
@@ -633,15 +633,8 @@ def own_loaded(call: Call, own_refs: Sequence, wide, inverse_tiles: tuple, *, ro
 def _own_loaded(scores_ref, wide_ref, inv_ref, inv_tile_refs: tuple, row_off, col_off, *, chunk: int,
                 sub: int, stride: int) -> None:
     """`own_loaded` in Mosaic GPU's terms: every source entry read before any shared tile is written."""
-    index, i32 = ir.IndexType.get(), ir.IntegerType.get_signless(32)
-
-    def const(value):
-        return arith.constant(i32, value)
-
-    def at(*values):
-        return [arith.index_cast(index, value) for value in values]
-
-    thread = arith.remui(utils.thread_idx(), const(scan.THREADS))
+    const, at = native.i32, native.indexed
+    thread = native.warpgroup_thread()
     loaded = []
     block_run = sub * sub // scan.THREADS
     for b in range(chunk // sub):
@@ -688,15 +681,9 @@ def copied_by_thread(source, target, *, row_offset, col_offset, lead: int | None
 def _thread_copied(source_ref, target_ref, row_off, col_off, *, lead: int | None,
                    scale: float | None) -> None:
     """`copied_by_thread` in Mosaic GPU's terms: a thread's `rows * columns / THREADS` entries."""
-    index, i32, f32 = ir.IndexType.get(), ir.IntegerType.get_signless(32), ir.F32Type.get()
-
-    def const(value):
-        return arith.constant(i32, value)
-
-    def at(*values):
-        return [arith.index_cast(index, value) for value in values]
-
-    thread = arith.remui(utils.thread_idx(), const(scan.THREADS))
+    f32 = ir.F32Type.get()
+    const, at = native.i32, native.indexed
+    thread = native.warpgroup_thread()
     shape = ir.MemRefType(source_ref.type).shape
     rows, columns = shape[-2], shape[-1]
     stored = ir.MemRefType(target_ref.type).element_type

@@ -5,6 +5,7 @@ write gates, `templates.recurrence.own_pairs`)."""
 
 import dataclasses
 
+from jax.experimental.mosaic.gpu import utils
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import arith
 
@@ -26,3 +27,20 @@ class Word:
 
     def __mul__(self, other: "Word") -> "Word":
         return Word(arith.mulf(self.value, other.value))
+
+
+def i32(value: int | ir.Value) -> ir.Value:
+    """`value` as a 32-bit integer: an MLIR value as it is, a Python int its constant."""
+    return value if isinstance(value, ir.Value) else arith.constant(ir.IntegerType.get_signless(32), value)
+
+
+def indexed(*values: int | ir.Value) -> list[ir.Value]:
+    """`values` as a memref's indices: an MLIR integer cast to an index, a Python int its constant."""
+    index = ir.IndexType.get()
+    return [arith.index_cast(index, value) if isinstance(value, ir.Value) else arith.constant(index, value)
+            for value in values]
+
+
+def warpgroup_thread() -> ir.Value:
+    """This thread's place in its warpgroup, a 32-bit integer."""
+    return arith.remui(utils.thread_idx(), i32(utils.WARPGROUP_SIZE))
