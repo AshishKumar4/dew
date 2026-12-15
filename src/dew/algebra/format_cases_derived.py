@@ -11,7 +11,7 @@ Declarations: dew.algebra.format_cases.decode_e4m3, dew.algebra.format_cases.dec
   dew.algebra.format_cases.quantized_ste, dew.algebra.format_cases.quantized_ste_tangent,
   dew.algebra.format_cases.rounded, dew.algebra.format_cases.rounded_fp16,
   dew.algebra.format_cases.rounded_fp16_tangent, dew.algebra.format_cases.rounded_tangent.
-Rule sets: identities, contracted, stable, linear, reuse, joined.
+Rule sets: identities, contracted, stable, linear, reuse, joined, summed.
 egglog 14.0.0.post2; measured on cpu.
 
 Receipts:
@@ -30,6 +30,9 @@ Receipts:
   buys no speed
 - joined: docs/design/algebra.md §1; ledger 1308; a survey of the rule sets: it changes no shipped program,
   and the pass runs slower without it
+- summed: a hyper-connections step's mix of four streams (`bsjk,bsjd->bskd`) went to cuBLAS on an sm103,
+  which XLA pads to multiples of eight (CublasPadForGemms): three [2, 4096, 8, 2048] bfloat16 copies a call,
+  as many elements as its streams' twice over; as its sums, one fusion reading the streams once
 """
 
 import functools

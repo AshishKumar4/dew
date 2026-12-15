@@ -1282,3 +1282,38 @@ def test_a_neighbour_costing_the_launch_a_program_stays_outside_it():
             jax.jit(algebra.rewritten(one_float32_term, kernels=True)).trace(x, w, term)
         assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), [
             (route.choice, route.kernel) for route in found]
+
+
+@lowers("sm90")
+def test_a_gated_sites_narrowed_read_is_xlas_where_its_call_names_xlas_epilogue():
+    """Row 16905: a bf16 gated site's read on an H100 under the pass (four streams of 512 read through a rank
+    of 256), its narrowed read (`fusion._narrowed_call`, `wide.Narrowed`) taken where nothing is named, is the
+    region as written where the call names XLA's for a product's epilogue
+    (`generation.chosen(gemm_epilogue="xla")`, `fused_gemm.EPILOGUE`): no launch stores a narrowed output,
+    the region left as written."""
+    from dew.nn import hyper_connections
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    hc, width, rank, bf16 = 4, 512, 256, jnp.bfloat16
+    spec = hyper_connections.HyperConnections(hc_mult=hc, hc_lowrank=rank, head="gated")
+    site = hyper_connections.GatedResidual(spec, width, dtype=bf16)
+    shape = (2, 128, hc, width)
+
+    def read(variables, streams):
+        out = site.apply(variables, streams)
+        assert isinstance(out, hyper_connections.GatedRead), out
+        return out.read
+
+    def narrowed(**named) -> list:
+        # Each Mosaic launch storing an output narrowed to a part of its tile (`wide.Narrowed.out_forms`).
+        streams = jax.ShapeDtypeStruct(shape, bf16)
+        variables = jax.eval_shape(site.init, jax.random.key(0), streams)
+        with generation.chosen(grouped_matmul="mosaic", **named), tuning.seen() as seen:
+            jax.eval_shape(algebra.rewritten(read, kernels=True), variables, streams)
+        return [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)
+                and any(getattr(form, "narrowed", 0) for form in
+                        getattr(each.arguments.arguments.get("hooks"), "out_forms", None) or ())]
+
+    with generation.assumed("sm90"):
+        assert narrowed(), "the narrowed read with nothing named"
+        assert not narrowed(gemm_epilogue="xla")
