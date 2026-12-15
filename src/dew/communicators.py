@@ -45,7 +45,6 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 import jax
-import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 from dew import _pool, _xla_flags

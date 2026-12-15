@@ -56,12 +56,13 @@ change regenerates it at."""
 
 class NativeModule(Protocol):
     """An HLO module XLA's bindings hold (`jaxlib._hlo.HloModule`: a compiled executable's `hlo_modules()`,
-    `module_from_text`'s), read a computation and an instruction at a time (`walk`)."""
+    `module_from_text`'s), read a computation and an instruction at a time (`walk`); serialized whole only
+    where a text wrote it (`module_from_text`)."""
 
     @property
     def name(self) -> str: ...
 
-    def computations(self) -> list[Any]: ...
+    def as_serialized_hlo_module_proto(self) -> bytes: ...
 
 
 class Instruction(NamedTuple):
@@ -308,7 +309,8 @@ def walk(module: NativeModule | Module | bytes) -> Module:
     decoded = message_class("xla.HloInstructionProto").FromString
     computations = []
     for computation in native.computations():
-        protos = [decoded(instruction.as_serialized_proto()) for instruction in computation.instructions()]
+        protos: list[Any] = [decoded(instruction.as_serialized_proto())
+                             for instruction in computation.instructions()]
         root = computation.root_instruction().name
         ordered = _after_their_own(protos, lambda each: each.id,
                                    lambda each: (*each.operand_ids, *each.control_predecessor_ids))
@@ -316,7 +318,7 @@ def walk(module: NativeModule | Module | bytes) -> Module:
         computations.append(Computation(computation.unique_id, computation.name, root_id, tuple(ordered)))
     ids = {each.name: each.id for computation in computations for each in computation.instructions}
     entry = native.entry_computation()
-    # A computation no instruction calls is dead, which XLA's schedule verifier leaves unscheduled, so it holds
+    # A computation no instruction calls is dead, which XLA's schedule verifier leaves unscheduled: it holds
     # no sequence to read.
     called = {entry.unique_id, *(number for computation in computations for each in computation.instructions
                                  for number in each.called_computation_ids)}
@@ -342,16 +344,16 @@ def _native(module: NativeModule | Module | bytes) -> NativeModule:
     return module
 
 
-def _after_their_own[T](items: list[T], key: Callable[[T], Hashable],
+def _after_their_own[T](unordered: list[T], key: Callable[[T], Hashable],
                         needs: Callable[[T], Iterable[Hashable]]) -> list[T]:
-    """`items` each after those among them it `needs` (by `key`), in their own order otherwise: XLA's post
-    order (`MakeInstructionPostOrder`, `MakeComputationPostOrder`) where they were held so, as a module read
-    whole holds them; a module its compile still holds keeps each instruction where a pass added it."""
-    by_key = {key(each): each for each in items}
+    """`unordered` each after those among them it `needs` (by `key`), in their own order otherwise: XLA's
+    post order (`MakeInstructionPostOrder`, `MakeComputationPostOrder`) where they were held so, as a module
+    read whole holds them; a module its compile still holds keeps each instruction where a pass added it."""
+    by_key = {key(each): each for each in unordered}
     placed: set[Hashable] = set()
     ordered: list[T] = []
-    for item in items:
-        stack = [(item, False)]
+    for first in unordered:
+        stack = [(first, False)]
         while stack:
             each, ready = stack.pop()
             if key(each) in placed:
