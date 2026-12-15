@@ -348,7 +348,7 @@ class MosaicTgmm(_Mosaic):
             return False
         # A split judged as its unsplit runs (`_ran`), so refused here what those cannot see: a
         # rows-contiguous call's, a pair's products', cotangents side by side (`beside.refusal`), rows in
-        # column ranges (`Hooks.ranges`, `mosaic_gpu.ranged_extent`), past the workspace budget.
+        # column ranges (`Hooks.ranges`, `mosaic_gpu.ranged_refused`), past the workspace budget.
         if config.splits > 1 and (
                 self.K_MAJOR or ba.arguments.get('beside') or ba.arguments['hooks'].ranges > 1
                 or pricing.family_of(config, self._operand_dtype(ba), target).pairs_product

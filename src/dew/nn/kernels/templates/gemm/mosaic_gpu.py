@@ -146,15 +146,15 @@ CLAIMED = ("tiles",)
 def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles, transpose_rhs: bool,
         out_dtype, multiprocessors: int, interpret: bool | plgpu.InterpretGPUParams = False,
         prologue=None, prologue_operands: tuple = (), prologue_axes: tuple = (), epilogue=None,
-        epilogue_operands: tuple = (), epilogue_axes: tuple = (),
+        epilogue_operands: tuple = (), epilogue_axes: tuple = (), ranges: int = 1,
         out_dtypes: tuple | None = None, dense: bool = False,
         paired: jax.Array | None = None, joined: jax.Array | None = None, exact_sums: bool = False,
         transpose_lhs: bool = False, first: jax.Array | None = None,
         scales: jax.Array | None = None, step_scales: tuple | None = None, mx_scales: tuple | None = None,
         gather: jax.Array | None = None, scatter: jax.Array | None = None, packed_rows: bool = False,
         registers: int | None = None, shared: int | None = None, balanced: bool | tail_of.Tail = True,
-        beside: tuple = (), chained: tuple = (), packed_format: str | None = None, out_forms: tuple = (),
-        ranges: int = 1) -> jax.Array | tuple[jax.Array, ...]:
+        beside: tuple = (), chained: tuple = (), packed_format: str | None = None, out_forms: tuple = ()
+        ) -> jax.Array | tuple[jax.Array, ...]:
     """Each group's rows of `lhs` `[rows, depth]` times its matrix of `rhs`, `[groups, depth, width]` or with
     `transpose_rhs` `[groups, width, depth]`: `[rows, width]` in `out_dtype`, unrouted tail rows zeroed. With
     `dense`, one matrix multiplies every row without a grouped schedule. With `paired`, a second matrix of
@@ -196,19 +196,13 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
     matrix)` products summed with `lhs @ rhs` over their depths end to end, in order (`Chained`: a
     multi-matrix input gradient, row 8282; its overflowing tiles again, `guarded_walk`). An exactly summed
     fp32 product multiplies its operands' bf16 parts, its rows' formed in registers a step (`_formed_matrix`,
-    row 16795). With `ranges`, `lhs` `[rows, ranges * depth]` holds that many column ranges side by side,
-    its first the rows read and each further one the next of `prologue_operands` (`lhs` itself, `('rows',
-    'depth')`), each read at its own range's columns (`hooks.Parted`), every step whole
-    (`ranged_extent`)."""
+    row 16795). `ranges`: `lhs`'s column ranges, each read where it lies (`ranged_refused`)."""
     rhs, formed = _formed_matrix(lhs, rhs, tiles, exact_sums, (transpose_lhs, transpose_rhs), (
         prologue, paired, joined, scales, step_scales, mx_scales, packed_format, packed_rows or None,
         beside or None, chained or None))
     fam = family_of(tiles, dtype := _products_dtype(lhs, {'matrix': rhs}, packed_rows))
     block_n = tile_columns(tiles, fam)
     (k, rows), (matrices, k2, n) = lhs.shape if transpose_lhs else lhs.shape[::-1], rhs.shape
-    k = ranged_extent(lhs, tiles.block_k, ranges, prologue, prologue_operands, parts=(
-        transpose_lhs or None, packed_rows or None, scales, step_scales, mx_scales, gather, joined,
-        None if tiles.splits == 1 else tiles.splits))
     g = matrices if group_sizes is None else group_sizes.shape[0]
     k2, n = (n, k2) if transpose_rhs else (k2, n)
     side_by_side = Beside.taken((rhs, *beside), tiles, fam, transpose_rhs=transpose_rhs,
@@ -218,7 +212,7 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
     linked = Chained.taken(lhs, rhs, chained, tiles, fam, transpose_rhs=transpose_rhs,
                            parts=(prologue, epilogue, paired, joined, scales, step_scales, mx_scales, gather,
                                   scatter, transpose_lhs, packed_rows, first, exact_sums, side_by_side))
-    k, k2 = packing.packed_depth(k, k2, n, rhs, tiles, packed_rows=packed_rows, scales=scales,
+    k, k2 = packing.packed_depth(k // ranges, k2, n, rhs, tiles, packed_rows=packed_rows, scales=scales,
                                  packed_format=packed_format, transpose_rhs=transpose_rhs, prologue=prologue,
                                  paired=paired, transpose_lhs=transpose_lhs, lhs=lhs, family=fam, dense=dense)
     if packed_format is None:
@@ -228,7 +222,7 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
     packed_flag = scales if scales is not None else packed_format
     _gmm_shape_refused(lhs, rhs, tiles, (rows, k, matrices, k2, n), interpret, dtype=dtype, columns=block_n,
                        dense=dense, first=first, paired=paired, transpose_rhs=transpose_rhs,
-                       transpose_lhs=transpose_lhs, exact_sums=exact_sums,
+                       transpose_lhs=transpose_lhs, exact_sums=exact_sums, ranges=ranges,
                        parts=(prologue, packed_flag, step_scales, mx_scales, gather, scatter))
     epilogue, epilogue_axes, epilogue_operands = _joined(
         joined, lhs, paired, (epilogue, epilogue_axes, epilogue_operands), transpose_lhs=transpose_lhs,
@@ -517,18 +511,17 @@ class _SideAwaits:
 @tuning.lowered_once(('shape', 'tiles', 'transpose_rhs', 'dtypes', 'multiprocessors', 'interpret', 'hooks',
                       'dense', 'tail', 'exact_sums', 'transpose_lhs', 'scale_per', 'stored', 'packed_rows',
                       'registers', 'shared', 'beside', 'chained', 'flagged', 'packed_format', 'forms',
-                      'rows', 'settled'))
+                      'rows', 'settled', 'ranges'))
 def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs: bool, dtypes: tuple,
                   multiprocessors: int, interpret, hooks: tuple, sides: tuple, dense: bool = False,
                   transpose_lhs: bool = False, paired: jax.Array | None = None, formed: tuple | None = None,
-                  joined: jax.Array | None = None, tail=None, exact_sums: bool = False,
+                  joined: jax.Array | None = None, tail=None, exact_sums: bool = False, ranges: int = 1,
                   scales: jax.Array | None = None, step_scales: tuple | None = None, scale_per: int = 1,
                   stored: int | None = None, packed_rows: bool = False, registers: int | None = None,
                   mx_scales: tuple | None = None, gather=None, scatter=None, shared: int | None = None,
                   beside: "Beside | None" = None, beside_matrices: tuple = (), when=None, into=None,
                   chained=None, chained_operands: tuple = (), flagged: bool = False, settled: bool = False,
-                  packed_format: str | None = None, forms: tuple = (), rows: int | None = None,
-                  ranges: int = 1) -> tuple:
+                  packed_format: str | None = None, forms: tuple = (), rows: int | None = None) -> tuple:
     """Dew: `gmm` on its family's bundle (`family_of`), owning the operands' streams, their staging and the
     stores (`mosaic.Family.persist`): `tiles.warpgroups` consumers, each its rows' share by all the columns,
     one MMA a step (CUTLASS's cooperative split at two), its prologue rewriting its share of the rows' slot,
@@ -657,29 +650,25 @@ def _stated(walk: Walk, called: tuple, out_type: tuple, when, table, roles: tupl
     return dataclasses.replace(stated, bytes_accessed=unit_cost.stored(*read), bounded=False, common=True)
 
 
-def ranged_extent(lhs, unit: int, ranges: int, prologue, prologue_operands: tuple, *, parts: tuple) -> int:
-    """Dew: the extent of each of `ranges` column ranges side by side of a launch's rows `lhs` (`gmm`'s
-    `ranges`, `mosaic_tgmm.tgmm`'s), each read at its own columns: refused but for a prologue's rows read
-    as they lie (no `parts`: a transposed, packed or rows-contiguous lhs, scales, a gather table, joined
-    rows, cotangents beside, a split), its further ranges its first sides (the rows' shape), each range
-    whole `unit`s (a step's or a row tile's: a partial last one would read the next range's)."""
+def ranged_refused(lhs, unit: int, ranges: int, *parts) -> None:
+    """Dew: the refusal of a launch's rows `lhs` `[rows, ranges * depth]` of `ranges` column ranges side by
+    side (`gmm`'s `ranges`, `mosaic_tgmm.tgmm`'s: a `hooks.Parted` prologue's, `hooks.launch_parts`), its
+    first the rows its steps read and each further one its next prologue side (the rows again, read at that
+    range's columns, `ranged_refs`): refused but where each range is whole `unit`s (a step's or a row tile's:
+    a partial last one would read the next range's) and the call has none of `parts` (each None where
+    absent: no prologue, scales, a gather table, cotangents beside, a split)."""
     extent = lhs.shape[-1]
-    if ranges == 1:
-        return extent
-    if (ranges < 1 or prologue is None or extent % ranges or (extent // ranges) % unit
-            or any(part is not None for part in parts) or len(prologue_operands) < ranges - 1
-            or any(side.shape != lhs.shape for side in prologue_operands[:ranges - 1])):
+    if ranges != 1 and (ranges < 1 or extent % ranges or (extent // ranges) % unit
+                        or any(part is not None for part in parts)):
         raise ValueError(f"rows {lhs.shape} in {ranges} column ranges are a prologue's, read as they lie, "
-                         f"unscaled, ungathered and unsplit, each range whole {unit}s, its further ranges "
-                         "its first side operands")
-    return extent // ranges
+                         f"unscaled, ungathered and unsplit, each range whole {unit}s")
 
 
-def ranged_refs(prologue_gmems: tuple, ranges: int, depth: int) -> tuple:
+def ranged_refs(prologue_gmems, ranges: int, depth: int) -> list:
     """Dew: the prologue's side refs as a kernel reads them, its rows' further column ranges (`gmm`'s
     `ranges`, its first sides) each at its own `depth` columns of the rows."""
-    return tuple(gmem.at[:, pl.ds((at + 1) * depth, depth)] if at < ranges - 1 else gmem
-                 for at, gmem in enumerate(prologue_gmems))
+    return [gmem.at[:, pl.ds((at + 1) * depth, depth)] if at < ranges - 1 else gmem
+            for at, gmem in enumerate(prologue_gmems)]
 
 
 def _gmm_forms_refused(tiles: Tiles, family: mosaic.Family, k: int, n: int, mx_scales, step_scales, *,
@@ -1499,15 +1488,17 @@ def _pair_refused(tiles: Tiles, family: mosaic.Family, *, transpose_lhs: bool, e
 
 def _gmm_shape_refused(lhs, rhs, tiles: Tiles, extents: tuple, interpret, *, dtype, columns: int,
                        dense: bool, first, paired, transpose_rhs: bool, transpose_lhs: bool, exact_sums: bool,
-                       parts: tuple) -> None:
+                       parts: tuple, ranges: int = 1) -> None:
     """Dew: `gmm`'s refusals of its call's shape at `tiles` (`_gmm_refused`, its last step and column tile
     partial where `partial_runs`), of a cooperative pair (`_pair_refused`), of its tables
     (`_tables_refused`); `parts` the call's prologue, packed matrix's scales, step and block scales, gather
     and scatter tables; `dtype` the products' operands'; a transposed lhs but a dense call's of no
-    prologue."""
+    prologue; rows in `ranges` column ranges but a prologue's (`ranged_refused`)."""
     prologue, scales, step_scales, mx_scales, gather, scatter = parts
     if transpose_lhs and (not dense or prologue is not None):
         raise ValueError("a transposed lhs is a dense call's without a prologue")
+    ranged_refused(lhs, tiles.block_k, ranges, prologue is None or None, scales, step_scales, mx_scales,
+                   gather, tiles.splits > 1 or None)
     family = family_of(tiles, dtype)
     plain = all(each is None for each in (scales, step_scales, mx_scales))
     _gmm_refused(rhs, tiles, extents, columns=columns, dense=dense, first=first, paired=paired,
