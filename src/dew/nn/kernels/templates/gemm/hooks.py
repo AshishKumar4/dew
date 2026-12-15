@@ -4,7 +4,7 @@ its side tiles, as `grouped_matmul`'s launches bind them and their kernels trace
 import dataclasses
 import functools
 from collections.abc import Callable, Mapping
-from typing import NamedTuple, Protocol, cast, runtime_checkable
+from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax
 import jax.extend.core as jax_core
@@ -463,16 +463,19 @@ def epilogue_live_registers(hooks: Hooks, family, tile, dtypes: tuple, target) -
     rows, columns = traced.arguments[0].shape
 
     def live() -> int:
-        # Its tiles `(rows, columns, dtype)`; typed as its walk starts, empty.
-        peak = cast(tuple, peak_hook_tiles(traced.jaxpr, (rows, columns), chunk=columns))
-        wide = sum(height * width * jax.dtypes.itemsize_bits(dtype) for height, width, dtype in peak
-                   if jnp.issubdtype(dtype, jnp.floating) and jax.dtypes.itemsize_bits(dtype) >= 32)
+        wide = _wide_bits(peak_hook_tiles(traced.jaxpr, (rows, columns), chunk=columns))
         held = wide - hooks.accumulators * rows * columns * jax.dtypes.itemsize_bits(jnp.float32)
         return max(0, -(-held // (32 * resources.THREADS)))
 
     with generation.assumed(target):
         key = ("epilogue_live", traced.arguments, hooks.epilogue_broadcast, family.layout)
         return tuning.once_a_call(hooks.epilogue, key, live)
+
+
+def _wide_bits(tiles: tuple[tuple[int, int, jnp.dtype], ...]) -> int:
+    """The bits of `tiles` (`(rows, columns, dtype)` each) in floats of 32 bits or wider."""
+    return sum(rows * columns * jax.dtypes.itemsize_bits(dtype) for rows, columns, dtype in tiles
+               if jnp.issubdtype(dtype, jnp.floating) and jax.dtypes.itemsize_bits(dtype) >= 32)
 
 
 def hook_lowers(hook, tiles: tuple, target) -> bool:
