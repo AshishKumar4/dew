@@ -139,6 +139,25 @@ def test_an_arm_whose_launch_takes_a_local_hook_runs_from_its_store(tmp_path):
     np.testing.assert_array_equal(found, expected)
 
 
+def test_a_held_record_names_a_custom_derivative_of_a_callable_value_by_its_type():
+    """A site's held record keeping a custom derivative of a callable value whose function pickle refuses (a
+    derivative's span over a local hook, `derivatives.bound_span`: a value, not a function) keeps it by its
+    type's name (`truths_ahead.HeldName`), where reading the value's `__qualname__` through the custom
+    derivative's forwarded attributes refused the store (an sm90 prepare of a gated projection's check)."""
+    import pickle
+
+    from truths_ahead import _held_bytes
+
+    from dew.nn.derivative_kinds import KernelGlue
+    from dew.nn.derivatives import bound_span
+
+    def doubled(x):
+        return x * 2
+
+    held = pickle.loads(_held_bytes({"span": jax.custom_vjp(bound_span(KernelGlue(), doubled))}))
+    assert held["span"].name == "dew.nn.derivatives._BoundSpan", held
+
+
 def test_a_sites_prepare_draws_each_of_its_seeds_once(tmp_path):
     """A site's prepare learns its draws' shapes by drawing each seed on the host, which a NumPy draw does
     whole even under `jax.eval_shape`: its truths and every arm read that one walk of its draws, each seed
