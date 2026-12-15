@@ -6,6 +6,7 @@ product (`_held`)."""
 import dataclasses
 import faulthandler
 import functools
+import itertools
 
 import jax
 import jax.numpy as jnp
@@ -971,6 +972,12 @@ def test_an_nvfp4_products_gathered_gradient_in_a_checked_map_is_the_tokens_sum(
 
 
 def test_an_nvfp4_operand_at_a_given_tensor_scale_is_the_rule_at_that_scale():
+    """`formats.NvFp4Block.quantized` at a supplied tensor scale: in the accurate forms each block's least
+    E4M3 scale at or above its peak over six and the exact quotients' E2M1 rounding; in the fast forms (the
+    default) Transformer Engine's arithmetic (`bits.nvfp4_fast_scaled`), here numpy's and ml_dtypes' IEEE
+    operations, on each scale's endpoint 6v, its neighbours and both signs of every code tie."""
+    from dew.nn.numerics import ACCURATE
+
     quantize = formats.NvFp4Block.quantized
     # Each scale's exact endpoint and its two neighbours, with both signs of every code tie.
     table = np.arange(1, 127, dtype=np.uint8).view(jnp.float8_e4m3fn).astype(np.float32)
@@ -979,11 +986,21 @@ def test_an_nvfp4_operand_at_a_given_tensor_scale_is_the_rule_at_that_scale():
     ties = np.array([0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5], np.float32)
     rows = np.broadcast_to(table[:, None] * np.r_[ties, -ties], (*limits.shape, 16)).copy()
     rows[..., 0] = limits
-    got = jax.jit(lambda x: quantize(x, jnp.float32(1), transpose=True))(rows.swapaxes(-1, -2))
+    with generation.run_precision(ACCURATE):
+        got = jax.jit(lambda x: quantize(x, jnp.float32(1), transpose=True))(rows.swapaxes(-1, -2))
     scales = table[np.searchsorted(table, limits / 6).clip(max=len(table) - 1)]
     codes = np.clip(rows / scales[..., None], -6, 6).astype(jnp.float4_e2m1fn)
     np.testing.assert_array_equal(np.asarray(got.scales, np.float32)[..., 0], scales)
     np.testing.assert_array_equal(np.asarray(got.codes).view(np.uint8), codes.view(np.uint8))
+    for tensor in (np.float32(1), np.float32(0.3)):
+        got = jax.jit(lambda x, t: quantize(x, t, transpose=True))(rows.swapaxes(-1, -2), tensor)
+        held = np.float32(1) / tensor
+        each = np.clip(np.abs(rows).max(axis=-1) * (held * np.float32(1 / 6)), 0, 448).astype(
+            jnp.float8_e4m3fn).astype(np.float32)
+        inverse = (held / np.where(each > 0, each, 1))[..., None]
+        codes = np.clip(np.where(each[..., None] > 0, rows * inverse, 0), -6, 6).astype(jnp.float4_e2m1fn)
+        np.testing.assert_array_equal(np.asarray(got.scales, np.float32)[..., 0], each)
+        np.testing.assert_array_equal(np.asarray(got.codes).view(np.uint8), codes.view(np.uint8))
     x = jnp.asarray(np.random.default_rng(12721).normal(size=(64, 128)), jnp.float32)
     own = quantize(x)
     at_four = quantize(x, 4 * own.scale)
@@ -1024,11 +1041,11 @@ def test_an_nvfp4_operand_at_a_given_tensor_scale_is_the_rule_at_that_scale():
 
 
 def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
-    """`nvfp4_quantize.launch` in the accurate forms against `NvFp4Block.quantized`'s XLA bytes, in both
-    orientations, at a supplied tensor scale of one, three and a subnormal: each E4M3 scale's endpoint 6v and
-    its neighbours, both signs of every code tie, blocks of signed zeros, a NaN, infinities and a peak in
-    subnormal words 1 to 3. Compiled (a GPU tier cell), the fast forms' launch is its division by `/`, and
-    no byte moves beyond a fast division's error of a boundary."""
+    """`nvfp4_quantize.launch` against `NvFp4Block.quantized`'s XLA bytes in the accurate forms and in the
+    fast ones (Transformer Engine's arithmetic, `bits.nvfp4_fast_scaled`: compiled on Blackwell, its codes
+    PTX's `cvt.rn.satfinite.e2m1x2.f32`'s), in both orientations, at a supplied tensor scale of one, three
+    and a subnormal: each E4M3 scale's endpoint 6v and its neighbours, both signs of every code tie, blocks of
+    signed zeros, a NaN, infinities and a peak in subnormal words 1 to 3."""
     from dew.nn.kernels import nvfp4_quantize
     from dew.nn.numerics import ACCURATE
 
@@ -1045,52 +1062,29 @@ def an_nvfp4_launch_writes_its_quantizers_bytes(*, interpret: bool) -> None:
     special[4] = -0.0
     blocks = np.concatenate([rows.reshape(-1, 16), special])
     x = jnp.asarray(np.concatenate([blocks, np.zeros((-len(blocks) % 16, 16), np.float32)]))
-    for scale in (np.float32(1), np.float32(3), np.float32(2.0 ** -130)):
+    for forms, scale in itertools.product((ACCURATE, Numerics()), (np.float32(1), np.float32(3),
+                                                                     np.float32(2.0 ** -130))):
         for source, transpose in ((x, False), (x.T, True)):
-            with generation.run_precision(ACCURATE):
+            with generation.run_precision(forms):
                 with generation.chosen(nvfp4_quantize="xla"):
                     want = formats.NvFp4Block.quantized(source, scale, transpose=transpose)
                 codes, scales = nvfp4_quantize.launch(source, scale, transpose=transpose, interpret=interpret)
             got = formats.NvFp4Block.packed(codes, scales, scale)
             for a, b in ((got.codes, want.codes), (got.scales, want.scales)):
                 np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
-    if not interpret:
-        # The fast forms' launch is its division by `/`, codes and scales, at the codes' midpoints too: each
-        # block's peak 6v (its first column, a zero tie's), so its scale is v and its ties' quotients over it
-        # the codes' midpoints, each value times a tensor scale of 0.1 rounded.
-        peaked = table[:, None] * np.r_[ties, -ties]
-        peaked[:, 0] = 6 * table
-        tenth = np.float32(0.1)
-        midpoints = jnp.asarray(peaked * tenth)
-        launched = (nvfp4_quantize.launch(midpoints, tenth, transpose=False, interpret=False, over=over)
-                    for over in (None, lambda b, t: b / t))
-        fast, explicit = (formats.NvFp4Block.packed(*each, tenth) for each in launched)
-        for a, b in ((fast.codes, explicit.codes), (fast.scales, explicit.scales)):
-            np.testing.assert_array_equal(np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8))
-        # Elsewhere the fast bytes are the accurate ones: on drawn rows, every block scale whose peak quotient
-        # lies beyond three ulps (`div.full`'s two and a rounding's half) of six times an E4M3 value, and in
-        # such a block every code whose quotient lies beyond them of an E2M1 midpoint times its scale.
-        rng = np.random.default_rng(14)
-        spread = 2.0 ** rng.integers(-8, 9, (1024, 1))
-        drawn = jnp.asarray(rng.standard_normal((1024, 64)) * spread, jnp.float32)
-        fast = formats.NvFp4Block.packed(*nvfp4_quantize.launch(drawn, np.float32(3), transpose=False,
-                                                                interpret=False), np.float32(3))
-        with generation.run_precision(ACCURATE), generation.chosen(nvfp4_quantize="xla"):
-            want = formats.NvFp4Block.quantized(drawn, np.float32(3))
-        def straddles(values, boundaries):
-            # Whether each value's band of three fp32 steps either side holds one of its `boundaries`.
-            bits = values.astype(np.float32).view(np.int32)[..., None]
-            low, high = (bits - 3).view(np.float32), (bits + 3).view(np.float32)
-            return ((low <= boundaries) & (boundaries <= high)).any(axis=-1)
 
-        quotients = np.abs(np.asarray(drawn, np.float64).reshape(-1, 16)) / 3
-        held = ~straddles(quotients.max(axis=1), 6 * table)
-        scales = [np.asarray(each.scales).view(np.uint8).reshape(-1) for each in (fast, want)]
-        np.testing.assert_array_equal(scales[0][held], scales[1][held])
-        scale = np.asarray(want.scales, np.float64).reshape(-1, 1, 1)
-        kept = held[:, None] & ~straddles(quotients, np.r_[0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5] * scale)
-        decoded = [np.asarray(each.decoded()).reshape(-1, 16)[kept] for each in (fast, want)]
-        np.testing.assert_array_equal(*decoded)
+
+@COMPILES_ON_CPU
+def test_a_b200s_nvfp4_quantize_launch_rounds_its_codes_a_pair_an_instruction():
+    """The fast forms' quantize launch compiled for a B200 rounds its E2M1 codes by PTX's
+    `cvt.rn.satfinite.e2m1x2.f32` a pair (`nvfp4_quantize._paired`), blocked along either axis: its inline
+    PTX assembles for sm_100a."""
+    from dew.nn.kernels import nvfp4_quantize
+
+    source = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16)
+    for transpose in (False, True):
+        lowered_for(lambda x, transpose=transpose: nvfp4_quantize.launch(
+            x, jnp.float32(0.5), transpose=transpose, interpret=False), (source,), "sm100").compile()
 
 
 def _projected(x, w, scale, cotangent=None):
