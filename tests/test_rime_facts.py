@@ -51,7 +51,7 @@ def test_facts_and_targets_load_without_jax(tmp_path) -> None:
     assert not out["jax_loaded"], out
     assert out["b300_clock_hz"] == 2_032_000_000.0
     assert out["b300_sms"] == 148
-    assert out["b300_smem"] == 228 * 1024
+    assert out["b300_smem"] == 227 * 1024
     assert out["b300_threads"] == 2048
 
 
@@ -182,7 +182,11 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     w2 = facts.Work(exponentials=1e8, shared_bytes=16 * 1024 * 1024, chains=(c2,))
     total = sum((w1, w2), facts.Work())
     assert total.flops == w1.flops and total.exponentials == w2.exponentials
-    assert total.chains == (c1, c2)
+    # c2 (stages=2) strictly dominates c1 (stages=4) on the same ring geometry.
+    assert total.chains == (c2,)
+    c3 = facts.Chain(barriers=2)
+    with_barrier = total + facts.Work(chains=(c3,))
+    assert with_barrier.chains == (c2, c3)
     replaced = total.replace(span=3.0)
     assert replaced.span == 3.0 and total.span == 0.0
 

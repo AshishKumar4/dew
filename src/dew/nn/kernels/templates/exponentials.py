@@ -6,7 +6,6 @@ them onto the lanes.
 
 Fast defaults only: an accurate form keeps its exact exponential."""
 
-import dataclasses
 import functools
 import operator
 from collections.abc import Callable
@@ -189,7 +188,7 @@ def derived_split(kernel, unit: int, alike: tuple[tuple[int, ...], ...] | None =
                cost.Work())
     if not step.exponentials:
         return None
-    other = cost.repeated(dataclasses.replace(step, exponentials=0.0), 1.0 / step.exponentials)
+    other = cost.repeated(step.replace(exponentials=0.0), 1.0 / step.exponentials)
     # Its every step's tile of a width (a peeled, a paired and a last step's alike) derived once.
     return functools.cache(functools.partial(emulated_columns, target, other=other, unit=unit))
 

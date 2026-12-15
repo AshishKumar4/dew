@@ -288,7 +288,7 @@ def merged_walk(walks: Sequence[Work]) -> Work:
     if not walks:
         return Work()
     least = by_buffer(min, *(walk.device_reads for walk in walks))
-    return dataclasses.replace(mean(walks), device_reads=least)
+    return mean(walks).replace(device_reads=least)
 
 
 def mean(walks: Sequence[Work], shares: Sequence[float] | None = None) -> Work:

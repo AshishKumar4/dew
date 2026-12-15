@@ -106,7 +106,7 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
     assert {name for name in before if kept[name] != before[name]} - {"whole", "logged"} == {"computed"}, kept
     for parts, read in {("_spare.py",): True, ("algebra", "scan.py"): True,
                         ("nn", "kernels", "generation.py"): True, ("algebra", "rules.py"): False,
-                        ("nn", "kernels", "templates", "cost.py"): False}.items():
+                        ("_rime", "facts.py"): False}.items():
         now = digests(package.joinpath(*parts))
         assert (now["derivation"] == kept["derivation"]) == read, parts
         assert (now["stored"] == kept["stored"]) == read, parts

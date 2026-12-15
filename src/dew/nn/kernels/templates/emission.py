@@ -863,8 +863,8 @@ class _Counting:
         if not (hidden := ran.tensor + ran.issue):
             return landed
         latency = landed.whole_copies * fixed + landed.whole_copy_bytes * per_byte
-        return dataclasses.replace(landed, whole_copies=0.0, whole_copy_bytes=0.0,
-                                   exposed=landed.exposed + max(0.0, latency - hidden))
+        return landed.replace(whole_copies=0.0, whole_copy_bytes=0.0,
+                              exposed=landed.exposed + max(0.0, latency - hidden))
 
     def drained(self, pending: int) -> None:
         """A wait for the thread's cp.async groups but the latest `pending` (`plgpu.wait_gmem_to_smem`, or
@@ -1779,7 +1779,7 @@ class _Counting:
             self.ordered = False
             arms = [merged_walk(trial.walks) for trial in trials]
             least = by_buffer(min, *(arm.device_reads for arm in arms))
-            self.walks.append(dataclasses.replace(taken(arms), device_reads=least))
+            self.walks.append(taken(arms).replace(device_reads=least))
             self.proven.append(None)
         self.tiled = self.tiled + taken([trial.tiled for trial in trials])
         self.streamed = self.streamed + taken([trial.streamed for trial in trials])

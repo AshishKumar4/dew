@@ -393,8 +393,8 @@ def _launch_for_block(launch: MergeLaunch, block: int, target: targets.GpuTarget
             unique = rows * slices * (cols * padded_item + 2 * stacked_item)
             rereads = max(0, (read_bytes - initial_bytes) - unique)
             total_device_bytes = values + stats + initial_bytes + side_bytes + written
-    total = dataclasses.replace(emitted_total, device_bytes=total_device_bytes, l2_bytes=rereads, kernels=1.0,
-                                span=float(passes), chains=(*emitted_total.chains, waited, *slots))
+    total = emitted_total.replace(device_bytes=total_device_bytes, l2_bytes=rereads, kernels=1.0,
+                                  span=float(passes), chains=(*emitted_total.chains, waited, *slots))
     return total, launched
 
 

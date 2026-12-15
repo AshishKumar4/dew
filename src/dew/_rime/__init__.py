@@ -686,116 +686,206 @@ class _RegionEncoder:
         kind = type(value)
         return f"{self._session_nonce}:{slot}:{kind.__module__}.{kind.__qualname__}".encode()
 
-    def encode_param_value(self, value) -> bytes:
-        """Deterministically encodes an equation parameter or literal value using unambiguous
-        length-delimited framing without relying on `repr()` or colliding opaque class names."""
+    def _encode_scalar(self, out: bytearray, cur) -> bool:
+        """Encodes primitive scalars, bytes, enums, dtypes, and classes. Returns True if handled."""
+        import numpy as np
+
+        if cur is None:
+            _write_framed(out, b"N", b"")
+        elif type(cur) is bool:
+            _write_framed(out, b"B", b"\x01" if cur else b"\x00")
+        elif type(cur) is int:
+            _write_framed(out, b"I", str(cur).encode())
+        elif type(cur) is float:
+            nan_bits = b"\x00\x00\x00\x00\x00\x00\xf8\x7f"
+            _write_framed(out, b"F", struct.pack("<d", cur) if not math.isnan(cur) else nan_bits)
+        elif type(cur) is complex:
+            nan_bits = b"\x00\x00\x00\x00\x00\x00\xf8\x7f"
+            re_b = struct.pack("<d", cur.real) if not math.isnan(cur.real) else nan_bits
+            im_b = struct.pack("<d", cur.imag) if not math.isnan(cur.imag) else nan_bits
+            _write_framed(out, b"C", re_b + im_b)
+        elif type(cur) is str:
+            _write_framed(out, b"S", cur.encode())
+        elif isinstance(cur, (bytes, bytearray)):
+            _write_framed(out, b"Y", bytes(cur))
+        elif isinstance(cur, enum.Enum):
+            tag = f"{type(cur).__module__}.{type(cur).__qualname__}:{cur.name}"
+            _write_framed(out, b"E", tag.encode())
+        elif isinstance(cur, np.dtype):
+            _write_framed(out, b"D", str(cur).encode())
+        elif isinstance(cur, type):
+            _write_framed(out, b"K", f"{cur.__module__}.{cur.__qualname__}".encode())
+        else:
+            return False
+        return True
+
+    def _encode_array(self, out: bytearray, cur) -> bool:
+        """Encodes JAX and NumPy arrays/scalars by BLAKE3 content fingerprint. Returns True if handled."""
         import jax
         import jax.numpy as jnp
         import numpy as np
-        from jax.core import ShapedArray
-        from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
+        if isinstance(cur, jax.Array):
+            if not cur.is_fully_addressable:
+                _write_framed(out, b"O", self._intern_opaque(cur))
+                return True
+            if jnp.issubdtype(cur.dtype, jax.dtypes.prng_key):
+                contiguous = np.ascontiguousarray(np.asarray(jax.random.key_data(cur)))
+                dtype_name = f"prng_key:{cur.dtype}"
+            else:
+                contiguous = np.ascontiguousarray(np.asarray(cur))
+                dtype_name = str(contiguous.dtype)
+            fp = blake3_array_fingerprint(
+                dtype_name, [int(dim) for dim in contiguous.shape], contiguous.tobytes()
+            )
+            _write_framed(out, b"A", fp.encode())
+            return True
+        if isinstance(cur, (np.ndarray, np.generic)):
+            if isinstance(cur, np.ndarray) and cur.dtype.hasobject:
+                _write_framed(out, b"O", self._intern_opaque(cur))
+                return True
+            contiguous = np.ascontiguousarray(np.asarray(cur))
+            fp = blake3_array_fingerprint(
+                str(contiguous.dtype), [int(dim) for dim in contiguous.shape], contiguous.tobytes()
+            )
+            _write_framed(out, b"A", fp.encode())
+            return True
+        return False
+
+    def _encode_jax_structural(self, out: bytearray, stack: list, cur) -> bool:
+        """Encodes JAX sharding, layout, abstract-value, PyTreeDef, and pure `jax._src.*` structural
+        metadata containers without opaque collisions. Returns True if handled."""
+        import jax
+        from jax.core import ShapedArray
+        from jax.experimental.layout import Layout
+        from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec
+
+        if isinstance(cur, PartitionSpec):
+            _write_framed(out, b"P", b"4")
+            stack.extend((cur.unreduced_kind, cur.reduced, cur.unreduced, cur.partitions))
+            return True
+        if cur is Layout.AUTO:
+            _write_framed(out, b"LY", b"auto")
+            return True
+        if isinstance(cur, Layout):
+            _write_framed(out, b"LY", b"3")
+            stack.extend((cur.sub_byte_element_size_in_bits, cur.tiling, cur.major_to_minor))
+            return True
+        if isinstance(cur, NamedSharding):
+            mesh_axes, pspec, mem_kind = _sharding_axes(cur)
+            _write_framed(out, b"SH", f"{mesh_axes}|{pspec}|{mem_kind}".encode())
+            return True
+        if isinstance(cur, Mesh):
+            axes = [
+                (str(name), str(kind), int(cur.shape[name]))
+                for name, kind in zip(cur.axis_names, cur.axis_types, strict=False)
+            ]
+            _write_framed(out, b"MS", str(axes).encode())
+            return True
+        if isinstance(cur, AbstractMesh):
+            _write_framed(out, b"AM", b"3")
+            stack.extend((cur.axis_types, cur.axis_names, cur.axis_sizes))
+            return True
+        if isinstance(cur, ShapedArray):
+            aval_id = self.intern_aval(cur)
+            dims = tuple(int(d) for d in cur.shape)
+            _write_framed(out, b"AV", f"{aval_id}:{cur.dtype}:{dims}".encode())
+            return True
+        if isinstance(cur, jax.tree_util.PyTreeDef):
+            node = cur.node_data()
+            children = cur.children()
+            if node is None:
+                _write_framed(out, b"PT", b"leaf")
+            else:
+                node_kind, aux = node
+                tag = f"{node_kind.__module__}.{node_kind.__qualname__}:{len(children)}"
+                _write_framed(out, b"PT", tag.encode())
+                stack.extend(reversed(children))
+                stack.append(aux)
+            return True
+        return self._encode_jax_internal_struct(out, stack, cur)
+
+    def _encode_jax_internal_struct(self, out: bytearray, stack: list, cur) -> bool:
+        """Encodes non-callable `jax._src.*` value containers (e.g. `FlatTree` in `scan` `ft_in`/
+        `ft_out`) via their defined slot/dict attributes. Any nested closure or opaque attribute
+        still falls through to `_intern_opaque` and marks the capture nonportable."""
+        kind = type(cur)
+        if not kind.__module__.startswith("jax._src.") or callable(cur):
+            return False
+        names: set[str] = set()
+        for cls in kind.__mro__:
+            slots = getattr(cls, "__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            for slot in slots:
+                if slot not in ("__dict__", "__weakref__"):
+                    names.add(slot)
+        inst_dict = getattr(cur, "__dict__", None)
+        if isinstance(inst_dict, dict):
+            names.update(inst_dict.keys())
+        attrs = [(name, getattr(cur, name)) for name in sorted(names) if hasattr(cur, name)]
+        if not attrs:
+            return False
+        _write_framed(out, b"JX", f"{kind.__module__}.{kind.__qualname__}:{len(attrs)}".encode())
+        for name, val in reversed(attrs):
+            stack.append(val)
+            stack.append(name)
+        return True
+
+    def _encode_container(self, out: bytearray, stack: list, cur) -> bool:
+        """Encodes Python containers and dataclasses deterministically. Returns True if handled."""
+        if isinstance(cur, tuple):
+            kind = type(cur)
+            if kind is not tuple:
+                _write_framed(out, b"NT", f"{kind.__module__}.{kind.__qualname__}:{len(cur)}".encode())
+            else:
+                _write_framed(out, b"T", str(len(cur)).encode())
+            stack.extend(reversed(cur))
+            return True
+        if isinstance(cur, list):
+            _write_framed(out, b"L", str(len(cur)).encode())
+            stack.extend(reversed(cur))
+            return True
+        if isinstance(cur, (set, frozenset)):
+            encoded_members = sorted(self.encode_param_value(member) for member in cur)
+            _write_framed(out, b"Q", str(len(encoded_members)).encode())
+            for item_bytes in encoded_members:
+                _write_framed(out, b"q", item_bytes)
+            return True
+        if isinstance(cur, Mapping):
+            encoded_pairs = sorted(
+                (self.encode_param_value(k), self.encode_param_value(v)) for k, v in cur.items()
+            )
+            _write_framed(out, b"M", str(len(encoded_pairs)).encode())
+            for kb, vb in encoded_pairs:
+                _write_framed(out, b"k", kb)
+                _write_framed(out, b"v", vb)
+            return True
+        if dataclasses.is_dataclass(cur) and not isinstance(cur, type):
+            kind = type(cur)
+            fields = dataclasses.fields(cur)
+            _write_framed(out, b"DC", f"{kind.__module__}.{kind.__qualname__}:{len(fields)}".encode())
+            for field in reversed(fields):
+                stack.append(getattr(cur, field.name))
+                stack.append(field.name)
+            return True
+        return False
+
+    def encode_param_value(self, value) -> bytes:
+        """Deterministically encodes an equation parameter or literal value using unambiguous
+        length-delimited framing without relying on `repr()` or colliding opaque class names."""
         out = bytearray()
         stack: list = [value]
         while stack:
             cur = stack.pop()
-            if cur is None:
-                _write_framed(out, b"N", b"")
-            elif type(cur) is bool:
-                _write_framed(out, b"B", b"\x01" if cur else b"\x00")
-            elif type(cur) is int:
-                _write_framed(out, b"I", str(cur).encode())
-            elif type(cur) is float:
-                bits = struct.pack("<d", cur) if not math.isnan(cur) else b"\x00\x00\x00\x00\x00\x00\xf8\x7f"
-                _write_framed(out, b"F", bits)
-            elif type(cur) is complex:
-                re_bits = (
-                    struct.pack("<d", cur.real)
-                    if not math.isnan(cur.real)
-                    else b"\x00\x00\x00\x00\x00\x00\xf8\x7f"
-                )
-                im_bits = (
-                    struct.pack("<d", cur.imag)
-                    if not math.isnan(cur.imag)
-                    else b"\x00\x00\x00\x00\x00\x00\xf8\x7f"
-                )
-                _write_framed(out, b"C", re_bits + im_bits)
-            elif type(cur) is str:
-                _write_framed(out, b"S", cur.encode())
-            elif isinstance(cur, (bytes, bytearray)):
-                _write_framed(out, b"Y", bytes(cur))
-            elif isinstance(cur, enum.Enum):
-                _write_framed(out, b"E", f"{type(cur).__module__}.{type(cur).__qualname__}:{cur.name}".encode())
-            elif isinstance(cur, np.dtype):
-                _write_framed(out, b"D", str(cur).encode())
-            elif isinstance(cur, jax.Array):
-                if not cur.is_fully_addressable:
-                    _write_framed(out, b"O", self._intern_opaque(cur))
-                else:
-                    if jnp.issubdtype(cur.dtype, jax.dtypes.prng_key):
-                        contiguous = np.ascontiguousarray(np.asarray(jax.random.key_data(cur)))
-                        dtype_name = f"prng_key:{cur.dtype}"
-                    else:
-                        contiguous = np.ascontiguousarray(np.asarray(cur))
-                        dtype_name = str(contiguous.dtype)
-                    fp = blake3_array_fingerprint(
-                        dtype_name, [int(dim) for dim in contiguous.shape], contiguous.tobytes()
-                    )
-                    _write_framed(out, b"A", fp.encode())
-            elif isinstance(cur, (np.ndarray, np.generic)):
-                contiguous = np.ascontiguousarray(np.asarray(cur))
-                fp = blake3_array_fingerprint(
-                    str(contiguous.dtype), [int(dim) for dim in contiguous.shape], contiguous.tobytes()
-                )
-                _write_framed(out, b"A", fp.encode())
-            elif isinstance(cur, PartitionSpec):
-                _write_framed(out, b"P", str(tuple(cur)).encode())
-            elif isinstance(cur, tuple):
-                kind = type(cur)
-                if kind is not tuple:
-                    _write_framed(out, b"NT", f"{kind.__module__}.{kind.__qualname__}:{len(cur)}".encode())
-                else:
-                    _write_framed(out, b"T", str(len(cur)).encode())
-                stack.extend(reversed(cur))
-            elif isinstance(cur, list):
-                _write_framed(out, b"L", str(len(cur)).encode())
-                stack.extend(reversed(cur))
-            elif isinstance(cur, (set, frozenset)):
-                encoded_members = sorted(self.encode_param_value(member) for member in cur)
-                _write_framed(out, b"Q", str(len(encoded_members)).encode())
-                for item_bytes in encoded_members:
-                    _write_framed(out, b"q", item_bytes)
-            elif isinstance(cur, Mapping):
-                encoded_pairs = sorted(
-                    (self.encode_param_value(k), self.encode_param_value(v)) for k, v in cur.items()
-                )
-                _write_framed(out, b"M", str(len(encoded_pairs)).encode())
-                for kb, vb in encoded_pairs:
-                    _write_framed(out, b"k", kb)
-                    _write_framed(out, b"v", vb)
-            elif isinstance(cur, type):
-                _write_framed(out, b"K", f"{cur.__module__}.{cur.__qualname__}".encode())
-            elif isinstance(cur, NamedSharding):
-                mesh_axes, pspec, mem_kind = _sharding_axes(cur)
-                _write_framed(out, b"SH", f"{mesh_axes}|{pspec}|{mem_kind}".encode())
-            elif isinstance(cur, Mesh):
-                axes = [
-                    (str(name), str(kind), int(cur.shape[name]))
-                    for name, kind in zip(cur.axis_names, cur.axis_types, strict=False)
-                ]
-                _write_framed(out, b"MS", str(axes).encode())
-            elif isinstance(cur, ShapedArray):
-                aval_id = self.intern_aval(cur)
-                _write_framed(out, b"AV", f"{aval_id}:{cur.dtype}:{tuple(int(d) for d in cur.shape)}".encode())
-            elif dataclasses.is_dataclass(cur) and not isinstance(cur, type):
-                kind = type(cur)
-                fields = dataclasses.fields(cur)
-                _write_framed(out, b"DC", f"{kind.__module__}.{kind.__qualname__}:{len(fields)}".encode())
-                for field in reversed(fields):
-                    stack.append(getattr(cur, field.name))
-                    stack.append(field.name)
-            else:
-                _write_framed(out, b"O", self._intern_opaque(cur))
+            if (
+                self._encode_scalar(out, cur)
+                or self._encode_array(out, cur)
+                or self._encode_container(out, stack, cur)
+                or self._encode_jax_structural(out, stack, cur)
+            ):
+                continue
+            _write_framed(out, b"O", self._intern_opaque(cur))
         return bytes(out)
 
     def digest_region_const(self, value) -> tuple[str, bool]:

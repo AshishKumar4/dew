@@ -393,7 +393,10 @@ def test_gpu_abi_fresh_rank_empty_cache_ahead_and_raw_export(tmp_path) -> None:
     assert np.array_equal(np.load(out_file), expected)
 
     # Raw jax.export.export(...).serialize() + atomic KernelBundle on GPU.
-    exported = jax.export.export(gpu_gemm)(
+    exported = jax.export.export(
+        gpu_gemm,
+        disabled_checks=(jax.export.DisabledSafetyCheck.custom_call(_rime.CUDA_TARGET_NAME),),
+    )(
         jax.ShapeDtypeStruct((_M, _K), jnp.bfloat16),
         jax.ShapeDtypeStruct((_K, _N), jnp.bfloat16),
     )

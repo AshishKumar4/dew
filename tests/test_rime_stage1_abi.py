@@ -142,6 +142,60 @@ np.save(out_npy, res)
 print(json.dumps({"shape": list(res.shape), "registry": _rime.image_registry_count()}))
 """
 
+_CONCURRENT_TWO_RANK_PRODUCER = """
+import json, sys
+from pathlib import Path
+import jax, jax.numpy as jnp, numpy as np
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from dew import _rime
+from dew.training import ahead
+
+rank = int(sys.argv[1])
+coordinator = sys.argv[2]
+bundle_file = Path(sys.argv[3])
+scratch_dir = Path(sys.argv[4])
+scratch_dir.mkdir(parents=True, exist_ok=True)
+m, k, n = int(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7])
+
+jax.distributed.initialize(
+    coordinator_address=coordinator,
+    num_processes=2,
+    process_id=rank,
+    initialization_timeout=60,
+)
+assert jax.process_count() == 2 and jax.process_index() == rank
+assert len(jax.local_devices()) == 1 and len(jax.devices()) == 2
+
+ptxas_path, _ = _rime.resolve_cuda_tools()
+compiled_img = _rime.compile_gemm_bf16_leaf(
+    "sm_90a", ptxas_path=str(ptxas_path), scratch_dir=str(scratch_dir), with_sass=False
+)
+mesh = Mesh(np.array(jax.devices()), ("rank",))
+
+@jax.jit
+def distributed_row_parallel_gemm(a, b):
+    def _rank_step(a_local, b_local):
+        partial = _rime.gemm_bf16_leaf(
+            a_local, b_local, target_sm="sm_90a", platform="cpu", compiled_image=compiled_img
+        )
+        return jax.lax.psum(partial, "rank")
+
+    return jax.shard_map(
+        _rank_step,
+        mesh=mesh,
+        in_specs=(P(None, "rank"), P("rank", None)),
+        out_specs=P(),
+    )(a, b)
+
+compiled_dist = distributed_row_parallel_gemm.lower(
+    jax.ShapeDtypeStruct((m, k), jnp.bfloat16, sharding=NamedSharding(mesh, P(None, "rank"))),
+    jax.ShapeDtypeStruct((k, n), jnp.bfloat16, sharding=NamedSharding(mesh, P("rank", None))),
+).compile()
+if rank == 0:
+    bundle_file.write_bytes(ahead.filed(ahead.Executable.of(compiled_dist)))
+print(json.dumps({"rank": rank, "digest": compiled_img.image_digest}))
+"""
+
 _CONCURRENT_TWO_RANK_WORKER = """
 import json, pickle, sys
 from pathlib import Path
@@ -680,7 +734,10 @@ def test_compiler_free_persistent_cache_hit_and_raw_jax_export(tmp_path) -> None
     def _export_fn(a: jax.Array, b: jax.Array) -> jax.Array:
         return _rime.gemm_bf16_leaf(a, b, target_sm="sm_90a", platform="cpu", compiled_image=compiled_img)
 
-    exported = jax.export.export(jax.jit(_export_fn))(
+    exported = jax.export.export(
+        jax.jit(_export_fn),
+        disabled_checks=(jax.export.DisabledSafetyCheck.custom_call(_rime.CPU_ABI_TARGET_NAME),),
+    )(
         jax.ShapeDtypeStruct((_M, _K), jnp.bfloat16),
         jax.ShapeDtypeStruct((_K, _N), jnp.bfloat16),
     )
@@ -749,32 +806,34 @@ def test_cold_deviceless_cuda_aot_and_concurrent_two_rank_distributed_replay(tmp
         f"cubin_bytes={len(compiled_img.cubin)} unique_digests={len(stats.image_digests)}"
     )
 
-    # Compile a 2-rank row-parallel GEMM (K partitioned across ranks + lax.psum collective).
-    cpu_devices = jax.devices("cpu")[:2]
-    cpu_mesh = Mesh(np.array(cpu_devices), ("rank",))
-
-    @jax.jit
-    def distributed_row_parallel_gemm(a: jax.Array, b: jax.Array) -> jax.Array:
-        def _rank_step(a_local: jax.Array, b_local: jax.Array) -> jax.Array:
-            partial = _rime.gemm_bf16_leaf(
-                a_local, b_local, target_sm="sm_90a", platform="cpu", compiled_image=compiled_img
-            )
-            return jax.lax.psum(partial, "rank")
-
-        return jax.shard_map(
-            _rank_step,
-            mesh=cpu_mesh,
-            in_specs=(P(None, "rank"), P("rank", None)),
-            out_specs=P(),
-        )(a, b)
-
-    with uncached():
-        compiled_dist = distributed_row_parallel_gemm.lower(
-            jax.ShapeDtypeStruct((_M, _K), jnp.bfloat16, sharding=NamedSharding(cpu_mesh, P(None, "rank"))),
-            jax.ShapeDtypeStruct((_K, _N), jnp.bfloat16, sharding=NamedSharding(cpu_mesh, P("rank", None))),
-        ).compile()
+    # Compile a 2-rank row-parallel GEMM (K partitioned across ranks + lax.psum collective) inside a
+    # real 2-process jax.distributed producer gang, saving one atomic ahead.Executable bundle on rank 0.
     bundle_file = tmp_path / "dist_two_rank.dew-aot"
-    bundle_file.write_bytes(ahead.filed(ahead.Executable.of(compiled_dist)))
+    prod_coordinator = f"127.0.0.1:{coordinator_port()}"
+    with ProcessGroup() as prod_pool:
+        for rank in range(2):
+            env = fresh_environment(
+                cache_dir=tmp_path / f"xla_dist_prod_r{rank}",
+                flags="--xla_force_host_platform_device_count=1",
+                platforms="cpu",
+            )
+            cmd = [
+                sys.executable,
+                "-c",
+                _CONCURRENT_TWO_RANK_PRODUCER,
+                str(rank),
+                prod_coordinator,
+                str(bundle_file),
+                str(tmp_path / f"prod_scratch_r{rank}"),
+                str(_M),
+                str(_K),
+                str(_N),
+            ]
+            prod_pool.running.append(owned(cmd, env))
+        prod_logs = [output(proc, timeout=180) for proc in prod_pool.running]
+        for rank, proc in enumerate(prod_pool.running):
+            assert proc.returncode == 0, f"producer rank {rank} failed ({proc.returncode}):\n{prod_logs[rank]}"
+    assert bundle_file.exists() and bundle_file.stat().st_size > 0
 
     rng = np.random.default_rng(19)
     a_np = rng.standard_normal((_M, _K), dtype=np.float32) + np.linspace(-0.5, 0.5, _M * _K).reshape(_M, _K)
@@ -825,7 +884,9 @@ def test_cold_deviceless_cuda_aot_and_concurrent_two_rank_distributed_replay(tmp
     reports = [json.loads(rf.read_text()) for rf in rep_files]
     print(f"[RECEIPT] concurrent_two_rank={reports}")
     assert [r["rank"] for r in reports] == [0, 1]
-    assert all(r["process_count"] == 2 and r["global_devices"] == 2 and r["shape"] == [_M, _N] for r in reports)
+    assert all(
+        r["process_count"] == 2 and r["global_devices"] == 2 and r["shape"] == [_M, _N] for r in reports
+    )
     out_r0 = np.load(out_files[0])
     out_r1 = np.load(out_files[1])
     assert np.array_equal(out_r0, out_r1)
