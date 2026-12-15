@@ -1,6 +1,7 @@
 """MXFP8 projection arithmetic, device selection and epilogue identity."""
 
 import functools
+import itertools
 
 import jax
 import jax.numpy as jnp
@@ -176,7 +177,8 @@ def test_a_recipes_grouped_kernel_gradient_through_the_template_is_its_decoded_p
     run a Blackwell's): each group's tokens signed powers of two, one or two by each 32-token block and each
     128-feature tile independently, so a group's, a step's or a column tile's scales read wrongly move the
     sums, every sum exact; one group empty; its kernel gradient bitwise the decoded values' product in XLA,
-    stored fp32 or rounded once to bf16 by its stores."""
+    stored fp32 or rounded once to bf16 by its stores; its operands' scales written in their tiles by their
+    quantizations (`tiled`) read as they lie, on either route, to the same sums."""
     blocks = jnp.asarray([1, 0, 2], jnp.int32)
     rng = np.random.default_rng(16507)
 
@@ -186,12 +188,11 @@ def test_a_recipes_grouped_kernel_gradient_through_the_template_is_its_decoded_p
         return jnp.asarray(rng.integers(-1, 2, (384, width)) * np.exp2(tokens + tiles), jnp.float32)
 
     x, dy = operand(256), operand(256)
-    op, quantized = {"mxfp8": (gemm.MXFP8, lambda v: formats.MxFp8.quantized(v, transpose=True)),
-                     "nvfp4": (gemm.NVFP4_BLOCK_OP, lambda v: formats.NvFp4Block.quantized(v, transpose=True))
-                     }[recipe]
-    lhs, rhs = quantized(x), quantized(dy)
+    op, quantized = {"mxfp8": (gemm.MXFP8, formats.MxFp8.quantized),
+                     "nvfp4": (gemm.NVFP4_BLOCK_OP, formats.NvFp4Block.quantized)}[recipe]
 
-    def gradient(kernel, out_dtype):
+    def gradient(kernel, out_dtype, tiled=False):
+        lhs, rhs = (quantized(each, transpose=True, tiled=tiled) for each in (x, dy))
         with generation.assumed("sm100"), generation.chosen(**{op.choice: kernel}), tuning.seen() as seen:
             out = jax.jit(lambda lhs, rhs: gemm.block_scaled_gradient(
                 lhs, rhs, blocks, op, out_dtype=out_dtype, interpret_on_cpu=True))(lhs, rhs)
@@ -204,6 +205,65 @@ def test_a_recipes_grouped_kernel_gradient_through_the_template_is_its_decoded_p
     assert rounded.dtype == jnp.bfloat16, rounded.dtype
     np.testing.assert_array_equal(np.asarray(rounded, np.float32),
                                   np.asarray(decoded.astype(jnp.bfloat16), np.float32))
+    for kernel in ("mosaic", "xla"):
+        np.testing.assert_array_equal(np.asarray(gradient(kernel, jnp.float32, tiled=True)[0]),
+                                      np.asarray(decoded))
+
+
+@INTERPRETS
+def test_an_mx_quantization_writes_the_scale_tiles_its_products_read():
+    """A block-scaled quantization's `tiled` (`MxFp8.tiled`): each quantize launch (interpreted) stores its
+    scales in Blackwell's block-scale tiles (`rows.map_blocks`' `tiled`), bitwise `mosaic_sm100.scales_tiled`
+    of its scales in rows, either orientation, a matrix's leading axis too, which `scales_untiled` undoes; a
+    partial tile is refused. The template's forward (interpreted) and XLA's read tiled operands to the sums of
+    untiled ones; and a B200's MX step, lowered, transposes no scales, its quantizations writing the tiles
+    its three products read (the XLA pass laying a 2048-row bank's scales out took 143 us on a B200)."""
+    from dew.algebra import bits
+    from dew.nn.kernels import mx_quantize, nvfp4_quantize
+    from dew.nn.kernels.templates import mosaic_sm100
+
+    rng = np.random.default_rng(17007)
+    x = rng.standard_normal((2, 256, 256)) * np.exp2(rng.integers(-8, 8, (2, 256, 1)))
+    x = jnp.asarray(x, jnp.float32)
+    launches = ((functools.partial(mx_quantize.launch, x), 32),
+                (functools.partial(nvfp4_quantize.launch, x, bits.nvfp4_given_scale(jnp.float32(2.0))), 16))
+    for (launch, block), transpose in itertools.product(launches, (False, True)):
+        codes, scales = launch(transpose=transpose, interpret=True)
+        tiled_codes, tiles = launch(transpose=transpose, interpret=True, tiled=True)
+        assert tiles.shape == (2, 2, 256 // block // 4, 32, 16), tiles.shape
+        for got, want in ((tiled_codes, codes), (tiles, mosaic_sm100.scales_tiled(scales)),
+                          (mosaic_sm100.scales_untiled(tiles), scales)):
+            np.testing.assert_array_equal(np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8))
+    with pytest.raises(ValueError, match="no whole tiles"):
+        mx_quantize.launch(x[:, :96], transpose=False, interpret=True, tiled=True)
+
+    blocks = jnp.asarray([1, 2], jnp.int32)
+    rows = jnp.asarray(rng.standard_normal((384, 256)), jnp.bfloat16)
+    banks = jnp.asarray(rng.standard_normal((2, 256, 128)) / 16, jnp.bfloat16)
+
+    def product(kernel, tiled):
+        operands = (formats.MxFp8.quantized(rows, tiled=tiled),
+                    formats.MxFp8.quantized(banks, transpose=True, tiled=tiled))
+        with generation.assumed("sm100"), generation.chosen(mxfp8=kernel):
+            return np.asarray(jax.jit(lambda lhs, matrices: gemm.mxfp8_product(
+                lhs, matrices, blocks, out_dtype=jnp.float32, interpret_on_cpu=True))(*operands))
+
+    for kernel in ("mosaic", "xla"):
+        np.testing.assert_array_equal(product(kernel, tiled=True), product(kernel, tiled=False))
+
+    def step(x, w, cotangent):
+        return jax.vjp(lambda x, w: projections.mxfp8_projection(x, w, blocks, out_dtype=x.dtype), x, w)[1](
+            cotangent)
+
+    shapes = ((384, 256), (2, 256, 256), (384, 256))
+    with (generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]),
+          generation.routes() as routes):
+        lowered = jax.jit(step).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
+    assert [r.kernel for r in routes if r.choice == generation.Choice.MXFP8] == ["mosaic"] * 3, routes
+    # The step as a B200 runs it (its launches' branch alone): no scale laid out by a pass of its own.
+    swizzles = [line for line in lowered.as_text().splitlines()
+                if "stablehlo.transpose" in line and "f8E8M0FNU" in line]
+    assert not swizzles, swizzles
 
 
 def test_a_stated_block_scaled_quantize_is_a_products_quantizing_epilogue_stage():
@@ -211,14 +271,15 @@ def test_a_stated_block_scaled_quantize_is_a_products_quantizing_epilogue_stage(
     (`derivative_kinds.Quantized`) whichever route runs, which `quantized.quantize_stage` takes as a
     `[rows, columns]` product's quantizing epilogue where its blocks lie along the columns (NVFP4's at a
     supplied tensor scale), its stored forms ones a dense tcgen05 launch stores; and refuses a transposed, a
-    live-masked or a self-scaled NVFP4 quantize, or one of another shape."""
+    live-masked, a tiled (its scales in the products' tiles, not the rows a stage stores) or a self-scaled
+    NVFP4 quantize, or one of another shape."""
     from dew.nn import derivative_kinds
     from dew.nn.kernels.templates.gemm import quantized
 
-    x = jnp.asarray(np.random.default_rng(353).standard_normal((64, 128)), jnp.bfloat16)
+    x = jnp.asarray(np.random.default_rng(353).standard_normal((128, 128)), jnp.bfloat16)
     given = jnp.float32(0.5)
 
-    def stage(fn, shape=(64, 128)):
+    def stage(fn, shape=(128, 128)):
         (equation,) = [eqn for eqn in jax.make_jaxpr(fn)(x).jaxpr.eqns
                        if eqn.primitive is derivative_kinds.marked_call_p]
         return quantized.quantize_stage(equation, shape)
@@ -233,4 +294,5 @@ def test_a_stated_block_scaled_quantize_is_a_products_quantizing_epilogue_stage(
         assert stage(fn, (128, 64)) is None
         assert stage(functools.partial(fn, transpose=True)) is None
         assert stage(functools.partial(fn, live=jnp.int32(32))) is None
+        assert stage(functools.partial(fn, tiled=True)) is None
     assert stage(formats.NvFp4Block.quantized) is None

@@ -189,18 +189,24 @@ def block_shape(block: int) -> tuple[int, int]:
 @overload
 def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
                code_dtype, pack: int = 1, tensor=None, live=None, decoded: Literal[True],
-               tile: tuple[int, int] | None = None, warps: int | None = None) -> jax.Array: ...
+               tile: tuple[int, int] | None = None, warps: int | None = None,
+               tiled: bool = False) -> jax.Array: ...
 @overload
 def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
                code_dtype, pack: int = 1, tensor=None, live=None, decoded: Literal[False] = False,
-               tile: tuple[int, int] | None = None,
-               warps: int | None = None) -> tuple[jax.Array, jax.Array]: ...
+               tile: tuple[int, int] | None = None, warps: int | None = None,
+               tiled: bool = False) -> tuple[jax.Array, jax.Array]: ...
 def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
                code_dtype, pack: int = 1, tensor=None, live=None, decoded: bool = False,
-               tile: tuple[int, int] | None = None, warps: int | None = None):
+               tile: tuple[int, int] | None = None, warps: int | None = None, tiled: bool = False):
     """A masked block map. The hook sees fp32 rows in the blocked orientation and returns
     the codes and scale bytes in that orientation. A decoded hook returns only the values,
-    which are placed back in source order. Packed codes occupy one byte per `pack` entries."""
+    which are placed back in source order. Packed codes occupy one byte per `pack` entries. `tiled`: the
+    scale bytes stored in Blackwell's block-scale tiles (`mosaic_sm100.scales_tiled`'s layout, each stored
+    at its `scale_tile_place`) as its block-scaled products read them, no pass laying them out after; each
+    matrix's rows of the laid orientation whole 128s and its scales a row whole 4s."""
+    from dew.nn.kernels.templates import mosaic_sm100
+
     height, width = block_shape(block) if tile is None else tile
     if (height if transpose else width) % block or block % pack:
         raise ValueError("a tile must contain whole blocks and each block whole packed units")
@@ -216,12 +222,16 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
     source, *rest = varied_alike((source, *bound, *scale))
     bound, scale = rest[:len(bound)], rest[len(bound):]
     shape = (*x.shape[:-2], depth, period) if transpose else x.shape
-    across = math.prod(shape[:-1])
+    across, scales = math.prod(shape[:-1]), along // block
+    tiles = _scale_tiles(shape, scales) if tiled and not decoded else None
     if decoded:
         out_type = (jax.ShapeDtypeStruct(source.shape, code_dtype),)
     else:
+        # Tiled, the scale bytes as rows of a tile's lanes' bytes (`mosaic_sm100.scale_tile_place`'s).
+        lane = mosaic_sm100.SCALE_TILE[1]
+        laid = (across, scales) if tiles is None else (across * scales // lane, lane)
         out_type = (jax.ShapeDtypeStruct((across, along // pack), code_dtype),
-                   jax.ShapeDtypeStruct((across, along // block), jnp.uint8))
+                   jax.ShapeDtypeStruct(laid, jnp.uint8))
 
     def entry(src, *refs):
         ends, refs = refs[:len(bound)], refs[len(bound):]
@@ -237,7 +247,8 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
         if decoded:
             triton.store(outputs_[0].at[at], value.T if transpose else value, mask=inside)
             return
-        for dest, array, stride in zip(outputs_, value, (pack, block), strict=True):
+        for dest, array, stride, placed in zip(outputs_, value, (pack, block), (False, tiles is not None),
+                                               strict=True):
             if transpose:
                 starts = r + stride * jnp.arange(height // stride)
                 out = cols[:, None] + depth * (starts[None, :] // period)
@@ -247,6 +258,8 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
                 starts = c // stride + jnp.arange(width // stride)
                 index = rows[:, None], starts[None, :]
                 mask = (index[0] < total) & (index[1] < depth // stride)
+            if placed:
+                index = mosaic_sm100.scale_tile_place(*index, scales)
             triton.store(dest.at[index], array, mask=mask)
 
     grid = pl.cdiv(total, height), pl.cdiv(depth, width)
@@ -254,7 +267,24 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
                      warps=_warps() if warps is None else warps, interpret=interpret)
     if decoded:
         return mapped[0].reshape(x.shape)
-    return tuple(a.reshape(*shape[:-1], along // k) for a, k in zip(mapped, (pack, block), strict=True))
+    codes, scale_bytes = mapped
+    return (codes.reshape(*shape[:-1], along // pack),
+            scale_bytes.reshape(*shape[:-1], scales) if tiles is None else scale_bytes.reshape(tiles))
+
+
+def _scale_tiles(shape: tuple[int, ...], scales: int) -> tuple[int, ...]:
+    """The shape `map_blocks`' tiled scale bytes take for a laid `shape` (`[..., rows, along]`), `scales` a
+    row: its matrices' leading axes, then their block-scale tiles (`mosaic_sm100.scale_tiles`). Refused where
+    a matrix's rows are no whole tiles of rows or its scales a row no whole tile's (partial tiles, which the
+    products read whole: `mosaic_sm100.scales_tileable`)."""
+    from dew.nn.kernels.templates import mosaic_sm100
+
+    laid = jax.ShapeDtypeStruct((*shape[:-1], scales), jnp.uint8)
+    if len(shape) < 2 or not mosaic_sm100.scales_tileable(laid):
+        raise ValueError(f"block scales {laid.shape} lie in no whole tiles of {mosaic_sm100.SCALE_ROWS} rows "
+                         f"and {mosaic_sm100.SCALES_A_ROW} scales a row, so none are stored tiled")
+    *lead, rows, _ = laid.shape
+    return (*lead, *mosaic_sm100.scale_tiles(rows, scales))
 
 
 @dataclasses.dataclass(frozen=True)

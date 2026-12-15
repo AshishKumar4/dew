@@ -395,26 +395,60 @@ def mxfp8_normalized(blocks: jax.Array, axis: int, dtype) -> tuple[jax.Array, ja
     return blocks.astype(dtype) * exact_power2(-exponent, dtype), stored
 
 
+def _tiles_field():
+    """A block-scaled operand's `tiled` field (`MxFp8.tiled`, `NvFp4Block.tiled`): static, the layout of its
+    scales a fact of its type's tree structure, read concrete wherever a program reads the operand."""
+    return dataclasses.field(default=False, metadata={"static": True})
+
+
+def scales_in_tiles(scales):
+    """Block scales `[..., rows, scales]`, an array or its spec, in their block-scale tiles as the template's
+    block-scaled products read them (`mosaic_sm100.scales_tiled`; a spec, `scale_tiles`' shape): refused
+    where they lie in no whole tiles (`mosaic_sm100.scales_tileable`)."""
+    from dew.nn.kernels.templates import mosaic_sm100
+
+    if not mosaic_sm100.scales_tileable(scales):
+        raise ValueError(f"block scales {tuple(scales.shape)} lie in no whole tiles of "
+                         f"{mosaic_sm100.SCALE_ROWS} rows and {mosaic_sm100.SCALES_A_ROW} scales a row")
+    if isinstance(scales, jax.ShapeDtypeStruct):
+        *lead, rows, columns = scales.shape
+        return jax.ShapeDtypeStruct((*lead, *mosaic_sm100.scale_tiles(rows, columns)), scales.dtype)
+    return mosaic_sm100.scales_tiled(scales)
+
+
+def _row_scales(operand) -> jax.Array:
+    """A block-scaled operand's scales (`MxFp8`'s, `NvFp4Block`'s) a row of its codes each, `[..., rows,
+    depth / block]`, wherever they lie (`tiled`'s tiles, `mosaic_sm100.scales_untiled`)."""
+    from dew.nn.kernels.templates import mosaic_sm100
+
+    return mosaic_sm100.scales_untiled(operand.scales) if operand.tiled else operand.scales
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class MxFp8:
     """An MXFP8 operand (OCP MX: E4M3 codes, a power-of-two E8M0 scale every 32 depths, `product.MXFP8`):
     `codes` float8_e4m3fn `[..., depth]`, the depth K-major (last), and `scales` float8_e8m0fnu
     `[..., depth / 32]`, each value its code times its block's scale. Rows `[rows, depth]` or a grouped
-    product's matrices `[groups, width, depth]`, as Blackwell's block-scaled tensor cores read both."""
+    product's matrices `[groups, width, depth]`, as Blackwell's block-scaled tensor cores read both. `tiled`:
+    its scales laid in their block-scale tiles (`mosaic_sm100.scales_tiled`'s `[..., rows / 128, depth / 128,
+    32, 16]`), as the template's products read them, written so by the quantization that formed them."""
 
     codes: jax.Array
     scales: jax.Array
+    tiled: bool = _tiles_field()
 
     @classmethod
     def quantized(cls, x: jax.Array, *, transpose: bool = False, live: jax.Array | None = None,
-                  rounded_to: DTypeLike | None = None) -> "MxFp8":
+                  rounded_to: DTypeLike | None = None, tiled: bool = False) -> "MxFp8":
         """OCP MX: scale each 32 values by their largest binary exponent less eight,
         then round and saturate to E4M3. Reduce in source layout, even when the product
         needs its last two axes transposed, and write the codes in contraction order.
         `live`, an int32 scalar: the rows (the last axis but one) from it on read as zeros. `rounded_to`, a
         dtype each value is first rounded to (a wider master's values in the compute dtype, as
-        `precision.rounded_operand` holds them), where the quantization reads it: no copy of them made."""
+        `precision.rounded_operand` holds them), where the quantization reads it: no copy of them made.
+        `tiled`, its scales written in their block-scale tiles (`MxFp8.tiled`), its rows (the codes' last
+        axis but one) whole 128s and its scales a row whole 4s."""
         from dew.nn import derivative_kinds
         from dew.nn.derivatives import marked
         from dew.nn.kernels import mx_quantize
@@ -423,19 +457,20 @@ class MxFp8:
 
         def quantize(x, live):
             # One launch where its selector takes the call (`mx_quantize.QUANTIZE`): the same bytes.
-            launched = mx_quantize.quantized(x, transpose=transpose, live=live, rounded_to=rounded)
+            launched = mx_quantize.quantized(x, transpose=transpose, live=live, rounded_to=rounded,
+                                             tiled=tiled)
             if launched is not None:
-                return cls(*launched)
-            return cls._arithmetic(x, transpose=transpose, live=live, rounded_to=rounded)
+                return cls(*launched, tiled=tiled)
+            return cls._arithmetic(x, transpose=transpose, live=live, rounded_to=rounded, tiled=tiled)
 
         # One stated span whichever route runs (`derivative_kinds.Quantized`), a product's epilogue to fuse.
         kind = derivative_kinds.Quantized("mxfp8", formats_of.MXFP8.depth, transpose, masked=live is not None,
-                                          rounded=None if rounded is None else rounded.name)
+                                          rounded=None if rounded is None else rounded.name, tiled=tiled)
         return marked(kind, quantize)(jnp.asarray(x), live)
 
     @classmethod
     def _arithmetic(cls, x: jax.Array, *, transpose: bool, live: jax.Array | None = None,
-                    rounded_to: np.dtype | None = None) -> "MxFp8":
+                    rounded_to: np.dtype | None = None, tiled: bool = False) -> "MxFp8":
         """`quantized`'s arithmetic in XLA, no selector asked."""
         from dew.nn import fake_quant
 
@@ -453,7 +488,8 @@ class MxFp8:
         scales = jax.lax.bitcast_convert_type(stored.squeeze(axis).astype(jnp.uint8), formats_of.MXFP8.scale)
         if transpose:
             scaled, scales = scaled.swapaxes(-1, -2), scales.swapaxes(-1, -2)
-        return cls(fake_quant.fp8_codes(scaled, stored=True), scales)
+        return cls(fake_quant.fp8_codes(scaled, stored=True), scales_in_tiles(scales) if tiled else scales,
+                   tiled)
 
     @staticmethod
     def laid(x, *, transpose: bool = False) -> "Laid":
@@ -482,16 +518,19 @@ class MxFp8:
     def decoded(self, dtype=jnp.float32) -> jax.Array:
         """Each E4M3 code times its E8M0 scale in `dtype`, with one destination rounding. A NaN code keeps
         its sign at a valid scale; scale byte 255 gives a positive quiet NaN (OCP MX 5.4.1)."""
-        exponent, invalid = e8m0_exponents(self.scales)
+        exponent, invalid = e8m0_exponents(_row_scales(self))
         exponent, invalid = (jnp.repeat(x, formats_of.MXFP8.depth, axis=-1) for x in (exponent, invalid))
         return _decode_mxfp8(jax.dtypes.canonicalize_dtype(dtype), self.codes, exponent, invalid)
 
 
 class Laid(NamedTuple):
-    """A block-scaled operand's codes and scales as shapes and dtypes alone (`MxFp8.laid`)."""
+    """A block-scaled operand's codes and scales as shapes and dtypes alone (`MxFp8.laid`): its scales in
+    rows (`tiled` false, as an operand states it, `MxFp8.tiled`), as a selector plans a call before its
+    quantizations choose their layout."""
 
     codes: jax.ShapeDtypeStruct
     scales: jax.ShapeDtypeStruct
+    tiled: bool = False
 
 
 def _mxfp8_scale_arithmetic(dtype, codes, exponents, invalid):
@@ -606,18 +645,21 @@ class NvFp4Block:
     float4_e2m1fn `[..., depth]`, the depth K-major (last), each sixteen depths' E4M3 scale (`scales`,
     `[..., depth / 16]`) and the tensor's fp32 `scale`: each value its code times its block's scale times
     the tensor's (`NvFp4`'s values, laid as the products read them). Rows `[rows, depth]` or a grouped
-    product's matrices `[groups, width, depth]`."""
+    product's matrices `[groups, width, depth]`. `tiled`: its scales in their block-scale tiles, as
+    `MxFp8.tiled`'s."""
 
     codes: jax.Array
     scales: jax.Array
     scale: jax.Array
+    tiled: bool = _tiles_field()
 
     @classmethod
     def quantized(cls, x: jax.Array, tensor_scale: jax.Array | None = None, *, transpose: bool = False,
-                  live: jax.Array | None = None) -> "NvFp4Block":
+                  live: jax.Array | None = None, tiled: bool = False) -> "NvFp4Block":
         """Apply the tensor scale and the sixteen-value E4M3 block scales in source layout.
         Only the codes and scales a transposed product reads change orientation. `live`, an int32 scalar:
-        the rows (the last axis but one) from it on read as zeros, a tensor scale of `x`'s own too."""
+        the rows (the last axis but one) from it on read as zeros, a tensor scale of `x`'s own too. `tiled`,
+        its scales written in their block-scale tiles (`MxFp8.quantized`'s)."""
         from dew.nn import derivative_kinds
         from dew.nn.derivatives import marked
         from dew.nn.kernels import nvfp4_quantize
@@ -625,9 +667,9 @@ class NvFp4Block:
         def quantize(x, tensor_scale, live):
             # One launch where its selector takes the call (`nvfp4_quantize.QUANTIZE`), the same bytes in
             # either forms (the fast ones Transformer Engine's arithmetic, `bits.nvfp4_fast_scaled`).
-            launched = nvfp4_quantize.quantized(x, tensor_scale, transpose=transpose, live=live)
+            launched = nvfp4_quantize.quantized(x, tensor_scale, transpose=transpose, live=live, tiled=tiled)
             if launched is not None:
-                return cls.packed(*launched)
+                return cls.packed(*launched, tiled=tiled)
             if live is not None:
                 x = jnp.where((jnp.arange(x.shape[-2], dtype=jnp.int32) < live)[:, None], x, 0)
             blocks, axis = _source_blocks(x, formats_of.NVFP4.depth, transpose)
@@ -636,11 +678,13 @@ class NvFp4Block:
             values = values.reshape(x.shape)
             if transpose:
                 values, scales = values.swapaxes(-1, -2), scales.swapaxes(-1, -2)
-            return cls(values.astype(jnp.float4_e2m1fn), scales, scale)
+            return cls(values.astype(jnp.float4_e2m1fn), scales_in_tiles(scales) if tiled else scales, scale,
+                       tiled)
 
         # One stated span whichever route runs (`derivative_kinds.Quantized`), a product's epilogue to fuse.
         kind = derivative_kinds.Quantized("nvfp4", formats_of.NVFP4.depth, transpose,
-                                          scaled=tensor_scale is not None, masked=live is not None)
+                                          scaled=tensor_scale is not None, masked=live is not None,
+                                          tiled=tiled)
         return marked(kind, quantize)(jnp.asarray(x), tensor_scale, live)
 
     @classmethod
@@ -652,13 +696,14 @@ class NvFp4Block:
         return cls(_e2m1_values(codes).astype(jnp.float4_e2m1fn), scales, bits.nvfp4_given_scale(scale))
 
     @classmethod
-    def packed(cls, codes: jax.Array, scales: jax.Array, scale: jax.Array) -> "NvFp4Block":
+    def packed(cls, codes: jax.Array, scales: jax.Array, scale: jax.Array, *, tiled: bool = False
+               ) -> "NvFp4Block":
         """An operand of E2M1 `codes` two a byte (`[..., depth / 2]` uint8, the even depth's in its low
         nibble, as a GEMM epilogue stores them packed: `quantized.Form`'s `packed`, row 12743), its block
-        `scales` and tensor `scale` (one scalar, `bits.nvfp4_given_scale`): the bytes read as the float4
-        codes they hold, no pass over them."""
+        `scales` (in their tiles where `tiled`) and tensor `scale` (one scalar, `bits.nvfp4_given_scale`):
+        the bytes read as the float4 codes they hold, no pass over them."""
         values = jax.lax.bitcast_convert_type(codes, jnp.float4_e2m1fn)
-        return cls(values.reshape(*codes.shape[:-1], -1), scales, bits.nvfp4_given_scale(scale))
+        return cls(values.reshape(*codes.shape[:-1], -1), scales, bits.nvfp4_given_scale(scale), tiled)
 
     @classmethod
     def of(cls, matrix: NvFp4) -> "NvFp4Block":
@@ -675,7 +720,7 @@ class NvFp4Block:
     def decoded(self, dtype=jnp.float32) -> jax.Array:
         """Its block-scaled values, exactly, in `dtype` (`[..., depth]`, float32 or a float64 truth's): each
         code times its block's scale, the tensor's apart (`scale`)."""
-        return _block_values(self.codes, self.scales, formats_of.NVFP4.depth, dtype)
+        return _block_values(self.codes, _row_scales(self), formats_of.NVFP4.depth, dtype)
 
 
 TERNARY_STAGE = packed.TERNARY_STEP

@@ -26,7 +26,7 @@ from dew.mesh import mesh_axes, spec_axes
 from dew.nn.derivative_kinds import KernelGlue, Protected, Surrogate
 from dew.nn.derivatives import Realization, Reverse, Statement, bind, marked, with_gradients_formed
 from dew.nn.kernels import generation, selection
-from dew.nn.kernels.formats import MxFp8, NvFp4Block
+from dew.nn.kernels.formats import MxFp8, NvFp4Block, scales_in_tiles
 from dew.nn.kernels.gemm import (
     BLOCKWISE_MX,
     MXFP8,
@@ -443,19 +443,21 @@ def blocks_quantized(w: jax.Array, *, k_major: bool = False) -> tuple[jax.Array,
     return codes.astype(jnp.float8_e4m3fn), scale
 
 
-def as_mx(codes: jax.Array, scales: jax.Array, per: int = 1) -> MxFp8:
+def as_mx(codes: jax.Array, scales: jax.Array, per: int = 1, *, tiled: bool = False) -> MxFp8:
     """The blockwise FP8 recipe's E4M3 `codes` (`[..., n, depth]`, the depth last) under their power-of-two
     `scales` (`[..., n / per, depth / 128]` fp32: a 1 x 128 tile's, `per` 1, or a 128 x 128 block's, `per`
     128) as one MX operand (`MxFp8`): each 32 depths of a block its block's scale, as E8M0 its exponent field
-    (`float_bits.raw_fields`: a power of two's biased exponent is the byte E8M0 stores). Blackwell's
-    block-scaled products multiply each value by exactly the power its blockwise product scales its block by,
-    so the recipe's FP8 products run there (`mxfp8_product`, `block_scaled_gradient`) where Hopper's
-    step-scaled walk is warpgroup MMA's alone."""
+    (`float_bits.raw_fields`: a power of two's biased exponent is the byte E8M0 stores), laid in their tiles
+    where `tiled` (`MxFp8.tiled`: the pass forming them lays them out, none after). Blackwell's block-scaled
+    products multiply each value by exactly the power its blockwise product scales its block by, so the
+    recipe's FP8 products run there (`mxfp8_product`, `block_scaled_gradient`) where Hopper's step-scaled
+    walk is warpgroup MMA's alone."""
     from dew.nn.float_bits import raw_fields
 
     spread = jnp.repeat(jnp.repeat(scales, per, axis=-2), SCALE_DEPTH // MX_BLOCKS.depth, axis=-1)
     exponent = raw_fields(spread.astype(jnp.float32))[2].astype(jnp.uint8)
-    return MxFp8(codes, jax.lax.bitcast_convert_type(exponent, MX_BLOCKS.scale))
+    stored = jax.lax.bitcast_convert_type(exponent, MX_BLOCKS.scale)
+    return MxFp8(codes, scales_in_tiles(stored) if tiled else stored, tiled)
 
 
 def _blockwise_rows_product(rows, rows_scales, blocks, blocks_scales, group_blocks, out_dtype, interpret,
@@ -473,10 +475,10 @@ def _blockwise_rows_product(rows, rows_scales, blocks, blocks_scales, group_bloc
                         out_dtype=out_dtype, whole=launched_whole(*sources, group_blocks),
                         interpret_on_cpu=interpret, op=BLOCKWISE_MX)
     if taken is not None:
-        return mxfp8_product(as_mx(rows, rows_scales.T), as_mx(blocks, jnp.swapaxes(blocks_scales, 1, 2),
-                                                              SCALE_DEPTH),
-                             group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret,
-                             decoded=jnp.bfloat16, taken=taken)
+        matrices = as_mx(blocks, jnp.swapaxes(blocks_scales, 1, 2), SCALE_DEPTH, tiled=True)
+        return mxfp8_product(as_mx(rows, rows_scales.T, tiled=True), matrices, group_blocks,
+                             out_dtype=out_dtype, interpret_on_cpu=interpret, decoded=jnp.bfloat16,
+                             taken=taken)
     return blockwise_fp8_product(rows, blocks, (group_blocks * SCALE_DEPTH).astype(jnp.int32), rows_scales,
                                  blocks_scales, out_dtype=out_dtype, interpret_on_cpu=interpret)
 
@@ -514,9 +516,9 @@ def _projection_backward(out_dtype, interpret, residuals, cotangent):
     if grouped is not None:
         # Blackwell's block-scaled kernel gradient over each group's rows, each 1 x 128 scale its four 32-row
         # blocks' (`as_mx`), on the recipe's own route, stored in the matrix's dtype.
-        d_w = block_scaled_gradient(as_mx(rows_t, rows_t_scales), as_mx(dy_t, dy_t_scales), group_blocks,
-                                    BLOCKWISE_MX, out_dtype=w.dtype, interpret_on_cpu=interpret,
-                                    taken=grouped)
+        d_w = block_scaled_gradient(as_mx(rows_t, rows_t_scales, tiled=True),
+                                    as_mx(dy_t, dy_t_scales, tiled=True), group_blocks, BLOCKWISE_MX,
+                                    out_dtype=w.dtype, interpret_on_cpu=interpret, taken=grouped)
     else:
         d_w = blockwise_fp8_kernel_gradient(rows_t, dy_t, group_blocks, rows_t_scales.T, dy_t_scales.T,
                                             out_dtype=w.dtype, interpret_on_cpu=interpret)
@@ -677,9 +679,25 @@ def mxfp8_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out
 
 
 def _mx_value(x, w, group_blocks, out_dtype, interpret, rounded=None):
-    matrices = MxFp8.quantized(as_groups(w), transpose=True, rounded_to=rounded)
-    return mxfp8_product(MxFp8.quantized(x), matrices, group_blocks, out_dtype=out_dtype,
-                         interpret_on_cpu=interpret, decoded=_mx_decoded(x.dtype, w.dtype))
+    return _mx_quantized_product(x, as_groups(w), group_blocks, transpose=True, rounded=rounded,
+                                 out_dtype=out_dtype, interpret=interpret,
+                                 decoded=_mx_decoded(x.dtype, w.dtype))
+
+
+def _mx_quantized_product(x, matrices, group_blocks, *, transpose: bool, rounded, out_dtype, interpret,
+                          decoded) -> jax.Array:
+    """`mxfp8_product` of `x`'s rows and `matrices` (`[groups, ..., ...]`, blocked along their rows with
+    `transpose`, their values first rounded to `rounded` where given) quantized, as its selector decides the
+    call from their shapes (`mxfp8_takes`): where it runs the template, their scales written in its tiles by
+    the quantizations themselves (`MxFp8.tiled`), no pass laying them out after."""
+    taken = mxfp8_takes(MxFp8.laid(x), MxFp8.laid(matrices, transpose=transpose), group_blocks,
+                        out_dtype=out_dtype, whole=launched_whole(x, matrices, group_blocks),
+                        interpret_on_cpu=interpret)
+    tiled = taken is not None
+    rows = MxFp8.quantized(x, tiled=tiled)
+    banks = MxFp8.quantized(matrices, transpose=transpose, rounded_to=rounded, tiled=tiled)
+    return mxfp8_product(rows, banks, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret,
+                         decoded=decoded, taken=taken)
 
 
 def _mx_decoded(*dtypes) -> jnp.dtype:
@@ -708,9 +726,9 @@ def _one_group_tokens(x: jax.Array, group_blocks: jax.Array) -> tuple[jax.Array,
 def _mx_backward(out_dtype, interpret, residuals, cotangent, rounded=None):
     del out_dtype
     x, w, group_blocks = residuals
-    d_x = mxfp8_product(MxFp8.quantized(cotangent), MxFp8.quantized(as_groups(w), rounded_to=rounded),
-                        group_blocks, out_dtype=x.dtype, interpret_on_cpu=interpret,
-                        decoded=_mx_decoded(cotangent.dtype, w.dtype))
+    d_x = _mx_quantized_product(cotangent, as_groups(w), group_blocks, transpose=False, rounded=rounded,
+                                out_dtype=x.dtype, interpret=interpret,
+                                decoded=_mx_decoded(cotangent.dtype, w.dtype))
     # Each group's tokens quantized along the tokens (the kernel gradient's contraction), every 32 of them a
     # scale: a 128-row group's blocks hold whole 32s.
     sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
@@ -732,8 +750,8 @@ def _mx_backward(out_dtype, interpret, residuals, cotangent, rounded=None):
             # The template's product over the tokens, whose operands alone are quantized to codes, run as
             # decided.
             live, blocks = one
-            rows = MxFp8.quantized(x, transpose=True)
-            kept = MxFp8.quantized(tokens, transpose=True, live=live)
+            rows = MxFp8.quantized(x, transpose=True, tiled=True)
+            kept = MxFp8.quantized(tokens, transpose=True, live=live, tiled=True)
             d_w = mxfp8_product(rows, kept, blocks, out_dtype=w.dtype, interpret_on_cpu=interpret,
                                 decoded=_mx_decoded(x.dtype, cotangent.dtype), taken=taken)[None]
     else:
@@ -742,8 +760,9 @@ def _mx_backward(out_dtype, interpret, residuals, cotangent, rounded=None):
             whole=launched_whole(x, cotangent, group_blocks), out_dtype=w.dtype, interpret_on_cpu=interpret)
         if grouped is not None:
             # The template's grouped kernel gradient over each group's tokens, its operands alone quantized
-            # to codes along them, run as decided, its sums stored in the matrix's dtype.
-            rows, cotangents = MxFp8.quantized(x, transpose=True), MxFp8.quantized(cotangent, transpose=True)
+            # to codes along them, their scales in its tiles, run as decided, its sums stored in the matrix's
+            # dtype.
+            rows, cotangents = (MxFp8.quantized(each, transpose=True, tiled=True) for each in (x, cotangent))
             d_w = block_scaled_gradient(rows, cotangents, group_blocks, MXFP8, out_dtype=w.dtype,
                                         interpret_on_cpu=interpret, taken=grouped)
     if d_w is None:
