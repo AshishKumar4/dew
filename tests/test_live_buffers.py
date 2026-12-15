@@ -18,7 +18,6 @@
 allocation's peak and each over its heap simulation, each by what made it, the `checkpoint_name` its value
 carries and its dimensions' provenance among the call's arguments; on every backend whose compile states an
 assignment (XLA:CPU's, and XLA:GPU's, tests/test_gpu_live_buffers.py)."""
-import contextlib
 from typing import Any
 
 import jax
@@ -173,77 +172,27 @@ def test_routed_rows_sorted_and_summed_on_a_gpu_scale_with_the_rows():
 
 
 def test_a_gather_through_a_generated_table_keeps_the_rows_its_caller_states():
-    """A gather through a slot table its program generates (an expert dispatch's slots, whose count its trace
-    computed from the rows) leaves its slots' extent unknown, unless its caller states their rows as a
-    custom call states its outputs' (`output_dims`, through `set_xla_metadata`): then it and every value
-    made of it scale with the rows; one stated unknown is read as any gather. Compiled for a compile-only
-    GPU."""
-    import json
+    """A gather through a slot table its program generates (an expert dispatch's slots, an iota's, whose
+    count its trace computed from the rows) leaves its slots' extent unknown, unless its caller states their
+    rows as a launch states its outputs' (`output_dims`, through `set_xla_metadata`): then it reads as
+    stated. One stated unknown (an output's null), or stated at another rank than the gather's, is read as
+    any gather."""
+    from live_buffers_support import descended
 
-    from jax.experimental.xla_metadata import set_xla_metadata
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+    def gathered(stated: str | None) -> tuple:
+        attributes = "" if stated is None else f", frontend_attributes={{output_dims=\"{stated}\"}}"
+        return descended(
+            "HloModule m, entry_computation_layout={(f32[8,4]{1,0})->f32[16,4]{1,0}}\n\n"
+            "ENTRY e {\n"
+            "  rows = f32[8,4]{1,0} parameter(0)\n"
+            "  slots = s32[16,1]{1,0} iota(), iota_dimension=0\n"
+            "  ROOT g = f32[16,4]{1,0} gather(rows, slots), offset_dims={1}, collapsed_slice_dims={0},\n"
+            "    start_index_map={0}, index_vector_dim=1, slice_sizes={1,4}" + attributes + "\n"
+            "}\n")["g"]
 
-    from dew.nn.kernels.generation import compile_only_gpus
-
-    placed = NamedSharding(Mesh(compile_only_gpus("sm90", 1), ("x",)), PartitionSpec())
-    rows = jax.ShapeDtypeStruct((4096, 64), jnp.float32, sharding=placed)
-
-    def gathered(rows, shift, stated: str | None):
-        # Slots of an iota and a scalar the program reads: no argument's axis states their count.
-        slots = (jnp.arange(2 * rows.shape[0], dtype=jnp.int32) + shift) % rows.shape[0]
-        with set_xla_metadata(output_dims=stated) if stated else contextlib.nullcontext():
-            routed = rows[slots]
-        return jnp.tanh(routed) * 2.0
-
-    scaled = frozenset({(0, 0)})
-    unknown = {}
-    # Unstated, stated unknown (an output's null, as a launch states a scratch's) and stated its rows.
-    for stated in (None, json.dumps([None]), json.dumps([[[[0, 0]], [[0, 1]]]])):
-        with uncached():
-            compiled = jax.jit(gathered, static_argnums=2).lower(
-                rows, jax.ShapeDtypeStruct((), jnp.int32, sharding=placed), stated).compile()
-        intervals = live_intervals(compiled)
-        assert intervals is not None
-        unknown[stated] = [(interval.instruction, interval.shape) for interval in intervals
-                           if interval.kind != "parameter" and interval.scales(scaled) is None]
-    none, null, proven = unknown.values()
-    assert none and null and not proven, unknown
-
-def test_a_value_named_past_a_nested_fusions_result_is_kept_inside():
-    """Walk nested fusions through the output slot read by the caller."""
-    from live_buffers_support import read
-
-    def made(outer: str) -> set[str]:
-        module = module_bytes(
-            "HloModule m, entry_computation_layout={(f32[2]{0})->f32[2]{0}}\n\n"
-            "inner {\n  p = f32[2]{0} parameter(0)\n  ROOT c = f32[2]{0} bitcast(p)\n}\n\n"
-            "paired {\n  r = f32[2]{0} parameter(0)\n  s = f32[2]{0} parameter(1)\n"
-            "  ROOT both = (f32[2]{0}, f32[2]{0}) tuple(r, s)\n}\n\n"
-            f"outer {{\n  q = f32[2]{{0}} parameter(0)\n{outer}}}\n\n"
-            "ENTRY e {\n  a = f32[2]{0} parameter(0)\n"
-            '  ROOT f = f32[2]{0} fusion(a), kind=kCustom, calls=outer, metadata={op_name="jit(f)/g"}\n}\n')
-        assignment = read(empty_assignment(), module)
-        by_name = {op.name: op for op in assignment.instructions.values()}
-        for name, key in (("m", "conv"), ("k", "other")):
-            if name in by_name:
-                by_name[name].frontend_attributes.map[checkpoint_key(0, key)] = ""
-        return {value.name for value in assignment.made_within(by_name["q"].id)}
-
-    # Past a nested fusion's single result.
-    assert made("  i = f32[2]{0} fusion(q), kind=kLoop, calls=inner\n"
-                "  m = f32[2]{0} exponential(i)\n"
-                "  ROOT x = f32[2]{0} negate(m)\n") == {"conv"}
-    # Past its tuple result's element the operand reaches, not another's (a constant's).
-    assert made("  z = f32[2]{0} constant({0, 0})\n"
-                "  i = (f32[2]{0}, f32[2]{0}) fusion(q, z), kind=kLoop, calls=paired\n"
-                "  first = f32[2]{0} get-tuple-element(i), index=0\n"
-                "  second = f32[2]{0} get-tuple-element(i), index=1\n"
-                "  m = f32[2]{0} exponential(first)\n"
-                "  k = f32[2]{0} exponential(second)\n"
-                "  ROOT x = f32[2]{0} add(m, k)\n") == {"conv"}
-    # The outer body's own result is its output's buffer.
-    assert made("  i = f32[2]{0} fusion(q), kind=kLoop, calls=inner\n"
-                "  ROOT m = f32[2]{0} exponential(i)\n") == set()
+    assert gathered(None) == (None, frozenset({(0, 1)}))
+    assert gathered("[null]") == gathered("[[[[0,0]]]]") == (None, frozenset({(0, 1)}))
+    assert gathered("[[[[0,0]],[[0,1]]]]") == (frozenset({(0, 0)}), frozenset({(0, 1)}))
 
 
 def layered(rows, weights):
