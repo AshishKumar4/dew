@@ -213,9 +213,16 @@ class _Shared:
     prices: dict[jax_core.JaxprEqn, Work] = dataclasses.field(default_factory=dict)
     lifetimes: dict[tuple, tuple] = dataclasses.field(default_factory=dict)
     scans: dict[Hashable, scan_counts.Counted] = dataclasses.field(default_factory=dict)  # `scanned`'s
+    definitions: dict[jax_core.Jaxpr, frozenset] = dataclasses.field(default_factory=dict)  # `defined`'s
     touched: set[int] = dataclasses.field(default_factory=set)
     numbering: "_Numbering" = dataclasses.field(default_factory=lambda: _Numbering())
     """Its static values' numbers (`_Counting.number`), every count of it numbering alike."""
+
+    def defined(self, jaxpr: jax_core.Jaxpr) -> frozenset:
+        """The variables `jaxpr`'s equations define, once a body (`_Counting.run`'s)."""
+        if (found := self.definitions.get(jaxpr)) is None:
+            found = self.definitions[jaxpr] = frozenset(var for eqn in jaxpr.eqns for var in eqn.outvars)
+        return found
 
     def price(self, equation: jax_core.JaxprEqn) -> Work:
         """A scan's trips, conditional paths and roles share the equation and its arithmetic.
@@ -939,6 +946,7 @@ class _Counting:
                 self.mark(variable, known)
             self.fused(equation, outputs, live, products)
         self.returned = [self.number(atom) for atom in jaxpr.outvars]
+        self.synchronous.retired(self.shared.defined(jaxpr))
         return [read(atom) for atom in jaxpr.outvars]
 
     def lifetimes(self, jaxpr: jax_core.Jaxpr, used: Sequence[bool] | None) -> tuple:

@@ -486,6 +486,22 @@ def test_a_short_convs_backward_count_replays_its_stages_scans_as_its_trips_coun
     assert replayed and counted == trip_by_trip
 
 
+def test_products_a_loops_trips_only_carry_crowd_out_no_product_its_caller_reads():
+    """A product issued, then a loop of forty trips each issuing a product its trip only carries, then the
+    first product's result read: the read waits the first product, the loop's products retired as each
+    trip's body ends (`synchronous.Synchronous.retired`), none read past it. Held, they crowded the first
+    out of the products a count keeps in flight (`IN_FLIGHT`), and its wait priced at nothing."""
+    def kernel(o_ref, a, b):
+        del o_ref
+        first = plgpu.mma(jnp.zeros((64, 64), jnp.float32), a[...], b[...])
+        carried = lax.fori_loop(0, 40, lambda _, acc: plgpu.mma(acc, a[...], b[...]),
+                                jnp.zeros((64, 64), jnp.float32))
+        a[...] = (first + carried).astype(a.dtype)
+
+    tile = plgpu.SMEM((64, 64), jnp.bfloat16)
+    assert _waits(kernel, tile, tile) == ((Chain(mma_products=1, mma_columns=64),),)
+
+
 def test_a_cp_async_wait_prices_the_groups_it_drains_and_a_partial_one_none():
     """A wait for every cp.async group (`plgpu.wait_gmem_to_smem(0)`) waits out its one slot's copy whole,
     its bytes; a wait leaving the newest group in flight (`wait_gmem_to_smem(1)`, a prefetching walk's) prices

@@ -62,6 +62,13 @@ class Synchronous:
     refs: set[jax_core.Var] = dataclasses.field(default_factory=set)
     fenced: tuple[float, frozenset] | None = None
 
+    def retired(self, defined: frozenset) -> None:
+        """Its products whose results a body it ran defines (`defined`, its equations' outputs) dropped as the
+        body ends: none read past it (a caller reads the body's outputs as its own equation's), so none is
+        waited, and none is held to crowd out a product its caller will read (`IN_FLIGHT`)."""
+        if self.pending:
+            self.pending = [(result, columns) for result, columns in self.pending if result not in defined]
+
     def waited(self, equation, values: list) -> Chain | None:
         """The path's event `equation` waits on, None where none: a pending product it reads (the latest
         such), a fence whose refs its product reads; and what it issues past it, a product's result pending,
