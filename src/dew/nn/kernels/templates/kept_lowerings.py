@@ -7,7 +7,6 @@ import collections
 import contextvars
 import dataclasses
 import hashlib
-import importlib.util
 import inspect
 import json
 import logging
@@ -44,10 +43,12 @@ def install(directory: str | None, *, identity: Callable[[str], str | None]) -> 
     """Give each of JAX's lowerings that asks one (`_PROVIDERS`) the provider for this process's current cache
     directory, or its memory alone where none is named (`dew._cache.lowering_store`, the one registration):
     one, its lowerings of every kind held alike."""
+    from jax._src.pallas.mosaic_gpu import lowering_provider as mosaic_gpu
+    from jax._src.pallas.triton import lowering_provider as triton
+
     provider = PallasLowerings(directory, identity)
-    for module in _PROVIDERS.values():
-        if importlib.util.find_spec(module) is not None:
-            importlib.import_module(module).set_provider(provider)
+    for module in (mosaic_gpu, triton):
+        module.set_provider(provider)
 
 
 def _operand(value) -> Hashable:
