@@ -1201,10 +1201,14 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         """The call's depth and width (`_padded_extents`) and each in whole units of `family`'s tiles, as
         `_aligned` pads them: its depth to the least step (`_depth_unit`), its width to whole column units
         and whole units of the call's column vectors (`_vector_units`: an mma.sync bias's 64, where its
-        column unit is 32; a 200-wide input gradient padded to 224 took no tile)."""
+        column unit is 32; a 200-wide input gradient padded to 224 took no tile); a block-scaled call's to
+        its scales' tiles (128s, as `formats.scales_in_tiles` pads them, row 16994)."""
+        from .templates import mosaic_sm100
         dtype = self._operand_dtype(ba)
         width_unit = math.lcm(family.column_unit(dtype), self._vector_units(ba, family)[1])
         units = {'depth': self._depth_unit(ba, family, dtype), 'width': width_unit}
+        if self.BLOCK_SCALED:
+            units = {axis: math.lcm(unit, mosaic_sm100.BLOCK_SCALED_COLUMNS) for axis, unit in units.items()}
         extents = self._padded_extents(ba)
         return extents, {axis: axes.whole(extent, units[axis]) for axis, extent in extents.items()}
 
@@ -1542,8 +1546,9 @@ class MosaicGmm(_Mosaic):
             *aligned.arguments['prologue_operands'], valid)})
 
     def _padded_extents(self, ba) -> dict[str, int]:
-        # A packed, step-scaled or block-scaled matrix's layout is its own: such a call is not padded.
-        if self._scaled:
+        # A packed or step-scaled matrix's layout is its own: such a call is not padded. A block-scaled one's
+        # codes are, their scales' tiles padded alike (`_whole_extents`).
+        if self._scaled and not self.BLOCK_SCALED:
             return {}
         depth, width = _matrix_extents(ba)
         # Matrices side by side are each whole column tiles (`_takes_beside`): their depth alone padded.
@@ -2136,7 +2141,7 @@ class MosaicTgmm(_Mosaic):
         return family.role_rows
 
     def _padded_extents(self, ba) -> dict[str, int]:
-        if self.K_MAJOR:  # a step-scaled call's operands lie as its scales do: not padded
+        if self.K_MAJOR and not self.BLOCK_SCALED:  # a step-scaled call's lie as its scales do: not padded
             return {}
         depth, _, width = self._generated_extents(ba)
         # Cotangents side by side are each whole column tiles (`_takes_beside`): their rows alone run padded.

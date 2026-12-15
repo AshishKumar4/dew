@@ -461,7 +461,7 @@ def _row_scales(operand) -> jax.Array:
     return scales_in_rows(operand.scales, scale_extents(operand)) if operand.tiled else operand.scales
 
 
-def _in_whole_tiles(x, block: int, transpose: bool) -> bool:
+def _in_whole_tiles(x, block: int, *, transpose: bool) -> bool:
     """Whether a quantization of `x` (blocks of `block` along its last axis, along its rows where
     `transpose`) lays its scales in whole tiles (`mosaic_sm100.scales_tileable`), which its launch stores as
     it quantizes them (`rows.map_blocks`' `tiled`); else they are padded to tiles after it (`_laid`)."""
@@ -511,7 +511,7 @@ class MxFp8:
         def quantize(x, live):
             # One launch where its selector takes the call (`mx_quantize.QUANTIZE`): the same bytes, its
             # scales stored in their tiles where they lie in whole ones.
-            whole = _in_whole_tiles(x, formats_of.MXFP8.depth, transpose)
+            whole = _in_whole_tiles(x, formats_of.MXFP8.depth, transpose=transpose)
             launched = mx_quantize.quantized(x, transpose=transpose, live=live, rounded_to=rounded,
                                              tiled=tiled and whole)
             if launched is not None:
@@ -535,7 +535,7 @@ class MxFp8:
         from dew.nn.kernels import mx_quantize
 
         joined = jnp.asarray(joined)
-        whole = _in_whole_tiles(joined[..., :joined.shape[-1] // 2], formats_of.MXFP8.depth, False)
+        whole = _in_whole_tiles(joined[..., :joined.shape[-1] // 2], formats_of.MXFP8.depth, transpose=False)
         launched = mx_quantize.gated(joined, activation, out_dtype=out_dtype, tiled=tiled and whole)
         if launched is not None:
             codes, scales = launched
@@ -763,7 +763,7 @@ class NvFp4Block:
         def quantize(x, tensor_scale, live):
             # One launch where its selector takes the call (`nvfp4_quantize.QUANTIZE`), the same bytes in
             # either forms (the fast ones Transformer Engine's arithmetic, `bits.nvfp4_fast_scaled`).
-            whole = _in_whole_tiles(x, formats_of.NVFP4.depth, transpose)
+            whole = _in_whole_tiles(x, formats_of.NVFP4.depth, transpose=transpose)
             launched = nvfp4_quantize.quantized(x, tensor_scale, transpose=transpose, live=live,
                                                 tiled=tiled and whole)
             if launched is not None:
