@@ -65,9 +65,9 @@ def test_a_host_leaf_is_read_once_a_distinct_shard_however_many_devices_hold_it(
     source, reads = np.arange(48, dtype=np.float32).reshape(8, 6), []
 
     class Counted:  # a `HostSource`
-        shape, ndim = source.shape, source.ndim
+        shape, ndim, dtype = source.shape, source.ndim, source.dtype
         read = staticmethod(lambda index: reads.append(index) or source[index])
-        release = staticmethod(lambda: None)
+        astype = release = staticmethod(lambda *_: None)
 
     mesh = jax.make_mesh((4, 2), ("fsdp", "data"), devices=jax.devices()[:8])
     for spec, distinct in ((P(), 1), (P("fsdp"), 4), (P(("fsdp", "data")), 8)):
@@ -75,3 +75,35 @@ def test_a_host_leaf_is_read_once_a_distinct_shard_however_many_devices_hold_it(
         placed = place_leaf(Counted(), NamedSharding(mesh, spec))
         np.testing.assert_array_equal(np.asarray(placed), source)
         assert placed.sharding == NamedSharding(mesh, spec) and len(reads) == distinct, (spec, reads)
+
+
+@pytest.mark.mesh
+def test_a_host_source_placed_in_another_dtype_is_read_in_it_a_shard_at_a_time():
+    """A load that places a host source (a mapped checkpoint's leaf, `dew.interop.streaming.SourceLeaf`) in
+    another dtype than it is kept in (`HostPlacement.place`'s `dtypes`: a float32 table trained in bfloat16)
+    places it in that dtype, each device shard read and cast as it is read, never the whole leaf on the host
+    in either dtype: the cast was dropped for a host source, which landed in the dtype it was kept in."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.distributed.host import HostPlacement
+    from dew.interop.streaming import SourceLeaf
+
+    kept = np.arange(64, dtype=np.float32).reshape(8, 8) / 7
+    reads = []
+
+    class Watched(np.ndarray):
+        """The kept table, each part read noted with its size."""
+
+        def __getitem__(self, index):
+            part = np.asarray(super().__getitem__(index))
+            reads.append(part.size)
+            return part
+
+    mesh = jax.make_mesh((8,), ("fsdp",), devices=jax.devices()[:8])
+    table = SourceLeaf((kept.view(Watched),), np.dtype(np.float32))
+    placed = HostPlacement(mesh, shardings={"params": {"table": NamedSharding(mesh, P("fsdp"))}}).place(
+        {"params": {"table": table}}, dtypes=lambda path, dtype: np.dtype(jnp.bfloat16))
+    leaf = placed["params"]["table"]
+    assert leaf.dtype == jnp.bfloat16 and leaf.sharding == NamedSharding(mesh, P("fsdp")), leaf
+    np.testing.assert_array_equal(np.asarray(leaf), kept.astype(jnp.bfloat16))
+    assert reads and max(reads) == kept.size // 8, reads
