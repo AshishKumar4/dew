@@ -89,7 +89,6 @@ _K_CUSTOM_RULE = 44
 _K_KNOWN_OVERRIDE = 45
 _K_MISSING = 46
 _K_UNSPECIFIED = 47
-_K_UNORDERED_SET = 48
 
 
 class Unestablished(ValueError):
@@ -780,10 +779,8 @@ class _CanonWalker:
         if isinstance(cur, set | frozenset):
             nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_SET, payload=b"")
             if inserted:
-                members = _Synthetic(_K_UNORDERED_SET, b"", [(each, cur_at, entry) for each in cur])
-                self._push_children(
-                    nid, [(t_cur, cur_at, entry), (members, cur_at, entry)], use_known=use_known
-                )
+                schildren = [(t_cur, cur_at, entry), *((each, cur_at, entry) for each in cur)]
+                self._push_children(nid, schildren, use_known=use_known)
             return nid
         if isinstance(cur, Mapping):
             nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_MAP, payload=b"")

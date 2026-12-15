@@ -102,6 +102,8 @@ impl CanonSession {
         stats.set_item("acyclic_nodes", res.stats.acyclic_nodes)?;
         stats.set_item("cyclic_nodes", res.stats.cyclic_nodes)?;
         stats.set_item("encoded_bytes", res.stats.encoded_bytes)?;
+        stats.set_item("sort_comparisons", res.stats.sort_comparisons)?;
+        stats.set_item("unordered_cyclic_tie", usize::from(res.stats.unordered_cyclic_tie))?;
         Ok((res.to_versioned_string(), stats))
     }
 
@@ -131,6 +133,11 @@ impl CanonSession {
         stats.set_item("acyclic_nodes", batch.stats.acyclic_nodes)?;
         stats.set_item("cyclic_nodes", batch.stats.cyclic_nodes)?;
         stats.set_item("encoded_bytes", batch.stats.encoded_bytes)?;
+        stats.set_item("sort_comparisons", batch.stats.sort_comparisons)?;
+        stats.set_item(
+            "unordered_cyclic_tie",
+            usize::from(batch.stats.unordered_cyclic_tie),
+        )?;
         Ok((out, stats))
     }
 }

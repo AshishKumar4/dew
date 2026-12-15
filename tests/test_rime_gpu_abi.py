@@ -52,10 +52,12 @@ _GPU_CMD_BUFFER_REPLAY = """
 import json, sys
 import jax, jax.numpy as jnp, numpy as np
 from dew import _rime
-from tests.reference_error import assert_as_exact
 
 target_sm = sys.argv[1]
 scratch = sys.argv[2]
+inputs_a = np.load(sys.argv[3])
+inputs_b = np.load(sys.argv[4])
+expected = np.load(sys.argv[5])
 M, K, N = 48, 64, 32
 ptxas_path, _ = _rime.resolve_cuda_tools()
 img = _rime.compile_gemm_bf16_leaf(
@@ -78,34 +80,22 @@ compiled = chain.lower(
 ).compile()
 
 kept_inputs = []
-
-def _dew_fn(a, b):
-    # Retain previous inputs on GPU so every call allocates relocated device buffer addresses.
+kept_outputs = []
+for idx in range(inputs_a.shape[0]):
+    # Retain all previous input and output GPU buffers so every replay relocates device pointers.
+    a = jax.block_until_ready(jnp.asarray(inputs_a[idx], dtype=jnp.bfloat16))
+    b = jax.block_until_ready(jnp.asarray(inputs_b[idx], dtype=jnp.bfloat16))
     kept_inputs.append((a, b))
-    return compiled(a, b)
-
-def _ref_fn(a, b):
-    acc_dtype = jnp.result_type(a.dtype, jnp.float32)
-    acc = jnp.matmul(a, b, preferred_element_type=acc_dtype).astype(a.dtype)
-    for _ in range(7):
-        acc = (jnp.matmul(a, b, preferred_element_type=acc_dtype) + acc.astype(acc_dtype)).astype(a.dtype)
-    return acc
-
-def _draw(seed: int):
-    r = np.random.default_rng(seed)
-    ramp_a = np.linspace(-0.4, 0.6, M * K, dtype=np.float32).reshape(M, K)
-    ramp_b = np.linspace(0.5, -0.3, K * N, dtype=np.float32).reshape(K, N)
-    return (
-        jnp.asarray(r.standard_normal((M, K)) + ramp_a, dtype=jnp.bfloat16),
-        jnp.asarray(r.standard_normal((K, N)) + ramp_b, dtype=jnp.bfloat16),
-    )
-
-assert_as_exact(_dew_fn, _ref_fn, _draw, f"rime_gpu_cmdbuf_{target_sm}", seeds=8)
+    out = jax.block_until_ready(compiled(a, b))
+    kept_outputs.append(out)
+    got = np.asarray(out, dtype=np.float32)
+    assert np.array_equal(got, expected[idx]), f"relocated command-buffer replay {idx} diverged"
 
 snap = _rime.ffi_probe_snapshot()
 print(json.dumps({
     "record_stage_registered": _rime.cuda_record_stage_registered(),
     "distinct_inputs": len(kept_inputs),
+    "distinct_outputs": len(kept_outputs),
     "probe": snap,
 }))
 """
@@ -325,20 +315,27 @@ def test_gpu_abi_32site_dedup_and_extension_probe(tmp_path, monkeypatch) -> None
     tampered = bytearray(exec_pkg.kernel_bundle)
     tampered[-1] ^= 0x01
     tampered_pkg = dataclasses.replace(exec_pkg, kernel_bundle=bytes(tampered))
-    _rime.clear_image_registry()
-    _rime.reset_ffi_probe()
-    with pytest.raises(ValueError):
-        tampered_pkg.loaded([dev])
-    assert _rime.ffi_probe_snapshot()["execute_calls"] == 0
-    assert _rime.ffi_probe_snapshot()["record_calls"] == 0
-
     missing_pkg = dataclasses.replace(exec_pkg, kernel_bundle=None)
-    _rime.clear_image_registry()
-    _rime.reset_ffi_probe()
-    with pytest.raises((ValueError, RuntimeError)):
-        missing_pkg.loaded([dev])
-    assert _rime.ffi_probe_snapshot()["execute_calls"] == 0
-    assert _rime.ffi_probe_snapshot()["record_calls"] == 0
+    # Disable persistent disk image cache alongside in-memory registry to prove true empty-cache refusal.
+    prev_cache = _rime.persistent_cache_dir()
+    try:
+        _rime.set_persistent_cache_dir(None)
+        _rime.clear_image_registry()
+        _rime.reset_ffi_probe()
+        with pytest.raises(ValueError):
+            tampered_pkg.loaded([dev])
+        assert _rime.ffi_probe_snapshot()["execute_calls"] == 0
+        assert _rime.ffi_probe_snapshot()["record_calls"] == 0
+
+        _rime.clear_image_registry()
+        _rime.reset_ffi_probe()
+        with pytest.raises((ValueError, RuntimeError)):
+            loaded_missing = missing_pkg.loaded([dev])
+            jax.block_until_ready(loaded_missing(a, b))
+        assert _rime.ffi_probe_snapshot()["execute_calls"] == 0
+        assert _rime.ffi_probe_snapshot()["record_calls"] == 0
+    finally:
+        _rime.set_persistent_cache_dir(prev_cache)
 
 
 def test_gpu_abi_donate_transpose_repeated_and_check1(tmp_path) -> None:
@@ -414,17 +411,62 @@ def test_gpu_abi_donate_transpose_repeated_and_check1(tmp_path) -> None:
 
 def test_gpu_abi_command_buffer_capture_and_relocated_replay(tmp_path) -> None:
     _, target_sm = _active_gpu_target_sm()
+    ptxas_path, _ = _rime.resolve_cuda_tools()
+    compiled_img = _rime.compile_gemm_bf16_leaf(
+        target_sm, ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
+    )
+
+    @jax.jit
+    def direct_chain(a: jax.Array, b: jax.Array) -> jax.Array:
+        acc = _rime.gemm_bf16_leaf(a, b, target_sm=target_sm, platform="cuda", compiled_image=compiled_img)
+        for _ in range(7):
+            acc = _rime.gemm_bf16_leaf(
+                a, b, c_init=acc, target_sm=target_sm, platform="cuda", compiled_image=compiled_img
+            )
+        return acc
+
+    compiled_direct = direct_chain.lower(
+        jax.ShapeDtypeStruct((_M, _K), jnp.bfloat16),
+        jax.ShapeDtypeStruct((_K, _N), jnp.bfloat16),
+    ).compile()
+    ramp_a = np.linspace(-0.4, 0.6, _M * _K, dtype=np.float32).reshape(_M, _K)
+    ramp_b = np.linspace(0.5, -0.3, _K * _N, dtype=np.float32).reshape(_K, _N)
+    inputs_a = []
+    inputs_b = []
+    expected = []
+    for seed in range(8):
+        r = np.random.default_rng(seed)
+        a_np = (r.standard_normal((_M, _K)) + ramp_a).astype(np.float32)
+        b_np = (r.standard_normal((_K, _N)) + ramp_b).astype(np.float32)
+        inputs_a.append(a_np)
+        inputs_b.append(b_np)
+        out = jax.block_until_ready(
+            compiled_direct(jnp.asarray(a_np, dtype=jnp.bfloat16), jnp.asarray(b_np, dtype=jnp.bfloat16))
+        )
+        expected.append(np.asarray(out, dtype=np.float32))
+
+    a_file = tmp_path / "cmdbuf_a.npy"
+    b_file = tmp_path / "cmdbuf_b.npy"
+    exp_file = tmp_path / "cmdbuf_expected.npy"
+    np.save(a_file, np.stack(inputs_a, axis=0))
+    np.save(b_file, np.stack(inputs_b, axis=0))
+    np.save(exp_file, np.stack(expected, axis=0))
+
     report = fresh(
         _GPU_CMD_BUFFER_REPLAY,
         target_sm,
         str(tmp_path),
+        str(a_file),
+        str(b_file),
+        str(exp_file),
         platforms="cuda",
         cache_dir=tmp_path / "xla_cmdbuf",
         flags="--xla_gpu_enable_command_buffer=CUSTOM_CALL,FUSION,CUBLAS --xla_gpu_graph_min_graph_size=1",
     )
     print(f"[GPU COMMAND BUFFER RECEIPT] {report}")
     assert report["record_stage_registered"] is True
-    assert report["distinct_inputs"] >= 8
+    assert report["distinct_inputs"] == 8
+    assert report["distinct_outputs"] == 8
     probe = report["probe"]
     assert probe["kernel_registry_v0_6_found"] is True
     assert probe["record_v0_7_found"] is True

@@ -159,6 +159,8 @@ pub struct CanonStats {
     pub acyclic_nodes: usize,
     pub cyclic_nodes: usize,
     pub encoded_bytes: u64,
+    pub sort_comparisons: usize,
+    pub unordered_cyclic_tie: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -679,6 +681,75 @@ mod tests {
 
         let (m1, rm1) = build_cyclic_unordered_map(false);
         let (m2, rm2) = build_cyclic_unordered_map(true);
-        assert_eq!(m1.finalize(rm1).unwrap().digest, m2.finalize(rm2).unwrap().digest);
+        let r1 = m1.finalize(rm1).unwrap();
+        let r2 = m2.finalize(rm2).unwrap();
+        assert_eq!(r1.digest, r2.digest);
+        assert!(r1.stats.sort_comparisons > 0);
+        assert!(!r1.stats.unordered_cyclic_tie);
+
+        // Two cyclic dataclass-like keys with distinct acyclic label fields and self-loop list
+        // fields (`K("a", cyc)` vs `K("b", cyc)`, both mapping to 0): 1-hop acyclic child
+        // discrimination resolves order portably with zero tie regardless of insertion order.
+        fn build_dc_cyclic_key_map(reverse: bool) -> (CanonArena, NodeId) {
+            let mut arena = CanonArena::new();
+            let zero = arena.alloc_node(NodeKind::Int, b"0");
+            let mut make_key = |label: &[u8]| -> NodeId {
+                let rec = arena.alloc_node(NodeKind::Record, b"dc:Key");
+                let f_lbl = arena.alloc_node(NodeKind::NamedField, b"label");
+                let lbl = arena.alloc_node(NodeKind::Str, label);
+                let f_cyc = arena.alloc_node(NodeKind::NamedField, b"cyc");
+                let cyc = arena.alloc_node(NodeKind::Sequence, b"list");
+                arena.set_children(lbl, &[]).unwrap();
+                arena.set_children(f_lbl, &[lbl]).unwrap();
+                arena.set_children(cyc, &[cyc]).unwrap();
+                arena.set_children(f_cyc, &[cyc]).unwrap();
+                arena.set_children(rec, &[f_lbl, f_cyc]).unwrap();
+                rec
+            };
+            let ka = make_key(b"a");
+            let kb = make_key(b"b");
+            let ea = arena.alloc_node(NodeKind::MapEntry, b"");
+            let eb = arena.alloc_node(NodeKind::MapEntry, b"");
+            arena.set_children(ea, &[ka, zero]).unwrap();
+            arena.set_children(eb, &[kb, zero]).unwrap();
+            let map = arena.alloc_node(NodeKind::UnorderedMap, b"dict");
+            if reverse {
+                arena.set_children(map, &[eb, ea]).unwrap();
+            } else {
+                arena.set_children(map, &[ea, eb]).unwrap();
+            }
+            (arena, map)
+        }
+
+        let (dm1, rdm1) = build_dc_cyclic_key_map(false);
+        let (dm2, rdm2) = build_dc_cyclic_key_map(true);
+        let dr1 = dm1.finalize(rdm1).unwrap();
+        let dr2 = dm2.finalize(rdm2).unwrap();
+        assert!(!dr1.stats.unordered_cyclic_tie);
+        assert_eq!(dr1.digest, dr2.digest);
+
+        // Symmetric cyclic keys that tie at 1-hop MUST report `unordered_cyclic_tie = true`
+        // rather than silently promoting iteration order into a portable digest.
+        let mut sym = CanonArena::new();
+        let z = sym.alloc_node(NodeKind::Int, b"0");
+        let mut make_sym_key = |inner_lbl: &[u8]| -> NodeId {
+            let rec = sym.alloc_node(NodeKind::Record, b"dc:DeepKey");
+            let cyc = sym.alloc_node(NodeKind::Sequence, b"list");
+            let lbl = sym.alloc_node(NodeKind::Str, inner_lbl);
+            sym.set_children(lbl, &[]).unwrap();
+            sym.set_children(cyc, &[lbl, cyc]).unwrap();
+            sym.set_children(rec, &[cyc]).unwrap();
+            rec
+        };
+        let sk1 = make_sym_key(b"a");
+        let sk2 = make_sym_key(b"b");
+        let se1 = sym.alloc_node(NodeKind::MapEntry, b"");
+        let se2 = sym.alloc_node(NodeKind::MapEntry, b"");
+        sym.set_children(se1, &[sk1, z]).unwrap();
+        sym.set_children(se2, &[sk2, z]).unwrap();
+        let smap = sym.alloc_node(NodeKind::UnorderedMap, b"dict");
+        sym.set_children(smap, &[se1, se2]).unwrap();
+        let sres = sym.finalize(smap).unwrap();
+        assert!(sres.stats.unordered_cyclic_tie);
     }
 }

@@ -1599,10 +1599,21 @@ class _RegionEncoder:
                 "acyclic_nodes": 0,
                 "cyclic_nodes": 0,
                 "encoded_bytes": 0,
+                "sort_comparisons": 0,
+                "unordered_cyclic_tie": 0,
             }
             return {}
         digests, stats = self._param_session.finalize_many_digest_bytes(ordered_roots)
         self.param_canon_stats = dict(stats)
+        if stats.get("unordered_cyclic_tie", 0):
+            # Never promote arbitrary iteration order into a portable key when cyclic unordered
+            # keys tie structurally: keep execution strictly local via the session nonce.
+            self.portable = False
+            nonce_bytes = struct.pack("<Q", self._session_nonce)
+            return {
+                root: bytes.fromhex(blake3_domain_bytes("dew.canon.local_tie.v4", nonce_bytes + digest))
+                for root, digest in zip(ordered_roots, digests, strict=True)
+            }
         return dict(zip(ordered_roots, digests, strict=True))
 
     def _materialize_avals(self, digest_by_root: Mapping[int, bytes]) -> list[int]:

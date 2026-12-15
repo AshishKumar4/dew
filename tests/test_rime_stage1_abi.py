@@ -560,6 +560,21 @@ def test_region_capture_param_dag_and_nested_frozenset_diamond() -> None:
     assert cap_sf.semantic_key == cap_sr.semantic_key
     assert cap_sf.python_objects_visited <= 6 * depth, cap_sf.python_objects_visited
     assert cap_sf.param_canon_stats["nodes_visited"] <= 8 * depth, cap_sf.param_canon_stats
+    assert cap_sf.param_canon_stats["sort_comparisons"] > 0, cap_sf.param_canon_stats
+
+    # Pre-trace `_stated.stated` deliberately preserves observed Python set iteration order
+    # (for policies doing `next(iter(names))`), while typed IR unordered sets in
+    # `capture_closed_jaxpr` are canonicalized order-invariantly.
+    collide_a = 1
+    collide_b = 1 + ((1 << 61) - 1)
+    assert collide_a != collide_b and hash(collide_a) == hash(collide_b)
+    set_ab = {collide_a, collide_b}
+    set_ba = {collide_b, collide_a}
+    assert set_ab == set_ba and list(set_ab) != list(set_ba)
+    assert _stated.stated(set_ab, "pretrace_set") != _stated.stated(set_ba, "pretrace_set")
+    assert _capture_with_param(frozenset(set_ab)).semantic_key == _capture_with_param(
+        frozenset(set_ba)
+    ).semantic_key
 
     cyc_a: list[object] = ["head"]
     cyc_a.append(cyc_a)
@@ -659,6 +674,51 @@ def test_region_capture_overlapping_ring_and_cayley4_topology() -> None:
     assert cap_af.semantic_key == cap_ap.semantic_key
     assert cap_bf.semantic_key == cap_bp.semantic_key
     assert cap_af.semantic_key != cap_bf.semantic_key
+
+
+def test_region_capture_unordered_cyclic_key_portability() -> None:
+    """Unordered maps with cyclic frozen-dataclass keys separate portably via acyclic label fields
+    regardless of insertion order; genuinely symmetric 1-hop cyclic keys never promote iteration
+    order into a portable key (marked non-portable / local-only)."""
+    from jax.extend import core as jcore
+
+    base_aval = jax.core.ShapedArray((4, 8), jnp.bfloat16)
+    dummy_prim = jcore.Primitive("rime_test_param_cyclic_map")
+
+    def _capture_with_param(param_value) -> _rime.CapturedRegion:
+        v_in = jcore.Var(base_aval)
+        v_out = jcore.Var(base_aval)
+        eqn = jcore.new_jaxpr_eqn([v_in], [v_out], dummy_prim, {"meta": param_value}, jcore.no_effects)
+        return _rime.capture_closed_jaxpr(jcore.Jaxpr([], [v_in], [v_out], [eqn]))
+
+    @dataclasses.dataclass(frozen=True)
+    class _LabeledCyclicKey:
+        label: str
+        cyc: list[object] = dataclasses.field(compare=False, hash=False)
+
+    @dataclasses.dataclass(frozen=True)
+    class _DeepCyclicKey:
+        cyc: list[object] = dataclasses.field(compare=False, hash=False)
+
+    cyc_k1: list[object] = []
+    cyc_k1.append(cyc_k1)
+    cyc_k2: list[object] = []
+    cyc_k2.append(cyc_k2)
+    ka = _LabeledCyclicKey("a", cyc_k1)
+    kb = _LabeledCyclicKey("b", cyc_k2)
+    cap_dc1 = _capture_with_param({ka: 0, kb: 0})
+    cap_dc2 = _capture_with_param({kb: 0, ka: 0})
+    assert cap_dc1.portable and cap_dc2.portable
+    assert cap_dc1.param_canon_stats["unordered_cyclic_tie"] == 0
+    assert cap_dc1.semantic_key == cap_dc2.semantic_key
+
+    deep_a: list[object] = ["a"]
+    deep_a.append(deep_a)
+    deep_b: list[object] = ["b"]
+    deep_b.append(deep_b)
+    cap_tie = _capture_with_param({_DeepCyclicKey(deep_a): 0, _DeepCyclicKey(deep_b): 0})
+    assert cap_tie.param_canon_stats["unordered_cyclic_tie"] == 1
+    assert not cap_tie.portable
 
 
 def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) -> None:
@@ -968,18 +1028,23 @@ def test_abi_proof_bundle_tampering_and_idempotent_install(tmp_path) -> None:
     with pytest.raises(ValueError):
         _rime.install_kernel_bundle(bytes(tampered))
     tampered_pkg = dataclasses.replace(exec_pkg, kernel_bundle=bytes(tampered))
-    _rime.clear_image_registry()
-    _rime.reset_ffi_probe()
-    with pytest.raises(ValueError):
-        tampered_pkg.loaded(jax.devices("cpu")[:1])
-    assert _rime.ffi_probe_snapshot()["execute_calls"] == 0
-
     missing_pkg = dataclasses.replace(exec_pkg, kernel_bundle=None)
-    _rime.clear_image_registry()
-    _rime.reset_ffi_probe()
-    with pytest.raises((ValueError, RuntimeError)):
-        missing_pkg.loaded(jax.devices("cpu")[:1])
-    assert _rime.ffi_probe_snapshot()["execute_calls"] == 0
+    prev_cache = _rime.persistent_cache_dir()
+    try:
+        _rime.set_persistent_cache_dir(None)
+        _rime.clear_image_registry()
+        _rime.reset_ffi_probe()
+        with pytest.raises(ValueError):
+            tampered_pkg.loaded(jax.devices("cpu")[:1])
+        assert _rime.ffi_probe_snapshot()["execute_calls"] == 0
+
+        _rime.clear_image_registry()
+        _rime.reset_ffi_probe()
+        with pytest.raises((ValueError, RuntimeError)):
+            missing_pkg.loaded(jax.devices("cpu")[:1])
+        assert _rime.ffi_probe_snapshot()["execute_calls"] == 0
+    finally:
+        _rime.set_persistent_cache_dir(prev_cache)
 
     _rime.clear_image_registry()
     exec_pkg.loaded(jax.devices("cpu")[:1])

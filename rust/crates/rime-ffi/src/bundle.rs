@@ -532,7 +532,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(4)]
+    #[kani::unwind(18)]
     fn verify_kernel_bundle_full_header_decode_no_panic() {
         // Exact production bundle wire layout:
         // [0..8]=BUNDLE_MAGIC, [8..12]=schema_version, [12..16]=count,
