@@ -1161,9 +1161,12 @@ def regression_rows(seed: int) -> tuple[np.ndarray]:
     return (np.random.default_rng(seed).normal(size=(32, FEATURES)).astype(np.float32),)
 
 
-GUIDED_SEEDS = 8
-"""Check 1's declared draws of a step guided by its profile against the unguided step, sized on a GH200
-(`seeds_for`): a GPU tier's prepare compiles a declared site's truths, and refuses a
+GUIDED_SEEDS = 256
+"""Check 1's declared draws of a step guided by its profile against the unguided step (`seeds_for`, paired
+with the guided step as Dew's arm): 256 where the profile is a GPU's own timing (an emulated H100 pair whose
+CUPTI times its launches), whose guided schedule differs from the unguided one, the first layer's bias
+gradient's ratio then resolving past PARITY at 8 draws ([0.709, 1.505] over 40); 8 on a GH200, whose guided
+and unguided steps compiled alike. A GPU tier's prepare compiles a declared site's truths, and refuses a
 sizing at its run (rows 7988, 8293)."""
 
 
