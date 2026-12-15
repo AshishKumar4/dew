@@ -24,23 +24,30 @@ def bounded_validation(args) -> dict:
 
 
 def survived_validation(args) -> dict:
-    """The step this rank's fit ends at, its first evaluation failing on rank 1 alone, in a count of its
-    rows' tokens the rank makes on its host (`evaluation._counted_tokens`): every rank agrees the failure and
-    trains past it (`Evaluator.midway`), none waiting on a peer that left."""
+    """The step this rank's fit ends at, its first two evaluations each failing on rank 1 alone in work the
+    rank does on its own: its rows' token count (`evaluation._counted_tokens`), then the weights it brings to
+    its devices (`Evaluator.averaged`): every rank agrees each failure and trains past it
+    (`Evaluator.midway`), none waiting on a peer that left."""
     import jax
 
     from dew.data.dataset import Loading
     from dew.training import evaluation
 
-    counted, failed = evaluation._counted_tokens, []
+    counted, averaged, failed = evaluation._counted_tokens, evaluation.Evaluator.averaged, []
 
     def failing(objective, held, tokens):
         if jax.process_index() == 1 and not failed:
-            failed.append(True)
+            failed.append("counted")
             raise RuntimeError("a row's token count this rank cannot read")
         return counted(objective, held, tokens)
 
-    evaluation._counted_tokens = failing
+    def unplaced(evaluator, state, shardings):
+        if jax.process_index() == 1 and failed == ["counted"]:
+            failed.append("averaged")
+            raise RuntimeError("an average this rank cannot bring to its devices")
+        return averaged(evaluator, state, shardings)
+
+    evaluation._counted_tokens, evaluation.Evaluator.averaged = failing, unplaced
     trainer = token_trainer(args.name, args.out.parent, fsdp=1, seq_len=args.seq_len, checkpoints=None)
     data = token_data(args, packed=False, loading=Loading(workers=0, threads=1, read_buffer=1))
     return {"step": int(trainer.fit(data, steps=3, eval_every=1, log_every=1).step)}

@@ -1389,16 +1389,22 @@ class Evaluator[L, E]:
         a step realizes, so validation reads the weights where the loss does."""
         paused = time.perf_counter()
         self.display.status("evaluating")
-        mesh, params = self.mesh, state.variables
-        averaged = self.averaged(state, shardings)
-        key = state.key
-        if "variables" in self.layout.host:
-            from dew.training.execution import HostExecution, stack_sites
-            execution = HostExecution(self.objective, self.layout, mesh, self.state_mesh,
-                                      stack_sites(self.objective, state.variables))
-            with jax.set_mesh(self.state_mesh):
-                params, averaged = execution.snapshot(params), execution.snapshot(averaged)
-            key = execution.on_accelerator(key)
+        mesh = self.mesh
+
+        def weighed() -> tuple[Variables, Variables | None, jax.Array]:
+            # The weights each rank brings to its devices (a host EMA's, a host-owned state's snapshot), its
+            # own work, agreed before the evaluation's first collective: a rank's failure is the pool's.
+            params, averaged, key = state.variables, self.averaged(state, shardings), state.key
+            if "variables" in self.layout.host:
+                from dew.training.execution import HostExecution, stack_sites
+                execution = HostExecution(self.objective, self.layout, mesh, self.state_mesh,
+                                          stack_sites(self.objective, state.variables))
+                with jax.set_mesh(self.state_mesh):
+                    params, averaged = execution.snapshot(params), execution.snapshot(averaged)
+                key = execution.on_accelerator(key)
+            return params, averaged, key
+
+        params, averaged, key = agreed("evaluation weights placed", weighed)
         assert params is not None, "evaluation always has model variables"
         # The rules and the microbatch count; `Evaluation.run` scores under the mesh itself, and
         # previews decode outside it. The objective's schedules read steps, as training does

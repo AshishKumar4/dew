@@ -158,10 +158,10 @@ def test_a_pool_whose_held_out_share_holds_a_token_past_its_table_refuses_on_eve
 
 
 def test_a_pool_trains_past_an_evaluation_one_rank_fails_on_its_host_alone(tmp_path):
-    """A two-process fit whose first evaluation fails on one rank alone, in work that rank does on its host
-    (its rows' token count), trains past it on every rank to its last step: each rank's own work is agreed
-    before the next collective, so both meet the failure at one agreement and train on (`Evaluator.midway`)
-    where one left its peer waiting in the next."""
+    """A two-process fit whose first two evaluations each fail on one rank alone, in work that rank does on
+    its own (its rows' token count, then the weights it brings to its devices), trains past both on every
+    rank to its last step: each rank's own work is agreed before the next collective, so both meet each
+    failure at one agreement and train on (`Evaluator.midway`) where one left its peer waiting in the next."""
     tokens = np.arange(65, dtype=np.uint16) % 64
     train = write_token_corpus(tmp_path / "tokens", tokens, tokens, vocab_size=64)
     reports = run_pool("survived_validation", tmp_path / "pool", 2, devices=1, tokens=train.train,
