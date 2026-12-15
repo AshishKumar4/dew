@@ -180,19 +180,18 @@ def test_a_producer_floor_past_a_residencys_entry_share_takes_a_lower_residency(
 
 def test_a_residency_holding_its_roles_unmoved_is_taken_though_no_split_of_them_holds():
     """An H100's warpgroup MMA launch of one consumer at 32 registers beside a quarter-weight joined role and
-    its producer at 24: five programs a multiprocessor launch each thread at 32, its consumer's need, so it
-    moves no registers and five hold it, though a split of its roles there would leave the joined role 8,
-    below setmaxnreg's least; its residency search neither refuses nor fails on that split (row 16925's
-    review). A launch forcing moves runs that split, which three programs hold."""
+    its producer at 24 moves no registers at five programs, each entering at 32, though a split there leaves
+    the joined role 8, below setmaxnreg's least; forced to move, it runs a split, which three hold. Two
+    consumers at 100 split 104/104/24 at two programs, which a launch forcing no moves enters at 80."""
     from dew.nn.kernels.templates import mosaic_sm90
 
     joined = ((handoffs.Role("reader", weight=0.25), 1),)
     with generation.assumed("sm90"):
         assert mosaic_sm90.WGMMA.programs(1, registers=32, producer=24, joined=joined) == 5
-        assert resources.entry_registers(3, 5) == 32
         assert not resources.role_split_holds((1, 0.25, 0), 5, floor=24)
         assert resources.register_model(mosaic_sm90.WGMMA, 1, 32, target=generation.gpu_target("sm90"),
                                         producer=24, moves=True, joined=joined).most == 3
+        assert [mosaic_sm90.WGMMA.programs(2, 100, 24, moves=m) for m in (None, False)] == [2, 1]
 
 
 @pytest.mark.parametrize("target", ["sm90", "sm100"])
