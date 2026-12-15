@@ -205,14 +205,18 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
         if require_decides and not chosen_by_caller and not _split_deciding_feasible(
                 op, ba, config, bound, counts, query.dtype, target):
             return None
+        # A memory-bound walk of fewer programs than multiprocessors leaves the others' loads idle, which a
+        # walk's price does not state (a B200's B8 K32768 width-128 step priced 2 slices, 128 programs of
+        # 148, at 166 us and ran 336): the counts that fill them priced alone, where any do.
+        filling = [count for count in counts if count * programs >= processors]
         priced = None
         if not chosen_by_caller:
             every = priced_spans(query, spans)
             single_call = (op, ba) if every is spans else bind(every, hooks, partial=defer_output)
             priced = _priced_slices(
-                query, value, every, hooks, config, counts, scale=scale, target=target,
+                query, value, every, hooks, config, filling or counts, scale=scale, target=target,
                 bound=functools.partial(bind, every, hooks, partial=True),
-                single_launch=single_call, finished=finished)
+                single_launch=single_call, finished=finished, alone=not filling)
         if priced is not None:
             slices, tile = priced
             if slices == 1:
@@ -242,9 +246,10 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
 
 def _priced_slices(query, value, spans: KeySpans, hooks: Hooks | None, single: attention_mosaic.Tiles,
                    counts: list[int], *, scale: float | None, target: targets.GpuTarget,
-                   bound: Callable, single_launch: tuple, finished: tuple[Hook, int] | None
-                   ) -> tuple[int, attention_mosaic.Tiles] | None:
-    """Rank 1 and `counts` slices with their streaming key tiles by walk and merge cost."""
+                   bound: Callable, single_launch: tuple, finished: tuple[Hook, int] | None,
+                   alone: bool = True) -> tuple[int, attention_mosaic.Tiles] | None:
+    """Rank `counts` slices with their streaming key tiles by walk and merge cost, and one slice where
+    `alone`."""
     merge_cache: dict[tuple, float] = {}
 
     def merge_seconds(tile: attention_mosaic.Tiles, slices: int, staged) -> float:
@@ -257,16 +262,21 @@ def _priced_slices(query, value, spans: KeySpans, hooks: Hooks | None, single: a
         return merge_cache[key_m]
 
     # The single tile priced as its one-slice launch runs (`single_launch`: its hooks, its initial state
-    # among them, and the dtype it writes, `plan`'s), only where it launches at these spans too.
+    # among them, and the dtype it writes, `plan`'s), only where it launches at these spans too. Its warps'
+    # issue hidden where the target states its interval, priced without it elsewhere: an sm100 states none,
+    # and its plan fell back to sizing slices unpriced (a B8 K32768 width-128 step 2, its 128 programs short
+    # of 148 multiprocessors).
+    multiprocessor = target.architecture.multiprocessor
+    issued = multiprocessor is not None and multiprocessor.issue_interval is not None
     op, ba = single_launch
-    alone = None if op._launchable(ba, single, target) is None else op.price_config(ba, single, target,
-                                                                                     issued=True)
-    if alone is None:
+    one = None if op._launchable(ba, single, target) is None else op.price_config(ba, single, target,
+                                                                                   issued=issued)
+    if one is None:
         return None
     # A deferred one-slice finish uses the same merge as a split walk.
     if finished is not None and ba.arguments["residuals"] is Kept.OUTPUT:
-        alone += merge_seconds(single, 1, ba.arguments["query"].dtype)
-    prices = {(1, single): alone}
+        one += merge_seconds(single, 1, ba.arguments["query"].dtype)
+    prices = {(1, single): one} if alone else {}
     for count in counts:
         sliced_op, sliced_ba = bound(splits=count)
         derived = sliced_op.derived(sliced_ba, target)
@@ -274,11 +284,11 @@ def _priced_slices(query, value, spans: KeySpans, hooks: Hooks | None, single: a
             continue
         staged = sliced_ba.arguments["query"].dtype
         for tile in sliced_op.streamings(sliced_ba, derived, target):
-            walk = sliced_op.price_config(sliced_ba, tile, target, issued=True)
+            walk = sliced_op.price_config(sliced_ba, tile, target, issued=issued)
             if walk is None:
                 return None
             prices[count, tile] = walk + merge_seconds(tile, count, staged)
-    return least_plan(prices)
+    return least_plan(prices) if prices else None
 
 
 def least_plan(prices: Mapping[tuple[int, attention_mosaic.Tiles], float]

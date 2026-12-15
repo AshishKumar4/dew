@@ -151,6 +151,21 @@ def test_a_split_launchs_span_is_its_longest_slice():
             assert shares[0] == shares[1] if unit == "flops" else shares[0] >= shares[1], (form, unit)
 
 
+@COMPILES_ON_CPU
+def test_a_b200_decode_step_splits_its_keys_until_its_programs_fill_the_device():
+    """A B200's decode step (bf16, B8 K32768 H32/KV8, width 128) prices its slice counts though the B200
+    states no issue interval, among those whose programs fill its multiprocessors: its unpriced fallback
+    split it in 2, 128 programs of 148, and Wave 5 timed that at 336 us against cuDNN's 153."""
+    spans = template.spans(1, 32768, 8, lengths=jnp.full((8,), 32768, jnp.int32))
+    query = jnp.zeros((8, 1, 32, 128), jnp.bfloat16)
+    key = jax.ShapeDtypeStruct((8, 32768, 8, 128), jnp.bfloat16)
+    with generation.assumed("sm100"):
+        processors = generation.gpu_target().multiprocessors
+        work, rows, *_ = attention_decode.planned(query, key, key, spans, template.Hooks())
+    (walk,) = work.values()
+    assert attention_decode.launch_programs(rows, walk.config) * walk.slices >= processors, walk
+
+
 @INTERPRETS
 def test_an_fp32_decode_steps_programs_are_its_walks_grid_and_its_step_is_on_par_interpreted():
     """fp32 parted decode launch grid matches `launch_programs * slices` (64/slice) and holds Check 1."""
