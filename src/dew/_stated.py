@@ -316,7 +316,9 @@ def _jit_option_wrap(value):
 def _array_leaf(value: np.generic | np.ndarray, at: str) -> tuple[int, bytes]:
     raw_array = np.asarray(value)
     if raw_array.dtype.hasobject:
-        raise Unestablished(f"{at}: an array of {raw_array.dtype} holds pointers, whose bytes fingerprint nothing")
+        raise Unestablished(
+            f"{at}: an array of {raw_array.dtype} holds pointers, whose bytes fingerprint nothing"
+        )
     digest_hex = _rust.blake3_array_fingerprint(
         str(raw_array.dtype),
         [int(dim) for dim in raw_array.shape],

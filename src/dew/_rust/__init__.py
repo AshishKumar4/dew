@@ -20,7 +20,8 @@ import _dew_core
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.extend import core as jcore
+from jax._src import core as jax_core
+from jax.core import ShapedArray
 from jax.sharding import Mesh, NamedSharding
 
 CANON_VERSION: int = _dew_core.CANON_VERSION
@@ -440,14 +441,14 @@ def _sharding_axes(
 
 
 def _aval_mesh_info(
-    aval: jcore.AbstractValue,
+    aval: jax_core.AbstractValue,
 ) -> tuple[list[tuple[str, int, int | None]], list[list[str]], list[str], str | None]:
     mesh_axes: list[tuple[str, int, int | None]] = []
     partition_spec: list[list[str]] = []
     varying_axes: list[str] = []
     memory_kind: str | None = None
 
-    if isinstance(aval, jcore.ShapedArray):
+    if isinstance(aval, ShapedArray):
         if isinstance(aval.sharding, NamedSharding):
             mesh_axes, partition_spec, memory_kind = _sharding_axes(aval.sharding)
         if aval.mat is not None:
@@ -505,7 +506,10 @@ def _encode_param_value(value) -> bytes:
             mesh_axes, pspec, mem_kind = _sharding_axes(cur)
             parts.append(f"SH{mesh_axes}|{pspec}|{mem_kind}".encode())
         elif isinstance(cur, Mesh):
-            axes = [(str(name), str(kind)) for name, kind in zip(cur.axis_names, cur.axis_types, strict=False)]
+            axes = [
+                (str(name), str(kind))
+                for name, kind in zip(cur.axis_names, cur.axis_types, strict=False)
+            ]
             parts.append(f"MS{axes}".encode())
         else:
             kind = type(cur)
@@ -513,25 +517,39 @@ def _encode_param_value(value) -> bytes:
     return b"\0".join(parts)
 
 
-def capture_closed_jaxpr(
-    closed: jcore.ClosedJaxpr,
-    *,
-    numerics_policy: str = "default",
-    unsized_mesh: bool = True,
-) -> tuple[RegionBuilder, int, str]:
-    """Captures a post-JAX-transform `ClosedJaxpr` directly into Rust `RegionBuilder` (arena-indexed
-    typed Region DAG) and returns `(builder, root_region_id, semantic_key_hex)`.
+def _digest_region_const(value) -> tuple[str, bool]:
+    if isinstance(value, jax.Array) and not value.is_fully_addressable:
+        shape = [int(dim) for dim in value.shape]
+        return blake3_domain_bytes("dew.const.unaddressable.v1", f"{value.dtype}:{shape}".encode()), False
+    if isinstance(value, (jax.Array, np.ndarray, np.generic)):
+        if isinstance(value, jax.Array) and jnp.issubdtype(value.dtype, jax.dtypes.prng_key):
+            contiguous = np.ascontiguousarray(np.asarray(jax.random.key_data(value)))
+            dtype_name = f"prng_key:{value.dtype}"
+        else:
+            contiguous = np.ascontiguousarray(np.asarray(value))
+            dtype_name = str(contiguous.dtype)
+        return (
+            blake3_array_fingerprint(
+                dtype_name,
+                [int(dim) for dim in contiguous.shape],
+                contiguous.tobytes(),
+            ),
+            True,
+        )
+    return blake3_domain_bytes("dew.const.scalar.v1", _encode_param_value(value)), True
 
-    Preserves closed constant bindings, effects, nested `Manual`/`Explicit`/`Auto` mesh axes,
-    manual variance (`pvary`/VMA), and opaque call/AD boundaries without StableHLO round-tripping.
-    """
-    builder = RegionBuilder()
-    aval_cache: dict[tuple, int] = {}
-    var_ids: dict[int, int] = {}
-    replay_boundaries: list[jcore.JaxprEqn] = []
 
-    def intern_aval(aval: jcore.AbstractValue) -> int:
-        if isinstance(aval, jcore.ShapedArray):
+class _RegionEncoder:
+    """Encodes a post-JAX-transform `ClosedJaxpr` directly into Rust `RegionBuilder`."""
+
+    def __init__(self) -> None:
+        self.builder = RegionBuilder()
+        self.aval_cache: dict[tuple, int] = {}
+        self.var_ids: dict[int, int] = {}
+        self.replay_boundaries: list[jax_core.JaxprEqn] = []
+
+    def intern_aval(self, aval: jax_core.AbstractValue) -> int:
+        if isinstance(aval, ShapedArray):
             dtype = str(aval.dtype)
             shape = [int(dim) for dim in aval.shape]
             weak_type = bool(aval.weak_type)
@@ -549,67 +567,47 @@ def capture_closed_jaxpr(
             tuple(varying_axes),
             memory_kind,
         )
-        if key not in aval_cache:
-            aval_cache[key] = builder.add_aval(
+        if key not in self.aval_cache:
+            self.aval_cache[key] = self.builder.add_aval(
                 dtype, shape, weak_type, mesh_axes, partition_spec, varying_axes, memory_kind
             )
-        return aval_cache[key]
+        return self.aval_cache[key]
 
-    def intern_var(var: jcore.Var) -> int:
+    def intern_var(self, var: jax_core.Var) -> int:
         key = id(var)
-        if key not in var_ids:
-            var_ids[key] = builder.add_var(intern_aval(var.aval))
-        return var_ids[key]
+        if key not in self.var_ids:
+            self.var_ids[key] = self.builder.add_var(self.intern_aval(var.aval))
+        return self.var_ids[key]
 
-    def digest_const(value) -> tuple[str, bool]:
-        if isinstance(value, jax.Array) and not value.is_fully_addressable:
-            shape = [int(dim) for dim in value.shape]
-            return blake3_domain_bytes("dew.const.unaddressable.v1", f"{value.dtype}:{shape}".encode()), False
-        if isinstance(value, (jax.Array, np.ndarray, np.generic)):
-            if isinstance(value, jax.Array) and jnp.issubdtype(value.dtype, jax.dtypes.prng_key):
-                contiguous = np.ascontiguousarray(np.asarray(jax.random.key_data(value)))
-                dtype_name = f"prng_key:{value.dtype}"
-            else:
-                contiguous = np.ascontiguousarray(np.asarray(value))
-                dtype_name = str(contiguous.dtype)
-            return (
-                blake3_array_fingerprint(
-                    dtype_name,
-                    [int(dim) for dim in contiguous.shape],
-                    contiguous.tobytes(),
-                ),
-                True,
-            )
-        return blake3_domain_bytes("dew.const.scalar.v1", _encode_param_value(value)), True
-
-    def encode_atom(atom: jcore.Atom) -> tuple[str, int, str | None]:
-        if isinstance(atom, jcore.Var):
-            return ("var", intern_var(atom), None)
-        aval_id = intern_aval(atom.aval)
-        lit_digest, _ = digest_const(atom.val)
+    def encode_atom(self, atom: jax_core.Atom) -> tuple[str, int, str | None]:
+        if isinstance(atom, jax_core.Var):
+            return ("var", self.intern_var(atom), None)
+        aval_id = self.intern_aval(atom.aval)
+        lit_digest, _ = _digest_region_const(atom.val)
         return ("lit", aval_id, lit_digest)
 
-    def encode_jaxpr(jaxpr: jcore.Jaxpr, consts: Sequence) -> int:
+    def encode_jaxpr(self, jaxpr: jax_core.Jaxpr, consts: Sequence) -> int:
         constvars: list[tuple[int, str, bool, int]] = []
         for slot, (cvar, cval) in enumerate(zip(jaxpr.constvars, consts, strict=True)):
-            vid = intern_var(cvar)
-            cdigest, addressable = digest_const(cval)
+            vid = self.intern_var(cvar)
+            cdigest, addressable = _digest_region_const(cval)
             constvars.append((vid, cdigest, addressable, slot))
 
-        invars = [intern_var(var) for var in jaxpr.invars]
+        invars = [self.intern_var(var) for var in jaxpr.invars]
         eqns_encoded = []
-
         for eqn in jaxpr.eqns:
             prim_name = eqn.primitive.name
             subregions: list[int] = []
             scalar_params: list[bytes] = []
             for pname, pval in sorted(eqn.params.items()):
-                if isinstance(pval, jcore.ClosedJaxpr):
-                    subregions.append(encode_jaxpr(pval.jaxpr, pval.consts))
-                elif isinstance(pval, jcore.Jaxpr):
-                    subregions.append(encode_jaxpr(pval, ()))
-                elif isinstance(pval, tuple) and all(isinstance(branch, jcore.ClosedJaxpr) for branch in pval):
-                    subregions.extend(encode_jaxpr(branch.jaxpr, branch.consts) for branch in pval)
+                if isinstance(pval, jax_core.ClosedJaxpr):
+                    subregions.append(self.encode_jaxpr(pval.jaxpr, pval.consts))
+                elif isinstance(pval, jax_core.Jaxpr):
+                    subregions.append(self.encode_jaxpr(pval, ()))
+                elif isinstance(pval, tuple) and all(
+                    isinstance(branch, jax_core.ClosedJaxpr) for branch in pval
+                ):
+                    subregions.extend(self.encode_jaxpr(branch.jaxpr, branch.consts) for branch in pval)
                 else:
                     scalar_params.append(pname.encode() + b"=" + _encode_param_value(pval))
 
@@ -618,20 +616,34 @@ def capture_closed_jaxpr(
             boundary_id: int | None = None
             okind = _opaque_kind_for(prim_name)
             if okind is not None:
-                slot = len(replay_boundaries)
-                replay_boundaries.append(eqn)
-                boundary_id = builder.add_boundary(okind, prim_name, params_digest, slot)
+                slot = len(self.replay_boundaries)
+                self.replay_boundaries.append(eqn)
+                boundary_id = self.builder.add_boundary(okind, prim_name, params_digest, slot)
 
-            in_atoms = [encode_atom(atom) for atom in eqn.invars]
-            out_vars = [intern_var(var) for var in eqn.outvars]
+            in_atoms = [self.encode_atom(atom) for atom in eqn.invars]
+            out_vars = [self.intern_var(var) for var in eqn.outvars]
             eqns_encoded.append(
                 (prim_name, in_atoms, out_vars, params_digest, eqn_effects, subregions, boundary_id)
             )
 
-        out_atoms = [encode_atom(atom) for atom in jaxpr.outvars]
+        out_atoms = [self.encode_atom(atom) for atom in jaxpr.outvars]
         region_effects = sorted(str(eff) for eff in jaxpr.effects)
-        return builder.add_region(constvars, invars, out_atoms, eqns_encoded, region_effects)
+        return self.builder.add_region(constvars, invars, out_atoms, eqns_encoded, region_effects)
 
-    root_id = encode_jaxpr(closed.jaxpr, closed.consts)
-    sem_key = builder.semantic_key(root_id, numerics_policy, unsized_mesh)
-    return builder, root_id, sem_key
+
+def capture_closed_jaxpr(
+    closed: jax_core.ClosedJaxpr,
+    *,
+    numerics_policy: str = "default",
+    unsized_mesh: bool = True,
+) -> tuple[RegionBuilder, int, str]:
+    """Captures a post-JAX-transform `ClosedJaxpr` directly into Rust `RegionBuilder` (arena-indexed
+    typed Region DAG) and returns `(builder, root_region_id, semantic_key_hex)`.
+
+    Preserves closed constant bindings, effects, nested `Manual`/`Explicit`/`Auto` mesh axes,
+    manual variance (`pvary`/VMA), and opaque call/AD boundaries without StableHLO round-tripping.
+    """
+    encoder = _RegionEncoder()
+    root_id = encoder.encode_jaxpr(closed.jaxpr, closed.consts)
+    sem_key = encoder.builder.semantic_key(root_id, numerics_policy, unsized_mesh)
+    return encoder.builder, root_id, sem_key

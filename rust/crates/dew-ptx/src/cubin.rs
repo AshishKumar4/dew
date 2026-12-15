@@ -120,14 +120,14 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
     let shstr_sec = &sections[e_shstrndx];
     let shstr = slice_checked(bytes, shstr_sec.offset, shstr_sec.size)?;
 
-    let read_cstr = |table: &[u8], off: usize| -> &str {
+    fn read_cstr(table: &[u8], off: usize) -> &str {
         if off >= table.len() {
             return "";
         }
         let tail = &table[off..];
         let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
         std::str::from_utf8(&tail[..end]).unwrap_or("")
-    };
+    }
     let section_name = |off: usize| -> &str { read_cstr(shstr, off) };
 
     // Parse `.symtab` (`SHT_SYMTAB = 2`) + its linked `.strtab` so global `.nv.info` entries
