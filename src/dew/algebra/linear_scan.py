@@ -624,7 +624,7 @@ def derive(extents: Extents, *, corrects: bool, schedule: cost.Schedule, precisi
     parts = terms.args_of(extracted, Chunk.pair)
     outputs, state = parts if parts is not None else (extracted.outputs(), extracted.state())
     price = cost.Seconds(critical_work, schedule)
-    records.record_rewrite(engine.report_from_rust(raw["report"], began, price=price.value))
+    records.record_rewrite(engine.report_from_rust(raw["report"], began, after=price.value))
     return Form(outputs, state, price, extents.apart, extents.across, extents.before, extents.erased,
                 extents.readout_stride)
 

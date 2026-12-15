@@ -855,13 +855,25 @@ where
     let num_classes = class_map.len();
     let mut graph = ExtractGraph::new(num_classes, num_levels);
 
+    // Natural `(prefix, numeric_row_id)` sort preserves egglog's creation order deterministically
+    // so original written terms (`TermBinary-2`) always precede later rewritten terms (`TermBinary-10`)
+    // on exact-cost ties instead of ASCII-sorting `"10"` before `"2"`.
+    fn natural_node_id_key(s: &str) -> (&str, u64, &str) {
+        if let Some((prefix, suffix)) = s.rsplit_once('-')
+            && let Ok(num) = suffix.parse::<u64>()
+        {
+            return (prefix, num, "");
+        }
+        (s, u64::MAX, s)
+    }
+
     let mut ordered: Vec<(String, &egraph_serialize::Node)> = ser_eg
         .nodes
         .iter()
         .filter(|(_, node)| is_extractable_op(&node.op))
         .map(|(nid, node)| (nid.to_string(), node))
         .collect();
-    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+    ordered.sort_by(|a, b| natural_node_id_key(&a.0).cmp(&natural_node_id_key(&b.0)));
 
     let mut bundle_class: Option<usize> = None;
     for (_, node) in ordered {

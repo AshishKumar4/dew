@@ -901,6 +901,8 @@ def _register_reduction_slots(session, builder: ProgramBuilder, region: terms.Re
             builder.emit_set("shape", (Term.state(index, side),), extent)
         if _role(term) == "max":
             _emit_lag_facts(builder, region, term, lag)
+    if prog := builder.take_program():
+        session.run(prog)
     _emit_lift_facts(session, builder, region, reductions)
     if prog := builder.take_program():
         session.run(prog)

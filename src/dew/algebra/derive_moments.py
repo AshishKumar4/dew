@@ -103,6 +103,8 @@ def register_moment_resources(session, builder: ProgramBuilder, region: terms.Re
             filled_shapes.add(to)
             registered("filled", (shape_sexpr(to),), jax.lax.broadcast_in_dim_p,
                        {"shape": to, "broadcast_dimensions": (), "sharding": None})
+    if prog := builder.take_program():
+        session.run(prog)
     lifted: set[tuple[tuple[int, ...], int]] = set()
     for term, extent in list(region.shapes):
         handle = builder.handle_of(term)
