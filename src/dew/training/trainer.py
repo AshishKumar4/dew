@@ -1885,8 +1885,8 @@ class Trainer(Generic[Loss, Effects]):
         # (`StepCompiler.loss_shaped`, `dew.training._candidates.candidate_for`).
         with self._traced_on(self.device_mesh) as schedule:
             stepping = self._compiler.loss_shaped(self._stepping(), schedule)
-            _, _, whole, _ = prepared_for(stepping, as_placed(stepping, state), micro, schedule, split,
-                                          narrow=False)
+            whole = prepared_for(stepping, as_placed(stepping, state), micro, schedule, split,
+                                 narrow=False).prepared
         return self._validated(whole)[1]
 
     def _fitting(self, state: TrainState, batch: Batch) -> Validation:

@@ -12,7 +12,15 @@ alone, as it does without copies, and its arithmetic is the cast's bit for
 bit: each read's cotangent crosses devices in the compute dtype (the gathered
 copy's reduce-scatter) and is widened where it is read, and every sum of
 them, over a weight's several reads (a tied table's lookup and head), a
-loop's passes, a window's microbatches and the commit, is fp32.
+loop's passes, a window's microbatches and the commit, is fp32. A weight one
+narrowing read reads once (`Reads.once`: a scanned stack's layer each its
+slice), in a window of one microbatch under no loss scale, for an optimizer
+that widens each gradient itself (`dew.optim.widens`), is differentiated at
+its copy instead (`at_copies`): its one read's cotangent is its gradient,
+in the compute dtype, as exact as its widening, and the update widens it in
+each of its reads. Widened at the read, a gradient the update reads more
+than once was a second copy of its weight in fp32 from the backward to the
+update (an expert bank's, read by the norm, the clip and Muon's stack).
 
 Which weights: the trainable parameters some of whose reads in the loss are
 that cast, all to one dtype (`program_reads`' `casts`,
@@ -46,8 +54,9 @@ from jax.extend import core
 
 from dew.batch import FROZEN, Variables, merge, select, under_roots
 from dew.nn.kernels.options import OuterProgram, owned_program
-from dew.nn.programs import mixed_reads, narrow_reads, readers
+from dew.nn.programs import mixed_reads, narrow_reads, read_once, readers
 from dew.nn.protocols import COPIES, COPIES_SCOPE, GATHERED_COPY, NARROW_READ
+from dew.optim import widens
 
 
 class Reads(NamedTuple):
@@ -55,11 +64,14 @@ class Reads(NamedTuple):
     some of whose reads are a model's narrowing reads (`read_through`), all to one narrower float dtype,
     with that dtype (`casts`), every one it reads at all (`read`), and, where asked, those a value of its
     other inputs meets outside a product (`mixed`, `programs.mixed_reads`: a Mamba layer's `A_log` decaying
-    each step of its rows), in its live equations alone."""
+    each step of its rows), in its live equations alone; and of the casts, those each of whose elements one
+    narrowing read reads once (`once`, `programs.read_once`), whose gradient a step takes at its copy
+    (`at_copies`)."""
 
     casts: dict[tuple[str, ...], jnp.dtype]
     read: frozenset[tuple[str, ...]]
     mixed: frozenset[tuple[str, ...]] = frozenset()
+    once: frozenset[tuple[str, ...]] = frozenset()
 
 
 def program_reads(closed: core.Jaxpr, tree: Variables, within: tuple[str, ...] = (), *,
@@ -78,8 +90,11 @@ def program_reads(closed: core.Jaxpr, tree: Variables, within: tuple[str, ...] =
     casts = {path: dtype for (path, _, _), dtype in zip(held, dtypes, strict=True) if dtype is not None}
     used = readers(live)
     met = mixed_reads(live, matrices, live.invars[len(leaves):]) if mixed else [False] * len(held)
+    cast = [(path, var) for path, _, var in held if path in casts]
+    single = read_once(live, [var for _, var in cast], taken=read_through)
     return Reads(casts, frozenset(path for path, _, var in held if var in used),
-                 frozenset(path for (path, _, _), mixes in zip(held, met, strict=True) if mixes))
+                 frozenset(path for (path, _, _), mixes in zip(held, met, strict=True) if mixes),
+                 frozenset(path for (path, _), alone in zip(cast, single, strict=True) if alone))
 
 
 def read_through(cast: core.JaxprEqn) -> bool:
@@ -259,6 +274,22 @@ def holds_copies(compute: Variables | None, copies: dict[tuple[str, ...], jnp.dt
     return (held_copies(compute) == {path: jnp.dtype(dtype) for path, dtype in copies.items()
                                      if path not in stacked}
             and laid((compute or {}).get(GATHERED_COPY)) == stacked)
+
+
+def at_copies(once: frozenset[tuple[str, ...]], copies: dict[tuple[str, ...], jnp.dtype], *, window: int,
+              scaled: bool, apart: bool, optimizer) -> frozenset[tuple[str, ...]]:
+    """The parameters whose gradient a step takes at their compute copies, in the copy's dtype: of those it
+    holds a copy of (`copies`), the ones one narrowing read reads once (`once`, `Reads.once`), so that read's
+    cotangent is the whole gradient, as exact as its widening; in a window of one microbatch, which sums no
+    gradients and pools none apart (`apart`), under no loss scale, whose division would round it, and for
+    an optimizer that reads each gradient widened itself (`dew.optim.widens`). Any other optimizer, a
+    caller's own optax transformation among them, reads every gradient in its parameter's dtype as
+    before. Their gradient is held in the compute dtype from the backward to the update, where in fp32 it
+    was a second copy of the parameter's width (a B300's reduce-scattered expert bank: 128 MiB a bank a
+    layer on each device)."""
+    if window != 1 or scaled or apart or not widens(optimizer):
+        return frozenset()
+    return frozenset(path for path in once if path in copies)
 
 
 def narrowing(copies: dict[tuple[str, ...], jnp.dtype], out_shardings, handed: HandedCopies | None = None

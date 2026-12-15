@@ -328,11 +328,12 @@ def test_a_clipped_optimizer_reads_a_bfloat16_gradient_as_its_float32_widening_b
 
 
 def test_a_clipped_muon_step_holds_no_float32_copy_of_its_reduce_scattered_expert_gradients():
-    """A mixture-of-experts step under a clipped Muon over eight compile-only B300s split by weights reads its
-    experts' reduce-scattered bfloat16 gradients widened inside its norm, clip and update
-    (`dew.optim.widens`): no float32 copy of one stands alone in its program, where each bank's was a widening
-    of its own (128 MiB a bank a layer at 2048 wide, 256 experts), read by the norm, the clip's select and the
-    update apart."""
+    """A mixture-of-experts step under a clipped Muon over eight compile-only B300s split by weights takes
+    its experts' gradients at their compute copies (`dew.training.narrow.at_copies`), reduce-scattered in
+    bfloat16, and its norm, clip and update widen them as they read them (`dew.optim.widens`): no float32
+    value made of one is read again in its program but as the step's result. Widened at its read in the
+    backward, each bank's gradient was a float32 copy of its own (128 MiB a bank a layer on each device at
+    2048 wide, 256 experts), read by the norm, Muon's stack and the momentum apart."""
     import re
 
     from token_support import token_rows
@@ -344,15 +345,21 @@ def test_a_clipped_muon_step_holds_no_float32_copy_of_its_reduce_scattered_exper
     from dew.training import MeshSpec, Trainer
     from dew.training.ahead import compile_ahead
 
-    model = CausalTransformer(vocab_size=1024, emb_features=1024, num_heads=8, num_kv_heads=4, head_dim=128,
-                              mlp_features=512, max_seq_len=1024, dtype="bfloat16", num_layers=1,
-                              layer_types=("full_attention",),
-                              mixture=Mixture(experts=32, top_k=4, expert_features=512))
-    trainer = Trainer(LMObjective(model, 1024), OptimConfig(optimizer=Muon(), lr=1e-4, clip=1.0).build(10),
-                      key=jax.random.key(0), mesh=MeshSpec(fsdp=8), split=1, checkpoints=None, tracker=None)
-    trainer.device_mesh = trainer.mesh.build(list(compile_only_gpus("sm103", 8, 268 << 30)))
-    compile_ahead(trainer, token_rows(1024, 16, 1025))
-    alone = re.compile(r"= f32\[[\d,]+\]\S* fusion\(%?reduce-scatter")
-    widened = [line.strip()[:200] for line in (trainer.executable.as_text() or "").splitlines()
-               if alone.search(line) and "wrapped_convert" in line]
-    assert not widened, widened
+    model = CausalTransformer(vocab_size=4096, emb_features=2048, num_heads=16, num_kv_heads=4, head_dim=128,
+                              mlp_features=512, max_seq_len=4096, dtype="bfloat16", num_layers=2,
+                              layer_types=("full_attention", "full_attention"),
+                              mixture=Mixture(experts=256, top_k=8, expert_features=512))
+    devices = compile_only_gpus("sm103", 8, 268 << 30)
+    trainer = Trainer(LMObjective(model, 4096), OptimConfig(optimizer=Muon(), lr=1e-4, clip=1.0).build(100),
+                      key=jax.random.key(0), mesh=MeshSpec(fsdp=8).build(devices), split=1, checkpoints=None,
+                      tracker=None)
+    compile_ahead(trainer, token_rows(4096, 16, 4097))
+    lines = (trainer.executable.as_text() or "").splitlines()
+    made = re.compile(r"^\s*%?([\w.\-]+) = f32\[[\d,]+\]\S* fusion\(%?reduce-scatter")
+    widened = {match.group(1) for line in lines if (match := made.match(line))}
+    def reads(line: str) -> bool:
+        return any(re.search(rf"[(,]\s*%?{re.escape(name)}[,)]", line.split(" = ", 1)[1]) for name in widened)
+
+    read = [line.strip()[:200] for line in lines
+            if " = " in line and not line.lstrip().startswith("ROOT") and reads(line)]
+    assert not read, (sorted(widened), read)

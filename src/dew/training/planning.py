@@ -187,6 +187,9 @@ class Candidate:
     """The share of a microbatch's rows a device holds, its batch's leading leaf as placed."""
     queued: int = 0
     """The part of held reserved for full prefetched batches, independent of split and rung."""
+    once: frozenset[tuple[str, ...]] = frozenset()
+    """The copies one narrowing read reads once (`dew.training.narrow.Reads.once`), whose gradients the
+    step takes at them (`dew.training.narrow.at_copies`): its sampled companion takes them alike."""
 
     def new_window(self, state: TrainState) -> Accumulation | None:
         """Only a fresh or empty, incompatible window needs the planned allocation."""

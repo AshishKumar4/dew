@@ -54,7 +54,7 @@ from dew.nn.moe import fixed_routers
 from dew.nn.numerics import Numerics
 from dew.nn.precision import at_least_fp32
 from dew.nn.programs import called, computed
-from dew.nn.protocols import GATHERED_COPY, UPDATE_SCOPE
+from dew.nn.protocols import COPIES, GATHERED_COPY, UPDATE_SCOPE
 from dew.nn.sharding import constrained, manual_map, rows_spec
 from dew.objectives.base import (
     EXAMPLE_STREAM,
@@ -198,9 +198,10 @@ def _computed(aux: Aux, pending: PendingAttempt, copied: Mapping[tuple[str, ...]
     (a resident step's commit, which compiles as a host-master step's does), but the gradient of a parameter
     the step reads through compute copies (`copied`, a one-microbatch window's, which no loss scale divides):
     its reads' cotangents, each held in the copy's dtype as its read formed it (`dew.nn.copies.compute_read`),
-    widened exactly and summed in its own dtype, which the update reads widening it as it reads it. Held
-    here, past its widening, it was widened in a pass of its own over the whole matrix, written in fp32 and
-    read back by the update."""
+    widened exactly and summed in its own dtype, which the update reads widening it as it reads it, or the
+    one read's cotangent itself, in the copy's dtype, where the step differentiates at the copy
+    (`dew.training.narrow.at_copies`). Held here, past its widening, it was widened in a pass of its own
+    over the whole matrix, written in fp32 and read back by the update."""
     def held(path, leaf):
         return leaf if dict_keys(path) in copied else jax.lax.optimization_barrier(leaf)
 
@@ -1082,7 +1083,7 @@ class Transaction:
                  record: bool = False, resting: Mapping[str, object] | None = None,
                  inspection: Inspection | None = None, examples: int | None = None, placed=None,
                  skip: bool = False, calls: bool = False, apart: bool = False,
-                 handed: HandedCopies | None = None):
+                 handed: HandedCopies | None = None, at_copy: frozenset[tuple[str, ...]] = frozenset()):
         """Hold the objective, the optimizer and the shapes a step traces for.
 
         `accumulation` is the microbatches a window pools, and `split` the
@@ -1115,6 +1116,8 @@ class Transaction:
         scale, no held updates and no skipped steps (`commits_apart`). `handed` is the looped block's copies
         the state holds a window (`narrow.HandedCopies`), each one's gradient a stacked partial sum its
         commit reduces once (`folded_partials`) and the copies made again from the updated parameters.
+        `at_copy` are the parameters whose gradient the step takes at their compute copies, in the copy's
+        dtype (`dew.training.narrow.at_copies`).
         """
         if apart and not (accumulation > 1 and pooled_by_mean(shapes[0]) and not skip and inspection is None
                           and examples is None):
@@ -1138,6 +1141,7 @@ class Transaction:
         self.objective = objective
         self.optimizer = optimizer
         self.copies = copies or {}
+        self.at_copy = at_copy
         self.size = accumulation
         self.split = split
         stats_shape, self.aux_shape = shapes
@@ -1178,10 +1182,22 @@ class Transaction:
         if watched is None or not watched.cotangents:
             def loss(trainable):
                 return self.objective._loss({**variables, "params": trainable}, batch, step_info)
-            stats, back, aux = jax.vjp(loss, variables["params"], has_aux=True)
+            stats, back, aux = jax.vjp(loss, self._at_copies(variables), has_aux=True)
             return Realization(stats, aux, lambda cotangent: back(cotangent)[0])
         stats, back, aux = probed_loss(self.objective, variables, batch, step_info)
         return Realization(stats, aux, lambda cotangent: back(cotangent)[0], back)
+
+    def _at_copies(self, variables: Variables) -> Variables:
+        """The parameters the step differentiates: each of `at_copy` as its compute copy (`COPIES`), which
+        its one narrowing read reads as it is (`dew.nn.copies.read_narrow`), so its cotangent, in the copy's
+        dtype, is its gradient, as exact as the master's widening of it; every other as it is."""
+        if not self.at_copy:
+            return variables["params"]
+        copies = {dict_keys(path): copy
+                  for path, copy in jax.tree_util.tree_leaves_with_path(variables[COPIES])}
+        return jax.tree_util.tree_map_with_path(
+            lambda path, leaf: copies[keys] if (keys := dict_keys(path)) in self.at_copy else leaf,
+            variables["params"])
 
     def local_reduction(self, stats, factor):
         """Reduce one microbatch's statistics to its loss and its cotangent.

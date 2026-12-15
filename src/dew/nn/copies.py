@@ -5,7 +5,8 @@ step that holds a copy of the matrix in that dtype (`COPIES`, a collection besid
 each copy the master's shape) reads the copy there in place of the cast, through `compute_read`: the copy's
 bits, the cast's derivative. The step differentiates over the masters: each read's cotangent crosses devices
 in the compute dtype and is widened to the master's at its read, so every sum over reads, passes and
-microbatches is the master's. A read without a copy is the cast, under `NARROW_READ`'s scope, which a
+microbatches is the master's; but a copy one read reads once, which a step differentiates in its own dtype
+in the master's place (`dew.training.narrow.at_copies`), the master's read then reading it as it is. A read without a copy is the cast, under `NARROW_READ`'s scope, which a
 trainer's plan reads its copies' places off.
 
 Where it reads: each of a layer's own reads of its matrix (`read_narrow`: `dew.nn.dense`'s promotion, an
