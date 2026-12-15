@@ -2272,10 +2272,6 @@ def _keys_back(a, k, dw, dl, prefix: tuple, beta, taken, call: Call, summed, rea
         def step(index, slots, carry, accumulators):
             h = first + index
 
-            def whole(name, operand, columns):
-                del columns
-                return stream_tile(slots, name, operand)
-
             rowed = tuple(family.rows_of(ref.at[h, span]) for ref in prefix_refs)
             beta = family.rows_of(beta_ref.at[h, span])
             # Finish the system's pair reduction before forming the row gradients: no decay term
@@ -2290,10 +2286,9 @@ def _keys_back(a, k, dw, dl, prefix: tuple, beta, taken, call: Call, summed, rea
                 call.family.vector_written(decay_ref.at[c, h, span],
                                            algebra.summed_pairs(pairs, summed, columns))
             d_beta, after = algebra.keys_gradient(
-                stream_tile(slots, "lower", held), functools.partial(whole, "keys", given), 1,
-                functools.partial(whole, "w_grads", held), system, beta, rowed, held.dtype, issue,
-                emit=lambda kind, _, grad: _summed_into(call, sums[kind], grad),
-                reads=functools.partial(whole, "reads", given) if reading else None, decayed=call.decayed,
+                stream_tile(slots, "lower", held), key, stream_tile(slots, "w_grads", held), system, beta,
+                rowed, held.dtype, issue, emit=lambda kind, grad: _summed_into(call, sums[kind], grad),
+                reads=stream_tile(slots, "reads", given) if reading else None, decayed=call.decayed,
                 plain=call.plain_decays)
             call.family.vector_written(dbeta_ref.at[c, h, span], d_beta)
             if after_ref is not None and after is not None:
