@@ -74,9 +74,9 @@ from dew.nn.dense import Dense
 from dew.nn.joined import concatenated_dense, concatenates
 
 from .flops import projection_flops
-from .norms import Injected, RMSNorm, unweighted_rmsnorm
-from .precision import at_least_fp32, float32_dot_general, float32_einsum, float32_matmul
-from .sharding import RESIDUAL, on_shards
+from .norms import Injected, RMSNorm
+from .precision import at_least_fp32, float32_dot_general, float32_einsum, float32_matmul, rms_statistics
+from .sharding import RESIDUAL
 
 __all__ = ["HyperConnections"]
 
@@ -315,13 +315,15 @@ class HyperConnection(nn.Module):
 
 def stream_mixes(streams, fn, norm_eps: float):
     """The learned map `fn` `[mixes, hc * width]` of the streams `[B, S, hc, width]`, flattened per
-    token in at least fp32 and normalized without a weight (`unweighted_rmsnorm`): the mixes a
-    hyper-connection site and its head read (modeling_glm5_next.py's `hc_fn` product)."""
+    token in at least fp32 and normalized without a weight (`unweighted_rmsnorm`'s rows): the mixes a
+    hyper-connection site and its head read (modeling_glm5_next.py's `hc_fn` product). A token's norm is one
+    scale of its row, so it scales the product's `mixes` sums, not the row's `hc * width` entries: the
+    row's inverse deviation of its mean square in fp32 (the 16-bit streams exact there), and no normalized
+    `[B, S, hc * width]` rows, nor their cotangent's terms of the norm, made in fp32."""
     hc = streams.shape[2]
-    flat = unweighted_rmsnorm(
-        streams.reshape(*streams.shape[:2], hc * streams.shape[-1]).astype(at_least_fp32(streams.dtype)),
-        norm_eps, axes=RESIDUAL)
-    return float32_matmul(flat, fn.T)
+    flat = streams.reshape(*streams.shape[:2], hc * streams.shape[-1]).astype(at_least_fp32(streams.dtype))
+    inverse = rms_statistics(flat, norm_eps)[1]
+    return float32_matmul(flat, fn.T) * inverse
 
 
 def pre_weights(mixes, scale, base, eps: float):
@@ -442,71 +444,12 @@ class GatedResidual(nn.Module):
         else:
             down, injected = down_proj(normed), inject_proj(normed)
         up_proj, gates = dense(hc * width, name='input_mix_weight_up'), silu(down / hc)
-        if (placement := _narrowed_placement(up_proj, gates, hc, width)) is not None:
-            read = _narrowed_read(up_proj, gates, normed, streams.shape, placement)
-        else:
-            weights = logistic(up_proj(gates))
-            read = jnp.mean(weights.reshape(streams.shape) * normed.reshape(streams.shape), axis=2)
+        # Its read as stated, which the algebra pass writes as one product of the up projection whose
+        # epilogue reads the streams in place (`fusion._narrowed`, `wide.Narrowed`), on each device's rows.
+        weights = logistic(up_proj(gates))
+        read = jnp.mean(weights.reshape(streams.shape) * normed.reshape(streams.shape), axis=2)
         return GatedRead(read, None if injected is None else 2 * logistic(injected / hc),
                          summed.reshape(streams.shape))
-
-
-def _narrowed_placement(up_proj: Dense, gates: jax.Array, hc: int,
-                        width: int) -> tuple[jax.sharding.PartitionSpec, dict] | tuple[()] | None:
-    """Where a gated site's read runs as its up projection's narrowed product (`_narrowed_read`), where that
-    projection's own call would be its plain 16-bit product (`joined.concatenates`, and no recipe of it) and
-    its streams' runs tile the width (`wide.run_columns`): per shard of its rows, the split and the kernel's
-    placement, where a mesh's automatic axes split the rows alone (`projections.shard_placement`, as a gated
-    MLP's product maps its rows), `()` where no axis splits its operands (`launched_whole`), and None
-    elsewhere, the read left to the projection's own call."""
-    from flax.core import meta
-
-    from dew.nn.joined import projections_of
-    from dew.nn.kernels import projections
-    from dew.nn.kernels.templates.gemm import launched_whole, wide
-
-    if (hc not in (2, 4, 8) or width % wide.run_columns(hc) or not concatenates((up_proj,), gates)
-            or projections_of((up_proj,)).recipe):
-        return None
-    kernel = meta.unbox(up_proj.get_variable('params', 'kernel'))
-    if (placement := projections.shard_placement(gates, (kernel,), (projections.kernel_path(up_proj),))):
-        return placement[:2]
-    return () if launched_whole(gates, (kernel,)) else None
-
-
-def _narrowed_read(up_proj: Dense, gates: jax.Array, normed: jax.Array, shape: tuple,
-                   placement: tuple[jax.sharding.PartitionSpec, dict] | tuple[()]) -> jax.Array:
-    """A gated site's read where its rows are placed (`_narrowed_placement`), as the plain read states it:
-    each stream's normed rows gated by the logistic of its columns of the up projection, rounded as the
-    projection rounds it, their mean in fp32, which the algebra pass writes as one product whose epilogue
-    reads the streams in place (`fusion._narrowed`, `wide.Narrowed`: no `[B, S, H*D]` product or weights
-    written but the rounding a reverse reads), row 16709. The read is in the dtype the gating and the normed
-    rows promote to, as the two products' mean is: fp32 rows (a residual held in fp32) read in fp32. Where
-    its `placement` splits its rows, each shard reads its own rows and gathers the kernel (read as the
-    step's copy, `read_narrow`), whose gradient the gather's transpose reduces and scatters back (row
-    16782)."""
-    from flax.core import meta
-
-    from dew.nn.copies import read_narrow
-
-    hc, width = shape[2:]
-    dtype = jnp.dtype(gates.dtype if up_proj.dtype is None else up_proj.dtype)
-    kernel = read_narrow(up_proj, 'kernel', meta.unbox(up_proj.get_variable('params', 'kernel')), dtype)
-
-    def read(gates, kernel, normed):
-        # The product in `dtype`, its sums rounded once to it as the projection's own call rounds them: an
-        # fp32 product rounded after made its cotangent fp32, so a step forming the read again in its
-        # reverse (a rematerialized layer's) wrote the fp32 product and ran its reverse's products in fp32
-        # (`precision`'s note).
-        up = jax.lax.dot_general(gates.astype(dtype), kernel, (((gates.ndim - 1,), (0,)), ((), ())),
-                                 precision=up_proj.precision, preferred_element_type=dtype)
-        streams = (*gates.shape[:-1], hc, width)
-        return jnp.mean(logistic(up).reshape(streams) * normed.reshape(streams), axis=-2)
-
-    if not placement:
-        return read(gates, kernel, normed)
-    split, gathered = placement
-    return on_shards(read, split, (gates, kernel, normed), gathered=gathered)
 
 
 def gated_write(streams, injection, output):
