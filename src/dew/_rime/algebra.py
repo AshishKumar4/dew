@@ -20,10 +20,12 @@ import struct
 import threading
 import types
 import weakref
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from typing import ClassVar, Protocol, Self, TypedDict
 
 import jax
+import numpy as np
+from jax.extend import core as jcore
 
 from dew._rime import algebra_proofs as _rime_proofs, op_work as _rime_op_work
 from dew._rime.facts import Work
@@ -771,6 +773,16 @@ def shape_sexpr(extent: Sequence[int]) -> RawSExpr:
     return RawSExpr(_format_i64_vec(extent))
 
 
+def _as_node_arg(value: ArenaValue) -> NodeArg:
+    if isinstance(value, (AlgebraNode, int, float, str, bool)):
+        return value
+    if all(isinstance(item, AlgebraNode) for item in value):
+        return tuple(item for item in value if isinstance(item, AlgebraNode))
+    if all(isinstance(item, int) for item in value):
+        return tuple(item for item in value if isinstance(item, int))
+    raise TypeError(f"unsupported extracted arena tuple child {value!r}")
+
+
 def _decode_node(op: str, children: tuple[ArenaValue, ...]) -> ArenaValue:
     """Decodes one arena node `(op, children)` into a hash-consed `AlgebraNode`, tuple, or atom."""
     if op == "vec-empty":
@@ -778,7 +790,7 @@ def _decode_node(op: str, children: tuple[ArenaValue, ...]) -> ArenaValue:
     if op == "vec-of":
         return children
     if op in _OP_TO_CLS:
-        return _OP_TO_CLS[op](op, children)
+        return _OP_TO_CLS[op](op, tuple(_as_node_arg(child) for child in children))
     if not children:
         return _parse_atom(op)
     raise ValueError(f"unknown extracted algebra constructor {op!r} with {len(children)} children")
@@ -813,20 +825,81 @@ def _parse_atom(op: str) -> int | float | str:
         raise ValueError(f"cannot decode arena atom {op!r}") from err
 
 
+class _OutsideEq(Protocol):
+    @property
+    def equation(self) -> jcore.JaxprEqn: ...
+
+
+class _ProductMeta(Protocol):
+    @property
+    def operands(self) -> tuple[np.dtype | None, ...]: ...
+    @property
+    def made(self) -> np.dtype: ...
+
+
 class _PriceableRegion(Protocol):
-    extents: Mapping[Term, Sequence[int]]
-    dtypes: Mapping[Term, _rime_proofs.ProofDType]
-    made_by: Mapping[int, object]
-    leaves: int
-    products: Mapping[int, object]
-    params: Sequence[tuple[jax.extend.core.Primitive, Mapping[str, object]]]
+    @property
+    def extents(self) -> Mapping[Hashable, Sequence[int]]: ...
+    @property
+    def dtypes(self) -> Mapping[Hashable, _rime_proofs.ProofDType]: ...
+    @property
+    def made_by(self) -> Mapping[int, _OutsideEq]: ...
+    @property
+    def leaves(self) -> int: ...
+    @property
+    def products(self) -> Mapping[int, _ProductMeta]: ...
+    @property
+    def params(self) -> Sequence[tuple[jcore.Primitive, Mapping[str, object]]]: ...
+
+
+def _req_int(raw: object) -> int:
+    if isinstance(raw, (int, np.integer)):
+        return int(raw)
+    raise TypeError(f"expected integer parameter, got {type(raw).__name__}: {raw!r}")
+
+
+def _req_int_list(raw: object) -> list[int]:
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        return [_req_int(item) for item in raw]
+    raise TypeError(f"expected integer sequence parameter, got {type(raw).__name__}: {raw!r}")
+
+
+def _req_dim_numbers(raw: object) -> tuple[tuple[list[int], list[int]], tuple[list[int], list[int]]]:
+    if isinstance(raw, tuple) and len(raw) == 2:
+        contract, batch = raw
+        if isinstance(contract, tuple) and len(contract) == 2 and isinstance(batch, tuple) and len(batch) == 2:
+            return (
+                (_req_int_list(contract[0]), _req_int_list(contract[1])),
+                (_req_int_list(batch[0]), _req_int_list(batch[1])),
+            )
+    raise TypeError(f"expected dot_general dimension_numbers, got {raw!r}")
+
+
+def _as_proof_dtype(raw: object) -> _rime_proofs.ProofDType:
+    if isinstance(raw, (str, np.dtype, type, jax.dtypes.extended)):
+        return raw
+    raise TypeError(f"expected dtype parameter, got {type(raw).__name__}: {raw!r}")
+
+
+def _as_precision_like(raw: object) -> jax.lax.PrecisionLike:
+    if raw is None or isinstance(
+        raw, (str, jax.lax.Precision, jax.lax.DotAlgorithm, jax.lax.DotAlgorithmPreset)
+    ):
+        return raw
+    if isinstance(raw, tuple) and len(raw) == 2:
+        left, right = raw
+        if isinstance(left, str) and isinstance(right, str):
+            return (left, right)
+        if isinstance(left, jax.lax.Precision) and isinstance(right, jax.lax.Precision):
+            return (left, right)
+    raise TypeError(f"expected PrecisionLike parameter, got {raw!r}")
 
 
 def build_region_price_payload(
     region: _PriceableRegion,
     target: GpuTarget,
     *,
-    entrywise_fn: Callable[[jax.extend.core.Primitive], bool],
+    entrywise_fn: Callable[[jcore.Primitive], bool],
     operation_work_fn: Callable[..., Work],
 ) -> tuple[dict[int, LeafPricePayload], list[ParamPricePayload]]:
     """Serializes `region`'s leaf and parameter pricing tables once for `rime-algebra`."""
@@ -864,41 +937,44 @@ def build_region_price_payload(
     for param_index, (primitive, params) in enumerate(region.params):
         conv_dtype: str | None = None
         if "new_dtype" in params:
-            conv_dtype = _rime_proofs._dtype_name(params["new_dtype"])
+            conv_dtype = _rime_proofs._dtype_name(_as_proof_dtype(params["new_dtype"]))
         entry: ParamPricePayload = {
             "prim_name": primitive.name,
-            "reduce_axes": [int(axis) for axis in params["axes"]] if "axes" in params else [],
+            "reduce_axes": _req_int_list(params["axes"]) if "axes" in params else [],
             "convert_new_dtype": conv_dtype,
             "reduce_precision_bits": (
-                (int(params["exponent_bits"]), int(params["mantissa_bits"]))
+                (_req_int(params["exponent_bits"]), _req_int(params["mantissa_bits"]))
                 if "exponent_bits" in params and "mantissa_bits" in params
                 else None
             ),
             "int_pow_exponent": (
-                int(params["y"]) if primitive is jax.lax.integer_pow_p and "y" in params else None
+                _req_int(params["y"]) if primitive is jax.lax.integer_pow_p and "y" in params else None
             ),
             "product": None,
         }
         if primitive is jax.lax.dot_general_p and param_index in products:
             prod = products[param_index]
-            (lhs_c, rhs_c), (lhs_b, rhs_b) = params["dimension_numbers"]
-            precision = params.get("precision")
-            dot_arith, dot_tpu_preset, prec_names, asks_default = _rime_op_work._dot_mode_inputs(
-                precision, prod.operands[0], prod.operands[1]
-            )
-            entry["product"] = {
-                "lhs_contracted": [int(axis) for axis in lhs_c],
-                "rhs_contracted": [int(axis) for axis in rhs_c],
-                "lhs_batch": [int(axis) for axis in lhs_b],
-                "rhs_batch": [int(axis) for axis in rhs_b],
-                "lhs_dtype": _rime_proofs._dtype_name(prod.operands[0]),
-                "rhs_dtype": _rime_proofs._dtype_name(prod.operands[1]),
-                "made_dtype": _rime_proofs._dtype_name(prod.made),
-                "dot_arith": dot_arith,
-                "dot_tpu_preset": dot_tpu_preset,
-                "precision_names": prec_names,
-                "asks_default": asks_default,
-            }
+            lhs_dt = prod.operands[0] if len(prod.operands) > 0 else None
+            rhs_dt = prod.operands[1] if len(prod.operands) > 1 else None
+            if lhs_dt is not None and rhs_dt is not None:
+                (lhs_c, rhs_c), (lhs_b, rhs_b) = _req_dim_numbers(params["dimension_numbers"])
+                precision = _as_precision_like(params.get("precision"))
+                dot_arith, dot_tpu_preset, prec_names, asks_default = _rime_op_work._dot_mode_inputs(
+                    precision, lhs_dt, rhs_dt
+                )
+                entry["product"] = {
+                    "lhs_contracted": lhs_c,
+                    "rhs_contracted": rhs_c,
+                    "lhs_batch": lhs_b,
+                    "rhs_batch": rhs_b,
+                    "lhs_dtype": _rime_proofs._dtype_name(lhs_dt),
+                    "rhs_dtype": _rime_proofs._dtype_name(rhs_dt),
+                    "made_dtype": _rime_proofs._dtype_name(prod.made),
+                    "dot_arith": dot_arith,
+                    "dot_tpu_preset": dot_tpu_preset,
+                    "precision_names": prec_names,
+                    "asks_default": asks_default,
+                }
         params_out.append(entry)
     return leaves, params_out
 
@@ -906,12 +982,18 @@ def build_region_price_payload(
 type AstDict = Mapping[str, object]
 
 
+def _node_arg_to_ast(arg: NodeArg) -> AstDict:
+    if isinstance(arg, type):
+        raise TypeError(f"unexpected sort type {arg!r} inside pattern expression")
+    return _expr_to_ast(arg)
+
+
 def _expr_to_ast(expr: PatternExpr) -> AstDict:
     """Serializes one typed Python runtime-rule expression into Rust `rime_algebra::ast::Expr` dict."""
     if isinstance(expr, PatternVar):
         return {"kind": "var", "name": f"__v_{expr.name}"}
     if isinstance(expr, AlgebraNode):
-        return {"kind": "call", "op": expr.op, "args": [_expr_to_ast(arg) for arg in expr.args]}
+        return {"kind": "call", "op": expr.op, "args": [_node_arg_to_ast(arg) for arg in expr.args]}
     if isinstance(expr, FactCall):
         return {"kind": "call", "op": expr.name, "args": [_expr_to_ast(arg) for arg in expr.args]}
     if isinstance(expr, bool):

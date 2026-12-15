@@ -143,7 +143,7 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
     pw_f32 = cost.product_work(64, 128, 64, on=target_h100)
     assert pw_f32.operations == 64 * 128 * 64
     pw_bf16 = cost.product_work(64, 128, 64, dtype=jnp.bfloat16, on=target_h100)
-    assert pw_bf16.bf16_flops > 0.0
+    assert pw_bf16.flops > 0.0
     planned = engine.sums_plan((((1,), (0,)), ((), ())), (16, 32), (32, 8))
     assert planned.extent == (16, 8, 32) and planned.axes == (2,)
     x_var, p_var = var("x", Term), var("p", int)
@@ -245,11 +245,16 @@ def test_algebra_smt_audit_and_mandatory_z3_proofs():
 
 def test_proofs_nan_guard_soundness_and_typed_prng_float0_boundaries():
     """Unsound NaN guards are rejected in Rust; typed PRNG keys and `float0` pass cleanly."""
+    def _nan_guard(op):
+        def _guarded(x):
+            t = op(x)
+            d = t - jnp.float32(1.0)
+            return jax.lax.select_n(d != d, jnp.ones_like(t), t)
+
+        return _guarded
+
     # Exact counterexample from review: `t = sqrt(x), d = t - 1, select_n(d != d, 1, t)` returns NaN at x=-1.
-    def unsound_guard(x):
-        t = jnp.sqrt(x)
-        d = t - jnp.float32(1.0)
-        return jax.lax.select_n(d != d, jnp.ones_like(t), t)
+    unsound_guard = _nan_guard(jnp.sqrt)
 
     bad_out = unsound_guard(jnp.asarray([-1.0, 4.0], jnp.float32))
     assert bool(np.isnan(np.asarray(bad_out)[0]))
@@ -261,10 +266,7 @@ def test_proofs_nan_guard_soundness_and_typed_prng_float0_boundaries():
 
     # Positive witness: when BOTH operands of `u - v` are proven numbers and one is finite, transfer refines
     # `select_n(d != d, 1, exp(x))` from non-finite `exp(x)` to `finite=True` because `d` is provably non-NaN.
-    def sound_guard(x):
-        t = jnp.exp(x)
-        d = t - jnp.float32(1.0)
-        return jax.lax.select_n(d != d, jnp.ones_like(t), t)
+    sound_guard = _nan_guard(jnp.exp)
 
     closed_good = jax.make_jaxpr(sound_guard)(jax.ShapeDtypeStruct((2,), jnp.float32))
     _, apart_good = terms.proven(closed_good.jaxpr, deep=True)

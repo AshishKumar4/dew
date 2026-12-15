@@ -168,7 +168,7 @@ def emit_region(builder: ProgramBuilder, region: terms.Region, *, include_summed
             kind, args, rhs = fact
             if kind == "rel":
                 builder.emit_relation(str(args[0]), *args[1:])
-            else:
+            elif rhs is not None:
                 builder.emit_set(str(args[0]), args[1:], rhs)
         if primitive is jax.lax.broadcast_in_dim_p and (axis := terms.inserted_axis(params)) is not None:
             builder.emit_relation("along", index, axis)

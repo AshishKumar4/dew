@@ -35,6 +35,7 @@ from dew._rime.algebra import AlgebraNode, NodeArg, Term
 from dew._rime.algebra_proofs import (
     NOTHING,
     NOWHERE,
+    UNIT as UNIT,
     WHOLE,
     Apart,
     Magnitude,

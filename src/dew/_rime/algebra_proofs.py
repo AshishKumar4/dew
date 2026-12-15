@@ -23,6 +23,7 @@ import _rime
 
 type Magnitude = int
 type ProofDType = str | np.dtype | DTypeLike | jax.dtypes.extended
+type JaxAtom = jcore.Var | jcore.Literal
 
 NOTHING: int = _rime.ALGEBRA_NOTHING
 UNIT: int = _rime.ALGEBRA_UNIT
@@ -80,7 +81,7 @@ def typed_key(value) -> bool:
     return jnp.issubdtype(value.dtype, jax.dtypes.prng_key)
 
 
-def _shape_of(atom: jcore.Atom) -> tuple[int, ...]:
+def _shape_of(atom: JaxAtom) -> tuple[int, ...]:
     return tuple(int(dim) for dim in atom.aval.shape) if isinstance(atom.aval, ShapedArray) else ()
 
 
@@ -171,7 +172,7 @@ def _within(bound: Magnitude | None, dtype: ProofDType) -> bool:
     return bool(_rime.algebra_within(bound, _dtype_name(dtype)))
 
 
-def _apart_of(atom: jcore.Atom, apart: Mapping[jcore.Var, Apart]) -> Apart:
+def _apart_of(atom: JaxAtom, apart: Mapping[jcore.Var, Apart]) -> Apart:
     if isinstance(atom, jcore.Literal):
         if isinstance(atom.aval, ShapedArray) and is_opaque_dtype(atom.aval.dtype):
             return NOWHERE
@@ -190,7 +191,7 @@ def _shared_sign(operands: Sequence[Apart], bounds: Sequence[Magnitude | None]) 
     return int(_rime.algebra_shared_sign(list(operands), list(bounds)))
 
 
-def _keeps_sign(source: jcore.Atom, out: jcore.Var) -> bool:
+def _keeps_sign(source: JaxAtom, out: jcore.Var) -> bool:
     if not (isinstance(source.aval, ShapedArray) and isinstance(out.aval, ShapedArray)):
         return False
     return bool(_rime.algebra_keeps_sign(_dtype_name(source.aval.dtype), _dtype_name(out.aval.dtype)))
@@ -224,7 +225,7 @@ def _apart_bound(
     return _rime.algebra_apart_bound(name, operands, apart, _dtype_name(dtype), int_power)
 
 
-def _lossless_float_cast(source: jcore.Atom, out: jcore.Var) -> bool:
+def _lossless_float_cast(source: JaxAtom, out: jcore.Var) -> bool:
     if not (isinstance(source.aval, ShapedArray) and isinstance(out.aval, ShapedArray)):
         return False
     src_name = _dtype_name(source.aval.dtype)
@@ -330,7 +331,7 @@ class _TrackAdapter[Inner: (_rime.NormTrack, _rime.SoftmaxTrack)]:
                 )
 
     def _child_state(
-        self, outer_invars: Sequence[jcore.Atom], inner_invars: Sequence[jcore.Var]
+        self, outer_invars: Sequence[JaxAtom], inner_invars: Sequence[jcore.Var]
     ) -> tuple[Inner, _VarTable]:
         child_vars = _VarTable()
         pairs: list[tuple[int, int]] = []
@@ -411,12 +412,12 @@ class _NormTrack(_TrackAdapter[_rime.NormTrack]):
                         return hit
         return None
 
-    def child(self, outer_invars: Sequence[jcore.Atom], inner_invars: Sequence[jcore.Var]) -> _NormTrack:
+    def child(self, outer_invars: Sequence[JaxAtom], inner_invars: Sequence[jcore.Var]) -> _NormTrack:
         child_inner, child_vars = self._child_state(outer_invars, inner_invars)
         return _NormTrack(child_inner, child_vars)
 
 
-def _is_neg_inf(atom: jcore.Atom) -> bool:
+def _is_neg_inf(atom: JaxAtom) -> bool:
     if not isinstance(atom, jcore.Literal):
         return False
     values = _host_array(atom.val)
@@ -436,7 +437,7 @@ class _SoftmaxTrack(_TrackAdapter[_rime.SoftmaxTrack]):
     def __init__(self, inner: _rime.SoftmaxTrack | None = None, vars_table: _VarTable | None = None) -> None:
         super().__init__(_rime.SoftmaxTrack() if inner is None else inner, vars_table)
 
-    def _is_neg_inf_atom(self, atom: jcore.Atom) -> bool:
+    def _is_neg_inf_atom(self, atom: JaxAtom) -> bool:
         if _is_neg_inf(atom):
             return True
         return isinstance(atom, jcore.Var) and bool(self._inner.is_neg_inf(self._vars.vid(atom)))
@@ -531,12 +532,12 @@ class _SoftmaxTrack(_TrackAdapter[_rime.SoftmaxTrack]):
             )
         return bound, proved
 
-    def child(self, outer_invars: Sequence[jcore.Atom], inner_invars: Sequence[jcore.Var]) -> _SoftmaxTrack:
+    def child(self, outer_invars: Sequence[JaxAtom], inner_invars: Sequence[jcore.Var]) -> _SoftmaxTrack:
         child_inner, child_vars = self._child_state(outer_invars, inner_invars)
         return _SoftmaxTrack(child_inner, child_vars)
 
 
-def _same_atom(first: jcore.Atom, second: jcore.Atom) -> bool:
+def _same_atom(first: JaxAtom, second: JaxAtom) -> bool:
     if first is second:
         return True
     if isinstance(first, jcore.Literal) and isinstance(second, jcore.Literal):
@@ -637,7 +638,7 @@ def _deep_nonlang(
     softmax_track: _SoftmaxTrack,
     depth: int,
     walk_fn: Callable,
-    called_fn: Callable[[jcore.JaxprEqn], jcore.ClosedJaxpr | None],
+    called_fn: Callable[[jcore.JaxprEqn], jax_core.ClosedJaxpr | None],
 ) -> bool:
     prim = equation.primitive
     if prim in (jax.lax.slice_p, jax.lax.dynamic_slice_p) and len(equation.outvars) == 1:

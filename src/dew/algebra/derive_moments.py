@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew._rime.algebra import ProgramBuilder, shape_sexpr
+from dew._rime.algebra import ProgramBuilder, RawSExpr, shape_sexpr
 from dew.algebra import terms
 from dew.algebra.terms import Term
 
@@ -80,7 +80,9 @@ def register_moment_resources(session, builder: ProgramBuilder, region: terms.Re
                               reductions: tuple[Term, ...]) -> None:
     """Registers the moment rules' resources (`comp_gt`, `zero_of`, `one_of`, `filled`, `unreduced`) in
     deterministic first-reached order."""
-    def registered(func_name: str, args: tuple[int | Term, ...], primitive, params: dict) -> None:
+    def registered(
+        func_name: str, args: tuple[int | Term | RawSExpr, ...], primitive, params: dict
+    ) -> None:
         region.params.append((primitive, params))
         builder.emit_set(func_name, args, len(region.params) - 1)
 
