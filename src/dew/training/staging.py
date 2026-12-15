@@ -157,9 +157,10 @@ def layered(equations: Sequence[jcore.JaxprEqn], fields: Sequence[jcore.Var]) ->
     length, more than one, and each operation reads and makes each layer of it alone (`programs.entrywise`,
     or a scalar broadcast over the stack's shape), with no effect. A reduction over a leaf (a norm of its
     moments) reads every layer at once, and a stack of one is a leaf."""
-    if not all(isinstance(value.aval, ShapedArray) and value.aval.shape for value in fields):
+    shaped = [value.aval for value in fields if isinstance(value.aval, ShapedArray) and value.aval.shape]
+    if len(shaped) != len(fields):
         return None
-    stacked = {value.aval.shape[0] for value in fields}
+    stacked = {aval.shape[0] for aval in shaped}
     if len(stacked) != 1 or min(stacked) < 2:
         return None
     (layers,) = stacked
@@ -169,7 +170,9 @@ def layered(equations: Sequence[jcore.JaxprEqn], fields: Sequence[jcore.Var]) ->
         return not isinstance(aval, ShapedArray) or not aval.shape or aval.shape[0] == layers
 
     for equation in equations:
-        spread = equation.primitive is jax.lax.broadcast_in_dim_p and not equation.invars[0].aval.shape
+        operand = equation.invars[0].aval
+        spread = (equation.primitive is jax.lax.broadcast_in_dim_p and isinstance(operand, ShapedArray)
+                  and not operand.shape)
         if (equation.effects or not (spread or programs.entrywise(equation.primitive))
                 or not all(map(of_layers, (*equation.invars, *equation.outvars)))
                 or not all(isinstance(value.aval, ShapedArray) and value.aval.shape
