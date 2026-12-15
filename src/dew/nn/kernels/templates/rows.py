@@ -1,4 +1,4 @@
-"""Elementwise maps, block transforms and reductions over complete rows.
+"""Elementwise maps, block transforms and reductions over complete rows, and sums of indexed rows.
 
 Consumers supply array arithmetic. This module owns row ownership, tiling, launch geometry and
 output placement. A reduction finishes before its map starts, including on rows wider than
@@ -346,6 +346,149 @@ def pointwise(operands: tuple, transform: Callable, *, name: str, parts: tuple[P
         return _warpgroup(entry, inputs, out_type, name=name, grid=grid, width=columns,
                           vectors=live, interpret=interpret)
     return _masked(entry, inputs, out_type, grid=grid, name=name, warps=threads, interpret=interpret)
+
+
+def gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = None, *, name: str,
+               interpret: bool, mosaic: bool = True) -> jax.Array:
+    """Each output row the sum of the rows of `rows` its row of `table` names, each scaled by its weight where
+    `weights` is given: `out[t] = sum_k rows[table[t, k]] * weights[t, k]`, each term widened to fp32 at
+    least (and to the weights' dtype), summed in the order `k` runs, from 0, and rounded once to the rows'
+    dtype; each output row written once by the one program owning it, no atomics, whatever repeats the table
+    holds: a routed combine (tokens summing the rows their routes name). `rows` `[N, D]`, `table` `[T, K]`
+    int32, each index in range (unchecked: an index past `N` reads past the rows), `weights` `[T, K]`;
+    `[T, D]` of the rows' dtype. A program a tile of a row's columns, its `K` rows' loads issued together, on
+    the warpgroup (`_warpgroup`, a tile of `scan.THREADS` columns times a power of two dividing the width);
+    a masked launch where none does or the warpgroup takes none (`warpgroups`, `mosaic` the caller's
+    admission)."""
+    scaled = weights is not None
+    operands = tuple(varied_alike((rows, table, *((weights,) if scaled else ()))))
+    _, width = operands[0].shape
+    tokens, routes = operands[1].shape
+    if not routes or (scaled and operands[2].shape != (tokens, routes)):
+        raise ValueError(f"a gathered sum takes one route a row at least, a weight a route: table "
+                         f"{operands[1].shape}, weights {None if weights is None else weights.shape}")
+    wide = jnp.promote_types(operands[0].dtype, jnp.float32)
+    if scaled:
+        wide = jnp.promote_types(wide, operands[2].dtype)
+    target = _target()
+    # Each route's loaded tile live beside the sum and its rounding.
+    live = routes + 2
+    most = min(_capacity(target, live), pl.next_power_of_2(width))
+    columns = _dividing(width, most) if width % scan.THREADS == 0 else None
+    out_type = outputs.output(operands[0].dtype, outputs.axis(operands[1], 0), outputs.axis(operands[0], 1))
+
+    def summed(load: Callable, weight: Callable | None) -> jax.Array:
+        def term(k: int) -> jax.Array:
+            value = load(k).astype(wide)
+            return value if weight is None else value * weight(k).astype(wide)
+
+        # Route by route, from the first: the sum the order of `k` states, never a tree's.
+        total = term(0)
+        for k in range(1, routes):
+            total = total + term(k)
+        return total
+
+    if warpgroups(target, mosaic) and columns is not None:
+        tile = columns
+
+        def entry(source, table_ref, *refs):
+            *scale, out = refs
+            t, start = lax.axis_index("rows"), lax.axis_index("columns") * tile
+
+            def load(k):
+                return gpu.load(source.at[table_ref[t, k], pl.ds(start, tile)],
+                                layout=scan.blocked(tile), optimized=False)
+
+            total = summed(load, (lambda k: scale[0][t, k]) if scale else None)
+            gpu.store(out.at[t, pl.ds(start, tile)], total.astype(out.dtype), optimized=False)
+
+        (summed_rows,) = _warpgroup(entry, operands, (out_type,), name=name, grid=(tokens, width // tile),
+                                    width=tile, vectors=live, interpret=interpret)
+        return summed_rows
+
+    def masked(source, table_ref, *refs):
+        *scale, out = refs
+        t = pl.program_id(0)
+        cols = pl.program_id(1) * most + jnp.arange(most)
+        within = cols < width
+
+        def load(k):
+            return triton.load(source.at[table_ref[t, k], cols], mask=within, other=0)
+
+        total = summed(load, (lambda k: scale[0][t, k]) if scale else None)
+        triton.store(out.at[t, cols], total.astype(out.dtype), mask=within)
+
+    return _masked(masked, operands, out_type, name=name, grid=(tokens, pl.cdiv(width, most)),
+                   warps=_warps(), interpret=interpret)
+
+
+def gather_dot(rows: jax.Array, table: jax.Array, against: jax.Array, *, dtype, name: str, interpret: bool,
+               mosaic: bool = True) -> jax.Array:
+    """Each route's dot of the row its table names with its own row of `against`: `out[t, k] = sum_d
+    rows[table[t, k], d] * against[t, d]`, each product widened to fp32 at least (and to `against`'s and
+    `dtype`'s), summed over the columns in fp32 and rounded once to `dtype`; each output row written once by
+    the one program owning it, no atomics: a routed combine's weights' cotangent (each route's row against its
+    token's cotangent), its rows read as `gather_sum` reads them. `rows` `[N, D]`, `table` `[T, K]` int32,
+    each index in range (unchecked), `against` `[T, D]`; `[T, K]` of `dtype`. A program a row, its columns
+    walked a tile at a time, each tile's `K` rows' loads issued together, on the warpgroup where a tile of
+    `scan.THREADS` columns times a power of two divides the width (`_warpgroup`), else a masked launch."""
+    operands = tuple(varied_alike((rows, table, against)))
+    _, width = operands[0].shape
+    tokens, routes = operands[1].shape
+    if not routes or operands[2].shape != (tokens, width):
+        raise ValueError(f"a gathered dot takes one route a row at least, a row of `against` a table's row: "
+                         f"table {operands[1].shape}, against {operands[2].shape}, rows {operands[0].shape}")
+    wide = functools.reduce(jnp.promote_types, (operands[0].dtype, operands[2].dtype, dtype, jnp.float32))
+    target = _target()
+    # Each route's loaded tile, the row against it and the product live at once.
+    live = routes + 2
+    most = min(_capacity(target, live), pl.next_power_of_2(width))
+    columns = _dividing(width, most) if width % scan.THREADS == 0 else None
+    out_type = outputs.output(dtype, outputs.axis(operands[1], 0), outputs.axis(operands[1], 1))
+
+    if warpgroups(target, mosaic) and columns is not None:
+        tile, tiles = columns, width // columns
+
+        def entry(source, table_ref, against_ref, out):
+            t = lax.axis_index("rows")
+            indices = [table_ref[t, k] for k in range(routes)]
+
+            def walked(c, sums):
+                start = c * tile
+                row = gpu.load(against_ref.at[t, pl.ds(start, tile)], layout=scan.blocked(tile),
+                               optimized=False).astype(wide)
+                return tuple(total + jnp.sum(gpu.load(source.at[index, pl.ds(start, tile)],
+                                                      layout=scan.blocked(tile), optimized=False)
+                                             .astype(wide) * row)
+                             for total, index in zip(sums, indices, strict=True))
+
+            started = tuple(jnp.zeros((), wide) for _ in range(routes))
+            sums = walked(0, started) if tiles == 1 else lax.fori_loop(0, tiles, walked, started)
+            for k, total in enumerate(sums):
+                out[t, k] = total.astype(out.dtype)
+
+        (dots,) = _warpgroup(entry, operands, (out_type,), name=name, grid=(tokens,), width=tile,
+                             vectors=live, interpret=interpret)
+        return dots
+
+    def masked(source, table_ref, against_ref, out):
+        t = pl.program_id(0)
+        indices = [table_ref[t, k] for k in range(routes)]
+
+        def walked(c, sums):
+            cols = c * most + jnp.arange(most)
+            within = cols < width
+            row = triton.load(against_ref.at[t, cols], mask=within, other=0).astype(wide)
+            return tuple(total + jnp.sum(triton.load(source.at[index, cols], mask=within, other=0)
+                                         .astype(wide) * row)
+                         for total, index in zip(sums, indices, strict=True))
+
+        started = tuple(jnp.zeros((), wide) for _ in range(routes))
+        sums = lax.fori_loop(0, pl.cdiv(width, most), walked, started)
+        for k, total in enumerate(sums):
+            out[t, k] = total.astype(out.dtype)
+
+    return _masked(masked, operands, out_type, name=name, grid=(tokens,), warps=_warps(), interpret=interpret)
 
 
 LEAF_CHUNK = 4096

@@ -500,7 +500,10 @@ def epilogue_live_registers(hooks: Hooks, family, tile, dtypes: tuple, target) -
 
     with generation.assumed(target):
         key = ("epilogue_live", traced.arguments, hooks.epilogue_broadcast, family.layout)
-        return tuning.once_a_call(hooks.epilogue, key, live)
+        chunk = tuning.once_a_call(hooks.epilogue, key, live)
+    # The tile's chunks read out in turn, the next beside the one its program runs on (`pricing.tile_columns`:
+    # a pair's CTA's all the pair's columns of its rows).
+    return chunk * min(pricing.tile_columns(tile, family) // columns, pricing.READ_OUTS_HELD)
 
 
 def _wide_bits(tiles: tuple[tuple[int, int, jnp.dtype], ...]) -> int:
