@@ -499,6 +499,48 @@ def _stepped(layer, sizes, salt: int):
         return jax.make_jaxpr(rewritten)(*(jax.ShapeDtypeStruct(size, jnp.bfloat16) for size in sizes))
 
 
+def narrowed_product(x, w):
+    """A product of bf16 operands into float32 sums, narrowed to bf16 by its one reader."""
+    return jnp.einsum("rk,ck->rc", x, w, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+
+
+def batch_summed_product(x, y):
+    """A batched product of bf16 operands into float32 sums, summed over its batch and narrowed to bf16 (a
+    transposed batched product's weight gradient)."""
+    return jnp.einsum("brk,brc->bkc", x, y, preferred_element_type=jnp.float32).sum(0).astype(jnp.bfloat16)
+
+
+@pytest.mark.parametrize(("layer", "truth", "sizes", "salt"), [
+    (narrowed_product, lambda x, w: jnp.einsum("rk,ck->rc", x, w), ((64, 96), (48, 96)), 17001),
+    (batch_summed_product, lambda x, y: jnp.einsum("brk,brc->kc", x, y), ((2, 64, 32), (2, 64, 48)), 17002)],
+    ids=["narrowed", "batch summed"])
+def test_a_product_xla_runs_takes_its_one_readers_batch_sum_and_narrowing(layer, truth, sizes, salt):
+    """A product the pass leaves to XLA, its float32 sums of bf16 operands read by one sum over its batch
+    dimension and one narrowing to bf16 (each XLA's kernel of its own beside a cuBLAS call, the custom-call
+    boundaries' census), is written as one JAX dot: the batch dimension contracted in it and its result
+    stored in bf16 from its own preset's float32 sums (`programs.own_preset`); it holds check 1 against the
+    program as written."""
+    from contract_support import normal_drawn
+    from reference_error import assert_as_exact
+
+    from dew.nn.programs import equations
+
+    shapes = tuple(jax.ShapeDtypeStruct(size, jnp.bfloat16) for size in sizes)
+    rewritten = algebra.rewritten(layer, kernels=True)
+    program = jax.make_jaxpr(rewritten)(*shapes)
+    stages = [(equation.primitive.name, str(equation.outvars[0].aval.dtype))
+              for equation in equations(program.jaxpr)
+              if equation.primitive in (jax.lax.dot_general_p, jax.lax.reduce_sum_p,
+                                        jax.lax.convert_element_type_p)]
+    assert stages == [("dot_general", "bfloat16")], stages
+
+    def wide(*operands):
+        return truth(*(each.astype(jnp.float64) for each in operands))
+
+    assert_as_exact(jax.jit(rewritten), jax.jit(layer), normal_drawn(salt, *sizes, dtype=jnp.bfloat16),
+                    f"{layer.__name__} under the pass", seeds=8, truth_fn=wide)
+
+
 def momentum_updates(rate, *leaves):
     """An optimizer's update of three leaves written a leaf at a time, as `jax.tree.map` writes it: each
     leaf's moment decayed and its gradient added, its parameter moved against the moment by the rate every
