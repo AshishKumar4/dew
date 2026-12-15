@@ -469,14 +469,38 @@ where
     let root_best = best[root].as_ref()?;
     let chosen_by_class: BTreeMap<usize, usize> = root_best.dag.iter().copied().collect();
     let mut chosen_nodes: Vec<usize> = chosen_by_class.values().copied().collect();
-    chosen_nodes.sort_unstable();
-    chosen_nodes.dedup();
+    sort_unique_nodes(&mut chosen_nodes);
     let total_cost = price_nodes(&chosen_nodes);
     Some(ExtractionResult {
         chosen_by_class,
         chosen_nodes,
         total_cost,
     })
+}
+
+/// Sorts and deduplicates node indices in canonical ascending order, using an inline insertion
+/// sort for small DAGs (`<= 8` nodes) to avoid std `driftsort` overhead on tiny selections.
+fn sort_unique_nodes(nodes: &mut Vec<usize>) {
+    if nodes.len() <= 8 {
+        for i in 1..nodes.len() {
+            let mut j = i;
+            while j > 0 && nodes[j - 1] > nodes[j] {
+                nodes.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        let mut write = 0usize;
+        for read in 0..nodes.len() {
+            if write == 0 || nodes[read] != nodes[write - 1] {
+                nodes[write] = nodes[read];
+                write += 1;
+            }
+        }
+        nodes.truncate(write);
+    } else {
+        nodes.sort_unstable();
+        nodes.dedup();
+    }
 }
 
 /// Native Rust `greedy-dag` fixed-point extractor (zero callbacks, prices shared nodes once).
@@ -702,8 +726,7 @@ where
                 continue;
             };
             let mut chosen_nodes: Vec<usize> = pruned.values().copied().collect();
-            chosen_nodes.sort_unstable();
-            chosen_nodes.dedup();
+            sort_unique_nodes(&mut chosen_nodes);
             if seen.insert(chosen_nodes.clone()) {
                 let total_cost = price_nodes(&chosen_nodes);
                 out.push(ExtractionResult {
@@ -929,7 +952,17 @@ where
     let mut sorted_nodes: Vec<Vec<usize>> = graph.class_nodes.clone();
     for (cls, members) in sorted_nodes.iter_mut().enumerate() {
         members.retain(|&nid| !graph.nodes[nid].unique_children.contains(&cls));
-        members.sort_by(|&a, &b| graph.nodes[a].cost.cmp_exact(&graph.nodes[b].cost));
+        if members.len() == 2 {
+            if graph.nodes[members[0]]
+                .cost
+                .cmp_exact(&graph.nodes[members[1]].cost)
+                == Ordering::Greater
+            {
+                members.swap(0, 1);
+            }
+        } else if members.len() > 2 {
+            members.sort_by(|&a, &b| graph.nodes[a].cost.cmp_exact(&graph.nodes[b].cost));
+        }
     }
 
     let all_non_negative = graph.nodes.iter().all(|node| {
@@ -1015,8 +1048,6 @@ where
                         st.leaf_nodes.push(nid);
                     }
                 }
-                st.leaf_nodes.sort_unstable();
-                st.leaf_nodes.dedup();
                 let leaf_cost = (st.price_nodes)(&st.leaf_nodes);
                 if leaf_cost.cmp_exact(&st.best_cost) == Ordering::Less {
                     st.best_cost = leaf_cost;
@@ -1107,8 +1138,7 @@ where
             chosen_nodes.push(nid);
         }
     }
-    chosen_nodes.sort_unstable();
-    chosen_nodes.dedup();
+    sort_unique_nodes(&mut chosen_nodes);
     Some(ExactExtraction::Solved(ExtractionResult {
         chosen_by_class,
         chosen_nodes,
@@ -1413,7 +1443,7 @@ mod kani_proofs {
 
     /// Proves that `extract_exact_dag_with` on a 4-class branching shared-diamond e-graph with
     /// arbitrary non-negative integer costs ALWAYS equals the exhaustive global optimum (never
-    /// falsely prunes a shared-choice diamond optimum).
+    /// falsely prunes a shared-choice diamond optimum even when seeded with the greedy trap).
     #[kani::proof]
     #[kani::unwind(10)]
     fn kani_branching_diamond_exact_extraction_matches_exhaustive() {
@@ -1428,18 +1458,34 @@ mod kani_proofs {
             levels: vec![Level::new(vec![v as f64], 0.0, 0.0)],
         };
         let mut g = ExtractGraph::new(4, 1);
-        g.add_node(0, "root", vec![1, 2], single(0));
-        g.add_node(1, "direct1", vec![], single(d1));
+        let n_root = g.add_node(0, "root", vec![1, 2], single(0));
+        let n_d1 = g.add_node(1, "direct1", vec![], single(d1));
         g.add_node(1, "shared1", vec![3], single(u1));
-        g.add_node(2, "direct2", vec![], single(d2));
+        let n_d2 = g.add_node(2, "direct2", vec![], single(d2));
         g.add_node(2, "shared2", vec![3], single(u2));
         g.add_node(3, "shared", vec![], single(sh));
 
-        let ExactExtraction::Solved(exact) = extract_exact_dag(&g, 0, 128).unwrap() else {
+        // Seed B&B with the classic greedy-trap DAG (`direct1 + direct2`), proving B&B always
+        // explores and finds the exact global minimum over all 4 combinations.
+        let mut seed_map = BTreeMap::new();
+        seed_map.insert(0, n_root);
+        seed_map.insert(1, n_d1);
+        seed_map.insert(2, n_d2);
+        let c_dd = (d1 as u16) + (d2 as u16);
+        let seed = ExtractionResult {
+            chosen_by_class: seed_map,
+            chosen_nodes: vec![n_root, n_d1, n_d2],
+            total_cost: MultiLevelCost {
+                levels: vec![Level::new(vec![c_dd as f64], 0.0, 0.0)],
+            },
+        };
+
+        let ExactExtraction::Solved(exact) =
+            extract_exact_dag_with(&g, 0, 128, Some(seed), |nodes| g.price_chosen(nodes)).unwrap()
+        else {
             panic!("small 4-class diamond must solve within budget");
         };
         // Exhaustive minimum over all 4 combinations of (class 1 choice, class 2 choice):
-        let c_dd = (d1 as u16) + (d2 as u16);
         let c_ds = (d1 as u16) + (u2 as u16) + (sh as u16);
         let c_sd = (u1 as u16) + (d2 as u16) + (sh as u16);
         let c_ss = (u1 as u16) + (u2 as u16) + (sh as u16);

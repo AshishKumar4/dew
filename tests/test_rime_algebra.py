@@ -145,7 +145,12 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
     pw_bf16 = cost.product_work(64, 128, 64, dtype=jnp.bfloat16, on=target_h100)
     assert pw_bf16.flops > 0.0
     planned = engine.sums_plan((((1,), (0,)), ((), ())), (16, 32), (32, 8))
-    assert planned.extent == (16, 8, 32) and planned.axes == (2,)
+    assert (
+        planned.extent == (16, 32, 8)
+        and planned.axes == (1,)
+        and planned.spreads == ((0, 1), (1, 2))
+        and planned.laid is None
+    )
     x_var, p_var = var("x", Term), var("p", int)
     runtime_rs = rules.Rules.declared(
         "test_runtime_compile",
@@ -333,6 +338,12 @@ def test_pyo3_proof_and_query_boundary_is_panic_free_and_fails_distinctly():
         _rime.algebra_broadcast_kept([0], [2], [2, 3], [5])
     with pytest.raises(ValueError):
         _rime.algebra_broadcast_kept([0, 1], [2, 2], [2, 2], [0, 0])
+    with pytest.raises(ValueError):
+        _rime.algebra_plan_contraction_sums([5], [0], [], [], [16, 32], [32, 8])
+    with pytest.raises(ValueError):
+        _rime.algebra_plan_contraction_sums([0], [0], [0], [1], [16, 16], [16, 16])
+    with pytest.raises(ValueError):
+        _rime.algebra_plan_contraction_sums([1], [0], [], [], [16, 32], [64, 8])
 
     norm = _rime.NormTrack()
     with pytest.raises(ValueError):

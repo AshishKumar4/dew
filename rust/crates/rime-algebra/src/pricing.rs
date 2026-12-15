@@ -1355,13 +1355,12 @@ fn topo_sums_order(left: &[AxisTag], right: &[AxisTag], made: &[AxisTag]) -> Opt
         }
     }
     let n = axes.len();
-    let idx_of = |ax: AxisTag| -> usize { axes.iter().position(|&a| a == ax).unwrap() };
     let mut later: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     let mut waiting: Vec<usize> = vec![0; n];
     for seq in [left, right, made] {
         for win in seq.windows(2) {
-            let u = idx_of(win[0]);
-            let v = idx_of(win[1]);
+            let u = axes.iter().position(|&a| a == win[0])?;
+            let v = axes.iter().position(|&a| a == win[1])?;
             if later[u].insert(v) {
                 waiting[v] += 1;
             }
@@ -1369,13 +1368,12 @@ fn topo_sums_order(left: &[AxisTag], right: &[AxisTag], made: &[AxisTag]) -> Opt
     }
     let mut ready: Vec<usize> = (0..n).filter(|&i| waiting[i] == 0).collect();
     let mut order = Vec::with_capacity(n);
-    while !ready.is_empty() {
-        let min_pos = ready
-            .iter()
-            .enumerate()
-            .min_by_key(|&(_, &node)| node)
-            .map(|(p, _)| p)
-            .unwrap();
+    while let Some(min_pos) = ready
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &node)| node)
+        .map(|(p, _)| p)
+    {
         let taken = ready.remove(min_pos);
         order.push(axes[taken]);
         for &next in &later[taken] {
@@ -1405,11 +1403,49 @@ pub fn plan_contraction_sums(
     if lhs_contracted.len() != rhs_contracted.len() || lhs_batch.len() != rhs_batch.len() {
         return Err("mismatched contraction or batch dimension numbers".into());
     }
+    let validate_side = |side_name: &str,
+                         shape: &[usize],
+                         contracted: &[usize],
+                         batch: &[usize]|
+     -> Result<(), String> {
+        let mut seen = vec![false; shape.len()];
+        for &ax in batch.iter().chain(contracted.iter()) {
+            if ax >= shape.len() {
+                return Err(format!(
+                    "{side_name} axis {ax} out of bounds for rank {}",
+                    shape.len()
+                ));
+            }
+            if seen[ax] {
+                return Err(format!("duplicate {side_name} axis {ax} in dimension_numbers"));
+            }
+            seen[ax] = true;
+        }
+        Ok(())
+    };
+    validate_side("lhs", left, lhs_contracted, lhs_batch)?;
+    validate_side("rhs", right, rhs_contracted, rhs_batch)?;
+    for (&lc, &rc) in lhs_contracted.iter().zip(rhs_contracted.iter()) {
+        if left[lc] != right[rc] {
+            return Err(format!(
+                "contracted extent mismatch: lhs[{lc}]={} != rhs[{rc}]={}",
+                left[lc], right[rc]
+            ));
+        }
+    }
+    for (&lb, &rb) in lhs_batch.iter().zip(rhs_batch.iter()) {
+        if left[lb] != right[rb] {
+            return Err(format!(
+                "batch extent mismatch: lhs[{lb}]={} != rhs[{rb}]={}",
+                left[lb], right[rb]
+            ));
+        }
+    }
     let tag_side = |side: usize,
                     shape: &[usize],
                     contracted: &[usize],
                     batch: &[usize]|
-     -> Result<Vec<AxisTag>, String> {
+     -> Vec<AxisTag> {
         let mut out = Vec::with_capacity(shape.len());
         for ax in 0..shape.len() {
             if let Some(bi) = batch.iter().position(|&b| b == ax) {
@@ -1422,10 +1458,10 @@ pub fn plan_contraction_sums(
                 out.push(AxisTag::RightFree(ax));
             }
         }
-        Ok(out)
+        out
     };
-    let mut named0 = tag_side(0, left, lhs_contracted, lhs_batch)?;
-    let mut named1 = tag_side(1, right, rhs_contracted, rhs_batch)?;
+    let mut named0 = tag_side(0, left, lhs_contracted, lhs_batch);
+    let mut named1 = tag_side(1, right, rhs_contracted, rhs_batch);
 
     let mut sizes: BTreeMap<AxisTag, usize> = BTreeMap::new();
     for (&tag, &ext) in named0.iter().zip(left.iter()) {
@@ -1450,17 +1486,21 @@ pub fn plan_contraction_sums(
     let (order, laid) = if let Some(ord) = topo_sums_order(&named0, &named1, &made) {
         (ord, None)
     } else {
-        let sort_side = |named: &[AxisTag]| -> (Vec<AxisTag>, Vec<usize>) {
+        let sort_side = |named: &[AxisTag]| -> Result<(Vec<AxisTag>, Vec<usize>), String> {
             let mut held = named.to_vec();
             held.sort();
-            let perm: Vec<usize> = held
-                .iter()
-                .map(|t| named.iter().position(|x| x == t).unwrap())
-                .collect();
-            (held, perm)
+            let mut perm = Vec::with_capacity(held.len());
+            for t in &held {
+                let pos = named
+                    .iter()
+                    .position(|x| x == t)
+                    .ok_or_else(|| "internal sort_side tag mismatch".to_string())?;
+                perm.push(pos);
+            }
+            Ok((held, perm))
         };
-        let (held0, perm0) = sort_side(&named0);
-        let (held1, perm1) = sort_side(&named1);
+        let (held0, perm0) = sort_side(&named0)?;
+        let (held1, perm1) = sort_side(&named1)?;
         let mut ord = made.clone();
         for &tag in &held0 {
             if matches!(tag, AxisTag::Contracted(_)) {
@@ -1472,21 +1512,34 @@ pub fn plan_contraction_sums(
         (ord, Some((perm0, perm1)))
     };
 
-    let spread0: Vec<usize> = named0
-        .iter()
-        .map(|t| order.iter().position(|x| x == t).unwrap())
-        .collect();
-    let spread1: Vec<usize> = named1
-        .iter()
-        .map(|t| order.iter().position(|x| x == t).unwrap())
-        .collect();
+    let map_spread = |named: &[AxisTag]| -> Result<Vec<usize>, String> {
+        named
+            .iter()
+            .map(|t| {
+                order
+                    .iter()
+                    .position(|x| x == t)
+                    .ok_or_else(|| "internal contraction axis missing from order".to_string())
+            })
+            .collect()
+    };
+    let spread0 = map_spread(&named0)?;
+    let spread1 = map_spread(&named1)?;
     let axes: Vec<usize> = order
         .iter()
         .enumerate()
         .filter(|(_, t)| matches!(t, AxisTag::Contracted(_)))
         .map(|(i, _)| i)
         .collect();
-    let extent: Vec<usize> = order.iter().map(|t| sizes[t]).collect();
+    let extent: Vec<usize> = order
+        .iter()
+        .map(|t| {
+            sizes
+                .get(t)
+                .copied()
+                .ok_or_else(|| "internal contraction axis missing extent".to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(SumsLayoutPlan {
         extent,
         axes,

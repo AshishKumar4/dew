@@ -8,7 +8,13 @@ publish = false
 
 [features]
 default = []
-kani-pure = ["blake3/pure"]
+kani-pure = [
+    "blake3/pure",
+    "blake3/no_sse2",
+    "blake3/no_sse41",
+    "blake3/no_avx2",
+    "blake3/no_avx512",
+]
 
 [dependencies]
 blake3.workspace = true
