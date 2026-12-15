@@ -32,8 +32,8 @@ class RegisterForm:
     synchronization (the ring protocol's checker) skips by its type. `inline_work.body_work` holds a body's
     count while its form lives (row 12991), so a body every call shares has one form every call shares (a
     module's, a cached body's). Its body a function of this module's, whatever it takes besides its tiles
-    `given` by name: plain values a kernel's lowering key states (`kept_lowerings._portable_inline`), where a
-    closure's are keyed by none, its kernel lowered afresh at every call."""
+    `given` by name, plain values: equal calls' forms equal, one count among them, rather than a fresh
+    closure's each, and its kernel's lowering keyed by them (`kept_lowerings._inline_key`)."""
 
     body: Callable
     given: tuple[tuple[str, int | str], ...] = ()
