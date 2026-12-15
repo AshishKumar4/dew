@@ -890,10 +890,9 @@ def test_a_group_side_read_at_its_rows_is_its_repeat_its_take_in_bounds_and_its_
     groups' total; its take, in bounds, selects no fill over its rows, and states them (`output_dims`'
     "rows"), which the step's live buffers read as the rows of the call it serves (`STATED_ROWS`), a GPT-OSS
     expert bias's, whose generated table carries none."""
-    import re
+    from live_buffers_support import descended, module_bytes
 
-    from live_buffers_support import descended
-
+    from dew.telemetry import hlo
     from dew.training.live_buffers import STATED_ROWS
 
     rng = np.random.default_rng(16950)
@@ -909,8 +908,10 @@ def test_a_group_side_read_at_its_rows_is_its_repeat_its_take_in_bounds_and_its_
     np.testing.assert_array_equal(np.asarray(got), np.asarray(repeated))
     np.testing.assert_array_equal(np.asarray(grad), np.asarray(repeated_grad))
     text = jax.jit(read).lower(side, cotangent).as_text(dialect="hlo")
-    assert not re.search(rf"f32\[{rows},128\]\S* select\(", text), "a fill's select over the rows"
-    taken = [dims for name, dims in descended(text).items() if name.startswith("gather")]
+    ops = list(hlo.instructions(module_bytes(text)))
+    selected = [tuple(op.proto.shape.dimensions) for op in ops if op.opcode == "select"]
+    assert (rows, 128) not in selected, selected
+    taken = [descended(text)[op.name] for op in ops if op.opcode == "gather"]
     assert taken == [(frozenset({STATED_ROWS}), frozenset({(0, 1)}))], taken
 
 
