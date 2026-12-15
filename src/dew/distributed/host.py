@@ -201,16 +201,18 @@ def onto_default_device(tree: Variables, cast: Callable[[KeyPath, Leaf], Leaf] |
     (`placed_leaves`)."""
     def put(path: KeyPath, leaf: Leaf) -> Leaf:
         if not isinstance(leaf, (np.ndarray, np.generic)):
-            return leaf
+            # A host source stays one, read in the dtype its cast gives it where it is placed.
+            return leaf if cast is None or not isinstance(leaf, HostSource) else cast(path, leaf)
         return jax.device_put(leaf if cast is None else cast(path, leaf))
     return placed_leaves(tree, put, in_place=True)
 
 
 def host_cast(dtypes: Callable[[KeyPath, np.dtype], np.dtype]) -> Callable[[KeyPath, Leaf], Leaf]:
     """The one cast a load gives a leaf as it places it: a host array to the dtype `dtypes` gives its path,
-    where that is another, any other leaf as it is."""
+    where that is another, a host source read in it a part at a time (`HostSource.astype`: a table kept in
+    float32 placed in bfloat16 never whole on the host in either), any other leaf as it is."""
     def cast(path: KeyPath, leaf: Leaf) -> Leaf:
-        if not isinstance(leaf, (np.ndarray, np.generic)):
+        if not isinstance(leaf, (np.ndarray, np.generic, HostSource)):
             return leaf
         dtype = dtypes(path, np.dtype(leaf.dtype))
         return leaf if dtype == leaf.dtype else leaf.astype(dtype)
@@ -260,7 +262,8 @@ class HostPlacement:
 
         def shaped(path: KeyPath, leaf: Leaf) -> Leaf | jax.ShapeDtypeStruct:
             return (jax.ShapeDtypeStruct(leaf.shape, dtypes(path, np.dtype(leaf.dtype)))
-                    if dtypes is not None and isinstance(leaf, (np.ndarray, np.generic)) else leaf)
+                    if dtypes is not None and isinstance(leaf, (np.ndarray, np.generic, HostSource))
+                    else leaf)
 
         shapes = jax.tree_util.tree_map_with_path(shaped, tree)
         shardings = layout.shardings(self.mesh, shapes)
@@ -288,10 +291,12 @@ def target(placement, path: KeyPath) -> Sharding | Format:
 class HostSource(Protocol):
     """A host leaf a placement reads one device shard at a time.
 
-    `read` returns the values at a global index. `place_leaf` reads each
-    distinct shard once, puts it on every device holding it and lets it go
+    `read` returns the values at a global index, in `dtype`. `place_leaf` reads
+    each distinct shard once, puts it on every device holding it and lets it go
     before it reads the next, so the host holds one device shard of the leaf
-    at a time. `release` gives back what the reads left resident.
+    at a time. `astype` is the leaf read in another dtype, each part cast as it
+    is read, so a cast load holds one shard of it at a time too. `release`
+    gives back what the reads left resident.
     """
 
     @property
@@ -300,7 +305,12 @@ class HostSource(Protocol):
     @property
     def ndim(self) -> int: ...
 
+    @property
+    def dtype(self) -> np.dtype: ...
+
     def read(self, index: tuple[slice, ...] | None) -> np.ndarray: ...
+
+    def astype(self, dtype: np.dtype) -> HostSource: ...
 
     def release(self) -> None: ...
 
@@ -308,9 +318,11 @@ class HostSource(Protocol):
 @dataclasses.dataclass(frozen=True)
 class Held:
     """An array's addressable shards copied to host memory: a `HostSource`
-    that `place_leaf` puts back where they were, as often as it is asked."""
+    that `place_leaf` puts back where they were, as often as it is asked, each
+    read in `cast` where given (`astype`), the copy kept as it was."""
     shape: tuple[int, ...]
     shards: Mapping[tuple[slice, ...], np.ndarray]
+    cast: np.dtype | None = None
 
     @classmethod
     def of(cls, array: jax.Array) -> Held:
@@ -320,8 +332,16 @@ class Held:
     def ndim(self) -> int:
         return len(self.shape)
 
+    @property
+    def dtype(self) -> np.dtype:
+        return self.cast if self.cast is not None else next(iter(self.shards.values())).dtype
+
     def read(self, index: tuple[slice, ...] | None) -> np.ndarray:
-        return self.shards[index or ()]
+        shard = self.shards[index or ()]
+        return shard if self.cast is None else shard.astype(self.cast)
+
+    def astype(self, dtype: np.dtype) -> Held:
+        return dataclasses.replace(self, cast=np.dtype(dtype))
 
     def release(self) -> None:
         """Keep the copy for the next placement."""
