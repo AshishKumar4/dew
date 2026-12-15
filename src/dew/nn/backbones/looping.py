@@ -1206,10 +1206,11 @@ def _read_leaf(loop: Loop, own: str) -> bool:
 def summed_reads(loop: Loop, span: tuple[int, int], path: tuple[str, ...], ndim: int) -> bool:
     """Only matrices accumulate gradients across passes, each read by a product beside the pass's tokens.
     Read parameters stay replicated, and so do a looped router's leaves a later pass reads with its own
-    weights alone (`Loop.router_weights`, `moe.pass_weighed`): a product of no operand the axes split, which
-    JAX types no reduced operand of (`sharding.gathered_over`)."""
+    weights alone (a plain loop's `Loop.router_weights`, `moe.pass_weighed`): a product of no operand the
+    axes split, which JAX types no reduced operand of (`sharding.gathered_over`)."""
+    weighed = loop.router_deltas and residual_reads(loop) is None and pass_weighed(path)
     return (ndim >= 2 and gathered_reads(loop, span, path) and not _read_leaf(loop, path[0] if path else "")
-            and not (loop.router_weights(1) is not None and pass_weighed(path)))
+            and not weighed)
 
 
 _READS: collections.OrderedDict = collections.OrderedDict()
