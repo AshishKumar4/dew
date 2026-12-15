@@ -58,13 +58,15 @@ const KIND_UNORDERED_MAP: u8 = 49;
 /// Merkle digests (for acyclic nodes) and memoized order-independent 1-hop discriminators (for
 /// cyclic nodes) — zero mini-encoders, zero per-occurrence quadratic re-traversal.
 ///
-/// `sort_rank` bit layout: `(u8::from(key_cyclic) << 1) | u8::from(val_cyclic)` (`0` iff every
+/// `sort_rank` bit layout: `(u32::from(key_cyclic) << 1) | u32::from(val_cyclic)` (`0` iff every
 /// endpoint is pure acyclic; nonzero whenever key, value, or member reaches a cycle).
+/// `#[repr(C)]` with `u32` fields gives an exact 80-byte layout with zero padding bytes.
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct EdgeSortKey {
-    sort_rank: u8,
     primary: [u8; 32],
     secondary: [u8; 32],
+    sort_rank: u32,
     extra_deg: u32,
     orig_pos: u32,
     child: u32,
@@ -463,7 +465,7 @@ fn sorted_unordered_children(
             } else {
                 0
             };
-            let sort_rank = (u8::from(k_cyc) << 1) | u8::from(v_cyc);
+            let sort_rank = (u32::from(k_cyc) << 1) | u32::from(v_cyc);
             EdgeSortKey {
                 sort_rank,
                 primary,
@@ -1340,7 +1342,7 @@ mod kani_proofs {
     fn verify_heapsort_edge_keys_3elems() {
         let mut arr = [
             EdgeSortKey {
-                sort_rank: kani::any::<u8>() & 3,
+                sort_rank: u32::from(kani::any::<u8>() & 3),
                 primary: sym_bytes32(kani::any(), kani::any()),
                 secondary: sym_bytes32(0, kani::any()),
                 extra_deg: 0,
@@ -1348,7 +1350,7 @@ mod kani_proofs {
                 child: 10,
             },
             EdgeSortKey {
-                sort_rank: kani::any::<u8>() & 3,
+                sort_rank: u32::from(kani::any::<u8>() & 3),
                 primary: sym_bytes32(kani::any(), kani::any()),
                 secondary: sym_bytes32(0, kani::any()),
                 extra_deg: 0,
@@ -1356,7 +1358,7 @@ mod kani_proofs {
                 child: 11,
             },
             EdgeSortKey {
-                sort_rank: kani::any::<u8>() & 3,
+                sort_rank: u32::from(kani::any::<u8>() & 3),
                 primary: sym_bytes32(kani::any(), kani::any()),
                 secondary: sym_bytes32(0, kani::any()),
                 extra_deg: 0,
