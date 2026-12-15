@@ -123,9 +123,9 @@ class Tiles:
             # unsplit, its consumers sharing each tile.
             raise ValueError(f"{self}: a claimed tile is one multiprocessor's, unsplit, of a family that "
                              "claims its tiles")
-        if self.warpgroups == 2 and self.stages < 2:
+        if self.warpgroups > 1 and self.stages < 2:
             # A stage is released a step late (an MMA in flight), so one stage would wait on itself.
-            raise ValueError(f"{self}: two warpgroups stream at least two stages")
+            raise ValueError(f"{self}: several warpgroups stream at least two stages")
         if self.staging is not None and (refusal := self.chunked_refusal(self.staging)) is not None:
             raise ValueError(f"{self}: {refusal}")
 
