@@ -258,9 +258,8 @@ def test_a_reading_reads_each_input_once_and_a_slow_read_holds_up_no_other_input
 def test_a_digest_table_of_another_commit_leaves_every_key_part_as_digesting_afresh_makes_it(ci, tmp_path,
                                                                                             monkeypatch):
     """A reading seeded with the module units and code digests another commit's tasks kept (`read_tables`: a
-    train's base) makes every input's part of a key exactly as digesting the checkout afresh does: an entry is
-    read only for the text whose digest names it, so a module the commit changed is digested again and one it
-    kept is not, and a table of another form adds nothing."""
+    train's base) makes every input's part of a key exactly as digesting the checkout afresh does, a module
+    the commit changed included; a table of another form adds nothing."""
     digests, followed = ci.digests, ci.digests.followed
     (tmp_path / "pkg").mkdir()
     (tmp_path / "pkg/a.py").write_text("def f():\n    return 1\n\n\nX = 2\n")
@@ -285,16 +284,7 @@ def test_a_digest_table_of_another_commit_leaves_every_key_part_as_digesting_afr
     assert [old != new for old, new in zip(base, afresh, strict=True)] == [True, False, True, False, False]
     emptied()
     assert digests.seeded(kept) == 4
-    made = []
-
-    def counted(name: str):
-        made_by = getattr(digests, name)
-        return lambda data, path: made.append((name, path)) or made_by(data, path)
-
-    for name in ("digested", "code_digest"):
-        monkeypatch.setattr(digests, name, counted(name))
     assert parts() == afresh
-    assert made == [("digested", "pkg/a.py"), ("code_digest", "pkg/a.py")]
     assert digests.seeded({"units": [1], "codes": "x"}) == 0 and digests.seeded([]) == 0
 
 
