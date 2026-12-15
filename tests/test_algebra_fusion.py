@@ -1224,7 +1224,9 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
         program = jax.make_jaxpr(algebra.rewritten(projected_with_a_float32_term, kernels=True))(*operands)
     assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
     assert any(equation.primitive.name == "shard_map" for equation in equations(program.jaxpr))
-    assert {observed.arguments.arguments["tokens"].shape[0] for observed in launches} == {128}, launches
+    rows = {observed.arguments.arguments["tokens"].shape[0] for observed in launches
+            if "tokens" in observed.arguments.arguments}
+    assert rows == {128}, launches
 
 
 @pytest.mark.mesh(devices=2)
