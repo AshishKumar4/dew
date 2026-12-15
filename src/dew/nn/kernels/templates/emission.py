@@ -42,11 +42,13 @@ from dew.nn.kernels import generation, launches, multiprocessor, targets
 from dew.nn.kernels.templates import (
     inline_work,
     kept_lowerings,
+    kernel_folds,
     liveness,
     provenance,
     ranges,
     report,
     resources,
+    scan_counts,
     synchronous,
     transfer_work,
 )
@@ -210,6 +212,7 @@ class _Shared:
     expansions: dict[jax_core.JaxprEqn, tuple | None] = dataclasses.field(default_factory=dict)
     prices: dict[jax_core.JaxprEqn, Work] = dataclasses.field(default_factory=dict)
     lifetimes: dict[tuple, tuple] = dataclasses.field(default_factory=dict)
+    scans: dict[Hashable, scan_counts.Counted] = dataclasses.field(default_factory=dict)  # `scanned`'s
     touched: set[int] = dataclasses.field(default_factory=set)
     numbering: "_Numbering" = dataclasses.field(default_factory=lambda: _Numbering())
     """Its static values' numbers (`_Counting.number`), every count of it numbering alike."""
@@ -312,47 +315,6 @@ def _unread(work: Work) -> Work:
     """`work` with no copies' reads counted (`Work.device_reads`): a trip's that no bound every trip makes
     holds (`_Counting.loop`)."""
     return dataclasses.replace(work, device_reads=())
-
-
-def _folded(equation, operands: list) -> list:
-    """`equation` over its concrete integer and boolean scalar operands, each admitted at its atom's dtype
-    (`programs.admitted`), as its primitive computes it on the GPU (`programs.scalar_folded`): a width's wrap,
-    a quotient's truncation and a remainder's sign the program's own; unknown where it computes none, for a
-    quotient or remainder by zero or of the least integer by -1, undefined in LLVM's `sdiv` and `srem`
-    (Mosaic GPU's integer division), and where Mosaic GPU types it otherwise than XLA (`_typed_alike`)."""
-    if not _typed_alike(equation):
-        return [None]
-    if equation.primitive in (lax.div_p, lax.rem_p) and _undefined(*operands):
-        return [None]
-    if equation.primitive in _SHIFTS and not 0 <= int(operands[1]) < jnp.iinfo(operands[0].dtype).bits:
-        # Poison where Mosaic GPU computes it (MLIR's `shli`, `shrsi`, `shrui`), XLA's saturating fold apart.
-        return [None]
-    (out,) = equation.outvars
-    return [programs.scalar_folded(equation.primitive, operands, equation.params, out.aval.dtype)]
-
-
-_SHIFTS = frozenset({lax.shift_left_p, lax.shift_right_logical_p, lax.shift_right_arithmetic_p})
-"""The shifts, which Mosaic GPU lowers to MLIR's own (`shli`, `shrsi`, `shrui`): poison by an amount past the
-operand's width (base review bb25f261d F1)."""
-
-
-def _typed_alike(equation) -> bool:
-    """Whether `equation`'s operands hold one type and it states no output dtype apart from it: where Mosaic
-    GPU's lowerings compute it as XLA does. Mosaic GPU types any other by rules of its own, which the fold
-    declines rather than restates."""
-    types = {np.dtype(atom.aval.dtype) for atom in equation.invars}
-    stated = equation.params.get("out_dtype")
-    return len(types) <= 1 and (stated is None or {np.dtype(stated)} == types)
-
-
-def _undefined(dividend: np.generic | np.ndarray, divisor: np.generic | np.ndarray) -> bool:
-    """Whether an integer quotient or remainder is undefined in a Mosaic GPU kernel, whose division
-    lowers to MLIR's `divsi` and `remsi` (LLVM's `sdiv` and `srem`) or `divui` and `remui`: by zero, or a
-    signed least integer by -1. The host's XLA guards and defines both (`programs.scalar_folded` folds them
-    its way), so a kernel's fold refuses them here."""
-    if divisor == 0:
-        return True
-    return divisor == -1 and dividend == jnp.iinfo(dividend.dtype).min
 
 
 _TRANSFORMS = ("acc_transforms_tree", "a_transforms_tree", "b_transforms_tree", "barrier_transforms_tree",
@@ -1142,8 +1104,8 @@ class _Counting:
     def held_values(self, equation, values: list) -> list | None:
         """The outputs of an equation whose values the count holds (each one, else None for any other): a
         warpgroup's or a warp's index (`place`), a share's predicate as the index its conditional branches
-        on (`_ISSUED`), a fold of known scalars (`_folded`, a conversion's work counted), a trip's place
-        (`_placed`), a platform's branch, a divisibility hint's operand, and a known choice among known
+        on (`_ISSUED`), a fold of known scalars (`kernel_folds.folded`, a conversion's work counted), a trip's
+        place (`_placed`), a platform's branch, a divisibility hint's operand, and a known choice among known
         values."""
         primitive, params = equation.primitive, equation.params
         if primitive is lax.axis_index_p:
@@ -1160,7 +1122,7 @@ class _Counting:
                 values, [atom.aval.dtype for atom in equation.invars])) is not None):
             if primitive is lax.convert_element_type_p:
                 self.add(self.shared.price(equation))
-            return _folded(equation, operands)
+            return kernel_folds.folded(equation, operands)
         if (placed := _placed(primitive, values)) is not None:
             return [placed]
         if primitive is control_flow.platform_index_p:
@@ -1590,7 +1552,12 @@ class _Counting:
     def scanned(self, equation, values: list, given: list[Number]) -> list:
         """A scan's loop of the trips its jaxpr states, each trip counted as it runs, its carry's concrete
         values carried to the next (so a step's guard on a walk's step index takes its branch): its work
-        where it stands, its marks its enclosing loop's; its outputs' concrete carry."""
+        where it stands, its marks its enclosing loop's; its outputs' concrete carry. A scan counted before
+        at the same key replays that count (`scan_counts`), running none of its trips."""
+        key = None if _LIVE_POINTS.get() else scan_counts.key(self, equation, values, given)
+        if key is not None and (counted := self.shared.scans.get(key)) is not None:
+            return counted.replayed(self)
+        recording = None if key is None else scan_counts.Recording(self)
         params = equation.params
         body, length = params["jaxpr"], params["length"]
         consts, carried, xs = map(list, params["ft_in"].update(values).unpack())
@@ -1613,8 +1580,11 @@ class _Counting:
             # rolled one, none where it unrolls whole.
             rolled = -(-length // max(int(params["unroll"]), 1))
             self.loops[-1].work = self.loops[-1].work + Work(control=control.trip * rolled * self.threads)
-        self.ended(self.loops.pop(), walks=False)
-        return [*carried, *([None] * (len(body.outvars) - len(carried)))]
+        found, outputs = self.loops.pop(), [*carried, *([None] * (len(body.outvars) - len(carried)))]
+        if recording is not None and (counted := recording.counted(self, equation, found, outputs)):
+            self.shared.scans[key] = counted
+        self.ended(found, walks=False)
+        return outputs
 
     def ended(self, found: Loop, *, walks: bool, proven: float | None = None) -> None:
         """A loop counted (`found`): its work and marks its enclosing loop's, else a walk where it `walks`

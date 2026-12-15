@@ -1249,11 +1249,11 @@ def scalar_folded(primitive: jcore.Primitive, operands: Sequence[np.generic],
     remainder of its dividend's sign (by zero, and of the least integer by -1, as XLA defines them), a shift
     past the width at its first operand's width, and the result wrapped to `dtype`, the type its caller's
     backend gives it: XLA's, a stated output dtype's, its operands cast to it first (`_host_folded`); Mosaic
-    GPU's Lane lowering, its first operand's, reading no stated dtype (`emission._folded`); a conversion as
+    GPU's Lane lowering, its first operand's, reading no stated dtype (`kernel_folds.folded`); a conversion as
     JAX folds a constant's (`_converted`). A quotient by zero is every bit set and a remainder by zero its
     dividend, and a signed least integer's quotient by -1 is itself and its remainder 0, as XLA's elemental
     emitter guards them; a caller lowering otherwise (a Mosaic kernel's native division, which leaves them
-    undefined) refuses them first (`emission`'s). None for a primitive outside the arithmetic folded
+    undefined) refuses them first (`kernel_folds`'). None for a primitive outside the arithmetic folded
     (`SCALAR_FOLDED`), a parameter it does not read (`_READ`), and a floating or complex output."""
     if (primitive not in SCALAR_FOLDED or not _integral(dtype)
             or any(value is not None for name, value in params.items() if name not in _READ)):
