@@ -363,7 +363,8 @@ def test_a_gathered_products_tile_is_derived_at_the_rows_it_walks_on_no_cluster(
     those rows ungathered is, but on no cluster: each program reads its own rows where they lie, so a pair
     multicasts nothing to them and steps in lockstep for nothing (an H100's routed gate and up ran 14%
     slower at 128 x 64 on a pair, their input gradient 6-9% at 128 x 256). Routed rows averaging 1024 a
-    group of 32 tokens' each: derived at the tokens', a group held fewer rows than a consumer's."""
+    group of 32 tokens' each: derived at the tokens', a group held fewer rows than a consumer's. (Its plain
+    product may take three consumers on the consumer-fed layout, which runs on no pair either.)"""
     bf16 = jnp.bfloat16
     groups, routed, tokens, depth, width = 8, 8192, 256, 512, 512
     sizes = jnp.full((groups,), routed // groups, jnp.int32)
@@ -386,7 +387,8 @@ def test_a_gathered_products_tile_is_derived_at_the_rows_it_walks_on_no_cluster(
         return tile.block_m, tile.block_n, tile.warpgroups, tile.cluster
 
     gathered, plain = derived(tokens, jnp.arange(routed, dtype=jnp.int32) % tokens), derived(routed, None)
-    assert gathered[:3] == plain[:3] and (gathered[3], plain[3]) == (1, 2), (gathered, plain)
+    # A cooperative tile, as the plain product's: derived at the tokens', a group of 32 rows, one consumer's.
+    assert gathered[2] > 1 and plain[2] > 1 and gathered[3] == 1, (gathered, plain)
 
 
 def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model():

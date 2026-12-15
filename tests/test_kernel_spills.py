@@ -828,9 +828,7 @@ class TwiceUncounted(Uncounted):
     """`Uncounted`, its widest tiles its only ones until a compile has refused two of its configs: a launch
     whose model misses at two configs in turn."""
 
-    def candidate(self, ba, config, target):
-        return grouped_matmul.MosaicGmm.candidate(self, ba, config, target) and (
-            config.block_n == 256 or len(report.refused_launches()) >= 2)
+    misses = 2
 
 
 @COMPILE_ONLY

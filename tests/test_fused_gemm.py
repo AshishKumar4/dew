@@ -112,9 +112,9 @@ def test_a_formed_single_outputs_launch_seconds_are_its_launchs_own():
 
 def test_a_routed_pairs_launch_seconds_are_its_launchs_own():
     """`fused_gemm.launch_seconds` of a mixture of experts' gate and up pair (`moe.ExpertMLP`'s apart arm:
-    its tokens read where they lie as their experts' rows, 64 experts' banks) at the walk its own launch
-    takes on an H100: its groups and gathered rows priced as the routed call's, where one dense group's
-    walk differs."""
+    its tokens read where they lie as their routes' rows, `moe._routes`, 64 experts' banks) at the walk its
+    own launch takes on an H100: its groups and gathered rows priced as the routed call's, where one dense
+    group's walk differs."""
     from dew.nn import moe
     from dew.nn.kernels import grouped_matmul, tuning
 

@@ -282,7 +282,7 @@ def _streamed_memory_loop() -> CausalTransformer:
 
 FUSED_MIXES = {"sinkhorn": "pallas", "memory_blend": "pallas"}
 """The fused Sinkhorn normalization's and memory blend's launches chosen (`norm_swiglu.softmax_sinkhorn`,
-`norm_swiglu.memory_blend`), which their selectors take only on a receipt."""
+`norm_swiglu.memory_blend`), named so a test's route is theirs whatever its selectors would take."""
 
 
 def _stepped(model):

@@ -952,13 +952,30 @@ def bound_span[Result](kind: Kind, function: Callable[..., Result], *,
     other arguments (a static factor, a dtype, a Python number, an option) and those at its `static` positions
     (a custom derivative's `nondiff_argnums`, arrays among them, which its rule takes as constants) bound in,
     so a constant still splits where it is known; a call of no array, `function` itself. A rule `saving`
-    residuals is marked so (`marked`)."""
-    fixed = frozenset(static)
+    residuals is marked so (`marked`). A value of its arguments (`_BoundSpan`), not a closure: a lowering
+    keyed by a hook of it holds, and a worker process takes it (`tuning.lowered_once`, `dew-certify`)."""
+    return _BoundSpan(kind, function, frozenset(static), saving)
 
-    @functools.wraps(function)
-    def call(*args, **kwargs):
+
+@dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
+class _BoundSpan:
+    """`bound_span`'s call of `function` as one marked call of `kind`, its `fixed` positions static. Equal to
+    itself alone and weakly referenced, as the closure it was (JAX's caches hold it so); read through as
+    `function` (`__wrapped__`: its signature), as `functools.wraps` stated it."""
+
+    kind: Kind
+    function: Callable
+    fixed: frozenset[int]
+    saving: bool
+
+    @property
+    def __wrapped__(self) -> Callable:
+        return self.function
+
+    def __call__(self, *args, **kwargs):
+        function, fixed, kind = self.function, self.fixed, self.kind
         # JAX passes its derivative operands in order. Only a keyword call needs binding.
-        # Closing over a Signature made this wrapper unkeyable inside the next span.
+        # Holding a Signature made this wrapper unkeyable inside the next span.
         values, named = args, kwargs
         if kwargs:
             bound = inspect.signature(function).bind(*args, **kwargs)
@@ -971,7 +988,7 @@ def bound_span[Result](kind: Kind, function: Callable[..., Result], *,
             return function(*args, **kwargs)
         held = [leaves[index] for index in places]
         statics = tuple((position, arg) for position, arg in enumerate(values) if position in fixed)
-        # Only constants and their positions belong in the closure. Capturing a caller's arrays
+        # Only constants and their positions belong in the layout. Holding a caller's arrays
         # prevents the span from being reused across layers.
         for index in places:
             leaves[index] = None
@@ -986,8 +1003,7 @@ def bound_span[Result](kind: Kind, function: Callable[..., Result], *,
             plain = not named and len(leaves) == len(places) == len(operands) and all(
                 leaf is operand for leaf, operand in zip(held, operands, strict=True))
             declared = _called(kind, statics, plain)
-        return marked(declared, functools.partial(layout, function), saving=saving)(*map(_array, held))
-    return call
+        return marked(declared, functools.partial(layout, function), saving=self.saving)(*map(_array, held))
 
 
 def _bound_span(structure, places: tuple[int, ...], constants: tuple, perturbed: tuple,
