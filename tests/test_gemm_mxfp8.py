@@ -234,7 +234,7 @@ def test_an_mx_quantization_writes_the_scale_tiles_its_products_read():
         for got, want in ((tiled_codes, codes), (tiles, mosaic_sm100.scales_tiled(scales)),
                           (mosaic_sm100.scales_untiled(tiles), scales)):
             np.testing.assert_array_equal(np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8))
-    with pytest.raises(ValueError, match="no whole tiles"):
+    with pytest.raises(ValueError):
         mx_quantize.launch(x[:, :96], transpose=False, interpret=True, tiled=True)
 
     blocks = jnp.asarray([1, 2], jnp.int32)

@@ -9,7 +9,7 @@ import functools
 import hashlib
 import math
 from collections.abc import Sequence
-from typing import ClassVar, NamedTuple
+from typing import ClassVar, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -401,6 +401,10 @@ def _tiles_field():
     return dataclasses.field(default=False, metadata={"static": True})
 
 
+@overload
+def scales_in_tiles(scales: jax.Array) -> jax.Array: ...
+@overload
+def scales_in_tiles(scales: jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct: ...
 def scales_in_tiles(scales):
     """Block scales `[..., rows, scales]`, an array or its spec, in their block-scale tiles as the template's
     block-scaled products read them (`mosaic_sm100.scales_tiled`; a spec, `scale_tiles`' shape): refused
@@ -416,12 +420,26 @@ def scales_in_tiles(scales):
     return mosaic_sm100.scales_tiled(scales)
 
 
-def _row_scales(operand) -> jax.Array:
-    """A block-scaled operand's scales (`MxFp8`'s, `NvFp4Block`'s) a row of its codes each, `[..., rows,
-    depth / block]`, wherever they lie (`tiled`'s tiles, `mosaic_sm100.scales_untiled`)."""
+@overload
+def scales_in_rows(scales: jax.Array) -> jax.Array: ...
+@overload
+def scales_in_rows(scales: jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct: ...
+def scales_in_rows(scales):
+    """Block scales in their tiles (`scales_in_tiles`'), an array or its spec, back in rows `[..., rows,
+    scales]` (`mosaic_sm100.scales_untiled`): what reads a row's scales reads, a decode or a gather."""
     from dew.nn.kernels.templates import mosaic_sm100
 
-    return mosaic_sm100.scales_untiled(operand.scales) if operand.tiled else operand.scales
+    if isinstance(scales, jax.ShapeDtypeStruct):
+        *lead, row_tiles, column_tiles, _, _ = scales.shape
+        return jax.ShapeDtypeStruct((*lead, row_tiles * mosaic_sm100.SCALE_ROWS,
+                                     column_tiles * mosaic_sm100.SCALES_A_ROW), scales.dtype)
+    return mosaic_sm100.scales_untiled(scales)
+
+
+def _row_scales(operand) -> jax.Array:
+    """A block-scaled operand's scales (`MxFp8`'s, `NvFp4Block`'s) a row of its codes each, `[..., rows,
+    depth / block]`, wherever they lie (`tiled`'s tiles, `scales_in_rows`)."""
+    return scales_in_rows(operand.scales) if operand.tiled else operand.scales
 
 
 @jax.tree_util.register_dataclass

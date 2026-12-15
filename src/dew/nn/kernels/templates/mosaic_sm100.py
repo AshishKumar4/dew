@@ -402,7 +402,7 @@ tile's row of tiles, its column of tiles, its lane, then the lane's 16 bytes (ea
 scales a row). Its own inverse, so `scales_untiled` undoes it with the same order."""
 
 
-def _reordered(split: jax.Array, lead: int) -> jax.Array:
+def _in_tile_order(split: jax.Array, lead: int) -> jax.Array:
     """`split`'s five tile axes past its `lead` ones in `_TILE_ORDER`."""
     return jnp.transpose(split, (*range(lead), *(lead + axis for axis in _TILE_ORDER)))
 
@@ -415,7 +415,7 @@ def scales_tiled(scales: jax.Array) -> jax.Array:
     lanes = SCALE_TILE[0]
     split = scales.reshape(*lead, rows // SCALE_ROWS, SCALE_ROWS // lanes, lanes, columns // SCALES_A_ROW,
                            SCALES_A_ROW)
-    return _reordered(split, len(lead)).reshape(*lead, *scale_tiles(rows, columns))
+    return _in_tile_order(split, len(lead)).reshape(*lead, *scale_tiles(rows, columns))
 
 
 def scales_untiled(tiled: jax.Array) -> jax.Array:
@@ -423,7 +423,7 @@ def scales_untiled(tiled: jax.Array) -> jax.Array:
     back in their rows, `[..., rows, scales]`: the same order undone."""
     *lead, row_tiles, column_tiles, lanes, _ = tiled.shape
     split = tiled.reshape(*lead, row_tiles, column_tiles, lanes, SCALE_ROWS // lanes, SCALES_A_ROW)
-    return _reordered(split, len(lead)).reshape(*lead, row_tiles * SCALE_ROWS, column_tiles * SCALES_A_ROW)
+    return _in_tile_order(split, len(lead)).reshape(*lead, row_tiles * SCALE_ROWS, column_tiles * SCALES_A_ROW)
 
 
 def scale_tile_place(row, scale, scales: int):
