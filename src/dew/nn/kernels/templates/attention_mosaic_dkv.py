@@ -453,12 +453,14 @@ def dq_reader_climbed(op, ba, config: BackwardTiles, target: targets.GpuTarget) 
 def walked_held(family: mosaic.Family, tiles: BackwardTiles, walked: int, dtype, halves: tuple[int, ...],
                 widths: tuple[int, int], target: targets.GpuTarget, *, fused: bool) -> bool:
     """Whether a role-placed walk's scratch at `tiles` holds in `target`'s tensor memory (`placed_scratch`, a
-    fused walk's dQ `halves` beside it): a launch apart by output (`BackwardTiles.outputs`, a keys-first
-    walk's two launches alone, in no column launches) each pass's, dK's and dV's sums apart (a width-256
-    head's dK and dV past it together)."""
-    if tiles.outputs and (fused or not family.holds_keys or tiles.columns != 1):
+    fused walk's dQ `halves` beside it): a keys-first launch apart by output (`BackwardTiles.outputs`, of
+    two launches, in no column launches) each pass's, dK's and dV's sums apart (a width-256 head's dK and dV
+    past it together)."""
+    # A queries-first walk's launch (the dQ one, beside a dK/dV launch apart) walks whole.
+    apart = tiles.outputs and family.holds_keys
+    if apart and (fused or tiles.columns != 1):
         return False
-    walks = (family.passed(keys=True), family.passed(keys=False)) if tiles.outputs else (family,)
+    walks = (family.passed(keys=True), family.passed(keys=False)) if apart else (family,)
     return all(each.product_columns(placed_scratch(each, walked, dtype, halves, widths if each.holds_keys
                                                    else widths[:1])["products"]) <= (target.tmem_columns or 0)
                for each in walks)
