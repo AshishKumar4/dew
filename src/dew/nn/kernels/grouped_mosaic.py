@@ -142,6 +142,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     K_MAJOR: ClassVar[bool] = False
     """Whether its operands lie rows-contiguous, step-scaled (`MosaicStepScaledTgmm`): whole steps of one
     group, nothing staged to rewrite."""
+    BLOCK_SCALED: ClassVar[bool] = False
+    """Whether its kernel streams a block-scaled product's block scales beside its rings (`MosaicMxGmm`,
+    `MosaicMxTgmm`); a rows-contiguous launch's otherwise its step scales (`MosaicStepScaledTgmm`)."""
     FP8: ClassVar[bool] = False
     """Whether the launch multiplies FP8 operands (`_fp8`): a forward product's alone."""
     STEPS: ClassVar[tuple[int, ...] | None] = None
@@ -1332,8 +1335,6 @@ class MosaicGmm(_Mosaic):
     FP8: ClassVar[bool] = True
     STEP_SCALED: ClassVar[bool] = False
     """Whether its kernel streams a step's rows' scales beside its ring (`MosaicStepScaledGmm`)."""
-    BLOCK_SCALED: ClassVar[bool] = False
-    """Whether its kernel streams an MX product's block scales beside its rings (`MosaicMxGmm`)."""
 
     @property
     def _scaled(self) -> bool:
@@ -2068,9 +2069,6 @@ class MosaicTgmm(_Mosaic):
     EXACT_SUMS: ClassVar[bool] = True
     STAGED_ROWS: ClassVar[bool] = True
     CLAIMS: ClassVar[bool] = False
-    BLOCK_SCALED: ClassVar[bool] = False
-    """Whether its rows-contiguous operands' block scales stream beside its rings (`MosaicMxTgmm`); a
-    rows-contiguous launch's otherwise its step scales (`MosaicStepScaledTgmm`)."""
 
     def _stores_group_rows(self, ba, family: mosaic.Family) -> bool:
         """A kernel gradient's tile stores its group's gradient whole, from row 0: no group's row."""
