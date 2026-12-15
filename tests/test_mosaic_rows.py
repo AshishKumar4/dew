@@ -387,3 +387,44 @@ def test_an_ungated_norms_one_row_reverse_takes_the_programs_its_multiprocessors
         found[shape] = (config.programs, config.warps)
     expected = {(1024, 4096): (86, 8), (12288, 4032): (2 * count, 8), (3072, 4, 4096): (2 * count // 4, 8)}
     assert found == expected, found
+
+
+@pytest.mark.parametrize(("width", "weighted", "chip"), [(256, True, "sm90"), (256, False, "sm100"),
+                                                         (200, True, "sm90")])
+def test_a_gathered_sum_adds_each_rows_routes_in_order_and_rounds_once(width, weighted, chip):
+    """Each output row is its routes' rows summed in fp32 in route order, each scaled by its weight, rounded
+    once to the rows' dtype, whatever repeats its table holds (an MoE combine's inverse permutation, and a
+    row taken twice): a whole warpgroup tile, or a masked launch for a width no warpgroup tile divides."""
+    generator = np.random.default_rng(width)
+    tokens, routes = 16, 4
+    source = generator.standard_normal((tokens * routes, width)).astype(jnp.bfloat16)
+    table = generator.permutation(tokens * routes).astype(np.int32).reshape(tokens, routes)
+    table[3] = table[2]
+    weights = generator.random((tokens, routes)).astype(np.float32)
+    total = source[table[:, 0]].astype(np.float32) * (weights[:, :1] if weighted else 1)
+    for k in range(1, routes):
+        total = total + source[table[:, k]].astype(np.float32) * (weights[:, k:k + 1] if weighted else 1)
+
+    def call(*operands, interpret):
+        return rows.gather_sum(*operands, name="combine", interpret=interpret)
+
+    _check(call, (source, table, weights) if weighted else (source, table), total.astype(jnp.bfloat16), chip)
+
+
+@pytest.mark.parametrize(("width", "chip"), [(256, "sm90"), (8192, "sm100"), (200, "sm90")])
+def test_a_gathered_dot_takes_each_routes_row_against_its_tokens(width, chip):
+    """Each route's output is the dot of the row its table names with its token's row, summed in fp32 and
+    rounded once: a routed combine's weights' cotangent, on a whole warpgroup tile, a row of several tiles,
+    and a masked launch for a width no warpgroup tile divides (small integers, so every order sums alike)."""
+    generator = np.random.default_rng(width)
+    tokens, routes = 16, 4
+    source = generator.integers(-4, 5, (tokens * routes, width)).astype(jnp.bfloat16)
+    table = generator.permutation(tokens * routes).astype(np.int32).reshape(tokens, routes)
+    table[5] = table[4]
+    against = generator.integers(-4, 5, (tokens, width)).astype(jnp.bfloat16)
+    expected = np.einsum("tkd,td->tk", source[table].astype(np.float32), against.astype(np.float32))
+
+    def call(*operands, interpret):
+        return rows.gather_dot(*operands, dtype=jnp.float32, name="combine_weights", interpret=interpret)
+
+    _check(call, (source, table, against), expected.astype(np.float32), chip)

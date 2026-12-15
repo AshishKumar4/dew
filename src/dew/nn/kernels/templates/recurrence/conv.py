@@ -631,18 +631,21 @@ def _planned(x, dy_dtype, count: int, lanes_: int, family: mosaic.Family, target
     return 1, STAGES[-1], None, 1
 
 
-def span(length: int, rows: int, programs: int, target: targets.GpuTarget, resident: int) -> int:
+def span(length: int, rows: int, programs: int, target: targets.GpuTarget, resident: int,
+         most: int | None = None) -> int:
     """The tokens a backward program of a call of `rows` rows of `length` tokens walks, `programs` a row's
     channels taking: whole walks of the forward's (`_tokens`), the row's spans those whose launch finishes
     soonest as its waves run (`cost.waved_spans`), a wave the device's multiprocessors' `resident` programs
-    each (`_planned`; one where no fact states its multiprocessors). Each program writes its row's and
+    each (`_planned`; one where no fact states its multiprocessors), among those of at most `most` tokens
+    where given (a channel walk's checkpoints' room, `walks.walk`). Each program writes its row's and
     span's tap and bias partials, which a sum joins after the launch: a program to every 64 tokens,
     Qwen3.5-4B's conv's partials at four rows of 12,288 tokens were 100 MB a layer, which XLA held to the
     step's end (row 6027's residual, 2.22 GB of a compile-only GH200's step)."""
     tokens = _tokens(length)
     blocks = -(-length // tokens)
     wave = cost.wave(target.multiprocessors, resident)
-    return -(-blocks // cost.waved_spans(blocks, rows * programs, wave)) * tokens
+    fewest = 1 if most is None else -(-blocks // (most // tokens))
+    return -(-blocks // cost.waved_spans(blocks, rows * programs, wave, fewest)) * tokens
 
 
 NORMED_COST = 1.8

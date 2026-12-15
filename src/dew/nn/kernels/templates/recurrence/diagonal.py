@@ -51,16 +51,12 @@ from dew.nn.kernels.templates.recurrence.walks import (
     zero_decay,
 )
 
-MOST = 256
-"""The most tokens a program walks: the backward keeps `MOST / TURN` states of its channels in shared
-memory, 32 KB at 256 channels a program."""
-
 
 def walk(rows: int, length: int, channels: int, dtype, family: mosaic.Family, interpret: bool) -> Walk:
     """The launches' facts for a call of `rows` rows of `length` tokens and `channels` channels in `dtype`:
-    a program's channels the conv's (`conv.lanes`, whole lines a warp), its tokens `walks.walk`'s, at most
-    `MOST`."""
-    return walks.walk(rows, length, channels, conv.lanes(((channels, None),), dtype), MOST, family, interpret)
+    a program's channels the conv's (`conv.lanes`, whole lines a warp), its tokens `walks.walk`'s, the
+    backward keeping its state a turn (one field)."""
+    return walks.walk(rows, length, channels, conv.lanes(((channels, None),), dtype), 1, family, interpret)
 
 
 def _gate(program: Program, g_ref, token):
@@ -199,7 +195,7 @@ def walked_back(x, g, starts, dy, entering, later, *, shape: Walk):
 
     out_type = (per_token(x, x.dtype), per_token(g, g.dtype), per_span(x, shape))
     return launch(entry, shape, "diagonal_walk_backward", out_type, operands,
-                  scratch=(shape.checkpoints(1),))
+                  scratch=(shape.checkpoints(),))
 
 
 def _composed(first, then):

@@ -415,6 +415,93 @@ def test_a_kernel_body_mapping_its_warps_keeps_a_program_every_process_states():
     assert portable
 
 
+@pytest.mark.parametrize("store, gpu", [pytest.param("scattered rows", "sm90", marks=lowers("sm90")),
+                                        pytest.param("fenced rows", "sm90", marks=lowers("sm90")),
+                                        pytest.param("transposed columns", "sm80", marks=lowers("sm80")),
+                                        pytest.param("swizzled rows", "sm80", marks=lowers("sm80"))])
+def test_a_kernel_body_storing_through_an_inlined_lane_level_copy_keeps_a_program_every_process_states(store,
+                                                                                                    gpu):
+    """A kernel's body storing its rows through an inlined lane-level body (`plgpu.inline_mgpu`: an expert's
+    rows scattered to their tokens on an H100, `gathered.scattered_rows`; TMA's writes fenced before a
+    thread's loads read them, a ring family's `visible`; a SYRK tile's columns drained transposed and a
+    tile's swizzled rows stored on an A100, `syrk._swizzled_columns_out`, `stores.swizzled_rows_out`) has a
+    program every process states, its body a form of its own type keyed by its fields, so a hooked launch
+    holding it is kept; it lowers as before. Its body a function of its own (local to the store's call, or
+    its module's), the launch was keyed by none, lowered again in every process."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import gathered, kept_lowerings, mosaic_sm90, stores, swizzling
+    from dew.nn.kernels.templates.gemm import syrk
+
+    def body(table_ref, o_ref, smem):
+        if store == "scattered rows":
+            gathered.scattered_rows(smem, stores.Scattered(o_ref, table_ref), 0, 0, 64, 0)
+        elif store == "fenced rows":
+            mosaic_sm90.WGMMA.visible(interpret=False)
+            o_ref[...] = smem[...]
+        elif store == "transposed columns":
+            syrk._swizzled_columns_out(smem, o_ref, 0, 0, swizzle=128)
+        else:
+            stores.swizzled_rows_out(smem, o_ref, 0, 0, 64, 0, swizzle=128)
+
+    out = jax.ShapeDtypeStruct((64, 64), jnp.bfloat16)
+    staged = swizzling.swizzle_transforms(jnp.bfloat16, 128) if gpu == "sm80" else ()
+    kernel = plgpu.kernel(body, out_type=out, scratch_types=[plgpu.SMEM((64, 64), jnp.bfloat16,
+                                                                        transforms=staged)])
+    table = jax.ShapeDtypeStruct((64,), jnp.int32)
+    closed = jax.make_jaxpr(kernel)(table)
+    launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS)
+    body_jaxpr = launch.params["jaxprs"][0] if "jaxprs" in launch.params else launch.params["jaxpr"]
+    _, portable = kept_lowerings.hooked_program(body_jaxpr)
+    assert portable
+    kc.lowered_for(kernel, (table,), gpu)
+
+
+def test_a_kernel_body_splitting_its_tiles_runs_keeps_a_program_every_process_states_by_its_runs():
+    """A kernel's body splitting a tile's registers into its interleaved runs (`inline_forms.split_groups`: a
+    gated product's gate and up columns) has a program every process states, by its runs: each grouped
+    matmul whose epilogue so split its tile was keyed by none, lowered again at every call (a delta-rule
+    model's gated MLP lowered 4 times in one compile, twice more in the next)."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import inline_forms, kept_lowerings
+
+    def program(group: int) -> tuple[str, bool]:
+        def body(x_ref, o_ref):
+            tile = plgpu.layout_cast(x_ref[...], plgpu.Layout.WGMMA)
+            first, second = inline_forms.split_groups(tile, group, plgpu.Layout.WGMMA)
+            o_ref[...] = first + second
+
+        kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((64, 64), jnp.float32))
+        closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((64, 128), jnp.float32))
+        launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
+        return kept_lowerings.hooked_program(launch.params["jaxprs"][0])
+
+    (eights, portable), (sixteens, also) = program(8), program(16)
+    assert portable and also and eights != sixteens, (eights, sixteens)
+
+
+def test_a_kernel_body_holding_a_custom_derivative_keeps_a_program_every_process_states():
+    """A kernel's body holding a function of a custom derivative (`jnp.logaddexp`'s, a gated delta rule's
+    softplus gate in a grouped matmul's epilogue) has a program every process states: its derivative's rule
+    is none of what its lowering reads, where its closure kept the kernel's lowering keyed by none."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import kept_lowerings
+
+    def body(x_ref, o_ref):
+        o_ref[...] = jnp.logaddexp(x_ref[...], 0.0)
+
+    kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((128, 128), jnp.float32))
+    closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((128, 128), jnp.float32))
+    launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
+    _, portable = kept_lowerings.hooked_program(launch.params["jaxprs"][0])
+    assert portable
+
+
 @COMPILES_ON_CPU
 def test_a_kernel_named_again_under_other_choices_and_recordings_reads_the_first_lowering():
     """A launch's kernel named first while a compile-only GPU certifies it for its binaries alone and a

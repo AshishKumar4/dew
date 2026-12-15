@@ -538,16 +538,22 @@ def swizzled_rows_out(smem, o_gmem, row_start, first, stored, column, *, swizzle
     meet before and after it."""
     scalar = plgpu.Layout.WG_SPLAT(())
     dest = o_gmem.at[:, pl.ds(column, smem.shape[1])]
+    transforms = swizzling.swizzle_transforms(smem.dtype, swizzle)
+    plgpu.inline_mgpu(arg_types=(plgpu.RefType(transforms), plgpu.RefType(), scalar, scalar, scalar))(
+        SwizzledPieces(swizzle))(smem, dest, jnp.asarray(row_start, jnp.int32), jnp.asarray(first, jnp.int32),
+                                 jnp.asarray(stored, jnp.int32))
 
-    def pieces(ctx, smem_ref, dest_ref, start_value, first_value, stored_value):
+
+@dataclasses.dataclass(frozen=True)
+class SwizzledPieces:
+    """`swizzled_rows_out`'s body (`plgpu.inline_mgpu`'s, `gathered.swizzled_pieces` at `swizzle`): a form of
+    its own type, so a launch holding it is keyed by its fields (`kept_lowerings`), not its identity."""
+
+    swizzle: int
+
+    def __call__(self, ctx, smem, dest, start, first, stored) -> None:
         del ctx
         from dew.nn.kernels.templates import gathered  # its lane-level helpers build on `Ring`
 
-        gathered.swizzled_pieces(smem_ref, dest_ref, gathered.splat_value(start_value),
-                                 gathered.splat_value(first_value), gathered.splat_value(stored_value),
-                                 swizzle=swizzle)
-
-    transforms = swizzling.swizzle_transforms(smem.dtype, swizzle)
-    plgpu.inline_mgpu(arg_types=(plgpu.RefType(transforms), plgpu.RefType(), scalar, scalar, scalar))(pieces)(
-        smem, dest, jnp.asarray(row_start, jnp.int32), jnp.asarray(first, jnp.int32),
-        jnp.asarray(stored, jnp.int32))
+        gathered.swizzled_pieces(smem, dest, gathered.splat_value(start), gathered.splat_value(first),
+                                 gathered.splat_value(stored), swizzle=self.swizzle)

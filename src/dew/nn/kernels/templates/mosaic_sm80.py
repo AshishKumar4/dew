@@ -22,7 +22,6 @@ from jax._src import core as jax_core
 from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
-from jax.experimental.mosaic import gpu as mgpu
 from jax.experimental.mosaic.gpu import fragmented_array as mgpu_fragments, utils as mgpu_utils
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
@@ -31,6 +30,7 @@ from dew.nn.kernels import launches
 from dew.nn.kernels.templates import (
     axes,
     handoffs,
+    inline_forms,
     mosaic,
     persistent,
     product,
@@ -1131,7 +1131,7 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
         issued: Callable[..., jax.Array] = plgpu.inline_mgpu(
             arg_types=(self.layout, self.lhs, self.rhs),
             return_type=plgpu.ShapeDtypeStruct(acc.shape, jnp.dtype(jnp.float32), layout=self.layout))(
-            _tf32_product)
+            inline_forms.TF32_PRODUCT)
         # The accumulator laid as the product takes it: a fresh one's splat passed in whole left a cast no
         # pass lowers (tf32-dump-sm80 at ca3dd0f0a, a splat to the accumulator's registers).
         return issued(plgpu.layout_cast(acc, self.layout), left, right)
@@ -1189,8 +1189,7 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
             product_of: Callable[..., jax.Array] = plgpu.inline_mgpu(
                 arg_types=(self.layout, self.lhs, *(self.rhs,) * len(rights)),
                 return_type=plgpu.ShapeDtypeStruct(acc.shape, jnp.dtype(jnp.float32), layout=self.layout))(
-                functools.partial(_tiled_product, rows=rows, columns=columns, depth=depth,
-                                  tiles=tuple((m, n, read.index(n)) for m, n in tiles)))
+                TiledProduct(rows, columns, depth, tuple((m, n, read.index(n)) for m, n in tiles)))
             left = (held[:, k * depth:(k + 1) * depth] if held is not None
                     else self._left(lhs.at[:, pl.ds(k * depth, depth)]))
             acc = product_of(plgpu.layout_cast(acc, self.layout), left, *rights)
@@ -1212,6 +1211,22 @@ which `_tiled_product` issues a tile at a time, the fork's own (private there: a
 tests/test_supported_products.py's compile)."""
 
 
+@dataclasses.dataclass(frozen=True)
+class TiledProduct:
+    """`_tiled_product` at its tiles' `rows`, `columns` and `depth` over the `tiles` it issues, as an inlined
+    body of its own type (`plgpu.inline_mgpu`'s), so a launch holding it is keyed by its fields
+    (`kept_lowerings`), not its identity."""
+
+    rows: int
+    columns: int
+    depth: int
+    tiles: tuple
+
+    def __call__(self, ctx, acc, left, *rights):
+        return _tiled_product(ctx, acc, left, *rights, rows=self.rows, columns=self.columns, depth=self.depth,
+                              tiles=self.tiles)
+
+
 def _tiled_product(ctx, acc, left, *rights, rows: int, columns: int, depth: int, tiles: tuple):
     """`acc` plus one depth's products of `left` `[M, depth]` with `rights` (each `[depth, columns]`) on
     `tiles` alone (`MmaIssuer._supported`): each `(m, n, i)` its accumulator's tile at row tile `m` and column
@@ -1225,13 +1240,6 @@ def _tiled_product(ctx, acc, left, *rights, rows: int, columns: int, depth: int,
         at, span = slice(m * rows, (m + 1) * rows), slice(n * columns, (n + 1) * columns)
         acc[at, span] = _MOSAIC_MMA._mma_single_tile(acc[at, span], left[at, slice(0, depth)], rights[index])
     return acc
-
-
-def _tf32_product(ctx, acc, left, right):
-    """`acc + left @ right`, fp32's operands as TF32 by one mma.sync (`MmaIssuer._mma`), inlined: `2 m n k`
-    TF32 FLOPs, its accumulator `[m, n]` and its left operand `[m, k]`."""
-    del ctx
-    return mgpu.mma(acc, left, right)
 
 
 def _added_into(place, value: jax.Array) -> None:

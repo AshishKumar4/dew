@@ -7,7 +7,7 @@ documents, 4096 tokens) through the scan's selector with the template named, und
 output and every input's gradient held to recorded mamba_ssm's on the case's declared draws (check 1,
 `test_selective_template.the_template_is_as_exact_as_mamba_ssm`): the template sums at mamba_ssm's rounding,
 which the portable scan compensates past, so the upstream's own numbers are its reference. What it serves is
-the selector's (`recurrence_chunk.SELECTIVE`: the template qualified on an H100 alone).
+the selector's (`recurrence_selective.SELECTIVE`: the template qualified on an H100 alone).
 """
 
 import functools
@@ -18,7 +18,7 @@ from kernel_matrix import AXES, matrix_cell
 from selective_support import SEEDED_CASES, selective_draw, selective_xla
 from test_selective_template import the_template_is_as_exact_as_mamba_ssm
 
-from dew.nn.kernels import generation, recurrence_chunk
+from dew.nn.kernels import generation, recurrence_selective
 from dew.nn.mixers.mamba import selective_scan as portable
 
 CHOICES = frozenset({"selective_scan"})
@@ -38,7 +38,7 @@ def _taken(case: tuple[tuple[str, str], ...]) -> bool:
     it."""
     named = dict(case)
     *_, dtype, _ = SEEDED_CASES[named["case"]]
-    scan = functools.partial(recurrence_chunk.selective_scan, portable=portable)
+    scan = functools.partial(recurrence_selective.selective_scan, portable=portable)
     arrays = selective_draw(0, named["case"])
     with generation.assumed(named["generation"]), generation.routes() as found:
         jax.eval_shape(functools.partial(selective_xla, dtype=jnp.dtype(dtype), scan=scan), arrays)
@@ -93,7 +93,7 @@ def per_shard(choice: str, kernel: str) -> dict:
     from sharded import Shard
 
     del choice, kernel
-    scan = functools.partial(recurrence_chunk.selective_scan, portable=portable)
+    scan = functools.partial(recurrence_selective.selective_scan, portable=portable)
     names = ("x", "dt", "A", "B", "C", "D", "dy")
 
     def draw(seed: int):
