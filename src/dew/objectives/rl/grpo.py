@@ -456,10 +456,12 @@ class GRPOObjective(TokenScorer):
             raise ValueError(f"oprd_lambda distills within each token's student top-K support toward its "
                              f"teacher, which the batch's {missing} columns carry")
         ids = jnp.asarray(batch[IDS_KEY], jnp.int32)
-        for key in (DISTILLED_SUPPORT_KEY, TEACHER_LOG_PROBS_KEY):
-            if jnp.shape(batch[key])[:2] != ids.shape:
-                raise ValueError(f"{key} has shape {jnp.shape(batch[key])}; a packed support column is "
-                                 f"[rows, width, K] beside {IDS_KEY}, {ids.shape}")
+        shapes = {key: jnp.shape(batch[key]) for key in (DISTILLED_SUPPORT_KEY, TEACHER_LOG_PROBS_KEY)}
+        # One teacher log-probability an entry: a column of another K would broadcast against the support.
+        if len(set(shapes.values())) != 1 or any(len(shape) != 3 or shape[:2] != ids.shape
+                                                 for shape in shapes.values()):
+            raise ValueError(f"the support columns are each [rows, width, K] beside {IDS_KEY}, {ids.shape}, "
+                             f"one teacher log-probability an id; got {shapes}")
 
         def total(policy):
             return self.policy_ratio(terms._replace(policy=policy), effective, keep, importance)[0].total
