@@ -217,12 +217,15 @@ def test_a_budget_inside_a_bucket_returns_the_budget_and_what_the_budget_draws(r
 def test_a_decoder_stating_a_longer_context_draws_past_the_cache_it_opens_by_default(roomy):
     """A decoder whose default cache (`max_seq_len`, 64 slots) a loader opens below the context its checkpoint
     states (`context_length`, 1024): a request past that cache and within the context draws on a cache sized
-    to it (`tasks.cache_ceiling`, the stated context), the tokens a decoder opened at the whole context draws;
-    one past the context is refused, as before."""
+    to it (`tasks.cache_ceiling`, the stated context), the tokens a decoder opened at the whole context draws,
+    its shape bucket's (40 + 100 slots, a 256-slot cache) or, where that bucket passes the context, its own
+    (40 + 600 slots: a 2048-slot bucket, a 640-slot cache); one past the context is refused, as before."""
     capped = TextGeneration(roomy.model.clone(max_seq_len=64, context_length=1024), roomy.variables,
                             sampling=roomy.sampling)
-    prompt, budget = ramp(40), 100
-    np.testing.assert_array_equal(capped(prompt, budget, key=3).tokens, roomy(prompt, budget, key=3).tokens)
+    prompt = ramp(40)
+    for budget in (100, 600):
+        np.testing.assert_array_equal(capped(prompt, budget, key=3).tokens,
+                                      roomy(prompt, budget, key=3).tokens)
     with pytest.raises(ValueError):
         capped(prompt, 1000, key=3)
 

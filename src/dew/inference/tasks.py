@@ -82,6 +82,7 @@ from dew.nn.numerics import Numerics
 from dew.nn.progress import END, Progress
 from dew.nn.projections import packed_like, packed_owned, staged_owned, training_split
 from dew.nn.protocols import (
+    Bounded,
     CacheCapacity,
     Layered,
     StatesVocabulary,
@@ -261,33 +262,46 @@ def shape_bucket(value: int, smallest: int) -> int:
     return value
 
 
-def _bucketed(inputs: ModelInputs, budget: int, ceiling: int | None
+def _bucketed(inputs: ModelInputs, budget: int, ceiling: int | None, opened: int | None = None
               ) -> tuple[ModelInputs, int, int | None]:
     """Return the request at bucket shapes: padded inputs, scan trips and cache capacity.
 
-    A capacity of None leaves the request its own shapes and the model its
-    own cache. That is what a request too large for the ceiling gets, so it
-    is refused where it is refused today, and what one carrying media or
-    logical positions gets: a filler slot holds no media feature and no
-    multi-axis coordinate. One-axis positions, which every source
+    A request whose buckets pass the ceiling keeps its own shapes, and so
+    does one carrying media or logical positions: a filler slot holds no
+    media feature and no multi-axis coordinate. Either takes a cache of its
+    own size (`_own_capacity`) where the model's default cache (`opened`,
+    its `max_seq_len`) does not hold it and the ceiling does; else a
+    capacity of None, the model's own cache, which refuses a request past it
+    where it is refused today. One-axis positions, which every source
     processor's text rows carry, pad like validity: the filler is invalid,
     so its position is never read, and the real tokens keep theirs.
     """
     if ceiling is None or budget < 1:
         return inputs, budget, None
+    own = _own_capacity(inputs.tokens.shape[1] + budget, ceiling, opened)
     # The rows' layout, their coordinates or their flat fields (`laid_coordinates`): one document a row.
     laid = laid_coordinates(inputs.token_fields)
     positions = token_positions(inputs.token_fields)
     if (set(inputs.token_fields) - {VALIDITY_FIELD, POSITIONS_FIELD, COORDINATES_FIELD} or inputs.conditioning
             or (laid is not None and laid.segments is not None)
             or (positions is not None and positions.shape != inputs.tokens.shape)):
-        return inputs, budget, None
+        return inputs, budget, own
     width = shape_bucket(inputs.tokens.shape[1], 64)
     trips = shape_bucket(budget, 1)
     capacity = shape_bucket(width + trips, 64)
     if capacity > ceiling:
-        return inputs, budget, None
+        return inputs, budget, own
     return _padded(inputs, width), trips, capacity
+
+
+def _own_capacity(need: int, ceiling: int, opened: int | None) -> int | None:
+    """The cache a request of `need` slots keeping its own shapes takes (`_bucketed`): whole 64-slot tiles
+    of it within the ceiling, where the model's default cache (`opened`) does not hold it; None, the
+    model's own cache, where that holds it (one program for every such request) or the ceiling does not
+    (refused where it is refused today)."""
+    if (opened is not None and need <= opened) or need > ceiling:
+        return None
+    return min(-(-need // 64) * 64, ceiling)
 
 
 def _padded(inputs: ModelInputs, width: int) -> ModelInputs:
@@ -1925,7 +1939,8 @@ class TextGeneration(_NativeTextTask):
                                           collective=self.mesh is not None,
                                           max_new_tokens=max_new_tokens, default_tokens=self.max_new_tokens,
                                           max_length=self.max_length, key=key)
-            shaped, trips, capacity = _bucketed(inputs, budget, cache_ceiling(self.model))
+            opened = self.model.max_seq_len if isinstance(self.model, Bounded) else None
+            shaped, trips, capacity = _bucketed(inputs, budget, cache_ceiling(self.model), opened)
             generated = generate(cache_sized(self.model, capacity), self.placed, shaped, budget,
                                  key=random_key, sampling=self.controls(sampling),
                                  n=self.n if n is None else n, trips=trips, prefix=self.prefix,
