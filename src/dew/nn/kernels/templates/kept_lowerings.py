@@ -207,9 +207,14 @@ def hooked_program(body) -> tuple[str, bool]:
     """The actual program beside the launch's fixed-tile key. An identity-only parameter or
     callback can still have a display name, but authorizes no lowering or emission reuse. Held by its body
     either way: a local one's identities are its body's, alive while it is (each naming of its kernel
-    rekeyed it)."""
+    rekeyed it). Its values by their types but their placements (`terms.unplaced`): a body runs on each
+    device whatever mesh its values' types name, and a lowering worker typing a carried literal under no mesh
+    named a fused epilogue's kernel apart from its parent's, which typed it under its manual one."""
+    from dew.algebra import terms
+
     if (found := _PROGRAMS.get(body)) is None:
-        key, portable = _hook_key(body)
+        with terms.unplaced():
+            key, portable = _hook_key(body)
         found = _PROGRAMS[body] = hashlib.sha256(repr(key).encode()).hexdigest(), portable
     return found
 
