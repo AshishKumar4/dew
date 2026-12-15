@@ -3,7 +3,8 @@ memory's mixing matrices, each `[H, H]` row's softmax normalized by Sinkhorn's a
 (`norm_swiglu.softmax_sinkhorn`), forward and backward through the kernel on par with XLA's loop from float64.
 
 The kernel under test is the Pallas one, named where the cells run it (its selector, `norm_swiglu.SINKHORN`,
-takes XLA's loop until a receipt measures it): the cells' `CHOICES` are `sinkhorn`.
+takes it wherever its requirements hold, a reverse fitting a thread's registers): the cells' `CHOICES` are
+`sinkhorn`.
 
 What the route serves is read from the selector itself: the normalization traced for its shapes as the case's
 generation with the kernel named, the route its choice reports the kernel.
@@ -39,7 +40,7 @@ def _entry(kernel: str):
     named."""
     def call(logits):
         with generation.chosen(sinkhorn=kernel):
-            if norm_swiglu.sinkhorn_kernel("auto", logits) == "pallas":
+            if norm_swiglu.sinkhorn_kernel("auto", logits, ITERS) == "pallas":
                 return norm_swiglu.softmax_sinkhorn(logits, ITERS, EPS, portable)
             return portable(logits)
     return call
@@ -64,13 +65,13 @@ def supported(case: dict[str, str]) -> bool:
 
 CASES = (
     ('sm90', 'float32', '4'),
-    ('sm90', 'float32', '8'),
+    ('sm90', 'float32', '5'),
     ('sm90', 'bfloat16', '4'),
-    ('sm90', 'bfloat16', '8'),
+    ('sm90', 'bfloat16', '5'),
     ('sm80', 'float32', '4'),
-    ('sm80', 'float32', '8'),
+    ('sm80', 'float32', '5'),
     ('sm80', 'bfloat16', '4'),
-    ('sm80', 'bfloat16', '8'),
+    ('sm80', 'bfloat16', '5'),
 )
 """The cells' cases, each its axis values in `AXES`' order: every combination the route serves."""
 

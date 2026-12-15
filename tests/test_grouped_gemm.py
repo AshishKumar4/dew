@@ -455,33 +455,39 @@ def test_products_joined_along_their_depths_walk_in_place_on_par_with_float64():
 
 
 @pytest.mark.parametrize("hooked", [False, True], ids=["plain", "epilogue"])
-@pytest.mark.parametrize("generation_name", ["sm90", "sm100"])
-def test_an_fp32_products_parts_are_one_launch_on_par_with_float64(generation_name, hooked):
+@pytest.mark.parametrize(("generation_name", "gradient"), [("sm90", False), ("sm100", False), ("sm90", True)],
+                         ids=["sm90", "sm100", "sm90-kernel-gradient"])
+def test_an_fp32_products_parts_are_one_launch_on_par_with_float64(generation_name, gradient, hooked):
     """An fp32 product asked at the highest precision runs as its operands' bf16 parts in one launch, its
     epilogue on the whole sum, on par with XLA's fp32 product against float64 (check 1, row 16795): an
     H100's launch forms them (`mosaic_gpu.formed_count`: its fp32 rows, read once, formed in registers a
-    step beside its matrix's streamed parts); a B200's, whose products issue apart from its consumers, runs
-    their six terms joined end to end along their depth (`gemm._in_parts`; a launch a term had written the
-    fp32 sum and read it back each)."""
+    step beside its matrix's streamed parts; a kernel gradient's, each consumer its share of a step's rows
+    and the whole cotangent, `mosaic_tgmm._formed_stages`); a B200's, whose products issue apart from its
+    consumers, runs their six terms joined end to end along their depth (`gemm._in_parts`; a launch a term
+    had written the fp32 sum and read it back each)."""
     sizes = jnp.asarray([96, 160], jnp.int32)
 
     def draw(seed):
         rng = np.random.default_rng(seed)
         return (jnp.asarray(rng.normal(size=(256, 128)), jnp.float32),
-                jnp.asarray(rng.normal(size=(2, 128, 256)) / 8, jnp.float32))
+                jnp.asarray(rng.normal(size=(256, 256) if gradient else (2, 128, 256)) / 8, jnp.float32))
 
     def product(kernel, dtype=jnp.float32):
         def run(x, w):
+            options = {"out_dtype": dtype, "precision": jax.lax.Precision.HIGHEST, "interpret_on_cpu": True}
             with generation.assumed(generation_name), generation.chosen(grouped_matmul=kernel):
-                return gemm.gemm(x.astype(dtype), w.astype(dtype), sizes, out_dtype=dtype,
-                                 precision=jax.lax.Precision.HIGHEST, interpret_on_cpu=True,
-                                 epilogue=Hook(jnp.tanh) if hooked else NO_HOOK)
+                if gradient:
+                    return gemm.gemm_t(x.astype(dtype), w.astype(dtype), sizes,
+                                       epilogue=jnp.tanh if hooked else None, **options)
+                return gemm.gemm(x.astype(dtype), w.astype(dtype), sizes,
+                                 epilogue=Hook(jnp.tanh) if hooked else NO_HOOK, **options)
         return run
 
     with tuning.seen() as launched:
         jax.eval_shape(product("mosaic"), *draw(0))
+    op = grouped_matmul.MosaicTgmm if gradient else grouped_matmul.MosaicGmm
     rows = [(each.arguments.arguments["tokens"].shape[1], each.arguments.arguments["tokens"].dtype)
-            for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
+            for each in launched if isinstance(each.op, op)]
     assert rows == {"sm90": [(128, jnp.float32)], "sm100": [(6 * 128, jnp.bfloat16)]}[generation_name], rows
     assert_as_exact(jax.jit(product("mosaic")), jax.jit(product("xla")), draw, "fp32 parts in one launch",
                     seeds=SEEDS, truth_fn=product("xla", jnp.float64))
@@ -490,7 +496,7 @@ def test_an_fp32_products_parts_are_one_launch_on_par_with_float64(generation_na
 @COMPILES_ON_CPU
 def test_an_fp32_products_formed_parts_compile_within_an_h100s_resources():
     """`mosaic_gpu.formed_count` on a compile-only H100: a mixture's expert projection at the highest
-    precision and its input gradient, each one launch forming its fp32 rows' bf16 parts in registers (row
+    precision and its input and kernel gradients, each one launch forming its fp32 operands' bf16 parts (row
     16795), within its shared memory and registers."""
     import fla_gdn_support as support
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
@@ -500,10 +506,10 @@ def test_an_fp32_products_formed_parts_compile_within_an_h100s_resources():
 
     def step(x, w, dy):
         sizes = jnp.full((experts,), rows // experts, jnp.int32)
-        def projected(x):
+        def projected(x, w):
             return gemm.gemm(x, w, sizes, out_dtype=jnp.float32, precision=jax.lax.Precision.HIGHEST)
-        out, pull = jax.vjp(projected, x)
-        return out, pull(dy)
+        out, pull = jax.vjp(projected, x, w)
+        return out, *pull(dy)
 
     operands = shaped((rows, depth)), shaped((experts, depth, width)), shaped((rows, width))
     with generation.chosen(grouped_matmul="mosaic"):
@@ -581,9 +587,11 @@ def test_an_amperes_gpt_oss_forward_takes_a_half_swizzle_width_beside_its_odd_wi
     assert even.block_n % 64 == 0, even
 
 
-def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_leaves_partial():
-    """`mosaic_tgmm.ragged_rows`: each partial share's rows past the depth stored nowhere (row 2295:
-    one consumer's 64 x 192 tile ran behind Triton's). Its three 64-column atoms split two and one, so the
+def test_a_hoppers_kernel_gradient_takes_a_cooperative_tile_whole_or_its_depth_leaves_partial():
+    """`MosaicTgmm._ragged`: a depth some count of consumers' rows divides keeps whole tiles (GPT-OSS's
+    2880, fifteen of three consumers' 192), one no count divides (2752) a cooperative tile whose partial
+    share's rows past the depth are stored nowhere (`mosaic_tgmm.ragged_rows`; row 2295: one consumer's 64 x
+    192 tile ran behind Triton's). A 128-row tile's three 64-column atoms at 2880 split two and one, so the
     launch's own count, at the classes it states, is every place's over its walk (row 16238)."""
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     sizes = jax.ShapeDtypeStruct((128,), jnp.int32)
@@ -595,9 +603,12 @@ def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_le
         tile = launch.derived(bound, target)
         assert tile is not None and launch.legal(bound, tile, target)
         assert launch.candidate(bound, tile, target)
+        assert tile.warpgroups > 1 and 2880 % tile.block_m == 0, tile
         cooperative = tiling.Tiles(128, 192, 64, 2, 1, warpgroups=2, family="wgmma")
-        assert 2880 % cooperative.block_m and launch.legal(bound, cooperative, target) and launch.candidate(
-            bound, cooperative, target)
+        ragged = launch.bind(bf16((32768, 2752)), bf16((32768, 2880)), sizes, (), out_dtype="float32",
+                             interpret=False)
+        assert 2752 % cooperative.block_m and 2752 % 192 and launch.legal(ragged, cooperative, target) and (
+            launch.candidate(ragged, cooperative, target))
         lowered = functools.partial(mosaic_tgmm.tgmm, tiles=cooperative, out_dtype=jnp.float32,
                                     multiprocessors=132, interpret=False)
         # Lowered for an H100 whatever the lane's GPU: Mosaic reads the architecture from the abstract

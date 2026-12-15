@@ -332,7 +332,10 @@ def test_fp32_tf32_grouped_and_dense_gemm_derives_and_compiles_on_mosaic(gpu: st
         # bf16 parts (`mosaic_gpu.formed_count`), the other families' take none.
         high_ba = gmm_launch.bind(f32((256, 128)), f32((2, 128, 128)), sizes, out_dtype="float32",
                                   trans_rhs=(gpu == "sm90"), interpret=False, dense=False, exact_sums=True)
+        high_dw = tgmm_launch.bind(f32((256, 128)), f32((256, 128)), sizes, out_dtype="float32",
+                                   interpret=False, dense=False, exact_sums=True)
         assert (gmm_launch.derived(high_ba, target) is not None) == (gpu == "sm90")
+        assert (tgmm_launch.derived(high_dw, target) is not None) == (gpu == "sm90")
         from jax.core import ShapedArray
 
         with generation.chosen(grouped_matmul="mosaic"):

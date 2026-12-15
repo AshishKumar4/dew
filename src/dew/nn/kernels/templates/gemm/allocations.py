@@ -213,9 +213,10 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
     staged = side_columns(family, part[1], read, epilogue_axes)
     sides = family.staging('side', [(axes.named(axes.held(side_axes), axes.run_columns(
                                          {'rows': part[0], 'columns': staged}, side_axes)), typed(side))
-                                    for side_axes, side in zip(epilogue_axes, epilogue_dtypes, strict=True)])
+                                    for side_axes, side in zip(epilogue_axes, epilogue_dtypes, strict=True)],
+                            tiles.warpgroups)
     held = family.staging('fixed', [(axes.named(axes.held(prologue_axes[i]), extent),
-                                     typed(prologue_dtypes[i])) for i in fixed])
+                                     typed(prologue_dtypes[i])) for i in fixed], tiles.warpgroups)
     shared = packing.shared_decode(tiles, interpret=interpret)
     # A swapped call's rows of codes beside a 16-bit matrix, each consumer's converted on its own (row 5387).
     own_rows = packing.converted(rhs_dtype, dtype)
@@ -309,7 +310,8 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
                      prologue_axes: tuple, prologue_dtypes: tuple, out_dtype, k_major: bool = False,
                      step_scaled: bool = False, block_scaled: bool = False, unstaged: bool = False,
                      gathered: tuple[bool, ...] = (False, False), interpret: bool = False,
-                     whole: bool = False, parts: tuple[int, int] | None = None) -> Allocations:
+                     whole: bool = False, parts: tuple[int, int] | None = None,
+                     formed: int | None = None) -> Allocations:
     """Dew: `tgmm`'s allocations at `tiles` (`Allocations`): a ring for the rows, the cotangent and each
     prologue side operand with rows that follows the steps (`stepped_sides`), each side operand without rows'
     staging, the consumers' meeting where they prepare their stages (not `unstaged`, `rows_unstaged`), and
@@ -320,7 +322,9 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
     are rewritten (`unstaged` false, `Allocations.apart`), and `whole`, whether every store is a whole tile
     (`stores_whole`). `parts`, its cotangent's columns in parts (`column_parts`): a block and an
     accumulator each. `step_scaled`, a step's row of scales streamed beside its rings; `block_scaled`, both
-    operands' block-scale tiles (a rows-contiguous call's, `_scale_tiles`)."""
+    operands' block-scale tiles (a rows-contiguous call's, `_scale_tiles`). `formed`, an fp32 product's bf16
+    parts (`mosaic_gpu.formed_count`), which each consumer forms of its depth share of the rows' stage and of
+    the cotangent's whole, staged in buffers of its own (`mosaic_tgmm._formed_stages`)."""
     block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
     stepped, _, fixed = stepped_sides(family, prologue_axes, 'rows')
     extent = {'rows': block_k, 'depth': block_m}
@@ -332,7 +336,7 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
               **{f'ring_{2 + position}': (axes.named(axes.held(prologue_axes[i]), extent),
                                           prologue_dtypes[i]) for position, i in enumerate(stepped)}}
     held = family.staging('fixed', [(axes.named(axes.held(prologue_axes[i]), extent),
-                                     typed(prologue_dtypes[i])) for i in fixed])
+                                     typed(prologue_dtypes[i])) for i in fixed], tiles.warpgroups)
     # Two consumers meet at their halves' boundaries (`_staged_halves`); one meets none, nor do two reading
     # their stages as loaded.
     meeting = (family.meeting(tiles.warpgroups),) if tiles.warpgroups > 1 and not unstaged else ()
@@ -344,7 +348,10 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
         blocks = {**blocks, 'ring_1': ((block_k, parts[0]), rhs_dtype),
                   TAIL: ((block_k, parts[1]), rhs_dtype)}
     shared = () if gathered[1] else ('ring_1',) if parts is None else ('ring_1', TAIL)
-    return Allocations(blocks, (held['fixed_smems'], held['fixed_barriers'], *meeting),
+    parted = () if formed is None else tuple(
+        family.staged_memory((tiles.warpgroups, formed, block_k, columns), jnp.bfloat16)
+        for columns in (tiles.share, block_n))
+    return Allocations(blocks, (held['fixed_smems'], held['fixed_barriers'], list(parted), *meeting),
                        ((part, jnp.dtype(out_dtype)),),
                        tuple(((tiles.share, width), jnp.float32) for width in columns),
                        shared, () if interpret else gathered_rings(gathered),
