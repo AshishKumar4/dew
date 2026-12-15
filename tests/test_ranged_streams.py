@@ -387,8 +387,8 @@ def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_t
         compiled = jax.jit(algebra.rewritten(step, kernels=True)).lower(*jax.tree.map(
             lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=placed),
             (variables, streams))).compile()
-    xla = sorted(name for name, instruction in hlo_instructions(compiled).items()
-                 if "dot" in {instruction.op, *instruction.fused} or instruction.target.startswith("__cublas"))
+    xla = sorted(name for name, each in hlo_instructions(compiled).items()
+                 if "dot" in {each.op, *each.fused} or each.target.startswith("__cublas"))
     assert not xla, xla
     if rematerialized:
         return
