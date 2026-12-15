@@ -949,7 +949,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                 out = unshifted_output(out, applied)
             changes = {} if written is None or store is None else {
                 name: value for name, value in written.items() if value is not store.get(name)}
-            return (out if span is None else SpanCarry(out, span.closed(out))), changes
+            return (out if span is None else span.carried(out)), changes
 
         stepped = (functools.partial(step, row=jax.tree.map(lambda leaf: leaf[0], read_rows))
                    if count == 1 and read_rows is not None else step)

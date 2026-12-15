@@ -494,6 +494,10 @@ class SpanState:
             self.finished, (out - self.opened).astype(self.finished.dtype), index, 0)
         return SpanState(out, finished, written, index + 1)
 
+    def carried(self, out: jax.Array) -> SpanCarry:
+        """The stream past the sub-block that ends at `out` beside the state past it (`closed`)."""
+        return SpanCarry(out, self.closed(out))
+
 
 class SpanCarry(NamedTuple):
     """The stream and its `SpanState`, what a scan over a residual-read pass's sub-blocks carries and returns
