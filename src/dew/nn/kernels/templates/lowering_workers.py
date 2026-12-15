@@ -38,7 +38,7 @@ from typing import TYPE_CHECKING
 import jax
 import numpy as np
 
-from dew import _cache, _isolated, _records
+from dew import _cache, _isolated, _pool, _records
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import compiling, kept_lowerings
 
@@ -256,11 +256,9 @@ def _most() -> int:
     """The most workers this process starts: as many programs as its share of its host compiles at once
     (`compiling.compile_threads` over the CPUs its share holds) and its share of the host's memory holds
     (`WORKER_BYTES` each), its CPUs and memory each a share of the host's among its pool's processes there
-    (`dew.data.dataset.Host.current`), so a host's eight processes start no more than one would."""
-    from dew.data.dataset import Host
-
-    host = Host.current()
-    return max(1, min(compiling.compile_threads(allowed=host.cpus), host.memory // WORKER_BYTES))
+    (`dew._pool.host_resources`), so a host's eight processes start no more than one would."""
+    cpus, memory = _pool.host_resources()
+    return max(1, min(compiling.compile_threads(allowed=cpus), memory // WORKER_BYTES))
 
 
 class _Workers:
