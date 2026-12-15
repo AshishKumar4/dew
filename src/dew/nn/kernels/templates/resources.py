@@ -706,12 +706,18 @@ def register_programs(family: "Family", consumers: int, registers: int | None = 
     most = resident_warpgroups() // groups
     if held:
         most = min(most, facts().registers // held)
-    # A residency whose registers no split of its roles holds (`role_split_holds`: a producer's floor past its
-    # entry share, a joined role's share below setmaxnreg's least) holds none of the launch, so a lower
-    # residency is asked; a program with no producer (`floor` 0) holds the entry share, splitting nothing.
-    return next((n for n in range(most, 0, -1)
-                 if (not floor or role_split_holds(_raised_weights(consumers, shares), n, producer))
-                 and need <= family.registers(consumers, n, producer, joined=joined)), 0)
+    def holds(n: int) -> bool:
+        # A residency whose entry share holds the consumers' need and the producer's floor runs every
+        # warpgroup there, moving none (`moves_registers`), whatever a split would give; one past it moves
+        # registers, which only a split of its roles that holds (`role_split_holds`: a producer's floor past
+        # its entry share, a joined role's share below setmaxnreg's least hold none) can; a program with no
+        # producer splits nothing.
+        if floor and max(need, floor) <= entry_registers(groups, n):
+            return True
+        return ((not floor or role_split_holds(_raised_weights(consumers, shares), n, producer))
+                and need <= family.registers(consumers, n, producer, joined=joined))
+
+    return next((n for n in range(most, 0, -1) if holds(n)), 0)
 
 
 @dataclasses.dataclass(frozen=True)
