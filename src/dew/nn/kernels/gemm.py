@@ -2147,7 +2147,10 @@ def _prologue_pulled(prologue, lhs, arrays: tuple, d, matrix, group_sizes, prior
         outputs = (*gradients, operand) if emit_operand else gradients
         return outputs if live is None else tuple(jnp.where(live, each, 0) for each in outputs)
 
-    hook = ColumnLocal(pulled) if column_local(prologue) else pulled  # as its prologue is declared
+    # As its prologue is declared: column-local, each row its own where the prologue's is (a grouped call's,
+    # `_entrywise`), so a launch binds it on its tiles whole (`locality.bound`), never handed off.
+    rows_local = isinstance(prologue, ColumnLocal) and prologue.rows_local
+    hook = ColumnLocal(pulled, rows_local=rows_local) if column_local(prologue) else pulled
     sides = (*(() if prior is None else (prior,)), lhs, *arrays)
     axes = (('rows', 'columns'),) * len(sides)
     if grouped:
