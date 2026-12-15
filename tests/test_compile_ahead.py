@@ -94,27 +94,33 @@ def need_ahead(trainer, rows) -> int:
 
 
 
-def test_a_scanned_steps_replicated_vectors_reduce_after_its_layers_scan():
-    """A step over two compile-only H100s splitting its matrices (fsdp 2, the default layout's) whose scanned
-    layers each read their norms' [1024] scales whole: each layer's scale gradients, stored by the scan, are
-    reduced across the devices after it (`memory.COLLECTIVES`' code motion bound), not an all-reduce a layer
-    inside it, where XLA's default bound of 10 KiB kept the scan's stored gradients, 12 KiB a scale, in it
-    (row 16816)."""
+def test_a_steps_collective_options_reduce_a_scans_stored_gradients_once_after_it():
+    """A scan over two compile-only H100s storing each trip's gradient of a replicated f32[4096] weight (rows
+    split over the devices: each trip's all-reduced, 64 KiB stacked over its four trips) is reduced once
+    after the scan under the step's collective options (`memory.COLLECTIVES`' code motion bound), where XLA's
+    default bound of 10 KiB kept an all-reduce a trip inside it (row 16816)."""
+    from jax.sharding import NamedSharding
+    from jax.sharding import PartitionSpec as P
     from sharded import between_devices
 
-    from dew.nn.kernels import generation
     from dew.telemetry.trace import collective
-    from dew.training.ahead import compile_ahead
+    from dew.training.memory import COLLECTIVES
 
-    model = models.build("causal_transformer", vocab_size=VOCAB, **{**TINY_DECODER, "emb_features": 1024,
-                                                                     "mlp_features": 1024, "num_heads": 8})
-    trainer = Trainer(LMObjective(model, SEQ_LEN), optax.sgd(1e-3), key=jax.random.key(0),
-                      mesh=MeshSpec(fsdp=2).build(gpus("sm90", 2)))
-    with generation.chosen(layer_scan="scanned"):
-        compile_ahead(trainer, token_rows(VOCAB, BATCH, SEQ_LEN + 1))
-    looped = [(op.op, op.runs, op.shapes) for op in between_devices(trainer.executable)
+    mesh = jax.sharding.Mesh(np.array(gpus("sm90", 2)), ("fsdp",))
+
+    def gradients(rows, weight):
+        def trip(carry, row):
+            return carry, jax.grad(lambda held: jnp.sum(jnp.tanh(row * held)))(weight)
+        return jax.lax.scan(trip, 0.0, rows)[1]
+
+    split, whole = NamedSharding(mesh, P(None, "fsdp")), NamedSharding(mesh, P())
+    lowered = jax.jit(gradients, in_shardings=(split, whole), out_shardings=whole).lower(
+        jax.ShapeDtypeStruct((4, 16, 4096), jnp.float32), jax.ShapeDtypeStruct((4096,), jnp.float32))
+    looped = [(op.op, op.runs) for op in between_devices(lowered.compile(dict(COLLECTIVES)))
               if collective(op.op) == "all-reduce" and op.runs > 1]
     assert not looped, looped
+
+
 
 def test_a_bfloat16_decoders_step_compiles_ahead_for_an_a100():
     """A custom VJP in the bf16 decoder must not prevent recognition during lowering."""
