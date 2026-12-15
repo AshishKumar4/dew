@@ -263,3 +263,21 @@ def test_a_step_built_with_its_evaluations_needs_their_room_beside_the_state_onc
             beside = memory.output - memory.alias + held - among
             room = admitted(stood, memory.argument, beside, memory.temp)
             assert room is not None and room >= 0, (room, memory, held, among)
+
+
+def test_a_step_whose_temporaries_its_partitioned_pool_holds_once_is_admitted():
+    """A GPU's preallocated pool, spatially partitioned as XLA's default leaves it (a CPU standing in for an
+    H100), admits a step whose temporaries take three fifths of its limit beside nothing else: its
+    temporaries are held once, as a step runs them (an L4 ran 24 steps at 85% of its pool beside a batch
+    prefetched each step, partitioned or not), and a step past its limit is not admitted."""
+    from model_support import memory_limited_to
+
+    from dew.training.ahead import stand_in_gpus
+    from dew.training.memory import admitted
+
+    limit = 2 ** 30
+    device = jax.devices("cpu")[0]
+    with stand_in_gpus([device], memory_limited_to(limit)):
+        held, past = (admitted([device], 0, 0, temporaries) for temporaries in (limit * 3 // 5, limit + 1))
+    assert held is not None and held >= 0, held
+    assert past is not None and past < 0, past
