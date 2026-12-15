@@ -605,6 +605,7 @@ pub fn rates(target: &TargetSpec, device: bool) -> Rates {
     let lanes = match (vector, held) {
         (Some(v), Some(_)) => Some(v / 2.0),
         (v, None) => v,
+        (None, Some(_)) => None,
     };
 
     let half = arch.rates.global_reduction_requests_per_clock;
@@ -941,7 +942,11 @@ pub const fn wave(multiprocessors: Option<i64>, resident: i64) -> i64 {
 }
 
 pub const fn spread(programs: i64, over: i64) -> i64 {
-    programs.div_ceil(over)
+    if programs >= 0 {
+        (programs + over - 1) / over
+    } else {
+        programs / over
+    }
 }
 
 pub fn waved_spans(blocks: i64, programs: i64, wave_size: i64) -> i64 {

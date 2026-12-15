@@ -8,16 +8,7 @@ import functools
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
-from dew._rime.facts import (
-    Chain,
-    SegmentSteps,
-    Stated,
-    Work,
-    by_buffer,
-    followed,
-    most,
-    repeated,
-)
+from dew._rime.facts import Chain, SegmentSteps, Stated, Work, by_buffer, followed, most, repeated
 
 
 @dataclasses.dataclass(frozen=True)

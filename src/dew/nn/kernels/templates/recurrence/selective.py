@@ -32,15 +32,7 @@ from dew._rime.facts import Stated
 from dew.nn import derivative_kinds, derivatives, precision
 from dew.nn.kernels import generation, launches, recurrence_algebra as algebra, targets, tuning
 from dew.nn.kernels.chunked_launch import Forked, zero_padded
-from dew.nn.kernels.templates import (
-    base,
-    emission,
-    mosaic,
-    report,
-    resources,
-    scan as block_scan,
-    swizzling,
-)
+from dew.nn.kernels.templates import base, emission, mosaic, report, resources, scan as block_scan, swizzling
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.recurrence import mainloop
 

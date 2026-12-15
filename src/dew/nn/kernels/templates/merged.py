@@ -43,13 +43,7 @@ from dew.nn.decode_geometry import ungrouped_rows
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import generation, launches, selection, targets, tuning
-from dew.nn.kernels.templates import (
-    attention_algebra as algebra,
-    emission,
-    emitted,
-    merged_mosaic,
-    report,
-)
+from dew.nn.kernels.templates import attention_algebra as algebra, emission, emitted, merged_mosaic, report
 from dew.nn.kernels.templates.attention import Initial, Kind, kept_dtype, kinds_of, output_hooked_rows
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side

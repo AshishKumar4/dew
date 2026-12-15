@@ -36,7 +36,6 @@ from jax.experimental.pallas import triton as pltriton
 from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew import _records
-from dew._rime import facts as multiprocessor
 from dew._rime.facts import (
     ISSUED_UNITS,
     Chain,
@@ -201,7 +200,7 @@ class _Shared:
     indexed: frozenset = frozenset()
     """Its arrays its threads' places and constants alone decide (`provenance.indexed`): no registers'
     array (`liveness.words`)."""
-    control: multiprocessor.Control | None = None
+    control: targets.Control | None = None
     """Its control primitives' instructions a warp as its kernel's architecture lowers them
     (`Architecture.control`, `_Counting.controlled`); None where unmeasured, or for no Mosaic GPU kernel."""
     threads: int = resources.THREADS
@@ -556,7 +555,7 @@ def _transforms(equation) -> tuple[dict, dict]:
     return trees, split
 
 
-def _called(equation, control: multiprocessor.Control, picked: Callable[[Sequence], bool]) -> float:
+def _called(equation, control: targets.Control, picked: Callable[[Sequence], bool]) -> float:
     """A warpgroup product's call's instructions a warp past its own (`Control.product`) and its tensor
     instructions (`_product`): each shared-memory operand (a ref) its step to each of the call's further
     instructions (`Control.advance`) and, where a ring's slot a walk's counter picks holds it (`picked`

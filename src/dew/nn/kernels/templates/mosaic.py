@@ -25,9 +25,9 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew import _cache, _records
+from dew._rime.facts import Stated
 from dew.algebra import bits
 from dew.nn import derivative_kinds, derivatives
-from dew._rime.facts import Stated
 from dew.nn.kernels import generation, launches
 from dew.nn.kernels.templates import (
     across,

@@ -14,13 +14,14 @@ import numpy as np
 from flax.linen.dtypes import canonicalize_dtype, promote_dtype
 from flax.typing import Dtype, PrecisionLike
 
+from dew._rime.op_work import eight
+
 from ... import _facts
 from ..derivative_kinds import KernelGlue, Protected
 from ..derivatives import Realization, Statement, bind, held_together
 from ..precision import accumulated, at_least_fp32, ragged, rounded_operand, scaled_partial, stated_algorithm
 from . import generation, targets
 from .templates.product import SCALE_DEPTH
-from dew._rime.op_work import eight
 
 
 def interpreted(interpret_on_cpu: bool) -> bool:

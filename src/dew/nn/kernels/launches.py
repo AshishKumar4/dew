@@ -26,9 +26,9 @@ def triton_rules() -> dict:
     """Triton's rules, including Dew's, before either hook admission or the first launch."""
     from jax._src.pallas.triton import lowering
 
+    from dew._rime.op_work import reduced_precision
     from dew.algebra import scaled
     from dew.nn import derivatives, division
-    from dew._rime.op_work import reduced_precision
 
     with _REGISTERING:
         derivatives.triton_lowerings()
@@ -64,9 +64,9 @@ def mosaic_gpu_rules() -> dict:
     """One complete registry for hook admission and launch, even on concurrent traces (row 13752)."""
     from jax._src.pallas.mosaic_gpu import core, lowering
 
+    from dew._rime.op_work import reduced_precision
     from dew.algebra import scaled
     from dew.nn import division
-    from dew._rime.op_work import reduced_precision
 
     with _REGISTERING:
         _register_mosaic_gpu(jax.lax.reduce_precision_p, reduced_precision)

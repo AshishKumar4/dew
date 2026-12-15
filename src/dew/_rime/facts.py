@@ -12,7 +12,7 @@ import functools
 import itertools
 import math
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 import _rime
 
@@ -101,14 +101,22 @@ TPU_PASSES: dict[str, int] = {
 }
 
 
+class _HasRimeHandle(Protocol):
+    @property
+    def _rime_handle(self) -> TargetHandle: ...
+
+
+type TargetLike = TargetHandle | _HasRimeHandle
+
+
 @functools.cache
-def rates(target: object, *, device: bool) -> Rates:
+def rates(target: TargetLike, *, device: bool) -> Rates:
     """Cached per-second unit rates for `target` (per-SM or whole-device), computed in Rust."""
     return _rime.facts_rates(target, device=device)
 
 
 @functools.cache
-def core_rates(target: object) -> Rates:
+def core_rates(target: TargetLike) -> Rates:
     """Cached single-program rates on `target` (including TPU core HBM share), computed in Rust."""
     return _rime.facts_core_rates(target)
 

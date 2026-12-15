@@ -23,6 +23,7 @@ from .templates.product import NVFP4, SCALE_DEPTH
 
 if TYPE_CHECKING:
     from dew._rime import facts as unit_cost
+
     from .templates import mosaic
     from .templates.gemm import allocations
 

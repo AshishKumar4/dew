@@ -166,8 +166,10 @@ def kernel_summary(kernels: Sequence[tuple[str, int, int, int]], steps: int) -> 
     if not kernels:
         raise ValueError("the trace holds no device kernels")
     devices = sorted({device for *_, device in kernels})
-    figures = trace.window_totals([[(name, start, end) for name, start, end, owner in kernels if owner == device]
-                             for device in devices])
+    figures = trace.window_totals([
+        [(name, start, end) for name, start, end, owner in kernels if owner == device]
+        for device in devices
+    ])
     scale = 1e-6 / steps / len(devices)
     records = [(name, start, end) for name, start, end, _ in kernels]
     by_category, _ = kernel_totals(records, kernel_category)

@@ -22,8 +22,8 @@ from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import arith, func
 from jax.typing import DTypeLike
 
-from dew.nn.kernels import generation, targets
 from dew._rime.facts import Work, most, repeated
+from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates.provenance import mgpu_layout
 
 LANES = mgpu_utils.WARPGROUP_SIZE

@@ -11,9 +11,9 @@ from typing import Literal, NamedTuple, overload
 import jax
 import jax.numpy as jnp
 
-from dew.algebra import means
 from dew._rime import facts as cost
 from dew._rime.facts import Work
+from dew.algebra import means
 from dew.nn import programs
 from dew.nn.decode_geometry import grouped_rows, ungrouped_rows
 from dew.nn.kernels import generation, targets, tuning

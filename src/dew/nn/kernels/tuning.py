@@ -382,8 +382,9 @@ _KINDS = (
          lambda stored: _located(_field(_records.text, stored.get("class"), "class"))),
     _Kind("function", lambda value: isinstance(value, types.FunctionType), _function_name,
          lambda stored: _located_function(_field(_records.text, stored.get("function"), "function"))),
-    _Kind("rime", lambda value: isinstance(value, _rime_facts.VALUE_TYPES), lambda value: type(value).__name__,
-          _rime_value, beside=lambda value: {"args": encoded(value.__reduce__()[1])}),
+    _Kind("rime", lambda value: isinstance(value, _rime_facts.VALUE_TYPES),
+          lambda value: type(value).__name__, _rime_value,
+          beside=lambda value: {"args": encoded(value.__reduce__()[1])}),
     _Kind("dataclass", dataclasses.is_dataclass, lambda value: _named(type(value)), _dataclass,
          beside=lambda value: {"fields": {field.name: encoded(getattr(value, field.name))
                                           for field in dataclasses.fields(value) if field.init}}),
