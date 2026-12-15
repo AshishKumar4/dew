@@ -195,6 +195,43 @@ def test_a_gather_through_a_generated_table_keeps_the_rows_its_caller_states():
     assert gathered("[[[[0,0]],[[0,1]]]]") == (frozenset({(0, 0)}), frozenset({(0, 1)}))
 
 
+def test_a_value_named_past_a_nested_fusions_result_is_kept_inside():
+    """Walk nested fusions through the output slot read by the caller."""
+    from live_buffers_support import read
+
+    def made(outer: str) -> set[str]:
+        module = module_bytes(
+            "HloModule m, entry_computation_layout={(f32[2]{0})->f32[2]{0}}\n\n"
+            "inner {\n  p = f32[2]{0} parameter(0)\n  ROOT c = f32[2]{0} bitcast(p)\n}\n\n"
+            "paired {\n  r = f32[2]{0} parameter(0)\n  s = f32[2]{0} parameter(1)\n"
+            "  ROOT both = (f32[2]{0}, f32[2]{0}) tuple(r, s)\n}\n\n"
+            f"outer {{\n  q = f32[2]{{0}} parameter(0)\n{outer}}}\n\n"
+            "ENTRY e {\n  a = f32[2]{0} parameter(0)\n"
+            '  ROOT f = f32[2]{0} fusion(a), kind=kCustom, calls=outer, metadata={op_name="jit(f)/g"}\n}\n')
+        assignment = read(empty_assignment(), module)
+        by_name = {op.name: op for op in assignment.instructions.values()}
+        for name, key in (("m", "conv"), ("k", "other")):
+            if name in by_name:
+                by_name[name].frontend_attributes.map[checkpoint_key(0, key)] = ""
+        return {value.name for value in assignment.made_within(by_name["q"].id)}
+
+    # Past a nested fusion's single result.
+    assert made("  i = f32[2]{0} fusion(q), kind=kLoop, calls=inner\n"
+                "  m = f32[2]{0} exponential(i)\n"
+                "  ROOT x = f32[2]{0} negate(m)\n") == {"conv"}
+    # Past its tuple result's element the operand reaches, not another's (a constant's).
+    assert made("  z = f32[2]{0} constant({0, 0})\n"
+                "  i = (f32[2]{0}, f32[2]{0}) fusion(q, z), kind=kLoop, calls=paired\n"
+                "  first = f32[2]{0} get-tuple-element(i), index=0\n"
+                "  second = f32[2]{0} get-tuple-element(i), index=1\n"
+                "  m = f32[2]{0} exponential(first)\n"
+                "  k = f32[2]{0} exponential(second)\n"
+                "  ROOT x = f32[2]{0} add(m, k)\n") == {"conv"}
+    # The outer body's own result is its output's buffer.
+    assert made("  i = f32[2]{0} fusion(q), kind=kLoop, calls=inner\n"
+                "  ROOT m = f32[2]{0} exponential(i)\n") == set()
+
+
 def layered(rows, weights):
     """A stack of layers `weights` [layers, width, width] scanned over the batch `rows` [rows, width], each
     layer's named output "hidden" saved alone: its gradient's stack of those outputs, [layers, rows, width],
