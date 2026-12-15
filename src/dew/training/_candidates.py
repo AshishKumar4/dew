@@ -54,6 +54,7 @@ from dew.telemetry.instrumentation import Origins, entry_weights
 from dew.training._lowering import Routed, kernel_report, routed
 from dew.training._windows import window_shapes
 from dew.training.ahead import stepping_whole, whole_steps
+from dew.training.candidate import Candidate
 from dew.training.diloco import group_of
 from dew.training.distributed import microbatch, microbatch_shapes
 from dew.training.memory import layer_gathers, resident_on, step_options, unlimited
@@ -69,7 +70,7 @@ from dew.training.narrow import (
     state_reads,
     stored_root,
 )
-from dew.training.planning import Candidate, splits
+from dew.training.planning import splits
 from dew.training.stages import StageLocal
 from dew.training.staging import fetched_state
 from dew.training.transaction import (

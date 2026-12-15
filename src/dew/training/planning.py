@@ -23,7 +23,6 @@ from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import jax
-import jax.extend.core as jcore
 import numpy as np
 from flax import linen as nn
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
@@ -38,7 +37,6 @@ from dew.data.dataset import rows_of
 from dew.distributed.placement import (
     Layout,
     MeshSpec,
-    Placement,
     device_bytes,
     explicit_axes,
     parameter_axes,
@@ -52,11 +50,12 @@ from dew.nn.protocols import COPIES_SCOPE, HEAD_SCOPE, WHOLE_LOGITS, Looped
 from dew.nn.sharding import stored_at
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.objectives.lm.head import HeadedObjective
-from dew.state import Accumulation, TrainState, WindowCount, apart, kept_window
+from dew.state import TrainState, WindowCount, apart
 from dew.telemetry.compiles import Costs, called_name, owning
 from dew.telemetry.instrumentation import compiled_memory, roofline, weight_gathers
 from dew.training import keeping
 from dew.training.ahead import handed, stepping_whole
+from dew.training.candidate import Candidate
 from dew.training.distributed import batch_divisor
 from dew.training.guided import guided_compile
 from dew.training.live_buffers import Fused
@@ -96,7 +95,6 @@ from dew.training.policy import Remat
 
 if TYPE_CHECKING:
     from dew.nn.kernels.targets import GpuTarget
-    from dew.training._lowering import KernelReport
     from dew.training.ahead import AheadOfTime
     from dew.training.rollout import Rollout
     from dew.training.trainer import StepFn
@@ -151,53 +149,6 @@ def splits(rows: Sequence[int] | None, batch: Batch, mesh: Mesh | AbstractMesh, 
             f"{sorted(set(rows))} rows over {divisor} row shards of {dict(mesh.shape)}, cut into whole rows "
             f"on every device only in {whole}; read them in one of those, or leave the split to the plan")
     return [fixed]
-
-
-@dataclasses.dataclass(frozen=True)
-class Candidate:
-    """A lowered step with the state, placement and storage it needs. Admission releases its lowering."""
-    micro: Batch
-    shapes: object
-    copies: dict
-    shardings: Placement[TrainState]
-    prepared: TrainState
-    held: int
-    built: int
-    """The bytes the step's arguments hold of what `held` charges, as XLA counts them, one allocation's
-    rounding short of their charge (`allocated_bytes`): the copies and accumulator its first call builds."""
-    program: jax.stages.Lowered | None
-    kernels: KernelReport
-    sampled: Callable[[], jax.stages.Lowered] | None = None
-    """Lower the inspection path, if the run samples it."""
-    commit: Callable[[], jax.stages.Lowered] | None = None
-    """Lower the optimizer commit if the step pools microbatches in a separate executable."""
-    spread: tuple[str, ...] = ()
-    """Spread restored on links when reusing a trace."""
-    joined: int = 0
-    """Bytes of joined Newton-Schulz stacks, used to order grouping trials only."""
-    head_product: jax.lax.PrecisionLike | None = None
-    """The precision of the head's table product, when known and unique."""
-    resident: Mapping[Hashable, int] = dataclasses.field(default_factory=dict)
-    """Per-device argument bytes already resident, credited towards the compile limit."""
-    arguments: Mapping[Hashable, int] = dataclasses.field(default_factory=dict)
-    """Total argument bytes including the placed batch, by device."""
-    traced: jcore.Jaxpr | None = None
-    """Trace supplying named residuals for the forecast."""
-    share: float = 1.0
-    """The share of a microbatch's rows a device holds, its batch's leading leaf as placed."""
-    queued: int = 0
-    """The part of held reserved for full prefetched batches, independent of split and rung."""
-
-    def new_window(self, state: TrainState) -> Accumulation | None:
-        """Only a fresh or empty, incompatible window needs the planned allocation."""
-        pending = self.prepared.window
-        return pending if pending is not None and not kept_window(state.window, pending, read=True) else None
-
-    @property
-    def lowered(self) -> jax.stages.Lowered:
-        """The program, which a plan's search and its guided compile read before it is released."""
-        assert self.program is not None, "a plan's program is released once the plan is admitted"
-        return self.program
 
 
 class Relowered:
