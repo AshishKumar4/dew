@@ -210,6 +210,8 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
     height, width = block_shape(block) if tile is None else tile
     if (height if transpose else width) % block or block % pack:
         raise ValueError("a tile must contain whole blocks and each block whole packed units")
+    if tiled and decoded:
+        raise ValueError("a decoded map stores values in the source's layout, no scales to tile")
     depth, total = x.shape[-1], math.prod(x.shape[:-1])
     period = x.shape[-2] if x.ndim > 1 else 1
     along = period if transpose else depth
@@ -223,7 +225,7 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
     bound, scale = rest[:len(bound)], rest[len(bound):]
     shape = (*x.shape[:-2], depth, period) if transpose else x.shape
     across, scales = math.prod(shape[:-1]), along // block
-    tiles = _scale_tiles(shape, scales) if tiled and not decoded else None
+    tiles = _scale_tiles(shape, scales) if tiled else None
     if decoded:
         out_type = (jax.ShapeDtypeStruct(source.shape, code_dtype),)
     else:
