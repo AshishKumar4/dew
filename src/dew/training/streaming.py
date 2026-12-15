@@ -395,10 +395,12 @@ def laid_start(trainer, run, dataset, known) -> Start:
     if (need := spill_need(trainer, start, refused_given)) is not None:
         spill = _spilled_taken(trainer, run, known, given, active, rung, batch, *need)
         made = start = spill.start if spill.start is not None else start
+    # What the choice found so far, which the streamed step's pricing replaces where it reaches one: a
+    # streamed start its devices refuse leaves it, as the refusal notes it (`noting`).
+    trainer.layout_choice = Choice(held=start is not None and trainer._compiler.unplaced is not None,
+                                   fits=False, device=None, streamed=None, refused=refused, streams=False,
+                                   spilled=spill.tried)
     if refused is not None:
-        trainer.layout_choice = Choice(held=start is not None and trainer._compiler.unplaced is not None,
-                                       fits=False, device=None, streamed=None, refused=refused, streams=False,
-                                       spilled=spill.tried)
         said(trainer.layout_choice)
     elif (taken := _streamed_taken(trainer, run, known, start, active, rung, batch, spill)) is not None:
         return taken
