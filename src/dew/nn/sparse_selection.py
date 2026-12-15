@@ -190,14 +190,22 @@ def top_k_keys(scores, keep, top_k: int) -> jax.Array:
     scores = jax.lax.stop_gradient(scores)
     # A mesh's automatic axes splitting the rows as their layout does map the kernel on each shard's own,
     # as the router's (`moe.Router.counted`): the rows as the order keys formed of both operands split
-    # them, each dimension as either does (scores split by row beside a `keep` split by query, or
-    # replicated beside a split one); traced, no use of those keys forms them.
-    rows = projections.rows_split(_order_keys(scores, keep))
+    # them (`_keys_rows`), each dimension as either does.
+    rows = _keys_rows(scores, keep)
     wide = at_least_fp32(scores.dtype).itemsize > 4
     case = TopKCase(entries, count, wide, rows is not None or not automatic_axes())
     found = _top_k_xla if select(TOP_K, case).kernel == 'xla' else _top_k_found
     held = functools.partial(_top_k_held, found=found, top_k=count)
     return row_shards(held, scores, keep) if rows is None else on_shards(held, rows, (scores, keep))
+
+
+def _keys_rows(scores, keep) -> P | None:
+    """The rows the order keys of `scores` and `keep` split (`projections.rows_split`), each dimension as
+    either operand splits it (scores split by row beside a `keep` split by query, or replicated beside a
+    split one), read off the keys' abstract type alone (`jax.eval_shape`): no keys formed."""
+    found: list[P | None] = []
+    jax.eval_shape(lambda s, k: found.append(projections.rows_split(_order_keys(s, k))), scores, keep)
+    return found[0]
 
 
 def _top_k_held(scores, keep, *, found: Callable, top_k: int) -> jax.Array:
