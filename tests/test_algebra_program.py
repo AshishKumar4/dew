@@ -152,7 +152,7 @@ def test_a_marked_span_reading_a_manual_axis_is_held_for_its_next_call():
         return x + jax.lax.axis_index("expert").astype(x.dtype)
 
     span = derivatives.marked(Algebra(), indexed)
-    mesh = jax.make_mesh((1,), ("expert",))
+    mesh = jax.make_mesh((1,), ("expert",), axis_types=(jax.sharding.AxisType.Auto,))
 
     def run() -> list[float]:
         """The span's values, its caller traced afresh at each run (a new function)."""
