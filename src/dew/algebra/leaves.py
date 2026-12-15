@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import collections
 import math
-from collections.abc import Collection, Hashable, Sequence
+from collections.abc import Callable, Collection, Hashable, Sequence
 from typing import NamedTuple
 
 import jax
@@ -20,7 +20,7 @@ from jax.extend import core as jcore
 from jax.sharding import NamedSharding, PartitionSpec
 
 from dew.algebra import forms
-from dew.algebra.fusion import Index, Written, is_bits, spread_scalar, stages_bound, window
+from dew.algebra.fusion import Index, Written, is_bits, plain_call, spread_scalar, stages_bound, window
 from dew.nn.kernels import generation
 from dew.nn.programs import entrywise, shape_of
 
@@ -50,15 +50,10 @@ class _LeafMap(NamedTuple):
 
 def _leaf_map(index: Index, start: int, claimed: set[int], lowered: Collection) -> _LeafMap | None:
     """The entrywise map holding the equation at `start` (`leaf_maps`): the equations of its value's shape
-    connected through the values they make and read, each entrywise and lowered by Pallas Triton (`lowered`,
-    its rules) or a scalar's spread (`fusion.spread_scalar`), of no effect on one mesh over values of 32 bits
-    at most of that shape or scalars, making no bits (`fusion.is_bits`); None where it is one equation,
-    makes a scalar, reads no array of its shape, or its leaf is one `rows.leaves` refuses. Its key: each
-    equation's primitive and its parameters but its shape's and placement's (`terms.parameters_key`), where
-    each operand comes from (a value of the map's by its place in it, an input by its place among them, a
-    literal by its bits, `terms.held_bits`), its inputs' dtypes and ranks, and which of its values are read
-    past it."""
-    from dew.algebra import terms
+    connected through the values they make and read, each a member (`_member`); None where it is one
+    equation, makes a scalar, reads no array of its shape, reads or makes an array of bits from or for
+    outside it (a launch reads and writes no bool, `fusion.is_bits`), or its leaf is one `rows.leaves`
+    refuses. Its key: its structure but its shape and placement (`_alike`), its inputs' dtypes and ranks."""
     from dew.nn.kernels.templates import rows
 
     jaxpr = index.jaxpr
@@ -70,17 +65,11 @@ def _leaf_map(index: Index, start: int, claimed: set[int], lowered: Collection) 
     if not shape or (size % rows.LEAF_CHUNK and size + rows.LEAF_CHUNK > jnp.iinfo(jnp.int32).max):
         return None
 
+    def producer(var: jcore.Var) -> jcore.JaxprEqn | None:
+        return None if (made := index.producer.get(var)) is None else jaxpr.eqns[made]
+
     def member(place: int) -> bool:
-        # Entrywise, Pallas Triton lowering it (`lowered`, its rules), over values of 32 bits at most.
-        equation = jaxpr.eqns[place]
-        values = (*equation.invars, *equation.outvars)
-        return (place not in claimed and (spread_scalar(equation) or (
-                    entrywise(equation.primitive) and equation.primitive in lowered))
-                and not equation.effects and forms.of_arrays(equation) and forms.one_mesh(equation)
-                and all(shape_of(var) == shape for var in equation.outvars)
-                and all(shape_of(var) in (shape, ()) for var in equation.invars)
-                and all(forms.aval(var).dtype.itemsize <= 4 for var in values)
-                and not any(is_bits(var) for var in values))
+        return place not in claimed and _member(jaxpr.eqns[place], shape, lowered, producer)
 
     if not member(start):
         return None
@@ -94,15 +83,62 @@ def _leaf_map(index: Index, start: int, claimed: set[int], lowered: Collection) 
                 found.add(other)
                 frontier.append(other)
     places = tuple(sorted(found))
-    made = [var for place in places for var in jaxpr.eqns[place].outvars]
-    numbered = {var: at for at, var in enumerate(made)}
-    read = list(dict.fromkeys(atom for place in places for atom in jaxpr.eqns[place].invars
-                              if isinstance(atom, jcore.Var) and atom not in numbered))
+    equations = [jaxpr.eqns[place] for place in places]
+    made = {var for equation in equations for var in equation.outvars}
+    read = list(dict.fromkeys(atom for equation in equations for atom in equation.invars
+                              if isinstance(atom, jcore.Var) and atom not in made))
     inputs = (*(var for var in read if shape_of(var)), *(var for var in read if not shape_of(var)))
-    outputs = tuple(var for var in made if var in index.escaping
+    outputs = tuple(var for equation in equations for var in equation.outvars if var in index.escaping
                     or any(reader not in found for reader in index.readers.get(var, ())))
-    if len(places) < 2 or not outputs or not any(shape_of(var) for var in inputs):
+    if (len(places) < 2 or not outputs or not any(shape_of(var) for var in inputs)
+            or any(is_bits(var) for var in (*inputs, *outputs) if shape_of(var))):
         return None
+    key = (_alike(equations, inputs, outputs),
+           tuple((bool(shape_of(var)), str(forms.aval(var).dtype)) for var in inputs))
+    return _LeafMap(places, inputs, outputs, key)
+
+
+def _member(equation: jcore.JaxprEqn, shape: tuple[int, ...], lowered: Collection,
+            producer: Callable[[jcore.Var], jcore.JaxprEqn | None]) -> bool:
+    """Whether `equation` is a member of a leaf's map over values of `shape` (`_leaf_map`): of no effect on
+    one mesh over values of 32 bits at most of that shape or scalars, a bool among them a flag (a scalar,
+    or its spread, `producer` making each value), entrywise and lowered by Pallas Triton (`lowered`, its
+    rules), a scalar's spread (`fusion.spread_scalar`), or a call placed as its caller is of such equations
+    alone (`fusion.plain_call`: `jnp.where`'s, a step keeping its update only where it was finite), which a
+    leaf's tiles run opened (`fusion.stages_bound`)."""
+    values = (*equation.invars, *equation.outvars)
+    if not (not equation.effects and forms.of_arrays(equation) and forms.one_mesh(equation)
+            and all(shape_of(var) == shape for var in equation.outvars)
+            and all(shape_of(var) in (shape, ()) for var in equation.invars)
+            and all(forms.aval(var).dtype.itemsize <= 4 for var in values)
+            and all(not is_bits(var) or _flag(var, equation, producer) for var in values)):
+        return False
+    if spread_scalar(equation) or (entrywise(equation.primitive) and equation.primitive in lowered):
+        return True
+    if (body := plain_call(equation)) is None:
+        return False
+    within = {var: inner for inner in body.eqns for var in inner.outvars}
+    return all(_member(inner, shape, lowered, within.get) for inner in body.eqns)
+
+
+def _flag(var: jcore.Var | jcore.Literal, equation: jcore.JaxprEqn,
+          producer: Callable[[jcore.Var], jcore.JaxprEqn | None]) -> bool:
+    """Whether a bool `equation` reads or makes is a flag: a scalar, or a scalar's spread over a leaf's tiles
+    (`fusion.spread_scalar`), its making or its reading, never a mask of a leaf's own entries."""
+    made = equation if var in equation.outvars else producer(var) if isinstance(var, jcore.Var) else None
+    return not shape_of(var) or (made is not None and spread_scalar(made))
+
+
+def _alike(equations: Sequence[jcore.JaxprEqn], inputs: Sequence[jcore.Var],
+           outputs: Sequence[jcore.Var | jcore.Literal]) -> tuple:
+    """`equations`' structure from `inputs` into `outputs` but its shape and placement, which each leaf's
+    map states its own of, alike for each leaf an update of many reads: each equation's primitive and its
+    parameters but its shape's and placement's (`terms.parameters_key`), a call's its body's so
+    (`fusion.plain_call`), and where each operand and output comes from (a value of theirs by its place among
+    them, an input by its place, a literal by its bits, `terms.held_bits`)."""
+    from dew.algebra import terms
+
+    numbered = {var: at for at, var in enumerate(var for equation in equations for var in equation.outvars)}
     position = {var: at for at, var in enumerate(inputs)}
 
     def source(atom) -> Hashable:
@@ -112,14 +148,14 @@ def _leaf_map(index: Index, start: int, claimed: set[int], lowered: Collection) 
             return dtype, value.shape, value.tobytes(), terms.parameter_key(atom.aval)
         return ("made", numbered[atom]) if atom in numbered else ("input", position[atom])
 
-    # Each equation's parameters but its shape's and placement's, which each leaf's map states its own of.
-    key = (tuple((terms.parameters_key(jaxpr.eqns[place].primitive, {
-                      name: value for name, value in jaxpr.eqns[place].params.items()
-                      if name not in ("shape", "sharding")}),
-                  tuple(map(source, jaxpr.eqns[place].invars))) for place in places),
-           tuple((bool(shape_of(var)), str(forms.aval(var).dtype)) for var in inputs),
-           tuple(numbered[var] for var in outputs))
-    return _LeafMap(places, inputs, outputs, key)
+    def stated(equation: jcore.JaxprEqn) -> Hashable:
+        if (body := plain_call(equation)) is not None:
+            return equation.primitive, _alike(body.eqns, body.invars, body.outvars)
+        return terms.parameters_key(equation.primitive, {
+            name: value for name, value in equation.params.items() if name not in ("shape", "sharding")})
+
+    return (tuple((stated(equation), tuple(map(source, equation.invars))) for equation in equations),
+            tuple(map(source, outputs)))
 
 
 def _shard_size(var: jcore.Var) -> int:
@@ -238,9 +274,10 @@ def leaf_maps(index: Index, claimed: set[int]) -> list[Written]:
         if len(maps) < LEAF_MAPS_LEAST:
             continue
         # A scalar each leaf reads its own of rides beside its leaf as an fp32 word (`rows.leaves`'s
-        # `group_scalars`, `_word`); one every leaf reads alike, in its own dtype.
+        # `group_scalars`, `_word`), as a flag does (a bool, which no launch reads whole, `fusion.is_bits`);
+        # one every leaf reads alike, in its own dtype.
         own = [place for place, var in enumerate(maps[0].scalars)
-               if any(leaf.scalars[place] != var for leaf in maps)]
+               if is_bits(var) or any(leaf.scalars[place] != var for leaf in maps)]
         aliases = _aliases(index, maps, at)
         if not _held_alike(index, maps, at, aliases):
             continue
