@@ -415,6 +415,39 @@ def test_a_kernel_body_mapping_its_warps_keeps_a_program_every_process_states():
     assert portable
 
 
+@pytest.mark.parametrize("store, gpu", [pytest.param("scattered rows", "sm90", marks=lowers("sm90")),
+                                        pytest.param("transposed columns", "sm80", marks=lowers("sm80"))])
+def test_a_kernel_body_storing_through_an_inlined_lane_level_copy_keeps_a_program_every_process_states(store,
+                                                                                                    gpu):
+    """A kernel's body storing its rows through an inlined lane-level copy (`plgpu.inline_mgpu`: an expert's
+    rows scattered to their tokens on an H100, `gathered.scattered_rows`; a SYRK tile's columns drained
+    transposed on an A100, `syrk._swizzled_columns_out`) has a program every process states, its copy a form
+    of its own type keyed by its fields, so a hooked launch holding it is kept; it lowers as before. Its copy
+    a function local to the store's call (a closure), the launch was keyed by none, lowered again in every
+    process."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import gathered, kept_lowerings, stores, swizzling
+    from dew.nn.kernels.templates.gemm import syrk
+
+    def body(table_ref, o_ref, smem):
+        if store == "scattered rows":
+            gathered.scattered_rows(smem, stores.Scattered(o_ref, table_ref), 0, 0, 64, 0)
+        else:
+            syrk._swizzled_columns_out(smem, o_ref, 0, 0, swizzle=swizzling.UNSWIZZLED)
+
+    out = jax.ShapeDtypeStruct((64, 64), jnp.bfloat16)
+    kernel = plgpu.kernel(body, out_type=out, scratch_types=[plgpu.SMEM((64, 64), jnp.bfloat16)])
+    table = jax.ShapeDtypeStruct((64,), jnp.int32)
+    closed = jax.make_jaxpr(kernel)(table)
+    launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS)
+    body_jaxpr = launch.params["jaxprs"][0] if "jaxprs" in launch.params else launch.params["jaxpr"]
+    _, portable = kept_lowerings.hooked_program(body_jaxpr)
+    assert portable
+    kc.lowered_for(kernel, (table,), gpu)
+
+
 @COMPILES_ON_CPU
 def test_a_kernel_named_again_under_other_choices_and_recordings_reads_the_first_lowering():
     """A launch's kernel named first while a compile-only GPU certifies it for its binaries alone and a
