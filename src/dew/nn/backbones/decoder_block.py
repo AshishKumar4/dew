@@ -80,7 +80,6 @@ from ..norms import (
     NormSite,
     OffsetLayerNorm,
     RMSNorm,
-    places_kernel,
     residual_rmsnorm,
 )
 from ..numerics import projection_role, recipe_role
@@ -213,10 +212,10 @@ class SeamNorm(Protocol):
 
 
 def residual_normed(norm: Callable[..., jax.Array], x: jax.Array) -> jax.Array:
-    """`norm` of the residual-shaped `x`: a seam norm's input placed as the stream is (`RESIDUAL`), which its
-    fused kernel reads to run on each shard of an automatic mesh, where an unplaced call is XLA's (row 822);
-    another norm as it is."""
-    return norm(x, axes=RESIDUAL) if isinstance(norm, SeamNorm) else norm(x)
+    """`norm` of the residual-shaped `x`: a seam norm's input placed as a residual is (`residual_axes`, a
+    token's stack of them too), which its fused kernel reads to run on each shard of an automatic mesh, where
+    an unplaced call is XLA's (row 822); another norm, which has no kernel to place, as it is."""
+    return norm(x, axes=residual_axes(x)) if isinstance(norm, SeamNorm) else norm(x)
 
 
 def prenormed(normed: jax.Array) -> jax.Array:
@@ -226,10 +225,9 @@ def prenormed(normed: jax.Array) -> jax.Array:
 
 
 def _read_prenormed(norm: DecoderNorm, read: jax.Array) -> jax.Array:
-    """`read` through its pre-norm `norm` (`decoder_norm`'s) as its sublayer reads it (`prenormed`): a norm
-    whose fused kernel is placed by its input's logical axes (`RMSNorm.placed`) told the residual's
-    (`residual_axes`), on a mesh as on one device; a layer norm takes no launch to place."""
-    return prenormed(norm(read, axes=residual_axes(read)) if places_kernel(norm) else norm(read))
+    """`read` through its pre-norm `norm` (`decoder_norm`'s) as its sublayer reads it (`prenormed`), placed as
+    a residual (`residual_normed`), on a mesh as on one device."""
+    return prenormed(residual_normed(norm, read))
 
 
 @runtime_checkable

@@ -12,7 +12,7 @@ import enum
 import functools
 import math
 from collections.abc import Callable
-from typing import ClassVar, NamedTuple
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -20,7 +20,6 @@ from flax import linen as nn, struct
 from flax.linen.dtypes import canonicalize_dtype
 from flax.typing import Dtype, PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
-from typing_extensions import TypeIs
 
 from dew.mesh import mesh_axes
 
@@ -438,8 +437,6 @@ class RMSNorm(nn.Module):
     parts of the axis, under one weight over the whole axis, as
     `K2HorizonRMSNorm` does (modeling_k2_horizon.py:613-636).
     """
-    placed: ClassVar[bool] = True
-    """Its call takes its input's logical axes (`axes`), which place its fused kernel on a mesh."""
     epsilon: float | None = 1e-5
     """Llama 2's and 3's and Mistral's published `rms_norm_eps`, the decoders Dew's defaults follow
     (`CausalTransformer.norm_eps`), where Flax's RMSNorm takes 1e-6, Qwen's, which its configs set. None
@@ -575,8 +572,6 @@ class GatedRMSNorm(nn.Module):
     Megatron's GatedNormWrapper). `norm` is the `RMSNorm` it gates, built under the name `norm`; the gate
     is `NormGate` under `mlp`, as the checkpoint names them."""
 
-    placed: ClassVar[bool] = True
-    """Its call takes its input's logical axes (`axes`), as its norm's (`RMSNorm.placed`)."""
     rank: int
     norm: Callable[..., RMSNorm]
     dtype: Dtype | None = None
@@ -618,8 +613,6 @@ class _Shifted(nn.LayerNorm):
     float32 at least, as flax's statistics read a narrower input, its output in the dtype flax gives that
     input."""
 
-    placed: ClassVar[bool] = False
-    """No fused kernel to place: its call takes no logical axes (`RMSNorm.placed`)."""
 
     @nn.compact
     def __call__(self, x, *, mask=None):
@@ -681,8 +674,6 @@ class OffsetLayerNorm(nn.Module):
     square in one read), times (1 + `scale`), plus `bias` (MaxText's `Gpt3LayerNorm`,
     maxtext/models/gpt3.py, PaxML's layer norm)."""
 
-    placed: ClassVar[bool] = False
-    """No fused kernel to place: its call takes no logical axes (`RMSNorm.placed`)."""
     epsilon: float = 1e-5
     use_bias: bool = True
     dtype: Dtype | None = None
@@ -709,12 +700,6 @@ class OffsetLayerNorm(nn.Module):
 
 DecoderNorm = RMSNorm | GatedRMSNorm | LayerNorm | OffsetLayerNorm
 """A decoder layer's norm (`dew.nn.backbones.decoder_block.decoder_norm`'s)."""
-
-
-def places_kernel(norm: DecoderNorm) -> TypeIs[RMSNorm | GatedRMSNorm]:
-    """Whether `norm`'s call takes its input's logical axes (`axes`), which place its fused kernel on a mesh
-    (`placed`); a layer norm has no kernel to place."""
-    return norm.placed
 
 
 class GroupNorm(nn.Module):
