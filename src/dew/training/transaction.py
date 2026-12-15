@@ -68,7 +68,7 @@ from dew.objectives.base import (
     with_projected,
 )
 from dew.objectives.routing import refuse_fixed_routers
-from dew.optim import clips_qk, pooled_update, post_step_order, stepped
+from dew.optim import clips_qk, pooled_update, post_step_order, stepped, widens
 from dew.state import Accumulation, TokenCount, TrainState, apart, occupancy, started_fields, together
 from dew.training.distributed import microbatch
 from dew.training.inspection import Inspection, Summaries, stacked, summaries
@@ -110,8 +110,8 @@ def refuse_unpassed_progress[L, E](objective: Objective[L, E], *, passes: bool) 
 class Committed:
     """Telemetry from one admitted optimizer commit, not objective metrics or checkpoint state.
 
-    `norm` is optax.global_norm of the native-dtype gradient passed to the
-    optimizer, before its transforms such as clipping. Accumulation takes
+    `norm` is optax.global_norm of the gradient passed to the optimizer, each
+    leaf widened as it reads it, before its transforms such as clipping. Accumulation takes
     the pooled gradient at the window's commit, never each microbatch's
     norm. `tokens` is the real tokens the commit's update trained on, the
     window's accepted microbatches', as two uint32 words. Rejected attempts
@@ -792,6 +792,17 @@ def _descending(gradient: jax.Array, parameter: jax.Array) -> jax.Array:
     return (jnp.conj(gradient) if jnp.iscomplexobj(gradient) else gradient).astype(parameter.dtype)
 
 
+def _handed(gradient: jax.Array, parameter: jax.Array, *, widening: bool) -> jax.Array:
+    """`gradient` as the optimizer reads it: in its parameter's dtype (`_descending`), or, to one that widens
+    each leaf it reads (`dew.optim.widens`), as it arrived where that widening gives its parameter's dtype (a
+    real bfloat16 gradient of a float32 parameter): the same values, widened in each read, where a float32
+    copy of it stood beside the norm, the clip and the update reading it."""
+    if (widening and not jnp.iscomplexobj(gradient)
+            and jnp.dtype(at_least_fp32(gradient.dtype)) == jnp.dtype(parameter.dtype)):
+        return gradient
+    return _descending(gradient, parameter)
+
+
 def largest_recorded(sown: Variables | None) -> Variables | None:
     """The `nvfp4_amax` collection a step's projections sowed (`Aux.amax`) with each projection's calls'
     records, a tuple, taken to their elementwise largest, its own shape (`[layers]` in a scanned stack):
@@ -1458,10 +1469,12 @@ class Transaction:
         parameters and optimizer state as well.
         """
         self._refuse_unheld(current)
-        native = jax.tree.map(_descending, self._placed_gradient(gradient), current.variables["params"])
+        native = jax.tree.map(functools.partial(_handed, widening=widens(self.optimizer)),
+                              self._placed_gradient(gradient), current.variables["params"])
         # The gradient's global norm, which the run logs and a clip reads, and its finiteness by it: a value
-        # not finite anywhere makes the norm so, with no pass of its own.
-        norm = optax.global_norm(native)
+        # not finite anywhere makes the norm so, with no pass of its own. Each leaf widened as the optimizer
+        # reads it, in the sum's own read.
+        norm = optax.global_norm(jax.tree.map(lambda leaf: leaf.astype(at_least_fp32(leaf.dtype)), native))
         norm = norm.astype(at_least_fp32(norm.dtype))
         native_finite = jnp.isfinite(norm)
         if applied is not None:
@@ -1546,7 +1559,7 @@ class Transaction:
                     # A reference's histories are its start's, never averaged (`Trainer._fresh_state`).
                     averaged = {**averaged, NVFP4_HISTORY: current.ema[NVFP4_HISTORY]}
             inspected = {} if self.inspection is None else summaries(
-                self.inspection, stored, native, update, params["params"])
+                self.inspection, stored, jax.tree.map(_descending, native, stored), update, params["params"])
             updates = current.updates + done.astype(current.updates.dtype)
             return dataclasses.replace(current, variables=params, opt_state=opt_state, ema=averaged,
                                        updates=updates), inspected

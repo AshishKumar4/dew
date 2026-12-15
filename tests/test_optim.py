@@ -299,3 +299,60 @@ def test_a_muon_step_on_fp16_operands_of_a_small_update_is_finite():
     transform = scale_by_muon(nesterov=False, ns_precision="F16_F16_F32")
     stepped, _ = transform.update(update, transform.init(update), update)
     assert bool(jnp.all(jnp.isfinite(stepped["w"]))), stepped["w"]
+
+
+@pytest.mark.parametrize("optimizer", ["muon", "adamw"])
+def test_a_clipped_optimizer_reads_a_bfloat16_gradient_as_its_float32_widening_bit_for_bit(optimizer):
+    """An optimizer a config builds with a clip reads each gradient leaf widened to float32 itself
+    (`dew.optim.widens`, the trainer's wrapper of it too): handed a float32 parameter's bfloat16 gradient as
+    it arrived, its update and state are those the gradient widened first gave it, bit for bit, so a step
+    hands it the gradient unwidened and no float32 copy of it stands beside the reads that widen it (a reduce-
+    scattered expert bank's 128 MiB on a B300); without a clip it reads the gradient as given."""
+    from dew.optim import AdamW, Muon, declaring, widens
+
+    keys = jax.random.split(jax.random.key(16875), 4)
+    params = {"w": jax.random.normal(keys[0], (64, 128), jnp.float32),
+              "b": jax.random.normal(keys[1], (128,), jnp.float32)}
+    gradient = {"w": jax.random.normal(keys[2], (64, 128), jnp.bfloat16) * 4,
+                "b": jax.random.normal(keys[3], (128,), jnp.bfloat16) * 4}
+    made = Muon() if optimizer == "muon" else AdamW()
+    built = OptimConfig(optimizer=made, lr=1e-2, clip=1.0).build(10)
+    assert widens(built) and widens(declaring(built, dict))
+    assert not widens(OptimConfig(optimizer=made, lr=1e-2).build(10))
+    state = built.init(params)
+    widened = jax.tree.map(lambda leaf: leaf.astype(jnp.float32), gradient)
+    for given in (gradient, widened):
+        for leaf, expected in zip(jax.tree.leaves(built.update(given, state, params)),
+                                  jax.tree.leaves(built.update(widened, state, params)), strict=True):
+            np.testing.assert_array_equal(np.asarray(leaf), np.asarray(expected))
+
+
+def test_a_clipped_muon_step_holds_no_float32_copy_of_its_reduce_scattered_expert_gradients():
+    """A mixture-of-experts step under a clipped Muon over eight compile-only B300s split by weights reads its
+    experts' reduce-scattered bfloat16 gradients widened inside its norm, clip and update
+    (`dew.optim.widens`): no float32 copy of one stands alone in its program, where each bank's was a widening
+    of its own (128 MiB a bank a layer at 2048 wide, 256 experts), read by the norm, the clip's select and the
+    update apart."""
+    import re
+
+    from token_support import token_rows
+
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.objectives.lm import LMObjective
+    from dew.optim import Muon
+    from dew.training import MeshSpec, Trainer
+    from dew.training.ahead import compile_ahead
+
+    model = CausalTransformer(vocab_size=1024, emb_features=1024, num_heads=8, num_kv_heads=4, head_dim=128,
+                              mlp_features=512, max_seq_len=1024, dtype="bfloat16", num_layers=1,
+                              layer_types=("full_attention",),
+                              mixture=Mixture(experts=32, top_k=4, expert_features=512))
+    trainer = Trainer(LMObjective(model, 1024), OptimConfig(optimizer=Muon(), lr=1e-4, clip=1.0).build(10),
+                      key=jax.random.key(0), mesh=MeshSpec(fsdp=8), split=1, checkpoints=None, tracker=None)
+    trainer.device_mesh = trainer.mesh.build(list(compile_only_gpus("sm103", 8, 268 << 30)))
+    compile_ahead(trainer, token_rows(1024, 16, 1025))
+    alone = re.compile(r"= f32\[[\d,]+\]\S* fusion\(%?reduce-scatter")
+    widened = [line.strip()[:200] for line in (trainer.executable.as_text() or "").splitlines()
+               if alone.search(line) and "wrapped_convert" in line]
+    assert not widened, widened
