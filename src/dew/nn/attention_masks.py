@@ -126,9 +126,9 @@ class KeyBits:
     builds it at once (`dew.nn.sparse_selection.selected_bits`), no run list or scatter between them. The
     call's other bounds (causality, documents, lengths, starts, validity) still narrow it; it takes no chunk,
     window over places or block and image groups, whose narrowings read runs. Every route but the template
-    writes out its mask (`template.dense`). `documented` bits already hold the call's documents and key
-    validity, each set for a valid key of the query's own document alone (`selected_bits` given them), so
-    the template's walks read no ids beside them (`template.spans`)."""
+    writes out its mask (`template.dense`). `documented` bits already hold the call's documents, each set
+    for a key of the query's own document alone (`selected_bits` given them), so the template's walks read
+    no ids beside them (`template.spans`, which narrows any bits by the call's key validity itself)."""
 
     words: jax.Array
     documented: bool = dataclasses.field(default=False, metadata={"static": True})

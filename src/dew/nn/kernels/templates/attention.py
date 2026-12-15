@@ -133,14 +133,22 @@ def unpacked(bits: jax.Array, columns: jax.Array) -> jax.Array:
     return jnp.swapaxes(seen & (columns < 32 * words)[None, :, None], 1, 2)
 
 
-def clipped_bits(words: jax.Array, start: jax.Array, end: jax.Array) -> jax.Array:
+def clipped_bits(words: jax.Array, start: jax.Array, end: jax.Array, valid: jax.Array | None = None
+                 ) -> jax.Array:
     """Packed keys' bits `words` `[B, W, Q]` (`KeyBits`) each query's within its interval `[start, end)`
     `[B, Q]` alone, one pass over the words: word w keeps its bits from `start - 32 w` to `end - 32 w`,
-    clamped to the word, a shift by 32 clearing all."""
+    clamped to the word, a shift by 32 clearing all; and the keys `valid` `[B, K]` marks alone where
+    given, each word's keys' validity packed as its bits are."""
     first = 32 * jnp.arange(words.shape[1], dtype=jnp.int32)[None, :, None]
     low, high = (jnp.clip(bound[:, None, :] - first, 0, 32).astype(jnp.uint32) for bound in (start, end))
     every = np.uint32(0xFFFFFFFF)
     kept = jax.lax.shift_left(every, low) & ~jax.lax.shift_left(every, high)
+    if valid is not None:
+        batch, keys = valid.shape
+        marked = jnp.pad(valid, ((0, 0), (0, 32 * words.shape[1] - keys))).reshape(batch, -1, 32)
+        bit = jax.lax.shift_left(jnp.uint32(1), jnp.arange(32, dtype=jnp.uint32))
+        # The bits of a word's keys are distinct powers of two: their sum is their or.
+        kept = kept & jnp.sum(jnp.where(marked, bit, jnp.uint32(0)), axis=-1, dtype=jnp.uint32)[..., None]
     return jax.lax.bitcast_convert_type(jax.lax.bitcast_convert_type(words, jnp.uint32) & kept, jnp.int32)
 
 
@@ -333,10 +341,12 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
             else "causal" if causal else "full")
     if valid is not None:
         query_ids, key_ids = _valid_ids(query_ids, key_ids, jnp.asarray(valid, bool), batch, queries)
-    bits = clipped_bits(runs.words, start, end) if packed else None
-    if packed and runs.documented:
-        # Bits holding the documents and validity the ids would (`KeyBits.documented`): the walks read
-        # none, a padding query's interval already empty.
+    # Packed keys' bits hold the call's key validity themselves (`clipped_bits`).
+    marked = None if valid is None else jnp.broadcast_to(jnp.asarray(valid, bool), (batch, keys))
+    bits = clipped_bits(runs.words, start, end, marked) if packed else None
+    if packed and (runs.documented or segment_ids is None):
+        # Bits holding the call's documents (`KeyBits.documented`), or a call of none: the walks read no
+        # ids beside them, a padding query's interval already empty.
         query_ids = key_ids = None
     # The call's lengths as given where they alone bound its keys, its intervals `[0, min(keys, length))`.
     alone = (lengths is not None and not causal and all(x is None for x in others)
