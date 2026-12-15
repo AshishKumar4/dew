@@ -22,7 +22,7 @@ def named_decisions() -> Iterator[None]:
     naming none no region the pass weighed held. Names alone change, which no fusion of XLA's reads. JAX's
     caches, the pass's bodies and its held decisions key it (`_cache.NAMED_DECISIONS`), no kernel's price or
     name."""
-    with NAMED_DECISIONS(True):
+    with NAMED_DECISIONS(new_value=True):
         yield
 
 
