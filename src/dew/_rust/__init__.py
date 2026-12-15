@@ -600,12 +600,10 @@ class _RegionEncoder:
             subregions: list[int] = []
             scalar_params: list[bytes] = []
             for pname, pval in sorted(eqn.params.items()):
-                if isinstance(pval, jax_core.ClosedJaxpr):
+                if isinstance(pval, jax_core.Jaxpr):
                     subregions.append(self.encode_jaxpr(pval.jaxpr, pval.consts))
-                elif isinstance(pval, jax_core.Jaxpr):
-                    subregions.append(self.encode_jaxpr(pval, ()))
                 elif isinstance(pval, tuple) and all(
-                    isinstance(branch, jax_core.ClosedJaxpr) for branch in pval
+                    isinstance(branch, jax_core.Jaxpr) for branch in pval
                 ):
                     subregions.extend(self.encode_jaxpr(branch.jaxpr, branch.consts) for branch in pval)
                 else:
@@ -632,7 +630,7 @@ class _RegionEncoder:
 
 
 def capture_closed_jaxpr(
-    closed: jax_core.ClosedJaxpr,
+    closed: jax_core.Jaxpr,
     *,
     numerics_policy: str = "default",
     unsized_mesh: bool = True,

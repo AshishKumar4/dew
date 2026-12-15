@@ -406,10 +406,7 @@ fn assemble_and_inspect<'py>(
 
     let notes = pyo3::types::PyList::empty(py);
     for n in &assembled.notes {
-        let nd = PyDict::new(py);
-        nd.set_item("code", &n.code)?;
-        nd.set_item("message", &n.message)?;
-        notes.append(nd)?;
+        notes.append((&n.code, &n.message))?;
     }
     out.set_item("notes", notes)?;
 
@@ -425,6 +422,8 @@ fn assemble_and_inspect<'py>(
         sd.set_item("wgmma_ops", sass.wgmma_ops)?;
         sd.set_item("tcgen05_ops", sass.tcgen05_ops)?;
         out.set_item("sass", sd)?;
+    } else {
+        out.set_item("sass", py.None())?;
     }
     Ok(out)
 }
