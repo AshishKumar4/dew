@@ -649,8 +649,8 @@ def test_maps_alike_reading_their_own_scalars_run_as_one_launch():
                         seeds=8)
         launches = [label for label, _ in launched_outputs(rewritten, *drawn(0))]
         offsets = algebra.rewritten(own_offset_steps, kernels=True)
-        written = jax.jit(own_offset_steps)(*integers)
-        for made, written in zip(jax.jit(offsets)(*integers), written, strict=True):
+        stepped = jax.jit(own_offset_steps)(*integers)
+        for made, written in zip(jax.jit(offsets)(*integers), stepped, strict=True):
             np.testing.assert_array_equal(made, written)
         launches += [label for label, _ in launched_outputs(offsets, *integers)]
     assert len(launches) == 2 and all("leaf_maps" in label for label in launches), launches
