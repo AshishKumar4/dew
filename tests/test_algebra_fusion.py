@@ -622,23 +622,36 @@ def own_rate_steps(*leaves):
             for parameter, gradient, rate in zip(leaves[0::3], leaves[1::3], leaves[2::3], strict=True)]
 
 
+def own_offset_steps(*leaves):
+    """Integer states each moved by its own int32 offset and doubled: a 32-bit scalar each leaf reads its
+    own of, which no fp32 holds past 2^24."""
+    return [(state + offset) * 2 for state, offset in zip(leaves[0::2], leaves[1::2], strict=True)]
+
+
 @lowers("sm90")
-def test_maps_alike_reading_their_own_16_bit_scalars_run_as_one_launch():
-    """Leaves stepped each by its own bf16 rate (`own_rate_steps`) run on an H100 as one launch over them,
-    each rate carried beside its leaf in fp32 and narrowed back, exactly, and hold check 1 against the steps
-    as written."""
+def test_maps_alike_reading_their_own_scalars_run_as_one_launch():
+    """Leaves stepped each by a scalar of its own run on an H100 as one launch over them, each scalar carried
+    beside its leaf as a 32-bit word and restored bit for bit: bf16 rates (`own_rate_steps`) at check 1,
+    int32 offsets past 2^24 (`own_offset_steps`) exactly."""
     from contract_support import normal_drawn
     from kernel_outputs import launched_outputs
     from reference_error import assert_as_exact
 
-    sizes = [size for shape in ((8192,), (64, 104), (8, 7, 50)) for size in (shape, shape, ())]
-    drawn = normal_drawn(16806, *sizes, dtype=jnp.bfloat16)
+    shapes = ((8192,), (64, 104), (8, 7, 50))
+    drawn = normal_drawn(16806, *(size for shape in shapes for size in (shape, shape, ())), dtype=jnp.bfloat16)
+    rng = np.random.default_rng(16807)
+    integers = [jnp.asarray(rng.integers(-2**20, 2**20, size), jnp.int32) if size else
+                jnp.int32(2**30 + int(rng.integers(1, 2**20))) for shape in shapes for size in (shape, ())]
     with generation.assumed("sm90"):
         rewritten = algebra.rewritten(own_rate_steps, kernels=True)
         assert_as_exact(jax.jit(rewritten), jax.jit(own_rate_steps), drawn, "own-rate steps under the pass",
                         seeds=8)
         launches = [label for label, _ in launched_outputs(rewritten, *drawn(0))]
-    assert len(launches) == 1 and "leaf_maps" in launches[0], launches
+        offsets = algebra.rewritten(own_offset_steps, kernels=True)
+        for made, written in zip(jax.jit(offsets)(*integers), jax.jit(own_offset_steps)(*integers), strict=True):
+            np.testing.assert_array_equal(made, written)
+        launches += [label for label, _ in launched_outputs(offsets, *integers)]
+    assert len(launches) == 2 and all("leaf_maps" in label for label in launches), launches
 
 
 @lowers("sm90")
