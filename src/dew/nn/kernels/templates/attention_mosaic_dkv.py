@@ -382,7 +382,7 @@ def dq_reader_planned(config: BackwardTiles, query, target: targets.GpuTarget) -
     """A fused placed walk's dQ reader warpgroup as its one launch, the dK/dV walk's (`BackwardTiles.dkv`),
     runs it (`_reader_sized`): its joined role at its budget's weight and need (`dq_reader_budget`,
     `dq_joined`) and its lowered warpgroup's registers, which its admission, occupancy and pricing read
-    (`MosaicBackward.joined_roles`, `_launch_models`); none where certification took no reader
+    (`MosaicBackward.planned_roles`, `_launch_models`); none where certification took no reader
     (`BackwardTiles.reader` 0, `dq_reader_rungs`) or the launch reads its dQ in its compute warpgroups."""
     family = bundle_of(config.dkv, query.dtype, target=target)
     if not (config.fused and family.places_on_role and config.reader != 0):

@@ -2291,13 +2291,14 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         return into
 
     def programs(self, consumers: int, registers: int | None = None, producer: int | None = None,
-                 joined: handoffs.Joined = ()) -> int:
+                 joined: handoffs.Joined = (), moves: bool | None = None) -> int:
         """The most programs of one launch a multiprocessor's registers hold at once, each `consumers`
         consumer roles holding `registers` (None: the family's budget, `registers`) beside a producer
         lowered to `producer`: at warpgroup MMA's budget, one, its consumers raised to the register file's
         share beside its producer (`resources.raised_registers`). Each stages its share of the
-        multiprocessor's shared memory (`resources.program_shared`), which may hold no tile at that many."""
-        return resources.register_programs(self, consumers, registers, producer, joined)
+        multiprocessor's shared memory (`resources.program_shared`), which may hold no tile at that many;
+        `moves` the launch's register moves where it forces them (`resources.register_model`)."""
+        return resources.register_programs(self, consumers, registers, producer, joined, moves)
 
     def fixed_up(self, summed, partials, ready, program, first, gathered, store,
                  combine=operator.add, firsts=None, slot=None, exchange=None) -> None:

@@ -313,9 +313,10 @@ def test_placed_forward_uses_rounded_tmem_residency_for_query_placement():
     ba_192 = op_192.bind(q64, k64, v192, None, None, None, None, (), (), None,
                          residuals=template.Kept.NONE, interpret=False)
     with generation.assumed("sm100"):
-        assert op_192.joined_roles(ba_192, dataclasses.replace(ROWS_TILES, columns=192), target) == (
-            (corrections.CORRECTION, 1),)
-        assert op_192.joined_roles(ba_192, dataclasses.replace(ROWS_TILES, columns=128), target) == ()
+        assert op_192.planned_roles(ba_192, dataclasses.replace(ROWS_TILES, columns=192), target) == (
+            ((corrections.CORRECTION, 1),), None)
+        assert op_192.planned_roles(ba_192, dataclasses.replace(ROWS_TILES, columns=128), target) == (
+            (), None)
     bwd = attention_mosaic.MosaicBackward(scale=128 ** -0.5, keys=256, form="full")
     called = False
 
@@ -644,7 +645,8 @@ def test_the_fused_pairs_admission_models_the_registers_its_kernel_takes(rung, h
     128) and at a rung past them (`HELD_PAIR`, 152 / 56 / 152): the register model its admission and pricing
     read (`_launch_models`: `_over_cap`, residency) holds its dK/dV launch's compute warpgroups at the share
     its kernel moves them to beside its reader and its lowered warpgroup (`dq_reader_budget`), not a
-    quarter-weight reader's beside the least."""
+    quarter-weight reader's beside the least; its residency's model (`resident_model`, which deepening and
+    config preference read) its lowered warpgroup's too."""
     tokens = 512
     spans = template.spans(tokens, tokens, 1, causal=True)
     query, key = _sd(1, tokens, 4, 128), _sd(1, tokens, 2, 128)
@@ -652,8 +654,10 @@ def test_the_fused_pairs_admission_models_the_registers_its_kernel_takes(rung, h
     with generation.assumed("sm100"):
         op, ba = _bound_backward(query, key, spans, _abstract_residuals(query.shape))
         launches = op._launch_models(ba, tiles, generation.gpu_target())
+        resident = op.resident_model(ba, tiles, generation.gpu_target())
     models = [model for _, _, model in launches if model.joined]
     assert [(model.cap(1), model.producer) for model in models] == [held], models
+    assert resident.producer == held[1], resident
 
 
 @COMPILES_ON_CPU

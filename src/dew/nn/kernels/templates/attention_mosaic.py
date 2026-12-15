@@ -347,11 +347,12 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
         del ba, config, target
         return 0
 
-    def joined_roles(self, ba: tokamax.BoundArguments, config: Config,
-                     target: targets.GpuTarget) -> tuple:
-        """The raised warpgroup roles joined beside this launch's consumers (`MosaicForward` overrides)."""
+    def planned_roles(self, ba: tokamax.BoundArguments, config: Config,
+                      target: targets.GpuTarget) -> tuple[tuple, int | None]:
+        """The raised roles joined beside this launch's consumers and the registers its lowered warpgroup
+        takes (None: its family's floor), as its kernel runs them (`MosaicForward`, `MosaicBackward`)."""
         del ba, config, target
-        return ()
+        return (), None
 
     def _resident_resources(self, ba: tokamax.BoundArguments, config: Config,
                             target: targets.GpuTarget) -> tuple[int | None, int | None]:
@@ -359,16 +360,22 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
         staged = self.staged_bytes(ba, config, target) if target.shared_limit else None
         return staged, self.registers(ba, config, target=target)
 
-    def resident(self, ba: tokamax.BoundArguments, config: Config, target: targets.GpuTarget) -> int:
-        """Concurrent programs per SM at `config` from registers, SMEM, and rounded TMEM."""
+    def resident_model(self, ba: tokamax.BoundArguments, config: Config,
+                       target: targets.GpuTarget) -> resources.RegisterModel:
+        """The register model `config`'s residency reads (`resident`), beside its roles (`planned_roles`)."""
         family = bundle_of(config, ba.arguments["query"].dtype, target=target)
-        joined = self.joined_roles(ba, config, target)
-        if not family.budgets_registers:
-            return family.programs(config.consumers, joined=joined)
+        joined, lowered = self.planned_roles(ba, config, target)
         staged, regs = self._resident_resources(ba, config, target)
-        tmem = self.tmem_columns(ba, config, target)
-        return max(1, resources.register_model(family, config.consumers, regs,
-                                               shared=staged, target=target, tmem=tmem, joined=joined).most)
+        return resources.register_model(family, config.consumers, regs, shared=staged, target=target,
+                                        tmem=self.tmem_columns(ba, config, target), producer=lowered,
+                                        joined=joined)
+
+    def resident(self, ba: tokamax.BoundArguments, config: Config, target: targets.GpuTarget) -> int:
+        """Concurrent programs per SM at `config` from registers, SMEM and rounded TMEM (`resident_model`)."""
+        family = bundle_of(config, ba.arguments["query"].dtype, target=target)
+        if not family.budgets_registers:
+            return family.programs(config.consumers, joined=self.planned_roles(ba, config, target)[0])
+        return max(1, self.resident_model(ba, config, target).most)
 
 def launch_serial(named, *, consumers: int, ahead: bool, query_width: int, value_width: int) -> cost.Serial:
     """A priced launch's chain (`cost.Serial`): the share of its products its consumers may hide, its logits'
@@ -1343,11 +1350,11 @@ class MosaicForward(_Mainloop[Tiles]):
                     return with_query
         return base
 
-    def joined_roles(self, ba: tokamax.BoundArguments, config: Tiles,
-                     target: targets.GpuTarget) -> tuple:
+    def planned_roles(self, ba: tokamax.BoundArguments, config: Tiles,
+                      target: targets.GpuTarget) -> tuple[tuple, None]:
         family = bundle_of(config, ba.arguments["query"].dtype, target=target)
         return corrections.joined(family, config.consumers, self.tmem_columns(ba, config, target),
-                                  target.tmem_columns or 0)
+                                  target.tmem_columns or 0), None
 
     def tmem_columns(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> int:
         family = bundle_of(config, ba.arguments["query"].dtype, target=target)
@@ -2045,8 +2052,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                             or bool(cost.spanned(work, latency)[1]))
         return unpriced, total
 
-    def joined_roles(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget):
-        return dq_reader_planned(config, ba.arguments["query"], target)[0]
+    def planned_roles(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget):
+        return dq_reader_planned(config, ba.arguments["query"], target)
 
     def rungs(self, ba: tokamax.BoundArguments, config: Hashable) -> Iterator[Hashable]:
         """A fused placed walk's refused config's dQ reader budgets, then none (`dq_reader_rungs`)."""
@@ -2072,7 +2079,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         dq_regs, dkv_regs = self._launch_registers(ba, config, target=target)
         tmem = self.tmem_columns(ba, config, target)
         # The dK/dV launch's dQ reader and lowered warpgroup at the budgets its kernel takes.
-        joined, floor = dq_reader_planned(config, ba.arguments["query"], target)
+        joined, floor = self.planned_roles(ba, config, target)
         return tuple(
             (entry.tiles, dq_regs if entry.dq else dkv_regs, resources.register_model(
                 entry.layout, entry.tiles.consumers, dq_regs if entry.dq else dkv_regs, target=target,
