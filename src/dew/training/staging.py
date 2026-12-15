@@ -8,7 +8,11 @@ moments at once exceeded the device's memory where the same step with its moment
 that operations of the step read together (`chunks`), each fetched once the chunk before it is computed and
 the one before that is back in host memory, so the device holds about two chunks of the fields beside what
 the step holds anyway. Its program is the step's own, each operation bound once in an order its data allows,
-with optimization barriers between the chunks: the same arithmetic in another schedule.
+with optimization barriers between the chunks: the same arithmetic in another schedule. A chunk of stacked
+leaves (a scanned decoder's layers, `[L, ...]`), whose operations each read and make every leaf at the same
+index along that leading axis (`layered`), is brought in a layer at a time within it, by a loop over its
+layers (`staged`'s `by_layer`): one leaf holds every layer's moments, so a chunk of leaves alone held all of
+them.
 """
 
 from __future__ import annotations
@@ -22,7 +26,7 @@ import jax.extend.core as jcore
 from jax.core import ShapedArray
 
 from dew.distributed.placement import placed_shapes
-from dew.nn import programs
+from dew.nn import host_memory, programs
 from dew.nn.programs import computed, inlined, purely_called
 
 CHUNKS = 16
@@ -143,6 +147,70 @@ def fetched_state(state, shardings, fields=None, *, layout):
                                          for field in layout.host if fields is None or field in fields})
 
 
+def layered(equations: Sequence[jcore.JaxprEqn], fields: Sequence[jcore.Var]) -> int | None:
+    """The layers a chunk's `equations` can read its `fields` in one at a time, None where they cannot: every
+    field, and every value they read or make that is no scalar, is stacked along a leading axis of one
+    length, more than one, and each operation reads and makes each layer of it alone (`programs.entrywise`,
+    or a scalar broadcast over the stack's shape), with no effect. A reduction over a leaf (a norm of its
+    moments) reads every layer at once, and a stack of one is a leaf."""
+    stacked = {value.aval.shape[0] if isinstance(value.aval, ShapedArray) and value.aval.shape else None
+               for value in fields}
+    if len(stacked) != 1 or None in stacked or min(stacked) < 2:
+        return None
+    (layers,) = stacked
+
+    def of_layers(value) -> bool:
+        aval = getattr(value, "aval", None)
+        return not isinstance(aval, ShapedArray) or not aval.shape or aval.shape[0] == layers
+
+    for equation in equations:
+        spread = (equation.primitive is jax.lax.broadcast_in_dim_p
+                  and not getattr(equation.invars[0].aval, "shape", ()))
+        if (equation.effects or not (spread or programs.entrywise(equation.primitive))
+                or not all(map(of_layers, (*equation.invars, *equation.outvars)))
+                or not all(isinstance(value.aval, ShapedArray) and value.aval.shape
+                           for value in equation.outvars)):
+            return None
+    return layers
+
+
+def _layer_params(equation: jcore.JaxprEqn) -> dict:
+    """`equation`'s parameters over one layer of what it reads and makes (`layered`): a scalar broadcast to a
+    layer's shape, its spec without the layers' axis; an entrywise operation's as they are."""
+    if equation.primitive is not jax.lax.broadcast_in_dim_p:
+        return dict(equation.params)
+    sharding = equation.params.get("sharding")
+    return {**equation.params, "shape": tuple(equation.params["shape"][1:]),
+            "sharding": None if sharding is None else jax.sharding.NamedSharding(
+                sharding.mesh, jax.sharding.PartitionSpec(*tuple(sharding.spec)[1:]))}
+
+
+def _layer_step(own: Sequence[jcore.JaxprEqn], fetched: dict, outside: Sequence[jcore.Var], read: Callable,
+                hosted: Sequence[jcore.Var], stacked: Sequence[jcore.Var], layers: int) -> Callable:
+    """A layer's step of a chunk `staged` runs a layer at a time (its `by_layer`): the layer `at` of each
+    field `fetched` (`host_memory.fetched_at`) and of each value from `outside` the chunk that is no scalar,
+    the chunk's operations `own` bound over it, each `hosted` value's layer written into its bank `held` in
+    host memory (`host_memory.stored_at`), and each `stacked` value's layer returned for the device."""
+    def layer(held, at):
+        bound = {value: host_memory.fetched_at(field, at) for value, field in fetched.items()}
+        for value in outside:
+            whole = read(value)
+            bound[value] = (jax.lax.dynamic_index_in_dim(whole, at, keepdims=False) if whole.shape
+                            else whole)
+        for equation in own:
+            operands = [value.val if isinstance(value, jcore.Literal) else bound[value]
+                        for value in equation.invars]
+            taken = programs.bound(equation, operands, _layer_params(equation))
+            bound.update(zip(equation.outvars, taken, strict=True))
+        # Each write taken where the layer is one of the stack's, which always holds: a write a loop takes
+        # unconditionally refuses its bank as a host parameter (`host_memory.stored_at`).
+        held = [host_memory.stored_at(bank, bound[value], at, kept=at < layers)
+                for bank, value in zip(held, hosted, strict=True)]
+        return held, [bound[value] for value in stacked]
+
+    return layer
+
+
 def staged(fn: Callable, resting, shardings, arguments: tuple, after) -> tuple:
     """`fn(resting, *arguments)`, which returns `(kept, others)`, `kept` the new values of the fields
     `resting` (leaves in pinned host memory, placed by `shardings` there) and `others` the rest, with
@@ -202,15 +270,51 @@ def staged(fn: Callable, resting, shardings, arguments: tuple, after) -> tuple:
         return [stored[index] for index, value in enumerate(kept)
                 if made_in(value) == number and not (computed(value) and value in position)]
 
+    # The phases that read each value an operation makes (`by_layer`'s values leaving its chunk).
+    read_later = {value: {number for number, phased in phases.items() for reader in phased
+                          if value in reader.invars}
+                  for equation in equations for value in equation.outvars}
+
+    def by_layer(number: int, members: list[int], arriving: list) -> bool:
+        """Run chunk `number`'s operations a layer at a time where they read its stacked fields one layer at a
+        time (`layered`): each layer of its fields fetched (`host_memory.fetched_at`), its operations bound
+        over that layer of all they read, and of what leaves the chunk, a kept field's layer written into the
+        field where it rests (`host_memory.stored_at`, the one form a loop writing a host bank compiles to)
+        and the rest stacked on the device; False, running nothing, where they do not."""
+        own = phases.get(number, [])
+        layers = layered(own, [variables[index] for index in members])
+        made_here = [value for equation in own for value in equation.outvars]
+        results = {value for value in returned if computed(value)}
+        leaving = [value for value in made_here if read_later[value] - {number} or value in results]
+        banks = {value: index for index, value in enumerate(kept) if computed(value) and value in leaving
+                 and stored[index] is None and not read_later[value] - {number}}
+        keeping = {value for value in kept if computed(value)}
+        if layers is None or any(value in keeping and value not in banks for value in leaving):
+            return False
+        hosted = [value for value in leaving if value in banks]
+        stacked = [value for value in leaving if value not in banks]
+        fetched = {variables[index]: field for index, field in zip(members, arriving, strict=True)}
+        outside = list(dict.fromkeys(value for equation in own for value in equation.invars
+                                     if computed(value) and value not in fetched and value not in made_here))
+        resting = dict(zip(members, arriving, strict=True))
+        into = [resting.get(banks[value], fields[banks[value]]) for value in hosted]
+        step = _layer_step(own, fetched, outside, read, hosted, stacked, layers)
+        banked, made = jax.lax.scan(step, into, jax.numpy.arange(layers))
+        values.update(zip(stacked, made, strict=True))
+        for value, bank in zip(hosted, banked, strict=True):
+            stored[banks[value]] = values[value] = bank
+        return True
+
     run(-1)
     store(-1)
     previous, before = after, []
     for number, members in enumerate(cut):
         _, _, arriving = jax.lax.optimization_barrier((previous, before,
                                                        [fields[index] for index in members]))
-        values.update({variables[index]: jax.device_put(field, onto_device[index])
-                       for index, field in zip(members, arriving, strict=True)})
-        run(number)
+        if not by_layer(number, members, arriving):
+            values.update({variables[index]: jax.device_put(field, onto_device[index])
+                           for index, field in zip(members, arriving, strict=True)})
+            run(number)
         made = [read(value) for value in returned
                 if computed(value) and value not in position and made_in(value) == number]
         before, previous = store(number), made or arriving

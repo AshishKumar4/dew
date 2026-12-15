@@ -74,3 +74,53 @@ def a_staged_commit_holds_two_layers_of_host_resident_moments_at_once():
     memory = jax.jit(chunked).lower(state, params, params).compile().memory_analysis()
     assert memory is not None
     assert memory.temp_size_in_bytes <= 2 * (2 * 512 * 512 * 4)
+
+
+def test_a_staged_commit_over_a_stacked_leaf_takes_it_a_layer_at_a_time_as_the_whole_commit():
+    """AdamW's commit over a scanned stack's leaf, its eight layers' moments in pinned host memory beside a
+    leaf of no layers, staged (`staged`: the stack's chunk a layer at a time, `layered`) is the commit over
+    the moments fetched whole, bit for bit: its parameters and both moments."""
+    device = jax.devices()[0]
+    host = make_single_device_sharding(device, memory_kind="pinned_host")
+    rng = np.random.default_rng(3)
+    params = {"stack": jnp.asarray(rng.standard_normal((8, 16, 24)), jnp.float32),
+              "bias": jnp.asarray(rng.standard_normal((24,)), jnp.float32)}
+    gradients = jax.tree.map(lambda leaf: leaf * 0.5 + 0.25, params)
+    optimizer = optax.adamw(1e-2)
+    state = optimizer.update(gradients, optimizer.init(params), params)[1]
+    shardings = jax.tree.map(lambda _: host, state)
+
+    def commit(state, gradients, params):
+        updates, new = optimizer.update(gradients, state, params)
+        return new, optax.apply_updates(params, updates)
+
+    whole = jax.jit(commit)(state, gradients, params)
+    chunked = jax.jit(lambda resting, gradients, params: staged(commit, resting, shardings,
+                                                               (gradients, params), gradients))
+    taken = chunked(jax.device_put(state, host), gradients, params)
+    for held, given in zip(jax.tree.leaves(jax.device_get(taken)), jax.tree.leaves(jax.device_get(whole)),
+                           strict=True):
+        np.testing.assert_array_equal(held, given)
+
+
+def a_staged_commit_reads_a_stacked_leaf_a_layer_at_a_time():
+    """On a GPU: AdamW's commit over a scanned stack's one leaf of eight layers, its moments in pinned host
+    memory, staged, compiles to temporaries of at most two layers' moments: the stack's chunk is read a layer
+    at a time (`staging.layered`), where a chunk of whole leaves held all eight layers' moments at once."""
+    device = jax.devices()[0]
+    host = make_single_device_sharding(device, memory_kind="pinned_host")
+    params = {"stack": jnp.ones((8, 512, 512), jnp.float32)}
+    optimizer = optax.adamw(1e-3)
+    state = jax.device_put(optimizer.init(params), host)
+    shardings = jax.tree.map(lambda _: host, state)
+
+    def commit(state, gradients, params):
+        updates, new = optimizer.update(gradients, state, params)
+        return new, optax.apply_updates(params, updates)
+
+    def chunked(resting, gradients, params):
+        return staged(commit, resting, shardings, (gradients, params), gradients)
+
+    memory = jax.jit(chunked).lower(state, params, params).compile().memory_analysis()
+    assert memory is not None
+    assert memory.temp_size_in_bytes <= 2 * (2 * 512 * 512 * 4), memory.temp_size_in_bytes
