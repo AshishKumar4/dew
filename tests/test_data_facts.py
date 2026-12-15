@@ -330,6 +330,18 @@ def test_a_position_saved_under_plan_16_of_a_store_stating_lengths_resumes_under
         assert read(resumed, 2) == [4, 5, 6, 7]
 
 
+
+@dataclasses.dataclass(frozen=True)
+class Normalized:
+    """A step whose two fields hold equal tuples (a normalizer's mean and deviation)."""
+
+    mean: tuple
+    std: tuple
+
+    def __call__(self, row):
+        return row
+
+
 def test_two_concatenations_sharing_a_store_measured_whole_read_it_one_at_a_time(tmp_path):
     shared = counted_file(tmp_path)
     parts = [Pipeline(Concatenate((shared, Memory([{"x": 10 + index} for index in range(6)], identity=name))))
@@ -340,6 +352,69 @@ def test_two_concatenations_sharing_a_store_measured_whole_read_it_one_at_a_time
     with contextlib.closing(data.train(DataPartition())) as stream:
         assert min(next(stream)["x"]) >= 17
     assert shared.opened == [shared.url]
+
+
+def test_a_plan_before_shared_parts_describes_each_part_wherever_it_is_met():
+    """A step whose fields hold equal parts is described as plans before `SHARED` described it, each part
+    in full wherever it is met, where a position saved under them is compared (`described_under`); under
+    this Dew's plan, the part met again is a reference to the first (row 16875: a run saved before resumed
+    its data as changed, its saved description written whole)."""
+    from dew._canonical import SAME
+    from dew.data.plan import ASKED, described_under, structured
+
+    step = Normalized(mean=(1, 2, 3), std=(1, 2, 3))
+    name = f"{Normalized.__module__}.{Normalized.__qualname__}"
+    with described_under(ASKED):
+        assert structured(step) == {"class": name, "mean": [1, 2, 3], "std": [1, 2, 3]}
+    assert structured(step) == {"class": name, "mean": [1, 2, 3], "std": {SAME: 1}}
+
+
+def test_a_position_saved_under_plan_17_of_a_step_with_equal_parts_resumes_under_18(tmp_path):
+    """A position a read saved under plan 17, whose step holds equal parts it described twice, resumes under
+    this Dew's plan (18), which describes them once, onto the rows after (row 16875)."""
+    from dew.data.plan import ASKED, described_under
+
+    def loader():
+        return compile(Pipeline(Memory([{"x": index} for index in range(12)], identity="rows"))
+                       .map(Normalized(mean=(1, 2, 3), std=(1, 2, 3))).batch(2), read="streamed",
+                       loading=Loading(workers=0))
+
+    def read(stream, count) -> list[int]:
+        return [int(value) for batch in itertools.islice(stream, count) for value in batch["x"]]
+
+    with described_under(ASKED), contextlib.closing(loader().train(DataPartition())) as saving:
+        assert read(saving, 2) == [0, 1, 2, 3]
+        position = json.loads(saving.get_state())
+    position["dew_data_plan"]["version"] = ASKED
+    with contextlib.closing(loader().train(DataPartition())) as resumed:
+        resumed.set_state(json.dumps(position).encode())
+        assert read(resumed, 2) == [4, 5, 6, 7]
+
+
+@dataclasses.dataclass
+class Called:
+    """A step's owner holding its own bound method as a callback."""
+
+    callback: object = None
+
+    def handle(self, row):
+        return row
+
+
+def test_a_plan_before_shared_parts_writes_a_cycle_back_where_its_container_repeats():
+    """Under plans before `SHARED`, a part met again on its own path is a reference back to it only where it
+    is a container (a generated instance, a sequence, a mapping), as those plans' walk held containers alone
+    on its path: a bound method whose owner holds it again is written again, down to its owner met again
+    (row 16875's review)."""
+    from dew.data.plan import ASKED, described_under, structured
+
+    owner = Called()
+    owner.callback = owner.handle
+    with described_under(ASKED):
+        described = structured(owner.callback)
+    name = f"{Called.__module__}.{Called.__qualname__}"
+    assert described["of"]["callback"]["method"] == described["method"], described
+    assert described["of"]["callback"]["of"] == ["again", name, 1], described
 
 
 def test_published_holdout_parts_place_their_rows_from_one_file_read(tmp_path):
