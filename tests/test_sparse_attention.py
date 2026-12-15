@@ -310,6 +310,30 @@ def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, la
 
 
 @pytest.mark.mesh(devices=2)
+def test_a_top_k_mask_of_replicated_scores_beside_a_split_keep_runs_on_each_rows_own_shard():
+    """`top_k_keys` on the kernel (interpreted as an H100's) of scores every device holds whole beside a
+    `keep` an Explicit axis splits by row: the rows its operands split (`projections.rows_split` of either),
+    each shard's own, the mask the unplaced call's bit for bit, split as `keep` is."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels import generation
+    from dew.nn.sparse_selection import top_k_keys
+
+    rng = np.random.default_rng(16988)
+    scores = rng.integers(-3, 4, (4, 5, 160)).astype(np.float32) / 2
+    keep = rng.random(scores.shape) < 0.6
+    mesh = jax.make_mesh((2,), ("data",), (AxisType.Explicit,), devices=jax.devices()[:2])
+    split = NamedSharding(mesh, PartitionSpec("data"))
+    with generation.assumed("sm90", interpreted=True), generation.chosen(top_k="mosaic"):
+        alone = top_k_keys(jnp.asarray(scores), jnp.asarray(keep), 24)
+        with jax.set_mesh(mesh):
+            mask = jax.jit(lambda s, k: top_k_keys(s, k, 24))(
+                jax.device_put(scores, NamedSharding(mesh, PartitionSpec())), jax.device_put(keep, split))
+    np.testing.assert_array_equal(np.asarray(mask), np.asarray(alone))
+    assert mask.sharding.is_equivalent_to(split, mask.ndim)
+
+
+@pytest.mark.mesh(devices=2)
 def test_a_selections_key_runs_are_each_rows_own_where_an_explicit_axis_splits_its_rows():
     """`selected_runs` of a selection whose rows an Explicit axis splits (a gathered loop's step, row 16548),
     with each query's own run and without: each row's runs, sorted, a repeat and an empty run after the

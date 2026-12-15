@@ -189,8 +189,11 @@ def top_k_keys(scores, keep, top_k: int) -> jax.Array:
         return jnp.zeros(scores.shape, bool)
     scores = jax.lax.stop_gradient(scores)
     # A mesh's automatic axes splitting the rows as their layout does map the kernel on each shard's own,
-    # as the router's (`moe.Router.counted`).
+    # as the router's (`moe.Router.counted`): the rows as either operand splits them (replicated scores
+    # beside a batch-split `keep` split as the keys formed of both would be).
     rows = projections.rows_split(scores)
+    if rows is None:
+        rows = projections.rows_split(keep)
     wide = at_least_fp32(scores.dtype).itemsize > 4
     case = TopKCase(entries, count, wide, rows is not None or not automatic_axes())
     found = _top_k_xla if select(TOP_K, case).kernel == 'xla' else _top_k_found
