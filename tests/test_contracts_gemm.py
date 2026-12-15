@@ -1180,8 +1180,9 @@ def test_an_expert_routes_gather_holds_every_order(kernel):
     (direction,) = normal_draw(16706, (3, 4))
     (cotangent,) = normal_draw(16707, (6, 4))
     with generation.assumed("sm90", interpreted=True), generation.chosen(routed_sum=kernel):
-        assert_contract(lambda tokens: moe._routes(tokens, ROUTES, inverse), (tokens,), (direction,),
-                        cotangent, "an expert routes gather", plain_fn=lambda tokens: tokens[ROUTES // 2],
+        assert_contract(lambda tokens: moe._routes(tokens, ROUTES // 2, inverse.reshape(-1, 2)), (tokens,),
+                        (direction,), cotangent, "an expert routes gather",
+                        plain_fn=lambda tokens: tokens[ROUTES // 2],
                         taking=BOUND_ORDERS)
 
 

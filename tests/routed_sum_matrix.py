@@ -59,7 +59,9 @@ def _site(case: dict[str, str], kernel: str):
 
     if case["site"] == "routes":
         def routes(tokens, order, inverse, cotangent):
-            out, pull = taken(lambda: jax.vjp(lambda tokens: moe._routes(tokens, order, inverse), tokens))
+            top_k = order.size // tokens.shape[0]
+            table = inverse.reshape(-1, top_k)
+            out, pull = taken(lambda: jax.vjp(lambda rows: moe._routes(rows, order // top_k, table), tokens))
             return out, taken(lambda: pull(cotangent))
 
         return routes

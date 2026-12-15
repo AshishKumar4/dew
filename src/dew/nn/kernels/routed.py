@@ -86,6 +86,7 @@ def routes_summed(cotangent: jax.Array, table: jax.Array, dtype) -> jax.Array:
     product's (`gemm.gemm`'s `gathered`)."""
     if routed_launch(cotangent, table):
         return gather_sum(cotangent, table, name="routes_pulled").astype(dtype)
-    wide = jnp.promote_types(jnp.dtype(dtype), jnp.float32)
+    # At least fp32 and the cotangent's own width (an fp64 output's rows under x64), rounded after the sum.
+    wide = jnp.promote_types(jnp.promote_types(jnp.dtype(dtype), jnp.float32), cotangent.dtype)
     slots = cotangent[table.ravel()].astype(wide)
     return jnp.sum(slots.reshape(*table.shape, cotangent.shape[-1]), axis=1).astype(dtype)
