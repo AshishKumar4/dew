@@ -380,7 +380,7 @@ def read_out(family, part: tuple[int, int], dtypes: tuple, forms: tuple, staging
 class TracedEpilogue(NamedTuple):
     """An epilogue as its consumer's finish traces it (`traced_epilogue`)."""
 
-    program: jax_core.ClosedJaxpr
+    jaxpr: jax_core.Jaxpr
     arguments: tuple
     """Its accumulators' fp32 chunks and its side tiles of the chunk's shape, as `ShapeDtypeStruct`s."""
 
@@ -409,7 +409,7 @@ def traced_epilogue(hooks: Hooks, family, tile, dtypes: tuple, target) -> Traced
 
     def traced() -> TracedEpilogue:
         with (launches.tracing_body(interpret=False), quantized.epilogue_layout(layout)):
-            return TracedEpilogue(jax.make_jaxpr(epilogue)(*arguments), arguments)
+            return TracedEpilogue(jax.make_jaxpr(epilogue)(*arguments).jaxpr, arguments)
 
     with generation.assumed(target):
         return tuning.once_a_call(hooks.epilogue, ("traced_epilogue", arguments, hooks.epilogue_broadcast,
@@ -433,7 +433,7 @@ def epilogue_scratch(hooks: Hooks, family, tile, dtypes: tuple, target) -> int:
         ctx = lowering.ResourceEstimatorContext(reduction_scratch_bytes=family.reduction_scratch,
                                                lowering_semantics=params.lowering_semantics,
                                                axis_names=lowering._AxisNames(("programs",), wg="wg"))
-        return lowering._estimate_resources(ctx, traced.program.jaxpr).smem_scratch_bytes
+        return lowering._estimate_resources(ctx, traced.jaxpr).smem_scratch_bytes
 
     with generation.assumed(target):
         key = ("epilogue_scratch", traced.arguments, hooks.epilogue_broadcast, family.layout,
@@ -463,7 +463,8 @@ def epilogue_live_registers(hooks: Hooks, family, tile, dtypes: tuple, target) -
     rows, columns = traced.arguments[0].shape
 
     def live() -> int:
-        peak = peak_hook_tiles(traced.program.jaxpr, (rows, columns), chunk=columns)
+        peak: tuple[tuple[int, int, jnp.dtype], ...] = peak_hook_tiles(traced.jaxpr, (rows, columns),
+                                                                       chunk=columns)
         wide = sum(height * width * jax.dtypes.itemsize_bits(dtype) for height, width, dtype in peak
                    if jnp.issubdtype(dtype, jnp.floating) and jax.dtypes.itemsize_bits(dtype) >= 32)
         held = wide - hooks.accumulators * rows * columns * jax.dtypes.itemsize_bits(jnp.float32)
