@@ -378,12 +378,19 @@ def dq_reader_registers(family: mosaic.Family, step: int, width: int) -> int:
     return 2 * block + resources.facts().raises().step
 
 
-def dq_reader_joined(config: BackwardTiles, dtype, target: targets.GpuTarget) -> tuple:
-    """A fused placed walk's dQ reader warpgroup (`dq_joined`), which its one launch, the dK/dV walk's
-    (`BackwardTiles.dkv`), joins beside its compute warpgroups but where certification took none
-    (`BackwardTiles.reader` 0, `dq_reader_rungs`): its occupancy reads it (`MosaicBackward.joined_roles`)."""
-    family = bundle_of(config.dkv, dtype, target=target)
-    return dq_joined(config.fused and family.places_on_role and config.reader != 0)
+def dq_reader_planned(config: BackwardTiles, query, target: targets.GpuTarget) -> tuple[tuple, int | None]:
+    """A fused placed walk's dQ reader warpgroup as its one launch, the dK/dV walk's (`BackwardTiles.dkv`),
+    runs it (`_reader_sized`): its joined role at its budget's weight and need (`dq_reader_budget`,
+    `dq_joined`) and its lowered warpgroup's registers, which its admission, occupancy and pricing read
+    (`MosaicBackward.joined_roles`, `_launch_models`); none where certification took no reader
+    (`BackwardTiles.reader` 0, `dq_reader_rungs`) or the launch reads its dQ in its compute warpgroups."""
+    family = bundle_of(config.dkv, query.dtype, target=target)
+    if not (config.fused and family.places_on_role and config.reader != 0):
+        return (), None
+    tiles = config.dkv
+    width = _width(query.shape[-1], family, query.dtype)
+    budget = dq_reader_budget(family, tiles.consumers, tiles.block_q, width, config.reader, config.lowered)
+    return dq_joined(reads=True, weight=budget.weight, registers=budget.registers), budget.floor
 
 
 def dq_reader_rungs(config: BackwardTiles, query, target: targets.GpuTarget) -> Iterator[BackwardTiles]:
@@ -394,7 +401,7 @@ def dq_reader_rungs(config: BackwardTiles, query, target: targets.GpuTarget) -> 
     128), up to a compute warpgroup's share and down to the block of dQ the reader reads at once and a step
     (`dq_reader_registers`'s least); then none (`BackwardTiles.reader` 0), its compute warpgroups reading
     their own dQ. None for a launch without a reader."""
-    if not (joined := dq_reader_joined(config, query.dtype, target)):
+    if not (joined := dq_reader_planned(config, query, target)[0]):
         return
     tiles, family = config.dkv, bundle_of(config.dkv, query.dtype, target=target)
     step, consumers = resources.facts().raises().step, tiles.consumers

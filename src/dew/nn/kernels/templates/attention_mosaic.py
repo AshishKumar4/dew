@@ -85,7 +85,7 @@ from dew.nn.kernels.templates.attention_mosaic_derivation import (
 from dew.nn.kernels.templates.attention_mosaic_dkv import (
     _dkv_summed_allocations,
     dkv_allocations,
-    dq_reader_joined,
+    dq_reader_planned,
     dq_reader_rungs,
     dq_widths,
 )
@@ -2046,7 +2046,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return unpriced, total
 
     def joined_roles(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget):
-        return dq_reader_joined(config, ba.arguments["query"].dtype, target)
+        return dq_reader_planned(config, ba.arguments["query"], target)[0]
 
     def rungs(self, ba: tokamax.BoundArguments, config: Hashable) -> Iterator[Hashable]:
         """A fused placed walk's refused config's dQ reader budgets, then none (`dq_reader_rungs`)."""
@@ -2071,10 +2071,13 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         its own shared memory (`resources.register_model`, each term `target`'s whatever GPU is in effect)."""
         dq_regs, dkv_regs = self._launch_registers(ba, config, target=target)
         tmem = self.tmem_columns(ba, config, target)
+        # The dK/dV launch's dQ reader and lowered warpgroup at the budgets its kernel takes.
+        joined, floor = dq_reader_planned(config, ba.arguments["query"], target)
         return tuple(
             (entry.tiles, dq_regs if entry.dq else dkv_regs, resources.register_model(
                 entry.layout, entry.tiles.consumers, dq_regs if entry.dq else dkv_regs, target=target,
-                shared=entry.shared if target.shared_limit else None, tmem=0 if entry.dq else tmem))
+                shared=entry.shared if target.shared_limit else None, tmem=0 if entry.dq else tmem,
+                **({} if entry.dq else {"joined": joined, "producer": floor})))
             for entry in self._scopes_with_bytes(ba, config, target))
 
     def _deepened(self, ba: tokamax.BoundArguments, config: BackwardTiles,

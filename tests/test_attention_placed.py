@@ -637,6 +637,25 @@ both CTAs' compute warpgroups, issuers and reducers, the exchange's stores on bo
 HELD_PAIR = {"reader": 56, "lowered": 152}
 
 
+@pytest.mark.parametrize(("rung", "held"), [({}, (152, 128)), (HELD_PAIR, (152, 152))],
+                         ids=["derived", "held"])
+def test_the_fused_pairs_admission_models_the_registers_its_kernel_takes(rung, held):
+    """A width-128 training backward fused over a pair of CTAs, at its derived dQ reader budgets (152 / 72 /
+    128) and at a rung past them (`HELD_PAIR`, 152 / 56 / 152): the register model its admission and pricing
+    read (`_launch_models`: `_over_cap`, residency) holds its dK/dV launch's compute warpgroups at the share
+    its kernel moves them to beside its reader and its lowered warpgroup (`dq_reader_budget`), not a
+    quarter-weight reader's beside the least."""
+    tokens = 512
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    query, key = _sd(1, tokens, 4, 128), _sd(1, tokens, 2, 128)
+    tiles = dataclasses.replace(_paired_offer(query, key, lambda: spans, "sm100", fused=True), **rung)
+    with generation.assumed("sm100"):
+        op, ba = _bound_backward(query, key, spans, _abstract_residuals(query.shape))
+        launches = op._launch_models(ba, tiles, generation.gpu_target())
+    models = [model for _, _, model in launches if model.joined]
+    assert [(model.cap(1), model.producer) for model in models] == [held], models
+
+
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("target", ["sm100", "sm103"])
 @pytest.mark.parametrize("rung", ["reader", "none"])
