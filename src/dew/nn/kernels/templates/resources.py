@@ -693,7 +693,7 @@ def _producer_registers(groups: int, raised: int, producer: int | None) -> int:
 
 
 def register_programs(family: "Family", consumers: int, registers: int | None = None,
-                      producer: int | None = None, joined: tuple = ()) -> int:
+                      producer: int | None = None, joined: tuple = (), moves: bool | None = None) -> int:
     """Bound residency by thread slots and rounded allocation before pricing role transfers.
     A configuration still has to fit the hardware cap at that residency, including joined roles."""
     if not family.budgets_registers:
@@ -708,11 +708,11 @@ def register_programs(family: "Family", consumers: int, registers: int | None = 
         most = min(most, facts().registers // held)
     def holds(n: int) -> bool:
         # A residency whose entry share holds the consumers' need and the producer's floor runs every
-        # warpgroup there, moving none (`moves_registers`), whatever a split would give; one past it moves
-        # registers, which only a split of its roles that holds (`role_split_holds`: a producer's floor past
-        # its entry share, a joined role's share below setmaxnreg's least hold none) can; a program with no
-        # producer splits nothing.
-        if floor and max(need, floor) <= entry_registers(groups, n):
+        # warpgroup there, moving none (`moves_registers`) unless its launch forces moves, whatever a split
+        # would give; one past it moves registers, which only a split of its roles that holds
+        # (`role_split_holds`: a producer's floor past its entry share, a joined role's share below
+        # setmaxnreg's least hold none) can; a program with no producer splits nothing.
+        if moves is not True and floor and max(need, floor) <= entry_registers(groups, n):
             return True
         return ((not floor or role_split_holds(_raised_weights(consumers, shares), n, producer))
                 and need <= family.registers(consumers, n, producer, joined=joined))
@@ -839,7 +839,7 @@ def register_model(family: "Family", consumers: int, registers: StatedRegisters,
         groups = family.warpgroups(consumers, joined=joined)
         shares = family.joined_shares(joined)
         raised = consumers + joined_warpgroups(shares)
-        most = family.programs(consumers, live, producer, joined=joined)
+        most = family.programs(consumers, live, producer, joined=joined, moves=moves)
         if shared is not None:
             most = shared_programs(most, shared, targets.shared_budget(target))
         if tmem:
