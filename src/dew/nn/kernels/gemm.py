@@ -1047,10 +1047,10 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
     # Held as given, frozen and grouped where read (`_packed_launch`, `_layer_decoded`; row 14220).
     words, scales = jnp.asarray(matrix.words), jnp.asarray(matrix.scales)
     # A matrix whose words hold depths past its own (`NvFp4.depth`: zero codes under zero scales) multiplies
-    # zero rows there on the packed launch, which walks its words whole; its decode is its own depth's.
+    # zero rows there on the packed launch, which walks its words whole (and reads its rows whole,
+    # `launched_whole`); its decode is its own depth's.
     past = 8 * words.shape[-1] - lhs.shape[-1]
-    held = lhs if not past else jnp.pad(lhs, ((0, 0), (0, past)))
-    rows = held.astype(jnp.bfloat16)
+    rows = jax.ShapeDtypeStruct((lhs.shape[0], lhs.shape[1] + past), jnp.bfloat16)
     launch = grouped_quantized.MosaicPackedGmm()
     count = rows.shape[0] if gather is None else gather.shape[0]
     sizes = jnp.asarray([count], jnp.int32) if group_sizes is None else group_sizes.astype(jnp.int32)
@@ -1065,7 +1065,7 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
                         out_dtype='float32', trans_rhs=False, interpret=interpret_on_cpu,
                         dense=group_sizes is None, exact_sums=True)
     case = PackedCase(functools.partial(_planned, launch, bound), count,
-                      whole=launched_whole(rows, words, scales, sizes, gather, first))
+                      whole=launched_whole(lhs, words, scales, sizes, gather, first))
     if selection.select(NVFP4, case).kernel == 'packed':
         assert case.tile is not None, "the selector names the packed kernel where it plans a tile"
         product: Callable[..., jax.Array] = functools.partial(
@@ -1073,6 +1073,7 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
         operands = (words, scales, sizes, gather, first)
         finished = _packed_finish(launch, bound, bank, count, dense=group_sizes is None,
                              interpret_on_cpu=interpret_on_cpu)
+        held = lhs if not past else jnp.pad(lhs, ((0, 0), (0, past)))
     else:
         finished, held = None, lhs
         # Each product of two bfloat16 values is exact in fp32, so the default precision is the exact

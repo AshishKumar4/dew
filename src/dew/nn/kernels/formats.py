@@ -190,17 +190,21 @@ class NvFp4(_Packed):
     def codes(self, dtype: DTypeLike = jnp.float32) -> jax.Array:
         """Its codes' values (`[..., depth, width]` in `dtype`, float32 by default, each code's E2M1 value) in
         the depths' own order, its own depth's (`shape`)."""
+        return self._held_codes(dtype)[..., :self.shape[-2], :]
+
+    def _held_codes(self, dtype: DTypeLike) -> jax.Array:
+        """Its words' codes' values (`codes`), every depth its words hold."""
         words = jnp.swapaxes(self.words, -1, -2)
         staged = functools.partial(_codes, dtype=dtype)
         # Each matrix's own, over every leading axis: a bank's groups, a stack of banks' layers before them.
         for _ in range(words.ndim - 2):
             staged = jax.vmap(staged)
-        return staged(words)[..., :self.shape[-2], :]
+        return staged(words)
 
     @property
     def block_scales(self) -> jax.Array | np.ndarray:
         """Its block scales of its own depth (`[..., width, depth / 16]`, `scales` short of a stage's held
-        past it)."""
+        past it): a block-scaled product's (`NvFp4Block.of`), whose blocks are its own depth's."""
         return self.scales[..., :self.shape[-2] // formats_of.NVFP4.depth]
 
     def decoded(self) -> jax.Array:
@@ -208,16 +212,17 @@ class NvFp4(_Packed):
         width]`): each code times its block's scale over 2^8, as the mainloop's stage decode forms it."""
         from dew.nn.sharding import explicit_spec
 
-        held = jnp.swapaxes(jnp.asarray(self.block_scales), -1, -2)
-        owed = bits.scales_decoded(jax.lax.bitcast_convert_type(held, jnp.uint8)) * jnp.float32(
-            1 / bits.NVFP4_OWED)
-        codes = self.codes()
+        owed = bits.scales_decoded(jax.lax.bitcast_convert_type(jnp.swapaxes(self.scales, -1, -2), jnp.uint8)
+                                   ) * jnp.float32(1 / bits.NVFP4_OWED)
+        codes = self._held_codes(jnp.float32)
         # Each block's scale over its depths; a split depth's placement stated (JAX asks it of a repeat along
-        # a split axis), any other JAX keeps itself (row 14097).
+        # a split axis), any other JAX keeps itself (row 14097). Every depth its words hold, then its own
+        # (`shape`): a split depth's own whole on each device where its words' blocks are, not where its own
+        # blocks are (gpt-oss's 2880 over eight devices: its 180 blocks no whole number a device).
         placed = explicit_spec(codes)
         deep = placed if placed is not None and placed.spec[-2] is not None else None
-        return (codes * jnp.repeat(owed, formats_of.NVFP4.depth, axis=-2, out_sharding=deep)
-                ).astype(jnp.bfloat16)
+        held = codes * jnp.repeat(owed, formats_of.NVFP4.depth, axis=-2, out_sharding=deep)
+        return held[..., :self.shape[-2], :].astype(jnp.bfloat16)
 
     @property
     def shape(self) -> tuple[int, ...]:

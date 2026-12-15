@@ -807,12 +807,13 @@ def _small_integer_projection(seed: int, depth: int = 512) -> tuple:
     return matrix, np.asarray(packed_values(matrix), np.float64), rows, cotangent
 
 
-@pytest.mark.parametrize("depth, devices", [(768, 3), (256, 4)],
-                         ids=["whole groups a device", "groups cut by the devices"])
+@pytest.mark.parametrize("depth, devices", [(768, 3), (256, 4), (272, 2)],
+                         ids=["whole groups a device", "groups cut by the devices", "no whole stages"])
 @pytest.mark.mesh(devices=4)
 def test_a_depth_split_nvfp4_projection_decodes_and_pulls_back_on_an_explicit_mesh(depth, devices):
-    """`gemm.nvfp4_product` and `formats.NvFp4.decoded` under a depth split of whole groups a device
-    and of half a group: the unsplit matrix's results (row 14097)."""
+    """`gemm.nvfp4_product` and `formats.NvFp4.decoded` under a depth split of whole groups a device, of half
+    a group, and of a depth of no whole stages (272, its words 512 deep, its own 17 blocks no whole number a
+    device: decoded at its words' depth, then its own): the unsplit matrix's results (row 14097)."""
     matrix, values, rows, cotangent = _small_integer_projection(14097, depth)
     mesh = jax.make_mesh((devices,), ("tensor",), axis_types=(AxisType.Explicit,),
                          devices=jax.devices()[:devices])
@@ -826,7 +827,7 @@ def test_a_depth_split_nvfp4_projection_decodes_and_pulls_back_on_an_explicit_me
     with jax.set_mesh(mesh):
         deep = PartitionSpec(None, "tensor")
         placed = formats.NvFp4(jax.device_put(matrix.words, deep), jax.device_put(matrix.scales, deep),
-                               jax.device_put(matrix.scale, PartitionSpec()))
+                               jax.device_put(matrix.scale, PartitionSpec()), depth=matrix.depth)
         decoded, found, out, grad = run(jax.device_put(rows, deep), placed,
                                         jax.device_put(cotangent, PartitionSpec()))
     assert jax.typeof(decoded).sharding.spec[0] == "tensor"
