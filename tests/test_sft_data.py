@@ -225,6 +225,27 @@ def test_a_conversations_speakers_are_the_spans_each_prefixs_render_gives_them(n
         assert ids.tolist() == expected[0] and roles.tolist() == expected[1].tolist(), conversation
 
 
+
+@pytest.mark.parametrize("thinking", [None, True, False])
+def test_a_rows_enable_thinking_is_its_reasoning_templates_thinking(thinking):
+    """A row of conversations stating "enable_thinking" (`RenderChat`) renders as its template renders it
+    with thinking so (`render_conversation`), refused where that render refuses it, and the column goes
+    with the conversation it rendered; a row stating none renders at the template's default (the column
+    was read by no render and kept beside its ids)."""
+    from dew.data.chat import RenderChat
+
+    tokenizer = AutoTokenizer.from_pretrained(TOKENIZER)
+    row = {"messages": SHORT, **({} if thinking is None else {"enable_thinking": thinking})}
+    try:
+        ids, roles = render_conversation(tokenizer, Conversation.parse(SHORT), str(TOKENIZER), thinking)
+    except ValueError:
+        with pytest.raises(ValueError):
+            RenderChat(str(TOKENIZER)).map(row)
+        return
+    rendered = RenderChat(str(TOKENIZER)).map(row)
+    assert sorted(rendered) == ["text", ROLES_KEY], sorted(rendered)
+    assert rendered["text"].tolist() == ids.tolist() and rendered[ROLES_KEY].tolist() == roles.tolist()
+
 @pytest.mark.parametrize("tools", [None, [ADD]], ids=["plain", "tools"])
 def test_a_system_turn_before_any_user_query_spans_its_own_block(tools):
     """Under a template that refuses a conversation naming no user query yet (Qwen 3.8's), one opening on a

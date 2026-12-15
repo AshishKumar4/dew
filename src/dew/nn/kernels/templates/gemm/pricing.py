@@ -672,18 +672,21 @@ def hook_chunk(family: mosaic.Family, share: int, columns: int, dtypes: tuple = 
 
 TRACED_HELD = fractions.Fraction(2, 5)
 """The share of an epilogue's traced fp32 live registers (`hooks.epilogue_live_registers`: Mosaic's program,
-each operation over its whole chunk in turn, the chunk's peak at most `READ_OUTS_HELD` times) ptxas keeps
-live at once: its scheduler interleaves the elements' chains. Compiled for a compile-only B300 at 64-column
-chunks, traced past the accumulators a chunk: a mixture's down projection's input gradient through its
-SwiGLU prologue's pullback, one CTA's tile of one chunk, 384, 320 and 256, held 255 and spilled none, one of
-two chunks spilled 184 and 156 bytes past 255 at 384 and 256, the pair's tile of four 224, 308 and 300 at
-384, 320 and 256; its forward's paired gated MLP, 128 (four chunks), held 254; for a B200, a row's partial
-sums, 128, held 218; the delayed NVFP4 up projection's quantizer, 96 at 32 columns, held 186."""
+each operation over its whole chunk in turn, the chunk's peak, `READ_OUTS_HELD` of them where it reads side
+tiles) ptxas keeps live at once: its scheduler interleaves the elements' chains. Compiled for a compile-only
+B300 at 64-column chunks, traced past the accumulators a chunk: a mixture's down projection's input
+gradient through its SwiGLU prologue's pullback (the gate's and up's tiles beside it), one CTA's tile of
+one chunk, 384, 320 and 256, held 255 and spilled none, one of two chunks spilled 184 and 156 bytes past
+255 at 384 and 256, the pair's tile of four 224, 308 and 300 at 384, 320 and 256; an NVFP4 block-scaled
+product's tensor scales (row vectors, no side tile), two chunks of 320, held 171; its forward's paired gated
+MLP, 128 (four chunks), held 254; for a B200, a row's partial sums, 128, held 218; the delayed NVFP4 up
+projection's quantizer, 96 at 32 columns, held 186."""
 
 READ_OUTS_HELD = 2
-"""The chunks of a tile's read-out whose traced epilogue ptxas holds at once (`TRACED_HELD`): the one its
-program runs on and the next, read out of tensor memory beside it. A tile of one chunk holds its own alone,
-where two or four held the same tiles past 255 registers at every chunk's peak measured."""
+"""The chunks of a tile's read-out whose traced epilogue ptxas holds at once where the epilogue reads side
+tiles (`TRACED_HELD`): the one its program runs on and the next, its side tiles loaded beside it. A tile of
+one chunk holds its own alone, where two or four held the pullback's past 255 registers at every chunk's
+peak measured; an epilogue of no side tile holds its own chunk's at two."""
 
 
 def epilogue_registers(family: mosaic.Family, share: int, columns: int, stored: tuple, *,
@@ -696,8 +699,9 @@ def epilogue_registers(family: mosaic.Family, share: int, columns: int, stored: 
     width its issuer loads it in (`Issuer.side_bytes`, row 12689). A hook's temporaries are a chunk's:
     `hooked` columns where its kernel takes them so (`hook_chunk`), its issuer's read-out (`chunk_columns`)
     elsewhere, beside the accumulator the mainloop's model holds whole. `traced`, the fp32 registers the
-    hook's program holds at once past its accumulators as Mosaic emits it (`hooks.epilogue_live_registers`),
-    a share of which ptxas keeps live (`TRACED_HELD`): no fewer than the tiles it states."""
+    hook's program holds at once past its accumulators as Mosaic emits it, a chunk's
+    (`hooks.epilogue_live_registers`), a share of which ptxas keeps live (`TRACED_HELD`), two chunks' where
+    `tiles` are read beside them (`READ_OUTS_HELD`): no fewer than the tiles it states."""
     from dew.nn.kernels.templates import resources, stores
 
     scalar = family.scalar_registers()
@@ -715,7 +719,8 @@ def epilogue_registers(family: mosaic.Family, share: int, columns: int, stored: 
     held = sum(-(-accumulator * family.side_bytes(dtype) // 4) for dtype in tiles)
     live = [-(-accumulator * jnp.dtype(dtype).itemsize // 4) for dtype in stored]
     stated = max(0, resources.CONTROL_REGISTERS + vectors + held - scalar) + sum(live[1:])
-    hook = max(stated, resources.CONTROL_REGISTERS - scalar + math.ceil(traced * TRACED_HELD))
+    read_outs = min(-(-columns // chunk), READ_OUTS_HELD) if tiles else 1
+    hook = max(stated, resources.CONTROL_REGISTERS - scalar + math.ceil(traced * read_outs * TRACED_HELD))
     staged = max((max(0, _staging(dtype) - scalar) + sum(live[i + 1:])
                   for i, dtype in enumerate(stored)), default=0)
     return max(hook, staged)
