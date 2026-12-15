@@ -852,15 +852,13 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         wide = at_least_fp32(compute)  # an fp64 product's sum in fp64
         # Each group's rows contracted, XLA's ragged dot's own weight gradient (its transpose's form) on the
         # operands as they are: a pullback from a matrix made here would hand a vmapped call (a pipeline
-        # stage's) an unbatched operand, which ragged_dot's batching rule refuses. The operands keep their
-        # dtype, summed in `wide`: a bf16 product is exact in fp32 either way, where operands widened first
-        # made the GPU's product an fp32 one (an sm120's 4096-token gate_up weight gradient slower than the
-        # bf16 product).
-        # A sum over rows an Explicit axis splits lands whole (`ragged_placement`), the depth and width placed
-        # as the rows' and the cotangent's columns are. A dense call's is XLA's own dot over the rows, as the
-        # forward's (`xla_products.xla_dot`): its ragged dot of one group ran an A100's gate_up weight
-        # gradient far behind the template's.
-        # Each summed as `precision.accumulated` sums a contraction (XLA's own on a CPU, row 5448).
+        # stage's) an unbatched operand, which ragged_dot's batching rule refuses. Summed in `wide` in their
+        # own dtype: operands widened first made an sm120's 4096-token gate_up weight gradient an fp32
+        # product, slower than the bf16 one exact in fp32. A sum over rows an Explicit axis splits lands whole
+        # (`ragged_placement`), the depth and width placed as the rows' and cotangent's columns are. A dense
+        # call's is XLA's own dot, as the forward's (`xla_products.xla_dot`: one group's ragged dot ran an
+        # A100's gate_up weight gradient far behind the template's), each summed as `precision.accumulated`
+        # sums a contraction (XLA's own on a CPU, row 5448).
         if dense:
             left, right = lhs.astype(compute), rhs.astype(compute)
             product = functools.partial(jax.lax.dot_general, dimension_numbers=(((0,), (0,)), ((), ())),
@@ -1986,18 +1984,14 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
     rows = functools.partial(hook_sides.rows, axes_of=epilogue_axes, group_sizes=group_sizes,
                              rows=acc_shape[0])
     sides = jax.eval_shape(rows, epilogue_arrays)
-    # The accumulator the products sum in: fp32, an fp64 product's fp64 (`xla_mainloop`). The epilogue's
-    # derivative reads it at that width (a row scale's gradient sums it times the cotangent), so it is
-    # summed as an output of its own dtype sums (`product.promoted`: exactly at a precision above the
-    # default), not as the forward's narrower outputs, whose rounding hid the tensor cores' sums within a
-    # step (row 5406: an A100's fp16 row-scaled product's scale gradient past XLA's error).
-    # Varying over every manual axis its operands vary over (`sharding.varying_like`, read from their own
-    # types: the backward traces with no map's context), as each stand-in for it below: at an accumulator
-    # typed the same on every device, the VJP of an epilogue adding a side each device reads its own of
-    # summed the devices' cotangents into it (the add's broadcast transposed to a psum), every device's
-    # gradient then their sum (row 10526).
-    # Its routing too (its group sizes, `plain`'s gather table, its `scatter`): a table each device holds its
-    # own of routes rows that vary with it, as the forward's accumulator is typed (`fused_gemm._product`'s).
+    # The accumulator the products sum in: fp32, an fp64 product's fp64 (`xla_mainloop`), which the
+    # epilogue's derivative reads at that width (a row scale's gradient sums it times the cotangent), summed
+    # as its own dtype sums (`product.promoted`), not as the forward's narrower outputs, whose rounding hid
+    # the tensor cores' sums (row 5406: an A100's fp16 row-scaled product's scale gradient past XLA's error).
+    # Varying over every manual axis its operands and routing tables vary over (`sharding.varying_like`, from
+    # their types: the backward traces with no map's context): typed the same on every device, the VJP of
+    # an epilogue adding a side each device reads its own of summed the devices' cotangents into it (the
+    # add's broadcast transposed to a psum, row 10526), as the forward's is typed (`fused_gemm._product`'s).
     operands = (lhs, *matrices, *jax.tree.leaves(prologue_arrays),
                 *(table for table in (group_sizes, plain.get('gather'), scatter) if table is not None))
 
@@ -2069,11 +2063,9 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     taken = (None if entrywise
              else _one_launch(reached, group_sizes, operand_dtype, options, whole=whole))
     if taken is not None:
-        # The cotangents through their matrices, one product over their joined depths (`_one_launch`'s
-        # form): one launch, one accumulator, rounded once (row 6783: lm-moe's start certified and built a
-        # paired product's two at two tiles; row 8282: q, k and v's three launches each read and wrote the
-        # fp32 sum), a chain's overflowing tiles summed
-        # again bounded (`mosaic_gpu.guarded_walk`).
+        # The cotangents through their matrices, one product over their joined depths (`_one_launch`'s form):
+        # one launch and accumulator, rounded once (row 6783: lm-moe's paired product built at two tiles; row
+        # 8282: q, k and v's three launches each wrote the fp32 sum), overflowing tiles summed again bounded.
         d, matrix, form, route = taken
         d_operand = jnp.asarray(_gemm(d, matrix, group_sizes, None, (), (), None, (), (), (stored,),
                                       several=False, summed_as=(operand_dtype,), selected=route, **form,
@@ -2081,11 +2073,10 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
         reached = []
     # Where its rows are gathered, or the last product's epilogue pulls an entrywise prologue back, a paired
     # product's first product, wide, is added in the second's epilogue (`_added`): the same sum, rounded
-    # once; where that hook would move the second product off the launch its plain product runs on (a family
-    # whose register model counts no hooks: mma.sync's, tcgen05's), the two are added in XLA as before.
-    # Summed in the portable program's transpose order, its last product's first (the order XLA's
-    # reverse pass adds a fan-out's cotangents): three products of 2^127, 2^127 and -2^127 summed in the
-    # forward's order overflow where the plain program's sum holds 2^127.
+    # once; where that hook would move the second product off its plain product's launch (a family whose
+    # register model counts no hooks: mma.sync's, tcgen05's), in XLA. Summed in the portable program's
+    # transpose order, its last product's first (XLA's reverse pass's for a fan-out): 2^127, 2^127 and
+    # -2^127 summed in the forward's order overflow where the plain program's sum holds 2^127.
     for at, (d, matrix) in enumerate(reached[::-1]):
         last = at == len(reached) - 1
         if last and entrywise:
