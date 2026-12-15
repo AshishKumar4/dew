@@ -8,6 +8,7 @@ import time
 import jax
 import jax.numpy as jnp
 import kernel_compile as kc
+import pytest
 from generation_support import COMPILES_ON_CPU
 
 from dew.nn.kernels import gemm, generation
@@ -61,7 +62,7 @@ def test_lowering_workers_found_ended_while_idle_are_replaced_and_lower_the_next
     other launches lowered by the new workers, none sent to a dead one again (a dead worker's broken pipe left
     it counted idle, every later launch sent to it and lowered here)."""
     _certified_aside(4096)
-    dead = [worker for pool in lowering_workers._POOL for worker in pool.workers]
+    dead = [worker for pool in lowering_workers._POOL for worker in pool.workers.values()]
     for worker in dead:
         worker.kill()
     while any(worker.status is None for worker in dead):
@@ -69,3 +70,20 @@ def test_lowering_workers_found_ended_while_idle_are_replaced_and_lower_the_next
     told = _certified_aside(2048)
     assert dead and told["workers/failed"] <= len(dead), told
     assert told["workers/lowered"] + told["workers/read"] >= 1 and not told["lowerings/unshared"], told
+
+
+def test_a_launch_offered_where_no_lowering_worker_can_start_is_lowered_here():
+    """A process whose OS refuses it a lowering worker (no memory, no process left): a launch offered to its
+    workers is told not lowered there at once, so it is lowered here, never left waiting on a worker none will
+    be (a start that failed raised out of the pool, or out of the thread replacing a lost worker, leaving the
+    launches queued behind it unresolved)."""
+    from concurrent.futures import Future
+
+    pool = lowering_workers._Workers(2, started=lambda: None)
+    try:
+        offered: Future = Future()
+        pool.offer(None, offered)
+        with pytest.raises(lowering_workers.NotLowered):
+            offered.result(timeout=5)
+    finally:
+        pool.released()
