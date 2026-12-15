@@ -38,7 +38,7 @@ from .precision import (
     spread,
     widened_reduction,
 )
-from .sharding import LogicalAxes, constrain, declared, explicit_spec, whole_along
+from .sharding import LogicalAxes, constrain, declared, explicit_spec, residual_axes, whole_along
 
 
 class NormSite(enum.StrEnum):
@@ -337,6 +337,14 @@ def unweighted_rmsnorm(x, eps: float, *, implementation: str = 'auto', axes: Log
                                     portable=lambda x, scale: _unweighted_rms(x, eps), axes=axes,
                                     inverse_rounded=True)
     return _unweighted_rms(x, eps)
+
+
+def residual_rmsnorm(x, eps: float):
+    """`x`, a residual `[batch, length, ..., width]` or a token's stack of them, normalized without a weight
+    on XLA's arithmetic (`unweighted_rmsnorm`), placed as a residual (`sharding.residual_axes`) where a run's
+    chosen kernel takes it: a residual read's keys and stream, a pass's message, a differential reference's
+    strength."""
+    return unweighted_rmsnorm(x, eps, implementation='xla', axes=residual_axes(x))
 
 
 def _unweighted_rms(x, eps: float):

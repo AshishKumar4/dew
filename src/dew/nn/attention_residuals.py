@@ -60,9 +60,9 @@ from flax import linen as nn, struct
 from .dense import watched_or_owned
 from .derivatives import Realization, Statement, bind
 from .flops import projection_flops
-from .norms import unweighted_rmsnorm
+from .norms import residual_rmsnorm
 from .precision import at_least_fp32, computed_einsum, rms_statistics
-from .sharding import constrained, declared, residual_axes
+from .sharding import constrained, declared
 
 
 @dataclasses.dataclass(frozen=True)
@@ -605,7 +605,7 @@ def depth_rectified(values: jax.Array, scale: jax.Array, kernel: jax.Array, bias
     dtype. A zero kernel with a unit bias sums the sources as they are."""
     wide = at_least_fp32(values.dtype)
     query = scale.astype(wide) * kernel[:, 0].astype(wide)
-    keys = unweighted_rmsnorm(values, norm_eps, implementation='xla', axes=residual_axes(values))
+    keys = residual_rmsnorm(values, norm_eps)
     scores = computed_einsum('bsnd,dq->bsnq', keys, query[:, None], dtype=values.dtype)[..., 0].astype(wide)
     if scaled:
         scores = scores * jnp.asarray(keys.shape[-1] ** -0.5, wide)
@@ -623,7 +623,7 @@ def depth_read(values: jax.Array, queries: jax.Array, *, norm_eps: float,
     (`dew.nn.precision.computed_einsum`: a bf16 run's Tensor Cores, `ACCURATE`'s exact float32; row 12918).
     With `normalize_values` the mixture sums the sources as their keys read them; with `scaled` each score
     is over the root of the width."""
-    keys = unweighted_rmsnorm(values, norm_eps, implementation='xla', axes=residual_axes(values))
+    keys = residual_rmsnorm(values, norm_eps)
     mixed = depth_mixed(keys, queries, keys if normalize_values else values, scaled=scaled)
     return mixed.astype(values.dtype)
 
@@ -734,7 +734,7 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
         # instead would introduce cross terms between neighbouring rows.
         stream = sum(jnp.asarray(start, wide) * value.astype(wide)
                      for value, start in zip(values, starts, strict=True))
-        normalized = unweighted_rmsnorm(stream, norm_eps, implementation='xla', axes=residual_axes(stream))
+        normalized = residual_rmsnorm(stream, norm_eps)
         low = jnp.einsum('...d,rdk->...rk', normalized, tables.adapter_a.astype(wide))
         departed += jnp.einsum('...rk,rkd->...d', low * at[..., None], tables.adapter_b.astype(wide))
     return departed

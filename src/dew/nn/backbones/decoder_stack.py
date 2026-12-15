@@ -506,6 +506,11 @@ class Loop:
         one block (`layers`, the whole stack where None)."""
         return self.blocks if self.blocks is not None else (self.layers or (0, num_layers),)
 
+    def repeats(self, index: int, num_layers: int) -> bool:
+        """Whether layer `index` of a stack of `num_layers` layers lies in a block the loop repeats
+        (`schedule`'s), its one block's or each of its `blocks`'."""
+        return any(first <= index < end for first, end in self.schedule(num_layers))
+
     def span(self, num_layers: int) -> tuple[int, int]:
         """The loop's one block over a stack of `num_layers` layers (`layers`, the whole stack where None),
         refused where it repeats several (`blocks`): what reads a loop as one block reads none of them."""

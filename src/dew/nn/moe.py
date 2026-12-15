@@ -461,6 +461,21 @@ def pass_weights() -> jax.Array | None:
     return _PASS_WEIGHTS.get()
 
 
+def pass_change(wide: jax.Array, delta: jax.Array, weights: jax.Array, *,
+                precision: PrecisionLike = None) -> jax.Array:
+    """A router's change of its logits over `wide` (its tokens in at least fp32) on a loop's later pass: its
+    rows of change `delta` `[rows, in, experts]` (`Router.pass_delta`) weighed by the pass's `weights`
+    (`pass_weights`): a pass's rows alike over its tokens (`[rows]`), a token's own (its time's,
+    `ResidualReads.row_weights`), or its row's over each of its tokens (`[B, 1, rows]`, a refined query's row
+    times), each row's change of the logits summed in fp32."""
+    if weights.ndim == 1:
+        kernel = jnp.einsum('r,rde->de', weights, delta)
+        return float32_einsum('...d,de->...e', wide, kernel, precision=precision)
+    changes = float32_einsum('...d,rde->...re', wide, delta, precision=precision)
+    rows = jnp.broadcast_to(weights, (*changes.shape[:-2], weights.shape[-1]))
+    return jnp.einsum('...r,...re->...e', rows, changes)
+
+
 @contextlib.contextmanager
 def fixed_routers() -> Iterator[FixedRouters]:
     """Within the block, find the fixed routers a trace trains and whether its loss balances them
@@ -962,11 +977,7 @@ class Router(nn.Module):
             kernel = kernel + jnp.einsum('r,rde->de', weights, self.pass_delta)
         logits = float32_einsum('...d,de->...e', wide, kernel, precision=precision)
         if weights is not None and weights.ndim > 1:
-            # A token's own rows (its time's, `ResidualReads.row_weights`), or its row's over each of its
-            # tokens (`[B, 1, rows]`, a refined query's row times): each row's change of its logits.
-            changes = float32_einsum('...d,rde->...re', wide, self.pass_delta, precision=precision)
-            rows = jnp.broadcast_to(weights, (*logits.shape[:-1], weights.shape[-1]))
-            logits = logits + jnp.einsum('...r,...re->...e', rows, changes)
+            logits = logits + pass_change(wide, self.pass_delta, weights, precision=precision)
         return capped_logits(logits, self.logit_softcap)
 
     def _activated(self, logits):

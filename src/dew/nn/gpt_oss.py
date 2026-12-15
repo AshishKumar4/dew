@@ -31,11 +31,13 @@ from dew.nn.moe import (
     expert_dispatch,
     expert_projection,
     fixed_router,
+    pass_change,
+    pass_weights,
     renormalized_softmax,
     weighs_one,
 )
 from dew.nn.numerics import projection_role
-from dew.nn.precision import float32_dot_general
+from dew.nn.precision import at_least_fp32, exact_float32, float32_dot_general
 from dew.nn.residuals import Residual
 from dew.nn.sharding import declared
 
@@ -161,6 +163,10 @@ class GptOssMLP(nn.Module):
     capacity_factor: float | None = None
     dtype: Dtype | None = None
     precision: PrecisionLike = None
+    pass_rows: int = 0
+    """Its router's rows of change on a loop's later passes (`Loop.router_deltas`, as
+    `moe.Router.pass_delta`), none outside a loop: `router_pass_delta` `[rows, hidden, experts]`, drawn at
+    zero, beside the router's own `router/kernel` and `router/bias`."""
 
     @nn.nowrap
     def model_flops(self, lengths) -> float:
@@ -183,6 +189,15 @@ class GptOssMLP(nn.Module):
             logits = Dense(self.num_local_experts, use_bias=True, dtype=self.dtype,
                            kernel_axes=("embed", "exp"), precision=self.precision, name="router",
                            dot_general=float32_dot_general)(x)
+        if self.pass_rows:
+            # A row a later pass of a loop, drawn at zero: a pretrained router routes every pass as it routed
+            # the first, its biased logits' change the pass's (`moe.pass_change`).
+            axes = ('groups', 'embed', 'exp')
+            delta = self.param('router_pass_delta', declared(nn.initializers.zeros, axes),
+                               (self.pass_rows, self.hidden_size, self.num_local_experts), jnp.float32)
+            if (weights := pass_weights()) is not None:
+                wide = x.astype(at_least_fp32(x.dtype))
+                logits = logits + pass_change(wide, delta, weights, precision=exact_float32(self.precision))
         k = self.num_experts_per_tok
         if weighs_one(k, normalized=True):  # Its weights renormalize over the chosen experts.
             fixed_router((*self.path, "router"), self.variables["params"]["router"])

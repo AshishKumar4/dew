@@ -81,7 +81,7 @@ from ..norms import (
     OffsetLayerNorm,
     RMSNorm,
     places_kernel,
-    unweighted_rmsnorm,
+    residual_rmsnorm,
 )
 from ..numerics import projection_role, recipe_role
 from ..precision import at_least_fp32, float32_dot_general, scaled
@@ -1180,8 +1180,7 @@ class DecoderBlock(nn.Module):
             return None
         stream = passed.stream(read)
         wide = at_least_fp32(stream.dtype)
-        normed = unweighted_rmsnorm(stream.astype(wide), self._stated_eps('a differential attention'),
-                                    implementation='xla')
+        normed = residual_rmsnorm(stream.astype(wide), self._stated_eps('a differential attention'))
         logits = (jnp.einsum('...d,dh->...h', normed, self.differential_strength.astype(wide))
                   + self.differential_bias.astype(wide))
         start = logistic(jnp.asarray(_STRENGTH_START, wide)) - jnp.asarray(REFERENCE_START, wide)
