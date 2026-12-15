@@ -77,7 +77,7 @@ def test_a_fused_regions_launches_are_lowered_by_lowering_workers():
 
     mesh = kc._device("sm90")
     placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-    shapes = ((4096, 1024), *((shape for width in widths for shape in ((1024, width), (4096, width)))))
+    shapes = ((4096, 1024), *(shape for width in widths for shape in ((1024, width), (4096, width))))
     operands = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=placed) for shape in shapes)
     told: dict[str, int] = {}
 

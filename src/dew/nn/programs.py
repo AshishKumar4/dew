@@ -18,7 +18,7 @@ import math
 import pickle
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from types import ModuleType
+from types import ModuleType, NotImplementedType
 from typing import NamedTuple, TypeGuard
 
 import jax
@@ -650,33 +650,39 @@ def unpickled(carried: bytes) -> jcore.Jaxpr:
     return pickle.loads(carried)
 
 
-class _ProgramPickler(pickle.Pickler):
-    """`pickled`'s pickler: a program's parts by what rebuilds them, every other value as pickle takes it."""
+def _program_part(part) -> tuple | NotImplementedType:
+    """`part` of a program as `pickled` carries it: by what rebuilds it, NotImplemented for any other value,
+    which pickle takes as it is."""
+    if isinstance(part, jcore.Jaxpr):
+        if part.effects:
+            raise pickle.PicklingError(f"a program of effects is carried by no pickle: {part.effects}")
+        return _rebuilt_program, (part.constvars, part.invars, part.outvars, part.eqns, part.consts,
+                                  part.debug_info.resolve_result_paths(), part.is_high)
+    if isinstance(part, jcore.JaxprEqn):
+        return jax_core.new_jaxpr_eqn, (
+            part.invars, part.outvars, part.primitive, part.params, part.effects,
+            source_info_util.SourceInfo(None, part.source_info.name_stack), part.ctx)
+    if isinstance(part, jcore.DropVar):
+        return jcore.DropVar, (part.aval,)
+    if isinstance(part, jcore.Var):
+        return jcore.Var, (part.aval,)
+    if isinstance(part, jcore.Literal):
+        return jcore.Literal, (part.val, part.aval)
+    if isinstance(part, TypedNdArray):
+        # A literal's value by its array and its whole type, as Dew makes one (`folded`'s, its sharding's
+        # and varying axes' among it). JAX's own reduce passes its weak type where its constructor takes
+        # its type, so its value comes back typed `True` or `False`.
+        return TypedNdArray, (np.asarray(part), part.aval)
+    if isinstance(part, jcore.Primitive):
+        return _bound_primitive, (part.name, *_primitive_place(part))
+    return NotImplemented
 
-    def reducer_override(self, obj):
-        if isinstance(obj, jcore.Jaxpr):
-            if obj.effects:
-                raise pickle.PicklingError(f"a program of effects is carried by no pickle: {obj.effects}")
-            return _rebuilt_program, (obj.constvars, obj.invars, obj.outvars, obj.eqns, obj.consts,
-                                      obj.debug_info.resolve_result_paths(), obj.is_high)
-        if isinstance(obj, jcore.JaxprEqn):
-            return jax_core.new_jaxpr_eqn, (
-                obj.invars, obj.outvars, obj.primitive, obj.params, obj.effects,
-                source_info_util.SourceInfo(None, obj.source_info.name_stack), obj.ctx)
-        if isinstance(obj, jcore.DropVar):
-            return jcore.DropVar, (obj.aval,)
-        if isinstance(obj, jcore.Var):
-            return jcore.Var, (obj.aval,)
-        if isinstance(obj, jcore.Literal):
-            return jcore.Literal, (obj.val, obj.aval)
-        if isinstance(obj, TypedNdArray):
-            # A literal's value by its array and its whole type, as Dew makes one (`folded`'s, its sharding's
-            # and varying axes' among it). JAX's own reduce passes its weak type where its constructor takes
-            # its type, so its value comes back typed `True` or `False`.
-            return TypedNdArray, (np.asarray(obj), obj.aval)
-        if isinstance(obj, jcore.Primitive):
-            return _bound_primitive, (obj.name, *_primitive_place(obj))
-        return NotImplemented
+
+class _ProgramPickler(pickle.Pickler):
+    """`pickled`'s pickler: a program's parts by what rebuilds them (`_program_part`), every other value as
+    pickle takes it."""
+
+    reducer_override = staticmethod(_program_part)
 
 
 def _rebuilt_program(constvars: list, invars: list, outvars: list, eqns: list, consts: list,
