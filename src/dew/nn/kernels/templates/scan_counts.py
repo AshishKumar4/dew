@@ -70,12 +70,10 @@ def _held(count) -> dict:
 
 def _copied(held: dict) -> dict:
     """`held` (`_held`'s), each container its own copy, so no two counts share one."""
-    synchronous = held["synchronous"]
     return {**held, "issued": list(held["issued"]), "landing": dict(held["landing"]),
             "tails": dict(held["tails"]), "slots": {at: set(slots) for at, slots in held["slots"].items()},
             "dmas": dict(held["dmas"]), "waited_before": set(held["waited_before"]),
-            "synchronous": dataclasses.replace(synchronous, pending=list(synchronous.pending),
-                                               refs=set(synchronous.refs))}
+            "synchronous": held["synchronous"].copied()}
 
 
 def fences(body, known: dict) -> bool:
@@ -83,7 +81,7 @@ def fences(body, known: dict) -> bool:
     (`synchronous.Synchronous.stored`, `refs`): it fences them (`plgpu.commit_smem`) or issues a product of
     the async proxy, which waits a fence of the refs it reads (`synchronous.ASYNC_PRODUCTS`); once a body
     (`known`, by body). A body reading none of them only adds to them: its count is the same whatever its
-    warpgroup stored before it, and its replay adds what it stored (`Counted.stored`)."""
+    warpgroup stored before it, and its replay adds what it stored (`Counted.apart`)."""
     if (found := known.get(body)) is None:
         reading = synchronous_waits.ASYNC_PRODUCTS | {synchronous_waits.gpu.commit_smem_p}
         found = known[body] = any(equation.primitive in reading
@@ -93,13 +91,12 @@ def fences(body, known: dict) -> bool:
 
 def _in_flight(count, fenced: bool) -> Hashable:
     """What `count` holds in flight (`_held`) as a key states it, and its order: the bytes and refs it stored
-    since its last fence where a scan reads them (`fenced`)."""
-    held, synchronous = _held(count), count.synchronous
-    stored = (synchronous.stored, frozenset(synchronous.refs)) if fenced else ()
+    since its last fence where a scan reads them (`fenced`, `synchronous.Synchronous.state`)."""
+    held = _held(count)
     return (tuple(held["issued"]), tuple(held["landing"].items()), tuple(held["tails"].items()),
             tuple((at, frozenset(slots)) for at, slots in held["slots"].items()), tuple(held["dmas"].items()),
             held["ran"], held["waits"], frozenset(held["waited_before"]),
-            (tuple(synchronous.pending), synchronous.fenced, stored), count.ordered)
+            held["synchronous"].state(stores=fenced), count.ordered)
 
 
 def key(count, equation, values: list, given: list, fenced: bool) -> Hashable | None:
@@ -125,18 +122,19 @@ def _moved(count) -> tuple:
 @dataclasses.dataclass(frozen=True)
 class Counted:
     """A scan's count as `Recording` took it: its loop (`emitted.Loop`, which its enclosing count ends), what
-    it left in flight (`held`), the bytes and refs it stored to shared memory past what it found where it
-    reads none of them (`stored`, added on a replay; None where it reads them, `held`'s then), the buffers
-    it touched, the waits and landings it recorded for its arrivals, the most registers it held, its body's
-    returned value numbers and its outputs."""
+    it left in flight (`held`; its synchronous stores its own alone where `apart`: a scan reading none of
+    what its warpgroup stored before it, whose replay joins them to what the replaying count stored), the
+    buffers it touched, the waits it recorded for its arrivals and the paths it left on them (`landed`, as
+    `count_refs.Arrivals.apart` collects them), the most registers it held, its body's returned value
+    numbers and its outputs."""
 
     equation: object
     loop: object
     held: dict
-    stored: tuple[float, frozenset] | None
+    apart: bool
     touched: frozenset
     waits: frozenset
-    landed: tuple
+    landed: dict
     peak: int
     returned: tuple
     outputs: tuple
@@ -144,12 +142,9 @@ class Counted:
     def replayed(self, count) -> list:
         """The scan's outputs, `count` left as its count left it: what it holds in flight, its arrivals'
         records, its peak, its returned value numbers, and its loop ended within it."""
-        held, synchronous = _copied(self.held), count.synchronous
-        if self.stored is not None:
-            # What it stored past what it found, added to what this count stored before it.
-            added, refs = self.stored
-            held["synchronous"].stored = synchronous.stored + added
-            held["synchronous"].refs = synchronous.refs | refs
+        held = _copied(self.held)
+        if self.apart:
+            held["synchronous"].joined(count.synchronous)
         count.issued, count.landing, count.tails = held["issued"], held["landing"], held["tails"]
         count.slots, count.dmas = held["slots"], held["dmas"]
         count.ran, count.waits = held["ran"], held["waits"]
@@ -157,8 +152,8 @@ class Counted:
         count.shared.touched.update(self.touched)
         arrivals = count.shared.arrivals
         arrivals.waits.update(self.waits)
-        for barrier, loop, work in self.landed:
-            arrivals.landed.setdefault(barrier, {})[loop] = work
+        # The paths it left joined with what was left before it, as its count joined them (`Arrivals.left`).
+        arrivals.joined(self.landed)
         count.peak = max(count.peak, self.peak)
         count.returned = list(self.returned)
         count.ended(self.loop, walks=False)
@@ -176,13 +171,11 @@ class Recording:
         self.moved = _moved(count)
         # What its warpgroup stored since its last fence, where the scan reads none of it (`fences`): set
         # aside, the scan's count accumulating its own from none, and joined after (`counted`).
-        synchronous = count.synchronous
-        self.stored = None if fenced else (synchronous.stored, frozenset(synchronous.refs))
-        if not fenced:
-            synchronous.stored, synchronous.refs = 0.0, set()
+        self.stores = None if fenced else count.synchronous.apart()
         self.touched = frozenset(count.shared.touched)
         self.waits = frozenset(arrivals.waits)
-        self.landed = {barrier: dict(loops) for barrier, loops in arrivals.landed.items()}
+        # What counts left on its arrivals before it, set aside: what the scan's count leaves, its own.
+        self.landed = arrivals.apart()
         self.peak = count.peak
         # The most registers the scan's own count holds, apart from what its enclosing count held before.
         count.peak = 0
@@ -192,15 +185,13 @@ class Recording:
         `count`'s peak and what it stored before restored past it, joined with the scan's own; None where it
         moved what no replay restores (`_moved`)."""
         peak, count.peak = count.peak, max(self.peak, count.peak)
-        synchronous, stored = count.synchronous, None
-        if self.stored is not None:
-            stored = synchronous.stored, frozenset(synchronous.refs)
-            synchronous.stored, synchronous.refs = self.stored[0] + stored[0], set(self.stored[1] | stored[1])
+        held = _copied(_held(count))
+        if self.stores is not None:
+            count.synchronous.joined(self.stores)
+        arrivals = count.shared.arrivals
+        landed = arrivals.rejoined(self.landed)
         if _moved(count) != self.moved:
             return None
-        arrivals = count.shared.arrivals
-        landed = tuple((barrier, at, work) for barrier, loops in arrivals.landed.items()
-                       for at, work in loops.items() if self.landed.get(barrier, {}).get(at) is not work)
-        return Counted(equation, loop, _copied(_held(count)), stored,
+        return Counted(equation, loop, held, self.stores is not None,
                        frozenset(count.shared.touched) - self.touched, frozenset(arrivals.waits) - self.waits,
                        landed, peak, tuple(count.returned or ()), tuple(outputs))

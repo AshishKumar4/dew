@@ -44,6 +44,20 @@ def mma_columns(equation, values: list) -> float:
     return n * k * jnp.dtype(left.dtype).itemsize / 128 * max(1.0, m / warps / 16)
 
 
+_STORES = ("stored", "refs")
+"""The fields of `Synchronous` holding its stores since its last fence (`Synchronous.apart`)."""
+
+
+def _own(value):
+    """`value` as a copy of its own where it is a list or a set (`Synchronous.copied`)."""
+    return list(value) if isinstance(value, list) else set(value) if isinstance(value, set) else value
+
+
+def _frozen(value):
+    """`value` as a key states it (`Synchronous.state`): a list as a tuple, a set as a frozenset."""
+    return tuple(value) if isinstance(value, list) else frozenset(value) if isinstance(value, set) else value
+
+
 @dataclasses.dataclass
 class Synchronous:
     """A warpgroup's synchronous products issued and not yet read (`pending`: each one's result and
@@ -61,6 +75,30 @@ class Synchronous:
     stored: float = 0.0
     refs: set[jax_core.Var] = dataclasses.field(default_factory=set)
     fenced: tuple[float, frozenset] | None = None
+
+    def copied(self) -> "Synchronous":
+        """Its copy, each field's list or set its own, so no two counts share one (a scan's count replayed,
+        `scan_counts`)."""
+        return Synchronous(**{field.name: _own(getattr(self, field.name))
+                              for field in dataclasses.fields(self)})
+
+    def state(self, *, stores: bool = True) -> tuple:
+        """Every field as a key states it (a list as a tuple, a set as a frozenset); its stores since its last
+        fence (`stored`, `refs`) left out where not `stores`: a count reading none of them (`apart`)."""
+        return tuple(_frozen(getattr(self, field.name)) for field in dataclasses.fields(self)
+                     if stores or field.name not in _STORES)
+
+    def apart(self) -> "Synchronous":
+        """Its stores since its last fence set aside, returned in a state of their own: its count's next
+        stores counted from none, `joined` to them after."""
+        aside = Synchronous(stored=self.stored, refs=self.refs)
+        self.stored, self.refs = 0.0, set()
+        return aside
+
+    def joined(self, earlier: "Synchronous") -> None:
+        """`earlier`'s stores since its last fence beneath its own: a count's stores after what `apart` set
+        aside, or a replayed count's after what its own count stored before it."""
+        self.stored, self.refs = earlier.stored + self.stored, earlier.refs | self.refs
 
     def retired(self, defined: frozenset) -> None:
         """Its products whose results a body it ran defines (`defined`, its equations' outputs) dropped as the

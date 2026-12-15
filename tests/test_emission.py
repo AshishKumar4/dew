@@ -463,6 +463,53 @@ def test_a_scan_counted_again_at_its_key_replays_its_count_as_its_trips_count_it
     assert replayed and len(set(map(id, replayed))) < len(replayed), replayed
 
 
+def _landing_stages(o_ref, tile, half, barrier):
+    """A walk of four stages, each the same two-trip scan whose trips may copy half a tile onto a barrier
+    (an arm of a predicate its count cannot read), the second stage's arm copying the whole tile onto it
+    after its scan, and a wait on the barrier past the walk that none of its own copies answers: what it
+    waits is what the stages' arms left (`count_refs.Arrivals`)."""
+    def stage(index, carried):
+        def step(_, inner):
+            @pl.when(tile[0, 0] > 0.0)
+            def _():
+                plgpu.copy_gmem_to_smem(o_ref.at[:32], half, barrier)
+
+            return inner
+
+        carried = lax.fori_loop(0, 2, step, carried)
+
+        @pl.when(index == 1)
+        def _():
+            @pl.when(tile[0, 0] > 0.0)
+            def _():
+                plgpu.copy_gmem_to_smem(o_ref, tile, barrier)
+
+        return carried
+
+    lax.fori_loop(0, 4, stage, 0)
+    plgpu.barrier_wait(barrier)
+
+
+def test_a_replayed_scans_landings_join_what_was_left_since_its_count():
+    """A scan counted again at its key after another arm left a longer path on the barrier its trips land
+    on: its replay joins the paths its count left with that one (`count_refs.Arrivals.joined`), so the wait
+    past the walk waits the whole tile's copy, as counting every trip afresh does. Its replay set the
+    barrier's paths back to its count's, the half tile's alone."""
+    tile = plgpu.SMEM((64, 64), jnp.float32)
+    half = plgpu.SMEM((32, 64), jnp.float32)
+    with generation.assumed("sm80"):
+        with scan_counts.replays() as replayed:
+            counted = _kernel_counted(_landing_stages, tile, half, plgpu.Barrier(num_arrivals=1),
+                                      out_type=_TILE)
+        with scan_counts.afresh():
+            trip_by_trip = _kernel_counted(_landing_stages, tile, half, plgpu.Barrier(num_arrivals=1),
+                                           out_type=_TILE)
+    assert replayed
+    assert counted == trip_by_trip
+    (role,) = trip_by_trip.roles
+    assert any(chain.whole_copy_bytes == 64 * 64 * 4 for chain in role.fixed.chains), role.fixed.chains
+
+
 def test_a_short_convs_backward_count_replays_its_stages_scans_as_its_trips_count_them():
     """Qwen3.5-4B's short conv's backward (its query, key and value pieces, 2,048, 2,048 and 4,096 channels
     of four taps, the first two l2-normalised) over a row of 1,024 tokens on an H100: its count replays its
