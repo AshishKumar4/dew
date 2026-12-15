@@ -22,7 +22,7 @@ import jax.numpy as jnp
 
 from dew.nn.kernels import launches
 from dew.nn.kernels.templates.gemm import quantized
-from dew.nn.kernels.templates.hooks import Hook
+from dew.nn.kernels.templates.hooks import NO_HOOK, Hook
 
 GROUP = 32
 """The columns of each run of gate or up columns in a wide matrix (the module's docstring)."""
@@ -88,21 +88,26 @@ class Gated:
     product first, whole, a reverse pass's residual alone (`hooks.Residualized`: written where a derivative
     is taken, `unsaved` elsewhere) unless `returned`, which exposes the rounded product as an ordinary
     output so an outer remat boundary can save it and reconstruct the gated product without re-running the
-    wide GEMM. It states its outputs' forms (`out_forms`), which a launch stores them in."""
+    wide GEMM. It states its outputs' forms (`out_forms`), which a launch stores them in. `added`, where
+    given, adds the projections' biases to the accumulator before its rounding, as each projection's own
+    call adds its bias (`projections.bias_epilogue`'s function, a module's own: `gated_product`'s `bias`),
+    reading one side, the gate's and up's biases interleaved as their columns are."""
 
     hook: Callable
     dtype: jnp.dtype
     saved: bool = False
     returned: bool = False
+    added: Callable | None = None
     rows_local: ClassVar[bool] = True
-    """Each row and `GROUP` of columns of its outputs its own (`locality.bound` binds it as it is)."""
+    """Each row and `GROUP` of columns of its outputs its own (`locality.bound` binds it as it is): a bias
+    side is one value a column (`(None, 'columns')`), every row's alike."""
 
     def __post_init__(self):
         if self.returned and not self.saved:
             raise ValueError("wide.Gated(returned=True) requires saved=True")
 
-    def __call__(self, acc: jax.Array) -> tuple[jax.Array, ...]:
-        rounded = acc.astype(self.dtype)
+    def __call__(self, acc: jax.Array, *sides: jax.Array) -> tuple[jax.Array, ...]:
+        rounded = (acc if self.added is None else self.added(acc, *sides)).astype(self.dtype)
         hidden = self.hook(*split(rounded)).astype(self.dtype)
         return (rounded, hidden) if self.saved else (hidden,)
 
@@ -178,7 +183,7 @@ class Narrowed:
 
 def gated_product(rows: jax.Array, wide: jax.Array, hook: Callable, *, out_dtype, saved: bool = False,
                   name: str | tuple[str, ...] | None = "gate_up", precision=None,
-                  interpret_on_cpu: bool = False) -> jax.Array:
+                  interpret_on_cpu: bool = False, bias: Hook = NO_HOOK) -> jax.Array:
     """`rows` (`[tokens, in]`) through a gated MLP's gate and up projections held as one wide matrix (`[in, 2
     * hidden]`, their columns interleaved a `GROUP` at a time, `interleaved`): one product, one accumulator,
     whose epilogue writes their gated product `hook(gate, up)` alone (`[tokens, hidden]` in `out_dtype`, each
@@ -192,12 +197,16 @@ def gated_product(rows: jax.Array, wide: jax.Array, hook: Callable, *, out_dtype
     matrix; an inference's launch stores the gated product alone. Unsaved, the reverse pass forms the
     product again.
     Its route is the dense product's (`grouped_matmul.GROUPED`): the template's launch where it stores the
-    narrowed output (`quantized.forms_refusal`), XLA's otherwise, the same function of the product."""
+    narrowed output (`quantized.forms_refusal`), XLA's otherwise, the same function of the product. `bias`,
+    the gate's and up's biases as the epilogue adds them before its rounding (`Gated`'s `added`, its function;
+    its side `[1, 2 * hidden]`, interleaved as the matrix is), its side's gradient the epilogue's
+    (`gemm.gemm`'s); `NO_HOOK`, none."""
     from dew.nn.kernels import gemm
 
     dtype = jnp.dtype(out_dtype)
     named = (name, None) if saved else ()
-    outs = gemm.gemm(rows, wide, None, epilogue=Hook(Gated(hook, dtype, saved)), out_dtype=dtype,
+    epilogue = Hook(Gated(hook, dtype, saved, added=bias.fn), bias.sides)
+    outs = gemm.gemm(rows, wide, None, epilogue=epilogue, out_dtype=dtype,
                      out_dtypes=(dtype,) * (1 + saved), precision=precision,
                      interpret_on_cpu=interpret_on_cpu, named=named)
     return outs[0]

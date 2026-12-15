@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, generations, lowers
+from generation_support import COMPILES_ON_CPU, generations, lowers, runs
 from reference_error import assert_as_exact, with_gradients
 from test_gemm_formed import FEATURES, HIDDEN, _draw
 
@@ -35,8 +35,8 @@ def _apart(activation, limit, *, truth: bool = False):
 
 
 def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_routes_it():
-    """Price the actual product dtype and retained outputs. The unbiased H100 layer
-    and ordinary Blackwell training fuse. Bias or an explicit separate route keeps them apart."""
+    """Price the actual product dtype and retained outputs. The H100 layer, biased or not, at one price,
+    and ordinary Blackwell training fuse. An explicit separate route keeps them apart."""
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.gated_mlp import _paired_price, gated_case
     from dew.nn.mlp import GatedMLP
@@ -65,7 +65,7 @@ def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_rout
     with jax.default_matmul_precision("default"):
         routed = [routes_of(layer, rows, choice="gated_mlp")
                   for layer in (step, step, step.clone(use_bias=True))]
-    assert routed == [[("gated_mlp", "fused")]] * 2 + [[("gated_mlp", "apart")]], routed
+    assert routed == [[("gated_mlp", "fused")]] * 3, routed
     assert _paired_price.cache_info().misses == 1
     with jax.default_matmul_precision("highest"):
         routes_of(step, rows, choice="gated_mlp")
@@ -171,6 +171,98 @@ def _held_to_check_1(fn, label: str) -> None:
                     truth_fn=_hvp(_apart("swiglu", None, truth=True), wide=True))
 
 
+def _biased_draw(stored, *, up: bool = True):
+    """`_draw`'s rows, kernels and cotangent with each projection's bias (gate, up, down) stored in `stored`
+    beside them, the up projection's None unless `up`."""
+    def draw(seed):
+        rows, gate, up_kernel, down, cotangent = _draw(seed)
+        rng = np.random.default_rng([seed, 1])
+        biases = [jnp.asarray(rng.normal(size=(width,)) / 2, stored) for width in (HIDDEN, HIDDEN, FEATURES)]
+        return rows, gate, up_kernel, down, biases[0], biases[1] if up else None, biases[2], cotangent
+
+    return draw
+
+
+def _biased_apart(once: bool, *, truth: bool = False):
+    """The biased gated MLP's three products apart, as `GatedMLP`'s projections run them: each a bf16 product
+    with its bias, rounded once with it where it is stored at fp32 (`once`, `dense._rounds_once`), else
+    added to the rounded product in bf16, as flax adds it; as `truth`, in float64 with nothing rounded. A
+    bias of None is none."""
+    product = activations.gated_product("swiglu", implementation="xla")
+
+    def projected(x, kernel, bias):
+        if bias is None:
+            return x @ kernel
+        if truth:
+            return x @ kernel + bias
+        if once:
+            return (jnp.dot(x, kernel, preferred_element_type=jnp.float32) + bias).astype(x.dtype)
+        return x @ kernel + bias.astype(x.dtype)
+
+    def run(x, gate, up, down, gate_bias, up_bias, down_bias):
+        if truth:
+            x, gate, up, down, gate_bias, up_bias, down_bias = (
+                None if each is None else each.astype(jnp.float64)
+                for each in (x, gate, up, down, gate_bias, up_bias, down_bias))
+        return projected(product(projected(x, gate, gate_bias), projected(x, up, up_bias)), down, down_bias)
+
+    return run
+
+
+def _epilogues(biases, dtype):
+    """Each bias of `biases` as its projection's epilogue adds it (`projections.bias_epilogue`): rounded
+    once with the product where stored at fp32, else added past it; None, none."""
+    from dew.nn.kernels.projections import bias_epilogue
+
+    return tuple(None if bias is None else bias_epilogue(bias, bias.shape[-1], dtype,
+                                                         rounded_once=bias.dtype == jnp.float32)
+                 for bias in biases)
+
+
+def _biased_held_to_check_1(fn, stored, label: str, *, up: bool = True) -> None:
+    """`fn`'s value and every first-order gradient, each bias's among them, held to check 1 against the
+    biased gated MLP apart (`_biased_apart`), float64 the truth."""
+    once = jnp.dtype(stored) == jnp.float32
+    apart, truth = (with_gradients(_biased_apart(once, truth=t)) for t in (False, True))
+    assert_as_exact(with_gradients(fn), jax.jit(apart), _biased_draw(stored, up=up), label, seeds=SEEDS,
+                    truth_fn=truth)
+
+
+def _biased_policy(form: str) -> tuple:
+    """The remat policy each paired form runs under (`gated_mlp._paired_form`), as `recomputing` takes it:
+    none installed, the pair and its gated product rounded in its epilogue ('rounded'); an empty one, an
+    ordinary SwiGLU's plain pair ('plain'); one retaining the gated product, which a biased pair rounds."""
+    from dew.nn.residuals import Residual
+
+    return {"rounded": (None, ()), "plain": ((), ()), "retained": ((), (Residual.GATED_PRODUCT,))}[form]
+
+
+@pytest.mark.parametrize(("generation_name", "form", "stored"), [
+    pytest.param("sm90", "rounded", "float32", marks=runs("sm90")),
+    pytest.param("sm90", "plain", "float32", marks=runs("sm90")),
+    pytest.param("sm100", "plain", "bfloat16", marks=runs("sm100")),
+    pytest.param("sm103", "retained", "float32", marks=runs("sm103"))])
+def test_a_biased_paired_mlp_adds_each_bias_in_its_epilogue_and_holds_check_1(generation_name, form, stored):
+    """Row 16679: each projection's bias added in its product's epilogue (`fused_products`' `biases`: the
+    gate's and up's in the paired product's, the down's in its own) in the epilogue form its remat policy
+    takes (`_biased_policy`), on each generation's template launches: its value and every first-order
+    gradient, each bias's too, hold check 1 against the projections apart, an fp32-stored bias rounded once
+    with its product, a bf16 one added past it."""
+    from dew.nn.residuals import recomputing
+
+    recomputed, retained = _biased_policy(form)
+
+    def biased(r, g, u, d, gate_bias, up_bias, down_bias):
+        with recomputing(recomputed, retained=retained):
+            return fused_products(r, (g, u, d), "swiglu", interpret_on_cpu=True,
+                                  biases=_epilogues((gate_bias, up_bias, down_bias), r.dtype))
+
+    with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
+          generation.routes() as routes):
+        _biased_held_to_check_1(biased, stored, f"biased {form} paired swiglu mosaic on {generation_name}")
+    assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"mosaic"}
+
+
 def test_wide_mlp_under_minimal_remat_through_xla_holds_check_1_as_one_program_on_every_generation():
     """Under `minimal` remat with XLA's products the wide form is one program on sm80, sm90 and sm100, so it
     holds check 1 once for all three."""
@@ -245,6 +337,35 @@ def test_wide_mlp_under_minimal_remat_holds_check_1_and_saves_wide_residual_only
           generation.routes() as routes):
         _held_to_check_1(minimal_wide, f"wide swiglu minimal remat mosaic on {generation_name}")
     assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"mosaic"}
+
+
+@pytest.mark.parametrize(("generation_name", "form", "stored", "up"), [
+    pytest.param("sm80", "packed", "float32", True, marks=runs("sm80")),
+    pytest.param("sm90", "saved", "bfloat16", True, marks=runs("sm90")),
+    pytest.param("sm90", "saved", "float32", False, marks=runs("sm90")),
+    pytest.param("sm100", "recomputed", "float32", True, marks=runs("sm100"))])
+def test_a_biased_wide_mlp_adds_its_interleaved_biases_in_its_epilogue_and_holds_check_1(
+        generation_name, form, stored, up):
+    """Row 16679: the gate's and up's biases interleaved as the wide matrix's columns are, added in the wide
+    product's epilogue before its rounding (`wide.Gated`'s `added`; an up projection taking none adds -0.0,
+    which leaves every value as it is), the down's in its own, under each form the wide MLP takes: an
+    Ampere GPU's packed pullback (`_wide_packed_rule`, an empty remat policy), a saved product returned to
+    the down product's prologue (`_wide_minimal_rule`, no policy), and one a policy recomputes: its value
+    and every first-order gradient, each bias's too, hold check 1 against the projections apart."""
+    from dew.nn.residuals import Residual, recomputing
+
+    recomputed = {"packed": (), "saved": None, "recomputed": (Residual.GATE_PROJ, Residual.UP_PROJ)}[form]
+
+    def biased(r, g, u, d, gate_bias, up_bias, down_bias):
+        with recomputing(recomputed):
+            return wide_products(r, (g, u, d), "swiglu", interpret_on_cpu=True,
+                                 biases=_epilogues((gate_bias, up_bias, down_bias), r.dtype))
+
+    with (generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"),
+          generation.routes() as routes):
+        _biased_held_to_check_1(biased, stored, f"biased {form} wide swiglu mosaic on {generation_name}",
+                                up=up)
+    assert "mosaic" in {route.kernel for route in routes if route.choice == "grouped_matmul"}
 
 
 def test_a_wide_mlps_training_multiplies_its_16_bit_operands_in_16_bits():
@@ -563,3 +684,53 @@ def test_a_grouped_gated_expert_mlp_is_priced_fused_and_honors_named_and_handoff
                 assert not gated_mlp.fuses_grouped(wide_rows, (gate, down), None, swiglu)
 
 
+def test_a_biased_fused_mlp_in_a_gathered_loop_runs_per_shard_and_sums_each_bias_gradient():
+    """Row 16679: a biased gated MLP (each bias stored at fp32, rounded once with its bf16 product) whose
+    kernels a gathered loop holds whole and reduced over an Explicit fsdp axis and whose biases it holds
+    replicated (`sharding.gathered_over`), its rows split over that axis: the fused MLP takes it per
+    shard, each bias entering the map beside its kernel (`projections.shard_placement`), on par with the
+    layer apart, every gradient, each bias's the sum of both shards' rows, held to check 1 from float64."""
+    from jax.sharding import PartitionSpec
+
+    from dew.distributed.placement import Layout
+    from dew.nn.mlp import GatedMLP
+    from dew.nn.sharding import gathered_over, placing
+
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:2]), ("fsdp",),
+                             axis_types=(jax.sharding.AxisType.Explicit,))
+    split = PartitionSpec("fsdp")
+    layer = GatedMLP(hidden_features=HIDDEN, out_features=FEATURES, dtype=jnp.bfloat16, use_bias=True)
+    shapes = {"gate_proj": (FEATURES, HIDDEN), "up_proj": (FEATURES, HIDDEN), "down_proj": (HIDDEN, FEATURES)}
+
+    def draw(seed):
+        rng = np.random.default_rng([seed, 2])
+        params = {name: {"kernel": jnp.asarray(rng.normal(size=shape) / np.sqrt(shape[0]), jnp.float32),
+                         "bias": jnp.asarray(rng.normal(size=shape[-1:]) / 2, jnp.float32)}
+                  for name, shape in shapes.items()}
+        rows, _, _, _, cotangent = _draw(seed)
+        return params, rows, cotangent
+
+    def looped(params, rows):
+        # The loop's copy: each kernel gathered whole and reduced, each bias replicated.
+        held = jax.tree.map(lambda leaf: gathered_over(leaf, split, {"fsdp"}), params)
+        return layer.apply({"params": held}, jax.sharding.reshard(rows, split))
+
+    def under(kernel: str):
+        def arm(*operands):
+            with (jax.set_mesh(mesh), placing(Layout(min_shard=1)),
+                  generation.chosen(gated_mlp=kernel, grouped_matmul="mosaic", swiglu="xla")):
+                return jax.jit(with_gradients(looped))(*operands)
+        return arm
+
+    def truth(params, rows, cotangent):
+        with generation.chosen(gated_mlp="apart", grouped_matmul="xla"):
+            return with_gradients(lambda p, x: layer.clone(dtype=jnp.float64).apply({"params": p}, x))(
+                params, rows, cotangent)
+
+    with generation.assumed("sm90", interpreted=True):
+        with (jax.set_mesh(mesh), placing(Layout(min_shard=1)), generation.routes() as routes,
+              generation.chosen(gated_mlp="fused", grouped_matmul="mosaic", swiglu="xla")):
+            jax.eval_shape(with_gradients(looped), *draw(0))
+        assert [route.kernel for route in routes if route.choice == "gated_mlp"] == ["fused"], routes
+        assert_as_exact(under("fused"), under("apart"), draw, "biased fused mlp in a gathered loop",
+                        seeds=SEEDS, truth_fn=truth)
