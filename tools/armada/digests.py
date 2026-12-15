@@ -37,9 +37,16 @@ fetched = _loaded(Path(__file__).resolve().parents[1] / "fetched_fixtures.py", "
 
 
 def code_of(name: str) -> bytes:
-    """The hash of Python file `name`'s code (`code_digest`), or `MISSING`."""
+    """The hash of Python file `name`'s code (`code_digest`, kept in CODES by its text's digest), or
+    `MISSING`."""
     path = Path(name)
-    return code_digest(path.read_bytes(), name) if path.is_file() else MISSING
+    if not path.is_file():
+        return MISSING
+    data = path.read_bytes()
+    text = hashlib.sha256(data).digest()
+    if text not in CODES:
+        CODES[text] = code_digest(data, name)
+    return CODES[text]
 
 
 def code_digest(data: bytes, name: str) -> bytes:
@@ -196,29 +203,43 @@ UNITS: dict[bytes, dict[str, bytes] | None] = {}
 """Each module text's units' digests (`digested`), by the text's digest: a plan keys a module's units for
 many files, and reads and hashes its text once a key (`cache_key`'s `read`)."""
 
+CODES: dict[bytes, bytes] = {}
+"""Each Python text's code digest (`code_digest`, its file's whole: `code_of`), by the text's digest, as UNITS
+keeps its units."""
+
 VERSION = hashlib.sha256(Path(__file__).read_bytes()
                          + Path(__file__).resolve().with_name("followed.py").read_bytes()
                          + f"{sys.version_info[0]}.{sys.version_info[1]}".encode()).hexdigest()[:16]
 """The version of what `digested` makes of a text: this file's code, the followed.py it reads TOP from,
-and the interpreter's minor version, whose ast.dump it hashes. A table of units (`table`) is kept under
-it, so a change to any of them reads no table made before (run_keys.py's `digest_table`)."""
+and the interpreter's minor version, whose ast.dump it hashes. A table of units and code digests (`table`) is
+kept under it, so a change to any of them reads no table made before (run_keys.py's `digest_table`)."""
 
 
-def table() -> dict[str, dict[str, str] | None]:
-    """UNITS as a table a task keeps for its commit's other tasks (run_keys.py's `digest_table`): each text's
-    digest, hex, by its units' digests, hex, or None where the text does not compile."""
-    return {text.hex(): None if found is None else {name: digest.hex() for name, digest in found.items()}
-            for text, found in UNITS.items()}
+def table() -> dict[str, dict]:
+    """UNITS and CODES as a table a task keeps for its commit's other tasks and the plans of the commits made
+    on it (run_keys.py's `digest_table`, `read_tables`): under "units" each text's digest, hex, by its units'
+    digests, hex, or None where the text does not compile; under "codes" each text's digest by its code's."""
+    units = {text.hex(): None if found is None else {name: digest.hex() for name, digest in found.items()}
+             for text, found in UNITS.items()}
+    return {"units": units,
+            "codes": {text.hex(): digest.hex() for text, digest in CODES.items()}}
+
+
+def texts(held: object) -> tuple[set[str], set[str]]:
+    """The texts' digests, hex, table `held` holds units and codes of (`table`'s form): none of a part not of
+    that form."""
+    units, codes = (held.get(part) if isinstance(held, dict) else None for part in ("units", "codes"))
+    return (set(units) if isinstance(units, dict) else set(),
+            set(codes) if isinstance(codes, dict) else set())
 
 
 def seeded(held: object) -> int:
-    """UNITS given what table `held` holds (`table`'s form), for the texts UNITS lacks: each kept by its
-    text's own digest, so an entry is read only for the very text it was made of. Returns how many it
-    added; a table not of that form adds none."""
-    if not isinstance(held, dict):
-        return 0
+    """UNITS and CODES given what table `held` holds (`table`'s form), for the texts they lack: each kept by
+    its text's own digest, so an entry is read only for the very text it was made of. Returns how many it
+    added; a table, or a part of one, not of that form adds none."""
+    units, codes = (held.get(part) if isinstance(held, dict) else None for part in ("units", "codes"))
     added = 0
-    for text, found in held.items():
+    for text, found in units.items() if isinstance(units, dict) else ():
         try:
             key = bytes.fromhex(text)
             value = None if found is None else {name: bytes.fromhex(digest) for name, digest in found.items()}
@@ -226,6 +247,14 @@ def seeded(held: object) -> int:
             continue
         if len(key) == 32 and key not in UNITS:
             UNITS[key] = value
+            added += 1
+    for text, code in codes.items() if isinstance(codes, dict) else ():
+        try:
+            key, value = bytes.fromhex(text), bytes.fromhex(code)
+        except (TypeError, ValueError):
+            continue
+        if len(key) == 32 and len(value) == 32 and key not in CODES:
+            CODES[key] = value
             added += 1
     return added
 
