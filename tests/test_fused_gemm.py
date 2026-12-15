@@ -57,25 +57,28 @@ def _residual(rows, w, residual):
 
 @COMPILES_ON_CPU
 def test_a_fused_regions_launches_are_lowered_by_lowering_workers():
-    """A gated product's and a residual projection's fused regions, their gradient certified beside its trace
-    on a compile-only sm90: each launch, its epilogue among them, ships to a lowering worker
-    (`templates.lowering_workers`), the epilogue carried as its consumer's flat program
-    (`fused_gemm._Epilogue`, `programs.pickled`), and the certification reads every kernel the workers
-    lowered under its own key, lowering none here again (`unshared`). Each epilogue was a closure over its
-    program, which no pickle carries: a cold step lowered every such launch on its own thread."""
+    """Six fused regions, gated products and residual projections of six widths, certified beside their trace
+    on a compile-only sm90: each launch past a block's first few (`lowering_workers.STARTING`), its epilogue
+    among it, ships to a lowering worker (`templates.lowering_workers`), the epilogue carried as its
+    consumer's flat program (`fused_gemm._Epilogue`, `programs.pickled`), and the certification reads every
+    kernel the workers lowered under its own key, lowering none here again (`unshared`). Each epilogue was a
+    closure over its program, which no pickle carries: a cold step lowered every such launch on its own
+    thread."""
     import kernel_compile as kc
 
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.templates import report
 
-    def loss(x, w1, up, w2):
-        hidden = fused_gemm.fused(_gated, x, w1, up)
-        return fused_gemm.fused(_residual, hidden, w2, x).astype(jnp.float32).sum()
+    widths = (512, 640, 768, 896, 1024, 1152)
+
+    def regions(x, *operands):
+        return [fused_gemm.fused(_gated if at % 2 else _residual, x, w, side)
+                for at, (w, side) in enumerate(zip(operands[::2], operands[1::2], strict=True))]
 
     mesh = kc._device("sm90")
     placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
-    operands = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=placed) for shape in (
-        (4096, 2048), (2048, 1024), (4096, 1024), (1024, 2048)))
+    shapes = ((4096, 1024), *((shape for width in widths for shape in ((1024, width), (4096, width)))))
+    operands = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=placed) for shape in shapes)
     told: dict[str, int] = {}
 
     def heard(event, *args, **kwargs):
@@ -88,14 +91,14 @@ def test_a_fused_regions_launches_are_lowered_by_lowering_workers():
         with (generation.chosen(grouped_matmul="mosaic", gemm_epilogue="fused"),
               kc.compiling_for("sm90", mesh), report.certifying(mesh.devices.flat[0]),
               report.certifying_aside(), tuning.seen() as seen):
-            jax.jit(jax.grad(loss, argnums=(0, 1, 2, 3))).trace(*operands)
+            jax.jit(regions).trace(*operands)
     finally:
         jax.monitoring.unregister_event_listener(heard)
     epilogues = [each.arguments.arguments["hooks"].epilogue for each in seen
                  if isinstance(each.op, grouped_matmul.MosaicGmm)]
-    assert sum(epilogue is not None for epilogue in epilogues) >= 2, epilogues
-    assert told.get("workers/shipped", 0) >= 2, told
-    assert told.get("workers/lowered", 0) + told.get("workers/read", 0) >= 2, told
+    assert len(epilogues) == len(widths) and all(epilogue is not None for epilogue in epilogues), epilogues
+    assert told.get("workers/shipped", 0) >= 3, told
+    assert told.get("workers/lowered", 0) + told.get("workers/read", 0) >= 3, told
     missed = ("workers/unshipped", "workers/failed", "lowerings/unshared")
     assert not any(told.get(each) for each in missed), told
 

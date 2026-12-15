@@ -589,7 +589,9 @@ class _ProgramPickler(pickle.Pickler):
         if isinstance(obj, jcore.Literal):
             return jcore.Literal, (obj.val, obj.aval)
         if isinstance(obj, TypedNdArray):
-            # Its type's slots, which an array's own pickle drops.
+            # A literal's value by its array and its whole type, as Dew makes one (`folded`'s, its sharding's
+            # and varying axes' among it). JAX's own reduce passes its weak type where its constructor takes
+            # its type, so its value comes back typed `True` or `False`.
             return TypedNdArray, (np.asarray(obj), obj.aval)
         if isinstance(obj, jcore.Primitive):
             return _bound_primitive, (obj.name, *_primitive_place(obj))
