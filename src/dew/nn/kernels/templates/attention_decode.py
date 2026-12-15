@@ -17,13 +17,7 @@ from dew.algebra import means
 from dew.nn import programs
 from dew.nn.decode_geometry import grouped_rows, ungrouped_rows
 from dew.nn.kernels import generation, targets, tuning
-from dew.nn.kernels.templates import (
-    attention_algebra as algebra,
-    attention_mosaic,
-    axes,
-    emission,
-    merged,
-)
+from dew.nn.kernels.templates import attention_algebra as algebra, attention_mosaic, axes, emission, merged
 from dew.nn.kernels.templates.attention import (
     Hooks,
     Initial,

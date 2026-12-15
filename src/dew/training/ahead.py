@@ -266,7 +266,7 @@ class Executable:
         from dew import _rime
 
         executable, in_tree, out_tree = serialize_executable.serialize(compiled)
-        bundle = _rime.bundle_for_compiled(compiled)
+        bundle = _rime.bundle_for_executable(executable)
         held = Executable(executable, (in_tree, out_tree), compiled_memory(compiled), bundle)
         try:
             filed(held)

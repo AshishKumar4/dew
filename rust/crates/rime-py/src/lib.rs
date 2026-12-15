@@ -16,7 +16,8 @@ use rime_canon::region::{
 use rime_facts::{AssemblerFingerprint, TargetSm};
 use rime_ffi::bundle::{
     BUNDLE_SCHEMA_VERSION, ImageEntry, KernelBundle, LAUNCH_ABI_VERSION, LaunchDescriptor,
-    extract_digests_from_ir_text, parse_digest_hex,
+    extract_digests_from_ir_text, inspect_artifact_bytes as ffi_inspect_artifact_bytes,
+    parse_digest_hex,
 };
 use rime_ffi::handler::{
     CPU_ABI_TARGET_NAME, CUDA_TARGET_NAME, probe_snapshot, reset_probe_counters,
@@ -263,6 +264,14 @@ impl RegionBuilder {
             .semantic_key(RegionId(root_region), numerics_policy, unsized_mesh)
             .map_err(val_err)?;
         Ok(key.to_hex())
+    }
+
+    fn region_count(&self) -> usize {
+        self.arena.regions.len()
+    }
+
+    fn boundary_count(&self) -> usize {
+        self.arena.boundaries.len()
     }
 }
 
@@ -518,11 +527,25 @@ fn encode_launch_descriptor(
     Ok(desc.encode_hex())
 }
 
-/// Extracts the deduplicated list of 64-char hex image digests referenced in serialized HLO / StableHLO text.
+/// Extracts the deduplicated list of 64-char hex image digests referenced in UTF-8 IR text.
 #[pyfunction]
 fn extract_ir_image_digests(ir_text: &str) -> PyResult<Vec<String>> {
     let digests = extract_digests_from_ir_text(ir_text).map_err(val_err)?;
     Ok(digests.iter().map(to_hex).collect())
+}
+
+/// Inspects raw serialized artifact bytes (`serialize_executable.serialize`, `jax.export.serialize`,
+/// or StableHLO bytes) directly in Rust with framed checksum verification (zero HLO text scraping).
+#[pyfunction]
+fn inspect_artifact_bytes<'py>(py: Python<'py>, artifact: &[u8]) -> PyResult<Bound<'py, PyDict>> {
+    let audit = ffi_inspect_artifact_bytes(artifact);
+    let d = PyDict::new(py);
+    let digests: Vec<String> = audit.image_digests.iter().map(to_hex).collect();
+    d.set_item("image_digests", digests)?;
+    d.set_item("references_cuda_target", audit.references_cuda_target)?;
+    d.set_item("references_cpu_target", audit.references_cpu_target)?;
+    d.set_item("descriptor_sites", audit.descriptor_sites)?;
+    Ok(d)
 }
 
 /// Exports a deduplicated atomic `KernelBundle` (exact multiplicity == 1 per digest) as bytes.
@@ -551,6 +574,37 @@ fn inspect_kernel_bundle(bundle_bytes: &[u8]) -> PyResult<(u32, Vec<String>)> {
     let bundle = KernelBundle::decode_and_verify(bundle_bytes).map_err(val_err)?;
     let digests = bundle.entries.keys().map(to_hex).collect();
     Ok((bundle.schema_version, digests))
+}
+
+/// Inspects a serialized `KernelBundle` (verifying every blob) and returns `(schema_version, entries)`
+/// with each entry's verified metadata (digest, recipe key, target SM, symbol, SMEM, registers).
+#[pyfunction]
+fn inspect_kernel_bundle_entries<'py>(
+    py: Python<'py>,
+    bundle_bytes: &[u8],
+) -> PyResult<(u32, Bound<'py, pyo3::types::PyList>)> {
+    let bundle = KernelBundle::decode_and_verify(bundle_bytes).map_err(val_err)?;
+    let list = pyo3::types::PyList::empty(py);
+    for entry in bundle.entries.values() {
+        let ed = PyDict::new(py);
+        ed.set_item("image_digest", to_hex(&entry.image_digest))?;
+        ed.set_item("recipe_key", to_hex(&entry.recipe_key))?;
+        ed.set_item("target_sm", entry.target_sm.to_string())?;
+        ed.set_item("entry_symbol", &entry.entry_symbol)?;
+        ed.set_item("smem_bytes", entry.smem_bytes)?;
+        ed.set_item("reg_count", entry.reg_count)?;
+        ed.set_item("frame_bytes", entry.frame_bytes)?;
+        ed.set_item("uses_pdl", entry.uses_pdl)?;
+        ed.set_item("required_features", entry.required_features)?;
+        list.append(ed)?;
+    }
+    Ok((bundle.schema_version, list))
+}
+
+#[pyfunction]
+fn has_verified_image(digest_hex: &str) -> PyResult<bool> {
+    let digest = parse_digest_hex(digest_hex).map_err(val_err)?;
+    Ok(registry::contains(&digest))
 }
 
 #[pyfunction]
@@ -639,9 +693,12 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(install_verified_image, m)?)?;
     m.add_function(wrap_pyfunction!(encode_launch_descriptor, m)?)?;
     m.add_function(wrap_pyfunction!(extract_ir_image_digests, m)?)?;
+    m.add_function(wrap_pyfunction!(inspect_artifact_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(export_kernel_bundle, m)?)?;
     m.add_function(wrap_pyfunction!(install_kernel_bundle, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_kernel_bundle, m)?)?;
+    m.add_function(wrap_pyfunction!(inspect_kernel_bundle_entries, m)?)?;
+    m.add_function(wrap_pyfunction!(has_verified_image, m)?)?;
     m.add_function(wrap_pyfunction!(clear_image_registry, m)?)?;
     m.add_function(wrap_pyfunction!(image_registry_count, m)?)?;
     m.add_function(wrap_pyfunction!(ffi_handler_capsule, m)?)?;

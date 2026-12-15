@@ -365,23 +365,26 @@ impl PyMultiprocessor {
         let cls = py.get_type::<PyMultiprocessor>();
         let m = self.inner;
         let rr = m.register_raises.map(|inner| PyRegisterRaises { inner });
-        let args = (
-            m.resident_threads,
-            m.resident_blocks,
-            m.registers,
-            m.thread_registers,
-            m.block_registers,
-            m.block_threads,
-            m.block_shared,
-            m.warp_threads,
-            m.register_step,
-            m.reserved_shared,
-            m.shared_bytes_per_clock,
-            m.issue_per_clock,
-            m.issue_interval,
-            m.resident_issue_share,
-            rr,
-        );
+        let args = PyTuple::new(
+            py,
+            [
+                m.resident_threads.into_pyobject(py)?.into_any(),
+                m.resident_blocks.into_pyobject(py)?.into_any(),
+                m.registers.into_pyobject(py)?.into_any(),
+                m.thread_registers.into_pyobject(py)?.into_any(),
+                m.block_registers.into_pyobject(py)?.into_any(),
+                m.block_threads.into_pyobject(py)?.into_any(),
+                m.block_shared.into_pyobject(py)?.into_any(),
+                m.warp_threads.into_pyobject(py)?.into_any(),
+                m.register_step.into_pyobject(py)?.into_any(),
+                m.reserved_shared.into_pyobject(py)?.into_any(),
+                m.shared_bytes_per_clock.into_pyobject(py)?.into_any(),
+                m.issue_per_clock.into_pyobject(py)?.into_any(),
+                m.issue_interval.into_pyobject(py)?.into_any(),
+                m.resident_issue_share.into_pyobject(py)?.into_any(),
+                rr.into_pyobject(py)?.into_any(),
+            ],
+        )?;
         (cls, args).into_pyobject(py)
     }
 }
@@ -543,23 +546,26 @@ impl PyChain {
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let cls = py.get_type::<PyChain>();
         let c = self.inner;
-        let args = (
-            c.span,
-            c.products,
-            c.columns,
-            c.mma_products,
-            c.mma_columns,
-            c.fences,
-            c.fence_bytes,
-            c.barriers,
-            c.copies,
-            c.copy_bytes,
-            c.whole_copies,
-            c.whole_copy_bytes,
-            c.exposed,
-            c.seconds,
-            c.stages,
-        );
+        let args = PyTuple::new(
+            py,
+            [
+                c.span.into_pyobject(py)?.into_any(),
+                c.products.into_pyobject(py)?.into_any(),
+                c.columns.into_pyobject(py)?.into_any(),
+                c.mma_products.into_pyobject(py)?.into_any(),
+                c.mma_columns.into_pyobject(py)?.into_any(),
+                c.fences.into_pyobject(py)?.into_any(),
+                c.fence_bytes.into_pyobject(py)?.into_any(),
+                c.barriers.into_pyobject(py)?.into_any(),
+                c.copies.into_pyobject(py)?.into_any(),
+                c.copy_bytes.into_pyobject(py)?.into_any(),
+                c.whole_copies.into_pyobject(py)?.into_any(),
+                c.whole_copy_bytes.into_pyobject(py)?.into_any(),
+                c.exposed.into_pyobject(py)?.into_any(),
+                c.seconds.into_pyobject(py)?.into_any(),
+                c.stages.into_pyobject(py)?.into_any(),
+            ],
+        )?;
         (cls, args).into_pyobject(py)
     }
 }
@@ -1033,6 +1039,12 @@ impl PyRates {
     fn __repr__(&self) -> String {
         format!("{:?}", self.inner)
     }
+
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let cls = py.get_type::<PyRates>();
+        let args = PyTuple::new(py, self.as_vec())?;
+        (cls, args).into_pyobject(py)
+    }
 }
 
 #[pyclass(name = "UnitSeconds", module = "_rime", frozen)]
@@ -1141,6 +1153,12 @@ impl PyUnitSeconds {
 
     fn __repr__(&self) -> String {
         format!("{:?}", self.inner)
+    }
+
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let cls = py.get_type::<PyUnitSeconds>();
+        let args = PyTuple::new(py, self.inner.as_array())?;
+        (cls, args).into_pyobject(py)
     }
 }
 
@@ -1439,7 +1457,7 @@ fn facts_family_for(generation: &str) -> Option<String> {
 #[pyfunction]
 fn facts_catalog_targets<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
-    for (gen, spec) in catalog::catalog_targets() {
+    for (gen_key, spec) in catalog::catalog_targets() {
         let d = PyDict::new(py);
         d.set_item("generation", &spec.generation)?;
         d.set_item("device_kind", &spec.device_kind)?;
@@ -1505,7 +1523,7 @@ fn facts_catalog_targets<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
             ))?;
         }
         d.set_item("provenance", provs)?;
-        out.set_item(gen, d)?;
+        out.set_item(gen_key, d)?;
     }
     Ok(out)
 }
@@ -1522,6 +1540,12 @@ fn reconcile_nvgpu_lean_facts<'py>(
     d.set_item("target_device_kind", rep.target_device_kind)?;
     d.set_item("json_part", rep.json_part)?;
     d.set_item("native_rows", rep.native_rows)?;
+    let kind_counts = PyDict::new(py);
+    for (k, v) in rep.kind_counts {
+        kind_counts.set_item(k, v)?;
+    }
+    d.set_item("kind_counts", kind_counts)?;
+    d.set_item("row_kinds", rep.row_kinds)?;
     d.set_item("borrowed_rows", rep.borrowed_rows)?;
     let conflicts = PyList::empty(py);
     for c in rep.conflicts {

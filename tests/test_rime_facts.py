@@ -75,8 +75,9 @@ def test_target_catalog_strict_legality_and_nvgpu_lean_reconciliation() -> None:
     assert b300.memory_bandwidth == 7_672_320_000_000.0
     assert b300.memory == 287_428_640_768
 
-    # Real nvgpu-lean facts-b300.json schema counterexample: B200-borrowed clock (1965 MHz),
-    # nonportable cluster limit 16 (> portable 8), and H200-borrowed TMA row.
+    # Real nvgpu-lean facts-b300.json schema counterexample: all six provenance kinds preserved
+    # faithfully, including actual B300 clockMHz kind="published" measuredOn="B200", nonportable
+    # cluster limit 16 (> portable 8), and H200-borrowed TMA row.
     nvgpu_b300_json = json.dumps({
         "part": "B300",
         "sms": 148,
@@ -86,10 +87,10 @@ def test_target_catalog_strict_legality_and_nvgpu_lean_reconciliation() -> None:
             {
                 "name": "clockMHz",
                 "number": 1965,
-                "kind": "measured",
+                "kind": "published",
                 "measuredOn": "B200",
                 "role": "engine",
-                "source": {"ref": "meas", "loc": ""},
+                "source": {"ref": "nvidia", "loc": "b200"},
             },
             {
                 "name": "maxClusterCtas",
@@ -107,11 +108,44 @@ def test_target_catalog_strict_legality_and_nvgpu_lean_reconciliation() -> None:
                 "role": "engine",
                 "source": {"ref": "meas-h200", "loc": ""},
             },
+            {
+                "name": "tmem.columns",
+                "number": 512,
+                "kind": "encoded",
+                "measuredOn": None,
+                "role": "isa",
+                "source": {"ref": "ptx", "loc": "tcgen05"},
+            },
+            {
+                "name": "l2.bandwidth",
+                "number": 8_000_000_000_000,
+                "kind": "inferred",
+                "measuredOn": None,
+                "role": "engine",
+                "source": {"ref": "est", "loc": ""},
+            },
+            {
+                "name": "pipe.drainCycles",
+                "number": 12,
+                "kind": "simulator",
+                "measuredOn": None,
+                "role": "sim",
+                "source": {"ref": "sim", "loc": ""},
+            },
         ],
     })
     report = facts.reconcile_nvgpu_lean_facts(nvgpu_b300_json, "sm103")
     assert report["target_generation"] == "sm103"
     assert report["json_part"] == "B300"
+    assert report["kind_counts"] == {
+        "documented": 1,
+        "encoded": 1,
+        "inferred": 1,
+        "measured": 1,
+        "published": 1,
+        "simulator": 1,
+    }, report
+    assert dict(report["row_kinds"])["clockMHz"] == "published", report
     assert any(c["field"] == "clockMHz" and c["catalog_value"] == 2032.0 for c in report["conflicts"]), report
     assert any(
         c["field"] == "maxClusterCtas" and c["catalog_value"] == 8.0 for c in report["conflicts"]
@@ -121,6 +155,12 @@ def test_target_catalog_strict_legality_and_nvgpu_lean_reconciliation() -> None:
     assert borrowed.get("tma.issueBytesPerSec") == "H200", report
     # Native legality and clock remain authoritative after reconciliation.
     assert targets.TARGETS["sm103"].clock_hz == 2_032_000_000.0
+    # Unknown provenance kinds fail loudly instead of silently collapsing to Inferred.
+    with pytest.raises(ValueError):
+        facts.reconcile_nvgpu_lean_facts(
+            json.dumps({"part": "B300", "facts": [{"name": "x", "number": 1, "kind": "unknown"}]}),
+            "sm103",
+        )
 
 
 def test_native_work_pricing_schedules_and_persistence_seams() -> None:
@@ -150,8 +190,8 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     h100_walk = facts.walked(total, h100)
     b200_walk = facts.walked(total, b200)
     assert h100_walk > 0.0 and b200_walk > 0.0
-    assert algebra_cost.Walk(h100).price(total) == h100_walk
-    assert algebra_cost.Fused(h100).price(total) > 0.0
+    assert algebra_cost.Walk(h100)(total) == h100_walk
+    assert algebra_cost.Fused(h100)(total) > 0.0
     assert max(algebra_cost.Walk(v5e).pieces(w2)) == facts.walked(w2, v5e)
 
     # Modifying GpuTarget via dataclasses.replace rebuilds the Rust TargetHandle with the new fields.
@@ -163,25 +203,40 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
         jax.ShapeDtypeStruct((64, 64), jnp.bfloat16),
         jax.ShapeDtypeStruct((64, 64), jnp.bfloat16),
     ).jaxpr
-    eq_works = [op_work.operation_work(eqn, h100) for eqn in traced.eqns]
+    eq_works = [
+        op_work.operation_work(
+            eqn.primitive,
+            [v.aval for v in eqn.invars],
+            [v.aval for v in eqn.outvars],
+            eqn.params,
+            h100,
+        )
+        for eqn in traced.eqns
+    ]
     assert any(w.flops > 0.0 for w in eq_works)
     assert any(w.exponentials > 0.0 for w in eq_works)
 
     # Persistence & canonicalization across pickle, tuning JSON, algebra plain_key, and _stated.
+    control = h100.architecture.control
+    assert control is not None
     samples = [
         facts.SETMAXNREG,
-        h100.multiprocessor.control,
+        control,
         h100.multiprocessor,
         c1,
         total,
         facts.rates(h100, device=True),
         facts.units(total, facts.rates(h100, device=True))[0],
-        facts.Serial(consumers=2, ahead=True),
+        facts.Serial(consumers=2, ahead=1.0),
     ]
     for sample in samples:
         assert pickle.loads(pickle.dumps(sample)) == sample
         assert tuning.decoded(tuning.encoded(sample)) == sample
         assert terms.plain_key(sample) is not None
-        assert _stated.stated(sample) == _stated.stated(pickle.loads(pickle.dumps(sample)))
+        assert _stated.stated(sample, "rime_facts") == _stated.stated(
+            pickle.loads(pickle.dumps(sample)), "rime_facts"
+        )
     assert pickle.loads(pickle.dumps(h100)) == h100
-    assert _stated.stated(h100) == _stated.stated(pickle.loads(pickle.dumps(h100)))
+    assert _stated.stated(h100, "rime_facts") == _stated.stated(
+        pickle.loads(pickle.dumps(h100)), "rime_facts"
+    )

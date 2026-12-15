@@ -1,9 +1,11 @@
 //! Vertical Slice #1 BF16 GEMM leaf kernel emitted directly as pure-Rust PTX.
 //!
-//! Targets explicit CUDA SM architectures (`sm_90a`, `sm_100a`, `sm_103a`, `sm_80`, etc.),
-//! supports row-major / transposed operands and donated in-place accumulation (`C += A @ B`),
-//! takes a 32-byte aligned by-value `HostValue` metadata struct (exercising the exact by-value
-//! host parameter ABI used by `CUtensorMap`), and uses dynamic shared memory tiling (`16x16`).
+//! Scalar global-load + dynamic SMEM-tiled (`16x16`) + FP32 FMA leaf kernel targeting explicit
+//! CUDA SM architectures (`sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_100a`, `sm_103a`, `sm_120a`).
+//! Supports row-major / transposed operands, donated in-place accumulation (`C += A @ B`), and a
+//! 32-byte aligned by-value `HostValue` metadata struct with `cluster = (0, 0, 0)`. This leaf
+//! qualifies the base XLA FFI launch/dedup/bundle/record ABI across all CUDA SMs; Hopper/Blackwell
+//! TMA `CUtensorMap` + cluster launch qualification lives in Stage 4.
 
 use rime_facts::{FactsError, TargetSm};
 

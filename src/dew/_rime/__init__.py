@@ -14,6 +14,7 @@ import functools
 import importlib.util
 import math
 import os
+import struct
 import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -23,6 +24,7 @@ import _rime
 
 if TYPE_CHECKING:
     import jax
+    import jax.export
     from jax._src import core as jax_core
     from jax.sharding import NamedSharding
 
@@ -53,9 +55,12 @@ inspect_cubin_bytes = _rime.inspect_cubin_bytes
 install_verified_image = _rime.install_verified_image
 encode_launch_descriptor = _rime.encode_launch_descriptor
 extract_ir_image_digests = _rime.extract_ir_image_digests
+inspect_artifact_bytes = _rime.inspect_artifact_bytes
 export_kernel_bundle = _rime.export_kernel_bundle
 install_kernel_bundle = _rime.install_kernel_bundle
 inspect_kernel_bundle = _rime.inspect_kernel_bundle
+inspect_kernel_bundle_entries = _rime.inspect_kernel_bundle_entries
+has_verified_image = _rime.has_verified_image
 clear_image_registry = _rime.clear_image_registry
 image_registry_count = _rime.image_registry_count
 reset_ffi_probe = _rime.reset_ffi_probe
@@ -88,6 +93,17 @@ class SassAuditRecord:
 
 
 @dataclasses.dataclass(frozen=True)
+class KernelImageRef:
+    """Verified reference to an image installed in `ImageRegistry` (compiler-free consumer safe)."""
+
+    target_sm: str
+    recipe_key: str
+    image_digest: str
+    entry_symbol: str = GEMM_BF16_LEAF_SYMBOL
+    smem_bytes: int = GEMM_LEAF_SMEM_BYTES
+
+
+@dataclasses.dataclass(frozen=True)
 class CompiledKernelImage:
     """Verified compiled PTX -> CUBIN image installed in the process `ImageRegistry`."""
 
@@ -105,6 +121,135 @@ class CompiledKernelImage:
     notes: tuple[tuple[str, str], ...]
     sass: SassAuditRecord | None
 
+    @property
+    def ref(self) -> KernelImageRef:
+        return KernelImageRef(
+            target_sm=self.target_sm,
+            recipe_key=self.recipe_key,
+            image_digest=self.image_digest,
+            entry_symbol=self.kernels[0].name if self.kernels else GEMM_BF16_LEAF_SYMBOL,
+            smem_bytes=GEMM_LEAF_SMEM_BYTES,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class TensorView:
+    """Typed tensor view owning logical shape, named dimensions, and canonical major-to-minor
+    memory axis order. Boundary helpers convert once between JAX FFI's major-to-minor convention
+    and XLA HLO's minor-to-major convention."""
+
+    shape: tuple[int, ...]
+    dtype: str
+    dim_names: tuple[str, ...]
+    major_to_minor: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        rank = len(self.shape)
+        if len(self.dim_names) != rank or sorted(self.major_to_minor) != list(range(rank)):
+            raise ValueError(
+                f"invalid TensorView: shape={self.shape}, dim_names={self.dim_names}, "
+                f"major_to_minor={self.major_to_minor}"
+            )
+
+    def jax_ffi_layout(self) -> tuple[int, ...]:
+        """Axis order for `jax.ffi.ffi_call` (`input_layouts` / `output_layouts`: major-to-minor)."""
+        return self.major_to_minor
+
+    def xla_minor_to_major(self) -> tuple[int, ...]:
+        """Axis order for XLA HLO / `jax.ffi.ffi_lowering` (minor-to-major)."""
+        return tuple(reversed(self.major_to_minor))
+
+    def is_transposed_2d(self) -> bool:
+        if len(self.shape) != 2:
+            raise ValueError(f"expected rank-2 TensorView, got rank {len(self.shape)}")
+        return self.major_to_minor == (1, 0)
+
+    def leading_dim(self) -> int:
+        if len(self.shape) != 2:
+            raise ValueError(f"expected rank-2 TensorView, got rank {len(self.shape)}")
+        return self.shape[self.major_to_minor[-1]]
+
+
+@dataclasses.dataclass(frozen=True)
+class GemmLaunchPlan:
+    """Typed launch plan for the Vertical Slice #1 scalar-load SMEM-tiled BF16 GEMM leaf.
+
+    Mechanically derives `operand_dims`, `output_dims`, JAX major-to-minor layouts, aliases,
+    grid/block/cluster geometry, and flags from typed `TensorView`s in one place.
+    """
+
+    target_sm: str
+    operand_views: tuple[TensorView, ...]
+    output_view: TensorView
+    operand_dims: tuple[tuple[str, ...], ...]
+    output_dims: tuple[str, ...]
+    input_layouts: tuple[tuple[int, ...], ...]
+    output_layout: tuple[int, ...]
+    input_output_aliases: dict[int, int] | None
+    grid: tuple[int, int, int]
+    block: tuple[int, int, int]
+    cluster: tuple[int, int, int]
+    smem_bytes: int
+    flags: int
+
+    @classmethod
+    def derive(
+        cls,
+        a_shape: tuple[int, int],
+        b_shape: tuple[int, int],
+        *,
+        dtype: str,
+        transpose_a: bool,
+        transpose_b: bool,
+        accumulate_inplace: bool,
+        target_sm: str,
+    ) -> GemmLaunchPlan:
+        m, k = a_shape
+        k_b, n = b_shape
+        if k != k_b:
+            raise ValueError(f"gemm_bf16_leaf contracting dimension mismatch: {a_shape} vs {b_shape}")
+        a_view = TensorView(
+            shape=(m, k),
+            dtype=dtype,
+            dim_names=("M", "K"),
+            major_to_minor=(1, 0) if transpose_a else (0, 1),
+        )
+        b_view = TensorView(
+            shape=(k, n),
+            dtype=dtype,
+            dim_names=("K", "N"),
+            major_to_minor=(1, 0) if transpose_b else (0, 1),
+        )
+        c_view = TensorView(
+            shape=(m, n),
+            dtype=dtype,
+            dim_names=("M", "N"),
+            major_to_minor=(0, 1),
+        )
+        operand_views = (a_view, b_view, c_view) if accumulate_inplace else (a_view, b_view)
+        flags = 0
+        if accumulate_inplace:
+            flags |= FLAG_ACCUMULATE_INPLACE
+        if transpose_a:
+            flags |= FLAG_TRANSPOSE_A
+        if transpose_b:
+            flags |= FLAG_TRANSPOSE_B
+        return cls(
+            target_sm=target_sm,
+            operand_views=operand_views,
+            output_view=c_view,
+            operand_dims=tuple(view.dim_names for view in operand_views),
+            output_dims=c_view.dim_names,
+            input_layouts=tuple(view.jax_ffi_layout() for view in operand_views),
+            output_layout=c_view.jax_ffi_layout(),
+            input_output_aliases={2: 0} if accumulate_inplace else None,
+            grid=(math.ceil(n / GEMM_LEAF_TILE), math.ceil(m / GEMM_LEAF_TILE), 1),
+            block=(GEMM_LEAF_TILE, GEMM_LEAF_TILE, 1),
+            cluster=(0, 0, 0),
+            smem_bytes=GEMM_LEAF_SMEM_BYTES,
+            flags=flags,
+        )
+
 
 @dataclasses.dataclass(frozen=True)
 class CompiledArtifactStats:
@@ -114,6 +259,19 @@ class CompiledArtifactStats:
     image_digests: tuple[str, ...]
     references_cuda_target: bool
     contains_forbidden_substrings: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class CapturedRegion:
+    """Post-JAX-transform Region DAG capture retaining exact replay boundaries, opaque parameter
+    instances, and portability status alongside the Rust `RegionBuilder` and `SemanticKey`."""
+
+    builder: RegionBuilder
+    root_region_id: int
+    semantic_key: str
+    replay_boundaries: tuple[jax_core.JaxprEqn, ...]
+    opaque_params: tuple
+    portable: bool
 
 
 def resolve_cuda_tools() -> tuple[Path, Path | None]:
@@ -150,7 +308,7 @@ _CUDA_RECORD_STAGE_REGISTERED: bool = False
 
 
 def cuda_record_stage_registered() -> bool:
-    """Whether the pinned JAX runtime accepted the `record` stage in `register_ffi_target`."""
+    """Whether the CUDA FFI target registered the `record` stage with the pinned JAX runtime."""
     registered()
     return _CUDA_RECORD_STAGE_REGISTERED
 
@@ -159,8 +317,7 @@ def _register_bundle(name: str, platform: str, *, include_record: bool) -> bool:
     import jax
 
     capsule = _rime.ffi_handler_capsule(name)
-    # Register all execution stages explicitly so XLA invokes INSTANTIATE, PREPARE, INITIALIZE,
-    # EXECUTE (and RECORD on CUDA when supported by the pinned JAX wheel).
+    # Register every execution stage explicitly; fail loudly rather than silently dropping `record`.
     stages: dict[str, object] = {
         "instantiate": capsule,
         "prepare": capsule,
@@ -169,15 +326,8 @@ def _register_bundle(name: str, platform: str, *, include_record: bool) -> bool:
     }
     if include_record:
         stages["record"] = capsule
-    try:
-        jax.ffi.register_ffi_target(name, stages, platform=platform, api_version=1)
-        return include_record
-    except (TypeError, ValueError):
-        if include_record:
-            stages.pop("record", None)
-            jax.ffi.register_ffi_target(name, stages, platform=platform, api_version=1)
-            return False
-        raise
+    jax.ffi.register_ffi_target(name, stages, platform=platform, api_version=1)
+    return include_record
 
 
 @functools.cache
@@ -186,6 +336,23 @@ def registered() -> None:
     global _CUDA_RECORD_STAGE_REGISTERED
     _CUDA_RECORD_STAGE_REGISTERED = _register_bundle(CUDA_TARGET_NAME, "CUDA", include_record=True)
     _register_bundle(CPU_ABI_TARGET_NAME, "cpu", include_record=False)
+
+
+def install_bundle_refs(bundle_bytes: bytes) -> tuple[KernelImageRef, ...]:
+    """Verifies and atomically installs `bundle_bytes` into `ImageRegistry`, returning typed
+    `KernelImageRef`s usable by compiler-free consumers without invoking `ptxas`."""
+    install_kernel_bundle(bundle_bytes)
+    _, entries = inspect_kernel_bundle_entries(bundle_bytes)
+    return tuple(
+        KernelImageRef(
+            target_sm=entry["target_sm"],
+            recipe_key=entry["recipe_key"],
+            image_digest=entry["image_digest"],
+            entry_symbol=entry["entry_symbol"],
+            smem_bytes=entry["smem_bytes"],
+        )
+        for entry in entries
+    )
 
 
 @functools.cache
@@ -233,7 +400,7 @@ def compile_gemm_bf16_leaf(
     target_facts_digest = blake3_domain_bytes("dew.slice1.facts.v1", target_sm.encode())
     schedule_digest = blake3_domain_bytes(
         "dew.slice1.schedule.v1",
-        f"tile={GEMM_LEAF_TILE};smem={GEMM_LEAF_SMEM_BYTES}".encode(),
+        f"tile={GEMM_LEAF_TILE};smem={GEMM_LEAF_SMEM_BYTES};cluster=0,0,0;scalar_smem_bf16".encode(),
     )
     options_digest = blake3_domain_bytes("dew.slice1.options.v1", b"-O3")
     recipe_key = derive_target_artifact_key(
@@ -301,15 +468,16 @@ def gemm_bf16_leaf(
     transpose_b: bool = False,
     target_sm: str = "sm_90a",
     platform: str = "cuda",
-    compiled_image: CompiledKernelImage | None = None,
+    compiled_image: CompiledKernelImage | KernelImageRef | None = None,
     ptxas_path: str | None = None,
     scratch_dir: str | None = None,
 ) -> jax.Array:
     """Invokes the Vertical Slice #1 BF16 GEMM leaf through XLA FFI with content-addressed dedup.
 
-    Call sites carry only a ~130 B `rime_launch_desc` attribute (full 32-byte `image_digest` +
-    launch metadata); XLA's `input_layouts`, `output_layouts`, and `input_output_aliases` remain
-    authoritative.
+    Layout, dimension provenance, aliasing, and launch geometry are derived once from typed
+    `TensorView`s via `GemmLaunchPlan.derive`. Call sites carry only a compact `rime_launch_desc`
+    attribute; XLA's `input_layouts` (major-to-minor), `output_layouts`, and `input_output_aliases`
+    remain authoritative.
     """
     import jax
     import jax.numpy as jnp
@@ -320,84 +488,91 @@ def gemm_bf16_leaf(
     if a.dtype != jnp.bfloat16 or b.dtype != jnp.bfloat16:
         raise ValueError(f"gemm_bf16_leaf expects bfloat16 operands, got {a.dtype} and {b.dtype}")
 
-    m, k = a.shape
-    k_b, n = b.shape
-    if k != k_b:
-        raise ValueError(f"gemm_bf16_leaf contracting dimension mismatch: {a.shape} vs {b.shape}")
+    m, k = int(a.shape[0]), int(a.shape[1])
+    k_b, n = int(b.shape[0]), int(b.shape[1])
+    if c_init is not None and (c_init.shape != (m, n) or c_init.dtype != jnp.bfloat16):
+        raise ValueError(f"c_init must be bfloat16[{(m, n)}], got {c_init.dtype}[{c_init.shape}]")
 
-    image = (
+    plan = GemmLaunchPlan.derive(
+        (m, k),
+        (k_b, n),
+        dtype="bfloat16",
+        transpose_a=transpose_a,
+        transpose_b=transpose_b,
+        accumulate_inplace=c_init is not None,
+        target_sm=target_sm,
+    )
+
+    image: CompiledKernelImage | KernelImageRef = (
         compiled_image
         if compiled_image is not None
         else compile_gemm_bf16_leaf(target_sm, ptxas_path=ptxas_path, scratch_dir=scratch_dir)
     )
-    if image_registry_count() == 0:
-        primary = image.kernels[0]
-        install_verified_image(
-            image.cubin,
-            image.recipe_key,
-            target_sm,
-            GEMM_BF16_LEAF_SYMBOL,
-            GEMM_LEAF_SMEM_BYTES,
-            primary.registers,
-            primary.frame_bytes,
-            uses_pdl=False,
-            required_features=0,
-        )
+    if isinstance(image, CompiledKernelImage):
+        # Idempotent per-digest installation so restoring artifact A never skips installing image B.
+        if not has_verified_image(image.image_digest):
+            primary = image.kernels[0]
+            install_verified_image(
+                image.cubin,
+                image.recipe_key,
+                image.target_sm,
+                primary.name,
+                plan.smem_bytes,
+                primary.registers,
+                primary.frame_bytes,
+                uses_pdl=False,
+                required_features=0,
+            )
+        image_ref = image.ref
+    else:
+        image_ref = image
 
-    flags = 0
-    if c_init is not None:
-        if c_init.shape != (m, n) or c_init.dtype != jnp.bfloat16:
-            raise ValueError(f"c_init must be bfloat16[{(m, n)}], got {c_init.dtype}[{c_init.shape}]")
-        flags |= FLAG_ACCUMULATE_INPLACE
-    if transpose_a:
-        flags |= FLAG_TRANSPOSE_A
-    if transpose_b:
-        flags |= FLAG_TRANSPOSE_B
-
-    grid = (math.ceil(n / GEMM_LEAF_TILE), math.ceil(m / GEMM_LEAF_TILE), 1)
-    block = (GEMM_LEAF_TILE, GEMM_LEAF_TILE, 1)
     operands: tuple[jax.Array, ...] = (a, b) if c_init is None else (a, b, c_init)
-
-    a_layout = (0, 1) if transpose_a else (1, 0)
-    b_layout = (0, 1) if transpose_b else (1, 0)
-    c_layout = (1, 0)
-    in_layouts = (a_layout, b_layout) if c_init is None else (a_layout, b_layout, c_layout)
-    aliases = {2: 0} if c_init is not None else None
-
     launch_desc = encode_launch_descriptor(
-        image.image_digest,
-        image.recipe_key,
-        target_sm,
-        GEMM_BF16_LEAF_SYMBOL,
-        grid,
-        block,
-        (0, 0, 0),
-        GEMM_LEAF_SMEM_BYTES,
-        flags,
+        image_ref.image_digest,
+        image_ref.recipe_key,
+        plan.target_sm,
+        image_ref.entry_symbol,
+        plan.grid,
+        plan.block,
+        plan.cluster,
+        plan.smem_bytes,
+        plan.flags,
         len(operands),
         1,
     )
     target_name = CUDA_TARGET_NAME if platform.lower() in ("cuda", "gpu") else CPU_ABI_TARGET_NAME
     call = jax.ffi.ffi_call(
         target_name,
-        jax.ShapeDtypeStruct((m, n), jnp.bfloat16),
-        input_layouts=in_layouts,
-        output_layouts=c_layout,
-        input_output_aliases=aliases,
+        jax.ShapeDtypeStruct(plan.output_view.shape, jnp.bfloat16),
+        input_layouts=plan.input_layouts,
+        output_layouts=plan.output_layout,
+        input_output_aliases=plan.input_output_aliases,
     )
     return call(*operands, rime_launch_desc=launch_desc)
 
 
-def bundle_for_compiled(compiled: jax.stages.Compiled) -> bytes | None:
-    """Builds the deduplicated atomic `KernelBundle` (multiplicity == 1 per digest) for all Dew Rust
-    kernels referenced by `compiled`, or `None` when `compiled` invokes none."""
-    ir_text = compiled.as_text()
-    if not ir_text:
-        return None
-    digests = extract_ir_image_digests(ir_text)
-    if not digests:
-        return None
-    return export_kernel_bundle(digests)
+def bundle_for_executable(executable_bytes: bytes | bytearray) -> bytes | None:
+    """Builds the deduplicated atomic `KernelBundle` (multiplicity == 1 per digest) directly from
+    serialized executable or export artifact bytes via checksum-verified binary scanning (never
+    scraping `compiled.as_text()`). Fails loudly if a Rime FFI target is referenced without valid
+    launch descriptors or if any referenced image digest is missing from `ImageRegistry`."""
+    audit = inspect_artifact_bytes(bytes(executable_bytes))
+    digests = audit["image_digests"]
+    if digests:
+        return export_kernel_bundle(digests)
+    if audit["references_cuda_target"] or audit["references_cpu_target"]:
+        raise ValueError(
+            "serialized artifact references a Rime FFI target with no valid checksummed launch descriptors"
+        )
+    return None
+
+
+def bundle_for_exported(exported: bytes | bytearray | jax.export.Exported) -> bytes | None:
+    """Builds the deduplicated atomic `KernelBundle` for a `jax.export.Exported` artifact (or its
+    already-serialized bytes) without invoking `as_text()`."""
+    raw = bytes(exported) if isinstance(exported, (bytes, bytearray)) else bytes(exported.serialize())
+    return bundle_for_executable(raw)
 
 
 def lowered_artifact_stats(
@@ -407,10 +582,12 @@ def lowered_artifact_stats(
     """Inspects a lowered StableHLO artifact's byte size, referenced image digests, and absence of
     host filesystem paths."""
     ir_text = lowered.as_text()
+    ir_bytes = ir_text.encode()
+    audit = inspect_artifact_bytes(ir_bytes)
     return CompiledArtifactStats(
-        ir_bytes=len(ir_text.encode()),
-        image_digests=tuple(extract_ir_image_digests(ir_text)),
-        references_cuda_target=CUDA_TARGET_NAME in ir_text,
+        ir_bytes=len(ir_bytes),
+        image_digests=tuple(audit["image_digests"]),
+        references_cuda_target=audit["references_cuda_target"],
         contains_forbidden_substrings=any(token in ir_text for token in forbidden),
     )
 
@@ -474,104 +651,184 @@ def _aval_mesh_info(
     return mesh_axes, partition_spec, varying_axes, memory_kind
 
 
-def _encode_param_value(value) -> bytes:
-    """Deterministically encodes an equation parameter or literal scalar without relying on `repr()`
-    or host object addresses."""
-    import numpy as np
-    from jax.sharding import Mesh, NamedSharding
-
-    parts: list[bytes] = []
-    stack: list = [value]
-    while stack:
-        cur = stack.pop()
-        if cur is None:
-            parts.append(b"N")
-        elif type(cur) is bool:
-            parts.append(b"B1" if cur else b"B0")
-        elif type(cur) is int:
-            parts.append(f"I{cur}".encode())
-        elif type(cur) is float:
-            parts.append(f"F{cur.hex()}".encode())
-        elif type(cur) is complex:
-            parts.append(f"C{cur.real.hex()}|{cur.imag.hex()}".encode())
-        elif type(cur) is str:
-            raw = cur.encode()
-            parts.append(f"S{len(raw)}:".encode() + raw)
-        elif type(cur) is bytes:
-            parts.append(f"Y{len(cur)}:".encode() + cur)
-        elif isinstance(cur, enum.Enum):
-            parts.append(f"E{type(cur).__module__}.{type(cur).__qualname__}:{cur.name}".encode())
-        elif isinstance(cur, np.dtype):
-            parts.append(f"D{cur}".encode())
-        elif isinstance(cur, (np.ndarray, np.generic)):
-            contiguous = np.ascontiguousarray(np.asarray(cur))
-            fp = blake3_array_fingerprint(
-                str(contiguous.dtype), [int(dim) for dim in contiguous.shape], contiguous.tobytes()
-            )
-            parts.append(f"A{fp}".encode())
-        elif isinstance(cur, (tuple, list)):
-            tag = b"T" if isinstance(cur, tuple) else b"L"
-            parts.append(tag + f"{len(cur)}".encode())
-            stack.extend(reversed(cur))
-        elif isinstance(cur, (set, frozenset)):
-            parts.append(f"Q{len(cur)}".encode())
-            parts.extend(sorted((_encode_param_value(member) for member in cur), reverse=True))
-        elif isinstance(cur, Mapping):
-            parts.append(f"M{len(cur)}".encode())
-            for map_key, map_val in sorted(cur.items(), key=lambda pair: str(pair[0]), reverse=True):
-                stack.append(map_val)
-                stack.append(map_key)
-        elif isinstance(cur, type):
-            parts.append(f"K{cur.__module__}.{cur.__qualname__}".encode())
-        elif isinstance(cur, NamedSharding):
-            mesh_axes, pspec, mem_kind = _sharding_axes(cur)
-            parts.append(f"SH{mesh_axes}|{pspec}|{mem_kind}".encode())
-        elif isinstance(cur, Mesh):
-            axes = [
-                (str(name), str(kind))
-                for name, kind in zip(cur.axis_names, cur.axis_types, strict=False)
-            ]
-            parts.append(f"MS{axes}".encode())
-        else:
-            kind = type(cur)
-            parts.append(f"O{kind.__module__}.{kind.__qualname__}".encode())
-    return b"\0".join(parts)
-
-
-def _digest_region_const(value) -> tuple[str, bool]:
-    import jax
-    import jax.numpy as jnp
-    import numpy as np
-
-    if isinstance(value, jax.Array) and not value.is_fully_addressable:
-        shape = [int(dim) for dim in value.shape]
-        return blake3_domain_bytes("dew.const.unaddressable.v1", f"{value.dtype}:{shape}".encode()), False
-    if isinstance(value, (jax.Array, np.ndarray, np.generic)):
-        if isinstance(value, jax.Array) and jnp.issubdtype(value.dtype, jax.dtypes.prng_key):
-            contiguous = np.ascontiguousarray(np.asarray(jax.random.key_data(value)))
-            dtype_name = f"prng_key:{value.dtype}"
-        else:
-            contiguous = np.ascontiguousarray(np.asarray(value))
-            dtype_name = str(contiguous.dtype)
-        return (
-            blake3_array_fingerprint(
-                dtype_name,
-                [int(dim) for dim in contiguous.shape],
-                contiguous.tobytes(),
-            ),
-            True,
-        )
-    return blake3_domain_bytes("dew.const.scalar.v1", _encode_param_value(value)), True
+def _write_framed(buf: bytearray, tag: bytes, payload: bytes) -> None:
+    buf.extend(tag)
+    buf.extend(struct.pack("<I", len(payload)))
+    buf.extend(payload)
 
 
 class _RegionEncoder:
-    """Encodes a post-JAX-transform `ClosedJaxpr` directly into Rust `RegionBuilder`."""
+    """Encodes a post-JAX-transform `ClosedJaxpr` directly into Rust `RegionBuilder` in `O(V + E)`
+    with context-qualified subregion memoization, exact replay boundary retention, and collision-free
+    handling of opaque parameters."""
 
     def __init__(self) -> None:
         self.builder = RegionBuilder()
         self.aval_cache: dict[tuple, int] = {}
-        self.var_ids: dict[int, int] = {}
+        self.region_memo: dict[tuple[int, tuple[tuple[str, bool], ...]], int] = {}
         self.replay_boundaries: list[jax_core.JaxprEqn] = []
+        self.opaque_params: list = []
+        self._opaque_slots: dict[int, int] = {}
+        self._keepalive: list = []
+        self._session_nonce: int = fresh_local_exec_key()
+        self.portable: bool = True
+
+    def _intern_opaque(self, value) -> bytes:
+        """Assigns a session-unique local slot to an unknown/opaque object, retaining a strong
+        reference and marking the capture nonportable so distinct same-type instances never collide."""
+        self.portable = False
+        oid = id(value)
+        slot = self._opaque_slots.get(oid)
+        if slot is None:
+            slot = len(self.opaque_params)
+            self._opaque_slots[oid] = slot
+            self.opaque_params.append(value)
+        kind = type(value)
+        return f"{self._session_nonce}:{slot}:{kind.__module__}.{kind.__qualname__}".encode()
+
+    def encode_param_value(self, value) -> bytes:
+        """Deterministically encodes an equation parameter or literal value using unambiguous
+        length-delimited framing without relying on `repr()` or colliding opaque class names."""
+        import jax
+        import jax.numpy as jnp
+        import numpy as np
+        from jax.core import ShapedArray
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+        out = bytearray()
+        stack: list = [value]
+        while stack:
+            cur = stack.pop()
+            if cur is None:
+                _write_framed(out, b"N", b"")
+            elif type(cur) is bool:
+                _write_framed(out, b"B", b"\x01" if cur else b"\x00")
+            elif type(cur) is int:
+                _write_framed(out, b"I", str(cur).encode())
+            elif type(cur) is float:
+                bits = struct.pack("<d", cur) if not math.isnan(cur) else b"\x00\x00\x00\x00\x00\x00\xf8\x7f"
+                _write_framed(out, b"F", bits)
+            elif type(cur) is complex:
+                re_bits = (
+                    struct.pack("<d", cur.real)
+                    if not math.isnan(cur.real)
+                    else b"\x00\x00\x00\x00\x00\x00\xf8\x7f"
+                )
+                im_bits = (
+                    struct.pack("<d", cur.imag)
+                    if not math.isnan(cur.imag)
+                    else b"\x00\x00\x00\x00\x00\x00\xf8\x7f"
+                )
+                _write_framed(out, b"C", re_bits + im_bits)
+            elif type(cur) is str:
+                _write_framed(out, b"S", cur.encode())
+            elif isinstance(cur, (bytes, bytearray)):
+                _write_framed(out, b"Y", bytes(cur))
+            elif isinstance(cur, enum.Enum):
+                _write_framed(out, b"E", f"{type(cur).__module__}.{type(cur).__qualname__}:{cur.name}".encode())
+            elif isinstance(cur, np.dtype):
+                _write_framed(out, b"D", str(cur).encode())
+            elif isinstance(cur, jax.Array):
+                if not cur.is_fully_addressable:
+                    _write_framed(out, b"O", self._intern_opaque(cur))
+                else:
+                    if jnp.issubdtype(cur.dtype, jax.dtypes.prng_key):
+                        contiguous = np.ascontiguousarray(np.asarray(jax.random.key_data(cur)))
+                        dtype_name = f"prng_key:{cur.dtype}"
+                    else:
+                        contiguous = np.ascontiguousarray(np.asarray(cur))
+                        dtype_name = str(contiguous.dtype)
+                    fp = blake3_array_fingerprint(
+                        dtype_name, [int(dim) for dim in contiguous.shape], contiguous.tobytes()
+                    )
+                    _write_framed(out, b"A", fp.encode())
+            elif isinstance(cur, (np.ndarray, np.generic)):
+                contiguous = np.ascontiguousarray(np.asarray(cur))
+                fp = blake3_array_fingerprint(
+                    str(contiguous.dtype), [int(dim) for dim in contiguous.shape], contiguous.tobytes()
+                )
+                _write_framed(out, b"A", fp.encode())
+            elif isinstance(cur, PartitionSpec):
+                _write_framed(out, b"P", str(tuple(cur)).encode())
+            elif isinstance(cur, tuple):
+                kind = type(cur)
+                if kind is not tuple:
+                    _write_framed(out, b"NT", f"{kind.__module__}.{kind.__qualname__}:{len(cur)}".encode())
+                else:
+                    _write_framed(out, b"T", str(len(cur)).encode())
+                stack.extend(reversed(cur))
+            elif isinstance(cur, list):
+                _write_framed(out, b"L", str(len(cur)).encode())
+                stack.extend(reversed(cur))
+            elif isinstance(cur, (set, frozenset)):
+                encoded_members = sorted(self.encode_param_value(member) for member in cur)
+                _write_framed(out, b"Q", str(len(encoded_members)).encode())
+                for item_bytes in encoded_members:
+                    _write_framed(out, b"q", item_bytes)
+            elif isinstance(cur, Mapping):
+                encoded_pairs = sorted(
+                    (self.encode_param_value(k), self.encode_param_value(v)) for k, v in cur.items()
+                )
+                _write_framed(out, b"M", str(len(encoded_pairs)).encode())
+                for kb, vb in encoded_pairs:
+                    _write_framed(out, b"k", kb)
+                    _write_framed(out, b"v", vb)
+            elif isinstance(cur, type):
+                _write_framed(out, b"K", f"{cur.__module__}.{cur.__qualname__}".encode())
+            elif isinstance(cur, NamedSharding):
+                mesh_axes, pspec, mem_kind = _sharding_axes(cur)
+                _write_framed(out, b"SH", f"{mesh_axes}|{pspec}|{mem_kind}".encode())
+            elif isinstance(cur, Mesh):
+                axes = [
+                    (str(name), str(kind), int(cur.shape[name]))
+                    for name, kind in zip(cur.axis_names, cur.axis_types, strict=False)
+                ]
+                _write_framed(out, b"MS", str(axes).encode())
+            elif isinstance(cur, ShapedArray):
+                aval_id = self.intern_aval(cur)
+                _write_framed(out, b"AV", f"{aval_id}:{cur.dtype}:{tuple(int(d) for d in cur.shape)}".encode())
+            elif dataclasses.is_dataclass(cur) and not isinstance(cur, type):
+                kind = type(cur)
+                fields = dataclasses.fields(cur)
+                _write_framed(out, b"DC", f"{kind.__module__}.{kind.__qualname__}:{len(fields)}".encode())
+                for field in reversed(fields):
+                    stack.append(getattr(cur, field.name))
+                    stack.append(field.name)
+            else:
+                _write_framed(out, b"O", self._intern_opaque(cur))
+        return bytes(out)
+
+    def digest_region_const(self, value) -> tuple[str, bool]:
+        import jax
+        import jax.numpy as jnp
+        import numpy as np
+
+        if isinstance(value, jax.Array) and not value.is_fully_addressable:
+            opaque_tag = self._intern_opaque(value)
+            shape = [int(dim) for dim in value.shape]
+            return (
+                blake3_domain_bytes(
+                    "dew.const.unaddressable.v1",
+                    f"{value.dtype}:{shape}:".encode() + opaque_tag,
+                ),
+                False,
+            )
+        if isinstance(value, (jax.Array, np.ndarray, np.generic)):
+            if isinstance(value, jax.Array) and jnp.issubdtype(value.dtype, jax.dtypes.prng_key):
+                contiguous = np.ascontiguousarray(np.asarray(jax.random.key_data(value)))
+                dtype_name = f"prng_key:{value.dtype}"
+            else:
+                contiguous = np.ascontiguousarray(np.asarray(value))
+                dtype_name = str(contiguous.dtype)
+            return (
+                blake3_array_fingerprint(
+                    dtype_name,
+                    [int(dim) for dim in contiguous.shape],
+                    contiguous.tobytes(),
+                ),
+                True,
+            )
+        return blake3_domain_bytes("dew.const.scalar.v1", self.encode_param_value(value)), True
 
     def intern_aval(self, aval: jax_core.AbstractValue) -> int:
         from jax.core import ShapedArray
@@ -600,47 +857,71 @@ class _RegionEncoder:
             )
         return self.aval_cache[key]
 
-    def intern_var(self, var: jax_core.Var) -> int:
+    def _intern_region_var(self, var_ids: dict[int, int], var: jax_core.Var) -> int:
         key = id(var)
-        if key not in self.var_ids:
-            self.var_ids[key] = self.builder.add_var(self.intern_aval(var.aval))
-        return self.var_ids[key]
+        if key not in var_ids:
+            var_ids[key] = self.builder.add_var(self.intern_aval(var.aval))
+        return var_ids[key]
 
-    def encode_atom(self, atom: jax_core.Atom) -> tuple[str, int, str | None]:
+    def _encode_atom(
+        self, var_ids: dict[int, int], atom: jax_core.Atom
+    ) -> tuple[str, int, str | None]:
         from jax._src import core as jax_core
 
         if isinstance(atom, jax_core.Var):
-            return ("var", self.intern_var(atom), None)
+            return ("var", self._intern_region_var(var_ids, atom), None)
         aval_id = self.intern_aval(atom.aval)
-        lit_digest, _ = _digest_region_const(atom.val)
+        lit_digest, _ = self.digest_region_const(atom.val)
         return ("lit", aval_id, lit_digest)
 
     def encode_jaxpr(self, jaxpr: jax_core.Jaxpr, consts: Sequence) -> int:
         from jax._src import core as jax_core
 
+        const_digests: list[tuple[str, bool]] = [
+            self.digest_region_const(cval) for cval in consts
+        ]
+        memo_key = (id(jaxpr), tuple(const_digests))
+        cached_region = self.region_memo.get(memo_key)
+        if cached_region is not None:
+            return cached_region
+        self._keepalive.append(jaxpr)
+
+        var_ids: dict[int, int] = {}
         constvars: list[tuple[int, str, bool, int]] = []
-        for slot, (cvar, cval) in enumerate(zip(jaxpr.constvars, consts, strict=True)):
-            vid = self.intern_var(cvar)
-            cdigest, addressable = _digest_region_const(cval)
+        for slot, (cvar, (cdigest, addressable)) in enumerate(
+            zip(jaxpr.constvars, const_digests, strict=True)
+        ):
+            vid = self._intern_region_var(var_ids, cvar)
             constvars.append((vid, cdigest, addressable, slot))
 
-        invars = [self.intern_var(var) for var in jaxpr.invars]
+        invars = [self._intern_region_var(var_ids, var) for var in jaxpr.invars]
         eqns_encoded = []
         for eqn in jaxpr.eqns:
             prim_name = eqn.primitive.name
             subregions: list[int] = []
-            scalar_params: list[bytes] = []
+            scalar_params = bytearray()
             for pname, pval in sorted(eqn.params.items()):
+                pname_bytes = pname.encode()
                 if isinstance(pval, jax_core.Jaxpr):
+                    sub_idx = len(subregions)
                     subregions.append(self.encode_jaxpr(pval.jaxpr, pval.consts))
-                elif isinstance(pval, tuple) and all(
-                    isinstance(branch, jax_core.Jaxpr) for branch in pval
+                    _write_framed(scalar_params, b"R", pname_bytes + struct.pack("<I", sub_idx))
+                elif (
+                    isinstance(pval, (tuple, list))
+                    and len(pval) > 0
+                    and all(isinstance(branch, jax_core.Jaxpr) for branch in pval)
                 ):
-                    subregions.extend(self.encode_jaxpr(branch.jaxpr, branch.consts) for branch in pval)
+                    branch_slots: list[int] = []
+                    for branch in pval:
+                        branch_slots.append(len(subregions))
+                        subregions.append(self.encode_jaxpr(branch.jaxpr, branch.consts))
+                    payload = pname_bytes + b":" + b",".join(str(slot).encode() for slot in branch_slots)
+                    _write_framed(scalar_params, b"B", payload)
                 else:
-                    scalar_params.append(pname.encode() + b"=" + _encode_param_value(pval))
+                    _write_framed(scalar_params, b"K", pname_bytes)
+                    _write_framed(scalar_params, b"V", self.encode_param_value(pval))
 
-            params_digest = blake3_domain_bytes("dew.eqn.params.v1", b"\0".join(scalar_params))
+            params_digest = blake3_domain_bytes("dew.eqn.params.v1", bytes(scalar_params))
             eqn_effects = sorted(str(eff) for eff in eqn.effects)
             boundary_id: int | None = None
             okind = _opaque_kind_for(prim_name)
@@ -649,15 +930,17 @@ class _RegionEncoder:
                 self.replay_boundaries.append(eqn)
                 boundary_id = self.builder.add_boundary(okind, prim_name, params_digest, slot)
 
-            in_atoms = [self.encode_atom(atom) for atom in eqn.invars]
-            out_vars = [self.intern_var(var) for var in eqn.outvars]
+            in_atoms = [self._encode_atom(var_ids, atom) for atom in eqn.invars]
+            out_vars = [self._intern_region_var(var_ids, var) for var in eqn.outvars]
             eqns_encoded.append(
                 (prim_name, in_atoms, out_vars, params_digest, eqn_effects, subregions, boundary_id)
             )
 
-        out_atoms = [self.encode_atom(atom) for atom in jaxpr.outvars]
+        out_atoms = [self._encode_atom(var_ids, atom) for atom in jaxpr.outvars]
         region_effects = sorted(str(eff) for eff in jaxpr.effects)
-        return self.builder.add_region(constvars, invars, out_atoms, eqns_encoded, region_effects)
+        region_id = self.builder.add_region(constvars, invars, out_atoms, eqns_encoded, region_effects)
+        self.region_memo[memo_key] = region_id
+        return region_id
 
 
 def capture_closed_jaxpr(
@@ -665,9 +948,10 @@ def capture_closed_jaxpr(
     *,
     numerics_policy: str = "default",
     unsized_mesh: bool = True,
-) -> tuple[RegionBuilder, int, str]:
+) -> CapturedRegion:
     """Captures a post-JAX-transform `ClosedJaxpr` directly into Rust `RegionBuilder` (arena-indexed
-    typed Region DAG) and returns `(builder, root_region_id, semantic_key_hex)`.
+    typed Region DAG) in `O(V + E)` and returns a `CapturedRegion` retaining the exact replay
+    boundary table, opaque parameter table, and portability status.
 
     Preserves closed constant bindings, effects, nested `Manual`/`Explicit`/`Auto` mesh axes,
     manual variance (`pvary`/VMA), and opaque call/AD boundaries without StableHLO round-tripping.
@@ -675,4 +959,11 @@ def capture_closed_jaxpr(
     encoder = _RegionEncoder()
     root_id = encoder.encode_jaxpr(closed.jaxpr, closed.consts)
     sem_key = encoder.builder.semantic_key(root_id, numerics_policy, unsized_mesh)
-    return encoder.builder, root_id, sem_key
+    return CapturedRegion(
+        builder=encoder.builder,
+        root_region_id=root_id,
+        semantic_key=sem_key,
+        replay_boundaries=tuple(encoder.replay_boundaries),
+        opaque_params=tuple(encoder.opaque_params),
+        portable=encoder.portable,
+    )

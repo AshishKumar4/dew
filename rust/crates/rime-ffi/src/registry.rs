@@ -77,6 +77,14 @@ pub fn clear() {
     guard.clear();
 }
 
+/// Returns whether a verified image with `digest` is currently installed in the registry.
+pub fn contains(digest: &[u8; 32]) -> bool {
+    table()
+        .read()
+        .expect("image registry lock poisoned")
+        .contains_key(digest)
+}
+
 /// Returns the number of unique verified images currently installed.
 pub fn count() -> usize {
     table().read().expect("image registry lock poisoned").len()

@@ -4,36 +4,202 @@ and content-addressed XLA FFI ABI proof tests."""
 from __future__ import annotations
 
 import dataclasses
+import json
 import pickle
+import sys
 
 import jax
+import jax.export
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
-from process_support import fresh
+from process_support import ProcessGroup, coordinator_port, fresh, fresh_environment, output, owned
 
 from dew import _rime, _stated
 from dew._cache import uncached
 from dew.training import ahead
 from tests.reference_error import assert_as_exact
 
-_FRESH_RANK_REPLAY = """
+_M, _K, _N = 48, 64, 32
+
+_PERSISTENT_CACHE_PRODUCER = """
+import json, sys
+from pathlib import Path
+import jax, jax.numpy as jnp, numpy as np
+from dew import _rime
+
+target_sm = sys.argv[1]
+bundle_out = Path(sys.argv[2])
+out_npy = Path(sys.argv[3])
+a_npy = Path(sys.argv[4])
+b_npy = Path(sys.argv[5])
+scratch = sys.argv[6]
+
+ptxas_path, _ = _rime.resolve_cuda_tools()
+img = _rime.compile_gemm_bf16_leaf(
+    target_sm, ptxas_path=str(ptxas_path), scratch_dir=scratch, with_sass=False
+)
+bundle_bytes = _rime.export_kernel_bundle([img.image_digest])
+bundle_out.write_bytes(bundle_bytes)
+
+@jax.jit
+def fn(a, b):
+    return _rime.gemm_bf16_leaf(a, b, target_sm=target_sm, platform="cpu", compiled_image=img.ref)
+
+compiled = fn.lower(
+    jax.ShapeDtypeStruct((48, 64), jnp.bfloat16),
+    jax.ShapeDtypeStruct((64, 32), jnp.bfloat16),
+).compile()
+a = jnp.asarray(np.load(a_npy), dtype=jnp.bfloat16)
+b = jnp.asarray(np.load(b_npy), dtype=jnp.bfloat16)
+res = np.asarray(compiled(a, b), dtype=np.float32)
+np.save(out_npy, res)
+print(json.dumps({"digest": img.image_digest, "shape": list(res.shape)}))
+"""
+
+_PERSISTENT_CACHE_HIT_CONSUMER = """
+import json, sys
+from pathlib import Path
+import jax, jax.numpy as jnp, numpy as np
+from dew import _rime
+from dew.training import ahead
+
+def _forbid(*_args, **_kwargs):
+    raise AssertionError("compiler invoked in compiler-free persistent-cache consumer")
+
+_rime.resolve_cuda_tools = _forbid
+_rime.assemble_and_inspect = _forbid
+assert _rime.image_registry_count() == 0
+
+bundle_bytes = Path(sys.argv[1]).read_bytes()
+a_npy = Path(sys.argv[2])
+b_npy = Path(sys.argv[3])
+out_npy = Path(sys.argv[4])
+
+refs = _rime.install_bundle_refs(bundle_bytes)
+assert len(refs) == 1
+img_ref = refs[0]
+
+@jax.jit
+def fn(a, b):
+    return _rime.gemm_bf16_leaf(
+        a, b, target_sm=img_ref.target_sm, platform="cpu", compiled_image=img_ref
+    )
+
+hits = [0]
+def _on_event(name):
+    if "compilation_cache" in name and "hit" in name:
+        hits[0] += 1
+
+jax.monitoring.register_event_listener(_on_event)
+compiled = fn.lower(
+    jax.ShapeDtypeStruct((48, 64), jnp.bfloat16),
+    jax.ShapeDtypeStruct((64, 32), jnp.bfloat16),
+).compile()
+# Prove Executable.of extracts manifest strictly from serialized artifact bytes, never compiled.as_text().
+compiled.as_text = lambda *_a, **_kw: None  # type: ignore[method-assign]
+exec_pkg = ahead.Executable.of(compiled)
+assert exec_pkg.kernel_bundle is not None
+schema_ver, digests = _rime.inspect_kernel_bundle(exec_pkg.kernel_bundle)
+assert schema_ver == _rime.BUNDLE_SCHEMA_VERSION
+assert digests == [img_ref.image_digest]
+
+a = jnp.asarray(np.load(a_npy), dtype=jnp.bfloat16)
+b = jnp.asarray(np.load(b_npy), dtype=jnp.bfloat16)
+res = np.asarray(compiled(a, b), dtype=np.float32)
+np.save(out_npy, res)
+print(json.dumps({"cache_hits": hits[0], "digest": img_ref.image_digest, "shape": list(res.shape)}))
+"""
+
+_RAW_EXPORT_CONSUMER = """
+import json, sys
+from pathlib import Path
+import jax, jax.export, jax.numpy as jnp, numpy as np
+from dew import _rime
+
+def _forbid(*_args, **_kwargs):
+    raise AssertionError("compiler invoked in compiler-free raw jax.export consumer")
+
+_rime.resolve_cuda_tools = _forbid
+_rime.assemble_and_inspect = _forbid
+assert _rime.image_registry_count() == 0
+
+exported_bytes = Path(sys.argv[1]).read_bytes()
+bundle_bytes = Path(sys.argv[2]).read_bytes()
+a_npy = Path(sys.argv[3])
+b_npy = Path(sys.argv[4])
+out_npy = Path(sys.argv[5])
+
+_rime.registered()
+installed = _rime.install_kernel_bundle(bundle_bytes)
+assert installed == 1
+exported = jax.export.deserialize(exported_bytes)
+a = jnp.asarray(np.load(a_npy), dtype=jnp.bfloat16)
+b = jnp.asarray(np.load(b_npy), dtype=jnp.bfloat16)
+res = np.asarray(jax.jit(exported.call)(a, b), dtype=np.float32)
+np.save(out_npy, res)
+print(json.dumps({"shape": list(res.shape), "registry": _rime.image_registry_count()}))
+"""
+
+_CONCURRENT_TWO_RANK_WORKER = """
 import json, pickle, sys
 from pathlib import Path
 import jax, jax.numpy as jnp, numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from dew import _rime
+
+def _forbid(*_args, **_kwargs):
+    raise AssertionError("compiler invoked in compiler-free distributed rank")
+
+_rime.resolve_cuda_tools = _forbid
+_rime.assemble_and_inspect = _forbid
+
+rank = int(sys.argv[1])
+coordinator = sys.argv[2]
+bundle_file = Path(sys.argv[3])
+a_file = Path(sys.argv[4])
+b_file = Path(sys.argv[5])
+out_npy = Path(sys.argv[6])
+report_json = Path(sys.argv[7])
+
+jax.distributed.initialize(
+    coordinator_address=coordinator,
+    num_processes=2,
+    process_id=rank,
+    initialization_timeout=60,
+)
+assert jax.process_count() == 2 and jax.process_index() == rank
+assert len(jax.local_devices()) == 1 and len(jax.devices()) == 2
 assert _rime.image_registry_count() == 0
-devs = jax.devices("cpu")[:2]
-pkg = pickle.loads(Path(sys.argv[1]).read_bytes())
-loaded = pkg.loaded(devs)
+
+pkg = pickle.loads(bundle_file.read_bytes())
+loaded = pkg.loaded(jax.devices())
 assert _rime.image_registry_count() == 1
-sharding = NamedSharding(Mesh(np.array(devs), ("rank",)), P())
-a = jax.device_put(jnp.asarray(np.load(sys.argv[2]), dtype=jnp.bfloat16), sharding)
-b = jax.device_put(jnp.asarray(np.load(sys.argv[3]), dtype=jnp.bfloat16), sharding)
-out = np.asarray(loaded(a, b), dtype=np.float32)
-print(json.dumps({"sum": float(out.sum()), "max": float(out.max()), "shape": list(out.shape)}))
+
+mesh = Mesh(np.array(jax.devices()), ("rank",))
+local_dev = jax.local_devices()[0]
+a_full = np.load(a_file)
+b_full = np.load(b_file)
+k_half = a_full.shape[1] // 2
+a_local = jnp.asarray(a_full[:, rank * k_half : (rank + 1) * k_half], dtype=jnp.bfloat16)
+b_local = jnp.asarray(b_full[rank * k_half : (rank + 1) * k_half, :], dtype=jnp.bfloat16)
+a_sharded = jax.make_array_from_single_device_arrays(
+    a_full.shape, NamedSharding(mesh, P(None, "rank")), [jax.device_put(a_local, local_dev)]
+)
+b_sharded = jax.make_array_from_single_device_arrays(
+    b_full.shape, NamedSharding(mesh, P("rank", None)), [jax.device_put(b_local, local_dev)]
+)
+out = loaded(a_sharded, b_sharded)
+out_local = np.asarray(out.addressable_shards[0].data, dtype=np.float32)
+np.save(out_npy, out_local)
+report_json.write_text(json.dumps({
+    "rank": rank,
+    "process_count": jax.process_count(),
+    "global_devices": len(jax.devices()),
+    "shape": list(out_local.shape),
+    "registry": _rime.image_registry_count(),
+}))
 """
 
 
@@ -105,7 +271,9 @@ def test_canon_cyclic_ladder_deep_chain_and_value_sharing() -> None:
     with pytest.raises(_stated.Unestablished):
         _stated.stated(sentinel, "opaque object")
     override_digest = _stated.stated(sentinel, "known sentinel", known={id(sentinel): ["known", 42]})
-    assert override_digest.startswith(f"canon:v{_rime.CANON_VERSION}:")
+    assert isinstance(override_digest, str) and override_digest.startswith(
+        f"canon:v{_rime.CANON_VERSION}:"
+    )
 
 
 def test_post_transform_region_arena_capture() -> None:
@@ -128,26 +296,89 @@ def test_post_transform_region_arena_capture() -> None:
     closed_b = jax.make_jaxpr(_make_fn(scale_b))(sample)
     closed_a2 = jax.make_jaxpr(_make_fn(scale_a))(sample)
 
-    _, _, key_a = _rime.capture_closed_jaxpr(closed_a, numerics_policy="default", unsized_mesh=True)
-    _, _, key_a2 = _rime.capture_closed_jaxpr(closed_a2, numerics_policy="default", unsized_mesh=True)
-    _, _, key_b = _rime.capture_closed_jaxpr(closed_b, numerics_policy="default", unsized_mesh=True)
-    _, _, key_acc = _rime.capture_closed_jaxpr(closed_a, numerics_policy="accurate", unsized_mesh=True)
+    cap_a = _rime.capture_closed_jaxpr(closed_a, numerics_policy="default", unsized_mesh=True)
+    cap_a2 = _rime.capture_closed_jaxpr(closed_a2, numerics_policy="default", unsized_mesh=True)
+    cap_b = _rime.capture_closed_jaxpr(closed_b, numerics_policy="default", unsized_mesh=True)
+    cap_acc = _rime.capture_closed_jaxpr(closed_a, numerics_policy="accurate", unsized_mesh=True)
 
-    assert key_a == key_a2
-    assert key_a != key_b
-    assert key_a != key_acc
+    assert cap_a.portable and cap_b.portable
+    assert cap_a.semantic_key == cap_a2.semantic_key
+    assert cap_a.semantic_key != cap_b.semantic_key
+    assert cap_a.semantic_key != cap_acc.semantic_key
+    # Replay boundary table is retained 1-to-1 with Rust RegionArena boundaries.
+    assert len(cap_a.replay_boundaries) == cap_a.builder.boundary_count()
+    assert len(cap_a.replay_boundaries) >= 1
+    assert any(eqn.primitive.name == "scan" for eqn in cap_a.replay_boundaries)
+
+    # Context-qualified subregion DAG memoization: depth-20 diamond of nested jit subregions
+    # (2^20 = 1,048,576 paths, only 21 unique subregions) encodes in O(V + E).
+    depth = 20
+    layer_fn = jax.jit(lambda x: x + jnp.bfloat16(1.0))
+    for _ in range(depth):
+        prev = layer_fn
+        layer_fn = jax.jit(lambda x, f=prev: f(x) + f(x))
+    closed_diamond = jax.make_jaxpr(layer_fn)(jax.ShapeDtypeStruct((4,), jnp.bfloat16))
+    cap_diamond = _rime.capture_closed_jaxpr(closed_diamond)
+    assert cap_diamond.builder.region_count() <= depth + 3, cap_diamond.builder.region_count()
+    assert len(cap_diamond.replay_boundaries) == cap_diamond.builder.boundary_count()
+
+    # Distinct same-type opaque parameters never collide and mark the capture nonportable.
+    def _make_cb(bias: float):
+        return lambda x: x + np.asarray(bias, dtype=np.float32)
+
+    cb1 = _make_cb(1.0)
+    cb2 = _make_cb(2.0)
+    spec_cb = jax.ShapeDtypeStruct((4,), jnp.float32)
+    c_cb1 = jax.make_jaxpr(lambda x: jax.pure_callback(cb1, spec_cb, x))(spec_cb)
+    c_cb2 = jax.make_jaxpr(lambda x: jax.pure_callback(cb2, spec_cb, x))(spec_cb)
+    cap_cb1 = _rime.capture_closed_jaxpr(c_cb1)
+    cap_cb2 = _rime.capture_closed_jaxpr(c_cb2)
+    assert not cap_cb1.portable and not cap_cb2.portable
+    assert cap_cb1.semantic_key != cap_cb2.semantic_key
+    assert cb1 in cap_cb1.opaque_params and cb2 in cap_cb2.opaque_params
 
     devices = jax.devices("cpu")
     m1 = Mesh(np.array(devices[:1]), ("data",), axis_types=(AxisType.Explicit,))
     s1 = NamedSharding(m1, P("data", None))
     aval_m1 = jax.ShapeDtypeStruct((4, 8), jnp.bfloat16, sharding=s1)
     c_m1 = jax.make_jaxpr(lambda x: x + jnp.bfloat16(1.0))(aval_m1)
-    _, _, k_unsized = _rime.capture_closed_jaxpr(c_m1, unsized_mesh=True)
-    _, _, k_sized = _rime.capture_closed_jaxpr(c_m1, unsized_mesh=False)
-    assert k_unsized != k_sized
+    cap_unsized = _rime.capture_closed_jaxpr(c_m1, unsized_mesh=True)
+    cap_sized = _rime.capture_closed_jaxpr(c_m1, unsized_mesh=False)
+    assert cap_unsized.semantic_key != cap_sized.semantic_key
 
 
 def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) -> None:
+    # Verify TensorView + GemmLaunchPlan mechanically derive layouts (major-to-minor), dims, and grid.
+    plan_nn = _rime.GemmLaunchPlan.derive(
+        (_M, _K),
+        (_K, _N),
+        dtype="bfloat16",
+        transpose_a=False,
+        transpose_b=False,
+        accumulate_inplace=False,
+        target_sm="sm_90a",
+    )
+    assert plan_nn.output_dims == ("M", "N")
+    assert plan_nn.operand_dims == (("M", "K"), ("K", "N"))
+    assert plan_nn.input_layouts == ((0, 1), (0, 1))
+    assert plan_nn.output_layout == (0, 1)
+    assert plan_nn.operand_views[0].xla_minor_to_major() == (1, 0)
+    assert plan_nn.grid == (2, 3, 1)
+
+    plan_tn = _rime.GemmLaunchPlan.derive(
+        (_M, _K),
+        (_K, _N),
+        dtype="bfloat16",
+        transpose_a=True,
+        transpose_b=False,
+        accumulate_inplace=True,
+        target_sm="sm_90a",
+    )
+    assert plan_tn.input_layouts == ((1, 0), (0, 1), (0, 1))
+    assert plan_tn.output_layout == (0, 1)
+    assert plan_tn.input_output_aliases == {2: 0}
+    assert plan_tn.operand_views[0].leading_dim() == _M
+
     ptxas_path, nvdisasm_path = _rime.resolve_cuda_tools()
     fp = _rime.probe_ptxas_binary(str(ptxas_path), ["--gpu-name", "sm_90a", "-O3"])
     ver = fp["version"]
@@ -202,43 +433,54 @@ def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) 
 
 def test_abi_proof_multi_site_dedup_and_bundle_integrity(tmp_path) -> None:
     ptxas_path, _ = _rime.resolve_cuda_tools()
-    compiled_img = _rime.compile_gemm_bf16_leaf(
+    img_a = _rime.compile_gemm_bf16_leaf(
         "sm_90a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
     )
-    cubin_size = len(compiled_img.cubin)
+    img_b = _rime.compile_gemm_bf16_leaf(
+        "sm_100a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
+    )
+    assert img_a.image_digest != img_b.image_digest
+    cubin_size = len(img_a.cubin)
     assert cubin_size > 1_000
 
     n_sites = 32
 
     @jax.jit
     def multi_site_gemm(a: jax.Array, b: jax.Array) -> jax.Array:
-        acc = _rime.gemm_bf16_leaf(a, b, target_sm="sm_90a", platform="cpu", compiled_image=compiled_img)
+        acc = _rime.gemm_bf16_leaf(a, b, target_sm="sm_90a", platform="cpu", compiled_image=img_a)
         for _ in range(n_sites - 1):
             acc = _rime.gemm_bf16_leaf(
-                a, b, c_init=acc, target_sm="sm_90a", platform="cpu", compiled_image=compiled_img
+                a, b, c_init=acc, target_sm="sm_90a", platform="cpu", compiled_image=img_a
             )
         return acc
 
-    shape_a = jax.ShapeDtypeStruct((32, 48), jnp.bfloat16)
-    shape_b = jax.ShapeDtypeStruct((48, 32), jnp.bfloat16)
+    shape_a = jax.ShapeDtypeStruct((_M, _K), jnp.bfloat16)
+    shape_b = jax.ShapeDtypeStruct((_K, _N), jnp.bfloat16)
     lowered = multi_site_gemm.lower(shape_a, shape_b)
     stats = _rime.lowered_artifact_stats(lowered, forbidden=(str(tmp_path), str(ptxas_path)))
     assert not stats.contains_forbidden_substrings
     assert stats.ir_bytes < n_sites * cubin_size // 4
-    assert stats.image_digests == (compiled_img.image_digest,)
+    assert stats.image_digests == (img_a.image_digest,)
 
     with uncached():
         compiled = lowered.compile()
+    # Executable.of inspects serialized executable bytes directly, never compiled.as_text().
+    compiled.as_text = lambda *_a, **_kw: None  # type: ignore[method-assign]
     exec_pkg = ahead.Executable.of(compiled)
     assert exec_pkg.kernel_bundle is not None
     schema_ver, bundle_digests = _rime.inspect_kernel_bundle(exec_pkg.kernel_bundle)
     assert schema_ver == _rime.BUNDLE_SCHEMA_VERSION
-    assert bundle_digests == [compiled_img.image_digest]
+    assert bundle_digests == [img_a.image_digest]
     print(
         f"[RECEIPT] cpu_32site ir_bytes={stats.ir_bytes} cubin_bytes={cubin_size} "
         f"bundle_bytes={len(exec_pkg.kernel_bundle)} multiplicity={len(bundle_digests)}"
     )
 
+    # Corrupted artifact referencing a Rime target with no valid launch descriptors fails loudly.
+    with pytest.raises(ValueError):
+        _rime.bundle_for_executable(b"custom_call " + _rime.CUDA_TARGET_NAME.encode() + b" corrupt")
+
+    # Tampered bundle fails pre-launch.
     tampered = bytearray(exec_pkg.kernel_bundle)
     tampered[-1] ^= 0x01
     with pytest.raises(ValueError):
@@ -257,6 +499,21 @@ def test_abi_proof_multi_site_dedup_and_bundle_integrity(tmp_path) -> None:
     with pytest.raises((ValueError, RuntimeError)):
         missing_pkg.loaded(jax.devices("cpu")[:1])
     assert _rime.ffi_probe_snapshot()["execute_calls"] == 0
+
+    # Idempotent per-digest installation: restore artifact A -> then call retained compiled_image B.
+    _rime.clear_image_registry()
+    exec_pkg.loaded(jax.devices("cpu")[:1])
+    assert _rime.has_verified_image(img_a.image_digest)
+    assert not _rime.has_verified_image(img_b.image_digest)
+    rng = np.random.default_rng(13)
+    a_b = jnp.asarray(rng.standard_normal((_M, _K)), dtype=jnp.bfloat16)
+    b_b = jnp.asarray(rng.standard_normal((_K, _N)), dtype=jnp.bfloat16)
+    out_b = jax.jit(
+        lambda x, y: _rime.gemm_bf16_leaf(x, y, target_sm="sm_100a", platform="cpu", compiled_image=img_b)
+    )(a_b, b_b)
+    assert out_b.shape == (_M, _N)
+    assert _rime.has_verified_image(img_b.image_digest)
+    assert _rime.image_registry_count() == 2
 
 
 def test_abi_proof_donate_transpose_repeated_and_fresh_rank_ahead(tmp_path) -> None:
@@ -277,8 +534,8 @@ def test_abi_proof_donate_transpose_repeated_and_fresh_rank_ahead(tmp_path) -> N
 
     with uncached():
         compiled = donated_chain.lower(
-            jax.ShapeDtypeStruct((32, 48), jnp.bfloat16),
-            jax.ShapeDtypeStruct((48, 32), jnp.bfloat16),
+            jax.ShapeDtypeStruct((_M, _K), jnp.bfloat16),
+            jax.ShapeDtypeStruct((_K, _N), jnp.bfloat16),
         ).compile()
     wire = ahead.filed(ahead.Executable.of(compiled))
     reloaded_pkg: ahead.Executable = pickle.loads(wire)
@@ -290,72 +547,175 @@ def test_abi_proof_donate_transpose_repeated_and_fresh_rank_ahead(tmp_path) -> N
     assert _rime.image_registry_count() == 1
 
     rng = np.random.default_rng(7)
-    a_np = rng.standard_normal((32, 48), dtype=np.float32).astype(jnp.bfloat16)
-    b_np = rng.standard_normal((48, 32), dtype=np.float32).astype(jnp.bfloat16)
+    a_np = jnp.asarray(
+        rng.standard_normal((_M, _K), dtype=np.float32) + np.linspace(-0.5, 0.5, _M * _K).reshape(_M, _K),
+        dtype=jnp.bfloat16,
+    )
+    b_np = jnp.asarray(
+        rng.standard_normal((_K, _N), dtype=np.float32) + np.linspace(0.25, -0.75, _K * _N).reshape(_K, _N),
+        dtype=jnp.bfloat16,
+    )
     out1 = fresh_compiled(a_np, b_np)
     out2 = fresh_compiled(a_np, b_np)
     snap = _rime.ffi_probe_snapshot()
     print(f"[RECEIPT] cpu_abi_probe={snap}")
+    assert out1.shape == (_M, _N)
     assert snap["donated_alias_verified_calls"] >= 2 * (n_sites - 1)
     assert np.array_equal(np.asarray(out1), np.asarray(out2))
 
+    # Rectangular M != K != N (48x64 @ 64x32) with nonsymmetric values across all 4 transpose pairs
+    # plus donated accumulation.
     for trans_a, trans_b, donate in (
         (False, False, False),
         (True, False, False),
         (False, True, False),
         (True, True, False),
         (False, False, True),
+        (True, True, True),
     ):
         if donate:
-            def _dew_fn(a, b, c0, ta=trans_a, tb=trans_b):
+            def _dew_don(a, b, c0, ta=trans_a, tb=trans_b):
                 return _rime.gemm_bf16_leaf(
                     a, b, c_init=c0, transpose_a=ta, transpose_b=tb,
                     target_sm="sm_90a", platform="cpu", compiled_image=compiled_img,
                 )
 
-            def _ref_fn(a, b, c0):
+            def _ref_don(a, b, c0):
                 acc_dtype = jnp.result_type(a.dtype, jnp.float32)
                 return (
                     jnp.matmul(a, b, preferred_element_type=acc_dtype) + c0.astype(acc_dtype)
                 ).astype(a.dtype)
 
-            def _draw(seed: int):
+            def _draw_don(seed: int):
                 r = np.random.default_rng(seed)
+                ramp_a = np.linspace(-0.4, 0.6, _M * _K, dtype=np.float32).reshape(_M, _K)
+                ramp_b = np.linspace(0.5, -0.3, _K * _N, dtype=np.float32).reshape(_K, _N)
+                ramp_c = np.linspace(-0.2, 0.3, _M * _N, dtype=np.float32).reshape(_M, _N)
                 return (
-                    jnp.asarray(r.standard_normal((32, 48)), dtype=jnp.bfloat16),
-                    jnp.asarray(r.standard_normal((48, 32)), dtype=jnp.bfloat16),
-                    jnp.asarray(r.standard_normal((32, 32)), dtype=jnp.bfloat16),
+                    jnp.asarray(r.standard_normal((_M, _K)) + ramp_a, dtype=jnp.bfloat16),
+                    jnp.asarray(r.standard_normal((_K, _N)) + ramp_b, dtype=jnp.bfloat16),
+                    jnp.asarray(r.standard_normal((_M, _N)) + ramp_c, dtype=jnp.bfloat16),
                 )
+
+            dew_fn, ref_fn, draw_fn = _dew_don, _ref_don, _draw_don
         else:
-            def _dew_fn(a, b, ta=trans_a, tb=trans_b):
+            def _dew_plain(a, b, ta=trans_a, tb=trans_b):
                 return _rime.gemm_bf16_leaf(
                     a, b, transpose_a=ta, transpose_b=tb,
                     target_sm="sm_90a", platform="cpu", compiled_image=compiled_img,
                 )
 
-            def _ref_fn(a, b):
+            def _ref_plain(a, b):
                 acc_dtype = jnp.result_type(a.dtype, jnp.float32)
                 return jnp.matmul(a, b, preferred_element_type=acc_dtype).astype(a.dtype)
 
-            def _draw(seed: int):
+            def _draw_plain(seed: int):
                 r = np.random.default_rng(seed)
+                ramp_a = np.linspace(-0.4, 0.6, _M * _K, dtype=np.float32).reshape(_M, _K)
+                ramp_b = np.linspace(0.5, -0.3, _K * _N, dtype=np.float32).reshape(_K, _N)
                 return (
-                    jnp.asarray(r.standard_normal((32, 48)), dtype=jnp.bfloat16),
-                    jnp.asarray(r.standard_normal((48, 32)), dtype=jnp.bfloat16),
+                    jnp.asarray(r.standard_normal((_M, _K)) + ramp_a, dtype=jnp.bfloat16),
+                    jnp.asarray(r.standard_normal((_K, _N)) + ramp_b, dtype=jnp.bfloat16),
                 )
 
+            dew_fn, ref_fn, draw_fn = _dew_plain, _ref_plain, _draw_plain
+
         assert_as_exact(
-            _dew_fn,
-            _ref_fn,
-            _draw,
+            dew_fn,
+            ref_fn,
+            draw_fn,
             f"rime_slice1_gemm_ta{int(trans_a)}_tb{int(trans_b)}_don{int(donate)}",
             seeds=16,
         )
 
 
-def test_cold_deviceless_cuda_aot_lowering_and_two_rank_replay(tmp_path) -> None:
-    """Proves cold deviceless CUDA AOT lowering for sm_90a emits tiny HLO with zero CUBIN
-    bytes/paths and bundle multiplicity == 1, plus fresh two-rank CPU replay."""
+def test_compiler_free_persistent_cache_hit_and_raw_jax_export(tmp_path) -> None:
+    """Proves two distinct compiler-free consumer paths separately:
+    1. Fresh-process XLA persistent-cache HIT with `compiled.as_text()` absent and `ptxas` forbidden;
+    2. Raw `jax.export.export(...).serialize()` + atomic `KernelBundle` reload in a fresh process."""
+    rng = np.random.default_rng(41)
+    a_file = tmp_path / "a.npy"
+    b_file = tmp_path / "b.npy"
+    a_np = rng.standard_normal((_M, _K), dtype=np.float32) + np.linspace(-0.3, 0.7, _M * _K).reshape(_M, _K)
+    b_np = rng.standard_normal((_K, _N), dtype=np.float32) + np.linspace(0.4, -0.5, _K * _N).reshape(_K, _N)
+    np.save(a_file, a_np)
+    np.save(b_file, b_np)
+
+    # 1. Persistent-cache HIT in a compiler-free fresh process.
+    pcache = tmp_path / "xla_pcache"
+    bundle_file = tmp_path / "slice1.rimekb"
+    prod_out = tmp_path / "prod_out.npy"
+    hit_out = tmp_path / "hit_out.npy"
+    prod_res = fresh(
+        _PERSISTENT_CACHE_PRODUCER,
+        "sm_90a",
+        str(bundle_file),
+        str(prod_out),
+        str(a_file),
+        str(b_file),
+        str(tmp_path),
+        platforms="cpu",
+        cache_dir=pcache,
+    )
+    hit_res = fresh(
+        _PERSISTENT_CACHE_HIT_CONSUMER,
+        str(bundle_file),
+        str(a_file),
+        str(b_file),
+        str(hit_out),
+        platforms="cpu",
+        cache_dir=pcache,
+    )
+    print(f"[RECEIPT] persistent_cache_hit={hit_res}")
+    assert hit_res["digest"] == prod_res["digest"]
+    assert hit_res["shape"] == [_M, _N]
+    assert np.array_equal(np.load(hit_out), np.load(prod_out))
+
+    # 2. Raw jax.export.export(...).serialize() + atomic KernelBundle in a compiler-free fresh process.
+    ptxas_path, _ = _rime.resolve_cuda_tools()
+    compiled_img = _rime.compile_gemm_bf16_leaf(
+        "sm_90a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
+    )
+
+    def _export_fn(a: jax.Array, b: jax.Array) -> jax.Array:
+        return _rime.gemm_bf16_leaf(a, b, target_sm="sm_90a", platform="cpu", compiled_image=compiled_img)
+
+    exported = jax.export.export(jax.jit(_export_fn))(
+        jax.ShapeDtypeStruct((_M, _K), jnp.bfloat16),
+        jax.ShapeDtypeStruct((_K, _N), jnp.bfloat16),
+    )
+    exported_bytes = exported.serialize()
+    export_bundle = _rime.bundle_for_exported(exported_bytes)
+    assert export_bundle is not None
+    _, export_digests = _rime.inspect_kernel_bundle(export_bundle)
+    assert export_digests == [compiled_img.image_digest]
+
+    exp_file = tmp_path / "raw.jaxexport"
+    exp_bundle_file = tmp_path / "raw.rimekb"
+    exp_out_file = tmp_path / "raw_out.npy"
+    exp_file.write_bytes(exported_bytes)
+    exp_bundle_file.write_bytes(export_bundle)
+
+    raw_res = fresh(
+        _RAW_EXPORT_CONSUMER,
+        str(exp_file),
+        str(exp_bundle_file),
+        str(a_file),
+        str(b_file),
+        str(exp_out_file),
+        platforms="cpu",
+        cache_dir=tmp_path / "xla_raw_export",
+    )
+    print(f"[RECEIPT] raw_jax_export={raw_res}")
+    assert raw_res["shape"] == [_M, _N] and raw_res["registry"] == 1
+    assert np.array_equal(np.load(exp_out_file), np.load(prod_out))
+
+
+def test_cold_deviceless_cuda_aot_and_concurrent_two_rank_distributed_replay(tmp_path) -> None:
+    """Proves cold deviceless CUDA AOT lowering for sm_90a (tiny HLO, zero CUBIN/paths,
+    multiplicity == 1) AND real concurrent two-rank distributed replay (two OS processes joined via
+    `jax.distributed.initialize` executing partitioned input + Rime FFI GEMM + `lax.psum`
+    collective from one atomic `ahead.Executable` bundle with empty caches and no compiler)."""
     ptxas_path, _ = _rime.resolve_cuda_tools()
     compiled_img = _rime.compile_gemm_bf16_leaf(
         "sm_90a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
@@ -366,8 +726,8 @@ def test_cold_deviceless_cuda_aot_lowering_and_two_rank_replay(tmp_path) -> None
     deviceless_gpus = compile_only_gpus("sm90", 1)
     gpu_mesh = Mesh(np.array(deviceless_gpus), ("x",))
     gpu_sharding = NamedSharding(gpu_mesh, P())
-    a_spec = jax.ShapeDtypeStruct((32, 48), jnp.bfloat16, sharding=gpu_sharding)
-    b_spec = jax.ShapeDtypeStruct((48, 32), jnp.bfloat16, sharding=gpu_sharding)
+    a_spec = jax.ShapeDtypeStruct((_M, _K), jnp.bfloat16, sharding=gpu_sharding)
+    b_spec = jax.ShapeDtypeStruct((_K, _N), jnp.bfloat16, sharding=gpu_sharding)
 
     @jax.jit
     def cuda_multi_site(a: jax.Array, b: jax.Array) -> jax.Array:
@@ -389,39 +749,84 @@ def test_cold_deviceless_cuda_aot_lowering_and_two_rank_replay(tmp_path) -> None
         f"cubin_bytes={len(compiled_img.cubin)} unique_digests={len(stats.image_digests)}"
     )
 
-    # Real two-rank fresh-process empty-cache replay: serialize one atomic 2-device ahead.Executable
-    # bundle to disk and load/execute it in two separate fresh Python processes with empty XLA caches
-    # and zero PTX compiler invocation (compiler-free consumer proof).
+    # Compile a 2-rank row-parallel GEMM (K partitioned across ranks + lax.psum collective).
     cpu_devices = jax.devices("cpu")[:2]
     cpu_mesh = Mesh(np.array(cpu_devices), ("rank",))
-    cpu_sharding = NamedSharding(cpu_mesh, P())
 
     @jax.jit
-    def two_rank_gemm(a: jax.Array, b: jax.Array) -> jax.Array:
-        return _rime.gemm_bf16_leaf(a, b, target_sm="sm_90a", platform="cpu", compiled_image=compiled_img)
+    def distributed_row_parallel_gemm(a: jax.Array, b: jax.Array) -> jax.Array:
+        def _rank_step(a_local: jax.Array, b_local: jax.Array) -> jax.Array:
+            partial = _rime.gemm_bf16_leaf(
+                a_local, b_local, target_sm="sm_90a", platform="cpu", compiled_image=compiled_img
+            )
+            return jax.lax.psum(partial, "rank")
+
+        return jax.shard_map(
+            _rank_step,
+            mesh=cpu_mesh,
+            in_specs=(P(None, "rank"), P("rank", None)),
+            out_specs=P(),
+        )(a, b)
 
     with uncached():
-        compiled_cpu = two_rank_gemm.lower(
-            jax.ShapeDtypeStruct((32, 48), jnp.bfloat16, sharding=cpu_sharding),
-            jax.ShapeDtypeStruct((48, 32), jnp.bfloat16, sharding=cpu_sharding),
+        compiled_dist = distributed_row_parallel_gemm.lower(
+            jax.ShapeDtypeStruct((_M, _K), jnp.bfloat16, sharding=NamedSharding(cpu_mesh, P(None, "rank"))),
+            jax.ShapeDtypeStruct((_K, _N), jnp.bfloat16, sharding=NamedSharding(cpu_mesh, P("rank", None))),
         ).compile()
-    bundle_file = tmp_path / "two_rank.dew-aot"
-    bundle_file.write_bytes(ahead.filed(ahead.Executable.of(compiled_cpu)))
+    bundle_file = tmp_path / "dist_two_rank.dew-aot"
+    bundle_file.write_bytes(ahead.filed(ahead.Executable.of(compiled_dist)))
 
     rng = np.random.default_rng(19)
+    a_np = rng.standard_normal((_M, _K), dtype=np.float32) + np.linspace(-0.5, 0.5, _M * _K).reshape(_M, _K)
+    b_np = rng.standard_normal((_K, _N), dtype=np.float32) + np.linspace(0.3, -0.4, _K * _N).reshape(_K, _N)
     a_file = tmp_path / "a.npy"
     b_file = tmp_path / "b.npy"
-    np.save(a_file, rng.standard_normal((32, 48), dtype=np.float32))
-    np.save(b_file, rng.standard_normal((48, 32), dtype=np.float32))
+    np.save(a_file, a_np)
+    np.save(b_file, b_np)
 
-    rank0 = fresh(
-        _FRESH_RANK_REPLAY, str(bundle_file), str(a_file), str(b_file),
-        platforms="cpu", cache_dir=tmp_path / "xla_r0",
-        flags="--xla_force_host_platform_device_count=2",
+    # Reference: rank0 bf16(A0 @ B0) + rank1 bf16(A1 @ B1) in bf16 (matching psum of bf16 partials).
+    a_bf16 = jnp.asarray(a_np, dtype=jnp.bfloat16)
+    b_bf16 = jnp.asarray(b_np, dtype=jnp.bfloat16)
+    p0 = jnp.matmul(a_bf16[:, : _K // 2], b_bf16[: _K // 2, :], preferred_element_type=jnp.float32).astype(
+        jnp.bfloat16
     )
-    rank1 = fresh(
-        _FRESH_RANK_REPLAY, str(bundle_file), str(a_file), str(b_file),
-        platforms="cpu", cache_dir=tmp_path / "xla_r1",
-        flags="--xla_force_host_platform_device_count=2",
+    p1 = jnp.matmul(a_bf16[:, _K // 2 :], b_bf16[_K // 2 :, :], preferred_element_type=jnp.float32).astype(
+        jnp.bfloat16
     )
-    assert rank0 == rank1 and rank0["shape"] == [32, 32]
+    expected = np.asarray((p0 + p1), dtype=np.float32)
+
+    coordinator = f"127.0.0.1:{coordinator_port()}"
+    out_files = [tmp_path / f"rank{r}_out.npy" for r in range(2)]
+    rep_files = [tmp_path / f"rank{r}_report.json" for r in range(2)]
+    with ProcessGroup() as pool:
+        for rank in range(2):
+            env = fresh_environment(
+                cache_dir=tmp_path / f"xla_dist_r{rank}",
+                flags="--xla_force_host_platform_device_count=1",
+                platforms="cpu",
+            )
+            cmd = [
+                sys.executable,
+                "-c",
+                _CONCURRENT_TWO_RANK_WORKER,
+                str(rank),
+                coordinator,
+                str(bundle_file),
+                str(a_file),
+                str(b_file),
+                str(out_files[rank]),
+                str(rep_files[rank]),
+            ]
+            pool.running.append(owned(cmd, env))
+        logs = [output(proc, timeout=180) for proc in pool.running]
+        for rank, proc in enumerate(pool.running):
+            assert proc.returncode == 0, f"rank {rank} failed ({proc.returncode}):\n{logs[rank]}"
+
+    reports = [json.loads(rf.read_text()) for rf in rep_files]
+    print(f"[RECEIPT] concurrent_two_rank={reports}")
+    assert [r["rank"] for r in reports] == [0, 1]
+    assert all(r["process_count"] == 2 and r["global_devices"] == 2 and r["shape"] == [_M, _N] for r in reports)
+    out_r0 = np.load(out_files[0])
+    out_r1 = np.load(out_files[1])
+    assert np.array_equal(out_r0, out_r1)
+    assert np.allclose(out_r0, expected, rtol=1e-2, atol=1e-2)

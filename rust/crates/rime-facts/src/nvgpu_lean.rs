@@ -286,6 +286,8 @@ pub struct ReconcileReport {
     pub target_device_kind: String,
     pub json_part: String,
     pub native_rows: usize,
+    pub kind_counts: BTreeMap<String, usize>,
+    pub row_kinds: Vec<(String, String)>,
     pub borrowed_rows: Vec<(String, String)>,
     pub conflicts: Vec<FactConflict>,
 }
@@ -317,11 +319,13 @@ pub fn parse_facts_json(json_text: &str) -> Result<NvgpuLeanFacts, FactsError> {
                 .unwrap_or("")
                 .to_string();
             let number = ro.get("number").and_then(JsonVal::as_f64);
-            let kind = match ro.get("kind").and_then(JsonVal::as_str) {
-                Some("documented") => ProvenanceKind::Documented,
-                Some("measured") => ProvenanceKind::Measured,
-                _ => ProvenanceKind::Inferred,
-            };
+            let kind_str = ro
+                .get("kind")
+                .and_then(JsonVal::as_str)
+                .ok_or_else(|| {
+                    FactsError::InvalidJson(format!("fact row {name:?} missing string field 'kind'"))
+                })?;
+            let kind = ProvenanceKind::parse_exact(kind_str)?;
             let measured_on = ro
                 .get("measuredOn")
                 .and_then(JsonVal::as_str)
@@ -387,10 +391,15 @@ pub fn reconcile_facts_json(
     let arch = target.architecture();
 
     let mut native_rows = 0usize;
+    let mut kind_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut row_kinds: Vec<(String, String)> = Vec::with_capacity(parsed.rows.len());
     let mut borrowed_rows = Vec::new();
     let mut conflicts = Vec::new();
 
     for row in &parsed.rows {
+        let kind_label = row.kind.as_str().to_string();
+        *kind_counts.entry(kind_label.clone()).or_insert(0) += 1;
+        row_kinds.push((row.name.clone(), kind_label));
         let is_borrowed = row
             .measured_on
             .as_deref()
@@ -454,6 +463,8 @@ pub fn reconcile_facts_json(
         target_device_kind: target.device_kind,
         json_part: parsed.part,
         native_rows,
+        kind_counts,
+        row_kinds,
         borrowed_rows,
         conflicts,
     })
@@ -464,16 +475,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn flags_b300_borrowed_b200_clock_and_nonportable_cluster_limit() {
+    fn preserves_all_six_provenance_kinds_and_flags_b300_borrowed_rows() {
         let sample = r#"{
             "part": "B300",
             "sms": 148,
             "smsps": 4,
             "clockMHz": 1965,
             "facts": [
-                {"name": "clockMHz", "number": 1965, "kind": "measured", "measuredOn": "B200", "role": "engine", "source": {"ref": "meas", "loc": ""}},
+                {"name": "clockMHz", "number": 1965, "kind": "published", "measuredOn": "B200", "role": "engine", "source": {"ref": "nvidia", "loc": "b200"}},
                 {"name": "maxClusterCtas", "number": 16, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda", "loc": "nonportable"}},
-                {"name": "tma.issueBytesPerSec", "number": 259600000000, "kind": "measured", "measuredOn": "H200", "role": "engine", "source": {"ref": "meas-h200", "loc": ""}}
+                {"name": "tma.issueBytesPerSec", "number": 259600000000, "kind": "measured", "measuredOn": "H200", "role": "engine", "source": {"ref": "meas-h200", "loc": ""}},
+                {"name": "tmem.columns", "number": 512, "kind": "encoded", "measuredOn": null, "role": "isa", "source": {"ref": "ptx", "loc": "tcgen05"}},
+                {"name": "l2.bandwidth", "number": 8000000000000, "kind": "inferred", "measuredOn": null, "role": "engine", "source": {"ref": "est", "loc": ""}},
+                {"name": "pipe.drainCycles", "number": 12, "kind": "simulator", "measuredOn": null, "role": "sim", "source": {"ref": "sim", "loc": ""}}
             ]
         }"#;
         let rep = reconcile_facts_json(sample, "sm103").unwrap();
@@ -481,5 +495,12 @@ mod tests {
         assert_eq!(rep.conflicts.len(), 2);
         assert!(rep.conflicts.iter().any(|c| c.field == "clockMHz" && c.catalog_value == 2032.0));
         assert!(rep.conflicts.iter().any(|c| c.field == "maxClusterCtas" && c.catalog_value == 8.0));
+        for kind in ["documented", "encoded", "inferred", "measured", "published", "simulator"] {
+            assert_eq!(rep.kind_counts.get(kind), Some(&1), "missing kind {kind}");
+        }
+        assert!(rep.row_kinds.iter().any(|(n, k)| n == "clockMHz" && k == "published"));
+
+        let bad = r#"{"part": "B300", "facts": [{"name": "x", "number": 1, "kind": "bogus"}]}"#;
+        assert!(parse_facts_json(bad).is_err());
     }
 }

@@ -285,21 +285,52 @@ impl std::fmt::Display for TargetSm {
     }
 }
 
-/// How a hardware fact was obtained. Part inheritance is never silently treated as native evidence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// How a hardware fact was obtained. Carries all six provenance kinds emitted by real `nvgpu-lean`
+/// artifacts (`documented`, `encoded`, `inferred`, `measured`, `published`, `simulator`); part
+/// inheritance and simulator calibration are never silently treated as native hardware evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ProvenanceKind {
     Documented,
-    Measured,
+    Encoded,
     Inferred,
+    Measured,
+    Published,
+    Simulator,
 }
 
 impl ProvenanceKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Documented => "documented",
-            Self::Measured => "measured",
+            Self::Encoded => "encoded",
             Self::Inferred => "inferred",
+            Self::Measured => "measured",
+            Self::Published => "published",
+            Self::Simulator => "simulator",
         }
+    }
+
+    /// Parses one of the six exact provenance kinds from `nvgpu-lean` artifacts; rejects unknown
+    /// values loudly instead of silently collapsing them.
+    pub fn parse_exact(raw: &str) -> Result<Self, FactsError> {
+        match raw {
+            "documented" => Ok(Self::Documented),
+            "encoded" => Ok(Self::Encoded),
+            "inferred" => Ok(Self::Inferred),
+            "measured" => Ok(Self::Measured),
+            "published" => Ok(Self::Published),
+            "simulator" => Ok(Self::Simulator),
+            other => Err(FactsError::InvalidJson(format!(
+                "unknown provenance kind {other:?}"
+            ))),
+        }
+    }
+
+    pub const fn is_direct_evidence(self) -> bool {
+        matches!(
+            self,
+            Self::Documented | Self::Encoded | Self::Measured | Self::Published
+        )
     }
 }
 
@@ -343,7 +374,7 @@ pub struct Provenance {
 
 impl Provenance {
     pub fn is_native_for(&self, target_sku: &str) -> bool {
-        self.kind != ProvenanceKind::Inferred
+        self.kind.is_direct_evidence()
             && (self.subject_sku == target_sku
                 || target_sku.starts_with(&self.subject_sku)
                 || self.subject_sku.starts_with(target_sku))

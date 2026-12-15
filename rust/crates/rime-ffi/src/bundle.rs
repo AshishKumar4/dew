@@ -22,6 +22,11 @@ pub const LAUNCH_ABI_VERSION: u32 = 1;
 
 const BUNDLE_MAGIC: &[u8; 8] = b"RIMEKB01";
 const LAUNCH_MAGIC: &[u8; 4] = b"DWLD";
+const LAUNCH_MAGIC_HEX: &[u8; 8] = b"44574c44";
+/// Fixed byte header before `entry_symbol` in `LaunchDescriptor` (magic + abi + 2x32B digests + sm + args/rets + 3x12B dims + smem + flags + u32 sym_len).
+const LAUNCH_HEADER_BYTES: usize = 4 + 4 + 32 + 32 + 2 + 1 + 1 + 12 + 12 + 12 + 4 + 4 + 4;
+const LAUNCH_CHECKSUM_BYTES: usize = 4;
+const MAX_ENTRY_SYMBOL_BYTES: usize = 1024;
 
 /// One deduplicated compiled kernel binary inside a `KernelBundle`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,7 +190,7 @@ pub struct LaunchDescriptor {
 
 impl LaunchDescriptor {
     pub fn encode_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(144);
+        let mut out = Vec::with_capacity(LAUNCH_HEADER_BYTES + self.entry_symbol.len() + LAUNCH_CHECKSUM_BYTES);
         out.extend_from_slice(LAUNCH_MAGIC);
         out.extend_from_slice(&self.abi_version.to_le_bytes());
         out.extend_from_slice(&self.image_digest);
@@ -204,7 +209,11 @@ impl LaunchDescriptor {
         }
         out.extend_from_slice(&self.smem_bytes.to_le_bytes());
         out.extend_from_slice(&self.flags.to_le_bytes());
-        write_len_bytes(&mut out, self.entry_symbol.as_bytes());
+        let sym = self.entry_symbol.as_bytes();
+        out.extend_from_slice(&(sym.len() as u32).to_le_bytes());
+        out.extend_from_slice(sym);
+        let checksum = blake3::hash(&out);
+        out.extend_from_slice(&checksum.as_bytes()[..LAUNCH_CHECKSUM_BYTES]);
         out
     }
 
@@ -220,13 +229,16 @@ impl LaunchDescriptor {
     }
 
     pub fn decode_hex(hex: &str) -> Result<Self, FfiError> {
-        if hex.len() % 2 != 0 {
+        Self::decode_hex_bytes(hex.as_bytes())
+    }
+
+    fn decode_hex_bytes(b: &[u8]) -> Result<Self, FfiError> {
+        if b.len() % 2 != 0 {
             return Err(FfiError::InvalidLaunchDescriptor(
                 "odd hex length".into(),
             ));
         }
-        let mut bytes = Vec::with_capacity(hex.len() / 2);
-        let b = hex.as_bytes();
+        let mut bytes = Vec::with_capacity(b.len() / 2);
         for i in (0..b.len()).step_by(2) {
             let hi = nibble(b[i])?;
             let lo = nibble(b[i + 1])?;
@@ -236,7 +248,19 @@ impl LaunchDescriptor {
     }
 
     pub fn decode_bytes(bytes: &[u8]) -> Result<Self, FfiError> {
-        let mut cur = Cursor::new(bytes);
+        if bytes.len() < LAUNCH_HEADER_BYTES + LAUNCH_CHECKSUM_BYTES {
+            return Err(FfiError::InvalidLaunchDescriptor(
+                "truncated launch descriptor".into(),
+            ));
+        }
+        let body_len = bytes.len() - LAUNCH_CHECKSUM_BYTES;
+        let expected_sum = blake3::hash(&bytes[..body_len]);
+        if &bytes[body_len..] != &expected_sum.as_bytes()[..LAUNCH_CHECKSUM_BYTES] {
+            return Err(FfiError::InvalidLaunchDescriptor(
+                "launch descriptor checksum mismatch".into(),
+            ));
+        }
+        let mut cur = Cursor::new(&bytes[..body_len]);
         let magic = cur.read_exact(4)?;
         if magic != LAUNCH_MAGIC {
             return Err(FfiError::InvalidLaunchDescriptor("bad launch magic".into()));
@@ -260,7 +284,13 @@ impl LaunchDescriptor {
         let cluster = [cur.read_u32()?, cur.read_u32()?, cur.read_u32()?];
         let smem_bytes = cur.read_u32()?;
         let flags = cur.read_u32()?;
-        let sym_bytes = cur.read_len_bytes()?;
+        let sym_len = cur.read_u32()? as usize;
+        if sym_len > MAX_ENTRY_SYMBOL_BYTES {
+            return Err(FfiError::InvalidLaunchDescriptor(format!(
+                "entry symbol length {sym_len} exceeds limit {MAX_ENTRY_SYMBOL_BYTES}"
+            )));
+        }
+        let sym_bytes = cur.read_exact(sym_len)?;
         let entry_symbol = std::str::from_utf8(sym_bytes)
             .map_err(|_| FfiError::InvalidLaunchDescriptor("non-utf8 entry symbol".into()))?
             .to_string();
@@ -286,28 +316,114 @@ impl LaunchDescriptor {
     }
 }
 
-/// Scans serialized HLO / StableHLO text for `rime_launch_desc` hex descriptors and returns the
-/// deduplicated set of referenced 32-byte `image_digest`s.
-pub fn extract_digests_from_ir_text(text: &str) -> Result<Vec<[u8; 32]>, FfiError> {
+/// Structured manifest extraction result from raw serialized executable / export bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactManifestAudit {
+    pub image_digests: Vec<[u8; 32]>,
+    pub references_cuda_target: bool,
+    pub references_cpu_target: bool,
+    pub descriptor_sites: usize,
+}
+
+impl ArtifactManifestAudit {
+    pub fn references_any_rime_target(&self) -> bool {
+        self.references_cuda_target || self.references_cpu_target
+    }
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn decode_hex_u32_le(hex8: &[u8]) -> Option<u32> {
+    if hex8.len() != 8 {
+        return None;
+    }
+    let mut b = [0u8; 4];
+    for i in 0..4 {
+        let hi = nibble(hex8[2 * i]).ok()?;
+        let lo = nibble(hex8[2 * i + 1]).ok()?;
+        b[i] = (hi << 4) | lo;
+    }
+    Some(u32::from_le_bytes(b))
+}
+
+/// Inspects raw serialized artifact bytes (`serialize_executable.serialize`, `jax.export.serialize`,
+/// or StableHLO) in a single pass, verifying every `LaunchDescriptor` by exact framed length and
+/// trailing 4-byte BLAKE3 checksum without scraping HLO text.
+pub fn inspect_artifact_bytes(bytes: &[u8]) -> ArtifactManifestAudit {
+    use crate::handler::{CPU_ABI_TARGET_NAME, CUDA_TARGET_NAME};
+
     let mut found = std::collections::BTreeSet::new();
-    // Look for hex-encoded `LAUNCH_MAGIC` (`44574c44` = "DWLD") inside `rime_launch_desc` attrs.
-    let needle = "44574c44";
-    let mut offset = 0usize;
-    while let Some(pos) = text[offset..].find(needle) {
-        let abs = offset + pos;
-        let tail = &text[abs..];
-        let hex_len = tail
-            .bytes()
-            .take_while(|b| b.is_ascii_hexdigit())
-            .count();
-        if hex_len >= 160 && hex_len % 2 == 0 {
-            if let Ok(desc) = LaunchDescriptor::decode_hex(&tail[..hex_len]) {
-                found.insert(desc.image_digest);
+    let mut descriptor_sites = 0usize;
+
+    // 1. Scan for hex-encoded `LaunchDescriptor`s (`44574c44` = "DWLD") using exact header length
+    //    so adjacent hex bytes in protobufs or MLIR bytecode never corrupt framing.
+    let min_hex_len = (LAUNCH_HEADER_BYTES + LAUNCH_CHECKSUM_BYTES) * 2;
+    let sym_len_hex_offset = (LAUNCH_HEADER_BYTES - 4) * 2;
+    let mut i = 0usize;
+    while i + min_hex_len <= bytes.len() {
+        if &bytes[i..i + 8] == LAUNCH_MAGIC_HEX {
+            if let Some(sym_len) = decode_hex_u32_le(&bytes[i + sym_len_hex_offset..i + sym_len_hex_offset + 8]) {
+                let sym_len = sym_len as usize;
+                if sym_len <= MAX_ENTRY_SYMBOL_BYTES {
+                    let total_hex = (LAUNCH_HEADER_BYTES + sym_len + LAUNCH_CHECKSUM_BYTES) * 2;
+                    if i + total_hex <= bytes.len()
+                        && let Ok(desc) = LaunchDescriptor::decode_hex_bytes(&bytes[i..i + total_hex])
+                    {
+                        found.insert(desc.image_digest);
+                        descriptor_sites += 1;
+                        i += total_hex;
+                        continue;
+                    }
+                }
             }
         }
-        offset = abs + needle.len();
+        i += 1;
     }
-    Ok(found.into_iter().collect())
+
+    // 2. Scan for raw binary `LaunchDescriptor`s (`DWLD`) in case an artifact stores U8 array attrs.
+    let min_bin_len = LAUNCH_HEADER_BYTES + LAUNCH_CHECKSUM_BYTES;
+    let sym_len_bin_offset = LAUNCH_HEADER_BYTES - 4;
+    let mut j = 0usize;
+    while j + min_bin_len <= bytes.len() {
+        if &bytes[j..j + 4] == LAUNCH_MAGIC {
+            let sym_len = u32::from_le_bytes([
+                bytes[j + sym_len_bin_offset],
+                bytes[j + sym_len_bin_offset + 1],
+                bytes[j + sym_len_bin_offset + 2],
+                bytes[j + sym_len_bin_offset + 3],
+            ]) as usize;
+            if sym_len <= MAX_ENTRY_SYMBOL_BYTES {
+                let total_bin = LAUNCH_HEADER_BYTES + sym_len + LAUNCH_CHECKSUM_BYTES;
+                if j + total_bin <= bytes.len()
+                    && let Ok(desc) = LaunchDescriptor::decode_bytes(&bytes[j..j + total_bin])
+                {
+                    found.insert(desc.image_digest);
+                    descriptor_sites += 1;
+                    j += total_bin;
+                    continue;
+                }
+            }
+        }
+        j += 1;
+    }
+
+    ArtifactManifestAudit {
+        image_digests: found.into_iter().collect(),
+        references_cuda_target: contains_subslice(bytes, CUDA_TARGET_NAME.as_bytes()),
+        references_cpu_target: contains_subslice(bytes, CPU_ABI_TARGET_NAME.as_bytes()),
+        descriptor_sites,
+    }
+}
+
+/// Convenience wrapper extracting verified `image_digest`s from UTF-8 IR text via the single
+/// checksum-verified binary scanner.
+pub fn extract_digests_from_ir_text(text: &str) -> Result<Vec<[u8; 32]>, FfiError> {
+    Ok(inspect_artifact_bytes(text.as_bytes()).image_digests)
 }
 
 /// Helper for parsing a 64-char hex digest into `[u8; 32]`.
@@ -395,7 +511,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn launch_descriptor_roundtrip_is_compact() {
+    fn launch_descriptor_roundtrip_is_compact_and_checksummed() {
         let desc = LaunchDescriptor {
             abi_version: LAUNCH_ABI_VERSION,
             image_digest: [0xab; 32],
@@ -416,11 +532,27 @@ mod tests {
         let decoded = LaunchDescriptor::decode_hex(&hex).unwrap();
         assert_eq!(decoded, desc);
 
-        let fake_hlo = format!(
-            "custom-call(a, b), backend_config={{rime_launch_desc = \"{hex}\"}}\n\
-             custom-call(c, d), backend_config={{rime_launch_desc = \"{hex}\"}}"
-        );
-        let digests = extract_digests_from_ir_text(&fake_hlo).unwrap();
-        assert_eq!(digests, vec![[0xab; 32]]);
+        // 1-bit flip fails checksum verification.
+        let mut bad_raw = raw.clone();
+        bad_raw[20] ^= 0x01;
+        assert!(LaunchDescriptor::decode_bytes(&bad_raw).is_err());
+
+        // Exact framed length handles immediately adjacent hex digits in binary artifacts.
+        let mut artifact = Vec::new();
+        artifact.extend_from_slice(b"\x00\x01rime_kernel_launch\x02");
+        artifact.extend_from_slice(hex.as_bytes());
+        artifact.extend_from_slice(b"deadbeef01234567");
+        artifact.extend_from_slice(&raw);
+        let audit = inspect_artifact_bytes(&artifact);
+        assert!(audit.references_cuda_target);
+        assert!(!audit.references_cpu_target);
+        assert_eq!(audit.image_digests, vec![[0xab; 32]]);
+        assert_eq!(audit.descriptor_sites, 2);
+
+        // Target reference with no valid descriptor surfaces loudly.
+        let broken = b"custom_call rime_kernel_launch missing_desc";
+        let broken_audit = inspect_artifact_bytes(broken);
+        assert!(broken_audit.references_any_rime_target());
+        assert!(broken_audit.image_digests.is_empty());
     }
 }
