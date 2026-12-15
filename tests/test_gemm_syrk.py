@@ -83,6 +83,21 @@ def test_a_blackwells_whole_tile_grams_take_the_syrk_a_receipt_timed_ahead_short
     assert routes((2, 2048, 640), transpose=True) == ["xla"]
 
 
+@pytest.mark.parametrize("name", ["sm90", "sm103"])
+def test_a_symmetric_product_no_receipt_timed_ahead_prefers_xlas_dot(name):
+    """`symmetric.SYRK`'s preference: XLA's batched dot where the shape rule its receipts timed Mosaic SYRK
+    ahead by admits no product (`syrk.measured`; a step's 640-wide Grams, no whole number of a tile, a
+    ragged 150 x 200 one), the route taking the kernel it prefers; it was a refusal of the preferred launch,
+    which an sm103 frontier step's Muon products failed its routes' gate by."""
+    shapes = ((2, 2048, 640), (4, 150, 200))
+    with generation.assumed(name), generation.routes() as found:
+        for shape in shapes:
+            jax.eval_shape(lambda a: symmetric_gram(a, transpose=True),
+                           jax.ShapeDtypeStruct(shape, jnp.bfloat16))
+    taken = [(route.kernel, route.preferred, route.refusal) for route in found if route.choice == "syrk"]
+    assert taken == [("xla", "xla", None)] * len(shapes), taken
+
+
 @pytest.mark.parametrize("named", [{}, {"syrk": "mosaic"}])
 def test_an_empty_symmetric_product_is_xlas_zeros_named_or_not(named):
     """A Gram of no depth, unnamed or naming the kernel (`generation.chosen`), hands off to XLA's zeros
