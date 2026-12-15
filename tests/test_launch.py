@@ -315,10 +315,8 @@ def test_dew_and_its_launcher_import_where_the_platform_has_no_posix_only_signal
     """`import dew` reads the signal a launched rank writes its stacks on (`dew._pool.STACKS_SIGNAL`), and the
     launcher the ones that stop its pool (`STOP_SIGNALS`): on Windows, whose `signal` has no SIGUSR2 nor
     SIGHUP, they import, the stacks' signal none and the pool stopped on SIGINT and SIGTERM alone, where the
-    import raised AttributeError. A process standing in for Windows: its platform named so, its `signal`
-    without them."""
-    probe = ("import signal, sys\n"
-             "sys.platform = 'win32'\n"
+    import raised AttributeError. A process standing in for Windows: its `signal` without them."""
+    probe = ("import signal\n"
              "del signal.SIGUSR2, signal.SIGHUP\n"
              "from dew import _faults, _pool\n"
              "from dew._cli import launch\n"

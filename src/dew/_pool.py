@@ -259,10 +259,10 @@ def slurm_node_gpus() -> int | None:
     return int(stated) if stated else None
 
 
-STACKS_SIGNAL: signal.Signals | None = None if sys.platform == "win32" else signal.SIGUSR2
+STACKS_SIGNAL: signal.Signals | None = getattr(signal, "SIGUSR2", None)
 """The signal on which a rank `dew launch` started writes every thread's Python stack to its standard error
 (`dew._faults.answers_stacks`), as its launcher asks when the pool may be stuck
-(`dew._cli.launch.StackWatch`); None on Windows, which has no such signal, where `import dew` reads this and
+(`dew._cli.launch.StackWatch`); None where the platform has none (Windows), where `import dew` reads this and
 no rank answers for its stacks."""
 
 ANSWERS = "dew: stacks on request, pid"
