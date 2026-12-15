@@ -1207,7 +1207,7 @@ def configured_precision(precision: jax.lax.PrecisionLike, *, exact: bool = Fals
     at exactly its own). A precision no config names (`configurable_precision`) is refused."""
     name = _configured_name(precision)
     kept = name is None or (name == 'default' and not exact)
-    return contextlib.nullcontext() if kept else jax.default_matmul_precision(name)
+    return contextlib.nullcontext() if kept else _facts.at_matmul_precision(name)
 
 
 def operand_precision(dtype: Dtype | None, precision: jax.lax.PrecisionLike = None) -> jax.lax.PrecisionLike:
@@ -2144,15 +2144,15 @@ def at_precision[Output](precision: jax.lax.PrecisionLike, parameters: tuple[int
             return fn
 
         def forward(*args):
-            with jax.default_matmul_precision(name):
+            with _facts.at_matmul_precision(name):
                 return jax.vjp(fn, *args)
 
         def backward(pullback, cotangent):
-            with jax.default_matmul_precision(name):
+            with _facts.at_matmul_precision(name):
                 return with_gradients_formed_at(tuple(pullback(cotangent)), parameters)
 
         def run(*args):
-            with jax.default_matmul_precision(name):
+            with _facts.at_matmul_precision(name):
                 return fn(*args)
 
         # A protected span: the precision it holds is the kernels' own, which no rewrite may change; its
