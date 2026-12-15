@@ -887,7 +887,10 @@ def test_a_neighbour_costing_a_selected_launch_a_program_stays_outside_it():
 
 def float32_terms(x, w, *terms):
     """A projection whose consumers add float32 arrays of its product's shape."""
-    return sum(terms, (x @ w).astype(jnp.float32)).astype(jnp.bfloat16)
+    out = (x @ w).astype(jnp.float32)
+    for term in terms:
+        out = out + term
+    return out.astype(jnp.bfloat16)
 
 
 def one_float32_term(x, w, a):
