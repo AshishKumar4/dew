@@ -324,23 +324,26 @@ B200_HEAD = (24576, 2048, 248320)
 
 @lowers("sm100")
 def test_a_wide_heads_terms_and_predictions_keep_their_pair_tile_on_sm100():
-    """`linear_ce.head_terms` at a B200 step's whole head (`B200_HEAD`, bf16) for a compile-only sm100, its
-    rows' predictions formed too: its one launch keeps the tcgen05 pair tile its derivation takes, no compile
-    refusing it (a spill, `report.refused`), its rows reduced in tensor memory's own layout. Reduced in its
-    epilogue's, every tcgen05 tile spilled and the launch stepped down to an mma.sync tile, 4.3x slower."""
+    """`MOSAIC_LINEAR_CE` as `linear_ce.head_terms` launches it on a GPU at a B200 step's whole head
+    (`B200_HEAD`, bf16: its logits stored, rounded to bf16, its rows' predictions formed) for a compile-only
+    sm100: it keeps the tcgen05 pair tile its derivation takes, no compile refusing it (a spill,
+    `report.refused`), its rows reduced in tensor memory's own layout. Reduced in its epilogue's, every
+    tcgen05 tile spilled and the launch stepped down to an mma.sync tile, 4.3x slower."""
     tokens, features, vocab = B200_HEAD
-    terms = functools.partial(linear_ce.head_terms, best=True)
-    states = jax.ShapeDtypeStruct((tokens, features), jnp.bfloat16)
-    table = jax.ShapeDtypeStruct((vocab, features), jnp.bfloat16)
-    targets = jax.ShapeDtypeStruct((tokens,), jnp.int32)
+    x = jax.ShapeDtypeStruct((tokens, features), jnp.bfloat16)
+    w = jax.ShapeDtypeStruct((vocab, features), jnp.bfloat16)
+    t = jax.ShapeDtypeStruct((tokens,), jnp.int32)
 
-    with generation.assumed("sm100"), generation.chosen(linear_ce="mosaic"), tuning.seen() as derived:
-        jax.eval_shape(terms, states, table, targets)
+    def fn(x, w, t):
+        return linear_ce.MOSAIC_LINEAR_CE(x, w, t, None, transpose_rhs=True, round_logits=True,
+                                          interpret=False, logits=True, best=True)
+
+    with generation.assumed("sm100"), tuning.seen() as derived:
+        jax.eval_shape(fn, x, w, t)
     taken = {each.config for each in derived}
     assert all(isinstance(config, Tiles) and config.family == "tcgen05.pair" for config in taken), taken
-    with generation.assumed("sm100"), generation.chosen(linear_ce="mosaic"), tuning.seen() as compiled:
-        case = KernelCase("b200 head terms", lambda: (terms, (states, table, targets)))
-        records = compile_mosaic_kernels([case], "sm100")
+    with generation.assumed("sm100"), tuning.seen() as compiled:
+        records = compile_mosaic_kernels([KernelCase("b200 head terms", lambda: (fn, (x, w, t)))], "sm100")
     assert not (failed := mosaic_failures(records)), "\n".join(failed)
     assert {each.config for each in compiled} == taken, (taken, [each.config for each in compiled])
 
@@ -358,8 +361,9 @@ def test_a_fused_loss_whose_tile_leaves_its_lead_issuer_runs_on_xla():
     assert lead is not None and stepped is not None and stepped.family.startswith("mma.sync"), stepped
 
     def kernel(tile):
-        case = linear_ce.LinearCECase(True, True, True, lambda: tile, True,
-                                      lambda each: linear_ce.issued_first(each, jnp.bfloat16, target))
+        case = linear_ce.LinearCECase(whole=True, exact_products=True, dtype_ok=True, plan=lambda: tile,
+                                      on_gpu=True,
+                                      leads=lambda each: linear_ce.issued_first(each, jnp.bfloat16, target))
         return selection.decided(linear_ce.LINEAR_CE_OP, case).kernel
 
     assert (kernel(lead), kernel(stepped)) == ("mosaic", "xla")

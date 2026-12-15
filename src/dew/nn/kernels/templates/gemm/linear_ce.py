@@ -197,9 +197,13 @@ def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smem
     # From registers, not by a staged bulk copy: a copy's alignment check (a `trap` under a branch) between
     # a persistent launch's tiles put ptxas's warpgroup arrive in a divergent path, serializing every
     # wgmma of an sm90 launch (C7520) and stepping its derivation down to a spilling mma.sync tile.
-    for summary, out in zip(terms, (out_m, out_l, out_t, out_r, out_b), strict=True):
-        if out is not None:
-            family.vector_written(out.at[ni, row_slice], summary if native else family.as_row(summary))
+    m_acc, l_acc, t_acc, r_acc, b_acc = terms
+    written = [(m_acc, out_m), (l_acc, out_l), (t_acc, out_t), (r_acc, out_r)]
+    if out_b is not None:
+        assert b_acc is not None
+        written.append((b_acc, out_b))
+    for summary, out in written:
+        family.vector_written(out.at[ni, row_slice], summary if native else family.as_row(summary))
 
 
 def _native_pieces(family: mosaic_sm100.Tcgen05Issuer, acc, columns: int, bias_smem) -> Iterator[tuple]:
@@ -269,6 +273,7 @@ def _merged(before: ChunkTerms, chunk: ChunkTerms) -> ChunkTerms:
     m_acc, l_acc, t_acc, r_acc, b_acc = before
     m_chunk, l_chunk, t_chunk, r_chunk, b_chunk = chunk
     if b_chunk is not None:
+        assert b_acc is not None
         # A later chunk's columns follow: it takes the first column only past the maximum so far, or holding
         # the row's first NaN.
         later = (m_chunk > m_acc) | ((m_chunk != m_chunk) & (m_acc == m_acc))
