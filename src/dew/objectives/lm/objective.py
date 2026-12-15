@@ -1074,23 +1074,17 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         weights them from its scores (`dew.nn.protocols.Routes`); the stack slices
         the record by layer however it runs.
 
-        `z_loss` asks for the weighted sums alone (`Scores.total`, PaLM's
-        z-loss at that weight included, and each depth's), the caller's loss
-        being linear in the per-token cross entropies: a head the model holds
-        as a table and tiles (`head_tile`, where its whole logits do not fit)
-        then takes them with their gradient in its forward
-        (`chunked.fused_head_loss`, while `head_fused`), a tile's tokens at
-        most a chunk, and the per-token results carry none. With `exits`
-        each pass's sum is at its pass weight (`pass_weights`), the z-loss the
-        last pass's (`_exit_scores`). A chunk scores
-        the whole vocabulary, which the tiled head bounds to a tile, so the
-        fit ladder moves a fused head that does not fit to the tiled head
-        (`LMObjective.unfuse_head`) before it recomputes more: at an 8B's
-        head on an A100 (4096 wide, vocabulary 128256, 4096 tokens in one
-        chunk) the fused head took 58.4 ms against the tiled head's 64.9.
-        Where the whole logits fit, they are kept: three products either way,
-        and on an H100 the whole head ran Qwen3.5-0.8B's 4 x 3072 step at
-        36.1% MFU against the fused head's 34.6%.
+        `z_loss` asks for the weighted sums alone (`Scores.total`, PaLM's z-loss at that weight included, and
+        each depth's), the caller's loss being linear in the per-token cross entropies: a head the model holds
+        as a table and tiles (`head_tile`, where its whole logits do not fit) then takes them with their
+        gradient in its forward (`chunked.fused_head_loss`, while `head_fused`), a tile's tokens at most a
+        chunk, and the per-token results carry none. With `exits` each pass's sum is at its pass weight, the
+        z-loss the last pass's (`_exit_scores`). A chunk scores the whole vocabulary, which the tiled head
+        bounds to a tile, so the fit ladder moves a fused head that does not fit to the tiled head
+        (`unfuse_head`) before it recomputes more: at an 8B's head on an A100 (4096 wide,
+        vocabulary 128256, 4096 tokens in one chunk) the fused head took 58.4 ms against the tiled head's
+        64.9. Where the whole logits fit, they are kept: three products either way, and on an H100 the whole
+        head ran Qwen3.5-0.8B's 4 x 3072 step at 36.1% MFU against the fused head's 34.6%.
 
         `logits` scores the losses from the whole `[B, seq_len, vocab]`
         logits and returns them (`Scores.logits`), for a caller that reads
@@ -1138,14 +1132,11 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         predict = self.token_accuracy if predict is None else predict
         table = self.fused_head(params) if z_loss is not None else None
         weights = self._target_weights(prepared, roles, at_least_fp32(hidden.dtype), rows)
-        exited = self._looped().exit_passes(gathered) if exits else None
-        # Each pass's share of a loss its fused head sums over the passes (`pass_weights`, `_exit_scores`).
-        shares = None if exited is None or table is None else self._weights_over(
-            self.model, len(exited.states) + 1, exited.ran, weights.dtype)
+        exited, shares = self._exited(gathered, table, weights.dtype) if exits else (None, None)
         total, (losses, predicted, log_z), whole, moved = self._head_scores(
             params, hidden, targets, weights, prepared, table, predict=predict, z_loss=z_loss, logits=logits,
             share=None if shares is None else shares[-1])
-        head_weights, weights = weights, weights.astype(losses.dtype)
+        weights = weights.astype(losses.dtype)
         correct = None if predicted is None else (predicted == targets).astype(losses.dtype)
         depth_scores = []
         if depths:
@@ -1158,10 +1149,8 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         sown = gathered.get(ROUTER_COLLECTION, {}) if routing else None
         kls = gathered.get(INDEXER_COLLECTION) if indexer else None
         walked = gathered.get(REFINEMENT, {}) if refinement else None
-        passes = None
-        if exited is not None:
-            passes, total = self._exit_scores(params, exited, targets, (losses, correct, total), before,
-                                              table=table, weights=head_weights, shares=shares)
+        passes, total = (None, total) if exited is None else self._exit_scores(
+            params, exited, targets, (losses, correct, total), before, table, weights, shares)
         return Scores(losses, weights, log_z, correct, hidden, kept, sown, depth_scores, qk, kls, total,
                       whole, inspected, moved, passes, recorded, walked)
 
@@ -1174,7 +1163,15 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
                              "forks and a tail of finals do not lay out; lay the rows whole")
         return before
 
-    def _exit_scores(self, params, exited: ExitPasses, targets, last, before=None, *, table=None,
+    def _exited(self, gathered, table, dtype) -> tuple[ExitPasses, Sequence[float | jax.Array] | None]:
+        """A looped decoder's exits as its forward gathered them (`Looped.exit_passes`), and each pass's share
+        of a loss a fused head (`table`) sums over them (`pass_weights`, `_exit_scores`), in `dtype`; no
+        shares where no fused head sums them."""
+        exited = self._looped().exit_passes(gathered)
+        return exited, None if table is None else self._weights_over(
+            self.model, len(exited.states) + 1, exited.ran, dtype)
+
+    def _exit_scores(self, params, exited: ExitPasses, targets, last, before=None, table=None,
                      weights=None, shares=None):
         """A looped decoder's per-pass losses, each earlier pass's states as its forward gathered them
         (`exited`, `Looped.exit_passes`) through the head as the last pass's go (`_head_scores`), each
