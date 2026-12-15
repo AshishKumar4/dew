@@ -105,8 +105,8 @@ def kernel(entry: Callable, *, name: str, out_type, **params) -> Callable:
     (`_held`), named by `name`, its body traced as a launch's (`_traced`), its scratch refs noted with their
     staging as it traces (`_scratch_noted`), its outputs typed as its operands make them (`_typed`). A ref
     among its operands' leaves (`jax.new_ref`: a buffer it adds or stores into in place, an accumulator's
-    zeros) goes in as its value aliased to an output of its own (`InPlace`), beside the aliases its caller
-    states (`input_output_aliases`)."""
+    zeros) goes in as its value aliased to an output (`InPlace`): the one its caller states it aliased to
+    (`input_output_aliases`), else one of its own beside them."""
     mosaic_gpu_rules()
     noted = _scratch_noted(entry, params.get("scratch_types", ()))
     laid = tuple(params.get("grid_names", ())), tuple(params.get("cluster", ()))
@@ -121,15 +121,15 @@ def kernel(entry: Callable, *, name: str, out_type, **params) -> Callable:
 
     traced = _traced(gridded, params.get("interpret"))
     plain = _typed(lambda typed: plgpu.kernel(traced, out_type=typed, **params), out_type, name)
-    # The aliases its caller states (over its operands' and outputs' leaves), a ref's own beside them.
-    params = dict(params)
-    stated = params.pop("input_output_aliases", {})
+    # The aliases its caller states (over its operands' and outputs' leaves), each ref's taken among them.
+    stated = params.get("input_output_aliases", {})
+    rest = {key: value for key, value in params.items() if key != "input_output_aliases"}
     tops = tuple(out_type) if isinstance(out_type, (tuple, list)) else (out_type,)
 
     def launch(program: Callable, made: tuple, aliases: dict[int, int], count: int) -> Callable:
         del count  # Mosaic GPU's launch reads its operands' leaves as they come.
         return _typed(lambda typed: plgpu.kernel(program, out_type=typed, input_output_aliases=aliases,
-                                                 **params), made, name)
+                                                 **rest), made, name)
 
     def rebuilt(made: Sequence):
         return jax.tree.unflatten(jax.tree.structure(out_type), jax.tree.leaves(made))
@@ -139,15 +139,15 @@ def kernel(entry: Callable, *, name: str, out_type, **params) -> Callable:
 
 class InPlace[Outputs]:
     """A launch of `body` whose operands may hold refs among their leaves (`jax.new_ref`, a buffer the launch
-    adds into in place): each taken in as its value aliased to an output of its own past the launch's
-    `outputs` (its top-level ones, `rebuilt` into the caller's), the body handed that output's ref in the
-    ref's place and the ref written back after the call. A backend's own launch makes it (`launch(program,
-    outputs, aliases, count)`: its program, its outputs' structs, its `input_output_aliases` over its
-    operands' and outputs' leaves, its caller's `stated` beside the refs', and its operands' leaves' count),
-    once a layout of refs; a launch of no ref its own stated aliases alone. Mosaic GPU's launch refuses a ref
+    adds into in place): each taken in as its value aliased to an output, the one its caller's `stated`
+    aliases name for it, else one of its own past the launch's `outputs` (its top-level ones, `rebuilt`
+    into the caller's); the body handed that output's ref in the ref's place, and the ref written back
+    from that output after the call. A backend's own launch makes it (`launch(program, outputs, aliases,
+    count)`: its program, its outputs' structs, its `input_output_aliases` over its operands' and outputs'
+    leaves, the caller's `stated` among them, and its operands' leaves' count), once a layout of refs; a
+    launch of no ref the backend's `plain` one, its stated aliases its own. Mosaic GPU's launch refuses a ref
     varying over a manual axis (a check_vma shard_map's operand: an A100 GEMM's replay storing into the
-    rows it was handed, row 16841), and a TPU's program reads its in-place buffers through aliases alike; a
-    ref among the operands its caller states an alias of is refused (`ValueError`)."""
+    rows it was handed, row 16841), and a TPU's program reads its in-place buffers through aliases alike."""
 
     def __init__(self, body: Callable, outputs: tuple, rebuilt: Callable[[Sequence], Outputs],
                  launch: Callable[[Callable, tuple, dict[int, int], int], Callable], *,
@@ -165,34 +165,42 @@ class InPlace[Outputs]:
                        if isinstance(jax.typeof(leaf), state_types.AbstractRef))
         if not places and self.plain is not None:
             return self.plain(*operands)
-        if taken := sorted(set(places) & set(self.stated)):
-            raise ValueError(f"operands {taken} are refs a launch takes in place, and stated aliases too")
         values = [leaf[...] if at in places else leaf for at, leaf in enumerate(leaves)]
-        held = tuple(jax.ShapeDtypeStruct(values[at].shape, values[at].dtype) for at in places)
+        # The refs of no stated alias, each with an output of its own (`_made`).
+        own = tuple(at for at in places if at not in self.stated)
+        held = tuple(jax.ShapeDtypeStruct(values[at].shape, values[at].dtype) for at in own)
         key = tree, places, held
         if key not in self.launches:
             self.launches[key] = self._made(tree, places, held, len(leaves))
         made = self.launches[key](*jax.tree.unflatten(tree, values))
-        for at, value in zip(places, made[len(self.outputs):], strict=True):
+        written = jax.tree.leaves(made[:len(self.outputs)])
+        for at, value in zip(own, made[len(self.outputs):], strict=True):
             leaves[at][...] = value
+        for at in places:
+            if at in self.stated:
+                leaves[at][...] = written[self.stated[at]]
         return self.rebuilt(made[:len(self.outputs)])
 
     def _made(self, tree, places: tuple[int, ...], held: tuple, count: int) -> Callable:
-        """The launch over operands laid as `tree` lays them whose leaves at `places` are refs (`held`, each
-        one's value's shape and dtype), the body handed its outputs and then whatever else the backend
-        hands it (Mosaic GPU's scratch)."""
+        """The launch over operands laid as `tree` lays them whose leaves at `places` are refs, each aliased
+        to the output its caller states for it, else to one of its own (`held`, each such one's value's
+        shape and dtype), the body handed its outputs and then whatever else the backend hands it (Mosaic
+        GPU's scratch)."""
         tops = len(tree.children())
         outputs = len(jax.tree.leaves(self.outputs))
-        aliases = {**self.stated, **{at: outputs + k for k, at in enumerate(places)}}
-        body, ends = self.body, len(self.outputs)
+        own = tuple(at for at in places if at not in self.stated)
+        aliases = {**self.stated, **{at: outputs + k for k, at in enumerate(own)}}
+        body, ends, laid = self.body, len(self.outputs), jax.tree.structure(self.outputs)
 
         @functools.wraps(body)
         def program(*refs, **scratch):
             given = tree.flatten_up_to(tuple(refs[:tops]))
             made = refs[tops:]
-            for at, ref in zip(places, made[ends:ends + len(places)], strict=True):
-                given[at] = ref
-            return body(*tree.unflatten(given), *made[:ends], *made[ends + len(places):], **scratch)
+            # Each ref the output it is aliased to, its value there as the launch begins.
+            written = laid.flatten_up_to(tuple(made[:ends]))
+            for at in places:
+                given[at] = written[self.stated[at]] if at in self.stated else made[ends + own.index(at)]
+            return body(*tree.unflatten(given), *made[:ends], *made[ends + len(own):], **scratch)
 
         return self.launch(program, (*self.outputs, *held), aliases, count)
 

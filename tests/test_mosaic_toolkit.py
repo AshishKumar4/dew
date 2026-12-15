@@ -2427,8 +2427,7 @@ def test_a_launch_stating_its_own_aliases_takes_a_ref_in_place_beside_them(state
     """A Mosaic GPU launch stating its own `input_output_aliases` (none, or its array operand aliased to its
     output) called with a ref it adds into, interpreted: it runs, the ref holding what it added and its
     output what it wrote, the stated aliases taken beside the ref's (`launches.InPlace`); passed again
-    beside the ref's, they raised a duplicate keyword (`TypeError`, row 16920). A ref its caller states an
-    alias of is refused."""
+    beside the ref's, they raised a duplicate keyword (`TypeError`, row 16920)."""
     def added(acc_ref, x_ref, out_ref):
         plgpu.store(acc_ref, acc_ref[...] + x_ref[...], optimized=False)
         plgpu.store(out_ref, x_ref[...] + 1.0, optimized=False)
@@ -2448,10 +2447,49 @@ def test_a_launch_stating_its_own_aliases_takes_a_ref_in_place_beside_them(state
     held, out = run(x, start)
     np.testing.assert_array_equal(held, start + x)
     np.testing.assert_array_equal(out, x + 1.0)
-    refused = launches.kernel(added, name="added_refused", out_type=shape, input_output_aliases={0: 0},
-                              interpret=plgpu.InterpretGPUParams())
-    with pytest.raises(ValueError):
-        jax.jit(lambda x, start: refused(jax.new_ref(start), x))(x, start)
+
+
+@INTERPRETS
+def test_a_ref_its_launch_states_an_alias_of_is_written_through_that_output():
+    """A Mosaic GPU launch whose caller states its ref operand aliased to its output, interpreted: its body
+    handed that output's ref in the ref's place, holding the ref's value as it begins, and the ref written
+    back from that output, which the call returns too (`launches.InPlace`; refused before, row 16921's
+    review)."""
+    def added(acc_ref, x_ref, out_ref):
+        plgpu.store(out_ref, acc_ref[...] + x_ref[...], optimized=False)
+
+    shape = jax.ShapeDtypeStruct((128, 64), jnp.float32)
+    launch = launches.kernel(added, name="added_through", out_type=shape, input_output_aliases={0: 0},
+                             interpret=plgpu.InterpretGPUParams())
+
+    @jax.jit
+    def run(x, start):
+        held = jax.new_ref(start)
+        out = launch(held, x)
+        return jax.freeze(held), out
+
+    x = np.arange(128 * 64, dtype=np.float32).reshape(128, 64)
+    start = np.full((128, 64), 2.0, np.float32)
+    held, out = run(x, start)
+    np.testing.assert_array_equal(held, start + x)
+    np.testing.assert_array_equal(out, start + x)
+
+
+@INTERPRETS
+def test_a_launch_of_no_ref_keeps_the_aliases_its_caller_states():
+    """A Mosaic GPU launch of array operands alone whose caller states its operand aliased to its output,
+    interpreted: its output begins as the operand it is aliased to, so a body adding into it adds to that
+    operand (`launches.kernel`'s plain launch; the ref adapter's parameters, popped of the aliases, dropped
+    them from it, row 16920's review)."""
+    def incremented(x_ref, out_ref):
+        del x_ref
+        plgpu.store(out_ref, out_ref[...] + 1.0, optimized=False)
+
+    shape = jax.ShapeDtypeStruct((128, 64), jnp.float32)
+    launch = launches.kernel(incremented, name="incremented", out_type=shape, input_output_aliases={0: 0},
+                             interpret=plgpu.InterpretGPUParams())
+    x = np.arange(128 * 64, dtype=np.float32).reshape(128, 64)
+    np.testing.assert_array_equal(jax.jit(launch)(x), x + 1.0)
 
 
 @INTERPRETS
