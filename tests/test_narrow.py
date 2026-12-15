@@ -482,6 +482,39 @@ def test_a_weight_a_models_narrowing_read_takes_is_copied_however_often_and_howe
     assert casts(raw) == {}
 
 
+def test_a_narrow_gather_that_reads_the_master_is_planned_no_copy():
+    """A gather moving a matrix in a float narrower than it is stored that reads the master (an expert
+    dispatch's of a bank, `sharding.gathered_whole`: gpt-oss's fp32 banks under bf16) is no narrowing read,
+    and its matrix is planned no copy (row 16824: a copy planned there that no read took, two bytes an
+    element rewritten each update, the master cast all the same); one a step's copy takes the place of once
+    a plan holds it (`sharding.narrowly`'s `copied`: a looped block's gathered read, `gathered_over`) is
+    planned its copy."""
+    from jax.sharding import PartitionSpec as P
+
+    from dew.nn.sharding import gathered_whole, narrowly
+    from dew.training.narrow import program_reads
+
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("fsdp",))
+    params, x = {"bank": jnp.ones((4, 4), jnp.float32)}, jnp.ones((2, 4), jnp.bfloat16)
+
+    def planned(gather) -> dict:
+        def loss(params, x):
+            def local(rows, bank):
+                return rows @ gather(bank).astype(jnp.bfloat16)
+
+            return jax.shard_map(local, mesh=mesh, in_specs=(P(), P("fsdp")), out_specs=P(), check_vma=False)(
+                x, params["bank"]).sum()
+
+        return program_reads(jax.make_jaxpr(loss)(params, x), params).casts
+
+    def read_through_copy(bank):
+        return narrowly(lambda shard: jax.lax.all_gather(shard, "fsdp", axis=0, tiled=True), bank,
+                        jnp.bfloat16, copied=True)
+
+    assert planned(lambda bank: gathered_whole(bank, P("fsdp"), jnp.bfloat16)) == {}
+    assert planned(read_through_copy) == {("bank",): jnp.dtype(jnp.bfloat16)}
+
+
 def test_a_decoder_whose_lookup_and_head_read_one_table_steps_through_its_copy():
     """A decoder whose token lookup and vocabulary head read one table (`tie_embeddings`), its copies on and
     its products at the default precision, where its head rounds its operands to bf16 (`rounds_to_bf16`),

@@ -72,23 +72,24 @@ def main() -> None:
                 # forms it: the exchange reads it once a round, the one-process dispatch once
                 # (`moe._exchange_shard`).
                 # Its RMS distance from the step in fp32 within check 1's factor of the dispatch's.
-                maxima += _held(ours, whole, FACTOR, np.asarray(truths[at - 2]).astype(np.float64))
+                maxima += held_within(ours, whole, FACTOR, np.asarray(truths[at - 2]).astype(np.float64))
                 continue
             if at == len(compared) - 1 and jnp.finfo(dtype).bits < 32:
                 # The input's narrow cotangent, its routes rounded on the wire (`routes_rounded_bound`).
                 with jax.default_device(jax.local_devices()[0]):
                     routes = route_cotangents(model, parameters_, x_, weights_, ids_, out_)
                 allowed = routes_rounded_bound(routes, jnp.finfo(dtype).eps / 2)
-            maxima += _held(ours, whole, allowed)
+            maxima += held_within(ours, whole, allowed)
         errors[f'{jnp.dtype(dtype).name}/{activation}/{skewed}'] = maxima
     output.write_text(json.dumps({'processes': jax.process_count(), 'errors': errors}))
     jax.distributed.shutdown()
 
 
-def _held(ours: jax.Array, whole: np.ndarray, allowed, truth: np.ndarray | None = None) -> list[float]:
+def held_within(ours: jax.Array, whole: np.ndarray, allowed, truth: np.ndarray | None = None) -> list[float]:
     """Each local shard of `ours` within `allowed` of the whole reference, entry by entry; given `truth`,
     its RMS distance from the truth within `allowed` times the reference's (check 1 of one draw,
-    `dew._accuracy.distance`); each shard's largest error as its share of what it allows."""
+    `dew._accuracy.distance`); each shard's largest error as its share of what it allows, the share an
+    exchange worker reports (`moe_support.assert_exchange_across_processes`, at most 1)."""
     shares = []
     for shard in ours.addressable_shards:
         mine, theirs = np.asarray(shard.data).astype(np.float64), whole[shard.index]

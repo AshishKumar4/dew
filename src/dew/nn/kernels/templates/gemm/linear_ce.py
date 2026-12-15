@@ -348,7 +348,7 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
 
     def body(*gmems):
         x_gmem, w_gmem, targets_gmem, *rest = gmems
-        bias_gmem = rest.pop(0) if bias is not None else None
+        bias_gmem = rest.pop(0) if has_bias else None  # the body's: no traced value
         out_m, out_l, out_t, out_r, *out_logits = rest
         out_b = out_logits.pop(0) if best else None
 

@@ -210,7 +210,8 @@ def _mosaic_takes(name: str, case: GroupedCase) -> bool:
 
 
 class Apart:
-    """`launched`'s sentinel for paired products no launch takes whole (`gemm._apart`)."""
+    """`launched`'s sentinel for products no launch takes whole with their epilogue (`gemm._apart`): a pair's,
+    or one whose epilogue no fragment of its output computes (`_output_launch`)."""
 
     name = 'apart'
 
@@ -432,8 +433,10 @@ def _rows_of(launches, arguments) -> int:
 
 
 def _output_launch(call, route, arguments, options
-                   ) -> tuple[generation.Route, Callable | selection.Kernel[GroupedCase]]:
-    """Only public, grouped epilogues enter here, after the normal capability and pin decisions.
+                   ) -> tuple[generation.Route, Callable | selection.Kernel[GroupedCase] | Apart]:
+    """Public grouped epilogues enter here, and any whose binding hands its epilogue off (`_hands_off`),
+    after the normal capability and pin decisions. An epilogue no fragment of the output computes runs
+    after the launch's products, on their whole outputs (`APART`).
     Use the chosen binding's prepared epilogue, restricted; the restricted launch reads its own exact pin
     (none is matched on the unbound epilogue, row 15303). All prologue arguments and route previews are
     intact."""
@@ -446,7 +449,12 @@ def _output_launch(call, route, arguments, options
             implementation.taken(ba)
         why = selection.Refusal('epilogue domain', 'the epilogue needs the whole grouped output',
                                 'ledger 13734', 'handoff')
-        return dataclasses.replace(route, kernel='xla', refusal=why), XLA
+        # The products still the launches' (`APART`: each through the launches that take it, unfused, the
+        # epilogue after them on their whole fp32 outputs in XLA, `gemm._apart`); a joined or chained call's
+        # summed products XLA's whole program alone forms.
+        if ba.arguments.get('joined') is not None or ba.arguments.get('chained'):
+            return dataclasses.replace(route, kernel='xla', refusal=why), XLA
+        return dataclasses.replace(route, kernel=APART.name, refusal=why), APART
     # Both emitters already store the epilogue of a zero accumulator past the groups.
     hooks = options['hooks']
     if checked is not ba.arguments['hooks'].epilogue:
@@ -457,10 +465,20 @@ def _output_launch(call, route, arguments, options
     return route, functools.partial(implementation, *arguments, **options)
 
 
+def _hands_off(call) -> bool:
+    """Whether `call`'s template binding hands its epilogue off whole (`Hooks.handed`: no fragment of its
+    output computes it, `locality.bound`), which only `_output_launch` runs, after the launch's unfused
+    products (`APART`): the launch itself would store the bare product against the epilogue's outputs (an
+    sm103 MoE step's grouped call, one accumulator against two outputs, failed its trace)."""
+    _, ba = call.bound[MosaicGmm.name]
+    return ba.arguments['hooks'].handed is not None
+
+
 def launched(launches, arguments, options, *, product: Product, whole: bool,
              selected: generation.Route | None = None, visible_epilogue: bool = False):
     """The launch of `launches` that runs the call (`arguments`, `options`) as `GROUPED` selects it,
-    ready to call, `APART` where a paired call runs apart, `XLA` where the hook needs the complete call
+    ready to call, `APART` where a paired call runs apart or its epilogue after its products, `XLA` where the
+    hook needs the complete call
     with its original row tables, or None where the usual transport retry or XLA program takes it:
     on the call's target, a CPU process's own (whose
     kernels run nowhere, so XLA's program takes every call and a kernel `generation.chosen` names raises)
@@ -474,7 +492,7 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
             selected.kernel in case.call.bound and not case.tiled_hooks(selected.kernel)):
         selected = selection.decided(GROUPED, case)
     finish = None
-    if visible_epilogue and selected.kernel == MosaicGmm.name:
+    if selected.kernel == MosaicGmm.name and (visible_epilogue or _hands_off(case.call)):
         selected, finish = _output_launch(case.call, selected, arguments, options)
     route = generation.published(selected)
     if (collected := _cache.KERNEL_WEIGHED.value) is not None:

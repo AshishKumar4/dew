@@ -801,22 +801,22 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         # Formed once a tile, the one tile its legality, its planned resources, its walk's price and the
         # launch read.
         formed = functools.cache(functools.partial(self._staged, ba, target=target))
-        # Each tile's verdict and launch, and each row its derivations of the call's own tile place however
-        # `fits` bounds them (`derivation.derived`'s `placed`), once a call (`tuning.once_a_call`), where no
-        # compile refused the call: a refusal reads the tile's ladder afresh.
+        # Each tile's verdict, launch and placed rows (`derivation.derived`'s) once a call (`once_a_call`) by
+        # its identity, no tracer of its arguments held, where no compile refused the call.
         held = not report.refusals_at(self, call, target) and not report.refusals_at(self, ba, target)
-        placed = (tuning.once_a_call(call, ("placed", candidate, target), dict)
+        identity = report._identity(self, call, target)
+        placed = (tuning.once_a_call(self, ("placed", identity, candidate, target), dict)
                   if held and admits is None and operands is None and walk is None else None)
 
         def admitted(tile: tiling.Tiles) -> bool:
             def judged() -> bool:
                 return candidate(ba, tile, target) and not self._refused(call, tile, target)
             # By its rule: a bound method equals another of its object and function.
-            return (tuning.once_a_call(call, ("admitted", candidate, target, tile), judged) if held
-                    else judged())
+            return (tuning.once_a_call(self, ("admitted", identity, candidate, target, tile), judged)
+                    if held else judged())
 
         def launched(tile: tiling.Tiles) -> resources.Launch:
-            return tuning.once_a_call(call, ("launched", target, tile),
+            return tuning.once_a_call(self, ("launched", identity, target, tile),
                                       lambda: self.launch_of(ba, tile, target))
         if walk is None and self._walks_alone(call):
             walk = functools.partial(self._walk_seconds, call, target=target)

@@ -6,6 +6,7 @@ import itertools
 import jax
 import jax.numpy as jnp
 import numpy as np
+from generation_support import COMPILES_ON_CPU
 
 from dew.nn.kernels import gemm, generation
 
@@ -67,3 +68,21 @@ def _unaligned_calls(depth: int, width: int, *, interpret: bool) -> tuple[dict, 
     }, (x, w, dy)
 
 
+@COMPILES_ON_CPU
+def test_a_dense_forward_of_a_depth_no_step_divides_compiles_at_a_narrow_matrix_block_for_an_h100():
+    """`mosaic_gpu.partial_runs`: a dense forward 200 deep, which no 64-deep step divides, at a one-warpgroup
+    64 x 32 tile, whose 32-column matrix block stages at 64 bytes and the rows' block with it (one swizzle
+    for both), a step two of their tiles deep: padded, it compiles for an H100, where its last step's partial
+    copy failed to lower ("a multiple of its tiling 32, but got 200")."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.templates.gemm import tiling
+
+    calls, operands = _unaligned_calls(200, 72, interpret=False)
+    call, _ = calls["200x72 dense forward"]
+    shapes = tuple(jax.ShapeDtypeStruct(operand.shape, operand.dtype) for operand in operands)
+    tile = tiling.Tiles(64, 32, 64, 4, 4, warpgroups=1, family="wgmma")
+    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
+          tuning.pinned({grouped_matmul.MosaicGmm: tile})):
+        lowered_for(call, shapes, "sm90").compile()

@@ -707,12 +707,26 @@ def test_a_gated_products_cotangent_is_stored_as_its_vjp_reads_it():
         assert stored == ["bfloat16"], (target, stored)
 
 
+GATED_EXPERTS = (196608, 2048, 512, 256)
+"""A step's gated experts layer: 196608 routed rows over 256 experts of 2048 to 512."""
+
+
 def _down_input_gradients(target: str) -> list:
-    """A gated experts layer's down projection's input gradient launches on `target` (a step's 196608 routed
-    rows over 256 experts of 2048 to 512), as its loss's gradient makes them: each one's bound arguments."""
+    """A gated experts layer's down projection's input gradient launches on `target` (`GATED_EXPERTS`), as
+    its loss's gradient makes them: each one's bound arguments."""
+    rows, depth, width, experts = GATED_EXPERTS
+    return [each.arguments.arguments for each in _gated_experts_launches(target)
+            if isinstance(each.op, grouped_matmul.MosaicGmm)
+            and each.arguments.arguments["tokens"].shape == (rows, depth)
+            and each.arguments.arguments["kernel"].shape == (experts, width, depth)]
+
+
+def _gated_experts_launches(target: str, extents: tuple[int, int, int, int] = GATED_EXPERTS) -> list:
+    """Every launch a gated experts layer's loss and its gradient make on `target` (of `extents`, rows, depth,
+    width and experts: `GATED_EXPERTS`)."""
     from dew.nn import moe
 
-    rows, depth, width, experts = 196608, 2048, 512, 256
+    rows, depth, width, experts = extents
     sizes = jnp.full((experts,), rows // experts, jnp.int32)
 
     def loss(x, gate, up, down):
@@ -724,9 +738,28 @@ def _down_input_gradients(target: str) -> list:
               jax.ShapeDtypeStruct((experts, width, depth), jnp.bfloat16))
     with generation.assumed(target), tuning.seen() as launched:
         jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2, 3)), *shapes)
-    return [each.arguments.arguments for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)
-            and each.arguments.arguments["tokens"].shape == (rows, depth)
-            and each.arguments.arguments["kernel"].shape == (experts, width, depth)]
+    return list(launched)
+
+
+def test_a_gated_experts_layers_hooks_hold_as_keys_and_travel_to_a_worker():
+    """A gated experts layer's grouped launches on a B300, forward and gradient, state their hooks as values
+    (`activations.gated_hook` and `rounded_gated`, `gemm._prologue_pulled`'s `PulledPrologue`,
+    `derivatives.bound_span`): each holds as a lowering's key (`tuning.holdable`, so a layer's launch is
+    traced and counted once) and pickles (a `dew-certify` worker process takes it). The three were closures,
+    which every layer traced and counted again on the main thread, none shipping to a worker. Its experts 64
+    wide, its down projection's input gradient's tile one read-out chunk, whose registers hold its pullback
+    (`pricing.READ_OUTS_HELD`)."""
+    import pickle
+
+    rows, depth, _, experts = GATED_EXPERTS
+    launches = _gated_experts_launches("sm103", (rows, depth, 64, experts))
+    stated = [each.arguments.arguments["hooks"] for each in launches
+              if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    hooks = [hook for held in stated for hook in (held.prologue, held.epilogue) if hook is not None]
+    assert len(hooks) >= 2, hooks
+    for hook in hooks:
+        assert tuning.holdable(hook), hook
+        pickle.dumps(hook)
 
 
 UNSEEN = {

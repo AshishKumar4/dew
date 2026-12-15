@@ -17,6 +17,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew import quantization
 from dew.mesh import LogicalAxes
 from dew.nn.activations import quick_gelu, swiglu_clamped
+from dew.nn.copies import read_narrow
 from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
 from dew.nn.flops import MissingFlopsCount, projection_flops
 from dew.nn.gated_mlp import named_gated_product
@@ -31,11 +32,14 @@ from dew.nn.moe import (
     expert_dispatch,
     expert_projection,
     fixed_router,
+    narrowed_before_dispatch,
+    pass_change,
+    pass_weights,
     renormalized_softmax,
     weighs_one,
 )
 from dew.nn.numerics import projection_role
-from dew.nn.precision import float32_dot_general
+from dew.nn.precision import at_least_fp32, exact_float32, float32_dot_general
 from dew.nn.residuals import Residual
 from dew.nn.sharding import declared
 
@@ -89,9 +93,13 @@ class GptOssExperts(nn.Module):
         down_bias = self.param("down_proj_bias",
                                declared(nn.initializers.zeros, FUSED_EXPERT_AXES["down_proj_bias"]),
                                (self.num_local_experts, self.hidden_size))
-        # Infer the shared compute dtype from every original operand, while
-        # keeping master kernels uncast for the projection's derivative rule.
+        # One compute dtype for every operand, inferred from the stored ones; each bank it narrows cast
+        # before the dispatch, through the step's copy where it holds one, as `ExpertMLP`'s are
+        # (`moe.narrowed_before_dispatch`), its biases added in their own dtype.
         compute_dtype = expert_compute_dtype(x, gate_up, gate_bias, down, down_bias, dtype=self.dtype)
+        gate_up, down = (read_narrow(self, name, bank, compute_dtype)
+                         if narrowed_before_dispatch(bank, compute_dtype) else bank
+                         for name, bank in (("gate_up_proj", gate_up), ("down_proj", down)))
         if weights.shape != indices.shape:
             raise ValueError(f"routing {indices.shape} does not describe weights {weights.shape}")
         parameters = (gate_up, gate_bias, down, down_bias)
@@ -161,6 +169,10 @@ class GptOssMLP(nn.Module):
     capacity_factor: float | None = None
     dtype: Dtype | None = None
     precision: PrecisionLike = None
+    pass_rows: int = 0
+    """Its router's rows of change on a loop's later passes (`Loop.router_deltas`, as
+    `moe.Router.pass_delta`), none outside a loop: `router_pass_delta` `[rows, hidden, experts]`, drawn at
+    zero, beside the router's own `router/kernel` and `router/bias`."""
 
     @nn.nowrap
     def model_flops(self, lengths) -> float:
@@ -183,9 +195,22 @@ class GptOssMLP(nn.Module):
             logits = Dense(self.num_local_experts, use_bias=True, dtype=self.dtype,
                            kernel_axes=("embed", "exp"), precision=self.precision, name="router",
                            dot_general=float32_dot_general)(x)
+        scored = {"router": self.variables["params"]["router"]}  # The parameters its scores read.
+        if self.pass_rows:
+            # A row a later pass of a loop, drawn at zero: a pretrained router routes every pass as it routed
+            # the first, its biased logits' change the pass's (`moe.pass_change`), summed in fp32 and
+            # rounded once to the logits' own dtype, which the experts' weights and the layer's output keep.
+            axes = ('groups', 'embed', 'exp')
+            delta = self.param('router_pass_delta', declared(nn.initializers.zeros, axes),
+                               (self.pass_rows, self.hidden_size, self.num_local_experts), jnp.float32)
+            scored["router_pass_delta"] = delta
+            if (weights := pass_weights()) is not None:
+                wide = x.astype(at_least_fp32(x.dtype))
+                change = pass_change(wide, delta, weights, precision=exact_float32(self.precision))
+                logits = (logits + change).astype(logits.dtype)
         k = self.num_experts_per_tok
         if weighs_one(k, normalized=True):  # Its weights renormalize over the chosen experts.
-            fixed_router((*self.path, "router"), self.variables["params"]["router"])
+            fixed_router((*self.path, "router"), scored)
         indices = chosen_experts(lambda: jax.lax.top_k(logits, k)[1], (*logits.shape[:-1], k), routes)
         return GptOssExperts(
             self.hidden_size, self.intermediate_size, self.num_local_experts,

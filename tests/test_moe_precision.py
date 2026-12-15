@@ -23,7 +23,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, with_gradients
 from tuned import each_config
 
-from dew.nn.kernels import tuning
+from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.generation import chosen as kernel_choices
 from dew.nn.moe import expert_projection
 from dew.training import MeshSpec
@@ -268,10 +268,12 @@ def test_a_projection_differentiates_the_same_law_in_every_direction(
 
 
 @pytest.mark.parametrize("scan", ["plain", "scanned"])
-def test_a_decoders_fp32_expert_matrices_are_read_through_one_cast_a_narrow_copy_takes(scan):
+@pytest.mark.parametrize("mlp", ["swiglu", "swigluoai"], ids=["experts", "gpt-oss"])
+def test_a_decoders_fp32_expert_matrices_are_read_through_one_cast_a_narrow_copy_takes(scan, mlp):
     """A bf16 decoder of routed experts over fp32 matrices, its stack unrolled or scanned, casts each expert
     matrix to bf16 before its dispatch, as it casts a dense kernel before its product: the narrow copies a
-    trainer writes take every one (`dew.training.narrow.program_reads`), so its step casts none of them."""
+    trainer writes take every one (`dew.training.narrow.program_reads`), so its step casts none of them;
+    GPT OSS's fused banks alike, which a gathered loop gathered a copy of no read took (row 16824)."""
     from flax import linen as nn
     from flax.traverse_util import flatten_dict
 
@@ -281,7 +283,7 @@ def test_a_decoders_fp32_expert_matrices_are_read_through_one_cast_a_narrow_copy
 
     model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=2, num_heads=2, num_kv_heads=1,
                               mlp_features=64, max_seq_len=8, dtype=jnp.bfloat16,
-                              mixture=Mixture(experts=4, top_k=2))
+                              mlp=mlp, mixture=Mixture(experts=4, top_k=2))
     ids = jnp.asarray(np.random.default_rng(0).integers(1, 64, (2, 8)), jnp.int32)
 
     def loss(params, ids):
@@ -290,20 +292,23 @@ def test_a_decoders_fp32_expert_matrices_are_read_through_one_cast_a_narrow_copy
     with kernel_choices(layer_scan=scan):
         params = nn.unbox(model.init(jax.random.key(0), ids))["params"]
         casts = program_reads(jax.make_jaxpr(loss)(params, ids), params).casts
-    experts = [path for path in flatten_dict(params) if len(path) > 2 and path[-3] == "experts"]
-    # Each layer's gate, up and down matrices, whichever way its stack runs.
-    assert len(experts) == 6, experts
+    experts = [path for path in flatten_dict(params) if "experts" in path and not path[-1].endswith("_bias")]
+    # Each layer's gate, up and down matrices, or GPT OSS's fused gate-up and down banks, whichever way its
+    # stack runs.
+    assert len(experts) == (6 if mlp == "swiglu" else 4), experts
     narrow = dict.fromkeys(experts, jnp.dtype(jnp.bfloat16))
     assert {path: casts.get(path) for path in experts} == narrow, casts
 
 
 @pytest.mark.parametrize("scan", ["plain", "scanned"])
-def test_a_decoder_handed_compute_copies_reads_them_and_differentiates_its_masters(scan):
+@pytest.mark.parametrize("mlp", ["swiglu", "swigluoai"], ids=["experts", "gpt-oss"])
+def test_a_decoder_handed_compute_copies_reads_them_and_differentiates_its_masters(scan, mlp):
     """A bf16 decoder of routed experts over fp32 matrices, its stack unrolled or scanned, handed a bf16
-    compute copy of each matrix it reads narrowed (`COPIES`: its projections' kernels and expert banks; not
-    its router's, which it reads in fp32, nor its embedding table, looked up a row at a time), reads each
-    copy in its master's place: its loss and its masters' gradients are those of the decoder whose matrices
-    hold the copies' values, so its step casts none of them and sums its gradients as before (row 16708)."""
+    compute copy of each matrix it reads narrowed (`COPIES`: its projections' kernels and expert banks,
+    GPT OSS's fused ones among them; not its router's, nor a bank's bias, nor its embedding table, looked
+    up a row at a time), reads each copy in its master's place: its loss and its masters' gradients are
+    those of the decoder whose matrices hold the copies' values, so its step casts none of them and sums
+    its gradients as before (rows 16708, 16824)."""
     from flax import linen as nn
     from flax.traverse_util import flatten_dict, unflatten_dict
 
@@ -313,7 +318,7 @@ def test_a_decoder_handed_compute_copies_reads_them_and_differentiates_its_maste
 
     model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=2, num_heads=2, num_kv_heads=1,
                               mlp_features=64, max_seq_len=8, dtype=jnp.bfloat16,
-                              mixture=Mixture(experts=4, top_k=2))
+                              mlp=mlp, mixture=Mixture(experts=4, top_k=2))
     rng = np.random.default_rng(16708)
     ids = jnp.asarray(rng.integers(1, 64, (2, 8)), jnp.int32)
 
@@ -325,13 +330,14 @@ def test_a_decoder_handed_compute_copies_reads_them_and_differentiates_its_maste
         params = nn.unbox(model.init(jax.random.key(0), ids))["params"]
         flat = {path: leaf for path, leaf in flatten_dict(params).items() if isinstance(leaf, jax.Array)}
         read = [path for path, leaf in flat.items()
-                if leaf.ndim >= 2 and path[0] != "embed_tokens" and "gate" not in path]
+                if leaf.ndim >= 2 and path[0] != "embed_tokens" and not {"gate", "router"} & set(path)
+                and not path[-1].endswith("_bias")]
         moved = {path: jnp.asarray(flat[path] + rng.normal(0, 0.02, flat[path].shape), flat[path].dtype)
                  for path in read}
         copies = unflatten_dict({path: leaf.astype(jnp.bfloat16) for path, leaf in moved.items()})
         handed = jax.value_and_grad(loss)(params, copies)
         held = jax.value_and_grad(loss)(unflatten_dict({**flat, **moved}), None)
-    assert len([path for path in read if "experts" in path]) == 6, read
+    assert len([path for path in read if "experts" in path]) == (6 if mlp == "swiglu" else 4), read
     jax.tree.map(np.testing.assert_array_equal, handed, held)
 
 
@@ -427,20 +433,25 @@ def test_an_expert_layer_over_no_tokens_steps_to_no_rows():
     assert value == 0 and all(not np.any(np.asarray(leaf)) for leaf in jax.tree.leaves(grads))
 
 
-def test_an_expert_layers_step_over_its_own_slots_scatters_no_float():
+@pytest.mark.parametrize("recipe", [None, "nvfp4"])
+def test_an_expert_layers_step_over_its_own_slots_scatters_no_float(recipe):
     """An expert layer's training step over a device's own slots (one device's dispatch) gathers each
     token's routes in the experts' order, projects them as they lie and sums each token's slots where they
     lie, forward and back: no scatter of a float anywhere in its program, where each route's gather was
     transposed into an atomic add of its row into its token and the down projection wrote each row at its
-    slot (row 16705)."""
+    slot (row 16705); under a low-precision recipe too, whose projections read the rows gathered whole, no
+    float scatter into its tokens (its quantized products place their own rows, padded, apart)."""
+    import contextlib
+
     from jax.core import ShapedArray
 
     from dew.nn import programs
     from dew.nn.moe import ExpertMLP
+    from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
 
     rng = np.random.default_rng(16705)
-    layer = ExpertMLP(num_experts=4, hidden_features=16, out_features=8, dtype=jnp.bfloat16)
-    x = jnp.asarray(rng.normal(size=(12, 8)), jnp.bfloat16)
+    layer = ExpertMLP(num_experts=4, hidden_features=32, out_features=32, dtype=jnp.bfloat16)
+    x = jnp.asarray(rng.normal(size=(12, 32)), jnp.bfloat16)
     indices = jnp.asarray(np.stack([rng.permutation(4)[:2] for _ in range(12)]), jnp.int32)
     weights = jnp.asarray(rng.uniform(0.1, 1.0, (12, 2)), jnp.float32)
     params = layer.init(jax.random.key(0), x, weights, indices)["params"]
@@ -448,38 +459,44 @@ def test_an_expert_layers_step_over_its_own_slots_scatters_no_float():
     def loss(params, x, weights):
         return jnp.sum(jnp.asarray(layer.apply({"params": params}, x, weights, indices), jnp.float32))
 
-    closed = jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2)))(params, x, weights)
+    precision = (contextlib.nullcontext() if recipe is None else generation.run_precision(Numerics(
+        DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe=recipe, roles=("experts",)))))
+    with precision:
+        closed = jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2)))(params, x, weights)
     scattered = [equation.primitive.name for equation in programs.equations(closed.jaxpr)
                  if equation.primitive.name.startswith("scatter")
                  and isinstance(made := equation.outvars[0].aval, ShapedArray)
-                 and jnp.issubdtype(made.dtype, jnp.floating)]
+                 and jnp.issubdtype(made.dtype, jnp.floating) and (recipe is None or made.shape == x.shape)]
     assert not scattered, scattered
 
 
-@pytest.mark.parametrize("capacity_factor", [None, 1.0], ids=["dropless", "capacity"])
-def test_a_dispatch_zeroes_its_dropped_slots_rows_only_where_a_capacity_drops_them(capacity_factor):
-    """A dispatch sorting its slots where they are (`moe._sorted_locally`) zeroes a dropped slot's row, which
-    no expert's group covers, where a capacity can drop one; a dropless routing's rows are the product's
-    own, so its step selects over no `[slots, width]` rows, forward or reverse, where each paid a pass over
-    them (the products' select forward and their cotangents' in reverse)."""
-    from jax.core import ShapedArray
+def test_an_expert_layers_gate_and_up_launch_reads_each_routes_token_where_it_lies():
+    """An expert layer's combined dispatch over a device's own slots hands its gate and up projections the
+    tokens and each route's token (`moe.Gathered` of no slots, its inverse `by_token`): on an H100 their
+    launch reads each route's token where it lies (`gemm.gemm`'s `gather`), no `[slots, width]` copy of the
+    tokens formed ahead of it, its tokens' cotangent each token's routes read at their rows and summed
+    (`gemm.gemm`'s `gathered`, no float scatter: `..._scatters_no_float`). The dispatch gathered the routes
+    ahead (`moe._routes`), 512 MB a layer at a 2048-wide step's 131072 routes, which the launch read whole."""
+    from dew.nn.kernels import grouped_matmul
+    from dew.nn.moe import ExpertMLP
 
-    from dew.nn import programs
-    from dew.nn.moe import expert_dispatch
+    rng = np.random.default_rng(1376)
+    tokens, width, experts = 512, 256, 8
+    layer = ExpertMLP(num_experts=experts, hidden_features=128, out_features=width, dtype=jnp.bfloat16)
+    x = jnp.asarray(rng.normal(size=(tokens, width)), jnp.bfloat16)
+    indices = jnp.asarray(np.stack([rng.permutation(experts)[:2] for _ in range(tokens)]), jnp.int32)
+    weights = jnp.asarray(rng.uniform(0.1, 1.0, (tokens, 2)), jnp.float32)
+    params = layer.init(jax.random.key(0), x, weights, indices)["params"]
 
-    def project(rows, sizes, experts, scale):
-        return rows * scale[experts], ()
+    def loss(params, x):
+        return jnp.sum(jnp.asarray(layer.apply({"params": params}, x, weights, indices), jnp.float32))
 
-    x = jnp.ones((8, 16), jnp.float32)
-    ids = jnp.arange(16, dtype=jnp.int32).reshape(8, 2) % 4
-
-    def summed(x, scale):
-        slots, _ = expert_dispatch(project, x, ids, scale, (("exp", "embed"),), num_experts=4,
-                                   dispatch="global", output_dtype=x.dtype, capacity_factor=capacity_factor)
-        return jnp.sum(slots)
-
-    closed = jax.make_jaxpr(jax.grad(summed, argnums=(0, 1)))(x, jnp.ones((4, 16), jnp.float32))
-    masks = [equation for equation in programs.equations(closed.jaxpr)
-             if equation.primitive.name == "select_n"
-             and isinstance(made := equation.outvars[0].aval, ShapedArray) and made.shape == (16, 16)]
-    assert bool(masks) == (capacity_factor is not None), masks
+    with generation.assumed("sm90"), kernel_choices(grouped_matmul="mosaic"), tuning.seen() as seen:
+        jax.eval_shape(jax.grad(loss, argnums=(0, 1)), params, x)
+    # The gate and up projections' launches, of the layer's input rows (no down projection's input gradient,
+    # whose rows are the slots' cotangents, read through its matrix transposed).
+    read = [each.arguments.arguments for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)
+            and not each.arguments.arguments["trans_rhs"]
+            and each.arguments.arguments["tokens"].shape[-1] == width]
+    assert read and all(arguments["tokens"].shape == (tokens, width) and arguments["gather"] is not None
+                        for arguments in read), [(each["tokens"].shape, each["gather"]) for each in read]

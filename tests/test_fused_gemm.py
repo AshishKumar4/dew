@@ -112,9 +112,9 @@ def test_a_formed_single_outputs_launch_seconds_are_its_launchs_own():
 
 def test_a_routed_pairs_launch_seconds_are_its_launchs_own():
     """`fused_gemm.launch_seconds` of a mixture of experts' gate and up pair (`moe.ExpertMLP`'s apart arm:
-    its routes' rows gathered ahead into their experts' order, `moe._routes`, 64 experts' banks) at the walk
-    its own launch takes on an H100: its groups priced as the routed call's, where one dense group's walk
-    differs."""
+    its tokens read where they lie as their routes' rows, `moe._routes`, 64 experts' banks) at the walk its
+    own launch takes on an H100: its groups and gathered rows priced as the routed call's, where one dense
+    group's walk differs."""
     from dew.nn import moe
     from dew.nn.kernels import grouped_matmul, tuning
 
@@ -134,7 +134,7 @@ def test_a_routed_pairs_launch_seconds_are_its_launchs_own():
                    and each.arguments.arguments.get("paired") is not None)
         assert isinstance(own.op, grouped_matmul.MosaicGmm)
         launched = own.op.derived_seconds(own.arguments, target)
-        routed = walked(target=target, groups=experts)
+        routed = walked(target=target, groups=experts, gathered=tokens)
         dense = walked(target=target)
     assert launched is not None and routed == launched != dense, (routed, launched, dense)
 

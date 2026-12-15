@@ -750,31 +750,35 @@ def _named_gather(operand: jax.Array, *, spec: jax.sharding.PartitionSpec) -> ja
 
 
 def narrowly(move: Callable[[jax.Array], jax.Array], operand: jax.Array,
-             dtype: jax.typing.DTypeLike | None) -> jax.Array:
+             dtype: jax.typing.DTypeLike | None, *, copied: bool = False) -> jax.Array:
     """`move(operand)`, a move of `operand`'s elements between devices (a gather: no arithmetic), its bits in
     `dtype` alone where `dtype` is a float narrower than `operand`'s: its value `operand` rounded to `dtype`
     and held in `operand`'s dtype, what a reader computing in `dtype` reads of it bit for bit, and its
     derivative `move`'s of `operand` itself, so each cotangent reaching it is summed, and moved back (a
     gather's reduce-scatter), in `operand`'s dtype, never rounded to `dtype`. `move(operand)` elsewhere. The
     one narrow move: an expert dispatch's banks (`dew.nn.moe`) and a looped block's gathered copy
-    (`gathered_over`)."""
+    (`gathered_over`). `copied`, where a step's copy of `operand` takes the narrowing's place once a plan
+    holds one (a looped block's gathered read, handed the copy): the cast is a narrowing read
+    (`NARROW_READ`), which a plan copies; else (a dispatch's gather, which reads the master) it is none, so no
+    plan holds a copy no read takes (row 16824)."""
     if dtype is None or not narrower(jnp.dtype(dtype), operand.dtype):
         return move(operand)
-    return _narrow_move(move, operand, jnp.dtype(dtype))
+    return _narrow_move(move, operand, jnp.dtype(dtype), copied)
 
 
-def _moved_narrow(move: Callable[[jax.Array], jax.Array], operand: jax.Array, dtype: jnp.dtype) -> jax.Array:
+def _moved_narrow(move: Callable[[jax.Array], jax.Array], operand: jax.Array, dtype: jnp.dtype,
+                  copied: bool) -> jax.Array:
     from dew.nn.protocols import NARROW_READ
 
-    # The narrowing a step's copy of the operand would stand in for, marked on the cast itself.
-    with jax.named_scope(NARROW_READ):
+    # The narrowing a step's copy of the operand would stand in for, marked on the cast itself where it does.
+    with jax.named_scope(NARROW_READ) if copied else contextlib.nullcontext():
         narrowed = operand.astype(dtype)
     return move(narrowed).astype(operand.dtype)
 
 
 _narrow_move = bind(
-    Statement("test_a_stored_expert_primal_holds_every_order", nondiff_argnums=(0, 2),
-              meaning=lambda move, operand, dtype: move(operand)),
+    Statement("test_a_stored_expert_primal_holds_every_order", nondiff_argnums=(0, 2, 3),
+              meaning=lambda move, operand, dtype, copied: move(operand)),
     Realization(_moved_narrow, kind=KernelGlue()))
 
 
@@ -871,8 +875,13 @@ def gathered_over(x: jax.Array, spec: jax.sharding.PartitionSpec, axes: str | Co
     # beside it: one reduce-scatter a matrix after the passes, never an all-reduce of the whole.
     own = jax.sharding.PartitionSpec(*(split.get(dim) for dim in range(x.ndim)))
     out = jax.sharding.PartitionSpec(*(None,) * x.ndim, reduced=frozenset(stacked))
-    return jax.shard_map(lambda shard: narrowly(functools.partial(_all_gathered, spec=own), shard, dtype),
-                         in_specs=own, out_specs=out, axis_names=set(stacked), check_vma=False)(placed)
+
+    def gathered(shard):
+        # A step's copy takes this narrowing's place once a plan holds one (`narrowly`'s `copied`).
+        return narrowly(functools.partial(_all_gathered, spec=own), shard, dtype, copied=True)
+
+    return jax.shard_map(gathered, in_specs=own, out_specs=out, axis_names=set(stacked),
+                         check_vma=False)(placed)
 
 
 def stacked_axes(mesh: jax.sharding.AbstractMesh | jax.sharding.Mesh, axes: Collection[str]
