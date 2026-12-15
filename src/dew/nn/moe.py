@@ -300,13 +300,14 @@ ROUTED_SUPPORTS: tuple[Requirement[RoutedCase], ...] = (
     Requirement('capability', lambda case: case.placed,
                 "the rows' launches need a CUDA GPU of sm80 or later", row=INHERENT),
     Requirement('placement', lambda case: case.whole,
-                "a mesh axis splits the routes, across which a token's table reads its rows", row=INHERENT),
+                "a mesh axis splits the routes, across which a token's table reads its rows", row=INHERENT,
+                kind='handoff'),
     Requirement('dtype', lambda case: case.dtype in ROUTED_DTYPES,
                 lambda case: f"the launches read bf16, fp16 or fp32 rows, not {case.dtype}", row=INHERENT,
                 kind='handoff'),
 )
-"""What the routed sums' launches need of a call: rows of another dtype (a float64 truth's) handed to XLA's
-sums even where the launches are named."""
+"""What the routed sums' launches need of a call: routes a mesh splits, and rows of another dtype (a float64
+truth's), handed to XLA's sums even where the launches are named."""
 
 ROUTED: Op[RoutedCase] = Op(
     generation.Choice.ROUTED_SUM, (Kernel('pallas', ROUTED_SUPPORTS), Kernel('xla', (), generic=True)),
