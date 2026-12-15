@@ -65,7 +65,7 @@ from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.norms import RMSNorm
 from dew.nn.precision import accumulated, accurate_exp, at_least_fp32, broadcast_summed, float32_dot_general
 from dew.nn.residuals import Residual, recurrence_output
-from dew.nn.sharding import explicit_spec, rows_like
+from dew.nn.sharding import explicit_spec, rows_like, varying_like
 from dew.nn.ssm import UNROLLED, affine_states
 
 CHUNK_SIZE = UNROLLED
@@ -180,8 +180,10 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, chunk_size: int =
         out = out.reshape(batch, length + pad, channels)[:, :length] + skip
         return out.astype(dtype), last
     steps = tuple(chunks(t) for t in (x, dt, B, C, resets))
-    carried = (rows_like(jnp.zeros((batch, channels, A.shape[-1]), work), x) if state is None
-               else jnp.asarray(state, work))
+    # The state carried as every step's operand varies (`varying_like`): inside a shard_map that checks
+    # varying axes, a step's state varies as its rows do, which a carry must enter as.
+    carried = varying_like(rows_like(jnp.zeros((batch, channels, A.shape[-1]), work), x) if state is None
+                           else jnp.asarray(state, work), *steps, A)
     if pad:
         # The padding's tokens carry the state by selection: the final state the last token's, bit for bit
         # (a padded step's `1 h + 0` turned `-0` to `+0`, row 13721).

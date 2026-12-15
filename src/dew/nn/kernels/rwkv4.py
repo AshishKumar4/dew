@@ -22,7 +22,7 @@ import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
 from dew.nn.precision import at_least_fp32
-from dew.nn.sharding import grouped_heads, manual_map
+from dew.nn.sharding import grouped_heads, manual_map, varying_like
 
 from .generation import Choice
 from .recurrence_chunk import ChannelCase, _per_product
@@ -81,8 +81,10 @@ def _parameters(time_decay, time_first, key, value, state):
     work = at_least_fp32(dtype)
     batch, _, channels = key.shape
     if state is None:
-        state = jnp.stack([jnp.zeros((batch, channels), work), jnp.zeros((batch, channels), work),
-                           jnp.full((batch, channels), EMPTY, work)], axis=1)
+        # An empty state enters as the call's operands vary (`varying_like`), a checked map's rows.
+        empty = (jnp.zeros((batch, channels), work), jnp.zeros((batch, channels), work),
+                 jnp.full((batch, channels), EMPTY, work))
+        state = varying_like(jnp.stack(empty, axis=1), key, value)
     return (-jnp.exp(jnp.asarray(time_decay, work)), jnp.asarray(time_first, work),
             jnp.asarray(state, work), dtype)
 

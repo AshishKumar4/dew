@@ -8,7 +8,7 @@ import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
 from dew.nn.precision import at_least_fp32
-from dew.nn.sharding import grouped_heads, manual_map
+from dew.nn.sharding import grouped_heads, manual_map, varying_like
 
 from . import recurrence
 from .generation import Choice
@@ -56,7 +56,9 @@ def diagonal_scan(x, g, state=None, *, chunk_size: int = CHUNK_SIZE, starts=None
             return _diagonal_portable(x, g, state, starts, chunk_size)
         rows, _ = grouped_heads((*x.shape[:2], 1, x.shape[-1]), 1)
         three, two = P(rows, None, None), P(rows, None)
-        held = state if state is not None else jnp.zeros((x.shape[0], x.shape[-1]), jnp.float32)
+        # A zero state enters as the call's operands vary (`varying_like`), a checked map's rows.
+        held = state if state is not None else varying_like(jnp.zeros((x.shape[0], x.shape[-1]),
+                                                                       jnp.float32), x, g)
         operands = (x, g, held, *([] if starts is None else [starts]))
         return manual_map(template, (three, three, two, two)[:len(operands)], (three, two))(*operands)
 

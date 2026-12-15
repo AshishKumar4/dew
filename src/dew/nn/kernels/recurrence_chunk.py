@@ -58,6 +58,7 @@ from dew.nn.sharding import (
     rows_like,
     rows_spec,
     shard_shapes,
+    varied_alike,
     varying,
     varying_like,
 )
@@ -767,8 +768,17 @@ class PortCase:
         return fla_gdn.WIDEST_KEYS if self.dtype.itemsize == 2 else fla_gdn.WIDEST
 
 
-_VARYING = ("a shard_map that checks varying axes holds the operands, and a Pallas call states no varying "
-            "type for its results")
+class Varied(Protocol):
+    @property
+    def varying(self) -> bool: ...
+
+
+def _varying[C: Varied]() -> Requirement[C]:
+    """A varying call in a checked `shard_map`, which natively launched kernels take, each typing its results
+    as its operands vary (`launches._typed`), its operands varied alike first (`_per_product`)."""
+    return Requirement('varying', lambda case: not case.varying or generation.backend() in ('gpu', 'tpu'),
+                       "a checked shard_map's varying operands, interpreted: Pallas's interpreter traces a "
+                       "launch's body apart from the map, its axes bound to none", row=INHERENT)
 _TRITON = ("no CUDA GPU Dew's Triton kernels run on (sm80 or later): off one the port's kernels "
            "interpret, as the CPU suite runs them where a call names the port")
 
@@ -785,7 +795,7 @@ class ChannelCase:
     @staticmethod
     def selector(choice: Choice, operands: str, row: str) -> Op["ChannelCase"]:
         needs: tuple[Requirement[ChannelCase], ...] = (
-            Requirement('varying', lambda case: not case.varying, _VARYING, row='ledger 822'),
+            _varying(),
             Requirement('gpu', lambda case: case.family is not None,
                         "no GPU of an instruction family the template's bundles cover: off one the template "
                         "interprets, as the CPU suite runs it where a call names it", row=INHERENT,
@@ -873,9 +883,6 @@ TRANSITION: Requirement[PortCase] = Requirement('transition', lambda case: not c
 """A call of a transition of its own handed to the portable math before any kernel's needs are asked: a
 kernel a call names refuses no such call (`selection`'s order)."""
 
-VARYING: Requirement[PortCase] = Requirement('varying', lambda case: not case.varying, _VARYING,
-                                             row='ledger 822')
-
 PORT_SUPPORTS: tuple[Requirement[PortCase], ...] = (
     TRANSITION,
     Requirement('reads', lambda case: not case.reads, READS_HANDOFF, row=INHERENT, kind='handoff'),
@@ -884,7 +891,7 @@ PORT_SUPPORTS: tuple[Requirement[PortCase], ...] = (
                 "chunk_gated_delta_rule and chunk_kda, the template's delta-rule mainloop): no delta rule (a "
                 "gated linear attention, a rated scan with its keys normed or scaled) or no decay (the plain "
                 "delta rule), which the portable math runs", row=INHERENT, kind='handoff'),
-    VARYING,
+    _varying(),
     Requirement('float64', lambda case: case.dtype != jnp.float64,
                 "float64 operands, whose rule is the reference math itself", row=INHERENT),
     Requirement('key_width', lambda case: case.key_width <= case.widest,
@@ -904,12 +911,10 @@ PORT_SUPPORTS: tuple[Requirement[PortCase], ...] = (
 """What the port (`fla_rule`) needs of a rule's call: the gated delta rule, a decay with the delta rule (the
 other forms hand over to the portable math, the call's route reporting it); a GPU Dew's Triton kernels run on,
 any of them (no target's row names it, so no GPU falls to the portable math's step), and every shape, dtype,
-chunk size and mesh,
-except inside a caller's `shard_map` that checks varying axes over operands that vary, where a Pallas call,
-which states no varying type for its results, cannot run; float64 operands, whose rule is the reference math
-itself; and keys wider than the port takes in their dtype. Packed documents take the port at any bound: it
-stores the memories by where they pass, as many as the tokens' chunks, a row's and one, whatever the bound
-(`chunked_launch.Sequences`)."""
+chunk size and mesh, a caller's `shard_map` that checks varying axes among them where the kernels launch
+natively (`_varying`); not float64 operands, whose rule is the reference math itself, nor keys wider than the
+port takes in their dtype. Packed documents take the port at any bound: it stores the memories by where they
+pass, as many as the tokens' chunks, a row's and one, whatever the bound (`chunked_launch.Sequences`)."""
 
 FLA_PORT = Kernel[PortCase]('fla', PORT_SUPPORTS)
 """Dew's port of fla's kernels (`fla_rule`)."""
@@ -1049,7 +1054,7 @@ def _unrated(case: PortCase) -> bool:
 
 
 MOSAIC_SUPPORTS: tuple[Requirement[PortCase], ...] = (
-    TRANSITION, VARYING,
+    TRANSITION, _varying(),
     # On a TPU the Pallas scan keeps the unrated scans it takes, each of its requirements read (its chunk's
     # too, row 16596): the template on a TPU core is timed against the portable math on the gated delta rule,
     # not against the scan.
@@ -1072,7 +1077,7 @@ TPU_PORT_SUPPORTS: tuple[Requirement[PortCase], ...] = (
     Requirement('unrated_scan', _unrated,
                 "the TPU Pallas scan takes a scalar-decay recurrence without the delta rule (Mamba-3 and "
                 "unrated scans), not a delta rule or per-key decay", row=INHERENT, kind='handoff'),
-    VARYING,
+    _varying(),
     Requirement('float64', lambda case: case.dtype != jnp.float64,
                 "float64 operands, whose scan is the reference math itself", row=INHERENT),
     Requirement('readout',
@@ -1667,6 +1672,10 @@ def _per_product(kernel_of: Callable[..., str], run, *operands, parameters: tupl
     forward = kernel_of('forward')
     if forward == 'xla' and _portable_training(kernel_of):
         return run(forward, *operands)
+    # Each operand varies as the call's do (a checked map's), its varying cast's transpose summing a
+    # replicated operand's cotangent over the map, where a kernel's pullback forms each shard's own.
+    leaves, structure = jax.tree.flatten(operands)
+    operands = jax.tree.unflatten(structure, varied_alike(leaves))
 
     def training(*operands, **held):
         # Selected and certified as reverse mode runs it, its forward and pullback (`launch_report.pulled`),
@@ -1820,8 +1829,8 @@ def fla_rule(query, key, value, g, beta, state=None, *, starts=None, max_segment
     query, key, value, beta = (x.astype(dtype) for x in (query, key, value, beta))
     g = g.astype(jnp.float32)
     B, _, Hv, Dv = value.shape
-    state = (jnp.zeros((B, Hv, key.shape[-1], Dv), jnp.float32) if state is None
-             else state.astype(jnp.float32))
+    state = (varying_like(jnp.zeros((B, Hv, key.shape[-1], Dv), jnp.float32), query, key, value, g, beta)
+             if state is None else state.astype(jnp.float32))
     segments = None if starts is None else query.shape[1] if max_segments is None else max_segments
     starts = jnp.zeros(query.shape[:2], bool) if starts is None else jnp.asarray(starts, bool)
     four, three, memory, decays, resets = _shard_specs(value.shape, key.shape[2], g.ndim)
@@ -2145,11 +2154,8 @@ class ScanCase:
     turns: int = 0
 
 
-SCAN_VARYING: Requirement[ScanCase] = Requirement('varying', lambda case: not case.varying, _VARYING,
-                                                  row='ledger 822')
-
 SSD_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
-    SCAN_VARYING,
+    _varying(),
     Requirement('float64', lambda case: case.dtype != jnp.float64,
                 "float64 operands, whose scan is the reference math itself", row=INHERENT),
     Requirement('widths', lambda case: all(width >= 16 and width & (width - 1) == 0 for width in case.widths),
@@ -2159,9 +2165,8 @@ SSD_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
     Requirement('precision', _port_precision, _PORT_PRECISION, row=INHERENT, kind='handoff'),
     Requirement('forked', lambda case: not case.forked, SSD_PORT_FORKED.detail, row=INHERENT),
 )
-"""What mamba_ssm's kernels (`mamba_ssd.ssd_scan`) need of a scan: no caller's `shard_map` that checks
-varying axes over operands that vary,
-where a Pallas call, which states no varying type for its results, cannot run; no float64 operands,
+"""What mamba_ssm's kernels (`mamba_ssd.ssd_scan`) need of a scan: a caller's `shard_map` that checks
+varying axes over operands that vary only where they launch natively (`_varying`); no float64 operands,
 whose scan is the reference math itself; head widths, state widths and chunks that are powers of
 two of at least 16, the smallest block Triton's dot takes (a call's head and state widths padded to them,
 `_rated_scan`); a GPU Dew's Triton kernels run on, any of them; and no forked call."""
@@ -2291,7 +2296,7 @@ def scan_kernel(query, key, value, g, beta, state=None, starts=None, *, chunk_si
 SSD_PORT = Kernel[ScanCase]('pallas', SSD_SUPPORTS)
 """Dew's port of mamba_ssm's SSD kernels (`mamba_ssd.ssd_scan`)."""
 
-SCAN: Op[ScanCase] = Op(Choice.SSD, (Kernel('mosaic_gpu', (SCAN_VARYING, TPU_RATED, *TEMPLATE_SUPPORTS)),
+SCAN: Op[ScanCase] = Op(Choice.SSD, (Kernel('mosaic_gpu', (_varying(), TPU_RATED, *TEMPLATE_SUPPORTS)),
                                SSD_PORT, TPU_SCAN,
                                Kernel('xla', (), generic=True)))
 """The rated scan's selector: the first of its kernels that takes the call, by what each takes (no table of
@@ -2365,7 +2370,9 @@ TEMPLATE_DTYPES = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jn
 """The operand dtypes the selective template takes: its operands' and B's and C's alike."""
 
 SELECTIVE_SUPPORTS: tuple[Requirement[SelectiveCase], ...] = (
-    Requirement('varying', lambda case: not case.varying, _VARYING, row='ledger 822'),
+    Requirement('varying', lambda case: not case.varying, "a shard_map that checks varying axes holds the "
+                "operands: the backward adds into refs, which a Mosaic GPU launch takes no varying one of",
+                row=INHERENT),
     Requirement('gpu', lambda case: case.family is not None,
                 "no GPU of an instruction family the template's bundles cover: off one the template "
                 "interprets, as the CPU suite runs it where a call names it", row=INHERENT, kind='measured'),
