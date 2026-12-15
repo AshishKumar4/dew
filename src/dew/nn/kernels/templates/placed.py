@@ -3,6 +3,7 @@ a step ahead of the consumers that read their results and give them their left o
 in tensor memory, on the toolkit's tcgen05 rings (`mosaic_sm100.Tcgen05Rings`): the attention forward's rows
 (`ROWS`)."""
 
+import copy
 import dataclasses
 import functools
 from collections.abc import Callable, Mapping, Sequence
@@ -594,13 +595,14 @@ class HandOffs:
 
 def walked_products(products: Sequence[mosaic.Product], kept: tuple[str, ...]) -> WalkedProducts:
     """`products` as a walk tcgen05 places (`WalkedProducts`) whose sums are `kept`; raises for any other set:
-    two fresh products issued ahead from tiles of the program's into `SCORES` and `COTANGENTS`, a product
-    onto each of `kept`'s sums from an ahead product's narrowed turn, at most one fused `DQ`."""
+    fresh products issued ahead from tiles of the program's into `SCORES` and `COTANGENTS` (`SCORES` alone
+    where no kept product reads their cotangents: a dK/dV launch's dV pass, `Tcgen05KeysFirst.passed`), a
+    product onto each of `kept`'s sums from an ahead product's narrowed turn, at most one fused `DQ`."""
     ahead = tuple(product for product in products if product.ahead)
     summed = tuple(product for product in products if product.accumulate)
     fused = [product for product in products if not product.ahead and not product.accumulate]
     intos = tuple(product.into for product in ahead)
-    if not (intos == (SCORES, COTANGENTS)
+    if not (intos in ((SCORES, COTANGENTS), (SCORES,))
             and all(not product.accumulate and product.left is not None for product in ahead)
             and sorted(product.into for product in summed) == sorted(kept)
             and all(product.left in intos for product in summed)
@@ -944,6 +946,22 @@ class Tcgen05KeysFirst(Tcgen05Walked):
     consumers = COMPUTE
     holds_keys = True
     kept_sums = (DK, DV)
+
+    def passed(self, *, keys: bool) -> "Tcgen05KeysFirst":
+        """This walk as one pass of a dK/dV launch apart by output (`BackwardTiles.outputs`), its sums the
+        pass's alone: dK's (`keys`, beside the scores and their cotangents issued ahead) or dV's (beside the
+        scores alone), so either holds its whole width in tensor memory beside its turns (a width-256 head's
+        dK and dV together past it); one walk a pass and family, as the family is one."""
+        return _passed(self, keys)
+
+
+@functools.cache
+def _passed(walk: Tcgen05KeysFirst, keys: bool) -> Tcgen05KeysFirst:
+    """`walk.passed(keys=keys)`, made once."""
+    passed = copy.copy(walk)
+    passed.kept_sums = (DK,) if keys else (DV,)
+    passed.name = f"{walk.name}.{'keys' if keys else 'values'}"
+    return passed
 
 
 class Tcgen05PairedKeys(Tcgen05KeysFirst):

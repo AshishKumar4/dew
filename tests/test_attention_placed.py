@@ -442,8 +442,9 @@ def test_a_blackwell_forward_moves_part_of_its_exponentials_onto_the_lanes():
 
 @INTERPRETS
 def test_the_walked_backward_at_width_256_holds_check_1_interpreted():
-    """Causal B200 walked backward at width 256 (`tcgen05.queries` whole-width + `tcgen05.keys` split)
-    holds Check 1."""
+    """Causal B200 walked backward at width 256 (`tcgen05.queries` whole-width + `tcgen05.keys` apart by
+    output: a pass of dK, its scores and their cotangents, and one of dV, its scores alone, each its sum's
+    whole width in tensor memory, where dK and dV together pass it) holds Check 1."""
     spans = template.spans(256, 256, 1, **CALLS["causal"])
     target = generation.gpu_target("sm100")
     with generation.assumed(target):
@@ -454,7 +455,7 @@ def test_the_walked_backward_at_width_256_holds_check_1_interpreted():
         derived = op.derived(ba, target)
     assert offered == {"tcgen05.keys", "tcgen05.keys.pair"}
     assert (derived is not None and derived.family == "tcgen05.queries" and derived.columns == 1
-            and derived.dkv.columns == 2)
+            and derived.dkv.columns == 1 and derived.outputs), derived
     _check_spans("causal", spans, (1, 256, 2, 1), interpret=True, backward=True, width=256,
                  pins=(None, None), target=target)
 

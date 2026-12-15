@@ -184,9 +184,14 @@ def dq_joined(reads: bool, weight: float | None = None, registers: int | None = 
 
 def placed_scratch(family: mosaic.Family, walked: int, dtype, fused: tuple[int, ...], kept: tuple[int, ...]
                    ) -> dict:
-    """Product scratch dict for role-placed backward launches, or empty dict elsewhere."""
+    """Product scratch dict for role-placed backward launches, or empty dict elsewhere: `kept` each sum's
+    columns its walk could keep (dK's and dV's keys first, dQ's queries first), those it keeps taken (a pass
+    of a launch apart by output its one, `placed.Tcgen05KeysFirst.passed`)."""
     if not family.places_on_role:
         return {}
+    names = (placed.DK, placed.DV) if placed.walked(family).holds_keys else (placed.DQ,)
+    kept = tuple(columns for name, columns in zip(names, kept, strict=True)
+                 if name in placed.walked(family).kept_sums)
     return {"products": (family.consumers, fused, ((walked, dtype),), (walked, walked), kept)}
 
 
@@ -435,12 +440,16 @@ class BackwardTiles:
     lowered: int | None = None
     """That launch's lowered warpgroup's registers a thread (its issuer's, loaders' and reducers' warps)
     where certification climbed to them; its derivation's own where None."""
+    outputs: bool = False
+    """Its dK/dV launch apart by output (`placed.Tcgen05KeysFirst.passed`): a pass of dK, its scores and their
+    cotangents issued ahead, then one of dV, its scores alone, each its sum's whole width in tensor memory
+    (a width-256 head's dK and dV together past it), in place of column launches each walking both."""
 
     @property
     def dq(self) -> "BackwardTiles":
         """A dQ kernel's static schedule is independent of dKV's layout overrides."""
         return dataclasses.replace(self, dkv_family=None, dkv_consumers=None, dkv_blocks=None,
-                                   dkv_stages=None, dkv_columns=None)
+                                   dkv_stages=None, dkv_columns=None, outputs=False)
 
     @property
     def dkv(self) -> "BackwardTiles":

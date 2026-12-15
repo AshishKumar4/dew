@@ -134,7 +134,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     mixed_operands,
     named_layouts,
     peaks_tiles,
-    placed_scratch,
     reducing,
     refused,
     rescues,
@@ -1749,9 +1748,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 or (config.fused and width != placed.PAIRED_DQ_WIDTH)):
             return False
         halves = dkv_launch.dq_widths(family, width * tiles.columns, walked) if config.fused else ()
-        products = placed_scratch(family, walked, query.dtype, halves,
-                                  (width, value_width) if family.holds_keys else (width,))["products"]
-        return family.product_columns(products) <= (target.tmem_columns or 0)
+        return dkv_launch.walked_held(family, tiles, walked, query.dtype, halves, (width, value_width),
+                                      target, fused=config.fused)
 
     def legal(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget) -> bool:
         if (config.stages < 1 or config.columns < 1
@@ -1786,7 +1784,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                                                   (dkv.stages, dkv_family))):
             return False
         walked_dkv = placed.walked_launch(dkv_family) == "dkv" if dkv_family.places_on_role else None
-        if walked_dkv is False or (
+        if walked_dkv is False or (config.outputs and not walked_dkv) or (
                 walked_dkv and not self._walked_legal(ba, config, dkv_family, dkv, target)):
             return False
         if dq_family.places_on_role and (config.fused or placed.walked_launch(dq_family) != "dq"):
@@ -1881,10 +1879,13 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                               key=lambda pair: (sum(pair), pair))
 
         def two(dkv: mosaic.Family) -> BackwardTiles | None:
+            # Apart by output (`outputs`) before columns: dV's walk of its scores alone, dK's of both.
             configs = (keys_first(step, dkv, block_q=queries.rows, block_k=walked, stages=2,
                                   consumers=queries.consumers, family=queries.name, columns=dq_cols,
-                                  dkv_columns=None if dkv_cols == dq_cols else dkv_cols)
-                       for dq_cols, dkv_cols in column_pairs for walked in extents for step in steps)
+                                  dkv_columns=None if dkv_cols == dq_cols else dkv_cols, outputs=apart)
+                       for dq_cols, dkv_cols in column_pairs
+                       for apart in ((False, True) if dkv_cols == 1 else (False,))
+                       for walked in extents for step in steps)
             return next((config for config in configs if self.takes(ba, config, target)), None)
 
         return tuple(config for config in (two(dkv) for dkv in launches if dkv is not None)
