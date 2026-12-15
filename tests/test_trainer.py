@@ -97,11 +97,12 @@ class Warming(Features):
 
 def test_a_run_whose_validation_cannot_compile_beside_training_compiles_it_at_its_first_evaluation():
     """A run whose validation programs cannot compile beside its training (its kernels tuned, as a GPU's
-    autotuned launches are; a preview's live pass, several processes or a profiler alike) holds no step
-    for them: its first result is followed by no validation compile or pass in the step's place, no
-    warming reported, and its first scheduled evaluation compiles and scores as any does (an 8 x B300
-    run's step 1 waited on a live validation pass right after its first, which ran out of the memory
-    NCCL's and the collectives' buffers had left outside XLA's pool)."""
+    autotuned launches are; several processes or a profiler alike) and that saves no checkpoint before its
+    first evaluation holds no step for them: its first result is followed by no validation compile in the
+    step's place, no warming reported, and its first scheduled evaluation compiles and scores as any does; one
+    that saves first warms them once that checkpoint is persisted (`Trainer._warmed`). An 8 x B300 run's step
+    1 waited on a live validation pass right after its first, which ran out of the memory NCCL's and the
+    collectives' buffers had left outside XLA's pool."""
     tracker = RecordingTracker()
     trainer = make_trainer(tracker=tracker, advanced=dataclasses.replace(LOOSE, tune_kernels=True))
     trainer.fit(dataset(val=val_batches(3)), steps=4, log_every=1, eval_every=3)

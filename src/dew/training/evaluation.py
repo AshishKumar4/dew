@@ -1107,8 +1107,10 @@ class Evaluator[L, E]:
 
     def preparable(self, plan: FitPlan) -> bool:
         """A validation executable can be built over shapes when the objective never reads results
-        on the host. Previews, episodes and host-staged models compile at their first evaluation."""
-        return not self.layout.host and not plan.preview and all(
+        on the host: its scoring, a preview's beside it too, whose text the first evaluation that asks for
+        it generates (a W&B run's), compiled there. Episodes and host-staged models compile at their first
+        evaluation."""
+        return not self.layout.host and all(
             not episodic(suite.data) and self.objective._reports_by_program(
                 loss=loss, evaluate=bool(suite.metrics) or plan.keep_scores)
             for _, suite, loss in self.scored(plan, plan.midway_suites()))
