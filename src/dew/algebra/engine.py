@@ -11,12 +11,12 @@ import time
 from collections.abc import Hashable, Mapping, Sequence
 from typing import NamedTuple
 
-import _rime
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax._src import ad_util
 
+import _rime
 from dew._rime import algebra_proofs as _rime_proofs
 from dew._rime.algebra import ArenaValue, ProgramBuilder, shape_sexpr
 from dew.algebra import rules, terms

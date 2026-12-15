@@ -14,12 +14,12 @@ import itertools
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Literal
 
-import _rime
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.typing import DTypeLike
 
+import _rime
 from dew._cache import ALGEBRA, Same
 from dew._rime.algebra import RuleSpec
 from dew.algebra import terms
@@ -506,9 +506,15 @@ def _load_sourced_rulesets() -> Rules:
         name = str(spec["name"])
         if name in ("carrying", "carried"):
             continue
-        rounding = str(spec["rounding"])
-        if rounding not in ("exact", "reorders", "bounded"):
-            raise ValueError(f"unexpected rounding class {rounding!r} for ruleset {name!r}")
+        raw_rounding = spec["rounding"]
+        if raw_rounding == "exact":
+            rounding: Literal["exact", "reorders", "bounded"] = "exact"
+        elif raw_rounding == "reorders":
+            rounding = "reorders"
+        elif raw_rounding == "bounded":
+            rounding = "bounded"
+        else:
+            raise ValueError(f"unexpected rounding class {raw_rounding!r} for ruleset {name!r}")
         families = tuple(
             RuleFamily(
                 str(fam["name"]),

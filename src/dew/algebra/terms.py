@@ -1920,10 +1920,13 @@ def real(argument: object) -> float:
 
 def integers(argument: NodeArg) -> tuple[int, ...]:
     """A tuple of integer literals of a term (`Term.reduce`'s axes or a shape vector)."""
-    if isinstance(argument, tuple) and all(
-        isinstance(part, int) and not isinstance(part, bool) for part in argument
-    ):
-        return argument
+    if isinstance(argument, tuple):
+        values: list[int] = []
+        for part in argument:
+            if not (isinstance(part, int) and not isinstance(part, bool)):
+                raise TypeError(f"{argument!r} is no integer vector literal")
+            values.append(part)
+        return tuple(values)
     raise TypeError(f"{argument!r} is no integer vector literal")
 
 

@@ -12,17 +12,28 @@ import shutil
 import subprocess
 import sys
 
-import _rime
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from reference_error import assert_as_exact
 
+import _rime
 from dew import algebra
 from dew._rime.algebra import ProgramBuilder, Term, rewrite, var
-from dew.algebra import carry, cost, engine, extract, linear_scan, program, rules, setting, stored, terms
+from dew.algebra import (
+    carry,
+    cost,
+    engine,
+    extract,
+    linear_scan,
+    program,
+    rules,
+    setting,
+    stored,
+    terms,
+)
 from dew.nn import activations
-from reference_error import assert_as_exact
 
 
 def test_algebra_runs_end_to_end_without_python_egglog():
@@ -140,7 +151,7 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
 
     # Native Rust product work, contraction sums planner, and runtime rule compiler.
     pw = cost.product_work(64, 128, 64, on=target_h100)
-    assert pw.matrix_ops > 0.0 and pw.kept_bytes > 0.0
+    assert pw.flops > 0.0 and pw.kept_bytes > 0.0
     planned = engine.sums_plan((((1,), (0,)), ((), ())), (16, 32), (32, 8))
     assert planned.extent == (16, 8, 32) and planned.axes == (2,)
     x_var, p_var = var("x", Term), var("p", int)
@@ -167,12 +178,12 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
     assert form_h100.price.value > 0.0 and np.isfinite(form_h100.price.value)
     assert form_h100.price.value != form_a100.price.value
     with pytest.raises(TypeError):
-        cost.schedule_name(object())  # type: ignore[arg-type]
+        cost.schedule_name(object())
     assert isinstance(carry.CARRIED.ruleset, str)
 
 
 def test_algebra_smt_audit_and_mandatory_z3_proofs():
-    """Every Rust rule action is accounted for, zero reflexivity/invented guards exist, and Z3 proves unsat."""
+    """Every Rust rule action is accounted for, no reflexivity/invented guards exist, and Z3 proves unsat."""
     audit = _rime.algebra_smt_audit()
     obligations = audit["obligations"]
     classified = audit["classified_non_smt"]
@@ -267,7 +278,7 @@ def test_proofs_nan_guard_soundness_and_typed_prng_float0_boundaries():
     good_apart = apart_good[closed_good.jaxpr.outvars[0]]
     assert good_apart.number and good_apart.finite
 
-    # Typed PRNG key (`jax.random.key`) flows cleanly through `region`, `region_payload`, and `program.priced`.
+    # Typed PRNG key (`jax.random.key`) flows cleanly through `region`, `region_payload`, and `priced`.
     def stochastic(key, x):
         noise = jax.random.normal(key, x.shape, dtype=jnp.float32)
         return (x * jnp.float32(2.0)) + noise
@@ -301,12 +312,13 @@ def test_proofs_nan_guard_soundness_and_typed_prng_float0_boundaries():
     closed_vjp = jax.make_jaxpr(mixed_vjp_cotangent)(
         jnp.ones((4,), jnp.float32), jnp.arange(4, dtype=jnp.int32), jnp.ones((4,), jnp.float32)
     )
-    assert closed_vjp.jaxpr.outvars[1].aval.dtype == jax.dtypes.float0
+    out_aval = closed_vjp.jaxpr.outvars[1].aval
+    assert isinstance(out_aval, jax.core.ShapedArray) and out_aval.dtype == jax.dtypes.float0
     assert terms.analyze(closed_vjp) is not None
 
 
 def test_pyo3_proof_and_query_boundary_is_panic_free_and_fails_distinctly():
-    """Invalid domains/arities/ranks raise `ValueError` (never panic/hang); malformed queries fail distinctly."""
+    """Invalid domains/arities/ranks raise `ValueError` (never panic/hang); bad queries fail distinctly."""
     nowhere = _rime.ALGEBRA_NOWHERE
     for bad in (0.0, -1.0, float("nan"), float("inf"), float("-inf")):
         with pytest.raises(ValueError):

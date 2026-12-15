@@ -572,15 +572,6 @@ pub(crate) fn prune_and_check_acyclic(
     Some(pruned)
 }
 
-/// Checks acyclicity of a class->node assignment starting at `root`.
-fn is_choice_map_acyclic(
-    graph: &ExtractGraph,
-    root: usize,
-    choices: &BTreeMap<usize, usize>,
-) -> bool {
-    prune_and_check_acyclic(graph, root, choices).is_some()
-}
-
 /// One node in a reconstructed shared-DAG extracted term (`O(V+E)`, zero tree blowup).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedNode {

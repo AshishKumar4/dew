@@ -838,6 +838,75 @@ class SoftmaxTrack:
     ) -> tuple[int | None, Apart]: ...
     def child(self, pairs: Sequence[tuple[int, int]]) -> SoftmaxTrack: ...
 
+class RuleFamilyAstDict(TypedDict):
+    name: str
+    rules: list[dict[str, object]]
+
+class RulesetAstDict(TypedDict):
+    name: str
+    egglog_id: str
+    rounding: str
+    dev: bool
+    aid: bool
+    max_lhs_depth: int
+    root_primitives: list[str]
+    families: list[RuleFamilyAstDict]
+
+class RuntimeCompiledRulesetDict(TypedDict):
+    egglog_source: str
+    head_patterns: dict[str, list[list[tuple[str, int]]]]
+    root_primitives: list[str]
+    max_lhs_depth: int
+    headless_rule_indices: list[int]
+
+class SmtObligationDict(TypedDict):
+    ruleset: str
+    family: str
+    rule_index: int
+    action_index: int
+    lhs_smt: str
+    rhs_smt: str
+    discharged_facts: list[str]
+    smtlib2: str
+
+class SmtNonSmtDict(TypedDict):
+    ruleset: str
+    family: str
+    rule_index: int
+    action_index: int
+    reason: str
+    detail: str
+
+class SmtAuditDict(TypedDict):
+    total_rules: int
+    total_fact_only_rules: int
+    total_union_actions: int
+    obligations: list[SmtObligationDict]
+    classified_non_smt: list[SmtNonSmtDict]
+
+class ContractionSumsPlanDict(TypedDict):
+    extent: list[int]
+    axes: list[int]
+    spreads: tuple[list[int], list[int]]
+    laid: tuple[list[int], list[int]] | None
+
+class MilpStepProblemDict(TypedDict):
+    width: int
+    cost_vec: list[float]
+    row_data: list[float]
+    row_indices: list[int]
+    row_indptr: list[int]
+    row_lower: list[float]
+    row_upper: list[float]
+    integrality: list[int]
+    var_lower: list[float]
+    var_upper: list[float]
+
+class RimeMilpSession:
+    def next_step(self) -> MilpStepProblemDict | None: ...
+    def submit_solution(self, opt_value: float, sol: Sequence[float]) -> None: ...
+    def finish(self) -> dict[str, object]: ...
+
 class RimeEGraph:
     def __init__(self, header: str) -> None: ...
     def run(self, program: str) -> tuple[bool, int]: ...
@@ -854,6 +923,29 @@ class RimeEGraph:
         always_run_facts: bool = True,
         growth: int = ...,
         iter_depth: int = ...,
+    ) -> dict[str, object]: ...
+    def run_walking_closure(self, walking_id: str, moments: bool) -> tuple[bool, int]: ...
+    def run_plain_walked(self) -> tuple[bool, int]: ...
+    def run_derivation_plan(
+        self,
+        walking_id: str,
+        decoupled_name: str,
+        decoupled_id: str,
+        moments: bool,
+        admitted_rulesets: Sequence[tuple[str, str]],
+        equations: int,
+        depth: int,
+        root_handles: Sequence[str],
+        step_handles: Sequence[str],
+        merge_handles: Sequence[str],
+        target: object,
+        leaves: Mapping[int, Mapping[str, object]],
+        params: Sequence[Mapping[str, object]],
+        growth: int = ...,
+        iter_depth: int = ...,
+        exact: bool = False,
+        checked: bool = False,
+        exact_step_budget: int = ...,
     ) -> dict[str, object]: ...
     def extract_priced(
         self,
@@ -877,8 +969,11 @@ class RimeEGraph:
     def __enter__(self) -> RimeEGraph: ...
     def __exit__(self, exc_type: object = None, exc_val: object = None, exc_tb: object = None) -> None: ...
 
-def algebra_rulesets_ast() -> list[dict[str, object]]: ...
-def algebra_facts_ruleset_ast() -> dict[str, object]: ...
+def algebra_compile_runtime_ruleset(
+    egglog_id: str, rules_ast: Sequence[Mapping[str, object]]
+) -> RuntimeCompiledRulesetDict: ...
+def algebra_rulesets_ast() -> list[RulesetAstDict]: ...
+def algebra_facts_ruleset_ast() -> RulesetAstDict: ...
 def algebra_scan_rulesets_ast(
     coupled: bool = False,
     corrects: bool = False,
@@ -894,7 +989,8 @@ def algebra_scan_rulesets_ast(
     readout_stride: int = 1,
 ) -> dict[str, object]: ...
 def algebra_root_patterns(admitted: Sequence[str]) -> dict[str, list[list[tuple[str, int]]]]: ...
-def algebra_smt_obligations(exact_only: bool = False) -> list[dict[str, object]]: ...
+def algebra_smt_obligations(exact_only: bool = False) -> list[SmtObligationDict]: ...
+def algebra_smt_audit() -> SmtAuditDict: ...
 def algebra_term_header(admitted: Sequence[str]) -> str: ...
 def algebra_derive_header(
     scaled: bool = True,
@@ -921,14 +1017,33 @@ def algebra_product_work(
     rows: int,
     depth: int,
     columns: int,
+    count: int,
+    dtype: str,
+    precision_names: Sequence[str],
+    asks_default: bool,
+    dot_arith: tuple[bool, int, int, int] | None,
     target: object,
-    dtype_name: str = "float32",
-    count: int = 1,
-    precision_names: Sequence[str] = ...,
-    asks_default: bool = True,
-    dot_arith: tuple[bool, int, int, int] | None = None,
     dot_tpu_preset: str | None = None,
 ) -> Work: ...
+def algebra_plan_contraction_sums(
+    lhs_contracted: Sequence[int],
+    rhs_contracted: Sequence[int],
+    lhs_batch: Sequence[int],
+    rhs_batch: Sequence[int],
+    left: Sequence[int],
+    right: Sequence[int],
+) -> ContractionSumsPlanDict: ...
+def algebra_price_traced_region(
+    region_program: str,
+    target: object,
+    schedule: str,
+    leaves: Mapping[int, Mapping[str, object]],
+    params: Sequence[Mapping[str, object]],
+    root_name: str | None = None,
+    stable: bool = False,
+    forbid_derivation_markers: bool = False,
+    forms_kind: str | None = None,
+) -> dict[str, object]: ...
 def algebra_saturate_and_extract(
     region_program: str,
     equations: int,
@@ -1023,10 +1138,11 @@ def algebra_run_custom_saturation(
 ) -> dict[str, object]: ...
 def algebra_store_encode(key_hex: str, payload: bytes) -> bytes: ...
 def algebra_store_decode(key_hex: str, raw: bytes) -> bytes: ...
-def algebra_store_write(directory: str, key_hex: str, payload: bytes) -> str: ...
-def algebra_store_read(
-    primary_dir: str, key_hex: str, shipped_dir: str | None = None
-) -> bytes | None: ...
+def algebra_store_write_file(path: str, key_hex: str, payload: bytes) -> None: ...
+def algebra_store_read_file(path: str, key_hex: str) -> bytes | None: ...
+def algebra_store_read_from_dirs(
+    dirs: Sequence[str], filename: str, key_hex: str
+) -> tuple[str, bytes] | None: ...
 def algebra_log2_ceil(value: float) -> int: ...
 def algebra_floor_log2(value: float) -> int: ...
 def algebra_count_log2_ceil(n: int) -> int: ...
@@ -1064,3 +1180,32 @@ def algebra_broadcast_kept(
     dims: Sequence[int],
 ) -> list[int | None]: ...
 def algebra_aligned_unit_axes(kept: Sequence[int | None], rank: int) -> bool: ...
+def algebra_transfer_equation_proof(
+    name: str,
+    out_dtype: str,
+    operands: Sequence[Apart],
+    bounds: Sequence[int | None],
+    src_dtype: str | None = None,
+    any_complex_input: bool = False,
+    reduced_count: int | None = None,
+    int_power: int | None = None,
+    dot_contracted_len: int | None = None,
+    dot_slack: int | None = None,
+) -> tuple[int | None, Apart]: ...
+def algebra_refine_equation_proof(
+    name: str,
+    bound: int | None,
+    proved: Apart,
+    out_dtype: str | None = None,
+    src_apart: Apart | None = None,
+    select_false_apart: Apart | None = None,
+    nan_guard: tuple[Apart, int | None, Apart, int | None, bool] | None = None,
+    src_is_logistic: bool = False,
+) -> tuple[int | None, Apart]: ...
+def algebra_merge_proven(
+    out_dtype: str,
+    local_bound: int | None,
+    local_apart: Apart,
+    ext_bound: int | None,
+    ext_raw_apart: Apart,
+) -> tuple[int | None, Apart]: ...

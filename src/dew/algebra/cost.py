@@ -10,11 +10,11 @@ import dataclasses
 import functools
 from typing import Protocol
 
-import _rime
 import jax
 import jax.numpy as jnp
 import numpy as np
 
+import _rime
 from dew._rime import (
     algebra as _rime_algebra,
     algebra_proofs as _rime_proofs,
@@ -44,7 +44,7 @@ VALUE = jnp.dtype(jnp.float32)
 own): a vector lane's fp32, as `LANE_BYTES` keeps it."""
 
 CUBLAS_PADDING: tuple[tuple[tuple[int, int], np.dtype, int], ...] = (
-    ((7, 0), np.dtype(np.int8), 4), ((7, 0), np.dtype(np.float16), 8), ((8, 0), np.dtype(np.bfloat16), 8))
+    ((7, 0), np.dtype(np.int8), 4), ((7, 0), np.dtype(np.float16), 8), ((8, 0), jnp.dtype(jnp.bfloat16), 8))
 """XLA's padding of a product cuBLAS runs (`CublasPadForGemms`'s `CublasPaddingRequirements`)."""
 
 LANE_BYTES = 4
@@ -100,7 +100,7 @@ def region_payload(
     )
 
 
-def schedule_name(schedule: Schedule) -> str:
+def schedule_name(schedule: object) -> str:
     """Native Rust `PriceSchedule` name for `schedule` (`"walk"` or `"fused"`)."""
     if isinstance(schedule, Walk):
         return "walk"

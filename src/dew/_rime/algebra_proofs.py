@@ -11,7 +11,6 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import NamedTuple
 
-import _rime
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -19,6 +18,8 @@ from jax._src import core as jax_core
 from jax.core import ShapedArray
 from jax.extend import core as jcore
 from jax.typing import DTypeLike
+
+import _rime
 
 type Magnitude = int
 type ProofDType = str | np.dtype | DTypeLike | jax.dtypes.extended
@@ -73,7 +74,7 @@ def is_opaque_dtype(dtype: ProofDType) -> bool:
     )
 
 
-def typed_key(value: HostValue) -> bool:
+def typed_key(value: object) -> bool:
     """Whether `value` holds typed PRNG keys (`jax.random.key`), whose bits NumPy cannot read."""
     if not isinstance(value, (jax.Array, jax_core.Tracer, np.ndarray)):
         return False
@@ -89,8 +90,10 @@ def _reduced(equation: jcore.JaxprEqn) -> int:
     return math.prod(shape[axis] for axis in equation.params["axes"])
 
 
-def _host_array(value: HostValue) -> np.ndarray | None:
+def _host_array(value: object) -> np.ndarray | None:
     if typed_key(value) or isinstance(value, (jax_core.Tracer, jax.Array)):
+        return None
+    if not isinstance(value, (np.ndarray, np.generic, int, float, bool, complex)):
         return None
     if isinstance(value, np.ndarray) and value.dtype == jax.dtypes.float0:
         return None
@@ -105,7 +108,7 @@ def _floor_log2(value: float) -> int:
     return int(_rime.algebra_floor_log2(float(value)))
 
 
-def _magnitude(value: HostValue) -> Magnitude | None:
+def _magnitude(value: object) -> Magnitude | None:
     array = _host_array(value)
     if array is None or is_opaque_dtype(array.dtype):
         return None
@@ -128,7 +131,7 @@ def _held_apart(apart: Apart, dtype: ProofDType) -> Apart:
     return _rime.algebra_held_apart(apart, _dtype_name(dtype))
 
 
-def _constant_apart(value: HostValue) -> Apart:
+def _constant_apart(value: object) -> Apart:
     array = _host_array(value)
     if array is None or is_opaque_dtype(array.dtype):
         return NOWHERE

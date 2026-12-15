@@ -12,9 +12,9 @@ import importlib
 from collections.abc import Callable, Mapping, Sequence
 from typing import Protocol, Self, TypedDict
 
-import _rime
 import numpy as np
 
+import _rime
 from dew._cache import ALGEBRA
 from dew._rime import algebra as _rime_algebra
 from dew._rime.algebra import ArenaValue
