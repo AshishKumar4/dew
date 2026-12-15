@@ -419,7 +419,7 @@ def _grouped_chain(rows, up, down, gate, activation, group_sizes, *, out_dtype, 
     own, zero."""
     laid, group_blocks, place, _ = _laid_groups(rows, group_sizes, up.shape[0])
     out = _chained("mxfp8", laid, up, down, activation, out_dtype=out_dtype, gate=gate, live=laid.shape[0],
-                   interpret=False, names=names, group_blocks=group_blocks, rounded=rounded)
+                   interpret=False, names=names, group_blocks=group_blocks, rounded=rounded, grouped=True)
     return out.at[place].get(mode="fill", fill_value=0)
 
 
@@ -619,24 +619,25 @@ def _chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_
 
 
 def _chain(recipe, x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret, live,
-           names, rounded):
+           names, rounded, grouped):
     del live, names  # a padded row's forward is its own row's, which the caller drops; no residuals
     return _CHAINS[recipe].value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype,
-                                 interpret, **_rounding_of(rounded))[0]
+                                 interpret, **_chain_options(rounded, grouped))[0]
 
 
-def _rounding_of(rounded) -> dict:
+def _chain_options(rounded, grouped: bool) -> dict:
     """A chain's `rounded` (the dtype its matrices' masters are taken in where its quantizations read them,
-    MXFP8's alone: `recipe_chain`'s `rounded_to`) as its value's and its backward's keyword, none where
-    None."""
-    return {} if rounded is None else {"rounded": rounded}
+    MXFP8's alone: `recipe_chain`'s `rounded_to`) and `grouped` (a gated expert MLP's, `recipe_chain`'s
+    `group_sizes`, whatever its count of banks: its first projections one product, `_mx_gated_chain_value`)
+    as its value's keywords, none where None or false."""
+    return {**({} if rounded is None else {"rounded": rounded}), **({"grouped": True} if grouped else {})}
 
 
 def _chain_forward(recipe, x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret,
-                   live, names, rounded):
+                   live, names, rounded, grouped):
     del live
     out, products = _CHAINS[recipe].value(x, w_ins, w_down, group_blocks, tensor_scales, activation,
-                                          out_dtype, interpret, **_rounding_of(rounded))
+                                          out_dtype, interpret, **_chain_options(rounded, grouped))
     if names is not None:
         # The residuals the backward reads, named as the projections apart name their outputs (`names`: the
         # gate's and the up's; an ungated chain's one product the up's), so a remat policy saving them keeps
@@ -646,21 +647,17 @@ def _chain_forward(recipe, x, w_ins, w_down, group_blocks, tensor_scales, activa
     return out, (x, w_ins, w_down, group_blocks, products)
 
 
-def _chain_backward(recipe, activation, out_dtype, interpret, live, names, rounded, residuals, cotangent):
+def _chain_backward(recipe, activation, out_dtype, interpret, live, names, rounded, grouped, residuals,
+                    cotangent):
     del names
     # No gradient through the group blocks or the tensor scales (constants of the step, the run's histories').
-    chained, rounding = _CHAINS[recipe], _rounding_of(rounded)
+    # A grouped chain's first projections one product, as an expert layer's apart join them
+    # (`recipe_joined`): their reverse mode that one's (`_Chain.joined`).
+    chained, rounding = _CHAINS[recipe], ({} if rounded is None else {"rounded": rounded})
     backward = functools.partial(chained.backward, **rounding)
-    joined = None if chained.joined is None else functools.partial(chained.joined, **rounding)
+    joined = functools.partial(chained.joined, **rounding) if grouped else None
     return (*_chain_pulled(backward, activation, out_dtype, interpret, live, residuals, cotangent,
                            joined=joined), None, None)
-
-
-def _joins_first(group_blocks) -> bool:
-    """Whether a chain's first projections run as one product of their matrices side by side: a grouped
-    chain's (several groups' blocks, `_mx_gated_chain_value`), as an expert layer's projections apart join
-    them (`recipe_joined`)."""
-    return group_blocks.shape[0] > 1
 
 
 def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, cotangent, *,
@@ -673,7 +670,7 @@ def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, c
     projection's rows and the first projections' cotangents, as the projections apart pad them: the down
     kernel gradient and the first ones quantize their rows along the tokens, which an activation of the
     padding (nonzero, or of a nonfinite derivative at zero) would enter. Where its first projections run as
-    one product (`_joins_first`), their reverse mode that one's (`joined`, the recipe's,
+    one product (a grouped chain's), their reverse mode that one's (`joined`, the recipe's,
     `_mx_joined_backward`): the rows' cotangent one product of theirs side by side, as the joined
     projection apart forms it."""
     x, w_ins, w_down, group_blocks, products = residuals
@@ -685,7 +682,7 @@ def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, c
     d_activated, d_w_down, *_ = backward(out_dtype, interpret, (activated, w_down, group_blocks), cotangent)
     d_products = tuple(jnp.where(kept, d_product, jnp.zeros((), d_product.dtype))
                        for d_product in pulled(d_activated))
-    if joined is not None and _joins_first(group_blocks):
+    if joined is not None:
         d_x, d_w_ins = joined(out_dtype, interpret, (x, w_ins, group_blocks), d_products)
         return d_x, d_w_ins, d_w_down
     pulled_back = [backward(out_dtype, interpret, (x, w_in, group_blocks), d_product)
@@ -728,12 +725,14 @@ def chain(recipe: str, x: jax.Array, w_up: jax.Array, w_down: jax.Array, activat
 
 def _chained(recipe: str, x, w_up, w_down, activation, *, out_dtype, gate, live: int, interpret: bool,
              tensor_scales: tuple | None = None, names: tuple[str, str] | None = None,
-             group_blocks: jax.Array | None = None, rounded: DTypeLike | None = None) -> jax.Array:
+             group_blocks: jax.Array | None = None, rounded: DTypeLike | None = None,
+             grouped: bool = False) -> jax.Array:
     """The `recipe` chain's declared-derivative call (`_recipe_chain`) of `x`'s whole blocks, one group's or
     each group's `group_blocks` of them, its first `live` rows the caller's: a public chain's, every row;
     `recipe_chain`'s, the rows it padded. An NVFP4 chain's `tensor_scales` its operands, no gradient through
     them; every other recipe's none. `rounded`, an MXFP8 chain's matrices' compute dtype where they are
-    masters (`recipe_chain`'s `rounded_to`)."""
+    masters (`recipe_chain`'s `rounded_to`); `grouped`, a gated expert MLP's chain (`recipe_chain`'s
+    `group_sizes`), stated, not read from its count of groups: one bank's too."""
     if group_blocks is None:
         group_blocks = jnp.full((1,), x.shape[0] // SCALE_DEPTH, jnp.int32)
     w_ins = (w_up,) if gate is None else (gate, w_up)
@@ -744,7 +743,7 @@ def _chained(recipe: str, x, w_up, w_down, activation, *, out_dtype, gate, live:
     if names is not None and len(names) != 2:
         raise ValueError(f"a chain's names are its gate's and its up projection's, not {names}")
     return _recipe_chain(recipe, x, w_ins, w_down, group_blocks, scales, activation, jnp.dtype(out_dtype),
-                         interpret, live, None if names is None else tuple(names), rounded)
+                         interpret, live, None if names is None else tuple(names), rounded, grouped)
 
 
 def mxfp8_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out_dtype,
@@ -928,7 +927,7 @@ def _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype,
 
 
 def _mx_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, out_dtype, interpret,
-                    rounded=None):
+                    rounded=None, grouped=False):
     """The MXFP8 `chain`'s value and its first projections' rounded products: an ungated MLP's up, or a gated
     one's gate and up (the gate's its side tile), the up projection's epilogue quantizing their activation
     as the down projection's rows (`_rows_hook`: E4M3 codes and E8M0 scales `[width / 32, rows]`), read by
@@ -938,11 +937,11 @@ def _mx_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, o
     (`gemm.mxfp8_finished`'s `apart`): XLA's product and epilogue in place of a measured product and
     quantizer would be no receipt's route. No tensor scales: each block's is its own. `rounded`, the dtype
     the matrices' masters are taken in where their quantizations read them (`recipe_chain`'s `rounded_to`),
-    none where None."""
+    none where None. `grouped`, a gated expert MLP's (`_mx_gated_chain_value`)."""
     from dew.nn.kernels.templates.gemm import quantized
 
     del tensor_scales
-    if _joins_first(group_blocks):
+    if grouped:
         return _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype, interpret,
                                      rounded)
     *gate, w_up = w_ins
@@ -1216,7 +1215,7 @@ class _Chain(NamedTuple):
     """A recipe chain's (`_recipe_chain`): its `value` (`(x, w_ins, w_down, group_blocks, tensor_scales,
     activation, out_dtype, interpret)` to its output and its first projections' rounded products), its
     projections' own reverse mode (`backward`, the recipe's surrogate, `_chain_pulled` reads) and, where its
-    first projections run as one product (`_joins_first`), theirs (`joined`)."""
+    first projections run as one product (a grouped chain's), theirs (`joined`)."""
 
     value: Callable
     backward: Callable
@@ -1235,7 +1234,7 @@ NVFP4 takes none: an activation's tensor scale its own, known only once it is fo
 # (`Surrogate`), its tensor scales constants of the step.
 _recipe_chain = bind(
     Statement("test_a_recipe_chain_holds_every_reverse_order", law=Reverse(_chain_forward, _chain_backward),
-              nondiff_argnums=(0, 6, 7, 8, 9, 10, 11)),
+              nondiff_argnums=(0, 6, 7, 8, 9, 10, 11, 12)),
     Realization(_chain, kind=Surrogate()))
 
 
