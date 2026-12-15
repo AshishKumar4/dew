@@ -1418,9 +1418,11 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             start = tiled_start(self.objective, self.lowered[key].head_templated,
                                 cold=self.cold and not self.probes)
             if start is not None:
-                # The whole head's lowering, dropped before any compile: the tile's is the start.
+                from dew.training._candidates import forget_unplanned
+
+                # The whole head's lowering, let go before any compile with its kernels' modules.
                 (self.base, _), self.tiled_start = start, start
-                del self.lowered[key]
+                forget_unplanned([self.lowered.pop(key).lowered])
                 return self.fits_here(split)
             refused = len(self.refusals)
             self.chosen, candidate, executable, probe, judged = self.measured(split, self.lowered[key])

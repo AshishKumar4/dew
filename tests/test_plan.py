@@ -1179,6 +1179,15 @@ def windows(corpus, *, seq_len: int = 4):
 
 
 
+def kept_by_fit(objective) -> int:
+    """How many steps one tiny fit of `objective` leaves kept whole for a trainer built anew
+    (`_candidates.candidate_for`'s), their lowerings held."""
+    from dew.training import _candidates
+
+    before = set(_candidates._CANDIDATES)
+    stepped(lm(objective=objective), steps=1)
+    return len(set(_candidates._CANDIDATES) - before)
+
 class _TemplatedHead(LMObjective):
     """An LM whose whole head's tiled gradients take the template, as a GPU's plain bf16 head's do
     (`chunked.head_products`), which no CPU's selector takes."""
@@ -1216,6 +1225,10 @@ def test_a_cold_plan_starts_a_head_at_its_tile_where_its_tiled_gradients_take_th
         trainer = lm(objective=objective)
         stepped(trainer, steps=1)
     heads = [probe["head_tile"] for probe in trainer.plan["probes"]]
+    if tiled and not ahead:
+        # The whole head's lowering let go with its kernels' modules as the search moved past it: the steps
+        # kept for a trainer built anew are as many as an untemplated fit's (row 16858).
+        assert kept_by_fit(objective) == kept_by_fit(LMObjective)
     assert heads[0] == (list(chunked.chunked_tile()) if tiled else None), heads
 
 
