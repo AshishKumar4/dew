@@ -6,18 +6,12 @@ custom-call boundaries' census) is joined to the decision of the region it came 
 from __future__ import annotations
 
 import contextlib
-import contextvars
 from collections.abc import Collection, Hashable, Iterator, Sequence
 
 from jax.extend import core as jcore
 
-from dew import _cache
+from dew._cache import NAMED_DECISIONS
 from dew.algebra.fusion import Index, Region, RegionDecision, decided
-
-NAMED_DECISIONS = _cache.elided_at_default(contextvars.ContextVar("named_decisions", default=False))
-"""Whether the pass keeps each equation of a product region it weighed and wrote not in a scope naming the
-decision that left it (`named_decisions`); the trace context keys it, so a program traced under it is held
-apart from one traced under none."""
 
 
 @contextlib.contextmanager
@@ -25,12 +19,11 @@ def named_decisions() -> Iterator[None]:
     """Within the block, every equation of a product region the pass weighed and left as written (its region
     declined, or a smaller one taken without it) is kept in a name scope `region[<verdict>]` naming the
     decision that left it (`_verdict`): an XLA fusion whose root is one names the region's decision; one
-    naming none no region the pass weighed held. Names alone change, which no fusion of XLA's reads."""
-    token = NAMED_DECISIONS.set(True)
-    try:
+    naming none no region the pass weighed held. Names alone change, which no fusion of XLA's reads. JAX's
+    caches, the pass's bodies and its held decisions key it (`_cache.NAMED_DECISIONS`), no kernel's price or
+    name."""
+    with NAMED_DECISIONS(True):
         yield
-    finally:
-        NAMED_DECISIONS.reset(token)
 
 
 def declined(index: Index, products: Sequence[Region], held: Collection[int],

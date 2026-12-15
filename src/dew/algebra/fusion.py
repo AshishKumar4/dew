@@ -164,8 +164,7 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     maps = leaves.leaf_maps(index, held) if mapped else []
     held.update(place for region in maps for place in region.places)
     # Each equation of a region weighed and left as written in a scope naming why (`region_names`).
-    named = region_names.NAMED_DECISIONS.get()
-    kept = region_names.declined(index, eligible_products, held, base) if named else {}
+    kept = region_names.declined(index, eligible_products, held, base) if _cache.NAMED_DECISIONS.value else {}
     return _spliced(jaxpr, [*front, *norms, *products, *dots, *maps], kept=kept, _base=base)
 
 
