@@ -3401,10 +3401,13 @@ slice) is now differentiated at its copy. In a window of one microbatch under
 no loss scale, an optimizer that widens each gradient itself
 (`dew.optim.widens`: a config's with a clip) receives that read's bf16
 cotangent as the gradient and widens it inside each of its reads. The same
-step then holds none of the three. The update is bit for bit the one the
-widened gradient gave, under AdamW and Muon (tests/test_narrow.py). A tied
-table, a looped block's matrix, a split window and any other optimizer keep
-the fp32 sum.
+step then holds none of the three. Its temporaries are 6,013,327,048 bytes
+either way: the widenings lived in the update, after the backward had freed
+its activations, so at two layers the peak does not move. What goes is a
+128 MiB write and three 128 MiB reads per bank and layer, three 64 MiB reads
+in their place. The update is bit for bit the one the widened gradient
+gave, under AdamW and Muon (tests/test_narrow.py). A tied table, a looped
+block's matrix, a split window and any other optimizer keep the fp32 sum.
 
 ### Generations below sm80
 
