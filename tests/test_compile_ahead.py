@@ -96,6 +96,34 @@ def need_ahead(trainer, rows) -> int:
         return trainer.plan["pool"]["limit"] - trainer.plan["probes"][0]["headroom"]
 
 
+
+def test_a_steps_collective_options_reduce_a_scans_stored_gradients_once_after_it():
+    """A scan over two compile-only H100s storing each trip's gradient of a replicated f32[4096] weight (rows
+    split over the devices: each trip's all-reduced, 64 KiB stacked over its four trips) is reduced once
+    after the scan under the step's collective options (`memory.COLLECTIVES`' code motion bound), where XLA's
+    default bound of 10 KiB kept an all-reduce a trip inside it (row 16816)."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from sharded import between_devices
+
+    from dew.telemetry.trace import collective
+    from dew.training.memory import COLLECTIVES
+
+    mesh = jax.sharding.Mesh(np.array(gpus("sm90", 2)), ("fsdp",))
+
+    def gradients(rows, weight):
+        def trip(carry, row):
+            return carry, jax.grad(lambda held: jnp.sum(jnp.tanh(row * held)))(weight)
+        return jax.lax.scan(trip, 0.0, rows)[1]
+
+    split, whole = NamedSharding(mesh, P(None, "fsdp")), NamedSharding(mesh, P())
+    lowered = jax.jit(gradients, in_shardings=(split, whole), out_shardings=whole).lower(
+        jax.ShapeDtypeStruct((4, 16, 4096), jnp.float32), jax.ShapeDtypeStruct((4096,), jnp.float32))
+    looped = [(op.op, op.runs) for op in between_devices(lowered.compile(dict(COLLECTIVES)))
+              if collective(op.op) == "all-reduce" and op.runs > 1]
+    assert not looped, looped
+
+
+
 def test_a_bfloat16_decoders_step_compiles_ahead_for_an_a100():
     """A custom VJP in the bf16 decoder must not prevent recognition during lowering."""
     from dew.training.ahead import compile_ahead

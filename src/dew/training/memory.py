@@ -68,6 +68,7 @@ COLLECTIVES = {
     'xla_gpu_enable_reduce_scatter_combine_by_dim': False,
     'xla_disable_hlo_passes': 'rematerialization',
     'xla_gpu_experimental_scheduler_memory_fencing_threshold_bytes': -1,
+    'xla_while_loop_all_reduce_dus_code_motion_max_size_bytes': 1 << 30,
 }
 """NVIDIA JAX-Toolbox's collective options for a GPU step over several devices: the scheduler overlaps
 each collective with compute, and the collectives combine into few large ones. Measured in
@@ -83,7 +84,12 @@ rematerialized all-gathers more, 16.8 GB a step against 11.7, 78 of them synchro
 
 The scheduler's memory fencing is off for the same reason: XLA turns it on from JAX 0.12.1 (a limit of 1% of
 its own), and against it a four-H100 step stating 1.2 times its need gathered a layer's down projection
-twice, 4 MiB more a step than the same step at 80 GiB (tests/test_tensor_parallel_remat.py)."""
+twice, 4 MiB more a step than the same step at 80 GiB (tests/test_tensor_parallel_remat.py).
+
+A loop storing each trip's all-reduced gradient (a scanned layer's replicated scale's, written into the
+scan's stacked output) reduces the stack once after it, up to 1 GiB of it (XLA's all-reduce code motion,
+whose default of 10 KiB kept a [2560] scale's two trips inside): on 8 x B300 a 4B looped hybrid's sharded
+step moved 51 of them out of its layers' scans (row 16816)."""
 
 GATHER_THRESHOLD = 'xla_gpu_all_gather_combine_threshold_bytes'
 """The bytes XLA combines a step's all-gathers up to (`COLLECTIVES`, `step_compiler_options`)."""
