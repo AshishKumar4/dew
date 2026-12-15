@@ -1,10 +1,11 @@
 //! Aeneas-extractable pure safe sequential Rust certifying core for `O(V + E + B)` graph
 //! canonicalization and cyclic-topology Merkle hashing (`CANON_VERSION = 2`).
 //!
-//! This module IS the production canonicalizer called directly by `CanonArena::finalize` — never
-//! a parallel model. It uses only flat slices, index vectors, structs/enums, and simple structured
-//! loops (zero `HashMap`/`BTreeMap`, zero closures, zero nested-loop `break`, `#![forbid(unsafe_code)]`)
-//! so Charon + Aeneas can extract it directly to Lean 4 and Kani can verify panic/OOB freedom.
+//! This module IS the production canonicalizer called directly by `CanonArena::finalize` and
+//! `CanonArena::finalize_many` — never a parallel model. It uses only flat slices, index vectors,
+//! structs/enums, and simple structured loops (zero `HashMap`/`BTreeMap`, zero closures, zero
+//! nested-loop `break`, `#![forbid(unsafe_code)]`) so Charon + Aeneas can extract it directly to
+//! Lean 4 and Kani can verify panic/OOB freedom.
 
 use crate::framing::DigestWriter;
 use crate::graph::{CANON_VERSION, CanonDigest, CanonError, CanonStats};
@@ -44,22 +45,26 @@ impl<'a> GraphView<'a> {
     }
 }
 
-/// Output of iterative Tarjan SCC over the subgraph reachable from `root`.
+/// Output of iterative Tarjan SCC over the subgraph reachable from one or more roots.
 pub struct TarjanResult {
     /// SCCs in reverse topological order (every child SCC appears before its parent).
     pub sccs: Vec<Vec<usize>>,
-    /// Map from node index to its SCC id (`u32::MAX` if unreachable from `root`).
+    /// Map from node index to its SCC id (`u32::MAX` if unreachable from any root).
     pub node_scc: Vec<u32>,
     pub visited_nodes: usize,
     pub visited_edges: usize,
 }
 
-/// Validates CSR slice bounds up front so all downstream indexing is guaranteed in-bounds.
-pub fn validate_graph_view(g: &GraphView<'_>, root: usize) -> Result<(), CanonError> {
+/// Output of single-pass `O(V + E + B)` bulk canonicalization across multiple roots in one arena.
+#[derive(Debug, Clone)]
+pub struct BatchCanonResult {
+    pub digests: Vec<[u8; 32]>,
+    pub stats: CanonStats,
+}
+
+/// Validates all CSR slice bounds of `g` once so every downstream index is guaranteed in-bounds.
+pub fn validate_graph_arena(g: &GraphView<'_>) -> Result<(), CanonError> {
     let n = g.node_count();
-    if root >= n {
-        return Err(CanonError::InvalidNode(root as u32, n));
-    }
     if g.payload_starts.len() != n
         || g.payload_ends.len() != n
         || g.edge_starts.len() != n
@@ -94,8 +99,18 @@ pub fn validate_graph_view(g: &GraphView<'_>, root: usize) -> Result<(), CanonEr
     Ok(())
 }
 
-/// Iterative Tarjan SCC restricted to vertices reachable from `root` (explicit heap stack only).
-pub fn tarjan_reachable(g: &GraphView<'_>, root: usize) -> TarjanResult {
+/// Validates CSR slice bounds and checks that `root` is a valid node index.
+pub fn validate_graph_view(g: &GraphView<'_>, root: usize) -> Result<(), CanonError> {
+    let n = g.node_count();
+    if root >= n {
+        return Err(CanonError::InvalidNode(root as u32, n));
+    }
+    validate_graph_arena(g)
+}
+
+/// Iterative Tarjan SCC across all vertices reachable from any root in `roots`, visiting each
+/// reachable vertex and edge at most once (`O(V + E)` total, explicit heap stack only).
+pub fn tarjan_multi_root(g: &GraphView<'_>, roots: &[usize]) -> TarjanResult {
     let n = g.node_count();
     let mut index: Vec<u32> = vec![u32::MAX; n];
     let mut lowlink: Vec<u32> = vec![0; n];
@@ -108,56 +123,64 @@ pub fn tarjan_reachable(g: &GraphView<'_>, root: usize) -> TarjanResult {
     let mut visited_edges: usize = 0;
     let mut call_stack: Vec<(usize, usize)> = Vec::new();
 
-    index[root] = next_index;
-    lowlink[root] = next_index;
-    next_index += 1;
-    tarjan_stack.push(root);
-    on_stack[root] = true;
-    call_stack.push((root, 0));
+    let mut ri = 0usize;
+    while ri < roots.len() {
+        let root = roots[ri];
+        ri += 1;
+        if index[root] != u32::MAX {
+            continue;
+        }
+        index[root] = next_index;
+        lowlink[root] = next_index;
+        next_index += 1;
+        tarjan_stack.push(root);
+        on_stack[root] = true;
+        call_stack.push((root, 0));
 
-    while !call_stack.is_empty() {
-        let top = call_stack.len() - 1;
-        let u_node = call_stack[top].0;
-        let edge_pos = call_stack[top].1;
-        let children = g.children_of(u_node);
-        if edge_pos < children.len() {
-            let v = children[edge_pos] as usize;
-            call_stack[top].1 = edge_pos + 1;
-            visited_edges += 1;
-            if index[v] == u32::MAX {
-                index[v] = next_index;
-                lowlink[v] = next_index;
-                next_index += 1;
-                tarjan_stack.push(v);
-                on_stack[v] = true;
-                call_stack.push((v, 0));
-            } else if on_stack[v] && index[v] < lowlink[u_node] {
-                lowlink[u_node] = index[v];
-            }
-        } else {
-            call_stack.pop();
-            if lowlink[u_node] == index[u_node] {
-                let scc_id = sccs.len() as u32;
-                let mut members = Vec::new();
-                let mut done = false;
-                while !done {
-                    if let Some(w) = tarjan_stack.pop() {
-                        on_stack[w] = false;
-                        node_scc[w] = scc_id;
-                        members.push(w);
-                        if w == u_node {
+        while !call_stack.is_empty() {
+            let top = call_stack.len() - 1;
+            let u_node = call_stack[top].0;
+            let edge_pos = call_stack[top].1;
+            let children = g.children_of(u_node);
+            if edge_pos < children.len() {
+                let v = children[edge_pos] as usize;
+                call_stack[top].1 = edge_pos + 1;
+                visited_edges += 1;
+                if index[v] == u32::MAX {
+                    index[v] = next_index;
+                    lowlink[v] = next_index;
+                    next_index += 1;
+                    tarjan_stack.push(v);
+                    on_stack[v] = true;
+                    call_stack.push((v, 0));
+                } else if on_stack[v] && index[v] < lowlink[u_node] {
+                    lowlink[u_node] = index[v];
+                }
+            } else {
+                call_stack.pop();
+                if lowlink[u_node] == index[u_node] {
+                    let scc_id = sccs.len() as u32;
+                    let mut members = Vec::new();
+                    let mut done = false;
+                    while !done {
+                        if let Some(w) = tarjan_stack.pop() {
+                            on_stack[w] = false;
+                            node_scc[w] = scc_id;
+                            members.push(w);
+                            if w == u_node {
+                                done = true;
+                            }
+                        } else {
                             done = true;
                         }
-                    } else {
-                        done = true;
                     }
+                    sccs.push(members);
                 }
-                sccs.push(members);
-            }
-            if !call_stack.is_empty() {
-                let parent = call_stack[call_stack.len() - 1].0;
-                if lowlink[u_node] < lowlink[parent] {
-                    lowlink[parent] = lowlink[u_node];
+                if !call_stack.is_empty() {
+                    let parent = call_stack[call_stack.len() - 1].0;
+                    if lowlink[u_node] < lowlink[parent] {
+                        lowlink[parent] = lowlink[u_node];
+                    }
                 }
             }
         }
@@ -169,6 +192,11 @@ pub fn tarjan_reachable(g: &GraphView<'_>, root: usize) -> TarjanResult {
         visited_nodes: next_index as usize,
         visited_edges,
     }
+}
+
+/// Iterative Tarjan SCC restricted to vertices reachable from a single `root`.
+pub fn tarjan_reachable(g: &GraphView<'_>, root: usize) -> TarjanResult {
+    tarjan_multi_root(g, &[root])
 }
 
 /// Returns whether vertex `u` has a direct self-loop edge `u -> u`.
@@ -231,19 +259,20 @@ pub fn compute_reaches_cycle(
     scc_reaches_cycle
 }
 
-/// Assigns deterministic DFS preorder local ordinals `0..C-1` across all cyclic-reaching vertices
-/// reachable from `root`.
-pub fn build_cyclic_preorder(
+/// Populates deterministic DFS preorder local ordinals `0..C-1` across cyclic-reaching vertices
+/// reachable from `root`, reusing `local_ord` scratch (`u32::MAX`-initialized) so callers avoid
+/// per-root `O(n)` allocations.
+pub fn build_cyclic_preorder_with_scratch(
     g: &GraphView<'_>,
     root: usize,
     node_scc: &[u32],
     scc_reaches_cycle: &[bool],
-    cyclic_nodes: usize,
-) -> (Vec<u32>, Vec<usize>) {
-    let n = g.node_count();
-    let mut local_ord: Vec<u32> = vec![u32::MAX; n];
-    let mut order: Vec<usize> = Vec::with_capacity(cyclic_nodes);
-    let mut stack: Vec<usize> = Vec::with_capacity(cyclic_nodes);
+    local_ord: &mut [u32],
+    order: &mut Vec<usize>,
+    stack: &mut Vec<usize>,
+) {
+    order.clear();
+    stack.clear();
     stack.push(root);
     while let Some(u) = stack.pop() {
         if local_ord[u] == u32::MAX {
@@ -261,15 +290,116 @@ pub fn build_cyclic_preorder(
             }
         }
     }
+}
+
+/// Assigns deterministic DFS preorder local ordinals `0..C-1` across all cyclic-reaching vertices
+/// reachable from `root`.
+pub fn build_cyclic_preorder(
+    g: &GraphView<'_>,
+    root: usize,
+    node_scc: &[u32],
+    scc_reaches_cycle: &[bool],
+    cyclic_nodes: usize,
+) -> (Vec<u32>, Vec<usize>) {
+    let n = g.node_count();
+    let mut local_ord: Vec<u32> = vec![u32::MAX; n];
+    let mut order: Vec<usize> = Vec::with_capacity(cyclic_nodes);
+    let mut stack: Vec<usize> = Vec::with_capacity(cyclic_nodes);
+    build_cyclic_preorder_with_scratch(
+        g,
+        root,
+        node_scc,
+        scc_reaches_cycle,
+        &mut local_ord,
+        &mut order,
+        &mut stack,
+    );
     (local_ord, order)
 }
 
-/// Computes the canonical `O(V + E + B)` versioned digest rooted at `root`.
-pub fn canonicalize_graph(g: &GraphView<'_>, root: usize) -> Result<CanonDigest, CanonError> {
-    validate_graph_view(g, root)?;
-    let n = g.node_count();
+fn hash_cyclic_root(
+    g: &GraphView<'_>,
+    root: usize,
+    node_scc: &[u32],
+    scc_reaches_cycle: &[bool],
+    dag_hashes: &[[u8; 32]],
+    local_ord: &mut [u32],
+    order: &mut Vec<usize>,
+    stack: &mut Vec<usize>,
+) -> ([u8; 32], u64) {
+    build_cyclic_preorder_with_scratch(
+        g,
+        root,
+        node_scc,
+        scc_reaches_cycle,
+        local_ord,
+        order,
+        stack,
+    );
+    let mut w = DigestWriter::new(DOMAIN_CYC_V2);
+    w.write_u64(order.len() as u64);
+    let mut ord = 0usize;
+    while ord < order.len() {
+        let u = order[ord];
+        w.write_u32(ord as u32);
+        w.write_u8(g.kinds[u]);
+        w.write_bytes(g.payload_of(u));
+        let children = g.children_of(u);
+        w.write_u64(children.len() as u64);
+        let mut ci = 0usize;
+        while ci < children.len() {
+            let target = children[ci] as usize;
+            let target_scc = node_scc[target] as usize;
+            if scc_reaches_cycle[target_scc] {
+                w.write_u8(1);
+                w.write_u32(local_ord[target]);
+            } else {
+                w.write_u8(0);
+                w.write_hash32(&dag_hashes[target]);
+            }
+            ci += 1;
+        }
+        ord += 1;
+    }
+    let out = w.finalize();
+    // Reset only the visited cyclic nodes so clearing is O(|cyclic_subgraph|), not O(n).
+    let mut ri = 0usize;
+    while ri < order.len() {
+        local_ord[order[ri]] = u32::MAX;
+        ri += 1;
+    }
+    out
+}
 
-    let tarjan = tarjan_reachable(g, root);
+/// Bulk-canonicalizes all `roots` in ONE `O(V + E + B)` validation, Tarjan SCC, and shared
+/// acyclic Merkle DAG pass over `g` (zero per-root arena scans or `O(n)` reallocations).
+pub fn canonicalize_graph_many(
+    g: &GraphView<'_>,
+    roots: &[usize],
+) -> Result<BatchCanonResult, CanonError> {
+    if roots.is_empty() {
+        return Ok(BatchCanonResult {
+            digests: Vec::new(),
+            stats: CanonStats {
+                nodes_visited: 0,
+                edges_visited: 0,
+                acyclic_nodes: 0,
+                cyclic_nodes: 0,
+                encoded_bytes: 0,
+            },
+        });
+    }
+    let n = g.node_count();
+    let mut ri = 0usize;
+    while ri < roots.len() {
+        if roots[ri] >= n {
+            return Err(CanonError::InvalidNode(roots[ri] as u32, n));
+        }
+        ri += 1;
+    }
+    validate_graph_arena(g)?;
+
+    let tarjan = tarjan_multi_root(g, roots);
     let scc_reaches_cycle = compute_reaches_cycle(g, &tarjan.sccs, &tarjan.node_scc);
 
     let mut dag_hashes: Vec<[u8; 32]> = vec![[0u8; 32]; n];
@@ -303,62 +433,57 @@ pub fn canonicalize_graph(g: &GraphView<'_>, root: usize) -> Result<CanonDigest,
         scc_id += 1;
     }
 
-    let root_scc = tarjan.node_scc[root] as usize;
-    if !scc_reaches_cycle[root_scc] {
-        return Ok(CanonDigest {
-            version: CANON_VERSION,
-            digest: dag_hashes[root],
-            stats: CanonStats {
-                nodes_visited: tarjan.visited_nodes,
-                edges_visited: tarjan.visited_edges,
-                acyclic_nodes,
-                cyclic_nodes,
-                encoded_bytes,
-            },
-        });
-    }
+    let mut local_ord: Vec<u32> = if cyclic_nodes > 0 {
+        vec![u32::MAX; n]
+    } else {
+        Vec::new()
+    };
+    let mut order: Vec<usize> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
 
-    let (local_ord, order) =
-        build_cyclic_preorder(g, root, &tarjan.node_scc, &scc_reaches_cycle, cyclic_nodes);
-
-    let mut w = DigestWriter::new(DOMAIN_CYC_V2);
-    w.write_u64(order.len() as u64);
-    let mut ord = 0usize;
-    while ord < order.len() {
-        let u = order[ord];
-        w.write_u32(ord as u32);
-        w.write_u8(g.kinds[u]);
-        w.write_bytes(g.payload_of(u));
-        let children = g.children_of(u);
-        w.write_u64(children.len() as u64);
-        let mut ci = 0usize;
-        while ci < children.len() {
-            let target = children[ci] as usize;
-            let target_scc = tarjan.node_scc[target] as usize;
-            if scc_reaches_cycle[target_scc] {
-                w.write_u8(1);
-                w.write_u32(local_ord[target]);
-            } else {
-                w.write_u8(0);
-                w.write_hash32(&dag_hashes[target]);
-            }
-            ci += 1;
+    let mut digests = Vec::with_capacity(roots.len());
+    let mut r_idx = 0usize;
+    while r_idx < roots.len() {
+        let root = roots[r_idx];
+        let root_scc = tarjan.node_scc[root] as usize;
+        if !scc_reaches_cycle[root_scc] {
+            digests.push(dag_hashes[root]);
+        } else {
+            let (digest, cyc_bytes) = hash_cyclic_root(
+                g,
+                root,
+                &tarjan.node_scc,
+                &scc_reaches_cycle,
+                &dag_hashes,
+                &mut local_ord,
+                &mut order,
+                &mut stack,
+            );
+            encoded_bytes += cyc_bytes;
+            digests.push(digest);
         }
-        ord += 1;
+        r_idx += 1;
     }
-    let (digest, cyc_bytes) = w.finalize();
-    encoded_bytes += cyc_bytes;
 
-    Ok(CanonDigest {
-        version: CANON_VERSION,
-        digest,
+    Ok(BatchCanonResult {
+        digests,
         stats: CanonStats {
             nodes_visited: tarjan.visited_nodes,
             edges_visited: tarjan.visited_edges,
             acyclic_nodes,
-            cyclic_nodes: order.len(),
+            cyclic_nodes,
             encoded_bytes,
         },
+    })
+}
+
+/// Computes the canonical `O(V + E + B)` versioned digest rooted at `root`.
+pub fn canonicalize_graph(g: &GraphView<'_>, root: usize) -> Result<CanonDigest, CanonError> {
+    let batch = canonicalize_graph_many(g, &[root])?;
+    Ok(CanonDigest {
+        version: CANON_VERSION,
+        digest: batch.digests[0],
+        stats: batch.stats,
     })
 }
 
@@ -396,7 +521,8 @@ mod kani_proofs {
         let reaches = compute_reaches_cycle(&g, &tarjan.sccs, &tarjan.node_scc);
         // Every vertex has out-degree 1 in a finite 3-node graph, so root MUST reach a cycle.
         assert!(reaches[tarjan.node_scc[0] as usize]);
-        let (ords, order) = build_cyclic_preorder(&g, 0, &tarjan.node_scc, &reaches, tarjan.visited_nodes);
+        let (ords, order) =
+            build_cyclic_preorder(&g, 0, &tarjan.node_scc, &reaches, tarjan.visited_nodes);
         assert_eq!(order.len(), tarjan.visited_nodes);
         assert_eq!(ords[0], 0);
     }

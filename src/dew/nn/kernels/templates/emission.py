@@ -58,11 +58,11 @@ from dew._rime.op_work import (
     APPROXIMATE_FORMS,
     APPROXIMATED,
     ELEMENTWISE,
-    FREE,
     IEEE_DIVISION,
     KERNEL_FORMS,
     REDUCTIONS,
     elements_of,
+    is_free_primitive,
     laid_reduction,
     operation_work,
 )
@@ -1237,7 +1237,7 @@ class _Counting:
                      + transfer_work.across_cluster(equation, self.place, self.shared.cluster))
         elif primitive in _CONTROLS:
             self.add(self.controlled(equation))
-        elif primitive not in FREE:
+        elif not is_free_primitive(primitive):
             raise Unpriced(f"no rule prices {primitive} in a kernel's body")
         # An access of the launch's buffers by its own operations or a region run within it: a copy (either
         # way), load, store, ref read or swap, atomic update or TPU copy.

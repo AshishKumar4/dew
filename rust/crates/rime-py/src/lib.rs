@@ -111,6 +111,28 @@ impl CanonSession {
         let res = self.arena.finalize(NodeId(root)).map_err(val_err)?;
         Ok(PyBytes::new(py, &res.digest))
     }
+
+    /// Bulk-finalizes all `roots` in ONE `O(V + E + B)` arena pass and returns `(digests, stats)`.
+    fn finalize_many_digest_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        roots: Vec<u32>,
+    ) -> PyResult<(Vec<Py<PyBytes>>, Bound<'py, PyDict>)> {
+        let ids: Vec<NodeId> = roots.into_iter().map(NodeId).collect();
+        let batch = self.arena.finalize_many(&ids).map_err(val_err)?;
+        let mut out = Vec::with_capacity(batch.digests.len());
+        for d in &batch.digests {
+            out.push(PyBytes::new(py, d).unbind());
+        }
+        let stats = PyDict::new(py);
+        stats.set_item("version", CANON_VERSION)?;
+        stats.set_item("nodes_visited", batch.stats.nodes_visited)?;
+        stats.set_item("edges_visited", batch.stats.edges_visited)?;
+        stats.set_item("acyclic_nodes", batch.stats.acyclic_nodes)?;
+        stats.set_item("cyclic_nodes", batch.stats.cyclic_nodes)?;
+        stats.set_item("encoded_bytes", batch.stats.encoded_bytes)?;
+        Ok((out, stats))
+    }
 }
 
 /// Arena builder for post-JAX-transform typed Region DAGs (`REGION_IR_VERSION = 2`).
@@ -612,6 +634,39 @@ fn persistent_cache_dir() -> Option<String> {
     registry::persistent_cache_dir().map(|p| p.to_string_lossy().into_owned())
 }
 
+/// Records an authenticated persistent mapping from a compiler-free `schedule_key` to a verified
+/// `image_digest`. Propagates any IO error loudly.
+#[pyfunction]
+fn install_schedule_ref(schedule_key_hex: &str, image_digest_hex: &str) -> PyResult<()> {
+    let sched = parse_digest_hex(schedule_key_hex).map_err(val_err)?;
+    let digest = parse_digest_hex(image_digest_hex).map_err(val_err)?;
+    registry::install_schedule_ref(&sched, &digest).map_err(val_err)
+}
+
+/// Resolves a verified `ImageEntry` from a compiler-free `schedule_key` without invoking `ptxas`.
+/// Returns `None` on clean miss, a verified `BundleEntryDict` on hit, or raises on tamper/missing blob.
+#[pyfunction]
+fn lookup_schedule_ref_verified<'py>(
+    py: Python<'py>,
+    schedule_key_hex: &str,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    let sched = parse_digest_hex(schedule_key_hex).map_err(val_err)?;
+    let Some(entry) = registry::lookup_schedule_ref_verified(&sched).map_err(val_err)? else {
+        return Ok(None);
+    };
+    let ed = PyDict::new(py);
+    ed.set_item("image_digest", to_hex(&entry.image_digest))?;
+    ed.set_item("recipe_key", to_hex(&entry.recipe_key))?;
+    ed.set_item("target_sm", entry.target_sm.to_string())?;
+    ed.set_item("entry_symbol", &entry.entry_symbol)?;
+    ed.set_item("smem_bytes", entry.smem_bytes)?;
+    ed.set_item("reg_count", entry.reg_count)?;
+    ed.set_item("frame_bytes", entry.frame_bytes)?;
+    ed.set_item("uses_pdl", entry.uses_pdl)?;
+    ed.set_item("required_features", entry.required_features)?;
+    Ok(Some(ed))
+}
+
 /// Exports a deduplicated atomic `KernelBundle` (exact multiplicity == 1 per digest) as bytes.
 #[pyfunction]
 fn export_kernel_bundle<'py>(
@@ -759,6 +814,8 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(decode_launch_descriptor, m)?)?;
     m.add_function(wrap_pyfunction!(set_persistent_cache_dir, m)?)?;
     m.add_function(wrap_pyfunction!(persistent_cache_dir, m)?)?;
+    m.add_function(wrap_pyfunction!(install_schedule_ref, m)?)?;
+    m.add_function(wrap_pyfunction!(lookup_schedule_ref_verified, m)?)?;
     m.add_function(wrap_pyfunction!(export_kernel_bundle, m)?)?;
     m.add_function(wrap_pyfunction!(install_kernel_bundle, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_kernel_bundle, m)?)?;

@@ -757,47 +757,95 @@ fn prov(field: &str, kind: ProvenanceKind, subject_sku: &str, units: UnitKind, s
     }
 }
 
-/// Returns the canonical unified catalog of all supported GPU and TPU targets.
-pub fn catalog_targets() -> BTreeMap<String, TargetSpec> {
-    let specs = vec![
-        TargetSpec {
-            generation: "sm75".into(),
-            device_kind: "Tesla T4".into(),
-            shared_limit: Some(64 * 1024),
-            dense_peaks: peaks_map(&[("Tesla T4", &[]), ("NVIDIA Tesla T4", &[])]),
-            aliases: str_vec(&["gpu:t4", "t4"]),
-            multiprocessors: Some(40),
-            clock_hz: Some(1590e6),
-            memory_bandwidth: Some(320e9),
-            memory: Some(16 * 1_000_000_000),
-            l2_bytes: None,
-            l2_partitions: None,
-            measured: BTreeMap::new(),
-            clocked: BTreeMap::new(),
-            int8_triton_gemm: false,
-            triton_gemm_fusions: true,
-            dot_merger: false,
-            vmem_rate: None,
-            compile_topology: None,
-            host_links: links_map(&[("Tesla T4", 16e9), ("NVIDIA Tesla T4", 16e9)]),
-            provenance: vec![
-                prov("clock_hz", ProvenanceKind::Documented, "Tesla T4", UnitKind::Hertz, "NVIDIA T4 datasheet"),
-                prov("memory_bandwidth", ProvenanceKind::Documented, "Tesla T4", UnitKind::BytesPerSecond, "NVIDIA T4 datasheet"),
-            ],
-        },
-        TargetSpec {
-            generation: "sm80".into(),
-            device_kind: "NVIDIA A100-SXM4-80GB".into(),
-            shared_limit: Some(163 * 1024),
-            dense_peaks: peaks_map(&[("NVIDIA A100", &[("bf16", 312e12)])]),
-            aliases: str_vec(&["gpu:a100", "a100"]),
-            multiprocessors: Some(108),
-            clock_hz: Some(1410e6),
-            memory_bandwidth: Some(1555e9),
-            memory: Some(40 * 1_000_000_000),
-            l2_bytes: Some(40 * (1 << 20)),
-            l2_partitions: Some(2),
-            measured: BTreeMap::from([(
+/// Pinned factual export for the 10 NVIDIA SKUs covered by `nvgpu-lean` (`facts-*.json` schema).
+pub const PINNED_SKU_FACTS_JSON: &str = include_str!("../data/pinned_sku_facts.json");
+
+fn generation_for_isa(isa: &str) -> Result<String, FactsError> {
+    match isa {
+        "sm_75" => Ok("sm75".into()),
+        "sm_80" => Ok("sm80".into()),
+        "sm_86" => Ok("sm86".into()),
+        "sm_89" => Ok("sm89".into()),
+        "sm_90a" | "sm_90" => Ok("sm90".into()),
+        "sm_100a" | "sm_100" => Ok("sm100".into()),
+        "sm_103a" | "sm_103" => Ok("sm103".into()),
+        "sm_120a" | "sm_120" => Ok("sm120".into()),
+        other => Err(FactsError::UnknownTarget(other.to_string())),
+    }
+}
+
+fn provenance_from_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts, subject: &str) -> Vec<FactProvenance> {
+    let mut out = Vec::new();
+    for row in &facts.rows {
+        let units = match row.name.as_str() {
+            "clockMHz" => UnitKind::Hertz,
+            "sms" | "smsps" | "maxClusterCtas" | "mem.l2Partitions" => UnitKind::Count,
+            "smemPerSM" | "smemPerCtaMax" | "mem.l2Bytes" => UnitKind::Bytes,
+            "mem.dramBytesPerSec" | "mem.dramStreamBytesPerSec" => UnitKind::BytesPerSecond,
+            _ => continue,
+        };
+        let sku = row
+            .measured_on
+            .as_deref()
+            .unwrap_or(subject)
+            .to_string();
+        let src = if row.source_loc.is_empty() {
+            row.source_ref.clone()
+        } else {
+            format!("{}: {}", row.source_ref, row.source_loc)
+        };
+        out.push(FactProvenance {
+            field: row.name.clone(),
+            provenance: Provenance {
+                kind: row.kind,
+                subject_sku: sku,
+                units,
+                source: src,
+            },
+        });
+    }
+    out
+}
+
+fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Result<((String, String), TargetSpec), FactsError> {
+    let sku = facts.part.to_ascii_lowercase();
+    let isa = facts
+        .target_isa
+        .clone()
+        .ok_or_else(|| FactsError::InvalidJson(format!("pinned facts for {sku:?} missing target ISA")))?;
+    let generation = generation_for_isa(&isa)?;
+    let mut spec = TargetSpec {
+        generation,
+        device_kind: sku.clone(),
+        shared_limit: facts.smem_per_cta_max,
+        dense_peaks: BTreeMap::new(),
+        aliases: Vec::new(),
+        multiprocessors: facts.sms,
+        clock_hz: facts.clock_mhz.map(|mhz| mhz * 1e6),
+        memory_bandwidth: facts.dram_bytes_per_sec,
+        memory: None,
+        l2_bytes: facts.l2_bytes,
+        l2_partitions: facts.l2_partitions,
+        measured: BTreeMap::new(),
+        clocked: BTreeMap::new(),
+        int8_triton_gemm: false,
+        triton_gemm_fusions: false,
+        dot_merger: false,
+        vmem_rate: None,
+        compile_topology: None,
+        host_links: BTreeMap::new(),
+        provenance: Vec::new(),
+    };
+
+    // Apply only separately-sourced deployment/runtime telemetry and documented SKU overlays.
+    match sku.as_str() {
+        "a100-40" => {
+            spec.device_kind = "NVIDIA A100-SXM4-40GB".into();
+            spec.dense_peaks = peaks_map(&[("NVIDIA A100", &[("bf16", 312e12)])]);
+            spec.memory = Some(40 * 1_000_000_000);
+            spec.dot_merger = true;
+            spec.host_links = links_map(&[("NVIDIA A100", 32e9)]);
+            spec.measured = BTreeMap::from([(
                 "NVIDIA A100-SXM4-40GB".into(),
                 Measured {
                     fixed: Some(6.04e-6),
@@ -809,8 +857,8 @@ pub fn catalog_targets() -> BTreeMap<String, TargetSpec> {
                     copy: None,
                     summed_walks: false,
                 },
-            )]),
-            clocked: BTreeMap::from([(
+            )]);
+            spec.clocked = BTreeMap::from([(
                 "NVIDIA A100-SXM4".into(),
                 Clocked {
                     step: Some(5.96e-6),
@@ -821,105 +869,37 @@ pub fn catalog_targets() -> BTreeMap<String, TargetSpec> {
                     mma: None,
                     fence: None,
                 },
-            )]),
-            int8_triton_gemm: false,
-            triton_gemm_fusions: false,
-            dot_merger: true,
-            vmem_rate: None,
-            compile_topology: None,
-            host_links: links_map(&[("NVIDIA A100", 32e9)]),
-            provenance: vec![
-                prov("clock_hz", ProvenanceKind::Documented, "NVIDIA A100-SXM4", UnitKind::Hertz, "NVIDIA A100 datasheet"),
-                prov("measured", ProvenanceKind::Measured, "NVIDIA A100-SXM4-40GB", UnitKind::BytesPerSecond, "device_facts"),
-            ],
-        },
-        TargetSpec {
-            generation: "sm86".into(),
-            device_kind: "NVIDIA A10".into(),
-            shared_limit: Some(99 * 1024),
-            dense_peaks: peaks_map(&[
-                ("NVIDIA A10", &[]),
-                ("NVIDIA GeForce RTX 3090", &[("bf16", 71e12)]),
-                ("NVIDIA RTX A6000", &[("bf16", 154.8e12)]),
-            ]),
-            aliases: Vec::new(),
-            multiprocessors: Some(72),
-            clock_hz: Some(1695e6),
-            memory_bandwidth: Some(600e9),
-            memory: Some(24 * 1_000_000_000),
-            l2_bytes: None,
-            l2_partitions: None,
-            measured: BTreeMap::new(),
-            clocked: BTreeMap::new(),
-            int8_triton_gemm: false,
-            triton_gemm_fusions: true,
-            dot_merger: false,
-            vmem_rate: None,
-            compile_topology: None,
-            host_links: links_map(&[
-                ("NVIDIA A10", 32e9),
-                ("NVIDIA GeForce RTX 3090", 32e9),
-                ("NVIDIA RTX A6000", 32e9),
-            ]),
-            provenance: vec![prov(
-                "clock_hz",
-                ProvenanceKind::Documented,
-                "NVIDIA A10",
-                UnitKind::Hertz,
-                "NVIDIA A10 datasheet",
-            )],
-        },
-        TargetSpec {
-            generation: "sm89".into(),
-            device_kind: "NVIDIA L4".into(),
-            shared_limit: Some(99 * 1024),
-            dense_peaks: peaks_map(&[
-                ("NVIDIA L4", &[("bf16", 121e12), ("fp8", 242.5e12)]),
-                ("NVIDIA GeForce RTX 4080", &[("bf16", 97.5e12)]),
-            ]),
-            aliases: str_vec(&["gpu:l4", "l4"]),
-            multiprocessors: Some(58),
-            clock_hz: Some(2040e6),
-            memory_bandwidth: Some(300e9),
-            memory: Some(16 * 1_000_000_000),
-            l2_bytes: None,
-            l2_partitions: None,
-            measured: BTreeMap::new(),
-            clocked: BTreeMap::new(),
-            int8_triton_gemm: false,
-            triton_gemm_fusions: false,
-            dot_merger: false,
-            vmem_rate: None,
-            compile_topology: None,
-            host_links: links_map(&[("NVIDIA L4", 32e9), ("NVIDIA GeForce RTX 4080", 32e9)]),
-            provenance: vec![prov(
-                "clock_hz",
-                ProvenanceKind::Documented,
-                "NVIDIA L4",
-                UnitKind::Hertz,
-                "NVIDIA L4 datasheet",
-            )],
-        },
-        TargetSpec {
-            generation: "sm90".into(),
-            device_kind: "NVIDIA H100 80GB HBM3".into(),
-            shared_limit: Some(227 * 1024),
-            dense_peaks: peaks_map(&[
+            )]);
+        }
+        "a100-80" => {
+            spec.device_kind = "NVIDIA A100-SXM4-80GB".into();
+            spec.dense_peaks = peaks_map(&[("NVIDIA A100", &[("bf16", 312e12)])]);
+            spec.memory = Some(80 * 1_000_000_000);
+            spec.dot_merger = true;
+            spec.host_links = links_map(&[("NVIDIA A100", 32e9)]);
+        }
+        "h100" => {
+            spec.device_kind = "NVIDIA H100 80GB HBM3".into();
+            spec.dense_peaks = peaks_map(&[
                 ("NVIDIA H100", &[("bf16", 989e12), ("fp8", 1979e12)]),
                 ("NVIDIA H100 PCIe", &[("bf16", 756e12), ("fp8", 1513e12)]),
                 ("NVIDIA H100 NVL", &[("bf16", 835e12), ("fp8", 1670.5e12)]),
                 ("NVIDIA H200", &[("bf16", 989e12), ("fp8", 1979e12)]),
                 ("NVIDIA H200 NVL", &[("bf16", 835e12), ("fp8", 1670.5e12)]),
                 ("NVIDIA GH200", &[("bf16", 989e12), ("fp8", 1979e12)]),
-            ]),
-            aliases: Vec::new(),
-            multiprocessors: Some(132),
-            clock_hz: Some(1830e6),
-            memory_bandwidth: Some(3350e9),
-            memory: Some(80 * 1_000_000_000),
-            l2_bytes: Some(50 * (1 << 20)),
-            l2_partitions: None,
-            measured: BTreeMap::from([
+            ]);
+            // Sustained SXM5 datasheet pricing clock & bandwidth override boost clock (1980 MHz).
+            spec.clock_hz = Some(1830e6);
+            spec.memory_bandwidth = Some(3350e9);
+            spec.memory = Some(80 * 1_000_000_000);
+            spec.l2_partitions = None;
+            spec.dot_merger = true;
+            spec.host_links = links_map(&[
+                ("NVIDIA H100", 64e9),
+                ("NVIDIA H200", 64e9),
+                ("NVIDIA GH200", 450e9),
+            ]);
+            spec.measured = BTreeMap::from([
                 (
                     "NVIDIA H100 80GB HBM3".into(),
                     Measured {
@@ -972,8 +952,8 @@ pub fn catalog_targets() -> BTreeMap<String, TargetSpec> {
                         summed_walks: false,
                     },
                 ),
-            ]),
-            clocked: BTreeMap::from([
+            ]);
+            spec.clocked = BTreeMap::from([
                 (
                     "NVIDIA H100 80GB HBM3".into(),
                     Clocked {
@@ -998,35 +978,98 @@ pub fn catalog_targets() -> BTreeMap<String, TargetSpec> {
                         fence: None,
                     },
                 ),
-            ]),
-            int8_triton_gemm: false,
-            triton_gemm_fusions: false,
-            dot_merger: true,
-            vmem_rate: None,
-            compile_topology: None,
-            host_links: links_map(&[
-                ("NVIDIA H100", 64e9),
-                ("NVIDIA H200", 64e9),
-                ("NVIDIA GH200", 450e9),
-            ]),
-            provenance: vec![
-                prov("clock_hz", ProvenanceKind::Documented, "NVIDIA H100 80GB HBM3", UnitKind::Hertz, "NVIDIA H100 datasheet"),
-                prov("measured", ProvenanceKind::Measured, "NVIDIA H100 80GB HBM3", UnitKind::BytesPerSecond, "device_facts"),
-            ],
-        },
-        TargetSpec {
-            generation: "sm100".into(),
-            device_kind: "NVIDIA B200".into(),
-            shared_limit: Some(227 * 1024),
-            dense_peaks: peaks_map(&[("NVIDIA B200", &[("bf16", 2.25e15), ("fp8", 4.5e15)])]),
-            aliases: Vec::new(),
-            multiprocessors: Some(148),
-            clock_hz: Some(1965e6),
-            memory_bandwidth: Some(8e12),
-            memory: Some(180 * 1_000_000_000),
-            l2_bytes: Some(132_644_864),
-            l2_partitions: None,
-            measured: BTreeMap::from([(
+            ]);
+        }
+        "h100-pcie" => {
+            spec.device_kind = "NVIDIA H100 PCIe".into();
+            spec.dense_peaks = peaks_map(&[("NVIDIA H100 PCIe", &[("bf16", 756e12), ("fp8", 1513e12)])]);
+            spec.memory = Some(80 * 1_000_000_000);
+            spec.dot_merger = true;
+            spec.host_links = links_map(&[("NVIDIA H100 PCIe", 64e9)]);
+            spec.measured = BTreeMap::from([(
+                "NVIDIA H100 PCIe".into(),
+                Measured {
+                    fixed: Some(2.11e-6),
+                    bytes_per_second: Some(1.980e12),
+                    launch: None,
+                    handoff: Some(0.695e-6),
+                    loaded_clock: None,
+                    l2_bytes_per_second: None,
+                    copy: None,
+                    summed_walks: false,
+                },
+            )]);
+        }
+        "h100-nvl" => {
+            spec.device_kind = "NVIDIA H100 NVL".into();
+            spec.dense_peaks = peaks_map(&[("NVIDIA H100 NVL", &[("bf16", 835e12), ("fp8", 1670.5e12)])]);
+            spec.memory = Some(94 * 1_000_000_000);
+            spec.dot_merger = true;
+            spec.host_links = links_map(&[("NVIDIA H100 NVL", 64e9)]);
+        }
+        "h200" => {
+            spec.device_kind = "NVIDIA H200".into();
+            spec.dense_peaks = peaks_map(&[("NVIDIA H200", &[("bf16", 989e12), ("fp8", 1979e12)])]);
+            spec.memory = Some(141 * 1_000_000_000);
+            spec.dot_merger = true;
+            spec.host_links = links_map(&[("NVIDIA H200", 64e9)]);
+            spec.measured = BTreeMap::from([(
+                "NVIDIA H200".into(),
+                Measured {
+                    fixed: Some(2.81e-6),
+                    bytes_per_second: Some(4.617e12),
+                    launch: None,
+                    handoff: None,
+                    loaded_clock: None,
+                    l2_bytes_per_second: None,
+                    copy: None,
+                    summed_walks: false,
+                },
+            )]);
+        }
+        "gh200" => {
+            spec.device_kind = "NVIDIA GH200 480GB".into();
+            spec.dense_peaks = peaks_map(&[("NVIDIA GH200", &[("bf16", 989e12), ("fp8", 1979e12)])]);
+            spec.memory = Some(96 * 1_000_000_000);
+            spec.dot_merger = true;
+            spec.host_links = links_map(&[("NVIDIA GH200", 450e9)]);
+            spec.measured = BTreeMap::from([(
+                "NVIDIA GH200 480GB".into(),
+                Measured {
+                    fixed: Some(2.51e-6),
+                    bytes_per_second: Some(3.812e12),
+                    launch: Some(0.86e-6),
+                    handoff: Some(0.71e-6),
+                    loaded_clock: Some(1.358e9),
+                    l2_bytes_per_second: None,
+                    copy: Some((464.5e-9, 5.17e-12)),
+                    summed_walks: true,
+                },
+            )]);
+            spec.clocked = BTreeMap::from([(
+                "NVIDIA GH200 480GB".into(),
+                Clocked {
+                    step: Some(3.00e-6),
+                    kernel_step: Some(153.7e-9),
+                    product: Some((20.6e-9, 1.156e-9)),
+                    barrier: Some(85.0e-9),
+                    copy: None,
+                    mma: None,
+                    fence: None,
+                },
+            )]);
+        }
+        "b200" => {
+            spec.device_kind = "NVIDIA B200".into();
+            spec.dense_peaks = peaks_map(&[("NVIDIA B200", &[("bf16", 2.25e15), ("fp8", 4.5e15)])]);
+            // Deployment datasheet peak bandwidth & driver-captured L2 bytes.
+            spec.memory_bandwidth = Some(8e12);
+            spec.memory = Some(180 * 1_000_000_000);
+            spec.l2_bytes = Some(132_644_864);
+            spec.l2_partitions = None;
+            spec.triton_gemm_fusions = true;
+            spec.host_links = links_map(&[("NVIDIA B200", 64e9), ("NVIDIA GB200", 450e9)]);
+            spec.measured = BTreeMap::from([(
                 "NVIDIA B200".into(),
                 Measured {
                     fixed: Some(4.29e-6),
@@ -1038,8 +1081,8 @@ pub fn catalog_targets() -> BTreeMap<String, TargetSpec> {
                     copy: None,
                     summed_walks: false,
                 },
-            )]),
-            clocked: BTreeMap::from([(
+            )]);
+            spec.clocked = BTreeMap::from([(
                 "NVIDIA B200".into(),
                 Clocked {
                     step: Some(5.41e-6),
@@ -1050,63 +1093,32 @@ pub fn catalog_targets() -> BTreeMap<String, TargetSpec> {
                     mma: None,
                     fence: None,
                 },
-            )]),
-            int8_triton_gemm: false,
-            triton_gemm_fusions: true,
-            dot_merger: false,
-            vmem_rate: None,
-            compile_topology: None,
-            host_links: links_map(&[("NVIDIA B200", 64e9), ("NVIDIA GB200", 450e9)]),
-            provenance: vec![
-                prov("clock_hz", ProvenanceKind::Measured, "NVIDIA B200", UnitKind::Hertz, "NVML busy clock capture"),
-                prov("l2_bytes", ProvenanceKind::Measured, "NVIDIA B200", UnitKind::Bytes, "cudaDevAttrL2CacheSize"),
-            ],
-        },
-        // HGX B300 SXM6 AC native CUDA driver capture (148 SMs, 2032 MHz, 7.67232 TB/s, 287428640768 B).
-        // Borrowed B200 calibration rows (e.g. 1965 MHz or nonportable maxClusterCtas=16) never overwrite this.
-        TargetSpec {
-            generation: "sm103".into(),
-            device_kind: "NVIDIA B300".into(),
-            shared_limit: Some(227 * 1024),
-            dense_peaks: peaks_map(&[("NVIDIA B300", &[("bf16", 2.25e15), ("fp8", 4.5e15)])]),
-            aliases: Vec::new(),
-            multiprocessors: Some(148),
-            clock_hz: Some(2032e6),
-            memory_bandwidth: Some(7.67232e12),
-            memory: Some(287_428_640_768),
-            l2_bytes: None,
-            l2_partitions: None,
-            measured: BTreeMap::new(),
-            clocked: BTreeMap::new(),
-            int8_triton_gemm: false,
-            triton_gemm_fusions: true,
-            dot_merger: false,
-            vmem_rate: None,
-            compile_topology: None,
-            host_links: links_map(&[("NVIDIA B300", 64e9)]),
-            provenance: vec![
-                prov("multiprocessors", ProvenanceKind::Measured, "NVIDIA B300 SXM6 AC", UnitKind::Count, "CUDA driver capture"),
-                prov("clock_hz", ProvenanceKind::Measured, "NVIDIA B300 SXM6 AC", UnitKind::Hertz, "CUDA driver capture"),
-                prov("memory_bandwidth", ProvenanceKind::Measured, "NVIDIA B300 SXM6 AC", UnitKind::BytesPerSecond, "CUDA driver capture"),
-                prov("memory", ProvenanceKind::Measured, "NVIDIA B300 SXM6 AC", UnitKind::Bytes, "CUDA driver capture"),
-            ],
-        },
-        TargetSpec {
-            generation: "sm120".into(),
-            device_kind: "NVIDIA RTX PRO 6000 Blackwell Server Edition".into(),
-            shared_limit: Some(99 * 1024),
-            dense_peaks: peaks_map(&[(
+            )]);
+        }
+        "b300" => {
+            spec.device_kind = "NVIDIA B300".into();
+            spec.dense_peaks = peaks_map(&[("NVIDIA B300", &[("bf16", 2.25e15), ("fp8", 4.5e15)])]);
+            // HGX B300 SXM6 AC native CUDA driver capture overrides B200-borrowed 1965 MHz.
+            spec.clock_hz = Some(2032e6);
+            spec.memory_bandwidth = Some(7.67232e12);
+            spec.memory = Some(287_428_640_768);
+            spec.l2_bytes = None;
+            spec.l2_partitions = None;
+            spec.triton_gemm_fusions = true;
+            spec.host_links = links_map(&[("NVIDIA B300", 64e9)]);
+        }
+        "rtxpro6000" => {
+            spec.device_kind = "NVIDIA RTX PRO 6000 Blackwell Server Edition".into();
+            spec.dense_peaks = peaks_map(&[(
                 "NVIDIA RTX PRO 6000 Blackwell",
                 &[("bf16", 500e12), ("fp8", 1000e12)],
-            )]),
-            aliases: str_vec(&["gpu:g4", "g4"]),
-            multiprocessors: Some(188),
-            clock_hz: Some(2617e6),
-            memory_bandwidth: Some(1597e9),
-            memory: Some(96 * 1_000_000_000),
-            l2_bytes: Some(128 * (1 << 20)),
-            l2_partitions: None,
-            measured: BTreeMap::from([(
+            )]);
+            spec.aliases = str_vec(&["gpu:g4", "g4"]);
+            spec.memory = Some(96 * 1_000_000_000);
+            spec.l2_partitions = None;
+            spec.triton_gemm_fusions = true;
+            spec.host_links = links_map(&[("NVIDIA RTX PRO 6000 Blackwell", 64e9)]);
+            spec.measured = BTreeMap::from([(
                 "NVIDIA RTX PRO 6000 Blackwell Server Edition".into(),
                 Measured {
                     fixed: Some(2.877e-6),
@@ -1118,8 +1130,8 @@ pub fn catalog_targets() -> BTreeMap<String, TargetSpec> {
                     copy: Some((476.5e-9, 12.90e-12)),
                     summed_walks: false,
                 },
-            )]),
-            clocked: BTreeMap::from([(
+            )]);
+            spec.clocked = BTreeMap::from([(
                 "NVIDIA RTX PRO 6000 Blackwell Server Edition".into(),
                 Clocked {
                     step: Some(3.68e-6),
@@ -1130,203 +1142,409 @@ pub fn catalog_targets() -> BTreeMap<String, TargetSpec> {
                     mma: None,
                     fence: None,
                 },
-            )]),
-            int8_triton_gemm: false,
-            triton_gemm_fusions: true,
-            dot_merger: false,
-            vmem_rate: None,
-            compile_topology: None,
-            host_links: links_map(&[("NVIDIA RTX PRO 6000 Blackwell", 64e9)]),
-            provenance: vec![
-                prov("clock_hz", ProvenanceKind::Documented, "NVIDIA RTX PRO 6000 Blackwell Server Edition", UnitKind::Hertz, "NVIDIA datasheet"),
-                prov("measured", ProvenanceKind::Measured, "NVIDIA RTX PRO 6000 Blackwell Server Edition", UnitKind::BytesPerSecond, "device_facts"),
-            ],
-        },
-        TargetSpec {
-            generation: "v2".into(),
-            device_kind: "TPU v2".into(),
-            shared_limit: None,
-            dense_peaks: peaks_map(&[("TPU v2", &[("bf16", 22.5e12)])]),
-            aliases: Vec::new(),
-            multiprocessors: None,
-            clock_hz: None,
-            memory_bandwidth: None,
-            memory: None,
-            l2_bytes: None,
-            l2_partitions: None,
-            measured: BTreeMap::new(),
-            clocked: BTreeMap::new(),
-            int8_triton_gemm: false,
-            triton_gemm_fusions: true,
-            dot_merger: false,
-            vmem_rate: None,
-            compile_topology: None,
-            host_links: BTreeMap::new(),
-            provenance: vec![prov("dense_peaks", ProvenanceKind::Documented, "TPU v2", UnitKind::OpsPerSecond, "Google TPU docs")],
-        },
-        TargetSpec {
-            generation: "v3".into(),
-            device_kind: "TPU v3".into(),
-            shared_limit: None,
-            dense_peaks: peaks_map(&[("TPU v3", &[("bf16", 61.5e12)])]),
-            aliases: Vec::new(),
-            multiprocessors: None,
-            clock_hz: None,
-            memory_bandwidth: None,
-            memory: None,
-            l2_bytes: None,
-            l2_partitions: None,
-            measured: BTreeMap::new(),
-            clocked: BTreeMap::new(),
-            int8_triton_gemm: false,
-            triton_gemm_fusions: true,
-            dot_merger: false,
-            vmem_rate: None,
-            compile_topology: None,
-            host_links: BTreeMap::new(),
-            provenance: vec![prov("dense_peaks", ProvenanceKind::Documented, "TPU v3", UnitKind::OpsPerSecond, "Google TPU docs")],
-        },
-        TargetSpec {
-            generation: "v4".into(),
-            device_kind: "TPU v4".into(),
-            shared_limit: None,
-            dense_peaks: peaks_map(&[("TPU v4", &[("bf16", 275e12)])]),
-            aliases: Vec::new(),
-            multiprocessors: None,
-            clock_hz: None,
-            memory_bandwidth: None,
-            memory: None,
-            l2_bytes: None,
-            l2_partitions: None,
-            measured: BTreeMap::new(),
-            clocked: BTreeMap::new(),
-            int8_triton_gemm: false,
-            triton_gemm_fusions: true,
-            dot_merger: false,
-            vmem_rate: None,
-            compile_topology: None,
-            host_links: BTreeMap::new(),
-            provenance: vec![prov("dense_peaks", ProvenanceKind::Documented, "TPU v4", UnitKind::OpsPerSecond, "Google TPU docs")],
-        },
-        TargetSpec {
-            generation: "v5e".into(),
-            device_kind: "TPU v5 lite".into(),
-            shared_limit: None,
-            dense_peaks: peaks_map(&[("TPU v5 lite", &[("bf16", 197e12)])]),
-            aliases: Vec::new(),
-            multiprocessors: Some(1),
-            clock_hz: Some(197e12 / 131072.0),
-            memory_bandwidth: Some(800.0 * ((1u64 << 30) as f64)),
-            memory: None,
-            l2_bytes: None,
-            l2_partitions: None,
-            measured: BTreeMap::new(),
-            clocked: BTreeMap::from([(
-                "TPU v5 lite".into(),
-                Clocked {
-                    step: Some(1.77e-6 / 2.0),
-                    kernel_step: Some(133.8e-9),
-                    ..Clocked::default()
-                },
-            )]),
-            int8_triton_gemm: false,
-            triton_gemm_fusions: true,
-            dot_merger: false,
-            vmem_rate: Some(6.5e12),
-            compile_topology: Some("v5e:2x2".into()),
-            host_links: BTreeMap::new(),
-            provenance: vec![
-                prov("dense_peaks", ProvenanceKind::Documented, "TPU v5 lite", UnitKind::OpsPerSecond, "Google TPU v5e docs"),
-                prov("vmem_rate", ProvenanceKind::Measured, "TPU v5 lite", UnitKind::BytesPerSecond, "Pallas VMEM probe"),
-            ],
-        },
-        TargetSpec {
-            generation: "v5p".into(),
-            device_kind: "TPU v5".into(),
-            shared_limit: None,
-            dense_peaks: peaks_map(&[
-                ("TPU v5", &[("bf16", 459e12)]),
-                ("TPU v5p", &[("bf16", 459e12)]),
-            ]),
-            aliases: Vec::new(),
-            multiprocessors: Some(1),
-            clock_hz: Some(459e12 / (2.0 * 4.0 * 128.0 * 128.0 * 2.0)),
-            memory_bandwidth: Some(2765e9),
-            memory: None,
-            l2_bytes: None,
-            l2_partitions: None,
-            measured: BTreeMap::new(),
-            clocked: BTreeMap::new(),
-            int8_triton_gemm: false,
-            triton_gemm_fusions: true,
-            dot_merger: false,
-            vmem_rate: None,
-            compile_topology: Some("v5p:2x2x1".into()),
-            host_links: BTreeMap::new(),
-            provenance: vec![prov("dense_peaks", ProvenanceKind::Documented, "TPU v5p", UnitKind::OpsPerSecond, "Google TPU v5p docs")],
-        },
-        TargetSpec {
-            generation: "v6e".into(),
-            device_kind: "TPU v6 lite".into(),
-            shared_limit: None,
-            dense_peaks: peaks_map(&[("TPU v6 lite", &[("bf16", 918e12)])]),
-            aliases: Vec::new(),
-            multiprocessors: Some(1),
-            clock_hz: Some(918e12 / 524288.0),
-            memory_bandwidth: Some(1638e9),
-            memory: None,
-            l2_bytes: None,
-            l2_partitions: None,
-            measured: BTreeMap::new(),
-            clocked: BTreeMap::from([(
-                "TPU v6 lite".into(),
-                Clocked {
-                    step: Some(2.45e-6 / 2.0),
-                    kernel_step: Some(141.1e-9),
-                    ..Clocked::default()
-                },
-            )]),
-            int8_triton_gemm: false,
-            triton_gemm_fusions: true,
-            dot_merger: false,
-            vmem_rate: Some(1.5e13),
-            compile_topology: Some("v6e:2x2".into()),
-            host_links: links_map(&[("TPU v6 lite", 32e9)]),
-            provenance: vec![
-                prov("dense_peaks", ProvenanceKind::Documented, "TPU v6 lite", UnitKind::OpsPerSecond, "Google TPU v6e docs"),
-                prov("vmem_rate", ProvenanceKind::Measured, "TPU v6 lite", UnitKind::BytesPerSecond, "Pallas VMEM probe"),
-            ],
-        },
-        TargetSpec {
-            generation: "tpu7x".into(),
-            device_kind: "TPU7x".into(),
-            shared_limit: None,
-            dense_peaks: peaks_map(&[(
-                "TPU7x",
-                &[("bf16", 2307e12 / 2.0), ("fp8", 4614e12 / 2.0)],
-            )]),
-            aliases: Vec::new(),
-            multiprocessors: Some(1),
-            clock_hz: None,
-            memory_bandwidth: Some(7380e9 / 2.0),
-            memory: None,
-            l2_bytes: None,
-            l2_partitions: None,
-            measured: BTreeMap::new(),
-            clocked: BTreeMap::new(),
-            int8_triton_gemm: false,
-            triton_gemm_fusions: true,
-            dot_merger: false,
-            vmem_rate: None,
-            compile_topology: Some("tpu7x:2x2x1".into()),
-            host_links: BTreeMap::new(),
-            provenance: vec![prov("dense_peaks", ProvenanceKind::Documented, "TPU7x", UnitKind::OpsPerSecond, "Google TPU7x docs")],
-        },
+            )]);
+        }
+        _ => {}
+    }
+
+    spec.provenance = provenance_from_facts(facts, &spec.device_kind);
+    if sku == "b300" {
+        spec.provenance.push(prov(
+            "clock_hz",
+            ProvenanceKind::Measured,
+            "NVIDIA B300 SXM6 AC",
+            UnitKind::Hertz,
+            "HGX B300 driver capture override over B200-borrowed 1965 MHz",
+        ));
+        spec.provenance.push(prov(
+            "memory",
+            ProvenanceKind::Measured,
+            "NVIDIA B300 SXM6 AC",
+            UnitKind::Bytes,
+            "HGX B300 driver capture",
+        ));
+    } else if sku == "h100" {
+        spec.provenance.push(prov(
+            "clock_hz",
+            ProvenanceKind::Documented,
+            "NVIDIA H100 80GB HBM3",
+            UnitKind::Hertz,
+            "NVIDIA H100 SXM5 sustained datasheet override over boost 1980 MHz",
+        ));
+    }
+
+    Ok(((sku, isa), spec))
+}
+
+/// Single target-qualified catalog keyed by `(sku_id, isa)`.
+///
+/// Covered NVIDIA SKUs (`a100-40`, `a100-80`, `h100`, `h100-pcie`, `h100-nvl`, `h200`, `gh200`,
+/// `b200`, `b300`, `rtxpro6000`) load their factual hardware specs directly from
+/// `PINNED_SKU_FACTS_JSON` through `nvgpu_lean::parse_pinned_sku_facts_bundle`, layered with
+/// separately sourced runtime/deployment overrides; non-covered SKUs (`t4`, `a10`, `l4`, TPUs)
+/// live beside them in the same map with explicit provenance.
+pub fn catalog_skus() -> BTreeMap<(String, String), TargetSpec> {
+    let mut map: BTreeMap<(String, String), TargetSpec> = BTreeMap::new();
+    let pinned = crate::nvgpu_lean::parse_pinned_sku_facts_bundle(PINNED_SKU_FACTS_JSON)
+        .expect("embedded pinned_sku_facts.json must be valid");
+    for doc in &pinned {
+        let (key, spec) =
+            build_sku_from_pinned_facts(doc).expect("pinned SKU facts must build cleanly");
+        map.insert(key, spec);
+    }
+
+    let uncovered: Vec<((&str, &str), TargetSpec)> = vec![
+        (
+            ("t4", "sm_75"),
+            TargetSpec {
+                generation: "sm75".into(),
+                device_kind: "Tesla T4".into(),
+                shared_limit: Some(64 * 1024),
+                dense_peaks: peaks_map(&[("Tesla T4", &[]), ("NVIDIA Tesla T4", &[])]),
+                aliases: str_vec(&["gpu:t4", "t4"]),
+                multiprocessors: Some(40),
+                clock_hz: Some(1590e6),
+                memory_bandwidth: Some(320e9),
+                memory: Some(16 * 1_000_000_000),
+                l2_bytes: None,
+                l2_partitions: None,
+                measured: BTreeMap::new(),
+                clocked: BTreeMap::new(),
+                int8_triton_gemm: false,
+                triton_gemm_fusions: true,
+                dot_merger: false,
+                vmem_rate: None,
+                compile_topology: None,
+                host_links: links_map(&[("Tesla T4", 16e9), ("NVIDIA Tesla T4", 16e9)]),
+                provenance: vec![
+                    prov("clock_hz", ProvenanceKind::Documented, "Tesla T4", UnitKind::Hertz, "NVIDIA T4 datasheet"),
+                    prov("memory_bandwidth", ProvenanceKind::Documented, "Tesla T4", UnitKind::BytesPerSecond, "NVIDIA T4 datasheet"),
+                ],
+            },
+        ),
+        (
+            ("a10", "sm_86"),
+            TargetSpec {
+                generation: "sm86".into(),
+                device_kind: "NVIDIA A10".into(),
+                shared_limit: Some(99 * 1024),
+                dense_peaks: peaks_map(&[
+                    ("NVIDIA A10", &[]),
+                    ("NVIDIA GeForce RTX 3090", &[("bf16", 71e12)]),
+                    ("NVIDIA RTX A6000", &[("bf16", 154.8e12)]),
+                ]),
+                aliases: Vec::new(),
+                multiprocessors: Some(72),
+                clock_hz: Some(1695e6),
+                memory_bandwidth: Some(600e9),
+                memory: Some(24 * 1_000_000_000),
+                l2_bytes: None,
+                l2_partitions: None,
+                measured: BTreeMap::new(),
+                clocked: BTreeMap::new(),
+                int8_triton_gemm: false,
+                triton_gemm_fusions: true,
+                dot_merger: false,
+                vmem_rate: None,
+                compile_topology: None,
+                host_links: links_map(&[
+                    ("NVIDIA A10", 32e9),
+                    ("NVIDIA GeForce RTX 3090", 32e9),
+                    ("NVIDIA RTX A6000", 32e9),
+                ]),
+                provenance: vec![prov(
+                    "clock_hz",
+                    ProvenanceKind::Documented,
+                    "NVIDIA A10",
+                    UnitKind::Hertz,
+                    "NVIDIA A10 datasheet",
+                )],
+            },
+        ),
+        (
+            ("l4", "sm_89"),
+            TargetSpec {
+                generation: "sm89".into(),
+                device_kind: "NVIDIA L4".into(),
+                shared_limit: Some(99 * 1024),
+                dense_peaks: peaks_map(&[
+                    ("NVIDIA L4", &[("bf16", 121e12), ("fp8", 242.5e12)]),
+                    ("NVIDIA GeForce RTX 4080", &[("bf16", 97.5e12)]),
+                ]),
+                aliases: str_vec(&["gpu:l4", "l4"]),
+                multiprocessors: Some(58),
+                clock_hz: Some(2040e6),
+                memory_bandwidth: Some(300e9),
+                memory: Some(16 * 1_000_000_000),
+                l2_bytes: None,
+                l2_partitions: None,
+                measured: BTreeMap::new(),
+                clocked: BTreeMap::new(),
+                int8_triton_gemm: false,
+                triton_gemm_fusions: false,
+                dot_merger: false,
+                vmem_rate: None,
+                compile_topology: None,
+                host_links: links_map(&[("NVIDIA L4", 32e9), ("NVIDIA GeForce RTX 4080", 32e9)]),
+                provenance: vec![prov(
+                    "clock_hz",
+                    ProvenanceKind::Documented,
+                    "NVIDIA L4",
+                    UnitKind::Hertz,
+                    "NVIDIA L4 datasheet",
+                )],
+            },
+        ),
+        (
+            ("v2", "v2"),
+            TargetSpec {
+                generation: "v2".into(),
+                device_kind: "TPU v2".into(),
+                shared_limit: None,
+                dense_peaks: peaks_map(&[("TPU v2", &[("bf16", 22.5e12)])]),
+                aliases: Vec::new(),
+                multiprocessors: None,
+                clock_hz: None,
+                memory_bandwidth: None,
+                memory: None,
+                l2_bytes: None,
+                l2_partitions: None,
+                measured: BTreeMap::new(),
+                clocked: BTreeMap::new(),
+                int8_triton_gemm: false,
+                triton_gemm_fusions: true,
+                dot_merger: false,
+                vmem_rate: None,
+                compile_topology: None,
+                host_links: BTreeMap::new(),
+                provenance: vec![prov("dense_peaks", ProvenanceKind::Documented, "TPU v2", UnitKind::OpsPerSecond, "Google TPU docs")],
+            },
+        ),
+        (
+            ("v3", "v3"),
+            TargetSpec {
+                generation: "v3".into(),
+                device_kind: "TPU v3".into(),
+                shared_limit: None,
+                dense_peaks: peaks_map(&[("TPU v3", &[("bf16", 61.5e12)])]),
+                aliases: Vec::new(),
+                multiprocessors: None,
+                clock_hz: None,
+                memory_bandwidth: None,
+                memory: None,
+                l2_bytes: None,
+                l2_partitions: None,
+                measured: BTreeMap::new(),
+                clocked: BTreeMap::new(),
+                int8_triton_gemm: false,
+                triton_gemm_fusions: true,
+                dot_merger: false,
+                vmem_rate: None,
+                compile_topology: None,
+                host_links: BTreeMap::new(),
+                provenance: vec![prov("dense_peaks", ProvenanceKind::Documented, "TPU v3", UnitKind::OpsPerSecond, "Google TPU docs")],
+            },
+        ),
+        (
+            ("v4", "v4"),
+            TargetSpec {
+                generation: "v4".into(),
+                device_kind: "TPU v4".into(),
+                shared_limit: None,
+                dense_peaks: peaks_map(&[("TPU v4", &[("bf16", 275e12)])]),
+                aliases: Vec::new(),
+                multiprocessors: None,
+                clock_hz: None,
+                memory_bandwidth: None,
+                memory: None,
+                l2_bytes: None,
+                l2_partitions: None,
+                measured: BTreeMap::new(),
+                clocked: BTreeMap::new(),
+                int8_triton_gemm: false,
+                triton_gemm_fusions: true,
+                dot_merger: false,
+                vmem_rate: None,
+                compile_topology: None,
+                host_links: BTreeMap::new(),
+                provenance: vec![prov("dense_peaks", ProvenanceKind::Documented, "TPU v4", UnitKind::OpsPerSecond, "Google TPU docs")],
+            },
+        ),
+        (
+            ("v5e", "v5e"),
+            TargetSpec {
+                generation: "v5e".into(),
+                device_kind: "TPU v5 lite".into(),
+                shared_limit: None,
+                dense_peaks: peaks_map(&[("TPU v5 lite", &[("bf16", 197e12)])]),
+                aliases: Vec::new(),
+                multiprocessors: Some(1),
+                clock_hz: Some(197e12 / 131072.0),
+                memory_bandwidth: Some(800.0 * ((1u64 << 30) as f64)),
+                memory: None,
+                l2_bytes: None,
+                l2_partitions: None,
+                measured: BTreeMap::new(),
+                clocked: BTreeMap::from([(
+                    "TPU v5 lite".into(),
+                    Clocked {
+                        step: Some(1.77e-6 / 2.0),
+                        kernel_step: Some(133.8e-9),
+                        ..Clocked::default()
+                    },
+                )]),
+                int8_triton_gemm: false,
+                triton_gemm_fusions: true,
+                dot_merger: false,
+                vmem_rate: Some(6.5e12),
+                compile_topology: Some("v5e:2x2".into()),
+                host_links: BTreeMap::new(),
+                provenance: vec![
+                    prov("dense_peaks", ProvenanceKind::Documented, "TPU v5 lite", UnitKind::OpsPerSecond, "Google TPU v5e docs"),
+                    prov("vmem_rate", ProvenanceKind::Measured, "TPU v5 lite", UnitKind::BytesPerSecond, "Pallas VMEM probe"),
+                ],
+            },
+        ),
+        (
+            ("v5p", "v5p"),
+            TargetSpec {
+                generation: "v5p".into(),
+                device_kind: "TPU v5".into(),
+                shared_limit: None,
+                dense_peaks: peaks_map(&[
+                    ("TPU v5", &[("bf16", 459e12)]),
+                    ("TPU v5p", &[("bf16", 459e12)]),
+                ]),
+                aliases: Vec::new(),
+                multiprocessors: Some(1),
+                clock_hz: Some(459e12 / (2.0 * 4.0 * 128.0 * 128.0 * 2.0)),
+                memory_bandwidth: Some(2765e9),
+                memory: None,
+                l2_bytes: None,
+                l2_partitions: None,
+                measured: BTreeMap::new(),
+                clocked: BTreeMap::new(),
+                int8_triton_gemm: false,
+                triton_gemm_fusions: true,
+                dot_merger: false,
+                vmem_rate: None,
+                compile_topology: Some("v5p:2x2x1".into()),
+                host_links: BTreeMap::new(),
+                provenance: vec![prov("dense_peaks", ProvenanceKind::Documented, "TPU v5p", UnitKind::OpsPerSecond, "Google TPU v5p docs")],
+            },
+        ),
+        (
+            ("v6e", "v6e"),
+            TargetSpec {
+                generation: "v6e".into(),
+                device_kind: "TPU v6 lite".into(),
+                shared_limit: None,
+                dense_peaks: peaks_map(&[("TPU v6 lite", &[("bf16", 918e12)])]),
+                aliases: Vec::new(),
+                multiprocessors: Some(1),
+                clock_hz: Some(918e12 / 524288.0),
+                memory_bandwidth: Some(1638e9),
+                memory: None,
+                l2_bytes: None,
+                l2_partitions: None,
+                measured: BTreeMap::new(),
+                clocked: BTreeMap::from([(
+                    "TPU v6 lite".into(),
+                    Clocked {
+                        step: Some(2.45e-6 / 2.0),
+                        kernel_step: Some(141.1e-9),
+                        ..Clocked::default()
+                    },
+                )]),
+                int8_triton_gemm: false,
+                triton_gemm_fusions: true,
+                dot_merger: false,
+                vmem_rate: Some(1.5e13),
+                compile_topology: Some("v6e:2x2".into()),
+                host_links: links_map(&[("TPU v6 lite", 32e9)]),
+                provenance: vec![
+                    prov("dense_peaks", ProvenanceKind::Documented, "TPU v6 lite", UnitKind::OpsPerSecond, "Google TPU v6e docs"),
+                    prov("vmem_rate", ProvenanceKind::Measured, "TPU v6 lite", UnitKind::BytesPerSecond, "Pallas VMEM probe"),
+                ],
+            },
+        ),
+        (
+            ("tpu7x", "tpu7x"),
+            TargetSpec {
+                generation: "tpu7x".into(),
+                device_kind: "TPU7x".into(),
+                shared_limit: None,
+                dense_peaks: peaks_map(&[(
+                    "TPU7x",
+                    &[("bf16", 2307e12 / 2.0), ("fp8", 4614e12 / 2.0)],
+                )]),
+                aliases: Vec::new(),
+                multiprocessors: Some(1),
+                clock_hz: None,
+                memory_bandwidth: Some(7380e9 / 2.0),
+                memory: None,
+                l2_bytes: None,
+                l2_partitions: None,
+                measured: BTreeMap::new(),
+                clocked: BTreeMap::new(),
+                int8_triton_gemm: false,
+                triton_gemm_fusions: true,
+                dot_merger: false,
+                vmem_rate: None,
+                compile_topology: Some("tpu7x:2x2x1".into()),
+                host_links: BTreeMap::new(),
+                provenance: vec![prov("dense_peaks", ProvenanceKind::Documented, "TPU7x", UnitKind::OpsPerSecond, "Google TPU7x docs")],
+            },
+        ),
     ];
-    specs
-        .into_iter()
-        .map(|spec| (spec.generation.clone(), spec))
-        .collect()
+    for ((sku, isa), spec) in uncovered {
+        map.insert((sku.to_string(), isa.to_string()), spec);
+    }
+    map
+}
+
+/// Looks up one target strictly by `(sku_id, isa)` without cross-SKU or `sm_90 -> sm_90a` promotion.
+pub fn target_by_sku(sku_id: &str, isa: &str) -> Result<TargetSpec, FactsError> {
+    let key = (sku_id.to_ascii_lowercase(), isa.to_string());
+    catalog_skus()
+        .remove(&key)
+        .ok_or_else(|| FactsError::UnknownTarget(format!("{sku_id}@{isa}")))
+}
+
+/// Returns the generation-indexed view of the unified SKU catalog consumed by `targets.TARGETS`.
+pub fn catalog_targets() -> BTreeMap<String, TargetSpec> {
+    let skus = catalog_skus();
+    let defaults: &[(&str, &str, &str)] = &[
+        ("sm75", "t4", "sm_75"),
+        ("sm80", "a100-40", "sm_80"),
+        ("sm86", "a10", "sm_86"),
+        ("sm89", "l4", "sm_89"),
+        ("sm90", "h100", "sm_90a"),
+        ("sm100", "b200", "sm_100a"),
+        ("sm103", "b300", "sm_103a"),
+        ("sm120", "rtxpro6000", "sm_120a"),
+        ("v2", "v2", "v2"),
+        ("v3", "v3", "v3"),
+        ("v4", "v4", "v4"),
+        ("v5e", "v5e", "v5e"),
+        ("v5p", "v5p", "v5p"),
+        ("v6e", "v6e", "v6e"),
+        ("tpu7x", "tpu7x", "tpu7x"),
+    ];
+    let mut out = BTreeMap::new();
+    for &(gen, sku, isa) in defaults {
+        let mut spec = skus
+            .get(&(sku.to_string(), isa.to_string()))
+            .expect("default catalog SKU must exist")
+            .clone();
+        if gen == "sm80" {
+            // Preserve the default `sm80` generation descriptor & aliases (`a100`).
+            spec.device_kind = "NVIDIA A100-SXM4-80GB".into();
+            spec.aliases = str_vec(&["gpu:a100", "a100"]);
+        }
+        out.insert(gen.to_string(), spec);
+    }
+    out
 }
 
 pub fn target_by_generation(generation: &str) -> Result<TargetSpec, FactsError> {

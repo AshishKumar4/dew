@@ -17,7 +17,7 @@ use std::collections::HashMap;
 
 use thiserror::Error;
 
-use crate::cert::{GraphView, canonicalize_graph};
+use crate::cert::{BatchCanonResult, GraphView, canonicalize_graph, canonicalize_graph_many};
 use crate::framing::to_hex;
 
 /// Versioned persisted identity format for local-ordinal cyclic topology + acyclic Merkle DAGs.
@@ -296,6 +296,22 @@ impl CanonArena {
         };
         canonicalize_graph(&view, root.0 as usize)
     }
+
+    /// Bulk-canonicalizes `roots` in ONE `O(V + E + B)` pass over the arena (no per-root full-arena
+    /// validation or reallocation).
+    pub fn finalize_many(&self, roots: &[NodeId]) -> Result<BatchCanonResult, CanonError> {
+        let view = GraphView {
+            kinds: &self.kinds,
+            payload_starts: &self.payload_starts,
+            payload_ends: &self.payload_ends,
+            payloads: &self.payloads,
+            edge_starts: &self.edge_starts,
+            edge_ends: &self.edge_ends,
+            edges: &self.edges,
+        };
+        let root_indices: Vec<usize> = roots.iter().map(|r| r.0 as usize).collect();
+        canonicalize_graph_many(&view, &root_indices)
+    }
 }
 
 #[cfg(test)]
@@ -436,5 +452,41 @@ mod tests {
         assert!(!new_a2);
         assert_eq!(a, a2);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn finalize_many_bulk_scales_linearly_and_matches_single_root() {
+        let mut arena = CanonArena::new();
+        let mut roots = Vec::new();
+        // 2,000 tiny distinct params sharing one common leaf plus two small cycles.
+        let shared_leaf = arena.alloc_node(NodeKind::Str, b"shared_leaf");
+        for i in 0..2000usize {
+            let leaf = arena.alloc_node(NodeKind::Int, &i.to_le_bytes());
+            let pair = arena.alloc_node(NodeKind::Sequence, b"pair");
+            arena.set_children(pair, &[leaf, shared_leaf]).unwrap();
+            roots.push(pair);
+        }
+        // Add two disjoint 2-cycles to prove scratch reset is exact and O(|cyclic|).
+        for tag in [b"cycA", b"cycB"] {
+            let u = arena.alloc_node(NodeKind::Sequence, tag);
+            let v = arena.alloc_node(NodeKind::Str, tag);
+            arena.set_children(u, &[v]).unwrap();
+            arena.set_children(v, &[u]).unwrap();
+            roots.push(u);
+        }
+
+        let batch = arena.finalize_many(&roots).unwrap();
+        assert_eq!(batch.digests.len(), roots.len());
+        // Total visits MUST be O(V + E) across all 2002 roots, NOT Theta(N^2)!
+        assert_eq!(batch.stats.nodes_visited, 1 + 2000 * 2 + 4);
+        assert_eq!(batch.stats.edges_visited, 2000 * 2 + 4);
+        assert_eq!(batch.stats.cyclic_nodes, 4);
+
+        // Spot-check bit-for-bit equality against single-root finalize on acyclic + cyclic roots.
+        for &idx in &[0usize, 1, 999, 1999, 2000, 2001] {
+            let single = arena.finalize(roots[idx]).unwrap();
+            assert_eq!(batch.digests[idx], single.digest);
+        }
+        assert_ne!(batch.digests[2000], batch.digests[2001]);
     }
 }

@@ -30,4 +30,6 @@ pub enum FfiError {
         expected: String,
         actual: String,
     },
+    #[error("failed to persist verified kernel image cache entry: {0}")]
+    CachePersist(String),
 }

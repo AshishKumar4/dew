@@ -55,7 +55,7 @@ pub struct DotArithmeticSpec {
 }
 
 /// Float format metadata for `reduce_precision` pricing.
-pub const fn float_format_bits(dtype_name: &str) -> Option<(u32, u32)> {
+pub fn float_format_bits(dtype_name: &str) -> Option<(u32, u32)> {
     // Returns (nexp, nmant) matching jnp.finfo(dtype).
     match dtype_name {
         "float64" => Some((11, 52)),
@@ -69,7 +69,7 @@ pub const fn float_format_bits(dtype_name: &str) -> Option<(u32, u32)> {
     }
 }
 
-pub const fn dtype_itemsize(dtype_name: &str) -> Option<u32> {
+pub fn dtype_itemsize(dtype_name: &str) -> Option<u32> {
     match dtype_name {
         "bool" | "bool_" | "int8" | "uint8" | "float8_e4m3fn" | "float8_e5m2"
         | "float8_e4m3fnuz" | "float8_e5m2fnuz" | "float4_e2m1fn" => Some(1),
@@ -81,7 +81,7 @@ pub const fn dtype_itemsize(dtype_name: &str) -> Option<u32> {
     }
 }
 
-pub const fn is_integer_or_bool_dtype(dtype_name: &str) -> bool {
+pub fn is_integer_or_bool_dtype(dtype_name: &str) -> bool {
     matches!(
         dtype_name,
         "bool"
@@ -97,29 +97,29 @@ pub const fn is_integer_or_bool_dtype(dtype_name: &str) -> bool {
     )
 }
 
-pub const fn is_integer_dtype(dtype_name: &str) -> bool {
+pub fn is_integer_dtype(dtype_name: &str) -> bool {
     matches!(
         dtype_name,
         "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16" | "uint32" | "uint64"
     )
 }
 
-pub const fn is_half_dtype(dtype_name: &str) -> bool {
+pub fn is_half_dtype(dtype_name: &str) -> bool {
     matches!(dtype_name, "float16" | "bfloat16")
 }
 
-pub const fn is_fp8_dtype(dtype_name: &str) -> bool {
+pub fn is_fp8_dtype(dtype_name: &str) -> bool {
     matches!(
         dtype_name,
         "float8_e4m3fn" | "float8_e5m2" | "float8_e4m3fnuz" | "float8_e5m2fnuz"
     )
 }
 
-pub const fn is_divided_dtype(dtype_name: &str) -> bool {
+pub fn is_divided_dtype(dtype_name: &str) -> bool {
     matches!(dtype_name, "float32" | "bfloat16" | "float16")
 }
 
-pub const fn is_operation_prim(name: &str) -> bool {
+pub fn is_operation_prim(name: &str) -> bool {
     matches!(
         name,
         "abs"
@@ -163,7 +163,7 @@ pub const fn is_operation_prim(name: &str) -> bool {
     )
 }
 
-pub const fn is_reduction_prim(name: &str) -> bool {
+pub fn is_reduction_prim(name: &str) -> bool {
     matches!(
         name,
         "reduce_max"
@@ -176,7 +176,7 @@ pub const fn is_reduction_prim(name: &str) -> bool {
     )
 }
 
-pub const fn is_special_prim(name: &str) -> bool {
+pub fn is_special_prim(name: &str) -> bool {
     matches!(
         name,
         "exp"
@@ -194,11 +194,10 @@ pub const fn is_special_prim(name: &str) -> bool {
     )
 }
 
-pub const fn is_free_prim(name: &str) -> bool {
+pub fn is_free_prim(name: &str) -> bool {
     matches!(
         name,
-        "free"
-            | "axis_index"
+        "axis_index"
             | "barrier_arrive"
             | "barrier_wait"
             | "bitcast_convert_type"
@@ -619,7 +618,7 @@ fn convert_work(src_dt: &str, dst_dt: &str, elements: f64, forms_table: FormsTab
 }
 
 /// Whether `prim_name` uses hardware `redux.sync` across all 32 warp lanes on `capability`.
-pub const fn supports_warp_redux(
+pub fn supports_warp_redux(
     prim_name: &str,
     dtype_name: &str,
     capability: Option<(u8, u8)>,

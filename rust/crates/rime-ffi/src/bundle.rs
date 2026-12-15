@@ -435,16 +435,83 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    fn verify_launch_descriptor_decode_no_panic() {
-        let buf: [u8; 32] = kani::any();
+    #[kani::unwind(10)]
+    fn verify_launch_descriptor_roundtrip_and_bitflip_no_panic() {
+        let sm_choice: u8 = kani::any();
+        let target_sm = match sm_choice % 5 {
+            0 => TargetSm::Sm80,
+            1 => TargetSm::Sm89,
+            2 => TargetSm::Sm90a,
+            3 => TargetSm::Sm100a,
+            _ => TargetSm::Sm103a,
+        };
+        let suffix: [u8; 4] = [
+            b'a' + (kani::any::<u8>() % 26),
+            b'a' + (kani::any::<u8>() % 26),
+            b'0' + (kani::any::<u8>() % 10),
+            b'0' + (kani::any::<u8>() % 10),
+        ];
+        let mut sym = String::from("rime_");
+        sym.push_str(core::str::from_utf8(&suffix).unwrap());
+        let desc = LaunchDescriptor {
+            abi_version: LAUNCH_ABI_VERSION,
+            image_digest: [kani::any(); 32],
+            recipe_key: [kani::any(); 32],
+            target_sm,
+            grid: [kani::any(), kani::any(), kani::any()],
+            block: [kani::any(), kani::any(), kani::any()],
+            cluster: [kani::any(), kani::any(), kani::any()],
+            smem_bytes: kani::any(),
+            flags: kani::any(),
+            expected_args: kani::any(),
+            expected_rets: kani::any(),
+            entry_symbol: sym,
+        };
+        let raw = desc.encode_bytes();
+        // Frame is well above the 154-byte minimum header+checksum length.
+        assert!(raw.len() >= 158);
+        let decoded = LaunchDescriptor::decode_bytes(&raw).expect("valid frame must decode");
+        assert_eq!(decoded, desc);
+
+        // Any single-bit mutation anywhere in the encoded frame must be rejected without panicking.
+        let flip_idx: usize = kani::any();
+        kani::assume(flip_idx < raw.len());
+        let flip_mask: u8 = 1u8 << (kani::any::<u8>() & 7);
+        let mut mutated = raw;
+        mutated[flip_idx] ^= flip_mask;
+        assert!(LaunchDescriptor::decode_bytes(&mutated).is_err());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn verify_launch_descriptor_full_header_arbitrary_no_panic() {
+        let mut buf = [0u8; 164];
+        buf[0..4].copy_from_slice(LAUNCH_DESC_MAGIC);
+        buf[4..8].copy_from_slice(&LAUNCH_ABI_VERSION.to_le_bytes());
+        // Populate symbolic fields past magic/version so decoding reaches sm, grid/block, sym_len,
+        // UTF-8 symbol slicing, trailing-byte check, and BLAKE3 checksum verification.
+        let sym_len: u16 = kani::any();
+        buf[120..122].copy_from_slice(&sym_len.to_le_bytes());
+        buf[72..74].copy_from_slice(&kani::any::<u16>().to_le_bytes());
+        buf[122] = kani::any();
+        buf[123] = kani::any();
+        buf[132] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= buf.len());
         let _ = LaunchDescriptor::decode_bytes(&buf[..len]);
     }
 
     #[kani::proof]
-    fn verify_kernel_bundle_decode_no_panic() {
-        let buf: [u8; 32] = kani::any();
+    #[kani::unwind(8)]
+    fn verify_kernel_bundle_full_header_decode_no_panic() {
+        let mut buf = [0u8; 192];
+        buf[0..6].copy_from_slice(BUNDLE_MAGIC);
+        buf[6..10].copy_from_slice(&BUNDLE_SCHEMA_VERSION.to_le_bytes());
+        let entry_count: u32 = kani::any();
+        kani::assume(entry_count <= 2);
+        buf[10..14].copy_from_slice(&entry_count.to_le_bytes());
+        let field_len: u64 = kani::any();
+        buf[78..86].copy_from_slice(&field_len.to_le_bytes());
         let len: usize = kani::any();
         kani::assume(len <= buf.len());
         let _ = KernelBundle::decode_and_verify(&buf[..len]);

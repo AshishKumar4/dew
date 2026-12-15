@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::catalog::target_by_generation;
+use crate::catalog::target_by_sku;
 use crate::{FactsError, ProvenanceKind};
 
 /// Minimal self-contained JSON DOM for `nvgpu-lean` facts files (zero extra crate dependencies).
@@ -250,6 +250,7 @@ impl<'a> JsonParser<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct NvgpuFactRow {
     pub name: String,
+    pub value: Option<String>,
     pub number: Option<f64>,
     pub kind: ProvenanceKind,
     pub measured_on: Option<String>,
@@ -259,13 +260,19 @@ pub struct NvgpuFactRow {
     pub note: String,
 }
 
-/// Parsed `nvgpu-lean` facts document.
+/// Parsed `nvgpu-lean` facts document keyed by SKU (`part`) and exact ISA (`target_isa`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct NvgpuLeanFacts {
     pub part: String,
+    pub target_isa: Option<String>,
     pub sms: Option<i64>,
     pub smsps: Option<i64>,
     pub clock_mhz: Option<f64>,
+    pub smem_per_cta_max: Option<i64>,
+    pub l2_bytes: Option<i64>,
+    pub l2_partitions: Option<i64>,
+    pub dram_bytes_per_sec: Option<f64>,
+    pub max_cluster_ctas: Option<i64>,
     pub rows: Vec<NvgpuFactRow>,
 }
 
@@ -282,6 +289,8 @@ pub struct FactConflict {
 /// Structured reconciliation output separating native target evidence from borrowed simulator rows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReconcileReport {
+    pub sku_id: String,
+    pub target_isa: String,
     pub target_generation: String,
     pub target_device_kind: String,
     pub json_part: String,
@@ -292,12 +301,7 @@ pub struct ReconcileReport {
     pub conflicts: Vec<FactConflict>,
 }
 
-pub fn parse_facts_json(json_text: &str) -> Result<NvgpuLeanFacts, FactsError> {
-    let mut parser = JsonParser::new(json_text);
-    let root = parser.parse_value()?;
-    let obj = root
-        .as_obj()
-        .ok_or_else(|| FactsError::InvalidJson("facts root must be a JSON object".into()))?;
+fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts, FactsError> {
     let part = obj
         .get("part")
         .and_then(JsonVal::as_str)
@@ -306,6 +310,13 @@ pub fn parse_facts_json(json_text: &str) -> Result<NvgpuLeanFacts, FactsError> {
     let sms = obj.get("sms").and_then(JsonVal::as_f64).map(|v| v as i64);
     let smsps = obj.get("smsps").and_then(JsonVal::as_f64).map(|v| v as i64);
     let clock_mhz = obj.get("clockMHz").and_then(JsonVal::as_f64);
+
+    let mut target_isa: Option<String> = None;
+    let mut smem_per_cta_max: Option<i64> = None;
+    let mut l2_bytes: Option<i64> = None;
+    let mut l2_partitions: Option<i64> = None;
+    let mut dram_bytes_per_sec: Option<f64> = None;
+    let mut max_cluster_ctas: Option<i64> = None;
 
     let mut rows = Vec::new();
     if let Some(arr) = obj.get("facts").and_then(JsonVal::as_arr) {
@@ -318,6 +329,7 @@ pub fn parse_facts_json(json_text: &str) -> Result<NvgpuLeanFacts, FactsError> {
                 .and_then(JsonVal::as_str)
                 .unwrap_or("")
                 .to_string();
+            let value = ro.get("value").and_then(JsonVal::as_str).map(str::to_string);
             let number = ro.get("number").and_then(JsonVal::as_f64);
             let kind_str = ro
                 .get("kind")
@@ -350,8 +362,34 @@ pub fn parse_facts_json(json_text: &str) -> Result<NvgpuLeanFacts, FactsError> {
                     )
                 })
                 .unwrap_or_default();
+
+            match name.as_str() {
+                "target" => {
+                    if let Some(ref v) = value {
+                        target_isa = Some(v.trim().to_string());
+                    }
+                }
+                "smemPerCtaMax" => {
+                    smem_per_cta_max = number.map(|v| v as i64);
+                }
+                "mem.l2Bytes" => {
+                    l2_bytes = number.map(|v| v as i64);
+                }
+                "mem.l2Partitions" => {
+                    l2_partitions = number.map(|v| v as i64);
+                }
+                "mem.dramBytesPerSec" => {
+                    dram_bytes_per_sec = number;
+                }
+                "maxClusterCtas" => {
+                    max_cluster_ctas = number.map(|v| v as i64);
+                }
+                _ => {}
+            }
+
             rows.push(NvgpuFactRow {
                 name,
+                value,
                 number,
                 kind,
                 measured_on,
@@ -364,11 +402,43 @@ pub fn parse_facts_json(json_text: &str) -> Result<NvgpuLeanFacts, FactsError> {
     }
     Ok(NvgpuLeanFacts {
         part,
+        target_isa,
         sms,
         smsps,
         clock_mhz,
+        smem_per_cta_max,
+        l2_bytes,
+        l2_partitions,
+        dram_bytes_per_sec,
+        max_cluster_ctas,
         rows,
     })
+}
+
+pub fn parse_facts_json(json_text: &str) -> Result<NvgpuLeanFacts, FactsError> {
+    let mut parser = JsonParser::new(json_text);
+    let root = parser.parse_value()?;
+    let obj = root
+        .as_obj()
+        .ok_or_else(|| FactsError::InvalidJson("facts root must be a JSON object".into()))?;
+    parse_facts_object(obj)
+}
+
+/// Parses a JSON array of pinned `nvgpu-lean` SKU fact documents using the exact same parser.
+pub fn parse_pinned_sku_facts_bundle(json_text: &str) -> Result<Vec<NvgpuLeanFacts>, FactsError> {
+    let mut parser = JsonParser::new(json_text);
+    let root = parser.parse_value()?;
+    let arr = root
+        .as_arr()
+        .ok_or_else(|| FactsError::InvalidJson("pinned SKU facts bundle must be a JSON array".into()))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let obj = item
+            .as_obj()
+            .ok_or_else(|| FactsError::InvalidJson("pinned SKU entry must be a JSON object".into()))?;
+        out.push(parse_facts_object(obj)?);
+    }
+    Ok(out)
 }
 
 fn sku_matches(measured_on: &str, target_device_kind: &str, json_part: &str) -> bool {
@@ -378,16 +448,29 @@ fn sku_matches(measured_on: &str, target_device_kind: &str, json_part: &str) -> 
     d.contains(&m) || m.contains(&d) || (!p.is_empty() && (p.contains(&m) || m.contains(&p)))
 }
 
-/// Reconciles an `nvgpu-lean` `facts-*.json` document against Dew's unified `TargetCatalog`.
+/// Reconciles an `nvgpu-lean` `facts-*.json` document strictly against one `(sku_id, isa)` entry
+/// in Dew's unified `TargetCatalog` (never matching across different SKUs by generation alone).
 ///
 /// Borrowed calibration rows (`measuredOn != target_sku`) and nonportable limits (`maxClusterCtas`)
 /// are reported explicitly and never override native target evidence or portable launch legality.
 pub fn reconcile_facts_json(
     json_text: &str,
-    target_generation: &str,
+    sku_id: &str,
+    isa: &str,
 ) -> Result<ReconcileReport, FactsError> {
     let parsed = parse_facts_json(json_text)?;
-    let target = target_by_generation(target_generation)?;
+    let expected_sku = sku_id.to_ascii_lowercase();
+    let actual_sku = parsed.part.to_ascii_lowercase();
+    let actual_isa = parsed.target_isa.as_deref().unwrap_or(isa);
+    if (!actual_sku.is_empty() && actual_sku != expected_sku) || actual_isa != isa {
+        return Err(FactsError::SkuMismatch {
+            expected_sku,
+            expected_isa: isa.to_string(),
+            actual_sku,
+            actual_isa: actual_isa.to_string(),
+        });
+    }
+    let target = target_by_sku(&expected_sku, isa)?;
     let arch = target.architecture();
 
     let mut native_rows = 0usize;
@@ -459,6 +542,8 @@ pub fn reconcile_facts_json(
     }
 
     Ok(ReconcileReport {
+        sku_id: expected_sku,
+        target_isa: isa.to_string(),
         target_generation: target.generation,
         target_device_kind: target.device_kind,
         json_part: parsed.part,
@@ -477,11 +562,12 @@ mod tests {
     #[test]
     fn preserves_all_six_provenance_kinds_and_flags_b300_borrowed_rows() {
         let sample = r#"{
-            "part": "B300",
+            "part": "b300",
             "sms": 148,
             "smsps": 4,
             "clockMHz": 1965,
             "facts": [
+                {"name": "target", "value": "sm_103a", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx", "loc": "sm_103a"}},
                 {"name": "clockMHz", "number": 1965, "kind": "published", "measuredOn": "B200", "role": "engine", "source": {"ref": "nvidia", "loc": "b200"}},
                 {"name": "maxClusterCtas", "number": 16, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda", "loc": "nonportable"}},
                 {"name": "tma.issueBytesPerSec", "number": 259600000000, "kind": "measured", "measuredOn": "H200", "role": "engine", "source": {"ref": "meas-h200", "loc": ""}},
@@ -490,17 +576,48 @@ mod tests {
                 {"name": "pipe.drainCycles", "number": 12, "kind": "simulator", "measuredOn": null, "role": "sim", "source": {"ref": "sim", "loc": ""}}
             ]
         }"#;
-        let rep = reconcile_facts_json(sample, "sm103").unwrap();
+        let rep = reconcile_facts_json(sample, "b300", "sm_103a").unwrap();
+        assert_eq!(rep.sku_id, "b300");
+        assert_eq!(rep.target_isa, "sm_103a");
         assert_eq!(rep.borrowed_rows.len(), 2);
         assert_eq!(rep.conflicts.len(), 2);
         assert!(rep.conflicts.iter().any(|c| c.field == "clockMHz" && c.catalog_value == 2032.0));
         assert!(rep.conflicts.iter().any(|c| c.field == "maxClusterCtas" && c.catalog_value == 8.0));
-        for kind in ["documented", "encoded", "inferred", "measured", "published", "simulator"] {
+        assert_eq!(rep.kind_counts.get("documented"), Some(&2));
+        for kind in ["encoded", "inferred", "measured", "published", "simulator"] {
             assert_eq!(rep.kind_counts.get(kind), Some(&1), "missing kind {kind}");
         }
         assert!(rep.row_kinds.iter().any(|(n, k)| n == "clockMHz" && k == "published"));
 
-        let bad = r#"{"part": "B300", "facts": [{"name": "x", "number": 1, "kind": "bogus"}]}"#;
+        let bad = r#"{"part": "b300", "facts": [{"name": "x", "number": 1, "kind": "bogus"}]}"#;
         assert!(parse_facts_json(bad).is_err());
+    }
+
+    #[test]
+    fn h100_pcie_reconciles_against_h100_pcie_sku_without_false_sxm_conflict() {
+        let pcie = r#"{
+            "part": "h100-pcie",
+            "sms": 114,
+            "smsps": 4,
+            "clockMHz": 1755,
+            "facts": [
+                {"name": "target", "value": "sm_90a", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx", "loc": "sm_90a"}},
+                {"name": "clockMHz", "number": 1755, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda", "loc": ""}},
+                {"name": "sms", "number": 114, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda", "loc": ""}}
+            ]
+        }"#;
+        let ok = reconcile_facts_json(pcie, "h100-pcie", "sm_90a").unwrap();
+        assert!(ok.conflicts.is_empty(), "expected 0 conflicts on matching H100 PCIe SKU: {:?}", ok.conflicts);
+        assert_eq!(ok.target_device_kind, "NVIDIA H100 PCIe");
+
+        // Reconciling h100-pcie against H100 SXM or sm_90 (no 'a') MUST fail loudly!
+        assert!(matches!(
+            reconcile_facts_json(pcie, "h100", "sm_90a"),
+            Err(FactsError::SkuMismatch { .. })
+        ));
+        assert!(matches!(
+            reconcile_facts_json(pcie, "h100-pcie", "sm_90"),
+            Err(FactsError::SkuMismatch { .. })
+        ));
     }
 }

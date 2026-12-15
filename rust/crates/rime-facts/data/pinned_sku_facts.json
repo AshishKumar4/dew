@@ -1,0 +1,182 @@
+[
+  {
+    "part": "a100-40",
+    "sms": 108,
+    "smsps": 4,
+    "clockMHz": 1410,
+    "facts": [
+      {"name": "target", "value": "sm_80", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx-isa", "loc": "sm_80"}, "note": ""},
+      {"name": "sms", "number": 108, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
+      {"name": "smsps", "number": 4, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "a100-whitepaper", "loc": ""}, "note": ""},
+      {"name": "clockMHz", "number": 1410, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
+      {"name": "maxClusterCtas", "number": 1, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-c-guide", "loc": ""}, "note": ""},
+      {"name": "smemPerSM", "number": 167936, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
+      {"name": "smemPerCtaMax", "number": 166912, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
+      {"name": "mem.l2Bytes", "number": 41943040, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
+      {"name": "mem.l2Partitions", "number": 2, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "a100-whitepaper", "loc": ""}, "note": ""},
+      {"name": "mem.dramBytesPerSec", "number": 1555000000000, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "a100-whitepaper", "loc": ""}, "note": ""}
+    ]
+  },
+  {
+    "part": "a100-80",
+    "sms": 108,
+    "smsps": 4,
+    "clockMHz": 1410,
+    "facts": [
+      {"name": "target", "value": "sm_80", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx-isa", "loc": "sm_80"}, "note": ""},
+      {"name": "sms", "number": 108, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
+      {"name": "smsps", "number": 4, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "a100-whitepaper", "loc": ""}, "note": ""},
+      {"name": "clockMHz", "number": 1410, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
+      {"name": "maxClusterCtas", "number": 1, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-c-guide", "loc": ""}, "note": ""},
+      {"name": "smemPerSM", "number": 167936, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
+      {"name": "smemPerCtaMax", "number": 166912, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
+      {"name": "mem.l2Bytes", "number": 41943040, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
+      {"name": "mem.l2Partitions", "number": 2, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "a100-whitepaper", "loc": ""}, "note": ""},
+      {"name": "mem.dramBytesPerSec", "number": 2039000000000, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "a100-datasheet", "loc": ""}, "note": ""}
+    ]
+  },
+  {
+    "part": "h100",
+    "sms": 132,
+    "smsps": 4,
+    "clockMHz": 1980,
+    "facts": [
+      {"name": "target", "value": "sm_90a", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx-isa", "loc": "sm_90a"}, "note": ""},
+      {"name": "sms", "number": 132, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
+      {"name": "smsps", "number": 4, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h100-whitepaper", "loc": ""}, "note": ""},
+      {"name": "clockMHz", "number": 1980, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h100-whitepaper", "loc": "boost clock"}, "note": ""},
+      {"name": "maxClusterCtas", "number": 16, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-c-guide", "loc": "nonportable cluster limit"}, "note": ""},
+      {"name": "smemPerSM", "number": 233472, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h100-whitepaper", "loc": ""}, "note": ""},
+      {"name": "smemPerCtaMax", "number": 232448, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h100-whitepaper", "loc": ""}, "note": ""},
+      {"name": "mem.l2Bytes", "number": 52428800, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
+      {"name": "mem.l2Partitions", "number": 2, "kind": "published", "measuredOn": "H800 PCIe", "role": "engine", "source": {"ref": "luo2025", "loc": ""}, "note": ""},
+      {"name": "mem.dramBytesPerSec", "number": 3352000000000, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h100-whitepaper", "loc": ""}, "note": ""}
+    ]
+  },
+  {
+    "part": "h100-pcie",
+    "sms": 114,
+    "smsps": 4,
+    "clockMHz": 1755,
+    "facts": [
+      {"name": "target", "value": "sm_90a", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx-isa", "loc": "sm_90a"}, "note": ""},
+      {"name": "sms", "number": 114, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
+      {"name": "smsps", "number": 4, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h100-whitepaper", "loc": ""}, "note": ""},
+      {"name": "clockMHz", "number": 1755, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
+      {"name": "maxClusterCtas", "number": 16, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-c-guide", "loc": "nonportable cluster limit"}, "note": ""},
+      {"name": "smemPerSM", "number": 233472, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h100-whitepaper", "loc": ""}, "note": ""},
+      {"name": "smemPerCtaMax", "number": 232448, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h100-whitepaper", "loc": ""}, "note": ""},
+      {"name": "mem.l2Bytes", "number": 52428800, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
+      {"name": "mem.l2Partitions", "number": 2, "kind": "published", "measuredOn": "H800 PCIe", "role": "engine", "source": {"ref": "luo2025", "loc": ""}, "note": ""},
+      {"name": "mem.dramBytesPerSec", "number": 2039000000000, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h100-pcie-brief", "loc": ""}, "note": ""}
+    ]
+  },
+  {
+    "part": "h100-nvl",
+    "sms": 132,
+    "smsps": 4,
+    "clockMHz": 1785,
+    "facts": [
+      {"name": "target", "value": "sm_90a", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx-isa", "loc": "sm_90a"}, "note": ""},
+      {"name": "sms", "number": 132, "kind": "inferred", "measuredOn": null, "role": "engine", "source": {"ref": "h100-nvl-brief", "loc": ""}, "note": ""},
+      {"name": "smsps", "number": 4, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h100-whitepaper", "loc": ""}, "note": ""},
+      {"name": "clockMHz", "number": 1785, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h100-nvl-brief", "loc": ""}, "note": ""},
+      {"name": "maxClusterCtas", "number": 16, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-c-guide", "loc": "nonportable cluster limit"}, "note": ""},
+      {"name": "smemPerSM", "number": 233472, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h100-whitepaper", "loc": ""}, "note": ""},
+      {"name": "smemPerCtaMax", "number": 232448, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h100-whitepaper", "loc": ""}, "note": ""},
+      {"name": "mem.l2Bytes", "number": 52428800, "kind": "measured", "measuredOn": "H100 SXM5", "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
+      {"name": "mem.l2Partitions", "number": 2, "kind": "published", "measuredOn": "H800 PCIe", "role": "engine", "source": {"ref": "luo2025", "loc": ""}, "note": ""},
+      {"name": "mem.dramBytesPerSec", "number": 3938000000000, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h100-nvl-brief", "loc": ""}, "note": ""}
+    ]
+  },
+  {
+    "part": "h200",
+    "sms": 132,
+    "smsps": 4,
+    "clockMHz": 1980,
+    "facts": [
+      {"name": "target", "value": "sm_90a", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx-isa", "loc": "sm_90a"}, "note": ""},
+      {"name": "sms", "number": 132, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
+      {"name": "smsps", "number": 4, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h100-whitepaper", "loc": ""}, "note": ""},
+      {"name": "clockMHz", "number": 1980, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
+      {"name": "maxClusterCtas", "number": 16, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-c-guide", "loc": "nonportable cluster limit"}, "note": ""},
+      {"name": "smemPerSM", "number": 233472, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h100-whitepaper", "loc": ""}, "note": ""},
+      {"name": "smemPerCtaMax", "number": 232448, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h100-whitepaper", "loc": ""}, "note": ""},
+      {"name": "mem.l2Bytes", "number": 62914560, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
+      {"name": "mem.l2Partitions", "number": 2, "kind": "published", "measuredOn": "H800 PCIe", "role": "engine", "source": {"ref": "luo2025", "loc": ""}, "note": ""},
+      {"name": "mem.dramBytesPerSec", "number": 4800000000000, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h200-datasheet", "loc": ""}, "note": ""}
+    ]
+  },
+  {
+    "part": "gh200",
+    "sms": 132,
+    "smsps": 4,
+    "clockMHz": 1980,
+    "facts": [
+      {"name": "target", "value": "sm_90a", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx-isa", "loc": "sm_90a"}, "note": ""},
+      {"name": "sms", "number": 132, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
+      {"name": "smsps", "number": 4, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h100-whitepaper", "loc": ""}, "note": ""},
+      {"name": "clockMHz", "number": 1980, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
+      {"name": "maxClusterCtas", "number": 16, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-c-guide", "loc": "nonportable cluster limit"}, "note": ""},
+      {"name": "smemPerSM", "number": 233472, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h100-whitepaper", "loc": ""}, "note": ""},
+      {"name": "smemPerCtaMax", "number": 232448, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "h100-whitepaper", "loc": ""}, "note": ""},
+      {"name": "mem.l2Bytes", "number": 62914560, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""},
+      {"name": "mem.l2Partitions", "number": 2, "kind": "published", "measuredOn": "H800 PCIe", "role": "engine", "source": {"ref": "luo2025", "loc": ""}, "note": ""},
+      {"name": "mem.dramBytesPerSec", "number": 4023000000000, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""}
+    ]
+  },
+  {
+    "part": "b200",
+    "sms": 148,
+    "smsps": 4,
+    "clockMHz": 1965,
+    "facts": [
+      {"name": "target", "value": "sm_100a", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx-isa", "loc": "sm_100a"}, "note": ""},
+      {"name": "sms", "number": 148, "kind": "published", "measuredOn": "B200", "role": "engine", "source": {"ref": "jarmusch2025", "loc": "IV"}, "note": ""},
+      {"name": "smsps", "number": 4, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "blackwell-whitepaper", "loc": ""}, "note": ""},
+      {"name": "clockMHz", "number": 1965, "kind": "published", "measuredOn": "B200", "role": "engine", "source": {"ref": "jarmusch2025", "loc": "IV"}, "note": ""},
+      {"name": "maxClusterCtas", "number": 16, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-c-guide", "loc": "nonportable cluster limit"}, "note": ""},
+      {"name": "smemPerSM", "number": 233472, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "blackwell-whitepaper", "loc": ""}, "note": ""},
+      {"name": "smemPerCtaMax", "number": 232448, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "blackwell-whitepaper", "loc": ""}, "note": ""},
+      {"name": "mem.l2Bytes", "number": 132120576, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "blackwell-whitepaper", "loc": ""}, "note": ""},
+      {"name": "mem.l2Partitions", "number": 4, "kind": "published", "measuredOn": "B200", "role": "engine", "source": {"ref": "jarmusch2025", "loc": ""}, "note": ""},
+      {"name": "mem.dramBytesPerSec", "number": 7672000000000, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""}
+    ]
+  },
+  {
+    "part": "b300",
+    "sms": 148,
+    "smsps": 4,
+    "clockMHz": 1965,
+    "facts": [
+      {"name": "target", "value": "sm_103a", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx-isa", "loc": "sm_103a"}, "note": ""},
+      {"name": "sms", "number": 148, "kind": "inferred", "measuredOn": null, "role": "engine", "source": {"ref": "jarmusch2025", "loc": "IV"}, "note": ""},
+      {"name": "smsps", "number": 4, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "blackwell-whitepaper", "loc": ""}, "note": ""},
+      {"name": "clockMHz", "number": 1965, "kind": "published", "measuredOn": "B200", "role": "engine", "source": {"ref": "jarmusch2025", "loc": "IV"}, "note": "borrowed from B200"},
+      {"name": "maxClusterCtas", "number": 16, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-c-guide", "loc": "nonportable cluster limit"}, "note": ""},
+      {"name": "smemPerSM", "number": 233472, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "blackwell-whitepaper", "loc": ""}, "note": ""},
+      {"name": "smemPerCtaMax", "number": 232448, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "blackwell-whitepaper", "loc": ""}, "note": ""},
+      {"name": "mem.l2Bytes", "number": 132120576, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "blackwell-whitepaper", "loc": ""}, "note": ""},
+      {"name": "mem.l2Partitions", "number": 4, "kind": "published", "measuredOn": "B200", "role": "engine", "source": {"ref": "jarmusch2025", "loc": ""}, "note": ""},
+      {"name": "mem.dramBytesPerSec", "number": 7672000000000, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-device-attr", "loc": ""}, "note": ""}
+    ]
+  },
+  {
+    "part": "rtxpro6000",
+    "sms": 188,
+    "smsps": 4,
+    "clockMHz": 2617,
+    "facts": [
+      {"name": "target", "value": "sm_120a", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx-isa", "loc": "sm_120a"}, "note": ""},
+      {"name": "sms", "number": 188, "kind": "inferred", "measuredOn": null, "role": "engine", "source": {"ref": "rtxpro-whitepaper", "loc": "Table 1"}, "note": ""},
+      {"name": "smsps", "number": 4, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "rtxpro-whitepaper", "loc": ""}, "note": ""},
+      {"name": "clockMHz", "number": 2617, "kind": "inferred", "measuredOn": null, "role": "engine", "source": {"ref": "rtxpro-whitepaper", "loc": ""}, "note": ""},
+      {"name": "maxClusterCtas", "number": 8, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-c-guide", "loc": ""}, "note": ""},
+      {"name": "smemPerSM", "number": 102400, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "rtxpro-whitepaper", "loc": ""}, "note": ""},
+      {"name": "smemPerCtaMax", "number": 101376, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "rtxpro-whitepaper", "loc": ""}, "note": ""},
+      {"name": "mem.l2Bytes", "number": 134217728, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "rtxpro-whitepaper", "loc": ""}, "note": ""},
+      {"name": "mem.l2Partitions", "number": 1, "kind": "inferred", "measuredOn": "RTX PRO 6000 Blackwell", "role": "engine", "source": {"ref": "rtxpro-whitepaper", "loc": ""}, "note": ""},
+      {"name": "mem.dramBytesPerSec", "number": 1597000000000, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "rtxpro6000-server", "loc": ""}, "note": ""}
+    ]
+  }
+]

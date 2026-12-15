@@ -53,6 +53,9 @@ capability = _rime.facts_capability
 architecture_raw = _rime.facts_architecture_for
 family_for = _rime.facts_family_for
 catalog_targets_raw = _rime.facts_catalog_targets
+catalog_skus_raw = _rime.facts_catalog_skus
+target_by_sku_raw = _rime.facts_target_by_sku
+is_free_primitive_name = _rime.facts_is_free_primitive
 reconcile_nvgpu_lean_facts = _rime.reconcile_nvgpu_lean_facts
 
 followed = _rime.facts_followed

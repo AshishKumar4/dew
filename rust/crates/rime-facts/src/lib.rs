@@ -64,6 +64,13 @@ pub enum FactsError {
     InvalidJson(String),
     #[error("unknown Work field {0:?}")]
     UnknownWorkField(String),
+    #[error("facts SKU/ISA mismatch: expected ({expected_sku}, {expected_isa}), got ({actual_sku}, {actual_isa})")]
+    SkuMismatch {
+        expected_sku: String,
+        expected_isa: String,
+        actual_sku: String,
+        actual_isa: String,
+    },
 }
 
 impl TargetSm {

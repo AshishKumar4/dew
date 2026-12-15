@@ -14,11 +14,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
-from jax._src import ad_util, core as jax_core, pjit
-from jax._src.pallas import primitives as pallas
-from jax._src.pallas.mosaic import primitives as tpu
-from jax._src.pallas.mosaic_gpu import core as gpu_core, primitives as gpu
-from jax._src.state import primitives as state
+from jax._src import ad_util, core as jax_core
 from jax.experimental.mosaic.gpu import fragmented_array as fragments
 
 import _rime
@@ -185,19 +181,9 @@ ELEMENTWISE = (
     | {lax.convert_element_type_p, lax.reduce_precision_p, lax.atan2_p, lax.erfc_p}
 )
 
-FREE = frozenset({
-    lax.axis_index_p, gpu.barrier_arrive_p, gpu.barrier_wait_p, lax.bitcast_convert_type_p,
-    lax.broadcast_in_dim_p, gpu.commit_smem_p, gpu.commit_tmem_p, gpu.griddepcontrol_launch_dependents_p,
-    gpu.griddepcontrol_wait_p, lax.iota_p, gpu_core.layout_cast_p,
-    lax.optimization_barrier_p, gpu.set_max_registers_p, lax.slice_p, lax.squeeze_p, lax.reshape_p,
-    lax.transpose_p, gpu.tcgen05_commit_arrive_p, gpu.wgmma_wait_p, gpu.wait_smem_to_gmem_p,
-    gpu.wait_load_tmem_p, gpu.wgmma_accumulator_deref_p, gpu.wgmma_accumulator_store_p, gpu.load_p,
-    gpu.store_p, state.swap_p, gpu.async_load_tmem_p, gpu.async_store_tmem_p, state.get_p,
-    pallas.program_id_p, tpu.dma_wait_p, gpu.wait_gmem_to_smem_p, pjit.reshard_p, lax.gather_p,
-    lax.dynamic_slice_p, lax.dynamic_update_slice_p, lax.concatenate_p, lax.pad_p, lax.rev_p, lax.split_p,
-    lax.copy_p, lax.stack_p, lax.tile_p, lax.unstack_p, gpu.commit_group_p, ad_util.stop_gradient_p,
-    jax_core.pvary_p, jax_core.reduced_vary_cast_p, pallas.get_global_p, gpu.async_prefetch_p,
-})
+def is_free_primitive(primitive) -> bool:
+    """Whether `primitive` is a zero-cost structural/sync/view op, owned exclusively by Rust."""
+    return _rime.facts_is_free_primitive(str(primitive.name))
 
 
 def elements_of(aval) -> int:
@@ -264,7 +250,7 @@ def operation_work(
     fp32: bool | None = None,
 ) -> Work:
     """Prices one JAX equation exclusively in Rust `rime-facts` (`facts_operation_work`)."""
-    prim_name = "free" if primitive in FREE else str(primitive.name)
+    prim_name = str(primitive.name)
     in_dtypes = [_aval_dtype_name(aval) for aval in inputs]
     in_elements = [float(elements_of(aval)) for aval in inputs]
     out_dtypes = [_aval_dtype_name(aval) for aval in outputs]
@@ -366,7 +352,6 @@ __all__ = [
     "APPROXIMATE_FORMS",
     "CONVERSION_FORMS",
     "ELEMENTWISE",
-    "FREE",
     "IEEE_DIVISION",
     "KERNEL_FORMS",
     "MOSAIC_DIVISION",
@@ -381,6 +366,7 @@ __all__ = [
     "XLA_FORMS",
     "eight",
     "elements_of",
+    "is_free_primitive",
     "laid_reduction",
     "operation_work",
     "product_mode",

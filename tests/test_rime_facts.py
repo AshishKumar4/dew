@@ -79,11 +79,19 @@ def test_target_catalog_strict_legality_and_nvgpu_lean_reconciliation() -> None:
     # faithfully, including actual B300 clockMHz kind="published" measuredOn="B200", nonportable
     # cluster limit 16 (> portable 8), and H200-borrowed TMA row.
     nvgpu_b300_json = json.dumps({
-        "part": "B300",
+        "part": "b300",
         "sms": 148,
         "smsps": 4,
         "clockMHz": 1965,
         "facts": [
+            {
+                "name": "target",
+                "value": "sm_103a",
+                "kind": "documented",
+                "measuredOn": None,
+                "role": "engine",
+                "source": {"ref": "ptx-isa", "loc": "sm_103a"},
+            },
             {
                 "name": "clockMHz",
                 "number": 1965,
@@ -134,11 +142,13 @@ def test_target_catalog_strict_legality_and_nvgpu_lean_reconciliation() -> None:
             },
         ],
     })
-    report = facts.reconcile_nvgpu_lean_facts(nvgpu_b300_json, "sm103")
+    report = facts.reconcile_nvgpu_lean_facts(nvgpu_b300_json, "b300", "sm_103a")
+    assert report["sku_id"] == "b300"
+    assert report["target_isa"] == "sm_103a"
     assert report["target_generation"] == "sm103"
-    assert report["json_part"] == "B300"
+    assert report["json_part"] == "b300"
     assert report["kind_counts"] == {
-        "documented": 1,
+        "documented": 2,
         "encoded": 1,
         "inferred": 1,
         "measured": 1,
@@ -155,11 +165,38 @@ def test_target_catalog_strict_legality_and_nvgpu_lean_reconciliation() -> None:
     assert borrowed.get("tma.issueBytesPerSec") == "H200", report
     # Native legality and clock remain authoritative after reconciliation.
     assert targets.TARGETS["sm103"].clock_hz == 2_032_000_000.0
+
+    # SKU + ISA keying: H100 PCIe (114 SMs, 1755 MHz) is distinct from H100 SXM (132 SMs) and
+    # reconciles cleanly against its own SKU without false cross-SKU conflicts.
+    skus = facts.catalog_skus_raw()
+    assert ("h100-pcie", "sm_90a") in skus and ("h100", "sm_90a") in skus
+    h100_pcie_row = facts.target_by_sku_raw("h100-pcie", "sm_90a")
+    assert h100_pcie_row["multiprocessors"] == 114
+    assert h100_pcie_row["clock_hz"] == 1_755_000_000.0
+    h100_pcie_json = json.dumps({
+        "part": "h100-pcie",
+        "sms": 114,
+        "smsps": 4,
+        "clockMHz": 1755,
+        "facts": [
+            {"name": "target", "value": "sm_90a", "kind": "documented", "measuredOn": None, "role": "engine", "source": {"ref": "ptx", "loc": "sm_90a"}},
+            {"name": "clockMHz", "number": 1755, "kind": "measured", "measuredOn": None, "role": "engine", "source": {"ref": "cuda", "loc": ""}},
+            {"name": "sms", "number": 114, "kind": "measured", "measuredOn": None, "role": "engine", "source": {"ref": "cuda", "loc": ""}},
+        ],
+    })
+    pcie_rep = facts.reconcile_nvgpu_lean_facts(h100_pcie_json, "h100-pcie", "sm_90a")
+    assert pcie_rep["conflicts"] == [], pcie_rep
+    with pytest.raises(ValueError):
+        facts.reconcile_nvgpu_lean_facts(h100_pcie_json, "h100", "sm_90a")
+    with pytest.raises(ValueError):
+        facts.reconcile_nvgpu_lean_facts(h100_pcie_json, "h100-pcie", "sm_90")
+
     # Unknown provenance kinds fail loudly instead of silently collapsing to Inferred.
     with pytest.raises(ValueError):
         facts.reconcile_nvgpu_lean_facts(
-            json.dumps({"part": "B300", "facts": [{"name": "x", "number": 1, "kind": "unknown"}]}),
-            "sm103",
+            json.dumps({"part": "b300", "facts": [{"name": "x", "number": 1, "kind": "unknown"}]}),
+            "b300",
+            "sm_103a",
         )
 
 
@@ -232,6 +269,52 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     assert pow_work.exponentials == 128.0 and pow_work.operations == 128.0 * 8.0
     assert op_work.product_mode(jax.lax.Precision.HIGH, jnp.float32, jnp.float32, h100) == ("tf32_flops", 1)
     assert op_work.product_mode(jax.lax.Precision.HIGHEST, jnp.float32, jnp.float32, v5e) == ("flops", 6)
+
+    # Zero-cost primitive classification is owned exclusively by Rust (no Python FREE table).
+    assert not hasattr(op_work, "FREE")
+    from jax._src import ad_util, core as jax_core, pjit
+    from jax._src.pallas import primitives as pallas_prims
+    from jax._src.pallas.mosaic import primitives as tpu_prims
+    from jax._src.pallas.mosaic_gpu import core as gpu_core_prims, primitives as gpu_prims
+    from jax._src.state import primitives as state_prims
+
+    for free_prim in (
+        jax.lax.axis_index_p,
+        jax.lax.reshape_p,
+        jax.lax.transpose_p,
+        jax.lax.broadcast_in_dim_p,
+        ad_util.stop_gradient_p,
+        jax_core.pvary_p,
+        jax_core.reduced_vary_cast_p,
+        pjit.reshard_p,
+        pallas_prims.program_id_p,
+        pallas_prims.get_global_p,
+        tpu_prims.dma_wait_p,
+        state_prims.get_p,
+        state_prims.swap_p,
+        gpu_core_prims.layout_cast_p,
+        gpu_prims.barrier_arrive_p,
+        gpu_prims.barrier_wait_p,
+        gpu_prims.commit_smem_p,
+        gpu_prims.commit_tmem_p,
+        gpu_prims.tcgen05_commit_arrive_p,
+        gpu_prims.wgmma_wait_p,
+        gpu_prims.wait_gmem_to_smem_p,
+        gpu_prims.wait_smem_to_gmem_p,
+        gpu_prims.wait_load_tmem_p,
+        gpu_prims.async_load_tmem_p,
+        gpu_prims.async_store_tmem_p,
+        gpu_prims.set_max_registers_p,
+        gpu_prims.griddepcontrol_launch_dependents_p,
+        gpu_prims.griddepcontrol_wait_p,
+        gpu_prims.load_p,
+        gpu_prims.store_p,
+        gpu_prims.async_prefetch_p,
+    ):
+        assert op_work.is_free_primitive(free_prim), f"Rust missing free primitive {free_prim.name!r}"
+        assert op_work.operation_work(free_prim, [f32_arr], [f32_arr], {}, h100) == facts.Work()
+    assert not op_work.is_free_primitive(jax.lax.add_p)
+    assert not op_work.is_free_primitive(jax.lax.dot_general_p)
 
     # Persistence & canonicalization across pickle, tuning JSON, algebra plain_key, and _stated.
     control = h100.architecture.control

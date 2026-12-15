@@ -1455,88 +1455,119 @@ fn facts_family_for(generation: &str) -> Option<String> {
     catalog::family_for(generation)
 }
 
+fn target_spec_to_pydict<'py>(py: Python<'py>, spec: &TargetSpec) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("generation", &spec.generation)?;
+    d.set_item("device_kind", &spec.device_kind)?;
+    d.set_item("shared_limit", spec.shared_limit)?;
+    d.set_item("dense_peaks", &spec.dense_peaks)?;
+    d.set_item("aliases", PyTuple::new(py, &spec.aliases)?)?;
+    d.set_item("multiprocessors", spec.multiprocessors)?;
+    d.set_item("clock_hz", spec.clock_hz)?;
+    d.set_item("memory_bandwidth", spec.memory_bandwidth)?;
+    d.set_item("memory", spec.memory)?;
+    d.set_item("l2_bytes", spec.l2_bytes)?;
+    d.set_item("l2_partitions", spec.l2_partitions)?;
+
+    let mdict = PyDict::new(py);
+    for (k, m) in &spec.measured {
+        mdict.set_item(
+            k,
+            (
+                m.fixed,
+                m.bytes_per_second,
+                m.launch,
+                m.handoff,
+                m.loaded_clock,
+                m.l2_bytes_per_second,
+                m.copy,
+                m.summed_walks,
+            ),
+        )?;
+    }
+    d.set_item("measured", mdict)?;
+
+    let cdict = PyDict::new(py);
+    for (k, c) in &spec.clocked {
+        cdict.set_item(
+            k,
+            (
+                c.step,
+                c.kernel_step,
+                c.product,
+                c.barrier,
+                c.copy,
+                c.mma,
+                c.fence,
+            ),
+        )?;
+    }
+    d.set_item("clocked", cdict)?;
+    d.set_item("int8_triton_gemm", spec.int8_triton_gemm)?;
+    d.set_item("triton_gemm_fusions", spec.triton_gemm_fusions)?;
+    d.set_item("dot_merger", spec.dot_merger)?;
+    d.set_item("vmem_rate", spec.vmem_rate)?;
+    d.set_item("compile_topology", &spec.compile_topology)?;
+    d.set_item("host_links", &spec.host_links)?;
+
+    let provs = PyList::empty(py);
+    for p in &spec.provenance {
+        provs.append((
+            &p.field,
+            p.provenance.kind.as_str(),
+            &p.provenance.subject_sku,
+            p.provenance.units.as_str(),
+            &p.provenance.source,
+        ))?;
+    }
+    d.set_item("provenance", provs)?;
+    Ok(d)
+}
+
 #[pyfunction]
 fn facts_catalog_targets<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
     for (gen_key, spec) in catalog::catalog_targets() {
-        let d = PyDict::new(py);
-        d.set_item("generation", &spec.generation)?;
-        d.set_item("device_kind", &spec.device_kind)?;
-        d.set_item("shared_limit", spec.shared_limit)?;
-        d.set_item("dense_peaks", &spec.dense_peaks)?;
-        d.set_item("aliases", PyTuple::new(py, &spec.aliases)?)?;
-        d.set_item("multiprocessors", spec.multiprocessors)?;
-        d.set_item("clock_hz", spec.clock_hz)?;
-        d.set_item("memory_bandwidth", spec.memory_bandwidth)?;
-        d.set_item("memory", spec.memory)?;
-        d.set_item("l2_bytes", spec.l2_bytes)?;
-        d.set_item("l2_partitions", spec.l2_partitions)?;
-
-        let mdict = PyDict::new(py);
-        for (k, m) in &spec.measured {
-            mdict.set_item(
-                k,
-                (
-                    m.fixed,
-                    m.bytes_per_second,
-                    m.launch,
-                    m.handoff,
-                    m.loaded_clock,
-                    m.l2_bytes_per_second,
-                    m.copy,
-                    m.summed_walks,
-                ),
-            )?;
-        }
-        d.set_item("measured", mdict)?;
-
-        let cdict = PyDict::new(py);
-        for (k, c) in &spec.clocked {
-            cdict.set_item(
-                k,
-                (
-                    c.step,
-                    c.kernel_step,
-                    c.product,
-                    c.barrier,
-                    c.copy,
-                    c.mma,
-                    c.fence,
-                ),
-            )?;
-        }
-        d.set_item("clocked", cdict)?;
-        d.set_item("int8_triton_gemm", spec.int8_triton_gemm)?;
-        d.set_item("triton_gemm_fusions", spec.triton_gemm_fusions)?;
-        d.set_item("dot_merger", spec.dot_merger)?;
-        d.set_item("vmem_rate", spec.vmem_rate)?;
-        d.set_item("compile_topology", &spec.compile_topology)?;
-        d.set_item("host_links", &spec.host_links)?;
-
-        let provs = PyList::empty(py);
-        for p in &spec.provenance {
-            provs.append((
-                &p.field,
-                p.provenance.kind.as_str(),
-                &p.provenance.subject_sku,
-                p.provenance.units.as_str(),
-                &p.provenance.source,
-            ))?;
-        }
-        d.set_item("provenance", provs)?;
-        out.set_item(gen_key, d)?;
+        out.set_item(gen_key, target_spec_to_pydict(py, &spec)?)?;
     }
     Ok(out)
+}
+
+#[pyfunction]
+fn facts_catalog_skus<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    for ((sku_id, isa), spec) in catalog::catalog_skus() {
+        out.set_item((sku_id, isa), target_spec_to_pydict(py, &spec)?)?;
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+fn facts_target_by_sku<'py>(
+    py: Python<'py>,
+    sku_id: &str,
+    isa: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let spec = catalog::target_by_sku(sku_id, isa).map_err(val_err)?;
+    target_spec_to_pydict(py, &spec)
+}
+
+#[pyfunction]
+fn facts_is_free_primitive(prim_name: &str) -> bool {
+    op_work::is_free_prim(prim_name)
 }
 
 #[pyfunction]
 fn reconcile_nvgpu_lean_facts<'py>(
     py: Python<'py>,
     json_text: &str,
-    target_generation: &str,
+    sku_id: &str,
+    isa: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let rep = nvgpu_lean::reconcile_facts_json(json_text, target_generation).map_err(val_err)?;
+    let rep = nvgpu_lean::reconcile_facts_json(json_text, sku_id, isa).map_err(val_err)?;
     let d = PyDict::new(py);
+    d.set_item("sku_id", rep.sku_id)?;
+    d.set_item("target_isa", rep.target_isa)?;
     d.set_item("target_generation", rep.target_generation)?;
     d.set_item("target_device_kind", rep.target_device_kind)?;
     d.set_item("json_part", rep.json_part)?;
@@ -2070,6 +2101,9 @@ pub fn register_facts(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(facts_architecture_for, m)?)?;
     m.add_function(wrap_pyfunction!(facts_family_for, m)?)?;
     m.add_function(wrap_pyfunction!(facts_catalog_targets, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_catalog_skus, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_target_by_sku, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_is_free_primitive, m)?)?;
     m.add_function(wrap_pyfunction!(reconcile_nvgpu_lean_facts, m)?)?;
     m.add_function(wrap_pyfunction!(facts_followed, m)?)?;
     m.add_function(wrap_pyfunction!(facts_repeated, m)?)?;
