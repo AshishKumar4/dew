@@ -1201,10 +1201,8 @@ def _of(instruction, operands, operand_shapes, parameters,
         return operands[0][instruction.tuple_index]
     if opcode in _SAME_POSITIONS:
         return _same_positions(shape, operands)
-    if opcode in ("sort", "scatter"):
-        return _reordered(opcode, shape, operands)
-    if opcode == "scan":
-        return _scanned(shape, operands, operand_shapes)
+    if opcode in ("sort", "scatter", "scan"):
+        return _reordered(opcode, shape, operands, operand_shapes)
     if opcode == "broadcast":
         dims: list[Any] = [frozenset()] * len(shape.dimensions)
         for axis, placed in enumerate(instruction.dimensions):
@@ -1250,9 +1248,12 @@ def _of(instruction, operands, operand_shapes, parameters,
     return _filled(shape, None)
 
 
-def _reordered(opcode, shape, operands):
+def _reordered(opcode, shape, operands, operand_shapes):
     """Scatter updates each destination independently. Sort permutes arrays of a common shape.
-    An argsort's iota and every gather it indexes shrink with the keys."""
+    An argsort's iota and every gather it indexes shrink with the keys. A scan's outputs keep their
+    operands' positions (`_scanned`)."""
+    if opcode == "scan":
+        return _scanned(shape, operands, operand_shapes)
     if not shape.tuple_shapes:
         return operands[0]
     if opcode == "scatter":
