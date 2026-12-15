@@ -1163,12 +1163,13 @@ def _opened(equation, *, operand: tuple | None) -> tuple | None:
 
 def _evaluated(program, consts, args, *, lifted: Mapping = MappingProxyType({}), eqns: Sequence | None = None,
                outvars: Sequence | None = None):
-    """`program` evaluated over `args` and its constants `consts`, each equation bound as it is but a recorded
-    cast along manual axes where nothing checks them; a program whose calls run in it (`_inlined`) reads
-    each through. `lifted`, rank-0 variables given as vectors of their values (`_scalars_lifted`): a
-    broadcast of one along no axis one along the last; an operand of an equation into an array, its vector
-    broadcast along that array's last axis. `eqns` and `outvars`, the equations evaluated and the values
-    returned where not the program's own."""
+    """`program` evaluated over `args` and its constants `consts`, each equation bound as JAX evaluates it
+    (`programs.bound`: under its own context, at its types' widths) but a recorded cast along manual axes
+    where nothing checks them; a program whose calls run in it (`_inlined`) reads each through. `lifted`,
+    rank-0 variables given as vectors of their values (`_scalars_lifted`): a broadcast of one along no axis
+    one along the last; an operand of an equation into an array, its vector broadcast along that array's
+    last axis. `eqns` and `outvars`, the equations evaluated and the values returned where not the
+    program's own."""
     env = (dict(zip(program.invars, args, strict=True)) | dict(zip(program.constvars, consts, strict=True))
            | dict(lifted))
 
@@ -1194,9 +1195,8 @@ def _evaluated(program, consts, args, *, lifted: Mapping = MappingProxyType({}),
             # tile, `_tiled`, which carries no mesh's types and binds no manual axis): the value as it is.
             outvals = invals
         else:
-            # A call (a custom derivative's, a jit's) bound as JAX's own evaluation binds it.
-            outvals = eqn.primitive.bind(*invals, **eqn.primitive.get_bind_params(eqn.params))
-            outvals = outvals if eqn.primitive.multiple_results else [outvals]
+            # Each other equation (a call: a custom derivative's, a jit's) bound as JAX's evaluation binds it.
+            outvals = programs.bound(eqn, invals)
         env.update(zip(eqn.outvars, outvals, strict=True))
     return [read(var) for var in (program.outvars if outvars is None else outvars)]
 
