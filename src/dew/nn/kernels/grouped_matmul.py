@@ -433,7 +433,8 @@ def _rows_of(launches, arguments) -> int:
 
 def _output_launch(call, route, arguments, options
                    ) -> tuple[generation.Route, Callable | selection.Kernel[GroupedCase]]:
-    """Only public, grouped epilogues enter here, after the normal capability and pin decisions.
+    """Public grouped epilogues enter here, and any whose binding hands its epilogue off (`_hands_off`),
+    after the normal capability and pin decisions.
     Use the chosen binding's prepared epilogue, restricted; the restricted launch reads its own exact pin
     (none is matched on the unbound epilogue, row 15303). All prologue arguments and route previews are
     intact."""
@@ -457,6 +458,15 @@ def _output_launch(call, route, arguments, options
     return route, functools.partial(implementation, *arguments, **options)
 
 
+def _hands_off(call) -> bool:
+    """Whether `call`'s template binding hands its epilogue off whole (`Hooks.handed`: no fragment of its
+    output computes it, `locality.bound`), which only `_output_launch` runs, on XLA's whole-output program:
+    the launch itself would store the bare product against the epilogue's outputs (an sm103 MoE step's
+    grouped call, one accumulator against two outputs, failed its trace)."""
+    _, ba = call.bound[MosaicGmm.name]
+    return ba.arguments['hooks'].handed is not None
+
+
 def launched(launches, arguments, options, *, product: Product, whole: bool,
              selected: generation.Route | None = None, visible_epilogue: bool = False):
     """The launch of `launches` that runs the call (`arguments`, `options`) as `GROUPED` selects it,
@@ -474,7 +484,7 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
             selected.kernel in case.call.bound and not case.tiled_hooks(selected.kernel)):
         selected = selection.decided(GROUPED, case)
     finish = None
-    if visible_epilogue and selected.kernel == MosaicGmm.name:
+    if selected.kernel == MosaicGmm.name and (visible_epilogue or _hands_off(case.call)):
         selected, finish = _output_launch(case.call, selected, arguments, options)
     route = generation.published(selected)
     if (collected := _cache.KERNEL_WEIGHED.value) is not None:
