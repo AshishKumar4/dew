@@ -669,7 +669,7 @@ def prepared_for[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Tr
             # None of a parameter the step's projection computes anew (`projected_anew`).
             anew = projected_anew(settings.objective, state.variables["params"])
             copies = {path: dtype for path, dtype in reads.casts.items() if narrowing and path not in anew}
-            once = reads.once & copies.keys()
+            once = reads.once
             handed = None if handed is None else handed.apart(reads.mixed | anew)
         compute = jax.eval_shape(lambda variables: forward_copies(variables, copies, handed),
                                  state.variables) if copies or handed is not None else None

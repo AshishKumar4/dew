@@ -334,6 +334,7 @@ def test_a_clipped_muon_step_holds_no_float32_copy_of_its_reduce_scattered_exper
     value made of one is read again in its program but as the step's result. Widened at its read in the
     backward, each bank's gradient was a float32 copy of its own (128 MiB a bank a layer on each device at
     2048 wide, 256 experts), read by the norm, Muon's stack and the momentum apart."""
+    import math
     import re
 
     from token_support import token_rows
@@ -354,12 +355,9 @@ def test_a_clipped_muon_step_holds_no_float32_copy_of_its_reduce_scattered_exper
                       key=jax.random.key(0), mesh=MeshSpec(fsdp=8).build(devices), split=1, checkpoints=None,
                       tracker=None)
     compile_ahead(trainer, token_rows(4096, 16, 4097))
-    lines = (trainer.executable.as_text() or "").splitlines()
-    made = re.compile(r"^\s*%?([\w.\-]+) = f32\[[\d,]+\]\S* fusion\(%?reduce-scatter")
-    widened = {match.group(1) for line in lines if (match := made.match(line))}
-    def reads(line: str) -> bool:
-        return any(re.search(rf"[(,]\s*%?{re.escape(name)}[,)]", line.split(" = ", 1)[1]) for name in widened)
-
-    read = [line.strip()[:200] for line in lines
-            if " = " in line and not line.lstrip().startswith("ROOT") and reads(line)]
-    assert not read, (sorted(widened), read)
+    # The backward's widening of an expert bank's read, its cotangent made float32 where it was read.
+    widened = re.compile(r"= f32\[([\d,]+)\]\S* fusion\(.*"
+                         r"op_name=\"[^\"]*/experts/jvp\(\)/convert_element_type\"")
+    found = [line.strip()[:240] for line in (trainer.executable.as_text() or "").splitlines()
+             if (match := widened.search(line)) and math.prod(map(int, match.group(1).split(","))) >= 1 << 20]
+    assert not found, found
