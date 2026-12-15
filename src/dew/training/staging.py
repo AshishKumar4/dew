@@ -70,7 +70,8 @@ def chunks(equations: Sequence[jcore.JaxprEqn], fields: Sequence[jcore.Var], siz
     keeps its place among all of them. A summary of the leaves joins no chunks: a scalar made of them, or
     what an operation makes of summaries and other scalars in no more elements than the distinct scalars
     they are made of (a sampled step's norms of its update, summed across leaves and stacked into one
-    vector: `dew.training.inspection`), so a summary is a few words however it is rearranged, never a
+    vector: `dew.training.inspection`; a state's finite flags stacked, a literal among them,
+    `dew.training.transaction.unfinite_state`), so a summary is a few words however it is rearranged, never a
     scalar spread back over a leaf's shape. Each is made in its chunk and held until the last chunk it
     reads is made (`staged`'s phases).
     Groups of leaves are packed in the fields' order up to the larger of the largest group and a
@@ -83,15 +84,18 @@ def chunks(equations: Sequence[jcore.JaxprEqn], fields: Sequence[jcore.Var], siz
     # Each summary's words: the distinct scalars it is made of.
     summaries: dict[jcore.Var, frozenset] = {}
     taking = []
-    for equation in equations:
+    for at, equation in enumerate(equations):
         read = frozenset(grouped) if equation.effects else frozenset().union(
             *(reads.get(value, frozenset()) for value in equation.invars if computed(value)))
         # Summaries of the leaves combine without holding any leaf: their chunks stay apart.
         derived = [value for value in equation.invars if computed(value) and reads.get(value)]
+        # A literal operand is a word of its own where it stands (a leaf of no floats, whose finiteness is
+        # stated True beside the other leaves' flags: `transaction.unfinite_state`).
         words = frozenset().union(
             *(summaries.get(value, frozenset()) for value in derived),
             (value for value in equation.invars if computed(value) and not reads.get(value)
-             and elements(value) == 1))
+             and elements(value) == 1),
+            ((at, place) for place, value in enumerate(equation.invars) if not computed(value)))
         summarized = (bool(derived) and not equation.effects and all(value in summaries for value in derived)
                       and sum(map(elements, equation.outvars)) <= len(words))
         if len(read) > 1 and not summarized:
