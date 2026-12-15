@@ -1818,13 +1818,31 @@ def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
         assert {element for kind, _, element, _ in ran if kind == "all-gather"} == {"bf16"}, ran
 
 
+def test_an_exponential_clocks_walk_is_a_prefix_of_every_longer_ones():
+    """`Loop.sampler="exp"`: its later passes read from the last estimate at 0, 1/2, 3/4 and on toward 1
+    (`pass_rules.latest_time`) whatever the count of passes, so a walk of three passes is the first three of
+    a walk of nine, and a count past a trained one reads on toward the same limit; a spread walk's times
+    space over its own count."""
+    from dew.nn.pass_rules import later_times
+
+    def times(sampler: str, steps: int) -> list[float]:
+        loop = Loop(steps, step_norm=False, sampler=sampler, rule=ResidualReads(4, TimeReads(3)))
+        return later_times(loop, range(1, steps))
+
+    assert times("exp", 9)[:2] == times("exp", 3) == [0.0, 0.5]
+    assert times("exp", 9)[-1] < 1.0
+    assert times("spread", 9)[:2] != times("spread", 3)
+
+
 @pytest.mark.parametrize("loop", [
     lambda steps: Loop(steps, layers=(1, 3), exit_gate=True, exit_threshold=0.5),
     lambda steps: Loop(steps + 1, step_norm=False, sampler="euler", rule=ResidualReads(1, TimeReads(3))),
     lambda steps: Loop(2 * steps + 1, step_norm=False, sampler="heun", rule=ResidualReads(1, TimeReads(3))),
     lambda steps: Loop(steps + 1, step_norm=False, sampler="rising", rule=ResidualReads(1, TimeReads(3))),
     lambda steps: Loop(steps, step_norm=False, sampler="spread", rule=ResidualReads(4, TimeReads(3))),
-], ids=["stopping at its threshold", "euler", "heun", "rising", "training by time"])
+    lambda steps: Loop(steps, step_norm=False, sampler="exp", rule=ResidualReads(4, TimeReads(3))),
+], ids=["stopping at its threshold", "euler", "heun", "rising", "training by time",
+        "training by halving time"])
 def test_a_looped_decoders_program_holds_one_pass_whatever_its_count(loop):
     """A gate's inference, an integration and a training walk each lower one body for the later passes.
     Doubling their count adds at most a few operations, including in the training walk's backward."""
@@ -1843,7 +1861,7 @@ def test_a_looped_decoders_program_holds_one_pass_whatever_its_count(loop):
                            for block in region.blocks for inner in block.operations)
         tree = jax.eval_shape(model.init, jax.random.key(0), ids)
         run = model.apply
-        if model.loop.sampler == "spread":
+        if model.loop.walk.spaced or model.loop.walk.halving:
             run = jax.value_and_grad(lambda tree, ids: jnp.sum(model.apply(tree, ids, train=True)))
         call = jax.jit(run).trace(tree, ids)
         if train:
@@ -1851,7 +1869,7 @@ def test_a_looped_decoders_program_holds_one_pass_whatever_its_count(loop):
             assert any(inner for outer in scans(call.jaxpr) for inner in scans(scan_body(outer)))
         return walk(call.lower().compiler_ir().operation)
 
-    train = loop(4).sampler == "spread"
+    train = loop(4).walk.spaced or loop(4).walk.halving
     measured = scanning(lowered) if train else lowered
     four = measured(4)
     assert measured(8) - four < four / 10
