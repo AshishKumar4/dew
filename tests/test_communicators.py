@@ -87,6 +87,29 @@ def test_a_program_released_before_it_ran_leaves_its_communicators_unmade_and_ch
     assert resident.held == Collectives()
 
 
+def test_a_first_run_that_brought_up_communicators_charges_no_later_program_its_collective_memory():
+    """A program whose first run brought up communicators the process held none of made its collective
+    memory too (XLA's and NCCL's, outside its pool, once a process): what the GPUs lost over that run is
+    no measure of what loading a program takes (`Resident.ran`), so the next program's admission charges
+    its load alone, where it charged the collective memory again and was refused (an expert-parallel run's
+    first step over eight B300s lost 27 to 37 GiB so). A first run that made nothing new measures its load,
+    which a program after it is charged."""
+    floor = communicators.PROGRAM_FLOOR
+    room = dict.fromkeys(range(4), 8 * GIB)
+    every = Collectives(groups=frozenset({(0, 1, 2, 3)}))
+    resident = communicators.Resident()
+    first = communicators.Loaded((0, 1, 2, 3), 1)
+    resident.admit(every, FOUR, room, lambda gpu: 40 * GIB, first)
+    lost = dict.fromkeys(range(4), 30 * GIB)
+    resident.ran(first.key, dict.fromkeys(range(4), 40 * GIB), dict.fromkeys(range(4), 10 * GIB), {})
+    # Past the first run, a program on GPU 0 with its load's room alone beside what is free.
+    resident.admit(every, FOUR, room, lambda gpu: floor, communicators.Loaded((0,), 2))
+    resident.ran(2, {0: 10 * GIB}, {0: 10 * GIB - 3 * floor}, {})
+    with pytest.raises(CommunicatorRoom) as refused:
+        resident.admit(every, FOUR, room, lambda gpu: 2 * floor, communicators.Loaded((0,), 3))
+    assert refused.value.needed[0] == 3 * floor, (refused.value.needed, lost)
+
+
 @pytest.fixture
 def compilation_cache(tmp_path):
     """The process's compilation cache named at a directory of the test's own while it runs, as a process that
