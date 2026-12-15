@@ -57,8 +57,8 @@ def _dearer_levels(mine_levels: Sequence[Mapping[str, object]],
     """Whether `mine_levels` is strictly dearer than `best_levels` beyond `FEASIBLE`."""
     for mine, best in zip(mine_levels, best_levels, strict=True):
         ours, theirs = float(mine["valued"]), float(best["valued"])
-        if math.isinf(ours) and math.isinf(theirs):
-            return False
+        if math.isinf(ours) and math.isinf(theirs) and (ours > 0) == (theirs > 0):
+            continue
         if ours > theirs + FEASIBLE * abs(theirs):
             return True
         if theirs > ours + FEASIBLE * abs(ours):

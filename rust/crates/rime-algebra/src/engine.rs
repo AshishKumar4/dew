@@ -18,13 +18,14 @@ use thiserror::Error;
 use crate::ast::RulesetSpec;
 use crate::extract::{
     ExactExtraction, ExtractGraph, ExtractedTermArena, Level, MultiLevelCost, SparseMilpBase,
-    extract_exact_dag, extract_greedy_dag, extract_multiple, reconstruct_term_dag,
+    extract_exact_dag, extract_greedy_dag, extract_greedy_dag_with, extract_multiple_with,
+    reconstruct_term_dag,
 };
 use crate::pricing::{
     ChunkPriceSpec, EGraphFactTables, PriceSchedule, RegionPriceSpec, build_extract_graph_with,
     build_extract_graph_with_map, build_priced_chunk_graph, build_priced_extract_graph,
-    build_priced_extract_graph_for_root, build_priced_extract_graph_with_works,
-    bundle_element_classes, chunk_critical_path_work, extract_fact_tables, sum_chosen_work,
+    build_priced_extract_graph_with_works, bundle_element_classes, chunk_critical_path_work,
+    extract_fact_tables, sum_chosen_work,
 };
 use crate::rules::{carry_rulesets, declare_term_language, facts_ruleset, sourced_rulesets};
 use crate::scan_rules::{
@@ -253,15 +254,19 @@ fn run_saturation_on_lease(
                 let (pre_graph, pre_root, _, pre_works) =
                     build_priced_extract_graph_with_works(&pre_ser.egraph, &pre_tables, spec, root_name);
                 pre_root.and_then(|r| {
-                    extract_greedy_dag(&pre_graph, r).map(|res| {
-                        let (w, _, extra) = sum_chosen_work(
+                    extract_greedy_dag_with(&pre_graph, r, |nodes| {
+                        spec.sum_nodes_to_cost(&pre_works, nodes)
+                    })
+                    .map(|res| {
+                        let (w, seq_w, main_ex, seq_ex) = sum_chosen_work(
                             &pre_graph,
                             &pre_works,
                             &res.chosen_by_class,
                             r,
                             spec.schedule == PriceSchedule::Carry,
                         );
-                        (res.total_cost, w, extra)
+                        let cost = spec.summed_work_to_cost(&w, &seq_w, main_ex, seq_ex);
+                        (cost, w, main_ex + seq_ex)
                     })
                 })
             } else {
@@ -446,12 +451,18 @@ pub fn extract_from_serialized(
                 greedy_fallback,
                 milp,
             } => {
-                let (greedy_work, greedy_seq_work, greedy_extra) = sum_chosen_work(
+                let (greedy_work, greedy_seq_work, greedy_main_ex, greedy_seq_ex) = sum_chosen_work(
                     &extract_graph,
                     &node_works,
                     &greedy_fallback.chosen_by_class,
                     root_cls,
                     carry_mode,
+                );
+                let greedy_cost = price_spec.summed_work_to_cost(
+                    &greedy_work,
+                    &greedy_seq_work,
+                    greedy_main_ex,
+                    greedy_seq_ex,
                 );
                 let greedy_arena = reconstruct_term_dag(&extract_graph, root_cls, &greedy_fallback)
                     .ok_or_else(|| {
@@ -464,10 +475,10 @@ pub fn extract_from_serialized(
                     before_cost,
                     before_work,
                     greedy_arena,
-                    greedy_cost: greedy_fallback.total_cost,
+                    greedy_cost,
                     greedy_work,
                     greedy_seq_work,
-                    greedy_extra,
+                    greedy_extra: greedy_main_ex + greedy_seq_ex,
                     extract_graph,
                     node_works,
                     root_class: root_cls,
@@ -478,18 +489,20 @@ pub fn extract_from_serialized(
             }
         }
     } else {
-        let greedy = extract_greedy_dag(&extract_graph, root_cls).ok_or_else(|| {
-            AlgebraError::ExtractionFailed("greedy extraction returned None".into())
-        })?;
+        let greedy = extract_greedy_dag_with(&extract_graph, root_cls, |nodes| {
+            price_spec.sum_nodes_to_cost(&node_works, nodes)
+        })
+        .ok_or_else(|| AlgebraError::ExtractionFailed("greedy extraction returned None".into()))?;
         if checked {
             match extract_exact_dag(&extract_graph, root_cls, exact_step_budget).ok_or_else(
                 || AlgebraError::ExtractionFailed("oracle exact check returned None".into()),
             )? {
                 ExactExtraction::Solved(opt) => {
-                    if greedy.total_cost.is_dearer_than(&opt.total_cost) {
+                    let opt_cost = price_spec.sum_nodes_to_cost(&node_works, &opt.chosen_nodes);
+                    if greedy.total_cost.is_dearer_than(&opt_cost) {
                         return Err(AlgebraError::GreedyDearerThanExact {
                             greedy: greedy.total_cost.levels[0].valued(),
-                            exact: opt.total_cost.levels[0].valued(),
+                            exact: opt_cost.levels[0].valued(),
                         });
                     }
                 }
@@ -497,12 +510,19 @@ pub fn extract_from_serialized(
                     greedy_fallback,
                     milp,
                 } => {
-                    let (greedy_work, greedy_seq_work, greedy_extra) = sum_chosen_work(
-                        &extract_graph,
-                        &node_works,
-                        &greedy_fallback.chosen_by_class,
-                        root_cls,
-                        carry_mode,
+                    let (greedy_work, greedy_seq_work, greedy_main_ex, greedy_seq_ex) =
+                        sum_chosen_work(
+                            &extract_graph,
+                            &node_works,
+                            &greedy_fallback.chosen_by_class,
+                            root_cls,
+                            carry_mode,
+                        );
+                    let greedy_cost = price_spec.summed_work_to_cost(
+                        &greedy_work,
+                        &greedy_seq_work,
+                        greedy_main_ex,
+                        greedy_seq_ex,
                     );
                     let greedy_arena =
                         reconstruct_term_dag(&extract_graph, root_cls, &greedy_fallback)
@@ -516,10 +536,10 @@ pub fn extract_from_serialized(
                         before_cost,
                         before_work,
                         greedy_arena,
-                        greedy_cost: greedy_fallback.total_cost,
+                        greedy_cost,
                         greedy_work,
                         greedy_seq_work,
-                        greedy_extra,
+                        greedy_extra: greedy_main_ex + greedy_seq_ex,
                         extract_graph,
                         node_works,
                         root_class: root_cls,
@@ -532,23 +552,27 @@ pub fn extract_from_serialized(
         }
         greedy
     };
-    let (total_work, total_seq_work, total_extra) = sum_chosen_work(
+    let (total_work, total_seq_work, main_extra, seq_extra) = sum_chosen_work(
         &extract_graph,
         &node_works,
         &chosen.chosen_by_class,
         root_cls,
         carry_mode,
     );
+    let total_cost =
+        price_spec.summed_work_to_cost(&total_work, &total_seq_work, main_extra, seq_extra);
     let arena = reconstruct_term_dag(&extract_graph, root_cls, &chosen)
         .ok_or_else(|| AlgebraError::ExtractionFailed("DAG reconstruction failed".into()))?;
 
     let stable_arena = if also_extract_stable {
         let mut stable_spec = price_spec.clone();
         stable_spec.stable = true;
-        let (st_graph, st_root, _) =
-            build_priced_extract_graph_for_root(ser_eg, tables, &stable_spec, root_name);
+        let (st_graph, st_root, _, st_works) =
+            build_priced_extract_graph_with_works(ser_eg, tables, &stable_spec, root_name);
         if let Some(st_cls) = st_root
-            && let Some(st_res) = extract_greedy_dag(&st_graph, st_cls)
+            && let Some(st_res) = extract_greedy_dag_with(&st_graph, st_cls, |nodes| {
+                stable_spec.sum_nodes_to_cost(&st_works, nodes)
+            })
             && let Some(st_arena) = reconstruct_term_dag(&st_graph, st_cls, &st_res)
         {
             Some((st_arena, st_res.total_cost))
@@ -561,7 +585,9 @@ pub fn extract_from_serialized(
 
     let mut variant_arenas = Vec::new();
     if max_variants > 1 {
-        for var_res in extract_multiple(&extract_graph, root_cls, max_variants) {
+        for var_res in extract_multiple_with(&extract_graph, root_cls, max_variants, |nodes| {
+            price_spec.sum_nodes_to_cost(&node_works, nodes)
+        }) {
             if let Some(var_arena) = reconstruct_term_dag(&extract_graph, root_cls, &var_res) {
                 variant_arenas.push((var_arena, var_res.total_cost));
             }
@@ -573,7 +599,11 @@ pub fn extract_from_serialized(
         let elem_classes = bundle_element_classes(&extract_graph, root_cls);
         for elem_cls in elem_classes {
             let mut forms = Vec::new();
-            for var_res in extract_multiple(&extract_graph, elem_cls, per_root_variants) {
+            for var_res in
+                extract_multiple_with(&extract_graph, elem_cls, per_root_variants, |nodes| {
+                    price_spec.sum_nodes_to_cost(&node_works, nodes)
+                })
+            {
                 if let Some(var_arena) = reconstruct_term_dag(&extract_graph, elem_cls, &var_res) {
                     forms.push((var_arena, var_res.total_cost));
                 }
@@ -586,10 +616,10 @@ pub fn extract_from_serialized(
         report,
         before_cost,
         before_work,
-        total_cost: chosen.total_cost,
+        total_cost,
         total_work,
         total_seq_work,
-        total_extra,
+        total_extra: main_extra + seq_extra,
         arena,
         stable_arena,
         variant_arenas,

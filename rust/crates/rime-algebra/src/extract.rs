@@ -341,8 +341,16 @@ pub struct ExtractionResult {
     pub total_cost: MultiLevelCost,
 }
 
-/// Native Rust `greedy-dag` fixed-point extractor (zero callbacks, prices shared nodes once).
-pub fn extract_greedy_dag(graph: &ExtractGraph, root: usize) -> Option<ExtractionResult> {
+/// Native Rust `greedy-dag` fixed-point extractor with caller-supplied DAG cost aggregation
+/// (allowing exact `Work` summation before dividing by hardware rates once).
+pub fn extract_greedy_dag_with<F>(
+    graph: &ExtractGraph,
+    root: usize,
+    mut price_nodes: F,
+) -> Option<ExtractionResult>
+where
+    F: FnMut(&[usize]) -> MultiLevelCost,
+{
     #[derive(Clone)]
     struct ClassChoice {
         /// Sorted unique `(class_id, node_id)` pairs in the extracted DAG rooted at this class.
@@ -357,6 +365,7 @@ pub fn extract_greedy_dag(graph: &ExtractGraph, root: usize) -> Option<Extractio
     }
 
     let mut best: Vec<Option<ClassChoice>> = vec![None; graph.num_classes];
+    let mut scratch_nodes: Vec<usize> = Vec::new();
     let mut changed = true;
     while changed {
         changed = false;
@@ -403,10 +412,9 @@ pub fn extract_greedy_dag(graph: &ExtractGraph, root: usize) -> Option<Extractio
                 let Some(pruned) = prune_and_check_acyclic(graph, cls, &merged) else {
                     continue;
                 };
-                let mut total = MultiLevelCost::zero(graph.num_levels);
-                for &chosen_nid in pruned.values() {
-                    total = total.add_cost(&graph.nodes[chosen_nid].cost);
-                }
+                scratch_nodes.clear();
+                scratch_nodes.extend(pruned.values().copied());
+                let total = price_nodes(&scratch_nodes);
                 let take = match &best[cls] {
                     None => true,
                     Some(prev) => total.cmp_exact(&prev.cost) == Ordering::Less,
@@ -427,12 +435,17 @@ pub fn extract_greedy_dag(graph: &ExtractGraph, root: usize) -> Option<Extractio
     let mut chosen_nodes: Vec<usize> = chosen_by_class.values().copied().collect();
     chosen_nodes.sort_unstable();
     chosen_nodes.dedup();
-    let total_cost = graph.price_chosen(&chosen_nodes);
+    let total_cost = price_nodes(&chosen_nodes);
     Some(ExtractionResult {
         chosen_by_class,
         chosen_nodes,
         total_cost,
     })
+}
+
+/// Native Rust `greedy-dag` fixed-point extractor (zero callbacks, prices shared nodes once).
+pub fn extract_greedy_dag(graph: &ExtractGraph, root: usize) -> Option<ExtractionResult> {
+    extract_greedy_dag_with(graph, root, |nodes| graph.price_chosen(nodes))
 }
 
 /// Dense, allocation-minimal 3-color iterative DFS cycle check over functional class->children choices
@@ -592,17 +605,21 @@ pub fn reconstruct_term_dag(
     })
 }
 
-/// Extracts up to `max_variants` distinct valid acyclic DAGs for `root` ordered by cost
-/// (native replacement for `EGraph.extract_multiple` in `dew.algebra.error`).
-pub fn extract_multiple(
+/// Extracts up to `max_variants` distinct valid acyclic DAGs for `root` ordered by cost using
+/// caller-supplied exact DAG pricing.
+pub fn extract_multiple_with<F>(
     graph: &ExtractGraph,
     root: usize,
     max_variants: usize,
-) -> Vec<ExtractionResult> {
+    mut price_nodes: F,
+) -> Vec<ExtractionResult>
+where
+    F: FnMut(&[usize]) -> MultiLevelCost,
+{
     if max_variants == 0 {
         return Vec::new();
     }
-    let Some(base) = extract_greedy_dag(graph, root) else {
+    let Some(base) = extract_greedy_dag_with(graph, root, &mut price_nodes) else {
         return Vec::new();
     };
     let mut out = vec![base.clone()];
@@ -616,7 +633,7 @@ pub fn extract_multiple(
     let reachable = graph.reachable_classes(root);
     let mut per_class: BTreeMap<usize, ExtractionResult> = BTreeMap::new();
     for &cls in &reachable {
-        if let Some(res) = extract_greedy_dag(graph, cls) {
+        if let Some(res) = extract_greedy_dag_with(graph, cls, &mut price_nodes) {
             per_class.insert(cls, res);
         }
     }
@@ -661,7 +678,7 @@ pub fn extract_multiple(
             chosen_nodes.sort_unstable();
             chosen_nodes.dedup();
             if seen.insert(chosen_nodes.clone()) {
-                let total_cost = graph.price_chosen(&chosen_nodes);
+                let total_cost = price_nodes(&chosen_nodes);
                 out.push(ExtractionResult {
                     chosen_by_class: pruned,
                     chosen_nodes,
@@ -676,6 +693,16 @@ pub fn extract_multiple(
 
     out.sort_by(|a, b| a.total_cost.cmp_exact(&b.total_cost));
     out
+}
+
+/// Extracts up to `max_variants` distinct valid acyclic DAGs for `root` ordered by cost
+/// (native replacement for `EGraph.extract_multiple` in `dew.algebra.error`).
+pub fn extract_multiple(
+    graph: &ExtractGraph,
+    root: usize,
+    max_variants: usize,
+) -> Vec<ExtractionResult> {
+    extract_multiple_with(graph, root, max_variants, |nodes| graph.price_chosen(nodes))
 }
 
 /// Result of exact multi-level DAG extraction.

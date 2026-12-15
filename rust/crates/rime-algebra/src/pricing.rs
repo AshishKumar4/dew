@@ -166,6 +166,56 @@ impl RegionPriceSpec {
             }
         }
     }
+
+    /// Converts aggregated exact `(main_work, seq_work, main_extra, seq_extra)` into
+    /// `MultiLevelCost`, dividing exact integer operation/byte/flop counts by hardware rates ONCE
+    /// (matching `Seconds.__add__` with zero order-dependent per-node float rounding drift).
+    pub fn summed_work_to_cost(
+        &self,
+        main_work: &Work,
+        seq_work: &Work,
+        main_extra: f64,
+        seq_extra: f64,
+    ) -> MultiLevelCost {
+        match self.schedule {
+            PriceSchedule::Fused => MultiLevelCost::from_fused(main_work, &self.target, main_extra),
+            PriceSchedule::Walk => MultiLevelCost::from_walk(main_work, &self.target, main_extra),
+            PriceSchedule::Carry => {
+                let seq_cost = MultiLevelCost::from_fused(seq_work, &self.target, seq_extra);
+                let par_cost = MultiLevelCost::from_fused(main_work, &self.target, main_extra);
+                seq_cost.concat(&par_cost)
+            }
+        }
+    }
+
+    /// Sums exact `Work` over unique `chosen_nodes` and divides by hardware rates ONCE.
+    pub fn sum_nodes_to_cost(
+        &self,
+        node_works: &[(Work, bool, f64)],
+        chosen_nodes: &[usize],
+    ) -> MultiLevelCost {
+        let carry_mode = self.schedule == PriceSchedule::Carry;
+        let mut main_work = Work::default();
+        let mut seq_work = Work::default();
+        let mut main_extra = 0.0f64;
+        let mut seq_extra = 0.0f64;
+        for &nid in chosen_nodes {
+            if let Some((done, reads_state, extra)) = node_works.get(nid) {
+                if carry_mode && *reads_state {
+                    let mut w = done.clone();
+                    if w.span < 1.0 {
+                        w.span = 1.0;
+                    }
+                    seq_work = seq_work.add_parallel(&w);
+                    seq_extra += *extra;
+                } else {
+                    main_work = main_work.add_parallel(done);
+                    main_extra += *extra;
+                }
+            }
+        }
+        self.summed_work_to_cost(&main_work, &seq_work, main_extra, seq_extra)
+    }
 }
 
 /// Decoded e-graph fact tables extracted in one linear pass over `egraph_serialize::EGraph`.
@@ -986,21 +1036,22 @@ pub fn build_priced_extract_graph_with_works(
 
 /// Sums `(Work, extra)` across every unique node reachable from `root_class` in `chosen_by_class`.
 ///
-/// For `Fused` / `Walk`, returns `(total_work, Work::default(), total_extra)`.
-/// For `Carry`, returns `(parallel_work, sequential_work, total_extra)` where each sequential node's
-/// span is clamped to at least 1.0 (matching `carry._carry_priced`).
+/// For `Fused` / `Walk`, returns `(total_work, Work::default(), total_extra, 0.0)`.
+/// For `Carry`, returns `(parallel_work, sequential_work, par_extra, seq_extra)` where each
+/// sequential node's span is clamped to at least 1.0 (matching `carry._carry_priced`).
 pub fn sum_chosen_work(
     graph: &ExtractGraph,
     node_works: &[(Work, bool, f64)],
     chosen_by_class: &BTreeMap<usize, usize>,
     root_class: usize,
     carry_mode: bool,
-) -> (Work, Work, f64) {
+) -> (Work, Work, f64, f64) {
     let mut visited = vec![false; graph.num_classes];
     let mut stack = vec![root_class];
     let mut main_work = Work::default();
     let mut seq_work = Work::default();
-    let mut total_extra = 0.0f64;
+    let mut main_extra = 0.0f64;
+    let mut seq_extra = 0.0f64;
     while let Some(cls) = stack.pop() {
         if cls >= graph.num_classes || visited[cls] {
             continue;
@@ -1016,10 +1067,11 @@ pub fn sum_chosen_work(
                     w.span = 1.0;
                 }
                 seq_work = seq_work.add_parallel(&w);
+                seq_extra += *extra;
             } else {
                 main_work = main_work.add_parallel(done);
+                main_extra += *extra;
             }
-            total_extra += *extra;
         }
         for &child in &graph.nodes[nid].children {
             if child < graph.num_classes && !visited[child] {
@@ -1027,7 +1079,7 @@ pub fn sum_chosen_work(
             }
         }
     }
-    (main_work, seq_work, total_extra)
+    (main_work, seq_work, main_extra, seq_extra)
 }
 
 /// Builds a priced `ExtractGraph` directly from `ser_eg` using `rime-facts` `Work` and schedule
