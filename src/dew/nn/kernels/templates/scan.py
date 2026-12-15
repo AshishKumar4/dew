@@ -88,7 +88,7 @@ def checkpoint(states, at: int, destination, *, interpret: bool):
         return
     per_thread = states.shape[0] // THREADS
     def write(_ctx, values, ref):
-        thread = arith.remui(utils.thread_idx(), arith.constant(ir.IntegerType.get_signless(32), THREADS))
+        thread = native.warpgroup_thread()
         owner, pos = divmod(at, per_thread)
         with utils.when(arith.cmpi(arith.CmpIPredicate.eq, thread, arith.constant(thread.type, owner))):
             memref.store(vector.extract(values.registers.flat[0], [], [pos]), ref, [])
@@ -175,10 +175,10 @@ def to_striped(values: jax.Array, staged) -> jax.Array:
 
 def _to_striped(x: fa.FragmentedArray, staged):
     """`to_striped` in Mosaic GPU's terms."""
-    index, i32 = ir.IndexType.get(), ir.IntegerType.get_signless(32)
+    index = ir.IndexType.get()
     [vec] = x.registers.flat
     count = ir.VectorType(vec.type).shape[0]
-    thread = arith.index_cast(index, arith.remui(utils.thread_idx(), arith.constant(i32, THREADS)))
+    thread = arith.index_cast(index, native.warpgroup_thread())
 
     def padded(position):
         return arith.addi(position, arith.divui(position, arith.constant(index, BANKS)))
@@ -228,7 +228,7 @@ def _suffix_columns(ref) -> None:
     """`suffix_columns` in Mosaic GPU's terms."""
     index, i32, f32 = ir.IndexType.get(), ir.IntegerType.get_signless(32), ir.F32Type.get()
     rows, columns = (dim - extra for dim, extra in zip(ir.MemRefType(ref.type).shape, (1, 0), strict=True))
-    thread = arith.remui(utils.thread_idx(), arith.constant(i32, THREADS))
+    thread = native.warpgroup_thread()
     column = arith.index_cast(index, thread)
     zero = native.Word(arith.constant(f32, 0.0))
 
@@ -263,8 +263,8 @@ def zeroed_columns(running) -> None:
 
 def _zeroed_columns(running) -> None:
     """`zeroed_columns` in Mosaic GPU's terms."""
-    index, i32 = ir.IndexType.get(), ir.IntegerType.get_signless(32)
-    column = arith.index_cast(index, arith.remui(utils.thread_idx(), arith.constant(i32, THREADS)))
+    index = ir.IndexType.get()
+    column = arith.index_cast(index, native.warpgroup_thread())
     zero = arith.constant(ir.F32Type.get(), 0.0)
     for half in (0, 1):
         memref.store(zero, running, [arith.constant(index, half), column])
@@ -274,9 +274,9 @@ def _zeroed_columns(running) -> None:
 def _compensated_columns(ref, running) -> None:
     """`compensated_columns` in Mosaic GPU's terms, each row's pair joined by `precision.renormalized_sum`,
     the arithmetic the interpreted scan's `compensated_add` runs."""
-    index, i32 = ir.IndexType.get(), ir.IntegerType.get_signless(32)
+    index = ir.IndexType.get()
     rows = ir.MemRefType(ref.type).shape[1]
-    column = arith.index_cast(index, arith.remui(utils.thread_idx(), arith.constant(i32, THREADS)))
+    column = arith.index_cast(index, native.warpgroup_thread())
     halves = [arith.constant(index, half) for half in (0, 1)]
 
     def pair_at(source, at: list) -> tuple[native.Word, native.Word]:
@@ -415,7 +415,7 @@ def _warpgroup_prefix(thread_total: tuple, exchanged, *, combine, identity: tupl
     """Shared warpgroup-wide exclusive prefix exchange over `thread_total` (warp shuffles + shared-memory
     warp exchange across 4 warps). Returns `(before_thread, whole_block, thread)`."""
     i32, index = ir.IntegerType.get_signless(32), ir.IndexType.get()
-    thread = arith.remui(utils.thread_idx(), arith.constant(i32, THREADS))
+    thread = native.warpgroup_thread()
     lane = arith.remui(thread, arith.constant(i32, WARP))
     order_lane = arith.subi(arith.constant(i32, WARP - 1), lane) if reverse else lane
     warp_total = thread_total
