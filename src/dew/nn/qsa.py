@@ -127,11 +127,12 @@ def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     the complete windows of its document it keeps (the module doc), by their scores' sort-free top-k mask
     (`top_k_keys`), and its unfinished prefix, the keys after the last complete window it sees (whether kept
     or not); each key read off its own window's choice (`document_windows`' sources, exact however the
-    documents lie), no run list between them (`selected_bits`). The attention's ordinary bounds still apply
-    documents and key validity. Named for every rung to keep (`dew.nn.residuals.SELECTION`) while they hold
-    at most `kept` bytes (its caller's layer input, which every rung saves): integers no derivative reads,
-    so a backward replays none of the indexer; past them (a long context's words grow as its length
-    squared, 2 GiB a row at 131K keys) a rung keeps none and forms them again."""
+    documents lie), no run list between them (`selected_bits`). Its bits hold the call's documents and key
+    validity (`KeyBits.documented`), the prefix's keys of other documents and invalid ones cleared, so the
+    attention's walks read no ids beside them. Named for every rung to keep (`dew.nn.residuals.SELECTION`)
+    while they hold at most `kept` bytes (its caller's layer input, which every rung saves): integers no
+    derivative reads, so a backward replays none of the indexer; past them (a long context's words grow as
+    its length squared, 2 GiB a row at 131K keys) a rung keeps none and forms them again."""
     from .block_sparse import window_runs
 
     batch, length = query.shape[:2]
@@ -150,8 +151,9 @@ def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     start = jnp.max(jnp.where(complete, stop, 0), axis=-1)
     own = jnp.stack((start, jnp.broadcast_to(slots[..., 0] + 1, start.shape)), axis=-1)
     groups = row_shards(functools.partial(_window_keys, length=length), windows.sources, windows.live)
-    words = selected_bits(chosen, groups, own).words
-    return KeyBits(checkpoint_name(words, SELECTION) if words.size * words.dtype.itemsize <= kept else words)
+    words = selected_bits(chosen, groups, own, (docs, jnp.where(real, docs, 0))).words
+    return KeyBits(checkpoint_name(words, SELECTION) if words.size * words.dtype.itemsize <= kept else words,
+                   documented=True)
 
 
 def _window_keys(sources, live, *, length: int):

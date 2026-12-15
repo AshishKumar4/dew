@@ -70,7 +70,6 @@ from dew.nn.kernels.templates import (
     bundles,
     cost,
     mosaic,
-    outputs,
     product,
     resources,
     ring_family,
@@ -81,6 +80,7 @@ from dew.nn.kernels.templates.cost import Stated, stored
 from dew.nn.kernels.templates.operands import Issuer, Parts
 from dew.nn.kernels.templates.persistent import CLAIMING_REGISTERS, Scheduled
 from dew.nn.kernels.templates.recurrence.table import Table
+from dew.nn.kernels.templates.recurrence.token_outputs import TokenLaid, stated_outputs
 from dew.nn.kernels.templates.resources import largest_live_set
 
 
@@ -371,9 +371,9 @@ class Operand:
         """A store's `landing` entry (`launch_kernel`): a `[rows, columns]` tile in its stored dtype."""
         return (rows, columns), self.stored
 
-    def shape(self, columns: int) -> "Rows":
-        """An output of its layout `[parts * rows, columns]`, its rows the call's tokens' (`Rows`)."""
-        return Rows(self.parts * self.rows, columns, self.stored)
+    def shape(self, columns: int) -> TokenLaid:
+        """An output of its layout `[parts * rows, columns]`, its rows the call's tokens' (`TokenLaid`)."""
+        return TokenLaid((self.parts * self.rows, columns), 0, self.stored)
 
     def split(self, x):
         """`x` `[rows, columns]` in its dtype as its stacked parts (`product.stacked`)."""
@@ -384,42 +384,6 @@ class Operand:
     def joined(self, x):
         """Its stacked parts `x` as the value `[rows, columns]` they sum to, fp32 (`product.joined`)."""
         return product.joined(x, self.parts)
-
-
-@dataclasses.dataclass(frozen=True)
-class Rows:
-    """A launch's output `[rows, columns]` of `dtype` laid as its operands are (`Operand.shape`): its rows
-    the call's tokens' (a token's row, a chunk's square or memories of its tokens), which a launch naming its
-    token operand states as that operand's leading axis (`launch_kernel`'s `rows`, `outputs.OUTPUT_DIMS`),
-    its size its own (`outputs.Dim.sized`), so a reader of the call's rows (the remat keeper's provenance,
-    `dew.training.keeping`) follows them through the launch; read as a shape and dtype elsewhere."""
-
-    rows: int
-    columns: int
-    dtype: jnp.dtype
-
-    @property
-    def shape(self) -> tuple[int, int]:
-        return self.rows, self.columns
-
-    @property
-    def struct(self) -> jax.ShapeDtypeStruct:
-        return jax.ShapeDtypeStruct(self.shape, self.dtype)
-
-    def stated(self, token: jax.Array) -> outputs.Output:
-        """It stated as `token`'s leading axis, its size its own."""
-        return outputs.output(self.dtype, outputs.axis(token, 0).sized(self.rows), self.columns)
-
-
-def _outputs_stated(out_type, arrays: Sequence[jax.Array], rows: int | None, call: "Call"):
-    """`launch_kernel`'s outputs as its kernel takes them: each `Rows` stated as the token operand
-    `arrays[rows]` leads it (`Rows.stated`), its other outputs as given; where the launch names no token
-    operand, each `Rows` its shape alone."""
-    if rows is None:
-        return jax.tree.map(lambda leaf: leaf.struct if isinstance(leaf, Rows) else leaf, out_type)
-    token = arrays[rows]
-    assert token.shape[0] % call.rows == 0, "a launch's token operand is laid by the call's tokens"
-    return jax.tree.map(lambda leaf: leaf.stated(token) if isinstance(leaf, Rows) else leaf, out_type)
 
 
 ROUNDED_PREFIX_REACH = 2.0 ** 10
@@ -1487,7 +1451,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
                   after: tuple = (), consumers: int = 1, swizzles: dict[str, int] | None = None,
                   name: str | None = None, issues: bool = True, ringed: bool = False,
                   together: tuple[int, ...] = (), sums: tuple[int, ...] = (), reducing: bool = False,
-                  after_walks: tuple = (), read: Mapping[int, "jax.ShapeDtypeStruct | Rows"] | None = None,
+                  after_walks: tuple = (), read: Mapping[int, jax.ShapeDtypeStruct | TokenLaid] | None = None,
                   block: int | None = None, rows: int | None = None,
                   walks_roles: bool = False, laid: Laid | None = None):
     """`program(at, *refs, streams, staging, landing)` as a kernel over `grid`, `at` a tile's indices by the
@@ -1510,7 +1474,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
     the registers its products assemble at least (`Held.entry`, `resources.Launch.entry`), the planner's
     residency read from them. `rows`, where given,
     is the place among its operands of one laid by the call's tokens (its queries, keys, values or the
-    output's gradient), whose leading axis states its outputs' rows (`Rows`, `outputs.OUTPUT_DIMS`).
+    output's gradient), whose leading axis states its outputs' rows (`TokenLaid`, `outputs.OUTPUT_DIMS`).
 
     A `persistent` launch runs `grid`'s tiles on as many programs as the device's multiprocessors hold at
     once, its streams' rings running on across them (`_planned_launch`): the family's `persist` takes each
@@ -1587,7 +1551,7 @@ def launch_kernel(program, call: Call, *, out_type, grid, grid_names, blocks: di
         # raise to the share of, its registers and its
         # producer's stated: its schedule moves registers where its model does (`RegisterModel.moves`), the
         # residency its plan took one fact with the registers its program holds.
-        return family.kernel(entry, out_type=_outputs_stated(out_type, arrays, rows, call), **laid,
+        return family.kernel(entry, out_type=stated_outputs(out_type, arrays, rows, call), **laid,
                              consumers=consumers, interpret=call.interpret,
                              name=name,
                              cost=Stated(steps * consumers * tiles,

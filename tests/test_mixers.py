@@ -165,6 +165,22 @@ def test_a_packed_row_computes_what_its_documents_compute_alone(kind):
     assert_packs_as_alone(kind)
 
 
+def test_a_qsa_layer_turning_more_dims_than_its_indexer_heads_hold_refuses_them():
+    """QSA's indexer turns its heads by its layer's own rotary (`dew.nn.qsa`; Qwen3.8-Flash-Next turns 64 of
+    256 dims, the first 64 of its indexer heads' 128): a layer turning all 32 of its dims over indexer heads
+    of 16 refuses as it builds, where one turning a quarter of them builds."""
+    tokens = jnp.zeros((1, 8), jnp.int32)
+
+    def built(**rotary):
+        model = tiny(mixer=mixers.build("qsa_attention", **KIND_FIELDS["qsa_attention"][0]), head_dim=32,
+                     **rotary)
+        return jax.eval_shape(model.init, jax.random.key(0), tokens)
+
+    with pytest.raises(ValueError):
+        built()
+    built(partial_rotary_factor=0.25, partial_rotary_type="default")
+
+
 @pytest.mark.check1_shards(seeds=64, per_task=8)
 def test_a_packed_row_of_kimi_delta_attention_computes_what_its_documents_compute_alone():
     """`assert_packs_as_alone` over Kimi delta attention, whose 64 seeds took 60 s of 120 cold on

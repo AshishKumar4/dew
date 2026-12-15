@@ -61,7 +61,7 @@ def _operand(value) -> Hashable:
         # A flat tree a loop states its operands' parts by (a scan's `ft_in`: its constants', carry's and
         # scanned inputs' counts, as `None`s): its case and the fields that case holds, each part's own.
         return structural((type(value).__name__, _flat_fields(value)))
-    if type(value) in (marks.TileVisit, marks.Streamed, marks.Rare, marks.Issued,
+    if type(value) in (marks.TileVisit, marks.Streamed, marks.Rare, marks.Issued, marks.Taken,
                        gpu.MemoryEffect, gpu.PdlEffect, gpu._WGMMAPipelineEffect):
         return ()
     if type(value) in (state.ReadEffect, state.WriteEffect, state.AccumEffect):

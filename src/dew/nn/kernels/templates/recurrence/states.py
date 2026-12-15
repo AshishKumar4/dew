@@ -48,6 +48,7 @@ from dew.nn.kernels.templates.recurrence.table import (
     taken_by,
     turn_load_scale,
 )
+from dew.nn.kernels.templates.recurrence.token_outputs import TokenLaid
 from dew.nn.kernels.templates.resources import largest_live_set
 
 
@@ -460,8 +461,7 @@ def _states_launched(program, call: Call, tiles: Tiles, delta: bool, keys: Opera
     held, initial = call.held, Operand(batch * call.heads * width, 1, jnp.dtype(jnp.float32))
     out_type = (call.memories.shape(value_width),
                 *((held.shape(call.heads * value_width),) if stores_corrected else ()),
-                jax.ShapeDtypeStruct((batch * call.heads * width, value_width), jnp.float32),
-                *table_stored(call, table, batch))
+                TokenLaid((batch * call.heads * width, value_width), 0), *table_stored(call, table, batch))
     blocks = stream_blocks(**({'w': ((chunk, width), held)} if delta else {}),
                            keys=((chunk, walk_call.width), keys),
                            values=((chunk, walked_width), values))

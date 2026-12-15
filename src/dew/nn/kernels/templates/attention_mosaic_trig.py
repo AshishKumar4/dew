@@ -177,7 +177,7 @@ def _host_bounds(value) -> tuple[float, float] | None:
     if not isinstance(value, (bool, int, float, np.number, np.ndarray)):
         return None
     values = np.asarray(value)
-    if values.size == 0 or values.size > 4096:
+    if values.size == 0:
         return None
     if not (jnp.issubdtype(values.dtype, jnp.floating)
             or jnp.issubdtype(values.dtype, jnp.integer)

@@ -52,6 +52,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     whole_blocks,
 )
 from dew.nn.kernels.templates.recurrence.table import turn_load_scale
+from dew.nn.kernels.templates.recurrence.token_outputs import TokenLaid
 from dew.nn.kernels.templates.resources import largest_live_set
 
 if TYPE_CHECKING:
@@ -252,7 +253,7 @@ def _key_memory_back(q, k, prefix, do, corrected, dv, memory, dh, a, beta, taken
 
     fp32_rows = square.shape(call.heads * width)
     out_type = (*(fp32_rows,) * (2 + call.decayed + reading), square.shape(call.heads * chunk),
-                jax.ShapeDtypeStruct((call.heads, call.rows), jnp.float32))
+                TokenLaid((call.heads, call.rows)))
     products = 2 * 3 * chunk * width * value_width + 2 * 2 * chunk * chunk * width
     inputs = (q, k, *((reads,) if reading else ()), *prefix, do, corrected, dv, memory, dh, a, beta, taken)
     return launch_kernel(program, call, rows=0, out_type=out_type, grid=(call.chunks, call.heads),
@@ -407,7 +408,7 @@ def _key_values_back(dv, v, a, beta, d_system, taken, call: Call):
             family.as_tile(family.zeros((chunk, chunk))), family.as_row(family.zeros((chunk,)))))
 
     out_type = (values_out.shape(call.heads * value_width), square.shape(call.heads * chunk),
-                jax.ShapeDtypeStruct((call.heads, call.rows), jnp.float32))
+                TokenLaid((call.heads, call.rows)))
     # The values' two products a value block, then the system's two: the model's.
     model = 2 * 2 * chunk * chunk * value_width + 2 * 2 * chunk ** 3
     staging, landing = _key_values_staged(call, vb)
@@ -640,8 +641,7 @@ def _key_pairs_back(q, k, prefix, beta, d_scores, d_system, taken, call: Call, *
                           **limb_blocks(call, chunk, keys))
     staging, landing = _key_pairs_staged(call, keys)
     fp32_rows = square.shape(call.heads * width)
-    out_type = (*(fp32_rows,) * (2 + call.decayed + reading),
-                jax.ShapeDtypeStruct((call.heads, call.rows), jnp.float32))
+    out_type = (*(fp32_rows,) * (2 + call.decayed + reading), TokenLaid((call.heads, call.rows)))
     products = 2 * 2 * 2 * chunk * chunk * keys * (chunk // algebra.SUB) * steps
     inputs = (q, k, *((reads,) if reading else ()), *prefix, beta, d_scores, d_system, taken)
     return launch_kernel(program, call, rows=0, out_type=out_type, grid=(call.chunks, call.heads),

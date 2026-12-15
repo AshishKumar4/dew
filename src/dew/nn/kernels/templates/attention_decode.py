@@ -185,15 +185,16 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
 
         # A priced plan's slices walk a key tile each at least, its price weighing a slice's exposed ring
         # fill against the programs it adds (`_priced_slices`); the unpriced fallback's walk twice its ring's
-        # stages of key tiles each, so their prologue loads stay hidden. Either at four programs a
-        # multiprocessor at most, so slices queue no extra waves.
+        # stages of key tiles each, so their prologue loads stay hidden. Either at the programs a
+        # multiprocessor holds of the launch at most (`resident`), so slices queue no extra waves.
+        resident = op.resident(ba, config, target)
         tiles = math.ceil(spans.keys / config.block_k)
         longest = tiles // (2 * min(config.stages, 2))
-        most = min(longest if chosen_by_caller else tiles, max(2, 4 * processors // programs))
-        # Powers of two plus wave-filling counts at 1..4 programs per multiprocessor.
+        most = min(longest if chosen_by_caller else tiles, max(2, resident * processors // programs))
+        # Powers of two plus the counts that fill each of a multiprocessor's resident programs in turn.
         counts = sorted({count for count in (
             *(1 << power for power in range(1, most.bit_length())),
-            *(resident * processors // programs for resident in range(1, 5)))
+            *(held * processors // programs for held in range(1, resident + 1)))
             if 2 <= count <= most})
         if require_decides and not chosen_by_caller and not _split_deciding_feasible(
                 op, ba, config, bound, counts, query.dtype, target):
