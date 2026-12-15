@@ -204,6 +204,10 @@ fn main() {
             &rust_root.join("crates").join(crate_name).join("src"),
             &mut algebra_files,
         );
+        let data_dir = rust_root.join("crates").join(crate_name).join("data");
+        if data_dir.is_dir() {
+            collect_files(&rust_root, &data_dir, &mut algebra_files);
+        }
     }
     push_file(
         &rust_root,

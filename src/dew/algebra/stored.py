@@ -503,7 +503,8 @@ def _appended(region: terms.Region, literals_from: int, shapes_from: int) -> Non
 
 def _called(term) -> tuple[str, tuple]:
     """`term`'s constructor's name and its arguments (`CONSTRUCTORS`, by reference: `terms.made_by`)."""
-    if (name := _NAMED.get(terms.made_by(term))) is None:
+    made = terms.made_by(term)
+    if made is None or (name := _NAMED.get(made)) is None:
         raise Unstated(f"a term of no stored constructor: {str(term)[:80]}")
     return name, terms.arguments(term)
 

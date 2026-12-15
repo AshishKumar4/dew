@@ -157,8 +157,11 @@ impl MultiLevelCost {
         for (mine, best) in self.levels.iter().zip(optimum.levels.iter()) {
             let ours = mine.valued();
             let theirs = best.valued();
-            if ours.is_infinite() && theirs.is_infinite() {
-                return false;
+            if ours.is_infinite()
+                && theirs.is_infinite()
+                && ours.is_sign_positive() == theirs.is_sign_positive()
+            {
+                continue;
             }
             if ours > theirs + FEASIBLE_SLACK * theirs.abs() {
                 return true;
@@ -378,7 +381,7 @@ pub fn extract_greedy_dag(graph: &ExtractGraph, root: usize) -> Option<Extractio
                 for &ch in &node.unique_children {
                     if let Some(ch_best) = &best[ch] {
                         for &(sub_cls, sub_nid) in &ch_best.dag {
-                            if sub_cls == cls && sub_nid != nid {
+                            if sub_cls == cls {
                                 // Child transitively depends on `cls`: cycle!
                                 valid = false;
                                 break;
@@ -834,6 +837,16 @@ pub fn extract_exact_dag(
         members.sort_by(|&a, &b| graph.nodes[a].cost.cmp_exact(&graph.nodes[b].cost));
     }
 
+    let all_non_negative = graph.nodes.iter().all(|node| {
+        node.cost.levels.iter().all(|lvl| {
+            !lvl.peak.is_nan()
+                && lvl.peak >= 0.0
+                && !lvl.added.is_nan()
+                && lvl.added >= 0.0
+                && lvl.summed.iter().all(|&v| !v.is_nan() && v >= 0.0)
+        })
+    });
+
     struct SearchState<'a> {
         graph: &'a ExtractGraph,
         sorted_nodes: &'a [Vec<usize>],
@@ -843,6 +856,7 @@ pub fn extract_exact_dag(
         steps: usize,
         step_budget: usize,
         exhausted: bool,
+        can_prune: bool,
     }
 
     fn dfs(
@@ -860,8 +874,8 @@ pub fn extract_exact_dag(
             return;
         }
 
-        // Prune: all node costs are non-negative so `cur_cost` is a valid lower bound on completion.
-        if cur_cost.cmp_exact(&st.best_cost) != Ordering::Less {
+        // Prune: when all node costs are non-negative, `cur_cost` is a valid lower bound on completion.
+        if st.can_prune && cur_cost.cmp_exact(&st.best_cost) != Ordering::Less {
             return;
         }
 
@@ -897,7 +911,7 @@ pub fn extract_exact_dag(
         for &nid in candidates {
             chosen.insert(cls, nid);
             let next_cost = cur_cost.add_cost(&st.graph.nodes[nid].cost);
-            if next_cost.cmp_exact(&st.best_cost) == Ordering::Less
+            if (!st.can_prune || next_cost.cmp_exact(&st.best_cost) == Ordering::Less)
                 && is_partial_acyclic(st.graph, cls, chosen)
             {
                 let prev_len = needed.len();
@@ -925,6 +939,7 @@ pub fn extract_exact_dag(
         steps: 0,
         step_budget,
         exhausted: false,
+        can_prune: all_non_negative,
     };
     let mut chosen = BTreeMap::new();
     let mut needed = vec![root];

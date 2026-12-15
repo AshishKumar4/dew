@@ -7,8 +7,8 @@ Provides:
   subterm once via `(let ...)`.
 - Iterative O(V+E) postorder decoder (`decode_arena`) turning Rust `ExtractedTermArena`
   payloads back into hash-consed nodes.
-- Region pricing payload packing (`build_region_price_payload`) and sparse CSR HiGHS fallback
-  (`solve_external_milp`) when native branch-and-bound exhausts its step budget.
+- Region pricing payload packing (`build_region_price_payload`) for `rime-algebra`'s native
+  cost model, branch-and-bound extractor, and sparse CSR ILP export.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import math
 import struct
+import threading
 import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import ClassVar, Protocol, Self
@@ -28,12 +29,13 @@ from dew._rime import op_work as _rime_op_work
 type ScalarArg = int | float | str | tuple[int, ...] | tuple[AlgebraNode, ...]
 type NodeArg = AlgebraNode | ScalarArg
 
+_INTERN_LOCK = threading.Lock()
 _INTERN: weakref.WeakValueDictionary[tuple[object, ...], AlgebraNode] = weakref.WeakValueDictionary()
 
 
 def _arg_key(arg: object) -> object:
     if isinstance(arg, AlgebraNode):
-        return id(arg)
+        return arg
     if isinstance(arg, float):
         return (float, struct.pack(">d", arg))
     if isinstance(arg, tuple):
@@ -77,15 +79,16 @@ class AlgebraNode:
 
     def __new__(cls, op: str, args: tuple[object, ...]) -> Self:
         cache_key = (cls, op, tuple(_arg_key(a) for a in args))
-        existing = _INTERN.get(cache_key)
-        if isinstance(existing, cls):
-            return existing
-        obj = object.__new__(cls)
-        object.__setattr__(obj, "op", op)
-        object.__setattr__(obj, "args", args)
-        object.__setattr__(obj, "_hash", hash(cache_key))
-        _INTERN[cache_key] = obj
-        return obj
+        with _INTERN_LOCK:
+            existing = _INTERN.get(cache_key)
+            if isinstance(existing, cls):
+                return existing
+            obj = object.__new__(cls)
+            object.__setattr__(obj, "op", op)
+            object.__setattr__(obj, "args", args)
+            object.__setattr__(obj, "_hash", hash(cache_key))
+            _INTERN[cache_key] = obj
+            return obj
 
     def __setattr__(self, name: str, value: object) -> None:
         raise AttributeError(f"{type(self).__name__} is immutable")
@@ -683,6 +686,10 @@ class ProgramBuilder:
             return self.bind(arg)
         if isinstance(arg, RawSExpr):
             return arg.text
+        if isinstance(arg, tuple):
+            if not arg:
+                return "(vec-empty)"
+            return "(vec-of " + " ".join(self._render_fact_arg(item) for item in arg) + ")"
         return self._render_arg(arg)
 
     def handle_of(self, node: AlgebraNode) -> str | None:

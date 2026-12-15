@@ -89,7 +89,24 @@ fn emit_real_expr(
             Ok(())
         }
         Expr::Float(v) => {
-            let _ = write!(out, "{v}");
+            if !v.is_finite() {
+                return Err("non-finite float literal");
+            }
+            let mag = v.abs();
+            let text = format!("{mag}");
+            if text.contains('e') || text.contains('E') {
+                return Err("scientific-notation float literal");
+            }
+            let dec = if text.contains('.') {
+                text
+            } else {
+                format!("{text}.0")
+            };
+            if v.is_sign_negative() && mag != 0.0 {
+                let _ = write!(out, "(- {dec})");
+            } else {
+                out.push_str(&dec);
+            }
             Ok(())
         }
         Expr::Str(_) => Err("bare string literal"),
@@ -180,16 +197,12 @@ fn is_term_call(expr: &Expr) -> bool {
     matches!(expr, Expr::Call { op, .. } if op.starts_with("Term"))
 }
 
-fn extract_equivalence(rule: &RuleSpec) -> Option<(Expr, Expr, &[Fact])> {
+fn extract_equivalences(rule: &RuleSpec) -> Vec<(Expr, Expr, &[Fact])> {
     match rule {
         RuleSpec::Rewrite { lhs, rhs, when } | RuleSpec::BiRewrite { lhs, rhs, when } => {
-            Some((lhs.clone(), rhs.clone(), when.as_slice()))
+            vec![(lhs.clone(), rhs.clone(), when.as_slice())]
         }
         RuleSpec::Rule { facts, actions } => {
-            let (raw_lhs, raw_rhs) = actions.iter().find_map(|act| match act {
-                Action::Union(a, b) => Some((a, b)),
-                _ => None,
-            })?;
             let mut bindings: BTreeMap<String, &Expr> = BTreeMap::new();
             for fact in facts {
                 if let Fact::Eq(a, b) = fact {
@@ -204,30 +217,34 @@ fn extract_equivalence(rule: &RuleSpec) -> Option<(Expr, Expr, &[Fact])> {
                     }
                 }
             }
-            let lhs = expand_term_bindings(raw_lhs, &bindings, 8);
-            let rhs = expand_term_bindings(raw_rhs, &bindings, 8);
-            Some((lhs, rhs, facts.as_slice()))
+            actions
+                .iter()
+                .filter_map(|act| match act {
+                    Action::Union(raw_lhs, raw_rhs) => Some((
+                        expand_term_bindings(raw_lhs, &bindings, 8),
+                        expand_term_bindings(raw_rhs, &bindings, 8),
+                        facts.as_slice(),
+                    )),
+                    _ => None,
+                })
+                .collect()
         }
     }
 }
 
-/// Lowers one `RuleSpec` into an SMT-LIB2 `QF_NRA` refutation script when it expresses an
-/// algebraic equivalence over real arithmetic terms.
-pub fn lower_rule_to_smt(
+fn lower_equivalence_to_smt(
     ruleset: &str,
     family: &str,
     rule_index: usize,
-    rule: &RuleSpec,
+    lhs: &Expr,
+    rhs: &Expr,
+    facts: &[Fact],
 ) -> SmtLowering {
-    let Some((lhs, rhs, facts)) = extract_equivalence(rule) else {
-        return SmtLowering::Skipped("no equivalence action");
-    };
-
     let mut vars = BTreeSet::new();
-    if let Err(reason) = collect_real_vars(&lhs, &mut vars) {
+    if let Err(reason) = collect_real_vars(lhs, &mut vars) {
         return SmtLowering::Skipped(reason);
     }
-    if let Err(reason) = collect_real_vars(&rhs, &mut vars) {
+    if let Err(reason) = collect_real_vars(rhs, &mut vars) {
         return SmtLowering::Skipped(reason);
     }
 
@@ -252,10 +269,10 @@ pub fn lower_rule_to_smt(
 
     let mut lhs_smt = String::new();
     let mut rhs_smt = String::new();
-    if let Err(reason) = emit_real_expr(&lhs, &mut guards, &mut lhs_smt) {
+    if let Err(reason) = emit_real_expr(lhs, &mut guards, &mut lhs_smt) {
         return SmtLowering::Skipped(reason);
     }
-    if let Err(reason) = emit_real_expr(&rhs, &mut guards, &mut rhs_smt) {
+    if let Err(reason) = emit_real_expr(rhs, &mut guards, &mut rhs_smt) {
         return SmtLowering::Skipped(reason);
     }
 
@@ -281,6 +298,21 @@ pub fn lower_rule_to_smt(
     })
 }
 
+/// Lowers one `RuleSpec` into an SMT-LIB2 `QF_NRA` refutation script when it expresses an
+/// algebraic equivalence over real arithmetic terms.
+pub fn lower_rule_to_smt(
+    ruleset: &str,
+    family: &str,
+    rule_index: usize,
+    rule: &RuleSpec,
+) -> SmtLowering {
+    let eqs = extract_equivalences(rule);
+    let Some((lhs, rhs, facts)) = eqs.first() else {
+        return SmtLowering::Skipped("no equivalence action");
+    };
+    lower_equivalence_to_smt(ruleset, family, rule_index, lhs, rhs, facts)
+}
+
 /// Generates SMT-LIB2 verification obligations for every `RoundingClass::Exact` ruleset.
 pub fn exact_rule_obligations(rulesets: &[RulesetSpec]) -> Vec<SmtObligation> {
     let mut out = Vec::new();
@@ -290,9 +322,12 @@ pub fn exact_rule_obligations(rulesets: &[RulesetSpec]) -> Vec<SmtObligation> {
         }
         for fam in &rs.families {
             for (idx, rule) in fam.rules.iter().enumerate() {
-                if let SmtLowering::Obligation(ob) = lower_rule_to_smt(rs.name, fam.name, idx, rule)
-                {
-                    out.push(ob);
+                for (lhs, rhs, facts) in extract_equivalences(rule) {
+                    if let SmtLowering::Obligation(ob) =
+                        lower_equivalence_to_smt(rs.name, fam.name, idx, &lhs, &rhs, facts)
+                    {
+                        out.push(ob);
+                    }
                 }
             }
         }
@@ -307,9 +342,12 @@ pub fn all_algebraic_obligations(rulesets: &[RulesetSpec]) -> Vec<SmtObligation>
     for rs in rulesets {
         for fam in &rs.families {
             for (idx, rule) in fam.rules.iter().enumerate() {
-                if let SmtLowering::Obligation(ob) = lower_rule_to_smt(rs.name, fam.name, idx, rule)
-                {
-                    out.push(ob);
+                for (lhs, rhs, facts) in extract_equivalences(rule) {
+                    if let SmtLowering::Obligation(ob) =
+                        lower_equivalence_to_smt(rs.name, fam.name, idx, &lhs, &rhs, facts)
+                    {
+                        out.push(ob);
+                    }
                 }
             }
         }

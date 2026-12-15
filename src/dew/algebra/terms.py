@@ -297,15 +297,17 @@ class Region:
         return list(seen.values())
 
 
-def key(term: AlgebraNode) -> Hashable:
+def key(term: object) -> Hashable:
     """Hash-consed O(1) identity key of `term` (`AlgebraNode` interns structurally equal nodes)."""
-    return term
+    if isinstance(term, AlgebraNode):
+        return term
+    return (type(term), term)
 
 
-def made_by(term: AlgebraNode) -> str:
-    """The constructor tag `term` is a call of, matching `ref(constructor)`."""
+def made_by(term: object) -> str | None:
+    """The constructor tag `term` is a call of, matching `ref(constructor)`, or None for a scalar value."""
     if not isinstance(term, AlgebraNode):
-        raise TypeError(f"{term!r} is no algebra term")
+        return None
     return term.op
 
 
@@ -314,10 +316,10 @@ def ref(constructor: Callable | str) -> str:
     return _rime_algebra.ref_of(constructor)
 
 
-def arguments(term: AlgebraNode) -> tuple[object, ...]:
-    """`term`'s direct arguments."""
+def arguments(term: object) -> tuple[object, ...]:
+    """`term`'s direct arguments (empty tuple for a scalar value)."""
     if not isinstance(term, AlgebraNode):
-        raise TypeError(f"{term!r} is no algebra term")
+        return ()
     return term.args
 
 
