@@ -165,7 +165,7 @@ def test_a_gated_sites_norm_and_narrowed_read_launch_on_each_shards_rows():
     """A bf16 Qwen4-Exp gated site (`hyper_connections.GatedResidual`) lowered for H100s under a trainer's
     layout, forward and reverse, the fused norm chosen: on an automatic data axis splitting its rows it runs
     the launches it runs on one device, each device's on its own rows, its streams' norm named its rows'
-    axes and its read its up projection's narrowed product (`hyper_connections._narrowed_placement`), where
+    axes and its read its up projection's narrowed product (`fusion._narrowed`) on each device's rows, where
     on the data axis the chosen norm refused its unnamed placement and the product's launch its split
     operands (row 16782)."""
     from flax import linen as nn
@@ -321,7 +321,7 @@ def test_a_bf16_decoders_gated_head_reads_in_bf16_as_its_layers_sites_do():
 @pytest.mark.parametrize("residual_in_fp32", [False, True], ids=["bf16 residual", "fp32 residual"])
 def test_a_gated_sites_narrowed_read_is_as_exact_as_its_projections_own_calls(residual_in_fp32):
     """A bf16 Qwen4-Exp decoder's gated sites read their streams as the plain read states it
-    (`hyper_connections._narrowed_read`, the product the algebra pass narrows, `fusion._narrowed`); its
+    (the up projection's product the algebra pass narrows, `fusion._narrowed`); its
     logits are as exact as the up projections' own calls give them, a capture of their outputs holding those
     calls (check 1, against the float64 decoder; row 16709). Each site's read takes the dtype those calls
     give it: fp32 where the residual, and so the normed rows, are."""
@@ -391,8 +391,12 @@ def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_t
         out, pull = jax.vjp(read, variables, streams)
         return pull(out)
 
-    with generation.assumed("sm90"), tuning.seen() as seen, generation.routes() as routes:
-        jax.eval_shape(algebra.rewritten(step, kernels=True), variables, streams)
+    with generation.assumed("sm90"):
+        # Traced as written outside the record, whose products the pass rewrites: the record the
+        # rewritten program's alone.
+        closed = jax.make_jaxpr(step)(variables, streams)
+        with tuning.seen() as seen, generation.routes() as routes:
+            algebra.rewritten_program(closed)
     products = [each for each in seen
                 if isinstance(each.op, (grouped_matmul.MosaicGmm, grouped_matmul.MosaicTgmm))]
     # The up projection's product: the rank's rows into the four streams' columns (its input gradient takes
