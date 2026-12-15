@@ -414,7 +414,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         (row 11982)."""
         from .templates.axes import held as held_axes, run_index
         from .templates.gemm import pricing, quantized
-        from .templates.gemm.hooks import read_out
+        from .templates.gemm.hooks import epilogue_live_registers, read_out
 
         hooks = ba.arguments['hooks']
         family = pricing.family_of(config, self._operand_dtype(ba), target)
@@ -430,12 +430,12 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                                        hooks.epilogue_axes, strict=True)
                       if len(held_axes(axes)) > 1 and run_index(axes) == 0)
         out_dtypes = hooks.out_dtypes or stored
+        forms = quantized.forms_of(hooks.out_forms, out_dtypes)
+        hooked = read_out(family, (config.share, columns), out_dtypes, forms, config.staging, hooks.after())
+        traced = epilogue_live_registers(hooks, family, config, out_dtypes, target)
         return pricing.epilogue_registers(family, config.share, columns, out_dtypes, vectors=vectors,
                                           tiles=tiles, has_hook=True, staging=config.staging,
-                                          hooked=read_out(
-                                              family, (config.share, columns), out_dtypes,
-                                              quantized.forms_of(hooks.out_forms, out_dtypes), config.staging,
-                                              hooks.after()).columns)
+                                          hooked=hooked.columns, traced=traced)
 
     def _step_sizes(self, ba) -> tuple[int, ...] | None:
         del ba

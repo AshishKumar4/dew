@@ -669,15 +669,30 @@ def hook_chunk(family: mosaic.Family, share: int, columns: int, dtypes: tuple = 
     return chunk if chunk < native and native % chunk == 0 else native
 
 
+TRACED_HELD = 2
+"""The share of an epilogue's traced fp32 live registers (`hooks.epilogue_live_registers`: Mosaic's
+program, each operation over its whole chunk in turn) ptxas keeps live at once, as its divisor: its
+scheduler interleaves the chunk's elements' chains. Compiled for a compile-only B300, 64-column chunks,
+traced past the accumulators (modelled with it): a SwiGLU pullback of two bf16 sides, 320 (240), held 255
+and spilled none; a mixture's down projection's input gradient through its gated prologue's pullback
+(`PulledPrologue`, its routed rows' mask beside), 384 (272), spilled 60 to 268 bytes past 255 at every
+tile the stated tiles' model took (176); the paired gated MLP's forward, 128 (240), held 254; for a B200,
+a row's partial sums, 128 (176), held 218; the delayed NVFP4 up projection's quantizer at 32 columns, 96
+(128), held 186."""
+
+
 def epilogue_registers(family: mosaic.Family, share: int, columns: int, stored: tuple, *,
                        vectors: int = 0, tiles: tuple = (), has_hook: bool = False,
-                       staging: tuple[int, int] | None = None, hooked: int | None = None) -> int:
+                       staging: tuple[int, int] | None = None, hooked: int | None = None,
+                       traced: int = 0) -> int:
     """Extra consumer-thread registers held across epilogue hook evaluation and staged stores:
     the single owner shared by `_Mosaic._epilogue_registers` and `syrk_registers` (row 11982). `tiles`,
     the dtypes of the `[rows, columns]` tiles beside the accumulator's chunk while its hook runs, each at the
     width its issuer loads it in (`Issuer.side_bytes`, row 12689). A hook's temporaries are a chunk's:
     `hooked` columns where its kernel takes them so (`hook_chunk`), its issuer's read-out (`chunk_columns`)
-    elsewhere, beside the accumulator the mainloop's model holds whole."""
+    elsewhere, beside the accumulator the mainloop's model holds whole. `traced`, the fp32 registers the
+    hook's program holds at once past its accumulators as Mosaic emits it (`hooks.epilogue_live_registers`),
+    half of which ptxas keeps live (`TRACED_HELD`): no fewer than the tiles it states."""
     from dew.nn.kernels.templates import resources, stores
 
     scalar = family.scalar_registers()
@@ -694,7 +709,8 @@ def epilogue_registers(family: mosaic.Family, share: int, columns: int, stored: 
     accumulator = -(-share * chunk // resources.THREADS)
     held = sum(-(-accumulator * family.side_bytes(dtype) // 4) for dtype in tiles)
     live = [-(-accumulator * jnp.dtype(dtype).itemsize // 4) for dtype in stored]
-    hook = max(0, resources.CONTROL_REGISTERS + vectors + held - scalar) + sum(live[1:])
+    stated = max(0, resources.CONTROL_REGISTERS + vectors + held - scalar) + sum(live[1:])
+    hook = max(stated, resources.CONTROL_REGISTERS - scalar + -(-traced // TRACED_HELD))
     staged = max((max(0, _staging(dtype) - scalar) + sum(live[i + 1:])
                   for i, dtype in enumerate(stored)), default=0)
     return max(hook, staged)
