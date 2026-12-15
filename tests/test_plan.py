@@ -48,6 +48,9 @@ from dew.training.guided import Trials
 from dew.training.memory import FirstRunFailed, first_run, local_devices, memory_record, step_fits
 from dew.training.planning import SEARCHED, Companion, PlanRefused
 
+pytestmark = pytest.mark.greedy_extraction
+"""A fit search's plans, its kernels' derivations extracted greedily as a run's are."""
+
 ROWS, SEQ = 32, 16
 BATCH = {"text": jnp.asarray((np.arange(ROWS * (SEQ + 1)).reshape(ROWS, SEQ + 1) * 7) % 64, jnp.int32)}
 

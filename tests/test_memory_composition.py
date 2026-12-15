@@ -19,6 +19,9 @@ from dew.batch import coordinates
 from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.memory import CARRY, CHUNK, Gate, InContextMemory, MLPMemory
 
+pytestmark = pytest.mark.greedy_extraction
+"""Memory decoders' steps and searches, their kernels' derivations extracted greedily as a run's are."""
+
 SEEDS = {"scanned memory decoder gradient": 32, "rematted memory decoder gradient": 64,
          "adapted memory": 8, "rows split": 256, "rows split cms": 512,
          "served memory moving": 8, "served memory projections": 8, "served memory convolved": 8,
