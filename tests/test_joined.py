@@ -423,7 +423,13 @@ def test_projections_a_concatenation_joins_run_side_by_side_each_its_own_output(
 
     with (generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"),
           tuning.seen() as launches):
-        draw = drawing(params, shape, jnp.bfloat16)
+        def draw(seed):
+            # Its input, and a cotangent of each projection's output.
+            keys = jax.random.split(jax.random.key(seed), 3)
+            x, *cotangents = (jax.random.normal(key, (*shape[:-1], width)).astype(jnp.bfloat16)
+                              for key, width in zip(keys, (shape[-1], 128, 128), strict=True))
+            return params, x, tuple(cotangents)
+
         assert_as_exact(with_gradients(_ConcatenatedPair().apply),
                         with_gradients(_ConcatenatedPair(joined=False).apply), draw,
                         "a concatenated pair side by side", seeds=8, truth_fn=truth)
