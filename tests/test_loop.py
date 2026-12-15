@@ -1891,7 +1891,7 @@ def test_a_gathered_loops_step_over_four_devices_is_one_devices(case, count):
 
     def model(wide: bool) -> CausalTransformer:
         # Every expert chosen, so no near tie routes a token apart in the arms.
-        return tiny(num_layers=4, loop=Loop(layers=(1, 3), gathered=True, **GATHERED[case]),
+        return tiny(num_layers=4, loop=Loop(**{"layers": (1, 3), **GATHERED[case]}, gathered=True),
                     mixture=Mixture(experts=4, top_k=4, layers=(1, 2)),
                     dtype="float64" if wide else "float32")
 
