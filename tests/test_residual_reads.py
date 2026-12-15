@@ -649,6 +649,43 @@ def test_an_anchored_departure_reads_its_formula(scaled, mixture):
                     truth_fn=formula(np.float64))
 
 
+def test_a_differential_loops_reference_norm_launches_on_each_shards_rows():
+    """A residual-read loop's differential attention (`ResidualReads.differential_attention`), its later
+    pass's reference strength read off the stream's unweighted RMS norm, its training step lowered for H100s
+    with the fused norm chosen: on an automatic data axis splitting its rows it runs the launches it runs on
+    one device, the reference's norm placed as a residual's (`norms.residual_rmsnorm`), where on the data
+    axis the chosen norm refused its unnamed placement."""
+    from jax.sharding import PartitionSpec
+    from kernel_compile import Expected, lowered_for
+
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.sharding import placing
+
+    reads = ResidualReads(1, TimeReads(3), differential_attention=True)
+    model = CausalTransformer(**{"vocab_size": VOCAB, **TINY_DECODER, "tie_embeddings": False,
+                                 "loop": Loop(2, step_norm=False, rule=reads)})
+    tokens = jax.ShapeDtypeStruct((2, 12), jnp.int32)
+    variables = nn.unbox(jax.eval_shape(model.init, jax.random.key(0), tokens))
+
+    def step(variables, tokens):
+        return jax.grad(lambda params: jnp.sum(model.apply({**variables, "params": params}, tokens)))(
+            variables["params"])
+
+    def launches(placed: Expected | None) -> list[str]:
+        # Each launch by its kernel's name, its digest (`__l...`, the launch's identity) dropped.
+        with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
+              generation.chosen(rms_norm="pallas")):
+            calls = kernel_calls(lowered_for(step, (variables, tokens), "sm90", placed), unrun=True)
+        return sorted(call.name.split("__l")[0] for call in calls)
+
+    whole = launches(None)
+    assert "rms_norm_forward" in whole, whole
+    assert launches(Expected((("data", 2),), (None, PartitionSpec("data")), frozenset())) == whole
+
+
 @pytest.mark.parametrize("reads", [ResidualReads(1, PassReads(3), previous_weight=0.5),
                                    ResidualReads.loop_res(1, PassReads(3), previous_weight=0.5,
                                                           differential_attention=True)],

@@ -980,16 +980,19 @@ def test_a_refined_gathered_loops_query_reads_its_blocks_copies_stacked_as_its_m
     assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(loss)), loss
 
 
-@pytest.mark.parametrize(("rule", "hashed"),
-                         [(None, False), (ResidualReads(1, TimeReads(3)), False), (None, True)],
-                         ids=["plain loop", "residual reads", "hash-routed"])
-def test_a_loops_routers_change_by_pass_from_their_stored_routing(rule, hashed):
+@pytest.mark.parametrize(("rule", "hashed", "shape"),
+                         [(None, False, "one block"), (ResidualReads(1, TimeReads(3)), False, "one block"),
+                          (None, True, "one block"), (None, False, "two blocks"), (None, False, "gpt-oss")],
+                         ids=["plain loop", "residual reads", "hash-routed", "two blocks", "gpt-oss"])
+def test_a_loops_routers_change_by_pass_from_their_stored_routing(rule, hashed, shape):
     """A looped MoE decoder whose routers change by pass (`Loop.router_deltas`, `moe.Router.pass_delta`,
     drawn at zero) routes as the loop without them does, its logits bit for bit, at its drawn parameters,
     under a plain loop and under residual reads; its changes, moved off zero, move its later passes' routing
     and its logits, and a step's gradient reaches them, its first pass reading the routers as stored; a
     hash-routed layer's router alike, which chooses a token's experts by its row of a table and weighs them
-    by its logits (row 16812)."""
+    by its logits (row 16812); a loop of two blocks (`Loop.blocks`), each repeated layer's router its rows
+    of change and the layer between them none (row 16909); and GPT OSS's biased router
+    (`mlp="swigluoai"`), its change of its logits beside its own kernel and bias, in bf16 (row 16910)."""
     from test_residual_reads import reached
 
     from dew.nn.backbones.decoder_block import Mixture
@@ -998,9 +1001,19 @@ def test_a_loops_routers_change_by_pass_from_their_stored_routing(rule, hashed):
     ids = tokens(jax.random.key(1))
 
     def model(*, deltas: bool):
+        if shape == "two blocks":
+            loop = Loop(2, step_norm=False, blocks=((0, 1), (3, 4)), router_deltas=deltas)
+            return tiny(num_layers=5, loop=loop, mixture=Mixture(experts=4, top_k=2))
         loop = Loop(3, layers=(1, 3), step_norm=False, router_deltas=deltas, rule=rule)
+        if shape == "gpt-oss":
+            # GPT OSS's experts on every layer, as its feed-forward is, in bf16: its router's logits keep
+            # their dtype through a pass's change, and so does the loop's carry.
+            return tiny(num_layers=4, loop=loop, mixture=Mixture(experts=4, top_k=2), mlp="swigluoai",
+                        dtype="bfloat16")
         return tiny(num_layers=4, loop=loop, mixture=Mixture(experts=4, top_k=2, layers=(1, 2),
                                                              hash_layers=(1, 2) if hashed else None))
+
+    delta = "router_pass_delta" if shape == "gpt-oss" else "pass_delta"
 
     changing, plain = model(deltas=True), model(deltas=False)
     variables = nn.unbox(changing.init(jax.random.key(0), ids))
@@ -1011,7 +1024,7 @@ def test_a_loops_routers_change_by_pass_from_their_stored_routing(rule, hashed):
             variables[EXPERT_BIAS_COLLECTION])}
 
     def without(tree):
-        return ({name: without(value) for name, value in tree.items() if name != "pass_delta"}
+        return ({name: without(value) for name, value in tree.items() if name != delta}
                 if isinstance(tree, dict) else tree)
 
     logits = changing.apply(variables, ids)
@@ -1022,12 +1035,16 @@ def test_a_loops_routers_change_by_pass_from_their_stored_routing(rule, hashed):
         if not isinstance(tree, dict):
             return tree
         return {name: (jax.random.normal(jax.random.fold_in(key, index), value.shape, value.dtype)
-                       if name == "pass_delta" else moved(value, jax.random.fold_in(key, index)))
+                       if name == delta else moved(value, jax.random.fold_in(key, index)))
                 for index, (name, value) in enumerate(sorted(tree.items()))}
 
     params = moved(variables["params"], jax.random.key(2))
     assert np.any(np.asarray(changing.apply({**variables, "params": params}, ids)) != np.asarray(logits))
-    assert reached(changing, variables, variables["params"], ids, "pass_delta")
+    assert reached(changing, variables, variables["params"], ids, delta)
+    if shape == "two blocks":
+        changed = {jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(params)
+                   if delta in jax.tree_util.keystr(path)}
+        assert changed and not any("layers_2" in path for path in changed), changed
 
 
 def test_a_loop_whose_routers_change_by_pass_runs_any_count_over_the_rows_it_was_made_with():

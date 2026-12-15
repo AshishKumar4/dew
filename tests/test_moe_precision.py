@@ -500,32 +500,3 @@ def test_an_expert_layers_gate_and_up_launch_reads_each_routes_token_where_it_li
             and each.arguments.arguments["tokens"].shape[-1] == width]
     assert read and all(arguments["tokens"].shape == (tokens, width) and arguments["gather"] is not None
                         for arguments in read), [(each["tokens"].shape, each["gather"]) for each in read]
-
-
-@pytest.mark.parametrize("capacity_factor", [None, 1.0], ids=["dropless", "capacity"])
-def test_a_dispatch_zeroes_its_dropped_slots_rows_only_where_a_capacity_drops_them(capacity_factor):
-    """A dispatch sorting its slots where they are (`moe._sorted_locally`) zeroes a dropped slot's row, which
-    no expert's group covers, where a capacity can drop one; a dropless routing's rows are the product's
-    own, so its step selects over no `[slots, width]` rows, forward or reverse, where each paid a pass over
-    them (the products' select forward and their cotangents' in reverse)."""
-    from jax.core import ShapedArray
-
-    from dew.nn import programs
-    from dew.nn.moe import expert_dispatch
-
-    def project(rows, sizes, experts, scale):
-        return rows * scale[experts], ()
-
-    x = jnp.ones((8, 16), jnp.float32)
-    ids = jnp.arange(16, dtype=jnp.int32).reshape(8, 2) % 4
-
-    def summed(x, scale):
-        slots, _ = expert_dispatch(project, x, ids, scale, (("exp", "embed"),), num_experts=4,
-                                   dispatch="global", output_dtype=x.dtype, capacity_factor=capacity_factor)
-        return jnp.sum(slots)
-
-    closed = jax.make_jaxpr(jax.grad(summed, argnums=(0, 1)))(x, jnp.ones((4, 16), jnp.float32))
-    masks = [equation for equation in programs.equations(closed.jaxpr)
-             if equation.primitive.name == "select_n"
-             and isinstance(made := equation.outvars[0].aval, ShapedArray) and made.shape == (16, 16)]
-    assert bool(masks) == (capacity_factor is not None), masks

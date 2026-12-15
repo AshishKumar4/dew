@@ -949,8 +949,7 @@ class CausalTransformer(LinearProducts):
         """Whether layer `index` is in a looped block that passes messages (`Loop.messages`)."""
         if self.loop is None or self.loop.messages is None:
             return False
-        first, end = self.loop.span(self.num_layers)
-        return first <= index < end
+        return self.loop.repeats(index, self.num_layers)
 
     @nn.nowrap
     def _refuse_unreferenced(self) -> None:
@@ -976,20 +975,18 @@ class CausalTransformer(LinearProducts):
         reads = residual_reads(loop)
         if loop is None or reads is None or not reads.differential_attention:
             return False
-        first, end = loop.span(self.num_layers)
-        return first <= index < end
+        return loop.repeats(index, self.num_layers)
 
     @nn.nowrap
     def _pass_rows(self, index: int) -> int:
         """The rows of layer `index`'s router's change by pass (`Loop.router_deltas`): the loop's router rows
-        where the layer is in its block, none else."""
+        where a block the loop repeats holds the layer (`Loop.repeats`), none else."""
         if self.loop is None or not self.loop.router_deltas:
             return 0
         if self.mixture is None or self.mixture.parallel:
             raise ValueError("a loop's routers change by pass (router_deltas) in its block's sparse "
                              "feed-forward layers (moe.SparseMLP): this decoder holds none")
-        first, end = self.loop.span(self.num_layers)
-        return self.loop.router_rows if first <= index < end else 0
+        return self.loop.router_rows if self.loop.repeats(index, self.num_layers) else 0
 
     @nn.nowrap
     def _block(self, specs: tuple[LayerSpec, ...], mixer_spec, factories, wiring: BlockWiring,
