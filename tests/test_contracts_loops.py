@@ -15,14 +15,17 @@ from dew.nn.pass_rules import ResidualReads, TimeReads
 FIRST_ORDERS = ("primal", "jvp", "vjp")
 """The first orders, a function's value and its derivatives forward and back."""
 
-SPAN_CASES = {"attention layers": None,
-              "experts reading their router's sown scores": FIRST_ORDERS,
-              "a context read by every layer": FIRST_ORDERS}
-"""The span contract's models, each by the orders it holds (None, every one): two sub-blocks of three
-attention layers a pass; the same with every layer's feed-forward an expert mixture whose router's sown
-scores the function reads (a balance loss's input), its first orders (a grouped product's grad of grad
-runs in neither arm); and the same with every layer reading a cross-attention context, the function's
-operand too, its first orders."""
+SPAN_CASES = {"attention layers": (FIRST_ORDERS, "both"),
+              "attention layers, their gradient's forward derivative": (("jvp of grad",), "both"),
+              "experts reading their router's sown scores": (FIRST_ORDERS, "local"),
+              "a context read by every layer": (FIRST_ORDERS, "local")}
+"""The span contract's models, each by the orders it holds and where (`assert_contract`'s `placement`):
+two sub-blocks of three attention layers a pass, at the orders a seam bound through the binder holds
+(`contract_support.BOUND_ORDERS`, the span's `bind`), its second order a case apart, each on one device
+and on training's mesh of two (every order in one case took 427 s); the same with every layer's
+feed-forward an expert mixture whose router's sown scores the function reads (a balance loss's input), its
+first orders on one device (a grouped product's grad of grad runs in neither arm); and the same with every
+layer reading a cross-attention context, the function's operand too, its first orders on one device."""
 
 
 @pytest.mark.parametrize("case", sorted(SPAN_CASES))
@@ -70,6 +73,7 @@ def test_a_residual_read_pass_holds_every_order_through_its_span(case):
     directions = normal_draw(16804, *(operand.shape for operand in operands))
     shaped = jax.eval_shape(functools.partial(output, train=False), *operands)
     (cotangent,) = normal_draw(16805, shaped.shape)
+    taking, placement = SPAN_CASES[case]
     assert_contract(functools.partial(output, train=True), operands, directions, cotangent,
                     f"a residual-read pass's span: {case}", plain_fn=functools.partial(output, train=False),
-                    taking=SPAN_CASES[case])
+                    taking=taking, placement=placement)
