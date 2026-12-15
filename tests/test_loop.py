@@ -1723,7 +1723,8 @@ def test_an_exponential_clocks_walk_is_a_prefix_of_every_longer_ones():
     lambda steps: Loop(steps + 1, step_norm=False, sampler="rising", rule=ResidualReads(1, TimeReads(3))),
     lambda steps: Loop(steps, step_norm=False, sampler="spread", rule=ResidualReads(4, TimeReads(3))),
     lambda steps: Loop(steps, step_norm=False, sampler="exp", rule=ResidualReads(4, TimeReads(3))),
-], ids=["stopping at its threshold", "euler", "heun", "rising", "training by time", "training by halving time"])
+], ids=["stopping at its threshold", "euler", "heun", "rising", "training by time",
+        "training by halving time"])
 def test_a_looped_decoders_program_holds_one_pass_whatever_its_count(loop):
     """A gate's inference, an integration and a training walk each lower one body for the later passes.
     Doubling their count adds at most a few operations, including in the training walk's backward."""

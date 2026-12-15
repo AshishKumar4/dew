@@ -441,8 +441,9 @@ class Loop:
     own time spaced from 0 to 1 over `horizon` (`pass_rules.latest_time`), walking, training, gating and
     driving in pieces as `fixed` does; `exp`, so too, each at its own time `1 - 2^-(step - 1)` toward 1,
     whatever the count of passes, so a count's walk is a prefix of every longer one's; `rising`, each
-    estimate read on the chord from the first pass's offsets toward it at a later time; `euler`, steps of the flow `z' = G(z, τ) - X` from the
-    first pass's offsets, the coda reading the block's input plus its endpoint; `heun`, that flow's
+    estimate read on the chord from the first pass's offsets toward it at a later time; `euler`, steps of
+    the flow `z' = G(z, τ) - X` from the first pass's offsets, the coda reading the block's input plus its
+    endpoint; `heun`, that flow's
     second-order steps, two evaluations each (an odd count of evaluations). `steps` counts every evaluation,
     the first pass among them, and the times follow from it. Under `euler` and `heun` an evaluation is a step
     of an integration, no estimate, so only the last exits."""
