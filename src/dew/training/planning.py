@@ -1460,22 +1460,13 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     def ladder(self, start: Rung, narrow: bool, ns_group: int | None, *, remat_set: bool,
                defaults: tuple[bool, ...]) -> list[list[Rung]]:
         """Group unasked head and XLA alternatives by increasing remat, restoring the objective
-        afterwards. A user-pinned policy allows only the head changes within that policy. A start whose
-        head is tiled and whose tiles the linear-CE template takes (`Candidate.head_templated`, which reads
-        whether a tile's gradients take it) holds a tile of its logits already, so no other head of it is a
-        place: the whole head holds more, another tile frees nothing a compile could find. A start whose head
-        is whole keeps every tile, whatever the template would take."""
+        afterwards. A user-pinned policy allows only the head changes within that policy."""
         self.at(start)
-        begun = self.rung()
-        templated = start.tile is not None and any(
-            candidate.head_templated for (_, rung), candidate in self.lowered.items() if rung == begun)
         places = [Rung.of(self.objective, xla_defaults=False, narrow=narrow, ns_group=ns_group)]
         while recompute_more(self.objective, self.base) and not self.past_selective():
             place = Rung.of(self.objective, xla_defaults=False, narrow=narrow, ns_group=ns_group)
             if remat_set and place.modules != start.modules:
                 break
-            if templated and place.tile != start.tile:
-                continue
             places.append(place)
         ladder: list[list[Rung]] = []
         for place in places:
