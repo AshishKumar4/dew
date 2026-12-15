@@ -1299,7 +1299,30 @@ class _RegionEncoder:
         if kind.__name__ == "FlatTree" and kind.__module__.startswith("jax._src."):
             unpacked = cur.unpack()
             return _NK_RECORD, b"jax:FlatTree", [self._intern_param(unpacked)]
-        return None
+        return self._jax_slotted_meta(cur)
+
+    def _jax_slotted_meta(self, cur) -> tuple[int, bytes, list[int]] | None:
+        kind = type(cur)
+        if kind.__module__.partition(".")[0] not in ("jax", "jaxlib"):
+            return None
+        slots: list[str] = []
+        for held in kind.__mro__:
+            raw_slots = held.__dict__.get("__slots__", ())
+            if isinstance(raw_slots, str):
+                if raw_slots not in ("__weakref__", "__dict__"):
+                    slots.append(raw_slots)
+            else:
+                slots.extend(s for s in raw_slots if s not in ("__weakref__", "__dict__"))
+        names = [*slots, *vars(cur)] if hasattr(cur, "__dict__") else slots
+        if not names or any(not hasattr(cur, name) for name in names):
+            return None
+        tag = f"jax:{kind.__module__}.{kind.__qualname__}".encode()
+        field_nodes: list[int] = []
+        for name in sorted(dict.fromkeys(names)):
+            fn_id = self._param_session.alloc_node(_NK_NAMED_FIELD, name.encode())
+            self._param_session.set_children(fn_id, [self._intern_param(getattr(cur, name))])
+            field_nodes.append(fn_id)
+        return _NK_RECORD, tag, field_nodes
 
     def _container_meta(self, cur) -> tuple[int, bytes, list[int]] | None:
         if isinstance(cur, tuple):
@@ -1415,7 +1438,7 @@ class _RegionEncoder:
             if isinstance(aval.sharding, NamedSharding):
                 mesh = aval.sharding.mesh
                 axis_types = mesh.axis_types
-                axis_sizes = tuple(mesh.shape[name] for name in mesh.axis_names)
+                axis_sizes = tuple(int(s) for s in mesh.axis_sizes)
                 for pos, name in enumerate(mesh.axis_names):
                     raw_type = str(axis_types[pos]).lower() if pos < len(axis_types) else "auto"
                     mode = 2 if "manual" in raw_type else (1 if "explicit" in raw_type else 0)

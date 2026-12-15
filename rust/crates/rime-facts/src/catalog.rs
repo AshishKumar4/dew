@@ -605,6 +605,8 @@ fn arch_blackwell_consumer() -> Architecture {
             issuers: str_vec(&["mma.sync"]),
             tma: true,
             dependent_launch: true,
+            portable_max_cluster_ctas: 8,
+            nonportable_max_cluster_ctas: 8,
             ..IsaLegality::default()
         },
         rates: ArchitectureRates {

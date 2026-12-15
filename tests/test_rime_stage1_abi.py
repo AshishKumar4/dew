@@ -467,12 +467,12 @@ def test_region_aval_placement_and_typed_axes() -> None:
     `manual_axis_type`) and injective typed mesh axes (`1` vs `'1'` vs `True`) never collide."""
     from jax.experimental.layout import Layout
     from jax.extend import core as jcore
+    from jax.sharding import AbstractMesh
 
-    devices = jax.devices("cpu")
-    m2 = Mesh(
-        np.array(devices[:1]).reshape(1, 1),
-        ("data", "x"),
-        axis_types=(AxisType.Explicit, AxisType.Explicit),
+    m2 = AbstractMesh(
+        (1, 1, 1),
+        ("data", "x", "m"),
+        axis_types=(AxisType.Explicit, AxisType.Explicit, AxisType.Manual),
     )
     base_aval = jax.core.ShapedArray((4, 8), jnp.bfloat16, sharding=NamedSharding(m2, P("data", None)))
 
@@ -506,16 +506,16 @@ def test_region_aval_placement_and_typed_axes() -> None:
         k_spec_unred, k_spec_red, k_mat_var, k_mat_unred, k_mat_red,
     }) == 10
 
-    cpu_dev = devices[0]
-    typed_mesh_int_str = Mesh(np.array([[cpu_dev]]), (1, "1"))
+    typed_mesh_int_str = AbstractMesh((1, 1), (1, "1"))
     k_axis_int = _capture_aval(base_aval.update(sharding=NamedSharding(typed_mesh_int_str, P(1))))
     k_axis_str = _capture_aval(base_aval.update(sharding=NamedSharding(typed_mesh_int_str, P("1"))))
     assert k_axis_int != k_axis_str
 
     bool_axis = True
-    typed_mesh_bool_int = Mesh(np.array([[cpu_dev]]), (bool_axis, 1))
-    k_axis_bool = _capture_aval(base_aval.update(sharding=NamedSharding(typed_mesh_bool_int, P(bool_axis))))
-    k_axis_one = _capture_aval(base_aval.update(sharding=NamedSharding(typed_mesh_bool_int, P(1))))
+    mesh_bool = AbstractMesh((1,), (bool_axis,))
+    mesh_one = AbstractMesh((1,), (1,))
+    k_axis_bool = _capture_aval(base_aval.update(sharding=NamedSharding(mesh_bool, P(bool_axis))))
+    k_axis_one = _capture_aval(base_aval.update(sharding=NamedSharding(mesh_one, P(1))))
     assert k_axis_bool != k_axis_one
 
 

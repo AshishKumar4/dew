@@ -373,18 +373,18 @@ mod tests {
         set_persistent_cache_dir(Some(file_as_dir.clone()));
 
         let cubin = minimal_elf_cubin();
-        let entry = ImageEntry::new_verified(
+        let entry = ImageEntry {
+            image_digest: *blake3::hash(&cubin).as_bytes(),
+            recipe_key: [0xaa; 32],
+            target_sm: TargetSm::Sm90a,
+            entry_symbol: "rime_test_entry".into(),
+            smem_bytes: 0,
+            uses_pdl: false,
+            required_features: 0,
+            reg_count: 32,
+            frame_bytes: 0,
             cubin,
-            [0xaa; 32],
-            TargetSm::Sm90a,
-            "rime_test_entry".into(),
-            0,
-            32,
-            0,
-            false,
-            0,
-        )
-        .unwrap();
+        };
         let res = install_entry(entry);
         set_persistent_cache_dir(prev);
         let _ = std::fs::remove_file(&file_as_dir);
@@ -407,18 +407,18 @@ mod tests {
         clear();
         set_persistent_cache_dir(Some(dir_a.clone()));
         let cubin = minimal_elf_cubin();
-        let entry = ImageEntry::new_verified(
+        let entry = ImageEntry {
+            image_digest: *blake3::hash(&cubin).as_bytes(),
+            recipe_key: [0xbb; 32],
+            target_sm: TargetSm::Sm90a,
+            entry_symbol: "rime_switch_test".into(),
+            smem_bytes: 0,
+            uses_pdl: false,
+            required_features: 0,
+            reg_count: 32,
+            frame_bytes: 0,
             cubin,
-            [0xbb; 32],
-            TargetSm::Sm90a,
-            "rime_switch_test".into(),
-            0,
-            32,
-            0,
-            false,
-            0,
-        )
-        .unwrap();
+        };
         let sched = [0x55u8; 32];
         let digest = install_entry(entry).unwrap();
         install_schedule_ref(&sched, &digest).unwrap();
