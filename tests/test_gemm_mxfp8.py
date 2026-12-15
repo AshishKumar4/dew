@@ -347,8 +347,9 @@ def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart():
     """`projections.recipe_chain`'s `group_sizes` under MXFP8: a gated expert MLP's rows laid in each group's
     blocks once, its gate and up one product, its hidden activation quantized from their halves
     (`MxFp8.gated`), value and gradients bitwise its projections apart (`recipe_projection` of each, the
-    activation between); a group empty, one ragged, and rows past every group zero. Its banks' fp32 masters
-    taken in bf16 (`rounded_to`) chain bitwise as their rounded copies, their gradients fp32."""
+    activation between); a group empty, one ragged, and rows past every group zero. Its banks' masters
+    taken in bf16 (`rounded_to`), fp32 but the up bank's, chain bitwise as their rounded copies, each
+    gradient its master's dtype."""
     sizes = jnp.asarray([100, 0, 200, 37], jnp.int32)
     (rows, gate, up, down, cotangent), activation = _gated_experts(sizes)
 
@@ -369,11 +370,12 @@ def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart():
         np.testing.assert_array_equal(np.asarray(mine, np.float32), np.asarray(theirs, np.float32))
     assert not np.any(np.asarray(ran[0][0][int(np.sum(sizes)):], np.float32))
 
-    # fp32 masters taken in bf16 (`rounded_to`, an expert layer's): the chain of their rounded copies, value
-    # and gradients, no copy of a bank made.
+    # fp32 masters taken in bf16 (`rounded_to`, an expert layer's), the up bank bf16 already: the chain of
+    # their rounded copies, value and gradients, no copy of a bank made.
     from dew.nn.precision import rounded_operand
 
-    masters = tuple(each.astype(jnp.float32) * (1 + 2.0 ** -12) for each in (gate, up, down))
+    gate, down = (each.astype(jnp.float32) * (1 + 2.0 ** -12) for each in (gate, down))
+    masters = (gate, up, down)
 
     def read(rows, gate, up, down):
         return projections.recipe_chain(rows, up, down, activation, out_dtype=jnp.bfloat16, gate=gate,

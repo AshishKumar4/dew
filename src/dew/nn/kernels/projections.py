@@ -370,7 +370,9 @@ def recipe_chain(rows: jax.Array, up: jax.Array, down: jax.Array, activation: Ca
         # quantizing epilogue is Hopper's step-scaled walk's alone: its projections apart.
         return None
     along = _recipe_axis(rows)
-    rounded = (None if rounded_to is None or jnp.dtype(rounded_to) == up.dtype else jnp.dtype(rounded_to))
+    # Each bank's own quantization drops a rounding to its own dtype (`formats._rounding`): the banks' dtypes
+    # may differ.
+    rounded = None if rounded_to is None else jnp.dtype(rounded_to)
     if rounded is not None and (chained != "mxfp8" or along is not None):
         # A quantization that reads no rounding of its own takes the rounded values.
         up, down = rounded_operand(up, rounded), rounded_operand(down, rounded)
