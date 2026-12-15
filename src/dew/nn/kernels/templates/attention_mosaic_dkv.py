@@ -382,10 +382,9 @@ def dq_reader_rungs(config: BackwardTiles, query, target: targets.GpuTarget) -> 
     (`BackwardTiles.reader`, `.lowered`) past those it took (`dq_reader_budget`'s): its compute warpgroups'
     share held, a setmaxnreg step at a time moved from its reader to its lowered warpgroup, whose warps' need
     the assembler alone knows (cuda13's fused pair at width 128 holds its issuer at 152 a thread, jaxlib's at
-    128), down to the block of dQ the reader reads at once and a step (`dq_reader_registers`'s least); then
-    the compute warpgroups a step less, and so on while they hold the entry share; then none
-    (`BackwardTiles.reader` 0), its compute warpgroups reading their own dQ. None for a launch without a
-    reader."""
+    128), up to a compute warpgroup's share and down to the block of dQ the reader reads at once and a step
+    (`dq_reader_registers`'s least); then none (`BackwardTiles.reader` 0), its compute warpgroups reading
+    their own dQ. None for a launch without a reader."""
     if not (joined := dq_reader_joined(config, query.dtype, target)):
         return
     tiles, family = config.dkv, bundle_of(config.dkv, query.dtype, target=target)
@@ -395,15 +394,13 @@ def dq_reader_rungs(config: BackwardTiles, query, target: targets.GpuTarget) -> 
     reader = config.reader or start
     lowered = dq_reader_budget(family, consumers, tiles.block_q, width, config.reader, config.lowered)[1]
     warpgroups = family.warpgroups(consumers, joined=joined)
-    entry = resources.entry_registers(warpgroups)
-    least, pool = (start - step) // 2 + step, entry * warpgroups
-    share = (pool - reader - lowered) // consumers // step * step
-    for held in range(share, entry - 1, -step):
-        for raised in range(lowered + step, resources.facts().raises().highest + 1, step):
-            if (given := pool - consumers * held - raised) < least:
-                break
-            if given <= reader:
-                yield dataclasses.replace(config, reader=given, lowered=raised)
+    pool = resources.entry_registers(warpgroups) * warpgroups
+    held = (pool - reader - lowered) // consumers // step * step
+    least = (start - step) // 2 + step
+    for raised in range(lowered + step, held + 1, step):
+        # The reader what the held compute warpgroups and the raised lowered one leave it, at most its own.
+        if least <= (given := min(reader, pool - consumers * held - raised)):
+            yield dataclasses.replace(config, reader=given, lowered=raised)
     yield dataclasses.replace(config, reader=0, lowered=None)
 
 
