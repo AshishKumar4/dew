@@ -175,25 +175,32 @@ def test_a_producer_floor_past_a_residencys_entry_share_raises_its_producer_ther
     """An H100's warpgroup MMA launch of two consumers at 64 registers beside a producer held at 88: two
     programs a multiprocessor launch each thread at 80, so the producer raises to 88 (setmaxnreg.inc) and the
     consumers give back to 72, which holds their 64, within the pool; its residency search asks two and does
-    not fail on it (row 16925's review)."""
+    not fail on it, and its model moves registers there, its consumers' 64 needing none (row 16925's and the
+    dQ reader's reviews)."""
     from dew.nn.kernels.templates import mosaic_sm90
 
     with generation.assumed("sm90"):
         assert resources.entry_registers(3, 2) < 88
         assert resources.role_registers((1, 1, 0), 2, floor=88) == (72, 72, 88)
         assert mosaic_sm90.WGMMA.programs(2, registers=64, producer=88) == 2
+        model = resources.register_model(mosaic_sm90.WGMMA, 2, 64, target=generation.gpu_target(),
+                                         producer=88, programs=2)
+        assert model.moves, model
 
 
-def test_a_joined_roles_share_below_setmaxnregs_least_takes_a_lower_residency():
+def test_a_residency_holding_its_roles_unmoved_is_taken_though_no_split_of_them_holds():
     """An H100's warpgroup MMA launch of one consumer at 32 registers beside a quarter-weight joined role and
-    its producer at 24: five and four programs a multiprocessor leave the joined role 8 and 16 a thread,
-    below setmaxnreg's least, so its residency search asks three, whose split holds (row 16925's review)."""
+    its producer at 24: five programs a multiprocessor launch each thread at 32, its consumer's need, so it
+    moves no registers and five hold it, though a split of its roles there would leave the joined role 8,
+    below setmaxnreg's least; its residency search neither refuses nor fails on that split (row 16925's
+    review)."""
     from dew.nn.kernels.templates import mosaic_sm90
 
     joined = ((handoffs.Role("reader", weight=0.25), 1),)
     with generation.assumed("sm90"):
-        assert mosaic_sm90.WGMMA.programs(1, registers=32, producer=24, joined=joined) == 3
-        assert not any(resources.role_split_holds((1, 0.25, 0), programs, floor=24) for programs in (4, 5))
+        assert mosaic_sm90.WGMMA.programs(1, registers=32, producer=24, joined=joined) == 5
+        assert resources.entry_registers(3, 5) == 32
+        assert not resources.role_split_holds((1, 0.25, 0), 5, floor=24)
 
 
 @pytest.mark.parametrize("target", ["sm90", "sm100"])

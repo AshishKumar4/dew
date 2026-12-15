@@ -361,10 +361,11 @@ class Schedule:
         # The registers its warps launch with in setmaxnreg's steps: two warpgroups' 255 a thread launch at
         # the 248 their consumers' raise asks, which ptxas states as the kernel's count.
         entry = resources.facts().raises().below(resources.entry_registers(self.warpgroups(), programs))
-        budgets = self.registers(programs)
         # Registers move between the roles only where the consumers need more than the program's entry share
-        # (`MOVES`): a drop that buys nothing holds the values both sides of it form across it.
+        # (`MOVES`): a drop that buys nothing holds the values both sides of it form across it. A program
+        # moving none splits nothing, so a split that would not hold refuses none of it.
         moving = MOVES.get()
+        budgets = self.registers(programs) if moving else {}
 
         def moved(name: str) -> None:
             # Each warpgroup moves one way from the share it launches with, to its own budget: setmaxnreg.inc

@@ -379,7 +379,6 @@ def _tiles_relaunch(tiles: "Tiles") -> "Tiles":
         persistent=None, shared=(tiles.query_multiple, tiles.key_multiple))
 
 
-@functools.lru_cache(maxsize=4096)
 def rescues(dtype, accurate: bool | None = None) -> bool:
     """Whether a forward of `dtype` operands rescues sums or folded logits past fp32's range
     (`MosaicForward.rescued`): in the accurate form, the call's `accurate` where it states one (an
@@ -390,6 +389,7 @@ def rescues(dtype, accurate: bool | None = None) -> bool:
     return accurate or jnp.dtype(dtype).itemsize > 2
 
 
+@functools.lru_cache(maxsize=4096)
 def _dkv_tiles(tiles: "BackwardTiles") -> "BackwardTiles":
     block_q, block_k = tiles.dkv_blocks or (tiles.block_q, tiles.block_k)
     return BackwardTiles(

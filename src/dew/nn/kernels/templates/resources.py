@@ -709,12 +709,21 @@ def register_programs(family: "Family", consumers: int, registers: int | None = 
     most = resident_warpgroups() // groups
     if held:
         most = min(most, facts().registers // held)
-    # A residency whose registers no split of its roles holds (`role_split_holds`: a producer's floor past
-    # what its pool leaves the consumers, a joined role's share below setmaxnreg's least) holds none of the
-    # launch, so a lower residency is asked; a program with no producer (`floor` 0) splits nothing.
-    return next((n for n in range(most, 0, -1)
-                 if (not floor or role_split_holds(_raised_weights(consumers, shares), n, producer))
-                 and need <= family.registers(consumers, n, producer, joined=joined)), 0)
+    needs = [*(role.registers for role, _ in joined if role.registers is not None), floor]
+
+    def holds(n: int) -> bool:
+        # A residency whose entry share holds every role's need runs every warpgroup there, moving none
+        # (`moves_registers`), whatever a split would give; one past it moves registers, which only a split
+        # of its roles that holds (`role_split_holds`: a producer's floor past what its pool leaves the
+        # consumers, a joined role's share below setmaxnreg's least hold none) can; a program with no
+        # producer splits nothing.
+        entry = entry_registers(groups, n)
+        if floor and need <= entry and all(held <= entry for held in needs):
+            return True
+        return ((not floor or role_split_holds(_raised_weights(consumers, shares), n, producer))
+                and need <= family.registers(consumers, n, producer, joined=joined))
+
+    return next((n for n in range(most, 0, -1) if holds(n)), 0)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -850,8 +859,11 @@ def register_model(family: "Family", consumers: int, registers: StatedRegisters,
         if not family.issues_in_consumers and entry_registers(groups, programs) >= raise_ceiling():
             moves = False
         elif moves is None:
+            # The joined roles' needs where they state them, and the lowered warpgroup's floor, which a
+            # move raises past the entry share where its warps hold more (a fused pair's issuer).
             needs = [role.registers for role, _ in joined if role.registers is not None]
-            moves = moves_registers(live, groups, raised, programs, needs=needs)
+            moves = moves_registers(live, groups, raised, programs,
+                                    needs=[*needs, producer] if producer is not None else needs)
         floor = _producer_registers(groups, raised, producer)
         budget = family.registers(consumers, producer=producer, joined=joined)
         return RegisterModel(live, budget, consumers, most, family.register_step, floor, shared, family,
