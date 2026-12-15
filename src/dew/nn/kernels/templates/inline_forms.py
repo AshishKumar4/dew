@@ -64,24 +64,31 @@ def _decoded(ctx, words, *, ptx: str, outputs: int) -> tuple:
 
 
 def quotients(numerator, denominator, layout):
-    """`numerator / denominator` (an fp32 register tile in `layout`, by one of its shape and layout or by a
-    Python number, the instruction's immediate) as IEEE fp32 division rounds it, subnormals kept: PTX's
-    `div.rn.f32` an element, the correctly rounded quotient (`precision.correctly_rounded_divide`'s), where
-    its software form issued dozens of instructions an element and spilled a quantizing epilogue on tcgen05
-    (row 12721); a kernel's emission counts it as emitted (`inline_work.body_work`). A constant's tile is no
-    operand: Mosaic GPU casts no splat to a register layout for an inline body (witness/b1-probe-6, sm100)."""
-    typed = plgpu.ShapeDtypeStruct(numerator.shape, jnp.dtype(jnp.float32), layout=layout)
-    constant = isinstance(denominator, (int, float))
-    divisor = f"0f{int(np.float32(denominator).view(np.uint32)):08X}" if constant else "$2"
-    operands = (numerator,) if constant else (numerator, denominator)
-    inlined = _inlined(RegisterForm(_divided, (("divisor", divisor),)), (layout,) * len(operands), (typed,))
-    return inlined(*operands)[0]
+    """`numerator / denominator` (each an fp32 register tile in `layout`, of one shape, or a Python number,
+    the instruction's immediate: a scale's reciprocal `1 / s`) as IEEE fp32 division rounds it, subnormals
+    kept: PTX's `div.rn.f32` an element, the correctly rounded quotient
+    (`precision.correctly_rounded_divide`'s), where its software form issued dozens of instructions an element
+    and spilled a quantizing epilogue on tcgen05 (row 12721); a kernel's emission counts it as emitted
+    (`inline_work.body_work`). A constant's tile is no operand: Mosaic GPU casts no splat to a register layout
+    for an inline body (witness/b1-probe-6, sm100)."""
+    tiles = [value for value in (numerator, denominator) if not isinstance(value, (int, float))]
+    placed = iter(range(1, len(tiles) + 1))
+    numerator_at, divisor_at = (_immediate(value) if isinstance(value, (int, float)) else f"${next(placed)}"
+                                for value in (numerator, denominator))
+    typed = plgpu.ShapeDtypeStruct(tiles[0].shape, jnp.dtype(jnp.float32), layout=layout)
+    form = RegisterForm(_divided, (("numerator", numerator_at), ("divisor", divisor_at)))
+    return _inlined(form, (layout,) * len(tiles), (typed,))(*tiles)[0]
 
 
-def _divided(ctx, *tiles, divisor: str) -> tuple:
-    """`quotients`' inline body: each numerator over `divisor` (an immediate, or `$2`, the second tile's)."""
+def _immediate(value: float) -> str:
+    """`value` as an fp32 immediate PTX states by its bits."""
+    return f"0f{int(np.float32(value).view(np.uint32)):08X}"
+
+
+def _divided(ctx, *tiles, numerator: str, divisor: str) -> tuple:
+    """`quotients`' inline body: `numerator` over `divisor`, each an immediate or a tile's operand (`$k`)."""
     del ctx
-    return _asm(tiles, f"div.rn.f32 $0, $1, {divisor};", 1, kind="f")
+    return _asm(tiles, f"div.rn.f32 $0, {numerator}, {divisor};", 1, kind="f")
 
 
 def paired(codes, layout):
