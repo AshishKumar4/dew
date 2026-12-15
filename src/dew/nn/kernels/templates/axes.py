@@ -3,11 +3,13 @@
 extents, a view's slices, a step's block indices. Every backend's launch reads them so (Mosaic GPU's and TPU's
 mainloops, Pallas-Triton's), instead of each spelling the per-axis comprehension its own way."""
 
+import json
 from collections.abc import Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
+from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew.nn.sharding import explicit_spec, whole_along
 
@@ -158,21 +160,36 @@ def at_group(axes: Sequence[str], shape: Sequence[int], group) -> dict:
 def at_rows(array: jax.Array, axes: Sequence[str], group_sizes: jax.Array, rows: int) -> jax.Array:
     """A side operand of one value a group (its `GROUPS` axis, `[G, ...]`) at each of `rows` rows: each
     group's value at each of its rows, a row past the groups' the last's (its output unrouted). Its
-    derivative, the repetition's transpose, sums each group's rows' cotangents: the group-aware reduction
-    its gradient is. The one group-to-row mapping: XLA's program's (`templates.gemm.sides.rows`) and a
-    launch's of no depth (`mosaic_gpu.gmm`). Where an Explicit axis splits the groups (an expert-sharded
-    bank's column scales), the rows are placed as the operand is but whole along them, which JAX asks to be
-    told; the group sizes are read whole wherever they lie, an Explicit split of them gathered first (a
-    split `[1, 1, 1, 1]` repeated a replicated side's groups by each device's half)."""
+    derivative, the take's transpose, sums each group's rows' cotangents: the group-aware reduction its
+    gradient is. The one group-to-row mapping: XLA's program's (`templates.gemm.sides.rows`) and a launch's
+    of no depth (`mosaic_gpu.gmm`). Each row's group is `jnp.repeat`'s (`_rows_groups`), within the groups
+    always, so the take (a gather, `promise_in_bounds`) selects no fill over its rows; it states its rows
+    (`outputs.OUTPUT_DIMS`' "rows": the rows of the call it serves, which no operand of its gather carries,
+    a GPT-OSS expert's bias at its rows) and its other axes the side's. Where an Explicit axis splits the
+    groups (an expert-sharded bank's column scales), the rows are placed as the operand is but whole along
+    them, which JAX asks to be told; the group sizes are read whole wherever they lie, an Explicit split of
+    them gathered first (a split `[1, 1, 1, 1]` repeated a replicated side's groups by each device's
+    half)."""
+    from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
+
     axis = list(axes).index(GROUPS)
-    sizes = whole_along(group_sizes.astype(jnp.int32), 0)
+    groups = _rows_groups(whole_along(group_sizes.astype(jnp.int32), 0), rows)
     placed = explicit_spec(array)
-    whole = None
-    if placed is not None and placed.spec[axis] is not None:
-        spec = jax.sharding.PartitionSpec(*(None if at == axis else entry
-                                            for at, entry in enumerate(placed.spec)))
-        whole = jax.sharding.NamedSharding(placed.mesh, spec)
-    return jnp.repeat(array, sizes, axis=axis, total_repeat_length=rows, out_sharding=whole)
+    whole = None if placed is None else jax.sharding.NamedSharding(
+        placed.mesh, jax.sharding.PartitionSpec(*(None if at == axis else entry
+                                                  for at, entry in enumerate(placed.spec))))
+    stated = [["rows" if at == axis else [[0, at]] for at in range(array.ndim)]]
+    with set_xla_metadata(**{OUTPUT_DIMS: json.dumps(stated)}):
+        return array.at[(WHOLE,) * axis + (groups,)].get(
+            mode="promise_in_bounds", out_sharding=whole, wrap_negative_indices=False)
+
+
+def _rows_groups(sizes: jax.Array, rows: int) -> jax.Array:
+    """Each of `rows` rows' group among `sizes` (`jnp.repeat`'s table): a one at each group's first row (one
+    past the rows dropped), their running count less one, a row past the groups' the last's: every one
+    within `[0, G)`, an empty group's first row its successor's."""
+    marks = jnp.zeros((rows,), jnp.int32).at[jnp.cumsum(sizes) - sizes].add(1, mode="drop")
+    return jnp.cumsum(marks) - 1
 
 
 def by_rows(tile: jax.Array, axes: Sequence[str], rows: int) -> jax.Array:

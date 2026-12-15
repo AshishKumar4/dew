@@ -873,6 +873,47 @@ def _read_at_rows(side, sizes, cotangent) -> tuple:
     return jnp.sum(rows * cotangent), rows
 
 
+def _read_repeated(side, sizes, cotangent) -> tuple:
+    """`_read_at_rows` through `jnp.repeat`, whose rows `axes.at_rows` reads."""
+    rows = jnp.repeat(side, sizes, axis=0, total_repeat_length=cotangent.shape[0])
+    return jnp.sum(rows * cotangent), rows
+
+
+AT_ROWS_SIZES = (((0, 3, 5), 8), ((3, 0, 5), 10), ((3, 5, 0), 8), ((3, 5, 0, 0), 12), ((0, 0, 8), 8))
+"""Group sizes and the rows `axes.at_rows` reads a side at: an empty group leading, inside and trailing
+(one, two), the rows the groups' total and past it."""
+
+
+@pytest.mark.parametrize(("sizes", "rows"), AT_ROWS_SIZES)
+def test_a_group_side_read_at_its_rows_is_its_repeat_its_take_in_bounds_and_its_rows_stated(sizes, rows):
+    """`axes.at_rows` is `jnp.repeat`'s rows, value and gradient, at every empty group and rows past the
+    groups' total; its take, in bounds, selects no fill over its rows, and states them (`output_dims`'
+    "rows"), which the step's live buffers read as the rows of the call it serves (`STATED_ROWS`), a GPT-OSS
+    expert bias's, whose generated table carries none."""
+    import re
+
+    from live_buffers_support import descended
+
+    from dew.training.live_buffers import STATED_ROWS
+
+    rng = np.random.default_rng(16950)
+    side = jnp.asarray(rng.integers(-3, 4, (len(sizes), 128)), jnp.float32)
+    cotangent = jnp.asarray(rng.integers(-3, 4, (rows, 128)), jnp.float32)
+    counts = jnp.asarray(sizes, jnp.int32)
+
+    def read(side, cotangent, reader=_read_at_rows):
+        return jax.value_and_grad(reader, has_aux=True)(side, counts, cotangent)
+
+    (_, got), grad = jax.jit(read)(side, cotangent)
+    (_, repeated), repeated_grad = jax.jit(functools.partial(read, reader=_read_repeated))(side, cotangent)
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(repeated))
+    np.testing.assert_array_equal(np.asarray(grad), np.asarray(repeated_grad))
+    text = jax.jit(read).lower(side, cotangent).as_text(dialect="hlo")
+    assert not re.search(rf"f32\[{rows},128\]\S* select\(", text), "a fill's select over the rows"
+    taken = [dims for name, dims in descended(text).items() if name.startswith("gather")]
+    assert taken == [(frozenset({STATED_ROWS}), frozenset({(0, 1)}))], taken
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_replicated_group_side_read_at_rows_its_split_group_sizes_count_is_its_repeat():
     """`axes.at_rows`, jitted outside the mesh's context: the split sizes repeated the side by each
@@ -896,8 +937,8 @@ def test_a_replicated_group_side_read_at_rows_its_split_group_sizes_count_is_its
 
 @pytest.mark.mesh(devices=4)
 def test_a_group_side_read_at_its_rows_across_an_explicit_groups_split_is_its_repeat():
-    """`axes.at_rows`: a row past the groups reads the last group's value.
-    The repeat along a split axis raised."""
+    """`axes.at_rows`: a row past the groups reads the last group's value, `jnp.repeat`'s rows. The repeat
+    along a split axis raised."""
     rng = np.random.default_rng(14092)
     side = jnp.asarray(rng.integers(-3, 4, (2, 128)), jnp.float32)
     cotangent = jnp.asarray(rng.integers(-3, 4, (10, 128)), jnp.float32)
@@ -910,7 +951,7 @@ def test_a_group_side_read_at_its_rows_across_an_explicit_groups_split_is_its_re
                          devices=jax.devices()[:4])
     split = jax.device_put(side, NamedSharding(mesh, PartitionSpec("expert", "tensor")))
     (_, rows), grad = jax.jit(jax.value_and_grad(read, has_aux=True))(split)
-    (_, plain_rows), plain_grad = jax.value_and_grad(read, has_aux=True)(side)
+    (_, plain_rows), plain_grad = jax.value_and_grad(_read_repeated, has_aux=True)(side, sizes, cotangent)
     assert rows.sharding.spec == PartitionSpec(None, "tensor"), rows.sharding
     assert grad.sharding.spec == PartitionSpec("expert", "tensor"), grad.sharding
     np.testing.assert_array_equal(np.asarray(rows), np.asarray(plain_rows))
