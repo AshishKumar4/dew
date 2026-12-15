@@ -144,7 +144,16 @@ def _scratch_dir(explicit: str | Path | None = None) -> Path:
     return Path(tempfile.gettempdir())
 
 
-def _register_bundle(name: str, platform: str, *, include_record: bool) -> None:
+_CUDA_RECORD_STAGE_REGISTERED: bool = False
+
+
+def cuda_record_stage_registered() -> bool:
+    """Whether the pinned JAX runtime accepted the `record` stage in `register_ffi_target`."""
+    registered()
+    return _CUDA_RECORD_STAGE_REGISTERED
+
+
+def _register_bundle(name: str, platform: str, *, include_record: bool) -> bool:
     capsule = _rime.ffi_handler_capsule(name)
     # Register all execution stages explicitly so XLA invokes INSTANTIATE, PREPARE, INITIALIZE,
     # EXECUTE (and RECORD on CUDA when supported by the pinned JAX wheel).
@@ -158,18 +167,20 @@ def _register_bundle(name: str, platform: str, *, include_record: bool) -> None:
         stages["record"] = capsule
     try:
         jax.ffi.register_ffi_target(name, stages, platform=platform, api_version=1)
-    except TypeError:
+        return include_record
+    except (TypeError, ValueError):
         if include_record:
             stages.pop("record", None)
             jax.ffi.register_ffi_target(name, stages, platform=platform, api_version=1)
-        else:
-            raise
+            return False
+        raise
 
 
 @functools.cache
 def registered() -> None:
     """Registers Dew's Rust XLA FFI targets once per process (`dew.kernel_wheels` entry point)."""
-    _register_bundle(CUDA_TARGET_NAME, "CUDA", include_record=True)
+    global _CUDA_RECORD_STAGE_REGISTERED
+    _CUDA_RECORD_STAGE_REGISTERED = _register_bundle(CUDA_TARGET_NAME, "CUDA", include_record=True)
     _register_bundle(CPU_ABI_TARGET_NAME, "cpu", include_record=False)
 
 

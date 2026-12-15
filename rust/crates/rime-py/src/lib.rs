@@ -590,6 +590,8 @@ fn ffi_probe_snapshot<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("initialize_calls", snap.initialize_calls)?;
     d.set_item("execute_calls", snap.execute_calls)?;
     d.set_item("record_calls", snap.record_calls)?;
+    d.set_item("record_create_calls", snap.record_create_calls)?;
+    d.set_item("record_update_calls", snap.record_update_calls)?;
     d.set_item(
         "kernel_registry_v0_6_found",
         snap.kernel_registry_v0_6_found,

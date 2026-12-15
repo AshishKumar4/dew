@@ -32,6 +32,8 @@ pub struct ExtensionProbeSnapshot {
     pub initialize_calls: u64,
     pub execute_calls: u64,
     pub record_calls: u64,
+    pub record_create_calls: u64,
+    pub record_update_calls: u64,
     pub kernel_registry_v0_6_found: bool,
     pub record_v0_7_found: bool,
     pub kernel_registry_already_loaded_hits: u64,
@@ -42,6 +44,8 @@ static INSTANTIATE_CALLS: AtomicU64 = AtomicU64::new(0);
 static INITIALIZE_CALLS: AtomicU64 = AtomicU64::new(0);
 static EXECUTE_CALLS: AtomicU64 = AtomicU64::new(0);
 static RECORD_CALLS: AtomicU64 = AtomicU64::new(0);
+static RECORD_CREATE_CALLS: AtomicU64 = AtomicU64::new(0);
+static RECORD_UPDATE_CALLS: AtomicU64 = AtomicU64::new(0);
 static KERNEL_REGISTRY_FOUND: AtomicBool = AtomicBool::new(false);
 static RECORD_FOUND: AtomicBool = AtomicBool::new(false);
 static ALREADY_LOADED_HITS: AtomicU64 = AtomicU64::new(0);
@@ -52,6 +56,8 @@ pub fn reset_probe_counters() {
     INITIALIZE_CALLS.store(0, Ordering::Relaxed);
     EXECUTE_CALLS.store(0, Ordering::Relaxed);
     RECORD_CALLS.store(0, Ordering::Relaxed);
+    RECORD_CREATE_CALLS.store(0, Ordering::Relaxed);
+    RECORD_UPDATE_CALLS.store(0, Ordering::Relaxed);
     KERNEL_REGISTRY_FOUND.store(false, Ordering::Relaxed);
     RECORD_FOUND.store(false, Ordering::Relaxed);
     ALREADY_LOADED_HITS.store(0, Ordering::Relaxed);
@@ -64,6 +70,8 @@ pub fn probe_snapshot() -> ExtensionProbeSnapshot {
         initialize_calls: INITIALIZE_CALLS.load(Ordering::Relaxed),
         execute_calls: EXECUTE_CALLS.load(Ordering::Relaxed),
         record_calls: RECORD_CALLS.load(Ordering::Relaxed),
+        record_create_calls: RECORD_CREATE_CALLS.load(Ordering::Relaxed),
+        record_update_calls: RECORD_UPDATE_CALLS.load(Ordering::Relaxed),
         kernel_registry_v0_6_found: KERNEL_REGISTRY_FOUND.load(Ordering::Relaxed),
         record_v0_7_found: RECORD_FOUND.load(Ordering::Relaxed),
         kernel_registry_already_loaded_hits: ALREADY_LOADED_HITS.load(Ordering::Relaxed),
@@ -77,8 +85,34 @@ struct SiteState {
     image: Arc<ImageEntry>,
     /// Executable-owned kernel handle returned by XLA `KernelRegistry::register_kernel`.
     xla_kernel: AtomicPtr<XLA_FFI_Kernel>,
-    /// Recorded command handle from `RecordApi::create_launch` for `RecordAction_Update`.
-    recorded_cmd: AtomicPtr<XLA_FFI_Command>,
+}
+
+/// Converts a `LaunchDescriptor`'s dimensions into `XLA_FFI_LaunchDims`, collapsing trivial
+/// `1x1x1` clusters to `(0, 0, 0)` ("no cluster dims" per `kernel_c_api.h:68-69`).
+fn launch_dims_for(desc: &LaunchDescriptor) -> XLA_FFI_LaunchDims {
+    let [cx, cy, cz] = desc.cluster;
+    let has_cluster = cx > 0 && cy > 0 && cz > 0 && (cx > 1 || cy > 1 || cz > 1);
+    XLA_FFI_LaunchDims {
+        grid: XLA_FFI_Dim3 {
+            x: desc.grid[0] as i32,
+            y: desc.grid[1] as i32,
+            z: desc.grid[2] as i32,
+        },
+        block: XLA_FFI_Dim3 {
+            x: desc.block[0] as i32,
+            y: desc.block[1] as i32,
+            z: desc.block[2] as i32,
+        },
+        cluster: if has_cluster {
+            XLA_FFI_Dim3 {
+                x: cx as i32,
+                y: cy as i32,
+                z: cz as i32,
+            }
+        } else {
+            XLA_FFI_Dim3 { x: 0, y: 0, z: 0 }
+        },
+    }
 }
 
 unsafe extern "C" fn site_state_deleter(ptr: *mut c_void) {
@@ -267,7 +301,6 @@ unsafe fn instantiate_common(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Erro
         desc,
         image,
         xla_kernel: AtomicPtr::new(ptr::null_mut()),
-        recorded_cmd: AtomicPtr::new(ptr::null_mut()),
     }));
 
     let mut set_args = XLA_FFI_State_Set_Args {
@@ -630,23 +663,7 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
             let params = XLA_FFI_KernelLaunchParams {
                 struct_size: xla_struct_size!(XLA_FFI_KernelLaunchParams, args),
                 extension_start: ptr::null_mut(),
-                launch_dims: XLA_FFI_LaunchDims {
-                    grid: XLA_FFI_Dim3 {
-                        x: state.desc.grid[0] as i32,
-                        y: state.desc.grid[1] as i32,
-                        z: state.desc.grid[2] as i32,
-                    },
-                    block: XLA_FFI_Dim3 {
-                        x: state.desc.block[0] as i32,
-                        y: state.desc.block[1] as i32,
-                        z: state.desc.block[2] as i32,
-                    },
-                    cluster: XLA_FFI_Dim3 {
-                        x: state.desc.cluster[0] as i32,
-                        y: state.desc.cluster[1] as i32,
-                        z: state.desc.cluster[2] as i32,
-                    },
-                },
+                launch_dims: launch_dims_for(&state.desc),
                 shared_mem_bytes: state.desc.smem_bytes,
                 args: &kargs,
             };
@@ -734,11 +751,30 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
             };
 
             if action == XLA_FFI_RECORD_ACTION_CREATE {
+                RECORD_CREATE_CALLS.fetch_add(1, Ordering::Relaxed);
                 let Some(create_fn) = (unsafe { (*rapi).create_launch }) else {
                     return unsafe {
                         make_error(api, XLA_FFI_ERR_INTERNAL, "RecordApi::create_launch is null")
                     };
                 };
+                let commands = unsafe { (*rframe).commands };
+                let num_commands = unsafe { (*rframe).num_commands };
+                let max_commands = unsafe { (*rframe).max_commands };
+                if commands.is_null() || num_commands.is_null() {
+                    return unsafe {
+                        make_error(api, XLA_FFI_ERR_INTERNAL, "RecordFrame command storage is null")
+                    };
+                }
+                let current_count = unsafe { *num_commands };
+                if current_count < 0 || current_count >= max_commands {
+                    return unsafe {
+                        make_error(
+                            api,
+                            XLA_FFI_ERR_INTERNAL,
+                            "RecordFrame command capacity exhausted before create_launch",
+                        )
+                    };
+                }
                 let rk = XLA_FFI_RecordKernel {
                     struct_size: xla_struct_size!(XLA_FFI_RecordKernel, kernel),
                     extension_start: ptr::null_mut(),
@@ -747,23 +783,7 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
                 let params = XLA_FFI_KernelLaunchParams {
                     struct_size: xla_struct_size!(XLA_FFI_KernelLaunchParams, args),
                     extension_start: ptr::null_mut(),
-                    launch_dims: XLA_FFI_LaunchDims {
-                        grid: XLA_FFI_Dim3 {
-                            x: state.desc.grid[0] as i32,
-                            y: state.desc.grid[1] as i32,
-                            z: state.desc.grid[2] as i32,
-                        },
-                        block: XLA_FFI_Dim3 {
-                            x: state.desc.block[0] as i32,
-                            y: state.desc.block[1] as i32,
-                            z: state.desc.block[2] as i32,
-                        },
-                        cluster: XLA_FFI_Dim3 {
-                            x: state.desc.cluster[0] as i32,
-                            y: state.desc.cluster[1] as i32,
-                            z: state.desc.cluster[2] as i32,
-                        },
-                    },
+                    launch_dims: launch_dims_for(&state.desc),
                     shared_mem_bytes: state.desc.smem_bytes,
                     args: &kargs,
                 };
@@ -772,23 +792,41 @@ pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mu
                 if !err.is_null() {
                     return err;
                 }
-                state
-                    .recorded_cmd
-                    .store(out_cmd as *mut XLA_FFI_Command, Ordering::Release);
+                if out_cmd.is_null() {
+                    return unsafe {
+                        make_error(api, XLA_FFI_ERR_INTERNAL, "RecordApi::create_launch returned null command")
+                    };
+                }
+                unsafe {
+                    *commands.add(current_count as usize) = out_cmd;
+                    *num_commands = current_count + 1;
+                }
                 ptr::null_mut()
             } else {
+                RECORD_UPDATE_CALLS.fetch_add(1, Ordering::Relaxed);
                 let Some(update_fn) = (unsafe { (*rapi).update_launch }) else {
                     return unsafe {
                         make_error(api, XLA_FFI_ERR_INTERNAL, "RecordApi::update_launch is null")
                     };
                 };
-                let cmd = state.recorded_cmd.load(Ordering::Acquire) as *const XLA_FFI_Command;
+                let commands = unsafe { (*rframe).commands };
+                let num_commands = unsafe { (*rframe).num_commands };
+                if commands.is_null() || num_commands.is_null() || unsafe { *num_commands } < 1 {
+                    return unsafe {
+                        make_error(
+                            api,
+                            XLA_FFI_ERR_FAILED_PRECONDITION,
+                            "RecordAction_Update called without prior recorded command in RecordFrame",
+                        )
+                    };
+                }
+                let cmd = unsafe { *commands.add(0) };
                 if cmd.is_null() {
                     return unsafe {
                         make_error(
                             api,
                             XLA_FFI_ERR_FAILED_PRECONDITION,
-                            "RecordAction_Update called without prior Create command",
+                            "RecordAction_Update found null recorded command[0]",
                         )
                     };
                 }

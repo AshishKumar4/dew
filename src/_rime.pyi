@@ -59,6 +59,8 @@ class FfiProbeSnapshot(TypedDict):
     initialize_calls: int
     execute_calls: int
     record_calls: int
+    record_create_calls: int
+    record_update_calls: int
     kernel_registry_v0_6_found: bool
     record_v0_7_found: bool
     kernel_registry_already_loaded_hits: int
