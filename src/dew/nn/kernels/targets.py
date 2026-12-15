@@ -416,34 +416,61 @@ class GpuTarget:
         return rate * min(1.0, peak / (self.tensor_rates["16bit"] * self.multiprocessors * self.clock_hz))
 
 
+def _target_from_row(row: Mapping) -> GpuTarget:
+    return GpuTarget(
+        row["generation"],
+        row["device_kind"],
+        row["shared_limit"],
+        dense_peaks=row["dense_peaks"],
+        aliases=row["aliases"],
+        multiprocessors=row["multiprocessors"],
+        clock_hz=row["clock_hz"],
+        memory_bandwidth=row["memory_bandwidth"],
+        memory=row["memory"],
+        l2_bytes=row["l2_bytes"],
+        l2_partitions=row["l2_partitions"],
+        measured={k: Measured(*vals) for k, vals in row["measured"].items()},
+        clocked={k: Clocked(*vals) for k, vals in row["clocked"].items()},
+        int8_triton_gemm=row["int8_triton_gemm"],
+        triton_gemm_fusions=row["triton_gemm_fusions"],
+        dot_merger=row["dot_merger"],
+        vmem_rate=row["vmem_rate"],
+        compile_topology=row["compile_topology"],
+        host_links=row["host_links"],
+    )
+
+
 def _build_catalog() -> dict[str, GpuTarget]:
-    catalog: dict[str, GpuTarget] = {}
-    for gen, row in _facts.catalog_targets_raw().items():
-        catalog[gen] = GpuTarget(
-            row["generation"],
-            row["device_kind"],
-            row["shared_limit"],
-            dense_peaks=row["dense_peaks"],
-            aliases=row["aliases"],
-            multiprocessors=row["multiprocessors"],
-            clock_hz=row["clock_hz"],
-            memory_bandwidth=row["memory_bandwidth"],
-            memory=row["memory"],
-            l2_bytes=row["l2_bytes"],
-            l2_partitions=row["l2_partitions"],
-            measured={k: Measured(*vals) for k, vals in row["measured"].items()},
-            clocked={k: Clocked(*vals) for k, vals in row["clocked"].items()},
-            int8_triton_gemm=row["int8_triton_gemm"],
-            triton_gemm_fusions=row["triton_gemm_fusions"],
-            dot_merger=row["dot_merger"],
-            vmem_rate=row["vmem_rate"],
-            compile_topology=row["compile_topology"],
-            host_links=row["host_links"],
-        )
-    return catalog
+    return {gen: _target_from_row(row) for gen, row in _facts.catalog_targets_raw().items()}
+
+
+def _build_sku_catalog() -> dict[tuple[str, str], GpuTarget]:
+    return {key: _target_from_row(row) for key, row in _facts.catalog_skus_raw().items()}
 
 
 TARGETS: dict[str, GpuTarget] = _build_catalog()
+SKU_TARGETS: dict[tuple[str, str], GpuTarget] = _build_sku_catalog()
+
+
+def sku_target(identifier: str) -> GpuTarget | None:
+    """Resolves a target-qualified SKU directly from the unified Rust `SKU_TARGETS` catalog by
+    exact device kind, case-insensitive SKU id, or longest SKU `device_kind` prefix."""
+    for target in SKU_TARGETS.values():
+        if identifier == target.device_kind:
+            return target
+    lowered = identifier.lower()
+    for (sku_id, _isa), target in SKU_TARGETS.items():
+        if lowered == sku_id:
+            return target
+    prefix_matches = [
+        (len(target.device_kind), target)
+        for target in SKU_TARGETS.values()
+        if identifier.startswith(target.device_kind)
+    ]
+    if prefix_matches:
+        best = max(prefix_matches, key=lambda entry: entry[0])[1]
+        return dataclasses.replace(best, device_kind=identifier)
+    return None
 
 
 def tpu(target: GpuTarget) -> bool:
@@ -463,6 +490,7 @@ __all__ = [
     "INTEGER_PER_CLOCK",
     "SETMAXNREG",
     "SHARED_BUDGET",
+    "SKU_TARGETS",
     "TARGETS",
     "UNCLOCKED",
     "Architecture",
@@ -477,5 +505,6 @@ __all__ = [
     "capability",
     "family",
     "shared_budget",
+    "sku_target",
     "tpu",
 ]

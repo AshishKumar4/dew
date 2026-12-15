@@ -359,6 +359,17 @@ fn blake3_domain_bytes(domain: &str, data: &[u8]) -> String {
     to_hex(&digest)
 }
 
+/// Computes the raw BLAKE3 digest of a file on disk without spawning any subprocess.
+#[pyfunction]
+fn blake3_file(path: &str) -> PyResult<String> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|err| val_err(format!("failed opening {path:?} for BLAKE3 hash: {err}")))?;
+    let mut hasher = blake3::Hasher::new();
+    std::io::copy(&mut file, &mut hasher)
+        .map_err(|err| val_err(format!("failed reading {path:?} for BLAKE3 hash: {err}")))?;
+    Ok(to_hex(hasher.finalize().as_bytes()))
+}
+
 /// Derives a complete `TargetArtifactKey` (recipe key) including schedule/layout/tile config,
 /// option/ABI/schema/rule revisions, and assembler binary fingerprint.
 #[pyfunction]
@@ -789,6 +800,7 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("REGION_IR_VERSION", REGION_IR_VERSION)?;
     m.add("BUNDLE_SCHEMA_VERSION", BUNDLE_SCHEMA_VERSION)?;
     m.add("LAUNCH_ABI_VERSION", LAUNCH_ABI_VERSION)?;
+    m.add("RIME_CORE_VERSION", env!("CARGO_PKG_VERSION"))?;
     m.add("CUDA_TARGET_NAME", CUDA_TARGET_NAME)?;
     m.add("CPU_ABI_TARGET_NAME", CPU_ABI_TARGET_NAME)?;
     m.add("GEMM_BF16_LEAF_SYMBOL", GEMM_BF16_LEAF_SYMBOL)?;
@@ -803,6 +815,7 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_function(wrap_pyfunction!(blake3_array_fingerprint, m)?)?;
     m.add_function(wrap_pyfunction!(blake3_domain_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(blake3_file, m)?)?;
     m.add_function(wrap_pyfunction!(derive_target_artifact_key, m)?)?;
     m.add_function(wrap_pyfunction!(fresh_local_exec_key, m)?)?;
     m.add_function(wrap_pyfunction!(emit_gemm_bf16_leaf, m)?)?;

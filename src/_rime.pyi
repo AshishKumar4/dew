@@ -7,6 +7,7 @@ CANON_VERSION: int
 REGION_IR_VERSION: int
 BUNDLE_SCHEMA_VERSION: int
 LAUNCH_ABI_VERSION: int
+RIME_CORE_VERSION: str
 CUDA_TARGET_NAME: str
 CPU_ABI_TARGET_NAME: str
 GEMM_BF16_LEAF_SYMBOL: str
@@ -539,6 +540,7 @@ class RegionBuilder:
 
 def blake3_array_fingerprint(dtype: str, shape: Sequence[int], raw_bytes: bytes) -> str: ...
 def blake3_domain_bytes(domain: str, data: bytes) -> str: ...
+def blake3_file(path: str) -> str: ...
 def derive_target_artifact_key(
     semantic_key_hex: str,
     target_sm: str,

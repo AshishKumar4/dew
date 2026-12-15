@@ -166,13 +166,43 @@ def test_target_catalog_strict_legality_and_nvgpu_lean_reconciliation() -> None:
     # Native legality and clock remain authoritative after reconciliation.
     assert targets.TARGETS["sm103"].clock_hz == 2_032_000_000.0
 
-    # SKU + ISA keying: H100 PCIe (114 SMs, 1755 MHz) is distinct from H100 SXM (132 SMs) and
-    # reconciles cleanly against its own SKU without false cross-SKU conflicts.
+    # SKU + ISA keying: H100 PCIe (114 SMs, 1755 MHz, 2039 GB/s) is distinct from H100 SXM (132 SMs)
+    # both in the raw catalog AND through the public compile-only `generation.gpu_target` selector.
     skus = facts.catalog_skus_raw()
     assert ("h100-pcie", "sm_90a") in skus and ("h100", "sm_90a") in skus
     h100_pcie_row = facts.target_by_sku_raw("h100-pcie", "sm_90a")
     assert h100_pcie_row["multiprocessors"] == 114
     assert h100_pcie_row["clock_hz"] == 1_755_000_000.0
+    h100_pcie = generation.gpu_target("NVIDIA H100 PCIe")
+    assert h100_pcie.generation == "sm90"
+    assert h100_pcie.multiprocessors == 114
+    assert h100_pcie.clock_hz == 1_755_000_000.0
+    assert h100_pcie.memory_bandwidth == 2_039_000_000_000.0
+    h100_nvl = generation.gpu_target("NVIDIA H100 NVL")
+    assert h100_nvl.multiprocessors == 132 and h100_nvl.clock_hz == 1_785_000_000.0
+    a100_80 = generation.gpu_target("NVIDIA A100-SXM4-80GB")
+    assert a100_80.memory == 80_000_000_000 and a100_80.memory_bandwidth == 2_039_000_000_000.0
+    assert a100_80.kernel_step_seconds == 225.3e-9
+
+    # RTX PRO 6000 operating-point semantics: boost clock (2617 MHz documented) vs measured under-load
+    # clock (2377 MHz from pinned nvgpu-lean facts) are kept distinct and reconcile with 0 conflicts.
+    rtx = generation.gpu_target("NVIDIA RTX PRO 6000 Blackwell Server Edition")
+    assert rtx.clock_hz == 2_617_000_000.0
+    assert rtx.loaded_clock_hz == 2_377_000_000.0
+    rtx_json = json.dumps({
+        "part": "rtxpro6000",
+        "sms": 188,
+        "smsps": 4,
+        "clockMHz": 2377,
+        "facts": [
+            {"name": "target", "value": "sm_120a", "kind": "documented", "measuredOn": None, "role": "engine", "source": {"ref": "ptx-isa-9.4", "loc": "sm_120a"}},
+            {"name": "clockMHz", "number": 2377, "kind": "measured", "measuredOn": None, "role": "engine", "source": {"ref": "cuda-smi", "loc": "sm_clock_mhz=2377 under load"}, "note": "operating point: under load"},
+            {"name": "maxClusterCtas", "number": 8, "kind": "documented", "measuredOn": None, "role": "engine", "source": {"ref": "blackwell-tuning", "loc": "portable cluster size 8"}},
+        ],
+    })
+    rtx_rep = facts.reconcile_nvgpu_lean_facts(rtx_json, "rtxpro6000", "sm_120a")
+    assert rtx_rep["conflicts"] == [], rtx_rep
+    assert dict(rtx_rep["row_kinds"])["clockMHz"] == "measured"
     h100_pcie_json = json.dumps({
         "part": "h100-pcie",
         "sms": 114,
@@ -271,6 +301,8 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     assert op_work.product_mode(jax.lax.Precision.HIGHEST, jnp.float32, jnp.float32, v5e) == ("flops", 6)
 
     # Zero-cost primitive classification is owned exclusively by Rust (no Python FREE table).
+    # Verify ALL 50 formerly-FREE JAX/Mosaic/Pallas/TPU/State primitive objects against Rust,
+    # including `gpu.async_load_tmem_p` whose actual `.name` is `"async_load"`.
     assert not hasattr(op_work, "FREE")
     from jax._src import ad_util, core as jax_core, pjit
     from jax._src.pallas import primitives as pallas_prims
@@ -280,9 +312,25 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
 
     for free_prim in (
         jax.lax.axis_index_p,
+        jax.lax.bitcast_convert_type_p,
+        jax.lax.broadcast_in_dim_p,
+        jax.lax.iota_p,
+        jax.lax.optimization_barrier_p,
+        jax.lax.slice_p,
+        jax.lax.squeeze_p,
         jax.lax.reshape_p,
         jax.lax.transpose_p,
-        jax.lax.broadcast_in_dim_p,
+        jax.lax.gather_p,
+        jax.lax.dynamic_slice_p,
+        jax.lax.dynamic_update_slice_p,
+        jax.lax.concatenate_p,
+        jax.lax.pad_p,
+        jax.lax.rev_p,
+        jax.lax.split_p,
+        jax.lax.copy_p,
+        jax.lax.stack_p,
+        jax.lax.tile_p,
+        jax.lax.unstack_p,
         ad_util.stop_gradient_p,
         jax_core.pvary_p,
         jax_core.reduced_vary_cast_p,
@@ -295,10 +343,13 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
         gpu_core_prims.layout_cast_p,
         gpu_prims.barrier_arrive_p,
         gpu_prims.barrier_wait_p,
+        gpu_prims.commit_group_p,
         gpu_prims.commit_smem_p,
         gpu_prims.commit_tmem_p,
         gpu_prims.tcgen05_commit_arrive_p,
         gpu_prims.wgmma_wait_p,
+        gpu_prims.wgmma_accumulator_deref_p,
+        gpu_prims.wgmma_accumulator_store_p,
         gpu_prims.wait_gmem_to_smem_p,
         gpu_prims.wait_smem_to_gmem_p,
         gpu_prims.wait_load_tmem_p,
@@ -315,6 +366,18 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
         assert op_work.operation_work(free_prim, [f32_arr], [f32_arr], {}, h100) == facts.Work()
     assert not op_work.is_free_primitive(jax.lax.add_p)
     assert not op_work.is_free_primitive(jax.lax.dot_general_p)
+
+    # Qualify the production Blackwell SM100 accumulator read (`gpu.async_load_tmem_p`) through
+    # `emission.body_work` so it never falls through to `Unpriced`.
+    from dew.nn.kernels.templates import emission
+
+    acc_in = jax_core.Var(jax_core.ShapedArray((128, 64), jnp.float32))
+    acc_out = jax_core.Var(jax_core.ShapedArray((128, 64), jnp.float32))
+    tmem_eqn = jax_core.new_jaxpr_eqn(
+        [acc_in], [acc_out], gpu_prims.async_load_tmem_p, {}, jax_core.no_effects
+    )
+    tmem_jaxpr = jax_core.Jaxpr([], [acc_in], [acc_out], [tmem_eqn])
+    assert emission.body_work(tmem_jaxpr, b200) == facts.Work()
 
     # Persistence & canonicalization across pickle, tuning JSON, algebra plain_key, and _stated.
     control = h100.architecture.control

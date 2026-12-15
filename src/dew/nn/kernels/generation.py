@@ -30,6 +30,7 @@ from dew.nn.kernels.targets import (
     architecture,
     capability,
     shared_budget,
+    sku_target,
     tpu,
 )
 
@@ -329,6 +330,8 @@ def gpu_target(identifier: str | None = None) -> GpuTarget:
         return _resolved(device, device_generation(), real)
     if identifier in TARGETS:
         return TARGETS[identifier]
+    if (sku := sku_target(identifier)) is not None:
+        return sku
     for target in TARGETS.values():
         if identifier.lower() in target.aliases:
             return target

@@ -34,6 +34,7 @@ CANON_VERSION: int = _rime.CANON_VERSION
 REGION_IR_VERSION: int = _rime.REGION_IR_VERSION
 BUNDLE_SCHEMA_VERSION: int = _rime.BUNDLE_SCHEMA_VERSION
 LAUNCH_ABI_VERSION: int = _rime.LAUNCH_ABI_VERSION
+RIME_CORE_VERSION: str = _rime.RIME_CORE_VERSION
 CUDA_TARGET_NAME: str = _rime.CUDA_TARGET_NAME
 CPU_ABI_TARGET_NAME: str = _rime.CPU_ABI_TARGET_NAME
 GEMM_BF16_LEAF_SYMBOL: str = _rime.GEMM_BF16_LEAF_SYMBOL
@@ -48,6 +49,7 @@ RegionBuilder = _rime.RegionBuilder
 
 blake3_array_fingerprint = _rime.blake3_array_fingerprint
 blake3_domain_bytes = _rime.blake3_domain_bytes
+blake3_file = _rime.blake3_file
 derive_target_artifact_key = _rime.derive_target_artifact_key
 fresh_local_exec_key = _rime.fresh_local_exec_key
 emit_gemm_bf16_leaf = _rime.emit_gemm_bf16_leaf
@@ -409,18 +411,40 @@ def install_bundle_refs(bundle_bytes: bytes) -> tuple[KernelImageRef, ...]:
     )
 
 
-def gemm_bf16_leaf_schedule_key(target_sm: str) -> str:
-    """Deterministic compiler-free lookup key for the Vertical Slice #1 BF16 GEMM leaf schedule.
+def _requested_toolchain_identity(ptxas_path: str | None) -> str:
+    """Toolchain identity available WITHOUT launching `ptxas`.
 
-    Depends strictly on semantic identity, explicit target SM, target facts, schedule/tile config,
-    options, and ABI/schema/rule revisions — zero `ptxas` execution required.
+    When an explicit assembler binary is requested (`ptxas_path` or `DEW_PTXAS`), fingerprints its
+    actual binary bytes via streaming BLAKE3 so two distinct assemblers never collide on a preassembly
+    lookup. When no explicit assembler is requested, uses the compiler-free default toolchain slot.
     """
+    explicit = ptxas_path if ptxas_path is not None else os.environ.get("DEW_PTXAS")
+    if explicit:
+        return f"explicit_ptxas:{blake3_file(str(Path(explicit)))}"
+    return "default_toolchain"
+
+
+def gemm_bf16_leaf_schedule_key(
+    target_sm: str,
+    *,
+    ptxas_path: str | None = None,
+    ptx_source: str | None = None,
+) -> str:
+    """Deterministic preassembly lookup key for the Vertical Slice #1 BF16 GEMM leaf.
+
+    Keyed on the ACTUAL emitted PTX body digest (`emit_gemm_bf16_leaf(target_sm)`), emitter build
+    version (`RIME_CORE_VERSION`), explicit target SM, schedule/tile config, options, ABI/schema
+    revisions, and requested assembler binary identity — all computed without launching `ptxas`.
+    """
+    ptx = emit_gemm_bf16_leaf(target_sm) if ptx_source is None else ptx_source
+    ptx_digest = blake3_domain_bytes("dew.ptx.source.v1", ptx.encode("utf-8"))
+    toolchain_id = _requested_toolchain_identity(ptxas_path)
     payload = (
-        f"sem=bf16_matmul_f32acc|sm={target_sm}|tile={GEMM_LEAF_TILE}|smem={GEMM_LEAF_SMEM_BYTES}"
-        f"|cluster=0,0,0|scalar_smem_bf16|opt=-O3|abi={LAUNCH_ABI_VERSION}"
-        f"|schema={BUNDLE_SCHEMA_VERSION}|rules=1"
+        f"ptx={ptx_digest}|core={RIME_CORE_VERSION}|sm={target_sm}|tile={GEMM_LEAF_TILE}"
+        f"|smem={GEMM_LEAF_SMEM_BYTES}|cluster=0,0,0|opt=-O3|abi={LAUNCH_ABI_VERSION}"
+        f"|schema={BUNDLE_SCHEMA_VERSION}|toolchain={toolchain_id}"
     ).encode("utf-8")
-    return blake3_domain_bytes("dew.slice1.gemm_bf16_leaf.sched.v1", payload)
+    return blake3_domain_bytes("dew.slice1.gemm_bf16_leaf.sched.v2", payload)
 
 
 def compile_gemm_bf16_leaf(
@@ -496,7 +520,10 @@ def compile_gemm_bf16_leaf(
         uses_pdl=False,
         required_features=0,
     )
-    install_schedule_ref(gemm_bf16_leaf_schedule_key(target_sm), image_digest)
+    install_schedule_ref(
+        gemm_bf16_leaf_schedule_key(target_sm, ptxas_path=ptxas_path, ptx_source=ptx),
+        image_digest,
+    )
     raw_sass = assembled["sass"]
     sass_record = (
         None
@@ -537,7 +564,9 @@ def resolve_gemm_bf16_leaf_image(
     """Resolves a verified Slice #1 image compiler-free from in-memory or persistent cache first;
     only invokes `ptxas` on a genuine cache miss. Tampered or missing referenced blobs fail loudly."""
     sync_persistent_cache_dir()
-    cached = lookup_schedule_ref_verified(gemm_bf16_leaf_schedule_key(target_sm))
+    cached = lookup_schedule_ref_verified(
+        gemm_bf16_leaf_schedule_key(target_sm, ptxas_path=ptxas_path)
+    )
     if cached is not None:
         return KernelImageRef(
             target_sm=cached["target_sm"],
@@ -682,11 +711,46 @@ def _extract_descriptor_from_hlo_backend_config(raw_cfg: bytes | str) -> str:
         return _decode_dict_attr_descriptor(ir.DictAttr(attr))
 
 
+def custom_call_digest(op) -> tuple[str, bool] | None:
+    """If `op` is a typed Rime `stablehlo.custom_call`, decodes and BLAKE3-verifies its
+    `rime_launch_desc` and returns `(image_digest, is_cuda_target)`; returns `None` otherwise."""
+    from jax.extend.mlir import ir
+
+    operation = op.operation if hasattr(op, "operation") else op
+    if operation.name != "stablehlo.custom_call":
+        return None
+    if "call_target_name" not in operation.attributes:
+        return None
+    target_name = ir.StringAttr(operation.attributes["call_target_name"]).value
+    if target_name not in _RIME_TARGETS:
+        return None
+    if "mhlo.backend_config" in operation.attributes:
+        cfg_attr = operation.attributes["mhlo.backend_config"]
+    elif "backend_config" in operation.attributes:
+        cfg_attr = operation.attributes["backend_config"]
+    else:
+        raise ValueError(
+            f"Rime stablehlo.custom_call `{target_name}` missing backend_config attribute"
+        )
+    if ir.DictAttr.isinstance(cfg_attr):
+        digest = _decode_dict_attr_descriptor(ir.DictAttr(cfg_attr))
+    elif ir.StringAttr.isinstance(cfg_attr):
+        parsed_attr = ir.Attribute.parse(
+            ir.StringAttr(cfg_attr).value, context=operation.context
+        )
+        if not ir.DictAttr.isinstance(parsed_attr):
+            raise ValueError("Rime stablehlo.custom_call backend_config is not a DictAttr")
+        digest = _decode_dict_attr_descriptor(ir.DictAttr(parsed_attr))
+    else:
+        raise ValueError(
+            f"unsupported backend_config attribute type on `{target_name}`: {cfg_attr}"
+        )
+    return digest, target_name == CUDA_TARGET_NAME
+
+
 def _manifest_from_mlir_module(module) -> tuple[tuple[str, ...], bool]:
     """Walks ONLY typed `stablehlo.custom_call` ops in `module` (ignoring all constants/data) and
     returns `(sorted_unique_image_digests, references_cuda_target)`."""
-    from jax.extend.mlir import ir
-
     digests: set[str] = set()
     saw_cuda = False
     stack = list(module.operation.regions)
@@ -696,37 +760,18 @@ def _manifest_from_mlir_module(module) -> tuple[tuple[str, ...], bool]:
             for op in block.operations:
                 operation = op.operation
                 stack.extend(operation.regions)
-                if operation.name != "stablehlo.custom_call":
-                    continue
-                if "call_target_name" not in operation.attributes:
-                    continue
-                target_name = ir.StringAttr(operation.attributes["call_target_name"]).value
-                if target_name not in _RIME_TARGETS:
-                    continue
-                if target_name == CUDA_TARGET_NAME:
-                    saw_cuda = True
-                if "mhlo.backend_config" in operation.attributes:
-                    cfg_attr = operation.attributes["mhlo.backend_config"]
-                elif "backend_config" in operation.attributes:
-                    cfg_attr = operation.attributes["backend_config"]
-                else:
-                    raise ValueError(
-                        f"Rime stablehlo.custom_call `{target_name}` missing backend_config attribute"
-                    )
-                if ir.DictAttr.isinstance(cfg_attr):
-                    digests.add(_decode_dict_attr_descriptor(ir.DictAttr(cfg_attr)))
-                elif ir.StringAttr.isinstance(cfg_attr):
-                    parsed_attr = ir.Attribute.parse(
-                        ir.StringAttr(cfg_attr).value, context=operation.context
-                    )
-                    if not ir.DictAttr.isinstance(parsed_attr):
-                        raise ValueError("Rime stablehlo.custom_call backend_config is not a DictAttr")
-                    digests.add(_decode_dict_attr_descriptor(ir.DictAttr(parsed_attr)))
-                else:
-                    raise ValueError(
-                        f"unsupported backend_config attribute type on `{target_name}`: {cfg_attr}"
-                    )
+                found = custom_call_digest(operation)
+                if found is not None:
+                    digest, is_cuda = found
+                    digests.add(digest)
+                    saw_cuda |= is_cuda
     return tuple(sorted(digests)), saw_cuda
+
+
+def record_compiled_manifest(compiled: jax.stages.Compiled, digests: tuple[str, ...]) -> None:
+    """Records the authoritative lowering-time Rime image manifest for `compiled`."""
+    with _COMPILED_MANIFESTS_LOCK:
+        _COMPILED_MANIFESTS[compiled] = digests
 
 
 def attach_compiled_manifest(
@@ -738,8 +783,7 @@ def attach_compiled_manifest(
     when the compiled XLA HLO exceeds the 2 GiB protobuf serialization limit."""
     module = lowered.compiler_ir(dialect="stablehlo")
     digests, _ = _manifest_from_mlir_module(module)
-    with _COMPILED_MANIFESTS_LOCK:
-        _COMPILED_MANIFESTS[compiled] = digests
+    record_compiled_manifest(compiled, digests)
     return digests
 
 
@@ -748,8 +792,7 @@ def compile_with_manifest(lowered: jax.stages.Lowered, *args, **kwargs) -> jax.s
     module = lowered.compiler_ir(dialect="stablehlo")
     digests, _ = _manifest_from_mlir_module(module)
     compiled = lowered.compile(*args, **kwargs)
-    with _COMPILED_MANIFESTS_LOCK:
-        _COMPILED_MANIFESTS[compiled] = digests
+    record_compiled_manifest(compiled, digests)
     return compiled
 
 

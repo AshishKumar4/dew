@@ -82,10 +82,15 @@ a_npy = Path(sys.argv[2])
 b_npy = Path(sys.argv[3])
 out_npy = Path(sys.argv[4])
 
+# Prepare input arrays BEFORE registering the cache-hit listener so unrelated bfloat16 conversion
+# compiles cannot inflate the hit count; bracket ONLY `fn.lower(a, b).compile()`.
+a = jax.block_until_ready(jnp.asarray(np.load(a_npy), dtype=jnp.bfloat16))
+b = jax.block_until_ready(jnp.asarray(np.load(b_npy), dtype=jnp.bfloat16))
+
 # Exact same ordinary jax.jit call — ZERO compiled_image arg, ZERO sidecar ref JSON, ZERO manual install.
 @jax.jit
-def fn(a, b):
-    return _rime.gemm_bf16_leaf(a, b, target_sm=target_sm, platform="cpu")
+def fn(x, y):
+    return _rime.gemm_bf16_leaf(x, y, target_sm=target_sm, platform="cpu")
 
 hits = [0]
 def _on_event(name):
@@ -93,10 +98,9 @@ def _on_event(name):
         hits[0] += 1
 
 jax.monitoring.register_event_listener(_on_event)
-compiled = fn.lower(
-    jax.ShapeDtypeStruct((48, 64), jnp.bfloat16),
-    jax.ShapeDtypeStruct((64, 32), jnp.bfloat16),
-).compile()
+compiled = fn.lower(a, b).compile()
+compile_hits = hits[0]
+
 # Prove Executable.of extracts manifest strictly from typed HLO custom-call protos, never as_text().
 compiled.as_text = lambda *_a, **_kw: None  # type: ignore[method-assign]
 exec_pkg = ahead.Executable.of(compiled)
@@ -105,12 +109,10 @@ schema_ver, digests = _rime.inspect_kernel_bundle(exec_pkg.kernel_bundle)
 assert schema_ver == _rime.BUNDLE_SCHEMA_VERSION
 assert len(digests) == 1
 
-a = jnp.asarray(np.load(a_npy), dtype=jnp.bfloat16)
-b = jnp.asarray(np.load(b_npy), dtype=jnp.bfloat16)
 res = np.asarray(compiled(a, b), dtype=np.float32)
 np.save(out_npy, res)
 print(json.dumps({
-    "cache_hits": hits[0],
+    "cache_hits": compile_hits,
     "digest": digests[0],
     "registry": _rime.image_registry_count(),
     "shape": list(res.shape),
@@ -560,10 +562,41 @@ def test_post_transform_region_arena_capture() -> None:
         v_cur = v_nxt
     cap_many = _rime.capture_closed_jaxpr(jcore.Jaxpr([], [v_start], [v_cur], many_eqns))
     assert cap_many.portable
-    # Each equation adds 1 pair + 1 int leaf, plus 1 shared_tag (2 nodes) -> ~2*N + 2 visited nodes,
-    # strictly O(V + E) in ONE finalize_many pass (quadratic would be > 500,000 visits).
-    assert cap_many.param_canon_stats["nodes_visited"] <= 4 * n_tiny, cap_many.param_canon_stats
-    assert cap_many.param_canon_stats["edges_visited"] <= 4 * n_tiny, cap_many.param_canon_stats
+    # Honest total visits (Tarjan + DAG hash) stay strictly O(V + E), never Theta(N^2).
+    assert cap_many.param_canon_stats["nodes_visited"] <= 6 * n_tiny, cap_many.param_canon_stats
+    assert cap_many.param_canon_stats["edges_visited"] <= 6 * n_tiny, cap_many.param_canon_stats
+    assert cap_many.param_canon_stats["encoded_bytes"] < 512 * n_tiny, cap_many.param_canon_stats
+
+    # Overlapping cyclic multi-root stress directly through region capture: N distinct equation
+    # params entering ALL N vertices of ONE N-node single-anchor ring MUST stay sub-quadratic in
+    # both actual visits and encoded_bytes (Theta(N^2) would exceed N^2 = 65,536 visits & MBs).
+    n_ring = 256
+    ring_nodes: list[list[object]] = [["anchor"] if i == 0 else [] for i in range(n_ring)]
+    for i in range(n_ring):
+        ring_nodes[i].append(ring_nodes[(i + 1) % n_ring])
+    vr_cur = jcore.Var(base_aval)
+    vr_start = vr_cur
+    ring_eqns = []
+    for i in range(n_ring):
+        vr_nxt = jcore.Var(base_aval)
+        ring_eqns.append(
+            jcore.new_jaxpr_eqn([vr_cur], [vr_nxt], dummy_prim, {"entry": ring_nodes[i]}, jcore.no_effects)
+        )
+        vr_cur = vr_nxt
+    cap_ring = _rime.capture_closed_jaxpr(jcore.Jaxpr([], [vr_start], [vr_cur], ring_eqns))
+    assert cap_ring.portable
+    assert cap_ring.param_canon_stats["nodes_visited"] < 16 * n_ring, cap_ring.param_canon_stats
+    assert cap_ring.param_canon_stats["edges_visited"] < 16 * n_ring, cap_ring.param_canon_stats
+    assert cap_ring.param_canon_stats["encoded_bytes"] < 1024 * n_ring, cap_ring.param_canon_stats
+    # Swapping two distinct entry positions into the ring MUST change the region semantic key.
+    ring_eqns_swapped = list(ring_eqns)
+    ring_eqns_swapped[0] = jcore.new_jaxpr_eqn(
+        ring_eqns[0].invars, ring_eqns[0].outvars, dummy_prim, {"entry": ring_nodes[1]}, jcore.no_effects
+    )
+    cap_ring_swapped = _rime.capture_closed_jaxpr(
+        jcore.Jaxpr([], [vr_start], [vr_cur], ring_eqns_swapped)
+    )
+    assert cap_ring.semantic_key != cap_ring_swapped.semantic_key
 
 
 def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) -> None:
@@ -691,8 +724,12 @@ def test_abi_proof_multi_site_dedup_and_bundle_integrity(tmp_path) -> None:
     assert schema_ver == _rime.BUNDLE_SCHEMA_VERSION
     assert bundle_digests == [img_a.image_digest]
 
-    # When XLA HLO is unavailable (>2 GiB serialization limit -> compiled_modules returns None),
-    # bundle_for_compiled / Executable.of MUST fail loudly unless a lowering manifest is attached.
+    # When XLA HLO is unavailable (>2 GiB serialization limit -> compiled_modules returns None):
+    # 1. A raw `lowered.compile()` without a lowering manifest MUST fail closed;
+    # 2. Dew's live `compiling.xla_compiled(lowered, None)` seam automatically records the
+    #    authoritative lowering-time manifest in `_requirements(lowered)` so `ahead.Executable.of`
+    #    succeeds with the exact multiplicity-1 bundle even when HLO serialization returns None!
+    from dew.nn.kernels.templates import compiling
     from dew.telemetry import hlo as telemetry_hlo
 
     orig_compiled_modules = telemetry_hlo.compiled_modules
@@ -703,14 +740,28 @@ def test_abi_proof_multi_site_dedup_and_bundle_integrity(tmp_path) -> None:
         with pytest.raises(RuntimeError, match="lowering-time manifest"):
             ahead.Executable.of(compiled)
 
-        attached = _rime.attach_compiled_manifest(compiled, lowered)
-        assert attached == (img_a.image_digest,)
-        exec_with_manifest = ahead.Executable.of(compiled)
-        assert exec_with_manifest.kernel_bundle is not None
-        _, m_digests = _rime.inspect_kernel_bundle(exec_with_manifest.kernel_bundle)
-        assert m_digests == [img_a.image_digest]
+        with uncached():
+            compiled_live = compiling.xla_compiled(lowered, None)
+        exec_from_live = ahead.Executable.of(compiled_live)
+        assert exec_from_live.kernel_bundle is not None
+        _, live_digests = _rime.inspect_kernel_bundle(exec_from_live.kernel_bundle)
+        assert live_digests == [img_a.image_digest]
     finally:
         telemetry_hlo.compiled_modules = orig_compiled_modules
+
+    # Preassembly schedule key MUST incorporate emitted PTX content AND explicit assembler identity
+    # (without launching ptxas), so a changed PTX body or different ptxas binary never hits stale cache.
+    base_ptx = _rime.emit_gemm_bf16_leaf("sm_90a")
+    k_default = _rime.gemm_bf16_leaf_schedule_key("sm_90a")
+    k_changed_ptx = _rime.gemm_bf16_leaf_schedule_key("sm_90a", ptx_source=base_ptx + "\n// changed\n")
+    assert k_default != k_changed_ptx
+    fake_ptxas_a = tmp_path / "ptxas_a"
+    fake_ptxas_b = tmp_path / "ptxas_b"
+    fake_ptxas_a.write_bytes(b"assembler-binary-a")
+    fake_ptxas_b.write_bytes(b"assembler-binary-b")
+    k_asm_a = _rime.gemm_bf16_leaf_schedule_key("sm_90a", ptxas_path=str(fake_ptxas_a))
+    k_asm_b = _rime.gemm_bf16_leaf_schedule_key("sm_90a", ptxas_path=str(fake_ptxas_b))
+    assert len({k_default, k_asm_a, k_asm_b}) == 3
 
     # Persistent-cache write failure must propagate loudly instead of silently publishing an
     # unusable cold artifact.
@@ -1014,6 +1065,61 @@ def test_compiler_free_persistent_cache_hit_and_raw_jax_export(tmp_path) -> None
         cache_dir=pcache,
     )
     assert tamper_ref_res["failed"] is True and tamper_ref_res["execute_calls"] == 0, tamper_ref_res
+
+    # Switching persistent cache directory A -> B within one process MUST write-through the reused
+    # image + schedule ref into B so a compiler-free fresh consumer pointed ONLY at B hits cleanly!
+    switch_a = tmp_path / "xla_switch_a"
+    switch_b = tmp_path / "xla_switch_b"
+    switch_out_b = tmp_path / "switch_b_out.npy"
+    switch_producer = """
+import json, sys
+import jax, jax.numpy as jnp, numpy as np
+from jax.experimental.compilation_cache import compilation_cache
+from dew import _rime
+
+jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
+jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
+dir_a, dir_b, target_sm, a_npy, b_npy, scratch = sys.argv[1:7]
+
+@jax.jit
+def fn(a, b):
+    return _rime.gemm_bf16_leaf(a, b, target_sm=target_sm, platform="cpu", scratch_dir=scratch)
+
+a = jax.block_until_ready(jnp.asarray(np.load(a_npy), dtype=jnp.bfloat16))
+b = jax.block_until_ready(jnp.asarray(np.load(b_npy), dtype=jnp.bfloat16))
+jax.config.update("jax_compilation_cache_dir", dir_a)
+compilation_cache.reset_cache()
+_ = fn.lower(a, b).compile()(a, b).block_until_ready()
+# Switch cache A -> B in the SAME process; in-memory ref reuse must write-through to B!
+jax.config.update("jax_compilation_cache_dir", dir_b)
+compilation_cache.reset_cache()
+jax.clear_caches()
+_ = fn.lower(a, b).compile()(a, b).block_until_ready()
+print(json.dumps({"ok": True}))
+"""
+    sw_prod = fresh(
+        switch_producer,
+        str(switch_a),
+        str(switch_b),
+        "sm_90a",
+        str(a_file),
+        str(b_file),
+        str(tmp_path),
+        platforms="cpu",
+        cache_dir=switch_a,
+    )
+    assert sw_prod["ok"] is True
+    hit_b = fresh(
+        _PERSISTENT_CACHE_HIT_CONSUMER,
+        "sm_90a",
+        str(a_file),
+        str(b_file),
+        str(switch_out_b),
+        platforms="cpu",
+        cache_dir=switch_b,
+    )
+    assert hit_b["cache_hits"] >= 1 and hit_b["digest"] == prod_res["digest"], hit_b
+    assert np.array_equal(np.load(switch_out_b), np.load(prod_out))
 
     # 2. Explicit sidecar raw jax.export.export(...).serialize() + atomic KernelBundle interop.
     ptxas_path, _ = _rime.resolve_cuda_tools()

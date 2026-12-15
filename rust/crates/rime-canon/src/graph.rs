@@ -1,17 +1,15 @@
-//! Unconditional `O(V + E + B)` canonical graph codec and Merkle digester (`CANON_VERSION = 2`).
+//! Unconditional `O((V + E) log V + B)` canonical graph codec and Merkle digester (`CANON_VERSION = 3`).
 //!
 //! Design invariants:
-//! - Every `(object, policy_context)` pair is captured into the arena at most once (`O(V + E)` graph
-//!   visits and `O(V + E + B)` total work for `B` payload bytes read/hashed).
-//! - Iterative Tarjan SCC decomposition and iterative hashing/encoding use explicit heap stacks
+//! - Every `(object, policy_context)` pair is captured into the arena at most once.
+//! - Iterative Tarjan SCC decomposition and iterative hashing/refinement use explicit heap stacks
 //!   only (zero host recursion, safe on chains of depth 100,000+).
-//! - Pure acyclic subgraphs (`!reaches_cycle[u]`) hash bottom-up by content alone (`dew.canon.dag.v2`),
+//! - Pure acyclic subgraphs and non-cyclic bridge nodes hash bottom-up by content (`dew.canon.dag.v3`),
 //!   preserving exact acyclic value-sharing semantics (aliased and equal copied subgraphs hash identically).
-//! - Cyclic-reaching nodes (`reaches_cycle[u]`) receive deterministic DFS preorder local ordinals
-//!   `0..C-1` and encode local references alongside pure Merkle digests of acyclic children
-//!   (`dew.canon.cyc.v2`). Work and encoded byte size are strictly `O(V + E + B)` even on a
-//!   `k`-diamond cyclic ladder (`3k+1` vertices, `4k+1` edges, `2^k` root-return paths) and
-//!   multi-entry cyclic SCCs.
+//! - Each nontrivial cyclic SCC is canonicalized ONCE via deterministic ordered-edge Hopcroft /
+//!   Paige-Tarjan partition refinement (`dew.canon.scc.v3` + `dew.canon.scc_entry.v3`), guaranteeing
+//!   `O((V + E) log V + B)` time and `O(V + E + B)` encoded bytes even for `k`-diamond cyclic ladders
+//!   (`2^k` cycles) and `N` distinct overlapping roots entering `N` vertices of one `N`-node cyclic SCC.
 
 use std::collections::HashMap;
 
@@ -20,8 +18,8 @@ use thiserror::Error;
 use crate::cert::{BatchCanonResult, GraphView, canonicalize_graph, canonicalize_graph_many};
 use crate::framing::to_hex;
 
-/// Versioned persisted identity format for local-ordinal cyclic topology + acyclic Merkle DAGs.
-pub const CANON_VERSION: u32 = 2;
+/// Versioned persisted identity format for canonical cyclic SCC quotients + acyclic Merkle DAGs.
+pub const CANON_VERSION: u32 = 3;
 
 /// Compact handle to a node inside a `CanonArena`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -350,10 +348,13 @@ mod tests {
         for &k in &[10usize, 50, 500] {
             let (arena, root) = build_cyclic_ladder(k, None);
             let res = arena.finalize(root).unwrap();
+            let v = 3 * k + 1;
+            let e = 4 * k + 1;
             assert_eq!(res.version, CANON_VERSION);
-            assert_eq!(res.stats.nodes_visited, 3 * k + 1);
-            assert_eq!(res.stats.edges_visited, 4 * k + 1);
-            assert_eq!(res.stats.cyclic_nodes, 3 * k + 1);
+            // Honest total visits across Tarjan + SCC local hash + SCC quotient encode (`3*V`, `3*E`).
+            assert_eq!(res.stats.nodes_visited, 3 * v);
+            assert_eq!(res.stats.edges_visited, 3 * e);
+            assert_eq!(res.stats.cyclic_nodes, v);
             assert_eq!(res.stats.acyclic_nodes, 0);
             if prev_bytes > 0 {
                 // `k` grows by 5x then 10x; encoded bytes must stay strictly linear (< 15x).
@@ -383,8 +384,9 @@ mod tests {
             prev = cur;
         }
         let res = arena.finalize(prev).unwrap();
-        assert_eq!(res.stats.nodes_visited, depth + 1);
-        assert_eq!(res.stats.edges_visited, depth);
+        // Tarjan + DAG hash visit each node and edge once each (`2*(depth+1)`, `2*depth`).
+        assert_eq!(res.stats.nodes_visited, 2 * (depth + 1));
+        assert_eq!(res.stats.edges_visited, 2 * depth);
         assert_eq!(res.stats.acyclic_nodes, depth + 1);
         assert_eq!(res.stats.cyclic_nodes, 0);
     }
@@ -417,8 +419,8 @@ mod tests {
         let shared_res = shared.finalize(cur).unwrap();
         let expanded_res = expanded.finalize(exp_root).unwrap();
         assert_eq!(shared_res.digest, expanded_res.digest);
-        assert_eq!(shared_res.stats.nodes_visited, 7);
-        assert_eq!(expanded_res.stats.nodes_visited, 127);
+        assert_eq!(shared_res.stats.nodes_visited, 14);
+        assert_eq!(expanded_res.stats.nodes_visited, 254);
     }
 
     #[test]
@@ -436,8 +438,8 @@ mod tests {
         arena.set_children(root, &cycle).unwrap();
 
         let res = arena.finalize(root).unwrap();
-        assert_eq!(res.stats.nodes_visited, n + 1);
-        assert_eq!(res.stats.edges_visited, 2 * n);
+        assert_eq!(res.stats.nodes_visited, 3 * n + 2);
+        assert_eq!(res.stats.edges_visited, 5 * n);
         assert_eq!(res.stats.cyclic_nodes, n + 1);
     }
 
@@ -466,7 +468,6 @@ mod tests {
             arena.set_children(pair, &[leaf, shared_leaf]).unwrap();
             roots.push(pair);
         }
-        // Add two disjoint 2-cycles to prove scratch reset is exact and O(|cyclic|).
         for tag in [b"cycA", b"cycB"] {
             let u = arena.alloc_node(NodeKind::Sequence, tag);
             let v = arena.alloc_node(NodeKind::Str, tag);
@@ -477,16 +478,146 @@ mod tests {
 
         let batch = arena.finalize_many(&roots).unwrap();
         assert_eq!(batch.digests.len(), roots.len());
-        // Total visits MUST be O(V + E) across all 2002 roots, NOT Theta(N^2)!
-        assert_eq!(batch.stats.nodes_visited, 1 + 2000 * 2 + 4);
-        assert_eq!(batch.stats.edges_visited, 2000 * 2 + 4);
+        assert_eq!(batch.stats.acyclic_nodes, 1 + 2000 * 2);
         assert_eq!(batch.stats.cyclic_nodes, 4);
+        assert!(batch.stats.nodes_visited <= 4 * (1 + 2000 * 2 + 4));
+        assert!(batch.stats.edges_visited <= 4 * (2000 * 2 + 4));
 
-        // Spot-check bit-for-bit equality against single-root finalize on acyclic + cyclic roots.
         for &idx in &[0usize, 1, 999, 1999, 2000, 2001] {
             let single = arena.finalize(roots[idx]).unwrap();
             assert_eq!(batch.digests[idx], single.digest);
         }
         assert_ne!(batch.digests[2000], batch.digests[2001]);
+    }
+
+    #[test]
+    fn overlapping_cyclic_roots_on_ring_scale_subquadratically() {
+        // N = 1,000 distinct roots entering ALL N vertices of ONE N-node ring:
+        // (a) single-anchor ring (adversarial for naive WL: 1 marked node, N-1 identical nodes)
+        //     exercises Hopcroft smaller-half splitting in O(N), NOT Theta(N^2)!
+        let n = 1000usize;
+        let mut arena = CanonArena::new();
+        let mut ring = Vec::with_capacity(n);
+        for i in 0..n {
+            let lbl = if i == 0 { b"anchor".as_slice() } else { b"".as_slice() };
+            ring.push(arena.alloc_node(NodeKind::Sequence, lbl));
+        }
+        for i in 0..n {
+            arena.set_children(ring[i], &[ring[(i + 1) % n]]).unwrap();
+        }
+        let batch = arena.finalize_many(&ring).unwrap();
+        assert_eq!(batch.digests.len(), n);
+        // Every entry position has a unique distance to the anchor -> N distinct digests!
+        let unique: std::collections::HashSet<[u8; 32]> = batch.digests.iter().copied().collect();
+        assert_eq!(unique.len(), n);
+        // Honest visit and encoded-byte counts MUST stay O(N), nowhere near Theta(N^2) = 1,000,000!
+        assert!(
+            batch.stats.nodes_visited < 10 * n,
+            "expected O(N) visits for 1000-root single-anchor ring, got {}",
+            batch.stats.nodes_visited
+        );
+        assert!(
+            batch.stats.edges_visited < 10 * n,
+            "expected O(N) edge visits for 1000-root single-anchor ring, got {}",
+            batch.stats.edges_visited
+        );
+        assert!(
+            batch.stats.encoded_bytes < 512 * (n as u64),
+            "expected O(N) encoded bytes for 1000-root ring, got {}",
+            batch.stats.encoded_bytes
+        );
+        // Spot-check exact parity with single-root finalize!
+        for &idx in &[0usize, 1, 500, 999] {
+            assert_eq!(batch.digests[idx], arena.finalize(ring[idx]).unwrap().digest);
+        }
+    }
+
+    #[test]
+    fn cyclic_canon_is_isomorphism_invariant_and_distinguishes_topology() {
+        // 1-cycle vs 2-cycle vs 3-cycle of identical nodes MUST produce 3 distinct digests.
+        let mut a1 = CanonArena::new();
+        let n0 = a1.alloc_node(NodeKind::Sequence, b"");
+        a1.set_children(n0, &[n0]).unwrap();
+        let d1 = a1.finalize(n0).unwrap().digest;
+
+        let mut a2 = CanonArena::new();
+        let x0 = a2.alloc_node(NodeKind::Sequence, b"");
+        let x1 = a2.alloc_node(NodeKind::Sequence, b"");
+        a2.set_children(x0, &[x1]).unwrap();
+        a2.set_children(x1, &[x0]).unwrap();
+        let d2 = a2.finalize(x0).unwrap().digest;
+        assert_eq!(d2, a2.finalize(x1).unwrap().digest); // automorphic vertices match
+
+        let mut a3 = CanonArena::new();
+        let y0 = a3.alloc_node(NodeKind::Sequence, b"");
+        let y1 = a3.alloc_node(NodeKind::Sequence, b"");
+        let y2 = a3.alloc_node(NodeKind::Sequence, b"");
+        a3.set_children(y0, &[y1]).unwrap();
+        a3.set_children(y1, &[y2]).unwrap();
+        a3.set_children(y2, &[y0]).unwrap();
+        let d3 = a3.finalize(y0).unwrap().digest;
+        assert_ne!(d1, d2);
+        assert_ne!(d2, d3);
+        assert_ne!(d1, d3);
+
+        // Self-loop vs cross-edge position ordering MUST be distinguished.
+        let mut s_first = CanonArena::new();
+        let sf0 = s_first.alloc_node(NodeKind::Sequence, b"");
+        let sf1 = s_first.alloc_node(NodeKind::Sequence, b"");
+        s_first.set_children(sf0, &[sf0, sf1]).unwrap();
+        s_first.set_children(sf1, &[sf1, sf0]).unwrap();
+
+        let mut c_first = CanonArena::new();
+        let cf0 = c_first.alloc_node(NodeKind::Sequence, b"");
+        let cf1 = c_first.alloc_node(NodeKind::Sequence, b"");
+        c_first.set_children(cf0, &[cf1, cf0]).unwrap();
+        c_first.set_children(cf1, &[cf0, cf1]).unwrap();
+        assert_ne!(
+            s_first.finalize(sf0).unwrap().digest,
+            c_first.finalize(cf0).unwrap().digest
+        );
+
+        // Intra-vertex child aliasing (`0->(1,1)` vs `0->(1,2)`) MUST be distinguished.
+        let mut dup = CanonArena::new();
+        let dp: Vec<NodeId> = (0..4).map(|_| dup.alloc_node(NodeKind::Sequence, b"")).collect();
+        for i in 0..4 {
+            dup.set_children(dp[i], &[dp[(i + 1) % 4], dp[(i + 1) % 4]]).unwrap();
+        }
+        let mut cayley = CanonArena::new();
+        let cy: Vec<NodeId> = (0..4).map(|_| cayley.alloc_node(NodeKind::Sequence, b"")).collect();
+        for i in 0..4 {
+            cayley.set_children(cy[i], &[cy[(i + 1) % 4], cy[(i + 2) % 4]]).unwrap();
+        }
+        assert_ne!(
+            dup.finalize(dp[0]).unwrap().digest,
+            cayley.finalize(cy[0]).unwrap().digest
+        );
+
+        // Arena vertex-ID permutation invariance on asymmetric single-anchor ring.
+        let mut fwd = CanonArena::new();
+        let f0 = fwd.alloc_node(NodeKind::Sequence, b"head");
+        let f1 = fwd.alloc_node(NodeKind::Sequence, b"");
+        let f2 = fwd.alloc_node(NodeKind::Sequence, b"");
+        let f3 = fwd.alloc_node(NodeKind::Sequence, b"");
+        fwd.set_children(f0, &[f1]).unwrap();
+        fwd.set_children(f1, &[f2]).unwrap();
+        fwd.set_children(f2, &[f3]).unwrap();
+        fwd.set_children(f3, &[f0]).unwrap();
+
+        let mut rev = CanonArena::new();
+        let r2 = rev.alloc_node(NodeKind::Sequence, b"");
+        let r3 = rev.alloc_node(NodeKind::Sequence, b"");
+        let r0 = rev.alloc_node(NodeKind::Sequence, b"head");
+        let r1 = rev.alloc_node(NodeKind::Sequence, b"");
+        rev.set_children(r0, &[r1]).unwrap();
+        rev.set_children(r1, &[r2]).unwrap();
+        rev.set_children(r2, &[r3]).unwrap();
+        rev.set_children(r3, &[r0]).unwrap();
+
+        assert_eq!(fwd.finalize(f0).unwrap().digest, rev.finalize(r0).unwrap().digest);
+        assert_eq!(fwd.finalize(f1).unwrap().digest, rev.finalize(r1).unwrap().digest);
+        assert_eq!(fwd.finalize(f2).unwrap().digest, rev.finalize(r2).unwrap().digest);
+        assert_eq!(fwd.finalize(f3).unwrap().digest, rev.finalize(r3).unwrap().digest);
+        assert_ne!(fwd.finalize(f0).unwrap().digest, fwd.finalize(f1).unwrap().digest);
     }
 }

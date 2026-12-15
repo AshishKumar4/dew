@@ -25,7 +25,7 @@ from jax._src import util as jax_util
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
-from dew import _cache, _records, communicators
+from dew import _cache, _records, _rime, communicators
 from dew._devices import deviceless, xla_flag
 from dew.nn.kernels import generation, targets
 from dew.telemetry import hlo
@@ -381,8 +381,9 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
             if untuned(error.error_code_string, str(error)):
                 raise Untuned(str(error), lowered) from error
             raise
+        needs = _requirements(lowered)
+        _rime.record_compiled_manifest(compiled, tuple(sorted(needs.rime_digests)))
         if devices is not None:
-            needs = _requirements(lowered)
             _CONVOLVING[compiled] = needs.convolution
             if len(devices) > 1:
                 # What a module beyond serializing leaves its admission to read (`communicators.split_over`).
@@ -580,6 +581,8 @@ class _Requirements:
     ieee: bool = False
     collectives: communicators.Stated = dataclasses.field(default_factory=communicators.Stated)
     """The collectives it states itself (`dew.communicators.Stated`)."""
+    rime_digests: set[str] = dataclasses.field(default_factory=set)
+    """The unique Rime custom-call image digests captured at lowering (`dew._rime`)."""
 
 
 @jax_util.weakref_lru_cache(trace_context_in_key=False)
@@ -593,6 +596,10 @@ def _requirements(lowered: jax.stages.Lowered) -> _Requirements:
         match op.name:
             case "stablehlo.convolution":
                 needs.convolution = True
+            case "stablehlo.custom_call":
+                found = _rime.custom_call_digest(op)
+                if found is not None:
+                    needs.rime_digests.add(found[0])
             case "stablehlo.dot_general" if not needs.ieee:
                 types = [ir.RankedTensorType(arg.type).element_type for arg in list(op.operands)[:2]]
                 needs.int8 |= any(isinstance(t, ir.IntegerType) and ir.IntegerType(t).width == 8

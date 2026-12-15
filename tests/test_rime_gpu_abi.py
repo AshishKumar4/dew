@@ -180,9 +180,14 @@ assert _rime.image_registry_count() == 0
 
 target_sm = sys.argv[1]
 
+# Prepare inputs BEFORE registering cache-hit listener so unrelated bfloat16 conversion compiles
+# cannot satisfy `>= 1`; bracket ONLY `fn.lower(a, b).compile()`.
+a = jax.block_until_ready(jnp.asarray(np.load(sys.argv[2]), dtype=jnp.bfloat16))
+b = jax.block_until_ready(jnp.asarray(np.load(sys.argv[3]), dtype=jnp.bfloat16))
+
 @jax.jit
-def fn(a, b):
-    return _rime.gemm_bf16_leaf(a, b, target_sm=target_sm, platform="cuda")
+def fn(x, y):
+    return _rime.gemm_bf16_leaf(x, y, target_sm=target_sm, platform="cuda")
 
 hits = [0]
 def _on_event(name):
@@ -190,14 +195,15 @@ def _on_event(name):
         hits[0] += 1
 
 jax.monitoring.register_event_listener(_on_event)
-a = jnp.asarray(np.load(sys.argv[2]), dtype=jnp.bfloat16)
-b = jnp.asarray(np.load(sys.argv[3]), dtype=jnp.bfloat16)
-res = np.asarray(jax.block_until_ready(fn(a, b)), dtype=np.float32)
+compiled = fn.lower(a, b).compile()
+compile_hits = hits[0]
+
+res = np.asarray(jax.block_until_ready(compiled(a, b)), dtype=np.float32)
 np.save(sys.argv[4], res)
 entry = _rime.lookup_schedule_ref_verified(_rime.gemm_bf16_leaf_schedule_key(target_sm))
 assert entry is not None
 print(json.dumps({
-    "cache_hits": hits[0],
+    "cache_hits": compile_hits,
     "digest": entry["image_digest"],
     "registry": _rime.image_registry_count(),
     "shape": list(res.shape),

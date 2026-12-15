@@ -146,6 +146,21 @@ fn decode_schedule_ref(expected_schedule_key: &[u8; 32], bytes: &[u8]) -> Result
     Ok(digest)
 }
 
+fn persist_schedule_ref_if_configured(
+    schedule_key: &[u8; 32],
+    image_digest: &[u8; 32],
+) -> Result<(), FfiError> {
+    let Some(dir) = persistent_cache_dir() else {
+        return Ok(());
+    };
+    let final_path = schedule_ref_path(&dir, schedule_key);
+    if final_path.is_file() {
+        return Ok(());
+    }
+    let encoded = encode_schedule_ref(schedule_key, image_digest);
+    write_atomic_file(&dir, &final_path, &to_hex(schedule_key), &encoded)
+}
+
 /// Verifies and installs a single kernel image into the registry (and atomically persists it into
 /// the content-addressed persistent image cache if configured, propagating any IO error).
 pub fn install_entry(entry: ImageEntry) -> Result<[u8; 32], FfiError> {
@@ -158,13 +173,15 @@ pub fn install_entry(entry: ImageEntry) -> Result<[u8; 32], FfiError> {
 }
 
 /// Records an authenticated mapping from a compiler-free `schedule_key` to a verified
-/// `image_digest`, persisting `<dir>/<schedule_key>.rimeref` atomically when configured.
+/// `image_digest`, persisting both `<dir>/<digest>.rimekb` and `<dir>/<schedule_key>.rimeref`
+/// atomically into the active persistent cache directory when configured.
 pub fn install_schedule_ref(
     schedule_key: &[u8; 32],
     image_digest: &[u8; 32],
 ) -> Result<(), FfiError> {
-    // Ensure the referenced image is installed and verified first.
-    let _ = get_verified(image_digest)?;
+    // Ensure the referenced image is installed, verified, and present in the active cache dir.
+    let entry = get_verified(image_digest)?;
+    persist_entry_if_configured(&entry)?;
     if let Some(dir) = persistent_cache_dir() {
         let final_path = schedule_ref_path(&dir, schedule_key);
         let encoded = encode_schedule_ref(schedule_key, image_digest);
@@ -179,6 +196,10 @@ pub fn install_schedule_ref(
 
 /// Resolves a verified `ImageEntry` from a compiler-free `schedule_key` without invoking `ptxas`.
 ///
+/// On an in-memory hit, writes through both `<digest>.rimekb` and `<schedule_key>.rimeref` to the
+/// currently active persistent cache directory if not already present there, so switching cache
+/// directories `A -> B` in one process never leaves `B` missing its image/ref for a fresh consumer.
+///
 /// Returns `Ok(None)` on a clean cache miss (no `.rimeref` recorded).
 /// Returns `Err(...)` loudly if a recorded `.rimeref` is corrupted or its referenced `.rimekb`
 /// image is missing or tampered (never silently falls back past integrity failures).
@@ -191,7 +212,10 @@ pub fn lookup_schedule_ref_verified(
             .expect("schedule ref lock poisoned");
         if let Some(digest) = guard.get(schedule_key).copied() {
             drop(guard);
-            return get_verified(&digest).map(Some);
+            let entry = get_verified(&digest)?;
+            persist_entry_if_configured(&entry)?;
+            persist_schedule_ref_if_configured(schedule_key, &digest)?;
+            return Ok(Some(entry));
         }
     }
     let Some(dir) = persistent_cache_dir() else {
@@ -369,5 +393,54 @@ mod tests {
             matches!(res, Err(FfiError::CachePersist(_))),
             "expected CachePersist error when cache dir is a regular file, got {res:?}"
         );
+    }
+
+    #[test]
+    fn switching_persistent_cache_dir_writes_through_in_memory_ref_and_image() {
+        let prev = persistent_cache_dir();
+        let pid = std::process::id();
+        let dir_a = std::env::temp_dir().join(format!("rime_cache_switch_a_{pid}"));
+        let dir_b = std::env::temp_dir().join(format!("rime_cache_switch_b_{pid}"));
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+
+        clear();
+        set_persistent_cache_dir(Some(dir_a.clone()));
+        let cubin = minimal_elf_cubin();
+        let entry = ImageEntry::new_verified(
+            cubin,
+            [0xbb; 32],
+            TargetSm::Sm90a,
+            "rime_switch_test".into(),
+            0,
+            32,
+            0,
+            false,
+            0,
+        )
+        .unwrap();
+        let sched = [0x55u8; 32];
+        let digest = install_entry(entry).unwrap();
+        install_schedule_ref(&sched, &digest).unwrap();
+        assert!(cache_entry_path(&dir_a, &digest).is_file());
+        assert!(schedule_ref_path(&dir_a, &sched).is_file());
+
+        // Switch persistent cache dir A -> B in the same process while image+ref remain in memory.
+        set_persistent_cache_dir(Some(dir_b.clone()));
+        let hit = lookup_schedule_ref_verified(&sched).unwrap().unwrap();
+        assert_eq!(hit.image_digest, digest);
+        // Both image AND schedule ref MUST now be published into B!
+        assert!(cache_entry_path(&dir_b, &digest).is_file());
+        assert!(schedule_ref_path(&dir_b, &sched).is_file());
+
+        // Clear memory completely (simulating fresh consumer pointed ONLY at B) and verify hit.
+        clear();
+        let cold_b = lookup_schedule_ref_verified(&sched).unwrap().unwrap();
+        assert_eq!(cold_b.image_digest, digest);
+
+        clear();
+        set_persistent_cache_dir(prev);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }

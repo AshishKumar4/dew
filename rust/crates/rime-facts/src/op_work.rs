@@ -223,7 +223,8 @@ pub fn is_free_prim(name: &str) -> bool {
             | "load"
             | "store"
             | "swap"
-            | "async_load_tmem"
+            // `jax._src.pallas.mosaic_gpu.primitives.async_load_tmem_p` has `.name == "async_load"`.
+            | "async_load"
             | "async_store_tmem"
             | "get"
             | "program_id"

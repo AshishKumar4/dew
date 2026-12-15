@@ -497,21 +497,32 @@ pub fn reconcile_facts_json(
         }
 
         if row.name == "clockMHz"
-            && let (Some(json_mhz), Some(cat_hz)) = (row.number, target.clock_hz)
+            && let Some(json_mhz) = row.number
         {
-            let cat_mhz = cat_hz / 1e6;
-            if (json_mhz - cat_mhz).abs() > 1.0 {
-                conflicts.push(FactConflict {
-                    field: "clockMHz".into(),
-                    json_value: json_mhz,
-                    catalog_value: cat_mhz,
-                    measured_on: row.measured_on.clone(),
-                    reason: if is_borrowed {
-                        "simulator JSON clock is borrowed from another SKU; native catalog capture stands".into()
-                    } else {
-                        "simulator JSON clock differs from catalog target clock".into()
-                    },
-                });
+            // Match operating-point semantics: an under-load clock measurement reconciles against
+            // `loaded_clock_hz`; nominal/boost clocks reconcile against `clock_hz`.
+            let is_under_load = row.note.to_ascii_lowercase().contains("under load")
+                || row.source_loc.to_ascii_lowercase().contains("under load");
+            let cat_hz_opt = if is_under_load {
+                target.loaded_clock_hz().or(target.clock_hz)
+            } else {
+                target.clock_hz
+            };
+            if let Some(cat_hz) = cat_hz_opt {
+                let cat_mhz = cat_hz / 1e6;
+                if (json_mhz - cat_mhz).abs() > 1.0 {
+                    conflicts.push(FactConflict {
+                        field: "clockMHz".into(),
+                        json_value: json_mhz,
+                        catalog_value: cat_mhz,
+                        measured_on: row.measured_on.clone(),
+                        reason: if is_borrowed {
+                            "simulator JSON clock is borrowed from another SKU; native catalog capture stands".into()
+                        } else {
+                            "simulator JSON clock differs from catalog target clock".into()
+                        },
+                    });
+                }
             }
         }
 
@@ -619,5 +630,26 @@ mod tests {
             reconcile_facts_json(pcie, "h100-pcie", "sm_90"),
             Err(FactsError::SkuMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn rtxpro6000_under_load_clock_reconciles_against_loaded_clock_operating_point() {
+        let rtx = r#"{
+            "part": "rtxpro6000",
+            "sms": 188,
+            "smsps": 4,
+            "clockMHz": 2377,
+            "facts": [
+                {"name": "target", "value": "sm_120a", "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "ptx-isa-9.4", "loc": "sm_120a"}},
+                {"name": "clockMHz", "number": 2377, "kind": "measured", "measuredOn": null, "role": "engine", "source": {"ref": "cuda-smi", "loc": "sm_clock_mhz=2377 under load"}, "note": "operating point: under load"},
+                {"name": "maxClusterCtas", "number": 8, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "blackwell-tuning", "loc": "portable cluster size 8"}}
+            ]
+        }"#;
+        let rep = reconcile_facts_json(rtx, "rtxpro6000", "sm_120a").unwrap();
+        assert!(rep.conflicts.is_empty(), "expected 0 conflicts for matched under-load operating point: {:?}", rep.conflicts);
+        assert_eq!(rep.kind_counts.get("measured"), Some(&1));
+        let sku = target_by_sku("rtxpro6000", "sm_120a").unwrap();
+        assert_eq!(sku.clock_hz, Some(2617e6));
+        assert_eq!(sku.loaded_clock_hz(), Some(2377e6));
     }
 }

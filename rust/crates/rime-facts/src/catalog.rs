@@ -877,6 +877,18 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
             spec.memory = Some(80 * 1_000_000_000);
             spec.dot_merger = true;
             spec.host_links = links_map(&[("NVIDIA A100", 32e9)]);
+            spec.clocked = BTreeMap::from([(
+                "NVIDIA A100-SXM4".into(),
+                Clocked {
+                    step: Some(5.96e-6),
+                    kernel_step: Some(225.3e-9),
+                    product: None,
+                    barrier: None,
+                    copy: Some((41.1e-9, 18.22e-12)),
+                    mma: None,
+                    fence: None,
+                },
+            )]);
         }
         "h100" => {
             spec.device_kind = "NVIDIA H100 80GB HBM3".into();
@@ -1108,12 +1120,17 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
             spec.host_links = links_map(&[("NVIDIA B300", 64e9)]);
         }
         "rtxpro6000" => {
+            // Preserve operating-point semantics: pinned facts carry the measured under-load SM
+            // clock (`2377 MHz`), kept as `Measured.loaded_clock`, while `clock_hz` holds the
+            // documented Server Edition boost clock (`2617 MHz`) with explicit provenance.
+            let under_load_hz = facts.clock_mhz.map(|mhz| mhz * 1e6);
             spec.device_kind = "NVIDIA RTX PRO 6000 Blackwell Server Edition".into();
             spec.dense_peaks = peaks_map(&[(
                 "NVIDIA RTX PRO 6000 Blackwell",
                 &[("bf16", 500e12), ("fp8", 1000e12)],
             )]);
             spec.aliases = str_vec(&["gpu:g4", "g4"]);
+            spec.clock_hz = Some(2617e6);
             spec.memory = Some(96 * 1_000_000_000);
             spec.l2_partitions = None;
             spec.triton_gemm_fusions = true;
@@ -1125,7 +1142,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     bytes_per_second: Some(1.535e12),
                     launch: Some(1.19e-6),
                     handoff: Some(0.50e-6),
-                    loaded_clock: None,
+                    loaded_clock: under_load_hz,
                     l2_bytes_per_second: Some(6.74e12),
                     copy: Some((476.5e-9, 12.90e-12)),
                     summed_walks: false,
@@ -1170,6 +1187,14 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
             "NVIDIA H100 80GB HBM3",
             UnitKind::Hertz,
             "NVIDIA H100 SXM5 sustained datasheet override over boost 1980 MHz",
+        ));
+    } else if sku == "rtxpro6000" {
+        spec.provenance.push(prov(
+            "clock_hz",
+            ProvenanceKind::Documented,
+            "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+            UnitKind::Hertz,
+            "NVIDIA RTX PRO 6000 Blackwell Server Edition datasheet boost clock (2617 MHz); under-load measured clock (2377 MHz) retained in loaded_clock",
         ));
     }
 
