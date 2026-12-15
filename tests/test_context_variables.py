@@ -45,31 +45,12 @@ UNSTATED = frozenset({
     "dew.nn.inspection._LIVE",
     "dew.nn.inspection._POSITIONS",
     "dew.nn.inspection._SCALE",
-    "dew.nn.kernels.launches._GRID",
-    "dew.nn.kernels.launches._INTERPRETING",
-    "dew.nn.kernels.templates.bodies.MOVES",
-    "dew.nn.kernels.templates.bodies.RESIDENT",
-    "dew.nn.kernels.templates.compiling._COMPILED_ONCE",
-    "dew.nn.kernels.templates.emission._COUNTING_HERE",
-    "dew.nn.kernels.templates.emission._LIVE_POINTS",
     "dew.nn.kernels.templates.gemm.quantized._EPILOGUE_LAYOUT",
-    "dew.nn.kernels.templates.kept_lowerings._AXES",
-    "dew.nn.kernels.templates.layout._HELD",
-    "dew.nn.kernels.templates.mosaic.ROLE",
-    "dew.nn.kernels.templates.mosaic._STAGING",
-    "dew.nn.kernels.templates.mosaic_sm100._PRODUCTS",
-    "dew.nn.kernels.templates.mosaic_sm100._TOGETHER",
-    "dew.nn.kernels.templates.mosaic_sm90._AHEAD",
     "dew.nn.kernels.templates.mosaic_tpu._GRID_NAMES",
     "dew.nn.kernels.templates.mosaic_tpu._IN_FLIGHT",
     "dew.nn.kernels.templates.mosaic_tpu._LANDINGS",
-    "dew.nn.kernels.templates.recurrence.chunk_forward.PLANNED",
     "dew.nn.kernels.templates.recurrence.chunk_forward._OBSERVED",
     "dew.nn.kernels.templates.recurrence.mainloop.PLANNED",
-    "dew.nn.kernels.templates.rings._UNREAD",
-    "dew.nn.kernels.templates.scan_counts._AFRESH",
-    "dew.nn.kernels.templates.scan_counts._REPLAYED",
-    "dew.nn.kernels.templates.swizzling._STAGING",
     "dew.nn.kernels.tuning._READING",
     "dew.nn.moe._PASS_WEIGHTS",
     "dew.nn.precision._MARKING",
@@ -111,7 +92,8 @@ def _defined() -> dict[str, contextvars.ContextVar]:
 def test_each_context_variable_of_dews_states_how_a_kernels_price_takes_it():
     """Every context variable a module of Dew's makes is one a price states, leaves out or a model's entry
     states, but those `UNSTATED` holds, each of which states none still."""
+    defined = _defined()  # imported first: a module states its variables as it is imported
     stated = _cache.UNTRACED | _cache.OUTSIDE_PRICING | sharding.STATED | set(options.price_settings())
-    unstated = {name for name, variable in _defined().items() if variable not in stated}
-    assert unstated <= UNSTATED, sorted(unstated - UNSTATED)
-    assert UNSTATED <= unstated, sorted(UNSTATED - unstated)
+    unstated = {name for name, variable in defined.items() if variable not in stated}
+    assert not unstated - UNSTATED, sorted(unstated - UNSTATED)
+    assert not UNSTATED - unstated, sorted(UNSTATED - unstated)

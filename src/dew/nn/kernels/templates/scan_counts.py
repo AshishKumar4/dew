@@ -21,14 +21,15 @@ from collections.abc import Hashable, Iterator
 
 import numpy as np
 
-from dew import _records
+from dew import _cache, _records
 from dew.nn import programs
 from dew.nn.kernels.templates import synchronous as synchronous_waits
 
-_AFRESH: contextvars.ContextVar[bool] = contextvars.ContextVar("scans_afresh", default=False)
+_AFRESH: contextvars.ContextVar[bool] = _cache.untraced(contextvars.ContextVar("scans_afresh", default=False))
 """Whether a scan's count runs its trips however it was counted before (`afresh`)."""
 
-_REPLAYED: contextvars.ContextVar[list | None] = contextvars.ContextVar("scans_replayed", default=None)
+_REPLAYED: contextvars.ContextVar[list | None] = _cache.untraced(
+    contextvars.ContextVar("scans_replayed", default=None))
 """The scans replayed within a `replays` block, each by its equation."""
 
 

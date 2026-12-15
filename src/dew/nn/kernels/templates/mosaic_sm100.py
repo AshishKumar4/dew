@@ -30,7 +30,7 @@ from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew import _records
+from dew import _cache, _records
 from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
     bodies,
@@ -1746,11 +1746,13 @@ class Tcgen05ChunksRescaled(Tcgen05Chunks):
 CHUNKS_RESCALED = Tcgen05ChunksRescaled()
 """tcgen05's chunks for a walk rescaling the sums it keeps (`Tcgen05ChunksRescaled`)."""
 
-_TOGETHER: contextvars.ContextVar[bool] = contextvars.ContextVar("summed_together", default=False)
+_TOGETHER: contextvars.ContextVar[bool] = _cache.outside_pricing(
+    contextvars.ContextVar("summed_together", default=False))
 """Whether groups summed together are being issued (`Tcgen05ChunksIssuer.summed_together`): a product that
 awaits its own (`register_products`, `summed`) is refused there."""
 
-_PRODUCTS: contextvars.ContextVar[dict | None] = contextvars.ContextVar("products", default=None)
+_PRODUCTS: contextvars.ContextVar[dict | None] = _cache.outside_pricing(
+    contextvars.ContextVar("products", default=None))
 """The program's product scratch while it is traced (`Tcgen05ChunksIssuer.products_in`)."""
 
 

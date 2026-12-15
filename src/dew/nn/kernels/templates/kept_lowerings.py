@@ -263,7 +263,8 @@ def _local(key, why: str, eqn) -> tuple[Hashable, bool]:
     return terms.opaque(key), False
 
 
-_AXES: contextvars.ContextVar[dict[int, int] | None] = contextvars.ContextVar("hooked_axes", default=None)
+_AXES: contextvars.ContextVar[dict[int, int] | None] = _cache.outside_pricing(
+    contextvars.ContextVar("hooked_axes", default=None))
 """The mesh axes a hook's body binds by a bare object, by its identity, as `_hook_key` states them: each
 numbered in the order its programs bind them, the slot every use of it (an `axis_index`) is stated by."""
 

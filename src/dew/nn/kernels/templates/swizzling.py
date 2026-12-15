@@ -22,6 +22,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import fragmented_array as mgpu_fragments
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
+from dew import _cache
 from dew.nn.kernels.templates import resources
 
 SWIZZLE_BYTES = 128
@@ -223,7 +224,7 @@ def _key(base: jax_core.Tracer, selected: pallas_core.ExtractAliasedRef | None
 
 _STAGING: contextvars.ContextVar[Mapping[tuple[int, tuple[int, int] | None],
                                          tuple[object, tuple[state_types.Transform, ...]]] | None] = (
-    contextvars.ContextVar("dew_staging", default=None))
+    _cache.outside_pricing(contextvars.ContextVar("dew_staging", default=None)))
 """Each ref an allocation of the trace in progress made (`noting`), by its base ref's identity and the union
 member it is (`_key`, None for a ref of its own), with its base (so its identity is its own while it is
 noted) and its staging's undoing (`staging_of`); none outside any."""

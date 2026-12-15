@@ -16,6 +16,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.experimental.xla_metadata import set_xla_metadata
 
+from dew import _cache
 from dew.nn import programs
 from dew.nn.kernels.templates import kernel_names, outputs
 from dew.nn.sharding import checked, computed_from, per_shard
@@ -205,8 +206,8 @@ class InPlace[Outputs]:
         return self.launch(program, (*self.outputs, *held), aliases, count)
 
 
-_GRID: contextvars.ContextVar[tuple[tuple[str, ...], tuple[int, ...]]] = contextvars.ContextVar(
-    "grid", default=((), ()))
+_GRID: contextvars.ContextVar[tuple[tuple[str, ...], tuple[int, ...]]] = _cache.outside_pricing(
+    contextvars.ContextVar("grid", default=((), ())))
 """The grid's axes by name and its cluster's extents while a Mosaic GPU launch's body traces (`kernel`)."""
 
 
@@ -267,7 +268,8 @@ def _aval(struct: jax.ShapeDtypeStruct) -> jax_core.ShapedArray:
                                 manual_axis_type=struct.manual_axis_type)
 
 
-_INTERPRETING: contextvars.ContextVar[bool | None] = contextvars.ContextVar("interpreting", default=None)
+_INTERPRETING: contextvars.ContextVar[bool | None] = _cache.outside_pricing(
+    contextvars.ContextVar("interpreting", default=None))
 """Whether the launch whose body is tracing runs in Pallas's interpreter (`_traced`, every launch's body);
 None outside any launch's body."""
 
