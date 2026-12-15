@@ -120,9 +120,9 @@ def ranked(held: jax.Array, threshold: jax.Array, base: jax.Array, bound: jax.Ar
     """How many of `decision`'s candidates meet `bound` (the row's count of keys at or above one reaching it;
     of ties below one falling short of it), int32 `[T]` in `blocked(T)`'s layout, every position the same:
     `held` the row's int32 keys, `threshold`, `base` and `bound` each a value every position holds. Each
-    thread counts its own positions against every candidate in its registers, its warp's by `redux.sync`,
-    and the four warps' through `exchanged` (`ranked_scratch`) across one barrier: a decision of `bits`
-    bits, against a barrier and an exchange each bit (`summed`'s)."""
+    thread counts its own positions against every candidate in its registers, its warp's by butterfly
+    shuffles, and the four warps' through `exchanged` (`ranked_scratch`) across one barrier: a decision of
+    `bits` bits, against a barrier and an exchange each bit (`summed`'s)."""
     if interpret:
         candidates = [base ^ offset for offset in decision.offsets]
         if decision.ties:
@@ -171,7 +171,7 @@ def _ranked(held: fa.FragmentedArray, threshold: fa.FragmentedArray, base: fa.Fr
         own = vector.extract(ones, [], [0])
         for i in range(1, count):
             own = arith.addi(own, vector.extract(ones, [], [i]))
-        total = utils.redux(own, native.i32(-1), fa.ReductionKind.ADD)
+        total = utils.warp_tree_reduce(own, arith.addi, WARP)
         # Every lane of a warp holds its total; each writes it, the same word.
         memref.store(total, exchanged, native.indexed(decision.parity, slot, warp))
     utils.warpgroup_barrier()
