@@ -434,13 +434,14 @@ class Loop:
     Its evaluations' caches are each their own (`PassView`), so a cached decode reads what its prefill
     wrote; it takes no step norm, reinjection, implicit step, messages, Euler pass, several blocks, shared
     cache or exit threshold, each of which moves the state some other way or skips an evaluation."""
-    sampler: Literal["fixed", "spread", "rising", "euler", "heun"] = "fixed"
+    sampler: Literal["fixed", "spread", "exp", "rising", "euler", "heun"] = "fixed"
     """How a residual-read loop (`ResidualReads`) walks its later evaluations (`pass_rules.evaluation_plan`):
     `fixed`, each later evaluation from the last estimate (by time, its second pass at τ = 0 and every later
     one at τ = 1), the walk that trains; reading by time alone, `spread`, each from the last estimate at its
     own time spaced from 0 to 1 over `horizon` (`pass_rules.latest_time`), walking, training, gating and
-    driving in pieces as `fixed` does; `rising`, each estimate read on the chord from
-    the first pass's offsets toward it at a later time; `euler`, steps of the flow `z' = G(z, τ) - X` from the
+    driving in pieces as `fixed` does; `exp`, so too, each at its own time `1 - 2^-(step - 1)` toward 1,
+    whatever the count of passes, so a count's walk is a prefix of every longer one's; `rising`, each
+    estimate read on the chord from the first pass's offsets toward it at a later time; `euler`, steps of the flow `z' = G(z, τ) - X` from the
     first pass's offsets, the coda reading the block's input plus its endpoint; `heun`, that flow's
     second-order steps, two evaluations each (an odd count of evaluations). `steps` counts every evaluation,
     the first pass among them, and the times follow from it. Under `euler` and `heun` an evaluation is a step
