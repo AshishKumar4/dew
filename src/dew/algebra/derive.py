@@ -889,9 +889,21 @@ def _axis_moves(primitive, params: Mapping, layout: tuple | None) -> tuple[list[
             if primitive is jax.lax.broadcast_in_dim_p
             else None
         ),
-        permutation=[int(axis) for axis in params["permutation"]] if primitive is jax.lax.transpose_p else None,
-        squeeze_dimensions=[int(axis) for axis in params["dimensions"]] if primitive is jax.lax.squeeze_p else None,
-        reshape_new_sizes=[int(size) for size in params["new_sizes"]] if primitive is jax.lax.reshape_p else None,
+        permutation=(
+            [int(axis) for axis in params["permutation"]]
+            if primitive is jax.lax.transpose_p
+            else None
+        ),
+        squeeze_dimensions=(
+            [int(axis) for axis in params["dimensions"]]
+            if primitive is jax.lax.squeeze_p
+            else None
+        ),
+        reshape_new_sizes=(
+            [int(size) for size in params["new_sizes"]]
+            if primitive is jax.lax.reshape_p
+            else None
+        ),
         reshape_dimensions=(
             [int(axis) for axis in params["dimensions"]]
             if primitive is jax.lax.reshape_p and params.get("dimensions") is not None
@@ -990,7 +1002,7 @@ def _emit_least_facts(builder: ProgramBuilder, region: terms.Region) -> None:
 
 
 def _lag_cancels(region: terms.Region, reductions: tuple[Term, ...], lag: float) -> bool:
-    """Lowers `region` metadata and delegates `Reduction.lag` cancellation legality to Rust `rime_algebra::lag`."""
+    """Lowers `region` metadata and delegates `Reduction.lag` legality to Rust `rime_algebra::lag`."""
     shapes = {terms.key(term): [int(dim) for dim in shape] for term, shape in region.shapes}
     ids: dict[Hashable, int] = {}
     nodes: list[dict[str, object]] = []
@@ -1011,8 +1023,10 @@ def _lag_cancels(region: terms.Region, reductions: tuple[Term, ...], lag: float)
                 text_arg = arg
             elif isinstance(arg, int) and not isinstance(arg, bool):
                 int_arg = arg
-            elif isinstance(arg, tuple) and all(isinstance(v, int) and not isinstance(v, bool) for v in arg):
-                int_vec_arg = [int(v) for v in arg]
+            elif isinstance(arg, tuple):
+                ints = [item for item in arg if isinstance(item, int) and not isinstance(item, bool)]
+                if len(ints) == len(arg):
+                    int_vec_arg = ints
         dtype = region.dtypes.get(named)
         node_id = len(nodes)
         ids[named] = node_id
@@ -1035,13 +1049,17 @@ def _lag_cancels(region: terms.Region, reductions: tuple[Term, ...], lag: float)
         if terms.typed_key(raw):
             literals.append((False, None))
             continue
-        arr = np.asarray(raw)
-        all_zero = not bool(np.any(arr))
+        literal_values = np.asarray(raw)
+        all_zero = not bool(np.any(literal_values))
         pos_max: float | None = None
-        if arr.size and not (jnp.issubdtype(arr.dtype, jnp.complexfloating) or arr.dtype == jax.dtypes.float0):
-            vals = arr.astype(np.float64)
-            if bool(np.all(vals > 0)) and bool(np.all(np.isfinite(vals))):
-                pos_max = float(vals.max())
+        is_nonreal = (
+            jnp.issubdtype(literal_values.dtype, jnp.complexfloating)
+            or literal_values.dtype == jax.dtypes.float0
+        )
+        if literal_values.size and not is_nonreal:
+            numeric = literal_values.astype(np.float64)
+            if bool(np.all(numeric > 0)) and bool(np.all(np.isfinite(numeric))):
+                pos_max = float(numeric.max())
         literals.append((all_zero, pos_max))
     param_moves = [
         None if (mv := _axis_moves(prim, params, region.layouts.get(idx))) is None else list(mv)

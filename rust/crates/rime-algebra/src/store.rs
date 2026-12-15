@@ -165,7 +165,7 @@ fn unique_tmp_nonce_hex(key_digest: &[u8; 32], attempt: u64) -> String {
     let tid = format!("{:?}", std::thread::current().id());
     hasher.update(tid.as_bytes());
     let digest = hasher.finalize();
-    to_hex(&digest.as_bytes()[..16])
+    to_hex(digest.as_bytes())[..32].to_string()
 }
 
 /// Atomically encodes and writes one verified `RIMEDER1` frame to `final_path` via an exclusively

@@ -448,11 +448,9 @@ pub const fn normalize_sign(sign: i8) -> i8 {
 
 impl Apart {
     /// Validates `self.sign ∈ {-1, 0, 1}`.
-    pub const fn validated(self) -> Result<Self, ProofError> {
-        match validate_sign(self.sign) {
-            Ok(_) => Ok(self),
-            Err(e) => Err(e),
-        }
+    pub fn validated(self) -> Result<Self, ProofError> {
+        validate_sign(self.sign)?;
+        Ok(self)
     }
 
     /// Floor where `x >= 2^floor > 0`, else `None`.

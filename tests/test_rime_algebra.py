@@ -103,7 +103,6 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
     )
     region = terms.region(closed, {0: 4.0, 1: 4.0, 2: 4.0})
     target_h100 = setting.target("sm90")
-    target_a100 = setting.target("sm80")
     leaves, params = cost.region_payload(region, target_h100)
     builder = ProgramBuilder()
     engine.emit_bundle(builder, region)
@@ -163,18 +162,25 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
     assert work_bnb == work_milp
     assert work_chk == greedy["total_work"]
 
-    # Native Rust product work (including 1-byte/4-bit dtypes and loud rejection of unknown dtypes),
-    # contraction sums planner, and runtime rule compiler.
+
+def test_native_algebra_product_work_sums_rules_and_scan_schedule():
+    """Native product work (incl. 1-byte/4-bit dtypes), sums planning, runtime rules, and scan schedule."""
+    target_h100 = setting.target("sm90")
+    target_a100 = setting.target("sm80")
     pw_f32 = cost.product_work(64, 128, 64, on=target_h100)
     assert pw_f32.operations == 64 * 128 * 64
     pw_bf16 = cost.product_work(64, 128, 64, dtype=jnp.bfloat16, on=target_h100)
     assert pw_bf16.flops > 0.0
     pw_int4 = cost.product_work(1, 1, 1, dtype=jnp.int4, on=target_h100)
     assert pw_int4.kept_bytes == 2.0
-    pw_e8m0 = _rime.algebra_product_work(1, 1, 1, 1, "float8_e8m0fnu", [], True, None, target_h100)
+    pw_e8m0 = _rime.algebra_product_work(
+        1, 1, 1, 1, "float8_e8m0fnu", [], asks_default=True, dot_arith=None, target=target_h100
+    )
     assert pw_e8m0.kept_bytes == 2.0
     with pytest.raises(ValueError):
-        _rime.algebra_product_work(1, 1, 1, 1, "unknown_fake_dtype", [], True, None, target_h100)
+        _rime.algebra_product_work(
+            1, 1, 1, 1, "unknown_fake_dtype", [], asks_default=True, dot_arith=None, target=target_h100
+        )
     with pytest.raises(ValueError):
         _rime.algebra_price_traced_region(
             '(let x (TermLeaf 0)) (set (rime_root "main") (TermBundle (vec-of x)))',
@@ -219,7 +225,7 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
 
 
 def test_algebra_smt_audit_and_mandatory_z3_proofs():
-    """Every Rust rule action across all compiler + runtime rulesets is accounted for and proven unsat by Z3."""
+    """All compiler and runtime rule actions are accounted for and proven unsat by Z3."""
     audit = _rime.algebra_smt_audit()
     obligations = audit["obligations"]
     classified = audit["classified_non_smt"]

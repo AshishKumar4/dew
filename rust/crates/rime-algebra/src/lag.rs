@@ -280,7 +280,7 @@ impl<'a> Anchored<'a> {
                 steps.push(PeelStep::Convert(p));
                 id = child;
             } else if node.op == "TermShaped"
-                && let (Some(&child), Some(ref name), Some(p)) =
+                && let (Some(&child), Some(name), Some(p)) =
                     (node.children.first(), &node.text_arg, node.int_arg)
             {
                 steps.push(PeelStep::Shaped(name.clone(), p));
