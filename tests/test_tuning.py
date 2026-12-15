@@ -669,6 +669,32 @@ def test_a_launch_record_holds_no_tracer_of_the_trace_it_records():
     assert launches, "no launch recorded: the premise fails"
 
 
+def test_a_paired_products_pullback_through_an_entrywise_prologue_records_no_tracer():
+    """A dense paired product of rows an entrywise prologue scales, differentiated within a launch record
+    (`tuning.seen`): its rows' cotangent forms in the epilogue of its cotangents' products, the paired one's
+    added (`gemm._prologue_pulled`'s `prior`), whose hook held that traced sum past its trace where it read
+    only whether one was given, which `jax.checking_leaks` reports."""
+    from dew.nn.kernels import gemm
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    def scaled(rows, scale):
+        return rows * scale
+
+    def loss(rows, gate, up, scale):
+        first, second = gemm.gemm(rows, gate, prologue=Hook(scaled, (Side(scale, ("depth",)),)), paired=up,
+                                  out_dtype=jnp.float32, out_dtypes=(jnp.float32,) * 2)
+        return jnp.sum(first * second)
+
+    bf16 = jnp.bfloat16
+    shapes = (jax.ShapeDtypeStruct((256, 512), bf16), jax.ShapeDtypeStruct((512, 256), bf16),
+              jax.ShapeDtypeStruct((512, 256), bf16), jax.ShapeDtypeStruct((512,), bf16))
+    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches,
+          jax.checking_leaks()):
+        jax.eval_shape(jax.jit(jax.grad(loss, argnums=(0, 3))), *shapes)
+    assert any(each.arguments.arguments.get("trans_rhs") and each.arguments.arguments["hooks"].epilogue
+               is not None for each in launches), "no operand's pullback launched: the premise fails"
+
+
 def test_a_recording_a_cached_trace_keys_on_keeps_none_of_its_records_past_its_block():
     """The launches and routes a block recorded are the caller's alone once it ends: a function traced within
     it, whose trace JAX's cache keeps for as long as that function lives keyed on the block's collections,
