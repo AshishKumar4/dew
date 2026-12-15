@@ -1171,9 +1171,9 @@ mod kani_proofs {
         let mut cmp_count = 0usize;
         heapsort_bytes32(&mut arr, &mut cmp_count);
         assert!(cmp_count > 0);
-        assert!(bytes32_cmp(&arr[0], &arr[1]) != core::cmp::Ordering::Greater);
-        assert!(bytes32_cmp(&arr[1], &arr[2]) != core::cmp::Ordering::Greater);
-        assert!(bytes32_cmp(&arr[2], &arr[3]) != core::cmp::Ordering::Greater);
+        assert!(bytes32_cmp(&arr[0], &arr[1]) <= 0);
+        assert!(bytes32_cmp(&arr[1], &arr[2]) <= 0);
+        assert!(bytes32_cmp(&arr[2], &arr[3]) <= 0);
     }
 
     #[kani::proof]
