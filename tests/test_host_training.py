@@ -700,6 +700,33 @@ def test_a_fit_its_devices_hold_only_streamed_trains_as_the_streamed_layout_stat
     equal(continued.variables, trained.variables)
 
 
+def test_a_step_keeping_its_moments_on_the_host_is_admitted_by_its_devices_bytes_alone():
+    """A decoder's step over compile-only L4s with Adam's moments in the host's memory
+    (`Layout(host=("opt_state",))`) is admitted by the bytes its devices hold (`memory.admission`): its
+    moments, and their new values it writes back to the host, take none of a device's room
+    (`instrumentation.placed_outputs`, `HOST_MEMORY_SPACE`), so it needs less than the same step with its
+    moments on the device. Counted beside its temporaries, its host outputs made it need more, and a fit
+    whose pool held the spilled step and not the other refused both."""
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.telemetry.instrumentation import compiled_memory
+    from dew.training.ahead import compile_ahead
+    from dew.training.memory import admission
+
+    def need(layout: Layout | None) -> int:
+        model = CausalTransformer(vocab_size=8192, emb_features=1024, num_layers=4, num_heads=8,
+                                  mlp_features=4096, max_seq_len=32, dtype="float32")
+        trainer = Trainer(LMObjective(model, 32), optax.adam(1e-4), key=jax.random.key(0),
+                          advanced=TrainerAdvanced(layout=layout), split=1, checkpoints=None, tracker=None)
+        trainer.device_mesh = trainer.mesh.build(list(compile_only_gpus("sm89", 1, 24 << 30)))
+        compile_ahead(trainer, {"text": np.zeros((2, 33), np.int32)})
+        stats = compiled_memory(trainer.executable)
+        assert stats is not None
+        return sum(admission(stats))
+
+    spilled, device = need(Layout(host=("opt_state",))), need(None)
+    assert spilled < device, (spilled, device)
+
+
 @pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.parametrize("short", [0, 4], ids=["no-plan", "no-room-for-the-state"])
 def test_a_fit_its_devices_hold_no_plan_of_tries_its_optimizer_state_on_the_host_before_it_refuses(short):
