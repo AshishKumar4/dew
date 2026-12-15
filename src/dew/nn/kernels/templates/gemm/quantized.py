@@ -104,16 +104,18 @@ def _blocks_reduced(values: jax.Array, block: int, fill: jax.Array, reduce=jnp.m
     return [reduce(jnp.where(block_id == group, values, fill), axis=1) for group in range(groups)]
 
 
-def _divided(numerator: jax.Array, denominator: jax.Array | float) -> jax.Array:
-    """The IEEE fp32 quotient of a tile by one of its shape or by a constant: PTX's `div.rn.f32` inline in a
-    compiled GPU epilogue (`inline_forms.quotients`, one instruction where the software rule issued dozens an
-    element), the software rule elsewhere (`precision.lowered_divide`: XLA's arms, interpreted or not, whose
-    own division a CPU flushes and a GPU approximates; row 4023), the same quotient."""
+def _divided(numerator: jax.Array | float, denominator: jax.Array | float) -> jax.Array:
+    """The IEEE fp32 quotient of a tile by one of its shape, of a tile by a constant or of a constant by a
+    tile (an encode scale's one over its tensor scale): PTX's `div.rn.f32` inline in a compiled GPU epilogue
+    (`inline_forms.quotients`, one instruction where the software rule issued dozens an element), the
+    software rule elsewhere (`precision.lowered_divide`: XLA's arms, interpreted or not, whose own division a
+    CPU flushes and a GPU approximates; row 4023), the same quotient."""
     from dew.nn.precision import lowered_divide
 
     layout = _EPILOGUE_LAYOUT.get() if launches.interpreting() is False else None
     if layout is None:
-        return lowered_divide(numerator, jnp.asarray(denominator, jnp.float32), jnp.int32(0))
+        return lowered_divide(jnp.asarray(numerator, jnp.float32), jnp.asarray(denominator, jnp.float32),
+                              jnp.int32(0))
     return inline_forms.quotients(numerator, denominator, layout)
 
 
@@ -170,7 +172,7 @@ def _nvfp4_fast_epilogue(acc: jax.Array, block_max: jax.Array, ts: jax.Array) ->
     block's largest magnitude `block_max` and tensor scale `ts` broadcast over it, by the epilogue's own
     conversions (`encode_tile`) and quotients (`_divided`), so its bytes are `formats.NvFp4Block`'s."""
     codes, positive, inverse = bits.nvfp4_fast_block(
-        jax.lax.bitcast_convert_type(block_max, jnp.uint32), _divided(jnp.ones_like(acc), ts),
+        jax.lax.bitcast_convert_type(block_max, jnp.uint32), _divided(1.0, ts),
         convert=lambda ratio: encode_tile(ratio, bits.E4M3).astype(jnp.uint32), divide=_divided)
     scaled = jnp.where(positive, acc * inverse, jnp.float32(0.0))
     return encode_tile(scaled, bits.E2M1), codes.astype(jnp.uint8)
