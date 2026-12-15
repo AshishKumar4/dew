@@ -679,13 +679,13 @@ def mxfp8_projection(x: jax.Array, w: jax.Array, group_blocks: jax.Array, *, out
 def _mx_value(x, w, group_blocks, out_dtype, interpret, rounded=None):
     matrices = MxFp8.quantized(as_groups(w), transpose=True, rounded_to=rounded)
     return mxfp8_product(MxFp8.quantized(x), matrices, group_blocks, out_dtype=out_dtype,
-                         interpret_on_cpu=interpret, decoded=_mx_decoded(x.dtype, rounded or w.dtype))
+                         interpret_on_cpu=interpret, decoded=_mx_decoded(x.dtype, w.dtype))
 
 
 def _mx_decoded(*dtypes) -> jnp.dtype:
     """The dtype an MX product of sources of `dtypes` decodes their codes in off its template
     (`mxfp8_product`'s `decoded`): bfloat16, each value exact in it, where every source is 16 bits or
-    narrower (its values rounded to its `rounded_to` where given), float32 otherwise."""
+    narrower, float32 otherwise (a master's, rounded or not, as its rounded copy decodes)."""
     narrow = all(jnp.dtype(each).itemsize <= 2 for each in dtypes)
     return jnp.dtype(jnp.bfloat16 if narrow else jnp.float32)
 
@@ -710,7 +710,7 @@ def _mx_backward(out_dtype, interpret, residuals, cotangent, rounded=None):
     x, w, group_blocks = residuals
     d_x = mxfp8_product(MxFp8.quantized(cotangent), MxFp8.quantized(as_groups(w), rounded_to=rounded),
                         group_blocks, out_dtype=x.dtype, interpret_on_cpu=interpret,
-                        decoded=_mx_decoded(cotangent.dtype, rounded or w.dtype))
+                        decoded=_mx_decoded(cotangent.dtype, w.dtype))
     # Each group's tokens quantized along the tokens (the kernel gradient's contraction), every 32 of them a
     # scale: a 128-row group's blocks hold whole 32s.
     sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
