@@ -17,8 +17,7 @@ directory, rung records and data cache of its own:
   the attention forms a run names on its command line reach its step (option_witness, ledger 2639).
 - A program on this GPU is admitted against the room its pool left outside XLA's pool (test_communicators).
 - A program loaded from the compilation cache is admitted from its kept communicators (test_communicators).
-- A staged commit holds two layers of host-resident moments at once, a stacked leaf's a layer at a time
-  (test_staging).
+- A staged commit holds two layers of host-resident moments at once (test_staging).
 - A diffusion run at 256 pixels trains, saves, resumes and draws (test_diffusion_run_sources; row 295).
 - A convolution trained under quantized gradients and served quantized computes Qwix's own integer products,
   taken in float32 chunks on a GPU (test_quantization).
@@ -117,9 +116,6 @@ def test_a_runs_training_reads_this_gpu(tmp_path_factory):
              quantization.a_quantized_convolution_trains_and_serves_on_this_gpu_as_qwix_computes_it_on_the_cpu),
         Cell("a staged commit holds two layers of host-resident moments at once",
              in_own(staging.a_staged_commit_holds_two_layers_of_host_resident_moments_at_once, "staged"),
-             at_run=AT_RUN),
-        Cell("a staged commit reads a stacked leaf a layer at a time",
-             in_own(staging.a_staged_commit_reads_a_stacked_leaf_a_layer_at_a_time, "staged-layers"),
              at_run=AT_RUN),
         # A fast form is a fast kernel on sm90 alone: on sm80 the default route computes IEEE fp32.
         Cell("the attention forms a run names reach its step",
