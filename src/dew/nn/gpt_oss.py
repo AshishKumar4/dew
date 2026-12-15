@@ -17,6 +17,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew import quantization
 from dew.mesh import LogicalAxes
 from dew.nn.activations import quick_gelu, swiglu_clamped
+from dew.nn.copies import read_narrow
 from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
 from dew.nn.flops import MissingFlopsCount, projection_flops
 from dew.nn.gated_mlp import named_gated_product
@@ -31,6 +32,7 @@ from dew.nn.moe import (
     expert_dispatch,
     expert_projection,
     fixed_router,
+    narrowed_before_dispatch,
     pass_change,
     pass_weights,
     renormalized_softmax,
@@ -91,9 +93,13 @@ class GptOssExperts(nn.Module):
         down_bias = self.param("down_proj_bias",
                                declared(nn.initializers.zeros, FUSED_EXPERT_AXES["down_proj_bias"]),
                                (self.num_local_experts, self.hidden_size))
-        # Infer the shared compute dtype from every original operand, while
-        # keeping master kernels uncast for the projection's derivative rule.
+        # One compute dtype for every operand, inferred from the stored ones; each bank it narrows cast
+        # before the dispatch, through the step's copy where it holds one, as `ExpertMLP`'s are
+        # (`moe.narrowed_before_dispatch`), its biases added in their own dtype.
         compute_dtype = expert_compute_dtype(x, gate_up, gate_bias, down, down_bias, dtype=self.dtype)
+        gate_up, down = (read_narrow(self, name, bank, compute_dtype)
+                         if narrowed_before_dispatch(bank, compute_dtype) else bank
+                         for name, bank in (("gate_up_proj", gate_up), ("down_proj", down)))
         if weights.shape != indices.shape:
             raise ValueError(f"routing {indices.shape} does not describe weights {weights.shape}")
         parameters = (gate_up, gate_bias, down, down_bias)

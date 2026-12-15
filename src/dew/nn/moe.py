@@ -53,7 +53,7 @@ from dew.nn.copies import compute_read, read_narrow
 from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
-from dew.nn.kernels.templates.gemm import launched_whole, rows_gathered_wide
+from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.programs import narrower
 from dew.nn.residuals import RECOMPUTED, RETAINED, Residual, recomputing
@@ -334,14 +334,21 @@ def _combined_routes(projected: jax.Array, weights: jax.Array, order: jax.Array,
     return _combined(projected, weights, order, inverse)
 
 
+def _weighted_slots(slots: jax.Array, weights: jax.Array) -> jax.Array:
+    """Each token's slots `[..., top_k, width]` weighed by their `weights` `[..., top_k]` and summed over the
+    slots, in at least fp32 (the weights' dtype where wider), rounded once to the slots' dtype: an expert
+    dispatch's combine, a device's own slots' (`_combined_routes`) and an exchange's landed back
+    (`_dispatched`)."""
+    wide = jnp.result_type(at_least_fp32(slots.dtype), weights.dtype)
+    return jnp.sum(slots.astype(wide) * weights.astype(wide)[..., None], axis=-2).astype(slots.dtype)
+
+
 def _combined_value(projected: jax.Array, weights: jax.Array, order: jax.Array,
                     inverse: jax.Array) -> jax.Array:
     """`_combined_routes`' value and meaning: the routes' rows at their slots, weighed and summed wide."""
     del order
     rows, top_k = weights.shape
-    wide = jnp.result_type(at_least_fp32(projected.dtype), weights.dtype)
-    slots = projected[inverse].reshape(rows, top_k, projected.shape[-1]).astype(wide)
-    return jnp.sum(slots * weights.astype(wide)[..., None], axis=1).astype(projected.dtype)
+    return _weighted_slots(projected[inverse].reshape(rows, top_k, projected.shape[-1]), weights)
 
 
 def _combined_pulled(saved, operands, cotangent, live) -> tuple:
@@ -1401,15 +1408,16 @@ def _one_layer(kernels: tuple) -> tuple:
     return tuple(Layered(kernel.stack, layer) for kernel in kernels)
 
 
-def _narrowed_before_dispatch(kernel: jax.Array | formats.NvFp4 | Layered, compute: Dtype) -> bool:
-    """Whether an `ExpertMLP`'s stored matrix is cast to `compute` before its dispatch reads it: where its
-    float dtype is wider (`programs.narrower`, the rule narrow copies and gathers read), outside the
-    dispatch's custom derivative (`_stored_primal`), as a dense projection's kernel is cast before its
-    product, through the step's copy where it holds one (`dew.nn.copies.read_narrow`). A cast inside, each
-    product's (`gemm.gemm`'s), ran once in the forward and again in the backward and its recompute, every
-    step, and no copy could take its place. A bank read in place
-    (`Layered`, whose layer the product reads where it lies), a packed bank and a matrix a run's
-    low-precision recipe takes (`_recipe_takes_experts`, its gradient the master's) are read as stored."""
+def narrowed_before_dispatch(kernel: jax.Array | formats.NvFp4 | Layered, compute: Dtype) -> bool:
+    """Whether an expert bank's stored matrix (`ExpertMLP`'s, `gpt_oss.GptOssExperts`') is cast to `compute`
+    before its dispatch reads it: where its float dtype is wider (`programs.narrower`, the rule narrow copies
+    and gathers read), outside the dispatch's custom derivative (`_stored_primal`), as a dense projection's
+    kernel is cast before its product, through the step's copy where it holds one
+    (`dew.nn.copies.read_narrow`). A cast inside, each product's (`gemm.gemm`'s), ran once in the forward and
+    again in the backward and its recompute, every step, and no copy could take its place; a gathered loop
+    gathered a copy no read took (row 16824). A bank read in place (`Layered`, whose layer the product reads
+    where it lies), a packed bank and a matrix a run's low-precision recipe takes (`_recipe_takes_experts`,
+    its gradient the master's) are read as stored."""
     return (isinstance(kernel, jax.Array) and narrower(jnp.dtype(compute), kernel.dtype)
             and not _recipe_takes_experts(kernel))
 
@@ -1630,7 +1638,7 @@ def _stored(run, x, indices, parameters, input_weights):
     """`run` over the parameters as handed in, and differentiated over them as
     its products read them: an expert's gradient takes the dtype its dispatch
     reads the matrix in (the compute dtype's, read before the dispatch,
-    `_narrowed_before_dispatch`) and sums across devices in it, as a dense
+    `narrowed_before_dispatch`) and sums across devices in it, as a dense
     kernel's does. Widened to fp32 for its derivative, a bf16 read's gradient
     was reduce-scattered in fp32, twice a dense one's bytes (row 16705). A
     kernel's glue (`_stored_primal`, `dew.nn.derivatives.bind`), the whole
@@ -1710,9 +1718,7 @@ def _dispatched[Parameters](
                                       None, parameter_axes=parameter_axes, num_experts=num_experts,
                                       dispatch=dispatch, output_dtype=output_dtype, initializing=initializing,
                                       capacity=capacity)
-        wide = jnp.result_type(at_least_fp32(slots.dtype), input_weights.dtype)
-        summed = jnp.sum(slots.astype(wide) * input_weights.astype(wide)[..., None], axis=-2)
-        return summed.astype(slots.dtype), observed
+        return _weighted_slots(slots, input_weights), observed
     rows = x.shape[0]
     if exchanging:
         # Each expert shard sends tokens of its own: the rows are padded until
@@ -1886,8 +1892,9 @@ def _sorted_locally[Parameters](
         projected, observed = gathered_project(rows, sizes, experts[order], parameters)
         projected = kept(projected, experts)
         return projected.reshape(*indices.shape, projected.shape[-1]), observed
-    # A token's routes sum wide, as a gathered product's do (`rows_gathered_wide`, row 12396).
-    grouped = rows_gathered_wide(tokens, order // top_k)
+    # A token's routes gathered in the experts' order, their reverse reading each route's cotangent at its
+    # slot and summing a token's routes wide (`_routes`): no scatter of them (row 16826).
+    grouped = _routes(tokens, order, inverse())
     if weights is not None:
         grouped = grouped * weights[:, None].astype(grouped.dtype)
     projected, observed = project(grouped, sizes, experts[order], parameters)
@@ -1922,7 +1929,6 @@ def _exchange_shard[Parameters](
     multiprocessors take (`exchange_updates`), and the reverse moves back over the
     same pieces (`_exchanged`).
     """
-    top_k = indices.shape[-1]
     tokens = x.reshape(-1, x.shape[-1])
     slots, per_shard = indices.size, num_experts // shards
     # The most slots one device sends one shard.
@@ -1932,9 +1938,9 @@ def _exchange_shard[Parameters](
     order = expert_order(indices.ravel(), num_experts)
     inverse = _inverted(order)
     experts = indices.ravel()[order]
-    # Each route's cotangent comes back over the exchange in the rows' own dtype, rounded there once, and a
-    # token's routes sum wide (`rows_gathered_wide`, as a gathered product's do, row 12396).
-    send = rows_gathered_wide(tokens, order // top_k)
+    # Each route's cotangent comes back over the exchange in the rows' own dtype, rounded there once, and is
+    # read at its slot, a token's routes summed wide (`_routes`): no scatter of them (row 16826).
+    send = _routes(tokens, order, inverse)
     if input_weights is not None:
         send = send * _permute(input_weights.ravel(), order, inverse)[:, None].astype(send.dtype)
     # Every device's slots for every expert, `[sender, expert]` (a dropped slot's sentinel expert sorts last
@@ -2017,7 +2023,7 @@ class ExpertMLP(nn.Module):
     `expert_projection` holds one precision contract under both dispatches.
     Each stored expert matrix wider than the compute dtype is read in it
     before the dispatch, as a dense projection reads its kernel before its
-    product (`_narrowed_before_dispatch`): through the step's copy of it where
+    product (`narrowed_before_dispatch`): through the step's copy of it where
     it holds one, else cast (`dew.nn.copies.read_narrow`), its gradient summed
     across devices in the compute dtype and widened to the master's at that
     read, as a dense kernel's is.
@@ -2145,7 +2151,7 @@ class ExpertMLP(nn.Module):
         compute = expert_compute_dtype(x, *(kernel.stack if isinstance(kernel, Layered) else kernel
                                             for kernel in kernels), dtype=self.dtype)
         kernels = tuple(read_narrow(getattr(self, name), 'kernel', kernel, compute)
-                        if _narrowed_before_dispatch(kernel, compute) else kernel
+                        if narrowed_before_dispatch(kernel, compute) else kernel
                         for name, kernel in zip(names, kernels, strict=True))
         project = functools.partial(self._project, dtype=compute)
         # Each leaf's axes: a packed bank's four its own (`quantization.expert_leaf_axes`).

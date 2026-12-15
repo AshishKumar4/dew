@@ -268,10 +268,12 @@ def test_a_projection_differentiates_the_same_law_in_every_direction(
 
 
 @pytest.mark.parametrize("scan", ["plain", "scanned"])
-def test_a_decoders_fp32_expert_matrices_are_read_through_one_cast_a_narrow_copy_takes(scan):
+@pytest.mark.parametrize("mlp", ["swiglu", "swigluoai"], ids=["experts", "gpt-oss"])
+def test_a_decoders_fp32_expert_matrices_are_read_through_one_cast_a_narrow_copy_takes(scan, mlp):
     """A bf16 decoder of routed experts over fp32 matrices, its stack unrolled or scanned, casts each expert
     matrix to bf16 before its dispatch, as it casts a dense kernel before its product: the narrow copies a
-    trainer writes take every one (`dew.training.narrow.program_reads`), so its step casts none of them."""
+    trainer writes take every one (`dew.training.narrow.program_reads`), so its step casts none of them;
+    GPT OSS's fused banks alike, which a gathered loop gathered a copy of no read took (row 16824)."""
     from flax import linen as nn
     from flax.traverse_util import flatten_dict
 
@@ -281,7 +283,7 @@ def test_a_decoders_fp32_expert_matrices_are_read_through_one_cast_a_narrow_copy
 
     model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=2, num_heads=2, num_kv_heads=1,
                               mlp_features=64, max_seq_len=8, dtype=jnp.bfloat16,
-                              mixture=Mixture(experts=4, top_k=2))
+                              mlp=mlp, mixture=Mixture(experts=4, top_k=2))
     ids = jnp.asarray(np.random.default_rng(0).integers(1, 64, (2, 8)), jnp.int32)
 
     def loss(params, ids):
@@ -290,20 +292,23 @@ def test_a_decoders_fp32_expert_matrices_are_read_through_one_cast_a_narrow_copy
     with kernel_choices(layer_scan=scan):
         params = nn.unbox(model.init(jax.random.key(0), ids))["params"]
         casts = program_reads(jax.make_jaxpr(loss)(params, ids), params).casts
-    experts = [path for path in flatten_dict(params) if len(path) > 2 and path[-3] == "experts"]
-    # Each layer's gate, up and down matrices, whichever way its stack runs.
-    assert len(experts) == 6, experts
+    experts = [path for path in flatten_dict(params) if "experts" in path and not path[-1].endswith("_bias")]
+    # Each layer's gate, up and down matrices, or GPT OSS's fused gate-up and down banks, whichever way its
+    # stack runs.
+    assert len(experts) == (6 if mlp == "swiglu" else 4), experts
     narrow = dict.fromkeys(experts, jnp.dtype(jnp.bfloat16))
     assert {path: casts.get(path) for path in experts} == narrow, casts
 
 
 @pytest.mark.parametrize("scan", ["plain", "scanned"])
-def test_a_decoder_handed_compute_copies_reads_them_and_differentiates_its_masters(scan):
+@pytest.mark.parametrize("mlp", ["swiglu", "swigluoai"], ids=["experts", "gpt-oss"])
+def test_a_decoder_handed_compute_copies_reads_them_and_differentiates_its_masters(scan, mlp):
     """A bf16 decoder of routed experts over fp32 matrices, its stack unrolled or scanned, handed a bf16
-    compute copy of each matrix it reads narrowed (`COPIES`: its projections' kernels and expert banks; not
-    its router's, which it reads in fp32, nor its embedding table, looked up a row at a time), reads each
-    copy in its master's place: its loss and its masters' gradients are those of the decoder whose matrices
-    hold the copies' values, so its step casts none of them and sums its gradients as before (row 16708)."""
+    compute copy of each matrix it reads narrowed (`COPIES`: its projections' kernels and expert banks,
+    GPT OSS's fused ones among them; not its router's, nor a bank's bias, nor its embedding table, looked
+    up a row at a time), reads each copy in its master's place: its loss and its masters' gradients are
+    those of the decoder whose matrices hold the copies' values, so its step casts none of them and sums
+    its gradients as before (rows 16708, 16824)."""
     from flax import linen as nn
     from flax.traverse_util import flatten_dict, unflatten_dict
 
@@ -313,7 +318,7 @@ def test_a_decoder_handed_compute_copies_reads_them_and_differentiates_its_maste
 
     model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=2, num_heads=2, num_kv_heads=1,
                               mlp_features=64, max_seq_len=8, dtype=jnp.bfloat16,
-                              mixture=Mixture(experts=4, top_k=2))
+                              mlp=mlp, mixture=Mixture(experts=4, top_k=2))
     rng = np.random.default_rng(16708)
     ids = jnp.asarray(rng.integers(1, 64, (2, 8)), jnp.int32)
 
@@ -325,13 +330,14 @@ def test_a_decoder_handed_compute_copies_reads_them_and_differentiates_its_maste
         params = nn.unbox(model.init(jax.random.key(0), ids))["params"]
         flat = {path: leaf for path, leaf in flatten_dict(params).items() if isinstance(leaf, jax.Array)}
         read = [path for path, leaf in flat.items()
-                if leaf.ndim >= 2 and path[0] != "embed_tokens" and "gate" not in path]
+                if leaf.ndim >= 2 and path[0] != "embed_tokens" and not {"gate", "router"} & set(path)
+                and not path[-1].endswith("_bias")]
         moved = {path: jnp.asarray(flat[path] + rng.normal(0, 0.02, flat[path].shape), flat[path].dtype)
                  for path in read}
         copies = unflatten_dict({path: leaf.astype(jnp.bfloat16) for path, leaf in moved.items()})
         handed = jax.value_and_grad(loss)(params, copies)
         held = jax.value_and_grad(loss)(unflatten_dict({**flat, **moved}), None)
-    assert len([path for path in read if "experts" in path]) == 6, read
+    assert len([path for path in read if "experts" in path]) == (6 if mlp == "swiglu" else 4), read
     jax.tree.map(np.testing.assert_array_equal, handed, held)
 
 
