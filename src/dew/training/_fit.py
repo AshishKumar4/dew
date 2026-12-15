@@ -529,6 +529,8 @@ class FitRun:
     (`dew.training._written.read_taken`)."""
     scored: frozenset[str] = frozenset()
     """The suites `evaluation` scored at its step, which a run whose stream ends there scores once."""
+    evaluation_failures: list[int] = dataclasses.field(default_factory=list)
+    """The steps whose midway evaluation failed and the run trained past, unscored (`Evaluator.midway`)."""
     saved: tuple[int, frozenset[str]] | None = None
     """The step this fit's latest checkpoint saved between steps and the scores it recorded, which a stream
     ending past it publishes the rest of at the run's last step (`Checkpoints.scored`, row 15994); None
