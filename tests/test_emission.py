@@ -846,6 +846,21 @@ def test_a_serial_launchs_programs_overlap_their_turns_only_on_a_die_that_measur
     assert (two < one, two == one) == (overlapped, not overlapped)
 
 
+def test_a_launch_its_multiprocessors_take_unevenly_streams_at_its_busiest_ones_share_of_the_device():
+    """A B200's memory-bound launch of 192 programs, two on some of its 148 multiprocessors and one on the
+    rest: its busiest multiprocessor streams its two programs' bytes at its share of the device's rate, a
+    half again past the whole launch's bytes at the device's rate, where 296 programs, two on every one, take
+    the device's (a decode step at 3 slices, 192 programs, ran 200 us where 4, 256, ran 164, priced alike at
+    the device bound)."""
+    from dew.nn.kernels.templates import cost
+
+    target = generation.gpu_target("NVIDIA B200")
+    traffic = Work(device_bytes=1e9)
+    whole = cost.seconds(traffic, target)
+    uneven, even = (cost.launch_seconds(traffic, programs, target) for programs in (192, 296))
+    assert uneven > 1.5 * whole and whole <= even < 1.05 * whole, (uneven, even, whole)
+
+
 def test_an_h100_launchs_device_traffic_and_its_reductions_into_l2_take_their_sum():
     """A launch's device traffic and its TMA reductions into tiles L2 holds share L2's slices: an H100 doing
     both from every multiprocessor took near the sum of either's time alone, where a launch priced the

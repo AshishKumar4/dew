@@ -859,7 +859,9 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
     solve on warpgroup MMAs, 264 programs two to a multiprocessor, ran 241 us, priced at 157, the longer of
     its issue and its path, where on mma.sync, 6,144 programs of all but no path, it ran 158 us, priced at
     193, so the slower issuer was taken (REC-states-ab3-h100). A program of more warps hides its path behind
-    theirs (`path`'s waves)."""
+    theirs (`path`'s waves). Its busiest multiprocessor streams its programs' device bytes at its share of
+    the device's rate (`_streamed_busiest`), which a launch its multiprocessors take unevenly waits on past
+    the device's whole rate."""
     count = max(programs, 1)
     shared = {unit: getattr(work, unit) / count for unit in (*ISSUED_UNITS, "device_bytes")}
     per_program = dataclasses.replace(work, **shared, kernels=0)
@@ -902,5 +904,19 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
     # lane/toolkit 61dd3c7d2: three programs at two resident are a wave of two and one of one).
     full, left = divmod(per_sm, max(1, min(resident, per_sm)))
     busiest = full * resident_wave(min(resident, per_sm)) + (resident_wave(left) if left else 0.0)
-    wave_seconds = max(busiest, waves * walked)
+    wave_seconds = max(busiest, waves * walked, _streamed_busiest(per_program, count, resident, target))
     return max(wave_seconds + (target.launch_seconds or 0.0), seconds(work, target))
+
+
+def _streamed_busiest(per_program: Work, programs: int, resident: int, target: targets.GpuTarget) -> float:
+    """The seconds a GPU launch's busiest multiprocessor streams its programs' device bytes at its share of
+    the device's rate (`streamed`, `busiest_programs`): a launch of programs its multiprocessors take
+    unevenly waits on its busiest's, past the whole launch's bytes at the device's rate (a B200's decode step
+    at 192 programs, two on some of its 148, ran 200 us, at 256 164, priced alike at the device bound); 0
+    where the target states no multiprocessors or device rate, or is a TPU's, whose cores' copies its
+    programs' price holds (`overlapped`)."""
+    multiprocessors, bandwidth = target.multiprocessors, rates(target, device=True).device
+    if targets.tpu(target) or not multiprocessors or not bandwidth:
+        return 0.0
+    busiest = busiest_programs(programs, wave(multiprocessors, resident), multiprocessors)
+    return streamed(per_program.device_bytes, busiest, bandwidth, multiprocessors)
