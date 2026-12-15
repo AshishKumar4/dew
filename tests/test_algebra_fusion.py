@@ -615,6 +615,31 @@ def test_maps_alike_placed_two_ways_each_read_their_own_shards():
     assert placed == [{rows, columns}, {rows}, {columns}], placed
 
 
+def own_rate_steps(*leaves):
+    """Leaves each stepped by its own bf16 rate, as a per-parameter learning rate steps them: a scalar each
+    leaf reads its own of."""
+    return [parameter - rate * gradient for parameter, gradient, rate in zip(*(iter(leaves),) * 3)]
+
+
+@lowers("sm90")
+def test_maps_alike_reading_their_own_16_bit_scalars_run_as_one_launch():
+    """Leaves stepped each by its own bf16 rate (`own_rate_steps`) run on an H100 as one launch over them,
+    each rate carried beside its leaf in fp32 and narrowed back, exactly, and hold check 1 against the steps
+    as written."""
+    from contract_support import normal_drawn
+    from kernel_outputs import launched_outputs
+    from reference_error import assert_as_exact
+
+    sizes = [size for shape in ((8192,), (64, 104), (8, 7, 50)) for size in (shape, shape, ())]
+    drawn = normal_drawn(16806, *sizes, dtype=jnp.bfloat16)
+    with generation.assumed("sm90"):
+        rewritten = algebra.rewritten(own_rate_steps, kernels=True)
+        assert_as_exact(jax.jit(rewritten), jax.jit(own_rate_steps), drawn, "own-rate steps under the pass",
+                        seeds=8)
+        launches = [label for label, _ in launched_outputs(rewritten, *drawn(0))]
+    assert len(launches) == 1 and "leaf_maps" in launches[0], launches
+
+
 @lowers("sm90")
 def test_a_models_launched_projections_take_their_neighbours_forward_and_in_reverse():
     """A model's projections, each a bound launch of the template (row 16710: a training step's pass formed no

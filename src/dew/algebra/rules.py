@@ -981,12 +981,15 @@ RULES: dict[str, Rules] = {}
 _HEAD_PATTERNS: dict[str, set[tuple[tuple[str, int], ...]]] = {}
 """What each registered rule's left side reads at its head (`_head`), indexed by root operation to required
 operand-producer multisets (as sorted `(symbol, count)` tuples). The program pass opens a window at an
-equation one of them matches (`heads`, `program.WINDOW` deep), and derives active root primitives directly
+equation one of them matches (`heads`, `window_depth` deep), and derives active root primitives directly
 from its keys (`head_primitives`); a set that only aids the others (`Rules.aid`) or runs at dev time alone
 (`Rules.dev`) opens none unless enabled via `enabling_dev`."""
 _DEV_PATTERNS: dict[str, dict[str, set[tuple[tuple[str, int], ...]]]] = {}
 """Window head patterns for each dev-time rule set (`Rules.dev`), active only while named in
 `ALGEBRA.value.dev`."""
+_DEPTHS: dict[str, int] = {}
+"""Each registered set's deepest left side (`_depth`), in operations from its head down: how deep a window
+opened for one of its rules reaches (`window_depth`)."""
 
 
 def _operation(pattern) -> declarations.CallDecl | None:
@@ -1025,6 +1028,22 @@ def _left_side(decl):
     return None
 
 
+def _depth(pattern) -> int:
+    """The operations a left side's term nests (`_operation`), its own among them: none for a variable, a
+    leaf or a literal."""
+    call = _operation(pattern)
+    return 0 if call is None else 1 + max((_depth(operand) for operand in call.args), default=0)
+
+
+def window_depth(*, post_ad: bool = False) -> int:
+    """How deep a window reaches from the head a rule reads (`heads`), in operations, the head's among them:
+    the deepest left side among the sets that open windows (`_DEPTHS`), the dev sets enabled after AD among
+    them as `heads` enables them."""
+    enabled = ALGEBRA.value.dev if post_ad else ()
+    return max((depth for name, depth in _DEPTHS.items() if not RULES[name].dev or name in enabled),
+               default=1)
+
+
 def _head(written) -> tuple[str, tuple[str, ...]] | None:
     """The head of a rule's left side (`_left_side`): the operation it heads at and those that make its
     operands where it states them, in order of their names; None where it heads at no operation."""
@@ -1053,6 +1072,9 @@ def register(rules: Rules) -> None:
         raise ValueError(f"the rule set {rules.name!r}: the left side of {headless} heads at no operation "
                          f"of the language, so no window of a program opens for it")
     RULES[rules.name] = rules
+    if not rules.aid:
+        _DEPTHS[rules.name] = max((_depth(_left_side(written.decl)) for family in rules.families
+                                   for written in family.rules), default=1)
     for root, made in (head for _, head in found if head is not None):
         _HEAD_PATTERNS.setdefault(root, set()).add(tuple(sorted(collections.Counter(made).items())))
     if rules.dev:

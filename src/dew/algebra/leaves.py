@@ -193,6 +193,16 @@ def _stated_spec(index: Index, var: jcore.Var, mesh) -> PartitionSpec | None:
     return PartitionSpec(*entries)
 
 
+def _held_in_fp32(dtype) -> bool:
+    """Whether fp32 holds every value of `dtype` exactly (a float of 32 bits at most, an integer of 16, a
+    boolean): a scalar a leaf reads its own of, carried in fp32 (`rows.leaves`' `group_scalars`) and narrowed
+    back to it; a 32-bit integer's past 2^24 fp32 does not, its maps left XLA's."""
+    dtype = jnp.dtype(dtype)
+    if jnp.issubdtype(dtype, jnp.floating):
+        return dtype.itemsize <= 4
+    return dtype == jnp.bool_ or (jnp.issubdtype(dtype, jnp.integer) and dtype.itemsize <= 2)
+
+
 def leaf_maps(index: Index, claimed: set[int]) -> list[Written]:
     """The entrywise maps of `index`'s body alike over leaves of their own shapes (`_leaf_map`'s keys: an
     optimizer's update of each parameter, a step's per-leaf casts), at least `LEAF_MAPS_LEAST` of a key, as
@@ -218,14 +228,14 @@ def leaf_maps(index: Index, claimed: set[int]) -> list[Written]:
         maps = [leaf for leaf in maps if all(index.producer.get(var, -1) < at for var in leaf.inputs)]
         if len(maps) < LEAF_MAPS_LEAST:
             continue
-        # A scalar each leaf reads its own of rides beside its leaf in fp32 alone (`rows.leaves`'s
-        # `group_scalars`); one every leaf reads alike, in any dtype.
+        # A scalar each leaf reads its own of rides beside its leaf in fp32 (`rows.leaves`'s `group_scalars`),
+        # one fp32 holds exactly (`_held_in_fp32`); one every leaf reads alike, in any dtype.
         own = [place for place, var in enumerate(maps[0].scalars)
                if any(leaf.scalars[place] != var for leaf in maps)]
         aliases = _aliases(index, maps, at)
         if not _held_alike(index, maps, at, aliases):
             continue
-        if all(forms.aval(maps[0].scalars[place]).dtype == jnp.float32 for place in own) and (
+        if all(_held_in_fp32(forms.aval(maps[0].scalars[place]).dtype) for place in own) and (
                 placements := _placements(index, maps)) is not None:
             written.append(_leaves_written(index, maps, tuple(own), at, aliases, placements))
     return written
@@ -304,8 +314,14 @@ def _leaves_written(index: Index, maps: Sequence[_LeafMap], own: tuple[int, ...]
     inputs = tuple(var for var, _ in slots)
     outputs = tuple(var for leaf in maps for var in leaf.outputs)
 
+    # Each leaf's own scalars read in fp32 (`group_scalars`), each narrowed back to its dtype, exactly.
+    narrowed = tuple(forms.aval(template.scalars[place]).dtype for place in own)
+    arrays = len(template.arrays)
+
     def transform(*tiles):
-        values = stages_bound(equations, dict(zip(order, tiles, strict=True)), tiles[0].shape)
+        given = (*tiles[:arrays], *(value.astype(dtype) for value, dtype in zip(
+            tiles[arrays:arrays + len(own)], narrowed, strict=True)), *tiles[arrays + len(own):])
+        values = stages_bound(equations, dict(zip(order, given, strict=True)), tiles[0].shape)
         return tuple(values[var] for var in template.outputs)
 
     def launch(*given):
@@ -317,7 +333,7 @@ def _leaves_written(index: Index, maps: Sequence[_LeafMap], own: tuple[int, ...]
             [tuple(read(var, spec) for var in leaf.arrays) for leaf, spec in zip(maps, specs, strict=True)],
             transform, dtypes=dtypes, name="leaf_maps", interpret=generation.placed_platform() != "gpu",
             aliases=aliases, group_scalars=jnp.stack([
-                jnp.stack([read(leaf.scalars[place], spec) for place in own])
+                jnp.stack([read(leaf.scalars[place], spec).astype(jnp.float32) for place in own])
                 for leaf, spec in zip(maps, specs, strict=True)]) if own else None,
             call_scalars=tuple(read(template.scalars[place], specs[0]) for place in shared))
         return tuple(out for outs in made for out in outs)
