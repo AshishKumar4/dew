@@ -1108,6 +1108,67 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
                     seeds=UNROLLED_SEEDS, truth_fn=_logits_and_gradients(plain.clone(dtype=jnp.float64)))
 
 
+SPAN_READERS = ("experts reading their router's sown scores", "a context every layer reads")
+"""A residual-read pass's span over sub-blocks that sow what a loss reads (an expert mixture's router scores,
+a balance loss's input) or read a context beside the stream (cross-attention's)."""
+
+
+@attending("reference")
+@pytest.mark.parametrize("case", SPAN_READERS)
+def test_a_residual_read_passs_reverse_reaches_what_its_sub_blocks_sow_and_read(case):
+    """A training step's later residual-read passes, each pass's two sub-blocks of three layers one scan of
+    their period on the write-once reverse (`spanned.spanned_run`): its output (the logits, the router scores'
+    squares summed beside them where they sow scores) and its gradients in the parameters, and in the context
+    where its layers read one, on par with the same passes traced a sub-block at a time (an inference
+    call's, check 1): the reverse reaches the cotangent of what the sub-blocks sow and of the context they
+    read, where it took each sub-block's output's alone."""
+    from test_residual_reads import moved_reads
+
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.cross_attention import CrossAttention
+    from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS
+    from dew.nn.moe import ROUTER_COLLECTION
+
+    crossed = case == "a context every layer reads"
+    crossing = CrossAttention(layer_ids=tuple(range(6)), context_length=3, context_features=8)
+    shape = {"cross_attention": crossing} if crossed else {"mixture": Mixture(experts=4, top_k=2)}
+    plain = tiny(num_layers=6, dtype="float32", **shape,
+                 loop=Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3))))
+    lengths = jnp.asarray([3, 2] * 4, jnp.int32)
+
+    def results(model, *, train: bool):
+        def output(params, rest, ids, context):
+            variables = {**rest, "params": params}
+            if crossed:
+                return model.apply(variables, ids, train=train,
+                                   conditioning={CONTEXT: context, CONTEXT_LENGTHS: lengths})
+            logits, sown = model.apply(variables, ids, train=train, mutable=[ROUTER_COLLECTION])
+            scores = [leaf for leaf in jax.tree.leaves(sown) if jnp.issubdtype(leaf.dtype, jnp.inexact)]
+            return logits + sum(jnp.sum(jnp.square(leaf)) for leaf in scores)
+
+        def run(params, rest, ids, context, cotangent):
+            out, pull = jax.vjp(lambda params, context: output(params, rest, ids, context), params, context)
+            return out, pull(cotangent)
+
+        return jax.jit(run)
+
+    shapes = {"context": (8, 3, 8), "ids": (8, 16)}
+    given = ({"conditioning": {CONTEXT: jnp.zeros(shapes["context"]), CONTEXT_LENGTHS: lengths}}
+             if crossed else {})
+
+    def draw(seed):
+        rng = np.random.default_rng([16804, seed])
+        ids = jnp.asarray(rng.integers(0, VOCAB, shapes["ids"]), jnp.int32)
+        variables = moved_reads(nn.unbox(plain.init(jax.random.key(seed), ids, **given)), seed)
+        rest = {name: tree for name, tree in variables.items() if name != "params"}
+        return (variables["params"], rest, ids, rng.standard_normal(shapes["context"]).astype(np.float32),
+                rng.standard_normal((*shapes["ids"], VOCAB)).astype(np.float32))
+
+    assert_as_exact(results(plain, train=True), dew_path(results(plain, train=False)), draw,
+                    f"a residual-read pass's span: {case}", seeds=UNROLLED_SEEDS,
+                    truth_fn=results(plain.clone(dtype=jnp.float64), train=False))
+
+
 def _first_layer_traces(function, *args):
     calls = []
 
