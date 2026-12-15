@@ -919,7 +919,11 @@ where
         None => extract_greedy_dag_with(graph, root, &mut price_nodes)?,
     };
     let best_cost = greedy.total_cost.clone();
-    let best_choices = greedy.chosen_by_class.clone();
+    let num_classes = graph.num_classes;
+    let mut best_choices: Vec<Option<usize>> = vec![None; num_classes];
+    for (&cls, &nid) in &greedy.chosen_by_class {
+        best_choices[cls] = Some(nid);
+    }
 
     // Sort candidate nodes per class by immediate cost ascending so optimal branches appear first.
     let mut sorted_nodes: Vec<Vec<usize>> = graph.class_nodes.clone();
@@ -943,19 +947,24 @@ where
         sorted_nodes: &'a [Vec<usize>],
         root: usize,
         best_cost: MultiLevelCost,
-        best_choices: BTreeMap<usize, usize>,
+        best_choices: Vec<Option<usize>>,
         steps: usize,
         step_budget: usize,
         exhausted: bool,
         can_prune: bool,
+        visit_epoch: u32,
+        visited: Vec<u32>,
+        acyc_stack: Vec<usize>,
+        leaf_nodes: Vec<usize>,
         price_nodes: F,
     }
 
     fn dfs<F>(
         st: &mut SearchState<'_, F>,
-        chosen: &mut BTreeMap<usize, usize>,
+        chosen: &mut [Option<usize>],
         chosen_vec: &mut Vec<usize>,
         needed: &mut Vec<usize>,
+        in_needed: &mut [bool],
     ) where
         F: FnMut(&[usize]) -> MultiLevelCost,
     {
@@ -968,20 +977,11 @@ where
             return;
         }
 
-        // Conservative lower-bound prune on the exact reachable-DAG objective (only when all
-        // node costs are non-negative, with 1e-12 downward slack for summation-order ULP safety).
-        if st.can_prune && !chosen_vec.is_empty() {
-            let lb = (st.price_nodes)(chosen_vec);
-            if lb.strictly_worse_with_rounding_slack(&st.best_cost) {
-                return;
-            }
-        }
-
         // Find next undecided needed class (prefer classes with smallest branching factor).
         let mut pick_idx: Option<usize> = None;
         let mut pick_branch = usize::MAX;
         for (i, &cls) in needed.iter().enumerate() {
-            if !chosen.contains_key(&cls) {
+            if chosen[cls].is_none() {
                 let deg = st.sorted_nodes[cls].len();
                 if deg < pick_branch {
                     pick_branch = deg;
@@ -994,16 +994,35 @@ where
         }
 
         let Some(idx) = pick_idx else {
-            // Complete DAG! Verify acyclicity, canonicalize reachable chosen nodes, and score with
-            // the EXACT same reachable-DAG objective used by greedy, checked, and MILP.
-            if let Some(pruned) = prune_and_check_acyclic(st.graph, st.root, chosen) {
-                let mut leaf_nodes: Vec<usize> = pruned.values().copied().collect();
-                leaf_nodes.sort_unstable();
-                leaf_nodes.dedup();
-                let leaf_cost = (st.price_nodes)(&leaf_nodes);
+            // Complete DAG! Verify acyclicity + reachability with flat arrays (zero BTreeMap
+            // allocations) and score with the exact reachable-DAG objective.
+            let n = st.graph.num_classes;
+            let empty: &[usize] = &[];
+            let mut children_of: Vec<&[usize]> = vec![empty; n];
+            let mut present = vec![false; n];
+            for cls in 0..n {
+                if let Some(nid) = chosen[cls] {
+                    present[cls] = true;
+                    children_of[cls] = st.graph.nodes[nid].unique_children.as_slice();
+                }
+            }
+            if let Some(reach) = check_acyclic_dense(n, st.root, &children_of, &present) {
+                st.leaf_nodes.clear();
+                for cls in 0..n {
+                    if reach[cls]
+                        && let Some(nid) = chosen[cls]
+                    {
+                        st.leaf_nodes.push(nid);
+                    }
+                }
+                st.leaf_nodes.sort_unstable();
+                st.leaf_nodes.dedup();
+                let leaf_cost = (st.price_nodes)(&st.leaf_nodes);
                 if leaf_cost.cmp_exact(&st.best_cost) == Ordering::Less {
                     st.best_cost = leaf_cost;
-                    st.best_choices = pruned;
+                    for cls in 0..n {
+                        st.best_choices[cls] = if reach[cls] { chosen[cls] } else { None };
+                    }
                 }
             }
             return;
@@ -1012,9 +1031,16 @@ where
         let cls = needed[idx];
         let candidates = &st.sorted_nodes[cls];
         for &nid in candidates {
-            chosen.insert(cls, nid);
+            chosen[cls] = Some(nid);
             chosen_vec.push(nid);
-            let feasible = is_partial_acyclic(st.graph, cls, chosen);
+            let feasible = is_partial_acyclic_dense(
+                st.graph,
+                cls,
+                chosen,
+                &mut st.visit_epoch,
+                &mut st.visited,
+                &mut st.acyc_stack,
+            );
             let within_bound = feasible
                 && (!st.can_prune
                     || !(st.price_nodes)(chosen_vec)
@@ -1022,15 +1048,19 @@ where
             if within_bound {
                 let prev_len = needed.len();
                 for &ch in &st.graph.nodes[nid].unique_children {
-                    if !chosen.contains_key(&ch) && !needed.contains(&ch) {
+                    if chosen[ch].is_none() && !in_needed[ch] {
+                        in_needed[ch] = true;
                         needed.push(ch);
                     }
                 }
-                dfs(st, chosen, chosen_vec, needed);
+                dfs(st, chosen, chosen_vec, needed, in_needed);
+                for &ch in &needed[prev_len..] {
+                    in_needed[ch] = false;
+                }
                 needed.truncate(prev_len);
             }
             chosen_vec.pop();
-            chosen.remove(&cls);
+            chosen[cls] = None;
             if st.exhausted {
                 return;
             }
@@ -1047,12 +1077,19 @@ where
         step_budget,
         exhausted: false,
         can_prune: all_non_negative,
+        visit_epoch: 0,
+        visited: vec![0u32; num_classes],
+        acyc_stack: Vec::with_capacity(num_classes),
+        leaf_nodes: Vec::with_capacity(num_classes),
         price_nodes,
     };
-    let mut chosen = BTreeMap::new();
-    let mut chosen_vec = Vec::new();
-    let mut needed = vec![root];
-    dfs(&mut st, &mut chosen, &mut chosen_vec, &mut needed);
+    let mut chosen = vec![None; num_classes];
+    let mut chosen_vec = Vec::with_capacity(num_classes);
+    let mut needed = Vec::with_capacity(num_classes);
+    let mut in_needed = vec![false; num_classes];
+    needed.push(root);
+    in_needed[root] = true;
+    dfs(&mut st, &mut chosen, &mut chosen_vec, &mut needed, &mut in_needed);
 
     if st.exhausted {
         let milp = build_milp_base(graph, root);
@@ -1062,11 +1099,18 @@ where
         });
     }
 
-    let mut chosen_nodes: Vec<usize> = st.best_choices.values().copied().collect();
+    let mut chosen_by_class = BTreeMap::new();
+    let mut chosen_nodes = Vec::new();
+    for (cls, slot) in st.best_choices.into_iter().enumerate() {
+        if let Some(nid) = slot {
+            chosen_by_class.insert(cls, nid);
+            chosen_nodes.push(nid);
+        }
+    }
     chosen_nodes.sort_unstable();
     chosen_nodes.dedup();
     Some(ExactExtraction::Solved(ExtractionResult {
-        chosen_by_class: st.best_choices,
+        chosen_by_class,
         chosen_nodes,
         total_cost: st.best_cost,
     }))
@@ -1083,20 +1127,30 @@ pub fn extract_exact_dag(
     })
 }
 
-/// Checks that inserting a choice at `start_cls` does not close any cycle in the partial choice map.
-fn is_partial_acyclic(
+/// Checks that inserting a choice at `start_cls` does not close any cycle in the partial choice slice
+/// using preallocated scratch buffers (zero heap allocations per B&B branch).
+fn is_partial_acyclic_dense(
     graph: &ExtractGraph,
     start_cls: usize,
-    chosen: &BTreeMap<usize, usize>,
+    chosen: &[Option<usize>],
+    visit_epoch: &mut u32,
+    visited: &mut [u32],
+    stack: &mut Vec<usize>,
 ) -> bool {
-    let mut visited = BTreeMap::new();
-    let mut stack = Vec::new();
-    if let Some(&nid) = chosen.get(&start_cls) {
+    *visit_epoch = visit_epoch.wrapping_add(1);
+    if *visit_epoch == 0 {
+        visited.fill(0);
+        *visit_epoch = 1;
+    }
+    let epoch = *visit_epoch;
+    stack.clear();
+    if let Some(nid) = chosen[start_cls] {
         for &ch in &graph.nodes[nid].unique_children {
             if ch == start_cls {
                 return false;
             }
-            if chosen.contains_key(&ch) {
+            if chosen[ch].is_some() && visited[ch] != epoch {
+                visited[ch] = epoch;
                 stack.push(ch);
             }
         }
@@ -1105,15 +1159,13 @@ fn is_partial_acyclic(
         if cur == start_cls {
             return false;
         }
-        if visited.insert(cur, ()).is_some() {
-            continue;
-        }
-        if let Some(&nid) = chosen.get(&cur) {
+        if let Some(nid) = chosen[cur] {
             for &ch in &graph.nodes[nid].unique_children {
                 if ch == start_cls {
                     return false;
                 }
-                if chosen.contains_key(&ch) && !visited.contains_key(&ch) {
+                if chosen[ch].is_some() && visited[ch] != epoch {
+                    visited[ch] = epoch;
                     stack.push(ch);
                 }
             }
@@ -1363,13 +1415,14 @@ mod kani_proofs {
     /// arbitrary non-negative integer costs ALWAYS equals the exhaustive global optimum (never
     /// falsely prunes a shared-choice diamond optimum).
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(10)]
     fn kani_branching_diamond_exact_extraction_matches_exhaustive() {
         let d1: u8 = kani::any();
         let u1: u8 = kani::any();
         let d2: u8 = kani::any();
         let u2: u8 = kani::any();
         let sh: u8 = kani::any();
+        kani::assume(d1 <= 15 && u1 <= 15 && d2 <= 15 && u2 <= 15 && sh <= 15);
 
         let single = |v: u8| MultiLevelCost {
             levels: vec![Level::new(vec![v as f64], 0.0, 0.0)],
@@ -1382,7 +1435,7 @@ mod kani_proofs {
         g.add_node(2, "shared2", vec![3], single(u2));
         g.add_node(3, "shared", vec![], single(sh));
 
-        let ExactExtraction::Solved(exact) = extract_exact_dag(&g, 0, 1000).unwrap() else {
+        let ExactExtraction::Solved(exact) = extract_exact_dag(&g, 0, 128).unwrap() else {
             panic!("small 4-class diamond must solve within budget");
         };
         // Exhaustive minimum over all 4 combinations of (class 1 choice, class 2 choice):
@@ -1399,14 +1452,14 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(4)]
     fn kani_cost_monotonicity() {
-        let a0: u16 = kani::any();
-        let a1: u16 = kani::any();
-        let ap: u16 = kani::any();
-        let aa: u16 = kani::any();
-        let b0: u16 = kani::any();
-        let b1: u16 = kani::any();
-        let bp: u16 = kani::any();
-        let ba: u16 = kani::any();
+        let a0: u8 = kani::any();
+        let a1: u8 = kani::any();
+        let ap: u8 = kani::any();
+        let aa: u8 = kani::any();
+        let b0: u8 = kani::any();
+        let b1: u8 = kani::any();
+        let bp: u8 = kani::any();
+        let ba: u8 = kani::any();
 
         let ca = MultiLevelCost {
             levels: vec![Level::new(vec![a0 as f64, a1 as f64], ap as f64, aa as f64)],

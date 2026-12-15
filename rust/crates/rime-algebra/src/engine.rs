@@ -719,6 +719,20 @@ impl MilpSession {
                 }
             }
 
+            // Scale level `depth` in units of `greedy_cost`'s level value (matching `extract.py:338`)
+            // so picosecond / nanosecond TPU levels and large byte/FLOP levels are both O(1.0) in
+            // HiGHS rather than tripping HiGHS `small_matrix_value` / primal feasibility tolerances.
+            let unit = self.greedy_cost.levels.get(depth).map_or(1.0, |lvl| {
+                let base = lvl.summed.iter().copied().fold(lvl.peak, f64::max);
+                let add = if lvl.added.is_finite() { lvl.added } else { 0.0 };
+                base + add
+            });
+            let scale = if unit > 0.0 && unit.is_finite() {
+                1.0 / unit
+            } else {
+                1.0
+            };
+
             // Build level `depth` objective and bounding constraints natively in Rust.
             let mut objective = vec![0.0; self.base.width];
             let mut n_summed = 0usize;
@@ -735,16 +749,16 @@ impl MilpSession {
                 }
                 let lvl = &self.extract_graph.nodes[nid].cost.levels[depth];
                 if lvl.added != 0.0 && lvl.added.is_finite() {
-                    objective[col] += lvl.added;
+                    objective[col] += lvl.added * scale;
                 }
                 for (s_idx, &val) in lvl.summed.iter().enumerate() {
                     if val != 0.0 && val.is_finite() {
-                        summed_rows[s_idx].push((col, val));
+                        summed_rows[s_idx].push((col, -val * scale));
                     }
                 }
                 if lvl.peak != 0.0 && lvl.peak.is_finite() {
                     has_peak = true;
-                    peak_rows.push((col, lvl.peak));
+                    peak_rows.push((col, -lvl.peak * scale));
                 }
             }
 
@@ -753,12 +767,12 @@ impl MilpSession {
                 objective[bound_var] = 1.0;
                 for mut row in summed_rows {
                     if !row.is_empty() {
-                        row.push((bound_var, -1.0));
-                        self.push_extra_row(&row, f64::NEG_INFINITY, 0.0);
+                        row.push((bound_var, 1.0));
+                        self.push_extra_row(&row, 0.0, f64::INFINITY);
                     }
                 }
-                for (col, pk) in peak_rows {
-                    self.push_extra_row(&[(col, pk), (bound_var, -1.0)], f64::NEG_INFINITY, 0.0);
+                for (col, neg_pk) in peak_rows {
+                    self.push_extra_row(&[(col, neg_pk), (bound_var, 1.0)], 0.0, f64::INFINITY);
                 }
             }
 
@@ -808,7 +822,7 @@ impl MilpSession {
                     let cand_prefix = MultiLevelCost {
                         levels: cand_cost.levels[..self.depth.min(cand_cost.levels.len())].to_vec(),
                     };
-                    if cand_prefix.is_dearer_than(&prev_prefix) {
+                    if cand_prefix.cmp_exact(&prev_prefix) == std::cmp::Ordering::Greater {
                         self.phase = MilpPhase::Done;
                         return Ok(());
                     }

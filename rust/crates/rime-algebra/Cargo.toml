@@ -6,6 +6,10 @@ license.workspace = true
 authors.workspace = true
 publish = false
 
+[features]
+default = []
+kani-pure = ["blake3/pure"]
+
 [dependencies]
 blake3.workspace = true
 egglog = "3.0"
