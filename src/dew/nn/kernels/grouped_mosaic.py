@@ -801,9 +801,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         # Formed once a tile, the one tile its legality, its planned resources, its walk's price and the
         # launch read.
         formed = functools.cache(functools.partial(self._staged, ba, target=target))
-        # Each tile's verdict and launch, and each row its derivations of the call's own tile place however
-        # `fits` bounds them (`derivation.derived`'s `placed`), once a call (`tuning.once_a_call`) by its
-        # identity, no tracer of its arguments held, where no compile refused the call.
+        # Each tile's verdict, launch and placed rows (`derivation.derived`'s) once a call (`once_a_call`) by
+        # its identity, no tracer of its arguments held, where no compile refused the call.
         held = not report.refusals_at(self, call, target) and not report.refusals_at(self, ba, target)
         identity = report._identity(self, call, target)
         placed = (tuning.once_a_call(self, ("placed", identity, candidate, target), dict)
