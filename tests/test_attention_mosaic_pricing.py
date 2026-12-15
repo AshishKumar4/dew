@@ -686,6 +686,25 @@ def test_a_blackwell_forward_a_compile_refuses_whole_takes_another_familys_whole
     assert taken.columns is None and taken.family != "tcgen05.rows", taken
 
 
+def test_a_b200_gated_d256_forward_walks_in_one_launch_its_assembler_holds():
+    """A B200's gated d256 forward (16 heads over 4, 12288 causal tokens, a sigmoid output gate, its output
+    kept) derives a whole tcgen05 walk, one launch, its registers its assembler's (`assembled_registers`):
+    an estimate past their budgets refused tcgen05's chunks of two consumers (242 past 240) and rows of one,
+    though each compiles spill-free, so the derivation took rows in 32-column launches, each walking every
+    score again, 7.0 ms against the chunks' 3.39."""
+    from dew.nn.kernels.templates.hooks import Hook, Side
+    from dew.nn.mixers.attention import gated
+
+    q, k = _sd(1, 12288, 16, 256), _sd(1, 12288, 4, 256)
+    hooks = template.Hooks(output=Hook(lambda o, g: gated(o, g, "sigmoid"), (Side(q, template.Kind.OUTPUT),)))
+    with generation.assumed("sm100"):
+        op, ba = attention_mosaic.bind_forward(q, k, k, template.spans(12288, 12288, 1, causal=True), hooks,
+                                               scale=None, natural=attention_mosaic.NATURAL,
+                                               residuals=template.Kept.OUTPUT, scaled=False, in_key=False)
+        derived = op.derived(ba, generation.gpu_target())
+    assert derived.family.startswith("tcgen05") and derived.columns is None, derived
+
+
 def test_a_blackwell_training_forward_a_compile_refuses_steps_down_to_a_priced_offer():
     """A B200's training forward (32 heads over 8 at width 64, causal, its residuals kept for the backward)
     whose `tcgen05.rows` walk a compile refuses (its kernel spilling, `report.refuse_launch`, as an sm100's

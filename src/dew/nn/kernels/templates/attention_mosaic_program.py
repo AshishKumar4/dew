@@ -263,6 +263,16 @@ def bundle_of(tiles: "Tiles | BackwardTiles", dtype, *,
     return backward_family(family, tiles)
 
 
+def assembled_registers(family: mosaic.Family) -> bool:
+    """Whether `family`'s forward registers are its assembler's to decide, no estimate proposing them
+    (`MosaicForward.held`; its certification refusing a spill, `legal`), as the backward's are: a tcgen05
+    family's, its products issued apart from its consumers, which raise their registers. Its estimate past
+    its budget refused a B200's gated d256 forward its chunks of two consumers (242 past 240), which compiled
+    spill-free and ran 3.39 ms against the 7.0 of the 32-column rows walk it took instead; a Hopper's holds
+    (its d256 walk past its estimate spills)."""
+    return family.budgets_registers and not family.issues_in_consumers
+
+
 def backward_family(family: mosaic.Family, tiles: "BackwardTiles") -> mosaic.Family:
     """Specialize `family` for backward `tiles` when the smaller tile or shared-key slice is `< role_rows`."""
     rows = min(tiles.block_q, tiles.block_k)
