@@ -378,8 +378,9 @@ def test_a_fused_epilogues_intermediates_never_reach_global_memory(generation):
 
 def _mamba1_lowered(generation_name: str, layers: int = 1):
     """`layers` bf16 Mamba layers of one shape in series, forward and backward, their selective scans the
-    template's where its selector takes the call (`recurrence_chunk.SELECTIVE`, the template chosen), lowered
-    for `generation_name` after its launches are settled as the trainer settles a step's (`tuning.tune`)."""
+    template's where its selector takes the call (`recurrence_selective.SELECTIVE`, the template chosen),
+    lowered for `generation_name` after its launches are settled as the trainer settles a step's
+    (`tuning.tune`)."""
     from dew.nn.kernels import tuning
     from dew.nn.kernels.generation import chosen
     from dew.nn.mixers.mamba import Mamba

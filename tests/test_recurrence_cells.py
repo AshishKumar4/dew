@@ -19,7 +19,7 @@ from jax.sharding import PartitionSpec as P
 from kernel_compile import _device, _tpu_device, compiling_for, lower_tpu_case
 from tool_support import load
 
-from dew.nn.kernels import generation, recurrence_chunk
+from dew.nn.kernels import generation, recurrence_chunk, recurrence_selective
 from dew.nn.kernels.diagonal import diagonal_scan
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.rwkv4 import wkv4
@@ -248,8 +248,8 @@ def _rated(x, dt, rate, b, c, skip):
 
 
 def _selective(x, dt, rate, b, c, skip, starts=None):
-    return recurrence_chunk.selective_scan(x, dt, rate, b, c, skip, None, starts,
-                                           portable=mamba.selective_scan)[0]
+    return recurrence_selective.selective_scan(x, dt, rate, b, c, skip, None, starts,
+                                               portable=mamba.selective_scan)[0]
 
 
 def _diagonal(x, g, starts=None):

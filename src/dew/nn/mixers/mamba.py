@@ -48,7 +48,7 @@ from dew.nn.blocks import normal_kernel
 from dew.nn.dense import Dense
 from dew.nn.flops import conv_flops, projection_flops, ssd_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall, sequence_blocks
-from dew.nn.kernels import chunked_launch, recurrence_algebra, recurrence_chunk, recurrence_forked
+from dew.nn.kernels import chunked_launch, recurrence_algebra, recurrence_forked, recurrence_selective
 from dew.nn.kv_cache import Opened, compute_dtype
 from dew.nn.linear import (
     DepthwiseConv1d,
@@ -405,17 +405,17 @@ class Mamba(nn.Module):
         """The selective scan of the convolved `[B, S, D]` inner channels, `projected` the channels, the step,
         B and C (`_projected`). Returns `[B, S, D]` before the gate and the state leaving it; a forked call's
         documents from its table (`forked` its `(loads, stores, held)`, `held` its given states,
-        `recurrence_chunk.selective_scan`). It reads no operand of a token's beside them (`sides`). Its step's
-        pre-activation and bias go to the scan, which forms the step (`recurrence_chunk.selective_scan`'s
-        `dt_bias`); where tokens are padded (`valid`), the step formed and zeroed there before it
-        (`_step`)."""
+        `recurrence_selective.selective_scan`). It reads no operand of a token's beside them (`sides`). Its
+        step's pre-activation and bias go to the scan, which forms the step
+        (`recurrence_selective.selective_scan`'s `dt_bias`); where tokens are padded (`valid`), the step
+        formed and zeroed there before it (`_step`)."""
         del sides
         xs, pre, B, C = projected
         wide = at_least_fp32(xs.dtype)
-        # The scan on the kernel its selector gives each product (`recurrence_chunk.SELECTIVE`).
+        # The scan on the kernel its selector gives each product (`recurrence_selective.SELECTIVE`).
         rate = -accurate_exp(jnp.asarray(self.A_log, wide))
         step, bias = (pre, self.dt_proj.bias) if valid is None else (self._step(pre, valid), None)
-        return recurrence_chunk.selective_scan(
+        return recurrence_selective.selective_scan(
             xs, step, rate, B, C, jnp.asarray(self.D, wide), held, starts,
             portable=functools.partial(selective_scan, chunk_size=self.chunk_size), dt_bias=bias,
             **({} if forked is None else dict(zip(("loads", "stores", "held"), forked, strict=True))))
