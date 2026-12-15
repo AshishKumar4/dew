@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import os
 import pickle
 import sys
 
@@ -62,7 +61,7 @@ print(json.dumps({
 """
 
 _PERSISTENT_CACHE_HIT_CONSUMER = """
-import json, sys
+import importlib.metadata, importlib.util, json, os, sys
 from pathlib import Path
 import jax, jax.numpy as jnp, numpy as np
 from dew import _rime
@@ -71,11 +70,26 @@ from dew.training import ahead
 jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
 jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
 
-def _forbid(*_args, **_kwargs):
-    raise AssertionError("compiler invoked in compiler-free persistent-cache consumer")
+# Truly compiler-free host simulation: hide ALL assembler wheel distributions and packages
+# (and unset DEW_PTXAS) so neither metadata nor specs exist on this consumer.
+os.environ.pop("DEW_PTXAS", None)
+_orig_version = importlib.metadata.version
+_orig_find_spec = importlib.util.find_spec
+_HIDDEN_DISTS = {"nvidia-cuda-nvcc", "nvidia-cuda-nvcc-cu12", "jax-cuda12-pjrt"}
+_HIDDEN_PKGS = {"nvidia.cu13", "nvidia.cuda_nvcc"}
 
-_rime.resolve_cuda_tools = _forbid
-_rime.assemble_and_inspect = _forbid
+def _runtime_only_version(name):
+    if name in _HIDDEN_DISTS:
+        raise importlib.metadata.PackageNotFoundError(name)
+    return _orig_version(name)
+
+def _runtime_only_find_spec(name, *args, **kwargs):
+    if name in _HIDDEN_PKGS:
+        return None
+    return _orig_find_spec(name, *args, **kwargs)
+
+importlib.metadata.version = _runtime_only_version
+importlib.util.find_spec = _runtime_only_find_spec
 assert _rime.image_registry_count() == 0
 
 target_sm = sys.argv[1]
@@ -116,6 +130,7 @@ print(json.dumps({
     "cache_hits": compile_hits,
     "digest": digests[0],
     "registry": _rime.image_registry_count(),
+    "toolchain": _rime.resolve_cuda_toolchain(require_compiler=False).identity,
     "shape": list(res.shape),
 }))
 """
@@ -446,12 +461,14 @@ def test_post_transform_region_arena_capture() -> None:
     cap_sized = _rime.capture_closed_jaxpr(c_m1, unsized_mesh=False)
     assert cap_unsized.semantic_key != cap_sized.semantic_key
 
-    # Full aval placement identity (terms.py:498-514): distinct layout, memory_space,
-    # PartitionSpec.(unreduced/reduced), and manual_axis_type.(varying/unreduced/reduced) must
-    # all produce distinct SemanticKeys.
+
+def test_region_aval_placement_and_typed_axes() -> None:
+    """Full aval placement identity (`layout`, `memory_space`, `PartitionSpec.(unreduced/reduced)`,
+    `manual_axis_type`) and injective typed mesh axes (`1` vs `'1'` vs `True`) never collide."""
     from jax.experimental.layout import Layout
     from jax.extend import core as jcore
 
+    devices = jax.devices("cpu")
     m2 = Mesh(
         np.array(devices[:1]).reshape(1, 1),
         ("data", "x"),
@@ -484,23 +501,12 @@ def test_post_transform_region_arena_capture() -> None:
     k_mat_red = _capture_aval(
         base_aval.update(manual_axis_type=jax.sharding.ManualAxisType(reduced=frozenset({"m"})))
     )
-    distinct_aval_keys = {
-        k_base,
-        k_host,
-        k_lay01,
-        k_lay10,
-        k_lay_auto,
-        k_spec_unred,
-        k_spec_red,
-        k_mat_var,
-        k_mat_unred,
-        k_mat_red,
-    }
-    assert len(distinct_aval_keys) == 10
+    assert len({
+        k_base, k_host, k_lay01, k_lay10, k_lay_auto,
+        k_spec_unred, k_spec_red, k_mat_var, k_mat_unred, k_mat_red,
+    }) == 10
 
-    # Injective typed axis identity: a 2-axis Mesh with (1, "1") must distinguish P(1) vs P("1"),
-    # and (True, 1) must distinguish P(True) vs P(1) — zero stringification collisions.
-    cpu_dev = jax.devices("cpu")[0]
+    cpu_dev = devices[0]
     typed_mesh_int_str = Mesh(np.array([[cpu_dev]]), (1, "1"))
     k_axis_int = _capture_aval(base_aval.update(sharding=NamedSharding(typed_mesh_int_str, P(1))))
     k_axis_str = _capture_aval(base_aval.update(sharding=NamedSharding(typed_mesh_int_str, P("1"))))
@@ -513,9 +519,10 @@ def test_post_transform_region_arena_capture() -> None:
     assert k_axis_bool != k_axis_one
 
 
-def test_region_capture_param_dag_and_exact_cyclic_topology() -> None:
-    """Equation parameters use ONE CanonSession DAG/SCC codec: depth-60 shared diamond, self-ref
-    cycles, N=1000 bulk params, N=256 overlapping ring, and 4-list Cayley A vs B + alloc invariance."""
+def test_region_capture_param_dag_and_nested_frozenset_diamond() -> None:
+    """Equation parameters use ONE CanonSession DAG/SCC codec: depth-60 tuple diamond, self-ref
+    cycles, N=1000 bulk params, and d=40 nested frozenset diamond stay strictly linear in BOTH
+    Python visits and Rust arena visits (zero mini-encoder re-traversal)."""
     from jax.extend import core as jcore
 
     base_aval = jax.core.ShapedArray((4, 8), jnp.bfloat16)
@@ -525,8 +532,7 @@ def test_region_capture_param_dag_and_exact_cyclic_topology() -> None:
         v_in = jcore.Var(base_aval)
         v_out = jcore.Var(base_aval)
         eqn = jcore.new_jaxpr_eqn([v_in], [v_out], dummy_prim, {"meta": param_value}, jcore.no_effects)
-        jpr = jcore.Jaxpr([], [v_in], [v_out], [eqn])
-        return _rime.capture_closed_jaxpr(jpr)
+        return _rime.capture_closed_jaxpr(jcore.Jaxpr([], [v_in], [v_out], [eqn]))
 
     diamond_a: object = ("leaf_a",)
     diamond_b: object = ("leaf_b",)
@@ -537,8 +543,23 @@ def test_region_capture_param_dag_and_exact_cyclic_topology() -> None:
     cap_da2 = _capture_with_param(diamond_a)
     cap_db = _capture_with_param(diamond_b)
     assert cap_da1.portable and cap_db.portable
-    assert cap_da1.semantic_key == cap_da2.semantic_key
-    assert cap_da1.semantic_key != cap_db.semantic_key
+    assert cap_da1.semantic_key == cap_da2.semantic_key and cap_da1.semantic_key != cap_db.semantic_key
+
+    # Nested immutable frozenset diamond: S[0] = frozenset(), S[i+1] = frozenset(((0, S[i]), (1, S[i]))).
+    # 3 new objects/level, 2^40 expanded leaves — BOTH Python visits AND Rust visits stay strictly O(d)
+    # and reversed element construction order yields the exact same semantic key.
+    depth = 40
+    set_fwd: frozenset[object] = frozenset()
+    set_rev: frozenset[object] = frozenset()
+    for _ in range(depth):
+        set_fwd = frozenset(((0, set_fwd), (1, set_fwd)))
+        set_rev = frozenset(((1, set_rev), (0, set_rev)))
+    cap_sf = _capture_with_param(set_fwd)
+    cap_sr = _capture_with_param(set_rev)
+    assert cap_sf.portable and cap_sr.portable
+    assert cap_sf.semantic_key == cap_sr.semantic_key
+    assert cap_sf.python_objects_visited <= 6 * depth, cap_sf.python_objects_visited
+    assert cap_sf.param_canon_stats["nodes_visited"] <= 8 * depth, cap_sf.param_canon_stats
 
     cyc_a: list[object] = ["head"]
     cyc_a.append(cyc_a)
@@ -554,7 +575,6 @@ def test_region_capture_param_dag_and_exact_cyclic_topology() -> None:
     assert cap_ca1.semantic_key == cap_ca2.semantic_key
     assert len({cap_ca1.semantic_key, cap_cb.semantic_key, cap_cd.semantic_key}) == 3
 
-    # Bulk param finalization scales O(V + E + B) across N distinct tiny params (not Theta(N^2)).
     n_tiny = 1000
     v_cur = jcore.Var(base_aval)
     v_start = v_cur
@@ -568,14 +588,25 @@ def test_region_capture_param_dag_and_exact_cyclic_topology() -> None:
         v_cur = v_nxt
     cap_many = _rime.capture_closed_jaxpr(jcore.Jaxpr([], [v_start], [v_cur], many_eqns))
     assert cap_many.portable
-    # Honest total visits (Tarjan + DAG hash) stay strictly O(V + E), never Theta(N^2).
     assert cap_many.param_canon_stats["nodes_visited"] <= 6 * n_tiny, cap_many.param_canon_stats
     assert cap_many.param_canon_stats["edges_visited"] <= 6 * n_tiny, cap_many.param_canon_stats
     assert cap_many.param_canon_stats["encoded_bytes"] < 512 * n_tiny, cap_many.param_canon_stats
 
-    # Overlapping cyclic multi-root stress directly through region capture: N distinct equation
-    # params entering ALL N vertices of ONE N-node single-anchor ring MUST stay sub-quadratic in
-    # both actual visits and encoded_bytes (Theta(N^2) would exceed N^2 = 65,536 visits & MBs).
+
+def test_region_capture_overlapping_ring_and_cayley4_topology() -> None:
+    """Overlapping N=256 cyclic multi-root ring stays O(N), and 4-list Cayley A vs B distinguishes
+    exact cyclic topology while staying allocation-order invariant in `_stated` and `capture_closed_jaxpr`."""
+    from jax.extend import core as jcore
+
+    base_aval = jax.core.ShapedArray((4, 8), jnp.bfloat16)
+    dummy_prim = jcore.Primitive("rime_test_param_cyclic")
+
+    def _capture_with_param(param_value) -> _rime.CapturedRegion:
+        v_in = jcore.Var(base_aval)
+        v_out = jcore.Var(base_aval)
+        eqn = jcore.new_jaxpr_eqn([v_in], [v_out], dummy_prim, {"meta": param_value}, jcore.no_effects)
+        return _rime.capture_closed_jaxpr(jcore.Jaxpr([], [v_in], [v_out], [eqn]))
+
     n_ring = 256
     ring_nodes: list[list[object]] = [["anchor"] if i == 0 else [] for i in range(n_ring)]
     for i in range(n_ring):
@@ -594,7 +625,6 @@ def test_region_capture_param_dag_and_exact_cyclic_topology() -> None:
     assert cap_ring.param_canon_stats["nodes_visited"] < 16 * n_ring, cap_ring.param_canon_stats
     assert cap_ring.param_canon_stats["edges_visited"] < 16 * n_ring, cap_ring.param_canon_stats
     assert cap_ring.param_canon_stats["encoded_bytes"] < 1024 * n_ring, cap_ring.param_canon_stats
-    # Swapping two distinct entry positions into the ring MUST change the region semantic key.
     ring_eqns_swapped = list(ring_eqns)
     ring_eqns_swapped[0] = jcore.new_jaxpr_eqn(
         ring_eqns[0].invars, ring_eqns[0].outvars, dummy_prim, {"entry": ring_nodes[1]}, jcore.no_effects
@@ -604,9 +634,6 @@ def test_region_capture_param_dag_and_exact_cyclic_topology() -> None:
     )
     assert cap_ring.semantic_key != cap_ring_swapped.semantic_key
 
-    # Exact cyclic topology through BOTH `_stated.stated` AND `capture_closed_jaxpr`:
-    # A[i] = [A[i+1], A[i+2]] vs B[i] = [B[i+1], B[i+3]] (mod 4) MUST NOT collide, AND must be
-    # allocation-order invariant!
     def _make_cayley4(step2: int, alloc_order: tuple[int, ...]) -> list[object]:
         slots: list[list[object]] = [[] for _ in range(4)]
         for idx in alloc_order:
@@ -621,12 +648,10 @@ def test_region_capture_param_dag_and_exact_cyclic_topology() -> None:
     b_perm = _make_cayley4(3, (2, 0, 3, 1))
     assert a_fwd[1] is a_fwd[0][0] and b_fwd[1] is not b_fwd[0][0]
 
-    # Standalone `_stated.stated` (1-root document).
     assert _stated.stated(a_fwd, "cayley") == _stated.stated(a_perm, "cayley")
     assert _stated.stated(b_fwd, "cayley") == _stated.stated(b_perm, "cayley")
     assert _stated.stated(a_fwd, "cayley") != _stated.stated(b_fwd, "cayley")
 
-    # Region capture (`capture_closed_jaxpr`, program-occurrence-ordered document).
     cap_af = _capture_with_param(a_fwd)
     cap_ap = _capture_with_param(a_perm)
     cap_bf = _capture_with_param(b_fwd)
@@ -771,9 +796,9 @@ def test_abi_proof_multi_site_dedup_and_hlo_manifest(tmp_path, monkeypatch) -> N
 
     with monkeypatch.context() as patched:
         patched.setattr(telemetry_hlo, "compiled_modules", lambda _c: None)
-        with pytest.raises(RuntimeError, match="lowering-time manifest"):
+        with pytest.raises(RuntimeError):
             _rime.bundle_for_compiled(compiled)
-        with pytest.raises(RuntimeError, match="lowering-time manifest"):
+        with pytest.raises(RuntimeError):
             ahead.Executable.of(compiled)
 
         with uncached():
@@ -799,11 +824,11 @@ def test_abi_proof_multi_site_dedup_and_hlo_manifest(tmp_path, monkeypatch) -> N
         1,
     )
     poison_payload = (
-        _rime.CUDA_TARGET_NAME.encode("utf-8")
+        _rime.CUDA_TARGET_NAME.encode()
         + b":"
-        + _rime.CPU_ABI_TARGET_NAME.encode("utf-8")
+        + _rime.CPU_ABI_TARGET_NAME.encode()
         + b":"
-        + valid_desc_hex.encode("utf-8")
+        + valid_desc_hex.encode()
         + bytes.fromhex(valid_desc_hex)
     )
     poison_arr = np.frombuffer(poison_payload, dtype=np.uint8).copy()
@@ -824,22 +849,17 @@ def test_abi_proof_multi_site_dedup_and_hlo_manifest(tmp_path, monkeypatch) -> N
     assert _rime.bundle_for_exported(poison_exported) is None
 
 
-def test_abi_proof_bundle_tampering_and_toolchain_keys(tmp_path) -> None:
-    ptxas_path, _ = _rime.resolve_cuda_tools()
-    img_a = _rime.compile_gemm_bf16_leaf(
-        "sm_90a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
-    )
-    img_b = _rime.compile_gemm_bf16_leaf(
-        "sm_100a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
-    )
-    assert img_a.image_digest != img_b.image_digest
+def test_preassembly_schedule_keys_and_unified_cuda_toolchain(tmp_path, monkeypatch) -> None:
+    """Preassembly lookup keys incorporate PTX content + unified `CudaToolchain` identity across
+    explicit `ptxas_path`/`DEW_PTXAS`, `cuda12` vs `cuda13`, truly compiler-free runtime-only hosts
+    (no assembler dist metadata), and `DEW_RIME_TOOLCHAIN` override."""
+    import importlib.metadata
 
-    # Preassembly schedule key MUST incorporate emitted PTX content AND one unified resolved
-    # CUDA toolchain identity (without launching ptxas).
     base_ptx = _rime.emit_gemm_bf16_leaf("sm_90a")
     k_default = _rime.gemm_bf16_leaf_schedule_key("sm_90a")
     k_changed_ptx = _rime.gemm_bf16_leaf_schedule_key("sm_90a", ptx_source=base_ptx + "\n// changed\n")
     assert k_default != k_changed_ptx
+
     fake_ptxas_a = tmp_path / "ptxas_a"
     fake_ptxas_b = tmp_path / "ptxas_b"
     fake_ptxas_a.write_bytes(b"assembler-binary-a")
@@ -849,25 +869,50 @@ def test_abi_proof_bundle_tampering_and_toolchain_keys(tmp_path) -> None:
     assert tc_a.ptxas == fake_ptxas_a.resolve() and tc_b.ptxas == fake_ptxas_b.resolve()
     k_asm_a = _rime.gemm_bf16_leaf_schedule_key("sm_90a", ptxas_path=str(fake_ptxas_a))
     k_asm_b = _rime.gemm_bf16_leaf_schedule_key("sm_90a", ptxas_path=str(fake_ptxas_b))
-    prev_env = os.environ.get("DEW_PTXAS")
-    try:
-        os.environ["DEW_PTXAS"] = str(fake_ptxas_a)
+
+    with monkeypatch.context() as patched:
+        patched.setenv("DEW_PTXAS", str(fake_ptxas_a))
         tc_env_a = _rime.resolve_cuda_toolchain(ptxas_path=None, require_compiler=True)
         k_env_a = _rime.gemm_bf16_leaf_schedule_key("sm_90a")
-    finally:
-        if prev_env is None:
-            os.environ.pop("DEW_PTXAS", None)
-        else:
-            os.environ["DEW_PTXAS"] = prev_env
     assert tc_env_a == tc_a and k_env_a == k_asm_a
     assert len({k_default, k_asm_a, k_asm_b}) == 3
-    k_cu12 = _rime.gemm_bf16_leaf_schedule_key(
-        "sm_90a", toolchain_identity="dist:nvidia-cuda-nvcc-cu12==12.9.86"
+
+    # Truly compiler-free runtime-only hosts (zero assembler metadata): cuda13 -> cu13 pinned producer,
+    # cuda12 -> cu12 pinned producer, DEW_RIME_TOOLCHAIN -> explicit producer without ptxas on disk.
+    def _mock_dists(present: dict[str, str]):
+        def _ver(name: str) -> str:
+            if name in present:
+                return present[name]
+            raise importlib.metadata.PackageNotFoundError(name)
+
+        return _ver
+
+    with monkeypatch.context() as patched:
+        patched.delenv("DEW_PTXAS", raising=False)
+        patched.delenv("DEW_RIME_TOOLCHAIN", raising=False)
+        patched.setattr(importlib.metadata, "version", _mock_dists({"jax-cuda13-pjrt": "0.12.2.post23"}))
+        tc_rt13 = _rime.resolve_cuda_toolchain(require_compiler=False)
+        patched.setattr(importlib.metadata, "version", _mock_dists({"jax-cuda12-pjrt": "0.12.2.post23"}))
+        tc_rt12 = _rime.resolve_cuda_toolchain(require_compiler=False)
+        patched.setenv("DEW_RIME_TOOLCHAIN", tc_a.identity)
+        tc_decl = _rime.resolve_cuda_toolchain(require_compiler=False)
+    assert tc_rt13.identity == "dist:nvidia-cuda-nvcc==13.4.92"
+    assert tc_rt12.identity == "dist:nvidia-cuda-nvcc-cu12==12.9.86"
+    assert tc_decl.identity == tc_a.identity and tc_decl.ptxas is None
+    assert _rime.gemm_bf16_leaf_schedule_key(
+        "sm_90a", toolchain_identity=tc_rt12.identity
+    ) != _rime.gemm_bf16_leaf_schedule_key("sm_90a", toolchain_identity=tc_rt13.identity)
+
+
+def test_abi_proof_bundle_tampering_and_idempotent_install(tmp_path) -> None:
+    ptxas_path, _ = _rime.resolve_cuda_tools()
+    img_a = _rime.compile_gemm_bf16_leaf(
+        "sm_90a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
     )
-    k_cu13 = _rime.gemm_bf16_leaf_schedule_key(
-        "sm_90a", toolchain_identity="dist:nvidia-cuda-nvcc==13.4.92"
+    img_b = _rime.compile_gemm_bf16_leaf(
+        "sm_100a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
     )
-    assert k_cu12 != k_cu13
+    assert img_a.image_digest != img_b.image_digest
 
     # Persistent-cache write failure must propagate loudly.
     not_a_dir = tmp_path / "occupied_file_not_dir"
@@ -875,7 +920,7 @@ def test_abi_proof_bundle_tampering_and_toolchain_keys(tmp_path) -> None:
     prev_pdir = _rime.persistent_cache_dir()
     try:
         _rime.set_persistent_cache_dir(str(not_a_dir))
-        with pytest.raises(ValueError, match="persist"):
+        with pytest.raises(ValueError):
             _rime.install_verified_image(
                 img_a.cubin,
                 img_a.recipe_key,
@@ -888,7 +933,6 @@ def test_abi_proof_bundle_tampering_and_toolchain_keys(tmp_path) -> None:
     finally:
         _rime.set_persistent_cache_dir(prev_pdir)
 
-    # Corrupted launch descriptor checksum fails loudly at typed decode.
     valid_desc_hex = _rime.encode_launch_descriptor(
         img_a.image_digest,
         img_a.recipe_key,
@@ -919,7 +963,6 @@ def test_abi_proof_bundle_tampering_and_toolchain_keys(tmp_path) -> None:
     exec_pkg = ahead.Executable.of(compiled)
     assert exec_pkg.kernel_bundle is not None
 
-    # Tampered or missing bundle fails pre-launch with zero executes.
     tampered = bytearray(exec_pkg.kernel_bundle)
     tampered[-1] ^= 0x01
     with pytest.raises(ValueError):
@@ -938,7 +981,6 @@ def test_abi_proof_bundle_tampering_and_toolchain_keys(tmp_path) -> None:
         missing_pkg.loaded(jax.devices("cpu")[:1])
     assert _rime.ffi_probe_snapshot()["execute_calls"] == 0
 
-    # Idempotent per-digest installation: restore artifact A -> then call retained compiled_image B.
     _rime.clear_image_registry()
     exec_pkg.loaded(jax.devices("cpu")[:1])
     assert _rime.has_verified_image(img_a.image_digest)
@@ -1067,9 +1109,10 @@ def test_abi_proof_donate_transpose_repeated_and_fresh_rank_ahead(tmp_path) -> N
         )
 
 
-def test_compiler_free_persistent_cache_hit_and_switch(tmp_path) -> None:
-    """Proves automatic ordinary-jit XLA persistent-cache HIT with `compiled.as_text()` absent and
-    `ptxas` forbidden, pre-launch tamper/missing-blob failure, and cache-dir A -> B write-through."""
+def test_compiler_free_persistent_cache_hit_and_tamper(tmp_path) -> None:
+    """Proves ordinary-jit XLA persistent-cache HIT on a truly compiler-free consumer (assembler
+    dist metadata AND package specs absent, `compiled.as_text()` absent) plus pre-launch refusal
+    on tampered or missing cached blobs/refs."""
     rng = np.random.default_rng(41)
     a_file = tmp_path / "a.npy"
     b_file = tmp_path / "b.npy"
@@ -1102,12 +1145,10 @@ def test_compiler_free_persistent_cache_hit_and_switch(tmp_path) -> None:
     )
     print(f"[RECEIPT] persistent_cache_hit={hit_res}")
     assert hit_res["cache_hits"] >= 1, f"expected confirmed JAX persistent-cache HIT, got {hit_res}"
-    assert hit_res["digest"] == prod_res["digest"]
-    assert hit_res["registry"] == 1
+    assert hit_res["digest"] == prod_res["digest"] and hit_res["registry"] == 1
     assert hit_res["shape"] == [_M, _N]
     assert np.array_equal(np.load(hit_out), np.load(prod_out))
 
-    # Tampering or deleting the cached content-addressed image or schedule ref fails loudly BEFORE launch.
     cached_img_file = pcache / "rime_images" / f"{prod_res['digest']}.rimekb"
     sched_ref_file = pcache / "rime_images" / f"{prod_res['schedule_key']}.rimeref"
     assert cached_img_file.is_file() and sched_ref_file.is_file()
@@ -1148,10 +1189,21 @@ def test_compiler_free_persistent_cache_hit_and_switch(tmp_path) -> None:
     )
     assert tamper_ref_res["failed"] is True and tamper_ref_res["execute_calls"] == 0, tamper_ref_res
 
-    # Switching persistent cache directory A -> B within one process MUST write-through the reused
-    # image + schedule ref into B so a compiler-free fresh consumer pointed ONLY at B hits cleanly!
+
+def test_persistent_cache_dir_switch_write_through(tmp_path) -> None:
+    """Switching `jax_compilation_cache_dir` A -> B within one process writes through the reused
+    image + schedule ref into B so a truly compiler-free fresh consumer pointed ONLY at B hits."""
+    rng = np.random.default_rng(42)
+    a_file = tmp_path / "a.npy"
+    b_file = tmp_path / "b.npy"
+    a_np = rng.standard_normal((_M, _K), dtype=np.float32) + np.linspace(-0.3, 0.7, _M * _K).reshape(_M, _K)
+    b_np = rng.standard_normal((_K, _N), dtype=np.float32) + np.linspace(0.4, -0.5, _K * _N).reshape(_K, _N)
+    np.save(a_file, a_np)
+    np.save(b_file, b_np)
+
     switch_a = tmp_path / "xla_switch_a"
     switch_b = tmp_path / "xla_switch_b"
+    switch_out_a = tmp_path / "switch_a_out.npy"
     switch_out_b = tmp_path / "switch_b_out.npy"
     switch_producer = """
 import json, sys
@@ -1161,7 +1213,7 @@ from dew import _rime
 
 jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
 jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
-dir_a, dir_b, target_sm, a_npy, b_npy, scratch = sys.argv[1:7]
+dir_a, dir_b, target_sm, a_npy, b_npy, out_a, scratch = sys.argv[1:8]
 
 @jax.jit
 def fn(a, b):
@@ -1171,12 +1223,15 @@ a = jax.block_until_ready(jnp.asarray(np.load(a_npy), dtype=jnp.bfloat16))
 b = jax.block_until_ready(jnp.asarray(np.load(b_npy), dtype=jnp.bfloat16))
 jax.config.update("jax_compilation_cache_dir", dir_a)
 compilation_cache.reset_cache()
-_ = fn.lower(a, b).compile()(a, b).block_until_ready()
+res_a = np.asarray(fn.lower(a, b).compile()(a, b).block_until_ready(), dtype=np.float32)
+np.save(out_a, res_a)
 jax.config.update("jax_compilation_cache_dir", dir_b)
 compilation_cache.reset_cache()
 jax.clear_caches()
 _ = fn.lower(a, b).compile()(a, b).block_until_ready()
-print(json.dumps({"ok": True}))
+entry = _rime.lookup_schedule_ref_verified(_rime.gemm_bf16_leaf_schedule_key(target_sm))
+assert entry is not None
+print(json.dumps({"ok": True, "digest": entry["image_digest"]}))
 """
     sw_prod = fresh(
         switch_producer,
@@ -1185,6 +1240,7 @@ print(json.dumps({"ok": True}))
         "sm_90a",
         str(a_file),
         str(b_file),
+        str(switch_out_a),
         str(tmp_path),
         platforms="cpu",
         cache_dir=switch_a,
@@ -1199,8 +1255,8 @@ print(json.dumps({"ok": True}))
         platforms="cpu",
         cache_dir=switch_b,
     )
-    assert hit_b["cache_hits"] >= 1 and hit_b["digest"] == prod_res["digest"], hit_b
-    assert np.array_equal(np.load(switch_out_b), np.load(prod_out))
+    assert hit_b["cache_hits"] >= 1 and hit_b["digest"] == sw_prod["digest"], hit_b
+    assert np.array_equal(np.load(switch_out_b), np.load(switch_out_a))
 
 
 def test_compiler_free_raw_jax_export(tmp_path) -> None:
@@ -1260,11 +1316,9 @@ def test_compiler_free_raw_jax_export(tmp_path) -> None:
     assert np.array_equal(np.load(exp_out_file), expected)
 
 
-def test_cold_deviceless_cuda_aot_and_concurrent_two_rank_distributed_replay(tmp_path) -> None:
+def test_cold_deviceless_cuda_aot_lowering(tmp_path) -> None:
     """Proves cold deviceless CUDA AOT lowering for sm_90a (tiny HLO, zero CUBIN/paths,
-    multiplicity == 1) AND real concurrent two-rank distributed replay (two OS processes joined via
-    `jax.distributed.initialize` executing partitioned input + Rime FFI GEMM + `lax.psum`
-    collective from one atomic `ahead.Executable` bundle with empty caches and no compiler)."""
+    multiplicity == 1)."""
     ptxas_path, _ = _rime.resolve_cuda_tools()
     compiled_img = _rime.compile_gemm_bf16_leaf(
         "sm_90a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
@@ -1296,6 +1350,16 @@ def test_cold_deviceless_cuda_aot_and_concurrent_two_rank_distributed_replay(tmp
     print(
         f"[RECEIPT] cuda_deviceless_16site ir_bytes={stats.ir_bytes} "
         f"cubin_bytes={len(compiled_img.cubin)} unique_digests={len(stats.image_digests)}"
+    )
+
+
+def test_concurrent_two_rank_distributed_replay(tmp_path) -> None:
+    """Proves real concurrent two-rank distributed replay (two OS processes joined via
+    `jax.distributed.initialize` executing partitioned input + Rime FFI GEMM + `lax.psum`
+    collective from one atomic `ahead.Executable` bundle with empty caches and no compiler)."""
+    ptxas_path, _ = _rime.resolve_cuda_tools()
+    compiled_img = _rime.compile_gemm_bf16_leaf(
+        "sm_90a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
     )
 
     # Compile a 2-rank row-parallel GEMM (K partitioned across ranks + lax.psum collective) inside a

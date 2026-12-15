@@ -108,6 +108,8 @@ _NK_DEVICE = 36
 _NK_DEVICE_SHARDING = 37
 _NK_TREE_NODE = 39
 _NK_TREE_LEAF = 40
+_NK_UNORDERED_SET = 48
+_NK_UNORDERED_MAP = 49
 
 
 @dataclasses.dataclass(frozen=True)
@@ -316,17 +318,22 @@ class CapturedRegion:
     opaque_params: tuple
     portable: bool
     param_canon_stats: Mapping[str, int] = dataclasses.field(default_factory=dict)
+    python_objects_visited: int = 0
 
 
+# Pinned producer assembler distributions matching `locks/cuda13.txt` and `locks/cuda12.txt`.
 _DECLARED_ASSEMBLER_DISTS: tuple[tuple[str, str], ...] = (
     ("nvidia-cuda-nvcc", "nvidia.cu13"),
     ("nvidia-cuda-nvcc-cu12", "nvidia.cuda_nvcc"),
 )
-_DECLARED_RUNTIME_DISTS: tuple[str, ...] = (
-    "jax-cuda13-pjrt",
-    "jax-cuda12-pjrt",
-    "jaxlib",
+# Compiler-free runtime hosts map their declared CUDA runtime extra deterministically to its ONE
+# pinned producer assembler identity so ordinary-`jit` persistent-cache consumers hit without
+# having `nvidia-cuda-nvcc*` installed.
+_RUNTIME_TO_PINNED_PRODUCER: tuple[tuple[str, str], ...] = (
+    ("jax-cuda13-pjrt", "dist:nvidia-cuda-nvcc==13.4.92"),
+    ("jax-cuda12-pjrt", "dist:nvidia-cuda-nvcc-cu12==12.9.86"),
 )
+_DEFAULT_CPU_PINNED_PRODUCER: str = "dist:nvidia-cuda-nvcc==13.4.92"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -385,30 +392,44 @@ def resolve_cuda_toolchain(
     Resolution order (shared identically by keying and assembly):
     1. Explicit `ptxas_path` argument OR `DEW_PTXAS` environment variable -> keys by streaming
        BLAKE3 of that exact binary (`explicit_ptxas:<hex>`) and invokes that exact binary.
-    2. Installed declared assembler distribution (`nvidia-cuda-nvcc` for `cuda13`, or
-       `nvidia-cuda-nvcc-cu12` for `cuda12`) -> keys by `dist:<name>==<version>` (distinct between
-       `cuda12` and `cuda13`) and, when `require_compiler=True`, resolves `ptxas` from that exact
-       distribution package.
-    3. Compiler-free host (no assembler distribution installed): fails if `require_compiler=True`;
-       otherwise keys by installed declared runtime distribution (`runtime:<name>==<version>`).
+    2. Immutable producer declaration `DEW_RIME_TOOLCHAIN` (when `require_compiler=False`) ->
+       lets compiler-free consumers match an explicit-`ptxas` or cross-extra producer cache
+       without requiring the producer's `ptxas` binary on disk. When `require_compiler=True`,
+       any set `DEW_RIME_TOOLCHAIN` is checked against the resolved compiler identity.
+    3. Installed declared assembler distribution (`nvidia-cuda-nvcc` for `cuda13`, or
+       `nvidia-cuda-nvcc-cu12` for `cuda12`) -> keys by `dist:<name>==<version>` and invokes
+       `ptxas` from that exact distribution package.
+    4. Compiler-free runtime host (no assembler distribution installed): fails if
+       `require_compiler=True`; otherwise maps the installed CUDA runtime extra (`jax-cuda13-pjrt`
+       or `jax-cuda12-pjrt`, or CPU-only default) deterministically to its pinned producer
+       identity so persistent-cache hits succeed without assembler wheel metadata.
     """
+    declared = os.environ.get("DEW_RIME_TOOLCHAIN") or None
     explicit = ptxas_path if ptxas_path is not None else os.environ.get("DEW_PTXAS")
     if explicit:
         resolved = Path(explicit).resolve()
         if not resolved.is_file():
             raise FileNotFoundError(f"requested ptxas executable not found: {resolved}")
+        identity = f"explicit_ptxas:{blake3_file(str(resolved))}"
+        if declared is not None and declared != identity:
+            raise ValueError(
+                f"DEW_RIME_TOOLCHAIN={declared!r} does not match explicit ptxas identity {identity!r}"
+            )
         candidate_disasm = resolved.with_name("nvdisasm")
         nvdisasm = candidate_disasm.resolve() if candidate_disasm.is_file() else None
-        return CudaToolchain(
-            identity=f"explicit_ptxas:{blake3_file(str(resolved))}",
-            ptxas=resolved,
-            nvdisasm=nvdisasm,
-        )
+        return CudaToolchain(identity=identity, ptxas=resolved, nvdisasm=nvdisasm)
+
+    if declared is not None and not require_compiler:
+        return CudaToolchain(identity=declared, ptxas=None, nvdisasm=None)
 
     for dist_name, import_pkg in _DECLARED_ASSEMBLER_DISTS:
         ver = _installed_dist_version(dist_name)
         if ver is not None:
             identity = f"dist:{dist_name}=={ver}"
+            if declared is not None and declared != identity:
+                raise ValueError(
+                    f"DEW_RIME_TOOLCHAIN={declared!r} does not match installed assembler {identity!r}"
+                )
             if not require_compiler:
                 return CudaToolchain(identity=identity, ptxas=None, nvdisasm=None)
             ptxas, nvdisasm = resolve_cuda_tools(preferred_package=import_pkg)
@@ -416,17 +437,17 @@ def resolve_cuda_toolchain(
 
     if require_compiler:
         ptxas, nvdisasm = resolve_cuda_tools()
-        return CudaToolchain(
-            identity=f"explicit_ptxas:{blake3_file(str(ptxas))}",
-            ptxas=ptxas,
-            nvdisasm=nvdisasm,
-        )
+        identity = f"explicit_ptxas:{blake3_file(str(ptxas))}"
+        if declared is not None and declared != identity:
+            raise ValueError(
+                f"DEW_RIME_TOOLCHAIN={declared!r} does not match resolved ptxas identity {identity!r}"
+            )
+        return CudaToolchain(identity=identity, ptxas=ptxas, nvdisasm=nvdisasm)
 
-    for rt_dist in _DECLARED_RUNTIME_DISTS:
-        ver = _installed_dist_version(rt_dist)
-        if ver is not None:
-            return CudaToolchain(identity=f"runtime:{rt_dist}=={ver}", ptxas=None, nvdisasm=None)
-    return CudaToolchain(identity="runtime:unpinned", ptxas=None, nvdisasm=None)
+    for rt_dist, pinned_producer in _RUNTIME_TO_PINNED_PRODUCER:
+        if _installed_dist_version(rt_dist) is not None:
+            return CudaToolchain(identity=pinned_producer, ptxas=None, nvdisasm=None)
+    return CudaToolchain(identity=_DEFAULT_CPU_PINNED_PRODUCER, ptxas=None, nvdisasm=None)
 
 
 def _scratch_dir(explicit: str | Path | None = None) -> Path:
@@ -517,7 +538,7 @@ def gemm_bf16_leaf_schedule_key(
     revisions, and the exact resolved CUDA toolchain identity — all without launching `ptxas`.
     """
     ptx = emit_gemm_bf16_leaf(target_sm) if ptx_source is None else ptx_source
-    ptx_digest = blake3_domain_bytes("dew.ptx.source.v1", ptx.encode("utf-8"))
+    ptx_digest = blake3_domain_bytes("dew.ptx.source.v1", ptx.encode())
     tc_id = (
         toolchain_identity
         if toolchain_identity is not None
@@ -527,7 +548,7 @@ def gemm_bf16_leaf_schedule_key(
         f"ptx={ptx_digest}|core={RIME_CORE_VERSION}|sm={target_sm}|tile={GEMM_LEAF_TILE}"
         f"|smem={GEMM_LEAF_SMEM_BYTES}|cluster=0,0,0|opt=-O3|abi={LAUNCH_ABI_VERSION}"
         f"|schema={BUNDLE_SCHEMA_VERSION}|toolchain={tc_id}"
-    ).encode("utf-8")
+    ).encode()
     return blake3_domain_bytes("dew.slice1.gemm_bf16_leaf.sched.v3", payload)
 
 
@@ -761,9 +782,9 @@ def _decode_dict_attr_descriptor(dict_attr) -> str:
     if "rime_launch_desc" not in dict_attr:
         raise ValueError("Rime custom call backend_config missing `rime_launch_desc` attribute")
     raw_attr = dict_attr["rime_launch_desc"]
-    if not ir.StringAttr.isinstance(raw_attr):
+    if not isinstance(raw_attr, ir.StringAttr):
         raise ValueError(f"Rime `rime_launch_desc` must be an MLIR StringAttr, got {raw_attr}")
-    desc = decode_launch_descriptor(ir.StringAttr(raw_attr).value.encode("utf-8"))
+    desc = decode_launch_descriptor(ir.StringAttr(raw_attr).value.encode())
     return desc["image_digest"]
 
 
@@ -773,7 +794,7 @@ def _extract_descriptor_from_hlo_backend_config(raw_cfg: bytes | str) -> str:
     from jax._src.interpreters import mlir
     from jax.extend.mlir import ir
 
-    text = raw_cfg.decode("utf-8") if isinstance(raw_cfg, (bytes, bytearray)) else str(raw_cfg)
+    text = raw_cfg.decode() if isinstance(raw_cfg, bytes | bytearray) else str(raw_cfg)
     stripped = text.strip()
     if not stripped:
         raise ValueError("Rime HLO custom-call has empty backend_config")
@@ -788,7 +809,7 @@ def _extract_descriptor_from_hlo_backend_config(raw_cfg: bytes | str) -> str:
         attr_text = cc_cfg["attributes"]
     with mlir.make_ir_context():
         attr = ir.Attribute.parse(attr_text)
-        if not ir.DictAttr.isinstance(attr):
+        if not isinstance(attr, ir.DictAttr):
             raise ValueError(f"Rime HLO backend_config attributes did not parse as DictAttr: {attr}")
         return _decode_dict_attr_descriptor(ir.DictAttr(attr))
 
@@ -813,13 +834,13 @@ def custom_call_digest(operation) -> tuple[str, bool] | None:
         raise ValueError(
             f"Rime stablehlo.custom_call `{target_name}` missing backend_config attribute"
         )
-    if ir.DictAttr.isinstance(cfg_attr):
+    if isinstance(cfg_attr, ir.DictAttr):
         digest = _decode_dict_attr_descriptor(ir.DictAttr(cfg_attr))
-    elif ir.StringAttr.isinstance(cfg_attr):
+    elif isinstance(cfg_attr, ir.StringAttr):
         parsed_attr = ir.Attribute.parse(
             ir.StringAttr(cfg_attr).value, context=operation.context
         )
-        if not ir.DictAttr.isinstance(parsed_attr):
+        if not isinstance(parsed_attr, ir.DictAttr):
             raise ValueError("Rime stablehlo.custom_call backend_config is not a DictAttr")
         digest = _decode_dict_attr_descriptor(ir.DictAttr(parsed_attr))
     else:
@@ -919,8 +940,8 @@ def bundle_for_exported(exported: bytes | bytearray | jax.export.Exported) -> by
     from jax.extend.mlir import ir
 
     artifact = (
-        jax.export.deserialize(bytes(exported))
-        if isinstance(exported, (bytes, bytearray))
+        jax.export.deserialize(bytearray(exported))
+        if isinstance(exported, bytes | bytearray)
         else exported
     )
     with mlir.make_ir_context():
@@ -939,7 +960,7 @@ def lowered_artifact_stats(
     module = lowered.compiler_ir(dialect="stablehlo")
     digests, saw_cuda = _manifest_from_mlir_module(module)
     return CompiledArtifactStats(
-        ir_bytes=len(ir_text.encode("utf-8")),
+        ir_bytes=len(ir_text.encode()),
         image_digests=digests,
         references_cuda_target=saw_cuda,
         contains_forbidden_substrings=any(token in ir_text for token in forbidden),
@@ -981,37 +1002,20 @@ def _write_framed(buf: bytearray, tag: bytes, payload: bytes) -> None:
     buf.extend(payload)
 
 
-def _primitive_sort_key(member) -> tuple[int, bytes] | None:
-    """Fast canonical sort key for simple hashable primitives (None/bool/int/float/str/bytes/Enum/
-    dtype/type) so ordinary sets and mappings order deterministically without extra graph passes."""
-    import numpy as np
-
-    if member is None:
-        return (0, b"")
-    if type(member) is bool:
-        return (1, b"\x01" if member else b"\x00")
-    if type(member) is int:
-        # Length-prefixed sign+magnitude so integer sort order is exact and canonical.
-        sign = b"0" if member < 0 else b"1"
-        mag = abs(member)
-        raw = mag.to_bytes((mag.bit_length() + 7) // 8 or 1, "big")
-        key_bytes = (
-            sign + struct.pack(">I", len(raw)) + (bytes(b ^ 0xFF for b in raw) if member < 0 else raw)
-        )
-        return (2, key_bytes)
-    if type(member) is float:
-        return (3, struct.pack(">d", member) if not math.isnan(member) else _NAN_BITS)
-    if type(member) is str:
-        return (4, member.encode("utf-8"))
-    if isinstance(member, bytes):
-        return (5, member)
-    if isinstance(member, enum.Enum):
-        return (6, f"{type(member).__module__}.{type(member).__qualname__}:{member.name}".encode())
-    if isinstance(member, np.dtype):
-        return (7, str(member).encode("utf-8"))
-    if isinstance(member, type):
-        return (8, f"{member.__module__}.{member.__qualname__}".encode())
-    return None
+def _scalar_const_memo_tag(value, nid: int) -> tuple:
+    if value is None:
+        return ("none",)
+    if type(value) is bool:
+        return ("bool", value)
+    if type(value) is int:
+        return ("int", value)
+    if type(value) is float:
+        return ("float", struct.pack("<d", value) if not math.isnan(value) else _NAN_BITS)
+    if type(value) is str:
+        return ("str", value)
+    if isinstance(value, bytes):
+        return ("bytes", value)
+    return ("nid", nid)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1033,12 +1037,15 @@ class _ScannedAval:
     manual_unreduced_kind: str | None
 
 
+_ParamEntry = tuple[str, bytes, int | tuple[int, ...]]
+
+
 @dataclasses.dataclass(frozen=True)
 class _ScannedEqn:
     prim_name: str
     in_atoms: tuple[tuple[str, int, _ConstToken | None], ...]
     out_vars: tuple[int, ...]
-    param_entries: tuple[tuple[str, bytes, object], ...]
+    param_entries: tuple[_ParamEntry, ...]
     subregion_slots: tuple[int, ...]
     effects: tuple[str, ...]
     boundary_kind: int | None
@@ -1082,6 +1089,7 @@ class _RegionEncoder:
         self._param_pending: list[tuple[int, object]] = []
         self._needed_param_roots: list[int] = []
         self.param_canon_stats: Mapping[str, int] = {}
+        self.python_objects_visited: int = 0
 
     def _intern_opaque(self, opaque) -> bytes:
         """Assigns a session-unique local slot to an opaque object, retaining a strong reference
@@ -1175,7 +1183,7 @@ class _RegionEncoder:
             return _NK_COMPLEX, re_b + im_b
         if type(cur) is str:
             return _NK_STR, cur.encode("utf-8")
-        if isinstance(cur, (bytes, bytearray)):
+        if isinstance(cur, bytes | bytearray):
             return _NK_BYTES, bytes(cur)
         if isinstance(cur, np.dtype):
             return _NK_DTYPE, str(cur).encode("utf-8")
@@ -1293,40 +1301,6 @@ class _RegionEncoder:
             return _NK_RECORD, b"jax:FlatTree", [self._intern_param(unpacked)]
         return None
 
-    def _ordered_members(self, members: list) -> list:
-        """Orders unordered set members or mapping keys deterministically without re-scanning the
-        outer growing arena (uses O(1) primitive keys or a bounded local mini-session for compounds)."""
-        if len(members) < 2:
-            return members
-        prim_keys: list[tuple[int, bytes]] = []
-        for member in members:
-            key = _primitive_sort_key(member)
-            if key is None:
-                break
-            prim_keys.append(key)
-        if len(prim_keys) == len(members):
-            paired = sorted(
-                (
-                    (key, pos, member)
-                    for pos, (key, member) in enumerate(zip(prim_keys, members, strict=True))
-                ),
-                key=lambda row: (row[0], row[1]),
-            )
-            return [row[2] for row in paired]
-        # Compound hashable members: bulk-finalize ONLY these members in a bounded local mini-encoder.
-        mini = _RegionEncoder()
-        mini._session_nonce = self._session_nonce
-        roots = [mini._intern_param(member) for member in members]
-        mini._drain_param_worklist()
-        digests, _ = mini._param_session.finalize_many_digest_bytes(roots)
-        if not mini.portable:
-            self.portable = False
-        paired_digests = sorted(
-            ((dig, pos, member) for pos, (dig, member) in enumerate(zip(digests, members, strict=True))),
-            key=lambda row: (row[0], row[1]),
-        )
-        return [row[2] for row in paired_digests]
-
     def _container_meta(self, cur) -> tuple[int, bytes, list[int]] | None:
         if isinstance(cur, tuple):
             kind = type(cur)
@@ -1335,21 +1309,21 @@ class _RegionEncoder:
         if isinstance(cur, list):
             return _NK_SEQUENCE, b"list", [self._intern_param(element) for element in cur]
         if isinstance(cur, set | frozenset):
+            # Capture unordered members ONCE in the single arena; Rust `rime-canon` orders them
+            # canonically from cached bottom-up Merkle digests with zero re-traversal.
             tag = b"frozenset" if isinstance(cur, frozenset) else b"set"
-            ordered = self._ordered_members(list(cur))
-            return _NK_SET, tag, [self._intern_param(element) for element in ordered]
+            return _NK_UNORDERED_SET, tag, [self._intern_param(element) for element in cur]
         if isinstance(cur, Mapping):
             kind = type(cur)
             tag = f"map:{kind.__module__}.{kind.__qualname__}".encode()
-            ordered_keys = self._ordered_members(list(cur.keys()))
             entries: list[int] = []
-            for key in ordered_keys:
+            for key, entry_value in cur.items():
                 entry_id = self._param_session.alloc_node(_NK_MAP_ENTRY, b"")
                 self._param_session.set_children(
-                    entry_id, [self._intern_param(key), self._intern_param(cur[key])]
+                    entry_id, [self._intern_param(key), self._intern_param(entry_value)]
                 )
                 entries.append(entry_id)
-            return _NK_MAP, tag, entries
+            return _NK_UNORDERED_MAP, tag, entries
         if isinstance(cur, functools.partial):
             children = [
                 self._intern_param(cur.func),
@@ -1371,6 +1345,7 @@ class _RegionEncoder:
     def _drain_param_worklist(self) -> None:
         while self._param_pending:
             node_id, cur = self._param_pending.pop()
+            self.python_objects_visited += 1
             leaf = self._leaf_meta(cur)
             if leaf is not None:
                 kind_code, payload = leaf
@@ -1400,7 +1375,7 @@ class _RegionEncoder:
                 f"{value.dtype}:{shape}:".encode("utf-8") + opaque_tag,
             )
             return ("d", digest, False), ("d", digest, False)
-        if isinstance(value, (jax.Array, np.ndarray, np.generic)):
+        if isinstance(value, jax.Array | np.ndarray | np.generic):
             if isinstance(value, jax.Array) and jnp.issubdtype(value.dtype, jax.dtypes.prng_key):
                 contiguous = np.ascontiguousarray(np.asarray(jax.random.key_data(value)))
                 dtype_name = f"prng_key:{value.dtype}"
@@ -1414,9 +1389,7 @@ class _RegionEncoder:
             )
             return ("d", digest, True), ("d", digest, True)
         nid = self._need_param_root(value)
-        prim_key = _primitive_sort_key(value)
-        memo_part = ("pk", prim_key) if prim_key is not None else ("nid", nid)
-        return ("p", nid, True), memo_part
+        return ("p", nid, True), _scalar_const_memo_tag(value, nid)
 
     def _record_aval(self, aval: jax_core.AbstractValue) -> int:
         from jax.core import ShapedArray
@@ -1548,7 +1521,7 @@ class _RegionEncoder:
         for eqn in jaxpr.eqns:
             prim_name = eqn.primitive.name
             subregion_slots: list[int] = []
-            param_entries: list[tuple[str, bytes, object]] = []
+            param_entries: list[_ParamEntry] = []
             for pname, pval in sorted(eqn.params.items()):
                 pname_bytes = pname.encode("utf-8")
                 if isinstance(pval, jax_core.Jaxpr):
@@ -1556,7 +1529,7 @@ class _RegionEncoder:
                     subregion_slots.append(self._scan_jaxpr(pval.jaxpr, pval.consts))
                     param_entries.append(("R", pname_bytes, sub_idx))
                 elif (
-                    isinstance(pval, (tuple, list))
+                    isinstance(pval, tuple | list)
                     and len(pval) > 0
                     and all(isinstance(branch, jax_core.Jaxpr) for branch in pval)
                 ):
@@ -1702,7 +1675,7 @@ class _RegionEncoder:
 
     @staticmethod
     def _encode_eqn_params(
-        param_entries: tuple[tuple[str, bytes, object], ...],
+        param_entries: tuple[_ParamEntry, ...],
         digest_by_root: Mapping[int, bytes],
     ) -> str:
         scalar_params = bytearray()
@@ -1816,4 +1789,5 @@ def capture_closed_jaxpr(
         opaque_params=tuple(encoder.opaque_params),
         portable=encoder.portable,
         param_canon_stats=encoder.param_canon_stats,
+        python_objects_visited=encoder.python_objects_visited,
     )

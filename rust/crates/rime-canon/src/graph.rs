@@ -80,6 +80,8 @@ pub enum NodeKind {
     KnownOverride = 45,
     Missing = 46,
     Unspecified = 47,
+    UnorderedSet = 48,
+    UnorderedMap = 49,
 }
 
 impl NodeKind {
@@ -133,6 +135,8 @@ impl NodeKind {
             45 => Some(Self::KnownOverride),
             46 => Some(Self::Missing),
             47 => Some(Self::Unspecified),
+            48 => Some(Self::UnorderedSet),
+            49 => Some(Self::UnorderedMap),
             _ => None,
         }
     }
@@ -617,5 +621,64 @@ mod tests {
             s_first.finalize(sf0).unwrap().digest,
             c_first.finalize(cf0).unwrap().digest
         );
+    }
+
+    #[test]
+    fn nested_unordered_set_diamond_is_linear_and_order_invariant() {
+        // S[0] = frozenset(); S[i+1] = frozenset(((0, S[i]), (1, S[i]))) for d = 40:
+        // 3 objects per level, 2^40 expanded leaves; reversing arm insertion order must match.
+        fn build_set_diamond(depth: usize, reverse_order: bool) -> (CanonArena, NodeId) {
+            let mut arena = CanonArena::new();
+            let k0 = arena.alloc_node(NodeKind::Int, b"0");
+            let k1 = arena.alloc_node(NodeKind::Int, b"1");
+            let mut cur = arena.alloc_node(NodeKind::UnorderedSet, b"frozenset");
+            arena.set_children(cur, &[]).unwrap();
+            for _ in 0..depth {
+                let p0 = arena.alloc_node(NodeKind::Sequence, b"tuple");
+                arena.set_children(p0, &[k0, cur]).unwrap();
+                let p1 = arena.alloc_node(NodeKind::Sequence, b"tuple");
+                arena.set_children(p1, &[k1, cur]).unwrap();
+                let next = arena.alloc_node(NodeKind::UnorderedSet, b"frozenset");
+                if reverse_order {
+                    arena.set_children(next, &[p1, p0]).unwrap();
+                } else {
+                    arena.set_children(next, &[p0, p1]).unwrap();
+                }
+                cur = next;
+            }
+            (arena, cur)
+        }
+
+        let d = 40usize;
+        let (a_fwd, r_fwd) = build_set_diamond(d, false);
+        let (a_rev, r_rev) = build_set_diamond(d, true);
+        let res_fwd = a_fwd.finalize(r_fwd).unwrap();
+        let res_rev = a_rev.finalize(r_rev).unwrap();
+        assert_eq!(res_fwd.digest, res_rev.digest);
+        assert_eq!(res_fwd.stats.acyclic_nodes, 3 * d + 3);
+        assert_eq!(res_fwd.stats.nodes_visited, 2 * (3 * d + 3));
+
+        // Unordered map with cyclic values and acyclic compound keys orders strictly by cached key
+        // digests regardless of map insertion order.
+        fn build_cyclic_unordered_map(reverse_keys: bool) -> (CanonArena, NodeId) {
+            let mut arena = CanonArena::new();
+            let m = arena.alloc_node(NodeKind::UnorderedMap, b"dict");
+            let ka = arena.alloc_node(NodeKind::Str, b"alpha");
+            let kb = arena.alloc_node(NodeKind::Str, b"beta");
+            let ea = arena.alloc_node(NodeKind::MapEntry, b"");
+            let eb = arena.alloc_node(NodeKind::MapEntry, b"");
+            arena.set_children(ea, &[ka, m]).unwrap();
+            arena.set_children(eb, &[kb, ka]).unwrap();
+            if reverse_keys {
+                arena.set_children(m, &[eb, ea]).unwrap();
+            } else {
+                arena.set_children(m, &[ea, eb]).unwrap();
+            }
+            (arena, m)
+        }
+
+        let (m1, rm1) = build_cyclic_unordered_map(false);
+        let (m2, rm2) = build_cyclic_unordered_map(true);
+        assert_eq!(m1.finalize(rm1).unwrap().digest, m2.finalize(rm2).unwrap().digest);
     }
 }

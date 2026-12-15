@@ -55,10 +55,10 @@ def test_facts_and_targets_load_without_jax(tmp_path) -> None:
     assert out["b300_threads"] == 2048
 
 
-def test_target_catalog_strict_legality_and_nvgpu_lean_reconciliation() -> None:
+def test_target_catalog_strict_legality_and_sku_selectors() -> None:
     """TargetCatalog holds target-qualified native facts (HGX B300 2032 MHz, portable cluster limit 8),
-    rejects unknown future SM generations without consumer fallback, and flags borrowed/nonportable rows
-    when reconciling `nvgpu-lean` JSON without overwriting native legality."""
+    rejects unknown future SM generations without consumer fallback, and routes public compile-only
+    SKU selectors (`NVIDIA H100 PCIe`, `NVIDIA H100 NVL`, `NVIDIA A100-SXM4-80GB`) directly."""
     assert targets.capability("sm87") == (8, 7)
     assert targets.capability("sm90") == (9, 0)
     assert targets.capability("sm90a") == (9, 0)
@@ -75,9 +75,26 @@ def test_target_catalog_strict_legality_and_nvgpu_lean_reconciliation() -> None:
     assert b300.memory_bandwidth == 7_672_320_000_000.0
     assert b300.memory == 287_428_640_768
 
-    # Real nvgpu-lean facts-b300.json schema counterexample: all six provenance kinds preserved
-    # faithfully, including actual B300 clockMHz kind="published" measuredOn="B200", nonportable
-    # cluster limit 16 (> portable 8), and H200-borrowed TMA row.
+    skus = facts.catalog_skus_raw()
+    assert ("h100-pcie", "sm_90a") in skus and ("h100", "sm_90a") in skus
+    h100_pcie_row = facts.target_by_sku_raw("h100-pcie", "sm_90a")
+    assert h100_pcie_row["multiprocessors"] == 114
+    assert h100_pcie_row["clock_hz"] == 1_755_000_000.0
+    h100_pcie = generation.gpu_target("NVIDIA H100 PCIe")
+    assert h100_pcie.generation == "sm90"
+    assert h100_pcie.multiprocessors == 114
+    assert h100_pcie.clock_hz == 1_755_000_000.0
+    assert h100_pcie.memory_bandwidth == 2_039_000_000_000.0
+    h100_nvl = generation.gpu_target("NVIDIA H100 NVL")
+    assert h100_nvl.multiprocessors == 132 and h100_nvl.clock_hz == 1_785_000_000.0
+    a100_80 = generation.gpu_target("NVIDIA A100-SXM4-80GB")
+    assert a100_80.memory == 80_000_000_000 and a100_80.memory_bandwidth == 2_039_000_000_000.0
+    assert a100_80.kernel_step_seconds == 225.3e-9
+
+
+def test_nvgpu_lean_b300_provenance_and_conflict_reconciliation() -> None:
+    """Preserves all six `nvgpu-lean` provenance kinds faithfully, flags B200/H200-borrowed rows
+    and nonportable cluster limits, and refuses unknown provenance kinds without collapsing."""
     nvgpu_b300_json = json.dumps({
         "part": "b300",
         "sms": 148,
@@ -143,10 +160,8 @@ def test_target_catalog_strict_legality_and_nvgpu_lean_reconciliation() -> None:
         ],
     })
     report = facts.reconcile_nvgpu_lean_facts(nvgpu_b300_json, "b300", "sm_103a")
-    assert report["sku_id"] == "b300"
-    assert report["target_isa"] == "sm_103a"
-    assert report["target_generation"] == "sm103"
-    assert report["json_part"] == "b300"
+    assert report["sku_id"] == "b300" and report["target_isa"] == "sm_103a"
+    assert report["target_generation"] == "sm103" and report["json_part"] == "b300"
     assert report["kind_counts"] == {
         "documented": 2,
         "encoded": 1,
@@ -156,36 +171,22 @@ def test_target_catalog_strict_legality_and_nvgpu_lean_reconciliation() -> None:
         "simulator": 1,
     }, report
     assert dict(report["row_kinds"])["clockMHz"] == "published", report
-    assert any(c["field"] == "clockMHz" and c["catalog_value"] == 2032.0 for c in report["conflicts"]), report
-    assert any(
-        c["field"] == "maxClusterCtas" and c["catalog_value"] == 8.0 for c in report["conflicts"]
-    ), report
+    assert any(c["field"] == "clockMHz" and c["catalog_value"] == 2032.0 for c in report["conflicts"])
+    assert any(c["field"] == "maxClusterCtas" and c["catalog_value"] == 8.0 for c in report["conflicts"])
     borrowed = dict(report["borrowed_rows"])
-    assert borrowed.get("clockMHz") == "B200", report
-    assert borrowed.get("tma.issueBytesPerSec") == "H200", report
-    # Native legality and clock remain authoritative after reconciliation.
+    assert borrowed.get("clockMHz") == "B200" and borrowed.get("tma.issueBytesPerSec") == "H200"
     assert targets.TARGETS["sm103"].clock_hz == 2_032_000_000.0
+    with pytest.raises(ValueError):
+        facts.reconcile_nvgpu_lean_facts(
+            json.dumps({"part": "b300", "facts": [{"name": "x", "number": 1, "kind": "unknown"}]}),
+            "b300",
+            "sm_103a",
+        )
 
-    # SKU + ISA keying: H100 PCIe (114 SMs, 1755 MHz, 2039 GB/s) is distinct from H100 SXM (132 SMs)
-    # both in the raw catalog AND through the public compile-only `generation.gpu_target` selector.
-    skus = facts.catalog_skus_raw()
-    assert ("h100-pcie", "sm_90a") in skus and ("h100", "sm_90a") in skus
-    h100_pcie_row = facts.target_by_sku_raw("h100-pcie", "sm_90a")
-    assert h100_pcie_row["multiprocessors"] == 114
-    assert h100_pcie_row["clock_hz"] == 1_755_000_000.0
-    h100_pcie = generation.gpu_target("NVIDIA H100 PCIe")
-    assert h100_pcie.generation == "sm90"
-    assert h100_pcie.multiprocessors == 114
-    assert h100_pcie.clock_hz == 1_755_000_000.0
-    assert h100_pcie.memory_bandwidth == 2_039_000_000_000.0
-    h100_nvl = generation.gpu_target("NVIDIA H100 NVL")
-    assert h100_nvl.multiprocessors == 132 and h100_nvl.clock_hz == 1_785_000_000.0
-    a100_80 = generation.gpu_target("NVIDIA A100-SXM4-80GB")
-    assert a100_80.memory == 80_000_000_000 and a100_80.memory_bandwidth == 2_039_000_000_000.0
-    assert a100_80.kernel_step_seconds == 225.3e-9
 
-    # RTX PRO 6000 operating-point semantics: boost clock (2617 MHz documented) vs measured under-load
-    # clock (2377 MHz from pinned nvgpu-lean facts) are kept distinct and reconcile with 0 conflicts.
+def test_nvgpu_lean_rtx_operating_point_and_h100_pcie_reconciliation() -> None:
+    """Keeps RTX PRO 6000 boost clock (2617 MHz) vs measured under-load clock (2377 MHz) distinct
+    and reconciles SKU+ISA-keyed H100 PCIe facts with zero false conflicts."""
     rtx = generation.gpu_target("NVIDIA RTX PRO 6000 Blackwell Server Edition")
     assert rtx.clock_hz == 2_617_000_000.0
     assert rtx.loaded_clock_hz == 2_377_000_000.0
@@ -263,14 +264,6 @@ def test_target_catalog_strict_legality_and_nvgpu_lean_reconciliation() -> None:
         facts.reconcile_nvgpu_lean_facts(h100_pcie_json, "h100", "sm_90a")
     with pytest.raises(ValueError):
         facts.reconcile_nvgpu_lean_facts(h100_pcie_json, "h100-pcie", "sm_90")
-
-    # Unknown provenance kinds fail loudly instead of silently collapsing to Inferred.
-    with pytest.raises(ValueError):
-        facts.reconcile_nvgpu_lean_facts(
-            json.dumps({"part": "b300", "facts": [{"name": "x", "number": 1, "kind": "unknown"}]}),
-            "b300",
-            "sm_103a",
-        )
 
 
 def test_native_work_pricing_schedules_and_persistence_seams() -> None:
@@ -466,5 +459,7 @@ def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
         ]
         body = emission._body(native_eqn)
         assert any(eq.primitive is gpu_prims.async_load_tmem_p for eq in programs.equations(body))
-        counted = emission.emitted(body, 1, "wg")
-        assert emission.priced(counted), counted
+        assert emission.priced(body, op_work.APPROXIMATE_FORMS)
+        counted = emission.emitted(body, 1, "wg", forms=op_work.APPROXIMATE_FORMS)
+        assert counted.fixed.unpriced_operations == 0.0
+        assert counted.tiled.unpriced_operations == 0.0

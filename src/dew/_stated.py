@@ -89,6 +89,7 @@ _K_CUSTOM_RULE = 44
 _K_KNOWN_OVERRIDE = 45
 _K_MISSING = 46
 _K_UNSPECIFIED = 47
+_K_UNORDERED_SET = 48
 
 
 class Unestablished(ValueError):
@@ -298,7 +299,7 @@ def _converter(value) -> tuple | None:
 def _jit_options(value) -> Mapping:
     options = dict(jax.extend.jit_options(value))
     given = options["in_shardings"]
-    options["user_specified_in_shardings"] = not isinstance(given, (type(None), type(UNSPECIFIED)))
+    options["user_specified_in_shardings"] = given is not None and not isinstance(given, type(UNSPECIFIED))
     options["compiler_options_kvs"] = tuple(options.pop("compiler_options").items())
     for name in ("in_shardings", "out_shardings", "in_layouts", "out_layouts"):
         leaves, tree = jax.tree.flatten(options.pop(name), is_leaf=lambda leaf: leaf is None)
@@ -691,7 +692,7 @@ class _CanonWalker:
             return nid
         if isinstance(cur, logging.Logger):
             return self.session.alloc_node(_K_LOGGER, cur.name.encode())
-        if isinstance(cur, (types.FunctionType, type)) and _walked(cur.__module__):
+        if isinstance(cur, types.FunctionType | type) and _walked(cur.__module__):
             return self._visit_walked_code(cur, cur_at, entry, use_known=use_known)
         if (wrapped_rule := _wrapping(cur, cur_at)) is not None:
             rule_kind, rule_parts = wrapped_rule
@@ -768,7 +769,7 @@ class _CanonWalker:
         use_known: bool,
     ) -> int | None:
         t_cur = type(cur)
-        if isinstance(cur, (tuple, list)):
+        if isinstance(cur, tuple | list):
             nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_SEQUENCE, payload=b"")
             if inserted:
                 self._push_children(nid, [
@@ -776,11 +777,13 @@ class _CanonWalker:
                     *((each, f"{cur_at}[{pos}]", entry) for pos, each in enumerate(cur)),
                 ], use_known=use_known)
             return nid
-        if isinstance(cur, (set, frozenset)):
+        if isinstance(cur, set | frozenset):
             nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_SET, payload=b"")
             if inserted:
-                schildren = [(t_cur, cur_at, entry), *((each, cur_at, entry) for each in cur)]
-                self._push_children(nid, schildren, use_known=use_known)
+                members = _Synthetic(_K_UNORDERED_SET, b"", [(each, cur_at, entry) for each in cur])
+                self._push_children(
+                    nid, [(t_cur, cur_at, entry), (members, cur_at, entry)], use_known=use_known
+                )
             return nid
         if isinstance(cur, Mapping):
             nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_MAP, payload=b"")

@@ -78,6 +78,13 @@ impl DigestWriter {
     }
 }
 
+/// Computes a length-delimited domain-separated BLAKE3 digest over `data`.
+pub fn blake3_domain(domain: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut writer = DigestWriter::new(domain);
+    writer.write_bytes(data);
+    writer.finalize().0
+}
+
 /// Formats a 32-byte digest as lowercase hex.
 pub fn to_hex(digest: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";

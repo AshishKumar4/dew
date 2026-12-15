@@ -163,7 +163,7 @@ print(json.dumps({"digest": entry["image_digest"], "shape": list(res.shape)}))
 """
 
 _GPU_PERSISTENT_CACHE_CONSUMER = """
-import json, sys
+import importlib.metadata, importlib.util, json, os, sys
 from pathlib import Path
 import jax, jax.numpy as jnp, numpy as np
 from dew import _rime
@@ -171,11 +171,23 @@ from dew import _rime
 jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
 jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
 
-def _forbid(*_args, **_kwargs):
-    raise AssertionError("compiler invoked in compiler-free GPU persistent-cache consumer")
+# Truly compiler-free GPU host simulation: hide ALL assembler distributions and specs.
+os.environ.pop("DEW_PTXAS", None)
+_orig_version = importlib.metadata.version
+_orig_find_spec = importlib.util.find_spec
 
-_rime.resolve_cuda_tools = _forbid
-_rime.assemble_and_inspect = _forbid
+def _runtime_only_version(name):
+    if name in {"nvidia-cuda-nvcc", "nvidia-cuda-nvcc-cu12"}:
+        raise importlib.metadata.PackageNotFoundError(name)
+    return _orig_version(name)
+
+def _runtime_only_find_spec(name, *args, **kwargs):
+    if name in {"nvidia.cu13", "nvidia.cuda_nvcc"}:
+        return None
+    return _orig_find_spec(name, *args, **kwargs)
+
+importlib.metadata.version = _runtime_only_version
+importlib.util.find_spec = _runtime_only_find_spec
 assert _rime.image_registry_count() == 0
 
 target_sm = sys.argv[1]

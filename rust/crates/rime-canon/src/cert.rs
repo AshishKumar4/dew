@@ -34,6 +34,199 @@ use crate::graph::{CANON_VERSION, CanonDigest, CanonError, CanonStats};
 const DOMAIN_DAG_V4: &[u8] = b"dew.canon.dag.v4";
 const DOMAIN_CYC_DOC_V4: &[u8] = b"dew.canon.cyc_doc.v4";
 const DOMAIN_CYC_DOC_ROOT_V4: &[u8] = b"dew.canon.cyc_doc_root.v4";
+const DOMAIN_SHALLOW_V4: &[u8] = b"dew.canon.shallow.v4";
+
+const KIND_MAP_ENTRY: u8 = 14;
+const KIND_UNORDERED_SET: u8 = 48;
+const KIND_UNORDERED_MAP: u8 = 49;
+
+/// Deterministic sort key for unordered set/map children, derived strictly from already-cached
+/// bottom-up Merkle digests (for acyclic members/keys) and O(1) shallow node descriptors (for
+/// cyclic members/keys) — zero re-traversal, zero mini-encoders.
+#[derive(Clone, Copy)]
+struct EdgeSortKey {
+    cyclic_rank: u8,
+    primary: [u8; 32],
+    secondary: [u8; 32],
+    extra_deg: u32,
+    orig_pos: u32,
+    child: u32,
+}
+
+#[inline]
+fn bytes32_cmp(a: &[u8; 32], b: &[u8; 32]) -> i8 {
+    let mut i = 0usize;
+    while i < 32 {
+        if a[i] < b[i] {
+            return -1;
+        }
+        if a[i] > b[i] {
+            return 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+#[inline]
+fn edge_key_less(a: &EdgeSortKey, b: &EdgeSortKey) -> bool {
+    if a.cyclic_rank != b.cyclic_rank {
+        return a.cyclic_rank < b.cyclic_rank;
+    }
+    let c1 = bytes32_cmp(&a.primary, &b.primary);
+    if c1 != 0 {
+        return c1 < 0;
+    }
+    let c2 = bytes32_cmp(&a.secondary, &b.secondary);
+    if c2 != 0 {
+        return c2 < 0;
+    }
+    if a.extra_deg != b.extra_deg {
+        return a.extra_deg < b.extra_deg;
+    }
+    a.orig_pos < b.orig_pos
+}
+
+/// Pure safe sequential Aeneas-clean heapsort (`O(k log k)` worst-case, zero closures/breaks).
+fn sift_down_edge_keys(arr: &mut [EdgeSortKey], start: usize, end: usize) {
+    let mut root = start;
+    let mut cont = true;
+    while cont {
+        let left = root * 2 + 1;
+        if left >= end {
+            cont = false;
+        } else {
+            let mut swap = root;
+            if edge_key_less(&arr[swap], &arr[left]) {
+                swap = left;
+            }
+            let right = left + 1;
+            if right < end && edge_key_less(&arr[swap], &arr[right]) {
+                swap = right;
+            }
+            if swap == root {
+                cont = false;
+            } else {
+                arr.swap(root, swap);
+                root = swap;
+            }
+        }
+    }
+}
+
+fn heapsort_edge_keys(arr: &mut [EdgeSortKey]) {
+    let len = arr.len();
+    if len < 2 {
+        return;
+    }
+    let mut start = len / 2;
+    while start > 0 {
+        start -= 1;
+        sift_down_edge_keys(arr, start, len);
+    }
+    let mut end = len;
+    while end > 1 {
+        end -= 1;
+        arr.swap(0, end);
+        sift_down_edge_keys(arr, 0, end);
+    }
+}
+
+/// O(1) shallow node descriptor used only to order custom cyclic hashable set/map keys.
+fn shallow_node_digest(g: &GraphView<'_>, u: usize) -> [u8; 32] {
+    let mut w = DigestWriter::new(DOMAIN_SHALLOW_V4);
+    w.write_u8(g.kinds[u]);
+    w.write_bytes(g.payload_of(u));
+    w.write_u64(g.children_of(u).len() as u64);
+    w.finalize().0
+}
+
+#[inline]
+fn is_unordered_kind(kind: u8) -> bool {
+    kind == KIND_UNORDERED_SET || kind == KIND_UNORDERED_MAP
+}
+
+/// Computes canonical child order for an unordered set/map node `u` in `O(deg(u) log deg(u))`
+/// using only cached bottom-up `dag_hashes` (no graph re-traversal).
+fn sorted_unordered_children(
+    g: &GraphView<'_>,
+    u: usize,
+    node_scc: &[u32],
+    scc_reaches_cycle: &[bool],
+    dag_hashes: &[[u8; 32]],
+) -> Vec<u32> {
+    let children = g.children_of(u);
+    let kind = g.kinds[u];
+    let mut keys: Vec<EdgeSortKey> = Vec::with_capacity(children.len());
+    let mut ci = 0usize;
+    while ci < children.len() {
+        let child = children[ci];
+        let c = child as usize;
+        let key = if kind == KIND_UNORDERED_MAP
+            && g.kinds[c] == KIND_MAP_ENTRY
+            && g.children_of(c).len() == 2
+        {
+            let entry_children = g.children_of(c);
+            let k_node = entry_children[0] as usize;
+            let v_node = entry_children[1] as usize;
+            let k_cyc = scc_reaches_cycle[node_scc[k_node] as usize];
+            let v_cyc = scc_reaches_cycle[node_scc[v_node] as usize];
+            let primary = if k_cyc {
+                shallow_node_digest(g, k_node)
+            } else {
+                dag_hashes[k_node]
+            };
+            let secondary = if v_cyc {
+                shallow_node_digest(g, v_node)
+            } else {
+                dag_hashes[v_node]
+            };
+            let extra_deg = if k_cyc {
+                g.children_of(k_node).len() as u32
+            } else if v_cyc {
+                g.children_of(v_node).len() as u32
+            } else {
+                0
+            };
+            EdgeSortKey {
+                cyclic_rank: u8::from(k_cyc),
+                primary,
+                secondary,
+                extra_deg,
+                orig_pos: ci as u32,
+                child,
+            }
+        } else {
+            let c_cyc = scc_reaches_cycle[node_scc[c] as usize];
+            EdgeSortKey {
+                cyclic_rank: u8::from(c_cyc),
+                primary: if c_cyc {
+                    shallow_node_digest(g, c)
+                } else {
+                    dag_hashes[c]
+                },
+                secondary: [0u8; 32],
+                extra_deg: if c_cyc {
+                    g.children_of(c).len() as u32
+                } else {
+                    0
+                },
+                orig_pos: ci as u32,
+                child,
+            }
+        };
+        keys.push(key);
+        ci += 1;
+    }
+    heapsort_edge_keys(&mut keys);
+    let mut out = Vec::with_capacity(keys.len());
+    let mut i = 0usize;
+    while i < keys.len() {
+        out.push(keys[i].child);
+        i += 1;
+    }
+    out
+}
 
 /// Zero-copy flat CSR view of a canonicalization graph.
 pub struct GraphView<'a> {
@@ -289,6 +482,7 @@ fn build_ordered_cyclic_document_preorder(
     roots: &[usize],
     node_scc: &[u32],
     scc_reaches_cycle: &[bool],
+    dag_hashes: &[[u8; 32]],
     local_ord: &mut [u32],
     order: &mut Vec<usize>,
     stack: &mut Vec<usize>,
@@ -309,15 +503,35 @@ fn build_ordered_cyclic_document_preorder(
                     local_ord[u] = order.len() as u32;
                     order.push(u);
                     *work_nodes += 1;
-                    let children = g.children_of(u);
-                    let mut rev_idx = children.len();
-                    while rev_idx > 0 {
-                        rev_idx -= 1;
-                        *work_edges += 1;
-                        let ci = children[rev_idx] as usize;
-                        let c_scc = node_scc[ci] as usize;
-                        if scc_reaches_cycle[c_scc] && local_ord[ci] == u32::MAX {
-                            stack.push(ci);
+                    if is_unordered_kind(g.kinds[u]) {
+                        let sorted = sorted_unordered_children(
+                            g,
+                            u,
+                            node_scc,
+                            scc_reaches_cycle,
+                            dag_hashes,
+                        );
+                        let mut rev_idx = sorted.len();
+                        while rev_idx > 0 {
+                            rev_idx -= 1;
+                            *work_edges += 1;
+                            let ci = sorted[rev_idx] as usize;
+                            let c_scc = node_scc[ci] as usize;
+                            if scc_reaches_cycle[c_scc] && local_ord[ci] == u32::MAX {
+                                stack.push(ci);
+                            }
+                        }
+                    } else {
+                        let children = g.children_of(u);
+                        let mut rev_idx = children.len();
+                        while rev_idx > 0 {
+                            rev_idx -= 1;
+                            *work_edges += 1;
+                            let ci = children[rev_idx] as usize;
+                            let c_scc = node_scc[ci] as usize;
+                            if scc_reaches_cycle[c_scc] && local_ord[ci] == u32::MAX {
+                                stack.push(ci);
+                            }
                         }
                     }
                 }
@@ -385,11 +599,27 @@ pub fn canonicalize_graph_many(
             w.write_bytes(g.payload_of(u));
             let children = g.children_of(u);
             w.write_u64(children.len() as u64);
-            let mut ci = 0usize;
-            while ci < children.len() {
-                work_edges += 1;
-                w.write_hash32(&dag_hashes[children[ci] as usize]);
-                ci += 1;
+            if is_unordered_kind(g.kinds[u]) {
+                let sorted = sorted_unordered_children(
+                    g,
+                    u,
+                    &tarjan.node_scc,
+                    &scc_reaches_cycle,
+                    &dag_hashes,
+                );
+                let mut ci = 0usize;
+                while ci < sorted.len() {
+                    work_edges += 1;
+                    w.write_hash32(&dag_hashes[sorted[ci] as usize]);
+                    ci += 1;
+                }
+            } else {
+                let mut ci = 0usize;
+                while ci < children.len() {
+                    work_edges += 1;
+                    w.write_hash32(&dag_hashes[children[ci] as usize]);
+                    ci += 1;
+                }
             }
             let (hash, bytes) = w.finalize();
             dag_hashes[u] = hash;
@@ -414,6 +644,7 @@ pub fn canonicalize_graph_many(
             roots,
             &tarjan.node_scc,
             &scc_reaches_cycle,
+            &dag_hashes,
             &mut local_ord,
             &mut order,
             &mut stack,
@@ -431,21 +662,46 @@ pub fn canonicalize_graph_many(
             w.write_u32(ord as u32);
             w.write_u8(g.kinds[u]);
             w.write_bytes(g.payload_of(u));
-            let children = g.children_of(u);
-            w.write_u64(children.len() as u64);
-            let mut ci = 0usize;
-            while ci < children.len() {
-                work_edges += 1;
-                let target = children[ci] as usize;
-                let target_scc = tarjan.node_scc[target] as usize;
-                if scc_reaches_cycle[target_scc] {
-                    w.write_u8(1);
-                    w.write_u32(local_ord[target]);
-                } else {
-                    w.write_u8(0);
-                    w.write_hash32(&dag_hashes[target]);
+            if is_unordered_kind(g.kinds[u]) {
+                let sorted = sorted_unordered_children(
+                    g,
+                    u,
+                    &tarjan.node_scc,
+                    &scc_reaches_cycle,
+                    &dag_hashes,
+                );
+                w.write_u64(sorted.len() as u64);
+                let mut ci = 0usize;
+                while ci < sorted.len() {
+                    work_edges += 1;
+                    let target = sorted[ci] as usize;
+                    let target_scc = tarjan.node_scc[target] as usize;
+                    if scc_reaches_cycle[target_scc] {
+                        w.write_u8(1);
+                        w.write_u32(local_ord[target]);
+                    } else {
+                        w.write_u8(0);
+                        w.write_hash32(&dag_hashes[target]);
+                    }
+                    ci += 1;
                 }
-                ci += 1;
+            } else {
+                let children = g.children_of(u);
+                w.write_u64(children.len() as u64);
+                let mut ci = 0usize;
+                while ci < children.len() {
+                    work_edges += 1;
+                    let target = children[ci] as usize;
+                    let target_scc = tarjan.node_scc[target] as usize;
+                    if scc_reaches_cycle[target_scc] {
+                        w.write_u8(1);
+                        w.write_u32(local_ord[target]);
+                    } else {
+                        w.write_u8(0);
+                        w.write_hash32(&dag_hashes[target]);
+                    }
+                    ci += 1;
+                }
             }
             ord += 1;
         }
@@ -529,5 +785,48 @@ mod kani_proofs {
         let batch = canonicalize_graph_many(&g, &[0, 1, 2]).unwrap();
         assert_eq!(batch.digests.len(), 3);
         assert!(batch.stats.nodes_visited >= tarjan.visited_nodes);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn verify_heapsort_edge_keys_4elems() {
+        let mut arr = [
+            EdgeSortKey {
+                cyclic_rank: kani::any::<u8>() & 1,
+                primary: [kani::any::<u8>(); 32],
+                secondary: [0u8; 32],
+                extra_deg: 0,
+                orig_pos: 0,
+                child: 10,
+            },
+            EdgeSortKey {
+                cyclic_rank: kani::any::<u8>() & 1,
+                primary: [kani::any::<u8>(); 32],
+                secondary: [0u8; 32],
+                extra_deg: 0,
+                orig_pos: 1,
+                child: 11,
+            },
+            EdgeSortKey {
+                cyclic_rank: kani::any::<u8>() & 1,
+                primary: [kani::any::<u8>(); 32],
+                secondary: [0u8; 32],
+                extra_deg: 0,
+                orig_pos: 2,
+                child: 12,
+            },
+            EdgeSortKey {
+                cyclic_rank: kani::any::<u8>() & 1,
+                primary: [kani::any::<u8>(); 32],
+                secondary: [0u8; 32],
+                extra_deg: 0,
+                orig_pos: 3,
+                child: 13,
+            },
+        ];
+        heapsort_edge_keys(&mut arr);
+        assert!(!edge_key_less(&arr[1], &arr[0]));
+        assert!(!edge_key_less(&arr[2], &arr[1]));
+        assert!(!edge_key_less(&arr[3], &arr[2]));
     }
 }
