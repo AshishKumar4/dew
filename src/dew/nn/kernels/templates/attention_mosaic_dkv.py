@@ -2,7 +2,7 @@
 
 import dataclasses
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import jax
@@ -37,8 +37,11 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     _Spans,
     _streamed,
     _views_of,
+    _width,
     band_paired,
+    bundle_of,
     column_share,
+    dq_joined,
     head_first,
     head_layout,
     head_slice,
@@ -337,6 +340,65 @@ PAIRED_FUSED_DQ = (mosaic.Product(placed.EXCHANGED, placed.DQ, placed.PAIR_KEYS)
 blocks' keys' columns, its right the exchanged score cotangents."""
 
 
+def dq_reader_budget(family: mosaic.Family, consumers: int, step: int, width: int,
+                     reader: int | None = None) -> tuple[float, int]:
+    """The dQ reader's share of a fused placed launch's registers where its roles move them (setmaxnreg,
+    `resources.moves_registers`): its own (`dq_reader_registers`, or `reader` where certification climbed
+    to it, `BackwardTiles.reader`), given back below the launch's entry share; the lowered warpgroup an even
+    share of the rest but at most the entry share, as setmaxnreg.dec raises none (PTX ISA 9.7.21.5) and
+    ptxas takes a drop past every raise nowhere (C7406); the compute warpgroups the rest. As
+    `(weight, floor)`: the reader's weight beside a compute warpgroup's stepped share, so its split
+    (`resources.role_registers`) gives the reader its own, and the lowered warpgroup's registers
+    (`scheduled_roles`, `_Backward.kernel`'s `producer`)."""
+    granule = resources.facts().raises().step
+    reader = dq_reader_registers(family, step, width) if reader is None else reader
+    warpgroups = consumers + len(dq_joined(reads=True)) + 1
+    entry = resources.entry_registers(warpgroups)
+    pool = entry * warpgroups
+    floor = min((pool - reader) // (consumers + 1) // granule * granule, entry)
+    share = (pool - reader - floor) // consumers // granule * granule
+    return reader / share, floor
+
+
+def dq_reader_registers(family: mosaic.Family, step: int, width: int) -> int:
+    """The dQ reader's registers a thread its derivation starts from (`dq_reader_budget`): twice the widest
+    accumulator of dQ it reads at once (`dq_read`: the block and its stage's copy) and a setmaxnreg step
+    for its ring's addresses."""
+    rows = placed.PAIRED_DQ_WIDTH // family.cluster if family.pairs_product else step
+    block = rows * max(dq_widths(family, width, step)) // resources.THREADS
+    return 2 * block + resources.facts().raises().step
+
+
+def dq_reader_joined(config: BackwardTiles, dtype, target: targets.GpuTarget) -> tuple:
+    """A fused placed walk's dQ reader warpgroup (`dq_joined`), which its one launch, the dK/dV walk's
+    (`BackwardTiles.dkv`), joins beside its compute warpgroups but where certification took none
+    (`BackwardTiles.reader` 0, `dq_reader_rungs`): its occupancy reads it (`MosaicBackward.joined_roles`)."""
+    family = bundle_of(config.dkv, dtype, target=target)
+    return dq_joined(config.fused and family.places_on_role and config.reader != 0)
+
+
+def dq_reader_rungs(config: BackwardTiles, query, target: targets.GpuTarget) -> Iterator[BackwardTiles]:
+    """A fused placed walk's refused `config`'s dQ reader budgets (`BackwardTiles.reader`) beside the one it
+    took (`dq_reader_budget`'s), a setmaxnreg step more, then one fewer, and so on outward, each moving its
+    compute and lowered warpgroups' shares the other way: from the block of dQ the reader holds at once and a
+    step (`dq_reader_registers`'s least) to an even share of its launch's warpgroups; then none
+    (`BackwardTiles.reader` 0), its compute warpgroups reading their own dQ, as where no budget fits the
+    assembler's registers (cuda13's fused pair at width 128). None for a launch without a reader."""
+    if not (joined := dq_reader_joined(config, query.dtype, target)):
+        return
+    tiles, family = config.dkv, bundle_of(config.dkv, query.dtype, target=target)
+    granule = resources.facts().raises().step
+    start = dq_reader_registers(family, tiles.block_q, _width(query.shape[-1], family, query.dtype))
+    taken = start if config.reader is None else config.reader
+    least, most = (start - granule) // 2 + granule, resources.entry_registers(
+        family.warpgroups(tiles.consumers, joined=joined))
+    for distance in range(granule, most, granule):
+        for reader in (taken + distance, taken - distance):
+            if least <= reader <= most:
+                yield dataclasses.replace(config, reader=reader)
+    yield dataclasses.replace(config, reader=0)
+
+
 def dq_widths(family: mosaic.Family, width: int, step: int) -> tuple[int, ...]:
     """A fused walk's dQ accumulators' columns (`placed.Tcgen05Walked.product_scratch`'s `widths`): one CTA's
     halves of the head's `width` columns (`dq_halves`), a pair's one dQᵀ of its `step` queries."""
@@ -386,7 +448,10 @@ def _placed_step(walk: _Backward, rows_of, coords_of, dq_added, index, slots, ca
         # Stage score cotangents from tensor memory in swizzled layout (`mosaic_sm100.STORED`), since
         # Mosaic GPU layout inference rejects direct stores from tensor-memory row layout.
         plgpu.commit_tmem()
-        dq_added.staged(slots.turn)[...] = family.read(pulled, layout=mosaic_sm100.STORED)
+        staged = family.read(pulled, layout=mosaic_sm100.STORED)
+        # Its read of the turn done before it stages them (`freed`, the reader's, frees the turn apart).
+        plgpu.wait_load_tmem()
+        dq_added.staged(slots.turn)[...] = staged
         plgpu.commit_smem()
     family.given(slots)
     if dq_added is not None and isinstance(family, placed.Tcgen05PairedKeys):
@@ -394,10 +459,13 @@ def _placed_step(walk: _Backward, rows_of, coords_of, dq_added, index, slots, ca
         # hold back (`placed.Tcgen05PairedKeys.exchanged`): its key block's half of the step's queries each
         # CTA's, read from tensor memory as staged.
         half = tiles.block_q // family.cluster
-        family.exchanged(slots, _exchange_opened(dq_added.stages[0]),
-                         tuple(family.read(pulled, first=at * half, columns=half, layout=mosaic_sm100.STORED)
-                               for at in range(family.cluster)))
-    if dq_added is not None:
+        parts = tuple(family.read(pulled, first=at * half, columns=half, layout=mosaic_sm100.STORED)
+                      for at in range(family.cluster))
+        # Its reads of the turn done before they leave (`freed`, the reader's, frees the turn apart).
+        plgpu.wait_load_tmem()
+        family.exchanged(slots, _exchange_opened(dq_added.stages[0]), parts)
+    if dq_added is not None and not reads_apart(walk):
+        # Its dQ read here where the launch reads it apart nowhere (`reads_apart`): its turn freed once read.
         dq_added.added(family.dq_read(slots), q_first, slots)
     return carry, accumulators
 
@@ -419,6 +487,11 @@ class _PlacedDq:
 
     def staged(self, turn: int):
         return self.stages[0].at[turn]
+
+    @property
+    def width(self) -> int:
+        """The head's columns of its dQ (`dq_reader_budget`'s): its rows' over a pair (dQᵀ), else its last."""
+        return placed.PAIRED_DQ_WIDTH if self.walk.program.family.pairs_product else self.dq_ref.shape[-1]
 
     @property
     def depth(self) -> int:
@@ -459,15 +532,16 @@ class _PlacedDq:
             return self.dq_ref.at[turn, row, head, columns, pl.ds(q_first, block_q)]
         return self.dq_ref.at[turn, row, pl.ds(q_first, block_q), head]
 
-    def added(self, halves: tuple, q_first, slots) -> None:
-        """Write dQ `halves` into the reducer ring (or add directly under interpret mode)."""
+    def added(self, halves: tuple, q_first, slots, head=None) -> None:
+        """Write dQ `halves` into the reducer ring (or add directly into `head`'s rows, the ring's own head
+        where None, under interpret mode: the reducer locates each step's head apart, `reduced`)."""
         family, stage = self.walk.program.family, self.stages[1]
         filled, emptied = self.stages[2][slots.turn], self.stages[3][slots.turn]
         if self.walk.interpret:
             first = 0
             for half in halves:
                 columns = half.shape[1]
-                family.added(half, self._view(q_first, slots.turn).at[:, pl.ds(first, columns)],
+                family.added(half, self._view(q_first, slots.turn, head).at[:, pl.ds(first, columns)],
                              interpret=True, smem=stage.at[slots.turn, 0])
                 first += columns
             return
@@ -526,14 +600,51 @@ class _PlacedDq:
         freed(last)
         plgpu.wait_smem_to_gmem(0)
 
-    def drained(self, lo, hi, role: int) -> None:
-        """Await final `emptied` signals for `role`'s ring before exiting or reusing SMEM; a pair's exchanged
-        slots' give-backs too (`handoffs.PeerRef.drain`: the leader's commits, which no later step awaits)."""
+    def read(self, lo, hi) -> None:
+        """The launch's dQ reader warpgroup (`handoffs.DQ_READER`) over the walk's steps `lo` to `hi`: each
+        step's dQ read from tensor memory once the issuer's products of it are done (`dq_read`, the step's
+        turn freed for the issuer's next products as soon as it is read), then staged into its role's
+        reducer ring (`added`), each step's turn a constant (two steps a trip); then its rings' last adds
+        awaited (`drained`). No compute warpgroup waits on dQ's products."""
+        family, block_q, count = self.walk.program.family, self.walk.program.tiles.block_q, hi - lo
+
+        def trip(index, carry):
+            # Its trip's steps marked (`mosaic.step_index`), so emission counts each step's read as one.
+            marked = index
+            for _ in range(placed.TURNS):
+                marked = mosaic.step_index(marked)
+            for turn in range(placed.TURNS):
+                n = placed.TURNS * marked + turn
+
+                def step(n=n, turn=turn):
+                    slots = placed.PlacedSlots(n, turn, first=False, more=n + 1 < count)
+                    head, at = self.located(lo, lo + n)
+                    self.added(placed.walked(family).dq_read(slots), at * block_q, slots, head)
+
+                pl.when(n < count)(step)
+            return carry
+
+        lax.fori_loop(0, lax.div(count + placed.TURNS - 1, placed.TURNS), trip, None)
+        self.drained(lo, hi)
+
+    def drained(self, lo, hi, roles: tuple[int, ...] | None = None) -> None:
+        """Await `roles`' rings' final `emptied` signals (every role's where None, the reader's stages into
+        them, `read`; a compute warpgroup's own where it stages its own) before exiting or reusing SMEM."""
         if self.walk.interpret:
             return
-        rings.drained((self.stages[3][role],), self._steps(lo, hi, role) * len(self.pieces()), self.depth)
+        for role in range(len(self.stages[3])) if roles is None else roles:
+            rings.drained((self.stages[3][role],), self._steps(lo, hi, role) * len(self.pieces()), self.depth)
+
+    def consumed(self, lo, hi, role: int) -> None:
+        """A compute warpgroup's last waits before exit: a pair's exchanged slots' give-backs
+        (`handoffs.PeerRef.drain`: the leader's commits, which no later step awaits), which its compute
+        warpgroups exchange, and its own ring's last adds where it stages its own dQ (`reads_apart`)."""
+        if self.walk.interpret:
+            return
         if self.walk.program.family.pairs_product:
             _exchange_opened(self.stages[0]).drain(hi - lo)
+        if not reads_apart(self.walk):
+            self.drained(lo, hi, roles=(role,))
 
 
 def _weighed(walk: _Backward, coords: algebra.Coords, scored: tuple, dtypes: tuple, *,
@@ -737,10 +848,28 @@ def _dkv_kernel(walk: _Backward, entry, query, key, value, dout, shares: tuple, 
     dk_parts = 1 if walk.fused else algebra.formed_part_count(query.dtype, accurate=walk.accurate)
     issued = (width + value_width + shares[0][1] * dk_parts + shares[1][1]
               + (width if walk.fused else 0))
+    # A fused placed walk's dQ read by a warpgroup of its own (`_PlacedDq.read`), its launch sized for it.
     return walk.kernel(entry, query, out_type=(dk, dv), grid=grid, grid_names=grid_names, name=name,
                        tile_walk=tile_walk, widths=widths, issued=issued,
                        asymmetric=tiles.staged_logits or asymmetric,
-                       group=heads // kv_heads if by_key else 1)
+                       group=heads // kv_heads if by_key else 1, **_reader_sized(walk, width))
+
+
+def reads_apart(walk: _Backward) -> bool:
+    """Whether a fused placed launch reads its dQ on a warpgroup of its own (`_PlacedDq.read`): but where
+    certification climbed past every reader budget to none (`BackwardTiles.reader` 0, `MosaicBackward.rungs`),
+    whose compute warpgroups read their own (`_placed_step`)."""
+    return walk.program.family.places_on_role and walk.fused and walk.program.tiles.reader != 0
+
+
+def _reader_sized(walk: _Backward, width: int) -> dict:
+    """A fused placed launch's dQ reader warpgroup and its budget (`dq_reader_budget`) as its kernel is
+    sized (`_Backward.kernel`'s `joined`, `producer`), none elsewhere."""
+    family, tiles = walk.program.family, walk.program.tiles
+    if not reads_apart(walk):
+        return {}
+    weight, floor = dq_reader_budget(family, walk.consumers, tiles.block_q, width, tiles.reader)
+    return {"joined": dq_joined(reads=True, weight=weight), "producer": floor}
 
 
 def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, spans: _Spans | None,
@@ -853,11 +982,15 @@ def _keys_first_roles(walk: _Backward, consumer: Callable, streams, views: tuple
     the whole walk (`walked_steps`), each head's steps in turn."""
     family, (first_views, viewed), passes = walk.program.family, views, heads[1]
     whole = lo, hi = walked_steps(streamed, passes)
+    reading = ring if ring is not None and reads_apart(walk) else None
     loader = (functools.partial(family.stream, streams, first_views, *streamed) if passes == 1
               else functools.partial(_group_streamed, streams, viewed, heads, streamed))
     return scheduled_roles(family, walk.consumers, consumer, loader, functools.partial(
         _keys_first_issued, walk, streams, whole, resident=resident, staged=staged, shares=shares),
-        reducer=None if ring is None else lambda role: ring.reduced(lo, hi, role))
+        reducer=None if ring is None else lambda role: ring.reduced(lo, hi, role),
+        reader=None if reading is None else lambda: reading.read(lo, hi),
+        budget=None if reading is None else dq_reader_budget(
+            family, walk.consumers, walk.program.tiles.block_q, reading.width, walk.program.tiles.reader))
 
 
 def _heads_walked(walk: _Backward, streams, views: tuple, step_of: Callable, heads: tuple, own: tuple,
@@ -870,7 +1003,7 @@ def _heads_walked(walk: _Backward, streams, views: tuple, step_of: Callable, hea
     (first_views, viewed), (head, walked) = views, heads
     if family.places_on_role and walked > 1:
         # Its sums in tensor memory, the issuer's: one walk of each head's steps in turn, a step its pass's
-        # head's (`_PlacedSlots.repeat`).
+        # head's (`PlacedSlots.repeat`).
         def step(index, slots, carry, accumulators, *, masked=True):
             return step_of(head * walked + slots.repeat)(index, slots, carry, accumulators, masked=masked)
 
@@ -982,7 +1115,7 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
                         statistics=_stat_rows(family, stat_refs, row, at)),
                     (head, walked), (lo, hi), streamed, run, index, keys=len(key_refs), shares=shares)
             if ring is not None:
-                ring.drained(*walked_steps((lo, hi), passes), role=index)
+                ring.consumed(*walked_steps((lo, hi), passes), role=index)
             if stage is not None:
                 family.turn(stage[2], consumers, arrive=False)
             if split or (placing and index):

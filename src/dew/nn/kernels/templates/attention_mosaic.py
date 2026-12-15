@@ -5,7 +5,7 @@ import collections
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence, Set
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence, Set
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, overload
 
 import jax
@@ -78,10 +78,17 @@ from dew.nn.kernels.templates.attention_mosaic_derivation import (
     forward_price_work,
     keys_first_launch,
     one_launch,
+    producer_raised,
     ranks,
     shared_candidates,
 )
-from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_summed_allocations, dkv_allocations, dq_widths
+from dew.nn.kernels.templates.attention_mosaic_dkv import (
+    _dkv_summed_allocations,
+    dkv_allocations,
+    dq_reader_joined,
+    dq_reader_rungs,
+    dq_widths,
+)
 from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL, _dq_allocations, lane_partials
 from dew.nn.kernels.templates.attention_mosaic_forward import (
     NATURAL_NAME,
@@ -135,6 +142,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     placed_scratch,
     reducing,
     refused,
+    rescues,
     scaled_drop,
     scopes_products,
     score_places,
@@ -371,16 +379,6 @@ def launch_serial(named, *, consumers: int, ahead: bool, query_width: int, value
     walks = ahead and named is not None and named.kind != "peaks" and not named.scaled
     columns = value_width if named is None or named.columns is None else named.columns
     return cost.Serial(consumers, query_width / (query_width + columns) if walks else 0.0)
-
-
-def rescues(dtype, accurate: bool | None = None) -> bool:
-    """Whether a forward of `dtype` operands rescues sums or folded logits past fp32's range
-    (`MosaicForward.rescued`): in the accurate form, the call's `accurate` where it states one (an
-    explicit flag `attention_route.run_forms` resolved), else the run's (`generation.numerics`), or of fp32
-    operands."""
-    if accurate is None:
-        accurate = generation.numerics().forms == "accurate"
-    return accurate or jnp.dtype(dtype).itemsize > 2
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1619,16 +1617,6 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
     return op, args
 
 
-def producer_raised(family: mosaic.Family, target: targets.GpuTarget) -> bool:
-    """Whether `family` runs a lowered producer warpgroup donating registers to consumers on `target`."""
-    warpgroups = family.roles(family.consumers).roles
-    if not any(role.weight == 0 and not role.warp for role in warpgroups):
-        return False
-    held = sum(role.count for role in warpgroups if not role.warp)
-    with generation.as_target(target):
-        return family.registers(family.consumers) > resources.entry_registers(held)
-
-
 def _over_cap(launches: Iterable[tuple[BackwardTiles, int, resources.RegisterModel]]) -> bool:
     """Whether a launch of `launches` (`MosaicBackward._launch_models`) holds more than its model's cap."""
     return any(registers > model.cap(1) for _, registers, model in launches)
@@ -2056,6 +2044,15 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 unpriced = (unpriced or any(any(cost.units(work, at)[1]) for at in rates)
                             or bool(cost.spanned(work, latency)[1]))
         return unpriced, total
+
+    def joined_roles(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget):
+        return dq_reader_joined(config, ba.arguments["query"].dtype, target)
+
+    def rungs(self, ba: tokamax.BoundArguments, config: Hashable) -> Iterator[Hashable]:
+        """A fused placed walk's refused config's dQ reader budgets, then none (`dq_reader_rungs`)."""
+        if not isinstance(config, BackwardTiles):
+            return iter(())
+        return dq_reader_rungs(config, ba.arguments["query"], self.launch_target())
 
     def tmem_columns(self, ba: tokamax.BoundArguments, config: BackwardTiles,
                      target: targets.GpuTarget) -> int:

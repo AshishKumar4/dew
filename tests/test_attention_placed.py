@@ -26,6 +26,7 @@ from test_attention_mosaic import (
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import assembled, attention as template, attention_mosaic, corrections
+from dew.nn.kernels.templates.attention_mosaic_program import dq_joined
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 pytestmark = pytest.mark.kernel
@@ -50,6 +51,12 @@ KEYS_TILES = {
                                                    dkv_family="tcgen05.keys.pair", dkv_consumers=2,
                                                    dkv_blocks=(64, 128)),
 }
+
+
+def _walked_warpgroups(tiles: attention_mosaic.BackwardTiles) -> int:
+    """A placed dK/dV launch's warpgroups: its compute warpgroups, a fused walk's dQ reader (`dq_joined`) and
+    the last one of its warp roles."""
+    return tiles.dkv_consumers + len(dq_joined(tiles.fused)) + 1
 
 
 def _placed_forward(tiles: attention_mosaic.Tiles, spans: template.KeySpans):
@@ -528,7 +535,7 @@ def test_a_fused_walks_dq_ring_and_its_reducer_hold_every_property_in_every_inte
 
     residuals = jax.tree.map(lambda shaped: jnp.zeros(shaped.shape, shaped.dtype), tuple(residuals))
     threads, arrivals = programs(_placed_backward(KEYS_TILES["fused"], spans), query, key, query, residuals,
-                                 threads=3)
+                                 threads=_walked_warpgroups(KEYS_TILES["fused"]))
     assert explore(threads, arrivals) > 0
 
 
@@ -547,7 +554,7 @@ def test_a_fused_walk_of_each_key_heads_group_holds_every_property_in_every_inte
     residuals = jax.tree.map(lambda shaped: jnp.zeros(shaped.shape, shaped.dtype), tuple(residuals))
     lone = dataclasses.replace(generation.gpu_target("sm100"), multiprocessors=1)
     threads, arrivals = programs(_placed_backward(KEYS_TILES["fused"], spans, lone), query, key, query,
-                                 residuals, threads=3)
+                                 residuals, threads=_walked_warpgroups(KEYS_TILES["fused"]))
     assert explore(threads, arrivals) > 0
 
 
@@ -583,12 +590,13 @@ def test_the_fused_paired_keys_walk_holds_every_property_in_every_interleaving()
     memory only once their reads of it are done, and each CTA's reducer adding its half of dQᵀ, hold every
     interleaving of a step; with the leader's wait for the slots withheld its products race the partner's
     stores."""
-    from ring_protocol import Violation, explore, programs
+    from ring_protocol import Violation, explore, programs, raced
 
     query, key = jnp.ones((1, 64, 1, 128), jnp.bfloat16), jnp.ones((1, 256, 1, 128), jnp.bfloat16)
     spans = template.spans(64, 256, 1)
     threads, arrivals = programs(_placed_backward(KEYS_TILES["paired fused"], spans), query, key, query,
-                                 _residuals(query.shape), threads=3, cluster=2)
+                                 _residuals(query.shape), cluster=2,
+                                 threads=_walked_warpgroups(KEYS_TILES["paired fused"]))
     assert explore(threads, arrivals, limit=PAIRED_FUSED_STATES) > 0
     # The leader's product warp's last wait before a product: the step's slots whole (`PeerRef.get`), past
     # its resident tiles' and its lefts' (`formed`).
@@ -598,9 +606,10 @@ def test_the_fused_paired_keys_walk_holds_every_property_in_every_interleaving()
     position = [at for at in range(len(issued) - 1)
                 if issued[at].kind == "wait" and issued[at + 1].kind == "product"][-1]
     withheld = [*threads[:thread], issued[:position] + issued[position + 1:], *threads[thread + 1:]]
+    # Its race in the happens-before order of one execution (`raced`), which any schedule keeps.
     with pytest.raises(Violation) as raised:
-        explore(withheld, arrivals, limit=PAIRED_FUSED_STATES)
-    assert raised.value.kind != "bounds", raised.value
+        raced(withheld, arrivals)
+    assert raised.value.kind == "unordered", raised.value
 
 
 def test_the_fused_paired_keys_walk_reuses_a_turn_once_both_ctas_read_its_dq():
@@ -613,7 +622,8 @@ def test_the_fused_paired_keys_walk_reuses_a_turn_once_both_ctas_read_its_dq():
     query, key = jnp.ones((1, 192, 1, 128), jnp.bfloat16), jnp.ones((1, 256, 1, 128), jnp.bfloat16)
     spans = template.spans(192, 256, 1)
     raced(*programs(_placed_backward(KEYS_TILES["paired fused"], spans), query, key, query,
-                    _residuals(query.shape), threads=3, cluster=2))
+                    _residuals(query.shape), cluster=2,
+                    threads=_walked_warpgroups(KEYS_TILES["paired fused"])))
 
 
 PAIRED_FUSED_STATES = 16_000_000
@@ -625,15 +635,21 @@ both CTAs' compute warpgroups, issuers and reducers, the exchange's stores on bo
 @pytest.mark.parametrize("target", ["sm100", "sm103"])
 def test_the_fused_paired_keys_walk_compiles_spill_free_on_blackwell(target):
     """A width-128 training backward fused over a pair of CTAs as the derivation offers it
-    (`placed.Tcgen05PairedKeys`, its dQᵀ a product over the pair, its score cotangents exchanged) compiles
-    spill-free on a B200 and a B300."""
+    (`placed.Tcgen05PairedKeys`, its dQᵀ a product over the pair, its score cotangents exchanged), at the
+    last rung its certification climbs to (`MosaicBackward.rungs`: its compute warpgroups reading their own
+    dQ, `BackwardTiles.reader` 0, where no dQ reader budget fits an assembler's registers), compiles
+    spill-free on a B200 and a B300 under every build."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
     from test_attention_mosaic_compile import _fast_backward_case
 
     tokens = 512
     spans = template.spans(tokens, tokens, 1, causal=True)
     query, key = _sd(1, tokens, 4, 128), _sd(1, tokens, 2, 128)
-    tiles = _paired_offer(query, key, lambda: spans, target, fused=True)
+    offered = _paired_offer(query, key, lambda: spans, target, fused=True)
+    with generation.assumed(target):
+        op, ba = _bound_backward(query, key, spans, _abstract_residuals(query.shape))
+        tiles = list(op.rungs(ba, offered))[-1]
+    assert tiles.reader == 0, tiles
     with generation.assumed(target):
         case = _fast_backward_case("paired-fused-d128", query, key, spans, _abstract_residuals(query.shape),
                                    tiles)
