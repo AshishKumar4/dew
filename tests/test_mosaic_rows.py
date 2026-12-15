@@ -411,6 +411,28 @@ def test_a_gathered_sum_adds_each_rows_routes_in_order_and_rounds_once(width, we
     _check(call, (source, table, weights) if weighted else (source, table), total.astype(jnp.bfloat16), chip)
 
 
+@pytest.mark.parametrize(("width", "chip"), [(256, "sm90"), (256, "sm100"), (200, "sm90")])
+def test_a_gathered_sum_starts_from_its_tokens_initial_rows(width, chip):
+    """With initial rows (a shared expert's output beside the routed ones), each output row is its initial
+    row, then its routes' rows each scaled by its weight, summed in fp32 in that order and rounded once to
+    the rows' dtype: on a whole warpgroup tile and on a masked launch for a width no warpgroup tile
+    divides."""
+    generator = np.random.default_rng(width + 1)
+    tokens, routes = 16, 4
+    source = generator.standard_normal((tokens * routes, width)).astype(jnp.bfloat16)
+    table = generator.permutation(tokens * routes).astype(np.int32).reshape(tokens, routes)
+    weights = generator.random((tokens, routes)).astype(np.float32)
+    initial = generator.standard_normal((tokens, width)).astype(jnp.bfloat16)
+    total = initial.astype(np.float32)
+    for k in range(routes):
+        total = total + source[table[:, k]].astype(np.float32) * weights[:, k:k + 1]
+
+    def call(source, table, weights, initial, *, interpret):
+        return rows.gather_sum(source, table, weights, initial=initial, name="combine", interpret=interpret)
+
+    _check(call, (source, table, weights, initial), total.astype(jnp.bfloat16), chip)
+
+
 @pytest.mark.parametrize(("width", "chip"), [(256, "sm90"), (8192, "sm100"), (200, "sm90")])
 def test_a_gathered_dot_takes_each_routes_row_against_its_tokens(width, chip):
     """Each route's output is the dot of the row its table names with its token's row, summed in fp32 and
