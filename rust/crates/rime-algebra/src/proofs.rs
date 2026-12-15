@@ -758,7 +758,7 @@ pub fn power_apart(power: i64, operand: Apart, bound: Option<Magnitude>, dtype: 
     }
     let reach = dtype.maxexp as i64;
     let floor = match bound {
-        Some(b) if operand.finite && b != NOTHING && (-power).saturating_mul(b) < reach => {
+        Some(b) if operand.finite && b != NOTHING && power.saturating_neg().saturating_mul(b) < reach => {
             Some(power.saturating_mul(b))
         }
         _ => None,

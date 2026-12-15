@@ -207,7 +207,7 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(34)]
     fn verify_decode_frame_body_arbitrary_header_no_panic() {
         let mut body = [0u8; HEADER_BYTES + 8];
         body[0..8].copy_from_slice(STORE_MAGIC);
@@ -226,7 +226,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(34)]
     fn verify_decode_frame_body_exact_roundtrip_and_header_tamper() {
         let key: [u8; 32] = kani::any();
         let payload_len: usize = kani::any();

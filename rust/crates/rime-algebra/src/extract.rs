@@ -444,21 +444,28 @@ pub fn check_acyclic_dense(
     if root >= num_classes || !present[root] {
         return None;
     }
-    // 0 = unvisited, 1 = on stack, 2 = done
+    // 0 = unvisited, 1 = on stack, 2 = done.
+    // Every class is pushed at most once (when `color[ch] == 0`), so fixed-length arrays of size
+    // `num_classes` hold the entire DFS stack with zero dynamic growth.
     let mut color = vec![0u8; num_classes];
-    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(num_classes.min(64));
+    let mut stack_cls = vec![0usize; num_classes];
+    let mut stack_idx = vec![0usize; num_classes];
     color[root] = 1;
-    stack.push((root, 0));
+    stack_cls[0] = root;
+    stack_idx[0] = 0;
+    let mut sp = 1usize;
 
-    while let Some((cls, idx)) = stack.last_mut() {
-        let cur_cls = *cls;
+    while sp > 0 {
+        let top = sp - 1;
+        let cur_cls = stack_cls[top];
         if !present[cur_cls] {
             return None;
         }
         let children = children_of[cur_cls];
-        if *idx < children.len() {
-            let ch = children[*idx];
-            *idx += 1;
+        let idx = stack_idx[top];
+        if idx < children.len() {
+            let ch = children[idx];
+            stack_idx[top] = idx + 1;
             if ch >= num_classes || !present[ch] {
                 return None;
             }
@@ -466,13 +473,18 @@ pub fn check_acyclic_dense(
                 1 => return None, // back-edge -> cycle
                 0 => {
                     color[ch] = 1;
-                    stack.push((ch, 0));
+                    if sp >= num_classes {
+                        return None;
+                    }
+                    stack_cls[sp] = ch;
+                    stack_idx[sp] = 0;
+                    sp += 1;
                 }
                 _ => {}
             }
         } else {
             color[cur_cls] = 2;
-            stack.pop();
+            sp -= 1;
         }
     }
     let mut reachable = vec![false; num_classes];
