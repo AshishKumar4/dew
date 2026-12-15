@@ -719,3 +719,16 @@ def test_a_recording_a_cached_trace_keys_on_keeps_none_of_its_records_past_its_b
     del launches, routes, records
     gc.collect()
     assert [ref() for ref in kept] == [None, None]
+
+
+def test_a_candidate_whose_block_no_multiprocessor_launches_is_named_before_it_runs():
+    """A candidate's kernel whose block a GPU's multiprocessor launches none of is named before it runs: its
+    registers, in the allocator's steps, times its threads past a block's (255 a thread at 512 threads), or
+    its threads past a block's (2048). The driver refuses such a launch with an error XLA passes on as its
+    text alone. A kernel within a block's (128 a thread at 512 threads, the block's 65,536 whole) and one
+    whose threads no binary states are not named."""
+    made = [assembled.Binary("wide", None, 255, 0, "triton", threads=512),
+            assembled.Binary("many", None, 32, 0, "triton", threads=2048),
+            assembled.Binary("fits", None, 128, 0, "triton", threads=512),
+            assembled.Binary("unstated", None, 255, 0, "triton")]
+    assert tuning.past_block(made, generation.gpu_target("sm90").multiprocessor) == ["wide", "many"]

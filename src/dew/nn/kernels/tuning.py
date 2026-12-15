@@ -66,6 +66,7 @@ from dew.telemetry.instrumentation import LAUNCH
 
 from . import generation, targets, tuning_evidence
 from .templates import assembled, compiling, report
+from .templates.axes import whole
 from .templates.hooks import FieldHook
 
 _log = logging.getLogger(__name__)
@@ -1411,14 +1412,24 @@ def bucketed(spec: jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct:
 
 
 def _resource_exhausted(error: Exception) -> bool:
-    """Whether a config failed for a block past the GPU's own resources, as a config of a launch's
-    space may fail on a GPU it was not declared for: shared memory, as XLA's compile reports it
-    ("RESOURCE_EXHAUSTED: Shared memory size limit exceeded"), or registers or threads, as the driver
-    refuses the launch (CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES, passed on by XLA as an INTERNAL error naming
-    it). Any other failure, device memory's included, is the kernel's or the tuner's, and propagates."""
+    """Whether a config's compile failed for a block's shared memory past the GPU's own, as a config of a
+    launch's space may on a GPU it was not declared for (XLA's refusal, `report.shared_asked`). Its
+    registers and threads past a block's are judged before it launches (`past_block`). Any other failure,
+    device memory's included, is the kernel's or the tuner's, and propagates."""
     from dew.nn.kernels.templates.report import shared_asked
 
-    return shared_asked(error) is not None or "CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES" in str(error)
+    return shared_asked(error) is not None
+
+
+def past_block(binaries: Sequence[assembled.Binary], multiprocessor) -> list[str]:
+    """Each of `binaries` whose block no `multiprocessor` launches: its threads past a block's, or its
+    registers, in the allocator's steps, times its threads past a block's. The driver refuses such a
+    launch (CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES), which XLA passes on as an internal error's text alone
+    (`ToStatusSlow`, no payload), so a config whose kernel asks it is refused before it runs."""
+    return [binary.kernel for binary in binaries if binary.threads and (
+        binary.threads > multiprocessor.block_threads
+        or whole(binary.registers, multiprocessor.register_step) * binary.threads
+        > multiprocessor.block_registers)]
 
 
 def materialized(op: KernelOp, ba: tokamax.BoundArguments):
@@ -1535,8 +1546,12 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
                     executable, lowering, compiled_ms = built
                     # Judge the actual replay executable, not a certification at a different shape or
                     # a queued verdict from the enclosing capture. Never time a spilling candidate.
-                    if admission is not None and jax.default_backend() == "gpu":
-                        refused = [b.kernel for b in assembled.binaries(executable) if b.refused]
+                    if jax.default_backend() == "gpu":
+                        binaries = assembled.binaries(executable)
+                        if past := past_block(binaries, generation.gpu_target().multiprocessor):
+                            timings[config] = ValueError(f"candidate binaries no block launches: {past}")
+                            continue
+                        refused = [b.kernel for b in binaries if b.refused] if admission is not None else []
                         if refused:
                             timings[config] = ValueError(f"candidate binaries refused: {refused}")
                             continue
