@@ -13,7 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, INTERPRETS, here
+from generation_support import COMPILES_ON_CPU, INTERPRETS, here, on_the_host
 from reference_error import assert_as_exact
 from test_attention_template import CASES, ROWS, RUN_CASES, arguments, geometry as core_geometry, hooks_for
 from test_attention_triton import (
@@ -800,10 +800,11 @@ def test_the_backward_is_on_par_over_every_call_form_interpreted(cases):
 def test_the_backward_is_on_par_interpreted():
     """Every backward schedule (`default`, `accurate`, `fused`, `fused-pairs`, `fused-shared-keys`,
     `fused-keys-first`, `dkv_consumers=2`) on causal, full on each family's default, plus runs over
-    documents with rows of no key, forward and backward."""
+    documents with rows of no key, forward and backward; a B200's accurate form its producer-fed dQ launch
+    (`MosaicBackward._family`: its fed one streams the form through no producer)."""
     causal = (("sm90", "default"), ("sm90", "accurate"), ("sm90", "fused"), ("sm90", "fused-pairs"),
               ("sm90", "fused-shared-keys"), ("sm80", "default"), ("sm80", "accurate"),
-              ("sm90", "accurate-halves"))
+              ("sm90", "accurate-halves"), ("sm100", "accurate"))
     _check_backward("causal", SHAPES["interpreted"], causal, interpret=True)
     # An unmasked call's walk on each family's derived schedule; every schedule's is causal's above.
     _check_backward("full", SHAPES["interpreted"], (("sm90", "default"), ("sm80", "default")), interpret=True)
@@ -836,7 +837,8 @@ def test_qsa_selected_windows_and_unfinished_tail(interpret):
     from dew.nn.qsa import QSA, QSAIndexer, qsa_bits, qsa_selection
 
     spec = QSA(2, 16, 256, 4)
-    docs = jnp.where(jnp.arange(512)[None] < 101, 1, 2).astype(jnp.int32)
+    with on_the_host():
+        docs = jnp.where(jnp.arange(512)[None] < 101, 1, 2).astype(jnp.int32)
 
     def choose(indexer, x):
         qi, ki = indexer(x)
@@ -848,10 +850,12 @@ def test_qsa_selected_windows_and_unfinished_tail(interpret):
         return (qsa_bits(spec, qi, ki, docs, None, turn, indexer, kept=x.size * x.dtype.itemsize),
                 qsa_selection(spec, qi, ki, visible, turn, indexer))
 
-    x = jax.random.normal(jax.random.key(22), (1, 512, 64))
-    (bits, expected), _ = QSAIndexer(spec).init_with_output(jax.random.key(9), x, method=choose)
-    selected = template.spans(512, 512, 1, causal=True, segment_ids=docs, runs=bits)
-    np.testing.assert_array_equal(template.dense(selected), expected)
+    # Its selection found on the host: a GPU tier's prepare computes on no device (`on_the_host`).
+    with on_the_host():
+        x = jax.random.normal(jax.random.key(22), (1, 512, 64))
+        (bits, expected), _ = QSAIndexer(spec).init_with_output(jax.random.key(9), x, method=choose)
+        selected = template.spans(512, 512, 1, causal=True, segment_ids=docs, runs=bits)
+        np.testing.assert_array_equal(template.dense(selected), expected)
     targets_ = ("sm90", "sm103") if interpret else (here(),)
     _check_spans("selected windows", selected, (1, 512, 2, 1), [(gen, None) for gen in targets_],
                  interpret=interpret, width=256, backward=True, include_forward=True, routed=False)

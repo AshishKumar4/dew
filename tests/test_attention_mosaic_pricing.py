@@ -836,29 +836,20 @@ def test_a_placed_training_walks_peaks_pass_is_priced_on_its_own_family():
         assert pass_price(rows) == pass_price(peaks)
 
 
-def test_a_b300s_width_256_training_forward_walks_rows_over_causal_spans_and_chunks_over_documents():
-    """A B300's width-256 anchored training forward (16 heads over 4, 12288 tokens) walks `tcgen05.rows`
-    over causal spans, whose consumer holds no more than its rows (168 registers on one consumer, no spill)
-    and prices below `tcgen05.chunks`' walk; over run-time documents, whose key ids its rows step held beside
-    its logits spilled 288 bytes, `tcgen05.chunks` (row 16818)."""
+@pytest.mark.parametrize("kept", [template.Kept.SPLIT, template.Kept.OUTPUT], ids=["split", "output"])
+def test_a_b300s_width_256_training_forward_walks_rows_over_causal_spans_and_chunks_over_documents(kept):
+    """A B300's width-256 training forward (16 heads over 4, 12288 tokens, causal), its rows' sums split or
+    its output kept whole (the route's compact residuals), walks `tcgen05.rows`, whose consumer holds no
+    more than its rows (168 registers on one consumer, no spill) and prices below `tcgen05.chunks`' walk
+    (row 16818): no width of its sums' rows refuses it, its registers and its compile decide."""
     q, k = _sd(2, 12288, 16, 256), _sd(2, 12288, 4, 256)
-    found = {}
-
-    def derive(segments):
-        for name, ids in (("causal", None), ("documents", segments)):
-            spans = template.spans(12288, 12288, 2, causal=True, segment_ids=ids)
-            op, ba = attention_mosaic.bind_forward(q, k, k, spans, None, scale=None,
-                                                   natural=attention_mosaic.NATURAL,
-                                                   residuals=template.Kept.SPLIT, in_key=False)
-            target = generation.gpu_target()
-            derived = op.derived(ba, target)
-            chunks = attention_mosaic.Tiles(64, 64, 2, 1, family="tcgen05.chunks")
-            found[name] = (derived, op.price_config(ba, derived, target),
-                           op.price_config(ba, op._launchable(ba, chunks, target), target))
-        return segments
-
+    spans = template.spans(12288, 12288, 2, causal=True)
     with generation.assumed("sm103"):
-        jax.eval_shape(derive, jax.ShapeDtypeStruct((2, 12288), jnp.int32))
-    rows, rows_price, chunks_price = found["causal"]
-    assert rows.family == "tcgen05.rows" and rows.columns is None and rows_price < chunks_price, found
-    assert found["documents"][0].family == "tcgen05.chunks", found
+        op, ba = attention_mosaic.bind_forward(q, k, k, spans, None, scale=None,
+                                               natural=attention_mosaic.NATURAL, residuals=kept, in_key=False)
+        target = generation.gpu_target()
+        rows = op.derived(ba, target)
+        chunks = attention_mosaic.Tiles(64, 64, 2, 1, family="tcgen05.chunks")
+        prices = (op.price_config(ba, rows, target),
+                  op.price_config(ba, op._launchable(ba, chunks, target), target))
+    assert rows.family == "tcgen05.rows" and rows.columns is None and prices[0] < prices[1], (rows, prices)

@@ -122,8 +122,16 @@ def selection_mask(indices, total: int):
                     jnp.ones_like(slots, jnp.bool_), mode="drop")
 
 
-TOP_K_WIDEST = 4096
-"""The most entries a row's top-k mask kernel holds in its registers (`_top_k_rows`): 32 a thread."""
+TOP_K_ROWS = 3
+"""The rows of 32-bit entries a top-k mask kernel's thread holds at once (`_top_k_rows`): its keys, their
+indices and the search's threshold. `rows.holds` fits them in a thread's registers: 8192 entries a row
+compile at 255 registers unspilled on an H100 and a B200, 16384 spill 1.2-1.4 KB."""
+
+
+def _top_k_fits(case: "TopKCase") -> bool:
+    from dew.nn.kernels.templates import rows
+
+    return rows.holds(case.entries, TOP_K_ROWS)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -145,9 +153,9 @@ TOP_K_SUPPORTS: tuple[Requirement[TopKCase], ...] = (
                 "kernel reads a shard's rows whole", row='ledger 1306'),
     Requirement('keys', lambda case: not case.wide,
                 "a float64 score's 64-bit order keys; the kernel compares 32-bit ones", row=INHERENT),
-    Requirement('entries', lambda case: case.entries <= TOP_K_WIDEST,
-                lambda case: f"{case.entries} entries a row; the kernel holds a row's in its registers, at "
-                             f"most {TOP_K_WIDEST}", row=INHERENT),
+    Requirement('entries', _top_k_fits,
+                lambda case: f"{case.entries} entries a row; the kernel holds {TOP_K_ROWS} rows of them in a "
+                             f"thread's registers, which hold fewer", row=INHERENT),
 )
 """What the top-k mask kernel needs: a GPU it compiles for, a shard's rows whole, 32-bit order keys and a
 row it holds."""

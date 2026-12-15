@@ -2,6 +2,8 @@
 verification, TMEM Q/CORRECTION residency, `in_key`, width-256 backward, and spill-free fused B200 compile."""
 
 import dataclasses
+import functools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -588,7 +590,7 @@ def test_the_fused_paired_keys_walk_compiles_spill_free_on_blackwell(target):
     tokens = 512
     spans = template.spans(tokens, tokens, 1, causal=True)
     query, key = _sd(1, tokens, 4, 128), _sd(1, tokens, 2, 128)
-    tiles = _paired_offer(query, key, spans, target, fused=True)
+    tiles = _paired_offer(query, key, lambda: spans, target, fused=True)
     with generation.assumed(target):
         case = _fast_backward_case("paired-fused-d128", query, key, spans, _abstract_residuals(query.shape),
                                    tiles)
@@ -608,7 +610,7 @@ def test_the_paired_keys_walk_compiles_spill_free_on_blackwell(target):
     tokens = 512
     spans = template.spans(tokens, tokens, 1, causal=True)
     query, key = _sd(1, tokens, 4, 256), _sd(1, tokens, 2, 256)
-    tiles = _paired_offer(query, key, spans, target)
+    tiles = _paired_offer(query, key, lambda: spans, target)
     with generation.assumed(target):
         case = _fast_backward_case("paired-d256", query, key, spans, _abstract_residuals(query.shape), tiles)
         found = compile_mosaic_kernels([case], target)
@@ -625,10 +627,10 @@ def test_the_paired_keys_walk_holds_check_1_natively():
     each CTA of a pair its own key block, the pair walking the union of both blocks' query steps, several of
     them past each diagonal, distinct keys and values, two query heads a key head."""
     tokens = 1024
-    spans = template.spans(tokens, tokens, 1, **CALLS["causal"])
+    spans = functools.partial(template.spans, tokens, tokens, 1, **CALLS["causal"])
     tiles = _paired_offer(_sd(1, tokens, 4, 256), _sd(1, tokens, 2, 256), spans, here())
     _check_spans("causal", spans, (1, tokens, 4, 2), [(here(), tiles)], interpret=False, backward=True,
-                 width=256, routed=False)
+                 width=256, routed=False, keys=tokens)
 
 
 @pytest.mark.gpu(reason="a pair of CTAs' collective products, which no interpreter runs")
@@ -642,20 +644,52 @@ def test_the_fused_paired_keys_walk_holds_check_1_natively(without_deterministic
     distinct keys and values, two query heads a key head. Its atomic dQ is offered outside deterministic
     ops alone: a cuda lane's `REPEATABLE_GPU_FLAGS` refuse it, and Wave 6's B200 found no fused offer."""
     tokens = 1024
-    spans = template.spans(tokens, tokens, 1, **CALLS["causal"])
+    spans = functools.partial(template.spans, tokens, tokens, 1, **CALLS["causal"])
     tiles = _paired_offer(_sd(1, tokens, 4, 128), _sd(1, tokens, 2, 128), spans, here(), fused=True)
     _check_spans("causal", spans, (1, tokens, 4, 2), [(here(), tiles)], interpret=False, backward=True,
-                 width=128, routed=False)
+                 width=128, routed=False, keys=tokens)
 
 
-def _paired_offer(query, key, spans, target: str, *, fused: bool = False) -> attention_mosaic.BackwardTiles:
+def _paired_offer(query, key, spans: Callable[[], template.KeySpans], target: str, *,
+                  fused: bool = False) -> attention_mosaic.BackwardTiles:
     """The derivation's offer of a training backward on `target` whose dK/dV walk a pair of CTAs takes, its
-    dQ fused or in a launch of its own."""
+    dQ fused or in a launch of its own: its call's `spans` built as it traces (`jax.eval_shape`), so a test
+    prepared on a compile-only device runs nothing on it eagerly (`truths_ahead`)."""
+    found = []
+
+    def offer():
+        op, ba = _bound_backward(query, key, spans())
+        found.extend(config for config in op._offered(ba, generation.gpu_target())
+                     if config.dkv.family == "tcgen05.keys.pair" and config.fused == fused)
+        return jnp.zeros(())
+
     with generation.assumed(target):
-        op, ba = _bound_backward(query, key, spans)
-        (tiles,) = (config for config in op._offered(ba, generation.gpu_target())
-                    if config.dkv.family == "tcgen05.keys.pair" and config.fused == fused)
+        jax.eval_shape(offer)
+    (tiles,) = found
     return tiles
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("kept", [template.Kept.SPLIT, template.Kept.OUTPUT], ids=["split", "output"])
+def test_a_b300s_width_256_training_forward_over_documents_launches_unspilled(kept):
+    """A B300's width-256 training forward over run-time documents (16 heads over 4, 12288 tokens): its rows
+    walk holds its tile's key ids beside its logits (288 bytes spilled), which its compile refuses, so it
+    launches a walk that spills none; no width refuses the rows walk ahead of its compile."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.templates import compiling, report
+
+    q, k = (jax.ShapeDtypeStruct((2, 12288, heads, 256), jnp.bfloat16) for heads in (16, 4))
+
+    def trained(query, key, segments):
+        spans = template.spans(12288, 12288, 2, causal=True, segment_ids=segments)
+        return attention_mosaic.forward(query, key, key, spans, None, residuals=kept)
+
+    with generation.assumed("sm103"), report.refusals():
+        compiled = compiling.xla_compiled(lowered_for(jax.jit(trained), (
+            q, k, jax.ShapeDtypeStruct((2, 12288), jnp.int32)), "sm103"), None)
+    found = [binary for binary in assembled.binaries(compiled) if "attention_" in binary.kernel]
+    assert found and all(binary.spills == 0 for binary in found), found
 
 
 @COMPILES_ON_CPU

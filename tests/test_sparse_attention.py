@@ -272,26 +272,31 @@ def test_a_top_k_mask_found_with_no_sort_is_its_selection_and_its_keys_bits_are_
 
 
 @COMPILES_ON_CPU
-def test_a_top_k_mask_compiles_for_an_h100_as_one_launch_without_a_spill():
-    """`top_k_keys` of a QSA layer's window scores (`[2, 512, 1024]`, its top 256) compiled for a
-    compile-only H100 (`kernel_compile.lowered_for`): its one Mosaic launch (`top_k_mask`) spilling nothing,
-    and no sort in the program."""
+@pytest.mark.parametrize("entries", [1024, 8192])
+def test_a_top_k_mask_compiles_for_an_h100_as_one_launch_without_a_spill(entries):
+    """`top_k_keys` of a QSA layer's window scores (`[2, 512, entries]`, its top 256; 8192 a 32768-token
+    call's 4-token blocks) compiled for a compile-only H100 (`kernel_compile.lowered_for`): its one Mosaic
+    launch (`top_k_mask`) spilling nothing, and no sort in the program; a row its threads' registers hold no
+    three rows of (`sparse_selection.TOP_K_ROWS`, 16384 entries, which spilled) XLA's."""
     from kernel_compile import lowered_for
 
-    from dew.nn import programs
-    from dew.nn.kernels import generation
+    from dew.nn import programs, sparse_selection
+    from dew.nn.kernels import generation, selection
     from dew.nn.kernels.templates import assembled
     from dew.nn.sparse_selection import top_k_keys
 
     def chosen(s, k):
         return top_k_keys(s, k, 256)
 
-    scores = jax.ShapeDtypeStruct((2, 512, 1024), jnp.float32)
-    keep = jax.ShapeDtypeStruct((2, 512, 1024), jnp.bool_)
+    scores = jax.ShapeDtypeStruct((2, 512, entries), jnp.float32)
+    keep = jax.ShapeDtypeStruct((2, 512, entries), jnp.bool_)
     with generation.assumed("sm90"):
         equations = list(programs.equations(jax.make_jaxpr(chosen)(scores, keep).jaxpr))
+        widest = selection.select(sparse_selection.TOP_K,
+                                  sparse_selection.TopKCase(16384, wide=False, whole=True))
     assert [eq.params.get("name") for eq in equations if eq.primitive in programs.NATIVE_KERNELS] == [
         "top_k_mask"] and not any(eq.primitive is jax.lax.sort_p for eq in equations), equations
+    assert widest.kernel == "xla", widest
     compiled = lowered_for(chosen, (scores, keep), "sm90").compile()
     found = [binary for binary in assembled.binaries(compiled) if "top_k_mask" in binary.kernel]
     assert found and all(binary.spills == 0 for binary in found), found

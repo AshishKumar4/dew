@@ -1353,6 +1353,13 @@ class CausalSelfAttention(nn.Module):
         # Every complete block consumes a disjoint set of slots, and QSA always
         # keeps the tail. A decode query sees the cache's extent, not its own.
         assert self.qsa is not None
+        # The indexer's heads turn by the layer's own rotary (`dew.nn.qsa`), its first dims and the rest
+        # passed through (`rotate`), so a layer turning more dims than an indexer head holds builds none.
+        cos, sin = self._rotary_angles(rotary_positions, query)
+        if 2 * cos.shape[-1] > query.shape[-1]:
+            raise ValueError(f"QSA's indexer turns its heads by the layer's own rotary, whose "
+                             f"{2 * cos.shape[-1]} dims are past its indexer_head_dim of {query.shape[-1]}: "
+                             "a partial_rotary_factor within it or a wider indexer_head_dim builds")
         all_visible = keys.shape[1] // self.qsa.indexer_compress_ratio <= self.qsa.blocks
         traced = (observed(self.indexer.k_layernorm) or intercepting(self.indexer)
                   or intercepting(self.indexer.k_layernorm))
@@ -1361,7 +1368,6 @@ class CausalSelfAttention(nn.Module):
                 self.indexer.pooled(keys[:, :1])
             return masking
 
-        cos, sin = self._rotary_angles(rotary_positions, query)
         query = rotate(query, cos, sin)
         def turn(blocks, first):
             at = first.reshape(*first.shape, *(1,) * (key_places.ndim - 2))

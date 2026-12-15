@@ -257,8 +257,9 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
         family = self._bundle(target.generation, query.dtype)
         if family is None:
             return Refusal('family', self.UNBUNDLED.format(name=name or target.generation))
-        if (reason := self.refusal(ba, family)) is not None:
-            return reason
+        # Where no family it takes takes the call (`_family`), its bundle's reason.
+        if self._family(ba, target) is None:
+            return self.refusal(ba, family)
         if ba.arguments["interpret"] and jax.default_backend() != "cpu":
             return Refusal('interpret', "an interpreted Mosaic launch runs in a CPU process alone")
         if not self._has_config(ba, target):
@@ -297,6 +298,7 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
                 and self.refusal(ba, family) is None and super().legal(ba, config, target))
 
     def _family(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> mosaic.Family | None:
+        """The family its launch takes `ba` on: its bundle, none where the bundle refuses the call."""
         query = ba.arguments["query"]
         family = self._bundle(target.generation, query.dtype)
         return None if family is None or self.refusal(ba, family) is not None else family
@@ -326,8 +328,8 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
         # Its derived config, none where it derives none; a call it refuses refused (`refusal`).
         target = self.launch_target()
         family = self._bundle(target.generation, ba.arguments["query"].dtype)
-        if family is not None and (reason := self.refusal(ba, family)):
-            raise NotImplementedError(reason)
+        if family is not None and self._family(ba, target) is None:
+            raise NotImplementedError(self.refusal(ba, family))
         return self.derived(ba, target)
 
     def refusal(self, ba: tokamax.BoundArguments, family: mosaic.Family) -> Refusal | None:
@@ -675,9 +677,6 @@ class MosaicForward(_Mainloop[Tiles]):
         if ring_stages(family, config, self.keys) < 2:
             # A deferring walk holds two ring slots (the previous step's values beside the next step's keys):
             # a single-slot walk has no second stage to overlap.
-            return config
-        if (ba.arguments.get("residuals") is Kept.SPLIT
-                and ba.arguments["value"].shape[-1] > DEFERRED_TRAINING_WIDTH):
             return config
         deferring = dataclasses.replace(config, ahead=True)
         ahead = self._ahead(ba, deferring, target)
@@ -1472,30 +1471,8 @@ class MosaicForward(_Mainloop[Tiles]):
                            "cache, scaled, bounded, rounded or key-split walk")
         if not family.keeps_sums(value.shape[3]):
             return Refusal('dtype', f"{family.name} keeps the sums whole in tensor memory")
-        residuals = arguments.get("residuals")
-        # An anchored training walk holds no more than its rows (its maximum known), but over documents its
-        # tile's key ids beside its step (`_ids`).
-        trained = residuals not in (None, Kept.NONE) and (residuals is not Kept.SPLIT or _ids(arguments))
-        held = (trained or hooks.output.fn is not None or initial is not None
-                or hooks.score.fn is not None)
-        if held and value.shape[3] > ROWS_HELD_WIDTH:
-            return Refusal('hooks', f"{family.name}'s consumer holds a hooked, resumed, kept-output or "
-                           f"document training walk's state beside its blocks' reads to width "
-                           f"{ROWS_HELD_WIDTH}")
         return None
 
-
-DEFERRED_TRAINING_WIDTH = 128
-"""The widest value width an anchored training walk defers its PV at (`MosaicForward._deferring`): an H100's
-width-256 training walk deferring on two consumers at 64 x 16 counted 291 registers against the 167 its
-proposal held, and stepped down to three consumers, which ptxas refused (C7602: 158 of 128)."""
-
-ROWS_HELD_WIDTH = 128
-"""The widest value width at which `tcgen05.rows`' consumer holds a hooked, resumed, kept-output or document
-training walk's state beside the blocks its sums leave tensor memory in: a B200's gated width-256 forward
-spilled 68 and 152 bytes on one consumer (its register proposal 168, its count 453 and 901), where widths 64
-compile spill-free; a B300's width-256 anchored training walk over documents 288 (its proposal 195), over
-causal spans none (168 registers, 128 x 64 on one consumer)."""
 
 
 def streams(query, target: targets.GpuTarget) -> bool:
@@ -2365,6 +2342,14 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         del ba, target
         return True
 
+
+    def _family(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> mosaic.Family | None:
+        """The family its dQ launch takes: the device's first backward layout whose form takes the call
+        (`refusal`), a B200's producer-fed mma.sync where the accurate form or a hook refuses its fed one,
+        whose dQ launch streams through no producer."""
+        query = ba.arguments["query"]
+        return next((family for family in backward_layouts(target.generation, query.dtype)
+                     if self.refusal(ba, family) is None), None)
 
     def refusal(self, ba: tokamax.BoundArguments, family: mosaic.Family) -> Refusal | None:
         query, value = ba.arguments["query"], ba.arguments["value"]
