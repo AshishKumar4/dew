@@ -146,8 +146,11 @@ def backward_layouts(generation_name: str | None, dtype) -> tuple[mosaic.Family,
 
 def scheduled_roles(family: mosaic.Family, consumers: int, consumer: Callable[[int], tuple | None],
                     producer: Callable[[], None], issued: Callable[[placed.Tcgen05Walked], None], *,
-                    reducer: Callable[[int], None] | None = None):
-    """Schedule backward roles (consumers, producer, and on role-placed families issuer/reducers)."""
+                    reducer: Callable[[int], None] | None = None, reader: Callable[[], None] | None = None,
+                    budget: tuple[float, int] | None = None):
+    """Schedule backward roles (consumers, producer, and on role-placed families issuer/reducers, and a
+    fused walk's dQ reader warpgroup, `reader`, at its `budget`: `dq_joined`'s weight, the lowered
+    warpgroup's floor)."""
     if not family.places_on_role:
         return family.scheduled(consumers, consumer, producer)
     walked = placed.walked(family)
@@ -156,10 +159,27 @@ def scheduled_roles(family: mosaic.Family, consumers: int, consumer: Callable[[i
         del index
         consumer(role)
 
-    joined = () if reducer is None else ((handoffs.REDUCER, consumers),)
-    bodies = {} if reducer is None else {handoffs.REDUCER.name: reducer}
+    weight, floor = (None, None) if budget is None else budget
+    joined = (dq_joined(reader is not None, weight)
+              + (() if reducer is None else ((handoffs.REDUCER, consumers),)))
+    bodies = ({} if reducer is None else {handoffs.REDUCER.name: reducer}) | (
+        {} if reader is None else {handoffs.DQ_READER.name: lambda index: reader()})
     return walked.scheduled(consumers, functools.partial(mosaic.per_role, roles=consumers, run=compute),
-                            producer, issuer=lambda: issued(walked), joined=joined, bodies=bodies)
+                            producer, issuer=lambda: issued(walked), joined=joined, bodies=bodies,
+                            floor=floor)
+
+
+def dq_joined(reads: bool, weight: float | None = None, registers: int | None = None) -> handoffs.Joined:
+    """The raised warpgroup a fused placed walk's launch joins where its dQ is read apart from its compute
+    warpgroups (`handoffs.DQ_READER`, `reads`), at `weight` and needing `registers` where its launch derives
+    them (`attention_mosaic_dkv.dq_reader_budget`), or none: the one value its schedule (`scheduled_roles`)
+    and its kernel's sizing (`_Backward.kernel`) read."""
+    if not reads:
+        return ()
+    role = handoffs.DQ_READER
+    if weight is not None:
+        role = dataclasses.replace(role, weight=weight, registers=registers)
+    return ((role, 1),)
 
 
 def placed_scratch(family: mosaic.Family, walked: int, dtype, fused: tuple[int, ...], kept: tuple[int, ...]
@@ -359,6 +379,16 @@ def _tiles_relaunch(tiles: "Tiles") -> "Tiles":
         persistent=None, shared=(tiles.query_multiple, tiles.key_multiple))
 
 
+def rescues(dtype, accurate: bool | None = None) -> bool:
+    """Whether a forward of `dtype` operands rescues sums or folded logits past fp32's range
+    (`MosaicForward.rescued`): in the accurate form, the call's `accurate` where it states one (an
+    explicit flag `attention_route.run_forms` resolved), else the run's (`generation.numerics`), or of fp32
+    operands."""
+    if accurate is None:
+        accurate = generation.numerics().forms == "accurate"
+    return accurate or jnp.dtype(dtype).itemsize > 2
+
+
 @functools.lru_cache(maxsize=4096)
 def _dkv_tiles(tiles: "BackwardTiles") -> "BackwardTiles":
     block_q, block_k = tiles.dkv_blocks or (tiles.block_q, tiles.block_k)
@@ -366,7 +396,8 @@ def _dkv_tiles(tiles: "BackwardTiles") -> "BackwardTiles":
         block_q, block_k, tiles.dkv_stages or tiles.stages, tiles.dkv_consumers or tiles.consumers,
         tiles.fused, family=tiles.dkv_family or tiles.family,
         columns=tiles.columns if tiles.dkv_columns is None else tiles.dkv_columns,
-        staged_logits=tiles.staged_logits, shared_keys=tiles.shared_keys, narrow=tiles.narrow)
+        staged_logits=tiles.staged_logits, shared_keys=tiles.shared_keys, narrow=tiles.narrow,
+        reader=tiles.reader, lowered=tiles.lowered)
 
 
 @dataclasses.dataclass(frozen=True, order=True)
@@ -388,6 +419,12 @@ class BackwardTiles:
     dkv_blocks: tuple[int, int] | None = None
     dkv_stages: int | None = None
     dkv_columns: int | None = None
+    reader: int | None = None
+    """A fused placed dK/dV launch's dQ reader registers a thread (`attention_mosaic_dkv.dq_reader_budget`)
+    where certification climbed to them (`MosaicBackward.rungs`); its derivation's own where None."""
+    lowered: int | None = None
+    """That launch's lowered warpgroup's registers a thread (its issuer's, loaders' and reducers' warps)
+    where certification climbed to them; its derivation's own where None."""
 
     @property
     def dq(self) -> "BackwardTiles":
@@ -979,7 +1016,7 @@ def streams_operands(family: mosaic.Family) -> bool:
     producer role loads the streams (`Family.roles`: sm90's and sm100's rings) and the consumer reading the
     operands takes their slots. A family whose consumer issues every load (mma.sync's pipeline, a TPU
     core's, consumer-fed rings) reads them where its step does, as does one placing its products on a role
-    of their own (`places_on_role`), whose consumer takes no ring slot (`placed._PlacedSlots`): its issuer
+    of their own (`places_on_role`), whose consumer takes no ring slot (`placed.PlacedSlots`): its issuer
     empties the keys' and values' alone, so a ring of the operands would fill until it hung."""
     return not family.places_on_role and any(role.name == "producer" for role in family.roles(1).roles)
 

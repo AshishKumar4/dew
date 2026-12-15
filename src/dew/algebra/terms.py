@@ -494,31 +494,35 @@ def parameters_key(primitive: jcore.Primitive, values: Mapping) -> tuple[jcore.P
 
 
 @functools.lru_cache(maxsize=1 << 16)
-def _abstract_key(value: ShapedArray, sized: bool = True) -> Hashable:
+def _abstract_key(value: ShapedArray, sized: bool = True, placed: bool = True) -> Hashable:
     """An abstract value's key (`parameter_key`'s): its shape, dtype, weak type, placement, memory space,
     layout and manual axes, kept for each abstract value (JAX's own value equality and hash), which every
     window's structure reads of its every equation's outputs: a program's few distinct types, keyed once each,
     where each read built the key anew (2.27 million keys of a Qwen3.5-4B start's 40 passes, row 6782). Its
     placement by its partitions and its mesh's axes and memory, not the kind of device the mesh was made of,
     which a step compiled ahead for a GPU and the run on that GPU share no name of; its axes' sizes not where
-    it is not `sized` (`unsized`)."""
-    sharding, manual = value.sharding, value.manual_axis_type
-    mesh = sharding.mesh
-    placement = (parameter_key(sharding.spec), parameter_key(mesh.axis_sizes if sized else None),
-                 parameter_key(mesh.axis_names), parameter_key(mesh.axis_types),
-                 parameter_key(sharding.memory_kind))
+    it is not `sized` (`unsized`), neither its placement nor its manual axes where it is not `placed`
+    (`unplaced`)."""
+    placement = manual = None
+    if placed:
+        sharding, axes = value.sharding, value.manual_axis_type
+        mesh = sharding.mesh
+        placement = (parameter_key(sharding.spec), parameter_key(mesh.axis_sizes if sized else None),
+                     parameter_key(mesh.axis_names), parameter_key(mesh.axis_types),
+                     parameter_key(sharding.memory_kind))
+        manual = parameter_key((axes.varying, axes.unreduced, axes.reduced, axes.unreduced_kind))
     # Its dtype by its name, a PRNG key's extended one's too (`key<fry>`).
     return ("abstract", parameter_key(value.shape), ("dtype", value.dtype.name), value.weak_type,
-            placement, parameter_key(value.memory_space), parameter_key(value.layout),
-            parameter_key((manual.varying, manual.unreduced, manual.reduced, manual.unreduced_kind)))
+            placement, parameter_key(value.memory_space), parameter_key(value.layout), manual)
 
 
 @functools.lru_cache(maxsize=1 << 16)
-def _abstract_spelled(value: ShapedArray, sized: bool) -> bytes | None:
-    """`_abstract_key(value, sized)` spelled (`_spelled`), once each abstract value as its key is, where the
-    key holds no opaque part, which a body's key spells at each use in fresh slots; None where it holds one.
-    Every body's digest reads its values' keys spelled: once a process, where each body spelled its own."""
-    key = _abstract_key(value, sized)
+def _abstract_spelled(value: ShapedArray, sized: bool, placed: bool = True) -> bytes | None:
+    """`_abstract_key(value, sized, placed)` spelled (`_spelled`), once each abstract value as its key is,
+    where the key holds no opaque part, which a body's key spells at each use in fresh slots; None where it
+    holds one. Every body's digest reads its values' keys spelled: once a process, where each body spelled its
+    own."""
+    key = _abstract_key(value, sized, placed)
     held: list[Hashable] = []
     _collect_opaque(key, held)
     return None if held else _spelled(key)
@@ -605,6 +609,8 @@ def plain_key(value, *, sized: bool | None = None) -> Hashable | None:
 _SIZED: contextvars.ContextVar[bool] = contextvars.ContextVar("sized", default=True)
 """Whether a structural key (`parameter_key`, `jaxpr_digest`) states a mesh's axes' sizes and devices; not
 within `unsized`."""
+_PLACED: contextvars.ContextVar[bool] = contextvars.ContextVar("placed", default=True)
+"""Whether a structural key states an abstract value's placement and manual axes; not within `unplaced`."""
 _UNSIZED_DIGESTS: contextvars.ContextVar[dict[jcore.Jaxpr, tuple[str, tuple[Hashable, ...]]] | None] = (
     contextvars.ContextVar("unsized_digests", default=None))
 """The programs' digests within one `unsized` block, each program's once (a body two equations share)."""
@@ -626,6 +632,18 @@ def unsized() -> Iterator[None]:
         yield
 
 
+@contextlib.contextmanager
+def unplaced() -> Iterator[None]:
+    """Within the block, a structural key states an abstract value by its shape, dtype, weak type, memory
+    space and layout, neither its placement nor its manual axes, an equation's context without the mesh it
+    was traced under (`context_key`), nor any mesh's sizes (`unsized`, whose digests the block keeps apart):
+    what a kernel's body reads of its values, run on each device whatever mesh its values' types name (a
+    Pallas body, `kept_lowerings.hooked_program`: a lowering worker typing a carried literal under no mesh
+    named its kernel apart from its parent's, which typed it under its manual one)."""
+    with unsized(), _records.scoped(_PLACED, value=False):
+        yield
+
+
 def _parameter_key(value, seen: set[int] | None) -> Hashable:
     kind = type(value)
     if value is None or kind in (bool, str, int):
@@ -633,7 +651,7 @@ def _parameter_key(value, seen: set[int] | None) -> Hashable:
     if kind is float:
         return "float", value.hex()
     if kind is ShapedArray:
-        return _abstract_key(value, _SIZED.get())
+        return _abstract_key(value, _SIZED.get(), _PLACED.get())
     if kind in (tuple, list):
         if (scalars := _scalars_key(value, kind)) is not None:
             return scalars
@@ -678,7 +696,7 @@ def _parameter_key_other(value, kind: type, seen: set[int]) -> Hashable:
     if isinstance(value, (np.ndarray, jax.Array)) and not isinstance(value, jax_core.Tracer):
         return _array_key(value, kind)
     if isinstance(value, ShapedArray):
-        return _abstract_key(value, _SIZED.get())
+        return _abstract_key(value, _SIZED.get(), _PLACED.get())
     if value is Layout.AUTO:
         return "layout", "auto"
     if isinstance(value, Layout):
@@ -1052,7 +1070,8 @@ def _body_aval_key(emit: Callable[[Hashable], None], opaques: list[Hashable], *,
             if (ready := spellings.get(id(given))) is not None:
                 return ready
             # Its key `parameter_key`'s, `_abstract_key` at the scope's sizing.
-            plain = _abstract_spelled(given, sized=_SIZED.get()) if isinstance(given, ShapedArray) else None
+            plain = (_abstract_spelled(given, sized=_SIZED.get(), placed=_PLACED.get())
+                     if isinstance(given, ShapedArray) else None)
             if plain is not None:
                 spellings[id(given)] = plain
                 return plain
@@ -1541,9 +1560,11 @@ def meshed_context(ctx: jax_core.JaxprEqnContext, mesh) -> jax_core.JaxprEqnCont
 def context_key(ctx: jax_core.JaxprEqnContext) -> tuple:
     """An equation's context as plain data (`parameter_key`, a key across processes): its XLA metadata and
     each config it was traced under by name (`equation_configs`), a layout mode by its name, as an enum member
-    is no data apart from its process."""
+    is no data apart from its process; the mesh it was traced under none within `unplaced`."""
+    placed = _PLACED.get()
     return ctx.xla_metadata, tuple((name, str(value) if name == "layout_tracing_mode" else value)
-                                   for name, value in equation_configs(ctx).items())
+                                   for name, value in equation_configs(ctx).items()
+                                   if placed or name != "abstract_mesh_context_manager")
 
 
 def unplaced_equation(equation: jcore.JaxprEqn) -> bool:

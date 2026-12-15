@@ -133,7 +133,7 @@ def test_a_triton_template_binary_in_compile_mosaic_kernels_reports_shared_regis
     assert "binary" in missing["mosaic_gpu"].unread and not missing["triton"].unread
     mosaic = assembled.Binary(clean.kernel, tag, 64, 0, "mosaic_gpu", shared=1024)
     both = {r.kind: dataclasses.asdict(r) for r in kc.reports(estimate, [clean, mosaic])}
-    both["mosaic_gpu"].update(registers=64, spilled=0, decreased=40, cap=255)
+    both["mosaic_gpu"].update(registers=64, spilled=0, decreased=40, moved=(40,), cap=255)
     model = {"shared": 1024, "producer": 40, "moves": True}
     plans = [model]
     mixed = {**record, "kernels": [both["mosaic_gpu"], both["triton"]],
@@ -473,6 +473,39 @@ def test_a_deviceless_compile_meeting_a_product_no_run_tuned_is_untuned_by_xlas_
     lowered = kc.lowered_for(lambda a, b: a @ b, (lhs, rhs), "sm90")
     with compiling.for_devices(), pytest.raises(compiling.Untuned):
         compiling.xla_compiled(lowered, None)
+
+
+def test_a_kernel_body_traced_within_a_manual_map_and_under_no_mesh_keeps_one_program():
+    """One kernel's body traced within a map whose axes are manual (a step's `shard_map`, its literal typed
+    under that mesh) and under no mesh (a lowering worker reading a carried literal) keeps one program
+    (`kept_lowerings.hooked_program`, by its values' types but their placements, `terms.unplaced`): a body
+    runs on each device whatever mesh its values' types name. Keyed by them, a worker named a fused
+    epilogue's kernel apart from its parent's, which lowered it again."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.algebra import terms
+    from dew.nn import programs
+    from dew.nn.kernels.templates import kept_lowerings
+
+    def body(x_ref, o_ref):
+        o_ref[...] = x_ref[...] + 1.0
+
+    operand = jax.ShapeDtypeStruct((64, 128), jnp.float32)
+    kernel = plgpu.kernel(body, out_type=operand)
+    spec = jax.sharding.PartitionSpec()
+    mapped = jax.shard_map(kernel, mesh=kc._device("sm90"), in_specs=spec, out_specs=spec, check_vma=False)
+
+    def traced(function):
+        closed = jax.make_jaxpr(function)(operand)
+        native = programs.NATIVE_KERNELS
+        (launch,) = [eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive in native]
+        return launch.params["jaxprs"][0] if "jaxprs" in launch.params else launch.params["jaxpr"]
+
+    alone, within = traced(kernel), traced(mapped)
+    # Keyed apart where their values' placements are stated, as every other structural key states them.
+    assert terms.parameter_key(alone) != terms.parameter_key(within)
+    (first, portable), (second, also) = map(kept_lowerings.hooked_program, (alone, within))
+    assert portable and also and first == second, (first, second)
 
 
 def test_a_kernel_body_splitting_its_tiles_runs_keeps_a_program_every_process_states_by_its_runs():
