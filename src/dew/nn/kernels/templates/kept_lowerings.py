@@ -144,10 +144,13 @@ def _hook_key(body) -> tuple[Hashable, bool]:
 
 
 def _named(fn) -> str:
-    """`fn`'s module and qualified name, its form's body's for a `inline_forms.RegisterForm`."""
-    named = getattr(fn, "body", fn)
-    return f"{getattr(named, '__module__', type(named).__module__)}." + getattr(
-        named, "__qualname__", type(named).__qualname__)
+    """`fn`'s module and qualified name, its form's body's for a `inline_forms.RegisterForm`, a callable
+    object's type's."""
+    from dew.nn.kernels.templates import inline_forms
+
+    named = fn.body if isinstance(fn, inline_forms.RegisterForm) else fn
+    held = named if inspect.isfunction(named) else type(named)
+    return f"{held.__module__}.{held.__qualname__}"
 
 
 def _local(key, why: str, eqn) -> tuple[Hashable, bool]:

@@ -15,6 +15,7 @@ from collections.abc import Callable
 
 import numpy as np
 from jax import numpy as jnp
+from jax.experimental.mosaic import gpu as mgpu
 from jax.experimental.mosaic.gpu import fragmented_array as mgpu_fragments
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir as mgpu_ir
@@ -181,6 +182,17 @@ def _satfinite_bf16(ctx, tile):
 
 _SATFINITE_BF16 = RegisterForm(_satfinite_bf16)
 """`satfinite_bf16`'s inline form, one for every call (`RegisterForm`)."""
+
+
+def _tf32_product(ctx, acc, left, right):
+    """`acc + left @ right`, fp32's operands as TF32 by one mma.sync (`mosaic_sm80.MmaIssuer._mma`): `2 m n k`
+    TF32 FLOPs, its accumulator `[m, n]` and its left operand `[m, k]`, a warp's registers alone."""
+    del ctx
+    return mgpu.mma(acc, left, right)
+
+
+TF32_PRODUCT = RegisterForm(_tf32_product)
+"""`_tf32_product`'s inline form, one for every call (`RegisterForm`)."""
 
 
 def halved(layout):
