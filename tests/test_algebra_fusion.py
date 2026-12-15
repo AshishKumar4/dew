@@ -638,7 +638,8 @@ def test_maps_alike_reading_their_own_scalars_run_as_one_launch():
     from reference_error import assert_as_exact
 
     shapes = ((8192,), (64, 104), (8, 7, 50))
-    drawn = normal_drawn(16806, *(size for shape in shapes for size in (shape, shape, ())), dtype=jnp.bfloat16)
+    sizes = [size for shape in shapes for size in (shape, shape, ())]
+    drawn = normal_drawn(16806, *sizes, dtype=jnp.bfloat16)
     rng = np.random.default_rng(16807)
     integers = [jnp.asarray(rng.integers(-2**20, 2**20, size), jnp.int32) if size else
                 jnp.int32(2**30 + int(rng.integers(1, 2**20))) for shape in shapes for size in (shape, ())]
@@ -648,7 +649,8 @@ def test_maps_alike_reading_their_own_scalars_run_as_one_launch():
                         seeds=8)
         launches = [label for label, _ in launched_outputs(rewritten, *drawn(0))]
         offsets = algebra.rewritten(own_offset_steps, kernels=True)
-        for made, written in zip(jax.jit(offsets)(*integers), jax.jit(own_offset_steps)(*integers), strict=True):
+        written = jax.jit(own_offset_steps)(*integers)
+        for made, written in zip(jax.jit(offsets)(*integers), written, strict=True):
             np.testing.assert_array_equal(made, written)
         launches += [label for label, _ in launched_outputs(offsets, *integers)]
     assert len(launches) == 2 and all("leaf_maps" in label for label in launches), launches
