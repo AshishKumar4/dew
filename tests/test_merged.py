@@ -569,12 +569,33 @@ def test_a_merges_price_is_held_by_its_hook_as_its_epilogue_calls_it_for_its_tar
         assert newest()[0] == made[0] and newest()[1] is made[1]
 
 
+def test_a_hooked_mosaic_merges_kernel_keeps_its_program_every_process_states():
+    """A gated, head-biased finished Mosaic GPU merge (`merged_mosaic.launch`, its `output_mod` beside it)
+    traced for a B200: its kernel's program is one every process states, so a hooked launch of it is kept
+    (`kept_lowerings`), each of its `inline_mgpu` bodies a frozen form keyed by its geometry. Its bodies
+    closures local to cached factories, its launch was keyed by none and lowered again in every process."""
+    from dew.nn.kernels.templates import kept_lowerings
+
+    padded = jax.ShapeDtypeStruct((1, 8, 16, 2, 128), jnp.float32)
+    stacked = jax.ShapeDtypeStruct((1, 2, 2, 8, 16), jnp.float32)
+    sides = (jax.ShapeDtypeStruct((1, 1, 8, 128), jnp.bfloat16), jax.ShapeDtypeStruct((8,), jnp.float32))
+
+    def hooked(o, g, h):
+        return o * jax.nn.sigmoid(g) + h
+
+    _, body = _mosaic_kernel_body(
+        SPECS["fold"], padded, stacked, 4, 128, 64, target=generation.gpu_target("sm100"),
+        out_dtype=jnp.bfloat16, out_heads=8, output_mod=hooked,
+        output_kinds=(template.Kind.OUTPUT, template.Kind.HEAD), output_specs=sides)
+    assert kept_lowerings.hooked_program(body)[1]
+
+
 def test_a_mosaic_merge_reuses_inline_bodies_and_matches_two_role_pricing():
-    """`merged_mosaic.launch` reuses cached `inline_mgpu` body callables across passes and repeated traces
-    for the same operand signature (partitioning distinct batch shapes at the bounded `lru_cache` boundary so
-    `inline_work._held` stays bounded), and finished multi-block pricing (`merged._launch_for_block`) skips
-    the second emission role only where `2 * block <= min(width, read_width)`, matching 2-role emission on
-    all emitted work counters and `Work.chains`."""
+    """`merged_mosaic.launch` reuses its `inline_mgpu` bodies' forms across passes and repeated traces, one
+    form a geometry whatever its operands' batch (`inline_work.body_work` keys their shapes beside it), and
+    finished multi-block pricing (`merged._launch_for_block`) skips the second emission role only where
+    `2 * block <= min(width, read_width)`, matching 2-role emission on all emitted work counters and
+    `Work.chains`."""
     mosaic = generation.gpu_target("sm100")
     spec = SPECS["fold"]
     padded = jax.ShapeDtypeStruct((1, 8, 16, 2, 128), jnp.float32)
@@ -602,16 +623,15 @@ def test_a_mosaic_merge_reuses_inline_bodies_and_matches_two_role_pricing():
 
     first, second = inline_fns(), inline_fns()
     assert first and first == second
-    # A two-chunk merge's passes read its stats and its values through one cached body each, chunk by chunk.
+    # A two-chunk merge's passes read its stats and its values through one body each, chunk by chunk.
     passes = inline_fns(jax.ShapeDtypeStruct((1, 16, 16, 2, 128), jnp.float32),
                         jax.ShapeDtypeStruct((1, 2, 2, 16, 16), jnp.float32))
     assert len(set(passes)) < len(passes)
-    # Unfinished stats-storing merges reuse bodies at identical shape and partition distinct batch shapes.
+    # Unfinished stats-storing merges take the same forms at another batch, its shapes their counts' keys.
     stats_b1 = inline_fns(finished=False)
-    assert stats_b1 and stats_b1 == inline_fns(finished=False)
     padded_b2 = jax.ShapeDtypeStruct((2, 8, 16, 2, 128), jnp.float32)
     stacked_b2 = jax.ShapeDtypeStruct((2, 2, 2, 8, 16), jnp.float32)
-    assert set(stats_b1).isdisjoint(inline_fns(padded_b2, stacked_b2, finished=False))
+    assert stats_b1 and stats_b1 == inline_fns(padded_b2, stacked_b2, finished=False)
     # Finished `width=128, block=64` has identical block-0 and block-1 roles; padded tail `width=80` differs.
     roles_full = _mosaic_emitted_roles(
         spec, padded, stacked, 4, 128, 64, target=mosaic, out_dtype=jnp.bfloat16, out_heads=8,
