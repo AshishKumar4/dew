@@ -219,9 +219,11 @@ def _batch_summed(params: dict, summing: jcore.JaxprEqn) -> dict | None:
     """A dot's `params` with the batch dimensions `summing` sums its result over contracted instead, where it
     is a plain sum of the dot's own dtype over batch dimensions alone (its result's leading ones) and the
     dot places its result by none (`out_sharding`); None otherwise."""
+    if summing.primitive is not jax.lax.reduce_sum_p:
+        return None
     (lhs_contract, rhs_contract), (lhs_batch, rhs_batch) = params["dimension_numbers"]
     axes = tuple(summing.params["axes"])
-    if (summing.primitive is not jax.lax.reduce_sum_p or not axes or max(axes) >= len(lhs_batch)
+    if (not axes or max(axes) >= len(lhs_batch)
             or params.get("out_sharding") is not None
             or summing.params.get("out_sharding") is not None
             or dtype_of(summing.invars[0]) != dtype_of(summing.outvars[0])):
