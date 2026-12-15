@@ -1,6 +1,7 @@
 """Every row's shared key (tools/armada/ci.py's `shared`, a GPU lane's `lane_inputs`): what of the harness,
 the environment's key files and the locks moves it, and what does not."""
 
+import hashlib
 import json
 
 import pytest
@@ -252,3 +253,87 @@ def test_a_reading_reads_each_input_once_and_a_slow_read_holds_up_no_other_input
     for thread in asking:
         thread.join(10)
     assert sorted(reads) == ["fast", "slow"] and reading.part("slow") == b"slow"
+
+
+def test_a_digest_table_of_another_commit_leaves_every_key_part_as_digesting_afresh_makes_it(ci, tmp_path,
+                                                                                            monkeypatch):
+    """A reading seeded with the module units and code digests another commit's tasks kept (`read_tables`: a
+    train's base) makes every input's part of a key exactly as digesting the checkout afresh does: an entry is
+    read only for the text whose digest names it, so a module the commit changed is digested again and one it
+    kept is not, and a table of another form adds nothing."""
+    digests, followed = ci.digests, ci.digests.followed
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg/a.py").write_text("def f():\n    return 1\n\n\nX = 2\n")
+    (tmp_path / "pkg/b.py").write_text("def g(:\n")
+    inputs = [f"pkg/{name}.py{followed.CODE}{unit}" for name, unit in (
+        ("a", "f"), ("a", followed.TOP), ("a", followed.WHOLE), ("b", followed.TOP), ("b", followed.WHOLE))]
+
+    def parts() -> list[bytes]:
+        reading = ci.run_keys.Reading()
+        return [reading.part(each) for each in inputs]
+
+    def emptied() -> None:
+        monkeypatch.setattr(digests, "UNITS", {})
+        monkeypatch.setattr(digests, "CODES", {})
+
+    emptied()
+    base = parts()
+    kept = json.loads(json.dumps(digests.table()))
+    (tmp_path / "pkg/a.py").write_text("def f():\n    return 2\n\n\nX = 2\n")
+    emptied()
+    afresh = parts()
+    assert [old != new for old, new in zip(base, afresh, strict=True)] == [True, False, True, False, False]
+    emptied()
+    assert digests.seeded(kept) == 4
+    made = []
+
+    def counted(name: str):
+        made_by = getattr(digests, name)
+        return lambda data, path: made.append((name, path)) or made_by(data, path)
+
+    for name in ("digested", "code_digest"):
+        monkeypatch.setattr(digests, name, counted(name))
+    assert parts() == afresh
+    assert made == [("digested", "pkg/a.py"), ("code_digest", "pkg/a.py")]
+    assert digests.seeded({"units": [1], "codes": "x"}) == 0 and digests.seeded([]) == 0
+
+
+def test_a_reading_is_seeded_from_its_commits_digest_table_else_its_mainlines(ci, tmp_path, monkeypatch):
+    """The digests a plan's and a task's keys read are seeded from the table kept of this checkout's commit
+    (`read_tables`), which holds its mainline's entries a task of it read, else, before any task of it kept
+    one, from its mainline's."""
+    monkeypatch.setenv("DEW_XLA_CACHE_URL", f"file://{tmp_path / 'store'}")
+    monkeypatch.setenv(ci.run_keys.records.MAINLINE, "b" * 40)
+    monkeypatch.setattr(ci.run_keys, "head_commit", lambda: "a" * 40)
+    store = ci.run_keys.store("token")
+
+    def seeded() -> tuple[dict, dict]:
+        monkeypatch.setattr(ci.digests, "UNITS", {})
+        monkeypatch.setattr(ci.digests, "CODES", {})
+        ci.run_keys.read_tables("token")
+        return ci.digests.UNITS, ci.digests.CODES
+
+    store.put(ci.run_keys.digest_key("b" * 40), json.dumps({"units": {"3" * 64: None}, "codes": {}}).encode())
+    assert seeded() == ({bytes.fromhex("3" * 64): None}, {})
+    head = {"units": {}, "codes": {"1" * 64: "2" * 64}}
+    store.put(ci.run_keys.digest_key("a" * 40), json.dumps(head).encode())
+    assert seeded() == ({}, {bytes.fromhex("1" * 64): bytes.fromhex("2" * 64)})
+
+
+def test_a_commits_table_is_kept_with_what_its_task_digested_before_it_read_one(ci, tmp_path, monkeypatch):
+    """A task whose earlier lookups digested its modules (its reused rows', before its record) keeps its
+    commit's table where its commit had none, though its keys digest nothing more (`digest_table`): only what
+    the commit's own table holds is kept already, never its mainline's nor what the task digested."""
+    monkeypatch.setenv("DEW_XLA_CACHE_URL", f"file://{tmp_path / 'store'}")
+    monkeypatch.setenv(ci.run_keys.records.MAINLINE, "b" * 40)
+    monkeypatch.setattr(ci.run_keys, "head_commit", lambda: "a" * 40)
+    monkeypatch.setattr(ci.digests, "UNITS", {})
+    monkeypatch.setattr(ci.digests, "CODES", {})
+    store = ci.run_keys.store("token")
+    store.put(ci.run_keys.digest_key("b" * 40), json.dumps({"units": {"3" * 64: None}, "codes": {}}).encode())
+    (tmp_path / "m.py").write_text("X = 1\n")
+    ci.digests.code_of("m.py")
+    ci.run_keys.digest_table("token")()
+    text = hashlib.sha256(b"X = 1\n").digest()
+    kept = json.loads(store.get(ci.run_keys.digest_key("a" * 40)))
+    assert kept == {"units": {"3" * 64: None}, "codes": {text.hex(): ci.digests.CODES[text].hex()}}

@@ -128,7 +128,9 @@ def reusable(python: str, rows: list[tuple[str, str]], common: str, missed: dict
         if rows:
             missed[refused] = missed.get(refused, 0) + len(rows)
         return {}
-    # The plan's one reading of the checkout, which every row's key reads its inputs from.
+    # The plan's one reading of the checkout, which every row's key reads its inputs from, its modules' units
+    # and code digests those its commit's tasks or its mainline's kept where they hold the same texts.
+    ci.run_keys.read_tables(token)
     reading = ci.run_keys.Reading()
     coverage = KeyCoverage() if impact is not None else None
 
