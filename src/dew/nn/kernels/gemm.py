@@ -148,25 +148,23 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     (`xla_products.portable_projection`); a prologue forms its operand in it. `layer`, where given (a traced
     index), picks one layer of a stacked `rhs` (`[layers, *matrices]`: a layer's groups, or its one matrix for
     a dense product), read in place: the launches take the layer's groups and read their matrices where they
-    lie in the stack, from the layer's first (`_grouped`), so no slice of the stack is made and they tile,
-    split and sum as the call over the layer's matrices alone. Its gradient is the stack's, every other
-    layer's zero. `paired`, a second matrix of `rhs`'s shape (a stack of them at the same `layer`), the rows
-    multiply into a second accumulator the epilogue takes before its side operands (`epilogue(acc, paired_acc,
-    *sides)`: a gate's and an up projection's SwiGLU), else an output. `gather`, int32 `[rows]` of a grouped
-    call (a stack's layer's too), makes the product's rows `lhs[gather]`, read where they lie: a mixture of
-    experts' tokens in their own order, the router's sort fused into the rows' loads where Mosaic GPU's launch
-    takes the call (its producer's gather, row 1376), gathered by XLA elsewhere; the rows' cotangent is summed
-    back into each token's (`lhs`'s, a token every slot reads), wide, rounded once (row 12396; a narrow
-    prologue's routes round at its dtype first, row 13508); `gathered`, int32 `[tokens, k]` where the caller
-    states it, `gather`'s inverse (each token's `k` rows: a mixture's routes), the rows' cotangent read at
-    them and summed into each token once each (`routed.routes_summed`), no scatter of the rows into it (row
-    16705). With a prologue, its side operands along the rows
-    are the product's rows' (`gather`'s order, a normalized stream's scale gathered with it), and the prologue
-    runs fused on the gathered rows where Mosaic GPU's launch takes both (row 5391: an expert projection over
-    a normalized or scaled token stream). `scatter`, int32 `[rows]` of a grouped call, a permutation, writes
-    the product's row `i` at each output's row `scatter[i]`: the slots in token order, the un-permute fused
-    into Mosaic GPU's stores (`stores.Scattered`), written by XLA elsewhere; the outputs' cotangents are read
-    back through it, a gather. `applied` is the producer's already formed `prologue(lhs, *sides)` rounded to
+    lie in the stack, from the layer's first (`_grouped`), no slice made: they tile, split and sum as over the
+    layer's alone. Its gradient is the stack's, every other layer's zero. `paired`, a second matrix of `rhs`'s
+    shape (a stack of them at the same `layer`), the rows multiply into a second accumulator the epilogue
+    takes before its side operands (`epilogue(acc, paired_acc, *sides)`: a gate's and an up projection's
+    SwiGLU), else an output. `gather`, int32 `[rows]` of a grouped call (a stack's layer's too), makes the
+    product's rows `lhs[gather]`, read where they lie: a mixture of experts' tokens in their own order, the
+    router's sort fused into the rows' loads where Mosaic GPU's launch takes the call (its producer's gather,
+    row 1376), gathered by XLA elsewhere; the rows' cotangent is summed back into each token's (`lhs`'s, a
+    token every slot reads), wide, rounded once (row 12396; a narrow prologue's routes round at its dtype
+    first, row 13508), read at each token's rows and summed once each where `gathered` (int32 `[tokens, k]`)
+    states them (`routed.routes_summed`, row 16705). With a prologue, its side operands along the rows are the
+    product's rows' (`gather`'s order, a normalized stream's scale gathered with it), and the prologue runs
+    fused on the gathered rows where Mosaic GPU's launch takes both (row 5391: an expert projection over a
+    normalized or scaled token stream). `scatter`, int32 `[rows]` of a grouped call, a permutation, writes the
+    product's row `i` at each output's row `scatter[i]`: the slots in token order, the un-permute fused into
+    Mosaic GPU's stores (`stores.Scattered`), written by XLA elsewhere; the outputs' cotangents are read back
+    through it, a gather. `applied` is the producer's already formed `prologue(lhs, *sides)` rounded to
     `lhs`'s dtype. The product multiplies it, but all derivatives are the prologue's; the transposed product's
     epilogue forms its VJP. A retained `applied_name` lets dW read the sorted forward operand even if the
     output is scattered. An NVFP4 `rhs` (possibly a stacked bank, row 4861) is frozen. `named` marks outputs a
@@ -213,8 +211,7 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
 
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                  applied, beside, gathered):
-        # `applied` is the prologue's operand formed (`gemm`): the derivative forms it from its operands;
-        # `gathered` states the first order's sum of the rows' cotangent (`_pulled`).
+        # `applied` (the prologue's operand formed) and `gathered` (a sum's statement) the derivative's alone.
         del applied, gathered
         rhs, paired, beside = _matrices_grouped(rhs, paired, beside)
         config = XlaConfig(transpose_rhs, precision, compute if straight else None, dense)

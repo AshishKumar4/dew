@@ -1897,10 +1897,12 @@ def _sorted_locally[Parameters](
         # The routes' rows read where they lie (`gathered_project`'s: no `[slots, width]` copy of the tokens),
         # their cotangent summed back into each token at its rows (`Gathered.by_token`), no slots (the down
         # projection's rows in the experts' order, summed at their slots below); else gathered ahead.
-        routed = (_routes(tokens, order, inverse()) if gathered_project is None else
-                  Gathered(tokens, order // top_k, None, by_token=inverse().reshape(-1, top_k)))
-        projected, observed = (project if gathered_project is None else gathered_project)(
-            routed, sizes, experts[order], parameters)
+        if gathered_project is None:
+            routed = _routes(tokens, order, inverse())
+            projected, observed = project(routed, sizes, experts[order], parameters)
+        else:
+            rows = Gathered(tokens, order // top_k, None, by_token=inverse().reshape(-1, top_k))
+            projected, observed = gathered_project(rows, sizes, experts[order], parameters)
         projected = kept(projected, experts[order])
         summed = _combined_routes(projected, input_weights.reshape(-1, top_k), order, inverse())
         return summed.reshape(*x.shape[:-1], summed.shape[-1]), observed
