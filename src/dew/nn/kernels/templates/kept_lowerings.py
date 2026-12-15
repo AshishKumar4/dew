@@ -5,6 +5,7 @@ it (`report.kernel_identity`), what the lowering is given and reads, and the ins
 import collections
 import contextvars
 import dataclasses
+import functools
 import hashlib
 import inspect
 import json
@@ -14,7 +15,7 @@ import sys
 import threading
 import types
 import weakref
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, Mapping
 
 import jax
 from jax.core import ShapedArray
@@ -234,12 +235,20 @@ def _stated_code(module: str | None) -> bool:
 
 def _held_key(value, seen: set[int]) -> Hashable:
     """`value` as `_inline_key` states it: a function by its qualified name and the values its closure's
-    cells and its defaults hold, a frozen dataclass by its type and fields, a tuple by its members, each
-    so in turn (a function or form held again by its name alone, `seen`); any other value by its structural
-    key (`_operand`'s, which refuses, `TypeError`, what it cannot identify: a mutable value among them)."""
+    cells and its defaults hold, a partial by its function and arguments, a bound method by its function and
+    receiver, a frozen dataclass by its type and fields, a tuple, list, set or mapping by its members, each
+    so in turn (a function or form held again by its name alone, `seen`), so a function reached through any
+    of them is one held directly; any other value by its structural key (`_operand`'s, which refuses,
+    `TypeError`, what it cannot identify: a mutable value among them). A function, a form or any value of a
+    module whose code no key states (`_stated_code`: a user's own) raises `TypeError` wherever it is held."""
     from dew.algebra import terms
 
-    if isinstance(value, types.FunctionType | tuple) or dataclasses.is_dataclass(value):
+    # Every value's class first, a wrapper's or a container's among them: a user's subclass of one (a
+    # partial whose own `__call__` runs) is the user's code, which the walk below would key by its parts.
+    kind = value if isinstance(value, type) else type(value)
+    if not _stated_code(kind.__module__):
+        raise TypeError(f"a value of a user's own code, {kind.__module__}.{kind.__qualname__}", value)
+    if isinstance(value, _WALKED) or dataclasses.is_dataclass(value):
         if id(value) in seen:
             return ("held", type(value).__qualname__)
         seen = seen | {id(value)}
@@ -251,16 +260,30 @@ def _held_key(value, seen: set[int]) -> Hashable:
         named = tuple(sorted((value.__kwdefaults__ or {}).items()))
         return ("function", value.__module__, value.__qualname__, _held_key(cells, seen),
                 _held_key(value.__defaults__ or (), seen), _held_key(named, seen))
+    if isinstance(value, functools.partial):
+        return ("partial", _held_key(value.func, seen), _held_key(value.args, seen),
+                _held_key(tuple(sorted(value.keywords.items())), seen))
+    if isinstance(value, types.MethodType):
+        return ("method", _held_key(value.__func__, seen), _held_key(value.__self__, seen))
     if isinstance(value, tuple):
         return tuple(_held_key(each, seen) for each in value)
+    if isinstance(value, list):
+        return ("list", tuple(_held_key(each, seen) for each in value))
+    if isinstance(value, Mapping):
+        return ("mapping", tuple(sorted(((_held_key(key, seen), _held_key(entry, seen))
+                                         for key, entry in value.items()), key=repr)))
+    if isinstance(value, set | frozenset):
+        return (type(value).__name__, tuple(sorted((_held_key(each, seen) for each in value), key=repr)))
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         if not (params := vars(type(value)).get("__dataclass_params__")) or not params.frozen:
             raise TypeError(f"a mutable {type(value)} no key states", value)
-        if not _stated_code(type(value).__module__):
-            raise TypeError(f"a form of a user's own code, {type(value)}", value)
         return (type(value).__module__, type(value).__qualname__,
                 tuple(_held_key(getattr(value, field.name), seen) for field in dataclasses.fields(value)))
     return terms.opaque(terms.parameter_key(value), resolve=_operand)
+
+
+_WALKED = (types.FunctionType, types.MethodType, functools.partial, tuple, list, set, frozenset, Mapping)
+"""What `_held_key` walks into, each a part of its walk's path (`seen`)."""
 
 
 _UNFILLED = types.CellType()

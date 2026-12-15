@@ -3,6 +3,7 @@ fails it."""
 
 
 import dataclasses
+import functools
 import re
 
 import compile_evidence
@@ -473,11 +474,21 @@ def _users_inline(ctx, tile):
     return inline_forms.TF32_PRODUCT(ctx, tile, tile)
 
 
-def test_a_kernel_body_inlining_a_users_own_function_keeps_its_program_local():
-    """A kernel's body inlining a user's own function, which reaches a helper of Dew's, is a program no other
-    process states: its code is the user's, which neither Dew's digest nor a library's release states, so its
-    name and the values it holds would name one program for two of its bodies (an edit of it between runs
-    read the other body's lowering)."""
+class _UsersPartial(functools.partial):
+    """A user's own partial, its call its own: a wrapper of a function of Dew's whose code is the user's."""
+
+    def __call__(self, *args, **kwargs):
+        return super().__call__(*args, **kwargs)
+
+
+@pytest.mark.parametrize("held", ["directly", "by a partial", "in a list", "in a mapping",
+                                  "by a user's partial"])
+def test_a_kernel_body_inlining_a_users_own_function_keeps_its_program_local(held):
+    """A kernel's body inlining a user's own function, which reaches a helper of Dew's, held directly, by a
+    partial, or in a list or a mapping a partial of Dew's takes, is a program no other process states: its
+    code is the user's, which neither Dew's digest nor a library's release states, so its name and the
+    values it holds would name one program for two of its bodies (an edit of it between runs read the other
+    body's lowering)."""
     from jax.experimental.pallas import mosaic_gpu as plgpu
 
     from dew.nn import programs
@@ -485,11 +496,15 @@ def test_a_kernel_body_inlining_a_users_own_function_keeps_its_program_local():
 
     family = bundles.of("sm90", jnp.bfloat16)
     typed = plgpu.ShapeDtypeStruct((64, 64), jnp.dtype(jnp.float32), layout=family.layout)
+    reaching = {"directly": _users_inline, "by a partial": functools.partial(_users_inline),
+                "in a list": functools.partial(inline_forms.TF32_PRODUCT, [_users_inline]),
+                "in a mapping": functools.partial(inline_forms.TF32_PRODUCT, {"held": _users_inline}),
+                "by a user's partial": _UsersPartial(inline_forms.TF32_PRODUCT)}[held]
 
     def body(x_ref, o_ref):
         tile = plgpu.layout_cast(x_ref[...], family.layout)
         inlined = plgpu.inline_mgpu(arg_types=(family.layout,), return_type=typed)
-        o_ref[...] = inlined(inline_forms.RegisterForm(_users_inline))(tile)
+        o_ref[...] = inlined(inline_forms.RegisterForm(reaching))(tile)
 
     kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((64, 64), jnp.float32))
     closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((64, 64), jnp.float32))
