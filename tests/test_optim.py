@@ -299,3 +299,15 @@ def test_a_muon_step_on_fp16_operands_of_a_small_update_is_finite():
     transform = scale_by_muon(nesterov=False, ns_precision="F16_F16_F32")
     stepped, _ = transform.update(update, transform.init(update), update)
     assert bool(jnp.all(jnp.isfinite(stepped["w"]))), stepped["w"]
+
+
+def test_a_long_stacks_newton_schulz_of_no_steps_is_its_frobenius_normalized_input():
+    """Newton-Schulz of no iterations over a stack more than twice as long as it is short (whose Frobenius
+    first step folds its normalization into the step, `newton_schulz`) is the stack divided by its Frobenius
+    norm, as any other stack's is: no step runs, so none may hold the normalization."""
+    from dew.newton_schulz import NEWTON_SCHULZ, newton_schulz
+
+    stack = jnp.ones((1, 96, 16), jnp.float32)
+    normalized = stack / (jnp.linalg.norm(stack, axis=(-2, -1), keepdims=True) + 1e-8)
+    np.testing.assert_array_equal(np.asarray(newton_schulz(stack, NEWTON_SCHULZ, steps=0, eps=1e-8)),
+                                  np.asarray(normalized))
