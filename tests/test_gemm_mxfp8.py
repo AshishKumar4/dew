@@ -219,6 +219,7 @@ def test_an_mx_quantization_writes_the_scale_tiles_its_products_read():
     untiled ones; and a B200's MX step, lowered, transposes no scales, its quantizations writing the tiles
     its three products read (the XLA pass laying a 2048-row bank's scales out took 143 us on a B200)."""
     from dew.algebra import bits
+    from dew.nn.kernels import lowered as lowered_ops
     from dew.nn.kernels import mx_quantize, nvfp4_quantize
     from dew.nn.kernels.templates import mosaic_sm100
 
@@ -261,8 +262,11 @@ def test_an_mx_quantization_writes_the_scale_tiles_its_products_read():
         lowered = jax.jit(step).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
     assert [r.kernel for r in routes if r.choice == generation.Choice.MXFP8] == ["mosaic"] * 3, routes
     # The step as a B200 runs it (its launches' branch alone): no scale laid out by a pass of its own.
-    swizzles = [line for line in lowered.as_text().splitlines()
-                if "stablehlo.transpose" in line and "f8E8M0FNU" in line]
+    def swizzle(operation):
+        moved = lowered_ops.typed(operation.operands)
+        return moved if operation.name == "stablehlo.transpose" and moved[0][1] == "f8E8M0FNU" else None
+
+    swizzles = lowered_ops.read_operations(lowered, swizzle)
     assert not swizzles, swizzles
 
 

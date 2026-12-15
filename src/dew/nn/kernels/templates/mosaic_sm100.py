@@ -423,7 +423,8 @@ def scales_untiled(tiled: jax.Array) -> jax.Array:
     back in their rows, `[..., rows, scales]`: the same order undone."""
     *lead, row_tiles, column_tiles, lanes, _ = tiled.shape
     split = tiled.reshape(*lead, row_tiles, column_tiles, lanes, SCALE_ROWS // lanes, SCALES_A_ROW)
-    return _in_tile_order(split, len(lead)).reshape(*lead, row_tiles * SCALE_ROWS, column_tiles * SCALES_A_ROW)
+    rows = _in_tile_order(split, len(lead))
+    return rows.reshape(*lead, row_tiles * SCALE_ROWS, column_tiles * SCALES_A_ROW)
 
 
 def scale_tile_place(row, scale, scales: int):
