@@ -67,7 +67,7 @@ class Synchronous:
         body ends: none read past it (a caller reads the body's outputs as its own equation's), so none is
         waited, and none is held to crowd out a product its caller will read (`IN_FLIGHT`)."""
         if self.pending:
-            self.pending = [(result, columns) for result, columns in self.pending if result not in defined]
+            self.pending = [(product, columns) for product, columns in self.pending if product not in defined]
 
     def waited(self, equation, values: list) -> Chain | None:
         """The path's event `equation` waits on, None where none: a pending product it reads (the latest
