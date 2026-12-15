@@ -52,7 +52,7 @@ from .grouped_mosaic import MosaicGmm, MosaicTgmm, _Mosaic
 from .templates import base
 from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue, StatedPrologue, given_hook
 from .templates.product import Product
-from .templates.product_modes import eight
+from dew._rime.op_work import eight
 
 
 @dataclasses.dataclass(frozen=True)

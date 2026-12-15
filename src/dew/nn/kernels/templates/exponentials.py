@@ -19,9 +19,10 @@ from jax._src.pallas import mpmd
 from jax._src.pallas.mosaic_gpu import core as gpu_core
 from jax.extend import core as jcore
 
+from dew._rime import facts as cost, op_work as operation_work
 from dew.nn import programs
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import cost, emission, operation_work, report
+from dew.nn.kernels.templates import emission, report
 
 POLY_EX2 = (1.0, 0.695146143436431884765625, 0.227564394474029541015625, 0.077119089663028717041015625)
 """2^f on [0, 1] as a cubic in f, lowest power first: Sollya's `fpminimax(2^x, 3, [|single...|], [0;1],

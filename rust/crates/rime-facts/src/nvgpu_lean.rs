@@ -1,0 +1,485 @@
+//! Pure-Rust reader and provenance reconciler for `nvgpu-lean` `facts-*.json` files.
+//!
+//! Keeps simulator calibration strictly separate from launch legality and native target evidence:
+//! borrowed rows (`measuredOn != target_sku`, such as B300 inheriting B200's 1965 MHz clock or
+//! nonportable `maxClusterCtas = 16`) are surfaced explicitly in `ReconcileReport` and never
+//! overwrite native driver captures or widen portable launch limits.
+
+use std::collections::BTreeMap;
+
+use crate::catalog::target_by_generation;
+use crate::{FactsError, ProvenanceKind};
+
+/// Minimal self-contained JSON DOM for `nvgpu-lean` facts files (zero extra crate dependencies).
+#[derive(Debug, Clone, PartialEq)]
+enum JsonVal {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<JsonVal>),
+    Obj(BTreeMap<String, JsonVal>),
+}
+
+impl JsonVal {
+    fn as_obj(&self) -> Option<&BTreeMap<String, JsonVal>> {
+        match self {
+            Self::Obj(m) => Some(m),
+            _ => None,
+        }
+    }
+    fn as_arr(&self) -> Option<&[JsonVal]> {
+        match self {
+            Self::Arr(a) => Some(a),
+            _ => None,
+        }
+    }
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Result<JsonVal, FactsError> {
+        match self.peek() {
+            Some(b'{') => self.parse_object(),
+            Some(b'[') => self.parse_array(),
+            Some(b'"') => self.parse_string().map(JsonVal::Str),
+            Some(b't') => self.expect_lit(b"true", JsonVal::Bool(true)),
+            Some(b'f') => self.expect_lit(b"false", JsonVal::Bool(false)),
+            Some(b'n') => self.expect_lit(b"null", JsonVal::Null),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            other => Err(FactsError::InvalidJson(format!(
+                "unexpected byte {other:?} at offset {}",
+                self.pos
+            ))),
+        }
+    }
+
+    fn expect_lit(&mut self, lit: &[u8], val: JsonVal) -> Result<JsonVal, FactsError> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(val)
+        } else {
+            Err(FactsError::InvalidJson(format!(
+                "invalid literal at offset {}",
+                self.pos
+            )))
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, FactsError> {
+        self.skip_ws();
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err(FactsError::InvalidJson(format!(
+                "expected '\"' at offset {}",
+                self.pos
+            )));
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    if self.pos >= self.bytes.len() {
+                        return Err(FactsError::InvalidJson("unterminated string escape".into()));
+                    }
+                    let esc = self.bytes[self.pos];
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            if self.pos + 4 > self.bytes.len() {
+                                return Err(FactsError::InvalidJson("short \\u escape".into()));
+                            }
+                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                                .map_err(|e| FactsError::InvalidJson(e.to_string()))?;
+                            let code = u32::from_str_radix(hex, 16)
+                                .map_err(|e| FactsError::InvalidJson(e.to_string()))?;
+                            self.pos += 4;
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            }
+                        }
+                        other => out.push(other as char),
+                    }
+                }
+                ch if ch < 0x80 => out.push(ch as char),
+                _ => {
+                    let start = self.pos - 1;
+                    while self.pos < self.bytes.len() && (self.bytes[self.pos] & 0xC0) == 0x80 {
+                        self.pos += 1;
+                    }
+                    let s = std::str::from_utf8(&self.bytes[start..self.pos])
+                        .map_err(|e| FactsError::InvalidJson(e.to_string()))?;
+                    out.push_str(s);
+                }
+            }
+        }
+        Err(FactsError::InvalidJson("unterminated string".into()))
+    }
+
+    fn parse_number(&mut self) -> Result<JsonVal, FactsError> {
+        self.skip_ws();
+        let start = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        while self.pos < self.bytes.len()
+            && matches!(
+                self.bytes[self.pos],
+                b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
+            )
+        {
+            self.pos += 1;
+        }
+        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|e| FactsError::InvalidJson(e.to_string()))?;
+        let val: f64 = slice
+            .parse()
+            .map_err(|e| FactsError::InvalidJson(format!("bad number {slice:?}: {e}")))?;
+        Ok(JsonVal::Num(val))
+    }
+
+    fn parse_array(&mut self) -> Result<JsonVal, FactsError> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonVal::Arr(items));
+        }
+        loop {
+            items.push(self.parse_value()?);
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonVal::Arr(items));
+                }
+                other => {
+                    return Err(FactsError::InvalidJson(format!(
+                        "expected ',' or ']' in array, got {other:?} at {}",
+                        self.pos
+                    )));
+                }
+            }
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<JsonVal, FactsError> {
+        self.pos += 1; // '{'
+        let mut map = BTreeMap::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonVal::Obj(map));
+        }
+        loop {
+            let key = self.parse_string()?;
+            if self.peek() != Some(b':') {
+                return Err(FactsError::InvalidJson(format!(
+                    "expected ':' after key {key:?} at {}",
+                    self.pos
+                )));
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            map.insert(key, val);
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonVal::Obj(map));
+                }
+                other => {
+                    return Err(FactsError::InvalidJson(format!(
+                        "expected ',' or '}}' in object, got {other:?} at {}",
+                        self.pos
+                    )));
+                }
+            }
+        }
+    }
+}
+
+/// One fact row decoded from `nvgpu-lean` `facts-*.json`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NvgpuFactRow {
+    pub name: String,
+    pub number: Option<f64>,
+    pub kind: ProvenanceKind,
+    pub measured_on: Option<String>,
+    pub role: String,
+    pub source_ref: String,
+    pub source_loc: String,
+    pub note: String,
+}
+
+/// Parsed `nvgpu-lean` facts document.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NvgpuLeanFacts {
+    pub part: String,
+    pub sms: Option<i64>,
+    pub smsps: Option<i64>,
+    pub clock_mhz: Option<f64>,
+    pub rows: Vec<NvgpuFactRow>,
+}
+
+/// A discrepancy surfaced when reconciling simulator calibration against native target facts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FactConflict {
+    pub field: String,
+    pub json_value: f64,
+    pub catalog_value: f64,
+    pub measured_on: Option<String>,
+    pub reason: String,
+}
+
+/// Structured reconciliation output separating native target evidence from borrowed simulator rows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReconcileReport {
+    pub target_generation: String,
+    pub target_device_kind: String,
+    pub json_part: String,
+    pub native_rows: usize,
+    pub borrowed_rows: Vec<(String, String)>,
+    pub conflicts: Vec<FactConflict>,
+}
+
+pub fn parse_facts_json(json_text: &str) -> Result<NvgpuLeanFacts, FactsError> {
+    let mut parser = JsonParser::new(json_text);
+    let root = parser.parse_value()?;
+    let obj = root
+        .as_obj()
+        .ok_or_else(|| FactsError::InvalidJson("facts root must be a JSON object".into()))?;
+    let part = obj
+        .get("part")
+        .and_then(JsonVal::as_str)
+        .unwrap_or("")
+        .to_string();
+    let sms = obj.get("sms").and_then(JsonVal::as_f64).map(|v| v as i64);
+    let smsps = obj.get("smsps").and_then(JsonVal::as_f64).map(|v| v as i64);
+    let clock_mhz = obj.get("clockMHz").and_then(JsonVal::as_f64);
+
+    let mut rows = Vec::new();
+    if let Some(arr) = obj.get("facts").and_then(JsonVal::as_arr) {
+        for item in arr {
+            let Some(ro) = item.as_obj() else {
+                continue;
+            };
+            let name = ro
+                .get("name")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("")
+                .to_string();
+            let number = ro.get("number").and_then(JsonVal::as_f64);
+            let kind = match ro.get("kind").and_then(JsonVal::as_str) {
+                Some("documented") => ProvenanceKind::Documented,
+                Some("measured") => ProvenanceKind::Measured,
+                _ => ProvenanceKind::Inferred,
+            };
+            let measured_on = ro
+                .get("measuredOn")
+                .and_then(JsonVal::as_str)
+                .map(str::to_string);
+            let role = ro
+                .get("role")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("")
+                .to_string();
+            let note = ro
+                .get("note")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("")
+                .to_string();
+            let (source_ref, source_loc) = ro
+                .get("source")
+                .and_then(JsonVal::as_obj)
+                .map(|s| {
+                    (
+                        s.get("ref").and_then(JsonVal::as_str).unwrap_or("").to_string(),
+                        s.get("loc").and_then(JsonVal::as_str).unwrap_or("").to_string(),
+                    )
+                })
+                .unwrap_or_default();
+            rows.push(NvgpuFactRow {
+                name,
+                number,
+                kind,
+                measured_on,
+                role,
+                source_ref,
+                source_loc,
+                note,
+            });
+        }
+    }
+    Ok(NvgpuLeanFacts {
+        part,
+        sms,
+        smsps,
+        clock_mhz,
+        rows,
+    })
+}
+
+fn sku_matches(measured_on: &str, target_device_kind: &str, json_part: &str) -> bool {
+    let m = measured_on.to_ascii_lowercase();
+    let d = target_device_kind.to_ascii_lowercase();
+    let p = json_part.to_ascii_lowercase();
+    d.contains(&m) || m.contains(&d) || (!p.is_empty() && (p.contains(&m) || m.contains(&p)))
+}
+
+/// Reconciles an `nvgpu-lean` `facts-*.json` document against Dew's unified `TargetCatalog`.
+///
+/// Borrowed calibration rows (`measuredOn != target_sku`) and nonportable limits (`maxClusterCtas`)
+/// are reported explicitly and never override native target evidence or portable launch legality.
+pub fn reconcile_facts_json(
+    json_text: &str,
+    target_generation: &str,
+) -> Result<ReconcileReport, FactsError> {
+    let parsed = parse_facts_json(json_text)?;
+    let target = target_by_generation(target_generation)?;
+    let arch = target.architecture();
+
+    let mut native_rows = 0usize;
+    let mut borrowed_rows = Vec::new();
+    let mut conflicts = Vec::new();
+
+    for row in &parsed.rows {
+        let is_borrowed = row
+            .measured_on
+            .as_deref()
+            .is_some_and(|m| !sku_matches(m, &target.device_kind, &parsed.part));
+        if is_borrowed {
+            borrowed_rows.push((
+                row.name.clone(),
+                row.measured_on.clone().unwrap_or_default(),
+            ));
+        } else {
+            native_rows += 1;
+        }
+
+        if row.name == "clockMHz"
+            && let (Some(json_mhz), Some(cat_hz)) = (row.number, target.clock_hz)
+        {
+            let cat_mhz = cat_hz / 1e6;
+            if (json_mhz - cat_mhz).abs() > 1.0 {
+                conflicts.push(FactConflict {
+                    field: "clockMHz".into(),
+                    json_value: json_mhz,
+                    catalog_value: cat_mhz,
+                    measured_on: row.measured_on.clone(),
+                    reason: if is_borrowed {
+                        "simulator JSON clock is borrowed from another SKU; native catalog capture stands".into()
+                    } else {
+                        "simulator JSON clock differs from catalog target clock".into()
+                    },
+                });
+            }
+        }
+
+        if row.name == "maxClusterCtas"
+            && let Some(json_ctas) = row.number
+            && (json_ctas as i64) > arch.legality.portable_max_cluster_ctas
+        {
+            conflicts.push(FactConflict {
+                field: "maxClusterCtas".into(),
+                json_value: json_ctas,
+                catalog_value: arch.legality.portable_max_cluster_ctas as f64,
+                measured_on: row.measured_on.clone(),
+                reason: "simulator JSON records nonportable cluster limit; portable launch legality stays bounded".into(),
+            });
+        }
+    }
+
+    if let (Some(json_sms), Some(cat_sms)) = (parsed.sms, target.multiprocessors)
+        && json_sms != cat_sms
+    {
+        conflicts.push(FactConflict {
+            field: "sms".into(),
+            json_value: json_sms as f64,
+            catalog_value: cat_sms as f64,
+            measured_on: None,
+            reason: "SM count differs between simulator JSON and catalog".into(),
+        });
+    }
+
+    Ok(ReconcileReport {
+        target_generation: target.generation,
+        target_device_kind: target.device_kind,
+        json_part: parsed.part,
+        native_rows,
+        borrowed_rows,
+        conflicts,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_b300_borrowed_b200_clock_and_nonportable_cluster_limit() {
+        let sample = r#"{
+            "part": "B300",
+            "sms": 148,
+            "smsps": 4,
+            "clockMHz": 1965,
+            "facts": [
+                {"name": "clockMHz", "number": 1965, "kind": "measured", "measuredOn": "B200", "role": "engine", "source": {"ref": "meas", "loc": ""}},
+                {"name": "maxClusterCtas", "number": 16, "kind": "documented", "measuredOn": null, "role": "engine", "source": {"ref": "cuda", "loc": "nonportable"}},
+                {"name": "tma.issueBytesPerSec", "number": 259600000000, "kind": "measured", "measuredOn": "H200", "role": "engine", "source": {"ref": "meas-h200", "loc": ""}}
+            ]
+        }"#;
+        let rep = reconcile_facts_json(sample, "sm103").unwrap();
+        assert_eq!(rep.borrowed_rows.len(), 2);
+        assert_eq!(rep.conflicts.len(), 2);
+        assert!(rep.conflicts.iter().any(|c| c.field == "clockMHz" && c.catalog_value == 2032.0));
+        assert!(rep.conflicts.iter().any(|c| c.field == "maxClusterCtas" && c.catalog_value == 8.0));
+    }
+}

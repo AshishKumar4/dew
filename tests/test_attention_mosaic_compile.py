@@ -1144,12 +1144,12 @@ def test_row_indexed_training_and_g4_padded_backward_lower(without_deterministic
 def test_derivation_invariants_and_step_live_tiles():
     """sm80 whole-row residency, sm90 stage deepening, target-independent backward derivation, paged table
     bytes (row 11737), and `step_live_tiles` nested subjaxprs (rows 11652, 11993, 11999)."""
+    from dew._rime import facts as cost
     from dew.nn import programs
     from dew.nn.kernels.templates import (
         attention_algebra as algebra,
         attention_decode,
         attention_mosaic_scores,
-        cost,
         emission,
     )
 

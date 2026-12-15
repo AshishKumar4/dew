@@ -15,11 +15,12 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from kernel_compile import lowered_for, triton_kernel
 from reference_error import ahead_arm
 
+from dew._rime import facts as cost, op_work as operation_work
+from dew._rime.facts import Chain, Stated, Work
 from dew.nn import division, programs
 from dew.nn.division_primitive import correctly_rounded_divide_p
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import cost, emission, emitted, mosaic, mosaic_sm80, operation_work, swizzling
-from dew.nn.kernels.templates.cost import Chain, Stated, Work
+from dew.nn.kernels.templates import emission, emitted, mosaic, mosaic_sm80, swizzling
 from dew.nn.nested import nested
 
 _ROW = jax.ShapeDtypeStruct((128,), jnp.float32)
@@ -553,7 +554,7 @@ def test_a_serial_launchs_programs_overlap_their_turns_only_on_a_die_that_measur
     """A serial launch prices two resident programs below twice one only on a die that measured their overlap
     (`Clocked.copy`, an A100's): a Hopper's WGMMA forward at two programs priced at half its floor,
     unmeasured."""
-    from dew.nn.kernels.templates import cost
+    from dew._rime import facts as cost
 
     target = generation.gpu_target(part)
     programs = 2 * target.multiprocessors
@@ -567,7 +568,7 @@ def test_an_a100s_resident_programs_hide_a_sixth_of_each_others_issue_intervals(
     """Two programs on an A100 multiprocessor hide part of each other's issue intervals at their calibrated
     share (`Multiprocessor.resident_issue_share`): less than twice one, where none was hidden, and more than
     an H100's, which, unmeasured, hide them whole."""
-    from dew.nn.kernels.templates import cost
+    from dew._rime import facts as cost
 
     def held_over_alone(part: str) -> float:
         target = generation.gpu_target(part)
@@ -923,7 +924,7 @@ kept = {"counted": list(counted), "estimates": estimates}
 import tempfile
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu_triton
-from dew.nn.kernels.templates.cost import Stated
+from dew._rime.facts import Stated
 
 row = jax.ShapeDtypeStruct((128,), jnp.float32)
 def doubled(x_ref, o_ref):

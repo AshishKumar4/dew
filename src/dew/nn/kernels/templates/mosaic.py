@@ -27,6 +27,7 @@ from jax.experimental.xla_metadata import set_xla_metadata
 from dew import _cache, _records
 from dew.algebra import bits
 from dew.nn import derivative_kinds, derivatives
+from dew._rime.facts import Stated
 from dew.nn.kernels import generation, launches
 from dew.nn.kernels.templates import (
     across,
@@ -44,7 +45,6 @@ from dew.nn.kernels.templates import (
     swizzling,
 )
 from dew.nn.kernels.templates.bodies import role_waited
-from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.product import Support
 from dew.nn.kernels.templates.rings import CLUSTER, Ref, drain, loaded_once, produced, released_once
 from dew.nn.kernels.templates.stores import Output, column_spans, written

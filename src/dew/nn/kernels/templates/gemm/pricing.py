@@ -14,10 +14,10 @@ from typing import NamedTuple
 
 import jax.numpy as jnp
 
+from dew._rime import facts as unit_cost
 from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import (
     bundles,
-    cost as unit_cost,
     fed,
     mosaic,
     mosaic_sm90,

@@ -1,7 +1,9 @@
 """Thin Python seam over Rime (`_rime`, separate `dew-rime` distribution), Dew's native Rust compiler core.
 
-Zero import-time side effects: JAX FFI target registration happens on first call to `registered()`
-(also exposed via the `dew.kernel_wheels` entry-point group in `dew.training.ahead`).
+Zero import-time side effects and zero top-level JAX/NumPy imports so `dew._rime.facts` and
+`dew.nn.kernels.targets` stay JAX-free for non-JAX environments (`_dew_torch`). JAX FFI target
+registration happens on first call to `registered()` (also exposed via the `dew.kernel_wheels`
+entry-point group in `dew.training.ahead`).
 """
 
 from __future__ import annotations
@@ -15,14 +17,14 @@ import os
 import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import _rime
-import jax
-import jax.numpy as jnp
-import numpy as np
-from jax._src import core as jax_core
-from jax.core import ShapedArray
-from jax.sharding import Mesh, NamedSharding
+
+if TYPE_CHECKING:
+    import jax
+    from jax._src import core as jax_core
+    from jax.sharding import NamedSharding
 
 CANON_VERSION: int = _rime.CANON_VERSION
 REGION_IR_VERSION: int = _rime.REGION_IR_VERSION
@@ -154,6 +156,8 @@ def cuda_record_stage_registered() -> bool:
 
 
 def _register_bundle(name: str, platform: str, *, include_record: bool) -> bool:
+    import jax
+
     capsule = _rime.ffi_handler_capsule(name)
     # Register all execution stages explicitly so XLA invokes INSTANTIATE, PREPARE, INITIALIZE,
     # EXECUTE (and RECORD on CUDA when supported by the pinned JAX wheel).
@@ -307,6 +311,9 @@ def gemm_bf16_leaf(
     launch metadata); XLA's `input_layouts`, `output_layouts`, and `input_output_aliases` remain
     authoritative.
     """
+    import jax
+    import jax.numpy as jnp
+
     registered()
     if a.ndim != 2 or b.ndim != 2:
         raise ValueError(f"gemm_bf16_leaf expects rank-2 operands, got {a.shape} and {b.shape}")
@@ -323,7 +330,6 @@ def gemm_bf16_leaf(
         if compiled_image is not None
         else compile_gemm_bf16_leaf(target_sm, ptxas_path=ptxas_path, scratch_dir=scratch_dir)
     )
-    # Re-ensure the compiled image is installed in case the registry was cleared between builds.
     if image_registry_count() == 0:
         primary = image.kernels[0]
         install_verified_image(
@@ -352,8 +358,6 @@ def gemm_bf16_leaf(
     block = (GEMM_LEAF_TILE, GEMM_LEAF_TILE, 1)
     operands: tuple[jax.Array, ...] = (a, b) if c_init is None else (a, b, c_init)
 
-    # Pin physical minor-to-major buffer layouts explicitly so XLA layout assignment matches the
-    # kernel's stride contract: `(1, 0)` = row-major (axis 1 minor), `(0, 1)` = column-major (transposed).
     a_layout = (0, 1) if transpose_a else (1, 0)
     b_layout = (0, 1) if transpose_b else (1, 0)
     c_layout = (1, 0)
@@ -454,6 +458,9 @@ def _sharding_axes(
 def _aval_mesh_info(
     aval: jax_core.AbstractValue,
 ) -> tuple[list[tuple[str, int, int | None]], list[list[str]], list[str], str | None]:
+    from jax.core import ShapedArray
+    from jax.sharding import NamedSharding
+
     mesh_axes: list[tuple[str, int, int | None]] = []
     partition_spec: list[list[str]] = []
     varying_axes: list[str] = []
@@ -470,6 +477,9 @@ def _aval_mesh_info(
 def _encode_param_value(value) -> bytes:
     """Deterministically encodes an equation parameter or literal scalar without relying on `repr()`
     or host object addresses."""
+    import numpy as np
+    from jax.sharding import Mesh, NamedSharding
+
     parts: list[bytes] = []
     stack: list = [value]
     while stack:
@@ -529,6 +539,10 @@ def _encode_param_value(value) -> bytes:
 
 
 def _digest_region_const(value) -> tuple[str, bool]:
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
     if isinstance(value, jax.Array) and not value.is_fully_addressable:
         shape = [int(dim) for dim in value.shape]
         return blake3_domain_bytes("dew.const.unaddressable.v1", f"{value.dtype}:{shape}".encode()), False
@@ -560,6 +574,8 @@ class _RegionEncoder:
         self.replay_boundaries: list[jax_core.JaxprEqn] = []
 
     def intern_aval(self, aval: jax_core.AbstractValue) -> int:
+        from jax.core import ShapedArray
+
         if isinstance(aval, ShapedArray):
             dtype = str(aval.dtype)
             shape = [int(dim) for dim in aval.shape]
@@ -591,6 +607,8 @@ class _RegionEncoder:
         return self.var_ids[key]
 
     def encode_atom(self, atom: jax_core.Atom) -> tuple[str, int, str | None]:
+        from jax._src import core as jax_core
+
         if isinstance(atom, jax_core.Var):
             return ("var", self.intern_var(atom), None)
         aval_id = self.intern_aval(atom.aval)
@@ -598,6 +616,8 @@ class _RegionEncoder:
         return ("lit", aval_id, lit_digest)
 
     def encode_jaxpr(self, jaxpr: jax_core.Jaxpr, consts: Sequence) -> int:
+        from jax._src import core as jax_core
+
         constvars: list[tuple[int, str, bool, int]] = []
         for slot, (cvar, cval) in enumerate(zip(jaxpr.constvars, consts, strict=True)):
             vid = self.intern_var(cvar)

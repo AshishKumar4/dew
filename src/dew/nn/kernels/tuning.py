@@ -60,6 +60,7 @@ from dew import _cache, _coordination, _records
 from dew._facts import Held
 from dew._files import Publisher, is_uri, publisher, write_atomically, written_once
 from dew._records import JSON
+from dew._rime import facts as _rime_facts
 from dew.algebra.terms import opaque, parameter_key
 from dew.nn import programs
 from dew.nn.kernels import options
@@ -236,6 +237,20 @@ def _enum_member(stored: dict) -> enum.Enum:
     return member
 
 
+def _rime_value(stored: dict) -> Rebuilt:
+    name = _field(_records.text, stored.get("rime"), "rime")
+    cls = _rime_facts.VALUE_TYPES_BY_NAME.get(name)
+    if cls is None:
+        raise Unreadable(f"this checkout has no rime value class {name}")
+    args = decoded(stored.get("args"))
+    if not isinstance(args, tuple):
+        raise Unreadable(f"{name}'s stored args are no tuple: {args!r}")
+    try:
+        return cls(*args)
+    except (TypeError, ValueError) as error:
+        raise Unreadable(f"{name}'s stored args are not this checkout's: {error}") from error
+
+
 def _dataclass(stored: dict) -> Rebuilt:
     cls = _located(_field(_records.text, stored.get("dataclass"), "dataclass"))
     fields = stored.get("fields")
@@ -367,6 +382,8 @@ _KINDS = (
          lambda stored: _located(_field(_records.text, stored.get("class"), "class"))),
     _Kind("function", lambda value: isinstance(value, types.FunctionType), _function_name,
          lambda stored: _located_function(_field(_records.text, stored.get("function"), "function"))),
+    _Kind("rime", lambda value: isinstance(value, _rime_facts.VALUE_TYPES), lambda value: type(value).__name__,
+          _rime_value, beside=lambda value: {"args": encoded(value.__reduce__()[1])}),
     _Kind("dataclass", dataclasses.is_dataclass, lambda value: _named(type(value)), _dataclass,
          beside=lambda value: {"fields": {field.name: encoded(getattr(value, field.name))
                                           for field in dataclasses.fields(value) if field.init}}),

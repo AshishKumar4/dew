@@ -24,9 +24,9 @@ from collections.abc import Callable
 
 from jax import numpy as jnp
 
+from dew._rime.facts import stored_bytes
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import axes, bundles, mosaic, resources, stores, swizzling
-from dew.nn.kernels.templates.cost import stored_bytes
 from dew.nn.kernels.templates.gemm import pricing
 from dew.nn.kernels.templates.gemm.tiling import CONSUMERS, Tiles
 

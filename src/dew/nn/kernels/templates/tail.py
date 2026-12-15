@@ -15,7 +15,7 @@ import numpy as np
 from jax import lax
 from jax.experimental import pallas as pl
 
-from dew.nn.kernels.templates import cost
+from dew._rime import facts as cost
 
 
 @dataclasses.dataclass(frozen=True)

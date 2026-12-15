@@ -16,11 +16,11 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
+from dew._rime import facts as unit_cost
 from dew.nn import categorical
 from dew.nn.kernels import generation, grouped_launch, selection, targets, tuning, xla_products
 from dew.nn.kernels.templates import (
     bundles,
-    cost as unit_cost,
     mosaic,
     outputs,
     resources,

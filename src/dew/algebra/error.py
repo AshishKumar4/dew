@@ -20,7 +20,7 @@ from egglog import DagCostModel, Vec, union
 from dew.algebra import cost, engine, extract, factored, printed, rules, setting, terms, walks
 from dew.nn import programs
 from dew.nn.kernels import targets
-from dew.nn.kernels.templates import product_modes
+from dew._rime import op_work as product_modes
 
 _log = logging.getLogger(__name__)
 

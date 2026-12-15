@@ -1,8 +1,15 @@
-//! Canonical hardware target identity, target-qualified provenance, and assembler fingerprints.
+//! Canonical hardware target identity, unified target catalog with target-qualified provenance,
+//! `nvgpu-lean` facts reconciliation, single `Work`/`Rates`/`Chain` pricing engine, and assembler
+//! fingerprints.
 //!
-//! This crate is the single Rust owner of target identity and (in Stage 2a) unified hardware facts
-//! and pricing models. Target architectures are strictly explicit: `sm90` never silently promotes
+//! This crate is the single Rust owner of hardware facts, ISA legality, pricing models, and
+//! operation work rules shared by `rime-algebra`, `rime-schedule`, `rime-ptx`, and Python via
+//! `dew._rime.facts`. Target architectures are strictly explicit: `sm90` never silently promotes
 //! to `sm90a`, and unknown future compute capabilities never fall back to consumer Blackwell.
+
+pub mod catalog;
+pub mod nvgpu_lean;
+pub mod work;
 
 use thiserror::Error;
 
@@ -13,6 +20,7 @@ pub enum TargetSm {
     Sm75 = 75,
     Sm80 = 80,
     Sm86 = 86,
+    Sm87 = 87,
     Sm89 = 89,
     Sm90 = 90,
     Sm90a = 901,
@@ -20,8 +28,12 @@ pub enum TargetSm {
     Sm100a = 1001,
     Sm103 = 103,
     Sm103a = 1031,
+    Sm110 = 110,
+    Sm110a = 1101,
     Sm120 = 120,
     Sm120a = 1201,
+    Sm121 = 121,
+    Sm121a = 1211,
     TpuV2 = 2002,
     TpuV3 = 2003,
     TpuV4 = 2004,
@@ -43,6 +55,12 @@ pub enum FactsError {
         found: (u32, u32, u32),
         required: (u32, u32),
     },
+    #[error("invalid ring stage count {stages}: a ring's copies through < 2 stages hide nothing")]
+    InvalidRingStages { stages: i64 },
+    #[error("invalid facts JSON: {0}")]
+    InvalidJson(String),
+    #[error("unknown Work field {0:?}")]
+    UnknownWorkField(String),
 }
 
 impl TargetSm {
@@ -52,6 +70,7 @@ impl TargetSm {
             "sm_75" | "sm75" => Ok(Self::Sm75),
             "sm_80" | "sm80" => Ok(Self::Sm80),
             "sm_86" | "sm86" => Ok(Self::Sm86),
+            "sm_87" | "sm87" => Ok(Self::Sm87),
             "sm_89" | "sm89" => Ok(Self::Sm89),
             "sm_90" | "sm90" => Ok(Self::Sm90),
             "sm_90a" | "sm90a" => Ok(Self::Sm90a),
@@ -59,8 +78,12 @@ impl TargetSm {
             "sm_100a" | "sm100a" => Ok(Self::Sm100a),
             "sm_103" | "sm103" => Ok(Self::Sm103),
             "sm_103a" | "sm103a" => Ok(Self::Sm103a),
+            "sm_110" | "sm110" => Ok(Self::Sm110),
+            "sm_110a" | "sm110a" => Ok(Self::Sm110a),
             "sm_120" | "sm120" => Ok(Self::Sm120),
             "sm_120a" | "sm120a" => Ok(Self::Sm120a),
+            "sm_121" | "sm121" => Ok(Self::Sm121),
+            "sm_121a" | "sm121a" => Ok(Self::Sm121a),
             "v2" => Ok(Self::TpuV2),
             "v3" => Ok(Self::TpuV3),
             "v4" => Ok(Self::TpuV4),
@@ -77,6 +100,7 @@ impl TargetSm {
             75 => Some(Self::Sm75),
             80 => Some(Self::Sm80),
             86 => Some(Self::Sm86),
+            87 => Some(Self::Sm87),
             89 => Some(Self::Sm89),
             90 => Some(Self::Sm90),
             901 => Some(Self::Sm90a),
@@ -84,8 +108,12 @@ impl TargetSm {
             1001 => Some(Self::Sm100a),
             103 => Some(Self::Sm103),
             1031 => Some(Self::Sm103a),
+            110 => Some(Self::Sm110),
+            1101 => Some(Self::Sm110a),
             120 => Some(Self::Sm120),
             1201 => Some(Self::Sm120a),
+            121 => Some(Self::Sm121),
+            1211 => Some(Self::Sm121a),
             2002 => Some(Self::TpuV2),
             2003 => Some(Self::TpuV3),
             2004 => Some(Self::TpuV4),
@@ -107,6 +135,7 @@ impl TargetSm {
             Self::Sm75 => Some("sm_75"),
             Self::Sm80 => Some("sm_80"),
             Self::Sm86 => Some("sm_86"),
+            Self::Sm87 => Some("sm_87"),
             Self::Sm89 => Some("sm_89"),
             Self::Sm90 => Some("sm_90"),
             Self::Sm90a => Some("sm_90a"),
@@ -114,8 +143,12 @@ impl TargetSm {
             Self::Sm100a => Some("sm_100a"),
             Self::Sm103 => Some("sm_103"),
             Self::Sm103a => Some("sm_103a"),
+            Self::Sm110 => Some("sm_110"),
+            Self::Sm110a => Some("sm_110a"),
             Self::Sm120 => Some("sm_120"),
             Self::Sm120a => Some("sm_120a"),
+            Self::Sm121 => Some("sm_121"),
+            Self::Sm121a => Some("sm_121a"),
             Self::TpuV2
             | Self::TpuV3
             | Self::TpuV4
@@ -132,10 +165,12 @@ impl TargetSm {
             Self::Sm75 => Some((6, 3)),
             Self::Sm80 => Some((7, 0)),
             Self::Sm86 => Some((7, 1)),
+            Self::Sm87 => Some((7, 4)),
             Self::Sm89 => Some((7, 8)),
             Self::Sm90 | Self::Sm90a => Some((8, 0)),
             Self::Sm100 | Self::Sm100a | Self::Sm120 | Self::Sm120a => Some((8, 6)),
-            Self::Sm103 | Self::Sm103a => Some((8, 8)),
+            Self::Sm103 | Self::Sm103a | Self::Sm121 | Self::Sm121a => Some((8, 8)),
+            Self::Sm110 | Self::Sm110a => Some((9, 0)),
             _ => None,
         }
     }
@@ -145,10 +180,13 @@ impl TargetSm {
         match self {
             Self::Sm75 => Some((10, 0)),
             Self::Sm80 | Self::Sm86 => Some((11, 1)),
+            Self::Sm87 => Some((11, 4)),
             Self::Sm89 => Some((11, 8)),
             Self::Sm90 | Self::Sm90a => Some((12, 0)),
             Self::Sm100 | Self::Sm100a | Self::Sm120 | Self::Sm120a => Some((12, 8)),
-            Self::Sm103 | Self::Sm103a => Some((13, 0)),
+            Self::Sm103 | Self::Sm103a | Self::Sm110 | Self::Sm110a | Self::Sm121 | Self::Sm121a => {
+                Some((13, 0))
+            }
             _ => None,
         }
     }
@@ -159,11 +197,14 @@ impl TargetSm {
             Self::Sm75 => Some((7, 5)),
             Self::Sm80 => Some((8, 0)),
             Self::Sm86 => Some((8, 6)),
+            Self::Sm87 => Some((8, 7)),
             Self::Sm89 => Some((8, 9)),
             Self::Sm90 | Self::Sm90a => Some((9, 0)),
             Self::Sm100 | Self::Sm100a => Some((10, 0)),
             Self::Sm103 | Self::Sm103a => Some((10, 3)),
+            Self::Sm110 | Self::Sm110a => Some((11, 0)),
             Self::Sm120 | Self::Sm120a => Some((12, 0)),
+            Self::Sm121 | Self::Sm121a => Some((12, 1)),
             _ => None,
         }
     }
@@ -178,7 +219,10 @@ impl TargetSm {
 
     /// Whether architecture-accelerated (`a`-suffix) ISA features are explicitly enabled.
     pub const fn is_arch_accelerated(self) -> bool {
-        matches!(self, Self::Sm90a | Self::Sm100a | Self::Sm103a | Self::Sm120a)
+        matches!(
+            self,
+            Self::Sm90a | Self::Sm100a | Self::Sm103a | Self::Sm110a | Self::Sm120a | Self::Sm121a
+        )
     }
 
     pub const fn supports_wgmma(self) -> bool {
@@ -186,13 +230,24 @@ impl TargetSm {
     }
 
     pub const fn supports_tcgen05(self) -> bool {
-        matches!(self, Self::Sm100a | Self::Sm103a)
+        matches!(self, Self::Sm100a | Self::Sm103a | Self::Sm110a)
     }
 
     pub const fn supports_tma(self) -> bool {
         matches!(
             self,
-            Self::Sm90 | Self::Sm90a | Self::Sm100 | Self::Sm100a | Self::Sm103 | Self::Sm103a | Self::Sm120 | Self::Sm120a
+            Self::Sm90
+                | Self::Sm90a
+                | Self::Sm100
+                | Self::Sm100a
+                | Self::Sm103
+                | Self::Sm103a
+                | Self::Sm110
+                | Self::Sm110a
+                | Self::Sm120
+                | Self::Sm120a
+                | Self::Sm121
+                | Self::Sm121a
         )
     }
 
@@ -238,6 +293,16 @@ pub enum ProvenanceKind {
     Inferred,
 }
 
+impl ProvenanceKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Documented => "documented",
+            Self::Measured => "measured",
+            Self::Inferred => "inferred",
+        }
+    }
+}
+
 /// Physical unit of a hardware fact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnitKind {
@@ -251,6 +316,21 @@ pub enum UnitKind {
     Ratio,
 }
 
+impl UnitKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Count => "count",
+            Self::Bytes => "bytes",
+            Self::Hertz => "hz",
+            Self::Seconds => "seconds",
+            Self::BytesPerSecond => "bytes_per_second",
+            Self::OpsPerSecond => "ops_per_second",
+            Self::Cycles => "cycles",
+            Self::Ratio => "ratio",
+        }
+    }
+}
+
 /// Target-qualified provenance attached to every hardware fact.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Provenance {
@@ -259,6 +339,22 @@ pub struct Provenance {
     pub subject_sku: String,
     pub units: UnitKind,
     pub source: String,
+}
+
+impl Provenance {
+    pub fn is_native_for(&self, target_sku: &str) -> bool {
+        self.kind != ProvenanceKind::Inferred
+            && (self.subject_sku == target_sku
+                || target_sku.starts_with(&self.subject_sku)
+                || self.subject_sku.starts_with(target_sku))
+    }
+}
+
+/// A hardware value paired with its explicit provenance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sourced<T> {
+    pub value: T,
+    pub provenance: Provenance,
 }
 
 /// Content-addressed fingerprint of the exact `ptxas` binary, build string, and assembly flags.
@@ -303,6 +399,8 @@ mod tests {
         assert!(!TargetSm::Sm100.supports_tcgen05());
         assert!(TargetSm::Sm100a.supports_tcgen05());
         assert!(TargetSm::Sm103a.supports_tcgen05());
+        assert!(TargetSm::Sm110a.supports_tcgen05());
+        assert_eq!(TargetSm::parse_exact("sm_87").unwrap(), TargetSm::Sm87);
         assert!(TargetSm::parse_exact("sm_150").is_err());
     }
 

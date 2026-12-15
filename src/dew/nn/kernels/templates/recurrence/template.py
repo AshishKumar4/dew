@@ -26,10 +26,11 @@ import tokamax
 from jax.ad_checkpoint import checkpoint_name
 
 from dew import _cache
+from dew._rime import facts as cost
 from dew.nn import derivative_kinds, derivatives, norms, programs
 from dew.nn.kernels import chunked_launch, generation, targets
 from dew.nn.kernels.launches import priced_trace
-from dew.nn.kernels.templates import base, bundles, cost, mosaic, report, resources, sass
+from dew.nn.kernels.templates import base, bundles, mosaic, report, resources, sass
 from dew.nn.kernels.templates.recurrence import chunk_forward, mainloop, mainloop_backward
 from dew.nn.nested import nested
 from dew.nn.residuals import Residual

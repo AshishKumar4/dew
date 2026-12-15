@@ -17,11 +17,12 @@ from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 from kernel_compile import lowered_for
 from low_precision_support import grouped_truth, nvfp4, routed
 
+from dew._rime import facts as cost
 from dew.algebra import bits
 from dew.checkpoints import Checkpoints
 from dew.nn import fake_quant
 from dew.nn.kernels import formats, gemm, generation, grouped_quantized, mx_quantize, projections, tuning
-from dew.nn.kernels.templates import axes, bundles, cost, report
+from dew.nn.kernels.templates import axes, bundles, report
 from dew.nn.kernels.templates.gemm import hooks, mosaic_gpu, packed, pricing, quantized, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.numerics import DTYPE_PRESETS, NVFP4, LowPrecision, Numerics, projection_role

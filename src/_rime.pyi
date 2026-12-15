@@ -1,6 +1,6 @@
 """Static type stubs for Rime (`_rime`), Dew's native Rust PyO3 compiler core."""
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import TypedDict
 
 CANON_VERSION: int
@@ -15,6 +15,11 @@ GEMM_LEAF_SMEM_BYTES: int
 FLAG_ACCUMULATE_INPLACE: int
 FLAG_TRANSPOSE_A: int
 FLAG_TRANSPOSE_B: int
+CUDA_EXPONENTIALS: float
+INTEGER_PER_CLOCK: float
+SHARED_BUDGET: int
+SUMMED_UNITS: list[str]
+ISSUED_UNITS: list[str]
 
 class PtxasProbe(TypedDict):
     version: tuple[int, int, int]
@@ -65,6 +70,381 @@ class FfiProbeSnapshot(TypedDict):
     record_v0_7_found: bool
     kernel_registry_already_loaded_hits: int
     donated_alias_verified_calls: int
+
+class ArchitectureRawDict(TypedDict):
+    issuers: tuple[str, ...]
+    tensor_rates: dict[str, int]
+    multiprocessor: Multiprocessor | None
+    vector_per_clock: float | None
+    exponentials_per_clock: float | None
+    integer_per_clock: float | None
+    integer_multiply_adds_per_clock: float | None
+    global_reduction_requests_per_clock: float | None
+    whole_reduction_requests_per_clock: float | None
+    pair_reduction_requests_per_clock: float | None
+    l2_reduction_bytes_per_clock: float | None
+    control: Control | None
+    tma: bool
+    dependent_launch: bool
+    tmem_columns: int | None
+    scoped_vmem: int | None
+    vmem_bytes: int | None
+    deep_left_copy: float
+    cluster: int
+    portable_max_cluster_ctas: int
+    nonportable_max_cluster_ctas: int
+    block_scales: bool
+    float16: bool
+    fp32_by_bf16_precise: bool
+    accurate_exp: bool
+
+class TargetCatalogRow(TypedDict):
+    generation: str
+    device_kind: str
+    shared_limit: int | None
+    dense_peaks: dict[str, dict[str, float]]
+    aliases: tuple[str, ...]
+    multiprocessors: int | None
+    clock_hz: float | None
+    memory_bandwidth: float | None
+    memory: int | None
+    l2_bytes: int | None
+    l2_partitions: int | None
+    measured: dict[
+        str,
+        tuple[
+            float | None,
+            float | None,
+            float | None,
+            float | None,
+            float | None,
+            float | None,
+            tuple[float, float] | None,
+            bool,
+        ],
+    ]
+    clocked: dict[
+        str,
+        tuple[
+            float | None,
+            float | None,
+            tuple[float, float] | None,
+            float | None,
+            tuple[float, float] | None,
+            tuple[float, float] | None,
+            tuple[float, float] | None,
+        ],
+    ]
+    int8_triton_gemm: bool
+    triton_gemm_fusions: bool
+    dot_merger: bool
+    vmem_rate: float | None
+    compile_topology: str | None
+    host_links: dict[str, float]
+    provenance: list[tuple[str, str, str, str, str]]
+
+class FactConflictDict(TypedDict):
+    field: str
+    json_value: float
+    catalog_value: float
+    measured_on: str | None
+    reason: str
+
+class ReconcileReportDict(TypedDict):
+    target_generation: str
+    target_device_kind: str
+    json_part: str
+    native_rows: int
+    borrowed_rows: list[tuple[str, str]]
+    conflicts: list[FactConflictDict]
+
+class RegisterRaises:
+    lowest: int
+    highest: int
+    step: int
+    def __init__(self, lowest: int, highest: int, step: int) -> None: ...
+    def below(self, registers: int) -> int: ...
+
+SETMAXNREG: RegisterRaises
+
+class Control:
+    wait: float
+    turn: float
+    arrival: float
+    retire: float
+    product: float
+    descriptor: float
+    advance: float
+    wide: float
+    load_coordinates: float
+    commit: float
+    trip: float
+    def __init__(
+        self,
+        wait: float,
+        turn: float,
+        arrival: float,
+        retire: float,
+        product: float,
+        descriptor: float,
+        advance: float,
+        wide: float,
+        load_coordinates: float,
+        commit: float,
+        trip: float,
+    ) -> None: ...
+
+class Multiprocessor:
+    resident_threads: int
+    resident_blocks: int
+    registers: int
+    thread_registers: int
+    block_registers: int
+    block_threads: int
+    block_shared: int
+    warp_threads: int
+    register_step: int
+    reserved_shared: int
+    shared_bytes_per_clock: int
+    issue_per_clock: int
+    issue_interval: float | None
+    resident_issue_share: float
+    register_raises: RegisterRaises | None
+    def __init__(
+        self,
+        resident_threads: int = ...,
+        resident_blocks: int = ...,
+        registers: int = ...,
+        thread_registers: int = ...,
+        block_registers: int = ...,
+        block_threads: int = ...,
+        block_shared: int = ...,
+        warp_threads: int = ...,
+        register_step: int = ...,
+        reserved_shared: int = ...,
+        shared_bytes_per_clock: int = ...,
+        issue_per_clock: int = ...,
+        issue_interval: float | None = ...,
+        resident_issue_share: float = ...,
+        register_raises: RegisterRaises | None = ...,
+    ) -> None: ...
+    def raises(self) -> RegisterRaises: ...
+
+class Chain:
+    span: float
+    products: float
+    columns: float
+    mma_products: float
+    mma_columns: float
+    fences: float
+    fence_bytes: float
+    barriers: float
+    copies: float
+    copy_bytes: float
+    whole_copies: float
+    whole_copy_bytes: float
+    exposed: float
+    seconds: float
+    stages: int
+    @property
+    def copied(self) -> bool: ...
+    def __init__(
+        self,
+        span: float = 0.0,
+        products: float = 0.0,
+        columns: float = 0.0,
+        mma_products: float = 0.0,
+        mma_columns: float = 0.0,
+        fences: float = 0.0,
+        fence_bytes: float = 0.0,
+        barriers: float = 0.0,
+        copies: float = 0.0,
+        copy_bytes: float = 0.0,
+        whole_copies: float = 0.0,
+        whole_copy_bytes: float = 0.0,
+        exposed: float = 0.0,
+        seconds: float = 0.0,
+        stages: int = 1,
+    ) -> None: ...
+    def then(self, other: Chain) -> Chain: ...
+    def whole(self) -> Chain: ...
+    def times(self, count: float) -> Chain: ...
+    def outlasts(self, other: Chain) -> bool: ...
+    def replace(self, **kwargs: float | int) -> Chain: ...
+
+class Work:
+    flops: float
+    operations: float
+    exponentials: float
+    conversions: float
+    device_bytes: float
+    l2_bytes: float
+    device_reads: tuple[float, ...]
+    shared_bytes: float
+    tf32_flops: float
+    span: float
+    fp8_flops: float
+    nvfp4_flops: float
+    nvfp4_k96_flops: float
+    kernels: float
+    kept_bytes: float
+    integer_operations: float
+    integer_multiply_adds: float
+    unpriced_operations: float
+    fused_multiply_adds: float
+    issue_excess: float
+    shuffles: float
+    global_reductions: float
+    partial_reductions: float
+    whole_reductions: float
+    pair_reductions: float
+    quad_reductions: float
+    bulk_reductions: float
+    control: float
+    chains: tuple[Chain, ...]
+    def __init__(
+        self,
+        flops: float = 0.0,
+        operations: float = 0.0,
+        exponentials: float = 0.0,
+        conversions: float = 0.0,
+        device_bytes: float = 0.0,
+        l2_bytes: float = 0.0,
+        device_reads: Sequence[float] = (),
+        shared_bytes: float = 0.0,
+        tf32_flops: float = 0.0,
+        span: float = 0.0,
+        fp8_flops: float = 0.0,
+        nvfp4_flops: float = 0.0,
+        nvfp4_k96_flops: float = 0.0,
+        kernels: float = 0.0,
+        kept_bytes: float = 0.0,
+        integer_operations: float = 0.0,
+        integer_multiply_adds: float = 0.0,
+        unpriced_operations: float = 0.0,
+        fused_multiply_adds: float = 0.0,
+        issue_excess: float = 0.0,
+        shuffles: float = 0.0,
+        global_reductions: float = 0.0,
+        partial_reductions: float = 0.0,
+        whole_reductions: float = 0.0,
+        pair_reductions: float = 0.0,
+        quad_reductions: float = 0.0,
+        bulk_reductions: float = 0.0,
+        control: float = 0.0,
+        chains: Sequence[Chain] = (),
+    ) -> None: ...
+    def __add__(self, other: Work) -> Work: ...
+    def __radd__(self, other: Work | int) -> Work: ...
+    def then(self, other: Work) -> Work: ...
+    def replace(self, **kwargs: float | int | Sequence[float] | Sequence[Chain]) -> Work: ...
+
+class Rates:
+    tensor: float | None
+    tf32: float | None
+    eight: float | None
+    nvfp4: float | None
+    nvfp4_k96: float | None
+    cuda: float | None
+    special: float | None
+    shared: float | None
+    kept: float | None
+    integer: float | None
+    multiply_adds: float | None
+    device: float | None
+    l2: float | None
+    reductions: float | None
+    partial_reductions: float
+    whole_reductions: float
+    pair_reductions: float | None
+    bulk_reductions: float | None
+    issue: float | None
+    fused: float | None
+    def __init__(
+        self,
+        tensor: float | None,
+        tf32: float | None,
+        eight: float | None,
+        nvfp4: float | None,
+        nvfp4_k96: float | None,
+        cuda: float | None,
+        special: float | None,
+        shared: float | None,
+        kept: float | None,
+        integer: float | None,
+        multiply_adds: float | None,
+        device: float | None,
+        l2: float | None,
+        reductions: float | None,
+        partial_reductions: float,
+        whole_reductions: float,
+        pair_reductions: float | None,
+        bulk_reductions: float | None,
+        issue: float | None,
+        fused: float | None,
+    ) -> None: ...
+    def _replace(self, **kwargs: float | None) -> Rates: ...
+    def __len__(self) -> int: ...
+    def __getitem__(self, idx: int) -> float | None: ...
+    def __iter__(self) -> Iterator[float | None]: ...
+
+class UnitSeconds:
+    tensor: float
+    cuda: float
+    special: float
+    on_chip: float
+    device: float
+    integer: float
+    reductions: float
+    issue: float
+    unpriced: float
+    def __init__(
+        self,
+        tensor: float,
+        cuda: float,
+        special: float,
+        on_chip: float,
+        device: float,
+        integer: float,
+        reductions: float,
+        issue: float,
+        unpriced: float,
+    ) -> None: ...
+    def _replace(self, **kwargs: float) -> UnitSeconds: ...
+    def __len__(self) -> int: ...
+    def __getitem__(self, idx: int) -> float: ...
+    def __iter__(self) -> Iterator[float]: ...
+
+class Serial:
+    consumers: int
+    ahead: float
+    def __init__(self, consumers: int = 1, ahead: float = 0.0) -> None: ...
+    def hidden(self, tensor: float, issue: float) -> float: ...
+    def replace(self, **kwargs: int | float) -> Serial: ...
+
+class TargetHandle:
+    def __init__(
+        self,
+        generation: str,
+        device_kind: str,
+        shared_limit: int | None = None,
+        dense_peaks: Mapping[str, Mapping[str, float]] = ...,
+        aliases: Sequence[str] = (),
+        multiprocessors: int | None = None,
+        clock_hz: float | None = None,
+        memory_bandwidth: float | None = None,
+        memory: int | None = None,
+        l2_bytes: int | None = None,
+        l2_partitions: int | None = None,
+        measured: Mapping[str, tuple] = ...,
+        clocked: Mapping[str, tuple] = ...,
+        int8_triton_gemm: bool = False,
+        triton_gemm_fusions: bool = True,
+        dot_merger: bool = False,
+        vmem_rate: float | None = None,
+        compile_topology: str | None = None,
+        host_links: Mapping[str, float] = ...,
+    ) -> None: ...
 
 class CanonSession:
     def __init__(self) -> None: ...
@@ -175,3 +555,68 @@ def image_registry_count() -> int: ...
 def ffi_handler_capsule(target_name: str) -> object: ...
 def reset_ffi_probe() -> None: ...
 def ffi_probe_snapshot() -> FfiProbeSnapshot: ...
+
+def facts_capability(generation: str) -> tuple[int, int] | None: ...
+def facts_architecture_for(generation: str) -> ArchitectureRawDict | None: ...
+def facts_family_for(generation: str) -> str | None: ...
+def facts_catalog_targets() -> dict[str, TargetCatalogRow]: ...
+def reconcile_nvgpu_lean_facts(json_text: str, target_generation: str) -> ReconcileReportDict: ...
+def facts_followed(first: Sequence[Chain], then: Sequence[Chain]) -> tuple[Chain, ...]: ...
+def facts_repeated(w: Work, count: float) -> Work: ...
+def facts_most(works: Sequence[Work]) -> Work: ...
+def facts_multiplied(field: str, flops: float) -> Work: ...
+def facts_issued(w: Work) -> float: ...
+def facts_nvfp4_product(rows_columns: int, depth: int, wide: bool) -> Work: ...
+def facts_rates(target: object, *, device: bool) -> Rates: ...
+def facts_core_rates(target: object) -> Rates: ...
+def facts_units(w: Work, at: Rates) -> tuple[UnitSeconds, tuple[float, ...]]: ...
+def facts_latency_bound(w: Work, at: Rates, target: object, *, held: float) -> float: ...
+def facts_spanned(w: Work, latency: float | None) -> tuple[float, float]: ...
+def facts_step_latency(target: object, *, device: bool) -> float | None: ...
+def facts_path(w: Work, target: object) -> float: ...
+def facts_chained(w: Work, target: object) -> float: ...
+def facts_waited_whole(w: Work, target: object) -> float: ...
+def facts_core_computed(w: Work, target: object) -> float: ...
+def facts_copy_exposed(copied: float, ran: float, target: object) -> float: ...
+def facts_grouped(on_units: UnitSeconds, target: object) -> UnitSeconds: ...
+def facts_overlapped(on_units: UnitSeconds, target: object, waited: float = 0.0) -> float: ...
+def facts_walked(w: Work, target: object) -> float: ...
+def facts_seconds(w: Work, target: object) -> float: ...
+def facts_wave(multiprocessors: int | None, resident: int) -> int: ...
+def facts_spread_int(programs: int, over: int) -> int: ...
+def facts_waved_spans(blocks: int, programs: int, wave_size: int) -> int: ...
+def facts_sharing(programs: int, resident: int, target: object) -> int: ...
+def facts_busiest_programs(programs: int, wave_size: int, multiprocessors: int) -> int: ...
+def facts_streamed(
+    per_program_bytes: float, busiest: int, bandwidth: float, multiprocessors: int
+) -> float: ...
+def facts_launch_seconds(
+    w: Work,
+    programs: int,
+    target: object,
+    *,
+    resident: int = 1,
+    warps: float = 0.0,
+    serial: Serial | None = None,
+) -> float: ...
+def facts_fused_pieces(w: Work, target: object) -> tuple[float, ...]: ...
+def facts_fused_unpriced(w: Work, target: object) -> tuple[float, ...]: ...
+def facts_walk_pieces(w: Work, target: object) -> tuple[float, ...]: ...
+def facts_walk_unpriced(w: Work, target: object) -> tuple[float, ...]: ...
+def facts_walk_tiebreak(w: Work, target: object) -> float: ...
+def facts_cheaper_values(
+    form_value: float,
+    form_unpriced: Sequence[float],
+    than_value: float,
+    than_unpriced: Sequence[float],
+) -> bool: ...
+def facts_mosaic_division() -> Work: ...
+def facts_ieee_division() -> Work: ...
+def facts_polynomial_form(prim_name: str) -> Work | None: ...
+def facts_kernel_form(kind: str | None, prim_name: str) -> Work | None: ...
+def facts_xla_form(prim_name: str) -> Work | None: ...
+def facts_conversion_form(src_dtype: str, dst_dtype: str) -> Work | None: ...
+def facts_software_division(is_cuda_mp: bool, kind: str | None) -> Work: ...
+def facts_tpu_passes(precision_name: str) -> int | None: ...
+def facts_tpu_algorithm_precision(preset_name: str) -> str | None: ...
+def facts_mode_work_field(mode: str) -> str: ...

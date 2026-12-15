@@ -15,12 +15,12 @@ from generation_support import COMPILES_ON_CPU
 from kernel_compile import compile_kernels
 from reference_error import as_given, assert_as_exact, assert_computes_the_oracle, assert_rows_near
 
+from dew._rime import facts as cost
 from dew.nn import programs
 from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import (
     attention as template,
     attention_algebra as algebra,
-    cost,
     emission,
     emitted,
     merged,

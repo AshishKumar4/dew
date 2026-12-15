@@ -18,10 +18,11 @@ from reference_error import assert_as_exact, assert_computes_the_oracle
 from test_algebra import cheaper_spliced, rows, two_sums
 
 from dew import algebra
+from dew._rime import facts as kernel_cost
 from dew.algebra import cost, engine, program, records, setting, stored, terms
 from dew.nn import programs
 from dew.nn.kernels import generation, options, targets
-from dew.nn.kernels.templates import cost as kernel_cost, report
+from dew.nn.kernels.templates import report
 
 
 def test_each_contraction_states_its_own_length():
@@ -517,7 +518,7 @@ def test_a_rings_stages_hide_a_tile_copy_its_steps_outlast():
     step = kernel_cost.Chain(products=4, columns=4 * 128)
     work = kernel_cost.walked(kernel_cost.Work(chains=(step,)), target)
     hidden = kernel_cost.Chain(products=4, columns=4 * 128, copies=1, stages=4)
-    waited = dataclasses.replace(hidden, stages=2)
+    waited = hidden.replace(stages=2)
     assert kernel_cost.walked(kernel_cost.Work(chains=(hidden,)), target) == work
     waiting = kernel_cost.walked(kernel_cost.Work(chains=(waited,)), target)
     assert_computes_the_oracle(np.float64(waiting), np.float64((1000e-9 + work) / 2),

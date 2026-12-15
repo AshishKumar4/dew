@@ -14,6 +14,7 @@ from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec as P
 from process_support import fresh
 
 from dew import _rime, _stated
+from dew._cache import uncached
 from dew.training import ahead
 from tests.reference_error import assert_as_exact
 
@@ -226,7 +227,8 @@ def test_abi_proof_multi_site_dedup_and_bundle_integrity(tmp_path) -> None:
     assert stats.ir_bytes < n_sites * cubin_size // 4
     assert stats.image_digests == (compiled_img.image_digest,)
 
-    compiled = lowered.compile()
+    with uncached():
+        compiled = lowered.compile()
     exec_pkg = ahead.Executable.of(compiled)
     assert exec_pkg.kernel_bundle is not None
     schema_ver, bundle_digests = _rime.inspect_kernel_bundle(exec_pkg.kernel_bundle)
@@ -273,10 +275,11 @@ def test_abi_proof_donate_transpose_repeated_and_fresh_rank_ahead(tmp_path) -> N
             )
         return acc
 
-    compiled = donated_chain.lower(
-        jax.ShapeDtypeStruct((32, 48), jnp.bfloat16),
-        jax.ShapeDtypeStruct((48, 32), jnp.bfloat16),
-    ).compile()
+    with uncached():
+        compiled = donated_chain.lower(
+            jax.ShapeDtypeStruct((32, 48), jnp.bfloat16),
+            jax.ShapeDtypeStruct((48, 32), jnp.bfloat16),
+        ).compile()
     wire = ahead.filed(ahead.Executable.of(compiled))
     reloaded_pkg: ahead.Executable = pickle.loads(wire)
     _rime.clear_image_registry()
@@ -397,10 +400,11 @@ def test_cold_deviceless_cuda_aot_lowering_and_two_rank_replay(tmp_path) -> None
     def two_rank_gemm(a: jax.Array, b: jax.Array) -> jax.Array:
         return _rime.gemm_bf16_leaf(a, b, target_sm="sm_90a", platform="cpu", compiled_image=compiled_img)
 
-    compiled_cpu = two_rank_gemm.lower(
-        jax.ShapeDtypeStruct((32, 48), jnp.bfloat16, sharding=cpu_sharding),
-        jax.ShapeDtypeStruct((48, 32), jnp.bfloat16, sharding=cpu_sharding),
-    ).compile()
+    with uncached():
+        compiled_cpu = two_rank_gemm.lower(
+            jax.ShapeDtypeStruct((32, 48), jnp.bfloat16, sharding=cpu_sharding),
+            jax.ShapeDtypeStruct((48, 32), jnp.bfloat16, sharding=cpu_sharding),
+        ).compile()
     bundle_file = tmp_path / "two_rank.dew-aot"
     bundle_file.write_bytes(ahead.filed(ahead.Executable.of(compiled_cpu)))
 

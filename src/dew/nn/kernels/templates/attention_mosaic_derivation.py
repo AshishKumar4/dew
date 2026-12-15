@@ -16,13 +16,13 @@ from jax.core import ShapedArray
 
 from dew import _cache
 from dew._facts import Held
+from dew._rime import facts as cost
 from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
     assembled,
     attention_algebra as algebra,
     axes,
     band,
-    cost,
     emission,
     mosaic,
     mosaic_sm80,

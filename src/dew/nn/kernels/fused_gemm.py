@@ -61,7 +61,8 @@ from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import gemm, generation, grouped_matmul, launches, targets, tuning, xla_products
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, select
-from dew.nn.kernels.templates import base, cost, emission
+from dew._rime import facts as cost
+from dew.nn.kernels.templates import base, emission
 from dew.nn.kernels.templates.gemm import locality, pricing, quantized, rows_permuted, sides as hook_sides
 from dew.nn.kernels.templates.gemm.hooks import (
     ColumnLocal,

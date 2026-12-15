@@ -1,0 +1,187 @@
+"""Stage 2a verification: unified Rust `rime-facts` TargetCatalog, provenance reconciliation,
+zero-JAX import path, native Work/Chain/Rates/pricing engine, and persistence seams."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import pickle
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import pytest
+from process_support import fresh
+
+from dew import _stated
+from dew._rime import facts, op_work
+from dew.algebra import cost as algebra_cost, terms
+from dew.nn.kernels import generation, targets, tuning
+
+_ZERO_JAX_LOAD = """
+import json, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root / "tools"))
+sys.path.insert(0, str(root / "src"))
+from reference_source import loaded
+
+source = root / "src" / "dew"
+loaded("dew._rime", source / "_rime/__init__.py")
+loaded("dew._rime.facts", source / "_rime/facts.py")
+targets_mod = loaded("dew.nn.kernels.targets", source / "nn/kernels/targets.py")
+
+b300 = targets_mod.TARGETS["sm103"]
+print(json.dumps({
+    "jax_loaded": "jax" in sys.modules or "jaxlib" in sys.modules,
+    "b300_clock_hz": b300.clock_hz,
+    "b300_sms": b300.multiprocessors,
+    "b300_smem": b300.shared_limit,
+    "b300_threads": b300.multiprocessor.resident_threads,
+}))
+"""
+
+
+def test_facts_and_targets_load_without_jax(tmp_path) -> None:
+    """Loading `_rime`, `dew._rime.facts`, and `dew.nn.kernels.targets` directly never imports `jax`
+    or `jaxlib`."""
+    repo_root = Path(__file__).resolve().parents[1]
+    out = fresh(_ZERO_JAX_LOAD, str(repo_root), platforms="cpu", cache_dir=tmp_path / "xla")
+    assert not out["jax_loaded"], out
+    assert out["b300_clock_hz"] == 2_032_000_000.0
+    assert out["b300_sms"] == 148
+    assert out["b300_smem"] == 228 * 1024
+    assert out["b300_threads"] == 2048
+
+
+def test_target_catalog_strict_legality_and_nvgpu_lean_reconciliation() -> None:
+    """TargetCatalog holds target-qualified native facts (HGX B300 2032 MHz, portable cluster limit 8),
+    rejects unknown future SM generations without consumer fallback, and flags borrowed/nonportable rows
+    when reconciling `nvgpu-lean` JSON without overwriting native legality."""
+    assert targets.capability("sm87") == (8, 7)
+    assert targets.capability("sm90") == (9, 0)
+    assert targets.capability("sm90a") == (9, 0)
+    assert targets.capability("sm103a") == (10, 3)
+    assert targets.architecture("sm87") is not None
+    assert targets.architecture("sm110") is not None
+    assert targets.architecture("sm121") is not None
+    for unknown in ("sm91", "sm109", "sm150", "sm200"):
+        assert targets.architecture(unknown) is None, unknown
+
+    b300 = targets.TARGETS["sm103"]
+    assert b300.clock_hz == 2_032_000_000.0
+    assert b300.multiprocessors == 148
+    assert b300.memory_bandwidth == 7_672_320_000_000.0
+    assert b300.memory == 287_428_640_768
+
+    # Real nvgpu-lean facts-b300.json schema counterexample: B200-borrowed clock (1965 MHz),
+    # nonportable cluster limit 16 (> portable 8), and H200-borrowed TMA row.
+    nvgpu_b300_json = json.dumps({
+        "part": "B300",
+        "sms": 148,
+        "smsps": 4,
+        "clockMHz": 1965,
+        "facts": [
+            {
+                "name": "clockMHz",
+                "number": 1965,
+                "kind": "measured",
+                "measuredOn": "B200",
+                "role": "engine",
+                "source": {"ref": "meas", "loc": ""},
+            },
+            {
+                "name": "maxClusterCtas",
+                "number": 16,
+                "kind": "documented",
+                "measuredOn": None,
+                "role": "engine",
+                "source": {"ref": "cuda", "loc": "nonportable"},
+            },
+            {
+                "name": "tma.issueBytesPerSec",
+                "number": 259_600_000_000,
+                "kind": "measured",
+                "measuredOn": "H200",
+                "role": "engine",
+                "source": {"ref": "meas-h200", "loc": ""},
+            },
+        ],
+    })
+    report = facts.reconcile_nvgpu_lean_facts(nvgpu_b300_json, "sm103")
+    assert report["target_generation"] == "sm103"
+    assert report["json_part"] == "B300"
+    assert any(c["field"] == "clockMHz" and c["catalog_value"] == 2032.0 for c in report["conflicts"]), report
+    assert any(
+        c["field"] == "maxClusterCtas" and c["catalog_value"] == 8.0 for c in report["conflicts"]
+    ), report
+    borrowed = dict(report["borrowed_rows"])
+    assert borrowed.get("clockMHz") == "B200", report
+    assert borrowed.get("tma.issueBytesPerSec") == "H200", report
+    # Native legality and clock remain authoritative after reconciliation.
+    assert targets.TARGETS["sm103"].clock_hz == 2_032_000_000.0
+
+
+def test_native_work_pricing_schedules_and_persistence_seams() -> None:
+    """Native Rust `Work`/`Chain`/`Rates`/`UnitSeconds`/`Serial`/`Multiprocessor` values preserve
+    pricing semantics, handle modified `GpuTarget` copies cleanly, and round-trip through pickle,
+    `tuning.encoded`/`decoded`, `terms.plain_key`, and `_stated.stated`."""
+    h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
+    b200 = generation.gpu_target("NVIDIA B200")
+    v5e = targets.TARGETS["v5e"]
+
+    with pytest.raises(ValueError):
+        facts.Chain(copies=1, copy_bytes=4096, stages=1)
+
+    c1 = facts.Chain(products=4, columns=512, copies=1, copy_bytes=16384, stages=4)
+    c2 = c1.replace(stages=2)
+    assert c2.stages == 2 and c2.products == 4 and c1.stages == 4
+
+    w1 = facts.Work(flops=1e12, operations=1e9, device_bytes=64 * 1024 * 1024, chains=(c1,))
+    w2 = facts.Work(exponentials=1e8, shared_bytes=16 * 1024 * 1024, chains=(c2,))
+    total = sum((w1, w2), facts.Work())
+    assert total.flops == w1.flops and total.exponentials == w2.exponentials
+    assert total.chains == (c1, c2)
+    replaced = total.replace(span=3.0)
+    assert replaced.span == 3.0 and total.span == 0.0
+
+    # Schedule pricing via dew.algebra.cost (delegating to Rust Fused/Walk) and direct facts calls.
+    h100_walk = facts.walked(total, h100)
+    b200_walk = facts.walked(total, b200)
+    assert h100_walk > 0.0 and b200_walk > 0.0
+    assert algebra_cost.Walk(h100).price(total) == h100_walk
+    assert algebra_cost.Fused(h100).price(total) > 0.0
+    assert max(algebra_cost.Walk(v5e).pieces(w2)) == facts.walked(w2, v5e)
+
+    # Modifying GpuTarget via dataclasses.replace rebuilds the Rust TargetHandle with the new fields.
+    slower_h100 = dataclasses.replace(h100, multiprocessors=1)
+    assert facts.launch_seconds(w1, 132, slower_h100) > facts.launch_seconds(w1, 132, h100)
+
+    # Equation operation_work + product_modes seam backed by Rust tables.
+    traced = jax.make_jaxpr(lambda x, y: jnp.exp(x @ y))(
+        jax.ShapeDtypeStruct((64, 64), jnp.bfloat16),
+        jax.ShapeDtypeStruct((64, 64), jnp.bfloat16),
+    ).jaxpr
+    eq_works = [op_work.operation_work(eqn, h100) for eqn in traced.eqns]
+    assert any(w.flops > 0.0 for w in eq_works)
+    assert any(w.exponentials > 0.0 for w in eq_works)
+
+    # Persistence & canonicalization across pickle, tuning JSON, algebra plain_key, and _stated.
+    samples = [
+        facts.SETMAXNREG,
+        h100.multiprocessor.control,
+        h100.multiprocessor,
+        c1,
+        total,
+        facts.rates(h100, device=True),
+        facts.units(total, facts.rates(h100, device=True))[0],
+        facts.Serial(consumers=2, ahead=True),
+    ]
+    for sample in samples:
+        assert pickle.loads(pickle.dumps(sample)) == sample
+        assert tuning.decoded(tuning.encoded(sample)) == sample
+        assert terms.plain_key(sample) is not None
+        assert _stated.stated(sample) == _stated.stated(pickle.loads(pickle.dumps(sample)))
+    assert pickle.loads(pickle.dumps(h100)) == h100
+    assert _stated.stated(h100) == _stated.stated(pickle.loads(pickle.dumps(h100)))

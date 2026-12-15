@@ -23,6 +23,7 @@ import pytest
 from process_support import fresh
 
 from dew import _rime
+from dew._cache import uncached
 from dew.training import ahead
 from tests.reference_error import assert_as_exact
 
@@ -169,7 +170,8 @@ def test_gpu_abi_32site_dedup_and_extension_probe(tmp_path) -> None:
     assert stats.image_digests == (compiled_img.image_digest,)
     assert stats.ir_bytes < n_sites * len(compiled_img.cubin) // 4
 
-    compiled = lowered.compile()
+    with uncached():
+        compiled = lowered.compile()
     exec_pkg = ahead.Executable.of(compiled)
     assert exec_pkg.kernel_bundle is not None
     schema_ver, bundle_digests = _rime.inspect_kernel_bundle(exec_pkg.kernel_bundle)
@@ -301,10 +303,11 @@ def test_gpu_abi_fresh_rank_empty_cache_ahead(tmp_path) -> None:
     def gpu_gemm(a: jax.Array, b: jax.Array) -> jax.Array:
         return _rime.gemm_bf16_leaf(a, b, target_sm=target_sm, platform="cuda", compiled_image=compiled_img)
 
-    compiled = gpu_gemm.lower(
-        jax.ShapeDtypeStruct((32, 48), jnp.bfloat16),
-        jax.ShapeDtypeStruct((48, 32), jnp.bfloat16),
-    ).compile()
+    with uncached():
+        compiled = gpu_gemm.lower(
+            jax.ShapeDtypeStruct((32, 48), jnp.bfloat16),
+            jax.ShapeDtypeStruct((48, 32), jnp.bfloat16),
+        ).compile()
     bundle_file = tmp_path / "gpu_single.dew-aot"
     bundle_file.write_bytes(ahead.filed(ahead.Executable.of(compiled)))
 

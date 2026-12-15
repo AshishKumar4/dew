@@ -21,7 +21,7 @@ from dew.algebra import bits
 from dew.nn.kernels.templates import product as product_formats, swizzling
 
 if TYPE_CHECKING:
-    from dew.nn.kernels.templates.cost import Work
+    from dew._rime.facts import Work
 
 NVFP4_GROUP = product_formats.NVFP4.depth * 32 // bits.E2M1.width
 """Dew: the depths an NVFP4 matrix's staged order groups (`nvfp4_staged_depth`): a block's depth of word rows

@@ -151,7 +151,7 @@ def test_a_launchs_seconds_price_its_hooks_special_functions_its_prologues_once_
     tile walks (256 columns a tile) at the device's special-function rate; a logistic epilogue at least one
     a value it stores (`MosaicGmm._hook_seconds`). Priced at none, the fusion took the prologue in and the
     launch ran 920 us, bound by its special functions."""
-    from dew.nn.kernels.templates import cost
+    from dew._rime import facts as cost
     from dew.nn.kernels.templates.hooks import Hook, Side
 
     rows, depth, width, bf16 = 24576, 256, 8192, jnp.dtype(jnp.bfloat16)

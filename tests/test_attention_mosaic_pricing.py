@@ -325,7 +325,8 @@ def test_a_fused_backwards_scope_is_its_own_forms_whether_or_not_it_folds():
 
 def test_backward_and_liveness_caches_match_fresh():
     """`BackwardTiles.dkv`, `_BACKWARD_SCOPES`, and `liveness._shaped_words` caches match fresh values."""
-    from dew.nn.kernels.templates import attention_mosaic_registers, cost, emission, liveness, resources
+    from dew._rime import facts as cost
+    from dew.nn.kernels.templates import attention_mosaic_registers, emission, liveness, resources
 
     plain = attention_mosaic.BackwardTiles(64, 64, 2, 1, family=WGMMA)
     fed = dataclasses.replace(plain, family="wgmma.fed", consumers=2)

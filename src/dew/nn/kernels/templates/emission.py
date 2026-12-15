@@ -36,21 +36,8 @@ from jax.experimental.pallas import triton as pltriton
 from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew import _records
-from dew.nn import derivative_kinds, programs
-from dew.nn.division_primitive import correctly_rounded_divide_p
-from dew.nn.kernels import generation, launches, multiprocessor, targets
-from dew.nn.kernels.templates import (
-    inline_work,
-    kept_lowerings,
-    liveness,
-    provenance,
-    ranges,
-    report,
-    resources,
-    synchronous,
-    transfer_work,
-)
-from dew.nn.kernels.templates.cost import (
+from dew._rime import facts as multiprocessor
+from dew._rime.facts import (
     ISSUED_UNITS,
     Chain,
     Stated,
@@ -67,17 +54,7 @@ from dew.nn.kernels.templates.cost import (
     stored_bytes,
     units as unit_seconds,
 )
-from dew.nn.kernels.templates.count_refs import (
-    Arrivals,
-    Barrier,
-    Buffer,
-    Groups,
-    barrier_of,
-    buffer_of,
-    dma_slot,
-)
-from dew.nn.kernels.templates.emitted import Choice, Emitted, Ending, Loop, Role, mean, merged_walk
-from dew.nn.kernels.templates.operation_work import (
+from dew._rime.op_work import (
     ACCURATE_FORMS,
     APPROXIMATE_FORMS,
     APPROXIMATED,
@@ -90,6 +67,30 @@ from dew.nn.kernels.templates.operation_work import (
     laid_reduction,
     operation_work,
 )
+from dew.nn import derivative_kinds, programs
+from dew.nn.division_primitive import correctly_rounded_divide_p
+from dew.nn.kernels import generation, launches, targets
+from dew.nn.kernels.templates import (
+    inline_work,
+    kept_lowerings,
+    liveness,
+    provenance,
+    ranges,
+    report,
+    resources,
+    synchronous,
+    transfer_work,
+)
+from dew.nn.kernels.templates.count_refs import (
+    Arrivals,
+    Barrier,
+    Buffer,
+    Groups,
+    barrier_of,
+    buffer_of,
+    dma_slot,
+)
+from dew.nn.kernels.templates.emitted import Choice, Emitted, Ending, Loop, Role, mean, merged_walk
 from dew.telemetry.instrumentation import BOUNDED, UNSIZED
 
 _log = logging.getLogger(__name__)
@@ -311,7 +312,7 @@ _TO_TENSOR_MEMORY = frozenset({gpu.async_copy_smem_to_tmem_p, gpu.async_copy_sca
 def _unread(work: Work) -> Work:
     """`work` with no copies' reads counted (`Work.device_reads`): a trip's that no bound every trip makes
     holds (`_Counting.loop`)."""
-    return dataclasses.replace(work, device_reads=())
+    return work.replace(device_reads=())
 
 
 def _folded(equation, operands: list) -> list:
@@ -494,7 +495,7 @@ def _product(equation) -> Work:
     if equation.primitive is not gpu.wgmma_ref_p:
         return work
     instructions = -(-m // 64) * -(-n // 256) * -(-k * jnp.dtype(dtype).itemsize // 32)
-    return dataclasses.replace(work, control=instructions * resources.THREADS)
+    return work.replace(control=instructions * resources.THREADS)
 
 
 def _mma(acc, lhs, rows: int | None) -> Work:
@@ -507,7 +508,7 @@ def _mma(acc, lhs, rows: int | None) -> Work:
         m = min(m, max(0, -(-int(rows) // 16) * 16))
     depth = 8 if dtype == jnp.float64 else 32 // dtype.itemsize
     instructions = m // 16 * (n // 8) * (k // depth)
-    return dataclasses.replace(_tensor(dtype, 2 * m * n * k), control=instructions * inline_work.WARP)
+    return _tensor(dtype, 2 * m * n * k).replace(control=instructions * inline_work.WARP)
 
 
 def _columns(equation) -> float:
@@ -617,7 +618,7 @@ def _walked_at(walk: int | None, at: int) -> int | None:
 
 def _past(work: Work, base: Work) -> Work:
     """`work`'s units past `base`'s, its paths none (a walk's ends' corrections, `Role.ends`)."""
-    return dataclasses.replace(work + repeated(base, -1), chains=())
+    return (work + repeated(base, -1)).replace(chains=())
 
 
 Number = int | bool
@@ -1507,7 +1508,7 @@ class _Counting:
         self.ordered &= steady.ordered
         self.walks.extend(_unread(walk) if consulted or not runs else walk for walk in steady.walks)
         self.proven.extend([None] * len(steady.walks))
-        work = dataclasses.replace(mean([steady.loops[-1].work, odd.loops[-1].work]), device_reads=reads)
+        work = mean([steady.loops[-1].work, odd.loops[-1].work]).replace(device_reads=reads)
         found = Loop(work, steady.loops[-1].marks, steady.loops[-1].tiles, steady.loops[-1].streams,
                      tiled=mean([steady.loops[-1].tiled, odd.loops[-1].tiled]))
         # Its steps a program where every trip is its steady one, marking alike (`_proven`).
@@ -2028,7 +2029,7 @@ def _shared(arms: Sequence[Work], issued: float) -> Work:
     idle, issuing = arms
     envelope = most(arms)
     mean = repeated(idle, 1 - issued) + repeated(issuing, issued)
-    return dataclasses.replace(mean, span=envelope.span, chains=envelope.chains)
+    return mean.replace(span=envelope.span, chains=envelope.chains)
 
 
 def built_with(cost: pl.CostEstimate | Stated | None) -> pl.CostEstimate | None:
@@ -2295,7 +2296,7 @@ def launched_from(counted: Emitted, stated: Stated, programs: int, buffers: Mapp
     # A Mosaic GPU program's warps: a core map's (`plgpu.kernel`) or a call compiled with Mosaic GPU's
     # parameters (`forms_of`); a Triton program's every warp, each issuing its one body (`triton_warps`);
     # another backend's unknown.
-    return Launched(dataclasses.replace(work, issue_excess=max(0.0, issue_slots(work) - issuing)),
+    return Launched(work.replace(issue_excess=max(0.0, issue_slots(work) - issuing)),
                     _warps(counted) if mosaic else float(warps or 0), counted.live)
 
 

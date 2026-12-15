@@ -34,8 +34,9 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import vector as vector_dialect
 
+from dew._rime import facts as cost
 from dew.nn.kernels import generation, short_conv, targets, tuning
-from dew.nn.kernels.templates import cost, mosaic, outputs, resources, rings, scan, swizzling
+from dew.nn.kernels.templates import mosaic, outputs, resources, rings, scan, swizzling
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.precision import compensated_add, logistic_and_slope, logistic_value
 

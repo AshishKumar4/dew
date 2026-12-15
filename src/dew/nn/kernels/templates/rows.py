@@ -19,8 +19,9 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as gpu, triton
 
+from dew._rime import facts as cost
 from dew.nn.kernels import generation, launches, targets
-from dew.nn.kernels.templates import across, bundles, cost, mosaic, outputs, resources, rings, scan
+from dew.nn.kernels.templates import across, bundles, mosaic, outputs, resources, rings, scan
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.sharding import varied_alike
 

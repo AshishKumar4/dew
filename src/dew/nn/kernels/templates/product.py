@@ -15,10 +15,10 @@ import numpy as np
 from flax.typing import Dtype
 
 from dew import _facts
+from dew._rime.op_work import eight
 from dew.nn import programs
 from dew.nn.float_bits import widened_exactly
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates.product_modes import eight
 from dew.nn.nested import nested
 from dew.nn.precision import accumulated, exact_products, float64_sum, products_dtype
 from dew.nn.precision_values import asks_default_precision, half

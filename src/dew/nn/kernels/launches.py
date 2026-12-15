@@ -28,7 +28,7 @@ def triton_rules() -> dict:
 
     from dew.algebra import scaled
     from dew.nn import derivatives, division
-    from dew.nn.kernels.templates.operation_work import reduced_precision
+    from dew._rime.op_work import reduced_precision
 
     with _REGISTERING:
         derivatives.triton_lowerings()
@@ -66,7 +66,7 @@ def mosaic_gpu_rules() -> dict:
 
     from dew.algebra import scaled
     from dew.nn import division
-    from dew.nn.kernels.templates.operation_work import reduced_precision
+    from dew._rime.op_work import reduced_precision
 
     with _REGISTERING:
         _register_mosaic_gpu(jax.lax.reduce_precision_p, reduced_precision)

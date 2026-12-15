@@ -149,8 +149,9 @@ def _counted_alike(traced, config: tiling.Tiles, walk=None):
     launch as its costing counted it (`emission.launched_of`: its work, the warps its issue spreads over, its
     live registers) over the walk, its buffers and grid, where classes not alike keep the busiest
     warpgroup's work and move the warps (rows 16062, 16238)."""
+    from dew._rime import facts as cost
     from dew.nn import programs
-    from dew.nn.kernels.templates import cost, emission
+    from dew.nn.kernels.templates import emission
 
     alike = pricing.alike(config, pricing.family_of(config, jnp.bfloat16), rewriting=0, tail=False,
                           gradient=None if walk is None else jnp.bfloat16)

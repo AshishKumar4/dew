@@ -391,7 +391,7 @@ max-statements = 75
 
 
 [tool.ruff.lint.isort]
-known-first-party = ["dew", "_dew_torch"]
+known-first-party = ["dew", "_dew_torch", "_rime"]
 # conftest sets the lane's environment (lane_environment.configured) before JAX reads it.
 force-to-top = ["lane_environment"]
 # `from x import A as B, C` is one line in this tree; splitting it per alias

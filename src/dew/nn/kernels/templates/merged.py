@@ -36,6 +36,7 @@ from jax.interpreters import batching, mlir
 from numpy.typing import DTypeLike
 
 from dew import _cache
+from dew._rime import facts as cost
 from dew.algebra import windows
 from dew.nn import programs
 from dew.nn.decode_geometry import ungrouped_rows
@@ -44,7 +45,6 @@ from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import generation, launches, selection, targets, tuning
 from dew.nn.kernels.templates import (
     attention_algebra as algebra,
-    cost,
     emission,
     emitted,
     merged_mosaic,

@@ -58,6 +58,7 @@ from jax.extend import core as jcore
 from jax.typing import DTypeLike
 
 from dew import _cache, _records
+from dew._rime import facts as _rime_facts
 from dew.algebra._proofs import (
     APART_BOUNDED,
     NOTHING,
@@ -700,6 +701,9 @@ def _parameter_key_other(value, kind: type, seen: set[int]) -> Hashable:
         # Its partitions as it states them: unpacking a spec with unreduced or reduced axes is refused.
         return ("partitions", _parameter_key(value.partitions, seen), _parameter_key(value.unreduced, seen),
                 _parameter_key(value.reduced, seen), _parameter_key(value.unreduced_kind, seen))
+    if isinstance(value, _rime_facts.VALUE_TYPES):
+        _, arguments = value.__reduce__()
+        return "rime", _named(kind), _parameter_key(arguments, seen)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return _dataclass_param_key(value, kind, seen, lambda part: _parameter_key(part, seen))
     if (boxed := _container_param_key(value, kind, lambda part, _: _parameter_key(part, seen), seen,
@@ -921,6 +925,8 @@ def _in_process_param_key(value, opaques: list[Hashable] | None, *, reject_devic
     if isinstance(value, (types.FunctionType, types.BuiltinFunctionType)):
         return _opaque_parameter(_named(kind), value, opaques)
     active = set() if seen is None else seen
+    if isinstance(value, _rime_facts.VALUE_TYPES):
+        return "rime", _named(kind), value
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return _dataclass_param_key(
             value, kind, active,

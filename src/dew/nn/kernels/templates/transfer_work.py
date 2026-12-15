@@ -11,8 +11,8 @@ from jax._src.state import indexing, primitives as state, types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu.launch_context import CopyPartition, OOBFillMode
 
-from dew.nn.kernels import multiprocessor
-from dew.nn.kernels.templates.cost import Chain, Work
+from dew._rime import facts as multiprocessor
+from dew._rime.facts import Chain, Work
 
 ACCESSES = frozenset({state.get_p, gpu.load_p, state.swap_p, gpu.store_p})
 """A thread's reads of a ref into registers and its writes of one from them (`accessed`)."""

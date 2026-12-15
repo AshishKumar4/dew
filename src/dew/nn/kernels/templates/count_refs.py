@@ -13,9 +13,9 @@ from jax._src.pallas.mosaic import core as tpu_core
 from jax._src.pallas.mosaic_gpu import core as gpu_core
 from jax._src.state import types as state_types
 
+from dew._rime.facts import Chain, Work
 from dew.nn import programs
 from dew.nn.kernels.templates import transfer_work
-from dew.nn.kernels.templates.cost import Chain, Work
 
 
 @dataclasses.dataclass(frozen=True)

@@ -31,12 +31,10 @@ from dew.nn.kernels.templates import (
     axes,
     band,
     bundles,
-    cost,
     handoffs,
     layout,
     mosaic,
     operands,
-    operation_work,
     outputs,
     placed,
     resources,
@@ -72,7 +70,8 @@ from dew.nn.kernels.templates.attention import (
     shared_place,
     worded,
 )
-from dew.nn.kernels.templates.cost import SegmentSteps, Stated
+from dew._rime import facts as cost, op_work as operation_work
+from dew._rime.facts import SegmentSteps, Stated
 from dew.nn.kernels.templates.hooks import Side
 from dew.nn.programs import branches, called, equations, is_inlined_call, live, on_tile
 from dew.telemetry.instrumentation import UNSIZED

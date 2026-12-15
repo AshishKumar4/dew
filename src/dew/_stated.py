@@ -36,6 +36,9 @@ from jaxlib._jax import PjitFunction
 
 from dew import _rime, _sources
 from dew._records import JSON
+from dew._rime import facts as _rime_facts
+
+_RIME_VALUE_TYPES = (*_rime_facts.VALUE_TYPES, _rime_facts.TargetHandle)
 
 # NodeKind tags matching `rust/crates/rime-canon/src/graph.rs`.
 _K_NULL = 0
@@ -826,6 +829,9 @@ class _CanonWalker:
                 self._push_children(nid, [(_reads_synthetic(cur, cur_at, entry), cur_at, entry)],
                                     use_known=use_known)
             return nid
+        if isinstance(cur, _RIME_VALUE_TYPES):
+            payload = f"{type(cur).__module__}.{type(cur).__qualname__}\0{cur!r}".encode()
+            return self.session.alloc_node(_K_NATIVE, payload)
         if _sources.generated_instance(cur):
             nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_RECORD, payload=b"")
             if inserted:
