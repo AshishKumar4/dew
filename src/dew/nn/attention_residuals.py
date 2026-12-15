@@ -494,6 +494,10 @@ class SpanState:
             self.finished, (out - self.opened).astype(self.finished.dtype), index, 0)
         return SpanState(out, finished, written, index + 1)
 
+    def carried(self, out: jax.Array) -> SpanCarry:
+        """The stream past the sub-block that ends at `out` beside the state past it (`closed`)."""
+        return SpanCarry(out, self.closed(out))
+
 
 class SpanCarry(NamedTuple):
     """The stream and its `SpanState`, what a scan over a residual-read pass's sub-blocks carries and returns
@@ -538,12 +542,22 @@ class SpanReads:
         if self.parameters is None:
             return None
         assert state.finished is not None
-        slots = state.finished.shape[0] - 1
-        sources = (*self.fixed, *(state.finished[slot] for slot in range(slots)))
-        valid = jnp.concatenate([jnp.ones((len(self.fixed),), jnp.float32),
-                                 (jnp.arange(slots) < state.index).astype(jnp.float32)])
-        return PeriodReads(sources, state.opened, jnp.asarray(self.weights, jnp.float32), valid, parameters,
-                           0, self.eps, self.scaled, self.differential)
+        return span_reading(self, self.fixed, self.weights, state.opened, state.finished, state.index,
+                            parameters)
+
+
+def span_reading(bank: SpanReads, fixed: tuple[jax.Array, ...], weights: jax.Array | None, opened: jax.Array,
+                 finished: jax.Array, index: jax.Array, parameters) -> PeriodReads:
+    """The reads of a sub-block of `bank`'s pass (its form: `eps`, `scaled`, `differential`), the
+    `index`th, opened at `opened`, over the stream's `fixed` sources and the pass's `finished` sub-blocks'
+    offsets `[blocks, ...]` (those from `index` on read as none) under the reads' row `weights`, its
+    layers' rows `parameters`: its sources the fixed ones and every finished slot but the last."""
+    slots = finished.shape[0] - 1
+    sources = (*fixed, *(finished[slot] for slot in range(slots)))
+    valid = jnp.concatenate([jnp.ones((len(fixed),), jnp.float32),
+                             (jnp.arange(slots) < index).astype(jnp.float32)])
+    return PeriodReads(sources, opened, jnp.asarray(weights, jnp.float32), valid, parameters, 0, bank.eps,
+                       bank.scaled, bank.differential)
 
 
 @struct.dataclass

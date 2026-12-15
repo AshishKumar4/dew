@@ -1243,6 +1243,54 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
                     seeds=UNROLLED_SEEDS, truth_fn=_logits_and_gradients(plain.clone(dtype=jnp.float64)))
 
 
+@attending("reference")
+def test_a_residual_read_passs_reverse_reaches_what_its_sub_blocks_sow():
+    """A training step's later residual-read passes over expert layers, each pass's two sub-blocks of three
+    one scan of their period on the write-once reverse (`spanned.spanned_run`), a loss reading what its
+    routers sow (their scores' squares summed beside the logits, a balance loss's input): in float64, its
+    output and its parameters' gradients those of the same passes traced a sub-block at a time (an inference
+    call's) within float64's rounding of their computation (`assert_computes_the_oracle`), its reverse
+    taking the cotangent of what each sub-block sows beside its output's, where it took its output's alone
+    (its experts' gradients off by their own size)."""
+    from arm_arithmetic import float64_held
+    from reference_error import assert_computes_the_oracle, chain_roundings
+    from test_residual_reads import moved_reads
+
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.moe import ROUTER_COLLECTION
+
+    narrow = tiny(num_layers=6, dtype="float32", mixture=Mixture(experts=4, top_k=2),
+                  loop=Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3))))
+    model = narrow.clone(dtype=jnp.float64)
+
+    def results(*, train: bool):
+        def output(params, rest, ids):
+            variables = {**rest, "params": params}
+            logits, sown = model.apply(variables, ids, train=train, mutable=[ROUTER_COLLECTION])
+            scores = [leaf for leaf in jax.tree.leaves(sown) if jnp.issubdtype(leaf.dtype, jnp.inexact)]
+            return logits + sum(jnp.sum(jnp.square(leaf)) for leaf in scores)
+
+        def run(params, rest, ids, cotangent):
+            out, pull = jax.vjp(lambda params: output(params, rest, ids), params)
+            return out, pull(cotangent)
+
+        return jax.jit(run)
+
+    rng = np.random.default_rng(16804)
+    ids = jnp.asarray(rng.integers(0, VOCAB, (2, 16)), jnp.int32)
+    variables = moved_reads(nn.unbox(narrow.init(jax.random.key(0), ids)), 0)
+    rest = {name: tree for name, tree in variables.items() if name != "params"}
+    with jax.enable_x64(new_val=True):
+        given = (*float64_held((variables["params"], rest)), ids,
+                 float64_held(rng.standard_normal((2, 16, VOCAB))))
+        apart = results(train=False)
+        roundings = chain_roundings(jax.make_jaxpr(apart)(*given))
+        spanned = jax.tree.leaves(results(train=True)(*given))
+        for ours, traced in zip(spanned, jax.tree.leaves(apart(*given)), strict=True):
+            assert_computes_the_oracle(np.asarray(ours), np.asarray(traced), "a residual-read pass's span",
+                                       roundings=roundings)
+
+
 def _first_layer_traces(function, *args):
     calls = []
 
@@ -1379,6 +1427,43 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_com
     assert_as_exact(_logits_and_gradients(looped), dew_path(_logits_and_gradients(looped, train=False)), draw,
                     "a residual-read pass's sub-blocks scanned and traced apart", seeds=UNROLLED_SEEDS,
                     truth_fn=_logits_and_gradients(model(3, jnp.float64)))
+
+
+def test_a_residual_read_passs_reverse_keeps_each_sub_blocks_offset_once():
+    """A training step of a loop whose later passes read their residuals a sub-block at a time, each pass's
+    sub-blocks one scan of their period (`spanned.spanned_run`): the scans' forwards keep, a sub-block,
+    what does not grow with the pass's sub-blocks (the stream it opened at, its written offset), at four
+    sub-blocks a pass as at six; JAX's reverse of the scan carrying the finished offsets kept every source
+    at every sub-block, n times n of them, and copied the carried offsets at each write (row 16804)."""
+    import math
+
+    from jax.core import ShapedArray
+
+    from dew.nn.programs import equations
+
+    reads = ResidualReads(4, TimeReads(3), previous_weight=0.5)
+
+    def kept(blocks: int) -> int:
+        layers = 4 * (blocks + 1)
+        model = tiny(num_layers=layers, dtype="float32", kinds=DELTA_NETS,
+                     layer_types=(("linear_attention",) * 3 + ("full_attention",)) * (blocks + 1),
+                     loop=Loop(3, layers=(4, layers), step_norm=False, rule=reads))
+        ids = jnp.zeros((2, 8), jnp.int32)
+        tree = jax.eval_shape(model.init, jax.random.key(0), ids)
+
+        def loss(params):
+            return jnp.sum(model.apply({**tree, "params": params}, ids, train=True))
+
+        scans = [equation for equation in equations(jax.make_jaxpr(jax.grad(loss))(tree["params"]).jaxpr)
+                 if equation.primitive is jax.lax.scan_p and equation.params["length"] == blocks
+                 and not equation.params["reverse"]]
+        assert scans
+        # Each value the scans stack, a sub-block each, read a sub-block at a time.
+        stacked = [out.aval for equation in scans for out in equation.outvars]
+        return sum(math.prod(aval.shape[1:]) for aval in stacked
+                   if isinstance(aval, ShapedArray) and aval.shape[:1] == (blocks,))
+
+    assert kept(4) == kept(6)
 
 
 @pytest.mark.parametrize("form", ["plain", "adapted", "watched"])
