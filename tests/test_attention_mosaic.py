@@ -832,6 +832,10 @@ def test_the_backward_is_on_par_interpreted():
     # Keys first at width 128 over two slots of queries, its whole-width dQ stage past an H100's block: its
     # adds a strip at a time (`fused_dq_columns`).
     _check_backward("causal", (1, 256, 2, 1), (("sm90", "fused-keys-first"),), interpret=True, width=128)
+    # A key head's group of four query heads walked in turn, its dK/dV summed in the walk (`walked_group`),
+    # where its key heads' programs fill the GPU: a GPU of one multiprocessor's here.
+    lone = dataclasses.replace(targets.TARGETS["sm90"], multiprocessors=1)
+    _check_backward("causal", (1, 128, 4, 1), ((lone, "fused-keys-first"),), interpret=True, width=64)
     # Each key head its own query head's on the fused launch (the folded form's): dQ's interpreted copies as
     # many as dK/dV's pair.
     for tokens, block_q in ((128, 64), (256, 128)):

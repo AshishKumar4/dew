@@ -60,9 +60,9 @@ def _placed_forward(tiles: attention_mosaic.Tiles, spans: template.KeySpans):
     return forward
 
 
-def _placed_backward(tiles: attention_mosaic.BackwardTiles, spans: template.KeySpans):
+def _placed_backward(tiles: attention_mosaic.BackwardTiles, spans: template.KeySpans, target="sm100"):
     def backward(query, key, dout, residuals):
-        with generation.assumed("sm100"), _pinned(backward=tiles):
+        with generation.assumed(target), _pinned(backward=tiles):
             return attention_mosaic.backward(query, key, key, spans, None, dout, residuals=residuals,
                                              accurate=False, interpret=False)
 
@@ -504,6 +504,18 @@ def test_the_shared_keys_chunks_backward_at_width_256_holds_check_1_interpreted(
                     "tcgen05.chunks shared-keys d256 gated packed GQA backward", seeds=SEEDS)
 
 
+@INTERPRETS
+def test_a_keys_first_walk_of_each_key_heads_group_holds_check_1_interpreted():
+    """A B200's keys-first dK/dV walk of a GQA call takes its key head's group of query heads in turn, one
+    walk of their steps, their sums in tensor memory across them (`walked_group`, on a GPU of one
+    multiprocessor so its key heads' programs fill it): fused and as two launches it holds Check 1."""
+    lone = dataclasses.replace(generation.gpu_target("sm100"), multiprocessors=1)
+    spans = template.spans(256, 256, 1, **CALLS["causal"])
+    for tiles in (KEYS_TILES["fused"], KEYS_TILES["two launches"]):
+        _check_spans("causal", spans, (1, 256, 4, 1), interpret=True, backward=True, pins=(None, tiles),
+                     target=lone)
+
+
 def test_a_fused_walks_dq_ring_and_its_reducer_hold_every_property_in_every_interleaving():
     """Fused keys-first backward (`KEYS_TILES["fused"]`) dQ ring + reducer warps hold every interleaving."""
     from ring_protocol import explore, programs
@@ -517,6 +529,25 @@ def test_a_fused_walks_dq_ring_and_its_reducer_hold_every_property_in_every_inte
     residuals = jax.tree.map(lambda shaped: jnp.zeros(shaped.shape, shaped.dtype), tuple(residuals))
     threads, arrivals = programs(_placed_backward(KEYS_TILES["fused"], spans), query, key, query, residuals,
                                  threads=3)
+    assert explore(threads, arrivals) > 0
+
+
+def test_a_fused_walk_of_each_key_heads_group_holds_every_property_in_every_interleaving():
+    """A fused keys-first walk of a key head's group of two query heads (`walked_group`, on a GPU of one
+    multiprocessor): its loader's, issuer's, compute warpgroups' and dQ reducers' turns run on from one
+    head's steps into the next's, every interleaving holding."""
+    from ring_protocol import explore, programs
+
+    query, key = jnp.ones((1, 128, 2, 64), jnp.bfloat16), jnp.ones((1, 128, 1, 64), jnp.bfloat16)
+    spans = template.spans(128, 128, 1, **CALLS["causal"])
+    with generation.assumed("sm100"), _pinned(attention_mosaic.Tiles(64, 64, 2, 2, family="tcgen05.chunks")):
+        _, *residuals = jax.eval_shape(lambda q, k, v: attention_mosaic.forward(
+            q, k, v, spans, None, residuals=template.Kept.SPLIT), query, key, key)
+
+    residuals = jax.tree.map(lambda shaped: jnp.zeros(shaped.shape, shaped.dtype), tuple(residuals))
+    lone = dataclasses.replace(generation.gpu_target("sm100"), multiprocessors=1)
+    threads, arrivals = programs(_placed_backward(KEYS_TILES["fused"], spans, lone), query, key, query,
+                                 residuals, threads=3)
     assert explore(threads, arrivals) > 0
 
 
