@@ -160,3 +160,9 @@ MOVES: contextvars.ContextVar[bool] = contextvars.ContextVar("moves", default=Tr
 """Whether the launch being traced moves registers between its roles (`resources.RegisterModel.moves`): its
 schedule raises and lowers them (`handoffs.Schedule.run`) where its consumers' need passes the program's
 entry share, and leaves every warpgroup at that share otherwise."""
+
+MOVED: contextvars.ContextVar[dict[int, set[str]] | None] = _cache.untraced(
+    contextvars.ContextVar("moved", default=None))
+"""The roles the launch being traced moves its warps' registers for, by the count each moves to, as its
+schedule moves them (`handoffs.Schedule.run`), which its kernel's machine code names its roles by
+(`sass.moved_roles`); None outside a launch's trace. Read by no trace (`dew._cache.untraced`)."""

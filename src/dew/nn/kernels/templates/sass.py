@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+from collections.abc import Collection, Mapping
 from pathlib import Path
 
 _log = logging.getLogger(__name__)
@@ -90,31 +91,74 @@ def sass_listing(elf: bytes) -> str | None:
 
 
 PRODUCER, CONSUMERS = "producer", "consumers"
-"""A warpgroup-specialized kernel's roles, as its SASS places them (`spilled_roles`)."""
+"""A warpgroup-specialized kernel's roles, as its SASS places them (`spilled_roles`): its lowered
+warpgroup's (its producer's, its issuer's and its other warp roles') and its raised roles' (its consumers', a
+correction's, a dQ reader's)."""
+
+type RoleMoves = Mapping[int, frozenset[str]]
+"""The roles a kernel moves its warps' registers to each count for (`moved_roles`), by the count: what names
+the role whose code follows each of its moves, which no longer goes one way a role (a lowered warpgroup's
+issuer raised past its entry share, a dQ reader lowered below it; `handoffs.Schedule.run`)."""
+
+_MOVED: dict[str, dict[int, frozenset[str]]] = {}
+_MOVED_LOCK = threading.Lock()
+
+
+def moved_roles(kernel: str, moves: Mapping[int, Collection[str]]) -> None:
+    """Record that the kernel `kernel` (its traced name, `assembled.launch_name`'s) moves its warps' registers
+    to each count of `moves` for its roles there, as its schedule traced them (`handoffs.Schedule.run`); a
+    count moved to for two roles is either's (two traces of one name joined alike)."""
+    with _MOVED_LOCK:
+        held = _MOVED.setdefault(kernel, {})
+        for count, roles in moves.items():
+            held[count] = held.get(count, frozenset()) | frozenset(roles)
+
+
+def roles_moved(kernel: str) -> RoleMoves | None:
+    """The roles the kernel `kernel` moves its registers for, by count (`moved_roles`); None where this
+    process traced none of its schedule's moves."""
+    with _MOVED_LOCK:
+        held = _MOVED.get(kernel)
+        return None if held is None else dict(held)
 
 
 _SPILL_OPS = ("USETMAXREG", "STL", "LDL")
 _TMEM_OPS = ("LDTM", "STTM", "UTC")
 
 
-def spilled_roles(listing: str) -> tuple[str, ...]:
+def spilled_roles(listing: str, moves: RoleMoves | None = None) -> tuple[str, ...] | None:
     """The roles whose code a kernel's spill stands in, from nvdisasm's `listing`: each local-memory store
     and load (STL, LDL) the role of the last setmaxnreg before it, ptxas laying each role's branch out after
-    its own, the producer's drop (`USETMAXREG.DEALLOC`) or the consumers' raise (`USETMAXREG.TRY_ALLOC`); one
-    before either, a prologue's, neither role's (row 6744: a B200's decayed keys spilled after its producer's
-    drop to the least, an H100's output walk between the consumers' raise and the producer's drop)."""
+    its own, named by the count it moves to among its schedule's `moves` (`roles_moved`); one before any, a
+    prologue's, no role's (row 6744: a B200's decayed keys spilled after its producer's drop to the least, an
+    H100's output walk between the consumers' raise and the producer's drop). None where a move's count is
+    none of `moves`. A kernel no schedule of this process states (`moves` None) moves its producer down and
+    its consumers up (`USETMAXREG.DEALLOC`, `TRY_ALLOC`), which name its roles."""
     if "USETMAXREG" not in listing or ("STL" not in listing and "LDL" not in listing):
         return ()
-    roles, role = set(), None
+    roles: set[str] = set()
+    role: frozenset[str] = frozenset()
     for line in listing.splitlines():
         if not any(op in line for op in _SPILL_OPS) or not (found := _INSTRUCTION.search(line)):
             continue
         opcode = _parsed(found.group(2))[0]
         if opcode.startswith("USETMAXREG"):
-            role = PRODUCER if ".DEALLOC" in opcode else CONSUMERS
-        elif role is not None and opcode.split(".")[0] in ("STL", "LDL"):
-            roles.add(role)
+            if (moved := _moved_for(line, moves)) is None:
+                return None
+            role = moved
+        elif opcode.split(".")[0] in ("STL", "LDL"):
+            roles |= role
     return tuple(sorted(roles))
+
+
+def _moved_for(line: str, moves: RoleMoves | None) -> frozenset[str] | None:
+    """The roles a listing's register move (a USETMAXREG `line`) is for: those its schedule moves to its
+    count for (`moves`), else, with no schedule's, the producer's for a drop and the consumers' for a raise;
+    None for a count `moves` holds none of."""
+    if moves is None:
+        return frozenset({PRODUCER if ".DEALLOC" in line else CONSUMERS})
+    found = _RECONFIGURED.search(line)
+    return None if found is None else moves.get(int(found.group(2), 0))
 
 
 _RECONFIGURED = re.compile(r"\bUSETMAXREG\.(DEALLOC|ALLOC|TRY_ALLOC)\S*\s+(?:UP\d+,\s*)?(0x[0-9a-f]+|\d+)")
@@ -135,15 +179,24 @@ def uses_tmem(listing: str) -> bool:
                if any(op in line for op in _TMEM_OPS) and (found := _INSTRUCTION.search(line)))
 
 
-def reconfigured(listing: str) -> tuple[int | None, int | None]:
-    """The registers a kernel's machine code (nvdisasm's `listing`) lowers its producer to and raises its
-    consumers to: its first USETMAXREG deallocation's and allocation's (a try's too) counts, as its PTX's
-    `setmaxnreg.dec` and `.inc` state them; None for one it makes none of."""
+def reconfigured(listing: str, moves: RoleMoves | None = None) -> tuple[int | None, int | None]:
+    """The registers a kernel's machine code (nvdisasm's `listing`) moves its lowered warpgroup to and raises
+    its consumers to: by its schedule's `moves` (`roles_moved`), its producer's count and its raised roles'
+    most; with none, its first USETMAXREG deallocation's and allocation's (a try's too) counts, as its PTX's
+    `setmaxnreg.dec` and `.inc` state them. None for one it makes none of."""
     if "USETMAXREG" not in listing:
         return None, None
     found: dict[str, int] = {}
     for kind, count in _RECONFIGURED.findall(listing):
-        found.setdefault("dec" if kind == "DEALLOC" else "inc", int(count, 0))
+        moved = int(count, 0)
+        if moves is None:
+            found.setdefault("dec" if kind == "DEALLOC" else "inc", moved)
+            continue
+        roles = moves.get(moved, frozenset())
+        if PRODUCER in roles:
+            found.setdefault("dec", moved)
+        if CONSUMERS in roles:
+            found["inc"] = max(found.get("inc", 0), moved)
     return found.get("dec"), found.get("inc")
 
 

@@ -639,6 +639,17 @@ def test_counted_registers_and_sass_disassembly_contracts(monkeypatch):
                "/*0020*/ USETMAXREG.TRY_ALLOC 0xe8 ;\n/*0030*/ LDL R6, [R2] ;")
     assert sass.spilled_roles(spilled) == (sass.CONSUMERS, sass.PRODUCER)
     assert sass.reconfigured(spilled) == (40, 232)
+    # A schedule moving its lowered warpgroup up past the entry share (an issuer's 152) and a raised role
+    # below it (a dQ reader's 72): each move named by its count's role, whichever way it goes, one moving to
+    # a count its schedule states none of unread.
+    moves = {0x98: frozenset({sass.PRODUCER}), 0x48: frozenset({sass.CONSUMERS}),
+             0x80: frozenset({sass.CONSUMERS})}
+    issuer = ("/*0000*/ USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 0x98 ;\n/*0010*/ STL [R2], R4 ;\n"
+              "/*0020*/ USETMAXREG.DEALLOC 0x48 ;\n/*0030*/ FFMA R0, R1, R2, R3 ;\n"
+              "/*0040*/ USETMAXREG.TRY_ALLOC 0x80 ;\n")
+    assert sass.spilled_roles(issuer, moves) == (sass.PRODUCER,)
+    assert sass.reconfigured(issuer, moves) == (152, 128)
+    assert sass.spilled_roles(issuer.replace("0x98", "0x90"), moves) is None
     assert sass.uses_tmem("/*0000*/ LDTM.16dp256bit.x4 R4, [UR4] ;")
     assert not sass.uses_tmem("/*0000*/ FFMA R0, R1, R2, R3 ;")
     faulty = (".L_loop:\n/*0000*/ R2UR UR4, R2 ;\n/*0010*/ BRA.U.ANY `(.L_loop)` ;\n.L_mma:\n"

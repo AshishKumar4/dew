@@ -17,8 +17,8 @@ from jax.experimental.mosaic.gpu.utils import WARPS_IN_WARPGROUP as WARPS
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels import targets
-from dew.nn.kernels.templates import resources, rings, swizzling
-from dew.nn.kernels.templates.bodies import MOVES, RESIDENT
+from dew.nn.kernels.templates import resources, rings, sass, swizzling
+from dew.nn.kernels.templates.bodies import MOVED, MOVES, RESIDENT
 
 
 @dataclasses.dataclass(frozen=True)
@@ -366,6 +366,12 @@ class Schedule:
         # moving none splits nothing, so a split that would not hold refuses none of it.
         moving = MOVES.get()
         budgets = self.registers(programs) if moving else {}
+        if moving and (moved_to := MOVED.get()) is not None:
+            # The role each count is moved to for: the lowered warpgroup's the producer's, whichever way it
+            # moves, and a raised role's the consumers' (`sass.spilled_roles` names a spill's role by it).
+            for role in self.roles:
+                moved_to.setdefault(budgets[role.name], set()).add(
+                    sass.CONSUMERS if role.weight else sass.PRODUCER)
 
         def moved(name: str) -> None:
             # Each warpgroup moves one way from the share it launches with, to its own budget: setmaxnreg.inc
