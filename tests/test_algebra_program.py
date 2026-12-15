@@ -337,15 +337,12 @@ def test_a_program_the_rules_cannot_rewrite_is_kept_as_traced(tmp_path, monkeypa
     process's whole count too, past the scope) and its read a `hit`."""
     from jax.extend.core import Primitive
 
-    def stepped(x, step=lambda carry, row: (jnp.tanh(carry + row), carry * 2.0)):
-        return jax.lax.scan(step, x[0], x)[1]
-
     monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path))
     x = rows(4, (6, 8))[0]
     total = records.stored(process=True).get("miss", 0)
     with report.refusals():
-        before = jax.make_jaxpr(stepped)(x)
-        after = jax.make_jaxpr(algebra.rewritten(stepped, kernels=True))(x)
+        before = jax.make_jaxpr(_scanned)(x)
+        after = jax.make_jaxpr(algebra.rewritten(_scanned, kernels=True))(x)
         assert report.rewrites() == ()
         wrote = report.stored().get("miss", 0)
     # The scope's writes stay in the process's whole count after the scope drops its own.
@@ -356,7 +353,7 @@ def test_a_program_the_rules_cannot_rewrite_is_kept_as_traced(tmp_path, monkeypa
     program._STRUCTURAL_CLOSED.clear()
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "elsewhere"))
     counted = dict(report.stored())
-    jax.make_jaxpr(algebra.rewritten(lambda x: stepped(x, lambda c, r: (jnp.tanh(c + r), c * 2.0)),
+    jax.make_jaxpr(algebra.rewritten(lambda x: _scanned(x, lambda c, r: (jnp.tanh(c + r), c * 2.0)),
                                      kernels=True))(x)
     reread = list(program._STRUCTURAL_CLOSED.values())
     hits = report.stored().get("hit", 0) - counted.get("hit", 0)
@@ -624,6 +621,20 @@ def written_price(region: terms.Region, schedule) -> cost.Seconds:
                          cost_model=cost.model(region, schedule))[1]
 
 
+def _scanned(x, step=lambda carry, row: (jnp.tanh(carry + row), carry * 2.0)):
+    """A scan of a step no rule rewrites: each body the pass leaves as written (`program._closed`)."""
+    return jax.lax.scan(step, x[0], x)[1]
+
+
+def _stored_by(function, x) -> tuple[int, int]:
+    """The derivation store's hits and misses (`records.stored`) as `function` is traced over `x` rewritten,
+    its kernels taken (`algebra.rewritten`)."""
+    before = records.stored(process=True)
+    jax.make_jaxpr(algebra.rewritten(function, kernels=True))(x)
+    after = records.stored(process=True)
+    return after.get("hit", 0) - before.get("hit", 0), after.get("miss", 0) - before.get("miss", 0)
+
+
 def test_a_body_kept_as_written_is_read_back_whatever_the_process_tuned(tmp_path, monkeypatch):
     """The bodies the pass leaves as written are kept by what their rewrite reads, never by how many times the
     process's kernel picks changed (`_cache.KERNEL_TUNES`, a count no other process shares): those a
@@ -631,26 +642,30 @@ def test_a_body_kept_as_written_is_read_back_whatever_the_process_tuned(tmp_path
     warm restart's), each a hit and none walked again."""
     from dew import _cache
 
-    def stepped(x, step=lambda carry, row: (jnp.tanh(carry + row), carry * 2.0)):
-        return jax.lax.scan(step, x[0], x)[1]
-
     monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path))
     x = rows(4, (6, 8))[0]
-
-    def counted(function) -> tuple[int, int]:
-        before = records.stored(process=True)
-        jax.make_jaxpr(algebra.rewritten(function, kernels=True))(x)
-        after = records.stored(process=True)
-        return after.get("hit", 0) - before.get("hit", 0), after.get("miss", 0) - before.get("miss", 0)
-
     tunes = _cache.KERNEL_TUNES.get_global()
     _cache.KERNEL_TUNES.set_global(tunes + 1)
     try:
-        _, kept = counted(stepped)
+        _, kept = _stored_by(_scanned, x)
     finally:
         _cache.KERNEL_TUNES.set_global(tunes)
     program._STRUCTURAL_CLOSED.clear()
-    assert kept >= 1 and counted(lambda x: stepped(x, lambda c, r: (jnp.tanh(c + r), c * 2.0))) == (kept, 0)
+    assert kept >= 1 and _stored_by(lambda x: _scanned(x, lambda c, r: (jnp.tanh(c + r), c * 2.0)), x) == (
+        kept, 0)
+
+
+def test_a_compile_only_gpus_bodies_kept_as_written_are_read_back(tmp_path, monkeypatch):
+    """A program traced for a compile-only GPU (`generation.assumed` with its target's facts: a start compiled
+    ahead) keeps the bodies the pass leaves as written, its assumption stated by the choice context it was
+    rewritten in, and a trace holding none of them reads each back."""
+    monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path))
+    x = rows(4, (6, 8))[0]
+    with generation.assumed(setting.target("sm90"), portable=True):
+        _, kept = _stored_by(_scanned, x)
+        program._STRUCTURAL_CLOSED.clear()
+        assert kept >= 1 and _stored_by(lambda x: _scanned(x, lambda c, r: (jnp.tanh(c + r), c * 2.0)),
+                                        x) == (kept, 0)
 
 
 def test_a_rule_set_registered_after_a_rewrite_reaches_the_programs_rewritten_after_it(tmp_path):
