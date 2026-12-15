@@ -801,12 +801,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         # Formed once a tile, the one tile its legality, its planned resources, its walk's price and the
         # launch read.
         formed = functools.cache(functools.partial(self._staged, ba, target=target))
-        # Each tile's verdict and launch once a call (`tuning.once_a_call`), however many derivations of it
-        # weigh the tile (its filling areas', its program counts', its splits': a cold hybrid step's 448
-        # weighed 64,000 tiles), where no compile refused the call: a refusal reads the tile's ladder afresh.
+        # Each tile's verdict and launch once a call (`tuning.once_a_call`: a cold hybrid step's 448 weighed
+        # 64,000 tiles) by the call's identity, no tracer of its arguments held, where no compile refused it.
         held = not report.refusals_at(self, call, target) and not report.refusals_at(self, ba, target)
-        # Keyed by the call's identity (its arguments as described), never by its bound arguments, whose
-        # arrays are a trace's tracers, which a call's table would hold past it.
         identity = report._identity(self, call, target)
 
         def admitted(tile: tiling.Tiles) -> bool:
