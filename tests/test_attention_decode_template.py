@@ -3,7 +3,6 @@ fp32 parted decode, and per-generation compile/zero-glue gates."""
 
 import functools
 import math
-from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -236,9 +235,9 @@ def test_a_decode_step_of_key_lengths_launches_its_walk_and_merge_alone_on_an_h1
                                            accurate=True)
 
     compiled = lowered_for(step, (query, key, key, jax.ShapeDtypeStruct((8,), jnp.int32)), "sm90").compile()
-    proto: Any = hlo.module_proto(compiled.runtime_executable().hlo_modules()[0])
-    (entry,) = [computation for computation in proto.computations
-                if computation.id == proto.entry_computation_id]
+    module = hlo.walk(compiled.runtime_executable().hlo_modules()[0])
+    (entry,) = [computation for computation in module.computations
+                if computation.id == module.entry_computation_id]
     opcodes = [instruction.opcode for instruction in entry.instructions]
     assert opcodes.count("custom-call") == 2 and "fusion" not in opcodes, opcodes
 

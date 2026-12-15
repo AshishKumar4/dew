@@ -13,11 +13,9 @@ import logging
 import re
 import threading
 import time
-import weakref
 from collections.abc import Callable, Hashable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
-from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -25,7 +23,7 @@ from jax._src import util as jax_util
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import stablehlo
 
-from dew import _cache, _records, _rime, communicators
+from dew import _cache, _records, _rime
 from dew._devices import deviceless, xla_flag
 from dew.nn.kernels import generation, targets
 from dew.telemetry import hlo
@@ -216,10 +214,6 @@ autotune cache in UPDATE mode, and an empty autotune results dump, while every d
 picked the same algorithms and ran bit for bit (jaxlib 0.12, UB-PICKS2-a100, 11-19). A jaxlib that stores
 them (row 8527) retires `at_run_time`'s refusal."""
 
-_CONVOLVING: weakref.WeakKeyDictionary[jax.stages.Compiled, bool] = weakref.WeakKeyDictionary()
-"""Whether each GPU program Dew compiled (`xla_compiled`) holds a convolution, as its StableHLO states it
-(`_requirements`): what `left_at_run` reads of a program beyond what XLA serializes to read."""
-
 
 def at_run_time(lowered: jax.stages.Lowered) -> bool:
     """Whether `lowered`, compiled for its target, leaves a choice to run time that its device's own compile
@@ -236,18 +230,10 @@ def left_at_run(compiled: jax.stages.Compiled) -> bool:
     config's `algo_id` -1), as every compile without the GPU leaves it (`DEVICELESS_CONVOLUTION_PICKS`):
     an executable compiled ahead that its load must not take (`dew.training.ahead.AheadOfTime.at_run`),
     each module's instructions read through XLA's own schema (`dew.telemetry.hlo.instructions`) and a call's
-    kind by the one table of custom call targets (`instrumentation.custom_call_kind`). A program beyond what
-    XLA serializes to read (`hlo.compiled_modules`) is read by its StableHLO as Dew's compile read it
-    (`_CONVOLVING`), and one Dew did not compile is taken to leave one where a GPU's compile had no GPU."""
-    from dew.telemetry.compiles import executable_device
+    kind by the one table of custom call targets (`instrumentation.custom_call_kind`)."""
     from dew.telemetry.instrumentation import custom_call_kind
 
-    modules = hlo.compiled_modules(compiled)
-    if modules is None:
-        device = executable_device(compiled)
-        return (not DEVICELESS_CONVOLUTION_PICKS and device is not None and device.platform == "gpu"
-                and deviceless(device) and _CONVOLVING.get(compiled, True))
-    for module in modules:
+    for module in hlo.compiled_modules(compiled):
         for read in hlo.instructions(module):
             proto = read.proto
             if read.opcode != "custom-call" or custom_call_kind(proto.custom_call_target) != "convolution":
@@ -381,13 +367,7 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
             if untuned(error.error_code_string, str(error)):
                 raise Untuned(str(error), lowered) from error
             raise
-        needs = _requirements(lowered)
-        _rime.record_compiled_manifest(compiled, tuple(sorted(needs.rime_digests)))
-        if devices is not None:
-            _CONVOLVING[compiled] = needs.convolution
-            if len(devices) > 1:
-                # What a module beyond serializing leaves its admission to read (`communicators.split_over`).
-                communicators.lowered(compiled, needs.collectives)
+        _rime.record_compiled_manifest(compiled, tuple(sorted(_requirements(lowered).rime_digests)))
         return compiled
 
     held = _COMPILED_ONCE.get()
@@ -579,8 +559,6 @@ class _Requirements:
     convolution: bool = False
     int8: bool = False
     ieee: bool = False
-    collectives: communicators.Stated = dataclasses.field(default_factory=communicators.Stated)
-    """The collectives it states itself (`dew.communicators.Stated`)."""
     rime_digests: set[str] = dataclasses.field(default_factory=set)
     """The unique Rime custom-call image digests captured at lowering (`dew._rime`)."""
 
@@ -591,8 +569,6 @@ def _requirements(lowered: jax.stages.Lowered) -> _Requirements:
     needs = _Requirements()
 
     def visit(op: ir.Operation) -> ir.WalkResult:
-        if op.name in communicators.STATED:
-            needs.collectives.read(op)
         match op.name:
             case "stablehlo.convolution":
                 needs.convolution = True
@@ -715,27 +691,20 @@ def settled_reads(compiled: jax.stages.Compiled) -> None:
     so before it runs it."""
     modules = hlo.compiled_modules(compiled)
     if not modules:
-        raise SettledWritten("a compile of no executable states no program to check its settled reads in"
-                             if modules is not None else "the compiled program is beyond the 2 GiB XLA "
-                             "serializes, so its settled reads cannot be read to check")
+        raise SettledWritten("a compile of no executable states no program to check its settled reads in")
     (module,) = modules
-    proto: Any = hlo.module_proto(module)
-    instructions = {each.id: each for computation in proto.computations for each in computation.instructions}
+    walked = hlo.walk(module)
+    instructions = {each.id: each for computation in walked.computations for each in computation.instructions}
     within = {each.id: computation.id
-              for computation in proto.computations for each in computation.instructions}
+              for computation in walked.computations for each in computation.instructions}
     callers: dict[int, list] = {}
     for each in instructions.values():
         for called in each.called_computation_ids:
             callers.setdefault(called, []).append(each)
-    written = ({entry.parameter_number for entry in proto.input_output_alias.entries}
-               | {entry.parameter_number for entry in proto.buffer_donor.entries})
-
-    # The entry computation by its name, and each computation's root, its last instruction where no
-    # instruction holds its root's id: an executable's module may leave those id fields unset.
-    (entry,) = (each.id for each in proto.computations if each.name == proto.entry_computation_name)
-    roots = {computation.id: next((each.id for each in computation.instructions
-                                   if each.id == computation.root_id), computation.instructions[-1].id)
-             for computation in proto.computations}
+    written = ({entry.parameter_number for entry in walked.input_output_alias.entries}
+               | {entry.parameter_number for entry in walked.buffer_donor.entries})
+    entry = walked.entry_computation_id
+    roots = {computation.id: computation.root_id for computation in walked.computations}
 
     def parameter(operand: int) -> int | None:
         # The entry parameter `operand` is, where XLA writes nothing between them; `index` the tuple element
