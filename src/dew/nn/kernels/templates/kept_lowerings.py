@@ -10,6 +10,7 @@ import inspect
 import json
 import logging
 import os
+import sys
 import threading
 import types
 import weakref
@@ -208,17 +209,27 @@ def _inline_key(fn) -> Hashable | None:
     """What an inline body (`plgpu.inline_mgpu`'s function, run as its kernel lowers) runs, which its
     equation's key states by its name alone (`terms.parameter_key`, a function's by its qualified name): the
     digest of the code of Dew's it can reach (`_code.reached`) and the values it holds (`_held_key`: a
-    frozen form's fields, a function's closure cells and defaults); None where it reaches code neither Dew's
-    modules nor a library's release states (a user's own); a value it holds that no key states raises
-    (`TypeError`, as `_operand` does)."""
+    frozen form's fields, a function's closure cells and defaults); None where it reaches code no module of
+    Dew's states nor reaches any of Dew's; a function or form of a user's own module it holds raises
+    (`TypeError`, as a value no key states does, `_operand`): its code neither Dew's digest nor a library's
+    release states, and its name and held values alone named one program for two of its bodies."""
     from dew import _code
-    from dew._sources import own_source
 
     modules, unread = _code.reached([fn])
     ours = sorted(module for module in modules if module.partition(".")[0] in _code.PACKAGES)
-    if unread or not ours or any(own_source(module) for module in modules):
+    if unread or not ours:
         return None
     return _code.code_digest(*ours), _held_key(fn, set())
+
+
+def _stated_code(module: str | None) -> bool:
+    """Whether a key states the code of module `module`: Dew's (its digest, `_code.code_digest`) or a
+    library's release (the installation, `_builds.installation`); none of a user's own module (`own_source`),
+    of the script a process runs, nor of a module no import names."""
+    from dew._sources import own_source
+
+    return (module is not None and module != "__main__" and module in sys.modules
+            and not own_source(module))
 
 
 def _held_key(value, seen: set[int]) -> Hashable:
@@ -233,6 +244,9 @@ def _held_key(value, seen: set[int]) -> Hashable:
             return ("held", type(value).__qualname__)
         seen = seen | {id(value)}
     if isinstance(value, types.FunctionType):
+        if not _stated_code(value.__module__):
+            raise TypeError(f"a function of a user's own code, {value.__module__}.{value.__qualname__}",
+                            value)
         cells = tuple(_EMPTY if cell == _UNFILLED else cell.cell_contents for cell in value.__closure__ or ())
         named = tuple(sorted((value.__kwdefaults__ or {}).items()))
         return ("function", value.__module__, value.__qualname__, _held_key(cells, seen),
@@ -242,6 +256,8 @@ def _held_key(value, seen: set[int]) -> Hashable:
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         if not (params := vars(type(value)).get("__dataclass_params__")) or not params.frozen:
             raise TypeError(f"a mutable {type(value)} no key states", value)
+        if not _stated_code(type(value).__module__):
+            raise TypeError(f"a form of a user's own code, {type(value)}", value)
         return (type(value).__module__, type(value).__qualname__,
                 tuple(_held_key(getattr(value, field.name), seen) for field in dataclasses.fields(value)))
     return terms.opaque(terms.parameter_key(value), resolve=_operand)

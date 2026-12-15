@@ -466,6 +466,38 @@ def test_a_kernel_body_inlining_a_closure_of_dews_keeps_a_program_every_process_
     assert portable and also and twos != fours, (twos, fours)
 
 
+def _users_inline(ctx, tile):
+    """A user's own inline body, its code in no module of Dew's, reaching a helper of Dew's."""
+    from dew.nn.kernels.templates import inline_forms
+
+    return inline_forms.TF32_PRODUCT(ctx, tile, tile)
+
+
+def test_a_kernel_body_inlining_a_users_own_function_keeps_its_program_local():
+    """A kernel's body inlining a user's own function, which reaches a helper of Dew's, is a program no other
+    process states: its code is the user's, which neither Dew's digest nor a library's release states, so its
+    name and the values it holds would name one program for two of its bodies (an edit of it between runs
+    read the other body's lowering)."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import bundles, inline_forms, kept_lowerings
+
+    family = bundles.of("sm90", jnp.bfloat16)
+    typed = plgpu.ShapeDtypeStruct((64, 64), jnp.dtype(jnp.float32), layout=family.layout)
+
+    def body(x_ref, o_ref):
+        tile = plgpu.layout_cast(x_ref[...], family.layout)
+        inlined = plgpu.inline_mgpu(arg_types=(family.layout,), return_type=typed)
+        o_ref[...] = inlined(inline_forms.RegisterForm(_users_inline))(tile)
+
+    kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((64, 64), jnp.float32))
+    closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((64, 64), jnp.float32))
+    launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
+    _, portable = kept_lowerings.hooked_program(launch.params["jaxprs"][0])
+    assert not portable
+
+
 def test_a_kernel_body_holding_a_custom_derivative_keeps_a_program_every_process_states():
     """A kernel's body holding a function of a custom derivative (`jnp.logaddexp`'s, a gated delta rule's
     softplus gate in a grouped matmul's epilogue) has a program every process states: its derivative's rule
