@@ -32,6 +32,8 @@ from rime_abi_helpers import (
     assert_gemm_leaf_check1,
     compile_and_verify_single_bundle,
     make_repeated_gemm_chain,
+    persistent_cache_consumer_script,
+    persistent_cache_producer_script,
     run_raw_export_sidecar_roundtrip,
 )
 
@@ -169,93 +171,11 @@ np.save(sys.argv[4], out)
 print(json.dumps({"shape": list(out.shape), "probe": _rime.ffi_probe_snapshot()}))
 """
 
-_GPU_PERSISTENT_CACHE_PRODUCER = """
-import json, sys
-from pathlib import Path
-import jax, jax.numpy as jnp, numpy as np
-from dew import _rime
-
-jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
-jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
-
-target_sm = sys.argv[1]
-out_npy = Path(sys.argv[2])
-a_npy = Path(sys.argv[3])
-b_npy = Path(sys.argv[4])
-scratch = sys.argv[5]
-
-@jax.jit
-def fn(a, b):
-    return _rime.gemm_bf16_leaf(a, b, target_sm=target_sm, platform="cuda", scratch_dir=scratch)
-
-a = jnp.asarray(np.load(a_npy), dtype=jnp.bfloat16)
-b = jnp.asarray(np.load(b_npy), dtype=jnp.bfloat16)
-res = np.asarray(jax.block_until_ready(fn(a, b)), dtype=np.float32)
-np.save(out_npy, res)
-entry = _rime.lookup_schedule_ref_verified(_rime.gemm_bf16_leaf_schedule_key(target_sm))
-assert entry is not None
-print(json.dumps({"digest": entry["image_digest"], "shape": list(res.shape)}))
-"""
-
-_GPU_PERSISTENT_CACHE_CONSUMER = """
-import importlib.metadata, importlib.util, json, os, sys
-from pathlib import Path
-import jax, jax.numpy as jnp, numpy as np
-from dew import _rime
-
-jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
-jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
-
-# Truly compiler-free GPU host simulation: hide ALL assembler distributions and specs.
-os.environ.pop("DEW_PTXAS", None)
-_orig_version = importlib.metadata.version
-_orig_find_spec = importlib.util.find_spec
-
-def _runtime_only_version(name):
-    if name in {"nvidia-cuda-nvcc", "nvidia-cuda-nvcc-cu12"}:
-        raise importlib.metadata.PackageNotFoundError(name)
-    return _orig_version(name)
-
-def _runtime_only_find_spec(name, *args, **kwargs):
-    if name in {"nvidia.cu13", "nvidia.cuda_nvcc"}:
-        return None
-    return _orig_find_spec(name, *args, **kwargs)
-
-importlib.metadata.version = _runtime_only_version
-importlib.util.find_spec = _runtime_only_find_spec
-assert _rime.image_registry_count() == 0
-
-target_sm = sys.argv[1]
-
-# Prepare inputs BEFORE registering cache-hit listener so unrelated bfloat16 conversion compiles
-# cannot satisfy `>= 1`; bracket ONLY `fn.lower(a, b).compile()`.
-a = jax.block_until_ready(jnp.asarray(np.load(sys.argv[2]), dtype=jnp.bfloat16))
-b = jax.block_until_ready(jnp.asarray(np.load(sys.argv[3]), dtype=jnp.bfloat16))
-
-@jax.jit
-def fn(x, y):
-    return _rime.gemm_bf16_leaf(x, y, target_sm=target_sm, platform="cuda")
-
-hits = [0]
-def _on_event(name):
-    if name == "/jax/compilation_cache/cache_hits":
-        hits[0] += 1
-
-jax.monitoring.register_event_listener(_on_event)
-compiled = fn.lower(a, b).compile()
-compile_hits = hits[0]
-
-res = np.asarray(jax.block_until_ready(compiled(a, b)), dtype=np.float32)
-np.save(sys.argv[4], res)
-entry = _rime.lookup_schedule_ref_verified(_rime.gemm_bf16_leaf_schedule_key(target_sm))
-assert entry is not None
-print(json.dumps({
-    "cache_hits": compile_hits,
-    "digest": entry["image_digest"],
-    "registry": _rime.image_registry_count(),
-    "shape": list(res.shape),
-}))
-"""
+_GPU_PERSISTENT_CACHE_PRODUCER = persistent_cache_producer_script(platform="cuda")
+_GPU_PERSISTENT_CACHE_CONSUMER = persistent_cache_consumer_script(
+    platform="cuda",
+    hidden_dists=("nvidia-cuda-nvcc", "nvidia-cuda-nvcc-cu12"),
+)
 
 _GPU_RAW_EXPORT_LOAD = """
 import json, sys

@@ -808,6 +808,11 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("BUNDLE_SCHEMA_VERSION", BUNDLE_SCHEMA_VERSION)?;
     m.add("LAUNCH_ABI_VERSION", LAUNCH_ABI_VERSION)?;
     m.add("RIME_CORE_VERSION", env!("CARGO_PKG_VERSION"))?;
+    m.add("RIME_SOURCE_DIGEST", env!("RIME_SOURCE_DIGEST"))?;
+    m.add(
+        "RIME_ALGEBRA_SOURCE_DIGEST",
+        env!("RIME_ALGEBRA_SOURCE_DIGEST"),
+    )?;
     m.add("CUDA_TARGET_NAME", CUDA_TARGET_NAME)?;
     m.add("CPU_ABI_TARGET_NAME", CPU_ABI_TARGET_NAME)?;
     m.add("GEMM_BF16_LEAF_SYMBOL", GEMM_BF16_LEAF_SYMBOL)?;

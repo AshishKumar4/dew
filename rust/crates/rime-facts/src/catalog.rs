@@ -262,11 +262,15 @@ impl TargetSpec {
         architecture_for(&self.generation).unwrap_or_else(Architecture::empty)
     }
 
+    pub fn part_key<'a, T>(&self, map: &'a BTreeMap<String, T>) -> Option<&'a str> {
+        map.keys()
+            .filter(|prefix| self.device_kind.starts_with(prefix.as_str()))
+            .max_by_key(|prefix| prefix.len())
+            .map(String::as_str)
+    }
+
     pub fn part_lookup<'a, T>(&self, map: &'a BTreeMap<String, T>) -> Option<&'a T> {
-        map.iter()
-            .filter(|(prefix, _)| self.device_kind.starts_with(prefix.as_str()))
-            .max_by_key(|(prefix, _)| prefix.len())
-            .map(|(_, val)| val)
+        self.part_key(map).and_then(|key| map.get(key))
     }
 
     pub fn peaks(&self) -> Option<&BTreeMap<String, f64>> {
@@ -384,9 +388,14 @@ impl TargetSpec {
         if self.is_tpu()
             && let Some(scoped) = arch.legality.scoped_vmem
         {
-            return self.kernel_vmem().unwrap_or(scoped);
+            return self
+                .kernel_vmem()
+                .filter(|&v| v != 0)
+                .unwrap_or(scoped);
         }
-        self.shared_limit.unwrap_or(SHARED_BUDGET as i64)
+        self.shared_limit
+            .filter(|&v| v != 0)
+            .unwrap_or(SHARED_BUDGET as i64)
     }
 
     pub fn tensor_rate(&self, mode: &str) -> Option<f64> {
@@ -1581,8 +1590,10 @@ pub fn target_by_sku(sku_id: &str, isa: &str) -> Result<TargetSpec, FactsError> 
         .ok_or_else(|| FactsError::UnknownTarget(format!("{sku_id}@{isa}")))
 }
 
-/// Returns the generation-indexed view of the unified SKU catalog consumed by `targets.TARGETS`.
-pub fn catalog_targets() -> BTreeMap<String, TargetSpec> {
+/// Returns the generation-indexed view of the unified SKU catalog consumed by `targets.TARGETS`
+/// in canonical insertion order (`sm75`, `sm80`, `sm86`, `sm89`, `sm90`, `sm100`, `sm103`,
+/// `sm120`, `v2`, `v3`, `v4`, `v5e`, `v5p`, `v6e`, `tpu7x`).
+pub fn catalog_targets() -> Vec<(String, TargetSpec)> {
     let skus = catalog_skus();
     let defaults: &[(&str, &str, &str)] = &[
         ("sm75", "t4", "sm_75"),
@@ -1601,7 +1612,7 @@ pub fn catalog_targets() -> BTreeMap<String, TargetSpec> {
         ("v6e", "v6e", "v6e"),
         ("tpu7x", "tpu7x", "tpu7x"),
     ];
-    let mut out = BTreeMap::new();
+    let mut out = Vec::with_capacity(defaults.len());
     for &(generation, sku, isa) in defaults {
         let mut spec = skus
             .get(&(sku.to_string(), isa.to_string()))
@@ -1612,14 +1623,16 @@ pub fn catalog_targets() -> BTreeMap<String, TargetSpec> {
             spec.device_kind = "NVIDIA A100-SXM4-80GB".into();
             spec.aliases = str_vec(&["gpu:a100", "a100"]);
         }
-        out.insert(generation.to_string(), spec);
+        out.push((generation.to_string(), spec));
     }
     out
 }
 
 pub fn target_by_generation(generation: &str) -> Result<TargetSpec, FactsError> {
     catalog_targets()
-        .remove(generation)
+        .into_iter()
+        .find(|(gen_key, _)| gen_key == generation)
+        .map(|(_, spec)| spec)
         .ok_or_else(|| FactsError::UnknownTarget(generation.to_string()))
 }
 
@@ -1649,6 +1662,14 @@ mod tests {
         assert_eq!(family_for("sm90").as_deref(), Some("wgmma"));
         assert_eq!(family_for("sm100").as_deref(), Some("tcgen05"));
         assert_eq!(family_for("sm103").as_deref(), Some("tcgen05"));
+        let keys: Vec<String> = catalog_targets().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "sm75", "sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120",
+                "v2", "v3", "v4", "v5e", "v5p", "v6e", "tpu7x"
+            ]
+        );
         assert_eq!(family_for("sm120").as_deref(), Some("mma.sync"));
     }
 

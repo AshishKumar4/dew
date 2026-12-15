@@ -210,7 +210,8 @@ class GpuTarget:
         object.__setattr__(self, "measured", _frozen(self.measured))
         object.__setattr__(self, "clocked", _frozen(self.clocked))
         object.__setattr__(self, "host_links", _frozen(self.host_links))
-        object.__setattr__(self, "clocks", self._part(self.clocked) or UNCLOCKED)
+        key = self._rime_handle.clocked_key()
+        object.__setattr__(self, "clocks", self.clocked[key] if key is not None else UNCLOCKED)
 
     def __getstate__(self) -> dict:
         return {k: v for k, v in self.__dict__.items() if k != "_native_target"}
@@ -278,10 +279,7 @@ class GpuTarget:
 
     @property
     def reference_workspace(self) -> int | None:
-        found = capability(self.generation)
-        if found is None:
-            return None
-        return (32 if found >= (9, 0) else 4) * 2**20
+        return self._rime_handle.reference_workspace()
 
     @property
     def tensor_rates(self) -> Mapping[str, int]:
@@ -305,9 +303,7 @@ class GpuTarget:
 
     @property
     def accurate_exp(self) -> bool:
-        if architecture(self.generation) is None and (tpu(self) or self.generation == "tpu"):
-            return False
-        return self.architecture.accurate_exp
+        return self._rime_handle.accurate_exp()
 
     @property
     def fp32_by_bf16_precise(self) -> bool:
@@ -335,33 +331,27 @@ class GpuTarget:
     def device_kind_prefixes(self) -> tuple[str, ...]:
         return tuple(self.dense_peaks)
 
-    def _part[Fact](self, by_part: Mapping[str, Fact]) -> Fact | None:
-        keys = [prefix for prefix in by_part if self.device_kind.startswith(prefix)]
-        return by_part[max(keys, key=len)] if keys else None
-
     @property
     def peaks(self) -> Mapping[str, float]:
-        return self._part(self.dense_peaks) or {}
+        key = self._rime_handle.peaks_key()
+        return self.dense_peaks[key] if key is not None else {}
 
     @property
     def host_link_rate(self) -> float | None:
-        return self._part(self.host_links)
+        return self._rime_handle.host_link_rate()
 
     @property
     def part(self) -> Measured | None:
-        return self._part(self.measured)
-
-    def _measured_or(self, field: str, fallback: float | None) -> float | None:
-        measured = None if self.part is None else getattr(self.part, field)
-        return fallback if measured is None else measured
+        key = self._rime_handle.measured_key()
+        return self.measured[key] if key is not None else None
 
     @property
     def memory_rate(self) -> float | None:
-        return self._measured_or("bytes_per_second", self.memory_bandwidth)
+        return self._rime_handle.memory_rate()
 
     @property
     def loaded_clock_hz(self) -> float | None:
-        return self._measured_or("loaded_clock", self.clock_hz)
+        return self._rime_handle.loaded_clock_hz()
 
     @property
     def step_seconds(self) -> float | None:
@@ -401,32 +391,27 @@ class GpuTarget:
 
     @property
     def l2_rate(self) -> float | None:
-        return None if self.part is None else self.part.l2_bytes_per_second
+        return self._rime_handle.l2_rate()
 
     @property
     def copy_latency(self) -> tuple[float, float] | None:
-        measured = None if self.part is None else self.part.copy
-        return measured if measured is not None else self.clocks.copy
+        return self._rime_handle.copy_latency()
 
     @property
     def fixed_seconds(self) -> float | None:
-        part = self.part
-        return None if part is None else part.fixed
+        return self._rime_handle.fixed_seconds()
 
     @property
     def launch_seconds(self) -> float | None:
-        part = self.part
-        return None if part is None else part.launch
+        return self._rime_handle.launch_seconds()
 
     @property
     def summed_walks(self) -> bool:
-        part = self.part
-        return part is not None and part.summed_walks
+        return self._rime_handle.summed_walks()
 
     @property
     def handoff_seconds(self) -> float | None:
-        part = self.part
-        return None if part is None else part.handoff
+        return self._rime_handle.handoff_seconds()
 
     @property
     def bf16_peak(self) -> float | None:
@@ -437,11 +422,7 @@ class GpuTarget:
         return self.peaks.get("fp8")
 
     def tensor_rate(self, mode: str) -> float | None:
-        rate = self.tensor_rates.get(mode)
-        peak = self.bf16_peak
-        if rate is None or not (peak and self.multiprocessors and self.clock_hz):
-            return rate
-        return rate * min(1.0, peak / (self.tensor_rates["16bit"] * self.multiprocessors * self.clock_hz))
+        return self._rime_handle.tensor_rate(mode)
 
 
 def _target_from_row(row: Mapping) -> GpuTarget:
@@ -508,9 +489,7 @@ def tpu(target: GpuTarget) -> bool:
 
 def shared_budget(target: GpuTarget) -> int:
     """Scratch memory budget in bytes for a program on `target`."""
-    if tpu(target) and target.scoped_vmem is not None:
-        return target.kernel_vmem or target.scoped_vmem
-    return target.shared_limit or SHARED_BUDGET
+    return target._rime_handle.shared_budget()
 
 
 __all__ = [
