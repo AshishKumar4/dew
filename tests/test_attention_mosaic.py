@@ -548,6 +548,25 @@ def test_the_backward_is_on_par_at_head_widths_interpreted(widths):
 
 
 @INTERPRETS
+def test_a_head_past_256_in_no_whole_64s_runs_its_forward_and_its_backward_is_its_resources_interpreted():
+    """A head past 256 wide in no whole number of 64 columns (300 for queries and keys, 288 for values) pads
+    to whole groups of 64 (`head_width`): its forward an H100 derives on par; its backward refused by its
+    resources (no config holds dK and dV of 320 columns within an H100's registers), not by its width."""
+    spans = template.spans(128, 128, 1, causal=True)
+    _check_spans("causal", spans, (1, 128, 2, 1), [("sm90", None)], interpret=True, width=300,
+                 value_width=288, routed=False)
+    query, key = jnp.zeros((1, 128, 2, 300), jnp.bfloat16), jnp.zeros((1, 128, 1, 300), jnp.bfloat16)
+    value, dout = jnp.zeros((1, 128, 1, 288), jnp.bfloat16), jnp.zeros((1, 128, 2, 288), jnp.bfloat16)
+    rows, sums = jnp.zeros((1, 2, 128), jnp.float32), jnp.zeros((1, 2, 128, 288), jnp.float32)
+    kept = (rows, jnp.ones_like(rows), jnp.zeros((1, 2, 128), jnp.int32),
+            template.Split(sums, rows, jnp.ones_like(rows), rows))
+    with generation.assumed("sm90"):
+        reason = attention_mosaic.backward_declined(query, key, value, spans, template.Hooks(), dout,
+                                                    residuals=kept, rounded=False)
+    assert reason is not None and reason.code == "resources", reason
+
+
+@INTERPRETS
 def test_fast_fused_backward_prescaling_and_sm80_sm120_protocols_interpreted():
     """Fast fused backward's queries (no kernel multiplies them; the fused launch reads them as the call
     took them, no pass over them ahead), sm90/sm80 shared-keys & strip-width parity, sm120 single TMA

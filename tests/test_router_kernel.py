@@ -134,3 +134,27 @@ def test_a_b1_moe_step_reads_its_routers_counts_and_counts_no_slots_again():
                   and tuple(op.proto.shape.dimensions) == (128,) and op.proto.shape.element_type == S32]
     assert not histograms, histograms
     assert any("router" in binary.kernel for binary in assembled.binaries(compiled))
+
+
+@COMPILES_ON_CPU
+def test_a_router_of_4096_experts_compiles_for_an_h100_unspilled():
+    """A router over 4096 experts, 32 a thread, and its top-8 (`router.fits`: its experts' rows and its slots'
+    within a thread's registers) compiled for a compile-only H100 is the fused launch, spilling nothing; one
+    over 8192 (64 a thread) is XLA's."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels import router, selection
+    from dew.nn.kernels.templates import assembled
+
+    def case(experts):
+        return router.RouterCase(whole=True, plain=True, experts=experts, top_k=8, dtype=np.dtype(np.float32))
+
+    def routed(logits):
+        return router.routed(logits, top_k=8, normalized=True)
+
+    with generation.assumed("sm90"):
+        chosen = [selection.select(ROUTER, case(experts)).kernel for experts in (4096, 8192)]
+    assert chosen == ["fused", "xla"], chosen
+    compiled = lowered_for(routed, (jax.ShapeDtypeStruct((4, 4096), jnp.float32),), "sm90").compile()
+    found = [binary for binary in assembled.binaries(compiled) if "router" in binary.kernel]
+    assert found and all(binary.spills == 0 for binary in found), found

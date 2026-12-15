@@ -23,6 +23,7 @@ from dew.nn.kernels.templates.attention import (
     Kind,
     PaddedCall,
     by_power,
+    head_width,
     interpreted_rows,
 )
 from dew.nn.kernels.templates.attention_backward_algebra import folded_rows
@@ -217,4 +218,5 @@ def launch_gradients[Result](finish: Callable[..., Result], query, key, value, d
                                drop=placed_draws(hooks.drop, padded_queries, padded_keys),
                                rounded=rounded, registered=registered, query_only=query_only, certify=certify)
     return finish(launch, query, key, value, spans, hooks, dout, residuals, block=_block(config),
-                  scale=spec.scale, prepare=padding_for(family), compact=True, offset=offset)
+                  scale=spec.scale, prepare=functools.partial(padding_for(family), widths=head_width),
+                  compact=True, offset=offset)
