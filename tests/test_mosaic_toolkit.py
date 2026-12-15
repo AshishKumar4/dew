@@ -192,8 +192,8 @@ def test_a_joined_roles_share_below_setmaxnregs_least_takes_a_lower_residency():
 
     joined = ((handoffs.Role("reader", weight=0.25), 1),)
     with generation.assumed("sm90"):
-        assert not any(resources.role_split_holds((1, 0.25, 0), programs, floor=24) for programs in (4, 5))
         assert mosaic_sm90.WGMMA.programs(1, registers=32, producer=24, joined=joined) == 3
+        assert not any(resources.role_split_holds((1, 0.25, 0), programs, floor=24) for programs in (4, 5))
 
 
 @pytest.mark.parametrize("target", ["sm90", "sm100"])

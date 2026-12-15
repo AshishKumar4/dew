@@ -272,13 +272,6 @@ def _pinned_fwd(cfg, q, k, v, spans, kept):
         return attention_mosaic.forward(q, k, v, spans, None, residuals=kept)
 
 
-def _pinned_step(cfg, q, k, v, do, spans):
-    with tuning.pinned({attention_mosaic.MosaicBackward: cfg}):
-        _, *saved = attention_mosaic.forward(q, k, v, spans, None, residuals=template.Kept.SPLIT)
-        return attention_mosaic.backward(q, key=k, value=v, spans=spans, hooks=None, dout=do,
-                                         residuals=tuple(saved))
-
-
 def _assert_nonempty(record: dict) -> None:
     _spill_free(record)
     assert record["kernels"], record
@@ -807,14 +800,12 @@ def _runs_and_walked_rows() -> list[Row]:
                                              dkv_columns=2)
                 assert not q_op.legal(q_ba, q_only, target)
 
+            # The launch its certification takes (`MosaicBackward.rungs`: a fused pair's dQ reader and lowered
+            # warpgroup budgets climbed where the derived ones spill under the assembler), spill-free.
             def judge(record: dict) -> None:
-                _spill_free_binaries(record, certified="MosaicBackward" if width == 256 else None)
+                _spill_free_binaries(record, certified="MosaicBackward")
 
-            def pinned(q, k, v, do):
-                return _pinned_step(cfg, q, k, v, do, sp)
-
-            return KernelCase(f"4B-step-{width}", lambda: (
-                _training_attention(sp) if width == 256 else pinned, (qw, kw, kw, qw))), judge
+            return KernelCase(f"4B-step-{width}", lambda: (_training_attention(sp), (qw, kw, kw, qw))), judge
 
         found.append(Row(gen, f"4B-step-{width}", walked_4b))
 
