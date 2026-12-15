@@ -107,8 +107,13 @@ def as_target(target: GpuTarget) -> contextlib.AbstractContextManager:
     """Within the block, the GPU in effect is `target` (`assumed` of it, where it is not the one in effect
     already): what a model asked for a given target reads, whatever target the call is made under (a
     register model's, `resources.register_model`; a launch's register proposal, `templates.base.Template`,
-    rows 11987 and 12000)."""
-    return contextlib.nullcontext() if target == gpu_target() else assumed(target)
+    rows 11987 and 12000), in the modes the call is made in (an assumption's `interpreted` and `portable`,
+    which a launch's price and its kernels' identity read)."""
+    if target == gpu_target():
+        return contextlib.nullcontext()
+    found = assumption()
+    return assumed(target, interpreted=found is not None and found.interpreted,
+                   portable=found is not None and found.portable)
 
 
 def _cross_compiled(value: Assumption | None) -> contextlib.AbstractContextManager:
