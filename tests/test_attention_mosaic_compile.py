@@ -637,7 +637,10 @@ def _schedule_rows() -> list[Row]:
             # and a B300's latencies), measured by none: the row holds its derived config spill-free.
             cfg = bound[0][0].derived(bound[0][1], target)
             assert isinstance(cfg, attention_mosaic.Tiles) and cfg.family.startswith("tcgen05")
-            regs = [op.registers(ba, cfg, target=target) for op, ba in bound]
+            # The scaled form's registers past the plain one's, read at one consumer of 64 queries on
+            # tcgen05's chunks: the rows' config the derivation takes reads the two alike.
+            chunks = attention_mosaic.Tiles(64, cfg.block_k, cfg.stages, 1, family="tcgen05.chunks")
+            regs = [op.registers(ba, op.completed(ba, chunks), target=target) for op, ba in bound]
             assert None not in regs and regs[1] > regs[0]
             _assert_common_walk_only(bound[0][0], bound[0][1], cfg)
 
