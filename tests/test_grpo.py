@@ -410,13 +410,15 @@ def test_a_grpo_step_distilling_on_policy_adds_the_surrogate_of_its_policy_terms
         return objective.loss(params, batch, step)[0].mean()[0]
 
     def surrogate(params, batch):
-        mask = jnp.asarray(batch[RESPONSE_MASK_KEY])
         ids = jnp.asarray(batch[IDS_KEY])
-        logits = model.apply(params, ids)[:, :-1] / temperature
+        # The head's product of the policy's states, at the parameters' precision (a float64 truth's).
+        states = model.apply(params, ids, method=TinyHead.hidden_states)[:, :-1]
+        logits = states @ params["params"]["lm_head"]["kernel"] / temperature
+        mask = jnp.asarray(batch[RESPONSE_MASK_KEY], logits.dtype)
         targets = jnp.where(mask[:, 1:] != 0, ids[:, 1:], -1)
-        ascent = (jnp.asarray(batch[ADVANTAGES_KEY]) * mask)[:, 1:]
+        ascent = (jnp.asarray(batch[ADVANTAGES_KEY], logits.dtype) * mask)[:, 1:]
         total, _ = _oprd_dense(logits, jnp.asarray(batch[DISTILLED_SUPPORT_KEY])[:, 1:], targets,
-                               jnp.asarray(batch[TEACHER_LOG_PROBS_KEY])[:, 1:], ascent)
+                               jnp.asarray(batch[TEACHER_LOG_PROBS_KEY], logits.dtype)[:, 1:], ascent)
         return total / jnp.sum(mask)
 
     def distilled(params, batch):
