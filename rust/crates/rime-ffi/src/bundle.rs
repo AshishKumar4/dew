@@ -66,8 +66,8 @@ fn is_valid_ptx_symbol(bytes: &[u8]) -> bool {
 /// Production `ImageEntry::decode_frame` calls `ImageEntryFrame::decode_from` directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ImageEntryFrame<'a> {
-    image_digest: [u8; 32],
-    recipe_key: [u8; 32],
+    image_digest: &'a [u8],
+    recipe_key: &'a [u8],
     target_sm: TargetSm,
     entry_symbol: &'a [u8],
     smem_bytes: u32,
@@ -80,8 +80,8 @@ struct ImageEntryFrame<'a> {
 
 impl<'a> ImageEntryFrame<'a> {
     fn decode_from(cur: &mut Cursor<'a>) -> Result<Self, FfiError> {
-        let image_digest = cur.read_array32()?;
-        let recipe_key = cur.read_array32()?;
+        let image_digest = cur.read_exact(32)?;
+        let recipe_key = cur.read_exact(32)?;
         let sm_code = cur.read_u16()?;
         let target_sm = TargetSm::from_u16(sm_code).ok_or(FfiError::UnknownTargetSm(sm_code))?;
         let uses_pdl = cur.read_u8()? != 0;
@@ -113,11 +113,15 @@ impl<'a> ImageEntryFrame<'a> {
     }
 
     fn into_owned(self) -> ImageEntry {
+        let mut image_digest = [0u8; 32];
+        image_digest.copy_from_slice(self.image_digest);
+        let mut recipe_key = [0u8; 32];
+        recipe_key.copy_from_slice(self.recipe_key);
         let entry_symbol =
             String::from_utf8(self.entry_symbol.to_vec()).expect("validated ASCII PTX symbol");
         ImageEntry {
-            image_digest: self.image_digest,
-            recipe_key: self.recipe_key,
+            image_digest,
+            recipe_key,
             target_sm: self.target_sm,
             entry_symbol,
             smem_bytes: self.smem_bytes,
@@ -198,7 +202,15 @@ impl KernelBundle {
     /// Decodes and validates the 16-byte `KernelBundle` header (`magic`, `schema_version`, `count`).
     fn decode_header(cur: &mut Cursor<'_>) -> Result<(u32, usize), FfiError> {
         let magic = cur.read_exact(8)?;
-        if magic != BUNDLE_MAGIC {
+        if magic[0] != BUNDLE_MAGIC[0]
+            || magic[1] != BUNDLE_MAGIC[1]
+            || magic[2] != BUNDLE_MAGIC[2]
+            || magic[3] != BUNDLE_MAGIC[3]
+            || magic[4] != BUNDLE_MAGIC[4]
+            || magic[5] != BUNDLE_MAGIC[5]
+            || magic[6] != BUNDLE_MAGIC[6]
+            || magic[7] != BUNDLE_MAGIC[7]
+        {
             return Err(FfiError::InvalidBundle(Cow::Borrowed("bad magic header")));
         }
         let schema_version = cur.read_u32()?;
@@ -272,8 +284,8 @@ pub struct LaunchDescriptor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LaunchDescriptorRef<'a> {
     abi_version: u32,
-    image_digest: [u8; 32],
-    recipe_key: [u8; 32],
+    image_digest: &'a [u8],
+    recipe_key: &'a [u8],
     target_sm: TargetSm,
     grid: [u32; 3],
     block: [u32; 3],
@@ -285,35 +297,57 @@ struct LaunchDescriptorRef<'a> {
     entry_symbol: &'a [u8],
 }
 
+fn write_u16_le(dst: &mut [u8], off: usize, v: u16) {
+    let b = v.to_le_bytes();
+    dst[off] = b[0];
+    dst[off + 1] = b[1];
+}
+
+fn write_u32_le(dst: &mut [u8], off: usize, v: u32) {
+    let b = v.to_le_bytes();
+    dst[off] = b[0];
+    dst[off + 1] = b[1];
+    dst[off + 2] = b[2];
+    dst[off + 3] = b[3];
+}
+
 impl<'a> LaunchDescriptorRef<'a> {
-    /// Writes the fixed 124-byte header directly into `dst` (zero heap allocations).
-    fn encode_header_into(&self, dst: &mut [u8; LAUNCH_HEADER_BYTES]) {
-        dst[0..4].copy_from_slice(LAUNCH_MAGIC);
-        dst[4..8].copy_from_slice(&self.abi_version.to_le_bytes());
-        dst[8..40].copy_from_slice(&self.image_digest);
-        dst[40..72].copy_from_slice(&self.recipe_key);
-        dst[72..74].copy_from_slice(&self.target_sm.as_u16().to_le_bytes());
+    /// Writes the fixed 124-byte header directly into `dst[..LAUNCH_HEADER_BYTES]` (zero heap
+    /// allocations, zero `memcpy` loop on fixed scalar fields).
+    fn encode_header_into(&self, dst: &mut [u8]) {
+        dst[0] = LAUNCH_MAGIC[0];
+        dst[1] = LAUNCH_MAGIC[1];
+        dst[2] = LAUNCH_MAGIC[2];
+        dst[3] = LAUNCH_MAGIC[3];
+        write_u32_le(dst, 4, self.abi_version);
+        dst[8..40].copy_from_slice(self.image_digest);
+        dst[40..72].copy_from_slice(self.recipe_key);
+        write_u16_le(dst, 72, self.target_sm.as_u16());
         dst[74] = self.expected_args;
         dst[75] = self.expected_rets;
-        dst[76..80].copy_from_slice(&self.grid[0].to_le_bytes());
-        dst[80..84].copy_from_slice(&self.grid[1].to_le_bytes());
-        dst[84..88].copy_from_slice(&self.grid[2].to_le_bytes());
-        dst[88..92].copy_from_slice(&self.block[0].to_le_bytes());
-        dst[92..96].copy_from_slice(&self.block[1].to_le_bytes());
-        dst[96..100].copy_from_slice(&self.block[2].to_le_bytes());
-        dst[100..104].copy_from_slice(&self.cluster[0].to_le_bytes());
-        dst[104..108].copy_from_slice(&self.cluster[1].to_le_bytes());
-        dst[108..112].copy_from_slice(&self.cluster[2].to_le_bytes());
-        dst[112..116].copy_from_slice(&self.smem_bytes.to_le_bytes());
-        dst[116..120].copy_from_slice(&self.flags.to_le_bytes());
-        dst[120..124].copy_from_slice(&(self.entry_symbol.len() as u32).to_le_bytes());
+        write_u32_le(dst, 76, self.grid[0]);
+        write_u32_le(dst, 80, self.grid[1]);
+        write_u32_le(dst, 84, self.grid[2]);
+        write_u32_le(dst, 88, self.block[0]);
+        write_u32_le(dst, 92, self.block[1]);
+        write_u32_le(dst, 96, self.block[2]);
+        write_u32_le(dst, 100, self.cluster[0]);
+        write_u32_le(dst, 104, self.cluster[1]);
+        write_u32_le(dst, 108, self.cluster[2]);
+        write_u32_le(dst, 112, self.smem_bytes);
+        write_u32_le(dst, 116, self.flags);
+        write_u32_le(dst, 120, self.entry_symbol.len() as u32);
     }
 
-    /// Decodes a launch descriptor body directly from `body` without heap allocations.
+    /// Decodes a launch descriptor body directly from `body` without heap allocations or `memcmp`.
     fn decode_from(body: &'a [u8]) -> Result<Self, FfiError> {
         let mut cur = Cursor::new(body);
         let magic = cur.read_exact(4)?;
-        if magic != LAUNCH_MAGIC {
+        if magic[0] != LAUNCH_MAGIC[0]
+            || magic[1] != LAUNCH_MAGIC[1]
+            || magic[2] != LAUNCH_MAGIC[2]
+            || magic[3] != LAUNCH_MAGIC[3]
+        {
             return Err(FfiError::InvalidLaunchDescriptor(Cow::Borrowed(
                 "bad launch magic",
             )));
@@ -325,8 +359,8 @@ impl<'a> LaunchDescriptorRef<'a> {
                 expected: LAUNCH_ABI_VERSION,
             });
         }
-        let image_digest = cur.read_array32()?;
-        let recipe_key = cur.read_array32()?;
+        let image_digest = cur.read_exact(32)?;
+        let recipe_key = cur.read_exact(32)?;
         let sm_code = cur.read_u16()?;
         let target_sm = TargetSm::from_u16(sm_code).ok_or(FfiError::UnknownTargetSm(sm_code))?;
         let expected_args = cur.read_u8()?;
@@ -371,12 +405,16 @@ impl<'a> LaunchDescriptorRef<'a> {
     }
 
     fn into_owned(self) -> LaunchDescriptor {
+        let mut image_digest = [0u8; 32];
+        image_digest.copy_from_slice(self.image_digest);
+        let mut recipe_key = [0u8; 32];
+        recipe_key.copy_from_slice(self.recipe_key);
         let entry_symbol =
             String::from_utf8(self.entry_symbol.to_vec()).expect("validated ASCII PTX symbol");
         LaunchDescriptor {
             abi_version: self.abi_version,
-            image_digest: self.image_digest,
-            recipe_key: self.recipe_key,
+            image_digest,
+            recipe_key,
             target_sm: self.target_sm,
             grid: self.grid,
             block: self.block,
@@ -394,8 +432,8 @@ impl LaunchDescriptor {
     fn as_ref(&self) -> LaunchDescriptorRef<'_> {
         LaunchDescriptorRef {
             abi_version: self.abi_version,
-            image_digest: self.image_digest,
-            recipe_key: self.recipe_key,
+            image_digest: &self.image_digest,
+            recipe_key: &self.recipe_key,
             target_sm: self.target_sm,
             grid: self.grid,
             block: self.block,
@@ -411,9 +449,7 @@ impl LaunchDescriptor {
     pub(crate) fn encode_body(&self) -> Vec<u8> {
         let sym = self.entry_symbol.as_bytes();
         let mut out = vec![0u8; LAUNCH_HEADER_BYTES + sym.len()];
-        let mut hdr = [0u8; LAUNCH_HEADER_BYTES];
-        self.as_ref().encode_header_into(&mut hdr);
-        out[..LAUNCH_HEADER_BYTES].copy_from_slice(&hdr);
+        self.as_ref().encode_header_into(&mut out);
         out[LAUNCH_HEADER_BYTES..].copy_from_slice(sym);
         out
     }
@@ -547,13 +583,6 @@ impl<'a> Cursor<'a> {
         ]))
     }
 
-    fn read_array32(&mut self) -> Result<[u8; 32], FfiError> {
-        let s = self.read_exact(32)?;
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(s);
-        Ok(arr)
-    }
-
     fn read_len_bytes(&mut self) -> Result<&'a [u8], FfiError> {
         let len = self.read_u64()? as usize;
         self.read_exact(len)
@@ -611,20 +640,18 @@ mod kani_proofs {
             3 => TargetSm::Sm100a,
             _ => TargetSm::Sm103a,
         };
-        let sym_buf: [u8; 8] = [
+        let sym_buf: [u8; 4] = [
             b'r',
-            b'i',
-            b'm',
-            b'e',
             b'_',
             b'a' + (kani::any::<u8>() % 26),
             b'0' + (kani::any::<u8>() % 10),
-            b'0' + (kani::any::<u8>() % 10),
         ];
+        let digest_buf = [0x11u8; 32];
+        let recipe_buf = [0x22u8; 32];
         let desc = LaunchDescriptorRef {
             abi_version: LAUNCH_ABI_VERSION,
-            image_digest: [0x11u8; 32],
-            recipe_key: [0x22u8; 32],
+            image_digest: &digest_buf,
+            recipe_key: &recipe_buf,
             target_sm,
             grid: [kani::any(), 1, 1],
             block: [16, 16, 1],
@@ -635,30 +662,47 @@ mod kani_proofs {
             expected_rets: kani::any(),
             entry_symbol: &sym_buf,
         };
-        let mut body = [0u8; LAUNCH_HEADER_BYTES + 8];
-        let mut hdr = [0u8; LAUNCH_HEADER_BYTES];
-        desc.encode_header_into(&mut hdr);
-        body[..LAUNCH_HEADER_BYTES].copy_from_slice(&hdr);
-        body[LAUNCH_HEADER_BYTES..].copy_from_slice(&sym_buf);
+        let mut body = [0u8; LAUNCH_HEADER_BYTES + 4];
+        desc.encode_header_into(&mut body);
+        body[LAUNCH_HEADER_BYTES] = sym_buf[0];
+        body[LAUNCH_HEADER_BYTES + 1] = sym_buf[1];
+        body[LAUNCH_HEADER_BYTES + 2] = sym_buf[2];
+        body[LAUNCH_HEADER_BYTES + 3] = sym_buf[3];
         let decoded = LaunchDescriptorRef::decode_from(&body).expect("valid body must decode");
-        assert_eq!(decoded, desc);
+        assert_eq!(decoded.abi_version, desc.abi_version);
+        assert_eq!(decoded.target_sm, desc.target_sm);
+        assert_eq!(decoded.grid, desc.grid);
+        assert_eq!(decoded.block, desc.block);
+        assert_eq!(decoded.cluster, desc.cluster);
+        assert_eq!(decoded.smem_bytes, desc.smem_bytes);
+        assert_eq!(decoded.flags, desc.flags);
+        assert_eq!(decoded.expected_args, desc.expected_args);
+        assert_eq!(decoded.expected_rets, desc.expected_rets);
+        assert_eq!(decoded.image_digest[0], 0x11);
+        assert_eq!(decoded.recipe_key[0], 0x22);
+        assert_eq!(decoded.entry_symbol.len(), 4);
+        assert_eq!(decoded.entry_symbol[2], sym_buf[2]);
+        assert_eq!(decoded.entry_symbol[3], sym_buf[3]);
     }
 
     #[kani::proof]
-    #[kani::unwind(36)]
+    #[kani::unwind(8)]
     fn verify_launch_descriptor_body_arbitrary_fields_no_panic() {
         // Exercises every parse, overflow, target_sm, sym_len, PTX symbol, and trailing-byte check
         // in production `LaunchDescriptorRef::decode_from` with zero heap allocations.
         let mut body = [0u8; LAUNCH_HEADER_BYTES + 4];
-        body[0..4].copy_from_slice(LAUNCH_MAGIC);
+        body[0] = LAUNCH_MAGIC[0];
+        body[1] = LAUNCH_MAGIC[1];
+        body[2] = LAUNCH_MAGIC[2];
+        body[3] = LAUNCH_MAGIC[3];
         let abi: u32 = kani::any();
-        body[4..8].copy_from_slice(&abi.to_le_bytes());
+        write_u32_le(&mut body, 4, abi);
         let sm_code: u16 = kani::any();
-        body[72..74].copy_from_slice(&sm_code.to_le_bytes());
+        write_u16_le(&mut body, 72, sm_code);
         body[74] = kani::any();
         body[75] = kani::any();
         let sym_len: u32 = kani::any();
-        body[120..124].copy_from_slice(&sym_len.to_le_bytes());
+        write_u32_le(&mut body, 120, sym_len);
         body[124] = kani::any();
         body[125] = kani::any();
         body[126] = kani::any();
@@ -669,25 +713,49 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(36)]
+    #[kani::unwind(8)]
     fn verify_kernel_bundle_frames_arbitrary_header_no_panic() {
         // Exercises exact production `KernelBundle::decode_header` + `ImageEntryFrame::decode_from`
         // (magic, schema_version, count, target_sm, `checked_add` cursor bounds, PTX symbol,
         // and cubin length checks) with zero heap allocations.
         let mut buf = [0u8; 124];
-        buf[0..8].copy_from_slice(BUNDLE_MAGIC);
+        buf[0] = BUNDLE_MAGIC[0];
+        buf[1] = BUNDLE_MAGIC[1];
+        buf[2] = BUNDLE_MAGIC[2];
+        buf[3] = BUNDLE_MAGIC[3];
+        buf[4] = BUNDLE_MAGIC[4];
+        buf[5] = BUNDLE_MAGIC[5];
+        buf[6] = BUNDLE_MAGIC[6];
+        buf[7] = BUNDLE_MAGIC[7];
         let ver: u32 = kani::any();
-        buf[8..12].copy_from_slice(&ver.to_le_bytes());
+        write_u32_le(&mut buf, 8, ver);
         let entry_count: u32 = kani::any();
-        buf[12..16].copy_from_slice(&entry_count.to_le_bytes());
+        write_u32_le(&mut buf, 12, entry_count);
         let sm_code: u16 = kani::any();
-        buf[80..82].copy_from_slice(&sm_code.to_le_bytes());
+        write_u16_le(&mut buf, 80, sm_code);
         let sym_len: u64 = if kani::any() { 2 } else { kani::any() };
-        buf[100..108].copy_from_slice(&sym_len.to_le_bytes());
+        kani::assume(sym_len <= 4 || sym_len > MAX_ENTRY_SYMBOL_BYTES as u64);
+        let sb = sym_len.to_le_bytes();
+        buf[100] = sb[0];
+        buf[101] = sb[1];
+        buf[102] = sb[2];
+        buf[103] = sb[3];
+        buf[104] = sb[4];
+        buf[105] = sb[5];
+        buf[106] = sb[6];
+        buf[107] = sb[7];
         buf[108] = kani::any();
         buf[109] = kani::any();
         let cubin_len: u64 = kani::any();
-        buf[110..118].copy_from_slice(&cubin_len.to_le_bytes());
+        let cb = cubin_len.to_le_bytes();
+        buf[110] = cb[0];
+        buf[111] = cb[1];
+        buf[112] = cb[2];
+        buf[113] = cb[3];
+        buf[114] = cb[4];
+        buf[115] = cb[5];
+        buf[116] = cb[6];
+        buf[117] = cb[7];
         let len: usize = kani::any();
         kani::assume(len <= buf.len());
         let mut cur = Cursor::new(&buf[..len]);

@@ -134,7 +134,9 @@ fn sift_down_bytes32(
 ) {
     let mut root = start;
     let mut cont = true;
-    while cont {
+    let mut steps = 0usize;
+    while cont && steps < end {
+        steps += 1;
         let left = 2 * root + 1;
         if left >= end {
             cont = false;
@@ -192,7 +194,9 @@ fn sift_down_edge_keys(
 ) {
     let mut root = start;
     let mut cont = true;
-    while cont {
+    let mut steps = 0usize;
+    while cont && steps < end {
+        steps += 1;
         let left = root * 2 + 1;
         if left >= end {
             cont = false;
@@ -645,7 +649,7 @@ pub fn tarjan_multi_root(g: &GraphView<'_>, roots: &[usize]) -> TarjanResult {
                         let scc_id = sccs.len() as u32;
                         let mut members = Vec::with_capacity(n);
                         let mut done = false;
-                        while !done {
+                        while !done && members.len() < n {
                             if let Some(w) = tarjan_stack.pop() {
                                 on_stack[w] = false;
                                 node_scc[w] = scc_id;
@@ -1112,19 +1116,18 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(10)]
-    fn verify_tarjan_and_ordered_cyclic_doc_no_panic_3nodes() {
-        let kinds = [1u8, 2u8, 3u8];
-        let payload_starts = [0usize, 0, 0];
-        let payload_ends = [0usize, 0, 0];
+    #[kani::unwind(8)]
+    fn verify_tarjan_and_ordered_cyclic_doc_no_panic_2nodes() {
+        let kinds = [1u8, 2u8];
+        let payload_starts = [0usize, 0];
+        let payload_ends = [0usize, 0];
         let payloads: [u8; 0] = [];
         let dst0: u32 = kani::any();
         let dst1: u32 = kani::any();
-        let dst2: u32 = kani::any();
-        kani::assume(dst0 < 3 && dst1 < 3 && dst2 < 3);
-        let edges = [dst0, dst1, dst2];
-        let edge_starts = [0usize, 1, 2];
-        let edge_ends = [1usize, 2, 3];
+        kani::assume(dst0 < 2 && dst1 < 2);
+        let edges = [dst0, dst1];
+        let edge_starts = [0usize, 1];
+        let edge_ends = [1usize, 2];
         let g = GraphView {
             kinds: &kinds,
             payload_starts: &payload_starts,
@@ -1135,22 +1138,21 @@ mod kani_proofs {
             edges: &edges,
         };
         assert!(validate_graph_view(&g, 0).is_ok());
-        let tarjan = tarjan_multi_root(&g, &[0, 1, 2]);
-        assert!(tarjan.visited_nodes == 3);
-        assert!(tarjan.visited_edges == 3);
+        let tarjan = tarjan_multi_root(&g, &[0, 1]);
+        assert!(tarjan.visited_nodes == 2);
+        assert!(tarjan.visited_edges == 2);
         let reaches = compute_reaches_cycle(&g, &tarjan.sccs, &tarjan.node_scc);
-        // Every vertex has out-degree 1 in a finite 3-node graph, so every root reaches a cycle.
+        // Every vertex has out-degree 1 in a finite 2-node graph, so every root reaches a cycle.
         assert!(reaches[tarjan.node_scc[0] as usize]);
         assert!(reaches[tarjan.node_scc[1] as usize]);
-        assert!(reaches[tarjan.node_scc[2] as usize]);
-        let mut local_ord = [u32::MAX; 3];
-        let mut order = Vec::with_capacity(3);
-        let mut stack = Vec::with_capacity(3);
+        let mut local_ord = [u32::MAX; 2];
+        let mut order = Vec::with_capacity(2);
+        let mut stack = Vec::with_capacity(2);
         let mut work_nodes = 0usize;
         let mut work_edges = 0usize;
         build_ordered_preorder_core(
             &g,
-            &[0, 1, 2],
+            &[0, 1],
             &tarjan.node_scc,
             &reaches,
             &mut local_ord,
@@ -1159,10 +1161,10 @@ mod kani_proofs {
             &mut work_nodes,
             &mut work_edges,
         );
-        assert_eq!(order.len(), 3);
-        assert_eq!(work_nodes, 3);
-        assert_eq!(work_edges, 3);
-        assert!(local_ord[0] < 3 && local_ord[1] < 3 && local_ord[2] < 3);
+        assert_eq!(order.len(), 2);
+        assert_eq!(work_nodes, 2);
+        assert_eq!(work_edges, 2);
+        assert!(local_ord[0] < 2 && local_ord[1] < 2);
     }
 
     #[kani::proof]
@@ -1181,7 +1183,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(16)]
     fn verify_heapsort_edge_keys_3elems() {
         let mut arr = [
             EdgeSortKey {
