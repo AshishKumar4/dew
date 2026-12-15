@@ -600,11 +600,13 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     # each trace's; a trace JAX's cache answered notes neither.
     joined: list[int] = []
     products: list[jax.lax.PrecisionLike | None] = []
+    templated: list[bool] = []
 
     def noted[T](trace: Callable[[], T]) -> T:
-        (traced, count), product = head_products(lambda: newton_schulz.joined_held(trace))
+        (traced, count), product, whole = head_products(lambda: newton_schulz.joined_held(trace))
         joined.append(count)
         products.append(product)
+        templated.append(whole)
         return traced
 
     # The step's own traced program, the last traced: where a derivative rule's forward makes the
@@ -635,6 +637,7 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     candidate = Candidate(micro, shapes, copies, shardings, prepared, held + queued, built, lowered, kernels,
                           queued=queued, once=once,
                           joined=max(joined, default=0), head_product=products[-1] if products else None,
+                          head_templated=bool(templated) and templated[-1],
                           traced=programs[-1] if programs else None, share=_rows_share(given))
     return candidate, traced
 

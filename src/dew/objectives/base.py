@@ -1896,6 +1896,10 @@ class Objective(ABC, Generic[Loss, Effects]):
         """
         return None
 
+    def tiles_first(self, templated: bool) -> bool:
+        """Whether a cold fit search starts its head at its tile (`memory.tiled_start`): none here."""
+        return False
+
     def unfuse_head(self) -> str | None:
         """Move a tiled head that takes its gradient in the forward to the tiled head's backward.
 

@@ -42,6 +42,8 @@ class Candidate:
     """Bytes of joined Newton-Schulz stacks, used to order grouping trials only."""
     head_product: jax.lax.PrecisionLike | None = None
     """The precision of the head's table product, when known and unique."""
+    head_templated: bool = False
+    """Whether every head its trace scored whole would take the template's gradients tiled (`tiled_start`)."""
     resident: Mapping[Hashable, int] = dataclasses.field(default_factory=dict)
     """Per-device argument bytes already resident, credited towards the compile limit."""
     arguments: Mapping[Hashable, int] = dataclasses.field(default_factory=dict)
