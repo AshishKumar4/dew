@@ -125,8 +125,8 @@ def test_a_frozen_streamed_leaf_is_read_in_the_dtype_its_checkpoint_keeps():
                        np.dtype(np.float32), stacked=True)
     scaled = SourceLeaf((np.ones((4, 4), jnp.float8_e4m3fn),), np.dtype(np.float32))
     read, trained = np.ones((4, 4), np.float32), np.zeros((4,), np.float32)
-    split = frozen_as_stored({"params": {"table": narrow, "decay": wide, "bank": mixed, "fp8": scaled, "read": read,
-                               "head": trained}}, lambda path: path[-1] == "head")
+    split = frozen_as_stored({"params": {"table": narrow, "decay": wide, "bank": mixed, "fp8": scaled,
+                                         "read": read, "head": trained}}, lambda path: path[-1] == "head")
     frozen = split[FROZEN]
     assert frozen["table"].dtype == jnp.bfloat16 and frozen["table"].read(None).dtype == jnp.bfloat16
     # A bank whose experts keep two widths, and a float8 tensor, stay as they are read.

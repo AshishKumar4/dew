@@ -761,7 +761,8 @@ class Pretrained(decoders.ReleaseRecord):
         # Each block's module, its path under `params` to and with the block's own name.
         added = {"/".join(keys[1:keys.index(NAME) + 1]) for keys in (
             parameter_name(path).split("/") for path, _ in jax.tree_util.tree_leaves_with_path(blocks))}
-        return replace(self, model=model, variables=frozen_as_stored(variables, crossing) if frozen else variables,
+        return replace(self, model=model,
+                       variables=frozen_as_stored(variables, crossing) if frozen else variables,
                        fresh=tuple(sorted({*self.fresh, *added})))
 
     def with_dex(self, extension: DifferentialExtension, *, key: int | jax.Array) -> Self:
