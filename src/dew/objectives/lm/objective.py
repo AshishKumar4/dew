@@ -1165,11 +1165,13 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
 
     def _exited(self, gathered, table, dtype) -> tuple[ExitPasses, Sequence[float | jax.Array] | None]:
         """A looped decoder's exits as its forward gathered them (`Looped.exit_passes`), and each pass's share
-        of a loss a fused head (`table`) sums over them (`pass_weights`, `_exit_scores`), in `dtype`; no
-        shares where no fused head sums them."""
+        of a loss a fused head (`table`) sums over them, its pass weights on an earlier pass (`pass_weights`,
+        `_exit_scores`), in `dtype`; no shares where no fused head sums them, or the exits are read beside the
+        last pass's sum alone (no pass weights, or the exit objective's gate)."""
         exited = self._looped().exit_passes(gathered)
-        return exited, None if table is None else self._weights_over(
-            self.model, len(exited.states) + 1, exited.ran, dtype)
+        weighed = table is not None and self.exit_entropy is None and self._reads_exits(self.model)
+        count = len(exited.states) + 1
+        return exited, self._weights_over(self.model, count, exited.ran, dtype) if weighed else None
 
     def _exit_scores(self, params, exited: ExitPasses, targets, last, before=None, table=None,
                      weights=None, shares=None):
