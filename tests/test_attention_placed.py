@@ -442,8 +442,9 @@ def test_a_blackwell_forward_moves_part_of_its_exponentials_onto_the_lanes():
 
 @INTERPRETS
 def test_the_walked_backward_at_width_256_holds_check_1_interpreted():
-    """Causal B200 walked backward at width 256 (`tcgen05.queries` whole-width + `tcgen05.keys` split)
-    holds Check 1."""
+    """Causal B200 walked backward at width 256 (`tcgen05.queries` whole-width + `tcgen05.keys` apart by
+    output: a pass of dK, its scores and their cotangents, and one of dV, its scores alone, each its sum's
+    whole width in tensor memory, where dK and dV together pass it) holds Check 1."""
     spans = template.spans(256, 256, 1, **CALLS["causal"])
     target = generation.gpu_target("sm100")
     with generation.assumed(target):
@@ -454,7 +455,7 @@ def test_the_walked_backward_at_width_256_holds_check_1_interpreted():
         derived = op.derived(ba, target)
     assert offered == {"tcgen05.keys", "tcgen05.keys.pair"}
     assert (derived is not None and derived.family == "tcgen05.queries" and derived.columns == 1
-            and derived.dkv.columns == 2)
+            and derived.dkv.columns == 1 and derived.outputs), derived
     _check_spans("causal", spans, (1, 256, 2, 1), interpret=True, backward=True, width=256,
                  pins=(None, None), target=target)
 
@@ -638,6 +639,30 @@ both CTAs' compute warpgroups, issuers and reducers, the exchange's stores on bo
 HELD_PAIR = {"reader": 56, "lowered": 152}
 
 
+def test_a_fused_walk_whose_reader_is_refused_is_offered_again_at_its_next_rung():
+    """A B200's width-128 training backward over 4096 causal tokens derives its fused keys-first walk on one
+    CTA, its dQ read on a warpgroup of its own; that config refused (its reader's split dropping its lowered
+    warpgroup to 120, which spilled 40 bytes on a B200), its derivation offers the same walk at its next
+    reader rung (`MosaicBackward.rungs`), as its certification climbed to it, again and again past each
+    refused rung. Re-derived past the refusal alone, the step took the pair's walk and then two launches,
+    1.488 ms against the 1.152 its one-CTA walk ran with no reader."""
+    from dew.nn.kernels.templates import report
+
+    spans = template.spans(4096, 4096, 1, causal=True)
+    query, key = _sd(1, 4096, 32, 128), _sd(1, 4096, 8, 128)
+    with generation.assumed("sm100"), report.refusals():
+        target = generation.gpu_target()
+        op, ba = _bound_backward(query, key, spans, _abstract_residuals(query.shape))
+        derived = op.derived(ba, target)
+        rungs = list(op.rungs(ba, derived))
+        assert derived.fused and derived.dkv_family == "tcgen05.keys" and rungs, (derived, rungs)
+        offered = []
+        for refused in (derived, *rungs[:-1]):
+            report.refuse_launch(op, ba, refused, {"attention_dkv_fused"})
+            offered.append(op.derived(ba, target))
+    assert offered == rungs, (offered, rungs)
+
+
 @pytest.mark.parametrize(("rung", "held"), [({}, (152, 128)), (HELD_PAIR, (152, 152))],
                          ids=["derived", "held"])
 def test_the_fused_pairs_admission_models_the_registers_its_kernel_takes(rung, held):
@@ -690,19 +715,24 @@ def test_the_fused_paired_keys_walk_compiles_spill_free_on_blackwell(target, run
 
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("target", ["sm100", "sm103"])
-def test_the_paired_keys_walk_compiles_spill_free_on_blackwell(target):
-    """A width-256 training backward's two walked launches as the derivation offers them with its dK/dV over a
-    pair of CTAs (`placed.Tcgen05PairedKeys`, its dK and dV in two column shares, its tensor memory allocated
-    over the pair) compile spill-free on a B200 and a B300."""
+@pytest.mark.parametrize("apart", [True, False], ids=["outputs", "columns"])
+def test_the_paired_keys_walk_compiles_spill_free_on_blackwell(target, apart):
+    """A width-256 training backward's walked launches with its dK/dV over a pair of CTAs
+    (`placed.Tcgen05PairedKeys`, its tensor memory allocated over the pair) compile spill-free on a B200 and
+    a B300: as the derivation offers them, its dK/dV apart by output (a pass of dK and one of dV,
+    `BackwardTiles.outputs`, dK and dV together past the pair's tensor memory), and in two column shares."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
     from test_attention_mosaic_compile import _fast_backward_case
 
     tokens = 512
     spans = template.spans(tokens, tokens, 1, causal=True)
     query, key = _sd(1, tokens, 4, 256), _sd(1, tokens, 2, 256)
-    tiles = _paired_offer(query, key, lambda: spans, target)
+    offered = _paired_offer(query, key, lambda: spans, target)
+    assert offered.outputs, offered
+    tiles = offered if apart else dataclasses.replace(offered, outputs=False, dkv_columns=2)
     with generation.assumed(target):
-        case = _fast_backward_case("paired-d256", query, key, spans, _abstract_residuals(query.shape), tiles)
+        case = _fast_backward_case(f"paired-d256-{'outputs' if apart else 'columns'}", query, key, spans,
+                                   _abstract_residuals(query.shape), tiles)
         found = compile_mosaic_kernels([case], target)
     assert not (failed := mosaic_failures(found)), "\n".join(failed)
 
