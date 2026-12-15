@@ -1,0 +1,316 @@
+//! Canonical hardware target identity, target-qualified provenance, and assembler fingerprints.
+//!
+//! This crate is the single Rust owner of target identity and (in Stage 2a) unified hardware facts
+//! and pricing models. Target architectures are strictly explicit: `sm90` never silently promotes
+//! to `sm90a`, and unknown future compute capabilities never fall back to consumer Blackwell.
+
+use thiserror::Error;
+
+/// Strict target architecture identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u16)]
+pub enum TargetSm {
+    Sm75 = 75,
+    Sm80 = 80,
+    Sm86 = 86,
+    Sm89 = 89,
+    Sm90 = 90,
+    Sm90a = 901,
+    Sm100 = 100,
+    Sm100a = 1001,
+    Sm103 = 103,
+    Sm103a = 1031,
+    Sm120 = 120,
+    Sm120a = 1201,
+    TpuV2 = 2002,
+    TpuV3 = 2003,
+    TpuV4 = 2004,
+    TpuV5e = 2005,
+    TpuV5p = 2006,
+    TpuV6e = 2007,
+    Tpu7x = 2008,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum FactsError {
+    #[error("unknown or unsupported target architecture: {0:?}")]
+    UnknownTarget(String),
+    #[error("target {target} is not a CUDA PTX architecture")]
+    NotCudaTarget { target: TargetSm },
+    #[error("ptxas {found:?} does not support {target} (requires at least {required:?})")]
+    AssemblerTooOld {
+        target: TargetSm,
+        found: (u32, u32, u32),
+        required: (u32, u32),
+    },
+}
+
+impl TargetSm {
+    /// Parses an explicit target name without silent promotion (`sm_90` != `sm_90a`).
+    pub fn parse_exact(name: &str) -> Result<Self, FactsError> {
+        match name {
+            "sm_75" | "sm75" => Ok(Self::Sm75),
+            "sm_80" | "sm80" => Ok(Self::Sm80),
+            "sm_86" | "sm86" => Ok(Self::Sm86),
+            "sm_89" | "sm89" => Ok(Self::Sm89),
+            "sm_90" | "sm90" => Ok(Self::Sm90),
+            "sm_90a" | "sm90a" => Ok(Self::Sm90a),
+            "sm_100" | "sm100" => Ok(Self::Sm100),
+            "sm_100a" | "sm100a" => Ok(Self::Sm100a),
+            "sm_103" | "sm103" => Ok(Self::Sm103),
+            "sm_103a" | "sm103a" => Ok(Self::Sm103a),
+            "sm_120" | "sm120" => Ok(Self::Sm120),
+            "sm_120a" | "sm120a" => Ok(Self::Sm120a),
+            "v2" => Ok(Self::TpuV2),
+            "v3" => Ok(Self::TpuV3),
+            "v4" => Ok(Self::TpuV4),
+            "v5e" => Ok(Self::TpuV5e),
+            "v5p" => Ok(Self::TpuV5p),
+            "v6e" => Ok(Self::TpuV6e),
+            "tpu7x" => Ok(Self::Tpu7x),
+            other => Err(FactsError::UnknownTarget(other.to_string())),
+        }
+    }
+
+    pub const fn from_u16(code: u16) -> Option<Self> {
+        match code {
+            75 => Some(Self::Sm75),
+            80 => Some(Self::Sm80),
+            86 => Some(Self::Sm86),
+            89 => Some(Self::Sm89),
+            90 => Some(Self::Sm90),
+            901 => Some(Self::Sm90a),
+            100 => Some(Self::Sm100),
+            1001 => Some(Self::Sm100a),
+            103 => Some(Self::Sm103),
+            1031 => Some(Self::Sm103a),
+            120 => Some(Self::Sm120),
+            1201 => Some(Self::Sm120a),
+            2002 => Some(Self::TpuV2),
+            2003 => Some(Self::TpuV3),
+            2004 => Some(Self::TpuV4),
+            2005 => Some(Self::TpuV5e),
+            2006 => Some(Self::TpuV5p),
+            2007 => Some(Self::TpuV6e),
+            2008 => Some(Self::Tpu7x),
+            _ => None,
+        }
+    }
+
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
+
+    /// Canonical PTX `.target` and `ptxas --gpu-name` string.
+    pub const fn ptx_arch_name(self) -> Option<&'static str> {
+        match self {
+            Self::Sm75 => Some("sm_75"),
+            Self::Sm80 => Some("sm_80"),
+            Self::Sm86 => Some("sm_86"),
+            Self::Sm89 => Some("sm_89"),
+            Self::Sm90 => Some("sm_90"),
+            Self::Sm90a => Some("sm_90a"),
+            Self::Sm100 => Some("sm_100"),
+            Self::Sm100a => Some("sm_100a"),
+            Self::Sm103 => Some("sm_103"),
+            Self::Sm103a => Some("sm_103a"),
+            Self::Sm120 => Some("sm_120"),
+            Self::Sm120a => Some("sm_120a"),
+            Self::TpuV2
+            | Self::TpuV3
+            | Self::TpuV4
+            | Self::TpuV5e
+            | Self::TpuV5p
+            | Self::TpuV6e
+            | Self::Tpu7x => None,
+        }
+    }
+
+    /// Minimum PTX ISA `(major, minor)` version required to target this architecture.
+    pub const fn min_ptx_isa(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Sm75 => Some((6, 3)),
+            Self::Sm80 => Some((7, 0)),
+            Self::Sm86 => Some((7, 1)),
+            Self::Sm89 => Some((7, 8)),
+            Self::Sm90 | Self::Sm90a => Some((8, 0)),
+            Self::Sm100 | Self::Sm100a | Self::Sm120 | Self::Sm120a => Some((8, 6)),
+            Self::Sm103 | Self::Sm103a => Some((8, 8)),
+            _ => None,
+        }
+    }
+
+    /// Minimum CUDA toolkit `(major, minor)` required for `ptxas` to assemble this target.
+    pub const fn min_cuda_version(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Sm75 => Some((10, 0)),
+            Self::Sm80 | Self::Sm86 => Some((11, 1)),
+            Self::Sm89 => Some((11, 8)),
+            Self::Sm90 | Self::Sm90a => Some((12, 0)),
+            Self::Sm100 | Self::Sm100a | Self::Sm120 | Self::Sm120a => Some((12, 8)),
+            Self::Sm103 | Self::Sm103a => Some((13, 0)),
+            _ => None,
+        }
+    }
+
+    /// Numeric compute capability `(major, minor)` for CUDA targets.
+    pub const fn compute_capability(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Sm75 => Some((7, 5)),
+            Self::Sm80 => Some((8, 0)),
+            Self::Sm86 => Some((8, 6)),
+            Self::Sm89 => Some((8, 9)),
+            Self::Sm90 | Self::Sm90a => Some((9, 0)),
+            Self::Sm100 | Self::Sm100a => Some((10, 0)),
+            Self::Sm103 | Self::Sm103a => Some((10, 3)),
+            Self::Sm120 | Self::Sm120a => Some((12, 0)),
+            _ => None,
+        }
+    }
+
+    /// Numeric SM architecture value stored in ELF64 `e_flags & 0xff` (`EF_CUDA_SM`).
+    pub const fn elf_sm_number(self) -> Option<u32> {
+        match self.compute_capability() {
+            Some((major, minor)) => Some(major * 10 + minor),
+            None => None,
+        }
+    }
+
+    /// Whether architecture-accelerated (`a`-suffix) ISA features are explicitly enabled.
+    pub const fn is_arch_accelerated(self) -> bool {
+        matches!(self, Self::Sm90a | Self::Sm100a | Self::Sm103a | Self::Sm120a)
+    }
+
+    pub const fn supports_wgmma(self) -> bool {
+        matches!(self, Self::Sm90a)
+    }
+
+    pub const fn supports_tcgen05(self) -> bool {
+        matches!(self, Self::Sm100a | Self::Sm103a)
+    }
+
+    pub const fn supports_tma(self) -> bool {
+        matches!(
+            self,
+            Self::Sm90 | Self::Sm90a | Self::Sm100 | Self::Sm100a | Self::Sm103 | Self::Sm103a | Self::Sm120 | Self::Sm120a
+        )
+    }
+
+    /// Checks whether a `ptxas` release `(major, minor, patch)` can assemble this target.
+    pub fn check_assembler_version(self, version: (u32, u32, u32)) -> Result<(), FactsError> {
+        let required = self
+            .min_cuda_version()
+            .ok_or(FactsError::NotCudaTarget { target: self })?;
+        if (version.0, version.1) < required {
+            return Err(FactsError::AssemblerTooOld {
+                target: self,
+                found: version,
+                required,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for TargetSm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.ptx_arch_name() {
+            Some(name) => f.write_str(name),
+            None => match self {
+                Self::TpuV2 => f.write_str("v2"),
+                Self::TpuV3 => f.write_str("v3"),
+                Self::TpuV4 => f.write_str("v4"),
+                Self::TpuV5e => f.write_str("v5e"),
+                Self::TpuV5p => f.write_str("v5p"),
+                Self::TpuV6e => f.write_str("v6e"),
+                Self::Tpu7x => f.write_str("tpu7x"),
+                _ => unreachable!(),
+            },
+        }
+    }
+}
+
+/// How a hardware fact was obtained. Part inheritance is never silently treated as native evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProvenanceKind {
+    Documented,
+    Measured,
+    Inferred,
+}
+
+/// Physical unit of a hardware fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UnitKind {
+    Count,
+    Bytes,
+    Hertz,
+    Seconds,
+    BytesPerSecond,
+    OpsPerSecond,
+    Cycles,
+    Ratio,
+}
+
+/// Target-qualified provenance attached to every hardware fact.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Provenance {
+    pub kind: ProvenanceKind,
+    /// Exact SKU the fact was captured or documented for (e.g. `"NVIDIA B300 SXM6 AC"`, `"NVIDIA B200"`).
+    pub subject_sku: String,
+    pub units: UnitKind,
+    pub source: String,
+}
+
+/// Content-addressed fingerprint of the exact `ptxas` binary, build string, and assembly flags.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AssemblerFingerprint {
+    pub version: (u32, u32, u32),
+    pub build_id: String,
+    pub binary_blake3: [u8; 32],
+    pub flags: Vec<String>,
+}
+
+impl AssemblerFingerprint {
+    /// Length-delimited BLAKE3 digest over the assembler binary, version, build id, and flags.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"dew.facts.assembler.v1\0");
+        hasher.update(&self.version.0.to_le_bytes());
+        hasher.update(&self.version.1.to_le_bytes());
+        hasher.update(&self.version.2.to_le_bytes());
+        hasher.update(&(self.build_id.len() as u64).to_le_bytes());
+        hasher.update(self.build_id.as_bytes());
+        hasher.update(&self.binary_blake3);
+        hasher.update(&(self.flags.len() as u64).to_le_bytes());
+        for flag in &self.flags {
+            hasher.update(&(flag.len() as u64).to_le_bytes());
+            hasher.update(flag.as_bytes());
+        }
+        *hasher.finalize().as_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_target_parsing_never_promotes_sm90_to_sm90a() {
+        assert_eq!(TargetSm::parse_exact("sm_90").unwrap(), TargetSm::Sm90);
+        assert_eq!(TargetSm::parse_exact("sm_90a").unwrap(), TargetSm::Sm90a);
+        assert!(!TargetSm::Sm90.supports_wgmma());
+        assert!(TargetSm::Sm90a.supports_wgmma());
+        assert!(!TargetSm::Sm100.supports_tcgen05());
+        assert!(TargetSm::Sm100a.supports_tcgen05());
+        assert!(TargetSm::Sm103a.supports_tcgen05());
+        assert!(TargetSm::parse_exact("sm_150").is_err());
+    }
+
+    #[test]
+    fn assembler_version_gating() {
+        assert!(TargetSm::Sm90a.check_assembler_version((12, 9, 86)).is_ok());
+        assert!(TargetSm::Sm100a.check_assembler_version((12, 9, 86)).is_ok());
+        assert!(TargetSm::Sm103a.check_assembler_version((12, 9, 86)).is_err());
+        assert!(TargetSm::Sm103a.check_assembler_version((13, 4, 92)).is_ok());
+    }
+}

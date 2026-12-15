@@ -1,0 +1,16 @@
+[package]
+name = "dew-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+blake3.workspace = true
+dew-canon = { path = "../dew-canon" }
+dew-facts = { path = "../dew-facts" }
+dew-ptx = { path = "../dew-ptx" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

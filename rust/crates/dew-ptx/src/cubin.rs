@@ -1,0 +1,340 @@
+//! Native pure-Rust ELF64 CUBIN `.nv.info` parser and `nvdisasm` SASS auditor.
+
+use std::path::Path;
+use std::process::Command;
+
+use crate::PtxError;
+
+const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const EM_CUDA: u16 = 190;
+
+// `.nv.info` attribute formats (`EIFMT_*`).
+const EIFMT_NVAL: u8 = 0x01;
+const EIFMT_BVAL: u8 = 0x02;
+const EIFMT_HVAL: u8 = 0x03;
+const EIFMT_SVAL: u8 = 0x04;
+
+// `.nv.info` attribute codes (`EIATTR_*`).
+const EIATTR_MAX_THREADS: u8 = 0x05;
+const EIATTR_FRAME_SIZE: u8 = 0x11;
+const EIATTR_MIN_STACK_SIZE: u8 = 0x12;
+const EIATTR_REGCOUNT: u8 = 0x2f;
+
+/// Structured per-kernel resource metadata extracted directly from CUBIN ELF64 `.nv.info`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelCubinInfo {
+    pub name: String,
+    pub registers: u32,
+    pub frame_bytes: u32,
+    pub min_stack_bytes: u32,
+    pub static_smem_bytes: u32,
+    pub max_threads: Option<(u32, u32, u32)>,
+}
+
+/// Top-level inspection summary of an assembled CUBIN binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CubinInfo {
+    pub elf_flags: u32,
+    pub kernels: Vec<KernelCubinInfo>,
+}
+
+/// Decoded SASS audit findings from `nvdisasm`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SassAudit {
+    pub local_loads: u32,
+    pub local_stores: u32,
+    pub uses_tmem: bool,
+    pub setmaxnreg_ops: u32,
+    pub wgmma_ops: u32,
+    pub tcgen05_ops: u32,
+}
+
+impl SassAudit {
+    pub const fn has_spills(&self) -> bool {
+        self.local_loads > 0 || self.local_stores > 0
+    }
+}
+
+/// Parses an ELF64 CUDA CUBIN directly in Rust to extract `.nv.info` register, frame, stack,
+/// thread, and static shared-memory counts.
+pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
+    if bytes.len() < 64 {
+        return Err(PtxError::InvalidCubin("file shorter than ELF64 header".into()));
+    }
+    if &bytes[0..4] != ELF_MAGIC {
+        return Err(PtxError::InvalidCubin("missing ELF magic".into()));
+    }
+    if bytes[4] != ELFCLASS64 || bytes[5] != ELFDATA2LSB {
+        return Err(PtxError::InvalidCubin(
+            "expected 64-bit little-endian ELF".into(),
+        ));
+    }
+    let e_machine = read_u16(bytes, 18)?;
+    if e_machine != EM_CUDA {
+        return Err(PtxError::InvalidCubin(format!(
+            "expected EM_CUDA (190), found e_machine={e_machine}"
+        )));
+    }
+    let e_shoff = read_u64(bytes, 40)? as usize;
+    let e_flags = read_u32(bytes, 48)?;
+    let e_shentsize = read_u16(bytes, 58)? as usize;
+    let e_shnum = read_u16(bytes, 60)? as usize;
+    let e_shstrndx = read_u16(bytes, 62)? as usize;
+
+    if e_shentsize < 64 || e_shnum == 0 {
+        return Err(PtxError::InvalidCubin("invalid ELF64 section table".into()));
+    }
+    let sh_table_end = e_shoff
+        .checked_add(e_shentsize.saturating_mul(e_shnum))
+        .ok_or_else(|| PtxError::InvalidCubin("section table offset overflow".into()))?;
+    if sh_table_end > bytes.len() || e_shstrndx >= e_shnum {
+        return Err(PtxError::InvalidCubin("section table out of bounds".into()));
+    }
+
+    struct Section {
+        name_off: usize,
+        offset: usize,
+        size: usize,
+        sh_info: u32,
+    }
+
+    let mut sections = Vec::with_capacity(e_shnum);
+    for i in 0..e_shnum {
+        let base = e_shoff + i * e_shentsize;
+        sections.push(Section {
+            name_off: read_u32(bytes, base)? as usize,
+            offset: read_u64(bytes, base + 24)? as usize,
+            size: read_u64(bytes, base + 32)? as usize,
+            sh_info: read_u32(bytes, base + 44)?,
+        });
+    }
+
+    let shstr_sec = &sections[e_shstrndx];
+    let shstr = slice_checked(bytes, shstr_sec.offset, shstr_sec.size)?;
+
+    let section_name = |off: usize| -> &str {
+        if off >= shstr.len() {
+            return "";
+        }
+        let tail = &shstr[off..];
+        let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+        std::str::from_utf8(&tail[..end]).unwrap_or("")
+    };
+
+    // Map kernel name -> static shared bytes from `.nv.shared.<name>` and register count from `.text.<name>` sh_info.
+    let mut static_smem: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut text_regs: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut kernels: std::collections::BTreeMap<String, KernelCubinInfo> =
+        std::collections::BTreeMap::new();
+
+    for sec in &sections {
+        let name = section_name(sec.name_off);
+        if let Some(kname) = name.strip_prefix(".nv.shared.") {
+            static_smem.insert(kname.to_string(), sec.size as u32);
+        } else if let Some(kname) = name.strip_prefix(".text.") {
+            // NVIDIA encodes per-thread reg count in the high byte of `.text.<func>` sh_info (`sh_info >> 24`).
+            let regs = sec.sh_info >> 24;
+            text_regs.insert(kname.to_string(), regs);
+            kernels.entry(kname.to_string()).or_insert_with(|| KernelCubinInfo {
+                name: kname.to_string(),
+                registers: regs,
+                frame_bytes: 0,
+                min_stack_bytes: 0,
+                static_smem_bytes: 0,
+                max_threads: None,
+            });
+        }
+    }
+
+    // Parse every `.nv.info.<func>` section (and global `.nv.info` if present).
+    for sec in &sections {
+        let name = section_name(sec.name_off);
+        let Some(kname) = name.strip_prefix(".nv.info.") else {
+            continue;
+        };
+        let data = slice_checked(bytes, sec.offset, sec.size)?;
+        let entry = kernels.entry(kname.to_string()).or_insert_with(|| KernelCubinInfo {
+            name: kname.to_string(),
+            registers: text_regs.get(kname).copied().unwrap_or(0),
+            frame_bytes: 0,
+            min_stack_bytes: 0,
+            static_smem_bytes: 0,
+            max_threads: None,
+        });
+
+        let mut pos = 0usize;
+        while pos + 4 <= data.len() {
+            let fmt = data[pos];
+            let attr = data[pos + 1];
+            let val_or_len = u16::from_le_bytes([data[pos + 2], data[pos + 3]]);
+            pos += 4;
+            match fmt {
+                EIFMT_NVAL | EIFMT_BVAL | EIFMT_HVAL => {}
+                EIFMT_SVAL => {
+                    let sz = val_or_len as usize;
+                    if pos + sz > data.len() {
+                        break;
+                    }
+                    let payload = &data[pos..pos + sz];
+                    pos += sz;
+                    match attr {
+                        EIATTR_REGCOUNT if payload.len() >= 8 => {
+                            entry.registers = read_u32(payload, 4)?;
+                        }
+                        EIATTR_FRAME_SIZE if payload.len() >= 8 => {
+                            entry.frame_bytes = read_u32(payload, 4)?;
+                        }
+                        EIATTR_MIN_STACK_SIZE if payload.len() >= 8 => {
+                            entry.min_stack_bytes = read_u32(payload, 4)?;
+                        }
+                        EIATTR_MAX_THREADS if payload.len() >= 12 => {
+                            entry.max_threads = Some((
+                                read_u32(payload, 0)?,
+                                read_u32(payload, 4)?,
+                                read_u32(payload, 8)?,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    for (kname, info) in &mut kernels {
+        if let Some(&smem) = static_smem.get(kname) {
+            info.static_smem_bytes = smem;
+        }
+    }
+
+    Ok(CubinInfo {
+        elf_flags: e_flags,
+        kernels: kernels.into_values().collect(),
+    })
+}
+
+/// Runs `nvdisasm` on a CUBIN binary and extracts structured SASS findings.
+pub fn audit_sass(
+    cubin: &[u8],
+    nvdisasm_path: &Path,
+    scratch_dir: &Path,
+) -> Result<SassAudit, PtxError> {
+    let unique = format!(
+        "dew-disasm-{}-{}",
+        std::process::id(),
+        blake3::hash(cubin).to_hex()
+    );
+    let work_dir = scratch_dir.join(unique);
+    std::fs::create_dir_all(&work_dir).map_err(|source| PtxError::Io {
+        path: work_dir.display().to_string(),
+        source,
+    })?;
+    let cubin_path = work_dir.join("kernel.cubin");
+    std::fs::write(&cubin_path, cubin).map_err(|source| PtxError::Io {
+        path: cubin_path.display().to_string(),
+        source,
+    })?;
+
+    let output = Command::new(nvdisasm_path)
+        .arg(&cubin_path)
+        .output()
+        .map_err(|source| PtxError::ToolSpawn {
+            tool: "nvdisasm",
+            path: nvdisasm_path.display().to_string(),
+            source,
+        });
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+    let output = output?;
+    if !output.status.success() {
+        return Err(PtxError::DisasmFailed {
+            code: output.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+
+    let listing = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_sass_listing(&listing))
+}
+
+/// Scans decoded SASS instruction text for spills and Hopper/Blackwell tensor ops.
+pub fn parse_sass_listing(listing: &str) -> SassAudit {
+    let mut audit = SassAudit {
+        local_loads: 0,
+        local_stores: 0,
+        uses_tmem: false,
+        setmaxnreg_ops: 0,
+        wgmma_ops: 0,
+        tcgen05_ops: 0,
+    };
+    for line in listing.lines() {
+        let trimmed = line.trim();
+        // SASS instruction lines contain an opcode token (possibly preceded by `@P0` predicate).
+        for token in trimmed.split_whitespace() {
+            let op = token.trim_end_matches(';');
+            if op == "LDL" || op.starts_with("LDL.") {
+                audit.local_loads += 1;
+            } else if op == "STL" || op.starts_with("STL.") {
+                audit.local_stores += 1;
+            } else if op.starts_with("USETMAXREG") || op.starts_with("SETMAXREG") {
+                audit.setmaxnreg_ops += 1;
+            } else if op.starts_with("GMMA") || op.starts_with("HGMMA") || op.starts_with("QGMMA") || op.starts_with("WARPGROUP.") {
+                audit.wgmma_ops += 1;
+            } else if op.starts_with("UTC") || op.starts_with("LDTM") || op.starts_with("STTM") {
+                audit.tcgen05_ops += 1;
+                audit.uses_tmem = true;
+            }
+        }
+    }
+    audit
+}
+
+fn slice_checked(bytes: &[u8], off: usize, len: usize) -> Result<&[u8], PtxError> {
+    let end = off
+        .checked_add(len)
+        .ok_or_else(|| PtxError::InvalidCubin("section slice overflow".into()))?;
+    bytes
+        .get(off..end)
+        .ok_or_else(|| PtxError::InvalidCubin("section slice out of bounds".into()))
+}
+
+fn read_u16(bytes: &[u8], off: usize) -> Result<u16, PtxError> {
+    let s = slice_checked(bytes, off, 2)?;
+    Ok(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn read_u32(bytes: &[u8], off: usize) -> Result<u32, PtxError> {
+    let s = slice_checked(bytes, off, 4)?;
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn read_u64(bytes: &[u8], off: usize) -> Result<u64, PtxError> {
+    let s = slice_checked(bytes, off, 8)?;
+    Ok(u64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_corrupt_elf_magic() {
+        assert!(inspect_cubin(b"NOT_AN_ELF_FILE_AT_ALL").is_err());
+    }
+
+    #[test]
+    fn sass_parser_detects_spills_and_tensor_ops() {
+        let sample = "/*0010*/ LDL.E R4, [R1+0x8] ;\n/*0020*/ STL.E [R1+0x10], R4 ;\n/*0030*/ UTCMMA.16816 R0 ;\n";
+        let audit = parse_sass_listing(sample);
+        assert_eq!(audit.local_loads, 1);
+        assert_eq!(audit.local_stores, 1);
+        assert!(audit.has_spills());
+        assert!(audit.uses_tmem);
+        assert_eq!(audit.tcgen05_ops, 1);
+    }
+}

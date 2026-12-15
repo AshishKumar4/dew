@@ -1,0 +1,27 @@
+[package]
+name = "dew-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "_dew_core"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[features]
+default = ["extension-module"]
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+blake3.workspace = true
+dew-canon = { path = "../dew-canon" }
+dew-facts = { path = "../dew-facts" }
+dew-ffi = { path = "../dew-ffi" }
+dew-ptx = { path = "../dew-ptx" }
+pyo3.workspace = true
+
+[lints]
+workspace = true

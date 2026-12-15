@@ -1,0 +1,645 @@
+//! Thin PyO3 `abi3-py312` bridge (`_dew_core`) exposing Dew's Rust compiler core and XLA FFI
+//! handlers to Python with zero compile-time CUDA or `jaxlib` linkage.
+
+use std::ffi::{CString, c_void};
+use std::path::Path;
+
+use dew_canon::framing::{DigestWriter, from_hex, to_hex};
+use dew_canon::graph::{CANON_VERSION, CanonArena, NodeId, NodeKind};
+use dew_canon::keys::{ArtifactRecipe, LocalExecKey, SemanticKey, TargetArtifactKey};
+use dew_canon::region::{
+    Atom, Aval, AvalId, AxisMode, ConstBinding, EqnNode, MeshAxis, OpaqueBoundary,
+    OpaqueBoundaryId, OpaqueKind, REGION_IR_VERSION, RegionArena, RegionBody, RegionId, VarId,
+};
+use dew_facts::{AssemblerFingerprint, TargetSm};
+use dew_ffi::bundle::{
+    BUNDLE_SCHEMA_VERSION, ImageEntry, KernelBundle, LAUNCH_ABI_VERSION, LaunchDescriptor,
+    extract_digests_from_ir_text, parse_digest_hex,
+};
+use dew_ffi::handler::{
+    CPU_ABI_TARGET_NAME, CUDA_TARGET_NAME, dew_rust_cpu_abi_handler, dew_rust_cuda_handler,
+    probe_snapshot, reset_probe_counters,
+};
+use dew_ffi::registry;
+use dew_ptx::cubin::{audit_sass, inspect_cubin};
+use dew_ptx::leaf::{
+    FLAG_ACCUMULATE_INPLACE, FLAG_TRANSPOSE_A, FLAG_TRANSPOSE_B, GEMM_BF16_LEAF_SYMBOL,
+    GEMM_LEAF_SMEM_BYTES, GEMM_LEAF_TILE, emit_gemm_bf16_leaf_ptx,
+};
+use dew_ptx::ptxas::{assemble_ptx, fingerprint_ptxas};
+
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyCapsule, PyDict};
+
+fn val_err(msg: impl ToString) -> PyErr {
+    PyValueError::new_err(msg.to_string())
+}
+
+fn parse_hash32(hex: &str) -> PyResult<[u8; 32]> {
+    from_hex(hex).ok_or_else(|| val_err(format!("expected 64-char hex digest, got {hex:?}")))
+}
+
+/// Stateful per-session arena for unconditional `O(V + E + B)` canonical graph hashing.
+#[pyclass]
+struct CanonSession {
+    arena: CanonArena,
+}
+
+#[pymethods]
+impl CanonSession {
+    #[new]
+    fn new() -> Self {
+        Self {
+            arena: CanonArena::new(),
+        }
+    }
+
+    fn intern_or_alloc(
+        &mut self,
+        obj_key: u64,
+        policy_ctx: u64,
+        kind: u8,
+        payload: &[u8],
+    ) -> PyResult<(u32, bool)> {
+        let node_kind = NodeKind::from_u8(kind)
+            .ok_or_else(|| val_err(format!("unknown NodeKind tag {kind}")))?;
+        let (id, is_new) = self
+            .arena
+            .intern_or_alloc(obj_key, policy_ctx, node_kind, payload);
+        Ok((id.0, is_new))
+    }
+
+    fn alloc_node(&mut self, kind: u8, payload: &[u8]) -> PyResult<u32> {
+        let node_kind = NodeKind::from_u8(kind)
+            .ok_or_else(|| val_err(format!("unknown NodeKind tag {kind}")))?;
+        Ok(self.arena.alloc_node(node_kind, payload).0)
+    }
+
+    fn set_node_meta(&mut self, node: u32, kind: u8, payload: &[u8]) -> PyResult<()> {
+        let node_kind = NodeKind::from_u8(kind)
+            .ok_or_else(|| val_err(format!("unknown NodeKind tag {kind}")))?;
+        self.arena
+            .set_node_meta(NodeId(node), node_kind, payload)
+            .map_err(val_err)
+    }
+
+    fn set_children(&mut self, node: u32, children: Vec<u32>) -> PyResult<()> {
+        let ids: Vec<NodeId> = children.into_iter().map(NodeId).collect();
+        self.arena.set_children(NodeId(node), &ids).map_err(val_err)
+    }
+
+    /// Finalizes the canonical `O(V + E + B)` versioned digest rooted at `root`.
+    /// Returns `(versioned_digest_str, stats_dict)`.
+    fn finalize<'py>(&self, py: Python<'py>, root: u32) -> PyResult<(String, Bound<'py, PyDict>)> {
+        let res = self.arena.finalize(NodeId(root)).map_err(val_err)?;
+        let stats = PyDict::new(py);
+        stats.set_item("version", res.version)?;
+        stats.set_item("nodes_visited", res.stats.nodes_visited)?;
+        stats.set_item("edges_visited", res.stats.edges_visited)?;
+        stats.set_item("acyclic_nodes", res.stats.acyclic_nodes)?;
+        stats.set_item("cyclic_nodes", res.stats.cyclic_nodes)?;
+        stats.set_item("encoded_bytes", res.stats.encoded_bytes)?;
+        Ok((res.to_versioned_string(), stats))
+    }
+}
+
+/// Arena builder for post-JAX-transform typed Region DAGs (`REGION_IR_VERSION = 1`).
+#[pyclass]
+struct RegionBuilder {
+    arena: RegionArena,
+}
+
+#[pymethods]
+impl RegionBuilder {
+    #[new]
+    fn new() -> Self {
+        Self {
+            arena: RegionArena::new(),
+        }
+    }
+
+    #[pyo3(signature = (dtype, shape, weak_type, mesh_axes, partition_spec, varying_axes, memory_kind=None))]
+    fn add_aval(
+        &mut self,
+        dtype: String,
+        shape: Vec<i64>,
+        weak_type: bool,
+        mesh_axes: Vec<(String, u8, Option<u32>)>,
+        partition_spec: Vec<Vec<String>>,
+        varying_axes: Vec<String>,
+        memory_kind: Option<String>,
+    ) -> PyResult<u32> {
+        let mut parsed_axes = Vec::with_capacity(mesh_axes.len());
+        for (name, mode_u8, size) in mesh_axes {
+            let mode = AxisMode::from_u8(mode_u8)
+                .ok_or_else(|| val_err(format!("invalid AxisMode {mode_u8}")))?;
+            parsed_axes.push(MeshAxis { name, mode, size });
+        }
+        let id = self.arena.add_aval(Aval {
+            dtype,
+            shape,
+            weak_type,
+            mesh_axes: parsed_axes,
+            partition_spec,
+            varying_axes,
+            memory_kind,
+        });
+        Ok(id.0)
+    }
+
+    fn add_var(&mut self, aval_id: u32) -> PyResult<u32> {
+        Ok(self.arena.add_var(AvalId(aval_id)).map_err(val_err)?.0)
+    }
+
+    fn add_boundary(
+        &mut self,
+        kind: u8,
+        name: String,
+        metadata_digest_hex: &str,
+        replay_slot: u32,
+    ) -> PyResult<u32> {
+        let opaque_kind = OpaqueKind::from_u8(kind)
+            .ok_or_else(|| val_err(format!("invalid OpaqueKind {kind}")))?;
+        let metadata_digest = parse_hash32(metadata_digest_hex)?;
+        let id = self.arena.add_boundary(OpaqueBoundary {
+            kind: opaque_kind,
+            name,
+            metadata_digest,
+            replay_slot,
+        });
+        Ok(id.0)
+    }
+
+    /// Adds a region body.
+    /// - `constvars`: `[(var_id, content_digest_hex, is_fully_addressable, replay_slot)]`
+    /// - `invars`: `[var_id]`
+    /// - `outvars`: `[("var", var_id, None) | ("lit", aval_id, digest_hex)]`
+    /// - `eqns`: `[(primitive, invars_atoms, outvars_ids, params_digest_hex, effects, subregions, opaque_boundary_opt)]`
+    #[allow(clippy::type_complexity)]
+    fn add_region(
+        &mut self,
+        constvars: Vec<(u32, String, bool, u32)>,
+        invars: Vec<u32>,
+        outvars: Vec<(String, u32, Option<String>)>,
+        eqns: Vec<(
+            String,
+            Vec<(String, u32, Option<String>)>,
+            Vec<u32>,
+            String,
+            Vec<String>,
+            Vec<u32>,
+            Option<u32>,
+        )>,
+        effects: Vec<String>,
+    ) -> PyResult<u32> {
+        let parse_atom = |(tag, id, hex_opt): (String, u32, Option<String>)| -> PyResult<Atom> {
+            match tag.as_str() {
+                "var" => Ok(Atom::Var(VarId(id))),
+                "lit" => {
+                    let hex = hex_opt
+                        .as_deref()
+                        .ok_or_else(|| val_err("literal atom requires hex digest"))?;
+                    Ok(Atom::Literal {
+                        aval: AvalId(id),
+                        value_digest: parse_hash32(hex)?,
+                    })
+                }
+                other => Err(val_err(format!("unknown atom tag {other:?}"))),
+            }
+        };
+
+        let mut cbs = Vec::with_capacity(constvars.len());
+        for (v, hex, addr, slot) in constvars {
+            cbs.push(ConstBinding {
+                var: VarId(v),
+                content_digest: parse_hash32(&hex)?,
+                is_fully_addressable: addr,
+                replay_slot: slot,
+            });
+        }
+        let mut parsed_outs = Vec::with_capacity(outvars.len());
+        for atom in outvars {
+            parsed_outs.push(parse_atom(atom)?);
+        }
+        let mut parsed_eqns = Vec::with_capacity(eqns.len());
+        for (prim, in_atoms, out_ids, params_hex, eqn_effs, subs, boundary) in eqns {
+            let mut ins = Vec::with_capacity(in_atoms.len());
+            for a in in_atoms {
+                ins.push(parse_atom(a)?);
+            }
+            parsed_eqns.push(EqnNode {
+                primitive: prim,
+                invars: ins,
+                outvars: out_ids.into_iter().map(VarId).collect(),
+                params_digest: parse_hash32(&params_hex)?,
+                effects: eqn_effs,
+                subregions: subs.into_iter().map(RegionId).collect(),
+                opaque_boundary: boundary.map(OpaqueBoundaryId),
+            });
+        }
+
+        let id = self.arena.add_region(RegionBody {
+            constvars: cbs,
+            invars: invars.into_iter().map(VarId).collect(),
+            outvars: parsed_outs,
+            eqns: parsed_eqns,
+            effects,
+        });
+        Ok(id.0)
+    }
+
+    #[pyo3(signature = (root_region, numerics_policy="default", unsized_mesh=true))]
+    fn semantic_key(
+        &self,
+        root_region: u32,
+        numerics_policy: &str,
+        unsized_mesh: bool,
+    ) -> PyResult<String> {
+        let key = self
+            .arena
+            .semantic_key(RegionId(root_region), numerics_policy, unsized_mesh)
+            .map_err(val_err)?;
+        Ok(key.to_hex())
+    }
+}
+
+/// Computes a length-delimited BLAKE3 digest over an array header (`dtype`, `shape`) + raw C-order bytes.
+#[pyfunction]
+fn blake3_array_fingerprint(dtype_name: &str, shape: Vec<i64>, raw_bytes: &[u8]) -> String {
+    let mut w = DigestWriter::new(b"dew.array.v1");
+    w.write_str(dtype_name);
+    w.write_u64(shape.len() as u64);
+    for dim in shape {
+        w.write_i64(dim);
+    }
+    w.write_bytes(raw_bytes);
+    let (digest, _) = w.finalize();
+    to_hex(&digest)
+}
+
+/// Computes a length-delimited BLAKE3 digest over raw bytes with an explicit domain tag.
+#[pyfunction]
+fn blake3_domain_bytes(domain: &str, data: &[u8]) -> String {
+    let mut w = DigestWriter::new(domain.as_bytes());
+    w.write_bytes(data);
+    let (digest, _) = w.finalize();
+    to_hex(&digest)
+}
+
+/// Derives a complete `TargetArtifactKey` (recipe key) including schedule/layout/tile config,
+/// option/ABI/schema/rule revisions, and assembler binary fingerprint.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn derive_target_artifact_key(
+    semantic_key_hex: &str,
+    target_sm: &str,
+    target_facts_digest_hex: &str,
+    schedule_layout_digest_hex: &str,
+    compiler_options_digest_hex: &str,
+    abi_version: u32,
+    schema_version: u32,
+    rules_revision: u32,
+    assembler_version: (u32, u32, u32),
+    assembler_build_id: String,
+    assembler_binary_blake3_hex: &str,
+    assembler_flags: Vec<String>,
+) -> PyResult<String> {
+    let sm = TargetSm::parse_exact(target_sm).map_err(val_err)?;
+    let asm = AssemblerFingerprint {
+        version: assembler_version,
+        build_id: assembler_build_id,
+        binary_blake3: parse_hash32(assembler_binary_blake3_hex)?,
+        flags: assembler_flags,
+    };
+    let recipe = ArtifactRecipe {
+        semantic_key: SemanticKey(parse_hash32(semantic_key_hex)?),
+        target_sm: sm,
+        target_facts_digest: parse_hash32(target_facts_digest_hex)?,
+        schedule_layout_digest: parse_hash32(schedule_layout_digest_hex)?,
+        compiler_options_digest: parse_hash32(compiler_options_digest_hex)?,
+        abi_version,
+        schema_version,
+        rules_revision,
+        assembler: &asm,
+    };
+    Ok(TargetArtifactKey::derive(&recipe).to_hex())
+}
+
+#[pyfunction]
+fn fresh_local_exec_key() -> u64 {
+    LocalExecKey::fresh().raw_process_local()
+}
+
+/// Emits pure-Rust PTX for Vertical Slice #1 BF16 GEMM leaf targeting an explicit `TargetSm`.
+#[pyfunction]
+fn emit_gemm_bf16_leaf(target_sm: &str) -> PyResult<String> {
+    let sm = TargetSm::parse_exact(target_sm).map_err(val_err)?;
+    emit_gemm_bf16_leaf_ptx(sm).map_err(val_err)
+}
+
+/// Fingerprints an explicit `ptxas` executable (`--version` + binary BLAKE3 + flags).
+#[pyfunction]
+fn probe_ptxas_binary<'py>(
+    py: Python<'py>,
+    ptxas_path: &str,
+    flags: Vec<String>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let fp = fingerprint_ptxas(Path::new(ptxas_path), &flags).map_err(val_err)?;
+    let d = PyDict::new(py);
+    d.set_item("version", fp.version)?;
+    d.set_item("build_id", fp.build_id.clone())?;
+    d.set_item("binary_blake3", to_hex(&fp.binary_blake3))?;
+    d.set_item("flags", fp.flags.clone())?;
+    d.set_item("digest", to_hex(&fp.digest()))?;
+    Ok(d)
+}
+
+/// Assembles PTX to CUBIN using the explicit `ptxas_path` and `scratch_dir`, parses ELF64 `.nv.info`,
+/// and optionally audits SASS with `nvdisasm_path`.
+#[pyfunction]
+#[pyo3(signature = (ptx, target_sm, ptxas_path, scratch_dir, extra_flags=vec![], nvdisasm_path=None))]
+fn assemble_and_inspect<'py>(
+    py: Python<'py>,
+    ptx: &str,
+    target_sm: &str,
+    ptxas_path: &str,
+    scratch_dir: &str,
+    extra_flags: Vec<String>,
+    nvdisasm_path: Option<&str>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let sm = TargetSm::parse_exact(target_sm).map_err(val_err)?;
+    let assembled = assemble_ptx(
+        ptx,
+        sm,
+        Path::new(ptxas_path),
+        Path::new(scratch_dir),
+        &extra_flags,
+    )
+    .map_err(val_err)?;
+
+    let out = PyDict::new(py);
+    out.set_item("target_sm", assembled.target_sm.to_string())?;
+    out.set_item("cubin", PyBytes::new(py, &assembled.cubin))?;
+    out.set_item("cubin_blake3", to_hex(&assembled.cubin_blake3))?;
+    out.set_item("elf_flags", assembled.info.elf_flags)?;
+    out.set_item("assembler_version", assembled.assembler.version)?;
+    out.set_item("assembler_build_id", assembled.assembler.build_id.clone())?;
+    out.set_item(
+        "assembler_binary_blake3",
+        to_hex(&assembled.assembler.binary_blake3),
+    )?;
+    out.set_item("assembler_digest", to_hex(&assembled.assembler.digest()))?;
+
+    let kernels = pyo3::types::PyList::empty(py);
+    for k in &assembled.info.kernels {
+        let kd = PyDict::new(py);
+        kd.set_item("name", &k.name)?;
+        kd.set_item("registers", k.registers)?;
+        kd.set_item("frame_bytes", k.frame_bytes)?;
+        kd.set_item("min_stack_bytes", k.min_stack_bytes)?;
+        kd.set_item("static_smem_bytes", k.static_smem_bytes)?;
+        kd.set_item("max_threads", k.max_threads)?;
+        kernels.append(kd)?;
+    }
+    out.set_item("kernels", kernels)?;
+
+    let notes = pyo3::types::PyList::empty(py);
+    for n in &assembled.notes {
+        let nd = PyDict::new(py);
+        nd.set_item("code", &n.code)?;
+        nd.set_item("message", &n.message)?;
+        notes.append(nd)?;
+    }
+    out.set_item("notes", notes)?;
+
+    if let Some(disasm) = nvdisasm_path {
+        let sass = audit_sass(&assembled.cubin, Path::new(disasm), Path::new(scratch_dir))
+            .map_err(val_err)?;
+        let sd = PyDict::new(py);
+        sd.set_item("local_loads", sass.local_loads)?;
+        sd.set_item("local_stores", sass.local_stores)?;
+        sd.set_item("has_spills", sass.has_spills())?;
+        sd.set_item("uses_tmem", sass.uses_tmem)?;
+        sd.set_item("setmaxnreg_ops", sass.setmaxnreg_ops)?;
+        sd.set_item("wgmma_ops", sass.wgmma_ops)?;
+        sd.set_item("tcgen05_ops", sass.tcgen05_ops)?;
+        out.set_item("sass", sd)?;
+    }
+    Ok(out)
+}
+
+/// Inspects an existing ELF64 CUBIN binary directly in Rust.
+#[pyfunction]
+fn inspect_cubin_bytes<'py>(py: Python<'py>, cubin: &[u8]) -> PyResult<Bound<'py, PyDict>> {
+    let info = inspect_cubin(cubin).map_err(val_err)?;
+    let out = PyDict::new(py);
+    out.set_item("elf_flags", info.elf_flags)?;
+    let kernels = pyo3::types::PyList::empty(py);
+    for k in info.kernels {
+        let kd = PyDict::new(py);
+        kd.set_item("name", k.name)?;
+        kd.set_item("registers", k.registers)?;
+        kd.set_item("frame_bytes", k.frame_bytes)?;
+        kd.set_item("min_stack_bytes", k.min_stack_bytes)?;
+        kd.set_item("static_smem_bytes", k.static_smem_bytes)?;
+        kd.set_item("max_threads", k.max_threads)?;
+        kernels.append(kd)?;
+    }
+    out.set_item("kernels", kernels)?;
+    Ok(out)
+}
+
+/// Installs a verified compiled kernel image into the process `ImageRegistry`.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (cubin, recipe_key_hex, target_sm, entry_symbol, smem_bytes, reg_count=0, frame_bytes=0, uses_pdl=false, required_features=0))]
+fn install_verified_image(
+    cubin: &[u8],
+    recipe_key_hex: &str,
+    target_sm: &str,
+    entry_symbol: String,
+    smem_bytes: u32,
+    reg_count: u32,
+    frame_bytes: u32,
+    uses_pdl: bool,
+    required_features: u32,
+) -> PyResult<String> {
+    let sm = TargetSm::parse_exact(target_sm).map_err(val_err)?;
+    let image_digest = *blake3::hash(cubin).as_bytes();
+    let entry = ImageEntry {
+        image_digest,
+        recipe_key: parse_hash32(recipe_key_hex)?,
+        target_sm: sm,
+        entry_symbol,
+        smem_bytes,
+        uses_pdl,
+        required_features,
+        reg_count,
+        frame_bytes,
+        cubin: cubin.to_vec(),
+    };
+    let installed = registry::install_entry(entry).map_err(val_err)?;
+    Ok(to_hex(&installed))
+}
+
+/// Encodes a compact per-call-site `LaunchDescriptor` hex string for HLO FFI attributes.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn encode_launch_descriptor(
+    image_digest_hex: &str,
+    recipe_key_hex: &str,
+    target_sm: &str,
+    entry_symbol: String,
+    grid: (u32, u32, u32),
+    block: (u32, u32, u32),
+    cluster: (u32, u32, u32),
+    smem_bytes: u32,
+    flags: u32,
+    expected_args: u8,
+    expected_rets: u8,
+) -> PyResult<String> {
+    let sm = TargetSm::parse_exact(target_sm).map_err(val_err)?;
+    let desc = LaunchDescriptor {
+        abi_version: LAUNCH_ABI_VERSION,
+        image_digest: parse_digest_hex(image_digest_hex).map_err(val_err)?,
+        recipe_key: parse_hash32(recipe_key_hex)?,
+        target_sm: sm,
+        grid: [grid.0, grid.1, grid.2],
+        block: [block.0, block.1, block.2],
+        cluster: [cluster.0, cluster.1, cluster.2],
+        smem_bytes,
+        flags,
+        expected_args,
+        expected_rets,
+        entry_symbol,
+    };
+    Ok(desc.encode_hex())
+}
+
+/// Extracts the deduplicated list of 64-char hex image digests referenced in serialized HLO / StableHLO text.
+#[pyfunction]
+fn extract_ir_image_digests(ir_text: &str) -> PyResult<Vec<String>> {
+    let digests = extract_digests_from_ir_text(ir_text).map_err(val_err)?;
+    Ok(digests.iter().map(to_hex).collect())
+}
+
+/// Exports a deduplicated atomic `KernelBundle` (exact multiplicity == 1 per digest) as bytes.
+#[pyfunction]
+fn export_kernel_bundle<'py>(
+    py: Python<'py>,
+    digest_hexes: Vec<String>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let mut digests = Vec::with_capacity(digest_hexes.len());
+    for h in &digest_hexes {
+        digests.push(parse_digest_hex(h).map_err(val_err)?);
+    }
+    let bundle = registry::export_bundle(&digests).map_err(val_err)?;
+    Ok(PyBytes::new(py, &bundle.encode()))
+}
+
+/// Decodes, verifies EVERY blob digest + ELF64 header, and atomically installs a `KernelBundle`.
+#[pyfunction]
+fn install_kernel_bundle(bundle_bytes: &[u8]) -> PyResult<usize> {
+    registry::install_bundle_bytes(bundle_bytes).map_err(val_err)
+}
+
+/// Inspects a serialized `KernelBundle` (verifying every blob) and returns `(schema_version, entry_digests)`.
+#[pyfunction]
+fn inspect_kernel_bundle(bundle_bytes: &[u8]) -> PyResult<(u32, Vec<String>)> {
+    let bundle = KernelBundle::decode_and_verify(bundle_bytes).map_err(val_err)?;
+    let digests = bundle.entries.keys().map(to_hex).collect();
+    Ok((bundle.schema_version, digests))
+}
+
+#[pyfunction]
+fn clear_image_registry() {
+    registry::clear();
+}
+
+#[pyfunction]
+fn image_registry_count() -> usize {
+    registry::count()
+}
+
+/// Returns a PyCapsule (`"xla._CUSTOM_CALL_TARGET"`) wrapping the requested Rust XLA FFI handler.
+#[pyfunction]
+fn ffi_handler_capsule<'py>(py: Python<'py>, target_name: &str) -> PyResult<Bound<'py, PyCapsule>> {
+    let ptr: *mut c_void = match target_name {
+        CUDA_TARGET_NAME => dew_rust_cuda_handler as *const () as *mut c_void,
+        CPU_ABI_TARGET_NAME => dew_rust_cpu_abi_handler as *const () as *mut c_void,
+        other => return Err(val_err(format!("unknown Dew Rust FFI target {other:?}"))),
+    };
+    let name = CString::new("xla._CUSTOM_CALL_TARGET").unwrap();
+    // SAFETY: `ptr` is a static `extern "C"` function pointer valid for the lifetime of the library.
+    unsafe { PyCapsule::new_with_pointer(py, ptr, name) }
+}
+
+#[pyfunction]
+fn reset_ffi_probe() {
+    reset_probe_counters();
+}
+
+#[pyfunction]
+fn ffi_probe_snapshot<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    let snap = probe_snapshot();
+    let d = PyDict::new(py);
+    d.set_item("instantiate_calls", snap.instantiate_calls)?;
+    d.set_item("initialize_calls", snap.initialize_calls)?;
+    d.set_item("execute_calls", snap.execute_calls)?;
+    d.set_item("record_calls", snap.record_calls)?;
+    d.set_item(
+        "kernel_registry_v0_6_found",
+        snap.kernel_registry_v0_6_found,
+    )?;
+    d.set_item("record_v0_7_found", snap.record_v0_7_found)?;
+    d.set_item(
+        "kernel_registry_already_loaded_hits",
+        snap.kernel_registry_already_loaded_hits,
+    )?;
+    d.set_item(
+        "donated_alias_verified_calls",
+        snap.donated_alias_verified_calls,
+    )?;
+    Ok(d)
+}
+
+#[pymodule]
+fn _dew_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("CANON_VERSION", CANON_VERSION)?;
+    m.add("REGION_IR_VERSION", REGION_IR_VERSION)?;
+    m.add("BUNDLE_SCHEMA_VERSION", BUNDLE_SCHEMA_VERSION)?;
+    m.add("LAUNCH_ABI_VERSION", LAUNCH_ABI_VERSION)?;
+    m.add("CUDA_TARGET_NAME", CUDA_TARGET_NAME)?;
+    m.add("CPU_ABI_TARGET_NAME", CPU_ABI_TARGET_NAME)?;
+    m.add("GEMM_BF16_LEAF_SYMBOL", GEMM_BF16_LEAF_SYMBOL)?;
+    m.add("GEMM_LEAF_TILE", GEMM_LEAF_TILE)?;
+    m.add("GEMM_LEAF_SMEM_BYTES", GEMM_LEAF_SMEM_BYTES)?;
+    m.add("FLAG_ACCUMULATE_INPLACE", FLAG_ACCUMULATE_INPLACE)?;
+    m.add("FLAG_TRANSPOSE_A", FLAG_TRANSPOSE_A)?;
+    m.add("FLAG_TRANSPOSE_B", FLAG_TRANSPOSE_B)?;
+
+    m.add_class::<CanonSession>()?;
+    m.add_class::<RegionBuilder>()?;
+
+    m.add_function(wrap_pyfunction!(blake3_array_fingerprint, m)?)?;
+    m.add_function(wrap_pyfunction!(blake3_domain_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(derive_target_artifact_key, m)?)?;
+    m.add_function(wrap_pyfunction!(fresh_local_exec_key, m)?)?;
+    m.add_function(wrap_pyfunction!(emit_gemm_bf16_leaf, m)?)?;
+    m.add_function(wrap_pyfunction!(probe_ptxas_binary, m)?)?;
+    m.add_function(wrap_pyfunction!(assemble_and_inspect, m)?)?;
+    m.add_function(wrap_pyfunction!(inspect_cubin_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(install_verified_image, m)?)?;
+    m.add_function(wrap_pyfunction!(encode_launch_descriptor, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_ir_image_digests, m)?)?;
+    m.add_function(wrap_pyfunction!(export_kernel_bundle, m)?)?;
+    m.add_function(wrap_pyfunction!(install_kernel_bundle, m)?)?;
+    m.add_function(wrap_pyfunction!(inspect_kernel_bundle, m)?)?;
+    m.add_function(wrap_pyfunction!(clear_image_registry, m)?)?;
+    m.add_function(wrap_pyfunction!(image_registry_count, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi_handler_capsule, m)?)?;
+    m.add_function(wrap_pyfunction!(reset_ffi_probe, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi_probe_snapshot, m)?)?;
+    Ok(())
+}

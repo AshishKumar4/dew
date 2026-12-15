@@ -1,0 +1,465 @@
+"""Thin Python seam over Dew's native Rust compiler core (`_dew_core`, separate `dew-core` distribution).
+
+Zero import-time side effects: JAX FFI target registration happens on first call to `registered()`
+(also exposed via the `dew.kernel_wheels` entry-point group in `dew.training.ahead`).
+"""
+
+from __future__ import annotations
+
+import functools
+import importlib.util
+import math
+import os
+import tempfile
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+import _dew_core
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.extend import core as jcore
+
+CANON_VERSION: int = _dew_core.CANON_VERSION
+REGION_IR_VERSION: int = _dew_core.REGION_IR_VERSION
+BUNDLE_SCHEMA_VERSION: int = _dew_core.BUNDLE_SCHEMA_VERSION
+LAUNCH_ABI_VERSION: int = _dew_core.LAUNCH_ABI_VERSION
+CUDA_TARGET_NAME: str = _dew_core.CUDA_TARGET_NAME
+CPU_ABI_TARGET_NAME: str = _dew_core.CPU_ABI_TARGET_NAME
+GEMM_BF16_LEAF_SYMBOL: str = _dew_core.GEMM_BF16_LEAF_SYMBOL
+GEMM_LEAF_TILE: int = _dew_core.GEMM_LEAF_TILE
+GEMM_LEAF_SMEM_BYTES: int = _dew_core.GEMM_LEAF_SMEM_BYTES
+FLAG_ACCUMULATE_INPLACE: int = _dew_core.FLAG_ACCUMULATE_INPLACE
+FLAG_TRANSPOSE_A: int = _dew_core.FLAG_TRANSPOSE_A
+FLAG_TRANSPOSE_B: int = _dew_core.FLAG_TRANSPOSE_B
+
+CanonSession = _dew_core.CanonSession
+RegionBuilder = _dew_core.RegionBuilder
+
+blake3_array_fingerprint = _dew_core.blake3_array_fingerprint
+blake3_domain_bytes = _dew_core.blake3_domain_bytes
+derive_target_artifact_key = _dew_core.derive_target_artifact_key
+fresh_local_exec_key = _dew_core.fresh_local_exec_key
+emit_gemm_bf16_leaf = _dew_core.emit_gemm_bf16_leaf
+probe_ptxas_binary = _dew_core.probe_ptxas_binary
+assemble_and_inspect = _dew_core.assemble_and_inspect
+inspect_cubin_bytes = _dew_core.inspect_cubin_bytes
+install_verified_image = _dew_core.install_verified_image
+encode_launch_descriptor = _dew_core.encode_launch_descriptor
+extract_ir_image_digests = _dew_core.extract_ir_image_digests
+export_kernel_bundle = _dew_core.export_kernel_bundle
+install_kernel_bundle = _dew_core.install_kernel_bundle
+inspect_kernel_bundle = _dew_core.inspect_kernel_bundle
+clear_image_registry = _dew_core.clear_image_registry
+image_registry_count = _dew_core.image_registry_count
+reset_ffi_probe = _dew_core.reset_ffi_probe
+ffi_probe_snapshot = _dew_core.ffi_probe_snapshot
+
+
+def resolve_cuda_tools() -> tuple[Path, Path | None]:
+    """Resolves the pinned `ptxas` (and optional `nvdisasm`) executable from the declared installed
+    CUDA wheel distribution (`nvidia.cu13` under `dewml[cuda13]` or `nvidia.cuda_nvcc` under
+    `dewml[cuda12]`). Never hardcodes host paths and never switches assemblers by parsing errors.
+    Compiler-free consumers loading precompiled bundles never call this function."""
+    for package in ("nvidia.cu13", "nvidia.cuda_nvcc"):
+        spec = importlib.util.find_spec(package)
+        if spec is None or not spec.submodule_search_locations:
+            continue
+        for root in spec.submodule_search_locations:
+            bin_dir = Path(root) / "bin"
+            ptxas = bin_dir / "ptxas"
+            if ptxas.is_file():
+                nvdisasm = bin_dir / "nvdisasm"
+                return ptxas.resolve(), (nvdisasm.resolve() if nvdisasm.is_file() else None)
+    raise FileNotFoundError(
+        "no pinned CUDA assembler distribution found (`nvidia.cu13` or `nvidia.cuda_nvcc`): "
+        "install `dewml[cuda13]` or `dewml[cuda12]` for PTX assembly"
+    )
+
+
+def _scratch_dir(explicit: str | Path | None = None) -> Path:
+    if explicit is not None:
+        return Path(explicit)
+    configured = os.environ.get("DEW_SCRATCH_DIR")
+    if configured:
+        return Path(configured)
+    return Path(tempfile.gettempdir())
+
+
+def _register_bundle(name: str, platform: str, *, include_record: bool) -> None:
+    capsule = _dew_core.ffi_handler_capsule(name)
+    # Register all execution stages explicitly so XLA invokes INSTANTIATE, PREPARE, INITIALIZE,
+    # EXECUTE (and RECORD on CUDA when supported by the pinned JAX wheel).
+    stages: dict[str, object] = {
+        "instantiate": capsule,
+        "prepare": capsule,
+        "initialize": capsule,
+        "execute": capsule,
+    }
+    if include_record:
+        stages["record"] = capsule
+    try:
+        jax.ffi.register_ffi_target(name, stages, platform=platform, api_version=1)
+    except TypeError:
+        if include_record:
+            stages.pop("record", None)
+            jax.ffi.register_ffi_target(name, stages, platform=platform, api_version=1)
+        else:
+            raise
+
+
+@functools.cache
+def registered() -> None:
+    """Registers Dew's Rust XLA FFI targets once per process (`dew.kernel_wheels` entry point)."""
+    _register_bundle(CUDA_TARGET_NAME, "CUDA", include_record=True)
+    _register_bundle(CPU_ABI_TARGET_NAME, "cpu", include_record=False)
+
+
+@functools.cache
+def compile_gemm_bf16_leaf(
+    target_sm: str,
+    ptxas_path: str | None = None,
+    scratch_dir: str | None = None,
+    with_sass: bool = False,
+) -> dict[str, object]:
+    """Compiles the Vertical Slice #1 BF16 GEMM leaf to a verified CUBIN once per `(target_sm, ptxas)`
+    and installs it into the process `ImageRegistry`."""
+    resolved_ptxas: Path
+    resolved_nvdisasm: Path | None = None
+    if ptxas_path is None:
+        resolved_ptxas, resolved_nvdisasm = resolve_cuda_tools()
+    else:
+        resolved_ptxas = Path(ptxas_path)
+        candidate_disasm = resolved_ptxas.with_name("nvdisasm")
+        if candidate_disasm.is_file():
+            resolved_nvdisasm = candidate_disasm
+
+    ptx = emit_gemm_bf16_leaf(target_sm)
+    assembled = assemble_and_inspect(
+        ptx,
+        target_sm,
+        str(resolved_ptxas),
+        str(_scratch_dir(scratch_dir)),
+        [],
+        str(resolved_nvdisasm) if (with_sass and resolved_nvdisasm is not None) else None,
+    )
+    kernel_info = assembled["kernels"][0]
+    semantic_key = blake3_domain_bytes("dew.slice1.gemm_bf16_leaf.semantic.v1", b"bf16_matmul_f32acc")
+    target_facts_digest = blake3_domain_bytes("dew.slice1.facts.v1", target_sm.encode())
+    schedule_digest = blake3_domain_bytes(
+        "dew.slice1.schedule.v1",
+        f"tile={GEMM_LEAF_TILE};smem={GEMM_LEAF_SMEM_BYTES}".encode(),
+    )
+    options_digest = blake3_domain_bytes("dew.slice1.options.v1", b"-O3")
+    recipe_key = derive_target_artifact_key(
+        semantic_key,
+        target_sm,
+        target_facts_digest,
+        schedule_digest,
+        options_digest,
+        LAUNCH_ABI_VERSION,
+        BUNDLE_SCHEMA_VERSION,
+        1,
+        assembled["assembler_version"],
+        assembled["assembler_build_id"],
+        assembled["assembler_binary_blake3"],
+        ["--gpu-name", target_sm, "-O3"],
+    )
+    image_digest = install_verified_image(
+        assembled["cubin"],
+        recipe_key,
+        target_sm,
+        GEMM_BF16_LEAF_SYMBOL,
+        GEMM_LEAF_SMEM_BYTES,
+        kernel_info["registers"],
+        kernel_info["frame_bytes"],
+        False,
+        0,
+    )
+    return {
+        **assembled,
+        "ptx": ptx,
+        "recipe_key": recipe_key,
+        "image_digest": image_digest,
+    }
+
+
+def gemm_bf16_leaf(
+    a: jax.Array,
+    b: jax.Array,
+    *,
+    c_init: jax.Array | None = None,
+    transpose_a: bool = False,
+    transpose_b: bool = False,
+    target_sm: str = "sm_90a",
+    platform: str = "cuda",
+    compiled_image: Mapping[str, object] | None = None,
+    ptxas_path: str | None = None,
+    scratch_dir: str | None = None,
+) -> jax.Array:
+    """Invokes the Vertical Slice #1 BF16 GEMM leaf through XLA FFI with content-addressed dedup.
+
+    Call sites carry only a ~130 B `dew_launch_desc` attribute (full 32-byte `image_digest` +
+    launch metadata); XLA's `operand_layouts`, `result_layouts`, and `input_output_aliases` remain
+    authoritative.
+    """
+    registered()
+    if a.ndim != 2 or b.ndim != 2:
+        raise ValueError(f"gemm_bf16_leaf expects rank-2 operands, got {a.shape} and {b.shape}")
+    if a.dtype != jnp.bfloat16 or b.dtype != jnp.bfloat16:
+        raise ValueError(f"gemm_bf16_leaf expects bfloat16 operands, got {a.dtype} and {b.dtype}")
+
+    m, k = a.shape
+    k_b, n = b.shape
+    if k != k_b:
+        raise ValueError(f"gemm_bf16_leaf contracting dimension mismatch: {a.shape} vs {b.shape}")
+
+    info = (
+        compiled_image
+        if compiled_image is not None
+        else compile_gemm_bf16_leaf(target_sm, ptxas_path=ptxas_path, scratch_dir=scratch_dir)
+    )
+    # Re-ensure the compiled image is installed in case the registry was cleared between builds.
+    if image_registry_count() == 0:
+        kinfo = info["kernels"][0]
+        install_verified_image(
+            info["cubin"],
+            info["recipe_key"],
+            target_sm,
+            GEMM_BF16_LEAF_SYMBOL,
+            GEMM_LEAF_SMEM_BYTES,
+            kinfo["registers"],
+            kinfo["frame_bytes"],
+            False,
+            0,
+        )
+
+    flags = 0
+    if c_init is not None:
+        if c_init.shape != (m, n) or c_init.dtype != jnp.bfloat16:
+            raise ValueError(f"c_init must be bfloat16[{(m, n)}], got {c_init.dtype}[{c_init.shape}]")
+        flags |= FLAG_ACCUMULATE_INPLACE
+    if transpose_a:
+        flags |= FLAG_TRANSPOSE_A
+    if transpose_b:
+        flags |= FLAG_TRANSPOSE_B
+
+    grid = (math.ceil(n / GEMM_LEAF_TILE), math.ceil(m / GEMM_LEAF_TILE), 1)
+    block = (GEMM_LEAF_TILE, GEMM_LEAF_TILE, 1)
+    operands: tuple[jax.Array, ...] = (a, b) if c_init is None else (a, b, c_init)
+
+    # Pin physical minor-to-major buffer layouts explicitly so XLA layout assignment matches the
+    # kernel's stride contract: `(1, 0)` = row-major (axis 1 minor), `(0, 1)` = column-major (transposed).
+    a_layout = (0, 1) if transpose_a else (1, 0)
+    b_layout = (0, 1) if transpose_b else (1, 0)
+    c_layout = (1, 0)
+    operand_layouts = (a_layout, b_layout) if c_init is None else (a_layout, b_layout, c_layout)
+    aliases = {2: 0} if c_init is not None else None
+
+    launch_desc = encode_launch_descriptor(
+        info["image_digest"],
+        info["recipe_key"],
+        target_sm,
+        GEMM_BF16_LEAF_SYMBOL,
+        grid,
+        block,
+        (0, 0, 0),
+        GEMM_LEAF_SMEM_BYTES,
+        flags,
+        len(operands),
+        1,
+    )
+    target_name = CUDA_TARGET_NAME if platform.lower() in ("cuda", "gpu") else CPU_ABI_TARGET_NAME
+    call = jax.ffi.ffi_call(
+        target_name,
+        jax.ShapeDtypeStruct((m, n), jnp.bfloat16),
+        operand_layouts=operand_layouts,
+        result_layouts=c_layout,
+        input_output_aliases=aliases,
+    )
+    return call(*operands, dew_launch_desc=launch_desc)
+
+
+def bundle_for_compiled(compiled: jax.stages.Compiled) -> bytes | None:
+    """Builds the deduplicated atomic `KernelBundle` (multiplicity == 1 per digest) for all Dew Rust
+    kernels referenced by `compiled`, or `None` when `compiled` invokes none."""
+    ir_text = compiled.as_text()
+    if not ir_text:
+        return None
+    digests = extract_ir_image_digests(ir_text)
+    if not digests:
+        return None
+    return export_kernel_bundle(digests)
+
+
+def _opaque_kind_for(primitive_name: str) -> int | None:
+    return {
+        "pjit": 0,
+        "jit": 0,
+        "custom_vjp_call": 1,
+        "custom_vjp_call_jaxpr": 1,
+        "custom_jvp_call": 2,
+        "remat2": 3,
+        "checkpoint": 3,
+        "scan": 4,
+        "cond": 5,
+        "while": 6,
+        "dew_marked_call": 7,
+        "ffi_call": 8,
+    }.get(primitive_name)
+
+
+def _aval_mesh_info(aval: object) -> tuple[list[tuple[str, int, int | None]], list[list[str]], list[str], str | None]:
+    mesh_axes: list[tuple[str, int, int | None]] = []
+    partition_spec: list[list[str]] = []
+    varying_axes: list[str] = []
+    memory_kind: str | None = None
+
+    sharding = getattr(aval, "sharding", None)
+    if sharding is not None:
+        memory_kind = getattr(sharding, "memory_kind", None)
+        mesh = getattr(sharding, "mesh", None)
+        if mesh is not None and hasattr(mesh, "axis_names"):
+            axis_types = getattr(mesh, "axis_types", ())
+            axis_sizes = getattr(mesh, "axis_sizes", ())
+            for idx, name in enumerate(mesh.axis_names):
+                raw_type = str(axis_types[idx]).lower() if idx < len(axis_types) else "auto"
+                mode = 2 if "manual" in raw_type else (1 if "explicit" in raw_type else 0)
+                size = int(axis_sizes[idx]) if idx < len(axis_sizes) else None
+                mesh_axes.append((str(name), mode, size))
+        spec = getattr(sharding, "spec", None)
+        if spec is not None:
+            for dim in spec:
+                if dim is None:
+                    partition_spec.append([])
+                elif isinstance(dim, tuple):
+                    partition_spec.append([str(a) for a in dim])
+                else:
+                    partition_spec.append([str(dim)])
+
+    mat = getattr(aval, "mat", None)
+    if mat is not None and hasattr(mat, "varying"):
+        varying_axes = sorted(str(a) for a in mat.varying)
+    elif hasattr(aval, "vma"):
+        varying_axes = sorted(str(a) for a in aval.vma)
+    return mesh_axes, partition_spec, varying_axes, memory_kind
+
+
+def capture_closed_jaxpr(
+    closed: jcore.ClosedJaxpr,
+    *,
+    numerics_policy: str = "default",
+    unsized_mesh: bool = True,
+) -> tuple[RegionBuilder, int, str]:
+    """Captures a post-JAX-transform `ClosedJaxpr` directly into Rust `RegionBuilder` (arena-indexed
+    typed Region DAG) and returns `(builder, root_region_id, semantic_key_hex)`.
+
+    Preserves closed constant bindings, effects, nested `Manual`/`Explicit`/`Auto` mesh axes,
+    manual variance (`pvary`/VMA), and opaque call/AD boundaries without StableHLO round-tripping.
+    """
+    builder = RegionBuilder()
+    aval_cache: dict[tuple[object, ...], int] = {}
+    var_ids: dict[int, int] = {}
+    replay_boundaries: list[object] = []
+
+    def intern_aval(aval: object) -> int:
+        dtype = str(getattr(aval, "dtype", type(aval).__name__))
+        shape = [int(d) for d in getattr(aval, "shape", ())]
+        weak_type = bool(getattr(aval, "weak_type", False))
+        mesh_axes, partition_spec, varying_axes, memory_kind = _aval_mesh_info(aval)
+        key = (
+            dtype,
+            tuple(shape),
+            weak_type,
+            tuple(mesh_axes),
+            tuple(tuple(p) for p in partition_spec),
+            tuple(varying_axes),
+            memory_kind,
+        )
+        if key not in aval_cache:
+            aval_cache[key] = builder.add_aval(
+                dtype, shape, weak_type, mesh_axes, partition_spec, varying_axes, memory_kind
+            )
+        return aval_cache[key]
+
+    def intern_var(var: jcore.Var) -> int:
+        key = id(var)
+        if key not in var_ids:
+            var_ids[key] = builder.add_var(intern_aval(var.aval))
+        return var_ids[key]
+
+    def digest_const(value: object) -> tuple[str, bool]:
+        if isinstance(value, jax.Array) and not value.is_fully_addressable:
+            shape = [int(d) for d in value.shape]
+            return blake3_domain_bytes("dew.const.unaddressable.v1", f"{value.dtype}:{shape}".encode()), False
+        if isinstance(value, (jax.Array, np.ndarray, np.generic)):
+            if isinstance(value, jax.Array) and jnp.issubdtype(value.dtype, jax.dtypes.prng_key):
+                arr = np.asarray(jax.random.key_data(value))
+                dtype_name = f"prng_key:{value.dtype}"
+            else:
+                arr = np.asarray(value)
+                dtype_name = str(arr.dtype)
+            return (
+                blake3_array_fingerprint(
+                    dtype_name,
+                    [int(d) for d in arr.shape],
+                    np.ascontiguousarray(arr).tobytes(),
+                ),
+                True,
+            )
+        return blake3_domain_bytes("dew.const.scalar.v1", f"{type(value).__qualname__}:{value!r}".encode()), True
+
+    def encode_atom(atom: object) -> tuple[str, int, str | None]:
+        if isinstance(atom, jcore.Var):
+            return ("var", intern_var(atom), None)
+        aval_id = intern_aval(atom.aval)
+        lit_digest, _ = digest_const(atom.val)
+        return ("lit", aval_id, lit_digest)
+
+    def encode_jaxpr(jaxpr: jcore.Jaxpr, consts: Sequence[object]) -> int:
+        constvars: list[tuple[int, str, bool, int]] = []
+        for slot, (cvar, cval) in enumerate(zip(jaxpr.constvars, consts, strict=True)):
+            vid = intern_var(cvar)
+            cdigest, addressable = digest_const(cval)
+            constvars.append((vid, cdigest, addressable, slot))
+
+        invars = [intern_var(v) for v in jaxpr.invars]
+        eqns_encoded = []
+
+        for eqn in jaxpr.eqns:
+            prim_name = eqn.primitive.name
+            subregions: list[int] = []
+            scalar_params: list[str] = []
+            for pname, pval in sorted(eqn.params.items()):
+                if isinstance(pval, jcore.ClosedJaxpr):
+                    subregions.append(encode_jaxpr(pval.jaxpr, pval.consts))
+                elif isinstance(pval, jcore.Jaxpr):
+                    subregions.append(encode_jaxpr(pval, ()))
+                elif isinstance(pval, tuple) and all(isinstance(x, jcore.ClosedJaxpr) for x in pval):
+                    for branch in pval:
+                        subregions.append(encode_jaxpr(branch.jaxpr, branch.consts))
+                else:
+                    scalar_params.append(f"{pname}={pval!r}")
+
+            params_digest = blake3_domain_bytes("dew.eqn.params.v1", "\0".join(scalar_params).encode())
+            eqn_effects = sorted(str(e) for e in eqn.effects)
+            boundary_id: int | None = None
+            okind = _opaque_kind_for(prim_name)
+            if okind is not None:
+                slot = len(replay_boundaries)
+                replay_boundaries.append(eqn)
+                boundary_id = builder.add_boundary(okind, prim_name, params_digest, slot)
+
+            in_atoms = [encode_atom(a) for a in eqn.invars]
+            out_vars = [intern_var(v) for v in eqn.outvars]
+            eqns_encoded.append(
+                (prim_name, in_atoms, out_vars, params_digest, eqn_effects, subregions, boundary_id)
+            )
+
+        out_atoms = [encode_atom(a) for a in jaxpr.outvars]
+        region_effects = sorted(str(e) for e in jaxpr.effects)
+        return builder.add_region(constvars, invars, out_atoms, eqns_encoded, region_effects)
+
+    root_id = encode_jaxpr(closed.jaxpr, closed.consts)
+    sem_key = builder.semantic_key(root_id, numerics_policy, unsized_mesh)
+    return builder, root_id, sem_key
