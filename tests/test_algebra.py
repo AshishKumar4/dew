@@ -80,6 +80,7 @@ EXTRACTED_IN_A_PROCESS = """import dataclasses, hashlib, json, os, sys
 import jax, jax.numpy as jnp, scipy.optimize
 import _rime
 from dew._cache import ALGEBRA
+from dew._rime.algebra import ProgramBuilder
 from dew.algebra import cost, engine, extract, setting, terms
 
 # A function of the extraction's, its code changed (`CHANGED_CODE`'s, `CHANGED_AS` where named): the class or
@@ -107,7 +108,9 @@ closed = jax.make_jaxpr(lambda a, b, c, d: (a + b) + (c + d))(
 region = terms.region(closed)
 target = setting.target("sm90")
 leaves, params = cost.region_payload(region, target)
-program_src, equations, depth = engine.emit_bundle(region)
+builder = ProgramBuilder()
+engine.emit_bundle(builder, region)
+program_src, equations, depth = builder.build(), region.equations, region.depth
 # Force branch-and-bound budget=0 so the production Rust SparseMilpBase -> HiGHS + verdict store path runs.
 raw = _rime.algebra_saturate_and_extract(
     program_src, equations, depth, ["identities"], target, "fused", leaves, params,

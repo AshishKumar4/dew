@@ -85,10 +85,10 @@ def test_a_scale_lifted_past_a_product_is_priced_at_its_shape():
     session = _rime.RimeEGraph(_rime.algebra_term_header(["linear"]))
     try:
         builder = ProgramBuilder()
-        _, equations, depth = engine.emit_region(builder, region)
+        engine.emit_region(builder, region)
         session.run(builder.build())
         report_dict = session.saturate(
-            "(run-schedule (saturate rs_facts))", [("linear", "rs_linear")], equations, depth,
+            "(run-schedule (saturate rs_facts))", [("linear", "rs_linear")], region.equations, region.depth,
             growth=algebra.SATURATION.growth, iter_depth=algebra.SATURATION.depth,
         )
         assert report_dict["fired"]["linear"] > 0
@@ -637,10 +637,12 @@ print(json.dumps({"before": before, "after": computed()}))
 
 def written_price(region: terms.Region, schedule) -> cost.Seconds:
     """`region`'s price as written under `schedule`: native Rust greedy extraction, no rule run."""
-    program_src, equations, depth = engine.emit_bundle(region)
+    builder = ProgramBuilder()
+    engine.emit_bundle(builder, region)
     leaves, params = cost.region_payload(region, schedule.facts)
     raw = _rime.algebra_saturate_and_extract(
-        program_src, equations, depth, [], schedule.facts, cost.schedule_name(schedule), leaves, params,
+        builder.build(), region.equations, region.depth, [], schedule.facts, cost.schedule_name(schedule),
+        leaves, params,
     )
     _, _, total_work, _, total_extra = extract.resolve_outcome(raw)
     return cost.Seconds(total_work, schedule, total_extra)

@@ -667,8 +667,12 @@ def _dtypes(dtype):
             if terms.key(term) in region.literal_keys or terms.args_of(term, terms.Term.leaf) is not None:
                 builder.emit_set("dtype", (term,), np.dtype(region.dtypes[terms.key(term)]).name)
         for i, (primitive, params) in enumerate(region.params):
-            if (dt_name := engine.dtype_parameter(region, i, primitive, params)) is not None:
-                builder.emit_set("param_dtype", (i,), dt_name)
+            if (fact := engine.dtype_parameter(region, i, primitive, params)) is not None:
+                kind, args, rhs = fact
+                if kind == "rel":
+                    builder.emit_relation(str(args[0]), *args[1:])
+                else:
+                    builder.emit_set(str(args[0]), args[1:], rhs)
         session.run(builder.build())
         session.run("(run-schedule (saturate rs_facts))")
         for term, _ in region.shapes:

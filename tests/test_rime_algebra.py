@@ -18,6 +18,7 @@ import pytest
 
 import _rime
 from dew import algebra
+from dew._rime.algebra import ProgramBuilder
 from dew.algebra import carry, cost, engine, extract, linear_scan, setting, terms
 
 
@@ -87,7 +88,9 @@ def test_native_algebra_exact_milp_and_carry_split_parity():
     region = terms.region(closed)
     target = setting.target("sm90")
     leaves, params = cost.region_payload(region, target)
-    prog, eqs, depth = engine.emit_bundle(region)
+    builder = ProgramBuilder()
+    engine.emit_bundle(builder, region)
+    prog, eqs, depth = builder.build(), region.equations, region.depth
 
     bnb = _rime.algebra_saturate_and_extract(
         prog, eqs, depth, ["identities"], target, "fused", leaves, params,

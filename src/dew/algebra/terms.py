@@ -322,17 +322,17 @@ def arguments(term: AlgebraNode) -> tuple[object, ...]:
 
 
 @overload
-def args_of(term: AlgebraNode, constructor: Callable | str) -> tuple[object, ...] | None: ...
+def args_of(term: object, constructor: Callable | str) -> tuple[object, ...] | None: ...
 
 
 @overload
-def args_of(term: AlgebraNode, constructor: frozenset[str]) -> tuple[object, ...] | None: ...
+def args_of(term: object, constructor: frozenset[str]) -> tuple[object, ...] | None: ...
 
 
-def args_of(term: AlgebraNode, constructor: Callable | str | frozenset[str]) -> tuple[object, ...] | None:
+def args_of(term: object, constructor: Callable | str | frozenset[str]) -> tuple[object, ...] | None:
     """`term`'s arguments where it matches `constructor` (or a set of `ref` tags), else None."""
     if not isinstance(term, AlgebraNode):
-        raise TypeError(f"{term!r} is no algebra term")
+        return None
     return _rime_algebra.args_of(term, constructor)
 
 

@@ -575,8 +575,8 @@ pub fn chunk_rulesets(spec: ChunkSpec) -> Result<(RulesetSpec, RulesetSpec), &'s
             ),
             vec![],
         ),
-        RuleSpec::rewrite(Expr::call("ChunkOutputs", vec![Expr::call("ChunkPair", vec![left.clone(), right.clone()])]), left, vec![]),
-        RuleSpec::rewrite(Expr::call("ChunkState", vec![Expr::call("ChunkPair", vec![Expr::var("left2"), right.clone()])]), right, vec![]),
+        RuleSpec::rewrite(Expr::call("ChunkOutputs", vec![Expr::call("ChunkPair", vec![left.clone(), right.clone()])]), left.clone(), vec![]),
+        RuleSpec::rewrite(Expr::call("ChunkState", vec![Expr::call("ChunkPair", vec![left, right.clone()])]), right, vec![]),
         RuleSpec::rewrite(
             Expr::call("ChunkSolve", vec![lower.clone(), given.clone()]),
             Expr::call("ChunkPlus", vec![given.clone(), Expr::call("ChunkMatmul", vec![Expr::call("ChunkDoubled", vec![lower.clone()]), given.clone()])]),
