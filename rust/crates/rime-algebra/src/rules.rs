@@ -485,7 +485,7 @@ pub fn facts_ruleset() -> RulesetSpec {
 
     RulesetSpec {
         name: "facts",
-        egglog_id: "facts",
+        egglog_id: "rs_facts",
         rounding: RoundingClass::Exact,
         dev: false,
         aid: true,
@@ -507,7 +507,7 @@ pub fn identities_ruleset() -> RulesetSpec {
 
     RulesetSpec {
         name: "identities",
-        egglog_id: "identities",
+        egglog_id: "rs_identities",
         rounding: RoundingClass::Exact,
         dev: false,
         aid: true,
@@ -603,7 +603,7 @@ pub fn contracted_ruleset() -> RulesetSpec {
 
     RulesetSpec {
         name: "contracted",
-        egglog_id: "contracted",
+        egglog_id: "rs_contracted",
         rounding: RoundingClass::Exact,
         dev: false,
         aid: true,
@@ -1011,7 +1011,7 @@ pub fn stable_ruleset() -> RulesetSpec {
 
     RulesetSpec {
         name: "stable",
-        egglog_id: "stable",
+        egglog_id: "rs_stable",
         rounding: RoundingClass::Bounded,
         dev: true,
         aid: false,
@@ -1247,7 +1247,7 @@ pub fn linear_ruleset() -> RulesetSpec {
 
     RulesetSpec {
         name: "linear",
-        egglog_id: "linear",
+        egglog_id: "rs_linear",
         rounding: RoundingClass::Reorders,
         dev: false,
         aid: false,
@@ -1503,7 +1503,7 @@ pub fn reuse_ruleset() -> RulesetSpec {
 
     RulesetSpec {
         name: "reuse",
-        egglog_id: "reuse",
+        egglog_id: "rs_reuse",
         rounding: RoundingClass::Reorders,
         dev: true,
         aid: false,
@@ -1542,7 +1542,7 @@ pub fn joined_ruleset() -> RulesetSpec {
 
     RulesetSpec {
         name: "joined",
-        egglog_id: "joined",
+        egglog_id: "rs_joined",
         rounding: RoundingClass::Reorders,
         dev: false,
         aid: false,
@@ -1636,7 +1636,7 @@ pub fn undifferentiated_ruleset() -> RulesetSpec {
 
     RulesetSpec {
         name: "undifferentiated extrema",
-        egglog_id: "undifferentiated_extrema",
+        egglog_id: "rs_undifferentiated_extrema",
         rounding: RoundingClass::Exact,
         dev: false,
         aid: false,
@@ -1689,7 +1689,7 @@ pub fn carry_rulesets() -> (RulesetSpec, RulesetSpec) {
     }
     let carrying = RulesetSpec {
         name: "carrying",
-        egglog_id: "carrying",
+        egglog_id: "rs_carrying",
         rounding: RoundingClass::Exact,
         dev: false,
         aid: true,
@@ -1834,7 +1834,7 @@ pub fn carry_rulesets() -> (RulesetSpec, RulesetSpec) {
 
     let carried = RulesetSpec {
         name: "carried",
-        egglog_id: "carried",
+        egglog_id: "rs_carried",
         rounding: RoundingClass::Reorders,
         dev: false,
         aid: false,
@@ -1961,7 +1961,7 @@ pub fn summed_ruleset() -> RulesetSpec {
 
     RulesetSpec {
         name: "summed",
-        egglog_id: "summed",
+        egglog_id: "rs_summed",
         rounding: RoundingClass::Exact,
         dev: false,
         aid: false,

@@ -88,7 +88,7 @@ def test_a_scale_lifted_past_a_product_is_priced_at_its_shape():
         _, equations, depth = engine.emit_region(builder, region)
         session.run(builder.build())
         report_dict = session.saturate(
-            "(saturate facts)", [("linear", "linear")], equations, depth,
+            "(run-schedule (saturate rs_facts))", [("linear", "rs_linear")], equations, depth,
             growth=algebra.SATURATION.growth, iter_depth=algebra.SATURATION.depth,
         )
         assert report_dict["fired"]["linear"] > 0
@@ -99,7 +99,7 @@ def test_a_scale_lifted_past_a_product_is_priced_at_its_shape():
         b2 = ProgramBuilder(prefix="q")
         h_bc = b2.bind(broadcast)
         session.run(b2.build())
-        session.run("(run-schedule (saturate facts))")
+        session.run("(run-schedule (saturate rs_facts))")
         assert session.check(f"(= (shape {h_bc}) {shape_sexpr((64, 16)).text})")
     finally:
         session.close()

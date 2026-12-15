@@ -844,7 +844,7 @@ def build_region_price_payload(
 
 def _format_pattern(expr: object) -> str:
     if isinstance(expr, PatternVar):
-        return expr.name
+        return f"__v_{expr.name}"
     if isinstance(expr, AlgebraNode):
         if not expr.args:
             return f"({expr.op})"

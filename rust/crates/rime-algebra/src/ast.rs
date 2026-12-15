@@ -185,7 +185,10 @@ impl Expr {
     /// Emits unambiguous `egglog` s-expression syntax.
     pub fn write_egglog(&self, out: &mut String) {
         match self {
-            Self::Var(name) => out.push_str(name),
+            Self::Var(name) => {
+                out.push_str("__v_");
+                out.push_str(name);
+            }
             Self::Int(v) => {
                 let _ = write!(out, "{v}");
             }
@@ -678,7 +681,7 @@ mod tests {
         r.write_egglog("stable", &mut s);
         assert_eq!(
             s,
-            "(rewrite (TermUnary (TermUnary x \"exp\" exped) \"log\" logged) x :ruleset stable)"
+            "(rewrite (TermUnary (TermUnary __v_x \"exp\" __v_exped) \"log\" __v_logged) __v_x :ruleset stable)"
         );
     }
 }

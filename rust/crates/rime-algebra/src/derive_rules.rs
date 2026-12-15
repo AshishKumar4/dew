@@ -629,7 +629,7 @@ pub fn walking_ruleset(scaled: bool) -> RulesetSpec {
 
     RulesetSpec {
         name: if scaled { "walking scaled" } else { "walking" },
-        egglog_id: if scaled { "walking_scaled" } else { "walking" },
+        egglog_id: if scaled { "rs_walking_scaled" } else { "rs_walking" },
         rounding: RoundingClass::Exact,
         dev: false,
         aid: true,
@@ -656,7 +656,7 @@ pub fn derived_shapes_ruleset() -> RulesetSpec {
 
     RulesetSpec {
         name: "derived shapes",
-        egglog_id: "derived_shapes",
+        egglog_id: "rs_derived_shapes",
         rounding: RoundingClass::Exact,
         dev: false,
         aid: true,
@@ -720,7 +720,7 @@ pub fn plain_and_floored_rulesets() -> (RulesetSpec, RulesetSpec) {
 
     let plain = RulesetSpec {
         name: "plain walked",
-        egglog_id: "plain_walked",
+        egglog_id: "rs_plain_walked",
         rounding: RoundingClass::Exact,
         dev: false,
         aid: true,
@@ -751,7 +751,7 @@ pub fn plain_and_floored_rulesets() -> (RulesetSpec, RulesetSpec) {
 
     let floored = RulesetSpec {
         name: "floored",
-        egglog_id: "floored",
+        egglog_id: "rs_floored",
         rounding: RoundingClass::Exact,
         dev: false,
         aid: true,
@@ -1158,7 +1158,7 @@ pub fn decoupled_ruleset(rescaling: bool) -> RulesetSpec {
 
     RulesetSpec {
         name: if rescaling { "decoupled rescaled" } else { "decoupled" },
-        egglog_id: if rescaling { "decoupled_rescaled" } else { "decoupled" },
+        egglog_id: if rescaling { "rs_decoupled_rescaled" } else { "rs_decoupled" },
         rounding: RoundingClass::Reorders,
         dev: false,
         aid: false,
@@ -1408,7 +1408,7 @@ pub fn moment_rulesets() -> (RulesetSpec, RulesetSpec, RulesetSpec) {
 
     let moment_walking = RulesetSpec {
         name: "moment walking",
-        egglog_id: "moment_walking",
+        egglog_id: "rs_moment_walking",
         rounding: RoundingClass::Exact,
         dev: false,
         aid: true,
@@ -1422,7 +1422,7 @@ pub fn moment_rulesets() -> (RulesetSpec, RulesetSpec, RulesetSpec) {
     let at = Expr::var("at");
     let moment_shapes = RulesetSpec {
         name: "moment shapes",
-        egglog_id: "moment_shapes",
+        egglog_id: "rs_moment_shapes",
         rounding: RoundingClass::Exact,
         dev: false,
         aid: true,
@@ -1574,7 +1574,7 @@ pub fn moment_rulesets() -> (RulesetSpec, RulesetSpec, RulesetSpec) {
 
     let moment_decoupled = RulesetSpec {
         name: "moment decoupled",
-        egglog_id: "moment_decoupled",
+        egglog_id: "rs_moment_decoupled",
         rounding: RoundingClass::Reorders,
         dev: false,
         aid: false,

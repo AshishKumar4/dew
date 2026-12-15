@@ -337,7 +337,7 @@ pub fn token_affine_ruleset(coupled: bool) -> RulesetSpec {
 
     RulesetSpec {
         name: if coupled { "token_affine_coupled" } else { "token_affine" },
-        egglog_id: if coupled { "token_affine_coupled" } else { "token_affine" },
+        egglog_id: if coupled { "rs_token_affine_coupled" } else { "rs_token_affine" },
         rounding: RoundingClass::Exact,
         dev: false,
         aid: false,
@@ -691,7 +691,7 @@ pub fn chunk_rulesets(spec: ChunkSpec) -> Result<(RulesetSpec, RulesetSpec), &'s
     Ok((
         RulesetSpec {
             name: "linear_scan",
-            egglog_id: "linear_scan",
+            egglog_id: "rs_linear_scan",
             rounding: RoundingClass::Reorders,
             dev: false,
             aid: false,
@@ -702,7 +702,7 @@ pub fn chunk_rulesets(spec: ChunkSpec) -> Result<(RulesetSpec, RulesetSpec), &'s
         },
         RulesetSpec {
             name: "chunk_shapes",
-            egglog_id: "chunk_shapes",
+            egglog_id: "rs_chunk_shapes",
             rounding: RoundingClass::Exact,
             dev: false,
             aid: true,
@@ -850,7 +850,7 @@ pub fn chunk_stateful_ruleset() -> RulesetSpec {
 
     RulesetSpec {
         name: "chunk_stateful",
-        egglog_id: "chunk_stateful",
+        egglog_id: "rs_chunk_stateful",
         rounding: RoundingClass::Exact,
         dev: false,
         aid: true,

@@ -619,7 +619,7 @@ def _shape_fact(matched, conditions, actions):
                 term = terms.Term.leaf(0)
                 builder.emit_set("shape", (term,), shape_sexpr(shape))
                 session.run(builder.build())
-                session.run("(run-schedule (saturate facts))")
+                session.run("(run-schedule (saturate rs_facts))")
                 assert session.check(f"(matrix {builder.handle_of(term)})") == (np.ones(shape).ndim == 2), shape
             finally:
                 session.close()
@@ -670,7 +670,7 @@ def _dtypes(dtype):
             if (dt_name := engine.dtype_parameter(region, i, primitive, params)) is not None:
                 builder.emit_set("param_dtype", (i,), dt_name)
         session.run(builder.build())
-        session.run("(run-schedule (saturate facts))")
+        session.run("(run-schedule (saturate rs_facts))")
         for term, _ in region.shapes:
             expected = np.dtype(region.dtypes[terms.key(term)]).name
             assert session.check(f'(= (dtype {builder.handle_of(term)}) "{expected}")'), (dtype, term, expected)

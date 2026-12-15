@@ -136,8 +136,8 @@ def _schedule_for(region: terms.Region, *, rescaled: bool) -> _DerivationPlan:
     """Select base or moment-extended Rust derivation rulesets once from `derive_moments.may_have_moments`."""
     moments = derive_moments.may_have_moments(region)
     return _DerivationPlan(
-        walking_id="walking_scaled" if rescaled else "walking",
-        decoupled_id="decoupled_rescaled" if rescaled else "decoupled",
+        walking_id="rs_walking_scaled" if rescaled else "rs_walking",
+        decoupled_id="rs_decoupled_rescaled" if rescaled else "rs_decoupled",
         decoupled_name="decoupled rescaled" if rescaled else "decoupled",
         rescaled=rescaled,
         moments=moments,
@@ -386,13 +386,13 @@ def _derived_on(session, tile: _Tile, admitted: tuple[rules.Rules, ...],
     _register(session, builder, region, closed, names, walked_axes, moments=plan.moments)
 
     walking_sched = (
-        f"(run-schedule (saturate (seq (run {plan.walking_id} 1) (run moment_walking 1))))"
+        f"(run-schedule (saturate (seq (run {plan.walking_id}) (run rs_moment_walking))))"
         if plan.moments
         else f"(run-schedule (saturate {plan.walking_id}))"
     )
     session.run(walking_sched)
     _register_local_opaques(session, builder, region, walking_sched)
-    session.run("(run-schedule (saturate plain_walked))")
+    session.run("(run-schedule (saturate rs_plain_walked))")
     reductions = _walked_reductions(session, builder, region)
     if tile.declaration.lag is not None and not _lag_cancels(region, reductions, tile.declaration.lag):
         raise Refused(f"a walk lagging its maximum by {tile.declaration.lag} returns that maximum, or reads "
@@ -423,22 +423,22 @@ def _derived_on(session, tile: _Tile, admitted: tuple[rules.Rules, ...],
     schedule = cost.walk(tile.target)
     floors = _floors(session, builder, region, reductions)
     shapes_inner = (
-        "(saturate (seq (run derived_shapes 1) (run moment_shapes 1)))"
+        "(saturate (seq (run rs_derived_shapes) (run rs_moment_shapes)))"
         if plan.moments
-        else "(saturate derived_shapes)"
+        else "(saturate rs_derived_shapes)"
     )
     walk_inner = (
-        f"(saturate (seq (run {plan.walking_id} 1) (run moment_walking 1)))"
+        f"(saturate (seq (run {plan.walking_id}) (run rs_moment_walking)))"
         if plan.moments
         else f"(saturate {plan.walking_id})"
     )
-    facts_sched = f"(run-schedule (saturate facts) {shapes_inner} {walk_inner} (saturate floored))"
+    facts_sched = f"(run-schedule (seq (saturate rs_facts) {shapes_inner} {walk_inner} (saturate rs_floored)))"
     _decoupled_through(session, region, facts_sched, plan.decoupled_id, plan.moments)
 
     sat_rules = [
         *((sets.name, sets.ruleset) for sets in admitted),
         (plan.decoupled_name, plan.decoupled_id),
-        *(("moment decoupled", "moment_decoupled") for _ in range(int(plan.moments))),
+        *(("moment decoupled", "rs_moment_decoupled") for _ in range(int(plan.moments))),
     ]
     sat_report = session.saturate(
         facts_sched,
@@ -874,9 +874,9 @@ def _decoupled_through(session, region: terms.Region, facts_sched: str, decouple
     after each pass): each reading meets the language at the region's depth, before the engine's sets grow
     the graph toward their limits, so a limit the engine reaches never stops a form."""
     step_cmd = (
-        f"(run-schedule (run {decoupled_id} 1) (run moment_decoupled 1))"
+        f"(run-schedule (seq (run {decoupled_id}) (run rs_moment_decoupled)))"
         if moments
-        else f"(run-schedule (run {decoupled_id} 1))"
+        else f"(run-schedule (run {decoupled_id}))"
     )
     for _ in range(4 * max(region.depth, 1) + 8):
         session.run(facts_sched)

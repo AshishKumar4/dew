@@ -330,7 +330,7 @@ fn run_saturation_loop(
                         .parse_and_run_program(None, facts_schedule)
                         .map_err(|err| AlgebraError::Egglog(err.to_string()))?;
                 }
-                let cmd = format!("(run-schedule (run {egglog_id} 1))");
+                let cmd = format!("(run-schedule (run {egglog_id}))");
                 let outputs = egraph
                     .parse_and_run_program(None, &cmd)
                     .map_err(|err| AlgebraError::Egglog(err.to_string()))?;
@@ -923,7 +923,7 @@ pub fn derive_scan_chunk(
                 .egraph
                 .parse_and_run_program(
                     None,
-                    "(run-schedule (seq (run linear_scan 1) (saturate chunk_shapes)))",
+                    "(run-schedule (seq (run rs_linear_scan) (saturate rs_chunk_shapes)))",
                 )
                 .map_err(|err| AlgebraError::Egglog(err.to_string()))?;
             iterations += 1;
@@ -946,7 +946,7 @@ pub fn derive_scan_chunk(
         let sat_nodes = total_table_rows(&mut lease.egraph)?;
         lease
             .egraph
-            .parse_and_run_program(None, "(run-schedule (saturate chunk_stateful))")
+            .parse_and_run_program(None, "(run-schedule (saturate rs_chunk_stateful))")
             .map_err(|err| AlgebraError::Egglog(err.to_string()))?;
 
         let serialized = lease.egraph.serialize(SerializeConfig::default());
@@ -1306,7 +1306,7 @@ fn run_saturation_core_with_before(
     }
     run_saturation_on_lease(
         lease,
-        "(run-schedule (saturate facts))",
+        "(run-schedule (saturate rs_facts))",
         false,
         &ruleset_ids,
         &input.region_program,

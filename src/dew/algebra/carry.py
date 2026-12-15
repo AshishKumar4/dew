@@ -25,7 +25,7 @@ from dew.algebra.terms import Term
 CARRIED = rules.Rules(
     "carried",
     "reorders",
-    "carried",
+    "rs_carried",
     receipt="docs/design/algebra.md §6.9; tests/test_algebra_scan.py; measured on the recurrence flows' "
     "train and decode programs with it and without (GH200 and A100): every cell within its A/A",
 )
@@ -97,10 +97,10 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
 
     leaves_payload, params_payload = cost.region_payload(region, target)
     header = _rime.algebra_term_header(["carrying", "carried"])
-    active = [("carried", "carried")] if rules.admits(CARRIED) else []
+    active = [("carried", "rs_carried")] if rules.admits(CARRIED) else []
     result = _rime.algebra_saturate_and_extract_multi(
         header,
-        "(run-schedule (saturate facts) (saturate carrying))",
+        "(run-schedule (seq (saturate rs_facts) (saturate rs_carrying)))",
         active,
         builder.build(),
         region.equations,
