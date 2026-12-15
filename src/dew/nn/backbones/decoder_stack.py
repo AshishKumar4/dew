@@ -877,7 +877,8 @@ def _stepped_tied(step: Callable, held: Mapping[str, object] | None, run: nn.Mod
 def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[LayerSpec], x: jax.Array, *,
                   fetching: bool, train: bool, decode: bool, kv_store, per_layer_input, attention_metadata,
                   remats: Sequence[RematPolicy | None],
-                  prior_bank: jax.Array | ReadBank | PeriodReads | SpanReads | None = None) -> jax.Array:
+                  prior_bank: jax.Array | ReadBank | PeriodReads | SpanReads | None = None
+                  ) -> jax.Array | SpanCarry:
     """`run_stack` without the inference prefetch: each run of one layer
     called as the plain loop calls it, and each longer run under flax's
     scan, a periodic run's (a `PipelineStage` of its period) over its repeats. Training, or a
@@ -979,11 +980,12 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             # and the call's metadata alone (`_updated_in_backward`).
             x = _updated_in_backward(run, x, attention_metadata=attention_metadata, remat=remat,
                                      first=first, period=len(run.specs) if periodic else 1)
-        elif _spans_alone(prior_bank, run, periodic=periodic, train=train, decode=decode, fetching=fetching,
-                          store=store, inputs=inputs):
-            # A later pass's sub-blocks, each one's offset held once for the reverse (`spanned.spanned_run`).
-            x = spanned_run(run, SpanCarry(x, prior_bank.state), prior_bank, read_rows,
-                            attention_metadata=attention_metadata, first=first, period=len(run.specs))
+        elif len(runs) == 1 and _spans_alone(prior_bank, run, periodic=periodic, train=train, decode=decode,
+                                             fetching=fetching, store=store, inputs=inputs):
+            # A later pass's sub-blocks, each one's offset held once for the reverse (`spanned.spanned_run`):
+            # the pass's one run, whose stream and state it returns (`SpanCarry`).
+            return spanned_run(run, SpanCarry(x, prior_bank.state), prior_bank, read_rows,
+                               attention_metadata=attention_metadata, first=first, period=len(run.specs))
         else:
             # The run's scope is the decoder's own, its iterations' parameters stored at its layers
             # (`scanned_run`).
@@ -1092,8 +1094,8 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
     return scanning(run, x, (jnp.arange(repeats), read_rows))[0]
 
 
-def _spans_alone(bank: object, run: nn.Module, *, periodic: bool, train: bool, decode: bool, fetching: bool,
-                 store, inputs) -> TypeIs[SpanReads]:
+def _spans_alone(bank: jax.Array | ReadBank | PeriodReads | SpanReads | None, run: nn.Module, *,
+                 periodic: bool, train: bool, decode: bool, fetching: bool, store, inputs) -> TypeIs[SpanReads]:
     """Whether a run reads a later residual-read pass's finished offsets (`SpanReads` of a later evaluation)
     on the write-once reverse (`spanned.spanned_run`): a training forward over its period's repeats, its
     layers' parameters stacked as its scan reads them, reading no store, per-layer input, host bank or row a

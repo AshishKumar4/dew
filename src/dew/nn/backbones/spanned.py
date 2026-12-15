@@ -17,6 +17,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
+from flax.core.scope import CollectionFilter
 from jax.custom_derivatives import zero_from_primal
 
 from ..attention_residuals import SpanCarry, SpanReads, SpanState, span_reading
@@ -24,9 +25,6 @@ from ..derivatives import Realization, Statement, bind
 from ..programs import holes
 from ..sharding import scanned_run, stored_at
 from .decoder_block import scanned_remat
-
-CONTRACT = "test_a_residual_read_pass_holds_every_order_through_its_span"
-"""The contract of the span's derivatives (tests/test_contracts_loops.py)."""
 
 
 def spanned_run(run: nn.Module, carry: SpanCarry, bank: SpanReads, rows, *, attention_metadata, first: int,
@@ -53,11 +51,12 @@ def spanned_run(run: nn.Module, carry: SpanCarry, bank: SpanReads, rows, *, atte
         # Applied over its own row, the run's parameters stored where the run is (`stored_at`), at its
         # layers (`scanned_run`), as `decoder_stack._updated_in_backward` applies a run's layer.
         with scanned_remat(), scanned_run(path, first, period), stored_at(*path):
-            applied = alone.apply({"params": weights_i, **others_i}, opened, train=True, decode=False,
-                                  kv_store=None, per_layer_input=None,
-                                  attention_metadata=metadata_of(metadata), prior_bank=reads, rngs=rngs,
-                                  mutable=sowing)
-        return applied if sowing else (applied, {})
+            out, written = alone.apply({"params": weights_i, **others_i}, opened, train=True, decode=False,
+                                       kv_store=None, per_layer_input=None,
+                                       attention_metadata=metadata_of(metadata), prior_bank=reads, rngs=rngs,
+                                       mutable=sowing)
+        # What it sowed, its parameters, which it writes none of, apart.
+        return out, {name: tree for name, tree in written.items() if name != "params"}
 
     def scanned(weights, others, keys, rows, stream, initial, fixed, row_weights, metadata, *, keeping: bool):
         def step(carried, xs):
@@ -126,7 +125,8 @@ def spanned_run(run: nn.Module, carry: SpanCarry, bank: SpanReads, rows, *, atte
         leaves = jax.tree.leaves(formed)
         return tuple(leaves[index] for index in live)
 
-    spanned = bind(Statement(CONTRACT, meaning=value), Realization(value, forward=forward, pulled=pulled))
+    spanned = bind(Statement("test_a_residual_read_pass_holds_every_order_through_its_span", meaning=value),
+                   Realization(value, forward=forward, pulled=pulled))
     stream, finished, written, sown = spanned(weights, others, keys, rows, carry.stream, state.finished,
                                               bank.fixed, bank.weights, arrays)
     for name, tree in sown.items():
@@ -135,19 +135,15 @@ def spanned_run(run: nn.Module, carry: SpanCarry, bank: SpanReads, rows, *, atte
     return SpanCarry(stream, SpanState(stream, finished, written, jnp.asarray(count, jnp.int32)))
 
 
-def _sowing(run: nn.Module) -> bool | list[str] | nn.DenyList:
-    """The collections a layer applied alone writes (`spanned_run`), as the run's call may write them: its
-    mutable ones but its parameters."""
+def _sowing(run: nn.Module) -> CollectionFilter:
+    """The collections a layer applied alone may write (`spanned_run`), as the run's call may write them;
+    none (an empty filter) where it writes none, so the apply returns what it wrote either way."""
+    assert run.scope is not None, "a bound run's"
     mutable = run.scope.mutable
-    if mutable is True:
-        return nn.DenyList(("params",))
-    if mutable is False:
-        return False
-    names = [mutable] if isinstance(mutable, str) else list(mutable)
-    return [name for name in names if name != "params"] or False
+    return [] if mutable is False else mutable
 
 
-def _zeros(operand) -> object:
+def _zeros[T](operand: T) -> T:
     """An operand's zero cotangent, its leaves' (`zero_from_primal`)."""
     return jax.tree.map(zero_from_primal, operand)
 
