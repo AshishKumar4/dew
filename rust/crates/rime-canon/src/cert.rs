@@ -60,41 +60,96 @@ const KIND_UNORDERED_MAP: u8 = 49;
 ///
 /// `sort_rank` bit layout: `(u32::from(key_cyclic) << 1) | u32::from(val_cyclic)` (`0` iff every
 /// endpoint is pure acyclic; nonzero whenever key, value, or member reaches a cycle).
-/// `#[repr(C)]` with `u32` fields gives an exact 80-byte layout with zero padding bytes.
+/// Pre-unpacks the two 32-byte digests ONCE into big-endian `u64` scalar words so sorting pays
+/// `O(d)` byte-swaps instead of `O(d log d)` and avoids nested `[u8; 32]` fields inside the struct.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct EdgeSortKey {
-    primary: [u8; 32],
-    secondary: [u8; 32],
+    p0: u64,
+    p1: u64,
+    p2: u64,
+    p3: u64,
+    s0: u64,
+    s1: u64,
+    s2: u64,
+    s3: u64,
     sort_rank: u32,
     extra_deg: u32,
     orig_pos: u32,
     child: u32,
 }
 
+#[inline]
+fn bytes32_to_be_words(a: &[u8; 32]) -> (u64, u64, u64, u64) {
+    (
+        u64::from_be_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]),
+        u64::from_be_bytes([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]]),
+        u64::from_be_bytes([a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23]]),
+        u64::from_be_bytes([a[24], a[25], a[26], a[27], a[28], a[29], a[30], a[31]]),
+    )
+}
+
+impl EdgeSortKey {
+    #[inline]
+    fn from_digests(
+        sort_rank: u32,
+        primary: &[u8; 32],
+        secondary: &[u8; 32],
+        extra_deg: u32,
+        orig_pos: u32,
+        child: u32,
+    ) -> Self {
+        let (p0, p1, p2, p3) = bytes32_to_be_words(primary);
+        let (s0, s1, s2, s3) = bytes32_to_be_words(secondary);
+        Self {
+            p0,
+            p1,
+            p2,
+            p3,
+            s0,
+            s1,
+            s2,
+            s3,
+            sort_rank,
+            extra_deg,
+            orig_pos,
+            child,
+        }
+    }
+}
+
 /// Exact lexicographic comparison of two 32-byte digests (unrolled 4 fixed big-endian u64 words;
 /// Aeneas-clean and zero loop overhead in both native codegen and CBMC).
 #[inline]
 fn bytes32_cmp(a: &[u8; 32], b: &[u8; 32]) -> i8 {
-    let wa0 = u64::from_be_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
-    let wb0 = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-    if wa0 != wb0 {
-        return if wa0 < wb0 { -1 } else { 1 };
+    let (wa0, wa1, wa2, wa3) = bytes32_to_be_words(a);
+    let (wb0, wb1, wb2, wb3) = bytes32_to_be_words(b);
+    words4_cmp(wa0, wa1, wa2, wa3, wb0, wb1, wb2, wb3)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn words4_cmp(
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    b0: u64,
+    b1: u64,
+    b2: u64,
+    b3: u64,
+) -> i8 {
+    if a0 != b0 {
+        return if a0 < b0 { -1 } else { 1 };
     }
-    let wa1 = u64::from_be_bytes([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]]);
-    let wb1 = u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
-    if wa1 != wb1 {
-        return if wa1 < wb1 { -1 } else { 1 };
+    if a1 != b1 {
+        return if a1 < b1 { -1 } else { 1 };
     }
-    let wa2 = u64::from_be_bytes([a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23]]);
-    let wb2 = u64::from_be_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]);
-    if wa2 != wb2 {
-        return if wa2 < wb2 { -1 } else { 1 };
+    if a2 != b2 {
+        return if a2 < b2 { -1 } else { 1 };
     }
-    let wa3 = u64::from_be_bytes([a[24], a[25], a[26], a[27], a[28], a[29], a[30], a[31]]);
-    let wb3 = u64::from_be_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]);
-    if wa3 != wb3 {
-        return if wa3 < wb3 { -1 } else { 1 };
+    if a3 != b3 {
+        return if a3 < b3 { -1 } else { 1 };
     }
     0
 }
@@ -102,8 +157,14 @@ fn bytes32_cmp(a: &[u8; 32], b: &[u8; 32]) -> i8 {
 #[inline]
 fn edge_key_same_structure(a: &EdgeSortKey, b: &EdgeSortKey) -> bool {
     a.sort_rank == b.sort_rank
-        && bytes32_cmp(&a.primary, &b.primary) == 0
-        && bytes32_cmp(&a.secondary, &b.secondary) == 0
+        && a.p0 == b.p0
+        && a.p1 == b.p1
+        && a.p2 == b.p2
+        && a.p3 == b.p3
+        && a.s0 == b.s0
+        && a.s1 == b.s1
+        && a.s2 == b.s2
+        && a.s3 == b.s3
         && a.extra_deg == b.extra_deg
 }
 
@@ -113,11 +174,11 @@ fn edge_key_less(a: &EdgeSortKey, b: &EdgeSortKey, sort_comparisons: &mut usize)
     if a.sort_rank != b.sort_rank {
         return a.sort_rank < b.sort_rank;
     }
-    let c1 = bytes32_cmp(&a.primary, &b.primary);
+    let c1 = words4_cmp(a.p0, a.p1, a.p2, a.p3, b.p0, b.p1, b.p2, b.p3);
     if c1 != 0 {
         return c1 < 0;
     }
-    let c2 = bytes32_cmp(&a.secondary, &b.secondary);
+    let c2 = words4_cmp(a.s0, a.s1, a.s2, a.s3, b.s0, b.s1, b.s2, b.s3);
     if c2 != 0 {
         return c2 < 0;
     }
@@ -188,18 +249,36 @@ fn heapsort_bytes32(arr: &mut [[u8; 32]], sort_comparisons: &mut usize) {
 }
 
 /// Swaps two `EdgeSortKey` entries field-by-field (same machine code under LLVM `--release`,
-/// Aeneas-clean, and avoids bytewise struct-`memcpy` loops in bounded model checkers).
+/// Aeneas-clean, and zero nested-array `memcpy` loops).
 #[inline]
 fn swap_edge_keys(arr: &mut [EdgeSortKey], i: usize, j: usize) {
+    let p0 = arr[i].p0;
+    arr[i].p0 = arr[j].p0;
+    arr[j].p0 = p0;
+    let p1 = arr[i].p1;
+    arr[i].p1 = arr[j].p1;
+    arr[j].p1 = p1;
+    let p2 = arr[i].p2;
+    arr[i].p2 = arr[j].p2;
+    arr[j].p2 = p2;
+    let p3 = arr[i].p3;
+    arr[i].p3 = arr[j].p3;
+    arr[j].p3 = p3;
+    let s0 = arr[i].s0;
+    arr[i].s0 = arr[j].s0;
+    arr[j].s0 = s0;
+    let s1 = arr[i].s1;
+    arr[i].s1 = arr[j].s1;
+    arr[j].s1 = s1;
+    let s2 = arr[i].s2;
+    arr[i].s2 = arr[j].s2;
+    arr[j].s2 = s2;
+    let s3 = arr[i].s3;
+    arr[i].s3 = arr[j].s3;
+    arr[j].s3 = s3;
     let sr = arr[i].sort_rank;
     arr[i].sort_rank = arr[j].sort_rank;
     arr[j].sort_rank = sr;
-    let p = arr[i].primary;
-    arr[i].primary = arr[j].primary;
-    arr[j].primary = p;
-    let s = arr[i].secondary;
-    arr[i].secondary = arr[j].secondary;
-    arr[j].secondary = s;
     let ed = arr[i].extra_deg;
     arr[i].extra_deg = arr[j].extra_deg;
     arr[j].extra_deg = ed;
@@ -466,43 +545,38 @@ fn sorted_unordered_children(
                 0
             };
             let sort_rank = (u32::from(k_cyc) << 1) | u32::from(v_cyc);
-            EdgeSortKey {
-                sort_rank,
-                primary,
-                secondary,
-                extra_deg,
-                orig_pos: ci as u32,
-                child,
-            }
+            EdgeSortKey::from_digests(sort_rank, &primary, &secondary, extra_deg, ci as u32, child)
         } else {
             let c_cyc = scc_reaches_cycle[node_scc[c] as usize];
-            EdgeSortKey {
-                sort_rank: if c_cyc { 3 } else { 0 },
-                primary: if c_cyc {
-                    get_cyclic_discriminator(
-                        g,
-                        c,
-                        node_scc,
-                        scc_reaches_cycle,
-                        dag_hashes,
-                        disc_computed,
-                        disc_cache,
-                        work_edges,
-                        encoded_bytes,
-                        sort_comparisons,
-                    )
-                } else {
-                    dag_hashes[c]
-                },
-                secondary: [0u8; 32],
-                extra_deg: if c_cyc {
+            let primary = if c_cyc {
+                get_cyclic_discriminator(
+                    g,
+                    c,
+                    node_scc,
+                    scc_reaches_cycle,
+                    dag_hashes,
+                    disc_computed,
+                    disc_cache,
+                    work_edges,
+                    encoded_bytes,
+                    sort_comparisons,
+                )
+            } else {
+                dag_hashes[c]
+            };
+            let zero = [0u8; 32];
+            EdgeSortKey::from_digests(
+                if c_cyc { 3 } else { 0 },
+                &primary,
+                &zero,
+                if c_cyc {
                     g.children_of(c).len() as u32
                 } else {
                     0
                 },
-                orig_pos: ci as u32,
+                ci as u32,
                 child,
-            }
+            )
         };
         keys.push(key);
         ci += 1;
@@ -1340,31 +1414,16 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(6)]
     fn verify_heapsort_edge_keys_3elems() {
+        let p0 = sym_bytes32(kani::any(), kani::any());
+        let s0 = sym_bytes32(0, kani::any());
+        let p1 = sym_bytes32(kani::any(), kani::any());
+        let s1 = sym_bytes32(0, kani::any());
+        let p2 = sym_bytes32(kani::any(), kani::any());
+        let s2 = sym_bytes32(0, kani::any());
         let mut arr = [
-            EdgeSortKey {
-                sort_rank: u32::from(kani::any::<u8>() & 3),
-                primary: sym_bytes32(kani::any(), kani::any()),
-                secondary: sym_bytes32(0, kani::any()),
-                extra_deg: 0,
-                orig_pos: 0,
-                child: 10,
-            },
-            EdgeSortKey {
-                sort_rank: u32::from(kani::any::<u8>() & 3),
-                primary: sym_bytes32(kani::any(), kani::any()),
-                secondary: sym_bytes32(0, kani::any()),
-                extra_deg: 0,
-                orig_pos: 1,
-                child: 11,
-            },
-            EdgeSortKey {
-                sort_rank: u32::from(kani::any::<u8>() & 3),
-                primary: sym_bytes32(kani::any(), kani::any()),
-                secondary: sym_bytes32(0, kani::any()),
-                extra_deg: 0,
-                orig_pos: 2,
-                child: 12,
-            },
+            EdgeSortKey::from_digests(u32::from(kani::any::<u8>() & 3), &p0, &s0, 0, 0, 10),
+            EdgeSortKey::from_digests(u32::from(kani::any::<u8>() & 3), &p1, &s1, 0, 1, 11),
+            EdgeSortKey::from_digests(u32::from(kani::any::<u8>() & 3), &p2, &s2, 0, 2, 12),
         ];
         let mut cmp_count = 0usize;
         heapsort_edge_keys(&mut arr, &mut cmp_count);
