@@ -219,8 +219,7 @@ def test_an_mx_quantization_writes_the_scale_tiles_its_products_read():
     untiled ones; and a B200's MX step, lowered, transposes no scales, its quantizations writing the tiles
     its three products read (the XLA pass laying a 2048-row bank's scales out took 143 us on a B200)."""
     from dew.algebra import bits
-    from dew.nn.kernels import lowered as lowered_ops
-    from dew.nn.kernels import mx_quantize, nvfp4_quantize
+    from dew.nn.kernels import lowered as lowered_ops, mx_quantize, nvfp4_quantize
     from dew.nn.kernels.templates import mosaic_sm100
 
     rng = np.random.default_rng(17007)
