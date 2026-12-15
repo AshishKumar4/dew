@@ -1557,17 +1557,17 @@ pub fn catalog_targets() -> BTreeMap<String, TargetSpec> {
         ("tpu7x", "tpu7x", "tpu7x"),
     ];
     let mut out = BTreeMap::new();
-    for &(gen, sku, isa) in defaults {
+    for &(generation, sku, isa) in defaults {
         let mut spec = skus
             .get(&(sku.to_string(), isa.to_string()))
             .expect("default catalog SKU must exist")
             .clone();
-        if gen == "sm80" {
+        if generation == "sm80" {
             // Preserve the default `sm80` generation descriptor & aliases (`a100`).
             spec.device_kind = "NVIDIA A100-SXM4-80GB".into();
             spec.aliases = str_vec(&["gpu:a100", "a100"]);
         }
-        out.insert(gen.to_string(), spec);
+        out.insert(generation.to_string(), spec);
     }
     out
 }

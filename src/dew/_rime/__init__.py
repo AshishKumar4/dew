@@ -8,9 +8,11 @@ entry-point group in `dew.training.ahead`).
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import enum
 import functools
+import importlib.metadata
 import importlib.util
 import json
 import math
@@ -316,12 +318,48 @@ class CapturedRegion:
     param_canon_stats: Mapping[str, int] = dataclasses.field(default_factory=dict)
 
 
-def resolve_cuda_tools() -> tuple[Path, Path | None]:
+_DECLARED_ASSEMBLER_DISTS: tuple[tuple[str, str], ...] = (
+    ("nvidia-cuda-nvcc", "nvidia.cu13"),
+    ("nvidia-cuda-nvcc-cu12", "nvidia.cuda_nvcc"),
+)
+_DECLARED_RUNTIME_DISTS: tuple[str, ...] = (
+    "jax-cuda13-pjrt",
+    "jax-cuda12-pjrt",
+    "jaxlib",
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class CudaToolchain:
+    """Single resolved producer/lookup CUDA toolchain description.
+
+    Both `gemm_bf16_leaf_schedule_key` and `compile_gemm_bf16_leaf` resolve through this ONE type
+    so the preassembly lookup key ALWAYS matches the exact assembler binary or pinned distribution
+    used to produce the CUBIN.
+    """
+
+    identity: str
+    ptxas: Path | None
+    nvdisasm: Path | None
+
+
+def _installed_dist_version(dist_name: str) -> str | None:
+    with contextlib.suppress(importlib.metadata.PackageNotFoundError):
+        return importlib.metadata.version(dist_name)
+    return None
+
+
+def resolve_cuda_tools(preferred_package: str | None = None) -> tuple[Path, Path | None]:
     """Resolves the pinned `ptxas` (and optional `nvdisasm`) executable from the declared installed
     CUDA wheel distribution (`nvidia.cu13` under `dewml[cuda13]` or `nvidia.cuda_nvcc` under
     `dewml[cuda12]`). Never hardcodes host paths and never switches assemblers by parsing errors.
     Compiler-free consumers loading precompiled bundles never call this function."""
-    for package in ("nvidia.cu13", "nvidia.cuda_nvcc"):
+    packages = (
+        (preferred_package,)
+        if preferred_package is not None
+        else tuple(pkg for _dist, pkg in _DECLARED_ASSEMBLER_DISTS)
+    )
+    for package in packages:
         spec = importlib.util.find_spec(package)
         if spec is None or not spec.submodule_search_locations:
             continue
@@ -335,6 +373,60 @@ def resolve_cuda_tools() -> tuple[Path, Path | None]:
         "no pinned CUDA assembler distribution found (`nvidia.cu13` or `nvidia.cuda_nvcc`): "
         "install `dewml[cuda13]` or `dewml[cuda12]` for PTX assembly"
     )
+
+
+def resolve_cuda_toolchain(
+    ptxas_path: str | None = None,
+    *,
+    require_compiler: bool = True,
+) -> CudaToolchain:
+    """Resolves ONE unified CUDA toolchain description (`identity`, `ptxas`, `nvdisasm`).
+
+    Resolution order (shared identically by keying and assembly):
+    1. Explicit `ptxas_path` argument OR `DEW_PTXAS` environment variable -> keys by streaming
+       BLAKE3 of that exact binary (`explicit_ptxas:<hex>`) and invokes that exact binary.
+    2. Installed declared assembler distribution (`nvidia-cuda-nvcc` for `cuda13`, or
+       `nvidia-cuda-nvcc-cu12` for `cuda12`) -> keys by `dist:<name>==<version>` (distinct between
+       `cuda12` and `cuda13`) and, when `require_compiler=True`, resolves `ptxas` from that exact
+       distribution package.
+    3. Compiler-free host (no assembler distribution installed): fails if `require_compiler=True`;
+       otherwise keys by installed declared runtime distribution (`runtime:<name>==<version>`).
+    """
+    explicit = ptxas_path if ptxas_path is not None else os.environ.get("DEW_PTXAS")
+    if explicit:
+        resolved = Path(explicit).resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"requested ptxas executable not found: {resolved}")
+        candidate_disasm = resolved.with_name("nvdisasm")
+        nvdisasm = candidate_disasm.resolve() if candidate_disasm.is_file() else None
+        return CudaToolchain(
+            identity=f"explicit_ptxas:{blake3_file(str(resolved))}",
+            ptxas=resolved,
+            nvdisasm=nvdisasm,
+        )
+
+    for dist_name, import_pkg in _DECLARED_ASSEMBLER_DISTS:
+        ver = _installed_dist_version(dist_name)
+        if ver is not None:
+            identity = f"dist:{dist_name}=={ver}"
+            if not require_compiler:
+                return CudaToolchain(identity=identity, ptxas=None, nvdisasm=None)
+            ptxas, nvdisasm = resolve_cuda_tools(preferred_package=import_pkg)
+            return CudaToolchain(identity=identity, ptxas=ptxas, nvdisasm=nvdisasm)
+
+    if require_compiler:
+        ptxas, nvdisasm = resolve_cuda_tools()
+        return CudaToolchain(
+            identity=f"explicit_ptxas:{blake3_file(str(ptxas))}",
+            ptxas=ptxas,
+            nvdisasm=nvdisasm,
+        )
+
+    for rt_dist in _DECLARED_RUNTIME_DISTS:
+        ver = _installed_dist_version(rt_dist)
+        if ver is not None:
+            return CudaToolchain(identity=f"runtime:{rt_dist}=={ver}", ptxas=None, nvdisasm=None)
+    return CudaToolchain(identity="runtime:unpinned", ptxas=None, nvdisasm=None)
 
 
 def _scratch_dir(explicit: str | Path | None = None) -> Path:
@@ -411,40 +503,32 @@ def install_bundle_refs(bundle_bytes: bytes) -> tuple[KernelImageRef, ...]:
     )
 
 
-def _requested_toolchain_identity(ptxas_path: str | None) -> str:
-    """Toolchain identity available WITHOUT launching `ptxas`.
-
-    When an explicit assembler binary is requested (`ptxas_path` or `DEW_PTXAS`), fingerprints its
-    actual binary bytes via streaming BLAKE3 so two distinct assemblers never collide on a preassembly
-    lookup. When no explicit assembler is requested, uses the compiler-free default toolchain slot.
-    """
-    explicit = ptxas_path if ptxas_path is not None else os.environ.get("DEW_PTXAS")
-    if explicit:
-        return f"explicit_ptxas:{blake3_file(str(Path(explicit)))}"
-    return "default_toolchain"
-
-
 def gemm_bf16_leaf_schedule_key(
     target_sm: str,
     *,
     ptxas_path: str | None = None,
     ptx_source: str | None = None,
+    toolchain_identity: str | None = None,
 ) -> str:
     """Deterministic preassembly lookup key for the Vertical Slice #1 BF16 GEMM leaf.
 
     Keyed on the ACTUAL emitted PTX body digest (`emit_gemm_bf16_leaf(target_sm)`), emitter build
     version (`RIME_CORE_VERSION`), explicit target SM, schedule/tile config, options, ABI/schema
-    revisions, and requested assembler binary identity — all computed without launching `ptxas`.
+    revisions, and the exact resolved CUDA toolchain identity — all without launching `ptxas`.
     """
     ptx = emit_gemm_bf16_leaf(target_sm) if ptx_source is None else ptx_source
     ptx_digest = blake3_domain_bytes("dew.ptx.source.v1", ptx.encode("utf-8"))
-    toolchain_id = _requested_toolchain_identity(ptxas_path)
+    tc_id = (
+        toolchain_identity
+        if toolchain_identity is not None
+        else resolve_cuda_toolchain(ptxas_path=ptxas_path, require_compiler=False).identity
+    )
     payload = (
         f"ptx={ptx_digest}|core={RIME_CORE_VERSION}|sm={target_sm}|tile={GEMM_LEAF_TILE}"
         f"|smem={GEMM_LEAF_SMEM_BYTES}|cluster=0,0,0|opt=-O3|abi={LAUNCH_ABI_VERSION}"
-        f"|schema={BUNDLE_SCHEMA_VERSION}|toolchain={toolchain_id}"
+        f"|schema={BUNDLE_SCHEMA_VERSION}|toolchain={tc_id}"
     ).encode("utf-8")
-    return blake3_domain_bytes("dew.slice1.gemm_bf16_leaf.sched.v2", payload)
+    return blake3_domain_bytes("dew.slice1.gemm_bf16_leaf.sched.v3", payload)
 
 
 def compile_gemm_bf16_leaf(
@@ -455,17 +539,13 @@ def compile_gemm_bf16_leaf(
     with_sass: bool = False,
 ) -> CompiledKernelImage:
     """Compiles the Vertical Slice #1 BF16 GEMM leaf to a verified CUBIN, installs it into the
-    process `ImageRegistry`, and records its authenticated schedule ref in the persistent cache."""
+    process `ImageRegistry`, and records its authenticated schedule ref under the exact resolved
+    `CudaToolchain` identity."""
     sync_persistent_cache_dir()
-    resolved_ptxas: Path
-    resolved_nvdisasm: Path | None = None
-    if ptxas_path is None:
-        resolved_ptxas, resolved_nvdisasm = resolve_cuda_tools()
-    else:
-        resolved_ptxas = Path(ptxas_path)
-        candidate_disasm = resolved_ptxas.with_name("nvdisasm")
-        if candidate_disasm.is_file():
-            resolved_nvdisasm = candidate_disasm
+    toolchain = resolve_cuda_toolchain(ptxas_path=ptxas_path, require_compiler=True)
+    assert toolchain.ptxas is not None
+    resolved_ptxas = toolchain.ptxas
+    resolved_nvdisasm = toolchain.nvdisasm
 
     ptx = emit_gemm_bf16_leaf(target_sm)
     assembled = assemble_and_inspect(
@@ -521,7 +601,9 @@ def compile_gemm_bf16_leaf(
         required_features=0,
     )
     install_schedule_ref(
-        gemm_bf16_leaf_schedule_key(target_sm, ptxas_path=ptxas_path, ptx_source=ptx),
+        gemm_bf16_leaf_schedule_key(
+            target_sm, ptx_source=ptx, toolchain_identity=toolchain.identity
+        ),
         image_digest,
     )
     raw_sass = assembled["sass"]
@@ -711,12 +793,11 @@ def _extract_descriptor_from_hlo_backend_config(raw_cfg: bytes | str) -> str:
         return _decode_dict_attr_descriptor(ir.DictAttr(attr))
 
 
-def custom_call_digest(op) -> tuple[str, bool] | None:
-    """If `op` is a typed Rime `stablehlo.custom_call`, decodes and BLAKE3-verifies its
+def custom_call_digest(operation) -> tuple[str, bool] | None:
+    """If `operation` is a typed Rime `stablehlo.custom_call`, decodes and BLAKE3-verifies its
     `rime_launch_desc` and returns `(image_digest, is_cuda_target)`; returns `None` otherwise."""
     from jax.extend.mlir import ir
 
-    operation = op.operation if hasattr(op, "operation") else op
     if operation.name != "stablehlo.custom_call":
         return None
     if "call_target_name" not in operation.attributes:
@@ -900,34 +981,36 @@ def _write_framed(buf: bytearray, tag: bytes, payload: bytes) -> None:
     buf.extend(payload)
 
 
-def _primitive_sort_key(item) -> tuple[int, bytes] | None:
+def _primitive_sort_key(member) -> tuple[int, bytes] | None:
     """Fast canonical sort key for simple hashable primitives (None/bool/int/float/str/bytes/Enum/
     dtype/type) so ordinary sets and mappings order deterministically without extra graph passes."""
     import numpy as np
 
-    if item is None:
+    if member is None:
         return (0, b"")
-    if type(item) is bool:
-        return (1, b"\x01" if item else b"\x00")
-    if type(item) is int:
+    if type(member) is bool:
+        return (1, b"\x01" if member else b"\x00")
+    if type(member) is int:
         # Length-prefixed sign+magnitude so integer sort order is exact and canonical.
-        sign = b"0" if item < 0 else b"1"
-        mag = abs(item)
+        sign = b"0" if member < 0 else b"1"
+        mag = abs(member)
         raw = mag.to_bytes((mag.bit_length() + 7) // 8 or 1, "big")
-        key_bytes = sign + struct.pack(">I", len(raw)) + (bytes(b ^ 0xFF for b in raw) if item < 0 else raw)
+        key_bytes = (
+            sign + struct.pack(">I", len(raw)) + (bytes(b ^ 0xFF for b in raw) if member < 0 else raw)
+        )
         return (2, key_bytes)
-    if type(item) is float:
-        return (3, struct.pack(">d", item) if not math.isnan(item) else _NAN_BITS)
-    if type(item) is str:
-        return (4, item.encode("utf-8"))
-    if isinstance(item, bytes):
-        return (5, item)
-    if isinstance(item, enum.Enum):
-        return (6, f"{type(item).__module__}.{type(item).__qualname__}:{item.name}".encode("utf-8"))
-    if isinstance(item, np.dtype):
-        return (7, str(item).encode("utf-8"))
-    if isinstance(item, type):
-        return (8, f"{item.__module__}.{item.__qualname__}".encode("utf-8"))
+    if type(member) is float:
+        return (3, struct.pack(">d", member) if not math.isnan(member) else _NAN_BITS)
+    if type(member) is str:
+        return (4, member.encode("utf-8"))
+    if isinstance(member, bytes):
+        return (5, member)
+    if isinstance(member, enum.Enum):
+        return (6, f"{type(member).__module__}.{type(member).__qualname__}:{member.name}".encode())
+    if isinstance(member, np.dtype):
+        return (7, str(member).encode("utf-8"))
+    if isinstance(member, type):
+        return (8, f"{member.__module__}.{member.__qualname__}".encode())
     return None
 
 
@@ -1000,33 +1083,34 @@ class _RegionEncoder:
         self._needed_param_roots: list[int] = []
         self.param_canon_stats: Mapping[str, int] = {}
 
-    def _intern_opaque(self, obj) -> bytes:
+    def _intern_opaque(self, opaque) -> bytes:
         """Assigns a session-unique local slot to an opaque object, retaining a strong reference
         and marking the capture nonportable so distinct same-type instances never collide."""
         self.portable = False
-        oid = id(obj)
+        oid = id(opaque)
         slot = self._opaque_slots.get(oid)
         if slot is None:
             slot = len(self.opaque_params)
             self._opaque_slots[oid] = slot
-            self.opaque_params.append(obj)
-        kind = type(obj)
-        return f"{self._session_nonce}:{slot}:{kind.__module__}.{kind.__qualname__}".encode("utf-8")
+            self.opaque_params.append(opaque)
+        kind = type(opaque)
+        return f"{self._session_nonce}:{slot}:{kind.__module__}.{kind.__qualname__}".encode()
 
-    def _intern_param(self, obj) -> int:
-        node_id, is_new = self._param_session.intern_or_alloc(id(obj), 0, _NK_NULL, b"")
-        if is_new:
-            self._keepalive.append(obj)
-            self._param_pending.append((node_id, obj))
+    def _intern_param(self, target) -> int:
+        node_id, inserted = self._param_session.intern_or_alloc(id(target), 0, _NK_NULL, b"")
+        if inserted:
+            self._keepalive.append(target)
+            self._param_pending.append((node_id, target))
         return node_id
 
-    def _need_param_root(self, obj) -> int:
-        node_id = self._intern_param(obj)
+    def _need_param_root(self, target) -> int:
+        node_id = self._intern_param(target)
         self._needed_param_roots.append(node_id)
         return node_id
 
     def _encode_axis_token(self, axis) -> _AxisToken:
-        """Encodes any hashable JAX axis name injectively without collapsing types (`int(1)` vs `str('1')` vs `bool(True)`)."""
+        """Encodes any hashable JAX axis name injectively without collapsing types
+        (`int(1)` vs `str('1')` vs `bool(True)`)."""
         if type(axis) is bool:
             return ("s", "b:1" if axis else "b:0")
         if type(axis) is int:
@@ -1038,35 +1122,35 @@ class _RegionEncoder:
         return ("p", self._need_param_root(axis))
 
     def _resolve_axis_token(self, tok: _AxisToken, digest_by_root: Mapping[int, bytes]) -> str:
-        kind, val = tok
+        kind, payload = tok
         if kind == "s":
-            assert isinstance(val, str)
-            return val
-        assert isinstance(val, int)
-        return f"c:{digest_by_root[val].hex()}"
+            assert isinstance(payload, str)
+            return payload
+        assert isinstance(payload, int)
+        return f"c:{digest_by_root[payload].hex()}"
 
-    def _array_fingerprint_bytes(self, obj) -> tuple[int, bytes] | None:
+    def _array_fingerprint_bytes(self, array_like) -> tuple[int, bytes] | None:
         import jax
         import jax.numpy as jnp
         import numpy as np
 
-        if isinstance(obj, jax.Array):
-            if not obj.is_fully_addressable:
-                return _NK_OBJECT, self._intern_opaque(obj)
-            if jnp.issubdtype(obj.dtype, jax.dtypes.prng_key):
-                contiguous = np.ascontiguousarray(np.asarray(jax.random.key_data(obj)))
-                dtype_name = f"prng_key:{obj.dtype}"
+        if isinstance(array_like, jax.Array):
+            if not array_like.is_fully_addressable:
+                return _NK_OBJECT, self._intern_opaque(array_like)
+            if jnp.issubdtype(array_like.dtype, jax.dtypes.prng_key):
+                contiguous = np.ascontiguousarray(np.asarray(jax.random.key_data(array_like)))
+                dtype_name = f"prng_key:{array_like.dtype}"
             else:
-                contiguous = np.ascontiguousarray(np.asarray(obj))
+                contiguous = np.ascontiguousarray(np.asarray(array_like))
                 dtype_name = str(contiguous.dtype)
             fp = blake3_array_fingerprint(
                 dtype_name, [int(dim) for dim in contiguous.shape], contiguous.tobytes()
             )
             return _NK_JAX_ARRAY, fp.encode("utf-8")
-        if isinstance(obj, (np.ndarray, np.generic)):
-            if isinstance(obj, np.ndarray) and obj.dtype.hasobject:
-                return _NK_OBJECT, self._intern_opaque(obj)
-            contiguous = np.ascontiguousarray(np.asarray(obj))
+        if isinstance(array_like, np.ndarray | np.generic):
+            if isinstance(array_like, np.ndarray) and array_like.dtype.hasobject:
+                return _NK_OBJECT, self._intern_opaque(array_like)
+            contiguous = np.ascontiguousarray(np.asarray(array_like))
             fp = blake3_array_fingerprint(
                 str(contiguous.dtype), [int(dim) for dim in contiguous.shape], contiguous.tobytes()
             )
@@ -1129,7 +1213,10 @@ class _RegionEncoder:
             ]
             return _NK_RECORD, b"jax:Layout", children
         if isinstance(cur, Format):
-            return _NK_FORMAT, b"jax:Format", [self._intern_param(cur.layout), self._intern_param(cur.sharding)]
+            return _NK_FORMAT, b"jax:Format", [
+                self._intern_param(cur.layout),
+                self._intern_param(cur.sharding),
+            ]
         if isinstance(cur, NamedSharding):
             children = [
                 self._intern_param(cur.mesh),
@@ -1206,33 +1293,36 @@ class _RegionEncoder:
             return _NK_RECORD, b"jax:FlatTree", [self._intern_param(unpacked)]
         return None
 
-    def _ordered_items(self, items: list) -> list:
+    def _ordered_members(self, members: list) -> list:
         """Orders unordered set members or mapping keys deterministically without re-scanning the
         outer growing arena (uses O(1) primitive keys or a bounded local mini-session for compounds)."""
-        if len(items) < 2:
-            return items
+        if len(members) < 2:
+            return members
         prim_keys: list[tuple[int, bytes]] = []
-        for item in items:
-            key = _primitive_sort_key(item)
+        for member in members:
+            key = _primitive_sort_key(member)
             if key is None:
                 break
             prim_keys.append(key)
-        if len(prim_keys) == len(items):
+        if len(prim_keys) == len(members):
             paired = sorted(
-                ((key, idx, item) for idx, (key, item) in enumerate(zip(prim_keys, items, strict=True))),
+                (
+                    (key, pos, member)
+                    for pos, (key, member) in enumerate(zip(prim_keys, members, strict=True))
+                ),
                 key=lambda row: (row[0], row[1]),
             )
             return [row[2] for row in paired]
-        # Compound hashable items: bulk-finalize ONLY these items in a bounded local mini-encoder.
+        # Compound hashable members: bulk-finalize ONLY these members in a bounded local mini-encoder.
         mini = _RegionEncoder()
         mini._session_nonce = self._session_nonce
-        roots = [mini._intern_param(item) for item in items]
+        roots = [mini._intern_param(member) for member in members]
         mini._drain_param_worklist()
         digests, _ = mini._param_session.finalize_many_digest_bytes(roots)
         if not mini.portable:
             self.portable = False
         paired_digests = sorted(
-            ((dig, idx, item) for idx, (dig, item) in enumerate(zip(digests, items, strict=True))),
+            ((dig, pos, member) for pos, (dig, member) in enumerate(zip(digests, members, strict=True))),
             key=lambda row: (row[0], row[1]),
         )
         return [row[2] for row in paired_digests]
@@ -1240,18 +1330,18 @@ class _RegionEncoder:
     def _container_meta(self, cur) -> tuple[int, bytes, list[int]] | None:
         if isinstance(cur, tuple):
             kind = type(cur)
-            tag = b"tuple" if kind is tuple else f"nt:{kind.__module__}.{kind.__qualname__}".encode("utf-8")
-            return _NK_SEQUENCE, tag, [self._intern_param(item) for item in cur]
+            tag = b"tuple" if kind is tuple else f"nt:{kind.__module__}.{kind.__qualname__}".encode()
+            return _NK_SEQUENCE, tag, [self._intern_param(element) for element in cur]
         if isinstance(cur, list):
-            return _NK_SEQUENCE, b"list", [self._intern_param(item) for item in cur]
-        if isinstance(cur, (set, frozenset)):
+            return _NK_SEQUENCE, b"list", [self._intern_param(element) for element in cur]
+        if isinstance(cur, set | frozenset):
             tag = b"frozenset" if isinstance(cur, frozenset) else b"set"
-            ordered = self._ordered_items(list(cur))
-            return _NK_SET, tag, [self._intern_param(item) for item in ordered]
+            ordered = self._ordered_members(list(cur))
+            return _NK_SET, tag, [self._intern_param(element) for element in ordered]
         if isinstance(cur, Mapping):
             kind = type(cur)
-            tag = f"map:{kind.__module__}.{kind.__qualname__}".encode("utf-8")
-            ordered_keys = self._ordered_items(list(cur.keys()))
+            tag = f"map:{kind.__module__}.{kind.__qualname__}".encode()
+            ordered_keys = self._ordered_members(list(cur.keys()))
             entries: list[int] = []
             for key in ordered_keys:
                 entry_id = self._param_session.alloc_node(_NK_MAP_ENTRY, b"")
@@ -1410,12 +1500,12 @@ class _RegionEncoder:
 
     def _scan_var(self, local_vars: dict[int, int], var_aval_slots: list[int], var: jax_core.Var) -> int:
         key = id(var)
-        idx = local_vars.get(key)
-        if idx is None:
-            idx = len(var_aval_slots)
-            local_vars[key] = idx
+        local_vid = local_vars.get(key)
+        if local_vid is None:
+            local_vid = len(var_aval_slots)
+            local_vars[key] = local_vid
             var_aval_slots.append(self._record_aval(var.aval))
-        return idx
+        return local_vid
 
     def _scan_atom(
         self,
@@ -1524,17 +1614,11 @@ class _RegionEncoder:
         assert isinstance(payload, int)
         return blake3_domain_bytes("dew.const.scalar.v1", digest_by_root[payload]), addressable
 
-    def finalize_into_builder(self, root_slot: int) -> int:
-        """Runs ONE bulk `CanonSession.finalize_many_digest_bytes` pass across all captured params
-        and materializes resolved avals, boundaries, and regions into `self.builder`."""
+    def _finalize_param_roots(self) -> dict[int, bytes]:
         self._drain_param_worklist()
-        unique_roots = sorted(set(self._needed_param_roots))
-        if unique_roots:
-            digests, stats = self._param_session.finalize_many_digest_bytes(unique_roots)
-            digest_by_root: dict[int, bytes] = dict(zip(unique_roots, digests, strict=True))
-            self.param_canon_stats = dict(stats)
-        else:
-            digest_by_root = {}
+        # Preserve exact deterministic program-occurrence order (never arena allocation order!).
+        ordered_roots = list(dict.fromkeys(self._needed_param_roots))
+        if not ordered_roots:
             self.param_canon_stats = {
                 "version": CANON_VERSION,
                 "nodes_visited": 0,
@@ -1543,8 +1627,12 @@ class _RegionEncoder:
                 "cyclic_nodes": 0,
                 "encoded_bytes": 0,
             }
+            return {}
+        digests, stats = self._param_session.finalize_many_digest_bytes(ordered_roots)
+        self.param_canon_stats = dict(stats)
+        return dict(zip(ordered_roots, digests, strict=True))
 
-        # Materialize all scanned avals once, deduplicated by exact resolved identity.
+    def _materialize_avals(self, digest_by_root: Mapping[int, bytes]) -> list[int]:
         resolved_aval_cache: dict[tuple, int] = {}
         aval_slot_to_id: list[int] = []
         for av in self._scanned_avals:
@@ -1556,11 +1644,21 @@ class _RegionEncoder:
                 [self._resolve_axis_token(tok, digest_by_root) for tok in dim]
                 for dim in av.partition_spec
             ]
-            spec_unreduced = sorted(self._resolve_axis_token(tok, digest_by_root) for tok in av.spec_unreduced)
-            spec_reduced = sorted(self._resolve_axis_token(tok, digest_by_root) for tok in av.spec_reduced)
-            varying_axes = sorted(self._resolve_axis_token(tok, digest_by_root) for tok in av.varying_axes)
-            manual_unreduced = sorted(self._resolve_axis_token(tok, digest_by_root) for tok in av.manual_unreduced)
-            manual_reduced = sorted(self._resolve_axis_token(tok, digest_by_root) for tok in av.manual_reduced)
+            spec_unreduced = sorted(
+                self._resolve_axis_token(tok, digest_by_root) for tok in av.spec_unreduced
+            )
+            spec_reduced = sorted(
+                self._resolve_axis_token(tok, digest_by_root) for tok in av.spec_reduced
+            )
+            varying_axes = sorted(
+                self._resolve_axis_token(tok, digest_by_root) for tok in av.varying_axes
+            )
+            manual_unreduced = sorted(
+                self._resolve_axis_token(tok, digest_by_root) for tok in av.manual_unreduced
+            )
+            manual_reduced = sorted(
+                self._resolve_axis_token(tok, digest_by_root) for tok in av.manual_reduced
+            )
             layout_bytes = b"" if av.layout_nid is None else digest_by_root[av.layout_nid]
             aval_key = (
                 av.dtype,
@@ -1600,8 +1698,50 @@ class _RegionEncoder:
                 )
                 resolved_aval_cache[aval_key] = rust_aval_id
             aval_slot_to_id.append(rust_aval_id)
+        return aval_slot_to_id
 
-        # Materialize regions in post-order (children are already materialized before parents).
+    @staticmethod
+    def _encode_eqn_params(
+        param_entries: tuple[tuple[str, bytes, object], ...],
+        digest_by_root: Mapping[int, bytes],
+    ) -> str:
+        scalar_params = bytearray()
+        for tag, pname_bytes, payload in param_entries:
+            if tag == "R":
+                assert isinstance(payload, int)
+                _write_framed(scalar_params, b"R", pname_bytes + struct.pack("<I", payload))
+            elif tag == "B":
+                assert isinstance(payload, tuple)
+                encoded_slots = pname_bytes + b":" + b",".join(str(slot).encode() for slot in payload)
+                _write_framed(scalar_params, b"B", encoded_slots)
+            else:
+                assert isinstance(payload, int)
+                _write_framed(scalar_params, b"K", pname_bytes)
+                _write_framed(scalar_params, b"V", digest_by_root[payload])
+        return blake3_domain_bytes("dew.eqn.params.v1", bytes(scalar_params))
+
+    def _resolve_atoms(
+        self,
+        atoms: tuple[tuple[str, int, _ConstToken | None], ...],
+        local_var_ids: list[int],
+        aval_slot_to_id: list[int],
+        digest_by_root: Mapping[int, bytes],
+    ) -> list[tuple[str, int, str | None]]:
+        resolved: list[tuple[str, int, str | None]] = []
+        for kind, slot_ref, ctok in atoms:
+            if kind == "var":
+                resolved.append(("var", local_var_ids[slot_ref], None))
+            else:
+                assert ctok is not None
+                ldig, _ = self._resolve_const(ctok, digest_by_root)
+                resolved.append(("lit", aval_slot_to_id[slot_ref], ldig))
+        return resolved
+
+    def _materialize_regions(
+        self,
+        aval_slot_to_id: list[int],
+        digest_by_root: Mapping[int, bytes],
+    ) -> list[int]:
         region_slot_to_id: list[int] = []
         for reg in self._scanned_regions:
             local_var_ids = [self.builder.add_var(aval_slot_to_id[slot]) for slot in reg.var_aval_slots]
@@ -1609,39 +1749,19 @@ class _RegionEncoder:
             for local_vid, ctok, slot in reg.constvars:
                 cdigest, addressable = self._resolve_const(ctok, digest_by_root)
                 constvars.append((local_var_ids[local_vid], cdigest, addressable, slot))
-            invars = [local_var_ids[idx] for idx in reg.invars]
+            invars = [local_var_ids[var_slot] for var_slot in reg.invars]
 
             eqns_encoded = []
             for eqn in reg.eqns:
-                scalar_params = bytearray()
-                for tag, pname_bytes, payload in eqn.param_entries:
-                    if tag == "R":
-                        assert isinstance(payload, int)
-                        _write_framed(scalar_params, b"R", pname_bytes + struct.pack("<I", payload))
-                    elif tag == "B":
-                        assert isinstance(payload, tuple)
-                        encoded_slots = pname_bytes + b":" + b",".join(str(s).encode() for s in payload)
-                        _write_framed(scalar_params, b"B", encoded_slots)
-                    else:
-                        assert isinstance(payload, int)
-                        _write_framed(scalar_params, b"K", pname_bytes)
-                        _write_framed(scalar_params, b"V", digest_by_root[payload])
-                params_digest = blake3_domain_bytes("dew.eqn.params.v1", bytes(scalar_params))
+                params_digest = self._encode_eqn_params(eqn.param_entries, digest_by_root)
                 boundary_id: int | None = None
                 if eqn.boundary_kind is not None and eqn.boundary_replay_slot is not None:
                     boundary_id = self.builder.add_boundary(
                         eqn.boundary_kind, eqn.prim_name, params_digest, eqn.boundary_replay_slot
                     )
-                in_atoms: list[tuple[str, int, str | None]] = []
-                for kind, idx_or_aval, ctok in eqn.in_atoms:
-                    if kind == "var":
-                        in_atoms.append(("var", local_var_ids[idx_or_aval], None))
-                    else:
-                        assert ctok is not None
-                        ldig, _ = self._resolve_const(ctok, digest_by_root)
-                        in_atoms.append(("lit", aval_slot_to_id[idx_or_aval], ldig))
-                out_vars = [local_var_ids[idx] for idx in eqn.out_vars]
-                subregions = [region_slot_to_id[s] for s in eqn.subregion_slots]
+                in_atoms = self._resolve_atoms(eqn.in_atoms, local_var_ids, aval_slot_to_id, digest_by_root)
+                out_vars = [local_var_ids[var_slot] for var_slot in eqn.out_vars]
+                subregions = [region_slot_to_id[sub_slot] for sub_slot in eqn.subregion_slots]
                 eqns_encoded.append(
                     (
                         eqn.prim_name,
@@ -1654,20 +1774,19 @@ class _RegionEncoder:
                     )
                 )
 
-            out_atoms: list[tuple[str, int, str | None]] = []
-            for kind, idx_or_aval, ctok in reg.out_atoms:
-                if kind == "var":
-                    out_atoms.append(("var", local_var_ids[idx_or_aval], None))
-                else:
-                    assert ctok is not None
-                    ldig, _ = self._resolve_const(ctok, digest_by_root)
-                    out_atoms.append(("lit", aval_slot_to_id[idx_or_aval], ldig))
-
+            out_atoms = self._resolve_atoms(reg.out_atoms, local_var_ids, aval_slot_to_id, digest_by_root)
             region_id = self.builder.add_region(
                 constvars, invars, out_atoms, eqns_encoded, list(reg.effects)
             )
             region_slot_to_id.append(region_id)
+        return region_slot_to_id
 
+    def finalize_into_builder(self, root_slot: int) -> int:
+        """Runs ONE bulk `CanonSession.finalize_many_digest_bytes` pass across all captured params
+        and materializes resolved avals, boundaries, and regions into `self.builder`."""
+        digest_by_root = self._finalize_param_roots()
+        aval_slot_to_id = self._materialize_avals(digest_by_root)
+        region_slot_to_id = self._materialize_regions(aval_slot_to_id, digest_by_root)
         return region_slot_to_id[root_slot]
 
 

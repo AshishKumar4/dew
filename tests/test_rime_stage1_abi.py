@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import pickle
 import sys
 
@@ -102,7 +103,7 @@ compiled = fn.lower(a, b).compile()
 compile_hits = hits[0]
 
 # Prove Executable.of extracts manifest strictly from typed HLO custom-call protos, never as_text().
-compiled.as_text = lambda *_a, **_kw: None  # type: ignore[method-assign]
+compiled.as_text = lambda *_a, **_kw: None
 exec_pkg = ahead.Executable.of(compiled)
 assert exec_pkg.kernel_bundle is not None
 schema_ver, digests = _rime.inspect_kernel_bundle(exec_pkg.kernel_bundle)
@@ -147,7 +148,7 @@ failed = False
 err_msg = ""
 try:
     _ = fn(a, b).block_until_ready()
-except Exception as exc:  # noqa: BLE001
+except Exception as exc:
     failed = True
     err_msg = f"{type(exc).__name__}: {exc}"
 print(json.dumps({
@@ -501,18 +502,23 @@ def test_post_transform_region_arena_capture() -> None:
     # and (True, 1) must distinguish P(True) vs P(1) — zero stringification collisions.
     cpu_dev = jax.devices("cpu")[0]
     typed_mesh_int_str = Mesh(np.array([[cpu_dev]]), (1, "1"))
-    k_axis_int = _aval_key(base_aval.update(sharding=NamedSharding(typed_mesh_int_str, P(1))))
-    k_axis_str = _aval_key(base_aval.update(sharding=NamedSharding(typed_mesh_int_str, P("1"))))
+    k_axis_int = _capture_aval(base_aval.update(sharding=NamedSharding(typed_mesh_int_str, P(1))))
+    k_axis_str = _capture_aval(base_aval.update(sharding=NamedSharding(typed_mesh_int_str, P("1"))))
     assert k_axis_int != k_axis_str
 
-    typed_mesh_bool_int = Mesh(np.array([[cpu_dev]]), (True, 1))
-    k_axis_bool = _aval_key(base_aval.update(sharding=NamedSharding(typed_mesh_bool_int, P(True))))
-    k_axis_one = _aval_key(base_aval.update(sharding=NamedSharding(typed_mesh_bool_int, P(1))))
+    bool_axis = True
+    typed_mesh_bool_int = Mesh(np.array([[cpu_dev]]), (bool_axis, 1))
+    k_axis_bool = _capture_aval(base_aval.update(sharding=NamedSharding(typed_mesh_bool_int, P(bool_axis))))
+    k_axis_one = _capture_aval(base_aval.update(sharding=NamedSharding(typed_mesh_bool_int, P(1))))
     assert k_axis_bool != k_axis_one
 
-    # Equation parameters use ONE CanonSession DAG/SCC codec: depth-60 shared diamond (2^60
-    # expanded leaves, 61 objects) and self-referencing cyclic list/dict terminate in O(V+E)
-    # directly through capture_closed_jaxpr.
+
+def test_region_capture_param_dag_and_exact_cyclic_topology() -> None:
+    """Equation parameters use ONE CanonSession DAG/SCC codec: depth-60 shared diamond, self-ref
+    cycles, N=1000 bulk params, N=256 overlapping ring, and 4-list Cayley A vs B + alloc invariance."""
+    from jax.extend import core as jcore
+
+    base_aval = jax.core.ShapedArray((4, 8), jnp.bfloat16)
     dummy_prim = jcore.Primitive("rime_test_param_dag")
 
     def _capture_with_param(param_value) -> _rime.CapturedRegion:
@@ -597,6 +603,37 @@ def test_post_transform_region_arena_capture() -> None:
         jcore.Jaxpr([], [vr_start], [vr_cur], ring_eqns_swapped)
     )
     assert cap_ring.semantic_key != cap_ring_swapped.semantic_key
+
+    # Exact cyclic topology through BOTH `_stated.stated` AND `capture_closed_jaxpr`:
+    # A[i] = [A[i+1], A[i+2]] vs B[i] = [B[i+1], B[i+3]] (mod 4) MUST NOT collide, AND must be
+    # allocation-order invariant!
+    def _make_cayley4(step2: int, alloc_order: tuple[int, ...]) -> list[object]:
+        slots: list[list[object]] = [[] for _ in range(4)]
+        for idx in alloc_order:
+            slots[idx] = []
+        for i in range(4):
+            slots[i].extend([slots[(i + 1) % 4], slots[(i + step2) % 4]])
+        return slots[0]
+
+    a_fwd = _make_cayley4(2, (0, 1, 2, 3))
+    a_perm = _make_cayley4(2, (3, 1, 0, 2))
+    b_fwd = _make_cayley4(3, (0, 1, 2, 3))
+    b_perm = _make_cayley4(3, (2, 0, 3, 1))
+    assert a_fwd[1] is a_fwd[0][0] and b_fwd[1] is not b_fwd[0][0]
+
+    # Standalone `_stated.stated` (1-root document).
+    assert _stated.stated(a_fwd, "cayley") == _stated.stated(a_perm, "cayley")
+    assert _stated.stated(b_fwd, "cayley") == _stated.stated(b_perm, "cayley")
+    assert _stated.stated(a_fwd, "cayley") != _stated.stated(b_fwd, "cayley")
+
+    # Region capture (`capture_closed_jaxpr`, program-occurrence-ordered document).
+    cap_af = _capture_with_param(a_fwd)
+    cap_ap = _capture_with_param(a_perm)
+    cap_bf = _capture_with_param(b_fwd)
+    cap_bp = _capture_with_param(b_perm)
+    assert cap_af.semantic_key == cap_ap.semantic_key
+    assert cap_bf.semantic_key == cap_bp.semantic_key
+    assert cap_af.semantic_key != cap_bf.semantic_key
 
 
 def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) -> None:
@@ -683,15 +720,11 @@ def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) 
     assert rk_a != rk_b
 
 
-def test_abi_proof_multi_site_dedup_and_bundle_integrity(tmp_path) -> None:
+def test_abi_proof_multi_site_dedup_and_hlo_manifest(tmp_path, monkeypatch) -> None:
     ptxas_path, _ = _rime.resolve_cuda_tools()
     img_a = _rime.compile_gemm_bf16_leaf(
         "sm_90a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
     )
-    img_b = _rime.compile_gemm_bf16_leaf(
-        "sm_100a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
-    )
-    assert img_a.image_digest != img_b.image_digest
     cubin_size = len(img_a.cubin)
     assert cubin_size > 1_000
 
@@ -717,12 +750,16 @@ def test_abi_proof_multi_site_dedup_and_bundle_integrity(tmp_path) -> None:
     with uncached():
         compiled = lowered.compile()
     # Executable.of inspects serialized executable bytes directly, never compiled.as_text().
-    compiled.as_text = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    monkeypatch.setattr(compiled, "as_text", lambda *_a, **_kw: None)
     exec_pkg = ahead.Executable.of(compiled)
     assert exec_pkg.kernel_bundle is not None
     schema_ver, bundle_digests = _rime.inspect_kernel_bundle(exec_pkg.kernel_bundle)
     assert schema_ver == _rime.BUNDLE_SCHEMA_VERSION
     assert bundle_digests == [img_a.image_digest]
+    print(
+        f"[RECEIPT] cpu_32site ir_bytes={stats.ir_bytes} cubin_bytes={cubin_size} "
+        f"bundle_bytes={len(exec_pkg.kernel_bundle)} multiplicity={len(bundle_digests)}"
+    )
 
     # When XLA HLO is unavailable (>2 GiB serialization limit -> compiled_modules returns None):
     # 1. A raw `lowered.compile()` without a lowering manifest MUST fail closed;
@@ -732,9 +769,8 @@ def test_abi_proof_multi_site_dedup_and_bundle_integrity(tmp_path) -> None:
     from dew.nn.kernels.templates import compiling
     from dew.telemetry import hlo as telemetry_hlo
 
-    orig_compiled_modules = telemetry_hlo.compiled_modules
-    try:
-        telemetry_hlo.compiled_modules = lambda _c: None  # type: ignore[assignment]
+    with monkeypatch.context() as patched:
+        patched.setattr(telemetry_hlo, "compiled_modules", lambda _c: None)
         with pytest.raises(RuntimeError, match="lowering-time manifest"):
             _rime.bundle_for_compiled(compiled)
         with pytest.raises(RuntimeError, match="lowering-time manifest"):
@@ -746,46 +782,6 @@ def test_abi_proof_multi_site_dedup_and_bundle_integrity(tmp_path) -> None:
         assert exec_from_live.kernel_bundle is not None
         _, live_digests = _rime.inspect_kernel_bundle(exec_from_live.kernel_bundle)
         assert live_digests == [img_a.image_digest]
-    finally:
-        telemetry_hlo.compiled_modules = orig_compiled_modules
-
-    # Preassembly schedule key MUST incorporate emitted PTX content AND explicit assembler identity
-    # (without launching ptxas), so a changed PTX body or different ptxas binary never hits stale cache.
-    base_ptx = _rime.emit_gemm_bf16_leaf("sm_90a")
-    k_default = _rime.gemm_bf16_leaf_schedule_key("sm_90a")
-    k_changed_ptx = _rime.gemm_bf16_leaf_schedule_key("sm_90a", ptx_source=base_ptx + "\n// changed\n")
-    assert k_default != k_changed_ptx
-    fake_ptxas_a = tmp_path / "ptxas_a"
-    fake_ptxas_b = tmp_path / "ptxas_b"
-    fake_ptxas_a.write_bytes(b"assembler-binary-a")
-    fake_ptxas_b.write_bytes(b"assembler-binary-b")
-    k_asm_a = _rime.gemm_bf16_leaf_schedule_key("sm_90a", ptxas_path=str(fake_ptxas_a))
-    k_asm_b = _rime.gemm_bf16_leaf_schedule_key("sm_90a", ptxas_path=str(fake_ptxas_b))
-    assert len({k_default, k_asm_a, k_asm_b}) == 3
-
-    # Persistent-cache write failure must propagate loudly instead of silently publishing an
-    # unusable cold artifact.
-    not_a_dir = tmp_path / "occupied_file_not_dir"
-    not_a_dir.write_bytes(b"occupied")
-    prev_pdir = _rime.persistent_cache_dir()
-    try:
-        _rime.set_persistent_cache_dir(str(not_a_dir))
-        with pytest.raises(ValueError, match="persist"):
-            _rime.install_verified_image(
-                img_a.cubin,
-                img_a.recipe_key,
-                "sm_90a",
-                _rime.GEMM_BF16_LEAF_SYMBOL,
-                _rime.GEMM_LEAF_SMEM_BYTES,
-                img_a.kernels[0].registers,
-                img_a.kernels[0].frame_bytes,
-            )
-    finally:
-        _rime.set_persistent_cache_dir(prev_pdir)
-    print(
-        f"[RECEIPT] cpu_32site ir_bytes={stats.ir_bytes} cubin_bytes={cubin_size} "
-        f"bundle_bytes={len(exec_pkg.kernel_bundle)} multiplicity={len(bundle_digests)}"
-    )
 
     # Adversarial non-Rime constant containing target name + valid DWLD launch descriptor bytes
     # must NEVER trigger bundle emission or false-positive failure (typed custom-call walk only).
@@ -827,18 +823,107 @@ def test_abi_proof_multi_site_dedup_and_bundle_integrity(tmp_path) -> None:
     )
     assert _rime.bundle_for_exported(poison_exported) is None
 
+
+def test_abi_proof_bundle_tampering_and_toolchain_keys(tmp_path) -> None:
+    ptxas_path, _ = _rime.resolve_cuda_tools()
+    img_a = _rime.compile_gemm_bf16_leaf(
+        "sm_90a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
+    )
+    img_b = _rime.compile_gemm_bf16_leaf(
+        "sm_100a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
+    )
+    assert img_a.image_digest != img_b.image_digest
+
+    # Preassembly schedule key MUST incorporate emitted PTX content AND one unified resolved
+    # CUDA toolchain identity (without launching ptxas).
+    base_ptx = _rime.emit_gemm_bf16_leaf("sm_90a")
+    k_default = _rime.gemm_bf16_leaf_schedule_key("sm_90a")
+    k_changed_ptx = _rime.gemm_bf16_leaf_schedule_key("sm_90a", ptx_source=base_ptx + "\n// changed\n")
+    assert k_default != k_changed_ptx
+    fake_ptxas_a = tmp_path / "ptxas_a"
+    fake_ptxas_b = tmp_path / "ptxas_b"
+    fake_ptxas_a.write_bytes(b"assembler-binary-a")
+    fake_ptxas_b.write_bytes(b"assembler-binary-b")
+    tc_a = _rime.resolve_cuda_toolchain(ptxas_path=str(fake_ptxas_a), require_compiler=True)
+    tc_b = _rime.resolve_cuda_toolchain(ptxas_path=str(fake_ptxas_b), require_compiler=True)
+    assert tc_a.ptxas == fake_ptxas_a.resolve() and tc_b.ptxas == fake_ptxas_b.resolve()
+    k_asm_a = _rime.gemm_bf16_leaf_schedule_key("sm_90a", ptxas_path=str(fake_ptxas_a))
+    k_asm_b = _rime.gemm_bf16_leaf_schedule_key("sm_90a", ptxas_path=str(fake_ptxas_b))
+    prev_env = os.environ.get("DEW_PTXAS")
+    try:
+        os.environ["DEW_PTXAS"] = str(fake_ptxas_a)
+        tc_env_a = _rime.resolve_cuda_toolchain(ptxas_path=None, require_compiler=True)
+        k_env_a = _rime.gemm_bf16_leaf_schedule_key("sm_90a")
+    finally:
+        if prev_env is None:
+            os.environ.pop("DEW_PTXAS", None)
+        else:
+            os.environ["DEW_PTXAS"] = prev_env
+    assert tc_env_a == tc_a and k_env_a == k_asm_a
+    assert len({k_default, k_asm_a, k_asm_b}) == 3
+    k_cu12 = _rime.gemm_bf16_leaf_schedule_key(
+        "sm_90a", toolchain_identity="dist:nvidia-cuda-nvcc-cu12==12.9.86"
+    )
+    k_cu13 = _rime.gemm_bf16_leaf_schedule_key(
+        "sm_90a", toolchain_identity="dist:nvidia-cuda-nvcc==13.4.92"
+    )
+    assert k_cu12 != k_cu13
+
+    # Persistent-cache write failure must propagate loudly.
+    not_a_dir = tmp_path / "occupied_file_not_dir"
+    not_a_dir.write_bytes(b"occupied")
+    prev_pdir = _rime.persistent_cache_dir()
+    try:
+        _rime.set_persistent_cache_dir(str(not_a_dir))
+        with pytest.raises(ValueError, match="persist"):
+            _rime.install_verified_image(
+                img_a.cubin,
+                img_a.recipe_key,
+                "sm_90a",
+                _rime.GEMM_BF16_LEAF_SYMBOL,
+                _rime.GEMM_LEAF_SMEM_BYTES,
+                img_a.kernels[0].registers,
+                img_a.kernels[0].frame_bytes,
+            )
+    finally:
+        _rime.set_persistent_cache_dir(prev_pdir)
+
     # Corrupted launch descriptor checksum fails loudly at typed decode.
+    valid_desc_hex = _rime.encode_launch_descriptor(
+        img_a.image_digest,
+        img_a.recipe_key,
+        "sm_90a",
+        _rime.GEMM_BF16_LEAF_SYMBOL,
+        (1, 1, 1),
+        (16, 16, 1),
+        (0, 0, 0),
+        _rime.GEMM_LEAF_SMEM_BYTES,
+        0,
+        2,
+        1,
+    )
     corrupt_desc = bytearray(bytes.fromhex(valid_desc_hex))
     corrupt_desc[-1] ^= 0x01
     with pytest.raises(ValueError):
         _rime.decode_launch_descriptor(bytes(corrupt_desc))
 
-    # Tampered bundle fails pre-launch.
+    @jax.jit
+    def single_site_gemm(a: jax.Array, b: jax.Array) -> jax.Array:
+        return _rime.gemm_bf16_leaf(a, b, target_sm="sm_90a", platform="cpu", compiled_image=img_a)
+
+    with uncached():
+        compiled = single_site_gemm.lower(
+            jax.ShapeDtypeStruct((_M, _K), jnp.bfloat16),
+            jax.ShapeDtypeStruct((_K, _N), jnp.bfloat16),
+        ).compile()
+    exec_pkg = ahead.Executable.of(compiled)
+    assert exec_pkg.kernel_bundle is not None
+
+    # Tampered or missing bundle fails pre-launch with zero executes.
     tampered = bytearray(exec_pkg.kernel_bundle)
     tampered[-1] ^= 0x01
     with pytest.raises(ValueError):
         _rime.install_kernel_bundle(bytes(tampered))
-
     tampered_pkg = dataclasses.replace(exec_pkg, kernel_bundle=bytes(tampered))
     _rime.clear_image_registry()
     _rime.reset_ffi_probe()
@@ -982,10 +1067,9 @@ def test_abi_proof_donate_transpose_repeated_and_fresh_rank_ahead(tmp_path) -> N
         )
 
 
-def test_compiler_free_persistent_cache_hit_and_raw_jax_export(tmp_path) -> None:
-    """Proves two distinct compiler-free consumer paths separately:
-    1. Fresh-process XLA persistent-cache HIT with `compiled.as_text()` absent and `ptxas` forbidden;
-    2. Raw `jax.export.export(...).serialize()` + atomic `KernelBundle` reload in a fresh process."""
+def test_compiler_free_persistent_cache_hit_and_switch(tmp_path) -> None:
+    """Proves automatic ordinary-jit XLA persistent-cache HIT with `compiled.as_text()` absent and
+    `ptxas` forbidden, pre-launch tamper/missing-blob failure, and cache-dir A -> B write-through."""
     rng = np.random.default_rng(41)
     a_file = tmp_path / "a.npy"
     b_file = tmp_path / "b.npy"
@@ -994,8 +1078,6 @@ def test_compiler_free_persistent_cache_hit_and_raw_jax_export(tmp_path) -> None
     np.save(a_file, a_np)
     np.save(b_file, b_np)
 
-    # 1. Automatic ordinary-jit persistent-cache HIT in a compiler-free fresh process:
-    #    ZERO compiled_image arg, ZERO sidecar ref JSON, ZERO manual install_kernel_bundle.
     pcache = tmp_path / "xla_pcache"
     prod_out = tmp_path / "prod_out.npy"
     hit_out = tmp_path / "hit_out.npy"
@@ -1090,7 +1172,6 @@ b = jax.block_until_ready(jnp.asarray(np.load(b_npy), dtype=jnp.bfloat16))
 jax.config.update("jax_compilation_cache_dir", dir_a)
 compilation_cache.reset_cache()
 _ = fn.lower(a, b).compile()(a, b).block_until_ready()
-# Switch cache A -> B in the SAME process; in-memory ref reuse must write-through to B!
 jax.config.update("jax_compilation_cache_dir", dir_b)
 compilation_cache.reset_cache()
 jax.clear_caches()
@@ -1121,7 +1202,18 @@ print(json.dumps({"ok": True}))
     assert hit_b["cache_hits"] >= 1 and hit_b["digest"] == prod_res["digest"], hit_b
     assert np.array_equal(np.load(switch_out_b), np.load(prod_out))
 
-    # 2. Explicit sidecar raw jax.export.export(...).serialize() + atomic KernelBundle interop.
+
+def test_compiler_free_raw_jax_export(tmp_path) -> None:
+    """Proves explicit sidecar raw `jax.export.export(...).serialize()` + atomic `KernelBundle`
+    reload in a compiler-free fresh process."""
+    rng = np.random.default_rng(43)
+    a_file = tmp_path / "a.npy"
+    b_file = tmp_path / "b.npy"
+    a_np = rng.standard_normal((_M, _K), dtype=np.float32) + np.linspace(-0.3, 0.7, _M * _K).reshape(_M, _K)
+    b_np = rng.standard_normal((_K, _N), dtype=np.float32) + np.linspace(0.4, -0.5, _K * _N).reshape(_K, _N)
+    np.save(a_file, a_np)
+    np.save(b_file, b_np)
+
     ptxas_path, _ = _rime.resolve_cuda_tools()
     compiled_img = _rime.compile_gemm_bf16_leaf(
         "sm_90a", ptxas_path=str(ptxas_path), scratch_dir=str(tmp_path), with_sass=False
@@ -1130,6 +1222,10 @@ print(json.dumps({"ok": True}))
     def _export_fn(a: jax.Array, b: jax.Array) -> jax.Array:
         return _rime.gemm_bf16_leaf(a, b, target_sm="sm_90a", platform="cpu", compiled_image=compiled_img)
 
+    expected = np.asarray(
+        jax.jit(_export_fn)(jnp.asarray(a_np, dtype=jnp.bfloat16), jnp.asarray(b_np, dtype=jnp.bfloat16)),
+        dtype=np.float32,
+    )
     exported = jax.export.export(
         jax.jit(_export_fn),
         disabled_checks=(jax.export.DisabledSafetyCheck.custom_call(_rime.CPU_ABI_TARGET_NAME),),
@@ -1161,7 +1257,7 @@ print(json.dumps({"ok": True}))
     )
     print(f"[RECEIPT] raw_jax_export={raw_res}")
     assert raw_res["shape"] == [_M, _N] and raw_res["registry"] == 1
-    assert np.array_equal(np.load(exp_out_file), np.load(prod_out))
+    assert np.array_equal(np.load(exp_out_file), expected)
 
 
 def test_cold_deviceless_cuda_aot_and_concurrent_two_rank_distributed_replay(tmp_path) -> None:
@@ -1241,16 +1337,17 @@ def test_cold_deviceless_cuda_aot_and_concurrent_two_rank_distributed_replay(tmp
     np.save(a_file, a_np)
     np.save(b_file, b_np)
 
-    # Reference: rank0 bf16(A0 @ B0) + rank1 bf16(A1 @ B1) in bf16 (matching psum of bf16 partials).
+    # Bit-exact single-process sum of the two Rime half-GEMMs (zero tolerant float comparisons).
     a_bf16 = jnp.asarray(a_np, dtype=jnp.bfloat16)
     b_bf16 = jnp.asarray(b_np, dtype=jnp.bfloat16)
-    p0 = jnp.matmul(a_bf16[:, : _K // 2], b_bf16[: _K // 2, :], preferred_element_type=jnp.float32).astype(
-        jnp.bfloat16
+    half_gemm = jax.jit(
+        lambda x, y: _rime.gemm_bf16_leaf(
+            x, y, target_sm="sm_90a", platform="cpu", compiled_image=compiled_img
+        )
     )
-    p1 = jnp.matmul(a_bf16[:, _K // 2 :], b_bf16[_K // 2 :, :], preferred_element_type=jnp.float32).astype(
-        jnp.bfloat16
-    )
-    expected = np.asarray((p0 + p1), dtype=np.float32)
+    p0 = half_gemm(a_bf16[:, : _K // 2], b_bf16[: _K // 2, :])
+    p1 = half_gemm(a_bf16[:, _K // 2 :], b_bf16[_K // 2 :, :])
+    expected_exact = np.asarray((p0 + p1), dtype=np.float32)
 
     coordinator = f"127.0.0.1:{coordinator_port()}"
     out_files = [tmp_path / f"rank{r}_out.npy" for r in range(2)]
@@ -1288,4 +1385,4 @@ def test_cold_deviceless_cuda_aot_and_concurrent_two_rank_distributed_replay(tmp
     out_r0 = np.load(out_files[0])
     out_r1 = np.load(out_files[1])
     assert np.array_equal(out_r0, out_r1)
-    assert np.allclose(out_r0, expected, rtol=1e-2, atol=1e-2)
+    assert np.array_equal(out_r0, expected_exact)

@@ -195,9 +195,31 @@ def test_target_catalog_strict_legality_and_nvgpu_lean_reconciliation() -> None:
         "smsps": 4,
         "clockMHz": 2377,
         "facts": [
-            {"name": "target", "value": "sm_120a", "kind": "documented", "measuredOn": None, "role": "engine", "source": {"ref": "ptx-isa-9.4", "loc": "sm_120a"}},
-            {"name": "clockMHz", "number": 2377, "kind": "measured", "measuredOn": None, "role": "engine", "source": {"ref": "cuda-smi", "loc": "sm_clock_mhz=2377 under load"}, "note": "operating point: under load"},
-            {"name": "maxClusterCtas", "number": 8, "kind": "documented", "measuredOn": None, "role": "engine", "source": {"ref": "blackwell-tuning", "loc": "portable cluster size 8"}},
+            {
+                "name": "target",
+                "value": "sm_120a",
+                "kind": "documented",
+                "measuredOn": None,
+                "role": "engine",
+                "source": {"ref": "ptx-isa-9.4", "loc": "sm_120a"},
+            },
+            {
+                "name": "clockMHz",
+                "number": 2377,
+                "kind": "measured",
+                "measuredOn": None,
+                "role": "engine",
+                "source": {"ref": "cuda-smi", "loc": "sm_clock_mhz=2377 under load"},
+                "note": "operating point: under load",
+            },
+            {
+                "name": "maxClusterCtas",
+                "number": 8,
+                "kind": "documented",
+                "measuredOn": None,
+                "role": "engine",
+                "source": {"ref": "blackwell-tuning", "loc": "portable cluster size 8"},
+            },
         ],
     })
     rtx_rep = facts.reconcile_nvgpu_lean_facts(rtx_json, "rtxpro6000", "sm_120a")
@@ -209,9 +231,30 @@ def test_target_catalog_strict_legality_and_nvgpu_lean_reconciliation() -> None:
         "smsps": 4,
         "clockMHz": 1755,
         "facts": [
-            {"name": "target", "value": "sm_90a", "kind": "documented", "measuredOn": None, "role": "engine", "source": {"ref": "ptx", "loc": "sm_90a"}},
-            {"name": "clockMHz", "number": 1755, "kind": "measured", "measuredOn": None, "role": "engine", "source": {"ref": "cuda", "loc": ""}},
-            {"name": "sms", "number": 114, "kind": "measured", "measuredOn": None, "role": "engine", "source": {"ref": "cuda", "loc": ""}},
+            {
+                "name": "target",
+                "value": "sm_90a",
+                "kind": "documented",
+                "measuredOn": None,
+                "role": "engine",
+                "source": {"ref": "ptx", "loc": "sm_90a"},
+            },
+            {
+                "name": "clockMHz",
+                "number": 1755,
+                "kind": "measured",
+                "measuredOn": None,
+                "role": "engine",
+                "source": {"ref": "cuda", "loc": ""},
+            },
+            {
+                "name": "sms",
+                "number": 114,
+                "kind": "measured",
+                "measuredOn": None,
+                "role": "engine",
+                "source": {"ref": "cuda", "loc": ""},
+            },
         ],
     })
     pcie_rep = facts.reconcile_nvgpu_lean_facts(h100_pcie_json, "h100-pcie", "sm_90a")
@@ -300,9 +343,38 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     assert op_work.product_mode(jax.lax.Precision.HIGH, jnp.float32, jnp.float32, h100) == ("tf32_flops", 1)
     assert op_work.product_mode(jax.lax.Precision.HIGHEST, jnp.float32, jnp.float32, v5e) == ("flops", 6)
 
-    # Zero-cost primitive classification is owned exclusively by Rust (no Python FREE table).
-    # Verify ALL 50 formerly-FREE JAX/Mosaic/Pallas/TPU/State primitive objects against Rust,
-    # including `gpu.async_load_tmem_p` whose actual `.name` is `"async_load"`.
+    # Persistence & canonicalization across pickle, tuning JSON, algebra plain_key, and _stated.
+    control = h100.architecture.control
+    assert control is not None
+    samples = [
+        facts.SETMAXNREG,
+        control,
+        h100.multiprocessor,
+        c1,
+        total,
+        facts.rates(h100, device=True),
+        facts.units(total, facts.rates(h100, device=True))[0],
+        facts.Serial(consumers=2, ahead=1.0),
+    ]
+    for sample in samples:
+        assert pickle.loads(pickle.dumps(sample)) == sample
+        assert tuning.decoded(tuning.encoded(sample)) == sample
+        assert terms.plain_key(sample) is not None
+        assert _stated.stated(sample, "rime_facts") == _stated.stated(
+            pickle.loads(pickle.dumps(sample)), "rime_facts"
+        )
+    assert pickle.loads(pickle.dumps(h100)) == h100
+    assert _stated.stated(h100, "rime_facts") == _stated.stated(
+        pickle.loads(pickle.dumps(h100)), "rime_facts"
+    )
+
+
+def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
+    """Zero-cost primitive classification is owned exclusively by Rust (no Python FREE table).
+    Verifies all 50 formerly-FREE primitive objects (including `gpu.async_load_tmem_p` -> `"async_load"`)
+    and qualifies a real traced Blackwell SM100 accumulator read through `emission.emitted`."""
+    h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
+    f32_arr = jax.ShapeDtypeStruct((128,), jnp.float32)
     assert not hasattr(op_work, "FREE")
     from jax._src import ad_util, core as jax_core, pjit
     from jax._src.pallas import primitives as pallas_prims
@@ -367,39 +439,32 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
     assert not op_work.is_free_primitive(jax.lax.add_p)
     assert not op_work.is_free_primitive(jax.lax.dot_general_p)
 
-    # Qualify the production Blackwell SM100 accumulator read (`gpu.async_load_tmem_p`) through
-    # `emission.body_work` so it never falls through to `Unpriced`.
+    # Qualify a REAL traced Blackwell SM100 accumulator read (`plgpu.async_load_tmem`, whose
+    # primitive `.name` is `"async_load"`) through `emission.emitted` so it never hits `Unpriced`.
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
     from dew.nn.kernels.templates import emission
 
-    acc_in = jax_core.Var(jax_core.ShapedArray((128, 64), jnp.float32))
-    acc_out = jax_core.Var(jax_core.ShapedArray((128, 64), jnp.float32))
-    tmem_eqn = jax_core.new_jaxpr_eqn(
-        [acc_in], [acc_out], gpu_prims.async_load_tmem_p, {}, jax_core.no_effects
-    )
-    tmem_jaxpr = jax_core.Jaxpr([], [acc_in], [acc_out], [tmem_eqn])
-    assert emission.body_work(tmem_jaxpr, b200) == facts.Work()
+    def _tmem_body(_in_ref, _out_ref, tmem_ref):
+        val = plgpu.async_load_tmem(tmem_ref, layout=plgpu.Layout.TCGEN05)
+        plgpu.wait_load_tmem()
+        plgpu.async_store_tmem(tmem_ref, val)
 
-    # Persistence & canonicalization across pickle, tuning JSON, algebra plain_key, and _stated.
-    control = h100.architecture.control
-    assert control is not None
-    samples = [
-        facts.SETMAXNREG,
-        control,
-        h100.multiprocessor,
-        c1,
-        total,
-        facts.rates(h100, device=True),
-        facts.units(total, facts.rates(h100, device=True))[0],
-        facts.Serial(consumers=2, ahead=1.0),
-    ]
-    for sample in samples:
-        assert pickle.loads(pickle.dumps(sample)) == sample
-        assert tuning.decoded(tuning.encoded(sample)) == sample
-        assert terms.plain_key(sample) is not None
-        assert _stated.stated(sample, "rime_facts") == _stated.stated(
-            pickle.loads(pickle.dumps(sample)), "rime_facts"
-        )
-    assert pickle.loads(pickle.dumps(h100)) == h100
-    assert _stated.stated(h100, "rime_facts") == _stated.stated(
-        pickle.loads(pickle.dumps(h100)), "rime_facts"
+    tile_spec = jax.ShapeDtypeStruct((128, 64), jnp.float32)
+    tmem_kernel = plgpu.kernel(
+        _tmem_body,
+        out_type=tile_spec,
+        num_threads=1,
+        thread_name="wg",
+        scratch_types=[plgpu.TMEM((128, 64), jnp.float32)],
     )
+    with generation.assumed("sm100"):
+        traced_tmem = jax.make_jaxpr(tmem_kernel)(tile_spec)
+        [native_eqn] = [
+            eq for eq in programs.equations(traced_tmem.jaxpr) if eq.primitive in programs.NATIVE_KERNELS
+        ]
+        body = emission._body(native_eqn)
+        assert any(eq.primitive is gpu_prims.async_load_tmem_p for eq in programs.equations(body))
+        counted = emission.emitted(body, 1, "wg")
+        assert emission.priced(counted), counted

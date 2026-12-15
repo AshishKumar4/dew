@@ -247,7 +247,7 @@ def _active_gpu_target_sm():
     return dev, _CC_TO_TARGET_SM[cc]
 
 
-def test_gpu_abi_32site_dedup_and_extension_probe(tmp_path) -> None:
+def test_gpu_abi_32site_dedup_and_extension_probe(tmp_path, monkeypatch) -> None:
     dev, target_sm = _active_gpu_target_sm()
     ptxas_path, nvdisasm_path = _rime.resolve_cuda_tools()
     compiled_img = _rime.compile_gemm_bf16_leaf(
@@ -286,7 +286,7 @@ def test_gpu_abi_32site_dedup_and_extension_probe(tmp_path) -> None:
     with uncached():
         compiled = lowered.compile()
     # Prove GPU bundling never depends on compiled.as_text().
-    compiled.as_text = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    monkeypatch.setattr(compiled, "as_text", lambda *_a, **_kw: None)
     exec_pkg = ahead.Executable.of(compiled)
     assert exec_pkg.kernel_bundle is not None
     schema_ver, bundle_digests = _rime.inspect_kernel_bundle(exec_pkg.kernel_bundle)
