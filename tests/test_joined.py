@@ -414,13 +414,19 @@ def test_projections_a_concatenation_joins_run_side_by_side_each_its_own_output(
     shape = (2, 64, 256)
     params = jax.tree.map(lambda leaf: leaf + 0.1 * jax.random.normal(jax.random.key(8), leaf.shape),
                           _ConcatenatedPair().init(jax.random.key(7), jnp.zeros(shape, jnp.bfloat16)))
+    wide = with_gradients(_ConcatenatedPair(joined=False, dtype=jnp.float64).apply)
+
+    def truth(*operands):
+        # The float64 truth through XLA's products, which a float64 product runs on.
+        with generation.chosen(grouped_matmul="xla"), generation.routes(alone=True):
+            return wide(*operands)
+
     with (generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"),
           tuning.seen() as launches):
         draw = drawing(params, shape, jnp.bfloat16)
         assert_as_exact(with_gradients(_ConcatenatedPair().apply),
                         with_gradients(_ConcatenatedPair(joined=False).apply), draw,
-                        "a concatenated pair side by side", seeds=8,
-                        truth_fn=with_gradients(_ConcatenatedPair(joined=False, dtype=jnp.float64).apply))
+                        "a concatenated pair side by side", seeds=8, truth_fn=truth)
     assert any(observed.arguments.arguments.get("beside") for observed in launches), launches
 
 
