@@ -69,6 +69,7 @@ from dew.nn.kernels.templates.gemm import (
     grouped_shape,
     grouped_spec,
     launched_whole,
+    quantized,
     rows_gathered_wide,
     rows_permuted,
     scattered,
@@ -131,7 +132,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
          prologue_meaning: Callable | None = None, prologue_tiling: Tiling | None = None, compute=None,
          layer: jax.Array | None = None, paired: jax.Array | None = None, gather: jax.Array | None = None,
          scatter: jax.Array | None = None, applied: jax.Array | None = None, applied_name: str | None = None,
-         named: tuple = (), beside: tuple = (), selected: generation.Route | None = None):
+         named: tuple = (), beside: tuple = (), selected: generation.Route | None = None,
+         summed_as: tuple = ()):
     """Each group's rows of `lhs` times its matrix of `rhs`, through the hooks (the module's docstring):
     `[rows, width]` in `out_dtype`, or a tuple in `out_dtypes`. A `precision` above the default (explicitly or
     through `jax_default_matmul_precision`) sums an fp32 output in IEEE fp32, in XLA as in the kernels: the
@@ -167,9 +169,9 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     remat policy may keep; a saved rounding can stand in for its accumulator in the epilogue's VJP (row 7131).
     `beside` puts matrices of the same groups and depth side by side in a launch, each with its own output and
     kernel gradient; the input gradient sums in one accumulator (row 6794). `selected` runs the route the
-    caller found (`side_by_side`)."""
+    caller found (`side_by_side`); `summed_as`, the dtypes its products sum as (a fused stage's)."""
     refused = ((transpose_rhs, prologue.fn, prologue.sides, paired, prologue_meaning, out_dtypes, applied,
-                beside, selected) if isinstance(rhs, PACKED_FORMATS) else ())
+                beside, selected, summed_as) if isinstance(rhs, PACKED_FORMATS) else ())
     rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,), (*refused, gather, layer))
     if isinstance(rhs, PACKED_FORMATS):
         return _packed_gemm(lhs, rhs, group_sizes, refused, epilogue=epilogue, out_dtype=out_dtype,
@@ -178,9 +180,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     epilogue_arrays, epilogue_axes = hook_sides.split(epilogue.sides, 'epilogue', group_sizes)
     before, after = prologue.fn, epilogue.fn
     _gemm_refused(group_sizes, gather=gather, scatter=scatter, compute=compute, applied=applied,
-                  prologue=before, lhs=lhs,
-                  beside=beside and (before, after, paired, gather, scatter, applied, compute, layer,
-                                     out_dtypes, *named))
+                  prologue=before, lhs=lhs, beside=beside and (before, after, paired, gather, scatter,
+                                                                applied, compute, layer, out_dtypes, *named))
     straight, compute = compute is not None, jnp.dtype(lhs.dtype if compute is None else compute)
     dense = group_sizes is None and layer is None
     before = _prologued(before, prologue_meaning, prologue_tiling)
@@ -200,11 +201,11 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
         if applied is not None:
             return _gemm(applied, rhs, held(group_sizes), None, (), (), epilogue, epilogue_arrays,
                          epilogue_axes, dtypes, several=several, paired=paired, first=first, scatter=scatter,
-                         visible_epilogue=not dense and epilogue is not None, **plain)
+                         summed_as=summed_as, visible_epilogue=not dense and epilogue is not None, **plain)
         return _gemm(lhs.astype(compute), rhs, held(group_sizes), before, prologue_arrays, prologue_axes,
                      epilogue, epilogue_arrays, epilogue_axes, dtypes, several=several, paired=paired,
                      first=first, gather=gather, scatter=scatter, beside=beside, selected=selected,
-                     visible_epilogue=not dense and epilogue is not None, **plain)
+                     summed_as=summed_as, visible_epilogue=not dense and epilogue is not None, **plain)
 
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                  applied, beside):
@@ -1297,8 +1298,6 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
     tuple's: the template's step-scaled walk where its selector names it, else XLA's."""
     from dew.nn.kernels import grouped_quantized
 
-    from .templates.gemm import quantized
-
     sizes_spec = jax.ShapeDtypeStruct(group_sizes.shape, jnp.int32)
     launch = grouped_quantized.MosaicStepScaledGmm()
     per = kernel.shape[1] // column_scales.shape[-1]
@@ -1344,7 +1343,6 @@ def _finished(summed: jax.Array, sides: tuple, epilogue: Callable | None, dtypes
     """A scaled product's fp32 sums in XLA through its launch's `epilogue` (none: the sums), each output in
     its dtype and form (`quantized.stored`): the template's epilogue's outputs, the same function of its
     sums (`blockwise_fp8_finished`'s, `nvfp4_block_finished`'s)."""
-    from .templates.gemm import quantized
 
     outputs = summed if epilogue is None else epilogue(summed, *sides)
     outputs = outputs if isinstance(outputs, tuple) else (outputs,)
@@ -1612,8 +1610,6 @@ def _scaled(lhs, matrices, group_blocks: jax.Array, interpret: bool,
     from dew.nn.kernels import grouped_quantized
     from dew.nn.kernels.templates import mosaic_sm100
 
-    from .templates.gemm import quantized
-
     launch = grouped_quantized.MosaicMxGmm()
     tables = (() if gather is None else (gather,))
     out_forms = quantized.forms_of(out_forms, dtypes) or None
@@ -1843,7 +1839,9 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                              dtypes, several=False, transpose_rhs=transpose_rhs,
                              interpret_on_cpu=interpret_on_cpu, precision=precision, dense=dense, first=first,
                              gather=gather, summed_as=summed_as or dtypes, visible_epilogue=visible)
-            return _in_parts(part, lhs, rhs, counts, epilogue, epilogue_arrays, epilogue_axes, dtypes)
+            rows, depth_axis = lhs.shape[0] if gather is None else gather.shape[0], 2 if transpose_rhs else 1
+            return _in_parts(part, lhs, rhs, counts, epilogue, epilogue_arrays, epilogue_axes, dtypes,
+                             depth_axis=depth_axis, outputs=rows * rhs.shape[3 - depth_axis])
         call, product = _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue,
                                    epilogue_arrays, epilogue_axes, dtypes, several=several,
                                    transpose_rhs=transpose_rhs, interpret=interpret, precision=precision,
@@ -1963,7 +1961,6 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
     # space is float0's, so its zeros join no VJP.
     reached = tuple(at for at, cotangent in enumerate(cotangents)
                     if cotangent is not None and jnp.issubdtype(dtypes[at], jnp.inexact))
-    from .templates.gemm import quantized
 
     forms = stated_forms(epilogue) or (None,) * len(dtypes)
 
@@ -2037,9 +2034,10 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     rows landed). Where the prologue is entrywise (`_entrywise`), its VJP is the last product's epilogue
     (`_prologue_pulled`, kernel-templates Appendix C row 17), so the operand's cotangent is never written,
     the operand is written beside the cotangents unless the kernel gradient already holds it: returned third,
-    where the prologue's VJP ran apart. With `wide_rows`, `lhs`'s cotangent is left wide (fp32 or wider),
-    through a prologue's VJP taken wide too: a gathered call's, whose routes `_pulled` sums before it rounds
-    once (row 12396)."""
+    where the prologue's VJP ran apart, which reads the operand's cotangent rounded to `compute`
+    (`_prologue_cotangents`), so its product stores it so. With `wide_rows`, `lhs`'s cotangent is left wide
+    (fp32 or wider), through a prologue's VJP taken wide too: a gathered call's, whose routes `_pulled` sums
+    before it rounds once (row 12396)."""
     from dew.nn.kernels.gemm_route import _keeps_launch, _one_launch
 
     options = {'interpret_on_cpu': plain['interpret_on_cpu'], 'precision': plain['precision'],
@@ -2053,9 +2051,10 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     wide = at_least_fp32(jnp.result_type(lhs.dtype, operand_dtype,
                                          *(d.dtype for d, _ in reached if wide_rows)))
     rounded, d_operand = wide if wide_rows else operand_dtype, None
+    stored = rounded if prologue is None else operand_dtype  # the last product's, as its reader rounds it
     whole = launched_whole(lhs, reached, group_sizes, prologue_arrays, options['first'], options['gather'])
     taken = (None if entrywise
-             else _one_launch(reached, group_sizes, operand_dtype, prologue, options, whole=whole))
+             else _one_launch(reached, group_sizes, operand_dtype, options, whole=whole))
     if taken is not None:
         # The cotangents through their matrices, one product over their joined depths (`_one_launch`'s
         # form): one launch, one accumulator, rounded once (row 6783: lm-moe's start certified and built a
@@ -2063,8 +2062,7 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
         # fp32 sum), a chain's overflowing tiles summed
         # again bounded (`mosaic_gpu.guarded_walk`).
         d, matrix, form, route = taken
-        out = wide if prologue is not None else rounded
-        d_operand = jnp.asarray(_gemm(d, matrix, group_sizes, None, (), (), None, (), (), (out,),
+        d_operand = jnp.asarray(_gemm(d, matrix, group_sizes, None, (), (), None, (), (), (stored,),
                                       several=False, summed_as=(operand_dtype,), selected=route, **form,
                                       **options))
         reached = []
@@ -2082,7 +2080,7 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
                                       compute, options, emit_operand=emit_operand)
             if pulled is not None:
                 return pulled
-        out = wide if (not last or prologue is not None) else rounded
+        out = stored if last else wide
         if d_operand is not None and _keeps_launch(d, matrix, group_sizes, _added, (d_operand,), (out,),
                                                    (operand_dtype,), options):
             d_operand = jnp.asarray(_gemm(d, matrix, group_sizes, None, (), (), _added, (d_operand,),
@@ -2184,9 +2182,9 @@ def side_by_side(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *,
     automatic mesh axis splits them; a device's own rows where the caller maps them per shard): a layer's
     choice of the side-by-side product over its projections apart (`dew.nn.joined.side_by_side`)."""
     from dew.nn.kernels import grouped_matmul
-    from dew.nn.kernels.gemm_route import _one_launch, _pin_refuses
+    from dew.nn.kernels.gemm_route import DENSE_SIZES, _one_launch, _pin_refuses
 
-    sizes = jnp.full((1,), rows.shape[0], jnp.int32)
+    sizes = DENSE_SIZES
     grouped = tuple(jax.ShapeDtypeStruct((1, *matrix.shape), matrix.dtype) for matrix in matrices)
     dtypes = (jnp.dtype(out_dtype),) * len(matrices)
     call, product = _gemm_call(rows, grouped[0], sizes, None, (), (), None, (), (), dtypes, several=True,
@@ -2203,7 +2201,7 @@ def side_by_side(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *,
                for matrix in grouped]
     options = {'interpret_on_cpu': False, 'precision': precision, 'transpose_rhs': True, 'dense': True,
                'first': None, 'gather': None}
-    return None if _one_launch(reached, None, rows.dtype, None, options, whole=whole) is None else forward
+    return None if _one_launch(reached, None, rows.dtype, options, whole=whole) is None else forward
 
 
 def _kernel_gradient(*args, **kwargs):
@@ -2255,14 +2253,25 @@ def _in_dtype(prologue, dtype, rows, *sides):
     return prologue(rows.astype(dtype), *sides).astype(dtype)
 
 
-def _in_parts(product, lhs, rhs, counts: tuple[int, int], epilogue, epilogue_arrays, epilogue_axes, dtypes):
+def _in_parts(product, lhs, rhs, counts: tuple[int, int], epilogue, epilogue_arrays, epilogue_axes, dtypes, *,
+              depth_axis: int | None = None, outputs: int = 0):
     """`product(left, right, epilogue, epilogue_arrays, epilogue_axes, dtypes)` of `lhs` and `rhs` as their
     bf16 parts (`counts` of them, `product.formed`): each pair of parts a product issues (`product.terms`,
     smallest first, those under fp32's significand), each exact, the earlier ones' fp32 sum added in the
     next one's epilogue (`_added`), the last one's epilogue `epilogue` on the whole sum; as exact as the fp32
-    product whole, its sums fp32's (an exactly split operand's parts sum to it, row 5405)."""
+    product whole, its sums fp32's (an exactly split operand's parts sum to it, row 5405). Where `depth_axis`
+    names the matrix's depth (a product's, not a kernel gradient's) and its bytes pay, one product of the
+    terms joined end to end along it: one walk sums them, one store, `epilogue` its own (row 16795)."""
     left, right = _bf16_parts(lhs, counts[0]), _bf16_parts(rhs, counts[1])
-    *earlier, (i, j) = terms(*counts)
+    pairs = terms(*counts)
+    # Joined, a part is written and read once a term takes it; a launch a term writes its `outputs` entries'
+    # fp32 sums and reads them back but the first's (256 deep into 2048 columns: the output six times over).
+    repeated = 2 * ((len(pairs) - counts[0]) * lhs.size + (len(pairs) - counts[1]) * rhs.size)
+    if depth_axis is not None and repeated < 8 * (len(pairs) - 1) * outputs:
+        return product(jnp.concatenate([left[a] for a, _ in pairs], axis=1),
+                       jnp.concatenate([right[b] for _, b in pairs], axis=depth_axis),
+                       epilogue, epilogue_arrays, epilogue_axes, dtypes)
+    *earlier, (i, j) = pairs
     total = None
     for a, b in earlier:
         summed = () if total is None else (total,)

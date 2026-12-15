@@ -88,6 +88,7 @@ from dew.nn.kernels.templates.gemm.allocations import (
     multicast,
     operand_streams,
     parts_staged,
+    side_columns,
     stepped_sides,
     stores_whole,
 )
@@ -483,13 +484,13 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
     plain = (tail, scales if scales is not None else packed_format, mx_scales, gather, chained, when)
     reads = _ahead(settled, tiles, family, interpret, dense=dense, parts=plain)
     producer, rewriting = producer_registers(tiles, family, rewritten), rewriters(family, rewritten)
+    reading = read_out(family, part, dtypes, forms, tiles.staging, epilogue)
     allocations, (matrices, streamed, products) = _gmm_allocated(
         tiles, family, (lhs, rhs, paired, scales, step_scales, mx_scales, gather), hooks, sides, dtypes,
         transpose_rhs=transpose_rhs, packed_rows=packed_rows, transpose_lhs=transpose_lhs,
         interpret=bool(interpret), joined=joined, packed_format=packed_format, forms=forms, bounded=bounded,
-        stores=(m, block_m * pair, dense, scatter is not None),
+        stores=(m, block_m * pair, dense, scatter is not None), read=reading.columns,
         plain=not exact_sums and all(each is None for each in (tail, beside, chained, scatter)))
-    reading = read_out(family, part, dtypes, forms, tiles.staging, epilogue)
     walk = gmm_walk(tiles, family, rows=m, called=rows, width=n, depth=k, groups=None if dense else g)
     def body(*gmems):
         (table_gmem, lhs_gmem, matrix_gmems), (scale_gmems, mx_gmems, gather_gmem), refs = _gmm_refs(
@@ -946,7 +947,13 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
     tile's columns (`parts_staged`): its first column and the tile's width, its chunks stored from there as
     that part of the tile's chunks (`stores.staged_chunks`' `within`); with `seen`, whether any value it
     stores is non-finite appended there, not written (a tile's parts flagged together, by its caller)."""
-    if awaited is None:
+    width = accs[0].shape[-1]
+    # Its side tiles staged a read-out chunk at a time where its family loads them as it finishes, each
+    # chunk's copied as the chunk is read out (`allocations.side_columns`), else whole.
+    staged = side_columns(family, width, reading.columns, tuple(side_axes for _, side_axes, _, _ in sides))
+    if staged < width:
+        assert awaited is None, "a side tile staged in chunks is copied as each chunk is read out"
+    elif awaited is None:
         copies, held = _side_copies(sides, origins, group, wg)
         family.loaded(copies, **held)
     else:
@@ -955,10 +962,14 @@ def _finished(*accs, family: mosaic.Family, wg, epilogue, o_gmems: tuple, store,
     row_start, first, stored, column, *ladder = place
     nonfinite_seen = jnp.zeros((), jnp.bool_)
     layout = family.layout if family.budgets_registers else None
-    width = accs[0].shape[-1]
     part_first, total = (0, width) if offset is None else offset
     for start, chunk in family.chunks(accs, reading.columns):
         columns = {'columns': slice(start, start + chunk[0].shape[-1])}
+        if staged < width:
+            copies, held = _side_copies(sides, {**origins, 'columns': pl.ds(origins['columns'].start + start,
+                                                                             staged)}, group, wg)
+            family.loaded(copies, **held)
+            columns = {'columns': slice(0, staged)}
         # The epilogue and each output's store in the accumulator's layout: a form's write reads it (a
         # packed output's pairs, `quantized.paired`).
         with quantized.epilogue_layout(layout):
@@ -1082,7 +1093,8 @@ def _gmm_allocated(tiles: Tiles, family: mosaic.Family, operands: tuple, hooks: 
                    dtypes: tuple, *, transpose_rhs: bool, transpose_lhs: bool,
                    interpret: bool = False, packed_rows: bool = False, joined=None,
                    packed_format: str | None = None, forms: tuple = (), bounded: "Chained | None" = None,
-                   stores: tuple, plain: bool = False) -> tuple[Allocations, tuple[dict, tuple, int]]:
+                   stores: tuple, plain: bool = False, read: int | None = None
+                   ) -> tuple[Allocations, tuple[dict, tuple, int]]:
     """Dew: `gmm_allocations` for `_gmm_mainloop`'s call: its `operands` (rows, matrix, paired matrix, packed
     scales, step and block scales, gather table), its hooks' axes and side operands' dtypes, and its outputs'
     `dtypes`; with `packed_rows`, the packed matrix its rows; with `joined` rows, their stream; a `bounded`
@@ -1090,7 +1102,8 @@ def _gmm_allocated(tiles: Tiles, family: mosaic.Family, operands: tuple, hooks: 
     and whether dense and scattered (`stores_whole`); with its matrices, streams and products
     (`_gmm_streamed`). Its matrix in parts (`parts_staged`) where its walk is `plain` (no balanced tail, exact
     sums, matrices beside or chained, scatter) and the call one product of rows and matrix of a dtype, as
-    they lie, no hook or form; a split's runs too, each run's tile its parts' flags together."""
+    they lie, no hook or form; a split's runs too, each run's tile its parts' flags together. `read`, its
+    epilogue's read-out chunk (`hooks.read_out`), its side tiles staged at it where loaded as it finishes."""
     rows, row_tile, dense, scattered = stores
     lhs, rhs, paired, scales, step_scales, mx_scales, gather = operands
     prologue, prologue_axes, epilogue, epilogue_axes = hooks
@@ -1111,7 +1124,7 @@ def _gmm_allocated(tiles: Tiles, family: mosaic.Family, operands: tuple, hooks: 
                            joined=joined is not None, packed_format=packed_format, forms=forms,
                            products=None if bounded is None else len(bounded.depths),
                            whole=stores_whole(rows, row_tile, dense=dense, scattered=scattered),
-                           parts=parts), _gmm_streamed(paired, scales, joined, parts)
+                           parts=parts, read=read), _gmm_streamed(paired, scales, joined, parts)
 
 
 def _mx_refused(mx_scales, tiles: Tiles, family: mosaic.Family, *, transpose_rhs: bool, plain: bool) -> None:

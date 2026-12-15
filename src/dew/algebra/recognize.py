@@ -1167,7 +1167,7 @@ def _traced_taken(attend: Callable, operands: Sequence[jcore.Var], rows: Mapping
 
     found: list = []
     try:
-        with meshed(operands):
+        with meshed(operands), _cache.trial():
             jax.eval_shape(functools.partial(attend, deciding=found), *(typed(var) for var in operands))
     except KernelRefused:
         # A kernel a call names that does not take the call: the program's own math runs it.
@@ -1469,7 +1469,8 @@ def _recurrence_kernels(call: Callable, operands: Sequence[jcore.Var], options: 
             out, pull = jax.vjp(call, *values)
             return pull(jax.tree.map(jnp.zeros_like, out))
 
-        with generation.routes(alone=True) as found, chunk_forward.observed() as calls:
+        with (generation.routes(alone=True) as found, chunk_forward.observed() as calls,
+              _cache.trial()):
             try:
                 jax.eval_shape(trained if vjp else call, *shapes)
             except KernelRefused:

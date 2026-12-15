@@ -20,8 +20,10 @@ from dew.nn.kernels.mx_quantize import QuantizeCase, interpreted, launched, supp
 from dew.nn.kernels.selection import Kernel, Op
 from dew.nn.kernels.templates.product import NVFP4
 
-TILE, WARPS = (64, 128), 4
-"""A program's tile of the source (rows, columns: whole 16-value blocks along either axis) and its warps."""
+TILE, WARPS = (16, 256), 4
+"""A program's tile of the source (rows, columns: whole 16-value blocks along either axis) and its warps: a
+B200's quantize of 12288 rows of 2560 and of 9216, either orientation, ran fastest at 16 x 256 on every
+shape, its 64 x 128 tile 1.3 to 1.7 times as long, four warps within 8% of eight either way."""
 
 QUANTIZE: Op[QuantizeCase] = Op(
     Choice.NVFP4_QUANTIZE, (Kernel('pallas', supports(NVFP4.depth)), Kernel('xla', (), generic=True)),

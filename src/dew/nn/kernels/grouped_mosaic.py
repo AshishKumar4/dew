@@ -1346,19 +1346,29 @@ class MosaicGmm(_Mosaic):
         rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=False)
         return row_tiles.output_rows(rows, config, family, self._operand_dtype(ba))
 
+    def _read(self, ba, config: tiling.Tiles, family: mosaic.Family) -> int | None:
+        """The columns the launch's epilogue reads out at a time at `config` (`hooks.read_out`, as its kernel
+        reads them), which its side tiles' staging follows (`allocations.side_columns`)."""
+        from .templates.gemm import pricing, quantized
+        from .templates.gemm.hooks import read_out
+
+        hooks, stored = ba.arguments['hooks'], _stored_dtypes(ba)
+        return read_out(family, (config.share, pricing.tile_columns(config, family)), stored,
+                        quantized.forms_of(hooks.out_forms, stored), config.staging, hooks.after()).columns
+
     def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> allocations.Allocations:
         from .templates.gemm import allocations, quantized
 
-        hooks = ba.arguments['hooks']
+        hooks, stored = ba.arguments['hooks'], _stored_dtypes(ba)
         return allocations.gmm_allocations(
             config, family, dtype=ba.arguments['tokens'].dtype, rhs_dtype=ba.arguments['kernel'].dtype,
             transpose_rhs=ba.arguments['trans_rhs'], prologue_axes=hooks.prologue_axes,
             prologue_dtypes=tuple(side.dtype for side in ba.arguments['prologue_operands']),
             epilogue_axes=hooks.epilogue_axes,
             epilogue_dtypes=tuple(side.dtype for side in ba.arguments.get('epilogue_operands', ())),
-            dtypes=_stored_dtypes(ba),
-            forms=quantized.forms_of(hooks.out_forms, _stored_dtypes(ba)),
-            paired=ba.arguments.get('paired') is not None, step_scaled=self.STEP_SCALED,
+            dtypes=stored, forms=quantized.forms_of(hooks.out_forms, stored),
+            read=self._read(ba, config, family), paired=ba.arguments.get('paired') is not None,
+            step_scaled=self.STEP_SCALED,
             block_scaled=self.BLOCK_SCALED, gathered=ba.arguments.get('gather') is not None,
             interpret=bool(ba.arguments['interpret']), joined=ba.arguments.get('joined') is not None,
             whole=self._whole(ba, config, family), parts=self._parts(ba, config, family))

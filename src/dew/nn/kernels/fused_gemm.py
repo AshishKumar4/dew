@@ -40,6 +40,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Mapping, Sequence
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 import jax
@@ -72,7 +73,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
     stated_forms,
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
-from dew.nn.kernels.templates.product import declared as declared_product
+from dew.nn.precision import at_least_fp32
 from dew.nn.sharding import computed_from
 
 if TYPE_CHECKING:
@@ -377,7 +378,7 @@ def launch_seconds(rows: int, depth: int, width: int, dtype, precision: jax.lax.
     dense = groups is None and gathered is None
     lhs = jax.ShapeDtypeStruct((rows if gathered is None else gathered, depth), dtype)
     matrix = jax.ShapeDtypeStruct((groups or 1, depth, width), dtype)
-    sizes = jnp.full((1,), rows, jnp.int32) if dense else jax.ShapeDtypeStruct((groups or 1,), jnp.int32)
+    sizes = jax.ShapeDtypeStruct((groups or 1,), jnp.int32)  # abstract, as `gemm_route.DENSE_SIZES`
     table = None if gathered is None else jax.ShapeDtypeStruct((rows,), jnp.int32)
     dtypes = tuple(jnp.dtype(each) for each in out_dtypes)
     # Several where an epilogue states its outputs' forms, one of them too (`wide.Gated`'s narrowed product):
@@ -423,8 +424,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     """The fusible product: its operands from their fusions, its consumers (`fusions`' last) as the
     template's epilogue where the kernels take them tile by tile, after its product in XLA otherwise,
     reading it as `declared` (its precision and result dtype, `product`)."""
-    precision, out_dtype = declared
-    *operand_fusions, out_fusion = fusions
+    (precision, out_dtype), (*operand_fusions, out_fusion) = declared, fusions
     lhs_fusion, *rest_fusions = operand_fusions
     lhs, prologue, formed = _prologue(lhs_fusion, gathered=has_gather)
     rhs, *rest = (fusion() for fusion in rest_fusions)
@@ -484,12 +484,6 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     # A consumer ending in a stated block-scaled quantize (`_quantizing`) or a row sum (`_summing`): the
     # epilogue its program before that stage, which the launch's stores take, over the values it reads.
     traced = jax.make_jaxpr(consumer, return_shape=True)(given, acc)
-
-    def summed(outputs: tuple) -> bool:
-        # Whether the product sums exactly when its launch's outputs are `outputs` (`product.declared`).
-        operands = (lhs.dtype, rhs.dtype)
-        return declared_product(lhs.dtype, precision, outputs=outputs, operands=operands).promoted
-
     whole = dense and gather is None and scatter is None
     last = None if prefetch else _quantizing(*traced, acc, dense=whole)
     last = _summing(*traced, acc, dense=whole) if last is None and not prefetch else last
@@ -497,7 +491,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
                               if isinstance(last, LastStage) else (consumer, given, traced))
     # The program's names lifted first (`_named`): the algebra's rewriting reads a name as an identity.
     staged, names = _named(staged, values, acc, traced)
-    last = _summed_alike(last, staged, values, acc, summed)
+    staged, values = _scalars_lifted(staged, values, acc)
     written, staged, program = _rewritten_consumer(staged, values, acc)
     axes = _stage(EPILOGUE, Refusal('scalar_prefetch', "the consumer reads scalar prefetch") if prefetch
                   else last if isinstance(last, Refusal) else _axes(staged, values, acc))
@@ -513,8 +507,9 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         sides = _indexed_rows(sides, scatter)
 
     def hooked():
+        # A last stage's stores (its codes, its partials) no product's: the launch sums as the product does.
         return gemm.gemm(lhs, rhs, group_sizes, transpose_rhs=transpose_rhs, epilogue=Hook(epilogue, sides),
-                         out_dtype=dtypes[0],
+                         out_dtype=dtypes[0], summed_as=(out_dtype,) if isinstance(last, LastStage) else (),
                          out_dtypes=dtypes if several else None, precision=precision,
                          gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu,
                          named=(None,) * outputs + names, **prologue)
@@ -565,15 +560,13 @@ def _launched_epilogue(staged, written, program, values, axes: tuple, names: tup
     declared = _declared(functools.partial(_tiled, staged, treedef, value_types, kept, out_treedef, acc),
                          written, treedef, out_treedef, acc, value_types, kept)
     out_forms, scale = None, ()
-    if isinstance(last, Summing):
+    if isinstance(last, LastStage):
         dtypes = last.stored(dtypes)
-        out_forms = (None,) * last.held + (SUMMED,) + (None,) * len(names)
+        out_forms = last.forms(len(dtypes))
     if isinstance(last, Quantizing):
         # The quantize's values, the consumer's outputs' last, its codes and block scales in its forms;
         # NVFP4's supplied tensor scale a side one a row (`quantized.QuantizedRows`').
         stage, held = last.stage, last.held
-        dtypes = last.stored(dtypes)
-        out_forms = (None,) * held + stage.forms + (None,) * len(names)
         outputs += 1
         if last.scale is not None:
             scale = (bits.nvfp4_given_scale(last.scale(given)),)
@@ -615,6 +608,15 @@ class LastStage:
         """The launch's outputs' dtypes from the head's."""
         raise NotImplementedError
 
+    @property
+    def own(self) -> tuple:
+        """The forms the launch stores the stage's values in (`hooks.Formed`), in the stage's place."""
+        raise NotImplementedError
+
+    def forms(self, count: int) -> tuple:
+        """The launch's `count` outputs' forms (`stored`'s): the stage's own in its place, tiles elsewhere."""
+        return (None,) * self.held + self.own + (None,) * (count - self.held - len(self.own))
+
     def assembled(self, stored: Sequence[jax.Array], *scale: jax.Array):
         """The consumer's outputs from the launch's (`stored`)."""
         raise NotImplementedError
@@ -633,6 +635,10 @@ class Summing(LastStage):
     columns]` value is stored for it (`LastStage`'s head the value's program)."""
 
     dtype: jnp.dtype
+
+    @property
+    def own(self) -> tuple:
+        return (SUMMED,)
 
     def stored(self, dtypes: tuple) -> tuple:
         """The launch's outputs' dtypes from the head's: the summed value's fp32 partials in its place."""
@@ -658,6 +664,10 @@ class Quantizing(LastStage):
 
     stage: quantized.QuantizeStage
     scale: Callable | None
+
+    @property
+    def own(self) -> tuple:
+        return self.stage.forms
 
     def stored(self, dtypes: tuple) -> tuple:
         """The launch's outputs' dtypes from the head's (`dtypes`, the names' values past them, `_named`):
@@ -780,21 +790,6 @@ def _split_before(closed, place: int) -> tuple[Callable, tuple[int, ...], tuple[
             places.append(at)
             at += 1
     return functools.partial(_head, head), reads, tuple(places)
-
-
-def _summed_alike(last, staged, values, acc, summed: Callable[[tuple], bool]):
-    """A last stage (`LastStage`) whose launch's outputs, the names' values among them (`staged`'s,
-    `_named`), sum the product as its declared dtype does (`summed` of their dtypes, `product.declared`'s
-    exact sums), as it is; its refusal where they would sum it otherwise (an fp32 product above the default
-    precision read only through the quantize; a 16-bit one an fp32 named value would promote); any other
-    stage as given."""
-    if not isinstance(last, LastStage):
-        return last
-    launched = last.stored(tuple(leaf.dtype for leaf in jax.tree.leaves(jax.eval_shape(staged, values, acc))))
-    if summed((acc.dtype,)) == summed(launched):
-        return last
-    return Refusal('quantized_sums' if isinstance(last, Quantizing) else 'summed_sums',
-                   "the launch's outputs would sum the product otherwise than its declared dtype does")
 
 
 def _head(closed, values: tuple, acc):
@@ -1166,26 +1161,136 @@ def _opened(equation, *, operand: tuple | None) -> tuple | None:
     return inner, tuple(inner.consts if consts is None else consts), list(equation.invars), None
 
 
-def _evaluated(program, consts, args):
+def _evaluated(program, consts, args, *, lifted: Mapping = MappingProxyType({}), eqns: Sequence | None = None,
+               outvars: Sequence | None = None):
     """`program` evaluated over `args` and its constants `consts`, each equation bound as it is but a recorded
     cast along manual axes where nothing checks them; a program whose calls run in it (`_inlined`) reads
-    each through."""
-    env = dict(zip(program.invars, args, strict=True)) | dict(zip(program.constvars, consts, strict=True))
+    each through. `lifted`, rank-0 variables given as vectors of their values (`_scalars_lifted`): a
+    broadcast of one along no axis one along the last; an operand of an equation into an array, its vector
+    broadcast along that array's last axis. `eqns` and `outvars`, the equations evaluated and the values
+    returned where not the program's own."""
+    env = (dict(zip(program.invars, args, strict=True)) | dict(zip(program.constvars, consts, strict=True))
+           | dict(lifted))
 
     def read(var):
         return var.val if isinstance(var, jax_core.Literal) else env[var]
 
-    for eqn in program.eqns:
+    for eqn in program.eqns if eqns is None else eqns:
         invals = [read(var) for var in eqn.invars]
+        reached = [not isinstance(var, jax_core.Literal) and var in lifted for var in eqn.invars]
+        if any(reached):
+            # A broadcast of the scalar, or an array's entrywise arithmetic with it: its vector along the
+            # array's last axis, each entry then in the scalar's own dtype (the vector at least fp32, so the
+            # broadcast's transpose sums its rows' cotangents wide).
+            shape = eqn.outvars[0].aval.shape
+            invals = [jax.lax.broadcast_in_dim(value, shape, (len(shape) - 1,)).astype(var.aval.dtype)
+                      if vector else value
+                      for value, var, vector in zip(invals, eqn.invars, reached, strict=True)]
+            if eqn.primitive is jax.lax.broadcast_in_dim_p:
+                env.update(zip(eqn.outvars, invals[:1], strict=True))
+                continue
         if eqn.primitive in _MANUAL_CASTS and not jax_config._check_vma.value:
             # A recorded cast of a value's type along manual axes, where nothing checks them (a kernel's
             # tile, `_tiled`, which carries no mesh's types and binds no manual axis): the value as it is.
             outvals = invals
         else:
-            outvals = eqn.primitive.bind(*invals, **eqn.params)
+            # A call (a custom derivative's, a jit's) bound as JAX's own evaluation binds it.
+            outvals = eqn.primitive.bind(*invals, **eqn.primitive.get_bind_params(eqn.params))
             outvals = outvals if eqn.primitive.multiple_results else [outvals]
         env.update(zip(eqn.outvars, outvals, strict=True))
-    return [read(var) for var in program.outvars]
+    return [read(var) for var in (program.outvars if outvars is None else outvars)]
+
+
+def _scalars_lifted(staged, values, acc) -> tuple:
+    """The consumer `staged` (of the captured `values`, then the product `acc`) with each scalar its arrays
+    meet read as a vector of its value along the product's columns, `[columns]`, a bias's form, which every
+    launch's epilogue takes as a side (`_axes`): a manual body's literals, each a cast along its axes
+    (`pvary`, under `check_vma`), and a step's traced scalars alike, each scalar an array meets computed from
+    them before the launch as the consumer computes it (`_lifts`); the values the captured arrays then those
+    vectors. Each as it was where a scalar reaches more, which the consumer's analysis then refuses (`_axes`).
+    Each vector holds its value widened (`_widened`), each entry read in the scalar's dtype past its
+    broadcast, so a 16-bit scalar's gradient sums its columns' cotangents in fp32 before its one rounding."""
+    leaves, treedef = jax.tree.flatten(values)
+    at = frozenset(place for place, leaf in enumerate(leaves) if not jnp.shape(leaf))
+    if not at:
+        return staged, values
+    width = acc.shape[-1]
+    closed, shapes = jax.make_jaxpr(lambda leaves, acc: staged(jax.tree.unflatten(treedef, leaves), acc),
+                                    return_shape=True)(leaves, acc)
+    program = closed.jaxpr
+    found = _lifts(program, frozenset(program.invars[place] for place in at), width)
+    if found is None:
+        return staged, values
+    region, met = found
+    scalars = [leaf if place in at else None for place, leaf in enumerate(leaves)]
+    met_values = _evaluated(program, closed.consts, [*scalars, None], eqns=region, outvars=met)
+    vectors = tuple(jnp.broadcast_to(_widened(value), (width,)) for value in met_values)
+    rest = tuple(eqn for eqn in program.eqns if all(eqn is not each for each in region))
+    structure = jax.tree.structure(shapes)
+
+    def lifted(sides, acc):
+        arrays, columns = sides
+        captured = iter(arrays)
+        args = [None if place in at else next(captured) for place in range(len(leaves))]
+        given = dict(zip(met, columns, strict=True))
+        return jax.tree.unflatten(structure, _evaluated(program, closed.consts, [*args, acc], lifted=given,
+                                                        eqns=rest))
+
+    return lifted, (tuple(leaf for place, leaf in enumerate(leaves) if place not in at), vectors)
+
+
+def _widened(value: jax.Array) -> jax.Array:
+    """A lifted scalar's value as its vector holds it (`_scalars_lifted`): a float at least fp32, exactly, so
+    the cotangents of its columns sum wide before the one rounding to its dtype; any other as it is."""
+    return value.astype(at_least_fp32(value.dtype)) if jnp.issubdtype(value.dtype, jnp.floating) else value
+
+
+def _lifts(program, scalars: frozenset, width: int) -> tuple[tuple, tuple] | None:
+    """The equations of `program` computing from `scalars` (its rank-0 inputs) alone, constants aside, into
+    scalars (their arithmetic, a cast, a branch's program of theirs), which `_scalars_lifted` computes before
+    the launch, and the scalars of theirs an array meets (a broadcast whose last axis is `width`, an array's
+    entrywise arithmetic: `_lifted_broadcast`, `_lifted_operand`), none a program of its own (a call's, a
+    branch's: `programs.bodies`); None where they reach anything else, an output of `program` or an
+    effect (an ordered callback's, a program's carrying one), which computed before the launch would run again
+    where the region runs apart."""
+    reached, region, met, constants = set(scalars), [], {}, set(program.constvars)
+    for eqn in program.eqns:
+        read = [var for var in eqn.invars if not isinstance(var, jax_core.Literal)]
+        if not any(var in reached for var in read):
+            continue
+        if eqn.effects:
+            return None  # an effect (its programs' too) runs where the region states it, once
+        if (all(not jnp.shape(var.aval) for var in (*eqn.invars, *eqn.outvars))
+                and all(var in reached or var in constants for var in read)):
+            region.append(eqn)
+            reached.update(eqn.outvars)
+            continue
+        if (_lifted_broadcast(eqn, width) or _lifted_operand(eqn, width)) and not programs.bodies(eqn):
+            met.update(dict.fromkeys(var for var in read if var in reached))
+            continue
+        return None
+    if any(var in reached for var in program.outvars if not isinstance(var, jax_core.Literal)):
+        return None
+    return tuple(region), tuple(met)
+
+
+def _lifted_operand(eqn, width: int) -> bool:
+    """Whether `eqn` is entrywise arithmetic of an array whose last axis is `width` (a product's columns) with
+    scalars, its one output of that array's shape (a lax binary op's scalar operand), which reads a `[width]`
+    vector of a scalar broadcast along that axis (`_scalars_lifted`)."""
+    if len(eqn.outvars) != 1:
+        return False
+    shape = eqn.outvars[0].aval.shape
+    return (len(shape) > 0 and shape[-1] == width
+            and all(jnp.shape(var.aval) in ((), shape) for var in eqn.invars))
+
+
+def _lifted_broadcast(eqn, width: int) -> bool:
+    """Whether `eqn` broadcasts a scalar along no axis into a shape whose last axis is `width` (a product's
+    columns), which a `[width]` vector of its value broadcasts into along that axis (`_scalars_lifted`)."""
+    shape = eqn.params.get('shape', ())
+    return (eqn.primitive is jax.lax.broadcast_in_dim_p and eqn.params['broadcast_dimensions'] == ()
+            and len(shape) > 0 and shape[-1] == width)
 
 
 def _staged(closed, *arrays):

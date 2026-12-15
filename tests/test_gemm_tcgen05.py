@@ -17,7 +17,7 @@ from test_gemm_template import ROW_SUMMED, biased, doubled, scaled_rows
 from dew.nn.kernels import gemm, generation, grouped_launch, grouped_matmul, tuning
 from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, tiling
 from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
-from dew.nn.kernels.templates.hooks import Hook
+from dew.nn.kernels.templates.hooks import Hook, Side
 
 TILE = tiling.Tiles(128, 128, 64, 4, 1, family='tcgen05')
 """A legal tcgen05 tile of every product `_on_tcgen05` pins (`tuning.pinned`): a CTA's 128 rows by 128
@@ -326,6 +326,28 @@ def _streams_mean(*parts):
                                       for gate, stream in zip(gates, streams, strict=True))) / 4
 
 
+def _pulled_sides():
+    """A mixture's down projection's input gradient at a step's shapes (196608 routed rows over 256 experts
+    of 2048 to 512) through an epilogue of two side tiles and two outputs, its gated product's pullback's
+    form (`gemm._prologue_pulled`): each side staged a read-out chunk at a time (row 16796)."""
+    rows, depth, width, experts = 196608, 2048, 512, 256
+
+    def pulled(acc, gate, up):
+        d = acc.astype(jnp.bfloat16).astype(jnp.float32)
+        g, u = gate.astype(jnp.float32), up.astype(jnp.float32)
+        s = jax.nn.sigmoid(g)
+        return (d * u * s * (1 + g * (1 - s))).astype(jnp.bfloat16), (d * g * s).astype(jnp.bfloat16)
+
+    def step(dy, down, gate, up):
+        sizes = jnp.full((experts,), rows // experts, jnp.int32)
+        sides = tuple(Side(side, ("rows", "columns")) for side in (gate, up))
+        return gemm.gemm(dy, down, sizes, transpose_rhs=True, out_dtype=jnp.bfloat16,
+                         out_dtypes=(jnp.bfloat16,) * 2, epilogue=Hook(pulled, sides))
+
+    shaped = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
+    return step, (shaped((rows, depth)), shaped((experts, width, depth)), *(shaped((rows, width)),) * 2)
+
+
 def _streams_read(tile=None, *, rows: int = 4096, width: int = 2048, interpret: bool = False,
                   kernel: str = "mosaic", single: bool = True, saved: bool = False):
     """A four-stream hyper-connection's read (row 16710) as one product: `rows` of 256 by its gates' wide
@@ -388,6 +410,7 @@ COMPILED = {
     "four streams' read, B200": ("sm100", lambda: _streams_read()),
     "row partials summed, B200": ("sm100", _row_partials),
     "four streams' read, its rounded product saved, B200": ("sm100", lambda: _streams_read(saved=True)),
+    "gated pullback's sides by chunks, B300": ("sm103", _pulled_sides),
 }
 """tcgen05 on compile-only Blackwell: the paired gated MLP (once falling to mma.sync at 128 x 64);
 `pricing.hook_staging` (64 columns spilled under JAX 0.12.1.post4); `pricing.dense_tail` (M-HS-60);
@@ -397,7 +420,9 @@ attention's q, k and v side by side on the pair, each step's block the column ti
 gradient's scale tiles streamed beside its rings; an MXFP8 projection at its derived tile, the pair's, its
 scales copied to both CTAs' tensor memory by the leader (row 16506); a hyper-connection's four streams read
 by its gates' product's epilogue, each stream a run of one side, at its derived tile (row 16710); a dense
-product's rows' partial sums stored a block a row of a transposed buffer (`quantized.summed_blocks`)."""
+product's rows' partial sums stored a block a row of a transposed buffer (`quantized.summed_blocks`); a
+mixture's down projection's input gradient through its gated pullback's two sides, staged a chunk at a time
+(row 16796)."""
 
 
 @COMPILES_ON_CPU

@@ -939,8 +939,6 @@ def test_a_site_asks_for_its_later_draws_draws_them_first_once_asked_and_judges_
     whole = pool(entries, "test_halved", maps(entries, "test_halved")[1:], "first", start=1)
     assert (whole["exitCode"], whole.get("more"), whole.get(ci.STOPPED), failure(whole)) == (
         1, None, staged_units(16), "GateFailure")
-    undecided = pool(entries, "test_undecided", maps(entries, "test_undecided"), "first")
-    assert failure(undecided) == "Inconclusive"
     source = tmp_path / "tests/test_site.py"
     source.write_text(source.read_text() + "\nCHANGED = 1\n")
     again = planned(ci)
@@ -952,13 +950,16 @@ def test_a_site_asks_for_its_later_draws_draws_them_first_once_asked_and_judges_
     poisoned = {wire.DRAWS: "0:4", wire.RECORDS: str(tmp_path / "records"),
                 wire.POOL: str(tmp_path / ".verdict/inputs-first-test_on_par"),
                 wire.LATER: str(tmp_path / "later.json"), wire.STAGES: str(tmp_path / "stages.jsonl")}
-    for test, pooled in (("test_on_par", on_par), ("test_halved", eager), ("test_undecided", undecided)):
+    for test, pooled in (("test_on_par", on_par), ("test_halved", eager), ("test_undecided", None)):
         [inline] = [entry for entry in ci.plan(30.0, inline_timings(ci, test)) if entry.get("inline")]
         with monkeypatch.context() as inherited:
             for name, value in poisoned.items():
                 inherited.setenv(name, value)
             assert entry_task(ci, monkeypatch, inline, out) == 0
         row = row_of(out)
+        if pooled is None:
+            assert (row["exitCode"], failure(row)) == (1, "Inconclusive"), row
+            continue
         assert (row["name"], row["exitCode"], row.get("first_failure")) == (
             pooled["name"], pooled["exitCode"], pooled.get("first_failure"))
 
