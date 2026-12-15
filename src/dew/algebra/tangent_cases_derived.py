@@ -4,7 +4,7 @@ Declarations: dew.algebra.tangent_cases.compensated_sum, dew.algebra.tangent_cas
   dew.algebra.tangent_cases.largest_peak, dew.algebra.tangent_cases.exp, dew.algebra.tangent_cases.exp2,
   dew.algebra.tangent_cases.softplus, dew.algebra.tangent_cases.logistic,
   dew.algebra.tangent_cases.gelu_exact, dew.algebra.tangent_cases.squash, dew.algebra.tangent_cases.unit_rows.
-Rule sets: identities, contracted, stable, linear, reuse, joined.
+Rule sets: identities, contracted, stable, linear, reuse, joined, summed.
 egglog 14.0.0.post2; measured on cpu.
 
 Receipts:
@@ -23,6 +23,9 @@ Receipts:
   buys no speed
 - joined: docs/design/algebra.md §1; ledger 1308; a survey of the rule sets: it changes no shipped program,
   and the pass runs slower without it
+- summed: a hyper-connections step's mix of four streams (`bsjk,bsjd->bskd`) went to cuBLAS on an sm103,
+  which XLA pads to multiples of eight (CublasPadForGemms): three [2, 4096, 8, 2048] bfloat16 copies a call,
+  as many elements as its streams' twice over; as its sums, one fusion reading the streams once
 """
 
 import jax.numpy as jnp

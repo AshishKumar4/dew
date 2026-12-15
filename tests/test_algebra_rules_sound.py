@@ -91,6 +91,26 @@ def _broadcast(x, params):
     return laws._shaped("broadcast_in_dim", params, [x])
 
 
+def _summed(name: str, params, left, right, *side):
+    """A product's sums' plan (`engine.sums_plan`) as the summed set reads it (`rules._summed`), of its
+    parameters and its operands' shapes: the plan's extent, its contracted axes, its sum's and each operand's
+    broadcast's and transpose's parameters; whether its operands broadcast as they lie."""
+    plan = engine.sums_plan(params["dimension_numbers"], tuple(left), tuple(right))
+    if name == "summed_direct":
+        return plan.laid is None
+    found = {"summed_extent": plan.extent, "summed_axes": plan.axes, "summed_sum": {"axes": plan.axes}}
+    if name in found:
+        return found[name]
+    if name == "summed_spread":
+        return {"shape": plan.extent, "broadcast_dimensions": plan.spreads[side[0]]}
+    if plan.laid is None:
+        raise Inadmissible("a product's operands broadcast as they lie, laid out by none")
+    permutation = plan.laid[side[0]]
+    if name == "summed_laid":
+        return {"permutation": permutation}
+    return tuple((left, right)[side[0]][axis] for axis in permutation)
+
+
 TERM_METHODS = frozenset(form.constructor for form in terms.WRITTEN.values())
 
 
@@ -235,6 +255,8 @@ class Evaluated:
             return {"dimension_numbers": PLAIN} if name == "plain_of" else {"permutation": (1, 0)}
         if name == "stock":
             return values[0]
+        if name.startswith("summed_"):
+            return _summed(name, *values)
         if name == "unit":
             return np.shape(values[0]) == () and bool(np.asarray(values[0]) == 1)
         if name in ("normal_scale", "positive_scale"):

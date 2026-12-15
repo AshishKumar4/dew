@@ -131,12 +131,18 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     """`jaxpr` with each attention and recurrence region a kernel of Dew's takes written as Dew's call,
     each product region the template takes fused (the module's account), and each RMSNorm and SwiGLU region
     the fused norms take written as Dew's, every call by `recognize`; `jaxpr` itself where none is."""
-    from dew.algebra import recognize
+    from dew.algebra import leaves, recognize
+    from dew.nn.kernels import launches
 
     # A body binding no product and no family's anchor at any depth holds no region of either, neither
-    # weighed nor recognized: its index is never built (row 15691: the pass visits every nested body).
+    # weighed nor recognized (row 15691: the pass visits every nested body); its leaves' maps alone, launched
+    # where Pallas Triton lowers (`leaves.leaf_maps`).
+    # Never within a launch's own body (`launches.interpreting`): a leaf map's transform, its tiles one
+    # leaf's, is no update of leaves, and a launch inside it maps no shards.
+    mapped = generation.triton_runs() and launches.interpreting() is None
     if not recognize.binds_any(jaxpr, (*PRODUCTS, *recognize.ANCHORS)):
-        return jaxpr
+        maps = leaves.leaf_maps(Index(jaxpr), set()) if mapped else []
+        return _spliced(jaxpr, maps, _base=choice_context(_base)) if maps else jaxpr
     base = choice_context(_base)
     index = Index(jaxpr)
     eligible_products, front = eligible(index, _base=base)
@@ -149,7 +155,11 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
             products.append(_written_product(index, region, decision))
     # A norm taken by a product cannot also be written as a separate launch.
     norms = recognize.recognized(jaxpr, index, recognize.NORMS, frozenset(held), _base=base)
-    return _spliced(jaxpr, [*front, *norms, *products], _base=base)
+    held.update(place for region in norms for place in region.places)
+    # The entrywise maps alike over leaves of their own shapes (an optimizer's update of each parameter),
+    # one launch over them all (`leaves.leaf_maps`).
+    maps = leaves.leaf_maps(index, held) if mapped else []
+    return _spliced(jaxpr, [*front, *norms, *products, *maps], _base=base)
 
 
 def _written_product(index: Index, region: Region, decision: RegionDecision) -> Written:
@@ -830,9 +840,76 @@ def _fusing(jaxpr: jcore.Jaxpr, region: Region, fused_gemm, selected=None) -> Ca
     region as the program wrote it (`_replayed`)."""
     if region.narrowed is not None:
         return _narrowed_call(jaxpr, region)
+    if (chain := _gradient_chain(jaxpr, region)) is not None:
+        return _chained_gradient(jaxpr, region, chain, fused_gemm)
     replay = _replayed(jaxpr, region, fused_gemm, selected)
     return _laid(region, replay if _is_direct(region) else (
         lambda *inputs: fused_gemm.fused(replay, *inputs)))
+
+
+def _gradient_chain(jaxpr: jcore.Jaxpr, region: Region) -> list[jcore.JaxprEqn] | None:
+    """The epilogue of `region`, a kernel gradient's (`Form.transpose_lhs`), where its stages are one chain
+    of entrywise equations each of one operand, the gradient's value the first reads and each the next's,
+    the last its one output: the chain but its last widening casts (a gradient widened to its master's
+    dtype), which the launch's store makes (`gemm.gemm_t`'s `out_dtype`), its sums the narrow value's
+    (`gemm._summed_dtype`), no side operand, its narrow value never stored and read back. None for any other
+    region, and where the launch would so sum the product otherwise than its own dtype does
+    (`product.declared`'s exact sums: an fp32 product above the default precision read only through a bf16
+    cast), as `fused_gemm`'s quantizing stage is refused."""
+    from dew.nn.kernels.templates.product import declared
+
+    if not region.form.transpose_lhs or len(region.places) < 2:
+        return None
+    product = jaxpr.eqns[region.product]
+    (value,) = product.outvars
+    chain = [jaxpr.eqns[place] for place in region.places if place != region.product]
+    for equation in chain:
+        if (not entrywise(equation.primitive) or equation.effects or equation.invars != [value]
+                or len(equation.outvars) != 1):
+            return None
+        (value,) = equation.outvars
+    if tuple(region.outputs) != (value,):
+        return None
+    while chain and _widens(chain[-1]):
+        chain.pop()
+    narrow = forms.aval((chain[-1] if chain else product).outvars[0]).dtype
+    operands = tuple(forms.aval(var).dtype for var in product.invars[:2])
+
+    def summed(dtype) -> bool:
+        return declared(operands[0], product.params["precision"], outputs=(dtype,),
+                        operands=operands).promoted
+
+    return chain if summed(forms.aval(product.outvars[0]).dtype) == summed(narrow) else None
+
+
+def _widens(equation: jcore.JaxprEqn) -> bool:
+    """Whether `equation` casts a floating value to a wider floating dtype, which no rounding takes."""
+    (source,), (made,) = equation.invars, equation.outvars
+    before, after = forms.aval(source).dtype, forms.aval(made).dtype
+    return (equation.primitive is jax.lax.convert_element_type_p and jnp.issubdtype(before, jnp.floating)
+            and jnp.issubdtype(after, jnp.floating) and after.itemsize > before.itemsize)
+
+
+def _chained_gradient(jaxpr: jcore.Jaxpr, region: Region, chain: Sequence[jcore.JaxprEqn], fused_gemm
+                      ) -> Callable:
+    """`region`'s call where its stages are a kernel gradient's chain (`_gradient_chain`): one launch whose
+    epilogue rounds each fp32 sum as the product does, then binds the chain over it, stored in the region's
+    output dtype."""
+    product = jaxpr.eqns[region.product]
+    (made,), (out,) = product.outvars, region.outputs
+    rounded = forms.aval(made).dtype
+    last = (chain[-1] if chain else product).outvars[0]
+
+    def epilogue(sums):
+        return stages_bound(chain, {made: sums.astype(rounded)}, sums.shape)[last]
+
+    def call(*inputs):
+        values = dict(zip(region.inputs, inputs, strict=True))
+        operands = [atom.val if isinstance(atom, jcore.Literal) else values[atom] for atom in product.invars]
+        return (_product(region.form, operands, product.params["precision"], forms.aval(out).dtype,
+                         fused_gemm, direct=True, epilogue=epilogue),)
+
+    return call
 
 
 class _Graph(NamedTuple):
@@ -997,7 +1074,7 @@ def product_form(equation: jcore.JaxprEqn) -> Form | None:
     every row axis of both contracted), as a model's `[batch, sequence, features]` projections are traced,
     or a `ragged_dot_general` of rows ragged by group (`GROUPED_FORMS`), each of floating operands and a
     floating result (a product JAX traces into bools, `preferred_element_type=bool`, makes bits no launch
-    writes, `_bits`), no batch axes; None for any other equation (an integer product is XLA's own,
+    writes, `is_bits`), no batch axes; None for any other equation (an integer product is XLA's own,
     `fused_gemm.product`), and of one dtype: the template casts its right operand to its left's
     (`gemm.gemm`), so a product of two dtypes stays JAX's, which multiplies each as it is (a float16 of 2^-8
     by a bfloat16 of 2^16 cast to float16 is infinite)."""
@@ -1202,8 +1279,8 @@ def _plain(equation: jcore.JaxprEqn) -> bool:
 def _named_value(equation: jcore.JaxprEqn, shape: tuple[int, ...]) -> bool:
     """Whether `equation` is a remat name (`checkpoint_name`) on a value of `shape`: an epilogue's member
     (`_regions`), its name lifted off the launch's consumer as a residual (`fused_gemm._named`), so never a
-    name on bits, which the launch would write (`_bits`)."""
-    return (equation.primitive is jcore.primitives.name_p and not any(map(_bits, equation.invars))
+    name on bits, which the launch would write (`is_bits`)."""
+    return (equation.primitive is jcore.primitives.name_p and not any(map(is_bits, equation.invars))
             and all(shape_of(var) == shape for var in (*equation.invars, *equation.outvars)))
 
 
@@ -1280,7 +1357,7 @@ def _prologue(index: Index, start: int, claimed: set[int], form: Form,
             continue
         producer_eqn = jaxpr.eqns[place]
         if not ((_elementwise(producer_eqn, shape) or activation_name(producer_eqn, shape))
-                and _lays(producer_eqn, rows)) or any(map(_bits, producer_eqn.invars)):
+                and _lays(producer_eqn, rows)) or any(map(is_bits, producer_eqn.invars)):
             continue
         members.add(place)
         frontier.extend(var for var in producer_eqn.invars if isinstance(var, jcore.Var))
@@ -1309,14 +1386,19 @@ def fewer(index: Index, region: Region) -> tuple[Region, ...]:
 def analyzed(index: Index, region: Region):
     """`region` of `index`'s body as `fused_program` weighs it (`_takes`): `fused_gemm.analysis` of the
     region replayed (`_replayed`, lowering bare products and kernel gradients directly so shared discovery
-    observes their unbuilt direct call without running the fuser) over its inputs' types, each laid as its
+    observes their unbuilt direct call without running the fuser; a kernel gradient's chain as its launch's
+    epilogue, `_chained_gradient`) over its inputs' types, each laid as its
     replay reads it (`_Laid`), its routes and both prices (`fused_gemm.Analysis`); a region of a program
     staged under x64 (the CPU arithmetic's float64 sums) analyzed under it, its 64-bit values as it states
     them, and under the mesh its values are typed on (`forms.meshed`: an Auto mesh's values in a pass run
     inside an Explicit region, a gathered loop's)."""
     from dew.nn.kernels import fused_gemm
 
-    replay = _replayed(index.jaxpr, region, fused_gemm)
+    # A kernel gradient's chain weighed as the launch that runs it (`_chained_gradient`): an epilogue the
+    # launch refuses refuses the region, its bare product weighed apart (`_fewer`).
+    chain = _gradient_chain(index.jaxpr, region)
+    replay = (_replayed(index.jaxpr, region, fused_gemm) if chain is None
+              else _chained_gradient(index.jaxpr, region, chain, fused_gemm))
     with weighed_widths(region), forms.meshed((*region.inputs, *region.outputs)):
         return fused_gemm.analysis(replay, *_shapes(region.inputs, region.laid))
 
@@ -1379,7 +1461,7 @@ def _regions(index: Index) -> list[Region]:
     alone where its stages read one value both laid flat and as written (`_laid_plan`), its kernel gradient
     alone. A prologue's equation nothing outside the region reads is replaced with it
     (`Region.places`); one something else reads stays in the program too. No stage reads bits from outside
-    the region or makes bits read past it (`_bits`)."""
+    the region or makes bits read past it (`is_bits`)."""
     jaxpr, escaping = index.jaxpr, index.escaping
     found: list[Region] = []
     claimed: set[int] = set()
@@ -1405,10 +1487,10 @@ def _regions(index: Index) -> list[Region]:
         prologue = _prologue(index, start, claimed, form, rows)
         shape = shape_of(equation.outvars[0])
         # A stage making bits read past the region (its output a bool array) ends it there: rescanned
-        # stopping at that stage until no output is bits (`_bits`).
+        # stopping at that stage until no output is bits (`is_bits`).
         stop = len(jaxpr.eqns)
         while (region := _epilogued_region(index, start, form, rows, prologue, shape, claimed, stop)) and (
-                crossing := [index.producer[var] for var in region.outputs if _bits(var)]):
+                crossing := [index.producer[var] for var in region.outputs if is_bits(var)]):
             stop = min(crossing)
         if region is not None:
             if rows is not None and alone is not None:
@@ -1431,7 +1513,7 @@ def _regions(index: Index) -> list[Region]:
     return found
 
 
-def _bits(var: jcore.Var | jcore.Literal) -> bool:
+def is_bits(var: jcore.Var | jcore.Literal) -> bool:
     """Whether `var` is a program's array of bits (a bool), which no launch reads or writes: Mosaic GPU moves
     whole bytes between memories, a bool's element one bit (its transfers refuse a vector of fewer than
     eight). A region's stage reading one from outside it, or making one read past it, is its boundary
@@ -1462,13 +1544,15 @@ def _epilogued_region(index: Index, start: int, form: Form, rows: tuple[int, ...
         # one too, its other projection a captured operand. So is a call of entrywise equations alone
         # (`_entrywise_called`: `jax.nn.silu`, jitted as JAX defines it), which the launch's consumer
         # opens as its own equations (`fused_gemm._rewritten_consumer`).
-        # A stated block-scaled quantize of an epilogue's value is its last stage (`_quantizing`).
-        if place not in claimed and _quantizing(later, made, shape, rows):
+        # A stated block-scaled quantize of an epilogue's value is its last stage (`_quantizing`), as is a
+        # sum of one over the product's columns (`_summing`).
+        if place not in claimed and (_quantizing(later, made, shape, rows)
+                                     or _summing(later, made, shape, rows)):
             places.append(place)
             made.update(later.outvars)
             break
-        # A stage reading bits made outside it (a mask `jnp.where` reads) is the region's boundary (`_bits`).
-        if (place in claimed or place >= stop or any(_bits(var) and var not in made for var in later.invars)
+        # A stage reading bits made outside it (a mask `jnp.where` reads) is its boundary (`is_bits`).
+        if (place in claimed or place >= stop or any(is_bits(var) and var not in made for var in later.invars)
                 or not ((_elementwise(later, shape) or _named_value(later, shape)
                          or activation_name(later, shape) or _entrywise_called(later, shape))
                         and _lays(later, rows))):
@@ -1503,6 +1587,19 @@ def _quantizing(equation: jcore.JaxprEqn, made: set[jcore.Var], shape: tuple[int
     return (rows is None and _lays(equation, rows) and bool(equation.invars)
             and isinstance(source := equation.invars[0], jcore.Var) and source in made
             and quantize_stage(equation, shape) is not None)
+
+
+def _summing(equation: jcore.JaxprEqn, made: set[jcore.Var], shape: tuple[int, ...],
+             rows: tuple[int, ...] | None) -> bool:
+    """Whether `equation` sums a matrix product's epilogue value of its shape over its columns
+    (`jnp.sum(f(x @ W), axis=-1)`): a region's last stage, the template's summing epilogue
+    (`fused_gemm.Summing`: each 64 columns' row sums stored, `fused_gemm.SUMMED`, and summed after the
+    launch), its sum the region's output and no value of the product's width written for it. A floating
+    sum alone: the partials are fp32, which an integer sum past 2^24 does not hold."""
+    return (rows is None and len(shape) == 2 and equation.primitive is jax.lax.reduce_sum_p
+            and tuple(equation.params["axes"]) == (1,)
+            and isinstance(source := equation.invars[0], jcore.Var) and source in made
+            and shape_of(source) == shape and jnp.issubdtype(forms.aval(source).dtype, jnp.floating))
 
 
 def _alone(index: Index, prologue: Sequence[int], computed: set[int]) -> tuple[int, ...]:
@@ -1671,7 +1768,7 @@ def _narrowed_tail(index: Index, at: int, shape: tuple[int, ...], made: set[jcor
         if not any(isinstance(var, jcore.Var) and var in reached for var in equation.invars):
             continue
         outside = [var for var in equation.invars if isinstance(var, jcore.Var) and var not in reached]
-        if place in claimed or any(_bits(var) for var in (*equation.invars, *equation.outvars)):
+        if place in claimed or any(is_bits(var) for var in (*equation.invars, *equation.outvars)):
             break
         if total is None and _elementwise(equation, shape) and all(
                 shape_of(var) == shape and var not in made for var in outside):
@@ -1688,30 +1785,35 @@ def _narrowed_tail(index: Index, at: int, shape: tuple[int, ...], made: set[jcor
     return None if total is None else (tail, sides, total)
 
 
-def _stages_bound(equations: Sequence[jcore.JaxprEqn], values: dict, tile: tuple[int, ...] | None = None
+def stages_bound(equations: Sequence[jcore.JaxprEqn], values: dict, tile: tuple[int, ...] | None = None
                   ) -> dict:
     """`values` with each of `equations` bound in order over the values it reads (`bound`), a literal by its
     own value: a narrowed read's stages, over a tile or a whole value alike. Over a launch's tiles of shape
     `tile`, each states nothing of the whole value's shape: a call an epilogue opens (`_called_body`: Dew's
-    logistic) runs its body's equations so, a scalar's spread (`_spread_scalar`) lays it over the tile, and
+    logistic) runs its body's equations so, a scalar's spread (`spread_scalar`) lays it over the tile, and
     no equation states a placement, which a tile has none of."""
     for equation in equations:
         operands = [atom.val if isinstance(atom, jcore.Literal) else values[atom] for atom in equation.invars]
         if tile is None:
             made = bound(equation, operands)
         elif (body := _called_body(equation)) is not None:
-            inner = _stages_bound(body.eqns, dict(zip(body.invars, operands, strict=True)), tile)
+            inner = stages_bound(body.eqns, dict(zip(body.invars, operands, strict=True)), tile)
             made = [atom.val if isinstance(atom, jcore.Literal) else inner[atom] for atom in body.outvars]
-        elif _spread_scalar(equation):
+        elif spread_scalar(equation):
             made = [jnp.broadcast_to(operands[0], tile)]
         else:
-            made = bound(equation, operands, {name: None if name == "sharding" else value
+            from dew.algebra import terms
+
+            # Under the launch's own mesh, never the traced program's (a map's run within `manual_map`).
+            mesh = jax.sharding.get_abstract_mesh()
+            unplaced = equation.replace(ctx=terms.meshed_context(equation.ctx, mesh))
+            made = bound(unplaced, operands, {name: None if name == "sharding" else value
                                               for name, value in equation.params.items()})
         values.update(zip(equation.outvars, made, strict=True))
     return values
 
 
-def _spread_scalar(equation: jcore.JaxprEqn) -> bool:
+def spread_scalar(equation: jcore.JaxprEqn) -> bool:
     """Whether `equation` lays a scalar over an array's shape (`broadcast_in_dim` of a rank-0 value: a
     learning rate over a leaf, a literal over a tile), which a map over tiles lays over each tile."""
     return (equation.primitive is jax.lax.broadcast_in_dim_p and len(equation.invars) == 1
@@ -1742,18 +1844,18 @@ def _narrowed_epilogue(jaxpr: jcore.Jaxpr, region: Region, sides: Sequence, *, s
         parts, rows = tiles[:ways], tiles[ways:]
 
         def read(way):
-            values = _stages_bound(chain, {plan.rounding: parts[way]}, parts[way].shape)
+            values = stages_bound(chain, {plan.rounding: parts[way]}, parts[way].shape)
             values[split.outvars[0]] = values[split.invars[0]]
             # A runs side's tile of this stream, laid as the stream's part is (its run axis of one dropped).
             values.update(zip(plan.sides, (rows[side * ways + way].reshape(parts[way].shape)
                                            for side in range(count)), strict=True))
-            return _stages_bound(streams, values, parts[way].shape)[total.invars[0]]
+            return stages_bound(streams, values, parts[way].shape)[total.invars[0]]
 
         # The streams summed in their order, as the program's sum adds them.
         summed = read(0)
         for way in range(1, ways):
             summed = summed + read(way)
-        return _stages_bound(after, {total.outvars[0]: summed}, summed.shape)[final]
+        return stages_bound(after, {total.outvars[0]: summed}, summed.shape)[final]
 
     epilogue = wide.Narrowed(combine, ways, forms.aval(final).dtype, rounded=forms.aval(plan.rounding).dtype,
                              saved=saved, returned=returned)
@@ -1783,7 +1885,7 @@ def _narrowed_call(jaxpr: jcore.Jaxpr, region: Region) -> Callable:
         lhs, matrix = (values[var] for var in product.invars[:2] if isinstance(var, jcore.Var))
         rows = lhs.shape[:-1]
         streams = wide.interleaved(*(matrix[:, way * width:(way + 1) * width] for way in range(ways)))
-        _stages_bound([jaxpr.eqns[place] for place in plan.laid], values)
+        stages_bound([jaxpr.eqns[place] for place in plan.laid], values)
         sides = [values[var].reshape(-1, ways, width) for var in plan.sides]
         hook = _narrowed_epilogue(jaxpr, region, sides, saved=True, returned=bool(kept))
         assumed = generation.assumption()
@@ -1795,7 +1897,7 @@ def _narrowed_call(jaxpr: jcore.Jaxpr, region: Region) -> Callable:
             # The matrix's own column order: each stream's runs back in place.
             rounding = made[0].reshape(-1, width // run, ways, run).transpose(0, 2, 1, 3)
             values[plan.rounding] = rounding.reshape(*rows, ways * width)
-            _stages_bound(formed, values)
+            stages_bound(formed, values)
         return tuple(values[var] for var in region.outputs)
 
     return call
@@ -1806,10 +1908,16 @@ def _narrowed_takes(index: Index, region: Region) -> RegionDecision:
     (its selector's choice, nothing refused), and its price below the region apart (`fused_gemm.priced`): its
     launch at the tile it derives through the read (`fused_gemm.launch_seconds`, the epilogue's work and its
     sides' reads its own) against the product's plain launch and XLA's fusion of the stages after it, each
-    reading and writing what it does."""
+    reading and writing what it does. Its epilogue a product's (`fused_gemm.EPILOGUE`, as `fused_gemm._stage`
+    selects one): a call naming XLA's for it keeps the region as written."""
     from dew.nn.kernels import fused_gemm, gemm
-    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.kernels.selection import KernelRefused, select
 
+    plan = region.narrowed
+    assert plan is not None
+    if select(fused_gemm.EPILOGUE, fused_gemm.Tiling((plan.ways, plan.width))).kernel != 'fused':
+        named = fused_gemm.Analysis(None, None, None, refused="the call names XLA's for a product's epilogue")
+        return RegionDecision(taken=False, launchable=False, launched=True, analysis=named)
     shapes = _shapes(region.inputs)
     try:
         with (weighed_widths(region), forms.meshed((*region.inputs, *region.outputs)),
@@ -2014,12 +2122,13 @@ def _laid(region: Region, call: Callable) -> Callable:
 
 
 def _product(form: Form, operands: list, precision, out_dtype, fused_gemm, *,
-             direct: bool = False, selected=None) -> jax.Array:
+             direct: bool = False, selected=None, epilogue: Callable | None = None) -> jax.Array:
     """A product of `form` over its equation's `operands` as the template computes it, at the dot's own
     precision and result dtype: `fused_gemm.product` where its consumers may be the launch's epilogue (x @
     W and dy @ Wᵀ, each group's rows times its matrix where grouped), `gemm.gemm` directly when `direct`
     (a bare product with no prologue or epilogue; its launch `selected` where given), and `gemm.gemm_t`
-    for a kernel gradient (its consumers after it in XLA), whose dense product is its one group's."""
+    for a kernel gradient (its consumers after it in XLA, but an entrywise `epilogue` of its fp32 sums,
+    `_chained_gradient`), whose dense product is its one group's."""
     from dew.nn.kernels import gemm
 
     lhs, rhs, *sizes = operands
@@ -2028,13 +2137,13 @@ def _product(form: Form, operands: list, precision, out_dtype, fused_gemm, *,
         rows, depth = lhs.shape[:-1], lhs.shape[-1]
         rhs = rhs.reshape(-1, rhs.shape[-1]) if form.transpose_lhs else rhs
         made = _product(form, [lhs.reshape(-1, depth), rhs], precision, out_dtype, fused_gemm, direct=direct,
-                        selected=selected)
+                        selected=selected, epilogue=epilogue)
         return made if form.transpose_lhs else made.reshape(*rows, made.shape[-1])
     assumed = generation.assumption()
     interpret_on_cpu = assumed is not None and assumed.interpreted
     if form.transpose_lhs:
         made = gemm.gemm_t(lhs, rhs, sizes[0] if form.grouped else None, out_dtype=out_dtype,
-                           precision=precision, interpret_on_cpu=interpret_on_cpu)
+                           precision=precision, interpret_on_cpu=interpret_on_cpu, epilogue=epilogue)
         return made if form.grouped else made[0]
     if direct:
         return gemm.gemm(lhs, rhs, sizes[0] if form.grouped else None, transpose_rhs=form.transpose_rhs,

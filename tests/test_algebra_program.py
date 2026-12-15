@@ -274,7 +274,7 @@ def test_a_pass_without_a_rule_set_leaves_its_rewrites_untaken():
         options.program(joined).compiled(x, y, a)
         [made] = report.rewrites()
     assert "linear" not in made.admitted and "linear" not in made.fired and made.fired.get("joined", 0) > 0
-    with report.refusals(), passes(without=("linear", "joined")):
+    with report.refusals(), passes(without=("linear", "joined", "summed")):
         computed = options.program(joined).compiled(x, y, a)(x, y, a)
         assert not report.rewrites()
     with passes(on=False):
@@ -373,6 +373,24 @@ def test_a_program_the_rules_cannot_rewrite_is_kept_as_traced(tmp_path, monkeypa
 
     read = [body for body, _ in reread if body is program._AS_WRITTEN]
     assert kept >= 1 and len(read) == kept == hits and wrote >= kept, (kept, len(read), wrote, hits)
+
+
+def test_like_bodies_reading_and_writing_refs_key_alike():
+    """Two traces of one body that reads and writes a ref of its own, whose effects name each trace's own
+    variable, key alike, the whole-body reuse key and the portable digest a stored derivation is named by."""
+    def traced():
+        def accumulated(x):
+            ref = jax.new_ref(jnp.zeros_like(x))
+            ref[...] += x
+            ref[...] += jnp.tanh(ref[...])
+            return ref[...]
+        return jax.make_jaxpr(accumulated)(jnp.ones((4, 8)))
+
+    first, second = traced(), traced()
+    assert any(equation.effects for equation in first.eqns), first
+    assert terms.body_key(first) == terms.body_key(second) is not None
+    (digest, opaques), (other, other_opaques) = terms.jaxpr_digest(first), terms.jaxpr_digest(second)
+    assert (digest, opaques) == (other, other_opaques)
 
 
 @jax.jit
@@ -836,3 +854,65 @@ def test_a_products_mode_prices_it():
     # An FP8 dot algorithm's products are the 8-bit mode's, as FP8 operands' are.
     eight = jax.lax.DotAlgorithm(jnp.float8_e4m3fn, jnp.float8_e4m3fn, jnp.float32)
     assert product(eight, jnp.float8_e4m3fn).fp8_flops == flops
+
+
+def _bound(jaxpr) -> list:
+    """Every primitive `jaxpr` binds, its nested programs' among them."""
+    from jax.extend.core import jaxprs_in_params
+
+    return [bound for equation in jaxpr.eqns for bound in (
+        equation.primitive, *(inner for body in jaxprs_in_params(equation.params) for inner in _bound(body)))]
+
+
+def test_a_mix_of_four_streams_runs_as_its_float32_sums_where_cublas_pads_its_product():
+    """A hyper-connections write's mix of four streams (`mix_streams`' `bsjk,bsjd->bskd` over bfloat16
+    streams), which XLA pads to eight streams for cuBLAS on a Blackwell GPU (`cost.CUBLAS_PADDING`), runs as
+    its float32 sums (`rules._summed`), no product left, and holds check 1; the same contraction over float32
+    streams, whose products float32 rounds, stays a product."""
+    from dew.nn.hyper_connections import mix_streams
+
+    shapes = ((2, 64, 4), (2, 64, 4, 4), (2, 64, 256), (2, 64, 4, 256))
+
+    def drawn(seed: int, wide=jnp.bfloat16) -> tuple:
+        generator = np.random.default_rng(seed)
+        post, comb, output, streams = (generator.standard_normal(shape) for shape in shapes)
+        return (jnp.asarray(post, jnp.float32), jnp.asarray(comb, jnp.float32), jnp.asarray(output, wide),
+                jnp.asarray(streams, wide))
+
+    with generation.assumed("sm100"):
+        rewritten = algebra.rewritten(mix_streams)
+        narrow = _bound(jax.make_jaxpr(rewritten)(*drawn(0)).jaxpr)
+        wide = _bound(jax.make_jaxpr(rewritten)(*drawn(0, jnp.float32)).jaxpr)
+        assert_as_exact(jax.jit(rewritten), jax.jit(mix_streams), drawn, "four streams mixed as sums",
+                        seeds=8)
+    assert jax.lax.dot_general_p not in narrow and jax.lax.reduce_sum_p in narrow, narrow
+    assert jax.lax.dot_general_p in wide, wide
+
+
+_PRESETS = jax.lax.DotAlgorithmPreset
+
+
+@pytest.mark.parametrize(("dtype", "stated", "kept"), [
+    pytest.param(jnp.float16, {}, False, id="unstated"),
+    pytest.param(jnp.bfloat16, {"precision": _PRESETS.BF16_BF16_F32}, False, id="own-preset"),
+    pytest.param(jnp.float16, {"precision": _PRESETS.F16_F16_F16}, True, id="f16-sums"),
+    pytest.param(jnp.bfloat16, {"precision": _PRESETS.F16_F16_F32}, True, id="bf16-as-f16"),
+    pytest.param(jnp.float16, {"reduction_order": "linear"}, True, id="linear")])
+def test_a_mix_of_streams_whose_product_states_its_sums_mode_or_order_stays_a_product(dtype, stated, kept):
+    """A four streams' 16-bit mix, which XLA pads for cuBLAS (`cost.CUBLAS_PADDING`), runs as its float32
+    sums (`rules._summed`) where its product states no mode but its own (none, or its float's own preset:
+    BF16_BF16_F32) and no order of its sums; one whose algorithm sums in float16 (`F16_F16_F16`), converts
+    its operands first (`F16_F16_F32` of bfloat16 streams, which rounds them to float16's range) or whose
+    sums take a stated order (`linear`) stays a product, which the float32 sums of its operands as stored, in
+    no order, would not keep (`engine._sums_exactly`)."""
+    generator = np.random.default_rng(0)
+    weights, streams = (jnp.asarray(generator.standard_normal(shape), dtype)
+                        for shape in ((2, 64, 4, 4), (2, 64, 4, 256)))
+
+    def mixed(weights, streams):
+        # `bsjk,bsjd->bskd`: the streams `j` contracted, the batch and sequence axes the product's batch.
+        return jax.lax.dot_general(weights, streams, (((2,), (2,)), ((0, 1), (0, 1))), **stated)
+
+    with generation.assumed("sm100"):
+        program = _bound(jax.make_jaxpr(algebra.rewritten(mixed))(weights, streams).jaxpr)
+    assert (jax.lax.dot_general_p in program) == kept, program

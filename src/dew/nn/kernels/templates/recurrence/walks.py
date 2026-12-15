@@ -28,13 +28,15 @@ a backward keeps its state a turn."""
 @dataclasses.dataclass(frozen=True)
 class Walk:
     """A call's launches' facts: its rows, tokens and channels, the tokens a program walks (`span`, whole
-    turns), the channels it takes (`lanes`), its bundle's family and whether it is interpreted."""
+    turns), the channels it takes (`lanes`), the fp32 vectors of them its backward keeps a turn (`fields`),
+    its bundle's family and whether it is interpreted."""
 
     rows: int
     length: int
     channels: int
     span: int
     lanes: int
+    fields: int
     family: mosaic.Family
     interpret: bool
 
@@ -50,23 +52,38 @@ class Walk:
         """Each span's tokens in the row, the last span's those short of its end."""
         return [min(self.span, self.length - first) for first in range(0, self.length, self.span)]
 
-    def checkpoints(self, fields: int):
-        """One carry per turn, with a channel vector for each field."""
-        return plgpu.SMEM((self.span // TURN, fields, self.lanes), jnp.float32)
+    def checkpoints(self):
+        """The backward's carry each turn, a channel vector for each of its fields."""
+        return plgpu.SMEM((self.span // TURN, self.fields, self.lanes), jnp.float32)
 
 
-def walk(rows: int, length: int, channels: int, lanes: int, most: int, family: mosaic.Family,
+def walk(rows: int, length: int, channels: int, lanes: int, fields: int, family: mosaic.Family,
          interpret: bool) -> Walk:
     """The launches' facts for a call of `rows` rows of `length` tokens and `channels` channels, `lanes` a
-    program: its tokens as many as leave the fewest programs filling the device once (`conv.span`), each
-    multiprocessor holding as many as fit at a thread's most registers, as its launch compiles them
-    (`resources.thread_programs`), at most `most` (what a backward keeps of its turns), whole turns."""
+    program, its backward keeping `fields` fp32 vectors of them a turn (`Walk.checkpoints`): its tokens as
+    many as leave its launch's waves soonest done (`conv.span`), each multiprocessor holding as many programs
+    as fit at a thread's most registers, as its launch compiles them (`resources.thread_programs`), among the
+    spans of whole turns whose checkpoints each of those programs' share of a multiprocessor's shared memory
+    holds (`resources.program_shared`), as its kernel allocates them (`resources.shared_bytes`)."""
+    from dew.nn.kernels import targets
     from dew.nn.kernels.templates import resources
 
     target = generation.interpreted_target() if interpret else generation.gpu_target()
     resident = resources.thread_programs(target, scan.THREADS, target.multiprocessor.thread_registers)
-    span = min(conv.span(length, rows, channels // lanes, target, resident), most)
-    return Walk(rows, length, channels, whole(span, TURN), lanes, family, interpret)
+    with generation.as_target(target):
+        shared = resources.program_shared(targets.shared_budget(target), resident)
+
+        def staged(turns: int) -> int:
+            kept = plgpu.SMEM((turns, fields, lanes), jnp.float32)
+            return resources.shared_bytes(family, resources.Scope(program=(kept,)))
+
+        # The most turns whose checkpoints fit, bisected: their bytes alone bound them.
+        least, most = 1, shared // (fields * lanes * jnp.dtype(jnp.float32).itemsize)
+        while least < most:
+            middle = (least + most + 1) // 2
+            least, most = (middle, most) if staged(middle) <= shared else (least, middle - 1)
+    span = conv.span(length, rows, channels // lanes, target, resident, most * TURN)
+    return Walk(rows, length, channels, whole(span, TURN), lanes, fields, family, interpret)
 
 
 class Program:

@@ -10,10 +10,12 @@ from __future__ import annotations
 import collections
 import contextlib
 import dataclasses
+import itertools
 import math
 import threading
 import time
 from collections.abc import Callable, Hashable, Iterator, Mapping
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -23,6 +25,7 @@ from jax._src import ad_util
 
 from dew.algebra import _bind, extract, rules, terms
 from dew.algebra.extract import Linear
+from dew.nn import programs
 
 
 @dataclasses.dataclass(frozen=True)
@@ -152,6 +155,9 @@ def graphed(region: terms.Region, graph: EGraph) -> tuple[terms.Term, list[terms
     the facts saturated."""
     roots: list[terms.Term] = region.roots()
     bound = stated(graph, region)
+    # Each product's sums (`rules._summed`), which XLA runs as one fusion: stated for a program XLA compiles,
+    # never for a template's tile walk (`derive`), whose products are its launch's own.
+    _bind.register(graph, *_summed(region))
     bound_roots = [bound[named] if (named := terms.key(root)) in bound else root for root in roots]
     bundle = terms.Term.bundle(Vec[terms.Term](*bound_roots) if bound_roots else Vec[terms.Term].empty())
     graph.register(bundle)
@@ -297,6 +303,127 @@ def counts_exactly(region: terms.Region, operand: terms.Term, dtype, length: int
     limits = jnp.finfo(dtype)
     return (region.dtypes.get(terms.key(operand)) == dtype
             and 2 * length <= 2 ** min(limits.nmant + 1, limits.maxexp - 1))
+
+
+def _sums_exactly(params: Mapping, dtype) -> bool:
+    """Whether a product of `params` over two operands of `dtype` is its float32 sums rounded once, which
+    `rules._summed` writes: of a 16-bit float's operands (`terms.WIDENED`: bfloat16's and float16's, every
+    product of which float32 holds exactly, twice their significands' digits within float32's), in its own
+    mode (`params`' precision): none named (`programs.dot_arithmetic`: the backend's float32 sums of them, as
+    XLA's DotStrengthReduction writes them), or its own preset (`programs.own_preset`: BF16_BF16_F32,
+    F16_F16_F32, one product of the operands as they are stored, summed once in float32). A preset converting
+    its operands (`F16_F16_F32` of bfloat16 ones, to float16's range) or summing otherwise (`F16_F16_F16`)
+    leaves its product, and so does an 8-bit float's, whose accumulation no mode of none states
+    (`terms.contraction_slack`: FP8 fast accumulation); and one stating an order of its sums
+    (`reduction_order`), which the unordered sum does not keep."""
+    if (dtype is None or jnp.dtype(dtype) not in {jnp.dtype(each) for each in terms.WIDENED}
+            or params.get("reduction_order") is not None):
+        return False
+    precision = params.get("precision")
+    return (programs.dot_arithmetic(precision, dtype, dtype) is None
+            or programs.canonical_precision(precision) == programs.own_preset(dtype))
+
+
+def _summed(region: terms.Region) -> list:
+    """The facts each of `region`'s products' sums read (`rules._summed`): where it is its float32 sums
+    rounded once (`_sums_exactly`), its plan (`sums_plan`) at its operands' shapes, each operand's transpose
+    and broadcast and the sum interned in the region's table; none for any other product."""
+    sets, shape_vec = _bind.sets, _bind.shape_vec
+    facts = []
+    planned = {terms.key(term): args for term, _ in region.shapes
+               if (args := terms.args_of(term, terms.Term.dot)) is not None}
+    for args in planned.values():
+        index = terms.integer(args[2])
+        dtypes = set(region.products[index].operands)
+        if not _sums_exactly(region.params[index][1], dtypes.pop() if len(dtypes) == 1 else None):
+            continue
+        shapes = tuple(region.shape(operand) for operand in args[:2])
+        plan = sums_plan(region.params[index][1]["dimension_numbers"], *shapes)
+        key = (index, *map(shape_vec, shapes))
+        facts += [sets(rules.summed_extent, *key, to=shape_vec(plan.extent)),
+                  sets(rules.summed_axes, *key, to=shape_vec(plan.axes)),
+                  sets(rules.summed_sum, *key, to=region.interned(
+                      jax.lax.reduce_sum_p, {"axes": plan.axes, "out_sharding": None}))]
+        for side, spread in enumerate(plan.spreads):
+            facts.append(sets(rules.summed_spread, *key, side, to=region.interned(
+                jax.lax.broadcast_in_dim_p, {"shape": plan.extent, "broadcast_dimensions": spread,
+                                             "sharding": None})))
+        if plan.laid is None:
+            facts.append(_bind.holds(rules.summed_direct, *key))
+            continue
+        for side, (permutation, shape) in enumerate(zip(plan.laid, shapes, strict=True)):
+            facts += [sets(rules.summed_laid, *key, side,
+                           to=region.interned(jax.lax.transpose_p, {"permutation": permutation})),
+                      sets(rules.summed_laid_extent, *key, side,
+                           to=shape_vec(tuple(shape[axis] for axis in permutation)))]
+    return facts
+
+
+class SumsPlan(NamedTuple):
+    """A product's sums (`sums_plan`): the extent of every axis either operand holds, its contracted axes'
+    places in it, each operand's axes' places in it (its broadcast's dimensions), and each operand's transpose
+    where one is laid out first, None where both broadcast as they lie."""
+
+    extent: tuple[int, ...]
+    axes: tuple[int, ...]
+    spreads: tuple[tuple[int, ...], tuple[int, ...]]
+    laid: tuple[tuple[int, ...], tuple[int, ...]] | None
+
+
+def sums_plan(dimension_numbers, left: tuple[int, ...], right: tuple[int, ...]) -> SumsPlan:
+    """How a product of `dimension_numbers` over operands of shapes `left` and `right` runs as its sums
+    (`rules._summed`, stated by `_summed`): every axis either holds in an order both operands' axes and its
+    result's keep (`_sums_order`), each operand broadcast as it lies, where one exists; else each operand laid
+    out as batch, free and contracted axes, an order each keeps, the result's axes then the contracted."""
+    contracting, batches = jax.tree.map(int, dimension_numbers)
+    shapes = (tuple(left), tuple(right))
+    # Each operand's axes by what they are to the product: a batch axis and a contracted one by their place
+    # among the product's own, which both operands share, a free one by its operand and its place in it.
+    named = [[("batch", batch.index(axis)) if axis in batch else
+              ("contracted", contracted.index(axis)) if axis in contracted else (side, axis)
+              for axis in range(len(shape))]
+             for side, shape, contracted, batch in zip((0, 1), shapes, contracting, batches, strict=True)]
+    sizes = {axis: size for operand, shape in zip(named, shapes, strict=True)
+             for axis, size in zip(operand, shape, strict=True)}
+    made = ([("batch", place) for place in range(len(batches[0]))]
+            + [axis for operand in named for axis in operand if axis[0] in (0, 1)])
+    order, laid = _sums_order(named[0], named[1], made), None
+    if order is None:
+        # Each operand laid out as batch, free and contracted axes, an order each of them and the result keep.
+        held = [[axis for kind in ("batch", side, "contracted")
+                 for axis in sorted(each for each in operand if each[0] == kind)]
+                for side, operand in enumerate(named)]
+        order = [*made, *(axis for axis in held[0] if axis[0] == "contracted")]
+        laid = (tuple(named[0].index(axis) for axis in held[0]),
+                tuple(named[1].index(axis) for axis in held[1]))
+        named = held
+    spreads = (tuple(order.index(axis) for axis in named[0]), tuple(order.index(axis) for axis in named[1]))
+    contracted = tuple(place for place, axis in enumerate(order) if axis[0] == "contracted")
+    return SumsPlan(tuple(sizes[axis] for axis in order), contracted, spreads, laid)
+
+
+def _sums_order(left: list, right: list, made: list) -> list | None:
+    """An order of every axis a product's sums hold (`_summed`) that keeps the order of each operand's axes
+    and of its result's, where one exists: each sequence's succession a precedence, taken in topological
+    order, ties to the axis met first; None where they cycle (an operand holding its contracted axis before
+    a batch one the other holds after it)."""
+    axes = list(dict.fromkeys([*made, *left, *right]))
+    later: dict[tuple, set[tuple]] = {axis: set() for axis in axes}
+    for sequence in (left, right, made):
+        for first, then in itertools.pairwise(sequence):
+            later[first].add(then)
+    waiting = collections.Counter(then for successors in later.values() for then in successors)
+    ready = [axis for axis in axes if not waiting[axis]]
+    order = []
+    while ready:
+        taken = min(ready, key=axes.index)
+        ready.remove(taken)
+        order.append(taken)
+        for then in later[taken]:
+            waiting[then] -= 1
+            if not waiting[then]:
+                ready.append(then)
+    return order if len(order) == len(axes) else None
 
 
 def _products(region: terms.Region, bound: Callable[[terms.Term], terms.Term]) -> list:
