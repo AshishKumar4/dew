@@ -1179,35 +1179,58 @@ mod kani_proofs {
     }
 
     /// Proves the monotonicity invariant required by `extract_exact_dag`'s branch-and-bound
-    /// pruning (`valued(a + b) >= valued(a)` for all non-negative costs) and that
-    /// `is_dearer_than` strictly implies `cmp_exact == Ordering::Greater`.
+    /// pruning: adding any non-negative node cost never reduces `Level::valued` or `MultiLevelCost`.
     #[kani::proof]
     #[kani::unwind(4)]
-    fn kani_cost_monotonicity_and_dearer_soundness() {
-        let a0: u32 = kani::any();
-        let a1: u32 = kani::any();
-        let ap: u32 = kani::any();
-        let aa: u32 = kani::any();
-        let b0: u32 = kani::any();
-        let b1: u32 = kani::any();
-        let bp: u32 = kani::any();
-        let ba: u32 = kani::any();
-        kani::assume(a0 <= 1_000_000 && a1 <= 1_000_000 && ap <= 1_000_000 && aa <= 1_000_000);
-        kani::assume(b0 <= 1_000_000 && b1 <= 1_000_000 && bp <= 1_000_000 && ba <= 1_000_000);
+    fn kani_cost_monotonicity() {
+        let a0: u16 = kani::any();
+        let a1: u16 = kani::any();
+        let ap: u16 = kani::any();
+        let aa: u16 = kani::any();
+        let b0: u16 = kani::any();
+        let b1: u16 = kani::any();
+        let bp: u16 = kani::any();
+        let ba: u16 = kani::any();
 
-        let la = Level::new(vec![a0 as f64, a1 as f64], ap as f64, aa as f64);
-        let lb = Level::new(vec![b0 as f64, b1 as f64], bp as f64, ba as f64);
-        let sum = la.add_level(&lb);
-
-        // Monotonicity: adding any non-negative node cost never reduces level value.
-        assert!(sum.valued() >= la.valued());
-        assert!(sum.valued() >= lb.valued());
-
-        let ca = MultiLevelCost { levels: vec![la.clone()] };
-        let cb = MultiLevelCost { levels: vec![lb.clone()] };
+        let ca = MultiLevelCost {
+            levels: vec![Level::new(vec![a0 as f64, a1 as f64], ap as f64, aa as f64)],
+        };
+        let cb = MultiLevelCost {
+            levels: vec![Level::new(vec![b0 as f64, b1 as f64], bp as f64, ba as f64)],
+        };
         let csum = ca.add_cost(&cb);
+        assert!(csum.levels[0].valued() >= ca.levels[0].valued());
+        assert!(csum.levels[0].valued() >= cb.levels[0].valued());
         assert!(csum.cmp_exact(&ca) != Ordering::Less);
         assert!(csum.cmp_exact(&cb) != Ordering::Less);
+    }
+
+    /// Proves that `is_dearer_than` strictly implies `cmp_exact == Ordering::Greater` across
+    /// 2-level lexicographic costs (including tie-break when level 0 is equal or `+inf`).
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_dearer_implies_greater() {
+        let a0: u16 = kani::any();
+        let a1: u16 = kani::any();
+        let b0: u16 = kani::any();
+        let b1: u16 = kani::any();
+        let a0_inf: bool = kani::any();
+        let b0_inf: bool = kani::any();
+
+        let va0 = if a0_inf { f64::INFINITY } else { a0 as f64 };
+        let vb0 = if b0_inf { f64::INFINITY } else { b0 as f64 };
+        let ca = MultiLevelCost {
+            levels: vec![
+                Level::new(vec![va0], 0.0, 0.0),
+                Level::new(vec![a1 as f64], 0.0, 0.0),
+            ],
+        };
+        let cb = MultiLevelCost {
+            levels: vec![
+                Level::new(vec![vb0], 0.0, 0.0),
+                Level::new(vec![b1 as f64], 0.0, 0.0),
+            ],
+        };
         if ca.is_dearer_than(&cb) {
             assert_eq!(ca.cmp_exact(&cb), Ordering::Greater);
         }

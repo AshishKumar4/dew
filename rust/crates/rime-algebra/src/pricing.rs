@@ -6,7 +6,7 @@
 //! and `rime_facts::work::{FusedSchedule, WalkSchedule}` — zero Python callbacks, zero repeated
 //! e-graph lookups, zero shadow cost formulas.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use rime_facts::catalog::TargetSpec;
 use rime_facts::op_work::{
@@ -434,7 +434,160 @@ pub fn extract_fact_tables(ser_eg: &egraph_serialize::EGraph) -> EGraphFactTable
         }
     }
 
+    // Pass 4: O(V+E) worklist shape propagation for any rewritten `Term` e-classes missing an
+    // explicit `(shape ...)` row (multi-axis `TermReduce`, broadcasted `TermBinary`/`TermCompare`/
+    // `TermSelect`/`TermClamp`, `TermUnary`, `TermConvert`), removing the 1-axis egglog cap so
+    // downstream consumers of rewritten multi-axis reductions are always priced accurately.
+    propagate_missing_term_shapes(ser_eg, &mut tables);
+
     tables
+}
+
+/// Derives missing `Term` e-class shapes in `O(V+E)` via an explicit dependency worklist.
+fn propagate_missing_term_shapes(ser_eg: &egraph_serialize::EGraph, tables: &mut EGraphFactTables) {
+    struct PendingShape<'a> {
+        eclass: String,
+        op: &'a str,
+        operands: Vec<String>,
+        reduce_axes: Option<Vec<i64>>,
+    }
+
+    let resolve_class = |nid: &egraph_serialize::NodeId, tables: &EGraphFactTables| -> Option<String> {
+        tables.node_class.get(&nid.to_string()).cloned()
+    };
+
+    let mut pending: Vec<PendingShape<'_>> = Vec::new();
+    for node in ser_eg.nodes.values() {
+        let cls = node.eclass.to_string();
+        if tables.shapes.contains_key(&cls) {
+            continue;
+        }
+        let (operands, reduce_axes) = match node.op.as_str() {
+            "TermUnary" | "TermConvert" if !node.children.is_empty() => {
+                let Some(c0) = resolve_class(&node.children[0], tables) else {
+                    continue;
+                };
+                (vec![c0], None)
+            }
+            "TermBinary" | "TermCompare" if node.children.len() >= 3 => {
+                let (Some(c0), Some(c2)) = (
+                    resolve_class(&node.children[0], tables),
+                    resolve_class(&node.children[2], tables),
+                ) else {
+                    continue;
+                };
+                (vec![c0, c2], None)
+            }
+            "TermSelect" | "TermClamp" if node.children.len() >= 3 => {
+                let (Some(c0), Some(c1), Some(c2)) = (
+                    resolve_class(&node.children[0], tables),
+                    resolve_class(&node.children[1], tables),
+                    resolve_class(&node.children[2], tables),
+                ) else {
+                    continue;
+                };
+                (vec![c0, c1, c2], None)
+            }
+            "TermReduce" if node.children.len() >= 3 => {
+                let (Some(c0), Some(axes_cls)) = (
+                    resolve_class(&node.children[0], tables),
+                    resolve_class(&node.children[2], tables),
+                ) else {
+                    continue;
+                };
+                let Some(axes) = tables.int_vecs.get(&axes_cls).cloned() else {
+                    continue;
+                };
+                (vec![c0], Some(axes))
+            }
+            _ => continue,
+        };
+        pending.push(PendingShape {
+            eclass: cls,
+            op: node.op.as_str(),
+            operands,
+            reduce_axes,
+        });
+    }
+
+    if pending.is_empty() {
+        return;
+    }
+
+    let mut waiting_on: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut ready: VecDeque<usize> = VecDeque::new();
+    for (idx, item) in pending.iter().enumerate() {
+        let mut all_known = true;
+        for op_cls in &item.operands {
+            if !tables.shapes.contains_key(op_cls) {
+                all_known = false;
+                waiting_on.entry(op_cls.clone()).or_default().push(idx);
+            }
+        }
+        if all_known {
+            ready.push_back(idx);
+        }
+    }
+
+    while let Some(idx) = ready.pop_front() {
+        let item = &pending[idx];
+        if tables.shapes.contains_key(&item.eclass) {
+            continue;
+        }
+        if !item.operands.iter().all(|c| tables.shapes.contains_key(c)) {
+            continue;
+        }
+        let derived = match item.op {
+            "TermUnary" | "TermConvert" => tables.shapes.get(&item.operands[0]).cloned(),
+            "TermBinary" | "TermCompare" => {
+                let (Some(s0), Some(s1)) = (
+                    tables.shapes.get(&item.operands[0]),
+                    tables.shapes.get(&item.operands[1]),
+                ) else {
+                    continue;
+                };
+                broadcast_shapes(&[s0.as_slice(), s1.as_slice()])
+            }
+            "TermSelect" | "TermClamp" => {
+                let (Some(s0), Some(s1), Some(s2)) = (
+                    tables.shapes.get(&item.operands[0]),
+                    tables.shapes.get(&item.operands[1]),
+                    tables.shapes.get(&item.operands[2]),
+                ) else {
+                    continue;
+                };
+                broadcast_shapes(&[s0.as_slice(), s1.as_slice(), s2.as_slice()])
+            }
+            "TermReduce" => {
+                let (Some(src), Some(axes)) = (
+                    tables.shapes.get(&item.operands[0]),
+                    item.reduce_axes.as_ref(),
+                ) else {
+                    continue;
+                };
+                let rank = src.len();
+                if !axes.iter().all(|&a| a >= 0 && (a as usize) < rank) {
+                    continue;
+                }
+                let mut out = Vec::with_capacity(rank);
+                for (ax, &dim) in src.iter().enumerate() {
+                    if !axes.contains(&(ax as i64)) {
+                        out.push(dim);
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        };
+        if let Some(shape) = derived {
+            tables.shapes.insert(item.eclass.clone(), shape);
+            if let Some(dependents) = waiting_on.remove(&item.eclass) {
+                for dep_idx in dependents {
+                    ready.push_back(dep_idx);
+                }
+            }
+        }
+    }
 }
 
 fn broadcast_shapes(shapes: &[&[usize]]) -> Option<Vec<usize>> {

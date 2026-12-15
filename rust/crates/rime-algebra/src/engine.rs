@@ -1435,6 +1435,7 @@ fn build_extract_graph(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extract::extract_multiple;
     use crate::extract::{ExactExtraction, Level, extract_exact_dag};
 
     #[test]
