@@ -367,7 +367,8 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
             if untuned(error.error_code_string, str(error)):
                 raise Untuned(str(error), lowered) from error
             raise
-        _rime.record_compiled_manifest(compiled, tuple(sorted(_requirements(lowered).rime_digests)))
+        needs = _requirements(lowered)
+        _rime.record_compiled_manifest(compiled, tuple(sorted(needs.rime_digests)))
         return compiled
 
     held = _COMPILED_ONCE.get()

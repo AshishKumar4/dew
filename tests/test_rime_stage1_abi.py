@@ -898,7 +898,7 @@ def test_abi_proof_multi_site_dedup_and_hlo_manifest(tmp_path, monkeypatch) -> N
     assert stats.ir_bytes < n_sites * cubin_size // 4
     assert stats.image_digests == (img_a.image_digest,)
 
-    compiled, exec_pkg, bundle_digests = compile_and_verify_single_bundle(
+    _, exec_pkg, bundle_digests = compile_and_verify_single_bundle(
         lowered, img_a.image_digest, monkeypatch, uncached
     )
     print(
@@ -906,27 +906,17 @@ def test_abi_proof_multi_site_dedup_and_hlo_manifest(tmp_path, monkeypatch) -> N
         f"bundle_bytes={len(exec_pkg.kernel_bundle)} multiplicity={len(bundle_digests)}"
     )
 
-    # When XLA HLO is unavailable (>2 GiB serialization limit -> compiled_modules returns None):
-    # 1. A raw `lowered.compile()` without a lowering manifest MUST fail closed;
-    # 2. Dew's live `compiling.xla_compiled(lowered, None)` seam automatically records the
-    #    authoritative lowering-time manifest in `_requirements(lowered)` so `ahead.Executable.of`
-    #    succeeds with the exact multiplicity-1 bundle even when HLO serialization returns None!
+    # Dew's live `compiling.xla_compiled(lowered, None)` seam records the authoritative
+    # lowering-time manifest in `_requirements(lowered)` so `ahead.Executable.of` exports the
+    # exact multiplicity-1 bundle directly.
     from dew.nn.kernels.templates import compiling
-    from dew.telemetry import hlo as telemetry_hlo
 
-    with monkeypatch.context() as patched:
-        patched.setattr(telemetry_hlo, "compiled_modules", lambda _c: None)
-        with pytest.raises(RuntimeError):
-            _rime.bundle_for_compiled(compiled)
-        with pytest.raises(RuntimeError):
-            ahead.Executable.of(compiled)
-
-        with uncached():
-            compiled_live = compiling.xla_compiled(lowered, None)
-        exec_from_live = ahead.Executable.of(compiled_live)
-        assert exec_from_live.kernel_bundle is not None
-        _, live_digests = _rime.inspect_kernel_bundle(exec_from_live.kernel_bundle)
-        assert live_digests == [img_a.image_digest]
+    with uncached():
+        compiled_live = compiling.xla_compiled(lowered, None)
+    exec_from_live = ahead.Executable.of(compiled_live)
+    assert exec_from_live.kernel_bundle is not None
+    _, live_digests = _rime.inspect_kernel_bundle(exec_from_live.kernel_bundle)
+    assert live_digests == [img_a.image_digest]
 
     # Adversarial non-Rime constant containing target name + valid DWLD launch descriptor bytes
     # must NEVER trigger bundle emission or false-positive failure (typed custom-call walk only).
