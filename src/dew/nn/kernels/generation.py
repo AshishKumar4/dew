@@ -696,7 +696,7 @@ def gpu_facts(part: str | None = None) -> GpuFacts:
         thread_registers=resources and resources.thread_registers,
         resident_threads=resources and resources.resident_threads,
         resident_blocks=resources and resources.resident_blocks,
-        dense_peaks=MappingProxyType(dict(target._part(target.dense_peaks) or {})),
+        dense_peaks=MappingProxyType(dict(target.peaks)),
         instruction_families=target.architecture.issuers,
         bundles=tuple(bundle.name for bundle in bundles.layouts(target.generation, 'bfloat16')))
 
