@@ -1178,13 +1178,10 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
         # frames (row 11002's review, F4). Asked without the launch's digest, whose identity traces the
         # launch's body, this span within it among its steps (a norm's activation glue recursed without end).
         return None
-    pullbacks = _pullbacks(function, structure)
-    if any(program not in _HELD_PULLBACKS for program in pullbacks):
-        # A pullback no held span's outputs hold is its own trace's: keyed by it, the span would be traced
-        # afresh in a recording of its own at each call, its launches lowered again (two Mamba layers' scans).
-        _log.debug("a marked span reading a pullback no held span holds is traced at each call")
-        records.record_span("unkeyed")
-        return None
+    # A held span's pullbacks by their identity; any other stated by its content, as any value is: by its
+    # identity, a pullback of its own trace alone would key the span afresh at each call, traced in a
+    # recording of its own, its launches lowered again (two Mamba layers' scans).
+    pullbacks = tuple(program for program in _pullbacks(function, structure) if program in _HELD_PULLBACKS)
     known = {id(program): ["a pullback's program", index] for index, program in enumerate(pullbacks)}
     try:
         statement = json.dumps(stated(function, f"a marked span of {kind!r}", known), sort_keys=True)
