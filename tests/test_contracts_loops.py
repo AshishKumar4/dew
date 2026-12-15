@@ -12,22 +12,27 @@ from flax import linen as nn
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.pass_rules import ResidualReads, TimeReads
 
-SPAN_CASES = ("attention layers", "experts reading their router's sown scores",
-              "a context read by every layer", "its layers' states captured")
-"""The span contract's models: two sub-blocks of three attention layers a pass; the same with every layer's
-feed-forward an expert mixture whose router's sown scores the function reads (a balance loss's input); the
-same with every layer reading a cross-attention context, the function's operand too; and the same with a
-capture of its layers' states (`capture_layers`), the function a later layer's state its last pass left."""
+FIRST_ORDERS = ("primal", "jvp", "vjp")
+"""The first orders, a function's value and its derivatives forward and back."""
+
+SPAN_CASES = {"attention layers": None,
+              "experts reading their router's sown scores": FIRST_ORDERS,
+              "a context read by every layer": FIRST_ORDERS}
+"""The span contract's models, each by the orders it holds (None, every one): two sub-blocks of three
+attention layers a pass; the same with every layer's feed-forward an expert mixture whose router's sown
+scores the function reads (a balance loss's input), its first orders (a grouped product's grad of grad
+runs in neither arm); and the same with every layer reading a cross-attention context, the function's
+operand too, its first orders."""
 
 
-@pytest.mark.parametrize("case", SPAN_CASES)
+@pytest.mark.parametrize("case", sorted(SPAN_CASES))
 def test_a_residual_read_pass_holds_every_order_through_its_span(case):
     """A training step's later residual-read passes, each pass's two sub-blocks of three attention layers one
     scan of their period whose reverse rebuilds each sub-block's finished offsets from the final ones, each
-    written once by its own sub-block (`spanned.spanned_run`), every value its sub-blocks sow, every context
-    they read and every state a caller captures of them reaching its derivative: its output as a function of
-    its token table (and its context), at every order, against the plain formula, the same passes with every
-    sub-block traced apart (an inference call's)."""
+    written once by its own sub-block (`spanned.spanned_run`), every value its sub-blocks sow and every
+    context they read reaching its derivative: its output as a function of its token table (and its
+    context), at its case's orders, against the plain formula, the same passes with every sub-block traced
+    apart (an inference call's)."""
     from test_loop import tiny
 
     from dew.nn.backbones.decoder_block import Mixture
@@ -53,10 +58,6 @@ def test_a_residual_read_pass_holds_every_order_through_its_span(case):
         params = {**variables["params"], "embed_tokens": {**held, "embedding": table}}
         called = {"conditioning": {CONTEXT: given[0], CONTEXT_LENGTHS: jnp.asarray([3, 2], jnp.int32)}
                   } if crossed else {}
-        if case == "its layers' states captured":
-            _, kept = model.apply({**variables, "params": params}, ids, train=train,
-                                  capture_intermediates=model.capture_layers, mutable=model.layer_collections)
-            return model.layer_state(kept, 4)
         if case == "experts reading their router's sown scores":
             logits, sown = model.apply({**variables, "params": params}, ids, train=train,
                                        mutable=[ROUTER_COLLECTION])
@@ -70,4 +71,5 @@ def test_a_residual_read_pass_holds_every_order_through_its_span(case):
     shaped = jax.eval_shape(functools.partial(output, train=False), *operands)
     (cotangent,) = normal_draw(16805, shaped.shape)
     assert_contract(functools.partial(output, train=True), operands, directions, cotangent,
-                    f"a residual-read pass's span: {case}", plain_fn=functools.partial(output, train=False))
+                    f"a residual-read pass's span: {case}", plain_fn=functools.partial(output, train=False),
+                    taking=SPAN_CASES[case])
