@@ -569,14 +569,6 @@ def _multiples(family: mosaic.Family, unit: int, extent: int) -> tuple[int, ...]
     return tuple(range(top * unit, 0, -unit))
 
 
-BACKWARD_CONSUMERS = 2
-
-
-def most_consumers(family: mosaic.Family, tiles: "Tiles | BackwardTiles") -> int:
-    return (family.shared_consumers if isinstance(tiles, Tiles)
-            else min(family.shared_consumers, BACKWARD_CONSUMERS))
-
-
 def held_walked(family: mosaic.Family, tiles: "Tiles | BackwardTiles") -> tuple[int, int]:
     return (tiles.block_k, tiles.block_q) if family.holds_keys else (tiles.block_q, tiles.block_k)
 
@@ -590,7 +582,9 @@ def column_share(array: jax.Array, count: int) -> outputs.Dim:
 
 
 def whole_tiles(family: mosaic.Family, tiles: "Tiles | BackwardTiles", *, parts: int = 1) -> bool:
-    """Check `tiles` consumers and row/walked multiples against `family`."""
+    """Check `tiles` consumers and row/walked multiples against `family`: up to its every consumer
+    (`Family.shared_consumers`), a backward's as a forward's (each share of a keys-first dK/dV launch's
+    queries whole, `MosaicBackward.legal`)."""
     held, walked = held_walked(family, tiles)
     rows = held == family.rows if family.places_on_role else held % family.rows == 0
     if parts > 1:
@@ -603,7 +597,7 @@ def whole_tiles(family: mosaic.Family, tiles: "Tiles | BackwardTiles", *, parts:
         unit = family.narrowest_columns(jnp.bfloat16)
     else:
         unit = family.walked_rows
-    return (0 < tiles.consumers <= most_consumers(family, tiles) and tiles.block_q > 0 and tiles.block_k > 0
+    return (0 < tiles.consumers <= family.shared_consumers and tiles.block_q > 0 and tiles.block_k > 0
             and rows and walked % unit == 0)
 
 ROUNDED = Refusal('rounds', "a quantized model's weights round at their row's maximum in the anchored "
@@ -1550,7 +1544,7 @@ class _Program[T: (Tiles, BackwardTiles)]:
     def __post_init__(self):
         if not whole_tiles(self.family, self.tiles, parts=self.parts):
             raise ValueError(f"{self.tiles}: query and key tiles of whole {self.family.rows} and "
-                             f"{self.family.walked_rows} rows and {most_consumers(self.family, self.tiles)} "
+                             f"{self.family.walked_rows} rows and {self.family.shared_consumers} "
                              f"consumers at most ({self.family.name})")
 
     def walked(self, first):

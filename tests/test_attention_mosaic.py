@@ -840,6 +840,16 @@ def test_the_backward_is_on_par_interpreted():
     # Multi-consumer dK/dV over partial key block (192 keys).
     cfg = attention_mosaic.BackwardTiles(64, 64, 2, 1, dkv_family=WGMMA, dkv_consumers=2, family=WGMMA)
     _check_backward("full", (1, 192, 2, 1), (("sm90", cfg),), interpret=True, width=64)
+    # Three consumers, a backward's as a forward's (`Family.shared_consumers`): a queries-first fused
+    # launch's, each its own keys, on wgmma and on its fed layout (each consumer the slot's every query), and
+    # a fed dK/dV launch's, each a whole share of a slot's 192 queries (`MosaicBackward.legal`), in two
+    # launches and fused keys first (an H100's d64 derivation's).
+    three = (attention_mosaic.BackwardTiles(64, 64, 2, 3, fused=True, family=WGMMA),
+             attention_mosaic.BackwardTiles(64, 64, 2, 3, fused=True, family="wgmma.fed"),
+             *(attention_mosaic.BackwardTiles(192, 64, 2, 1, fused=fused, family=WGMMA,
+                                              dkv_family="wgmma.fed", dkv_consumers=3)
+               for fused in (False, True)))
+    _check_backward("causal", (1, 384, 2, 1), [("sm90", tiles) for tiles in three], interpret=True, width=64)
     # Runs over documents and validity, forward and backward: the multi-interval walk with ids.
     _check_call_form("runs-documents-valid", interpret=True, backward=True, include_forward=True,
                      arms=(("sm90", "default"), ("sm90", "fused-pairs"), ("sm90", "accurate"),
