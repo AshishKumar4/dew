@@ -55,14 +55,15 @@ EXPERTS = Mixture(experts=4, top_k=2)
 """The frontier's routed experts, four a layer, two a token."""
 
 
-def frontier(prelude: int, block: int, coda: int, *, gathered: bool = False, **shape) -> CausalTransformer:
+def frontier(prelude: int, block: int, coda: int, *, gathered: bool = False, kinds: dict = HYBRID,
+             **shape) -> CausalTransformer:
     """The composed decoder over `prelude`, `block` and `coda` periods of `PERIOD`, its block looped, its
-    feed-forwards `EXPERTS`' routed experts, `shape` over `SHAPE`."""
+    feed-forwards `EXPERTS`' routed experts, its mixers `kinds`, `shape` over `SHAPE`."""
     layers = 4 * (prelude + block + coda)
     lookup = Engram(layer_ids=(2,), num_embeddings=(), max_ngram_size=3, vocab_size=VOCAB, n_heads=2,
                     head_dim=8, compressed_vocab_size=VOCAB)
     return CausalTransformer(**{**SHAPE, **shape}, num_layers=layers, layer_types=PERIOD * (layers // 4),
-                             kinds=HYBRID, mixture=EXPERTS, engram=lookup,
+                             kinds=kinds, mixture=EXPERTS, engram=lookup,
                              hyper_connections=HyperConnections(),
                              loop=looped((4 * prelude, 4 * (prelude + block)), gathered=gathered))
 
@@ -263,7 +264,7 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
 
 
 def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_prices():
-    """The frontier decoder in bf16, its QSA attention's heads 256 wide, its training step of next-token loss
+    """The frontier decoder in bf16, its QSA attention's heads 256 wide, a quarter turned, its training step
     compiled as a run compiles it before it starts (`compile_ahead`) for eight
     compile-only sm103 GPUs under fully sharded weights, its loop gathered in a manual region: it compiles,
     no value made concrete where a compile-only device runs nothing (a fused GEMM's filled operand in a
@@ -278,7 +279,11 @@ def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_pric
     from dew.training import MeshSpec
     from dew.training.ahead import compile_ahead
 
-    model = frontier(1, 1, 1, gathered=True, dtype="bfloat16", head_dim=256)
+    # A release's 256-wide head (Qwen3.8's): a quarter of it turned, the indexer's 64-wide heads turned by
+    # the layer's own tables over as many dims (`rope.rotate`).
+    indexed = {"mixer": {"class": "qsa_attention", "fields": {**QSA, "indexer_head_dim": 64}}}
+    model = frontier(1, 1, 1, gathered=True, kinds={**HYBRID, "full_attention": indexed}, dtype="bfloat16",
+                     head_dim=256, partial_rotary_factor=0.25, partial_rotary_type="default")
     trainer = trainer_of(model, MeshSpec(fsdp=8).build(compile_only_gpus("sm103", 8, 2**36)), steps=4)
     with routes() as taken:
         ahead = compile_ahead(trainer, token_rows(VOCAB, ROWS, SEQ + 1))
