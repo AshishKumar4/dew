@@ -29,7 +29,7 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$home/target}"
     chmod +x "$home/rustup-init"
     "$home/rustup-init" -y -q --no-modify-path --profile minimal --default-toolchain none
     rm "$home/rustup-init"
-    rustup set auto-self-update disable
+    rustup -q set auto-self-update disable 2>/dev/null
   fi
   # The channel rust-toolchain.toml pins, with its profile and components, installed where it is not yet; what
   # rustup said is shown only where it failed.
