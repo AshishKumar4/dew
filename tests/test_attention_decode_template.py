@@ -152,10 +152,12 @@ def test_a_split_launchs_span_is_its_longest_slice():
 
 
 @COMPILES_ON_CPU
-def test_a_b200_decode_step_splits_its_keys_until_its_programs_fill_the_device():
+def test_a_b200_decode_step_splits_its_keys_as_its_busiest_multiprocessor_streams_least():
     """A B200's decode step (bf16, B8 K32768 H32/KV8, width 128) prices its slice counts though the B200
-    states no issue interval, among those whose programs fill its multiprocessors: its unpriced fallback
-    split it in 2, 128 programs of 148, and Wave 5 timed that at 336 us against cuDNN's 153."""
+    states no issue interval, among those whose programs fill its multiprocessors, each at the bytes its
+    busiest multiprocessor streams (`cost.launch_seconds`): its unpriced fallback split it in 2, 128 programs
+    of 148, timed at 336 us against cuDNN's 153; priced at the device's whole stream it took 3, 192 programs
+    two to 44 of them, timed at 200 us, where 4, 256 programs two to 108, ran 164 against cuDNN's 147."""
     spans = template.spans(1, 32768, 8, lengths=jnp.full((8,), 32768, jnp.int32))
     query = jnp.zeros((8, 1, 32, 128), jnp.bfloat16)
     key = jax.ShapeDtypeStruct((8, 32768, 8, 128), jnp.bfloat16)
@@ -164,6 +166,7 @@ def test_a_b200_decode_step_splits_its_keys_until_its_programs_fill_the_device()
         work, rows, *_ = attention_decode.planned(query, key, key, spans, template.Hooks())
     (walk,) = work.values()
     assert attention_decode.launch_programs(rows, walk.config) * walk.slices >= processors, walk
+    assert walk.slices == 4, walk
 
 
 @INTERPRETS
