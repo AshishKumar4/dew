@@ -8,7 +8,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import ClassVar
 
 import jax
@@ -22,6 +22,7 @@ from dew.nn.kernels.templates import (
     bundles,
     cost as unit_cost,
     mosaic,
+    mosaic_sm100,
     outputs,
     resources,
     rings,
@@ -144,12 +145,20 @@ def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smem
                            logits: tuple | None = None, masked: bool = True, out_b=None) -> None:
     """Reduce one `[share, columns]` fp32 logit tile into per-row `(m, l, target_logit, rest)` summaries,
     with `out_b` the tile's first column holding its row's maximum too (`jnp.argmax`'s: its first NaN),
-    through the toolkit's native side-operand staging (`family.loaded`/`side_tile`), each written from its
-    registers (`family.vector_written`/`as_row`); with `round_logits` each logit rounds to bf16 before its
-    bias and softmax, as a bf16 head's product does (`precision.bf16_product`). With `logits`, `(store,
-    out)`, the persistent launch's store and the logits' output, each chunk of the tile is stored there in
-    the output's dtype as it is reduced, by the family's staged store (`Family.persist`'s). `masked`, where
-    the vocabulary is padded to whole tiles, its columns past `vocab` left out of the row's sums."""
+    chunk by chunk (`_chunk_terms`, `_merged`), through the toolkit's native side-operand staging
+    (`family.loaded`), each written from its registers (`family.vector_written`); with `round_logits` each
+    logit rounds to bf16 before its bias and softmax, as a bf16 head's product does
+    (`precision.bf16_product`). With `logits`, `(store, out)`, the persistent launch's store and the logits'
+    output, each chunk of the tile is stored there in the output's dtype by the family's staged store
+    (`Family.persist`'s). `masked`, where the vocabulary is padded to whole tiles, its columns past `vocab`
+    left out of the row's sums.
+
+    A tile in tensor memory (`mosaic_sm100.Tcgen05Issuer`) is reduced as tensor memory lays it out natively
+    (`mosaic_sm100.TMEM`: a thread a row, its columns its own registers), read again for its logits' store
+    in the epilogue's layout: no lane exchanges a row's reductions, so a B200's 248320-word head forming its
+    rows' predictions kept its pair tile at 248 registers (its epilogue's layout spilled every tcgen05 tile
+    and stepped the launch down to mma.sync, 4.3x slower). Elsewhere it is reduced as its chunks read out
+    (`Family.chunks`), each stored as it is reduced."""
     row_start, ni, col_tile = tile
     part_row = row_start + tiles.share_row(wg)
     row_slice = pl.ds(part_row, tiles.share)
@@ -159,77 +168,124 @@ def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smem
         loads.append((bias_gmem.at[pl.ds(col_tile, columns)], side_smems[1].at[wg], side_barriers[1].at[wg]))
         load_axes = (("rows",), ("columns",))
     family.loaded(loads, axes=load_axes)
-    targets_row = family.side_tile(side_smems[0].at[wg], ("rows",))
+    bias_smem = None if bias_gmem is None else side_smems[1].at[wg]
 
-    m_acc = l_acc = t_acc = r_acc = b_acc = None
-    for start, (chunk,) in family.chunks(accs):
+    def stored(start: int, chunk: jax.Array) -> None:
         if logits is not None:
             store, out = logits
             store(0, chunk.astype(out.dtype), out, (part_row, 0, tiles.share, col_tile + start, tiles.share,
                                                     TMA_ROWS), within=(start, columns))
-        z = chunk.astype(jnp.bfloat16).astype(jnp.float32) if round_logits else chunk
-        if bias_gmem is not None:
-            bias_col = family.side_tile(side_smems[1].at[wg].at[slice(start, start + z.shape[1])],
-                                        ("columns",)).astype(jnp.float32)
-            z = z + jax.lax.broadcast_in_dim(bias_col, z.shape, (1,))
-        columns_in = family.iota(z.shape, 1)
-        if masked:
-            # Only a padded vocabulary's last tile holds columns past it, none a row's target.
-            z = jnp.where(col_tile + start + columns_in < vocab, z, jnp.float32(-jnp.inf))
-        m_chunk = jnp.max(z, axis=1)
-        peak_chunk = jnp.where(jnp.isfinite(m_chunk), m_chunk, jnp.float32(0.0))
-        peak_at = jax.lax.broadcast_in_dim(peak_chunk, z.shape, (0,))
-        exp_z = jnp.exp(z - peak_at)
-        b_chunk = None
-        if out_b is not None:
-            # The chunk's first column at its row's maximum, `jnp.argmax`'s rule (its first NaN where it holds
-            # one, its maximum then NaN; an infinite or a whole row's -inf its own): a row's prediction formed
-            # beside its maximum, so no reduction reads the stored logits back for it; the chunk's own column,
-            # its place in the row added a row. Every chunk holds one.
-            at_maximum = (z == jax.lax.broadcast_in_dim(m_chunk, z.shape, (0,))) | (z != z)
-            first = jnp.min(jnp.where(at_maximum, columns_in, jnp.int32(z.shape[1])), axis=1)
-            b_chunk = first + (col_tile + start)
-        # Each row's target's place in the chunk where the chunk holds it, else none of its columns': a target
-        # past the vocabulary (a padding id, `categorical.label_logit`'s zero logit) matches no padded column,
-        # a padded row's -1 none.
-        target_in = targets_row - (col_tile + start)
-        held = ((targets_row >= 0) & (targets_row < vocab) & (target_in >= 0)
-                & (target_in < z.shape[1]))
-        hit = columns_in == jax.lax.broadcast_in_dim(jnp.where(held, target_in, -1), z.shape, (0,))
-        t_chunk = jnp.sum(jnp.where(hit, z, jnp.float32(0.0)), axis=1)
-        r_chunk = jnp.sum(jnp.where(hit, jnp.float32(0.0), exp_z), axis=1)
-        # The row's sum, its rest and its target's exponential, a row's one where the chunk holds it: the
-        # exponential its column took, of the same logit and peak.
-        l_chunk = r_chunk + jnp.where(held, jnp.exp(t_chunk - peak_chunk), jnp.float32(0.0))
-        if m_acc is None:
-            m_acc, l_acc, t_acc, r_acc, b_acc = m_chunk, l_chunk, t_chunk, r_chunk, b_chunk
-        else:
-            assert l_acc is not None and t_acc is not None and r_acc is not None
-            if b_chunk is not None:
-                assert b_acc is not None
-                # A later chunk's columns follow: it takes the first column only past the maximum so far, or
-                # holding the row's first NaN.
-                later = (m_chunk > m_acc) | ((m_chunk != m_chunk) & (m_acc == m_acc))
-                b_acc = jnp.where(later, b_chunk, b_acc)
-            merged_m = jnp.maximum(m_acc, m_chunk)
-            merged_peak = jnp.where(jnp.isfinite(merged_m), merged_m, jnp.float32(0.0))
-            l_acc = (categorical.rescaled(m_acc, l_acc, merged_peak)
-                     + categorical.rescaled(m_chunk, l_chunk, merged_peak))
-            r_acc = (categorical.rescaled(m_acc, r_acc, merged_peak)
-                     + categorical.rescaled(m_chunk, r_chunk, merged_peak))
-            m_acc = merged_m
-            t_acc = t_acc + t_chunk
 
-    assert m_acc is not None and l_acc is not None and t_acc is not None and r_acc is not None
+    native = isinstance(family, mosaic_sm100.Tcgen05Issuer)
+    if isinstance(family, mosaic_sm100.Tcgen05Issuer):
+        for start, (chunk,) in family.chunks(accs):
+            stored(start, chunk)
+        targets_row = family.rows_of(side_smems[0].at[wg], layout=family.native_row)
+        pieces = _native_pieces(family, accs[0], columns, bias_smem)
+    else:
+        targets_row = family.side_tile(side_smems[0].at[wg], ("rows",))
+        pieces = _read_pieces(family, accs, bias_smem, stored)
+    terms = None
+    for start, chunk, bias, columns_in in pieces:
+        z = chunk.astype(jnp.bfloat16).astype(jnp.float32) if round_logits else chunk
+        if bias is not None:
+            z = z + jax.lax.broadcast_in_dim(bias.astype(jnp.float32), z.shape, (1,))
+        found = _chunk_terms(z, columns_in, targets_row, first=col_tile + start, vocab=vocab, masked=masked,
+                             best=out_b is not None)
+        terms = found if terms is None else _merged(terms, found)
+    assert terms is not None
     # From registers, not by a staged bulk copy: a copy's alignment check (a `trap` under a branch) between
     # a persistent launch's tiles put ptxas's warpgroup arrive in a divergent path, serializing every
     # wgmma of an sm90 launch (C7520) and stepping its derivation down to a spilling mma.sync tile.
+    m_acc, l_acc, t_acc, r_acc, b_acc = terms
     written = [(m_acc, out_m), (l_acc, out_l), (t_acc, out_t), (r_acc, out_r)]
     if out_b is not None:
         assert b_acc is not None
         written.append((b_acc, out_b))
     for summary, out in written:
-        family.vector_written(out.at[ni, row_slice], family.as_row(summary))
+        family.vector_written(out.at[ni, row_slice], summary if native else family.as_row(summary))
+
+
+def _native_pieces(family: mosaic_sm100.Tcgen05Issuer, acc, columns: int, bias_smem) -> Iterator[tuple]:
+    """Each `LOAD_COLUMNS` of a tensor-memory tile `acc` in tensor memory's own layout (`mosaic_sm100.TMEM`),
+    its bias's columns from `bias_smem` (each thread its every column, `native_column`; None where it takes
+    none) and its columns' indices: `(start, chunk, bias, indices)`."""
+    width = mosaic_sm100.LOAD_COLUMNS
+    for start in range(0, columns, width):
+        chunk = family.read(acc, first=start, columns=width, layout=mosaic_sm100.TMEM)
+        bias = None if bias_smem is None else plgpu.load(bias_smem.at[pl.ds(start, width)],
+                                                         layout=family.native_column, optimized=False)
+        yield start, chunk, bias, plgpu.broadcasted_iota(jnp.int32, chunk.shape, 1, layout=mosaic_sm100.TMEM)
+
+
+def _read_pieces(family: mosaic.Family, accs, bias_smem, stored: Callable[[int, jax.Array], None]
+                 ) -> Iterator[tuple]:
+    """Each chunk of the tile as its family reads it out (`Family.chunks`), stored (`stored`) before it is
+    reduced, its bias's columns from `bias_smem` (`side_tile`; None where it takes none) and its columns'
+    indices: `(start, chunk, bias, indices)`."""
+    for start, (chunk,) in family.chunks(accs):
+        stored(start, chunk)
+        bias = (None if bias_smem is None
+                else family.side_tile(bias_smem.at[slice(start, start + chunk.shape[1])], ("columns",)))
+        yield start, chunk, bias, family.iota(chunk.shape, 1)
+
+
+ChunkTerms = tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array | None]
+"""A chunk's rows' `(m, l, target_logit, rest, first)` (`_chunk_terms`), `first` None unless asked."""
+
+
+def _chunk_terms(z: jax.Array, columns_in: jax.Array, targets_row: jax.Array, *, first: int | jax.Array,
+                 vocab: int, masked: bool, best: bool) -> ChunkTerms:
+    """A chunk `z` of a tile's logits' rows' terms: each row's maximum, its exponentials' sum against it, its
+    target's logit, that sum without the target's column, and with `best` its first column at its maximum.
+    `columns_in` each logit's column in the chunk, `first` the chunk's first column in the head; with
+    `masked`, its columns past `vocab` none of a row's."""
+    if masked:
+        # Only a padded vocabulary's last tile holds columns past it, none a row's target.
+        z = jnp.where(first + columns_in < vocab, z, jnp.float32(-jnp.inf))
+    m_chunk = jnp.max(z, axis=1)
+    peak_chunk = jnp.where(jnp.isfinite(m_chunk), m_chunk, jnp.float32(0.0))
+    exp_z = jnp.exp(z - jax.lax.broadcast_in_dim(peak_chunk, z.shape, (0,)))
+    b_chunk = None
+    if best:
+        # The chunk's first column at its row's maximum, `jnp.argmax`'s rule (its first NaN where it holds
+        # one, its maximum then NaN; an infinite or a whole row's -inf its own): a row's prediction formed
+        # beside its maximum, so no reduction reads the stored logits back for it; the chunk's own column,
+        # its place in the row added a row. Every chunk holds one.
+        at_maximum = (z == jax.lax.broadcast_in_dim(m_chunk, z.shape, (0,))) | (z != z)
+        b_chunk = jnp.min(jnp.where(at_maximum, columns_in, jnp.int32(z.shape[1])), axis=1) + first
+    # Each row's target's place in the chunk where the chunk holds it, else none of its columns': a target
+    # past the vocabulary (a padding id, `categorical.label_logit`'s zero logit) matches no padded column,
+    # a padded row's -1 none.
+    target_in = targets_row - first
+    held = (targets_row >= 0) & (targets_row < vocab) & (target_in >= 0) & (target_in < z.shape[1])
+    hit = columns_in == jax.lax.broadcast_in_dim(jnp.where(held, target_in, -1), z.shape, (0,))
+    t_chunk = jnp.sum(jnp.where(hit, z, jnp.float32(0.0)), axis=1)
+    r_chunk = jnp.sum(jnp.where(hit, jnp.float32(0.0), exp_z), axis=1)
+    # The row's sum, its rest and its target's exponential, a row's one where the chunk holds it: the
+    # exponential its column took, of the same logit and peak.
+    l_chunk = r_chunk + jnp.where(held, jnp.exp(t_chunk - peak_chunk), jnp.float32(0.0))
+    return m_chunk, l_chunk, t_chunk, r_chunk, b_chunk
+
+
+def _merged(before: ChunkTerms, chunk: ChunkTerms) -> ChunkTerms:
+    """The terms of a row's columns so far, `before`, and a later chunk's (`_chunk_terms`), as one."""
+    m_acc, l_acc, t_acc, r_acc, b_acc = before
+    m_chunk, l_chunk, t_chunk, r_chunk, b_chunk = chunk
+    if b_chunk is not None:
+        assert b_acc is not None
+        # A later chunk's columns follow: it takes the first column only past the maximum so far, or holding
+        # the row's first NaN.
+        later = (m_chunk > m_acc) | ((m_chunk != m_chunk) & (m_acc == m_acc))
+        b_acc = jnp.where(later, b_chunk, b_acc)
+    merged_m = jnp.maximum(m_acc, m_chunk)
+    merged_peak = jnp.where(jnp.isfinite(merged_m), merged_m, jnp.float32(0.0))
+
+    def summed(before_sum, chunk_sum):
+        return (categorical.rescaled(m_acc, before_sum, merged_peak)
+                + categorical.rescaled(m_chunk, chunk_sum, merged_peak))
+
+    return merged_m, summed(l_acc, l_chunk), t_acc + t_chunk, summed(r_acc, r_chunk), b_acc
 
 
 def _merge_summaries(out_m: jax.Array, out_l: jax.Array, out_t: jax.Array, out_r: jax.Array,
