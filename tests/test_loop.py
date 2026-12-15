@@ -1114,16 +1114,19 @@ def test_a_residual_read_passs_reverse_reaches_what_its_sub_blocks_sow():
     one scan of their period on the write-once reverse (`spanned.spanned_run`), a loss reading what its
     routers sow (their scores' squares summed beside the logits, a balance loss's input): in float64, its
     output and its parameters' gradients those of the same passes traced a sub-block at a time (an inference
-    call's) to float64's rounding, its reverse taking the cotangent of what each sub-block sows beside its
-    output's, where it took its output's alone (its experts' gradients off by their own size)."""
+    call's) within float64's rounding of their computation (`assert_computes_the_oracle`), its reverse
+    taking the cotangent of what each sub-block sows beside its output's, where it took its output's alone
+    (its experts' gradients off by their own size)."""
+    from arm_arithmetic import float64_held
+    from reference_error import assert_computes_the_oracle, chain_roundings
     from test_residual_reads import moved_reads
 
     from dew.nn.backbones.decoder_block import Mixture
     from dew.nn.moe import ROUTER_COLLECTION
 
-    model = tiny(num_layers=6, mixture=Mixture(experts=4, top_k=2),
-                 loop=Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3)))
-                 ).clone(dtype=jnp.float64)
+    narrow = tiny(num_layers=6, dtype="float32", mixture=Mixture(experts=4, top_k=2),
+                  loop=Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3))))
+    model = narrow.clone(dtype=jnp.float64)
 
     def results(*, train: bool):
         def output(params, rest, ids):
@@ -1140,12 +1143,17 @@ def test_a_residual_read_passs_reverse_reaches_what_its_sub_blocks_sow():
 
     rng = np.random.default_rng(16804)
     ids = jnp.asarray(rng.integers(0, VOCAB, (2, 16)), jnp.int32)
-    variables = jax.tree.map(lambda leaf: leaf.astype(jnp.float64) if jnp.issubdtype(leaf.dtype, jnp.floating)
-                             else leaf, moved_reads(nn.unbox(model.init(jax.random.key(0), ids)), 0))
+    variables = moved_reads(nn.unbox(narrow.init(jax.random.key(0), ids)), 0)
     rest = {name: tree for name, tree in variables.items() if name != "params"}
-    given = (variables["params"], rest, ids, rng.standard_normal((2, 16, VOCAB)))
-    jax.tree.map(functools.partial(np.testing.assert_allclose, rtol=1e-7, atol=1e-9),
-                 results(train=True)(*given), results(train=False)(*given))
+    with jax.enable_x64(True):
+        given = (*float64_held((variables["params"], rest)), ids,
+                 float64_held(rng.standard_normal((2, 16, VOCAB))))
+        apart = results(train=False)
+        roundings = chain_roundings(jax.make_jaxpr(apart)(*given))
+        spanned = jax.tree.leaves(results(train=True)(*given))
+        for ours, traced in zip(spanned, jax.tree.leaves(apart(*given)), strict=True):
+            assert_computes_the_oracle(np.asarray(ours), np.asarray(traced), "a residual-read pass's span",
+                                       roundings=roundings)
 
 
 def _first_layer_traces(function, *args):
