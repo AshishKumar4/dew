@@ -1112,19 +1112,20 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
 def test_a_residual_read_passs_reverse_reaches_what_its_sub_blocks_sow():
     """A training step's later residual-read passes over expert layers, each pass's two sub-blocks of three
     one scan of their period on the write-once reverse (`spanned.spanned_run`), a loss reading what its
-    routers sow (their scores' squares summed beside the logits, a balance loss's input): its output and
-    its parameters' gradients on par with the same passes traced a sub-block at a time (an inference call's,
-    check 1), its reverse taking the cotangent of what each sub-block sows beside its output's, where it
-    took its output's alone."""
+    routers sow (their scores' squares summed beside the logits, a balance loss's input): in float64, its
+    output and its parameters' gradients those of the same passes traced a sub-block at a time (an inference
+    call's) to float64's rounding, its reverse taking the cotangent of what each sub-block sows beside its
+    output's, where it took its output's alone (its experts' gradients off by their own size)."""
     from test_residual_reads import moved_reads
 
     from dew.nn.backbones.decoder_block import Mixture
     from dew.nn.moe import ROUTER_COLLECTION
 
-    plain = tiny(num_layers=6, dtype="float32", mixture=Mixture(experts=4, top_k=2),
-                 loop=Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3))))
+    model = tiny(num_layers=6, mixture=Mixture(experts=4, top_k=2),
+                 loop=Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3)))
+                 ).clone(dtype=jnp.float64)
 
-    def results(model, *, train: bool):
+    def results(*, train: bool):
         def output(params, rest, ids):
             variables = {**rest, "params": params}
             logits, sown = model.apply(variables, ids, train=train, mutable=[ROUTER_COLLECTION])
@@ -1137,16 +1138,14 @@ def test_a_residual_read_passs_reverse_reaches_what_its_sub_blocks_sow():
 
         return jax.jit(run)
 
-    def draw(seed):
-        rng = np.random.default_rng([16804, seed])
-        ids = jnp.asarray(rng.integers(0, VOCAB, (8, 16)), jnp.int32)
-        variables = moved_reads(nn.unbox(plain.init(jax.random.key(seed), ids)), seed)
-        rest = {name: tree for name, tree in variables.items() if name != "params"}
-        return variables["params"], rest, ids, rng.standard_normal((8, 16, VOCAB)).astype(np.float32)
-
-    assert_as_exact(results(plain, train=True), dew_path(results(plain, train=False)), draw,
-                    "a residual-read pass's span over expert layers", seeds=UNROLLED_SEEDS,
-                    truth_fn=results(plain.clone(dtype=jnp.float64), train=False))
+    rng = np.random.default_rng(16804)
+    ids = jnp.asarray(rng.integers(0, VOCAB, (2, 16)), jnp.int32)
+    variables = jax.tree.map(lambda leaf: leaf.astype(jnp.float64) if jnp.issubdtype(leaf.dtype, jnp.floating)
+                             else leaf, moved_reads(nn.unbox(model.init(jax.random.key(0), ids)), 0))
+    rest = {name: tree for name, tree in variables.items() if name != "params"}
+    given = (variables["params"], rest, ids, rng.standard_normal((2, 16, VOCAB)))
+    jax.tree.map(functools.partial(np.testing.assert_allclose, rtol=1e-7, atol=1e-9),
+                 results(train=True)(*given), results(train=False)(*given))
 
 
 def _first_layer_traces(function, *args):
