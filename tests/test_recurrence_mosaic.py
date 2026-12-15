@@ -643,6 +643,21 @@ def test_a_training_calls_launches_state_their_outputs_rows_as_their_tokens(per_
     assert Residual.DELTA_MEMORY in named_saves(traced, 0.5), named_saves(traced, 0.5)
 
 
+def test_a_training_call_under_a_decay_a_key_dimension_walks_its_intra_pairs_once():
+    """A bf16 gated delta rule's forward and gradient under a decay a key dimension on an H100's template
+    (traced, compile only, `_a_training_call`): its intra walks (`own_pairs.intra_own`, `intra._intra`)
+    launch in its forward alone, its backward reading the scores the forward kept
+    (`chunk_forward.kept_forward`), as fla_kda's reads its `Aqk`; walked again for the scores alone (their
+    `_scores` launches), they took 218 us of a Kimi Linear layer's 2215 us training step on a B200."""
+    from jax._src.pallas.mpmd import mpmd_map_p
+    from reference_error import equations
+
+    traced, _ = _a_training_call(per_key=True)
+    walks = [name.split("__")[0] for eqn in equations(traced) if eqn.primitive is mpmd_map_p
+             if (name := str(eqn.params.get("name", ""))).startswith("recurrence_intra")]
+    assert walks and not [name for name in walks if name.endswith("_scores")], walks
+
+
 @pytest.mark.parametrize("per_key", [False, True], ids=["decay a head", "decay a key dimension"])
 def test_a_training_calls_launches_state_every_outputs_dimensions(per_key):
     """A bf16 gated delta rule's forward and gradient on an H100's template (traced, compile only), its decay
