@@ -11,7 +11,11 @@ from __future__ import annotations
 import contextlib
 import enum
 import functools
+import importlib
+import io
 import math
+import pickle
+import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from types import ModuleType
 from typing import NamedTuple, TypeGuard
@@ -28,6 +32,7 @@ from jax._src import (
     dtypes,
     effects as jax_effects,
     mesh as mesh_lib,
+    source_info_util,
     util as jax_util,
     xla_metadata as jax_xla_metadata,
 )
@@ -543,6 +548,98 @@ def inlined(body: jcore.Jaxpr, operands: Sequence[jcore.Var | jcore.Literal],
         equations.append(equation.replace(invars=[read(value) for value in equation.invars], outvars=fresh))
         local.update(zip(equation.outvars, fresh, strict=True))
     return equations, [read(value) for value in body.outvars]
+
+
+def pickled(program: jcore.Jaxpr) -> bytes:
+    """`program`, a closed jaxpr, as a pickle carries it to another process (a lowering worker's,
+    `dew.nn.kernels.templates.lowering_workers`), which `unpickled` reads back: each variable one object
+    however often the program reads it, each equation's primitive by the module attribute binding it, its
+    parameters, literals and constants as a pickle carries them, its nested programs alike, its equations'
+    names and contexts kept and their tracebacks left behind (no pickle carries one). A program of effects or
+    of a primitive no module of JAX's or Dew's binds raises `pickle.PicklingError`, and one of a part no
+    pickle carries (a custom derivative's rule, a function of the process that traced it) what pickling that
+    part raises, as a closure's does."""
+    held = io.BytesIO()
+    _ProgramPickler(held, protocol=pickle.HIGHEST_PROTOCOL).dump(program)
+    return held.getvalue()
+
+
+def unpickled(carried: bytes) -> jcore.Jaxpr:
+    """The program `pickled` carried, its primitives the ones this process's modules bind."""
+    return pickle.loads(carried)
+
+
+class _ProgramPickler(pickle.Pickler):
+    """`pickled`'s pickler: a program's parts by what rebuilds them, every other value as pickle takes it."""
+
+    def reducer_override(self, obj):
+        if isinstance(obj, jcore.Jaxpr):
+            if obj.effects:
+                raise pickle.PicklingError(f"a program of effects is carried by no pickle: {obj.effects}")
+            return _rebuilt_program, (obj.constvars, obj.invars, obj.outvars, obj.eqns, obj.consts,
+                                      obj.debug_info.resolve_result_paths(), obj.is_high)
+        if isinstance(obj, jcore.JaxprEqn):
+            return jax_core.new_jaxpr_eqn, (
+                obj.invars, obj.outvars, obj.primitive, obj.params, obj.effects,
+                source_info_util.SourceInfo(None, obj.source_info.name_stack), obj.ctx)
+        if isinstance(obj, jcore.DropVar):
+            return jcore.DropVar, (obj.aval,)
+        if isinstance(obj, jcore.Var):
+            return jcore.Var, (obj.aval,)
+        if isinstance(obj, jcore.Literal):
+            return jcore.Literal, (obj.val, obj.aval)
+        if isinstance(obj, TypedNdArray):
+            # Its type's slots, which an array's own pickle drops.
+            return TypedNdArray, (np.asarray(obj), obj.aval)
+        if isinstance(obj, jcore.Primitive):
+            return _bound_primitive, (obj.name, *_primitive_place(obj))
+        return NotImplemented
+
+
+def _rebuilt_program(constvars: list, invars: list, outvars: list, eqns: list, consts: list,
+                     debug_info: jcore.DebugInfo, is_high: bool) -> jcore.Jaxpr:
+    """A program `pickled` carried, of no effects."""
+    return jax_core.Jaxpr(constvars, invars, outvars, eqns, jax_core.no_effects, debug_info, is_high,
+                          consts=consts)
+
+
+_PRIMITIVE_PACKAGES = frozenset({"jax", "jaxlib", "dew"})
+"""The packages whose modules bind the primitives a carried program names (`_primitive_place`)."""
+
+
+@functools.cache
+def _primitive_places() -> dict[int, tuple[str, str, jcore.Primitive]]:
+    """Each primitive a module of `_PRIMITIVE_PACKAGES` this process imported binds, by its identity: the
+    module and attribute binding it, and itself (so no freed primitive lends its identity)."""
+    places: dict[int, tuple[str, str, jcore.Primitive]] = {}
+    for name, module in list(sys.modules.items()):
+        if module is None or name.partition(".")[0] not in _PRIMITIVE_PACKAGES:
+            continue
+        for attribute, value in list(vars(module).items()):
+            if isinstance(value, jcore.Primitive):
+                places.setdefault(id(value), (name, attribute, value))
+    return places
+
+
+def _primitive_place(primitive: jcore.Primitive) -> tuple[str, str]:
+    """The module and attribute binding `primitive` (`_primitive_places`, read again once where a module
+    imported since binds it); `pickle.PicklingError` where none does."""
+    held = _primitive_places().get(id(primitive))
+    if held is None or held[2] is not primitive:
+        _primitive_places.cache_clear()
+        held = _primitive_places().get(id(primitive))
+    if held is not None and held[2] is primitive:
+        return held[0], held[1]
+    raise pickle.PicklingError(f"no module of {sorted(_PRIMITIVE_PACKAGES)} binds the primitive "
+                               f"{primitive.name}")
+
+
+def _bound_primitive(name: str, module: str, attribute: str) -> jcore.Primitive:
+    """The primitive `module.attribute` binds, which a carried program names `name`."""
+    primitive = getattr(importlib.import_module(module), attribute)
+    if not isinstance(primitive, jcore.Primitive) or primitive.name != name:
+        raise pickle.UnpicklingError(f"{module}.{attribute} binds no primitive {name}")
+    return primitive
 
 
 _LAX = jax.lax

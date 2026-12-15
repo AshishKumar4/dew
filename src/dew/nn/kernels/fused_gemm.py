@@ -492,15 +492,15 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     # The program's names lifted first (`_named`): the algebra's rewriting reads a name as an identity.
     staged, names = _named(staged, values, acc, traced)
     staged, values = _scalars_lifted(staged, values, acc)
-    written, staged, program = _rewritten_consumer(staged, values, acc)
+    rewritten = _rewritten_consumer(staged, values, acc)
     axes = _stage(EPILOGUE, Refusal('scalar_prefetch', "the consumer reads scalar prefetch") if prefetch
-                  else last if isinstance(last, Refusal) else _axes(staged, values, acc))
+                  else last if isinstance(last, Refusal) else _axes(rewritten.inlined, values, acc))
     if axes is None:
         # A consumer the launch takes not runs after the plain product, XLA's, unpriced, the program's
         # names where it wrote them.
-        return _rewritten_consumer(consumer, given, acc)[0](given, plain())
+        return _rewritten_consumer(consumer, given, acc).written(given, plain())
     epilogue, sides, dtypes, out_forms, outputs, scale, program, out_treedef = _launched_epilogue(
-        staged, written, program, values, axes, names, acc, last, given)
+        rewritten, values, axes, names, acc, last, given)
     several = any((out_forms is not None, len(dtypes) > 1))
     if scatter is not None:
         # Epilogue runs before scatter: align post-scatter `'rows'` sides to pre-scatter row order.
@@ -535,7 +535,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     return jax.tree.unflatten(out_treedef, consumed)[0]
 
 
-def _launched_epilogue(staged, written, program, values, axes: tuple, names: tuple, acc, last, given):
+def _launched_epilogue(rewritten: "_Rewritten", values, axes: tuple, names: tuple, acc, last, given):
     """The consumer as the launch's epilogue (`_product`'s): its hook, side operands, outputs' dtypes and
     forms, the count of its outputs before the named values, the tensor scale it reads (NVFP4's quantizing
     stage; none else), the program its launch prices and states, and its outputs' tree. Its stage and
@@ -545,6 +545,7 @@ def _launched_epilogue(staged, written, program, values, axes: tuple, names: tup
     (`QuantizeStage.rows`), its outputs stored in the stage's forms; a summing one's (`Summing`) its summed
     value stored summed (`SUMMED`), fp32. Outputs in forms are a call's several, as every route stores a
     form only so (`gemm_xla`'s `stored_all`)."""
+    staged, program = rewritten.inlined, rewritten.flat
     leaves, treedef = jax.tree.flatten(values)
     out_leaves, out_treedef = jax.tree.flatten(jax.eval_shape(staged, values, acc))
     value_types = tuple(jax.typeof(leaf) for leaf in leaves)
@@ -557,8 +558,7 @@ def _launched_epilogue(staged, written, program, values, axes: tuple, names: tup
     # Each value the program names (`checkpoint_name`) an output of the launch's, a residual of its
     # derivative under that name (`gemm`'s `named`), the consumer's outputs then the named values (`_named`).
     outputs = len(out_leaves) - len(names)
-    declared = _declared(functools.partial(_tiled, staged, treedef, value_types, kept, out_treedef, acc),
-                         written, treedef, out_treedef, acc, value_types, kept)
+    declared = _Epilogue(rewritten, treedef, value_types, kept, out_treedef, acc)
     out_forms, scale = None, ()
     if isinstance(last, LastStage):
         dtypes = last.stored(dtypes)
@@ -900,7 +900,7 @@ def stated_epilogue(consumer, values: tuple, acc) -> tuple:
     shapes and dtypes `values` and `acc` give. The one statement a live call's epilogue and a receipt's
     declared one (`grouped_cells.Epilogue`) are both keyed by."""
     named, _ = _named(consumer, values, acc)
-    return consumer_form(_rewritten_consumer(named, values, acc)[2], len(jax.tree.leaves(values)))
+    return consumer_form(_rewritten_consumer(named, values, acc).flat, len(jax.tree.leaves(values)))
 
 
 def stated_prologue(producer, values: tuple) -> tuple:
@@ -922,32 +922,84 @@ def stated_prologue(producer, values: tuple) -> tuple:
     return stated[0]
 
 
-def _rewritten_consumer(consumer, values, acc) -> tuple[Callable, Callable, jax_core.Jaxpr]:
+def _rewritten_consumer(consumer, values, acc) -> "_Rewritten":
     """The consumer as the algebra pass rewrites it (docs/design/algebra.md §2), traced and rewritten once at
-    the whole product `acc` beside its captured `values`, evaluated two ways from that one program: as
-    written, each call it makes kept, its declared tangent its derivative (`_declared`), what XLA runs whole
-    where the kernels refuse it; and inlined, its calls opened once and run in it (`programs.flattened`: a
-    marked span's, Dew's one logistic in a gated product's arithmetic, as a kernel's body lowers a call),
-    where the fuser has no rule to tile a call (`_pulled`): the program the analysis tiles (`_axes`) and the
-    epilogue runs on each tile (`_tiled`, pulled at the whole product), as the producer's stage is (`_split`).
-    That flat program is also the one whose work a launch prices (`Region.consumers`, a fused multiply-add
-    across a call one) and whose form its epilogue states (`hooks.consumer_form`), returned third: never
-    traced again nor opened twice."""
-
+    the whole product `acc` beside its captured `values`, its calls opened once (`_Rewritten`)."""
     closed, shapes = jax.make_jaxpr(algebra.rewritten(consumer), return_shape=True)(values, acc)
-    structure = jax.tree.structure(shapes)
+    return _Rewritten(programs.flattened(closed.jaxpr)[0], jax.tree.structure(shapes), closed)
 
-    def written(values, acc):
-        return jax.tree.unflatten(structure, jax_core.jaxpr_as_fun(closed)(*jax.tree.leaves((values, acc))))
 
-    # Its calls opened once (`programs.flattened`): the program its epilogue evaluates and its launch prices
-    # (a second opener of its own walked the same calls again).
-    flat = programs.flattened(closed.jaxpr)[0]
+@dataclasses.dataclass(frozen=True, eq=False)
+class _Rewritten:
+    """A consumer's program as the algebra pass rewrote it (`closed`, `_rewritten_consumer`'s) and its
+    outputs' tree, evaluated two ways from that one program: as written, each call it makes kept, its declared
+    tangent its derivative (`_declared`), what XLA runs whole where the kernels refuse it; and inlined, its
+    calls opened once and run in it (`flat`, `programs.flattened`: a marked span's, Dew's one logistic in a
+    gated product's arithmetic, as a kernel's body lowers a call), where the fuser has no rule to tile a call
+    (`_pulled`): the program the analysis tiles (`_axes`) and the epilogue runs on each tile (`_tiled`, pulled
+    at the whole product), as the producer's stage is (`_split`). That flat program is also the one whose work
+    a launch prices (`Region.consumers`, a fused multiply-add across a call one) and whose form its epilogue
+    states (`hooks.consumer_form`): never traced again nor opened twice. Pickled as its flat program alone
+    (`programs.pickled`) and its tree, which a lowering worker's launch runs (`templates.lowering_workers`):
+    its calls' custom derivatives are rules of the process that traced them, which no pickle carries, and a
+    worker certifies no GEMM launch as reverse mode runs it (`tuning.KernelOp.CARRIES_DERIVATIVE`): there its
+    program as written is None."""
 
-    def inlined(values, acc):
-        return jax.tree.unflatten(structure, _evaluated(flat, closed.consts, jax.tree.leaves((values, acc))))
+    flat: jax_core.Jaxpr = dataclasses.field(repr=False)
+    structure: Any
+    closed: jax_core.Jaxpr | None = dataclasses.field(default=None, repr=False)
 
-    return written, inlined, flat
+    def __reduce__(self):
+        return _rewritten_back, (programs.pickled(self.flat), self.structure)
+
+    def written(self, values, acc):
+        """Its program as written, each call kept, in the process that traced it."""
+        if self.closed is None:
+            raise NotImplementedError("a consumer's program as written, its calls' custom derivatives among "
+                                      "it, is its tracing process's alone: a lowering worker runs its flat "
+                                      "program")
+        leaves = jax.tree.leaves((values, acc))
+        return jax.tree.unflatten(self.structure, jax_core.jaxpr_as_fun(self.closed)(*leaves))
+
+    def inlined(self, values, acc):
+        """Its program, its calls run in it (`flat`)."""
+        leaves = jax.tree.leaves((values, acc))
+        return jax.tree.unflatten(self.structure, _evaluated(self.flat, self.flat.consts, leaves))
+
+
+def _rewritten_back(carried: bytes, structure) -> _Rewritten:
+    """A `_Rewritten` a pickle carried (`_Rewritten.__reduce__`): its flat program alone."""
+    return _Rewritten(programs.unpickled(carried), structure)
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class _Epilogue:
+    """A launch's epilogue (`_launched_epilogue`'s): the consumer (`rewritten`) on a tile and its sides'
+    (`_tiled`), its derivative the consumer's as written, bound once a process (`_declared`). Pickled as the
+    consumer and its operands' trees and types, from which a lowering worker binds it alike
+    (`templates.lowering_workers`), never as the binding's closures, which no pickle carries."""
+
+    rewritten: _Rewritten
+    treedef: Any
+    value_types: tuple
+    kept: tuple
+    out_treedef: Any
+    acc: jax.ShapeDtypeStruct
+
+    def __reduce__(self):
+        return type(self), (self.rewritten, self.treedef, self.value_types, self.kept, self.out_treedef,
+                            self.acc)
+
+    @functools.cached_property
+    def bound(self) -> Callable:
+        """The epilogue as `_declared` binds it."""
+        tiled = functools.partial(_tiled, self.rewritten.inlined, self.treedef, self.value_types, self.kept,
+                                  self.out_treedef, self.acc)
+        return _declared(tiled, self.rewritten.written, self.treedef, self.out_treedef, self.acc,
+                         self.value_types, self.kept)
+
+    def __call__(self, acc, *tiles):
+        return self.bound(acc, *tiles)
 
 
 def _declared(tiled, written, treedef, out_treedef, whole: jax.ShapeDtypeStruct, value_types: tuple,
