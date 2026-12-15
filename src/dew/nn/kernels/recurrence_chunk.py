@@ -2138,7 +2138,8 @@ class ScanCase:
     width and chunk (`widths`, padded, `scan_widths`), the platform the TPU's Pallas scan builds for, None
     where it does not take the scan (`ssd_kernel_platform`), and as the delta rule's case reads them
     (`PortCase`) the recurrence template's implementations bound to the call (`call`), the device's
-    instruction family (`family`), the product (`product`) and whether it is forked (`forked`)."""
+    instruction family (`family`) and generation (`device`), the product (`product`) and whether it is forked
+    (`forked`)."""
 
     varying: bool
     dtype: np.dtype
@@ -2146,6 +2147,7 @@ class ScanCase:
     tpu: str | None
     call: base.Call | None = None
     family: str | None = None
+    device: str | None = None
     product: str = 'forward'
     forked: bool = False
     readout: bool = True
@@ -2193,14 +2195,21 @@ TPU_SCAN_SUPPORTS: tuple[Requirement[ScanCase], ...] = (
 TPU_SCAN = Kernel('tpu', TPU_SCAN_SUPPORTS)
 """The TPU's Pallas scan of a rated scan (`TPU_SCAN_SUPPORTS`)."""
 
+FORWARD_TPUS = frozenset({'v5e'})
+"""The TPU generations where the template's rated scan ran a forward alone ahead of the portable math:
+Nemotron-H 4B's SSD at 2,048 tokens on a v5e in 3.80 ms against 7.12. Its training there, 15.13 ms against
+the TPU's Pallas scan's 15.40, is no lead to move it off the scan."""
+
 TPU_RATED: Requirement[ScanCase] = Requirement(
-    'tpu', lambda case: case.family != 'tpu' or (case.product != 'forward'
-                                                  and TPU_SCAN.refused(case) is not None),
-    "a rated scan on a TPU the TPU's Pallas scan trains, or a forward alone: on a v6e the scan trains faster "
-    "than the template and the portable math runs a forward fastest", row='ledger 16586', kind='measured')
-"""The template's rated scan on a TPU core: a training call the TPU's Pallas scan does not take, each of its
-requirements read (its geometry, and its chunk, row 16596), where the template still trains an order of
-magnitude faster than the portable math."""
+    'tpu', lambda case: case.family != 'tpu' or (
+        case.device in FORWARD_TPUS if case.product == 'forward' else TPU_SCAN.refused(case) is not None),
+    "a rated scan on a TPU the TPU's Pallas scan trains, or a forward alone off the TPUs the template's "
+    "forward led (`FORWARD_TPUS`): on a v6e the scan trains faster than the template and the portable math "
+    "runs a forward fastest", row='ledger 16586', kind='measured')
+"""The template's rated scan on a TPU core: a forward alone on a TPU whose timing it led (`FORWARD_TPUS`),
+and a training call the TPU's Pallas scan does not take, each of its requirements read (its geometry, and
+its chunk, row 16596), where the template still trains an order of magnitude faster than the portable
+math."""
 
 
 def scan_case(x, B, chunk_size: int, *, padded: bool = False, call: base.Call | None = None,
@@ -2216,11 +2225,11 @@ def scan_case(x, B, chunk_size: int, *, padded: bool = False, call: base.Call | 
     widths = (x.shape[-1], B.shape[-1], chunk_size)
     if padded:
         widths = (scan_widths(widths[0]), scan_widths(widths[1]), chunk_size)
-    _, family = _template_device()
+    device, family = _template_device()
     tpu = (ssd_kernel_platform(chunk_size, widths[0], widths[1], dtype=at_least_fp32(dtype), tables=tables)
            if generation.backend() == 'tpu' else None)
     return ScanCase(varying=bool(jax.typeof(x).mat.varying), dtype=dtype, widths=widths, tpu=tpu, call=call,
-                    family=family, product=product, forked=forked)
+                    family=family, device=device, product=product, forked=forked)
 
 
 def fast_rounding(dtype) -> bool:
@@ -2304,7 +2313,8 @@ and chunks, none of the port's Triton blocks), Dew's port of mamba_ssm's kernels
 any GPU Dew's Triton kernels run on, the TPU's Pallas scan where its tiling covers the geometry, else the
 portable math, which a GPU that names no kernel would otherwise reach at tens of times the port's step.
 The template precedes the port because it trained and ran forward faster than the port on every GPU and
-shape timed against it; on a TPU it takes only the training calls the TPU's scan does not (`TPU_RATED`). It
+shape timed against it; on a TPU it takes the training calls the TPU's scan does not, and a forward alone
+where it led the portable math (`TPU_RATED`). It
 trains the
 rated scan's bf16 calls under either forms, its intermediates in fp32's three parts under the accurate ones,
 and an fp32 call under the fast forms (`mainloop_backward.fast_backward_form`); an fp32 call under the
