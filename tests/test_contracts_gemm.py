@@ -1164,7 +1164,7 @@ ROUTES = np.asarray([3, 0, 5, 1, 4, 2], np.int32)
 
 
 ROUTED_KERNELS = ("xla", "pallas")
-"""The routed sums' kernels (`moe.ROUTED`): XLA's gather and reduction, and the rows' launches, interpreted
+"""The routed sums' kernels (`routed.ROUTED`): XLA's gather and reduction, and the rows' launches, interpreted
 as an H100 runs them (`rows.gather_sum`, `rows.gather_dot`)."""
 
 
