@@ -896,6 +896,16 @@ def _implied_collectives(mesh: Mesh, rows: tuple[str, ...], split: set[str]) -> 
     return implied
 
 
+class Overfull(LayoutRefused):
+    """A state some device would hold more of than it has (`Layout.validate`): the bytes the device furthest
+    over holds past its room (`short`) and its bytes of each field of the state (`fields`), which a layout
+    keeping some of them in the host's memory frees (`dew.training.streaming`)."""
+
+    def __init__(self, message: str, short: int, fields: Mapping[str, int]):
+        super().__init__(message)
+        self.short, self.fields = short, dict(fields)
+
+
 def _refuse_overfull(held: list[tuple[str, frozenset[int], int]], device_bytes: Mapping[int, int],
                      limits: Mapping[int, int]) -> None:
     """Refuse a state some device would hold more of than its `limits`, naming the device
@@ -909,12 +919,12 @@ def _refuse_overfull(held: list[tuple[str, frozenset[int], int]], device_bytes: 
         if fullest in ids:
             fields[field] += size
     parts = ", ".join(f"{field} {size / 2 ** 30:.2f}" for field, size in fields.most_common())
-    raise LayoutRefused(
+    raise Overfull(
         f"device {fullest} would hold {device_bytes[fullest] / 2 ** 30:.2f} GiB of the state between steps "
         f"({parts} GiB), over the {limits[fullest] / 2 ** 30:.2f} GiB it has. Split the state over more "
         f"devices (a larger fsdp axis), keep the optimizer state and the EMA in pinned host memory "
         f"(Layout(host=('opt_state', 'ema'))), or keep Adam's moments in bfloat16 "
-        f"(AdamW(state_dtype='bfloat16'))")
+        f"(AdamW(state_dtype='bfloat16'))", device_bytes[fullest] - limits[fullest], fields)
 
 
 def placeable(field) -> bool:
