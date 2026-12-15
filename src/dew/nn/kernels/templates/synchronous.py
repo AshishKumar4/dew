@@ -50,8 +50,15 @@ _STORES = ("stored", "refs")
 
 
 def _frozen(value):
-    """`value` as a key states it (`Synchronous.state`): a list as a tuple, a set as a frozenset."""
-    return tuple(value) if isinstance(value, list) else frozenset(value) if isinstance(value, set) else value
+    """`value` as a key states it (`Synchronous.state`): a list as a tuple, a set as a frozenset, a dictionary
+    as its items in their order, each part frozen alike."""
+    if isinstance(value, list | tuple):
+        return tuple(_frozen(each) for each in value)
+    if isinstance(value, set | frozenset):
+        return frozenset(_frozen(each) for each in value)
+    if isinstance(value, dict):
+        return tuple((key, _frozen(each)) for key, each in value.items())
+    return value
 
 
 @dataclasses.dataclass
@@ -73,21 +80,22 @@ class Synchronous:
     fenced: tuple[float, frozenset] | None = None
 
     def copied(self) -> "Synchronous":
-        """Its copy, each field's list or set its own, so no two counts share one (a scan's count replayed,
-        `scan_counts`)."""
-        return Synchronous(**{field.name: copy.copy(getattr(self, field.name))
-                              for field in dataclasses.fields(self)})
+        """Its copy, each field's list, set or dictionary its own, so no two counts share one (a scan's count
+        replayed, `scan_counts`)."""
+        return type(self)(**{field.name: copy.copy(getattr(self, field.name))
+                             for field in dataclasses.fields(self)})
 
     def state(self, *, stores: bool = True) -> tuple:
-        """Every field as a key states it (a list as a tuple, a set as a frozenset); its stores since its last
-        fence (`stored`, `refs`) left out where not `stores`: a count reading none of them (`apart`)."""
+        """Every field as a key states it (`_frozen`: a list as a tuple, a set as a frozenset, a dictionary as
+        its items); its stores since its last fence (`stored`, `refs`) left out where not `stores`: a count
+        reading none of them (`apart`)."""
         return tuple(_frozen(getattr(self, field.name)) for field in dataclasses.fields(self)
                      if stores or field.name not in _STORES)
 
     def apart(self) -> "Synchronous":
         """Its stores since its last fence set aside, returned in a state of their own: its count's next
         stores counted from none, `joined` to them after."""
-        aside = Synchronous(stored=self.stored, refs=self.refs)
+        aside = type(self)(stored=self.stored, refs=self.refs)
         self.stored, self.refs = 0.0, set()
         return aside
 

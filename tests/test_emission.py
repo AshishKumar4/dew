@@ -2,6 +2,7 @@
 counted from its body, as each warpgroup runs it."""
 
 
+import dataclasses
 import functools
 import operator
 
@@ -27,6 +28,7 @@ from dew.nn.kernels.templates import (
     operation_work,
     scan_counts,
     swizzling,
+    synchronous,
 )
 from dew.nn.kernels.templates.cost import Chain, Stated, Work
 from dew.nn.nested import nested
@@ -461,6 +463,24 @@ def test_a_scan_counted_again_at_its_key_replays_its_count_as_its_trips_count_it
             trip_by_trip = _kernel_counted(_staged_walk, tile, right, out_type=_TILE)
     assert counted == trip_by_trip
     assert replayed and len(set(map(id, replayed))) < len(replayed), replayed
+
+
+def test_a_warpgroups_synchronous_state_keys_and_copies_whatever_its_fields_hold():
+    """A warpgroup's synchronous state with a field holding a dictionary of lists beside its own (a load
+    model's pending loads, as one composes it): its state is a key a scan's count is held by
+    (`scan_counts.key`), its dictionary's items in their order, and its copy's dictionary its own. Its key
+    held the dictionary itself, which no dictionary of scans can hold (`TypeError`)."""
+    @dataclasses.dataclass
+    class Loading(synchronous.Synchronous):
+        loads: dict = dataclasses.field(default_factory=dict)
+
+    held = Loading(loads={"first": [1.0], "second": [2.0]})
+    scans = {held.state(): "counted"}
+    assert scans[Loading(loads={"first": [1.0], "second": [2.0]}).state()] == "counted"
+    assert Loading(loads={"second": [2.0], "first": [1.0]}).state() not in scans
+    copied = held.copied()
+    copied.loads["third"] = []
+    assert type(copied) is Loading and "third" not in held.loads
 
 
 def _landing_stages(o_ref, tile, half, barrier):
