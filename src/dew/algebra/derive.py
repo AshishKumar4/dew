@@ -1024,9 +1024,9 @@ def _lag_cancels(region: terms.Region, reductions: tuple[Term, ...], lag: float)
             elif isinstance(arg, int) and not isinstance(arg, bool):
                 int_arg = arg
             elif isinstance(arg, tuple):
-                ints = [item for item in arg if isinstance(item, int) and not isinstance(item, bool)]
-                if len(ints) == len(arg):
-                    int_vec_arg = ints
+                axes = [axis for axis in arg if isinstance(axis, int) and not isinstance(axis, bool)]
+                if len(axes) == len(arg):
+                    int_vec_arg = axes
         dtype = region.dtypes.get(named)
         node_id = len(nodes)
         ids[named] = node_id

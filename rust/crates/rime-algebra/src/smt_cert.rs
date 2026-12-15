@@ -745,7 +745,9 @@ mod tests {
             families: vec![RuleFamilySpec {
                 name: "double negation",
                 rules: vec![RuleSpec::rewrite(
-                    x.clone().term_unary("neg", p.clone()).term_unary("neg", p),
+                    x.clone()
+                        .term_unary(Expr::str("neg"), p.clone())
+                        .term_unary(Expr::str("neg"), p),
                     x,
                     vec![],
                 )],

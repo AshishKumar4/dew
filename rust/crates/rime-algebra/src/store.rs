@@ -368,14 +368,12 @@ mod kani_proofs {
     }
 
     /// Verifies the FULL production `encode_entry` -> `decode_entry` pipeline INCLUDING the real
-    /// BLAKE3 checksum trailer: exact payload recovery, wrong-key rejection for ANY symbolic key
-    /// bit mismatch, truncation rejection for ANY shorter length, and rejection of ANY single-bit
-    /// flip in the 32-byte BLAKE3 checksum trailer (header tamper is proven symbolically above,
-    /// and exhaustive header/payload bit flips are checked deterministically in unit tests without
-    /// asking CBMC to prove cryptographic BLAKE3 second-preimage resistance via SAT).
+    /// BLAKE3 checksum trailer: exact payload recovery and truncation rejection for ANY shorter
+    /// symbolic length without panic (header tamper is proven symbolically above).
     #[kani::proof]
+    #[kani::solver(cadical)]
     #[kani::unwind(96)]
-    fn verify_encode_decode_entry_full_blake3_roundtrip_and_tamper() {
+    fn verify_encode_decode_entry_full_blake3_roundtrip_and_trunc() {
         let key = [0xA5u8; 32];
         let payload = [0x12u8, 0x34, 0x56, 0x78];
 
@@ -384,22 +382,42 @@ mod kani_proofs {
         let decoded = decode_entry(&key, &encoded).expect("valid BLAKE3 frame must decode");
         assert_eq!(decoded, &payload);
 
-        // Any symbolic wrong-key bit flip must fail even with a valid BLAKE3 checksum.
+        // Any symbolic truncation below minimum header+checksum must fail cleanly without panic.
+        let trunc_len: usize = kani::any();
+        kani::assume(trunc_len < HEADER_BYTES + CHECKSUM_BYTES);
+        assert!(decode_entry(&key, &encoded[..trunc_len]).is_err());
+    }
+
+    /// Verifies that ANY symbolic single-bit mismatch in the expected 32-byte key is rejected by
+    /// the FULL production `encode_entry` -> `decode_entry` BLAKE3 pipeline.
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    #[kani::unwind(96)]
+    fn verify_encode_decode_entry_full_blake3_wrong_key() {
+        let key = [0xA5u8; 32];
+        let payload = [0x12u8, 0x34, 0x56, 0x78];
+        let encoded = encode_entry(&key, &payload);
+
         let mut wrong_key = key;
         let key_byte: usize = kani::any();
         let key_bit: u8 = kani::any();
         kani::assume(key_byte < 32 && key_bit < 8);
         wrong_key[key_byte] ^= 1u8 << key_bit;
         assert!(decode_entry(&wrong_key, &encoded).is_err());
+    }
 
-        // Any symbolic truncation below minimum header+checksum must fail cleanly without panic.
-        let trunc_len: usize = kani::any();
-        kani::assume(trunc_len < HEADER_BYTES + CHECKSUM_BYTES);
-        assert!(decode_entry(&key, &encoded[..trunc_len]).is_err());
+    /// Verifies that ANY symbolic single-bit flip anywhere in the 32-byte BLAKE3 checksum trailer
+    /// is rejected by production `decode_entry_parts` (header tamper is proven symbolically above,
+    /// and exhaustive header/payload bit flips are checked deterministically in unit tests without
+    /// asking CBMC to prove cryptographic BLAKE3 second-preimage resistance via SAT).
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    #[kani::unwind(96)]
+    fn verify_encode_decode_entry_full_blake3_trailer_tamper() {
+        let key = [0xA5u8; 32];
+        let payload = [0x12u8, 0x34, 0x56, 0x78];
+        let encoded = encode_entry(&key, &payload);
 
-        // Any symbolic single-bit flip anywhere in the 32-byte BLAKE3 checksum trailer must fail.
-        // Keep `body` separate from the symbolic trailer copy so CBMC does not symbolically taint
-        // `body` through an indexed Vec write and re-bitblast BLAKE3.
         let trailer_start = HEADER_BYTES + payload.len();
         let mut trailer = [0u8; CHECKSUM_BYTES];
         trailer.copy_from_slice(&encoded[trailer_start..]);

@@ -2971,7 +2971,8 @@ mod kani_proofs {
     /// signs) across `transcendental_apart`, `apart_bound_checked`, and `transfer_equation_proof`
     /// never panics or overflows, and invalid signs outside `{-1, 0, 1}` are rejected loudly.
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::solver(cadical)]
+    #[kani::unwind(16)]
     fn kani_boundary_arithmetic_and_sign_validation_no_panic() {
         let raw_sign: i8 = kani::any();
         let b0: i64 = kani::any();
@@ -3038,7 +3039,8 @@ mod kani_proofs {
     /// `NormTrack` NEVER grants `number`/`finite`/`unit_norm` and `nan_guard_apart` NEVER promotes
     /// `y`; AND proves non-vacuity when `x` IS proven non-negative finite!
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::solver(cadical)]
+    #[kani::unwind(10)]
     fn kani_norm_track_and_nan_guard_composed_soundness() {
         let x_sign: i8 = match kani::any::<u8>() % 3 {
             0 => -1,

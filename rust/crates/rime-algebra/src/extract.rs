@@ -17,14 +17,29 @@ pub const FEASIBLE_SLACK: f64 = 1e-6;
 /// Order-independent exact floating-point accumulator (Shewchuk 1997 `Grow-Expansion` with
 /// exact round-to-nearest finalization matching Python `math.fsum`).
 ///
-/// Guarantees that for any finite non-negative summands and any subset `A ⊆ B` summed in any
-/// order, `finish(A) <= finish(B)` with **zero** summation-order ULP drift. Shared across
+/// Stores up to 4 non-overlapping partials inline (zero heap allocation on the common path) and
+/// spills arbitrarily many additional partials to `overflow` with zero static cap. Guarantees that
+/// for any finite non-negative summands and any subset `A ⊆ B` summed in any order,
+/// `finish(A) <= finish(B)` with **zero** summation-order ULP drift. Shared across
 /// `ExtractGraph::price_chosen`, `RegionPriceSpec::sum_nodes_to_cost`, `ChunkPriceSpec`, and
 /// `MilpSession` so solving, pruning, and reporting use one exact canonical accumulator.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ExactSum {
-    partials: Vec<f64>,
+    inline: [f64; 4],
+    overflow: Vec<f64>,
+    len: usize,
     non_finite: f64,
+}
+
+impl Default for ExactSum {
+    fn default() -> Self {
+        Self {
+            inline: [0.0; 4],
+            overflow: Vec::new(),
+            len: 0,
+            non_finite: 0.0,
+        }
+    }
 }
 
 impl ExactSum {
@@ -34,41 +49,81 @@ impl ExactSum {
     }
 
     #[inline]
+    fn get(&self, idx: usize) -> f64 {
+        if idx < 4 {
+            self.inline[idx]
+        } else {
+            self.overflow[idx - 4]
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, idx: usize, val: f64) {
+        if idx < 4 {
+            self.inline[idx] = val;
+        } else {
+            self.overflow[idx - 4] = val;
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, val: f64) {
+        if self.len < 4 {
+            self.inline[self.len] = val;
+        } else {
+            self.overflow.push(val);
+        }
+        self.len += 1;
+    }
+
+    #[inline]
+    fn truncate(&mut self, new_len: usize) {
+        self.overflow.truncate(new_len.saturating_sub(4));
+        self.len = new_len;
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.overflow.clear();
+        self.len = 0;
+    }
+
+    #[inline]
     pub fn add(&mut self, mut x: f64) {
         if x == 0.0 {
             return;
         }
         if !x.is_finite() {
             self.non_finite += x;
-            self.partials.clear();
+            self.clear();
             return;
         }
         if self.non_finite != 0.0 || self.non_finite.is_nan() {
             return;
         }
         let mut write = 0usize;
-        let len = self.partials.len();
+        let len = self.len;
         for read in 0..len {
-            let mut y = self.partials[read];
+            let mut y = self.get(read);
             if x.abs() < y.abs() {
                 std::mem::swap(&mut x, &mut y);
             }
             let hi = x + y;
             if !hi.is_finite() {
                 self.non_finite += hi;
-                self.partials.clear();
+                self.clear();
                 return;
             }
             let lo = y - (hi - x);
             if lo != 0.0 {
-                self.partials[write] = lo;
+                self.set(write, lo);
                 write += 1;
             }
             x = hi;
         }
-        self.partials.truncate(write);
+        self.truncate(write);
         if x != 0.0 {
-            self.partials.push(x);
+            self.push(x);
         }
     }
 
@@ -77,21 +132,21 @@ impl ExactSum {
         if self.non_finite != 0.0 || self.non_finite.is_nan() {
             return self.non_finite;
         }
-        let mut n = self.partials.len();
+        let mut n = self.len;
         if n == 0 {
             return 0.0;
         }
-        let mut hi = self.partials[n - 1];
+        let mut hi = self.get(n - 1);
         n -= 1;
         while n > 0 {
             let x = hi;
-            let y = self.partials[n - 1];
+            let y = self.get(n - 1);
             n -= 1;
             hi = x + y;
             let lo = y - (hi - x);
             if lo != 0.0 {
                 if n > 0 {
-                    let next = self.partials[n - 1];
+                    let next = self.get(n - 1);
                     if (lo < 0.0 && next < 0.0) || (lo > 0.0 && next > 0.0) {
                         let nudged = lo * 2.0;
                         let maybe = hi + nudged;
@@ -1051,31 +1106,21 @@ pub fn build_milp_base(graph: &ExtractGraph, root: usize) -> SparseMilpBase {
     }
 }
 
-/// Exact multi-level DAG extraction via native Rust branch-and-bound sharing the exact same
-/// reachable-DAG objective `price_nodes` as greedy, checked, and MILP extraction.
-///
-/// When `greedy_seed` is provided (e.g. checked extraction), preserves that exact checked candidate
-/// both as the initial upper bound and as `greedy_fallback` on budget exhaustion.
-pub fn extract_exact_dag_with<F>(
+/// Core dense branch-and-bound solver operating directly on flat `Vec<Option<usize>>` choice
+/// slices (zero `BTreeMap` allocations). Returns `Some((best_choices, best_cost))` when solved
+/// within `step_budget`, or `None` when the step budget is exhausted.
+fn extract_exact_dag_dense_core<F>(
     graph: &ExtractGraph,
     root: usize,
     step_budget: usize,
-    greedy_seed: Option<ExtractionResult>,
-    mut price_nodes: F,
-) -> Option<ExactExtraction>
+    best_choices: Vec<Option<usize>>,
+    best_cost: MultiLevelCost,
+    price_nodes: F,
+) -> Option<(Vec<Option<usize>>, MultiLevelCost)>
 where
     F: FnMut(&[usize]) -> MultiLevelCost,
 {
-    let greedy = match greedy_seed {
-        Some(seed) => seed,
-        None => extract_greedy_dag_with(graph, root, &mut price_nodes)?,
-    };
-    let best_cost = greedy.total_cost.clone();
     let num_classes = graph.num_classes;
-    let mut best_choices: Vec<Option<usize>> = vec![None; num_classes];
-    for (&cls, &nid) in &greedy.chosen_by_class {
-        best_choices[cls] = Some(nid);
-    }
 
     // Sort candidate nodes per class by immediate cost ascending so optimal branches appear first.
     let mut sorted_nodes: Vec<Vec<usize>> = graph.class_nodes.clone();
@@ -1117,6 +1162,8 @@ where
         visit_epoch: u32,
         visited: Vec<u32>,
         acyc_stack: Vec<usize>,
+        leaf_children: Vec<&'a [usize]>,
+        leaf_present: Vec<bool>,
         leaf_nodes: Vec<usize>,
         price_nodes: F,
     }
@@ -1156,19 +1203,21 @@ where
         }
 
         let Some(idx) = pick_idx else {
-            // Complete DAG! Verify acyclicity + reachability with flat arrays (zero BTreeMap
-            // allocations) and score with the exact reachable-DAG objective.
+            // Complete DAG! Verify acyclicity + reachability with preallocated flat arrays.
             let n = st.graph.num_classes;
             let empty: &[usize] = &[];
-            let mut children_of: Vec<&[usize]> = vec![empty; n];
-            let mut present = vec![false; n];
             for cls in 0..n {
                 if let Some(nid) = chosen[cls] {
-                    present[cls] = true;
-                    children_of[cls] = st.graph.nodes[nid].unique_children.as_slice();
+                    st.leaf_present[cls] = true;
+                    st.leaf_children[cls] = st.graph.nodes[nid].unique_children.as_slice();
+                } else {
+                    st.leaf_present[cls] = false;
+                    st.leaf_children[cls] = empty;
                 }
             }
-            if let Some(reach) = check_acyclic_dense(n, st.root, &children_of, &present) {
+            if let Some(reach) =
+                check_acyclic_dense(n, st.root, &st.leaf_children, &st.leaf_present)
+            {
                 st.leaf_nodes.clear();
                 for cls in 0..n {
                     if reach[cls]
@@ -1226,6 +1275,7 @@ where
         }
     }
 
+    let empty: &[usize] = &[];
     let mut st = SearchState {
         graph,
         sorted_nodes: &sorted_nodes,
@@ -1239,6 +1289,8 @@ where
         visit_epoch: 0,
         visited: vec![0u32; num_classes],
         acyc_stack: Vec::with_capacity(num_classes),
+        leaf_children: vec![empty; num_classes],
+        leaf_present: vec![false; num_classes],
         leaf_nodes: Vec::with_capacity(num_classes),
         price_nodes,
     };
@@ -1251,16 +1303,54 @@ where
     dfs(&mut st, &mut chosen, &mut chosen_vec, &mut needed, &mut in_needed);
 
     if st.exhausted {
+        None
+    } else {
+        Some((st.best_choices, st.best_cost))
+    }
+}
+
+/// Exact multi-level DAG extraction via native Rust branch-and-bound sharing the exact same
+/// reachable-DAG objective `price_nodes` as greedy, checked, and MILP extraction.
+///
+/// When `greedy_seed` is provided (e.g. checked extraction), preserves that exact checked candidate
+/// both as the initial upper bound and as `greedy_fallback` on budget exhaustion.
+pub fn extract_exact_dag_with<F>(
+    graph: &ExtractGraph,
+    root: usize,
+    step_budget: usize,
+    greedy_seed: Option<ExtractionResult>,
+    mut price_nodes: F,
+) -> Option<ExactExtraction>
+where
+    F: FnMut(&[usize]) -> MultiLevelCost,
+{
+    let greedy = match greedy_seed {
+        Some(seed) => seed,
+        None => extract_greedy_dag_with(graph, root, &mut price_nodes)?,
+    };
+    let mut seed_choices: Vec<Option<usize>> = vec![None; graph.num_classes];
+    for (&cls, &nid) in &greedy.chosen_by_class {
+        seed_choices[cls] = Some(nid);
+    }
+
+    let Some((best_choices, total_cost)) = extract_exact_dag_dense_core(
+        graph,
+        root,
+        step_budget,
+        seed_choices,
+        greedy.total_cost.clone(),
+        price_nodes,
+    ) else {
         let milp = build_milp_base(graph, root);
         return Some(ExactExtraction::NeedsExternalMilp {
             greedy_fallback: greedy,
             milp,
         });
-    }
+    };
 
     let mut chosen_by_class = BTreeMap::new();
     let mut chosen_nodes = Vec::new();
-    for (cls, slot) in st.best_choices.into_iter().enumerate() {
+    for (cls, slot) in best_choices.into_iter().enumerate() {
         if let Some(nid) = slot {
             chosen_by_class.insert(cls, nid);
             chosen_nodes.push(nid);
@@ -1270,7 +1360,7 @@ where
     Some(ExactExtraction::Solved(ExtractionResult {
         chosen_by_class,
         chosen_nodes,
-        total_cost: st.best_cost,
+        total_cost,
     }))
 }
 
@@ -1521,6 +1611,20 @@ mod tests {
         }
         assert_eq!(fwd.finish(), rev.finish());
         assert!(fwd.finish() > 1.0);
+
+        // Overflow beyond the 4-element inline buffer preserves exact Shewchuk cancellation
+        // and order-independence with zero static cap.
+        let wide = [1e120, 1e80, 1e40, 1.0, 1e-40, 1e-80, 1e-120, -1e120, -1e80, -1e40];
+        let mut s_fwd = ExactSum::new();
+        for &v in &wide {
+            s_fwd.add(v);
+        }
+        let mut s_rev = ExactSum::new();
+        for &v in wide.iter().rev() {
+            s_rev.add(v);
+        }
+        assert_eq!(s_fwd.finish(), 1.0);
+        assert_eq!(s_rev.finish(), 1.0);
     }
 }
 
@@ -1616,10 +1720,12 @@ mod kani_proofs {
         }
     }
 
-    /// Proves that `extract_exact_dag_with` on a 4-class branching shared-diamond e-graph with
-    /// arbitrary non-negative integer costs ALWAYS equals the exhaustive global optimum (never
-    /// falsely prunes a shared-choice diamond optimum even when seeded with the greedy trap).
+    /// Proves that `extract_exact_dag_dense_core` (called directly by `extract_exact_dag_with`)
+    /// on a 4-class branching shared-diamond e-graph with arbitrary non-negative integer costs
+    /// ALWAYS equals the exhaustive global optimum (never falsely prunes a shared-choice diamond
+    /// optimum even when seeded with the greedy trap).
     #[kani::proof]
+    #[kani::solver(cadical)]
     #[kani::unwind(10)]
     fn kani_branching_diamond_exact_extraction_matches_exhaustive() {
         let d1: u8 = kani::any();
@@ -1633,39 +1739,36 @@ mod kani_proofs {
             levels: vec![Level::new(vec![v as f64], 0.0, 0.0)],
         };
         let mut g = ExtractGraph::new(4, 1);
-        let n_root = g.add_node(0, "root", vec![1, 2], single(0));
-        let n_d1 = g.add_node(1, "direct1", vec![], single(d1));
-        g.add_node(1, "shared1", vec![3], single(u1));
-        let n_d2 = g.add_node(2, "direct2", vec![], single(d2));
-        g.add_node(2, "shared2", vec![3], single(u2));
-        g.add_node(3, "shared", vec![], single(sh));
+        let n_root = g.add_node(0, "r", vec![1, 2], single(0));
+        let n_d1 = g.add_node(1, "d1", vec![], single(d1));
+        g.add_node(1, "u1", vec![3], single(u1));
+        let n_d2 = g.add_node(2, "d2", vec![], single(d2));
+        g.add_node(2, "u2", vec![3], single(u2));
+        g.add_node(3, "s", vec![], single(sh));
 
-        // Seed B&B with the classic greedy-trap DAG (`direct1 + direct2`), proving B&B always
+        // Seed B&B with the classic greedy-trap DAG (`d1 + d2`), proving B&B always
         // explores and finds the exact global minimum over all 4 combinations.
-        let mut seed_map = BTreeMap::new();
-        seed_map.insert(0, n_root);
-        seed_map.insert(1, n_d1);
-        seed_map.insert(2, n_d2);
+        let seed_choices = vec![Some(n_root), Some(n_d1), Some(n_d2), None];
         let c_dd = (d1 as u16) + (d2 as u16);
-        let seed = ExtractionResult {
-            chosen_by_class: seed_map,
-            chosen_nodes: vec![n_root, n_d1, n_d2],
-            total_cost: MultiLevelCost {
-                levels: vec![Level::new(vec![c_dd as f64], 0.0, 0.0)],
-            },
+        let seed_cost = MultiLevelCost {
+            levels: vec![Level::new(vec![c_dd as f64], 0.0, 0.0)],
         };
 
-        let ExactExtraction::Solved(exact) =
-            extract_exact_dag_with(&g, 0, 128, Some(seed), |nodes| g.price_chosen(nodes)).unwrap()
-        else {
-            panic!("small 4-class diamond must solve within budget");
-        };
+        let (_, exact_cost) = extract_exact_dag_dense_core(
+            &g,
+            0,
+            128,
+            seed_choices,
+            seed_cost,
+            |nodes| g.price_chosen(nodes),
+        )
+        .expect("small 4-class diamond must solve within budget");
         // Exhaustive minimum over all 4 combinations of (class 1 choice, class 2 choice):
         let c_ds = (d1 as u16) + (u2 as u16) + (sh as u16);
         let c_sd = (u1 as u16) + (d2 as u16) + (sh as u16);
         let c_ss = (u1 as u16) + (u2 as u16) + (sh as u16);
         let gt_min = c_dd.min(c_ds).min(c_sd).min(c_ss) as f64;
-        assert_eq!(exact.total_cost.levels[0].valued(), gt_min);
+        assert_eq!(exact_cost.levels[0].valued(), gt_min);
     }
 
     /// Proves the monotonicity invariant required by `extract_exact_dag`'s branch-and-bound
@@ -1778,10 +1881,12 @@ mod kani_proofs {
         }
     }
 
-    /// Proves that `extract_exact_dag_with` on a 2-level 4-class branching shared-diamond e-graph
-    /// (including `2^-45` sub-epsilon level-0 gaps with reversed level-1 tiebreaks, seeded with
-    /// the suboptimal incumbent) ALWAYS equals the exhaustive 2-level lexicographic optimum.
+    /// Proves that `extract_exact_dag_dense_core` (called directly by `extract_exact_dag_with`)
+    /// on a 2-level 4-class branching shared-diamond e-graph (including `2^-45` sub-epsilon
+    /// level-0 gaps with reversed level-1 tiebreaks, seeded with the suboptimal incumbent) ALWAYS
+    /// equals the exhaustive 2-level lexicographic optimum.
     #[kani::proof]
+    #[kani::solver(cadical)]
     #[kani::unwind(10)]
     fn kani_two_level_diamond_exact_extraction_matches_exhaustive() {
         let eps = 2.0_f64.powi(-45);
@@ -1808,30 +1913,26 @@ mod kani_proofs {
         let v_sh = (sh_eps as f64) * eps;
 
         let mut g = ExtractGraph::new(4, 2);
-        let n_root = g.add_node(0, "root", vec![1, 2], two(0.0, 0.0));
-        let n_d1 = g.add_node(1, "direct1", vec![], two(v_d1, d1_l1 as f64));
-        let n_u1 = g.add_node(1, "shared1", vec![3], two(v_u1, u1_l1 as f64));
-        let n_d2 = g.add_node(2, "direct2", vec![], two(v_d2, d2_l1 as f64));
-        let n_u2 = g.add_node(2, "shared2", vec![3], two(v_u2, u2_l1 as f64));
-        let n_sh = g.add_node(3, "shared", vec![], two(v_sh, sh_l1 as f64));
+        let n_root = g.add_node(0, "r", vec![1, 2], two(0.0, 0.0));
+        let n_d1 = g.add_node(1, "d1", vec![], two(v_d1, d1_l1 as f64));
+        let n_u1 = g.add_node(1, "u1", vec![3], two(v_u1, u1_l1 as f64));
+        let n_d2 = g.add_node(2, "d2", vec![], two(v_d2, d2_l1 as f64));
+        let n_u2 = g.add_node(2, "u2", vec![3], two(v_u2, u2_l1 as f64));
+        let n_sh = g.add_node(3, "s", vec![], two(v_sh, sh_l1 as f64));
 
-        // Seed B&B with the direct1 + direct2 DAG.
-        let mut seed_map = BTreeMap::new();
-        seed_map.insert(0, n_root);
-        seed_map.insert(1, n_d1);
-        seed_map.insert(2, n_d2);
-        let seed_nodes = vec![n_root, n_d1, n_d2];
-        let seed = ExtractionResult {
-            chosen_by_class: seed_map,
-            total_cost: g.price_chosen(&seed_nodes),
-            chosen_nodes: seed_nodes,
-        };
+        // Seed B&B with the `d1 + d2` DAG.
+        let seed_choices = vec![Some(n_root), Some(n_d1), Some(n_d2), None];
+        let seed_cost = g.price_chosen(&[n_root, n_d1, n_d2]);
 
-        let ExactExtraction::Solved(exact) =
-            extract_exact_dag_with(&g, 0, 128, Some(seed), |nodes| g.price_chosen(nodes)).unwrap()
-        else {
-            panic!("2-level 4-class diamond must solve within budget");
-        };
+        let (_, exact_cost) = extract_exact_dag_dense_core(
+            &g,
+            0,
+            128,
+            seed_choices,
+            seed_cost,
+            |nodes| g.price_chosen(nodes),
+        )
+        .expect("2-level 4-class diamond must solve within budget");
 
         // Exhaustive 2-level lexicographic minimum across all 4 valid DAGs.
         let dags: [&[usize]; 4] = [
@@ -1847,6 +1948,6 @@ mod kani_proofs {
                 gt_best = c;
             }
         }
-        assert_eq!(exact.total_cost.cmp_exact(&gt_best), Ordering::Equal);
+        assert_eq!(exact_cost.cmp_exact(&gt_best), Ordering::Equal);
     }
 }
