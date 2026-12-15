@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, generations, lowers, runs
+from generation_support import COMPILES_ON_CPU, generations, lowers, runs as on_generation
 from reference_error import assert_as_exact, with_gradients
 from test_gemm_formed import FEATURES, HIDDEN, _draw
 
@@ -238,10 +238,10 @@ def _biased_policy(form: str) -> tuple:
 
 
 @pytest.mark.parametrize(("generation_name", "form", "stored"), [
-    pytest.param("sm90", "rounded", "float32", marks=runs("sm90")),
-    pytest.param("sm90", "plain", "float32", marks=runs("sm90")),
-    pytest.param("sm100", "plain", "bfloat16", marks=runs("sm100")),
-    pytest.param("sm103", "retained", "float32", marks=runs("sm103"))])
+    pytest.param("sm90", "rounded", "float32", marks=on_generation("sm90")),
+    pytest.param("sm90", "plain", "float32", marks=on_generation("sm90")),
+    pytest.param("sm100", "plain", "bfloat16", marks=on_generation("sm100")),
+    pytest.param("sm103", "retained", "float32", marks=on_generation("sm103"))])
 def test_a_biased_paired_mlp_adds_each_bias_in_its_epilogue_and_holds_check_1(generation_name, form, stored):
     """Row 16679: each projection's bias added in its product's epilogue (`fused_products`' `biases`: the
     gate's and up's in the paired product's, the down's in its own) in the epilogue form its remat policy
@@ -340,10 +340,10 @@ def test_wide_mlp_under_minimal_remat_holds_check_1_and_saves_wide_residual_only
 
 
 @pytest.mark.parametrize(("generation_name", "form", "stored", "up"), [
-    pytest.param("sm80", "packed", "float32", True, marks=runs("sm80")),
-    pytest.param("sm90", "saved", "bfloat16", True, marks=runs("sm90")),
-    pytest.param("sm90", "saved", "float32", False, marks=runs("sm90")),
-    pytest.param("sm100", "recomputed", "float32", True, marks=runs("sm100"))])
+    pytest.param("sm80", "packed", "float32", True, marks=on_generation("sm80")),
+    pytest.param("sm90", "saved", "bfloat16", True, marks=on_generation("sm90")),
+    pytest.param("sm90", "saved", "float32", False, marks=on_generation("sm90")),
+    pytest.param("sm100", "recomputed", "float32", True, marks=on_generation("sm100"))])
 def test_a_biased_wide_mlp_adds_its_interleaved_biases_in_its_epilogue_and_holds_check_1(
         generation_name, form, stored, up):
     """Row 16679: the gate's and up's biases interleaved as the wide matrix's columns are, added in the wide
@@ -711,9 +711,11 @@ def test_a_biased_fused_mlp_in_a_gathered_loop_runs_per_shard_and_sums_each_bias
         return params, rows, cotangent
 
     def looped(params, rows):
-        # The loop's copy: each kernel gathered whole and reduced, each bias replicated.
+        # The loop's copy: each kernel gathered whole and reduced, each bias replicated. The output is
+        # gathered whole, the type of the cotangent drawn for it.
         held = jax.tree.map(lambda leaf: gathered_over(leaf, split, {"fsdp"}), params)
-        return layer.apply({"params": held}, jax.sharding.reshard(rows, split))
+        out = layer.apply({"params": held}, jax.sharding.reshard(rows, split))
+        return jax.sharding.reshard(out, PartitionSpec())
 
     def under(kernel: str):
         def arm(*operands):

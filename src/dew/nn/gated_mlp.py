@@ -38,8 +38,7 @@ from dew.nn.kernels import gemm, projections, selection
 from dew.nn.kernels.generation import INHERENT, Choice, Route, chosen, gpu_target
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, Requirement, analysed, forced, select
 from dew.nn.kernels.targets import GpuTarget
-from dew.nn.kernels.templates.gemm import launched_whole, wide
-from dew.nn.kernels.templates.gemm import sides as hook_sides
+from dew.nn.kernels.templates.gemm import launched_whole, sides as hook_sides, wide
 from dew.nn.kernels.templates.gemm.hooks import ColumnLocal, hook_lowers
 from dew.nn.kernels.templates.hooks import NO_HOOK, FieldHook, Hook, Side
 from dew.nn.kernels.templates.product import declared
@@ -215,17 +214,19 @@ def _wide_bias(gate: Hook | None, up: Hook | None) -> Hook:
     """The gate's and up's biases (`_bias_epilogues`' hooks, None where one takes none) as the wide product's
     one epilogue adds them (`wide.Gated`'s `added`): their function, their sides interleaved as their
     kernels' columns are (`wide.interleaved`), a projection taking none adding -0.0 there, which leaves
-    each value as it is (`x + -0.0` is `x`, a zero's sign too); `NO_HOOK` where neither takes one. Two
-    biases are added alike (`_alike`, a requirement of the wide form)."""
-    if gate is None and up is None:
+    each value as it is (`x + -0.0` is `x`, a zero's sign too), one vector over the columns
+    (`('columns',)`), which reaches the epilogue at its own shape, so the launch binds the epilogue as its
+    maker declares it (`locality.bound`); `NO_HOOK` where neither takes one. Two biases are added alike
+    (`_alike`, a requirement of the wide form)."""
+    present = [bias for bias in (gate, up) if bias is not None]
+    if not present:
         return NO_HOOK
-    held = gate if gate is not None else up
-    (side,) = held.sides
+    (side,) = present[0].sides
 
     def value(bias: Hook | None) -> jax.Array:
         return -jnp.zeros_like(side.value) if bias is None else bias.sides[0].value
 
-    return Hook(held.fn, (Side(wide.interleaved(value(gate), value(up)), side.axes),))
+    return Hook(present[0].fn, (Side(wide.interleaved(value(gate), value(up)).reshape(-1), ('columns',)),))
 
 
 def _alike(gate: Hook | None, up: Hook | None) -> bool:
@@ -396,7 +397,8 @@ def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down
     hidden = jax.ShapeDtypeStruct((sorted_rows, gate_3d.shape[-1]), dtype)
     first = jax.ShapeDtypeStruct((), jnp.int32) if layered else None
 
-    added = tuple(None if bias is None else bias.fn for bias in biases[:2])
+    gate_bias, up_bias = biases[:2]
+    added = (None if gate_bias is None else gate_bias.fn, None if up_bias is None else up_bias.fn)
     form = _paired_form(dense=dense, unclamped_swiglu=unclamped_swiglu,
                         biased=any(add is not None for add in added))
     epilogue, output_dtypes = _paired_epilogue(hook, dtype, form, added)
@@ -635,16 +637,18 @@ def gated_case(x: jax.Array, projections_: Sequence[nn.Module], activation: str,
         # An apart down projection takes the gated product's dtype, not the original input's.
         up = canonicalize_dtype(x, *held(1))
         uniform = up == dtype and jnp.result_type(dtype, *held(2)) == dtype
-    stored = (None,) * len(projections_) if leaves is None else leaves.stored
-    # Their epilogues as a launch reads them, abstract: no value of them is traced into the program.
-    biases = (None,) * len(projections_) if leaves is None else jax.eval_shape(
-        lambda inputs, kernels, held_biases: _bias_epilogues(
-            projections_, inputs.astype(dtype), tuple(kernel.astype(dtype) for kernel in kernels),
-            held_biases),
-        x, leaves.kernels, stored)
+    stored: tuple[jax.Array | None, ...] = (None, None, None)
+    biases: tuple[Hook | None, Hook | None, Hook | None] = (None, None, None)
+    if leaves is not None:
+        stored = leaves.stored
+        # Their epilogues as a launch reads them, abstract: no value of them is traced into the program.
+        biases = jax.eval_shape(
+            lambda inputs, kernels, held_biases: _bias_epilogues(
+                leaves, inputs.astype(dtype), tuple(kernel.astype(dtype) for kernel in kernels), held_biases),
+            x, leaves.kernels, stored)
     # Where the rows run per shard (`_placement`), the products are each shard's, of its rows and the
     # kernels and biases gathered whole in the map.
-    placement = None if leaves is None else _placement(x, projections_, leaves)
+    placement = None if leaves is None else _placement(x, leaves)
     rows = (math.prod(x.shape[:-1]), x.shape[-1]) if placement is None else placement[2].shape
     return GatedCase(
         projections=found,
@@ -654,37 +658,38 @@ def gated_case(x: jax.Array, projections_: Sequence[nn.Module], activation: str,
                                              jax.ShapeDtypeStruct(leaves.kernels[2].shape, dtype)),
         whole=placement is not None or launched_whole(x, None if leaves is None else leaves.kernels, stored),
         precision=gate.precision, hook=activations.gated_hook(activation, limit), gated=(activation, limit),
-        biases=tuple(biases), unadded_bias=any((hook is None) != (bias is None)
-                                              for hook, bias in zip(biases, stored, strict=True)),
+        biases=biases, unadded_bias=any((hook is None) != (bias is None)
+                                        for hook, bias in zip(biases, stored, strict=True)),
         names=names, placement=placement, unclamped_swiglu=activation == "swiglu" and limit is None)
 
 
-def _bias_epilogues(projections_: Sequence[nn.Module], inputs: jax.Array, kernels: Sequence[jax.Array],
-                    stored: Sequence[jax.Array | None]) -> tuple[Hook | None, ...]:
+def _bias_epilogues(leaves: Leaves, inputs: jax.Array, kernels: Sequence[jax.Array],
+                    stored: Sequence[jax.Array | None]) -> tuple[Hook | None, Hook | None, Hook | None]:
     """Each projection's bias (`stored`, as its leaf holds it; None where it takes none) as the fused MLP's
     epilogue adds it to that projection's product (`inputs` and `kernels` in the products' dtype), as the
-    projection's own call adds it (`dense._biased`), one value a column (`projections.bias_epilogue`):
-    rounded once with the product where that call rounds them once (`dense._rounds_once`: a 16-bit product
-    and an fp32-stored bias, added to its fp32 sums), else promoted to the products' dtype, as flax promotes
-    it, and added to the rounded product; None for one of a dtype no epilogue adds one in."""
-    hooks = []
-    for projection, kernel, bias in zip(projections_, kernels, stored, strict=True):
+    projection's own call adds it (`dense._biased`, of the layer holding it, `leaves.layers`), one value a
+    column (`projections.bias_epilogue`): rounded once with the product where that call rounds them once
+    (`dense._rounds_once`: a 16-bit product and an fp32-stored bias, added to its fp32 sums), else promoted
+    to the products' dtype, as flax promotes it, and added to the rounded product; None for one of a dtype
+    no epilogue adds one in."""
+    def epilogue(index: int) -> Hook | None:
+        bias, kernel = stored[index], kernels[index]
         if bias is None:
-            hooks.append(None)
-            continue
+            return None
         promoted = bias.astype(inputs.dtype)
-        once = _rounds_once(projection, inputs, kernel, promoted, bias)
-        hooks.append(projections.bias_epilogue(bias if once else promoted, kernel.shape[-1], inputs.dtype,
-                                               rounded_once=once))
-    return tuple(hooks)
+        once = _rounds_once(leaves.layers[index], inputs, kernel, promoted, bias)
+        return projections.bias_epilogue(bias if once else promoted, kernel.shape[-1], inputs.dtype,
+                                         rounded_once=once)
+
+    return epilogue(0), epilogue(1), epilogue(2)
 
 
-def _placement(x: jax.Array, projections_: Sequence[nn.Module], leaves: Leaves):
-    """Where a gated MLP of `x` through `projections_` (gate, up, down), of their `leaves`, runs per shard
+def _placement(x: jax.Array, leaves: Leaves):
+    """Where a gated MLP of `x` through its projections' `leaves` (gate, up, down) runs per shard
     (`projections.shard_placement`): its rows split alone on the mesh, each kernel, and each bias where it
     takes one, after them, gathered whole in the map from where the traced program's layout places it, as a
     projection's product maps its rows (`projections.mapped_shards`); None elsewhere."""
-    paths = tuple(map(projections.kernel_path, projections_))
+    paths = tuple(map(projections.kernel_path, leaves.layers))
     biased = [(path, bias) for path, bias in zip(paths, leaves.stored, strict=True) if bias is not None]
     return projections.shard_placement(
         x, (*leaves.kernels, *(bias for _, bias in biased)),
@@ -791,7 +796,7 @@ def gated_mlp(x: jax.Array, projections_: Sequence[nn.Module], activation: str, 
         # Each bias as its projection's own call adds it, in the epilogue of that projection's product.
         held = iter(held_biases)
         stored = tuple(None if bias is None else next(held) for bias in leaves.stored)
-        epilogues = _bias_epilogues(projections_, inputs, (gate, up, down), stored)
+        epilogues = _bias_epilogues(leaves, inputs, (gate, up, down), stored)
         out = runner(inputs.reshape(-1, inputs.shape[-1]), (gate, up, down), activation, limit=limit,
                      precision=case.precision, names=names, biases=epilogues)
         return out.reshape(*inputs.shape[:-1], out.shape[-1])

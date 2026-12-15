@@ -100,7 +100,7 @@ class Gated:
     added: Callable | None = None
     rows_local: ClassVar[bool] = True
     """Each row and `GROUP` of columns of its outputs its own (`locality.bound` binds it as it is): a bias
-    side is one value a column (`(None, 'columns')`), every row's alike."""
+    side is one value a column, a vector over them (`('columns',)`), every row's alike."""
 
     def __post_init__(self):
         if self.returned and not self.saved:
@@ -199,8 +199,8 @@ def gated_product(rows: jax.Array, wide: jax.Array, hook: Callable, *, out_dtype
     Its route is the dense product's (`grouped_matmul.GROUPED`): the template's launch where it stores the
     narrowed output (`quantized.forms_refusal`), XLA's otherwise, the same function of the product. `bias`,
     the gate's and up's biases as the epilogue adds them before its rounding (`Gated`'s `added`, its function;
-    its side `[1, 2 * hidden]`, interleaved as the matrix is), its side's gradient the epilogue's
-    (`gemm.gemm`'s); `NO_HOOK`, none."""
+    its side `[2 * hidden]` on `('columns',)`, interleaved as the matrix is), its side's gradient the
+    epilogue's (`gemm.gemm`'s); `NO_HOOK`, none."""
     from dew.nn.kernels import gemm
 
     dtype = jnp.dtype(out_dtype)
