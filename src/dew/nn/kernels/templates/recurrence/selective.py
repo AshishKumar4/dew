@@ -90,6 +90,10 @@ class Scan:
     kernels take `delta_bias` with `delta_softplus`: no fp32 step in memory, its residual the pre-activation
     (row 15339)."""
     forward_resident: int = 1
+    tokens: int | None = None
+    """A call's own tokens where fewer than its chunk (a decode step's): the channel walk's forward walks them
+    alone, the chunk's padding past them unwalked; None for a longer call, whose last chunk walks its
+    padding's zero steps."""
     priced: bool = False
     """Whether the forward is traced to be priced (`Selective._forward_seconds`): the split forward's launch
     alone, its repair, which walks again the rare channels the ordinary flags and reads its flags alone where
@@ -343,7 +347,8 @@ def forward(x, dt, b, c, parameters, state, resets, scan: Scan, table: tuple = (
                             documents.kept(index * chunk + t, h, smem=state_smem)
                         return h
 
-                    h = lax.fori_loop(0, chunk, token, h, unroll=UNROLLED)
+                    h = lax.fori_loop(0, chunk if scan.tokens is None else scan.tokens, token, h,
+                                      unroll=UNROLLED)
                     family.stored([out_smem[...]], [y_ref.at[row, pl.ds(index * chunk, chunk), columns]],
                                   smem=out_smem)
                     return h, accumulators
@@ -390,6 +395,25 @@ def forward_registers(positions: int, *, packed: bool = False) -> int:
     """Registers a `blocked_forward` thread holds at `positions` tokens a thread."""
     vectors = len(FORWARD_CARRIED) + len(FORWARD_STATE) + int(packed)
     return vectors * positions + sum(FORWARD_SCALARS.values()) + resources.CONTROL_REGISTERS
+
+
+WALK_STATE = ("state", "rate", "decay")
+"""The fp32 words a thread of the channel walk's forward holds a state (`forward`): the state it carries and
+its rate, read once a program, and a token's decay, formed for every state before the token's update
+(`token_stage`); its C each state's in turn as its read sums them (`algebra.selective_read`)."""
+
+WALK_SCALARS = {"addresses": 16, "token": 16, "loops": 8}
+"""The registers a thread of the channel walk's forward holds beside its states' words: its refs' addresses,
+a token's step, value, read and kept mask with the skip and bias, and its loops' indices. With the states'
+words they bound ptxas's need from above where it was compiled: 107 to 212 registers at 16 to 64 states on
+an A100 (2.2 a state), 64 states spill-free on an H100 and a B200, which spilled at 96."""
+
+
+def walk_registers(states: int) -> int:
+    """The registers a thread of the channel walk's forward holds at `states` states (`WALK_STATE` a state,
+    `WALK_SCALARS` and a thread's control): past a thread's registers it spills, so `Selective.derived` takes
+    no config that walks them."""
+    return len(WALK_STATE) * states + sum(WALK_SCALARS.values()) + resources.CONTROL_REGISTERS
 
 
 def forward_programs(positions: int, target: targets.GpuTarget, *, packed: bool = False) -> int:
@@ -1206,8 +1230,8 @@ def _backward_launched(entry, x, dt, b, c, parameters, entered, resets, dy, dfin
 
 CHUNK = 32
 """The fewest tokens a forward chunk takes, a ring stage of its operands whose entering state the forward
-keeps for each backward block it opens (`Scan.opening`), and the fewest a call takes (a decode step's are
-the portable math's, `recurrence_chunk.SELECTIVE_SUPPORTS`)."""
+keeps for each backward block it opens (`Scan.opening`); a shorter call's chunk walks its own tokens alone
+(`Scan.tokens`)."""
 
 
 def _release_decay(dts, rate, kept):
@@ -1311,7 +1335,7 @@ def selective_scan(x, dt, A, B, C, D, state=None, starts=None, *, family: mosaic
                 resident, interpret, packed=starts is not None and forked is None, count=count, held=held,
                 launch=report.launch_digest(), owned=deterministic_ops_requested(), forward_resident=fwd_res,
                 blocked=blocked, affine=blocked and affine, native_io=native_io, stepped=stepped,
-                priced=priced)
+                tokens=length if split is None and length < chunk else None, priced=priced)
     y, final = scanned(x, dt, rates, b, c, skip, dt_bias, entering, resets, scan, *extra)
     return _tokens_first(y, length) if blocked else y[:, :length], jnp.swapaxes(final, 1, 2)
 
@@ -1455,7 +1479,9 @@ class Selective(base.Template[Tiles]):
     whose kernels spilled steps its backward's tokens down (`report.refused_at`). Its operands are
     `dew.nn.mixers.mamba.selective_scan`'s: `x`, `dt` `[B, S, D]`, `A` `[D, N]`, `B`, `C` `[B, S, N]`, `D`
     `[D]`, the entering state `[B, D, N]` or None and documents' first tokens `[B, S]` or None; with `dt_bias`
-    `[D]`, `dt` the step's pre-activation (`selective_scan`'s, `Scan.stepped`)."""
+    `[D]`, `dt` the step's pre-activation (`selective_scan`'s, `Scan.stepped`); `training` where reverse mode
+    runs the call, which its derivation reads (`_split`) and its key with it: read from the op's `pulled`,
+    which no derivation's key holds, a forward's config answered a gradient's call of the same shapes."""
 
     name: ClassVar[str] = "mosaic_gpu"
     config_cls: ClassVar[type[Tiles]] = Tiles
@@ -1471,13 +1497,17 @@ class Selective(base.Template[Tiles]):
     revision: int = 4
 
     def _fwd(self, x, dt, A, B, C, D, state=None, starts=None, *, forked: Forked | None = None,
-             dt_bias=None, interpret: bool = False, config: Tiles, return_residuals: bool = False):
+             dt_bias=None, training: bool = False, interpret: bool = False, config: Tiles,
+             return_residuals: bool = False):
         from dew.nn.kernels.templates import bundles
 
-        del return_residuals
+        # Whether reverse mode runs the call (`training`) its derivation reads alone (`derived`), keyed with
+        # the call's arguments: the launch computes the same either way.
+        del return_residuals, training
         family = bundles.of((generation.interpreted_target().generation if interpret
                              else generation.device_generation()), jnp.result_type(x))
-        assert family is not None, "a bundle claims the device's family (`recurrence_chunk.selective_kernel`)"
+        assert family is not None, ("a bundle claims the device's family "
+                                    "(`recurrence_selective.selective_kernel`)")
         return selective_scan(x, dt, A, B, C, D, state, starts, family=family, chunk=config.chunk,
                               interpret=interpret, plan=(config.positions, config.resident),
                               forked=forked, blocked=config.blocked, affine=config.affine,
@@ -1502,11 +1532,16 @@ class Selective(base.Template[Tiles]):
         # A launch whose compile found a kernel spilling steps the plan that sets that kernel's registers: the
         # backward's. The forward's registers no tile sets (its chunk's loop is rolled, `UNROLLED`), so a
         # forward spill leaves no config.
-        split = self._split(ba, facts, Tiles(chunk, *plans[0]), training=self.pulled)
+        walks = walk_registers(ba.arguments["A"].shape[-1]) <= facts.multiprocessor.thread_registers
+        split = self._split(ba, facts, Tiles(chunk, *plans[0]), training=ba.arguments.get("training", False),
+                            walks=walks)
         for positions, resident in plans:
             # A plan whose split blocks lower nowhere walks its channels (`SplitBlocks.lowers`, which `legal`
-            # refuses), not a refused sole config no kernel runs.
+            # refuses), not a refused sole config no kernel runs; a channel walk whose states pass a thread's
+            # registers none (`walk_registers`), the split forward's states in shared memory.
             blocked = split and split_blocks(self._length(ba), positions, affine=True).lowers
+            if not (blocked or walks):
+                continue
             tiles = Tiles(chunk, positions, resident, blocked=blocked, affine=blocked)
             spilled = report.refused_at(self, ba, tiles, target)
             if not spilled:
@@ -1533,18 +1568,21 @@ class Selective(base.Template[Tiles]):
         return [tiles for tiles in (*stepped, *fewer, *chunks, *blocked) if tiles.resident >= 1]
 
     def _split(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, walked: Tiles, *,
-               training: bool) -> bool:
+               training: bool, walks: bool = True) -> bool:
         """Whether the call takes the split float2 forward: where `splits` admits it and it prices below the
-        channel walk on `target` (`_forward_seconds`, the walk at its derived tiles `walked`). The walk's
-        programs are a row's blocks of channels, a token at a time, which underfill a GPU at few rows; the
-        split's are a row's every channel, its float2 work the larger, which outweighs a walk that fills the
-        GPU (row 15760)."""
+        channel walk on `target` (`_forward_seconds`, the walk at its derived tiles `walked`), or the walk
+        holds none of its configs (`walks` false: its states past a thread's registers, `walk_registers`),
+        the split's states in shared memory. The walk's programs are a row's blocks of channels, a token at a
+        time, which underfill a GPU at few rows; the split's are a row's every channel, its float2 work the
+        larger, which outweighs a walk that fills the GPU (row 15760)."""
         if not splits(ba.arguments["x"].dtype, target, forked=ba.arguments.get("forked") is not None,
                       training=training):
             return False
         # Neither form traced where the split's blocks lower nowhere (`SplitBlocks.lowers`).
         if not split_blocks(self._length(ba), walked.positions, affine=True).lowers:
             return False
+        if not walks:
+            return True
         walk, split = (self._forward_seconds(ba, target, dataclasses.replace(walked, blocked=form,
                                                                               affine=form))
                        for form in (False, True))
@@ -1700,11 +1738,15 @@ class Selective(base.Template[Tiles]):
         return resources.shared_programs(resources.resident_warpgroups(), shared, block)
 
     def eligible(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
-        """Whether a bundle of the template claims the call's GPU (interpreted, the interpreted bundle)."""
+        """Whether a bundle of the template claims the call's GPU (interpreted, the interpreted bundle) and a
+        config of its launches holds the call there (`fits`: its channel walk's states within a thread's
+        registers, `walk_registers`, and its programs' shared memory within a block, `staged_bytes`), which
+        the route reads (`recurrence_selective.SELECTIVE`'s 'launch')."""
         from dew.nn.kernels.templates import bundles
 
-        return (ba.arguments.get("interpret", False)
-                or bundles.of(target.generation, ba.arguments["x"].dtype) is not None)
+        claimed = (ba.arguments.get("interpret", False)
+                   or bundles.of(target.generation, ba.arguments["x"].dtype) is not None)
+        return claimed and bool(self.fits(ba, target))
 
 
 SELECTIVE = Selective()

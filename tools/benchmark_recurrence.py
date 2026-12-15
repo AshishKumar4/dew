@@ -285,7 +285,7 @@ def _ssd_parts(shape: Shape, given: dict) -> tuple:
 
 def _selective_parts(shape: Shape, given: dict) -> tuple:
     """A Mamba-1 shape's (`_ssd_parts`'s): its selective scan as its layer calls it (`Mamba._scan`: the
-    kernel its selector gives each product, `recurrence_chunk.selective_scan`, the portable scan its
+    kernel its selector gives each product, `recurrence_selective.selective_scan`, the portable scan its
     fallback; its step already through softplus), `x`, the step, `B` and `C` in bf16 as mamba_ssm's bf16
     training takes them, `A` and `D` fp32. Its output alone timed and differentiated: mamba_ssm's
     `selective_scan_fn` takes no final state's cotangent (`SelectiveScanFn.backward(ctx, dout, *args)`)."""
@@ -293,7 +293,7 @@ def _selective_parts(shape: Shape, given: dict) -> tuple:
 
     import jax.numpy as jnp
 
-    from dew.nn.kernels import recurrence_chunk
+    from dew.nn.kernels import recurrence_selective
     from dew.nn.mixers import mamba
 
     bf16 = jnp.bfloat16
@@ -302,7 +302,7 @@ def _selective_parts(shape: Shape, given: dict) -> tuple:
     portable = functools.partial(mamba.selective_scan, chunk_size=shape.chunk)
 
     def template(x, dt, A, B, C, D):
-        out, _ = recurrence_chunk.selective_scan(x, dt, A, B, C, D, None, None, portable=portable)
+        out, _ = recurrence_selective.selective_scan(x, dt, A, B, C, D, None, None, portable=portable)
         return (out,)
 
     return inputs, template, {}, {}, (given['dy'].astype(bf16),)
