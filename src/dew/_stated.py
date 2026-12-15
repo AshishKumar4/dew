@@ -34,7 +34,8 @@ from jax.experimental.layout import Format, Layout
 from jaxlib import xla_client
 from jaxlib._jax import PjitFunction
 
-from dew import _rime, _sources
+from dew import _hashing, _rime, _sources
+from dew._canonical import Graph, Marker, whole as written_whole
 from dew._records import JSON
 from dew._rime import facts as _rime_facts
 
@@ -935,6 +936,290 @@ class _CanonWalker:
         return self.session.finalize(root_slot[0])
 
 
+_LEGACY_CODES: weakref.WeakKeyDictionary[types.CodeType, str] = weakref.WeakKeyDictionary()
+
+
+def _legacy_code(code: types.CodeType) -> str:
+    """SHA-256 code-object digest preserved strictly for pre-plan-18 `stated(..., whole=True)` resumption."""
+    if (digest := _LEGACY_CODES.get(code)) is not None:
+        return digest
+    constants = [_legacy_code(constant) if isinstance(constant, types.CodeType)
+                 else sorted(map(repr, constant)) if isinstance(constant, frozenset) else repr(constant)
+                 for constant in code.co_consts]
+    read = (code.co_code.hex(), constants, code.co_names, code.co_varnames, code.co_freevars,
+            code.co_cellvars, code.co_argcount, code.co_posonlyargcount, code.co_kwonlyargcount,
+            code.co_flags)
+    digest = _LEGACY_CODES[code] = hashlib.sha256(repr(read).encode()).hexdigest()
+    return digest
+
+
+def _legacy_data(value, at: str) -> JSON | None:
+    if isinstance(value, np.generic | np.ndarray):
+        hasher = hashlib.sha256()
+        try:
+            _hashing.array_fingerprint(hasher, np.asarray(value))
+        except TypeError as refusal:
+            raise Unestablished(f"{at}: {refusal}") from None
+        return ["scalar" if isinstance(value, np.generic) else "array", hasher.hexdigest()]
+    if type(value) is float:
+        return ["float", value.hex()]
+    if type(value) is complex:
+        return ["complex", value.real.hex(), value.imag.hex()]
+    if type(value) is bytes:
+        return ["bytes", hashlib.sha256(value).hexdigest()]
+    if isinstance(value, np.dtype):
+        return ["dtype", str(value)]
+    return None
+
+
+def _legacy_plain(key: Hashable, at: str) -> JSON:
+    if isinstance(key, tuple):
+        if len(key) == 3 and key[0] == "object":
+            raise Unestablished(f"{at}: holds a {key[1]}, which has no form an identity can state")
+        return [_legacy_plain(part, at) for part in key]
+    if key is None or isinstance(key, bool | int | float | str):
+        return key
+    raise Unestablished(f"{at}: holds a {type(key).__module__}.{type(key).__qualname__}, which has no "
+                        "form an identity can state")
+
+
+class _WholeWalker:
+    """Legacy expanded-JSON walker preserved strictly for pre-plan-18 `stated(..., whole=True)` resumption."""
+
+    def __init__(self, known: Mapping[int, JSON], installed: bool) -> None:
+        from dew.nn.kernels.options import OuterProgram
+
+        self.known = known
+        self.installed = installed
+        self.outer_program_type = OuterProgram
+        self.pytreedef_type = type(jax.tree.structure(()))
+        self.graph = Graph()
+        self.markers: list[tuple[int, Marker | None]] = []
+        self.current_node = -1
+
+    def _mark(self, marker: Marker) -> None:
+        self.markers[self.current_node] = (self.markers[self.current_node][0], marker)
+
+    def visit(self, value, at: str, entry: tuple[type | None, frozenset[str]] = _EMPTY_ENTRY) -> JSON:
+        if id(value) in self.known:
+            return self.known[id(value)]
+        if (plain := _legacy_data(value, at)) is not None:
+            return plain
+        if value is None or type(value) in (bool, int, str):
+            return value
+
+        def made() -> JSON:
+            previous = self.current_node
+            self.current_node = len(self.markers)
+            self.markers.append((id(value), None))
+            try:
+                return self._statement(value, at, entry)
+            finally:
+                self.current_node = previous
+
+        return self.graph.node((id(value), entry), made)
+
+    def _jit_option(self, value, at: str, entry: tuple[type | None, frozenset[str]]) -> JSON:
+        if value is UNSPECIFIED:
+            return "unspecified"
+        if isinstance(value, tuple):
+            return [self._jit_option(each, f"{at}[{index}]", entry) for index, each in enumerate(value)]
+        return self.visit(value, at, entry)
+
+    def _computed(self, value, at: str, entry: tuple[type | None, frozenset[str]]) -> JSON | None:
+        if isinstance(value, Tracer):
+            raise Unestablished(f"{at}: a value of a trace in progress")
+        if isinstance(value, jax.Array):
+            if not value.is_fully_addressable:
+                raise Unestablished(f"{at}: an array of JAX's this process holds only part of")
+            from dew.algebra import terms
+
+            dtype, bits = terms.held_bits(value)
+            return ["jax array", self.visit(dtype, f"{at}.dtype", entry), jax.typeof(value).weak_type,
+                    _legacy_data(bits, at), self.visit(value.sharding, f"{at}.sharding", entry)]
+        if isinstance(value, self.outer_program_type):
+            return ["outer program", self.visit(value.function, f"{at} (its function)", entry),
+                    self.visit(value.arguments, f"{at} (its arguments)", entry)]
+        if isinstance(value, PjitFunction):
+            wrapped = getattr(value, "__wrapped__", None)
+            if wrapped is None:
+                raise Unestablished(f"{at}: a jitted {type(value).__qualname__} recording no function it wraps")
+            if not _sources.hand_written(wrapped, _walked) and (named := _named(value, at)) is not None:
+                return ["named", named[0], named[1]]
+            options = {k: self._jit_option(v, f"{at} (jit option {k})", entry)
+                       for k, v in sorted(_jit_options(value).items())}
+            return ["jit", self.visit(wrapped, at, entry), options]
+        return None
+
+    def _reads(self, fn: types.FunctionType, at: str, entry: tuple[type | None, frozenset[str]]) -> JSON:
+        named = fn.__qualname__
+        library = library_function(fn)
+        cells, read = _sources.function_reads(fn)
+
+        def closed(name: str, val) -> JSON:
+            if library and type(val) is object:
+                return ["a library's sentinel", fn.__module__, named, name]
+            return self.visit(val, f"{at} ({named}'s closure, {name})", entry)
+
+        return {
+            "closure": {name: closed(name, val) for name, val in sorted(cells.items())},
+            "globals": {name: self.visit(val, f"{at} ({named}'s global {name})", entry)
+                        for name, val in sorted(read.items())} if not library else {},
+            "defaults": self.visit((fn.__defaults__, fn.__kwdefaults__), f"{at} ({named}'s defaults)", entry),
+        }
+
+    def _members(self, held, at: str, entry: tuple[type | None, frozenset[str]],
+                 kept: frozenset[str] | None = None) -> JSON:
+        return {name: self.visit(member, f"{at} ({held.__name__}.{name})", entry)
+                for name, member in _sources.members(held, _walked) if kept is None or name in kept}
+
+    def _class(self, held: type, at: str, entry: tuple[type | None, frozenset[str]],
+               kept: frozenset[str] | None = None) -> JSON:
+        fields: list[JSON] = []
+        for field in _sources.generated_fields(held):
+            row: list[JSON] = [
+                field.name,
+                "missing" if field.default is _sources.MISSING else self.visit(
+                    field.default, f"{at} ({held.__name__}.{field.name})", entry),
+                "missing" if field.factory is _sources.MISSING else self.visit(
+                    field.factory, f"{at} ({held.__name__}.{field.name} factory)", entry),
+            ]
+            if field.parts:
+                row.append({part: self.visit(val, f"{at} ({held.__name__}.{field.name} {part})", entry)
+                            for part, val in field.parts})
+            fields.append(row)
+        maker = type(held)
+        made = (self.visit(maker, f"{at} ({held.__name__}'s metaclass)", entry)
+                if _walked(maker.__module__) else None)
+        out: list[JSON] = [_coded(held.__module__, at), held.__qualname__,
+                           self._members(held, at, entry, kept), fields, made]
+        options = _sources.generation_options(held)
+        return [*out, dict(options)] if options else out
+
+    def _own(self, value: types.FunctionType | type, at: str,
+             entry: tuple[type | None, frozenset[str]]) -> JSON:
+        module = _coded(value.__module__, at)
+        stated_name = ["own", module, value.__qualname__]
+        self._mark(lambda steps: [*stated_name, "itself"])
+        if isinstance(value, types.FunctionType):
+            return [*stated_name, _legacy_code(value.__code__), self._reads(value, at, entry)]
+        if "<locals>" in value.__qualname__:
+            raise Unestablished(f"{at}: the class {value.__module__}.{value.__qualname__}, made inside a "
+                                "function")
+        classes = [held for held in value.__mro__ if _walked(held.__module__)]
+        if _sources.own_source(value.__module__):
+            return [*stated_name, [self._class(held, at, entry) for held in classes]]
+        kept = _reached(value, entry)
+        return [*stated_name, [self._class(held, at, entry, kept.get(held, frozenset())) for held in classes]]
+
+    def _container(self, value, at: str, entry: tuple[type | None, frozenset[str]]) -> JSON | None:
+        if isinstance(value, tuple | list | set | frozenset | Mapping | functools.partial | types.MethodType) or (
+                _sources.generated_instance(value)):
+            kind = f"{type(value).__module__}.{type(value).__qualname__}"
+            self._mark(lambda steps: ["again", kind, steps])
+        if isinstance(value, tuple | list):
+            return ["sequence", self.visit(type(value), at, entry),
+                    [self.visit(each, f"{at}[{index}]", entry) for index, each in enumerate(value)]]
+        if isinstance(value, set | frozenset):
+            return ["set", self.visit(type(value), at, entry), [self.visit(each, at, entry) for each in value]]
+        if isinstance(value, Mapping):
+            return ["map", self.visit(type(value), at, entry),
+                    [[self.visit(k, at, entry), self.visit(v, f"{at}[{k!r}]", entry)] for k, v in value.items()]]
+        if isinstance(value, functools.partial):
+            return ["partial", self.visit(type(value), at, entry), self.visit(value.func, at, entry),
+                    self.visit(value.args, at, entry), self.visit(value.keywords, at, entry)]
+        if isinstance(value, types.MethodType):
+            function = value.__func__
+            receiver = value.__self__ if isinstance(value.__self__, type) else type(value.__self__)
+            walks = (self.installed and not _sources.own_source(receiver.__module__)
+                     and _walked(receiver.__module__) and isinstance(function, types.FunctionType))
+            body = _dispatched(function.__code__)[0] if walks else set()
+            child_entry = (receiver, frozenset({value.__name__, *body}))
+            held: list[JSON] = ["method", self.visit(value.__self__, at, child_entry), value.__name__]
+            if isinstance(function, types.FunctionType) and not _sources.own_source(function.__module__) and (
+                    _walked(function.__module__)):
+                held.append(self.visit(function, f"{at}.{value.__name__}", entry))
+            return held
+        if isinstance(value, types.FunctionType):
+            module = _coded(value.__module__, at)
+            self._mark(lambda steps: ["itself", value.__qualname__])
+            return ["function", module, value.__qualname__, _legacy_code(value.__code__),
+                    self._reads(value, at, entry)]
+        if _sources.generated_instance(value):
+            return ["record", self.visit(type(value), at, entry),
+                    [[name, self.visit(getattr(value, name, None), f"{at}.{name}", entry)]
+                     for name in _sources.field_names(type(value))]]
+        return None
+
+    def _library(self, value, at: str, entry: tuple[type | None, frozenset[str]]) -> JSON:
+        from dew.algebra import terms
+
+        key = terms.parameter_key(value)
+        if isinstance(key, tuple) and key[0] != "object":
+            return ["native", _legacy_plain(key, at)]
+        if isinstance(value, xla_client.Traceback):
+            return ["traceback", list(traceback_frames(value))]
+        if isinstance(value, self.pytreedef_type):
+            return tree_shape(value, at, lambda child, at: self.visit(child, at, entry))
+        if isinstance(value, Format):
+            return ["format", self.visit(value.layout, f"{at}.layout", entry),
+                    self.visit(value.sharding, f"{at}.sharding", entry)]
+        if value is Layout.AUTO:
+            return ["layout", "auto"]
+        if isinstance(value, jax.Device):
+            return ["device", value.platform, value.id, value.device_kind]
+        if isinstance(value, jax.sharding.Sharding) and jax.sharding.is_single_device_sharding(value):
+            [device] = value.device_set
+            return ["device sharding", self.visit(device, at, entry), value.memory_kind]
+        t_val = type(value)
+        if t_val.__module__.partition(".")[0] in ("jax", "jaxlib"):
+            slots = [slot for held in t_val.__mro__ for slot in getattr(held, "__slots__", ())
+                     if slot not in ("__weakref__", "__dict__")]
+            names = [*slots, *vars(value)] if hasattr(value, "__dict__") else slots
+            if names:
+                unset = [name for name in names if not hasattr(value, name)]
+                if unset:
+                    raise Unestablished(f"{at}: a {t_val.__module__}.{t_val.__qualname__} leaves "
+                                        f"{', '.join(sorted(unset))} unset, which has no form an identity can state")
+                return ["object", self.visit(t_val, at, entry),
+                        [[name, self.visit(getattr(value, name), f"{at}.{name}", entry)] for name in sorted(names)]]
+        if (conv := _converter(value)) is not None:
+            conv_fn, takes_self, takes_field = conv
+            return ["converter", self.visit(conv_fn, f"{at}'s converter", entry), takes_self, takes_field]
+        if _stateless(value):
+            return ["stateless", self.visit(t_val, f"{at} (its type)", entry)]
+        raise Unestablished(f"{at}: a {t_val.__module__}.{t_val.__qualname__} has no form an identity can state")
+
+    def _statement(self, value, at: str, entry: tuple[type | None, frozenset[str]]) -> JSON:
+        if (computed := self._computed(value, at, entry)) is not None:
+            return computed
+        if isinstance(value, types.ModuleType):
+            module = _coded(value.__name__, at)
+            if not _walked(value.__name__):
+                return ["module", module, None]
+            self._mark(lambda steps: ["module", module, "itself"])
+            return ["module", module, self._members(value, at, entry)]
+        if isinstance(value, logging.Logger):
+            return ["logger", value.name]
+        if isinstance(value, types.FunctionType | type) and _walked(value.__module__):
+            return self._own(value, at, entry)
+        if (rule := _wrapping(value, at)) is not None:
+            kind, parts = rule
+            return [kind, [[name, self.visit(part, f"{at} (its {name})", entry)] for name, part in parts.items()]]
+        if isinstance(value, type) and "_dew_made" in vars(value):
+            return ["made class", self.visit(vars(value)["_dew_made"], f"{at} (what made it)", entry)]
+        if (named := _named(value, at)) is not None:
+            return ["named", named[0], named[1]]
+        if isinstance(value, type):
+            if "<locals>" in value.__qualname__:
+                raise Unestablished(f"{at}: the class {value.__module__}.{value.__qualname__}, made inside a "
+                                    "function")
+            return ["class", _coded(value.__module__, at), value.__qualname__]
+        if (container := self._container(value, at, entry)) is not None:
+            return container
+        return self._library(value, at, entry)
+
+
 def _canon_walk(
     value, at: str, known: Mapping[int, JSON], *, installed: bool
 ) -> tuple[str, dict[str, int]]:
@@ -953,9 +1238,21 @@ def stated_with_stats(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *
         _INSTALLED.reset(token)
 
 
-def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed: bool = False) -> JSON:
-    """`value` as a canonical versioned identity string (`canon:v2:<blake3>`) equal in every process that
-    holds an equal value, computed in `O(V + E + B)` via Rime (`dew._rime.CanonSession`)."""
+def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed: bool = False,
+           whole: bool = False) -> JSON:
+    """`value` as a canonical versioned identity string (`canon:v4:<blake3>`) equal in every process that
+    holds an equal value, computed in `O(V + E + B)` via Rime (`dew._rime.CanonSession`).
+
+    With `whole`, writes the legacy expanded JSON form (`dew._canonical.whole`) for pre-plan-18 data
+    position resumption (`dew.data.plan`)."""
+    if whole:
+        token = _INSTALLED.set(installed)
+        try:
+            walker = _WholeWalker(known, installed)
+            root = walker.visit(value, at)
+            return written_whole(root, walker.graph, walker.markers)
+        finally:
+            _INSTALLED.reset(token)
     digest, _ = stated_with_stats(value, at, known, installed=installed)
     return digest
 

@@ -191,8 +191,12 @@ def declaring(optimizer: optax.GradientTransformation,
             return optimizer.update(updates, state, params, **extra)
 
     if isinstance(optimizer, optax.GradientTransformationExtraArgs):
-        return optax.GradientTransformationExtraArgs(init, update)
-    return optax.GradientTransformation(init, update)
+        declared = optax.GradientTransformationExtraArgs(init, update)
+    else:
+        declared = optax.GradientTransformation(init, update)
+    if widens(optimizer):
+        _WIDENING[update] = init
+    return declared
 
 
 def _placement(path: jax.tree_util.KeyPath, param) -> tuple[optax.contrib.MuonDimensionNumbers | None, str]:
@@ -2026,6 +2030,44 @@ _LAYERWISE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 (`layerwise`)."""
 
 
+_WIDENING: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+"""The transformations whose first rule reads each gradient leaf widened to its parameter's dtype itself
+(`_widened_clip`): each update function's init function, each kept while its transformation is (`widens`)."""
+
+
+def widens(transformation: optax.GradientTransformation) -> bool:
+    """Whether `transformation` reads each gradient leaf widened to its parameter's dtype before any
+    arithmetic of its own (`OptimConfig.build`'s clip, `_widened_clip`, a wrapper of it that keeps both its
+    functions among them, `declaring`), so a step hands it a bfloat16 gradient of a float32 parameter as it
+    arrived: each reader widens it in its own read, where a float32 copy of it stood beside them, a reduce-
+    scattered expert bank's 128 MiB on a B300 (`dew.training.transaction`)."""
+    try:
+        return _WIDENING.get(transformation.update) is transformation.init
+    except TypeError:
+        return False
+
+
+def _widened(leaf: jax.Array, parameter: jax.Array) -> jax.Array:
+    """`leaf`, a gradient, in its parameter's dtype where that is wider, as a step's update reads it
+    (`dew.training.transaction._descending`): a bfloat16 parameter's stays bfloat16, so a state the update
+    keeps in its parameters' dtype (`state_dtype="params"`) stays in it."""
+    return leaf.astype(jnp.promote_types(leaf.dtype, parameter.dtype))
+
+
+def _widened_clip(max_norm: float) -> optax.GradientTransformation:
+    """`optax.clip_by_global_norm` over each gradient leaf widened to its parameter's dtype (`_widened`): the
+    norm and the clipped leaves the gradient cast to its parameters' dtypes gave it, bit for bit, each
+    widening in the read that takes it, the norm's sum and the clip's select apart; over the leaves as given
+    where no parameters are."""
+    clip = optax.clip_by_global_norm(max_norm)
+
+    def update_fn(updates, state, params=None):
+        widened = updates if params is None else jax.tree.map(_widened, updates, params)
+        return clip.update(widened, state, params)
+
+    return optax.GradientTransformation(clip.init, update_fn)
+
+
 def layerwise(transformation: optax.GradientTransformation) -> bool:
     """Whether `transformation` is one an `OptimConfig` built whose every rule reads a stage-local run's
     stacked leaf as its stored layers (`OptimConfig.stacked`): a trainer given it built keeps its runs
@@ -2237,7 +2279,7 @@ class OptimConfig:
             solver = scheduled_solver(make, self.rate, steps, opts, clocked=clocked, stated=stated)
 
         if self.clip > 0:
-            solver = optax.chain(optax.clip_by_global_norm(self.clip), solver)
+            solver = optax.chain(_widened_clip(self.clip), solver)
         if self.forced_weight_normalization:
             from dew.nn.mp import forced_weight_normalization
 
@@ -2246,6 +2288,9 @@ class OptimConfig:
             solver = power_profiles(solver, self.ema_profiles)
         if self.stacked():
             _LAYERWISE[solver.update] = solver.init
+        if self.clip > 0:
+            # Its clip reads every leaf first, widened (`_widened_clip`); nothing before it does arithmetic.
+            _WIDENING[solver.update] = solver.init
         return solver
 
     def update_flops(self, params) -> float | None:

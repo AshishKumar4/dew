@@ -2,6 +2,7 @@
 counted from its body, as each warpgroup runs it."""
 
 
+import dataclasses
 import functools
 import operator
 
@@ -20,11 +21,20 @@ from dew._rime.facts import Chain, Stated, Work
 from dew.nn import division, programs
 from dew.nn.division_primitive import correctly_rounded_divide_p
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import emission, emitted, mosaic, mosaic_sm80, swizzling
+from dew.nn.kernels.templates import (
+    emission,
+    emitted,
+    mosaic,
+    mosaic_sm80,
+    scan_counts,
+    swizzling,
+    synchronous,
+)
 from dew.nn.nested import nested
 
 _ROW = jax.ShapeDtypeStruct((128,), jnp.float32)
 _SWIZZLED = (plgpu.TilingTransform((8, 64)), plgpu.SwizzleTransform(128))
+_TILE = jax.ShapeDtypeStruct((64, 64), jnp.float32)
 
 
 def _operations(work: Work) -> float:
@@ -48,7 +58,7 @@ def _emitted(fn, *args) -> emitted.Emitted:
 def _semantics(predicate) -> plgpu.CompilerParams:
     """The lowering a kernel holding `predicate` takes: Warpgroup's, Dew's own kernels', unless an operation
     of it states an output dtype, which Warpgroup refuses and Lane alone holds, typing it by rules of its own
-    (`emission._typed_alike`)."""
+    (`kernel_folds.typed_alike`)."""
     index = jax.ShapeDtypeStruct((), jnp.int32)
     stated = any(equation.params.get("out_dtype") is not None
                  for equation in programs.equations(jax.make_jaxpr(predicate)(index).jaxpr))
@@ -406,6 +416,159 @@ def test_a_warpgroup_waits_each_synchronous_product_it_reads_and_each_fence_its_
     assert _waits(kernel, tile, tile) == ((chain,),)
 
 
+def _staged_walk(o_ref, a, b):
+    """A walk of six stages, each the same two-trip scan of mma.sync products into a register sum and a
+    row added in shared memory, beside a first stage's prologue, a last stage's epilogue, a guard every
+    other stage, and a scan reading the stage's own index: what a short conv's backward walks."""
+    def stage(index, acc):
+        def step(_, carried):
+            a[...] = a[...] + 1.0
+            return plgpu.mma(carried, a[...].astype(jnp.bfloat16), b[...])
+
+        acc = lax.fori_loop(0, 2, step, acc)
+
+        @pl.when(index == 0)
+        def _():
+            a[...] = jnp.exp(a[...])
+
+        @pl.when(index == 5)
+        def _():
+            o_ref[...] = a[...]
+
+        @pl.when(index % 2 == 0)
+        def _():
+            a[...] = a[...] * 2.0
+
+        def indexed(at, carried):
+            return carried + (at + index).astype(jnp.float32)
+
+        return lax.fori_loop(0, 2, indexed, acc)
+
+    a[...] = lax.fori_loop(0, 6, stage, jnp.zeros((64, 64), jnp.float32)).astype(a.dtype)
+
+
+def test_a_scan_counted_again_at_its_key_replays_its_count_as_its_trips_count_it():
+    """A walk's stages each running the same scan at the same values in the same state: the count replays
+    each such scan's count after its first (`scan_counts`), its whole emission (every role's work, walks,
+    their ends, paths and peak) as counting every trip afresh makes it, the prologue, epilogue and every
+    other stage's guard and a scan reading its stage's index each counted where it runs. Each stage's scan
+    counted trip by trip, a short conv's backward ran 17,986 bodies, its count 7.9 s of a cold start."""
+    tile = plgpu.SMEM((64, 64), jnp.float32)
+    right = plgpu.SMEM((64, 64), jnp.bfloat16)
+    with generation.assumed("sm80"):
+        with scan_counts.replays() as replayed:
+            counted = _kernel_counted(_staged_walk, tile, right, out_type=_TILE)
+        with scan_counts.afresh():
+            trip_by_trip = _kernel_counted(_staged_walk, tile, right, out_type=_TILE)
+    assert counted == trip_by_trip
+    assert replayed and len(set(map(id, replayed))) < len(replayed), replayed
+
+
+def test_a_warpgroups_synchronous_state_keys_and_copies_whatever_its_fields_hold():
+    """A warpgroup's synchronous state with a field holding a dictionary of lists beside its own (a load
+    model's pending loads, as one composes it): its state is a key a scan's count is held by
+    (`scan_counts.key`), its dictionary's items in their order, and its copy's dictionary its own. Its key
+    held the dictionary itself, which no dictionary of scans can hold (`TypeError`)."""
+    @dataclasses.dataclass
+    class Loading(synchronous.Synchronous):
+        loads: dict = dataclasses.field(default_factory=dict)
+
+    held = Loading(loads={"first": [1.0], "second": [2.0]})
+    scans = {held.state(): "counted"}
+    assert scans[Loading(loads={"first": [1.0], "second": [2.0]}).state()] == "counted"
+    assert Loading(loads={"second": [2.0], "first": [1.0]}).state() not in scans
+    copied = held.copied()
+    copied.loads["third"] = []
+    assert type(copied) is Loading and "third" not in held.loads
+
+
+def _landing_stages(o_ref, tile, half, barrier):
+    """A walk of four stages, each the same two-trip scan whose trips may copy half a tile onto a barrier
+    (an arm of a predicate its count cannot read), the second stage's arm copying the whole tile onto it
+    after its scan, and a wait on the barrier past the walk that none of its own copies answers: what it
+    waits is what the stages' arms left (`count_refs.Arrivals`)."""
+    def stage(index, carried):
+        def step(_, inner):
+            @pl.when(tile[0, 0] > 0.0)
+            def _():
+                plgpu.copy_gmem_to_smem(o_ref.at[:32], half, barrier)
+
+            return inner
+
+        carried = lax.fori_loop(0, 2, step, carried)
+
+        @pl.when(index == 1)
+        def _():
+            @pl.when(tile[0, 0] > 0.0)
+            def _():
+                plgpu.copy_gmem_to_smem(o_ref, tile, barrier)
+
+        return carried
+
+    lax.fori_loop(0, 4, stage, 0)
+    plgpu.barrier_wait(barrier)
+
+
+def test_a_replayed_scans_landings_join_what_was_left_since_its_count():
+    """A scan counted again at its key after another arm left a longer path on the barrier its trips land
+    on: its replay joins the paths its count left with that one (`count_refs.Arrivals.joined`), so the wait
+    past the walk waits the whole tile's copy, as counting every trip afresh does. Its replay set the
+    barrier's paths back to its count's, the half tile's alone."""
+    tile = plgpu.SMEM((64, 64), jnp.float32)
+    half = plgpu.SMEM((32, 64), jnp.float32)
+    with generation.assumed("sm80"):
+        with scan_counts.replays() as replayed:
+            counted = _kernel_counted(_landing_stages, tile, half, plgpu.Barrier(num_arrivals=1),
+                                      out_type=_TILE)
+        with scan_counts.afresh():
+            trip_by_trip = _kernel_counted(_landing_stages, tile, half, plgpu.Barrier(num_arrivals=1),
+                                           out_type=_TILE)
+    assert replayed
+    assert counted == trip_by_trip
+    (role,) = trip_by_trip.roles
+    assert any(chain.whole_copy_bytes == 64 * 64 * 4 for chain in role.fixed.chains), role.fixed.chains
+
+
+def test_a_short_convs_backward_count_replays_its_stages_scans_as_its_trips_count_them():
+    """Qwen3.5-4B's short conv's backward (its query, key and value pieces, 2,048, 2,048 and 4,096 channels
+    of four taps, the first two l2-normalised) over a row of 1,024 tokens on an H100: its count replays its
+    stages' scans (`scan_counts`), its emission what counting every trip afresh makes it."""
+    from dew.nn.kernels import short_conv
+
+    parts = ((2048, 128), (2048, 128), (4096, None))
+    x = jax.ShapeDtypeStruct((1, 1024, 8192), jnp.bfloat16)
+    taps = jax.ShapeDtypeStruct((8192, 4), jnp.bfloat16)
+    cotangents = tuple(jax.ShapeDtypeStruct((1, 1024, width), jnp.bfloat16) for width, _ in parts)
+
+    def backward(x, taps, *cotangents):
+        return short_conv._backward(x, taps, None, None, None, cotangents, parts, activation=True, eps=1e-6,
+                                    interpret=False)
+
+    with generation.assumed("sm90"):
+        kernel = _native(backward, x, taps, *cotangents)
+        with scan_counts.replays() as replayed:
+            counted = emission.emitted_of(kernel, Stated(steps=0))
+        with scan_counts.afresh():
+            trip_by_trip = emission.emitted_of(kernel, Stated(steps=0))
+    assert replayed and counted == trip_by_trip
+
+
+def test_products_a_loops_trips_only_carry_crowd_out_no_product_its_caller_reads():
+    """A product issued, then a loop of forty trips each issuing a product its trip only carries, then the
+    first product's result read: the read waits the first product, the loop's products retired as each
+    trip's body ends (`synchronous.Synchronous.retired`), none read past it. Held, they crowded the first
+    out of the products a count keeps in flight (`IN_FLIGHT`), and its wait priced at nothing."""
+    def kernel(o_ref, a, b):
+        del o_ref
+        first = plgpu.mma(jnp.zeros((64, 64), jnp.float32), a[...], b[...])
+        carried = lax.fori_loop(0, 40, lambda _, acc: plgpu.mma(acc, a[...], b[...]),
+                                jnp.zeros((64, 64), jnp.float32))
+        a[...] = (first + carried).astype(a.dtype)
+
+    tile = plgpu.SMEM((64, 64), jnp.bfloat16)
+    assert _waits(kernel, tile, tile) == ((Chain(mma_products=1, mma_columns=64),),)
+
+
 def test_a_cp_async_wait_prices_the_groups_it_drains_and_a_partial_one_none():
     """A wait for every cp.async group (`plgpu.wait_gmem_to_smem(0)`) waits out its one slot's copy whole,
     its bytes; a wait leaving the newest group in flight (`wait_gmem_to_smem(1)`, a prefetching walk's) prices
@@ -422,6 +585,62 @@ def test_a_cp_async_wait_prices_the_groups_it_drains_and_a_partial_one_none():
     whole = Chain(whole_copies=1, whole_copy_bytes=512)
     assert _waits(drained, plgpu.SMEM((128,), jnp.float32)) == ((whole,),)
     assert _waits(partial, plgpu.SMEM((2, 128), jnp.float32)) == ((),)
+
+
+def test_a_tma_stores_wait_prices_the_groups_it_drains_whole_or_for_their_reads():
+    """A wait for every TMA store group (`plgpu.wait_smem_to_gmem(0)`) waits out its stores on the path, their
+    bytes, a reduction's apart (`reduced_stores`), whole or for their shared-memory reads alike (an H100 waits
+    either out in one step; its query/key gradient's awaited tile reductions priced none of their
+    round trips: 399 us against 801 measured); a wait leaving the newest group in flight prices the older
+    alone; a store under its own predicate is waited out where a drain after it waits, and one its predicate
+    skips waits out nothing."""
+    def drained(o_ref, tile, *, read_only: bool, reduce: bool):
+        plgpu.copy_smem_to_gmem(tile, o_ref, reduction_op="add" if reduce else None)
+        plgpu.wait_smem_to_gmem(0, wait_read_only=read_only)
+
+    def partial(o_ref, tile):
+        plgpu.copy_smem_to_gmem(tile, o_ref)
+        plgpu.copy_smem_to_gmem(tile, o_ref)
+        plgpu.wait_smem_to_gmem(1)
+
+    def branched(o_ref, tile):
+        @pl.when(tile[0] > 0)
+        def _():
+            plgpu.copy_smem_to_gmem(tile, o_ref)
+
+        plgpu.wait_smem_to_gmem(0)
+
+    def skipped(o_ref, tile):
+        plgpu.copy_smem_to_gmem(tile, o_ref, predicate=jnp.zeros((), jnp.bool_))
+        plgpu.wait_smem_to_gmem(0)
+
+    tile = plgpu.SMEM((128,), jnp.float32)
+    # A store under its own predicate, drained after it, waited out as the most its arms left; one its
+    # predicate is known to skip, none.
+    assert _waits(branched, tile) == ((Chain(stores=1, store_bytes=512),),)
+    assert _waits(skipped, tile) == ((),)
+    for read_only in (False, True):
+        assert _waits(functools.partial(drained, read_only=read_only, reduce=False), tile) == (
+            (Chain(stores=1, store_bytes=512),),)
+        assert _waits(functools.partial(drained, read_only=read_only, reduce=True), tile) == (
+            (Chain(reduced_stores=1, reduced_store_bytes=512),),)
+    assert _waits(partial, tile) == ((Chain(stores=1, store_bytes=512),),)
+
+
+def test_a_predicate_of_a_stated_share_charges_each_arm_its_share_of_the_steps():
+    """A walk's first step storing its tile and every later step adding into it, each under a predicate its
+    launch states the share of (`derivative_kinds.Taken`), counts each arm at its share of the steps and its
+    negation's at the rest, where both were charged every step (an H100 query/key gradient's adds counted
+    once a step, its first's store beside them: 2 GB of reductions where its walk adds 0.2)."""
+    from dew.nn import derivative_kinds, derivatives
+
+    def body(o_ref, tile):
+        first = derivatives.marked(derivative_kinds.Taken(0.25), lambda value: value > 0)(tile[0])
+        pl.when(first)(lambda: plgpu.copy_smem_to_gmem(tile, o_ref))
+        pl.when(jnp.logical_not(first))(lambda: plgpu.copy_smem_to_gmem(tile, o_ref, reduction_op="add"))
+
+    (role,) = _kernel_counted(body, plgpu.SMEM((128,), jnp.float32)).roles
+    assert (role.fixed.bulk_reductions, role.fixed.device_bytes) == (0.75 * 512, 512), role.fixed
 
 
 def _one_slot(body, warpgroups: int = 1, alike=None) -> tuple:
@@ -449,6 +668,33 @@ def _refilled(products: int):
         plgpu.wait_gmem_to_smem(0)
         a[...] = acc.astype(a.dtype)
     return body
+
+
+def _stored_under(products: int):
+    """A TMA store committed, `products` products issued, then the store waited."""
+    def body(o_ref, slot, a, b):
+        plgpu.copy_smem_to_gmem(slot, o_ref)
+        acc = _producted(a, b, products)
+        plgpu.wait_smem_to_gmem(0)
+        a[...] = acc.astype(a.dtype)
+    return body
+
+
+def test_a_tma_store_waits_out_only_what_it_outlasts_the_work_issued_before_its_wait():
+    """A TMA store runs under the work issued past its commit, so its wait exposes only what its latency
+    outlasts that work by (`Chain.exposed`), as a cp.async copy's does: an H100's keys-first fused backward,
+    reducing each step's dQ strips under its next products, priced each reduction whole and ranked below its
+    queries-first launch."""
+    def waits(products: int) -> tuple:
+        copied = jax.ShapeDtypeStruct((16384,), jnp.float32)
+        tile = plgpu.SMEM((64, 64), jnp.bfloat16)
+        with generation.assumed("sm90"):
+            return _waits(_stored_under(products), plgpu.SMEM(copied.shape, copied.dtype), tile, tile,
+                          out_type=copied)
+
+    ((one,),), ((many,),) = waits(1), waits(64)
+    assert one.exposed > 0 and not one.stores, one
+    assert many == Chain(), many
 
 
 def test_a_one_slot_copy_waits_out_only_what_it_outlasts_the_work_issued_before_its_wait():
@@ -562,6 +808,43 @@ def test_a_serial_launchs_programs_overlap_their_turns_only_on_a_die_that_measur
     one, two = (cost.launch_seconds(work, programs, target, resident=resident, serial=cost.Serial())
                 for resident in (1, 2))
     assert (two < one, two == one) == (overlapped, not overlapped)
+
+
+def test_an_h100_launchs_device_traffic_and_its_reductions_into_l2_take_their_sum():
+    """A launch's device traffic and its TMA reductions into tiles L2 holds share L2's slices: an H100 doing
+    both from every multiprocessor took near the sum of either's time alone, where a launch priced the
+    longer (a gated delta query/key gradient's 0.40 GB of adds beside its 0.42 GB of device traffic at half
+    the time it ran)."""
+    target = generation.gpu_target("NVIDIA H100 80GB HBM3")
+    traffic, reduced = Work(device_bytes=4e8), Work(bulk_reductions=4e8)
+    alone = cost.seconds(traffic, target), cost.seconds(reduced, target)
+    assert cost.seconds(traffic + reduced, target) == alone[0] + alone[1], alone
+
+
+@pytest.mark.parametrize("part", ["NVIDIA H100 80GB HBM3", "NVIDIA B200"])
+def test_a_one_warpgroup_program_waits_out_its_path_after_its_own_issue(part):
+    """A program of one warpgroup, no more warps than its multiprocessor's schedulers, has no warp of its own
+    to issue while its dependent path waits: each wave its own issue and then its path (an H100's gated delta
+    solve, 241 us measured where the longer of them priced 157), where a program of two warpgroups hides the
+    path behind its other warps' issue; a B200's alike, whose walks priced no latency, its solve's issuer
+    ranked by throughput where mma.sync's ran it in a third of tcgen05's time."""
+    target = generation.gpu_target(part)
+    programs = 2 * target.multiprocessors
+    own = Work(operations=4e7, span=200)
+    walked = cost.path(own, target)
+    issue = cost.latency_bound(own, cost.core_rates(target), target, held=4)
+    launch = Work(operations=programs * own.operations, span=own.span)
+    lone, wide = (cost.launch_seconds(launch, programs, target, resident=2, warps=warps) for warps in (4, 8))
+    assert 0 < walked < issue, (walked, issue)
+    assert lone >= issue + walked > wide, (lone, issue, walked, wide)
+
+
+def test_a_b300s_walk_prices_its_dependent_path_as_a_b200s_does():
+    """A B300's walk waits out its dependent steps and its waited copies as a B200's does, its
+    multiprocessors Blackwell's alike: unstated, every walk's path on it priced nothing (a gated delta
+    solve's issuer ranked by its throughput alone)."""
+    walk = Work(span=200, chains=(Chain(whole_copies=4, whole_copy_bytes=4 * 32768),))
+    assert cost.path(walk, generation.gpu_target("NVIDIA B300")) > 0
 
 
 def test_an_a100s_resident_programs_hide_a_sixth_of_each_others_issue_intervals():

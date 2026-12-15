@@ -68,6 +68,11 @@ REVIEWED = {
         "the module a kernel's stored picks name, an op's class or a hook: a launch's records key on the "
         "code of each (`report.launch_code`)",
     "dew.quantization:_qwix:module": "Qwix's modules, a library's",
+    "dew.nn.kernels.templates.lowering_workers:_variable:module":
+        "the module of a context variable a shipped launch's recipe names (Dew's or a library's), a lowering "
+        "worker imports to set it: it reaches a kernel's body only as a state its launch's identity holds",
+    "dew.nn.kernels.templates.lowering_workers:_variable_names:sys.modules":
+        "a module already imported: the context variables its namespace holds, which a recipe names",
     "dew.registry:imported:module":
         "a class a record names, a model's: it reaches a kernel's launch only as its op's fields and hooks, "
         "whose code a launch's records key on (`report.launch_code`)",
@@ -104,6 +109,7 @@ REVIEWED = {
         "dew._stated:_named:sys.modules", "dew._stated:_stateless:sys.modules",
         "dew._stated:_walked:sys.modules", "dew._stated:_wrapping:sys.modules",
         "dew.data.pipeline:_main_importable:sys.modules", "dew.nn.dense:providing:sys.modules",
+        "dew.nn.kernels.templates.kept_lowerings:_stated_code:sys.modules",
         "dew.quantization:_quantized_array:sys.modules",
         "dew.data.sources.memory:_table_records:sys.modules", "dew.data.storage:is_filesystem:sys.modules"),
         "a module this process already imported, a library's, the user's or the one defining a value it "

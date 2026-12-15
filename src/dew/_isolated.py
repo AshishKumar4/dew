@@ -63,6 +63,11 @@ class Isolated:
             self._read.close()
             self._process.wait()
 
+    def kill(self) -> None:
+        """End the process at once, its use broken off: a call it is busy with replies none, its caller
+        reading `IsolatedFailure`; its pipes closed and the process reaped as its use ends (`__exit__`)."""
+        self._process.kill()
+
     @property
     def status(self) -> int | None:
         """The process's exit status once it has ended (killed, crashed or returned; a signal's negative
@@ -72,8 +77,14 @@ class Isolated:
     def call(self, function: Callable, *arguments):
         """`function(*arguments)` in the process, its value: `function` a module-level function, which the
         process imports by its module and name, and `arguments` and the value pickled. Raises
-        `IsolatedFailure` naming its error where it raised, or where the process ended before replying."""
-        self._sent.send_bytes(pickle.dumps((function, arguments)))
+        `IsolatedFailure` naming its error where it raised, or where the process ended before taking the call
+        (killed or crashed while idle: its pipe has no reader) or before replying."""
+        asked = pickle.dumps((function, arguments))
+        try:
+            self._sent.send_bytes(asked)
+        except BrokenPipeError as ended:
+            raise IsolatedFailure(f"its process ended with code {self._process.wait()} before taking "
+                                  f"{function.__qualname__}") from ended
         try:
             failed, value = pickle.loads(self._read.recv_bytes())
         except EOFError as ended:

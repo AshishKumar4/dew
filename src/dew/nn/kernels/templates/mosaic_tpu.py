@@ -605,40 +605,26 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
             finally:
                 _GRID_NAMES.reset(token)
 
-        def launched(*operands):
+        def launch(program: Callable, made: tuple, aliases: dict[int, int], count: int) -> Callable:
             # A table its programs read an element at a time in scalar memory, every other operand in HBM. A
             # ref the launch adds into in place (`jax.new_ref`, `stacked.zeros`) goes in as its value
-            # aliased to an output of its own (`input_output_aliases`), which the program reads and writes as
-            # the ref, and which is written back into the ref after the call. Its programs run in turn
+            # aliased to an output of its own (`launches.InPlace`). Programs with no such ref have
+            # independent grid outputs ("parallel"); a launch with one runs its programs in turn
             # ("arbitrary"), so one's read-modify-write of a shared view (`added`) races no other's.
-            places = [at for at, operand in enumerate(operands)
-                      if isinstance(jax.typeof(operand), state_types.AbstractRef)]
-            values = [operand[...] if at in places else operand for at, operand in enumerate(operands)]
-            outputs, structure = jax.tree.flatten(stated_outputs.structs(out_type))
-            aliased = [jax.ShapeDtypeStruct(values[at].shape, values[at].dtype) for at in places]
-
-            def program(*refs):
-                given, made = list(refs[:len(values)]), refs[len(values):]
-                for at, ref in zip(places, made[len(outputs):], strict=True):
-                    given[at] = ref
-                return named(*given, *made[:len(outputs)])
-
-            spaces = [pltpu.SMEM if at < scalars else pl.ANY for at in range(len(values))]
-            # Programs with no in-place aliased refs (`places`) have independent grid outputs (`parallel`);
-            # launches with `added` refs stay `arbitrary` so read-modify-writes never race.
-            semantics = ("arbitrary" if places else "parallel",) * len(grid)
-            written = launches.pallas_call(
-                program, name=name or self.name, out_shape=(*outputs, *aliased), grid=grid,
+            spaces = [pltpu.SMEM if at < scalars else pl.ANY for at in range(count)]
+            semantics = ("arbitrary" if aliases else "parallel",) * len(grid)
+            return launches.pallas_call(
+                program, name=name or self.name, out_shape=made, grid=grid,
                 in_specs=[pl.BlockSpec(memory_space=space) for space in spaces],
-                out_specs=[pl.BlockSpec(memory_space=pl.ANY)] * (len(outputs) + len(aliased)),
-                input_output_aliases={at: len(outputs) + k for k, at in enumerate(places)},
+                out_specs=[pl.BlockSpec(memory_space=pl.ANY)] * len(made), input_output_aliases=aliases,
                 compiler_params=dataclasses.replace(self.compiled_with(approx_math=approx_math),
                                                     dimension_semantics=semantics, vmem_limit_bytes=limit),
                 interpret=pltpu.InterpretParams() if interpret else False,
-                cost_estimate=emission.built_with(cost))(*values)
-            for at, added in zip(places, written[len(outputs):], strict=True):
-                operands[at][...] = added
-            return jax.tree.unflatten(structure, written[:len(outputs)])
+                cost_estimate=emission.built_with(cost))
+
+        outputs, structure = jax.tree.flatten(stated_outputs.structs(out_type))
+        launched = launches.InPlace(named, tuple(outputs), lambda made: jax.tree.unflatten(structure, made),
+                                    launch)
 
         # An interpreted launch's cost is counted by none, as `mosaic.kernel`'s.
         costed = launched if interpret else emission.costed(launched, cost)

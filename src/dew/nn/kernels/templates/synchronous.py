@@ -6,7 +6,9 @@ them: a restaged accumulator, the next product's operand), each a `cost.Chain` e
 at the part's latencies (`GpuTarget.mma_latency`, `fence_latency`; REC-latencies-h100-e81d55e9: a product
 of 64 rows by four warps 1.675 ns a column, a restaged warpgroup product's fence 47 ns and 5.2 ps a byte)."""
 
+import copy
 import dataclasses
+from typing import Self
 
 import jax.numpy as jnp
 from jax._src import core as jax_core
@@ -44,6 +46,22 @@ def mma_columns(equation, values: list) -> float:
     return n * k * jnp.dtype(left.dtype).itemsize / 128 * max(1.0, m / warps / 16)
 
 
+_STORES = ("stored", "refs")
+"""The fields of `Synchronous` holding its stores since its last fence (`Synchronous.apart`)."""
+
+
+def _frozen(value):
+    """`value` as a key states it (`Synchronous.state`): a list as a tuple, a set as a frozenset, a dictionary
+    as its items in their order, each part frozen alike."""
+    if isinstance(value, list | tuple):
+        return tuple(_frozen(each) for each in value)
+    if isinstance(value, set | frozenset):
+        return frozenset(_frozen(each) for each in value)
+    if isinstance(value, dict):
+        return tuple((key, _frozen(each)) for key, each in value.items())
+    return value
+
+
 @dataclasses.dataclass
 class Synchronous:
     """A warpgroup's synchronous products issued and not yet read (`pending`: each one's result and
@@ -61,6 +79,38 @@ class Synchronous:
     stored: float = 0.0
     refs: set[jax_core.Var] = dataclasses.field(default_factory=set)
     fenced: tuple[float, frozenset] | None = None
+
+    def copied(self) -> Self:
+        """Its copy, each field's list, set or dictionary its own, so no two counts share one (a scan's count
+        replayed, `scan_counts`)."""
+        return type(self)(**{field.name: copy.copy(getattr(self, field.name))
+                             for field in dataclasses.fields(self)})
+
+    def state(self, *, stores: bool = True) -> tuple:
+        """Every field as a key states it (`_frozen`: a list as a tuple, a set as a frozenset, a dictionary as
+        its items); its stores since its last fence (`stored`, `refs`) left out where not `stores`: a count
+        reading none of them (`apart`)."""
+        return tuple(_frozen(getattr(self, field.name)) for field in dataclasses.fields(self)
+                     if stores or field.name not in _STORES)
+
+    def apart(self) -> Self:
+        """Its stores since its last fence set aside, returned in a state of their own: its count's next
+        stores counted from none, `joined` to them after."""
+        aside = type(self)(stored=self.stored, refs=self.refs)
+        self.stored, self.refs = 0.0, set()
+        return aside
+
+    def joined(self, earlier: "Synchronous") -> None:
+        """`earlier`'s stores since its last fence beneath its own: a count's stores after what `apart` set
+        aside, or a replayed count's after what its own count stored before it."""
+        self.stored, self.refs = earlier.stored + self.stored, earlier.refs | self.refs
+
+    def retired(self, defined: frozenset) -> None:
+        """Its products whose results a body it ran defines (`defined`, its equations' outputs) dropped as the
+        body ends: none read past it (a caller reads the body's outputs as its own equation's), so none is
+        waited, and none is held to crowd out a product its caller will read (`IN_FLIGHT`)."""
+        if self.pending:
+            self.pending = [(product, columns) for product, columns in self.pending if product not in defined]
 
     def waited(self, equation, values: list) -> Chain | None:
         """The path's event `equation` waits on, None where none: a pending product it reads (the latest

@@ -11,6 +11,7 @@ use crate::{FactsError, Provenance, ProvenanceKind, UnitKind};
 pub const CUDA_EXPONENTIALS: f64 = 16.0;
 pub const INTEGER_PER_CLOCK: f64 = 64.0;
 pub const SHARED_BUDGET: u64 = 99 * 1024;
+pub const B200_CLOCKS: f64 = 1965.0 / 2032.0;
 
 /// Register counts that `setmaxnreg` moves a warpgroup's per-thread allocation to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -158,6 +159,7 @@ pub struct ArchitectureRates {
     pub whole_reduction_requests_per_clock: Option<f64>,
     pub pair_reduction_requests_per_clock: Option<f64>,
     pub l2_reduction_bytes_per_clock: Option<f64>,
+    pub l2_shares_reductions: bool,
 }
 
 /// Unified architecture descriptor composing disjoint legality, rates, multiprocessor, and control.
@@ -215,6 +217,8 @@ pub struct Clocked {
     pub copy: Option<(f64, f64)>,
     pub mma: Option<(f64, f64)>,
     pub fence: Option<(f64, f64)>,
+    pub store: Option<(f64, f64)>,
+    pub store_reduce: Option<(f64, f64)>,
 }
 
 /// Named provenance entry recording origin and subject SKU for a target fact.
@@ -313,6 +317,14 @@ impl TargetSpec {
 
     pub fn mma_latency(&self) -> Option<(f64, f64)> {
         self.clocks().mma
+    }
+
+    pub fn store_latency(&self) -> Option<(f64, f64)> {
+        self.clocks().store
+    }
+
+    pub fn store_reduce_latency(&self) -> Option<(f64, f64)> {
+        self.clocks().store_reduce
     }
 
     pub fn fence_latency(&self) -> Option<(f64, f64)> {
@@ -532,7 +544,8 @@ fn arch_hopper() -> Architecture {
             global_reduction_requests_per_clock: Some(2.23e9 / (33.2e-3 * 132.0 * 1.83e9)),
             whole_reduction_requests_per_clock: None,
             pair_reduction_requests_per_clock: Some(1.1157e9 / (35.76e6 * 132.0)),
-            l2_reduction_bytes_per_clock: Some(21.7),
+            l2_reduction_bytes_per_clock: Some(11.8),
+            l2_shares_reductions: true,
         },
         multiprocessor: Some(Multiprocessor {
             resident_threads: 2048,
@@ -580,6 +593,7 @@ fn arch_blackwell_base() -> Architecture {
         multiprocessor: Some(Multiprocessor {
             resident_threads: 2048,
             resident_blocks: 32,
+            issue_interval: Some(4.6),
             ..Multiprocessor::default()
         }),
         control: None,
@@ -619,6 +633,7 @@ fn arch_blackwell_consumer() -> Architecture {
             whole_reduction_requests_per_clock: Some(0.2192),
             pair_reduction_requests_per_clock: Some(0.2190),
             l2_reduction_bytes_per_clock: Some(7.04),
+            l2_shares_reductions: false,
         },
         multiprocessor: Some(Multiprocessor {
             resident_blocks: 24,
@@ -870,6 +885,8 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     copy: Some((41.1e-9, 18.22e-12)),
                     mma: None,
                     fence: None,
+                    store: None,
+                    store_reduce: None,
                 },
             )]);
         }
@@ -889,6 +906,8 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     copy: Some((41.1e-9, 18.22e-12)),
                     mma: None,
                     fence: None,
+                    store: None,
+                    store_reduce: None,
                 },
             )]);
         }
@@ -978,6 +997,8 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                         copy: None,
                         mma: Some((0.0, 1.675e-9)),
                         fence: Some((47e-9, 5.2e-12)),
+                        store: Some((32.5e-9, 15.8e-12)),
+                        store_reduce: Some((36.7e-9, 19.74e-12)),
                     },
                 ),
                 (
@@ -990,6 +1011,8 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                         copy: None,
                         mma: None,
                         fence: None,
+                        store: None,
+                        store_reduce: None,
                     },
                 ),
             ]);
@@ -1070,6 +1093,8 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     copy: None,
                     mma: None,
                     fence: None,
+                    store: None,
+                    store_reduce: None,
                 },
             )]);
         }
@@ -1101,11 +1126,13 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                 Clocked {
                     step: Some(5.41e-6),
                     kernel_step: Some(144.0e-9),
-                    product: None,
-                    barrier: None,
-                    copy: Some((175.4e-9, 4.032e-12)),
-                    mma: None,
-                    fence: None,
+                    product: Some((131.3e-9, 1.042e-9)),
+                    barrier: Some(63e-9),
+                    copy: Some((204.1e-9, 4.118e-12)),
+                    mma: Some((0.0, 2.397e-9)),
+                    fence: Some((82.3e-9, 9.50e-12)),
+                    store: None,
+                    store_reduce: None,
                 },
             )]);
         }
@@ -1120,6 +1147,20 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
             spec.l2_partitions = None;
             spec.triton_gemm_fusions = true;
             spec.host_links = links_map(&[("NVIDIA B300", 64e9)]);
+            spec.clocked = BTreeMap::from([(
+                "NVIDIA B300".into(),
+                Clocked {
+                    step: Some(5.41e-6),
+                    kernel_step: Some(144.0e-9 * B200_CLOCKS),
+                    product: Some((131.3e-9 * B200_CLOCKS, 1.042e-9 * B200_CLOCKS)),
+                    barrier: Some(63e-9 * B200_CLOCKS),
+                    copy: Some((204.1e-9 * B200_CLOCKS, 4.118e-12 * B200_CLOCKS)),
+                    mma: Some((0.0, 2.397e-9 * B200_CLOCKS)),
+                    fence: Some((82.3e-9 * B200_CLOCKS, 9.50e-12 * B200_CLOCKS)),
+                    store: None,
+                    store_reduce: None,
+                },
+            )]);
         }
         "rtxpro6000" => {
             // Preserve operating-point semantics: pinned facts carry the measured under-load SM
@@ -1160,6 +1201,8 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     copy: None,
                     mma: None,
                     fence: None,
+                    store: None,
+                    store_reduce: None,
                 },
             )]);
         }
@@ -1618,5 +1661,17 @@ mod tests {
         assert_eq!(v5e.shared_budget(), 64 * (1 << 20));
         let h100 = target_by_generation("sm90").unwrap();
         assert_eq!(h100.shared_budget(), 227 * 1024);
+        assert!(h100.architecture().rates.l2_shares_reductions);
+        assert_eq!(h100.architecture().rates.l2_reduction_bytes_per_clock, Some(11.8));
+        assert_eq!(h100.store_latency(), Some((32.5e-9, 15.8e-12)));
+        assert_eq!(h100.store_reduce_latency(), Some((36.7e-9, 19.74e-12)));
+
+        let b200 = target_by_generation("sm100").unwrap();
+        assert_eq!(b200.architecture().multiprocessor.unwrap().issue_interval, Some(4.6));
+        assert_eq!(b200.product_latency(), Some((131.3e-9, 1.042e-9)));
+        assert_eq!(b200.copy_latency(), Some((204.1e-9, 4.118e-12)));
+        let b300 = target_by_generation("sm103").unwrap();
+        assert_eq!(b300.step_seconds(), Some(5.41e-6));
+        assert_eq!(b300.barrier_seconds(), Some(63e-9 * B200_CLOCKS));
     }
 }

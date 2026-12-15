@@ -101,10 +101,14 @@ WALKS: Mapping[str, Walk] = MappingProxyType({"plain": Walk(), "scaled": Walk(sc
                                               "bounded": Walk(bounded=True)})
 
 
-def launched(query: jax.Array, value: jax.Array,
-             scales: tuple[jax.Array, jax.Array] | None) -> tuple[str, ...]:
-    """Walk modes for `query`/`value` (`('scaled', 'bounded')` when headroom applies, else `('plain',)`)."""
-    if algebra.headroom(query.dtype if scales is not None else value.dtype):
+def launched(query: jax.Array, value: jax.Array, scales: tuple[jax.Array, jax.Array] | None,
+             accurate: bool | None = None) -> tuple[str, ...]:
+    """Walk modes for `query`/`value`: `('scaled', 'bounded')` where a step rescues its sums past fp32's
+    range (`attention_mosaic.rescues`: the accurate form's, `accurate` the call's where it states one, and
+    fp32's) and its values have the headroom to need it, else `('plain',)`: a fast form's 16-bit step walks
+    once, deciding no scaling in-kernel, FlashAttention's way, as its forward does."""
+    if (attention_mosaic.rescues(query.dtype, accurate)
+            and algebra.headroom(query.dtype if scales is not None else value.dtype)):
         return ("scaled", "bounded")
     return ("plain",)
 
@@ -130,11 +134,13 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
          scale: float | None, target: targets.GpuTarget, table: jax.Array | None = None,
          sources: jax.Array | None = None, scales: tuple[jax.Array, jax.Array] | None = None,
          walk: str = "plain", in_key: bool = False, defer_output: bool = False,
-         finished: tuple[Hook, int] | None = None, require_decides: bool = False) -> Plan | None:
-    """Derive a certified plan for a packed decode walk on `target`, or None."""
+         finished: tuple[Hook, int] | None = None, require_decides: bool = False,
+         accurate: bool | None = None) -> Plan | None:
+    """Derive a certified plan for a packed decode walk on `target`, or None; `accurate` the call's form
+    where it states one (`launched`)."""
     with generation.as_target(target):
         bind = functools.partial(_stream_op, query, key, value, scale=scale, table=table, sources=sources,
-                                 scales=scales, chosen=WALKS[walk], in_key=in_key)
+                                 scales=scales, chosen=WALKS[walk], in_key=in_key, accurate=accurate)
         op, ba = bind(spans, hooks, partial=defer_output)
         # A walk its launch refuses (operands of mixed dtypes, a family loading no fp32 parts) plans nothing,
         # its caller admitting the step another way (`attention_route._planned`, the paged selector).
@@ -179,27 +185,36 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
 
         # A priced plan's slices walk a key tile each at least, its price weighing a slice's exposed ring
         # fill against the programs it adds (`_priced_slices`); the unpriced fallback's walk twice its ring's
-        # stages of key tiles each, so their prologue loads stay hidden. Either at four programs a
-        # multiprocessor at most, so slices queue no extra waves.
+        # stages of key tiles each, so their prologue loads stay hidden. Either at the programs a
+        # multiprocessor holds of the launch at most (`resident`), so slices queue no extra waves.
+        resident = op.resident(ba, config, target)
         tiles = math.ceil(spans.keys / config.block_k)
         longest = tiles // (2 * min(config.stages, 2))
-        most = min(longest if chosen_by_caller else tiles, max(2, 4 * processors // programs))
-        # Powers of two plus wave-filling counts at 1..4 programs per multiprocessor.
+        # At least the slices whose programs fill the multiprocessors once (`fill`), whatever one program's
+        # tile holds of them (a B200's B8 K32768 width-128 step's 210 KB ring holds one: its 2 slices' 128
+        # programs of 148 ran 336 us against cuDNN's 153); a sliced walk's own tile prices its waves.
+        fill = -(-processors // programs)
+        most = min(longest if chosen_by_caller else tiles, max(2, resident * processors // programs, fill))
+        # Powers of two, the counts filling each of a multiprocessor's resident programs in turn, and `fill`.
         counts = sorted({count for count in (
             *(1 << power for power in range(1, most.bit_length())),
-            *(resident * processors // programs for resident in range(1, 5)))
+            *(held * processors // programs for held in range(1, resident + 1)), fill)
             if 2 <= count <= most})
         if require_decides and not chosen_by_caller and not _split_deciding_feasible(
                 op, ba, config, bound, counts, query.dtype, target):
             return None
+        # A memory-bound walk of fewer programs than multiprocessors leaves the others' loads idle, which a
+        # walk's price does not state (a B200's B8 K32768 width-128 step priced 2 slices, 128 programs of
+        # 148, at 166 us and ran 336): the counts that fill them priced alone, where any do.
+        filling = [count for count in counts if count * programs >= processors]
         priced = None
         if not chosen_by_caller:
             every = priced_spans(query, spans)
             single_call = (op, ba) if every is spans else bind(every, hooks, partial=defer_output)
             priced = _priced_slices(
-                query, value, every, hooks, config, counts, scale=scale, target=target,
+                query, value, every, hooks, config, filling or counts, scale=scale, target=target,
                 bound=functools.partial(bind, every, hooks, partial=True),
-                single_launch=single_call, finished=finished)
+                single_launch=single_call, finished=finished, alone=not filling)
         if priced is not None:
             slices, tile = priced
             if slices == 1:
@@ -229,9 +244,10 @@ def plan(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, ho
 
 def _priced_slices(query, value, spans: KeySpans, hooks: Hooks | None, single: attention_mosaic.Tiles,
                    counts: list[int], *, scale: float | None, target: targets.GpuTarget,
-                   bound: Callable, single_launch: tuple, finished: tuple[Hook, int] | None
-                   ) -> tuple[int, attention_mosaic.Tiles] | None:
-    """Rank 1 and `counts` slices with their streaming key tiles by walk and merge cost."""
+                   bound: Callable, single_launch: tuple, finished: tuple[Hook, int] | None,
+                   alone: bool = True) -> tuple[int, attention_mosaic.Tiles] | None:
+    """Rank `counts` slices with their streaming key tiles by walk and merge cost, and one slice where
+    `alone`."""
     merge_cache: dict[tuple, float] = {}
 
     def merge_seconds(tile: attention_mosaic.Tiles, slices: int, staged) -> float:
@@ -243,17 +259,25 @@ def _priced_slices(query, value, spans: KeySpans, hooks: Hooks | None, single: a
             merge_cache[key_m] = 0.0 if seconds is None else seconds
         return merge_cache[key_m]
 
-    # The single tile priced as its one-slice launch runs (`single_launch`: its hooks, its initial state
-    # among them, and the dtype it writes, `plan`'s), only where it launches at these spans too.
-    op, ba = single_launch
-    alone = None if op._launchable(ba, single, target) is None else op.price_config(ba, single, target,
-                                                                                     issued=True)
-    if alone is None:
-        return None
-    # A deferred one-slice finish uses the same merge as a split walk.
-    if finished is not None and ba.arguments["residuals"] is Kept.OUTPUT:
-        alone += merge_seconds(single, 1, ba.arguments["query"].dtype)
-    prices = {(1, single): alone}
+    # The single tile priced, where the plan may take it (`alone`), as its one-slice launch runs
+    # (`single_launch`: its hooks, its initial state among them, and the dtype it writes, `plan`'s), only
+    # where it launches at these spans too. Every launch's warps' issue hidden where the target states its
+    # interval, priced without it elsewhere: an sm100 states none,
+    # and its plan fell back to sizing slices unpriced (a B8 K32768 width-128 step 2, its 128 programs short
+    # of 148 multiprocessors).
+    multiprocessor = target.architecture.multiprocessor
+    issued = multiprocessor is not None and multiprocessor.issue_interval is not None
+    prices = {}
+    if alone:
+        op, ba = single_launch
+        one = None if op._launchable(ba, single, target) is None else op.price_config(ba, single, target,
+                                                                                       issued=issued)
+        if one is None:
+            return None
+        # A deferred one-slice finish uses the same merge as a split walk.
+        if finished is not None and ba.arguments["residuals"] is Kept.OUTPUT:
+            one += merge_seconds(single, 1, ba.arguments["query"].dtype)
+        prices[1, single] = one
     for count in counts:
         sliced_op, sliced_ba = bound(splits=count)
         derived = sliced_op.derived(sliced_ba, target)
@@ -261,11 +285,11 @@ def _priced_slices(query, value, spans: KeySpans, hooks: Hooks | None, single: a
             continue
         staged = sliced_ba.arguments["query"].dtype
         for tile in sliced_op.streamings(sliced_ba, derived, target):
-            walk = sliced_op.price_config(sliced_ba, tile, target, issued=True)
+            walk = sliced_op.price_config(sliced_ba, tile, target, issued=issued)
             if walk is None:
                 return None
             prices[count, tile] = walk + merge_seconds(tile, count, staged)
-    return least_plan(prices)
+    return least_plan(prices) if prices else None
 
 
 def least_plan(prices: Mapping[tuple[int, attention_mosaic.Tiles], float]
@@ -324,7 +348,7 @@ def merge_launch_for(query, value, spans: KeySpans, hooks: Hooks | None, config:
 
 def _stream_op(query, key, value, spans: KeySpans, hooks: Hooks | None, *, scale: float | None, table,
                sources, partial: bool, scales=None, splits: int = 1, chosen: Walk = WALKS["plain"],
-               in_key: bool = False, interpret: bool = False) -> tuple:
+               in_key: bool = False, interpret: bool = False, accurate: bool | None = None) -> tuple:
     """Bind exactly the walk priced, certified and launched by packed decode."""
     if partial:
         spans = dataclasses.replace(spans, excluded=True)
@@ -334,7 +358,7 @@ def _stream_op(query, key, value, spans: KeySpans, hooks: Hooks | None, *, scale
         query, key, value, spans, hooks, scale=scale, natural=False, table=table, sources=sources,
         residuals=Kept.OUTPUT if partial else Kept.NONE, out_dtype=jnp.float32 if partial else None,
         masked=hooks is None or hooks.output.fn is None, splits=splits, subtracted=True, scales=scales,
-        scaled=chosen.scaled, bounded=chosen.bounded, in_key=in_key, interpret=interpret)
+        scaled=chosen.scaled, bounded=chosen.bounded, in_key=in_key, interpret=interpret, accurate=accurate)
 
 
 def _certified_stream(op: attention_mosaic.MosaicForward, ba, target: targets.GpuTarget
@@ -352,8 +376,8 @@ def _certified_stream(op: attention_mosaic.MosaicForward, ba, target: targets.Gp
 
 def planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
             scale: float | None = None, table: jax.Array | None = None, sources: jax.Array | None = None,
-            scales: tuple[jax.Array, jax.Array] | None = None, in_key: bool = False, finished: bool = True
-            ) -> tuple[Mapping[str, Plan] | None, jax.Array, KeySpans, Hooks]:
+            scales: tuple[jax.Array, jax.Array] | None = None, in_key: bool = False, finished: bool = True,
+            accurate: bool | None = None) -> tuple[Mapping[str, Plan] | None, jax.Array, KeySpans, Hooks]:
     """Pack query/spans/hooks and plan every launched walk; shared by `attend` and cache selection."""
     kv_heads = key.shape[2] if table is None else key.shape[0]
     rows, row_spans, initial = packed(query, spans, kv_heads, hooks.initial)
@@ -379,11 +403,11 @@ def planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
     # its heads (`merged_finished`), an unfinished one's to its state (`merged_padded`).
     planned_walk = functools.partial(plan, rows, key, value, row_spans, whole, scale=scale, target=target,
                                      table=table, sources=sources, scales=scales, in_key=in_key,
-                                     defer_output=defer_merge or not finished,
+                                     accurate=accurate, defer_output=defer_merge or not finished,
                                      finished=(hooks.output, query.shape[2]) if finished else None)
     # values' bounds choose between (`WALKS`), the one fallback of a launch whose scaled walk's registers its
     # unscaled walk's config does not hold (`MosaicForward.decided`).
-    walks = launched(query, value, scales)
+    walks = launched(query, value, scales, accurate)
     plain = planned_walk(walk="plain", require_decides=walks != ("plain",))
     if plain is not None and plain.decides:
         return {"plain": plain}, rows, row_spans, whole
@@ -399,8 +423,7 @@ def planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
 def _planned_step(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans,
                   hooks: Hooks | None, *, scale: float | None, interpret: bool, table: jax.Array | None,
                   sources: jax.Array | None, scales: tuple[jax.Array, jax.Array] | None,
-                  bounds: jax.Array | None, finished: bool,
-                  in_key: bool
+                  bounds: jax.Array | None, finished: bool, in_key: bool, accurate: bool | None = None
                   ) -> tuple[Callable[[], jax.Array | Initial], Callable[[], jax.Array | Initial]] | None:
     """`attend`'s step planned once (`planned`): `(run, common)`, where `run` executes the full step and
     `common` executes its unscaled/bounded common arm for pricing (`priced_step`); None where its walks
@@ -418,7 +441,8 @@ def _planned_step(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
                                   "parameter or dropout (`packable`)")
     heads = query.shape[2]
     work, rows, row_spans, whole = planned(query, key, value, spans, hooks, scale=scale, table=table,
-                                           sources=sources, scales=scales, in_key=in_key, finished=finished)
+                                           sources=sources, scales=scales, in_key=in_key, finished=finished,
+                                           accurate=accurate)
     initial = whole.initial
     if work is None:
         return None
@@ -427,7 +451,7 @@ def _planned_step(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
         at = work[walk]
         op, ba = _stream_op(rows, key, value, row_spans, whole, scale=scale, table=table, sources=sources,
                             scales=scales, splits=at.slices, chosen=WALKS[walk], in_key=in_key,
-                            interpret=interpret, partial=at.partial)
+                            interpret=interpret, partial=at.partial, accurate=accurate)
         with tuning.pinned({attention_mosaic.MosaicForward: at.config}):
             walked_out = op.run_bound(ba)
         if not at.partial:
@@ -520,38 +544,43 @@ def priced_step(target: targets.GpuTarget, *, rows: int, queries: int, keys: int
 def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None, *,
            scale: float | None = None, interpret: bool = False, table: jax.Array | None = None,
            sources: jax.Array | None = None, scales: tuple[jax.Array, jax.Array] | None = None,
-           bounds: jax.Array | None = None, finished: Literal[True] = True, in_key: bool = False
-           ) -> jax.Array: ...
+           bounds: jax.Array | None = None, finished: Literal[True] = True, in_key: bool = False,
+           accurate: bool | None = None) -> jax.Array: ...
 
 
 @overload
 def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None, *,
            scale: float | None = None, interpret: bool = False, table: jax.Array | None = None,
            sources: jax.Array | None = None, scales: tuple[jax.Array, jax.Array] | None = None,
-           bounds: jax.Array | None = None, finished: Literal[False], in_key: bool = False) -> Initial: ...
+           bounds: jax.Array | None = None, finished: Literal[False], in_key: bool = False,
+           accurate: bool | None = None) -> Initial: ...
 
 
 @tuning.one_call
 def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None, *,
            scale: float | None = None, interpret: bool = False, table: jax.Array | None = None,
            sources: jax.Array | None = None, scales: tuple[jax.Array, jax.Array] | None = None,
-           bounds: jax.Array | None = None, finished: bool = True, in_key: bool = False
-           ) -> jax.Array | Initial:
+           bounds: jax.Array | None = None, finished: bool = True, in_key: bool = False,
+           accurate: bool | None = None) -> jax.Array | Initial:
     """Decode attention over dense, source-indexed, paged, or quantized caches via packed Mosaic walks and
-    split merging; returns `[B, T, H, Dv]` when `finished=True` or a normalized `Initial` state."""
+    split merging; returns `[B, T, H, Dv]` when `finished=True` or a normalized `Initial` state. `accurate`
+    the call's form where it states one, else the run's (`launched`)."""
     found = _planned_step(query, key, value, spans, hooks, scale=scale, interpret=interpret, table=table,
-                          sources=sources, scales=scales, bounds=bounds, finished=finished, in_key=in_key)
+                          sources=sources, scales=scales, bounds=bounds, finished=finished, in_key=in_key,
+                          accurate=accurate)
     if found is None:
         raise NotImplementedError(f"the template's decode derives no config on {generation.gpu_target()}")
     return found[0]()
 
 
 def stepped(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks, *,
-            scale: float | None, in_key: bool) -> Callable[[], jax.Array | Initial] | None:
+            scale: float | None, in_key: bool, accurate: bool | None = None
+            ) -> Callable[[], jax.Array | Initial] | None:
     """A finished step over a dense cache (`attend`'s) planned now, its launch run when called: None where
     its packed walks derive no config, the call then another launch's to admit (`attention_route`)."""
     found = _planned_step(query, key, value, spans, hooks, scale=scale, interpret=False, table=None,
-                          sources=None, scales=None, bounds=None, finished=True, in_key=in_key)
+                          sources=None, scales=None, bounds=None, finished=True, in_key=in_key,
+                          accurate=accurate)
     return None if found is None else found[0]
 
 

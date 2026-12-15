@@ -257,12 +257,18 @@ class _Piece:
         """`token`'s input and its document, as a window slides over them (`window`)."""
         return self.input(token), self.owner(token)
 
-    @staticmethod
-    def window(read):
+    @property
+    def packed(self) -> bool:
+        """Whether its row packs documents (`owner`'s), whose taps reach no input of another document."""
+        return self.documents_ref is not None
+
+    def window(self, read):
         """A token's window from its `count` tokens' reads (`read`), oldest first, the token last: each input
-        of another document zero. A walk slides it a token at a time, one token's read a step: read anew, a
-        window's `count` inputs and documents a token, `count` times the loads, put the conv's training step
-        well behind the Triton conv's."""
+        of another document zero, a row of one document's as read (`packed`). A walk slides it a token at a
+        time, one token's read a step: read anew, a window's `count` inputs and documents a token, `count`
+        times the loads, put the conv's training step well behind the Triton conv's."""
+        if not self.packed:
+            return [value for value, _ in read]
         document = read[-1][1]
         return [_kept(theirs == document, value) for value, theirs in read]
 
@@ -813,11 +819,17 @@ def _backward_walk(piece: _Piece, dy_ref, outs, stage_refs, *, activation: bool,
             window = piece.window(read_)
             grad, document = gradient(t, window, dy), read_[-1][1]
             owned = (t < piece.start + tokens) & (t < length)
-            # Each tap's product and a bias's gradient itself, the stage's plain sums.
-            terms = [*(grad * x for x in window), *((grad,) if biased else ())]
-            partial = [total + _kept(owned, term) for total, term in zip(partial, terms, strict=True)]
+            # Each tap's product and a bias's gradient itself, the stage's plain sums, of the gradient kept
+            # where the program owns its token: kept once, each tap's term a multiply-add into its sum, not a
+            # product kept and then added.
+            kept = _kept(owned, grad)
+            terms = [*(kept * x for x in window), *((kept,) if biased else ())]
+            partial = [total + term for total, term in zip(partial, terms, strict=True)]
+            # The gradients of the later tokens whose taps read this one, those of another document none (a
+            # row of one document's each, and a later token past the walk's last a zero carried in).
             shifted = enumerate(zip([grad, *later], [document, *owners], strict=True))
-            dx = sum((_kept(theirs == document, g) * piece.taps[-1 - j] for j, (g, theirs) in shifted), zero)
+            dx = sum(((_kept(theirs == document, g) if piece.packed else g) * piece.taps[-1 - j]
+                      for j, (g, theirs) in shifted), zero)
             stored_where(dx_ref, (piece.row, t, piece.columns), dx, owned)
             held, later, owners = read_[:-1], [grad, *later[:-1]], [document, *owners[:-1]]
         return held, later, owners, partial

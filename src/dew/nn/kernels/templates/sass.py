@@ -17,15 +17,12 @@ from pathlib import Path
 
 _log = logging.getLogger(__name__)
 
-_LISTINGS: collections.OrderedDict[tuple[Path, bytes], str | None] = collections.OrderedDict()
+_LISTINGS: collections.OrderedDict[tuple[Path, bytes], str] = collections.OrderedDict()
 _LISTINGS_LOCK = threading.Lock()
 _MAX_LISTINGS = 512
 
 
 _RELEASE = re.compile(r"\bV(\d+(?:\.\d+)+)\b")
-_UNREAD_ARCHITECTURE = re.compile(r"Cannot decode architecture '(SM\w+)'")
-"""What nvdisasm says, exiting 1, of a cubin for an architecture its release predates (CUDA 12.8's of an
-sm_103a cubin: `nvdisasm fatal   : Cannot decode architecture 'SM103'`)."""
 
 
 @functools.cache
@@ -68,8 +65,9 @@ def _release(tool: Path) -> tuple[int, ...]:
 
 def sass_listing(elf: bytes) -> str | None:
     """nvdisasm's listing of the machine code of the cubin `elf` without dataflow analysis (`--no-dataflow`),
-    memoized per process by cubin digest; None where no disassembler is installed (`disassembler`) or the
-    newest installed predates the cubin's architecture, whose machine code then reads as no disassembler's."""
+    memoized per process by cubin digest; None where no disassembler is installed (`disassembler`). One that
+    cannot read it raises (`subprocess.CalledProcessError`): every lock installs a release that reads every
+    architecture Dew compiles for (the `ci` extra's, the `cuda13` extra's), a host's older one passed over."""
     tool = disassembler()
     if tool is None:
         return None
@@ -81,27 +79,14 @@ def sass_listing(elf: bytes) -> str | None:
     with tempfile.NamedTemporaryFile(suffix=".cubin") as cubin:
         cubin.write(elf)
         cubin.flush()
-        ran = subprocess.run([str(tool), "-c", "--no-dataflow", cubin.name], capture_output=True, text=True)
-    listing = None
-    if ran.returncode and (said := _UNREAD_ARCHITECTURE.search(ran.stderr)):
-        _predating(tool, said[1])
-    else:
-        ran.check_returncode()
-        listing = ran.stdout
+        listing = subprocess.run([str(tool), "-c", "--no-dataflow", cubin.name], capture_output=True,
+                                 text=True, check=True).stdout
     with _LISTINGS_LOCK:
         _LISTINGS[key] = listing
         _LISTINGS.move_to_end(key)
         while len(_LISTINGS) > _MAX_LISTINGS:
             _LISTINGS.popitem(last=False)
     return listing
-
-
-@functools.cache
-def _predating(tool: Path, architecture: str) -> None:
-    """Says, once a process for each architecture, that `tool` predates `architecture`, which kernels this
-    process assembles are for: the SASS rules read none of their machine code."""
-    _log.warning("%s predates %s, which kernels this process assembles are for: the SASS rules read none of "
-                 "their machine code", tool, architecture)
 
 
 PRODUCER, CONSUMERS = "producer", "consumers"

@@ -273,6 +273,10 @@ class Chain:
     copy_bytes: float
     whole_copies: float
     whole_copy_bytes: float
+    stores: float
+    store_bytes: float
+    reduced_stores: float
+    reduced_store_bytes: float
     exposed: float
     seconds: float
     stages: int
@@ -292,6 +296,10 @@ class Chain:
         copy_bytes: float = 0.0,
         whole_copies: float = 0.0,
         whole_copy_bytes: float = 0.0,
+        stores: float = 0.0,
+        store_bytes: float = 0.0,
+        reduced_stores: float = 0.0,
+        reduced_store_bytes: float = 0.0,
         exposed: float = 0.0,
         seconds: float = 0.0,
         stages: int = 1,

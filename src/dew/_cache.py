@@ -226,7 +226,7 @@ _UNCACHED = threading.RLock()
 (`uncached`), so neither restores a setting the other made; one thread may do both, nested."""
 
 
-def enable_compilation_cache(path: str, *, implicit: bool = False):
+def enable_compilation_cache(path: str):
     """Persist compiled executables so restarts skip XLA compilation, and the
     GPU autotuner's picks beside them.
 
@@ -259,9 +259,8 @@ def enable_compilation_cache(path: str, *, implicit: bool = False):
     the lowerings, files of this host's, are kept where `_sidecars` says (row 15452),
     Dew's kernels' picks and verdicts in the bucket (`records_root`).
     JAX's settings the caller made are theirs (`_asked`, row 15453): a kernel
-    cache they asked JAX for takes the picks' place, and the thresholds that
-    cache every program are the implicit cache's alone (`implicit`,
-    `persist_compilations`).
+    cache they asked JAX for takes the picks' place, and a threshold they set
+    is kept; one they left unset keeps every program (`_keep_every_program`).
     """
     from jax.experimental.compilation_cache import compilation_cache
 
@@ -300,11 +299,17 @@ def enable_compilation_cache(path: str, *, implicit: bool = False):
     if local is not None:
         keep_lowerings(local)
     agree_cache_reads()
-    # JAX's defaults skip small and fast compilations; a run's many small programs (its schedule, its
-    # metrics, its data's transforms) each compile again on every restart without them, so the implicit
-    # cache keeps every program, unless the user set a threshold, which is theirs.
+    _keep_every_program()
+
+
+def _keep_every_program() -> None:
+    """Keep every program in the persistent cache, past each threshold the caller set none of, which is
+    theirs (`_asked`): JAX's defaults skip small and fast compilations, so a run's many small programs (its
+    kernels' certifying compiles, its schedule, its metrics, its data's transforms) each compiled again on
+    every restart, a cache a caller named among them (31 certifying compiles of a resumed run, each under a
+    second, missed it)."""
     for name, value in _EVERY_PROGRAM.items():
-        if implicit and _asked(name) is None:
+        if _asked(name) is None:
             _set(name, value)
 
 
@@ -645,11 +650,6 @@ is never replayed from JAX's trace cache under another."""
 RETAINED = _context((), priced=False)
 """The names a block's remat rung saves or offloads (`dew.nn.residuals.recomputing`), keyed on as
 `RECOMPUTED` is."""
-
-REMATTED = _context(default_value=False, priced=False)
-"""Whether an enclosing block checkpoint (`dew.nn.backbones.decoder_block`'s `_rematted`) replays the
-forward in backward, keyed on as `GATHERED` is: attention routing reads it beside `RETAINED` as it traces,
-so a trace cached under one replay or retention state is never replayed under another (row 15878)."""
 
 KERNEL_SEEN = _context(None)
 """The collection a lowering records its kernel launches into as it traces them
@@ -1002,9 +1002,10 @@ def persist_compilations() -> None:
         # Mosaic kernel again, 35 to 50 s a program on a 4B decoder's step (FS-TRACE-REAL).
         keep_lowerings()
         agree_cache_reads()
+        _keep_every_program()
         return
     if not refused:
-        enable_compilation_cache(directory, implicit=True)
+        enable_compilation_cache(directory)
 
 
 _MIXED = "mixed"

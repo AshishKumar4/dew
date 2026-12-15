@@ -6,6 +6,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import json
+import math
 import pickle
 import sys
 
@@ -550,6 +551,54 @@ def test_region_capture_partial_and_unknown_jax_opaque() -> None:
     enc_n._drain_param_worklist()
     n_digests, _ = enc_n._param_session.finalize_many_digest_bytes(n_roots)
     assert n_digests[0] != n_digests[1]
+
+    # TypedFloat and TypedComplex literals must preserve exact NaN sign/payload bits in canonical
+    # byte order (never normalizing +NaN and -NaN together), while identical bits match across captures.
+    from jax._src import flattree as jax_flattree, literals as jax_literals
+
+    pos_nan = math.copysign(math.nan, 1.0)
+    neg_nan = math.copysign(math.nan, -1.0)
+
+    def _scan_with_typed_nan(val: jax_literals.TypedFloat):
+        def _body(carry, x):
+            return carry + jax.lax.bitcast_convert_type(val, jnp.uint32), x
+
+        return jax.make_jaxpr(
+            lambda carry, xs: jax.lax.scan(_body, carry, xs)
+        )(jnp.zeros((), jnp.uint32), jnp.zeros((2,), jnp.float32))
+
+    tf_pos_a = jax_literals.TypedFloat(pos_nan, np.dtype("float32"))
+    tf_pos_b = jax_literals.TypedFloat(pos_nan, np.dtype("float32"))
+    tf_neg = jax_literals.TypedFloat(neg_nan, np.dtype("float32"))
+    cap_scan_pos_a = _rime.capture_closed_jaxpr(_scan_with_typed_nan(tf_pos_a))
+    cap_scan_pos_b = _rime.capture_closed_jaxpr(_scan_with_typed_nan(tf_pos_b))
+    cap_scan_neg = _rime.capture_closed_jaxpr(_scan_with_typed_nan(tf_neg))
+    assert cap_scan_pos_a.portable and cap_scan_pos_b.portable and cap_scan_neg.portable
+    assert cap_scan_pos_a.semantic_key == cap_scan_pos_b.semantic_key
+    assert cap_scan_pos_a.semantic_key != cap_scan_neg.semantic_key
+
+    cap_ft_pos_a = _capture_single_param("ft_typed_float", jax_flattree.FTStatic(tf_pos_a))
+    cap_ft_pos_b = _capture_single_param("ft_typed_float", jax_flattree.FTStatic(tf_pos_b))
+    cap_ft_neg = _capture_single_param("ft_typed_float", jax_flattree.FTStatic(tf_neg))
+    assert cap_ft_pos_a.portable and cap_ft_pos_b.portable and cap_ft_neg.portable
+    assert cap_ft_pos_a.semantic_key == cap_ft_pos_b.semantic_key
+    assert cap_ft_pos_a.semantic_key != cap_ft_neg.semantic_key
+
+    tc_pos_re = jax_literals.TypedComplex(complex(pos_nan, 0.0), np.dtype("complex64"))
+    tc_neg_re = jax_literals.TypedComplex(complex(neg_nan, 0.0), np.dtype("complex64"))
+    tc_pos_im = jax_literals.TypedComplex(complex(0.0, pos_nan), np.dtype("complex64"))
+    tc_neg_im = jax_literals.TypedComplex(complex(0.0, neg_nan), np.dtype("complex64"))
+    cap_tc_pr_a = _capture_single_param("typed_complex", tc_pos_re)
+    cap_tc_pr_b = _capture_single_param(
+        "typed_complex", jax_literals.TypedComplex(complex(pos_nan, 0.0), np.dtype("complex64"))
+    )
+    cap_tc_nr = _capture_single_param("typed_complex", tc_neg_re)
+    cap_tc_pi = _capture_single_param("typed_complex", tc_pos_im)
+    cap_tc_ni = _capture_single_param("typed_complex", tc_neg_im)
+    assert all(c.portable for c in (cap_tc_pr_a, cap_tc_pr_b, cap_tc_nr, cap_tc_pi, cap_tc_ni))
+    assert cap_tc_pr_a.semantic_key == cap_tc_pr_b.semantic_key
+    assert cap_tc_pr_a.semantic_key != cap_tc_nr.semantic_key
+    assert cap_tc_pi.semantic_key != cap_tc_ni.semantic_key
 
 
 def test_region_aval_placement_and_typed_axes() -> None:

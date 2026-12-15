@@ -13,7 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU, INTERPRETS, here
+from generation_support import COMPILES_ON_CPU, INTERPRETS, here, on_the_host
 from reference_error import assert_as_exact
 from test_attention_template import CASES, ROWS, RUN_CASES, arguments, geometry as core_geometry, hooks_for
 from test_attention_triton import (
@@ -548,6 +548,25 @@ def test_the_backward_is_on_par_at_head_widths_interpreted(widths):
 
 
 @INTERPRETS
+def test_a_head_past_256_in_no_whole_64s_runs_its_forward_and_its_backward_is_its_resources_interpreted():
+    """A head past 256 wide in no whole number of 64 columns (300 for queries and keys, 288 for values) pads
+    to whole groups of 64 (`head_width`): its forward an H100 derives on par; its backward refused by its
+    resources (no config holds dK and dV of 320 columns within an H100's registers), not by its width."""
+    spans = template.spans(128, 128, 1, causal=True)
+    _check_spans("causal", spans, (1, 128, 2, 1), [("sm90", None)], interpret=True, width=300,
+                 value_width=288, routed=False)
+    query, key = jnp.zeros((1, 128, 2, 300), jnp.bfloat16), jnp.zeros((1, 128, 1, 300), jnp.bfloat16)
+    value, dout = jnp.zeros((1, 128, 1, 288), jnp.bfloat16), jnp.zeros((1, 128, 2, 288), jnp.bfloat16)
+    rows, sums = jnp.zeros((1, 2, 128), jnp.float32), jnp.zeros((1, 2, 128, 288), jnp.float32)
+    kept = (rows, jnp.ones_like(rows), jnp.zeros((1, 2, 128), jnp.int32),
+            template.Split(sums, rows, jnp.ones_like(rows), rows))
+    with generation.assumed("sm90"):
+        reason = attention_mosaic.backward_declined(query, key, value, spans, template.Hooks(), dout,
+                                                    residuals=kept, rounded=False)
+    assert reason is not None and reason.code == "resources", reason
+
+
+@INTERPRETS
 def test_fast_fused_backward_prescaling_and_sm80_sm120_protocols_interpreted():
     """Fast fused backward's queries (no kernel multiplies them; the fused launch reads them as the call
     took them, no pass over them ahead), sm90/sm80 shared-keys & strip-width parity, sm120 single TMA
@@ -800,10 +819,11 @@ def test_the_backward_is_on_par_over_every_call_form_interpreted(cases):
 def test_the_backward_is_on_par_interpreted():
     """Every backward schedule (`default`, `accurate`, `fused`, `fused-pairs`, `fused-shared-keys`,
     `fused-keys-first`, `dkv_consumers=2`) on causal, full on each family's default, plus runs over
-    documents with rows of no key, forward and backward."""
+    documents with rows of no key, forward and backward; a B200's accurate form its producer-fed dQ launch
+    (`MosaicBackward._family`: its fed one streams the form through no producer)."""
     causal = (("sm90", "default"), ("sm90", "accurate"), ("sm90", "fused"), ("sm90", "fused-pairs"),
               ("sm90", "fused-shared-keys"), ("sm80", "default"), ("sm80", "accurate"),
-              ("sm90", "accurate-halves"))
+              ("sm90", "accurate-halves"), ("sm100", "accurate"))
     _check_backward("causal", SHAPES["interpreted"], causal, interpret=True)
     # An unmasked call's walk on each family's derived schedule; every schedule's is causal's above.
     _check_backward("full", SHAPES["interpreted"], (("sm90", "default"), ("sm80", "default")), interpret=True)
@@ -812,6 +832,10 @@ def test_the_backward_is_on_par_interpreted():
     # Keys first at width 128 over two slots of queries, its whole-width dQ stage past an H100's block: its
     # adds a strip at a time (`fused_dq_columns`).
     _check_backward("causal", (1, 256, 2, 1), (("sm90", "fused-keys-first"),), interpret=True, width=128)
+    # A key head's group of four query heads walked in turn, its dK/dV summed in the walk (`walked_group`),
+    # where its key heads' programs fill the GPU: a GPU of one multiprocessor's here.
+    lone = dataclasses.replace(targets.TARGETS["sm90"], multiprocessors=1)
+    _check_backward("causal", (1, 128, 4, 1), ((lone, "fused-keys-first"),), interpret=True, width=64)
     # Each key head its own query head's on the fused launch (the folded form's): dQ's interpreted copies as
     # many as dK/dV's pair.
     for tokens, block_q in ((128, 64), (256, 128)):
@@ -820,6 +844,16 @@ def test_the_backward_is_on_par_interpreted():
     # Multi-consumer dK/dV over partial key block (192 keys).
     cfg = attention_mosaic.BackwardTiles(64, 64, 2, 1, dkv_family=WGMMA, dkv_consumers=2, family=WGMMA)
     _check_backward("full", (1, 192, 2, 1), (("sm90", cfg),), interpret=True, width=64)
+    # Three consumers, a backward's as a forward's (`Family.shared_consumers`): a queries-first fused
+    # launch's, each its own keys, on wgmma and on its fed layout (each consumer the slot's every query), and
+    # a fed dK/dV launch's, each a whole share of a slot's 192 queries (`MosaicBackward.legal`), in two
+    # launches and fused keys first (an H100's d64 derivation's).
+    three = (attention_mosaic.BackwardTiles(64, 64, 2, 3, fused=True, family=WGMMA),
+             attention_mosaic.BackwardTiles(64, 64, 2, 3, fused=True, family="wgmma.fed"),
+             *(attention_mosaic.BackwardTiles(192, 64, 2, 1, fused=fused, family=WGMMA,
+                                              dkv_family="wgmma.fed", dkv_consumers=3)
+               for fused in (False, True)))
+    _check_backward("causal", (1, 384, 2, 1), [("sm90", tiles) for tiles in three], interpret=True, width=64)
     # Runs over documents and validity, forward and backward: the multi-interval walk with ids.
     _check_call_form("runs-documents-valid", interpret=True, backward=True, include_forward=True,
                      arms=(("sm90", "default"), ("sm90", "fused-pairs"), ("sm90", "accurate"),
@@ -831,12 +865,18 @@ def test_the_backward_is_on_par_interpreted():
     pytest.param(False, marks=pytest.mark.gpu(reason="native indexed attention"), id="native")])
 def test_qsa_selected_windows_and_unfinished_tail(interpret):
     """QSA's keys' bits (`qsa_bits`: its sort-free top-k, each key off its own window) are its explicit
-    ranking's mask, and the walks reading them as given (`KeySpans.bits`) are on par with the reference
-    forward and backward."""
+    ranking's mask over documents, a padding tail and invalid keys, the bits alone holding them
+    (`KeyBits.documented`: the walks read no ids), and the walks reading them as given (`KeySpans.bits`)
+    are on par with the reference forward and backward."""
     from dew.nn.qsa import QSA, QSAIndexer, qsa_bits, qsa_selection
 
     spec = QSA(2, 16, 256, 4)
-    docs = jnp.where(jnp.arange(512)[None] < 101, 1, 2).astype(jnp.int32)
+    with on_the_host():
+        place = jnp.arange(512)[None]
+        # Two documents, the second's unfinished prefix past the first's keys, and a padding tail; keys
+        # invalid within both documents' windows and the second's prefix.
+        docs = jnp.where(place < 101, 1, jnp.where(place < 480, 2, 0)).astype(jnp.int32)
+        valid = (place % 37 != 5) & (place != 103)
 
     def choose(indexer, x):
         qi, ki = indexer(x)
@@ -844,14 +884,18 @@ def test_qsa_selected_windows_and_unfinished_tail(interpret):
         def turn(keys, first):
             return keys
 
-        visible = template.dense(template.spans(512, 512, 1, causal=True, segment_ids=docs))
-        return (qsa_bits(spec, qi, ki, docs, None, turn, indexer, kept=x.size * x.dtype.itemsize),
+        visible = template.dense(template.spans(512, 512, 1, causal=True, segment_ids=docs, valid=valid))
+        return (qsa_bits(spec, qi, ki, docs, valid, turn, indexer, kept=x.size * x.dtype.itemsize),
                 qsa_selection(spec, qi, ki, visible, turn, indexer))
 
-    x = jax.random.normal(jax.random.key(22), (1, 512, 64))
-    (bits, expected), _ = QSAIndexer(spec).init_with_output(jax.random.key(9), x, method=choose)
-    selected = template.spans(512, 512, 1, causal=True, segment_ids=docs, runs=bits)
-    np.testing.assert_array_equal(template.dense(selected), expected)
+    # Its selection found on the host: a GPU tier's prepare computes on no device (`on_the_host`), and its
+    # top-k mask there XLA's, the kernel's a GPU's alone (`sparse_selection.TOP_K`).
+    with on_the_host(), generation.chosen(top_k="xla"):
+        x = jax.random.normal(jax.random.key(22), (1, 512, 64))
+        (bits, expected), _ = QSAIndexer(spec).init_with_output(jax.random.key(9), x, method=choose)
+        selected = template.spans(512, 512, 1, causal=True, segment_ids=docs, valid=valid, runs=bits)
+        assert selected.query_ids is None and selected.key_ids is None
+        np.testing.assert_array_equal(template.dense(selected), expected)
     targets_ = ("sm90", "sm103") if interpret else (here(),)
     _check_spans("selected windows", selected, (1, 512, 2, 1), [(gen, None) for gen in targets_],
                  interpret=interpret, width=256, backward=True, include_forward=True, routed=False)
@@ -1234,9 +1278,12 @@ def test_in_place_and_mixed_width_scaled_forward_values_interpreted():
     for columns, keys, width, dv in ((None, 128, 64, 64), (64, 128, 128, 128), (48, 64, 64, 128)):
         tiles = attention_mosaic.Tiles(64, 64, 2, 1, family=WGMMA, columns=columns)
         q, k, v, gate = _drawn((1, 64, 2, 2), jnp.bfloat16, width, keys, dv)(7)
+        # The accurate form's, which rescues sums past fp32's range (`rescues`); a fast form's 16-bit walk
+        # takes none, FlashAttention's way.
         forward = functools.partial(attention_mosaic.forward, spans=template.spans(64, keys, 1),
                                     hooks=_gated_output(gate) if columns else None, interpret=True,
-                                    residuals=template.Kept.OUTPUT if columns else template.Kept.NONE)
+                                    residuals=template.Kept.OUTPUT if columns else template.Kept.NONE,
+                                    accurate=True)
 
         def output(*args, call=forward, kept=columns, **options):
             result = call(*args, **options)

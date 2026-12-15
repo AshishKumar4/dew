@@ -23,8 +23,9 @@ from dew.nn.kernels.templates.axes import whole
 OUTPUT_DIMS = "output_dims"
 """The frontend attribute a kernel's custom call states its outputs' dimensions by (`stated`): JSON, a list an
 output (in the call's order of its stated outputs), an entry a dimension, each the `[operand, axis]` pairs it
-is the product of, the operands in the call's order: empty for a constant size, null for an output stated with
-none (its dimensions unknown)."""
+is the product of, the operands in the call's order: empty for a constant size, "rows" for the rows of the
+call the value serves, which scale with the step's (a gather through a slot table its program generates,
+whose rows no operand carries), null for an output stated with none (its dimensions unknown)."""
 
 OPERAND_DIMS = "operand_dims"
 """The frontend attribute a kernel's custom call states the dimensions of the buffers it takes in place by

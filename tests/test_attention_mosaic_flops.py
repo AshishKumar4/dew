@@ -54,7 +54,10 @@ def test_the_mosaic_launches_state_the_models_attention_flops(causal, queries, k
     padded = -(-queries // (consumers * block)) * consumers * block
     walked = sum(block * block for q0 in range(0, padded, block) for k0 in range(0, keys, block)
                  if not causal or k0 < q0 + block)
-    pins = (attention_mosaic.Tiles(block, block, 2, consumers, family=WGMMA),
+    # A plain walk issuing each step's products in it (`ahead` False): a fast form's 16-bit walk, which
+    # decides no scaling in-kernel, defers its values' product where its registers hold it, its statement the
+    # training walk's below.
+    pins = (attention_mosaic.Tiles(block, block, 2, consumers, family=WGMMA, ahead=False),
             attention_mosaic.BackwardTiles(block, block, 2, consumers, fused=True, family=WGMMA))
     # Consumers sharing dQ exchange each step's dS: they walk their key blocks together, a block of keys no
     # query of the tile sees beside its partner's.
@@ -73,7 +76,7 @@ def test_the_mosaic_launches_state_the_models_attention_flops(causal, queries, k
     assert _counted_lowered(plain) == (forward, issued)
     whole = hlo_flops(plain.as_text(dialect="hlo"))
     assert whole is not None
-    with _pinned(attention_mosaic.Tiles(block, block, 2, consumers, family=WGMMA, columns=width // 2)):
+    with _pinned(dataclasses.replace(pins[0], columns=width // 2)):
         blocked = hlo_flops(_lowered(lambda q, k, v: attention_mosaic.forward(q, k, v, spans),
                                      query, key, key).as_text(dialect="hlo"))
     assert blocked is not None and (blocked.model, blocked.hardware) == (
@@ -174,7 +177,7 @@ def test_common_persistent_and_fp32_mosaic_flops():
         q = jax.ShapeDtypeStruct((1, 256, 4, width), dtype)
         k = jax.ShapeDtypeStruct((1, 256, 2, width), dtype)
         with (jax.default_matmul_precision("default"),
-              _pinned(attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA))):
+              _pinned(attention_mosaic.Tiles(64, 64, 2, 2, family=WGMMA, ahead=False))):
             return _counted(lambda q, k, v: attention_mosaic.forward(q, k, v, spans), q, k, k)
 
     (model, hardware), (model_fp32, hardware_fp32) = counted(jnp.bfloat16), counted(jnp.float32)

@@ -23,14 +23,13 @@ from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import jax
-import jax.extend.core as jcore
 import numpy as np
 from flax import linen as nn
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 
 from dew import communicators
 from dew._coordination import from_every_process
-from dew._devices import device_memory, pool_share, pool_statement, stated_share
+from dew._devices import device_memory
 from dew._records import JSON
 from dew.algebra.records import Recorded, recording
 from dew.batch import FROZEN, Batch, at_path
@@ -38,7 +37,6 @@ from dew.data.dataset import rows_of
 from dew.distributed.placement import (
     Layout,
     MeshSpec,
-    Placement,
     device_bytes,
     explicit_axes,
     parameter_axes,
@@ -52,14 +50,15 @@ from dew.nn.protocols import COPIES_SCOPE, HEAD_SCOPE, WHOLE_LOGITS, Looped
 from dew.nn.sharding import stored_at
 from dew.objectives.base import Objective, head_fused_of, head_tile_of
 from dew.objectives.lm.head import HeadedObjective
-from dew.state import Accumulation, TrainState, WindowCount, apart, kept_window
+from dew.state import TrainState, WindowCount, apart
 from dew.telemetry.compiles import Costs, called_name, owning
 from dew.telemetry.instrumentation import compiled_memory, roofline, weight_gathers
 from dew.training import keeping
 from dew.training.ahead import handed, stepping_whole
+from dew.training.candidate import Candidate
 from dew.training.distributed import batch_divisor
 from dew.training.guided import guided_compile
-from dew.training.live_buffers import Fused
+from dew.training.live_buffers import STATED_ROWS, Fused
 from dew.training.memory import (
     LIMIT_EXIT,
     CodeBounded,
@@ -79,16 +78,19 @@ from dew.training.memory import (
     offloads,
     placeable,
     placed_beside,
+    pool_record,
     recompute_more,
     recompute_record,
     remat_offloaded,
     remat_stated,
     remat_topmost,
     remat_topped,
+    rewrite_record,
     rung_record,
     step_fits,
     step_fits_admitted,
     temporaries_factor,
+    tiled_start,
     unlimited,
 )
 from dew.training.narrow import dict_keys, stored_root
@@ -96,7 +98,6 @@ from dew.training.policy import Remat
 
 if TYPE_CHECKING:
     from dew.nn.kernels.targets import GpuTarget
-    from dew.training._lowering import KernelReport
     from dew.training.ahead import AheadOfTime
     from dew.training.rollout import Rollout
     from dew.training.trainer import StepFn
@@ -151,53 +152,6 @@ def splits(rows: Sequence[int] | None, batch: Batch, mesh: Mesh | AbstractMesh, 
             f"{sorted(set(rows))} rows over {divisor} row shards of {dict(mesh.shape)}, cut into whole rows "
             f"on every device only in {whole}; read them in one of those, or leave the split to the plan")
     return [fixed]
-
-
-@dataclasses.dataclass(frozen=True)
-class Candidate:
-    """A lowered step with the state, placement and storage it needs. Admission releases its lowering."""
-    micro: Batch
-    shapes: object
-    copies: dict
-    shardings: Placement[TrainState]
-    prepared: TrainState
-    held: int
-    built: int
-    """The bytes the step's arguments hold of what `held` charges, as XLA counts them, one allocation's
-    rounding short of their charge (`allocated_bytes`): the copies and accumulator its first call builds."""
-    program: jax.stages.Lowered | None
-    kernels: KernelReport
-    sampled: Callable[[], jax.stages.Lowered] | None = None
-    """Lower the inspection path, if the run samples it."""
-    commit: Callable[[], jax.stages.Lowered] | None = None
-    """Lower the optimizer commit if the step pools microbatches in a separate executable."""
-    spread: tuple[str, ...] = ()
-    """Spread restored on links when reusing a trace."""
-    joined: int = 0
-    """Bytes of joined Newton-Schulz stacks, used to order grouping trials only."""
-    head_product: jax.lax.PrecisionLike | None = None
-    """The precision of the head's table product, when known and unique."""
-    resident: Mapping[Hashable, int] = dataclasses.field(default_factory=dict)
-    """Per-device argument bytes already resident, credited towards the compile limit."""
-    arguments: Mapping[Hashable, int] = dataclasses.field(default_factory=dict)
-    """Total argument bytes including the placed batch, by device."""
-    traced: jcore.Jaxpr | None = None
-    """Trace supplying named residuals for the forecast."""
-    share: float = 1.0
-    """The share of a microbatch's rows a device holds, its batch's leading leaf as placed."""
-    queued: int = 0
-    """The part of held reserved for full prefetched batches, independent of split and rung."""
-
-    def new_window(self, state: TrainState) -> Accumulation | None:
-        """Only a fresh or empty, incompatible window needs the planned allocation."""
-        pending = self.prepared.window
-        return pending if pending is not None and not kept_window(state.window, pending, read=True) else None
-
-    @property
-    def lowered(self) -> jax.stages.Lowered:
-        """The program, which a plan's search and its guided compile read before it is released."""
-        assert self.program is not None, "a plan's program is released once the plan is admitted"
-        return self.program
 
 
 class Relowered:
@@ -835,37 +789,12 @@ def settled(planned: Planned, probes: Sequence[Probe], search: FitSearch,
             "autotuned": compiling.autotuned(local_devices(search.mesh)), **above}
 
 
-def pool_record(devices: Sequence) -> dict[str, JSON]:
-    """The allocator's limit a plan was made against, its tightest device's (`device_memory`), with the pool's
-    share and its source (`dew._devices.pool_statement`): a plan held to JAX's 75% of the device, its backend
-    opened before Dew sized the pool, is visible as such. Devices this process does not attach plan against
-    the memory stated for them (`compile_only`), at the share their loading run takes."""
-    limits = [limit for device in devices if (limit := device_memory(device).get("bytes_limit")) is not None]
-    attached = set(jax.local_devices())
-    # Devices this process does not attach plan at the share their loading run states (`stated_share`).
-    shares = [pool_share() if (share := stated_share(device)) is None else share
-              for device in devices if device not in attached]
-    stated = {"share": min(shares), "source": "compile_only"} if shares else pool_statement()
-    return {"limit": min(limits, default=None), **stated}
-
 
 def refusal_record(identity: str, config: Hashable, names: frozenset[str]) -> dict[str, JSON]:
     """A launch config refused for its kernels' spills (`report.refused_launches`), the config by its text."""
     kernels: list[JSON] = [*sorted(names)]
     return {"launch": identity, "config": repr(config), "kernels": kernels}
 
-
-def rewrite_record(made) -> dict[str, JSON]:
-    """A region the algebra pass rewrote as a compile traced its program (`dew.algebra.engine.AlgebraReport`,
-    `report.rewrites`): its equations, the sets admitted and the matches each fired, its iterations, nodes and
-    limits, its price before and after, its seconds, the roots its splice took, and whether an earlier window
-    of its structure derived it."""
-    fired: dict[str, JSON] = dict(made.fired)
-    limits: list[JSON] = list(made.limits)
-    admitted: list[JSON] = list(made.admitted)
-    return {"equations": made.equations, "admitted": admitted, "fired": fired, "iterations": made.iterations,
-            "nodes": made.nodes, "limits": limits, "limited": made.limited, "before": made.before,
-            "after": made.after, "seconds": made.seconds, "spliced": made.spliced, "reused": made.reused}
 
 
 def spill_record(miss: report.Miss) -> dict[str, JSON]:
@@ -942,10 +871,9 @@ class Lower(Protocol):
 def batch_rows(candidate: Candidate) -> frozenset[tuple[int, int]]:
     """The (argument, axis) pairs of the batch's rows among `candidate`'s step's arguments (its state's moving
     and frozen trees, its batch, its part, `step_program`): each batch leaf's leading axis, by its flat index
-    among them."""
-    moving, frozen = apart(candidate.prepared)
-    offset = len(jax.tree.leaves(moving)) + len(jax.tree.leaves(frozen))
-    return frozenset((offset + index, 0) for index in range(len(jax.tree.leaves(candidate.micro))))
+    among them; and the rows a value states of the call it serves (`live_buffers.STATED_ROWS`)."""
+    offset, leaves = len(jax.tree.leaves(apart(candidate.prepared))), len(jax.tree.leaves(candidate.micro))
+    return frozenset({STATED_ROWS, *((offset + index, 0) for index in range(leaves))})
 
 
 type Restoring = Callable[[], tuple[TrainState, bytes | None]]
@@ -1008,6 +936,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     schedule, what the start was short by there and what the place frees, or why it read none; empty where its
     start fit. Its plan records it (`settled`)."""
     chosen: jax.stages.CompilerOptions | None = None
+    cold: bool = False
+    """Whether its start is no record's or checkpoint's (`admitted`'s `cold`; `memory.tiled_start`)."""
+    tiled_start: tuple[tuple[int, int] | None, bool] | None = None
+    """The head its cold start moved to (`memory.tiled_start`), its compiler's base rung's from then."""
     fits_at: dict[str, tuple[int, tuple[Candidate, jax.stages.Compiled, jax.stages.CompilerOptions | None],
                              Companion | None, Companion | None]] = dataclasses.field(default_factory=dict)
     """Each rung a split fitted at, by its record (`rung`, as `misses` holds a rung: a rung's modules are Flax
@@ -1071,6 +1003,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     asked: list[Rung] = dataclasses.field(default_factory=list)
     """The rungs its search asked past the one it stood on first (`searched`), which a plan made offline asks
     none of again (`below`)."""
+    folded: dict[int, Rung | None] = dataclasses.field(default_factory=dict)
+    """The splits a walk steps down to past a miss whose forecast quotes room for its looped block read
+    gathered (`fold_gathered`), each with the gathered rung once asked so (`fits_folded`), in place of the
+    sharded fit's gathered ask after it (`gathered_beside`); none of the rungs the climb names (`asked`)."""
     executables: HeldExecutables = dataclasses.field(default_factory=HeldExecutables)
     """The run's bounded executable store. Another trainer uses JAX's persistent cache."""
     holding: set[ExecutableKey] = dataclasses.field(default_factory=set)
@@ -1132,6 +1068,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         (`step_fits`), the ladder walked from its first rung, each compile that misses naming the split asked
         next (`after`). Once admission succeeds, no optional alternate policy is compiled."""
         held = set(report.refused_launches())
+        self.cold = cold
         with report.recording() as recorded:
             split = self.searched(candidates, first, cold=cold)
         spills: list[JSON] = [spill_record(miss) for miss in recorded.missed]
@@ -1429,6 +1366,16 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             if key not in self.lowered:
                 with handed(self.ahead):
                     self.lowered[key] = self.lowering(split)
+            # Its first lowering, this search's or its forecast's (`prospective`), read before any compile.
+            start = tiled_start(self.objective, self.lowered[key].head_templated,
+                                cold=self.cold and not self.probes)
+            if start is not None:
+                from dew.training._candidates import forget_unplanned
+
+                # The whole head's lowering, let go before any compile with its kernels' modules.
+                (self.base, _), self.tiled_start = start, start
+                forget_unplanned([self.lowered.pop(key).lowered])
+                return self.fits_here(split)
             refused = len(self.refusals)
             self.chosen, candidate, executable, probe, judged = self.measured(split, self.lowered[key])
         failure = self.refusals[-1] if len(self.refusals) > refused else None
@@ -1593,11 +1540,13 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                     split = self.repriced(candidates, start, split, [])
                     return self.gathered_beside(self.rung_now(), split)
                 self.at(start)
+        self.folded = {}
         split, resumed = self.start_walked(candidates, first)
         if split is None and start.loop_gathered:
             start, (split, resumed) = self.sharded(start), self.start_walked(candidates, first)
         # The rungs walked already: none is asked again; and each as its record names it (a start missed read
-        # gathered no place the climb reads, its name the sharded one's).
+        # gathered no place the climb reads, its name the sharded one's). A walk's gathered fold is none of
+        # the climb's (`folded`).
         self.asked = [start]
         if split is not None:
             split = self.repriced(candidates, start, split, [])
@@ -2067,7 +2016,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         fit, rung = self.fits_at.get(self.rung()), self.current()
         gathered = dataclasses.replace(start, loop_gathered=True)
         if (fit is None or fit[0] != split or self.resumed is not None or start.loop_gathered
-                or gathered in self.asked):
+                or gathered in self.asked or gathered in self.folded.values()):
             return split
         (candidate, executable, _), sampled = fit[1], fit[2]
         headroom = next((probe.headroom for probe in reversed(self.probes)
@@ -2108,9 +2057,45 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             if following is not None and not predicted:
                 resumed = following, index
                 return None
+            if following is not None and following == index + 1:
+                # The next split, no coarser one between for the walk to ask back up at the sharded place.
+                self.fold_gathered(candidates[index], candidates[following])
             return following
 
-        return walked(candidates, first, self.fits_here, after), resumed
+        return walked(candidates, first, self.fits_folded, after), resumed
+
+    def fold_gathered(self, missed: int, split: int) -> None:
+        """Ask `split`, the next split a walk steps down to past its miss at `missed`, with its looped block
+        read gathered first (`fits_folded`) where that miss quotes room at `split` for the gathered copy on
+        every process, its temporaries `factor` times (`MemoryMiss.room_at` against `gathered_copy`): the ask
+        `gathered_beside` makes past the sharded fit there, made in its place, one compile fewer where it
+        fits. A miss reads the block where it lies at `split` next, as the walk would have."""
+        rung, start = self.rung(), self.rung_now()
+        miss, candidate = self.misses.get((rung, missed)), self.lowered.get((missed, rung))
+        gathered = dataclasses.replace(start, loop_gathered=True)
+        asked = gathered in self.asked or gathered in self.folded.values()
+        copy = (None if miss is None or candidate is None or start.loop_gathered or self.resumed is not None
+                or asked else self.gathered_copy(candidate))
+        room = None if copy is None or miss is None else miss.room_at(split)
+        if all(self.gather(room is not None and copy is not None and room >= copy * self.factor)):
+            self.folded[split] = None
+            self.kernels["loop_gather_folded"] = {"split": split, "full": copy, "room": room,
+                                                  "factor": self.factor}
+
+    def fits_folded(self, split: int) -> bool:
+        """`fits_here` at `split`, its looped block read gathered first where the walk folded that read into
+        its step down (`fold_gathered`), and read where it lies where gathered it misses."""
+        if split not in self.folded or self.folded[split] is not None:
+            return self.fits_here(split)
+        start = self.rung_now()
+        self.folded[split] = gathered = dataclasses.replace(start, loop_gathered=True)
+        self.at(gathered)
+        _log.info("the walk steps down to %d microbatches with room quoted for its looped block read "
+                  "gathered; asking it so first", split)
+        if self.fits_here(split):
+            return True
+        self.at(start)
+        return self.fits_here(split)
 
     def untried(self, candidates: Sequence[int], jumped: Sequence[Rung], fits: Callable[[int], bool]
                 ) -> int | None:

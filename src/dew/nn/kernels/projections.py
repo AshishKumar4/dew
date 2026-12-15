@@ -1307,10 +1307,12 @@ def held_whole(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple) ->
 
 def shard_placement(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tuple
                     ) -> tuple[jax.sharding.PartitionSpec, dict, jax.ShapeDtypeStruct] | None:
-    """The row split, matrix specs by operand index, and flat local rows, if eligible.
-    Ordinary FSDP gathers shards inside the map. A gathered loop already holds each
-    matrix whole and reduced. Carry that type into the map so its transpose leaves
-    the device's partial gradient unreduced until the loop's one reduce-scatter."""
+    """The row split, the specs of `matrices` by operand index, and flat local rows, if eligible:
+    `matrices` the matrices and their `[features]` biases (a fused MLP's, `dew.nn.gated_mlp`), each placed
+    by its spec. Ordinary FSDP gathers shards inside the map. A gathered loop already holds each
+    matrix whole and reduced, and each vector whole and replicated (`sharding.gathered_over`). Carry
+    that type into the map so its transpose leaves the device's partial gradient of a matrix unreduced
+    until the loop's one reduce-scatter, and sums a vector's over the axes as an Auto axis would."""
     layout = placed_layout()
     if layout is None or (split := rows_split(lhs)) is None:
         return None
@@ -1319,7 +1321,8 @@ def shard_placement(lhs: jax.Array, matrices: tuple[jax.Array, ...], paths: tupl
         gathered = {}
         for index, matrix in enumerate(matrices, start=1):
             weight = explicit_placement(jax.typeof(matrix))
-            if (weight is None or matrix.ndim != 2 or weight.spec.reduced != axes
+            held = axes if matrix.ndim == 2 else frozenset()
+            if (weight is None or matrix.ndim not in (1, 2) or weight.spec.reduced != held
                     or weight.spec.unreduced or any(weight.spec.partitions)):
                 return None
             gathered[index] = weight.spec

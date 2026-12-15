@@ -1,4 +1,4 @@
-"""`MOSAIC_LINEAR_CE`, the kernel arm of `dew.objectives.lm.chunked`: its gating and sm80/sm90
+"""`MOSAIC_LINEAR_CE`, the kernel arm of `dew.objectives.lm.chunked`: its gating and sm80/sm90/sm100
 spill-free compilation (rows 6103, 12136, 12139)."""
 
 from __future__ import annotations
@@ -91,11 +91,13 @@ def test_chunked_linear_ce_non_gated_cases_take_existing_path_untouched():
 
 
 @pytest.mark.parametrize("gpu", [pytest.param("sm80", marks=lowers("sm80")),
-                                 pytest.param("sm90", marks=lowers("sm90"))])
+                                 pytest.param("sm90", marks=lowers("sm90")),
+                                 pytest.param("sm100", marks=lowers("sm100"))])
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_linear_cross_entropy_compiles_spill_free(gpu: str, with_bias: bool):
     """`chunked.chunked_cross_entropy(..., predict=False)` compiles spill-free through `MOSAIC_LINEAR_CE`
-    on sm80 and sm90 (rows 6103, 12136)."""
+    on sm80, sm90 and sm100, a biased head's on sm100 reading its bias in tensor memory's own layout (rows
+    6103, 12136)."""
     x = jax.ShapeDtypeStruct((256, 256), jnp.bfloat16)
     w = jax.ShapeDtypeStruct((512, 256), jnp.bfloat16)
     t = jax.ShapeDtypeStruct((256,), jnp.int32)
@@ -230,18 +232,19 @@ def test_a_named_fused_heads_gradients_run_interpreted_on_a_host_of_no_gpu():
     assert (d_hidden.shape, d_table.shape) == (hidden.shape, table.shape)
 
 
+@pytest.mark.parametrize("gpu", ["sm90", "sm100"])
 @pytest.mark.parametrize("vocab", [97, 256], ids=["padded", "whole"])
-def test_a_bf16_heads_terms_and_stored_logits_from_one_launch_hold_check_1(vocab):
+def test_a_bf16_heads_terms_and_stored_logits_from_one_launch_hold_check_1(vocab, gpu):
     """A bf16 head's logits over a chunk of tokens and its rows' terms from the one launch that stores them
-    (`linear_ce.head_terms`, `MOSAIC_LINEAR_CE`'s `logits`), an sm90's launch interpreted, on par with XLA's
-    bf16 head (check 1) against the float64 head whose logits round to bf16 (`rounded_to`): the logits as
-    stored, each token's loss and log partition, and the share of its row's mass off its target, over a
-    vocabulary its tiles pad and one they hold whole. Operands of eighths, so every product's sum is exact in
-    any order."""
+    (`linear_ce.head_terms`, `MOSAIC_LINEAR_CE`'s `logits`), an sm90's launch and an sm100's interpreted (the
+    latter's rows reduced in tensor memory's own layout), on par with XLA's bf16 head (check 1) against the
+    float64 head whose logits round to bf16 (`rounded_to`): the logits as stored, each token's loss and log
+    partition, and the share of its row's mass off its target, over a vocabulary its tiles pad and one they
+    hold whole. Operands of eighths, so every product's sum is exact in any order."""
     draw = functools.partial(_drawn_head, tokens=96, features=64, vocab=vocab)
 
     def fused(states, table, targets):
-        with generation.assumed("sm90"), generation.chosen(linear_ce="mosaic"):
+        with generation.assumed(gpu), generation.chosen(linear_ce="mosaic"):
             terms = linear_ce.head_terms(states, table, targets, best=False)
         assert terms is not None
         loss, peak, mass, rest, _, logits = terms
@@ -315,6 +318,36 @@ def test_a_4b_heads_terms_compile_with_their_stored_logits_on_sm90():
     assert not (failed := mosaic_failures(records)), "\n".join(failed)
 
 
+B200_HEAD = (24576, 2048, 248320)
+"""A B200 step's whole head: 6 sequences of 4096 tokens of 2048 features into 248320 words."""
+
+
+@lowers("sm100")
+def test_a_wide_heads_terms_and_predictions_keep_their_pair_tile_on_sm100():
+    """`MOSAIC_LINEAR_CE` as `linear_ce.head_terms` launches it on a GPU at a B200 step's whole head
+    (`B200_HEAD`, bf16: its logits stored, rounded to bf16, its rows' predictions formed) for a compile-only
+    sm100: it keeps the tcgen05 pair tile its derivation takes, no compile refusing it (a spill,
+    `report.refused`), its rows reduced in tensor memory's own layout. Reduced in its epilogue's, every
+    tcgen05 tile spilled and the launch stepped down to an mma.sync tile, 4.3x slower."""
+    tokens, features, vocab = B200_HEAD
+    x = jax.ShapeDtypeStruct((tokens, features), jnp.bfloat16)
+    w = jax.ShapeDtypeStruct((vocab, features), jnp.bfloat16)
+    t = jax.ShapeDtypeStruct((tokens,), jnp.int32)
+
+    def fn(x, w, t):
+        return linear_ce.MOSAIC_LINEAR_CE(x, w, t, None, transpose_rhs=True, round_logits=True,
+                                          interpret=False, logits=True, best=True)
+
+    with generation.assumed("sm100"), tuning.seen() as derived:
+        jax.eval_shape(fn, x, w, t)
+    taken = {each.config for each in derived}
+    assert all(isinstance(config, Tiles) and config.family == "tcgen05.pair" for config in taken), taken
+    with generation.assumed("sm100"), tuning.seen() as compiled:
+        records = compile_mosaic_kernels([KernelCase("b200 head terms", lambda: (fn, (x, w, t)))], "sm100")
+    assert not (failed := mosaic_failures(records)), "\n".join(failed)
+    assert {each.config for each in compiled} == taken, (taken, [each.config for each in compiled])
+
+
 def test_a_fused_bf16_heads_gradients_taken_in_its_forward_on_the_templates_products_hold_check_1():
     """`fused_head_loss`'s weighted sum of a bf16 head's cross entropies and z-loss, its gradients taken in
     its forward (`linear_ce='mosaic'`, an sm90's launches interpreted): a plain head's chunk logits held as
@@ -372,9 +405,11 @@ def test_a_fused_bf16_heads_gradients_taken_in_its_forward_on_the_templates_prod
                     seeds=32, truth_fn=as_given(truth))
 
 
-def test_a_fused_heads_predictions_are_its_launchs_none_read_back_from_its_stored_logits():
+@pytest.mark.parametrize("gpu", ["sm90", "sm100"])
+def test_a_fused_heads_predictions_are_its_launchs_none_read_back_from_its_stored_logits(gpu):
     """`fused_head_loss`'s predictions of a plain bf16 head, its gradients taken in its forward on the
-    launch that stores each chunk's logits (`linear_ce.head_terms`, an sm90's launch interpreted): each
+    launch that stores each chunk's logits (`linear_ce.head_terms`, an sm90's launch and an sm100's
+    interpreted, the latter's rows reduced in tensor memory's own layout): each
     row's first column at its maximum, XLA's head's to the column, over a vocabulary of three column tiles
     the last one padded, the launch's own (each tile's first column at its row's maximum beside its other
     terms), so no argmax reads a chunk's stored logits back (an H100's step read a 248320-word head's for
@@ -392,7 +427,7 @@ def test_a_fused_heads_predictions_are_its_launchs_none_read_back_from_its_store
                                                           tile=(64, 64), predict=True)
             return total, best
 
-        with generation.assumed("sm90"), generation.chosen(linear_ce=kernel, grouped_matmul=kernel):
+        with generation.assumed(gpu), generation.chosen(linear_ce=kernel, grouped_matmul=kernel):
             *_, best = with_gradients(loss, has_aux=True)(hidden, table, jnp.ones(()))
         return best
 

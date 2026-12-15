@@ -51,6 +51,10 @@ fn hash_chain(h: &mut impl Hasher, c: &Chain) {
     hash_f64(h, c.copy_bytes);
     hash_f64(h, c.whole_copies);
     hash_f64(h, c.whole_copy_bytes);
+    hash_f64(h, c.stores);
+    hash_f64(h, c.store_bytes);
+    hash_f64(h, c.reduced_stores);
+    hash_f64(h, c.reduced_store_bytes);
     hash_f64(h, c.exposed);
     hash_f64(h, c.seconds);
     c.stages.hash(h);
@@ -413,6 +417,10 @@ impl PyChain {
         copy_bytes=0.0,
         whole_copies=0.0,
         whole_copy_bytes=0.0,
+        stores=0.0,
+        store_bytes=0.0,
+        reduced_stores=0.0,
+        reduced_store_bytes=0.0,
         exposed=0.0,
         seconds=0.0,
         stages=1
@@ -430,6 +438,10 @@ impl PyChain {
         copy_bytes: f64,
         whole_copies: f64,
         whole_copy_bytes: f64,
+        stores: f64,
+        store_bytes: f64,
+        reduced_stores: f64,
+        reduced_store_bytes: f64,
         exposed: f64,
         seconds: f64,
         stages: i64,
@@ -447,6 +459,10 @@ impl PyChain {
             copy_bytes,
             whole_copies,
             whole_copy_bytes,
+            stores,
+            store_bytes,
+            reduced_stores,
+            reduced_store_bytes,
             exposed,
             seconds,
             stages,
@@ -467,6 +483,10 @@ impl PyChain {
     #[getter] fn copy_bytes(&self) -> f64 { self.inner.copy_bytes }
     #[getter] fn whole_copies(&self) -> f64 { self.inner.whole_copies }
     #[getter] fn whole_copy_bytes(&self) -> f64 { self.inner.whole_copy_bytes }
+    #[getter] fn stores(&self) -> f64 { self.inner.stores }
+    #[getter] fn store_bytes(&self) -> f64 { self.inner.store_bytes }
+    #[getter] fn reduced_stores(&self) -> f64 { self.inner.reduced_stores }
+    #[getter] fn reduced_store_bytes(&self) -> f64 { self.inner.reduced_store_bytes }
     #[getter] fn exposed(&self) -> f64 { self.inner.exposed }
     #[getter] fn seconds(&self) -> f64 { self.inner.seconds }
     #[getter] fn stages(&self) -> i64 { self.inner.stages }
@@ -517,6 +537,10 @@ impl PyChain {
                     "copy_bytes" => c.copy_bytes = v.extract()?,
                     "whole_copies" => c.whole_copies = v.extract()?,
                     "whole_copy_bytes" => c.whole_copy_bytes = v.extract()?,
+                    "stores" => c.stores = v.extract()?,
+                    "store_bytes" => c.store_bytes = v.extract()?,
+                    "reduced_stores" => c.reduced_stores = v.extract()?,
+                    "reduced_store_bytes" => c.reduced_store_bytes = v.extract()?,
                     "exposed" => c.exposed = v.extract()?,
                     "seconds" => c.seconds = v.extract()?,
                     "stages" => c.stages = v.extract()?,
@@ -562,6 +586,10 @@ impl PyChain {
                 c.copy_bytes.into_pyobject(py)?.into_any(),
                 c.whole_copies.into_pyobject(py)?.into_any(),
                 c.whole_copy_bytes.into_pyobject(py)?.into_any(),
+                c.stores.into_pyobject(py)?.into_any(),
+                c.store_bytes.into_pyobject(py)?.into_any(),
+                c.reduced_stores.into_pyobject(py)?.into_any(),
+                c.reduced_store_bytes.into_pyobject(py)?.into_any(),
                 c.exposed.into_pyobject(py)?.into_any(),
                 c.seconds.into_pyobject(py)?.into_any(),
                 c.stages.into_pyobject(py)?.into_any(),
@@ -1295,6 +1323,8 @@ impl PyTargetHandle {
                 Option<(f64, f64)>,
                 Option<(f64, f64)>,
                 Option<(f64, f64)>,
+                Option<(f64, f64)>,
+                Option<(f64, f64)>,
             ),
         >,
         int8_triton_gemm: bool,
@@ -1326,20 +1356,24 @@ impl PyTargetHandle {
             .collect();
         let clocked_map = clocked
             .into_iter()
-            .map(|(k, (step, kernel_step, product, barrier, copy, mma, fence))| {
-                (
-                    k,
-                    Clocked {
-                        step,
-                        kernel_step,
-                        product,
-                        barrier,
-                        copy,
-                        mma,
-                        fence,
-                    },
-                )
-            })
+            .map(
+                |(k, (step, kernel_step, product, barrier, copy, mma, fence, store, store_reduce))| {
+                    (
+                        k,
+                        Clocked {
+                            step,
+                            kernel_step,
+                            product,
+                            barrier,
+                            copy,
+                            mma,
+                            fence,
+                            store,
+                            store_reduce,
+                        },
+                    )
+                },
+            )
             .collect();
         Self {
             spec: TargetSpec {
@@ -1411,6 +1445,7 @@ fn arch_to_pydict<'py>(py: Python<'py>, arch: &Architecture) -> PyResult<Bound<'
         "l2_reduction_bytes_per_clock",
         arch.rates.l2_reduction_bytes_per_clock,
     )?;
+    d.set_item("l2_shares_reductions", arch.rates.l2_shares_reductions)?;
     d.set_item("control", arch.control.map(|inner| PyControl { inner }))?;
     d.set_item("tma", arch.legality.tma)?;
     d.set_item("dependent_launch", arch.legality.dependent_launch)?;
@@ -1499,6 +1534,8 @@ fn target_spec_to_pydict<'py>(py: Python<'py>, spec: &TargetSpec) -> PyResult<Bo
                 c.copy,
                 c.mma,
                 c.fence,
+                c.store,
+                c.store_reduce,
             ),
         )?;
     }

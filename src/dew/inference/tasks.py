@@ -87,6 +87,7 @@ from dew.nn.protocols import (
     Layered,
     StatesVocabulary,
     TokenModel,
+    cache_ceiling,
     logits_width,
     refuse_prefix,
 )
@@ -136,9 +137,11 @@ left, behind the attention mask, to the smallest bucket that holds it and is
 at least 64. It rounds the budget up to the next power of two and trims the
 extra decode steps off the result. The call's cache is the padded prompt plus
 the rounded budget, rounded up again, and the call uses it in place of the
-model's whole `max_seq_len`. The number of rows is not bucketed. A request
-whose buckets would exceed `max_seq_len` keeps its own shapes, so the model
-refuses exactly the requests it would refuse without buckets. A request with
+model's whole `max_seq_len`, up to the longest cache it admits (`cache_ceiling`:
+the context its checkpoint states, past the cache it opens by default). The
+number of rows is not bucketed. A request whose buckets would exceed that
+ceiling keeps its own shapes, so the model refuses exactly the requests it
+would refuse without buckets. A request with
 media or multi-axis positions also keeps its own shapes.
 """
 
@@ -259,44 +262,49 @@ def shape_bucket(value: int, smallest: int) -> int:
     return value
 
 
-def cache_ceiling(model: nn.Module) -> int | None:
-    """Return the largest cache the model admits, or None where it declares none.
-
-    A `Bounded` decoder declares `max_seq_len`, and a wrapper answers for
-    the decoder it holds; `dew.sampling.text._validated` reads the same
-    field to refuse a request too large for it.
-    """
-    declared = model.max_seq_len if isinstance(model, Bounded) else None
-    return declared if type(declared) is int else None
-
-
-def _bucketed(inputs: ModelInputs, budget: int, ceiling: int | None
+def _bucketed(inputs: ModelInputs, budget: int, ceiling: int | None, opened: int | None = None
               ) -> tuple[ModelInputs, int, int | None]:
     """Return the request at bucket shapes: padded inputs, scan trips and cache capacity.
 
-    A capacity of None leaves the request its own shapes and the model its
-    own cache. That is what a request too large for the ceiling gets, so it
-    is refused where it is refused today, and what one carrying media or
-    logical positions gets: a filler slot holds no media feature and no
-    multi-axis coordinate. One-axis positions, which every source
-    processor's text rows carry, pad like validity: the filler is invalid,
-    so its position is never read, and the real tokens keep theirs.
+    A request whose buckets pass the ceiling keeps its own shapes, and so
+    does one carrying media or logical positions: a filler slot holds no
+    media feature and no multi-axis coordinate. Either takes a cache of its
+    own size (`_own_capacity`) where the model's default cache (`opened`,
+    its `max_seq_len`) does not hold it, within the ceiling; else a capacity
+    of None, the model's own cache. A request whose real tokens pass the
+    cache it is given is refused where it is refused today
+    (`dew.sampling.text`, which counts its real tokens, not its padding).
+    One-axis positions, which every source processor's text rows carry, pad
+    like validity: the filler is invalid, so its position is never read, and
+    the real tokens keep theirs.
     """
     if ceiling is None or budget < 1:
         return inputs, budget, None
+    own = _own_capacity(inputs.tokens.shape[1] + budget, ceiling, opened)
     # The rows' layout, their coordinates or their flat fields (`laid_coordinates`): one document a row.
     laid = laid_coordinates(inputs.token_fields)
     positions = token_positions(inputs.token_fields)
     if (set(inputs.token_fields) - {VALIDITY_FIELD, POSITIONS_FIELD, COORDINATES_FIELD} or inputs.conditioning
             or (laid is not None and laid.segments is not None)
             or (positions is not None and positions.shape != inputs.tokens.shape)):
-        return inputs, budget, None
+        return inputs, budget, own
     width = shape_bucket(inputs.tokens.shape[1], 64)
     trips = shape_bucket(budget, 1)
     capacity = shape_bucket(width + trips, 64)
     if capacity > ceiling:
-        return inputs, budget, None
+        return inputs, budget, own
     return _padded(inputs, width), trips, capacity
+
+
+def _own_capacity(need: int, ceiling: int, opened: int | None) -> int | None:
+    """The cache a request of `need` slots keeping its own shapes takes (`_bucketed`), its padding among
+    them: whole 64-slot tiles of it, the ceiling where they pass it (its real tokens, which a padded row
+    holds fewer of, checked against it as against any cache, `dew.sampling.text`), where the model's
+    default cache (`opened`) does not hold it; None, the model's own cache, where that holds it (one
+    program for every such request)."""
+    if opened is not None and need <= opened:
+        return None
+    return min(-(-need // 64) * 64, ceiling)
 
 
 def _padded(inputs: ModelInputs, width: int) -> ModelInputs:
@@ -1934,7 +1942,8 @@ class TextGeneration(_NativeTextTask):
                                           collective=self.mesh is not None,
                                           max_new_tokens=max_new_tokens, default_tokens=self.max_new_tokens,
                                           max_length=self.max_length, key=key)
-            shaped, trips, capacity = _bucketed(inputs, budget, cache_ceiling(self.model))
+            opened = self.model.max_seq_len if isinstance(self.model, Bounded) else None
+            shaped, trips, capacity = _bucketed(inputs, budget, cache_ceiling(self.model), opened)
             generated = generate(cache_sized(self.model, capacity), self.placed, shaped, budget,
                                  key=random_key, sampling=self.controls(sampling),
                                  n=self.n if n is None else n, trips=trips, prefix=self.prefix,

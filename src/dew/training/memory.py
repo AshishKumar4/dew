@@ -29,7 +29,15 @@ from flax import linen as nn
 from jax.sharding import AbstractMesh, Mesh, NamedSharding
 
 from dew import communicators
-from dew._devices import device_memory, gpu_free_bytes, pool_at, xla_flag
+from dew._devices import (
+    device_memory,
+    gpu_free_bytes,
+    pool_at,
+    pool_share,
+    pool_statement,
+    stated_share,
+    xla_flag,
+)
 from dew._records import JSON, integer, integers, json_value, listed, record
 from dew.batch import FROZEN, Batch, Variables
 from dew.data.dataset import rows_of
@@ -68,6 +76,7 @@ COLLECTIVES = {
     'xla_gpu_enable_reduce_scatter_combine_by_dim': False,
     'xla_disable_hlo_passes': 'rematerialization',
     'xla_gpu_experimental_scheduler_memory_fencing_threshold_bytes': -1,
+    'xla_while_loop_all_reduce_dus_code_motion_max_size_bytes': 1 << 30,
 }
 """NVIDIA JAX-Toolbox's collective options for a GPU step over several devices: the scheduler overlaps
 each collective with compute, and the collectives combine into few large ones. Measured in
@@ -83,7 +92,12 @@ rematerialized all-gathers more, 16.8 GB a step against 11.7, 78 of them synchro
 
 The scheduler's memory fencing is off for the same reason: XLA turns it on from JAX 0.12.1 (a limit of 1% of
 its own), and against it a four-H100 step stating 1.2 times its need gathered a layer's down projection
-twice, 4 MiB more a step than the same step at 80 GiB (tests/test_tensor_parallel_remat.py)."""
+twice, 4 MiB more a step than the same step at 80 GiB (tests/test_tensor_parallel_remat.py).
+
+A loop storing each trip's all-reduced gradient (a scanned layer's replicated scale's, written into the
+scan's stacked output) reduces the stack once after it, up to 1 GiB of it (XLA's all-reduce code motion,
+whose default of 10 KiB kept a [2560] scale's two trips inside): on 8 x B300 a 4B looped hybrid's sharded
+step moved 51 of them out of its layers' scans (row 16816)."""
 
 GATHER_THRESHOLD = 'xla_gpu_all_gather_combine_threshold_bytes'
 """The bytes XLA combines a step's all-gathers up to (`COLLECTIVES`, `step_compiler_options`)."""
@@ -1360,6 +1374,21 @@ def refuse_wide_floats(state: TrainState, mesh: Mesh) -> None:
             "nextafter. Store the parameters in float32 on a TPU, or train them on a CPU or a GPU.")
 
 
+
+def tiled_start[LossT, EffectsT](objective: Objective[LossT, EffectsT], templated: bool, *,
+                                 cold: bool) -> tuple[tuple[int, int] | None, bool] | None:
+    """Move a cold fit search's start, `objective`'s head, to its tile (`Objective.tile_head`, fused where its
+    loss fuses) where the start's first lowering found the head it scores whole would take the template's
+    gradients tiled (`templated`, `dew.objectives.lm.chunked.head_products`): the fused linear-CE tile,
+    faster than the whole logits and holding a tile of them, which the template's selector decides per head,
+    operands and platform, not a rule (row 16822), as the objective takes it (`Objective.tiles_first`). The
+    head it moved to, its tile and fusion, its search's base and its compiler's later layouts' start from
+    then (`FitSearch.tiled_start`); None where it moved none."""
+    if not (cold and objective.tiles_first(templated)):
+        return None
+    _log.info("starting at %s: the head's tiled gradients take the template", objective.tile_head())
+    return head_tile_of(objective), head_fused_of(objective)
+
 def recompute_more[LossT, EffectsT](objective: Objective[LossT, EffectsT],
                                     base: tuple[int, int] | None = None) -> bool:
     """Move the objective one rung up its ladder, and return whether there was a rung to move to.
@@ -1587,3 +1616,29 @@ def _host_memory_rate() -> float:
         np.copyto(target, source)
         seconds.append(time.perf_counter() - began)
     return 2 * source.nbytes / min(seconds)
+
+
+def pool_record(devices: Sequence) -> dict[str, JSON]:
+    """The allocator's limit a plan was made against, its tightest device's (`device_memory`), with the pool's
+    share and its source (`dew._devices.pool_statement`): a plan held to JAX's 75% of the device, its backend
+    opened before Dew sized the pool, is visible as such. Devices this process does not attach plan against
+    the memory stated for them (`compile_only`), at the share their loading run takes."""
+    limits = [limit for device in devices if (limit := device_memory(device).get("bytes_limit")) is not None]
+    attached = set(jax.local_devices())
+    # Devices this process does not attach plan at the share their loading run states (`stated_share`).
+    shares = [pool_share() if (share := stated_share(device)) is None else share
+              for device in devices if device not in attached]
+    stated = {"share": min(shares), "source": "compile_only"} if shares else pool_statement()
+    return {"limit": min(limits, default=None), **stated}
+
+def rewrite_record(made) -> dict[str, JSON]:
+    """A region the algebra pass rewrote as a compile traced its program (`dew.algebra.engine.AlgebraReport`,
+    `report.rewrites`): its equations, the sets admitted and the matches each fired, its iterations, nodes and
+    limits, its price before and after, its seconds, the roots its splice took, and whether an earlier window
+    of its structure derived it."""
+    fired: dict[str, JSON] = dict(made.fired)
+    limits: list[JSON] = list(made.limits)
+    admitted: list[JSON] = list(made.admitted)
+    return {"equations": made.equations, "admitted": admitted, "fired": fired, "iterations": made.iterations,
+            "nodes": made.nodes, "limits": limits, "limited": made.limited, "before": made.before,
+            "after": made.after, "seconds": made.seconds, "spliced": made.spliced, "reused": made.reused}

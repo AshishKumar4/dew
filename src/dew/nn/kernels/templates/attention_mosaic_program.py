@@ -47,7 +47,6 @@ from dew.nn.kernels.templates.attention import (
     DKV_GRADS,
     DQ_GRADS,
     TILED,
-    WIDEST_POWER,
     Draw,
     Dropout,
     Hooks,
@@ -561,20 +560,12 @@ def _multiples(family: mosaic.Family, unit: int, extent: int) -> tuple[int, ...]
     `extent` in whole multiples (`extents`); power-of-two multiples on VMEM-budgeted families (TPU)."""
     top = -(-max(extent, 1) // unit)
     if family.copy_extent is not None:
-        # Stricter than the tiled box's own limit along its rows (rows / 8 at most `copy_extent`), kept until
-        # longer tiles are measured: lifting it lets a derivation offer tiles past 256 rows.
-        top = min(top, family.copy_extent // unit)
+        # A tile's copy tiles its rows 8 a tile (`swizzling.TILE_ROWS`): its box's row dimension, the rows'
+        # tiles, at most `copy_extent`.
+        top = min(top, family.copy_extent * swizzling.TILE_ROWS // unit)
     if not family.budgets_registers:
         return tuple(unit << shift for shift in range(top.bit_length() - 1, -1, -1))
     return tuple(range(top * unit, 0, -unit))
-
-
-BACKWARD_CONSUMERS = 2
-
-
-def most_consumers(family: mosaic.Family, tiles: "Tiles | BackwardTiles") -> int:
-    return (family.shared_consumers if isinstance(tiles, Tiles)
-            else min(family.shared_consumers, BACKWARD_CONSUMERS))
 
 
 def held_walked(family: mosaic.Family, tiles: "Tiles | BackwardTiles") -> tuple[int, int]:
@@ -590,7 +581,9 @@ def column_share(array: jax.Array, count: int) -> outputs.Dim:
 
 
 def whole_tiles(family: mosaic.Family, tiles: "Tiles | BackwardTiles", *, parts: int = 1) -> bool:
-    """Check `tiles` consumers and row/walked multiples against `family`."""
+    """Check `tiles` consumers and row/walked multiples against `family`: up to its every consumer
+    (`Family.shared_consumers`), a backward's as a forward's (each share of a keys-first dK/dV launch's
+    queries whole, `MosaicBackward.legal`)."""
     held, walked = held_walked(family, tiles)
     rows = held == family.rows if family.places_on_role else held % family.rows == 0
     if parts > 1:
@@ -603,7 +596,7 @@ def whole_tiles(family: mosaic.Family, tiles: "Tiles | BackwardTiles", *, parts:
         unit = family.narrowest_columns(jnp.bfloat16)
     else:
         unit = family.walked_rows
-    return (0 < tiles.consumers <= most_consumers(family, tiles) and tiles.block_q > 0 and tiles.block_k > 0
+    return (0 < tiles.consumers <= family.shared_consumers and tiles.block_q > 0 and tiles.block_k > 0
             and rows and walked % unit == 0)
 
 ROUNDED = Refusal('rounds', "a quantized model's weights round at their row's maximum in the anchored "
@@ -659,12 +652,6 @@ def refused(dtype, width: int, value_width: int, hooks: Hooks | None, *, backwar
     if backward and not transposable(hooks):
         return Refusal('hook_layout', "the Mosaic backward holds its tiles keys first, and its score hook "
                        "takes an axis of them by an operation no layout rule takes (`layout.RULES`)")
-    if any(each > WIDEST_POWER and head_width(each) != each for each in (width, value_width)):
-        return Refusal('width', f"the Mosaic mainloop takes a head past {WIDEST_POWER} wide in whole groups "
-                       f"of 64 columns (`head_width`), not {width} and {value_width}")
-    if backward and max(width, value_width) > WIDEST_POWER:
-        return Refusal('width', f"the Mosaic backward takes heads to {WIDEST_POWER} wide: an absorbed MLA "
-                       "call past it is inference's (DeepSeek trains its 192-wide keys and 128-wide values)")
     return None
 
 
@@ -1556,7 +1543,7 @@ class _Program[T: (Tiles, BackwardTiles)]:
     def __post_init__(self):
         if not whole_tiles(self.family, self.tiles, parts=self.parts):
             raise ValueError(f"{self.tiles}: query and key tiles of whole {self.family.rows} and "
-                             f"{self.family.walked_rows} rows and {most_consumers(self.family, self.tiles)} "
+                             f"{self.family.walked_rows} rows and {self.family.shared_consumers} "
                              f"consumers at most ({self.family.name})")
 
     def walked(self, first):
@@ -1894,17 +1881,14 @@ def streamed_runs(family: mosaic.Family, runs: int) -> bool:
     return family.budgets_registers and 2 * runs > family.rows
 
 
-KEY_BITS_LIMIT = 1 << 33
-"""The bytes of a call's keys' bits (`attention.key_bits`) past which its walks stream its runs instead:
-8 GiB, nearly four rows of 128K queries by 128K keys."""
-
-
 def reads_bits(family: mosaic.Family, runs: int, words: int, queries: int) -> bool:
     """Whether a walk on `family` reads a call's `runs` intervals a query as its keys' bits (`_Spans.bits`,
     `words` a row of its `queries`, a tile's words a step, `_BitsRead`): where the runs outgrow its
     registers (`streamed_runs`), whose stream reads every run's two bounds each step where a tile's bits are
-    at most 8 words (256 keys), as long as the bits stay within `KEY_BITS_LIMIT`."""
-    return streamed_runs(family, runs) and 4 * words * queries <= KEY_BITS_LIMIT
+    at most 8 words (256 keys), as long as the device holds the bits (`generation.device_memory`, as a dense
+    call's peak is held to it; any where it states none)."""
+    memory = generation.device_memory()
+    return streamed_runs(family, runs) and (memory is None or 4 * words * queries <= memory)
 
 
 class _BitsRead(NamedTuple):

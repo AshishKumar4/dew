@@ -77,18 +77,30 @@ def test_a_packed_flows_exact_banks_are_its_banks_values():
             np.testing.assert_array_equal(np.asarray(matrix), want)
 
 
-@pytest.mark.parametrize("kind", model_flows.flow_named("dense fp32").kinds)
-def test_a_parts_prepare_compiles_a_flows_programs_and_its_truths_programs_for_its_nodes_gpu(kind, store,
-                                                                                          monkeypatch):
-    """A GPU part's prepare as its node's CPU runs it (`DEW_TIER_PREPARE=1`): a flow prepared in a process
-    of its own (`model_flows.prepared_apart`) over the node's serialized topology (here a compile-only
-    A100's, serialized as a host serializes its own), its Dew and reference programs compiled for that GPU
-    and its truths' programs compiled into the tier's store, and what it took reported. The dense fp32
-    decoder's flow, the cheapest of two kinds to prepare: with the selective scan's this test took 120 s on
-    CI at main 4f7110c66 and 117 s at 84cba23c0, against a 120 s group target (row 9709); prepared apart
-    on armada, the dense fp32 flow took 77 s and the selective scan's 152. Each of the flow's programs is a
-    prepare of its own (`model_flows.prepare`; train 1543's review, F1: its decode loop's went unchecked)."""
+def test_the_flows_prepares_hold_every_program_once_each_in_one_variants_process():
+    """`model_flows.prepares`: every flow's every kind in exactly one process, each its test's own id, each
+    process of one variant under one set of flags (XLA reads a process's flags once), and a heavy flow's
+    kinds (`Flow.apart`) each alone."""
+    prepares = model_flows.prepares()
+    held = sorted(program for prepare in prepares for program in prepare.programs)
+    assert held == sorted((flow.name, kind) for flow in model_flows.FLOWS for kind in flow.kinds)
+    assert len({prepare.name for prepare in prepares}) == len(prepares)
+    for prepare in prepares:
+        flows = [model_flows.flow_named(name) for name, _ in prepare.programs]
+        assert len({(flow.lane, model_flows.flow_flags(flow)) for flow in flows}) == 1, prepare.name
+        assert len(prepare.programs) == 1 or not any(flow.apart for flow in flows), prepare.name
 
+
+def test_a_parts_prepare_compiles_a_flows_programs_and_its_truths_programs_for_its_nodes_gpu(store,
+                                                                                          monkeypatch):
+    """A GPU part's prepare as its node's CPU runs it (`DEW_TIER_PREPARE=1`): a flow's kinds prepared one
+    after another in a process of their own (`model_flows.prepared_apart`) over the node's serialized
+    topology (here a compile-only A100's, serialized as a host serializes its own), each kind's Dew and
+    reference programs compiled for that GPU and its truths' programs compiled into the tier's store, and
+    what each took reported. The dense fp32 decoder's flow, the cheapest to prepare. Each of
+    the flow's programs is a prepare of its own (`model_flows.prepare`: a decode loop's once went
+    unchecked), its needs filed after the one before it."""
+    from dew.training.ahead import AheadPrograms
 
     topology = node_topology(store / "topology.bin")
     monkeypatch.setenv(model_flows.TOPOLOGY, str(topology))
@@ -99,30 +111,33 @@ def test_a_parts_prepare_compiles_a_flows_programs_and_its_truths_programs_for_i
     # below as a prepare's and reports them skipped (tests/conftest.py's report hook; a review of 353a09053).
     with monkeypatch.context() as preparing:
         preparing.setenv(tier_wire.PREPARE, "1")
-        took = model_flows.prepared_apart(flow, kind)
+        took = model_flows.prepared_apart(model_flows.prepare_named(flow.name))
     assert not tier_wire.preparing()
-    store = model_flows.store_of(flow, kind)
-    assert took is not None and took["written_bytes"] > 0 and took["seconds"] > 0
-    assert (store / "dew.programs").is_file() and (store / "reference.programs").is_file()
-    assert (store.parent / model_flows.PARAMS).is_file()
-    assert len(list((store / "truths").iterdir())) == 1
+    assert list(took) == [f"{flow.name} ({kind})" for kind in flow.kinds], took
     # Its programs' needs in the allocator's admission terms (`dew.training.memory.admitted`), filed under
-    # the unit the tier sizes a worker for.
-    [needs] = (store.parent.parent / "needs").iterdir()
+    # the unit the tier sizes a worker for, each kind's after the one before it.
+    [needs] = (store / "tier" / "needs").iterdir()
     filed = json.loads(needs.read_text())
-    stated = json.loads((store / model_flows.NEED).read_text())["programs"]
-    assert (filed["unit"], filed["programs"]) == ("a dense decoder's unit", stated)
-    # Each of its own programs filed under its flow's and its own name (`train dew`), each truth under its
-    # site's (row 13580; train 1355's review, F2).
-    from dew.training.ahead import AheadPrograms
-
-    named = {f"{flow.name}: {name}" for arm in ("dew", "reference")
-             for name, program in AheadPrograms.load(store / f"{arm}.programs").programs.items()
-             if program.memory is not None}
-    # Its arms first (`admitted_needs`), then its truths, whose site labels carry the flow's name too.
-    labels = [program["label"] for program in stated]
-    assert named and set(labels[:len(named)]) == named, labels
-    assert all(": truth " in label or ": terms " in label for label in labels[len(named):]), labels
+    assert filed["unit"] == "a dense decoder's unit"
+    stated = []
+    for kind in flow.kinds:
+        measured, kept = took[f"{flow.name} ({kind})"], model_flows.store_of(flow, kind)
+        assert measured is not None and measured["written_bytes"] > 0 and measured["seconds"] > 0, kind
+        assert (kept / "dew.programs").is_file() and (kept / "reference.programs").is_file()
+        assert (kept.parent / model_flows.PARAMS).is_file()
+        assert len(list((kept / "truths").iterdir())) == 1
+        programs = json.loads((kept / model_flows.NEED).read_text())["programs"]
+        # Each of its own programs filed under its flow's and its own name (`train dew`), each truth under
+        # its site's (row 13580): its arms first (`admitted_needs`), then its truths, whose site labels
+        # carry the flow's name too.
+        named = {f"{flow.name}: {name}" for arm in ("dew", "reference")
+                 for name, program in AheadPrograms.load(kept / f"{arm}.programs").programs.items()
+                 if program.memory is not None}
+        labels = [program["label"] for program in programs]
+        assert named and set(labels[:len(named)]) == named, labels
+        assert all(": truth " in label or ": terms " in label for label in labels[len(named):]), labels
+        stated += programs
+    assert filed["programs"] == stated
 
 
 def _site(salt: int = 5461):

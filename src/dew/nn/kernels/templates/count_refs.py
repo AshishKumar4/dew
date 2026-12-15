@@ -95,11 +95,33 @@ class Arrivals:
     def left(self, landing: Mapping, loop: jax_core.Jaxpr | None) -> None:
         """Freeze arrivals after the first traversal. Replayed roles read that same snapshot."""
         if not self.ready:
-            for barrier, chain in landing.items():
-                if isinstance(barrier, Barrier | Groups):
-                    loops = self.landed.setdefault(barrier, {})
-                    work = Work(chains=(chain,))
-                    loops[loop] = loops[loop] + work if loop in loops else work
+            self.joined({barrier: {loop: Work(chains=(chain,))} for barrier, chain in landing.items()
+                         if isinstance(barrier, Barrier | Groups)})
+
+    def joined(self, landed: Mapping) -> None:
+        """`landed`'s paths (each barrier's, by the loop whose trips left them) joined with what each loop
+        left on its barrier before: each path no other outlasts (`Work.__add__`), as `left` joins one."""
+        for barrier, loops in landed.items():
+            held = self.landed.setdefault(barrier, {})
+            for loop, work in loops.items():
+                held[loop] = held[loop] + work if loop in held else work
+
+    def apart(self) -> dict | None:
+        """What counts have left (`left`) set aside, so what the next leave is collected from none and
+        `rejoined` to it after (a scan's count's own, which its replay joins again, `scan_counts`); None once
+        ready, when none leaves any and its waits read what was left."""
+        if self.ready:
+            return None
+        aside, self.landed = self.landed, {}
+        return aside
+
+    def rejoined(self, aside: dict | None) -> dict:
+        """What counts left since `apart` set `aside` aside, returned, and joined with it (`joined`)."""
+        if aside is None:
+            return {}
+        own, self.landed = self.landed, aside
+        self.joined(own)
+        return own
 
     def arriving(self, barrier, loop: jax_core.Jaxpr | None) -> tuple[Chain, ...]:
         """The paths that arrive on `barrier` for a wait within a trip of the loop of body `loop`: what that

@@ -10,7 +10,7 @@ Declarations: dew.algebra.recurrence_cases.chunk_carry, dew.algebra.recurrence_c
   dew.algebra.recurrence_cases.selective_state_tangent, dew.algebra.recurrence_cases.selective_token,
   dew.algebra.recurrence_cases.skipped_back, dew.algebra.recurrence_cases.ssd_chunk_forward,
   dew.algebra.recurrence_cases.ssd_chunk_pullback.
-Rule sets: identities, contracted, stable, linear, reuse, joined.
+Rule sets: identities, contracted, stable, linear, reuse, joined, summed.
 egglog 14.0.0.post2; measured on cpu.
 
 Receipts:
@@ -29,6 +29,9 @@ Receipts:
   buys no speed
 - joined: docs/design/algebra.md §1; ledger 1308; a survey of the rule sets: it changes no shipped program,
   and the pass runs slower without it
+- summed: a hyper-connections step's mix of four streams (`bsjk,bsjd->bskd`) went to cuBLAS on an sm103,
+  which XLA pads to multiples of eight (CublasPadForGemms): three [2, 4096, 8, 2048] bfloat16 copies a call,
+  as many elements as its streams' twice over; as its sums, one fusion reading the streams once
 """
 
 import jax.numpy as jnp

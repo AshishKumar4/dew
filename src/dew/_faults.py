@@ -92,7 +92,8 @@ def answers_stacks() -> None:
     asked, so its launcher asks for both when the pool may be stuck (2026-12-03: a two-node start's ranks
     waited 40 s at their first collective and were aborted, and nothing named the thread each device waited
     on)."""
-    if _environment.read(PROCESS_ID) is None or multiprocessing.parent_process() is not None:
+    if (STACKS_SIGNAL is None or _environment.read(PROCESS_ID) is None
+            or multiprocessing.parent_process() is not None):
         return
     if (stream := sys.__stderr__) is None:
         return

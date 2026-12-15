@@ -70,6 +70,8 @@ class Reading:
     durations: dict[str, dict[str, float]] | None = None
     cuts: dict[tuple[str, int, bool], list[list[str]]] = dataclasses.field(default_factory=dict)
     lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+    making: dict[tuple[str, str], threading.Lock] = dataclasses.field(default_factory=dict)
+    """Each part's and module's own lock (`once`), made under `lock`."""
 
     def cut(self, name: str, count: int, *, evenly: bool = False) -> list[list[str]]:
         """File `name`'s tests cut into `count` groups (`members`), a dry prepare's by their count where
@@ -90,23 +92,29 @@ class Reading:
         """Every test of file `name` the cut's record names (`cut`), whatever group holds it."""
         return [node for group in self.cut(name, 1) for node in group]
 
-    def part(self, path: str) -> bytes:
-        """Input `path`'s part of a key: a unit's digest (`unit`), or its contents' (`digests.contents`)."""
-        found = self.parts.get(path)
+    def once[T](self, table: dict[str, T], kind: str, key: str, make: Callable[[], T]) -> T:
+        """`table`'s `key`, made by `make` once: a thread asking for it while another makes it waits for
+        that one, never for another key's (a plan's 32 lookup threads waited 2,245 thread-seconds on one
+        lock while each input was read in turn under it, its file system reads among them)."""
+        found = table.get(key)
         if found is None:
             with self.lock:
-                found = self.parts.get(path)
+                own = self.making.setdefault((kind, key), threading.Lock())
+            with own:
+                found = table.get(key)
                 if found is None:
-                    found = self.parts[path] = self.read(path)
+                    found = table[key] = make()
         return found
+
+    def part(self, path: str) -> bytes:
+        """Input `path`'s part of a key: a unit's digest (`unit`), or its contents' (`digests.contents`)."""
+        return self.once(self.parts, "part", path, lambda: self.read(path))
 
     def read(self, path: str) -> bytes:
         module, _, executed = path.partition(followed.CODE)
         if not executed or executed == followed.WHOLE or not Path(module).is_file():
             return digests.contents(path)
-        if module not in self.modules:
-            self.modules[module] = units(module)
-        found = self.modules[module]
+        found = self.once(self.modules, "module", module, lambda: units(module))
         return (found.get(executed) or digests.MISSING) if isinstance(found, dict) else found
 
 

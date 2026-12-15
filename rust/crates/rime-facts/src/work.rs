@@ -77,6 +77,10 @@ pub struct Chain {
     pub copy_bytes: f64,
     pub whole_copies: f64,
     pub whole_copy_bytes: f64,
+    pub stores: f64,
+    pub store_bytes: f64,
+    pub reduced_stores: f64,
+    pub reduced_store_bytes: f64,
     pub exposed: f64,
     pub seconds: f64,
     pub stages: i64,
@@ -97,6 +101,10 @@ impl Default for Chain {
             copy_bytes: 0.0,
             whole_copies: 0.0,
             whole_copy_bytes: 0.0,
+            stores: 0.0,
+            store_bytes: 0.0,
+            reduced_stores: 0.0,
+            reduced_store_bytes: 0.0,
             exposed: 0.0,
             seconds: 0.0,
             stages: 1,
@@ -139,6 +147,10 @@ impl Chain {
             copy_bytes: self.copy_bytes + other.copy_bytes,
             whole_copies: self.whole_copies + other.whole_copies,
             whole_copy_bytes: self.whole_copy_bytes + other.whole_copy_bytes,
+            stores: self.stores + other.stores,
+            store_bytes: self.store_bytes + other.store_bytes,
+            reduced_stores: self.reduced_stores + other.reduced_stores,
+            reduced_store_bytes: self.reduced_store_bytes + other.reduced_store_bytes,
             exposed: self.exposed + other.exposed,
             seconds: self.seconds + other.seconds,
             stages,
@@ -170,6 +182,10 @@ impl Chain {
             copy_bytes: self.copy_bytes * count,
             whole_copies: self.whole_copies * count,
             whole_copy_bytes: self.whole_copy_bytes * count,
+            stores: self.stores * count,
+            store_bytes: self.store_bytes * count,
+            reduced_stores: self.reduced_stores * count,
+            reduced_store_bytes: self.reduced_store_bytes * count,
             exposed: self.exposed * count,
             seconds: self.seconds * count,
             stages: self.stages,
@@ -189,6 +205,10 @@ impl Chain {
             && self.copy_bytes >= other.copy_bytes
             && self.whole_copies >= other.whole_copies
             && self.whole_copy_bytes >= other.whole_copy_bytes
+            && self.stores >= other.stores
+            && self.store_bytes >= other.store_bytes
+            && self.reduced_stores >= other.reduced_stores
+            && self.reduced_store_bytes >= other.reduced_store_bytes
             && self.exposed >= other.exposed
             && self.seconds >= other.seconds
             && (self.stages <= other.stages || !other.copied())
@@ -849,6 +869,8 @@ pub fn chained(work: &Work, target: &TargetSpec) -> f64 {
     let (fixed, per_column) = target.product_latency().unwrap_or((0.0, 0.0));
     let (mma_fixed, mma_per_column) = target.mma_latency().unwrap_or((0.0, 0.0));
     let (fence, per_fenced) = target.fence_latency().unwrap_or((0.0, 0.0));
+    let (stored, per_stored) = target.store_latency().unwrap_or((0.0, 0.0));
+    let (reduced, per_reduced) = target.store_reduce_latency().unwrap_or((0.0, 0.0));
     let barrier = target.barrier_seconds().unwrap_or(0.0);
     let (copied, per_byte) = target.copy_latency().unwrap_or((0.0, 0.0));
 
@@ -862,6 +884,10 @@ pub fn chained(work: &Work, target: &TargetSpec) -> f64 {
                 + chain.mma_columns * mma_per_column
                 + chain.fences * fence
                 + chain.fence_bytes * per_fenced
+                + chain.stores * stored
+                + chain.store_bytes * per_stored
+                + chain.reduced_stores * reduced
+                + chain.reduced_store_bytes * per_reduced
                 + chain.barriers * barrier
                 + chain.exposed
                 + (chain.whole_copies * copied + chain.whole_copy_bytes * per_byte).max(0.0);
@@ -890,6 +916,12 @@ pub fn waited_whole(work: &Work, target: &TargetSpec) -> f64 {
 
 pub fn grouped(on_units: UnitSeconds, target: &TargetSpec) -> UnitSeconds {
     if !target.is_tpu() {
+        if target.architecture().rates.l2_shares_reductions {
+            return UnitSeconds {
+                device: on_units.device + on_units.reductions,
+                ..on_units
+            };
+        }
         return on_units;
     }
     UnitSeconds {
@@ -1045,10 +1077,15 @@ pub fn launch_seconds(
         Some(s) => on_units.tensor + on_units.issue - s.hidden(on_units.tensor, on_units.issue),
     };
     let throughput = taken.max(chain);
-    let share = target
-        .architecture()
-        .multiprocessor
-        .map_or(1.0, |mp| mp.resident_issue_share);
+    let mp = target.architecture().multiprocessor;
+    let share = mp.map_or(1.0, |m| m.resident_issue_share);
+    let walked = path(&per_program, target);
+    let lone = match mp {
+        Some(m) if warps > 0.0 && warps <= (m.issue_per_clock as f64) / 32.0 => {
+            throughput.max(latency_bound(&per_program, &at, target, warps)) + walked
+        }
+        _ => 0.0,
+    };
 
     let resident_wave = |held: i64| -> f64 {
         let bound = latency_bound(
@@ -1058,7 +1095,7 @@ pub fn launch_seconds(
             (1.0 + share * ((held - 1) as f64)) * warps,
         );
         if !turns {
-            return (held as f64) * throughput.max(bound);
+            return ((held as f64) * throughput.max(bound)).max(lone);
         }
         let alone = chain + if held == 1 { exposed } else { 0.0 };
         ((held as f64) * taken.max(bound)).max(alone)
@@ -1069,7 +1106,7 @@ pub fn launch_seconds(
     let left = per_sm % chunk;
     let busiest = (full as f64) * resident_wave(resident.min(per_sm))
         + if left > 0 { resident_wave(left) } else { 0.0 };
-    let wave_secs = busiest.max((waves as f64) * path(&per_program, target));
+    let wave_secs = busiest.max((waves as f64) * walked);
     (wave_secs + target.launch_seconds().unwrap_or(0.0)).max(seconds(work, target))
 }
 
@@ -1479,5 +1516,53 @@ mod tests {
         assert!(ws.price(&tpu_w) > 0.0);
         assert_eq!(waved_spans(192, 32, 296, 1), 64);
         assert_eq!(waved_spans(192, 32, 296, 65), 192);
+
+        let store_w = Work {
+            chains: vec![Chain {
+                stores: 1.0,
+                store_bytes: 16384.0,
+                reduced_stores: 1.0,
+                reduced_store_bytes: 8192.0,
+                ..Chain::default()
+            }],
+            ..Work::default()
+        };
+        let expected_store = 32.5e-9 + 16384.0 * 15.8e-12 + 36.7e-9 + 8192.0 * 19.74e-12;
+        assert!((chained(&store_w, &h100) - expected_store).abs() < 1e-15);
+
+        let shared_l2 = grouped(
+            UnitSeconds {
+                device: 2.0,
+                reductions: 3.0,
+                ..UnitSeconds::default()
+            },
+            &h100,
+        );
+        assert_eq!(shared_l2.device, 5.0);
+        assert_eq!(shared_l2.reductions, 3.0);
+
+        let b200 = target_by_generation("sm100").unwrap();
+        let unshared_l2 = grouped(
+            UnitSeconds {
+                device: 2.0,
+                reductions: 3.0,
+                ..UnitSeconds::default()
+            },
+            &b200,
+        );
+        assert_eq!(unshared_l2.device, 2.0);
+
+        let lone_w = Work {
+            flops: 4096.0 * 100.0 * 132.0,
+            chains: vec![Chain {
+                products: 100.0,
+                columns: 6400.0,
+                ..Chain::default()
+            }],
+            ..Work::default()
+        };
+        let s_4w = launch_seconds(&lone_w, 132, &h100, 1, 4.0, None);
+        let s_8w = launch_seconds(&lone_w, 132, &h100, 1, 8.0, None);
+        assert!(s_4w > s_8w);
     }
 }

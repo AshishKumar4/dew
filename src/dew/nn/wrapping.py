@@ -27,6 +27,7 @@ from dew.nn.protocols import (
     ReplacesTokens,
     VocabularyRows,
     block_chunks_of,
+    cache_ceiling,
     forward_method,
     head_table,
     label_logits,
@@ -78,6 +79,11 @@ class DecoderHooks(nn.Module):
     @property
     def max_seq_len(self) -> int | None:
         return self._hooked.max_seq_len
+
+    @property
+    def longest_cache(self) -> int | None:
+        """Its decoder's largest cache (`dew.nn.protocols.StatesContext`)."""
+        return cache_ceiling(self._hooked)
 
     @property
     def replaced_ids(self) -> frozenset[int]:

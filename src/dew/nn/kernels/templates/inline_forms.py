@@ -15,6 +15,7 @@ from collections.abc import Callable
 
 import numpy as np
 from jax import numpy as jnp
+from jax.experimental.mosaic import gpu as mgpu
 from jax.experimental.mosaic.gpu import fragmented_array as mgpu_fragments
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir as mgpu_ir
@@ -30,12 +31,15 @@ class RegisterForm:
     alone, each lane's own in and out, no barrier, wait or memory access, which a reader of a kernel's
     synchronization (the ring protocol's checker) skips by its type. `inline_work.body_work` holds a body's
     count while its form lives (row 12991), so a body every call shares has one form every call shares (a
-    module's, a cached body's)."""
+    module's, a cached body's). Its body a function of this module's, whatever it takes besides its tiles
+    `given` by name, plain values: equal calls' forms equal, one count among them, rather than a fresh
+    closure's each, and its kernel's lowering keyed by them (`kept_lowerings._inline_key`)."""
 
     body: Callable
+    given: tuple[tuple[str, int | str], ...] = ()
 
     def __call__(self, ctx, *tiles):
-        return self.body(ctx, *tiles)
+        return self.body(ctx, *tiles, **dict(self.given))
 
 
 def _inlined(form: RegisterForm, arg_types: tuple, return_type: tuple) -> Callable:
@@ -49,31 +53,42 @@ def registers(form: bits.BitForm, words, layout) -> tuple:
     (`BitForm.ptx_registers`), each step once, which a kernel's emission counts as emitted
     (`inline_work.body_work`)."""
     typed = plgpu.ShapeDtypeStruct(words.shape, jnp.dtype(jnp.uint32), layout=layout)
+    decoded = RegisterForm(_decoded, (("ptx", form.ptx_registers()), ("outputs", len(form.outputs))))
+    return _inlined(decoded, (layout,), (typed,) * len(form.outputs))(words)
 
-    def decoded(ctx, words):
-        return _asm((words,), form.ptx_registers(), len(form.outputs))
 
-    return _inlined(RegisterForm(decoded), (layout,), (typed,) * len(form.outputs))(words)
+def _decoded(ctx, words, *, ptx: str, outputs: int) -> tuple:
+    """`registers`' inline body: `ptx` on each word, its `outputs` registers."""
+    del ctx
+    return _asm((words,), ptx, outputs)
 
 
 def quotients(numerator, denominator, layout):
-    """`numerator / denominator` (an fp32 register tile in `layout`, by one of its shape and layout or by a
-    Python number, the instruction's immediate) as IEEE fp32 division rounds it, subnormals kept: PTX's
-    `div.rn.f32` an element, the correctly rounded quotient (`precision.correctly_rounded_divide`'s), where
-    its software form issued dozens of instructions an element and spilled a quantizing epilogue on tcgen05
-    (row 12721); a kernel's emission counts it as emitted (`inline_work.body_work`). A constant's tile is no
-    operand: Mosaic GPU casts no splat to a register layout for an inline body (witness/b1-probe-6, sm100)."""
-    typed = plgpu.ShapeDtypeStruct(numerator.shape, jnp.dtype(jnp.float32), layout=layout)
-    constant = isinstance(denominator, (int, float))
-    divisor = f"0f{int(np.float32(denominator).view(np.uint32)):08X}" if constant else "$2"
-    operands = (numerator,) if constant else (numerator, denominator)
+    """`numerator / denominator` (each an fp32 register tile in `layout`, of one shape, or a Python number,
+    the instruction's immediate: a scale's reciprocal `1 / s`) as IEEE fp32 division rounds it, subnormals
+    kept: PTX's `div.rn.f32` an element, the correctly rounded quotient
+    (`precision.correctly_rounded_divide`'s), where its software form issued dozens of instructions an element
+    and spilled a quantizing epilogue on tcgen05 (row 12721); a kernel's emission counts it as emitted
+    (`inline_work.body_work`). A constant's tile is no operand: Mosaic GPU casts no splat to a register layout
+    for an inline body (witness/b1-probe-6, sm100)."""
+    tiles = [value for value in (numerator, denominator) if not isinstance(value, (int, float))]
+    placed = iter(range(1, len(tiles) + 1))
+    numerator_at, divisor_at = (_immediate(value) if isinstance(value, (int, float)) else f"${next(placed)}"
+                                for value in (numerator, denominator))
+    typed = plgpu.ShapeDtypeStruct(tiles[0].shape, jnp.dtype(jnp.float32), layout=layout)
+    form = RegisterForm(_divided, (("numerator", numerator_at), ("divisor", divisor_at)))
+    return _inlined(form, (layout,) * len(tiles), (typed,))(*tiles)[0]
 
-    def divided(ctx, *tiles):
-        del ctx
-        return _asm(tiles, f"div.rn.f32 $0, $1, {divisor};", 1, kind="f")
 
-    inlined = _inlined(RegisterForm(divided), (layout,) * len(operands), (typed,))
-    return inlined(*operands)[0]
+def _immediate(value: float) -> str:
+    """`value` as an fp32 immediate PTX states by its bits."""
+    return f"0f{int(np.float32(value).view(np.uint32)):08X}"
+
+
+def _divided(ctx, *tiles, numerator: str, divisor: str) -> tuple:
+    """`quotients`' inline body: `numerator` over `divisor`, each an immediate or a tile's operand (`$k`)."""
+    del ctx
+    return _asm(tiles, f"div.rn.f32 $0, {numerator}, {divisor};", 1, kind="f")
 
 
 def paired(codes, layout):
@@ -124,18 +139,19 @@ def split_groups(tile, group: int, layout, ways: int = 2) -> tuple:
 
 @functools.cache
 def _split_runs(per: int, ways: int = 2) -> RegisterForm:
-    """The inline body splitting a tile's registers into its `ways` interleaved runs of `per` of its layout's
+    """The inline form splitting a tile's registers into its `ways` interleaved runs of `per` of its layout's
     column tiles (`split_groups`), one form a `per` and `ways`: `inline_work.body_work` holds a body's count
     by its form, so equal calls reuse it (row 12991)."""
+    return RegisterForm(_split, (("per", per), ("ways", ways)))
 
-    def split(ctx, tile):
-        del ctx
-        runs = np.arange(tile.registers.shape[1]).reshape(-1, ways, per)
-        return tuple(mgpu_fragments.FragmentedArray(_registers=tile.registers[:, runs[:, way].ravel()],
-                                                    _layout=tile.layout, _is_signed=tile.is_signed)
-                     for way in range(ways))
 
-    return RegisterForm(split)
+def _split(ctx, tile, *, per: int, ways: int) -> tuple:
+    """`_split_runs`' inline body."""
+    del ctx
+    runs = np.arange(tile.registers.shape[1]).reshape(-1, ways, per)
+    return tuple(mgpu_fragments.FragmentedArray(_registers=tile.registers[:, runs[:, way].ravel()],
+                                                _layout=tile.layout, _is_signed=tile.is_signed)
+                 for way in range(ways))
 
 
 def satfinite_bf16(value, layout):
@@ -173,6 +189,17 @@ def _satfinite_bf16(ctx, tile):
 
 _SATFINITE_BF16 = RegisterForm(_satfinite_bf16)
 """`satfinite_bf16`'s inline form, one for every call (`RegisterForm`)."""
+
+
+def _tf32_product(ctx, acc, left, right):
+    """`acc + left @ right`, fp32's operands as TF32 by one mma.sync (`mosaic_sm80.MmaIssuer._mma`): `2 m n k`
+    TF32 FLOPs, its accumulator `[m, n]` and its left operand `[m, k]`, a warp's registers alone."""
+    del ctx
+    return mgpu.mma(acc, left, right)
+
+
+TF32_PRODUCT = RegisterForm(_tf32_product)
+"""`_tf32_product`'s inline form, one for every call (`RegisterForm`)."""
 
 
 def halved(layout):

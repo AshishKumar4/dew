@@ -143,6 +143,11 @@ class SegmentSteps:
     counts: tuple[int, ...]
 
 
+class Unpriced(ValueError):
+    """A primitive in a kernel's body no rule of a count prices (`emission.emitted`), or a product or copy of
+    no array (`transfer_work.unreffed`)."""
+
+
 @dataclasses.dataclass(frozen=True)
 class Stated:
     """Launch cost statement beside a kernel's emission (`emission.costed`)."""

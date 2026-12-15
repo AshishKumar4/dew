@@ -165,7 +165,7 @@ def test_a_gated_sites_norm_and_narrowed_read_launch_on_each_shards_rows():
     """A bf16 Qwen4-Exp gated site (`hyper_connections.GatedResidual`) lowered for H100s under a trainer's
     layout, forward and reverse, the fused norm chosen: on an automatic data axis splitting its rows it runs
     the launches it runs on one device, each device's on its own rows, its streams' norm named its rows'
-    axes and its read its up projection's narrowed product (`hyper_connections._narrowed_placement`), where
+    axes and its read its up projection's narrowed product (`fusion._narrowed`) on each device's rows, where
     on the data axis the chosen norm refused its unnamed placement and the product's launch its split
     operands (row 16782)."""
     from flax import linen as nn
@@ -209,27 +209,58 @@ def test_a_gated_sites_norm_and_narrowed_read_launch_on_each_shards_rows():
     assert launches(Expected((("data", 2),), (None, rows, rows), frozenset())) == whole
 
 
-def test_a_sites_mixes_differentiate_forward_through_the_chosen_norm_kernel():
-    """Hyper-connections' mixes (`hyper_connections.stream_mixes`, their rows' unweighted RMS norm,
-    `norms.unweighted_rmsnorm`) differentiated forward and lowered for an H100 with the fused norm chosen:
-    the launch's portable path is XLA's arithmetic alone, so the tangent is formed beside the forward's launch
-    and the trace ends, where the portable path asked the selector again, took the chosen kernel and bound
-    its launch inside its own derivative (row 16791)."""
+def test_an_unweighted_norm_differentiates_forward_through_the_chosen_kernel():
+    """Rows' unweighted RMS norm (`norms.unweighted_rmsnorm`, as a DeepSeek V4 query's reads it) in fp32,
+    differentiated forward and lowered for an H100 with the fused norm chosen: the launch's portable path is
+    XLA's arithmetic alone, so the tangent is formed beside the forward's launch and the trace ends, where the
+    portable path asked the selector again, took the chosen kernel and bound its launch inside its own
+    derivative (row 16791)."""
     from kernel_compile import lowered_for
 
-    from dew.nn.hyper_connections import stream_mixes
     from dew.nn.kernels import generation
     from dew.nn.kernels.lowered import kernel_calls
+    from dew.nn.norms import unweighted_rmsnorm
+    from dew.nn.sharding import RESIDUAL
 
-    streams = jax.ShapeDtypeStruct((2, 8, 4, 64), jnp.bfloat16)
+    rows = jax.ShapeDtypeStruct((2, 8, 4 * 64), jnp.float32)
 
-    def tangent(streams, fn, direction):
-        return jax.jvp(lambda streams: stream_mixes(streams, fn, 1e-6), (streams,), (direction,))
+    def tangent(rows, direction):
+        return jax.jvp(lambda rows: unweighted_rmsnorm(rows, 1e-6, axes=RESIDUAL), (rows,), (direction,))
 
-    specs = (streams, jax.ShapeDtypeStruct((24, 4 * 64), jnp.float32), streams)
+    specs = (rows, rows)
     with generation.chosen(rms_norm="pallas"):
         names = [call.name for call in kernel_calls(lowered_for(tangent, specs, "sm90"), unrun=True)]
     assert any("rms_norm_forward" in name for name in names), names
+
+
+def test_a_sites_mixes_write_no_fp32_copy_of_its_streams_rows():
+    """A hyper-connection site's mixes (`hyper_connections.stream_mixes`) and their derivative, compiled for
+    an H100: each token's norm scales the mixes' sums, not its row's entries, so the step holds at most one
+    fp32 buffer as large as the bf16 streams' rows (the product's cotangent of them), none of their
+    normalized rows nor their norm's terms."""
+    from kernel_compile import lowered_for
+
+    from dew._cache import uncached
+    from dew.nn.hyper_connections import stream_mixes
+    from dew.training.live_buffers import live_intervals
+
+    batch, length, hc, width = 2, 64, 4, 256
+    streams = jax.ShapeDtypeStruct((batch, length, hc, width), jnp.bfloat16)
+    fn = jax.ShapeDtypeStruct((24, hc * width), jnp.float32)
+    cotangent = jax.ShapeDtypeStruct((batch, length, 24), jnp.float32)
+
+    def step(streams, fn, cotangent):
+        mixes, pull = jax.vjp(lambda streams, fn: stream_mixes(streams, fn, 1e-6), streams, fn)
+        return mixes, pull(cotangent)
+
+    with uncached():
+        compiled = lowered_for(step, (streams, fn, cotangent), "sm90").compile()
+    intervals = live_intervals(compiled)
+    assert intervals is not None
+    rows = batch * length * hc * width
+    wide = [(interval.instruction, interval.shape) for interval in intervals
+            if interval.dtype == "f32" and math.prod(interval.shape) == rows]
+    assert len(wide) <= 1, wide
 
 
 def test_a_gated_sites_projections_captured_are_each_their_own_call():
@@ -290,7 +321,7 @@ def test_a_bf16_decoders_gated_head_reads_in_bf16_as_its_layers_sites_do():
 @pytest.mark.parametrize("residual_in_fp32", [False, True], ids=["bf16 residual", "fp32 residual"])
 def test_a_gated_sites_narrowed_read_is_as_exact_as_its_projections_own_calls(residual_in_fp32):
     """A bf16 Qwen4-Exp decoder's gated sites read their streams as the plain read states it
-    (`hyper_connections._narrowed_read`, the product the algebra pass narrows, `fusion._narrowed`); its
+    (the up projection's product the algebra pass narrows, `fusion._narrowed`); its
     logits are as exact as the up projections' own calls give them, a capture of their outputs holding those
     calls (check 1, against the float64 decoder; row 16709). Each site's read takes the dtype those calls
     give it: fp32 where the residual, and so the normed rows, are."""
@@ -333,17 +364,26 @@ def test_a_gated_sites_narrowed_read_is_as_exact_as_its_projections_own_calls(re
                     truth_fn=logits(loaded.model.clone(dtype=jnp.float64), capture=False))
 
 
-def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_template():
+@pytest.mark.parametrize("rematerialized", [False, True], ids=["kept", "rematerialized"])
+def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_template(rematerialized):
     """A bf16 gated site's training step on an H100 under the algebra pass, no kernel named: its read is one
     launch of the up projection's streams side by side, its epilogue the narrowed read (`fusion._narrowed`,
     `wide.Narrowed`), and its reverse reads the rounding that launch returns, so the up projection's product
     runs once, in its forward, and every product of its reverse is the 16-bit call's, each on the template;
     formed again in fp32, the reverse's products were fp32 and ran XLA's (`FP32_ALONE`), an H100 step's
-    three sites 13.8 ms longer (row 16793)."""
+    three sites 13.8 ms longer (row 16793). Compiled for a compile-only H100, the step holds no product of
+    XLA's: the read's product formed in fp32 and rounded after made its cotangent fp32, and its reverse's
+    weight gradient an fp32 product of XLA's, kept or rematerialized (`jax.checkpoint`, as a layer's remat
+    rung forms the read again in its reverse)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
     from dew import algebra
+    from dew._cache import uncached
     from dew.nn import hyper_connections
     from dew.nn.kernels import generation, grouped_matmul, tuning
+    from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.templates.gemm import wide
+    from dew.telemetry.instrumentation import hlo_instructions
 
     hc, width, rank, bf16 = 4, 512, 256, jnp.bfloat16
     spec = hyper_connections.HyperConnections(hc_mult=hc, hc_lowrank=rank, head="gated")
@@ -357,11 +397,15 @@ def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_t
             assert isinstance(out, hyper_connections.GatedRead), out
             return out.read
 
-        out, pull = jax.vjp(read, variables, streams)
+        out, pull = jax.vjp(jax.checkpoint(read) if rematerialized else read, variables, streams)
         return pull(out)
 
-    with generation.assumed("sm90"), tuning.seen() as seen, generation.routes() as routes:
-        jax.eval_shape(algebra.rewritten(step, kernels=True), variables, streams)
+    with generation.assumed("sm90"):
+        # Traced as written outside the record, whose products the pass rewrites: the record the
+        # rewritten program's alone.
+        closed = jax.make_jaxpr(step)(variables, streams)
+        with tuning.seen() as seen, generation.routes() as routes:
+            algebra.rewritten_program(closed)
     products = [each for each in seen
                 if isinstance(each.op, (grouped_matmul.MosaicGmm, grouped_matmul.MosaicTgmm))]
     # The up projection's product: the rank's rows into the four streams' columns (its input gradient takes
@@ -373,6 +417,16 @@ def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_t
     assert all(str(value.dtype) == "bfloat16" for each in products
                for name, value in each.arguments.arguments.items()
                if name in ("tokens", "kernel", "cotangent")), products
+    placed = NamedSharding(Mesh(compile_only_gpus("sm90", 1), ("x",)), PartitionSpec())
+    with uncached():
+        compiled = jax.jit(algebra.rewritten(step, kernels=True)).lower(*jax.tree.map(
+            lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=placed),
+            (variables, streams))).compile()
+    xla = sorted(name for name, each in hlo_instructions(compiled).items()
+                 if "dot" in {each.op, *each.fused} or each.target.startswith("__cublas"))
+    assert not xla, xla
+    if rematerialized:
+        return
     # Its stored output the streams' read, a `ways`-th of the product's width (`wide.Narrowed.out_forms`).
     stored = [getattr(each.arguments.arguments.get("hooks"), "out_forms", None) for each in up]
     assert len(up) == 1 and any(getattr(form, "narrowed", 0) == wide.run_columns(hc)

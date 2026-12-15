@@ -48,6 +48,9 @@ from dew.training.guided import Trials
 from dew.training.memory import FirstRunFailed, first_run, local_devices, memory_record, step_fits
 from dew.training.planning import SEARCHED, Companion, PlanRefused
 
+pytestmark = pytest.mark.greedy_extraction
+"""A fit search's plans, its kernels' derivations extracted greedily as a run's are."""
+
 ROWS, SEQ = 32, 16
 BATCH = {"text": jnp.asarray((np.arange(ROWS * (SEQ + 1)).reshape(ROWS, SEQ + 1) * 7) % 64, jnp.int32)}
 
@@ -145,6 +148,34 @@ def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_r
     pinned = model.clone(remat=REMAT_POLICIES["save_qkv_proj"])
     assert walked(stated=dataclasses.replace(place, modules=(pinned,))) == (
         [], [(1, pinned.remat), (2, pinned.remat)])
+
+
+def test_a_climb_past_a_walk_whose_gathered_fold_missed_names_each_rung_it_asked():
+    """A walk that asked its looped block gathered at a step down (`FitSearch.fits_folded`) and missed there,
+    gathered and sharded, leaves the climb its start alone among the rungs it asked: each rung the climb asks
+    is named at its place in that history (`asked`, `named`), which a jump reads by its index, where the
+    folded rung in it named none and the next jump read past the names."""
+    from types import SimpleNamespace
+
+    from dew.training.planning import FitSearch, Rung
+
+    model = lm(policy="auto").objective.model
+    start = Rung((model,), None, fused=False, xla_defaults=False, narrow=True)
+    gathered = dataclasses.replace(start, loop_gathered=True)
+    seen = []
+    fake = SimpleNamespace(rung_now=lambda: start, remat_set=True, loop_gathered=False, asked=[],
+                           rung=lambda: "start", ruled_out=lambda split: False, said=lambda named: None)
+
+    def start_walked(candidates, first):
+        fake.folded[2] = gathered  # Asked gathered at two, which missed, as did the block where it lies.
+        return None, None
+
+    def climbed(candidates, rung, resumed, named):
+        seen.append((list(fake.asked), list(named)))
+
+    fake.start_walked, fake.climbed = start_walked, climbed
+    assert FitSearch.searched(fake, (1, 2, 4), 0) is None
+    assert seen == [([start], ["start"])], seen
 
 
 def test_a_search_admits_the_plan_its_walk_fitted_past_a_coarser_probe_that_missed():
@@ -1176,6 +1207,47 @@ def windows(corpus, *, seq_len: int = 4):
     held = TokenFiles(corpus.val).pipe(presets.token_windows, seq_len=seq_len, batch=8, records=32)
     return compile(train, validation=held, read="memory", seed=7,
                    loading=Loading(workers=0, threads=1, read_buffer=1))
+
+
+
+class _TemplatedHead(LMObjective):
+    """An LM whose whole head's tiled gradients take the template, as a GPU's plain bf16 head's do
+    (`chunked.head_products`), which no CPU's selector takes."""
+
+    def tiles_first(self, templated: bool) -> bool:
+        return super().tiles_first(templated=True)
+
+
+@pytest.mark.parametrize(("objective", "tiled", "ahead"), [
+    (_TemplatedHead, True, False), (functools.partial(_TemplatedHead, head_tile="whole"), False, False),
+    (LMObjective, False, False), (_TemplatedHead, True, True)],
+    ids=["templated", "named whole", "untemplated", "templated ahead"])
+def test_a_cold_plan_starts_a_head_at_its_tile_where_its_tiled_gradients_take_the_template(objective, tiled,
+                                                                                           ahead):
+    """A cold fit search lowers its start, and where the head that start scores whole would take the
+    template's gradients tiled (`memory.tiled_start`: the objective's say, `Objective.tiles_first`, of what
+    its trace noted), its first compile is the head at its tile, never its whole logits (row 16822); a head
+    its run named whole stays whole, and one whose tiled gradients take no template (a CPU's) starts
+    whole. A search compiled ahead for a GPU, whose forecast lowers its start first
+    (`FitSearch.prospective`), starts there alike."""
+    from dew.objectives.lm import chunked
+
+    if ahead:
+        from token_support import token_rows
+
+        from dew.nn.kernels.generation import compile_only_gpus
+        from dew.training.ahead import compile_ahead
+
+        model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=1, num_heads=2, mlp_features=32,
+                                  max_seq_len=SEQ)
+        trainer = Trainer(objective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
+                          mesh=MeshSpec().build(compile_only_gpus("sm90", 1, 2**36)))
+        compile_ahead(trainer, token_rows(64, 2, SEQ + 1))
+    else:
+        trainer = lm(objective=objective)
+        stepped(trainer, steps=1)
+    heads = [probe["head_tile"] for probe in trainer.plan["probes"]]
+    assert heads[0] == (list(chunked.chunked_tile()) if tiled else None), heads
 
 
 def windowed(directory, split, remat=None, objective=LMObjective, accumulation=1, *,

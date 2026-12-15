@@ -34,9 +34,9 @@ from .attention_residuals import DepthAttention, depth_read
 from .dense import watched_or_owned
 from .derivatives import Realization, Statement, bind
 from .flops import projection_flops
-from .norms import unweighted_rmsnorm
+from .norms import residual_rmsnorm
 from .precision import at_least_fp32, computed_dot
-from .sharding import declared, residual_axes
+from .sharding import declared
 
 MERGE_PREFIX = "cross_pass_"
 """The name of a block's merges, each `MERGE_PREFIX` and its site (`DecoderBlock.cross_pass`)."""
@@ -186,7 +186,7 @@ def _merged(read: jax.Array, mixed: jax.Array, controller, spec: CrossPass, eps:
     wide = at_least_fp32(compute)
     u = read.astype(wide)
     raw = mixed.astype(wide)
-    message = unweighted_rmsnorm(raw, eps, implementation='xla', axes=residual_axes(raw))
+    message = residual_rmsnorm(raw, eps)
     sigma = jnp.sqrt(jnp.mean(jnp.square(u), axis=-1, keepdims=True) + jnp.asarray(eps, wide))
     state = computed_dot(jnp.concatenate([u / sigma, message], axis=-1),
                          jnp.concatenate([input_down, message_down], axis=0), dtype=compute)

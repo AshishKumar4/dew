@@ -26,7 +26,7 @@ import numpy as np
 from jax import lax
 from jax._src import core as jax_core, pjit
 from jax._src.lax import control_flow
-from jax._src.pallas import core as pallas_core, mpmd, primitives as pallas
+from jax._src.pallas import mpmd, primitives as pallas
 from jax._src.pallas.mosaic import primitives as tpu
 from jax._src.pallas.mosaic_gpu import core as gpu_core, primitives as gpu
 from jax._src.state import indexing, primitives as state, types as state_types
@@ -40,6 +40,7 @@ from dew._rime.facts import (
     ISSUED_UNITS,
     Chain,
     Stated,
+    Unpriced,
     Work,
     by_buffer,
     copy_exposed,
@@ -72,11 +73,13 @@ from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
     inline_work,
     kept_lowerings,
+    kernel_folds,
     liveness,
     provenance,
     ranges,
     report,
     resources,
+    scan_counts,
     synchronous,
     transfer_work,
 )
@@ -93,10 +96,6 @@ from dew.nn.kernels.templates.emitted import Choice, Emitted, Ending, Loop, Role
 from dew.telemetry.instrumentation import BOUNDED, UNSIZED
 
 _log = logging.getLogger(__name__)
-
-
-class Unpriced(ValueError):
-    """A primitive in a kernel's body no rule of `emitted` prices."""
 
 
 def priced(jaxpr: jax_core.Jaxpr, forms: Mapping | None) -> bool:
@@ -210,9 +209,18 @@ class _Shared:
     expansions: dict[jax_core.JaxprEqn, tuple | None] = dataclasses.field(default_factory=dict)
     prices: dict[jax_core.JaxprEqn, Work] = dataclasses.field(default_factory=dict)
     lifetimes: dict[tuple, tuple] = dataclasses.field(default_factory=dict)
+    scans: dict[Hashable, scan_counts.Counted] = dataclasses.field(default_factory=dict)  # `scanned`'s
+    definitions: dict[jax_core.Jaxpr, frozenset] = dataclasses.field(default_factory=dict)  # `defined`'s
+    fencing: dict[jax_core.Jaxpr, bool] = dataclasses.field(default_factory=dict)  # `scan_counts.fences`'s
     touched: set[int] = dataclasses.field(default_factory=set)
     numbering: "_Numbering" = dataclasses.field(default_factory=lambda: _Numbering())
     """Its static values' numbers (`_Counting.number`), every count of it numbering alike."""
+
+    def defined(self, jaxpr: jax_core.Jaxpr) -> frozenset:
+        """The variables `jaxpr`'s equations define, once a body (`_Counting.run`'s)."""
+        if (found := self.definitions.get(jaxpr)) is None:
+            found = self.definitions[jaxpr] = frozenset(var for eqn in jaxpr.eqns for var in eqn.outvars)
+        return found
 
     def price(self, equation: jax_core.JaxprEqn) -> Work:
         """A scan's trips, conditional paths and roles share the equation and its arithmetic.
@@ -314,47 +322,6 @@ def _unread(work: Work) -> Work:
     return work.replace(device_reads=())
 
 
-def _folded(equation, operands: list) -> list:
-    """`equation` over its concrete integer and boolean scalar operands, each admitted at its atom's dtype
-    (`programs.admitted`), as its primitive computes it on the GPU (`programs.scalar_folded`): a width's wrap,
-    a quotient's truncation and a remainder's sign the program's own; unknown where it computes none, for a
-    quotient or remainder by zero or of the least integer by -1, undefined in LLVM's `sdiv` and `srem`
-    (Mosaic GPU's integer division), and where Mosaic GPU types it otherwise than XLA (`_typed_alike`)."""
-    if not _typed_alike(equation):
-        return [None]
-    if equation.primitive in (lax.div_p, lax.rem_p) and _undefined(*operands):
-        return [None]
-    if equation.primitive in _SHIFTS and not 0 <= int(operands[1]) < jnp.iinfo(operands[0].dtype).bits:
-        # Poison where Mosaic GPU computes it (MLIR's `shli`, `shrsi`, `shrui`), XLA's saturating fold apart.
-        return [None]
-    (out,) = equation.outvars
-    return [programs.scalar_folded(equation.primitive, operands, equation.params, out.aval.dtype)]
-
-
-_SHIFTS = frozenset({lax.shift_left_p, lax.shift_right_logical_p, lax.shift_right_arithmetic_p})
-"""The shifts, which Mosaic GPU lowers to MLIR's own (`shli`, `shrsi`, `shrui`): poison by an amount past the
-operand's width (base review bb25f261d F1)."""
-
-
-def _typed_alike(equation) -> bool:
-    """Whether `equation`'s operands hold one type and it states no output dtype apart from it: where Mosaic
-    GPU's lowerings compute it as XLA does. Mosaic GPU types any other by rules of its own, which the fold
-    declines rather than restates."""
-    types = {np.dtype(atom.aval.dtype) for atom in equation.invars}
-    stated = equation.params.get("out_dtype")
-    return len(types) <= 1 and (stated is None or {np.dtype(stated)} == types)
-
-
-def _undefined(dividend: np.generic | np.ndarray, divisor: np.generic | np.ndarray) -> bool:
-    """Whether an integer quotient or remainder is undefined in a Mosaic GPU kernel, whose division
-    lowers to MLIR's `divsi` and `remsi` (LLVM's `sdiv` and `srem`) or `divui` and `remui`: by zero, or a
-    signed least integer by -1. The host's XLA guards and defines both (`programs.scalar_folded` folds them
-    its way), so a kernel's fold refuses them here."""
-    if divisor == 0:
-        return True
-    return divisor == -1 and dividend == jnp.iinfo(dividend.dtype).min
-
-
 _TRANSFORMS = ("acc_transforms_tree", "a_transforms_tree", "b_transforms_tree", "barrier_transforms_tree",
                "a_scale_transforms_tree", "b_scale_transforms_tree", "a_sparse_metadata_transforms_tree")
 """A product's operands' transforms, in the order its trailing operands hold their leaves."""
@@ -447,29 +414,9 @@ def _tensor(dtype, flops: float) -> Work:
     return Work(flops=flops)
 
 
-def _unreffed(aval) -> jax_core.ShapedArray:
-    """A ref's value's aval (`AbstractRef.inner_aval`), a value's its own: an array's, shaped."""
-    found = aval.inner_aval if isinstance(aval, state_types.AbstractRef) else aval
-    if not isinstance(found, jax_core.ShapedArray):
-        raise Unpriced(f"a product or copy of no array: {found}")
-    return found
-
-
-@functools.lru_cache(maxsize=4096)
-def _transformed(aval, tree, leaves: tuple) -> jax_core.ShapedArray:
-    """A ref's aval through its transforms (`tree` of `leaves`' avals, which alone decide it: walked once for
-    them, as a count reads a product or copy at each place, trip and arm), applied in order by JAX's walk
-    (`state_types.transform_type`), a ref union's member taken from the union first (`ExtractAliasedRef`)."""
-    transforms = () if tree is None else tuple(jax.tree.unflatten(tree, leaves))
-    if transforms and isinstance(transforms[0], pallas_core.ExtractAliasedRef):
-        aval, transforms = transforms[0].transform_type(aval), transforms[1:]
-    shaped = _unreffed(aval)
-    return _unreffed(state_types.transform_type(transforms, shaped)) if transforms else shaped
-
-
 def _logical(aval, tree, leaves: tuple) -> tuple[int, ...]:
-    """A ref's shape as a product reads it: its aval through its transforms (`_transformed`)."""
-    return tuple(_transformed(aval, tree, leaves).shape)
+    """A ref's shape as a product reads it: its aval through its transforms (`transfer_work.transformed`)."""
+    return tuple(transfer_work.transformed(aval, tree, leaves).shape)
 
 
 def _product(equation) -> Work:
@@ -535,7 +482,7 @@ def _left_dtype(equation):
     """A tensor-core product's left operand's dtype as its transforms read it (a ref union's member's)."""
     trees, split = _transforms(equation)
     left = tuple(atom.aval for atom in split.get("a_transforms_tree", ()))
-    return _transformed(equation.invars[1].aval, trees.get("a_transforms_tree"), left).dtype
+    return transfer_work.transformed(equation.invars[1].aval, trees.get("a_transforms_tree"), left).dtype
 
 
 def _transforms(equation) -> tuple[dict, dict]:
@@ -572,29 +519,6 @@ def _called(equation, control: targets.Control, picked: Callable[[Sequence], boo
             issued += (instructions - 1) * control.advance
             issued += control.descriptor if picked(split.get(name, ())) else 0.0
     return issued
-
-
-def _copied(equation) -> int:
-    """A copy's bytes between memories: its shared-memory side's, as its transforms slice it; the operands
-    after its source and destination are its barrier (`has_barrier`), then its source's and its destination's
-    transforms' leaves."""
-    params, avals = equation.params, tuple(variable.aval for variable in equation.invars)
-    at = 2 + bool(params.get("has_barrier"))
-    sources = params["src_transforms_treedef"].num_leaves
-    leaves = {"src": avals[at:at + sources],
-              "dst": avals[at + sources:at + sources + params["dst_transforms_treedef"].num_leaves]}
-    side = "dst" if equation.primitive is gpu.copy_gmem_to_smem_p else "src"
-    shaped = _transformed(avals[side == "dst"], params[f"{side}_transforms_treedef"], leaves[side])
-    return stored_bytes(shaped.shape, shaped.dtype)
-
-
-def _smem_to_tmem_bytes(equation) -> int:
-    """A copy into tensor memory's shared-memory read bytes (`_TO_TENSOR_MEMORY`): its SMEM source's, as its
-    transforms slice it (`smem_tree` leaves after `(smem_ref, tmem_ref)`, rows 9106, 9476)."""
-    params, avals = equation.params, tuple(variable.aval for variable in equation.invars)
-    smem_tree = params["smem_tree"]
-    shaped = _transformed(avals[0], smem_tree, avals[2:2 + smem_tree.num_leaves])
-    return stored_bytes(shaped.shape, shaped.dtype)
 
 
 _EMPTY = Work()
@@ -707,6 +631,7 @@ class _Counting:
         # each barrier it will wait on: products committed to it, copies arriving on it (`waited`), by the
         # barrier's allocation where the count holds it (`Barrier`).
         self.issued: list[float] = []
+        self.storing = transfer_work.StoreGroups()  # Its TMA stores in flight, a group's bytes each.
         self.synchronous = synchronous.Synchronous()  # mma.sync's and a fence's (`synchronous`)
         self.landing: dict[Barrier | Groups | jax_core.Var, Chain] = {}
         # Its work since each one-slot cp.async group in flight was committed, which its copy runs under.
@@ -734,6 +659,7 @@ class _Counting:
         # equation's, a loop's.
         if self.tails:
             self.tails = {groups: tail.then(work) for groups, tail in self.tails.items()}
+        self.storing.tailed(work)
         if self.dmas:
             self.ran += core_computed(work, self.shared.target)
 
@@ -780,6 +706,8 @@ class _Counting:
             self.add(Work(chains=(landed,) if landed is not None else arrived or (Chain(barriers=1),)))
         elif primitive is gpu.wait_gmem_to_smem_p:
             self.drained(equation.params["n"])
+        elif stored := self.storing.after(equation, self.store_waited):
+            self.add(Work(chains=(stored,)))
 
     def dma(self, slot: tuple, copied: float | None) -> None:
         """A TPU copy on `slot` (`count_refs.dma_slot`) of `copied` bytes started, or waited: one this count
@@ -865,6 +793,24 @@ class _Counting:
         latency = landed.whole_copies * fixed + landed.whole_copy_bytes * per_byte
         return landed.replace(whole_copies=0.0, whole_copy_bytes=0.0,
                               exposed=landed.exposed + max(0.0, latency - hidden))
+
+    def store_waited(self, held: float, reduced: bool, tail: Work | None) -> Chain:
+        """A TMA store group of `held` bytes a wait drains (`StoreGroups.after`), past the work issued since
+        its commit (`tail`): as `exposed` prices a cp.async group's copies, its latency's excess over that
+        work's tensor and issue seconds (`Chain.exposed`), which ran while it did (an H100's keys-first fused
+        backward reducing each step's dQ strips under its next products); whole where nothing was issued
+        since or the part measured no latency for it (`Chain.stores`, `Chain.reduced_stores`)."""
+        target = self.shared.target
+        whole = (Chain(reduced_stores=1, reduced_store_bytes=held) if reduced
+                 else Chain(stores=1, store_bytes=held))
+        latency = target.store_reduce_latency if reduced else target.store_latency
+        if latency is None or tail is None:
+            return whole
+        ran = unit_seconds(tail, unit_rates(target, device=False))[0]
+        if not (hidden := ran.tensor + ran.issue):
+            return whole
+        fixed, per_byte = latency
+        return Chain(exposed=max(0.0, fixed + held * per_byte - hidden))
 
     def drained(self, pending: int) -> None:
         """A wait for the thread's cp.async groups but the latest `pending` (`plgpu.wait_gmem_to_smem`, or
@@ -977,6 +923,7 @@ class _Counting:
                 self.mark(variable, known)
             self.fused(equation, outputs, live, products)
         self.returned = [self.number(atom) for atom in jaxpr.outvars]
+        self.synchronous.retired(self.shared.defined(jaxpr))
         return [read(atom) for atom in jaxpr.outvars]
 
     def lifetimes(self, jaxpr: jax_core.Jaxpr, used: Sequence[bool] | None) -> tuple:
@@ -1142,14 +1089,20 @@ class _Counting:
     def held_values(self, equation, values: list) -> list | None:
         """The outputs of an equation whose values the count holds (each one, else None for any other): a
         warpgroup's or a warp's index (`place`), a share's predicate as the index its conditional branches
-        on (`_ISSUED`), a fold of known scalars (`_folded`, a conversion's work counted), a trip's place
-        (`_placed`), a platform's branch, a divisibility hint's operand, and a known choice among known
+        on (`_ISSUED`), a fold of known scalars (`kernel_folds.folded`, a conversion's work counted), a trip's
+        place (`_placed`), a platform's branch, a divisibility hint's operand, and a known choice among known
         values."""
         primitive, params = equation.primitive, equation.params
         if primitive is lax.axis_index_p:
             return [self.place(params["axis_name"])]
         if primitive is lax.convert_element_type_p and values[0] is _ISSUED:
             return [_ISSUED]
+        if values and isinstance(taken := values[0], derivative_kinds.Taken):
+            # A predicate of a share the launch states (`marked`), converted or negated.
+            if primitive is lax.convert_element_type_p:
+                return [taken]
+            if primitive is lax.not_p:
+                return [derivative_kinds.Taken(1 - taken.share)]
         if primitive is lax.convert_element_type_p and equation.invars[0].aval.dtype == params["new_dtype"]:
             # Its own dtype (a weak type made strong, which computes nothing): its operand's place or bound
             # as it holds it, so a guard on a weak counter (`index + 1 < trips`) is read at the trip's place.
@@ -1160,7 +1113,7 @@ class _Counting:
                 values, [atom.aval.dtype for atom in equation.invars])) is not None):
             if primitive is lax.convert_element_type_p:
                 self.add(self.shared.price(equation))
-            return _folded(equation, operands)
+            return kernel_folds.folded(equation, operands)
         if (placed := _placed(primitive, values)) is not None:
             return [placed]
         if primitive is control_flow.platform_index_p:
@@ -1196,7 +1149,7 @@ class _Counting:
         elif primitive in _COPIES:
             self.add(self.copy(equation, values))
         elif primitive in _TO_TENSOR_MEMORY:
-            self.add(Work(shared_bytes=_smem_to_tmem_bytes(equation)))
+            self.add(Work(shared_bytes=transfer_work.smem_to_tmem_bytes(equation)))
         elif primitive in (tpu.dma_start_p, tpu.dma_wait_p):
             # A TPU core's copy between HBM and VMEM: bytes at start, guaranteed HBM->VMEM reads at wait, and
             # what of its time its program waits out (`dma`).
@@ -1338,11 +1291,13 @@ class _Counting:
         control = self.shared.control
         issue = (transfer_work.issued(equation, control, sharers, skipped=skipped) * self.threads
                  if control is not None else 0.0)
+        copied = 0.0 if skipped else transfer_work.copied_bytes(equation)
+        if equation.primitive is gpu.copy_smem_to_gmem_p:
+            self.storing.stored(equation, copied)
         if skipped:
             # A copy its predicate is known to skip moves nothing; an implicitly committed store still closes
             # its group.
             return Work(control=issue)
-        copied = _copied(equation)
         params = equation.params
         if equation.primitive is gpu.copy_gmem_to_smem_p and params["has_barrier"]:
             depth = transfer_work.ring_depth(equation.invars[2])
@@ -1379,6 +1334,13 @@ class _Counting:
         it runs."""
         if isinstance(params["kind"], derivative_kinds.Rare):
             return [np.False_]
+        if isinstance(params["kind"], derivative_kinds.Taken):
+            # Its value where the count holds it, else the share of the walk's steps its launch states.
+            (known,) = self.run(params["call_jaxpr"], values, static=given)
+            if programs.integral_scalar(known):
+                return [known]
+            self.returned = None
+            return [params["kind"]]
         if isinstance(params["kind"], derivative_kinds.Issued):
             # Its value where the count holds it (a share its warpgroup's index decides), or the arm it lies
             # in states it; else the predicate its launch states the share of.
@@ -1590,9 +1552,15 @@ class _Counting:
     def scanned(self, equation, values: list, given: list[Number]) -> list:
         """A scan's loop of the trips its jaxpr states, each trip counted as it runs, its carry's concrete
         values carried to the next (so a step's guard on a walk's step index takes its branch): its work
-        where it stands, its marks its enclosing loop's; its outputs' concrete carry."""
+        where it stands, its marks its enclosing loop's; its outputs' concrete carry. A scan counted before
+        at the same key replays that count (`scan_counts`), running none of its trips."""
         params = equation.params
         body, length = params["jaxpr"], params["length"]
+        fenced = scan_counts.fences(body, self.shared.fencing)
+        key = None if _LIVE_POINTS.get() else scan_counts.key(self, equation, values, given, fenced)
+        if key is not None and (counted := self.shared.scans.get(key)) is not None:
+            return counted.replayed(self)
+        recording = None if key is None else scan_counts.Recording(self, fenced)
         consts, carried, xs = map(list, params["ft_in"].update(values).unpack())
         # Its constants keep their provenance; its carry, which the count holds concretely trip by trip, has
         # none.
@@ -1613,8 +1581,11 @@ class _Counting:
             # rolled one, none where it unrolls whole.
             rolled = -(-length // max(int(params["unroll"]), 1))
             self.loops[-1].work = self.loops[-1].work + Work(control=control.trip * rolled * self.threads)
-        self.ended(self.loops.pop(), walks=False)
-        return [*carried, *([None] * (len(body.outvars) - len(carried)))]
+        found, outputs = self.loops.pop(), [*carried, *([None] * (len(body.outvars) - len(carried)))]
+        if recording is not None and (counted := recording.counted(self, equation, found, outputs)):
+            self.shared.scans[key] = counted
+        self.ended(found, walks=False)
+        return outputs
 
     def ended(self, found: Loop, *, walks: bool, proven: float | None = None) -> None:
         """A loop counted (`found`): its work and marks its enclosing loop's, else a walk where it `walks`
@@ -1735,6 +1706,7 @@ class _Counting:
                               around_held=self.around_held, leaving=self.leaving,
                               numbered=self.numbered if self.loops else set(self.numbered))
             trial.tails, trial.dmas, trial.ran = dict(tails), dict(self.dmas), self.ran
+            trial.storing = self.storing.copied()
             trial.run(branch, operands, static=given[1:])
             self.took(trial)
             if (group := trial.landing.pop(self.groups, None)) is not None:
@@ -1742,12 +1714,17 @@ class _Counting:
             if self.loops:
                 self.shared.arrivals.left(trial.landing, self.leaving)
             trials.append(trial)
+        # The stores any arm leaves in flight, the most of each (`StoreGroups.joined`).
+        self.storing = transfer_work.StoreGroups.joined([trial.storing for trial in trials])
         # A TPU copy any arm leaves in flight (one it started, one before it it left unwaited) stays so.
         self.dmas = {slot: held for trial in trials for slot, held in trial.dmas.items()}
         self.ran, self.waits = max(trial.ran for trial in trials), self.waits + max(t.waits for t in trials)
         self.waited_before.update(*(trial.waited_before for trial in trials))
-        taken = most if index is not _ISSUED else functools.partial(_shared, issued=self.shared.issued)
-        self.committed(committed, [trial.tails for trial in trials] if index is _ISSUED else None, taken)
+        # The share of the walk's steps its arm past the first takes, where its launch states one.
+        share = (self.shared.issued if index is _ISSUED
+                 else index.share if isinstance(index, derivative_kinds.Taken) else None)
+        taken = most if share is None else functools.partial(_shared, issued=share)
+        self.committed(committed, [trial.tails for trial in trials] if share is not None else None, taken)
         walked = {len(trial.walks) for trial in trials}
         count = walked.pop() if len(walked) == 1 else 0
         aligned = bool(count) and all(ending.walk is not None for trial in trials for ending in trial.endings)
@@ -1764,9 +1741,8 @@ class _Counting:
                 walk = (functools.partial(operator.add, len(self.walks)) if aligned
                         else functools.partial(_walked_at, None))
                 arms = tuple(tuple(_rewalked(ending, walk) for ending in trial.endings) for trial in trials)
-                issued = self.shared.issued
                 self.endings.append(Choice(arms, tuple(held),
-                                           None if index is not _ISSUED else (1 - issued, issued)))
+                                           None if share is None else (1 - share, share)))
         # Arms walking as many loops each: their walk loop by loop, a segment each where their launch
         # states its walk's segments; else their loops' mean, one walk.
         self.ordered &= all(trial.ordered for trial in trials)
@@ -1873,8 +1849,7 @@ def _placed(primitive, values: list):
 
 
 _MARKS = (derivative_kinds.Rare, derivative_kinds.WalkStep, derivative_kinds.Streamed,
-derivative_kinds.TileVisit,
-          derivative_kinds.Issued)
+          derivative_kinds.TileVisit, derivative_kinds.Issued, derivative_kinds.Taken)
 """The marked spans a count reads by their kind (`_Counting.marked`)."""
 
 _REGIONS = {pallas.run_scoped_p: _Counting.scoped, lax.while_p: _Counting.loop, lax.scan_p: _Counting.scanned,

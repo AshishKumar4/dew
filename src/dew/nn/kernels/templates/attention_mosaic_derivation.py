@@ -42,7 +42,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     extents,
     few_rows,
     fewer_rows,
-    most_consumers,
     query_rows,
     stagings,
     stated,
@@ -174,8 +173,7 @@ def _candidates[Config: (Tiles, BackwardTiles)](
     """The first viable tier. Without pricing, stop as soon as a tile fits."""
     unit = least_held(family, dtype, held) if rows is None else rows
     stages_list = stagings(family)
-    most = (min(most_consumers(family, tiles(unit, family.rows, 1, stages_list[0])),
-                family.shared_consumers) if overlapped else 1)
+    most = family.shared_consumers if overlapped else 1
     # Twice the unit a consumer where the program runs one: a family of one consumer, or a family whose
     # products read registers at its fallback to one (a fed mma.sync's two consumers that hold no tile, its
     # one then FlashAttention 2's 128 rows, as a family of one derives it).

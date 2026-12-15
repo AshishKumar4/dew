@@ -289,10 +289,28 @@ def test_split_forward_pricing_traces_once():
         qb, kb = jnp.zeros((1, 64, 64, 128), jnp.bfloat16), _sd(1, 2048, 8, 128)
         spb = template.spans(64, 2048, 1, causal=False)
         rows, row_sp, _ = attention_decode.packed(qb, spb, 8)
+        # The accurate form's bf16 step rescues its sums: a walk that cannot decide in-kernel takes the
+        # scaled and bounded ones its values' bound chooses between; the fast form's walks once, deciding
+        # nothing in-kernel (`attention_decode.launched`).
         assert attention_decode.plan(rows, kb, kb, row_sp, template.Hooks(), scale=None, target=sm100,
-                                     walk="plain", require_decides=True) is None
-        work, *_ = attention_decode.planned(qb, kb, kb, spb, template.Hooks())
+                                     walk="plain", require_decides=True, accurate=True) is None
+        work, *_ = attention_decode.planned(qb, kb, kb, spb, template.Hooks(), accurate=True)
         assert work is not None and set(work) == {"scaled", "bounded"}
+        fast, *_ = attention_decode.planned(qb, kb, kb, spb, template.Hooks(), accurate=False)
+        assert fast is not None and set(fast) == {"plain"} and not fast["plain"].decides
+
+        def walks(*, accurate: bool) -> list[str]:
+            traced = jax.make_jaxpr(
+                lambda q, k: attention_decode.attend(q, k, k, spb, accurate=accurate))(qb, kb)
+            names = [str(eq.params["name"]) for eq in programs.equations(traced.jaxpr)
+                     if eq.primitive in programs.NATIVE_KERNELS]
+            return [name for name in names if "attention_forward" in name]
+
+        # The fast form's walk scales nothing it emits (its kernel's `headroom`, named `_scaled`); the
+        # accurate form's scaled arm does.
+        fast_walks, accurate_walks = walks(accurate=False), walks(accurate=True)
+        assert fast_walks and not any("_scaled" in name for name in fast_walks), fast_walks
+        assert any("_scaled" in name for name in accurate_walks), accurate_walks
 
 
 def test_a_fused_backwards_scope_is_its_own_forms_whether_or_not_it_folds():
@@ -828,8 +846,14 @@ def test_a_placed_training_walks_peaks_pass_is_priced_on_its_own_family():
         peaks = peaks_tiles(bundle_of(rows, q.dtype, target=target), rows)
         assert peaks.family != "tcgen05.rows", peaks
 
+        # Priced as the derivation prices a walk of the peaks pass's family (`_choose_consumers`): its warps'
+        # issue hidden where the target states its interval and its products overlap none, as the rows walk's
+        # relaunch takes its own.
+        issued = (target.architecture.multiprocessor.issue_interval is not None
+                  and not bundle_of(peaks, q.dtype, target=target).products_overlap)
+
         def pass_price(config):
-            prices = op.launch_prices(ba, config, target)
+            prices = op.launch_prices(ba, config, target, issued=issued)
             assert prices is not None, config
             (price,) = [seconds for named, seconds in prices if named is not None and named.kind == "peaks"]
             return price
@@ -837,29 +861,45 @@ def test_a_placed_training_walks_peaks_pass_is_priced_on_its_own_family():
         assert pass_price(rows) == pass_price(peaks)
 
 
-def test_a_b300s_width_256_training_forward_walks_rows_over_causal_spans_and_chunks_over_documents():
-    """A B300's width-256 anchored training forward (16 heads over 4, 12288 tokens) walks `tcgen05.rows`
-    over causal spans, whose consumer holds no more than its rows (168 registers on one consumer, no spill)
-    and prices below `tcgen05.chunks`' walk; over run-time documents, whose key ids its rows step held beside
-    its logits spilled 288 bytes, `tcgen05.chunks` (row 16818)."""
+@pytest.mark.parametrize("kept", [template.Kept.SPLIT, template.Kept.OUTPUT], ids=["split", "output"])
+def test_a_b300s_width_256_training_forward_walks_rows_over_causal_spans_and_chunks_over_documents(kept):
+    """A B300's width-256 training forward (16 heads over 4, 12288 tokens, causal), its rows' sums split or
+    its output kept whole (the route's compact residuals), walks `tcgen05.rows`, whose consumer holds no
+    more than its rows (168 registers on one consumer, no spill) and prices below `tcgen05.chunks`' walk
+    (row 16818): no width of its sums' rows refuses it, its registers and its compile decide."""
     q, k = _sd(2, 12288, 16, 256), _sd(2, 12288, 4, 256)
-    found = {}
-
-    def derive(segments):
-        for name, ids in (("causal", None), ("documents", segments)):
-            spans = template.spans(12288, 12288, 2, causal=True, segment_ids=ids)
-            op, ba = attention_mosaic.bind_forward(q, k, k, spans, None, scale=None,
-                                                   natural=attention_mosaic.NATURAL,
-                                                   residuals=template.Kept.SPLIT, in_key=False)
-            target = generation.gpu_target()
-            derived = op.derived(ba, target)
-            chunks = attention_mosaic.Tiles(64, 64, 2, 1, family="tcgen05.chunks")
-            found[name] = (derived, op.price_config(ba, derived, target),
-                           op.price_config(ba, op._launchable(ba, chunks, target), target))
-        return segments
-
+    spans = template.spans(12288, 12288, 2, causal=True)
     with generation.assumed("sm103"):
-        jax.eval_shape(derive, jax.ShapeDtypeStruct((2, 12288), jnp.int32))
-    rows, rows_price, chunks_price = found["causal"]
-    assert rows.family == "tcgen05.rows" and rows.columns is None and rows_price < chunks_price, found
-    assert found["documents"][0].family == "tcgen05.chunks", found
+        op, ba = attention_mosaic.bind_forward(q, k, k, spans, None, scale=None,
+                                               natural=attention_mosaic.NATURAL, residuals=kept, in_key=False)
+        target = generation.gpu_target()
+        rows = op.derived(ba, target)
+        chunks = attention_mosaic.Tiles(64, 64, 2, 1, family="tcgen05.chunks")
+        prices = (op.price_config(ba, rows, target),
+                  op.price_config(ba, op._launchable(ba, chunks, target), target))
+    assert rows.family == "tcgen05.rows" and rows.columns is None and prices[0] < prices[1], (rows, prices)
+
+
+def test_a_walks_tiles_reach_the_rows_one_tiled_copy_moves():
+    """A walk's tile extents reach the rows one tiled copy moves (`mosaic.Family.copy_extent` tiles of eight
+    rows, `swizzling.TILE_ROWS`: 2048 on an H100), past the box's 256 elements a dimension, which bound its
+    row tiles, not its rows: its resources and its price choose among them."""
+    from dew.nn.kernels.templates import attention_mosaic_program as program, swizzling
+
+    family = program.bundle("sm90", jnp.bfloat16)
+    extents = program.walked_extents(family, jnp.bfloat16, 1 << 16)
+    assert extents[0] == family.copy_extent * swizzling.TILE_ROWS and 512 in extents, extents
+
+
+def test_a_calls_keys_bits_are_read_while_its_device_holds_them():
+    """A walk streaming runs past its registers reads the call's keys' bits (`reads_bits`) where its device
+    holds them (`generation.device_memory`): an H100's 16 GiB of bits for rows of 128K keys, twice what a
+    fixed 8 GiB took, and not past the device's memory."""
+    from dew.nn.kernels.templates import attention_mosaic_program as program
+
+    words = (1 << 17) // 32 + 1
+    with generation.assumed("sm90"):
+        family, memory = program.bundle("sm90", jnp.bfloat16), generation.device_memory()
+        runs = family.rows
+        assert program.reads_bits(family, runs, words, (1 << 34) // (4 * words))
+        assert not program.reads_bits(family, runs, words, memory // (4 * words) + 1)

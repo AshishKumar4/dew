@@ -19,6 +19,9 @@ from dew.batch import coordinates
 from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.memory import CARRY, CHUNK, Gate, InContextMemory, MLPMemory
 
+pytestmark = pytest.mark.greedy_extraction
+"""Memory decoders' steps and searches, their kernels' derivations extracted greedily as a run's are."""
+
 SEEDS = {"scanned memory decoder gradient": 32, "rematted memory decoder gradient": 64,
          "adapted memory": 8, "rows split": 256, "rows split cms": 512,
          "served memory moving": 8, "served memory projections": 8, "served memory convolved": 8,
@@ -162,6 +165,28 @@ def test_a_looped_memory_decoders_training_step_draws_its_networks_dropout_in_ev
     for one, two in zip(first, again, strict=True):
         np.testing.assert_array_equal(one, two)
     assert any(not np.array_equal(one, two) for one, two in zip(first, other, strict=True))
+
+
+def test_a_looped_memory_decoders_cut_count_drawing_its_networks_dropout_keeps_one_scan_of_every_pass():
+    """A count of passes given per call under a cut (`Loop.backprop_steps`) over a decoder looping its memory
+    layers, the model drawing no dropout of its own and its memories' networks drawing theirs, keeps one scan
+    of every pass (`loop_window`'s `_draws_by_pass`, the draws its first pass made), whose split of the
+    step's key gives each pass its masks: its switch chooses between skipped, held and run, where a held
+    scan and a window would split the key apart (row 16817)."""
+    from test_loop import _handing_on, _switches
+
+    from dew.nn.backbones.decoder_stack import Loop
+
+    memory = InContextMemory(network=_DroppedMemory(), heads=2, head_features=8, chunk=4, normalize=True,
+                             learning_rate=Gate(scale=STEP))
+    model = decoder(memory, loop=Loop(4, layers=(0, 2), backprop_steps=1))
+    ids = jax.random.randint(jax.random.key(3), (ROWS, LENGTH), 0, 37)
+    variables = nn.unbox(model.init(jax.random.key(0), ids))
+    program = jax.make_jaxpr(lambda variables: model.apply(
+        variables, ids, train=True, loop_passes=jnp.int32(4), rngs={"dropout": jax.random.key(3)}))
+    switches = [eqn for eqn in _switches(program(variables).jaxpr)
+                if _handing_on(eqn.params["branches"][0].jaxpr)]
+    assert [len(eqn.params["branches"]) for eqn in switches] == [3], switches
 
 
 def test_a_looped_memory_decoders_step_rounding_its_inner_gradients_traces_its_passes_apart():

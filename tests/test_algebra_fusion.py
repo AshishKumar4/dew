@@ -2,6 +2,7 @@
 neighbours fused into the GEMM template's prologue and epilogue where its price wins; every program computes
 what it does as written, gradients too."""
 
+import contextlib
 import functools
 
 import jax
@@ -9,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from generation_support import lowers
+from jax.sharding import PartitionSpec as P
 
 from dew import _facts, algebra
 from dew.nn.kernels import generation
@@ -50,6 +52,14 @@ def biased(x, w, bias, other):
     return (x @ w + bias) * jnp.bfloat16(2)
 
 
+def mapped_biased(x, w, bias, other):
+    """`biased` within a checked manual body (a `shard_map`'s): its bias and its scale values the body marks
+    varying (`pvary`), the scale a value of no shape the launch's epilogue reads beside its tiles."""
+    mesh = jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Auto,))
+    specs = (P("data"), P(), P(), P())
+    return jax.shard_map(biased, mesh=mesh, in_specs=specs, out_specs=P("data"))(x, w, bias, other)
+
+
 def escaping(x, w, bias, other):
     """A projection whose product is read after its consumers too."""
     del other
@@ -78,6 +88,13 @@ def gated(x, w, bias, other):
     return activations.logistic(product / jnp.float32(64)).astype(jnp.bfloat16)
 
 
+def row_summed(x, w, bias, other):
+    """A projection, its bias and a ReLU after it, each row's total over its columns in fp32: the sum the
+    launch takes as its blocks' partials (`fused_gemm.Summing`)."""
+    del other
+    return jnp.sum(jnp.maximum(x @ w + bias, jnp.bfloat16(0)), axis=-1, dtype=jnp.float32)
+
+
 def self_gated_streams(x, w, bias, other):
     """A product's four streams each gated by its own logistic, summed: the streams it reads beside the gates
     are the product laid out again, the launch's own value, which no epilogue reads as a side, so the read is
@@ -94,9 +111,9 @@ def bare(x, w, bias, other):
 
 
 def kernel_gradient(x, w, bias, other):
-    """A kernel gradient's product, xᵀ @ dy: the rows contracted."""
+    """A kernel gradient's product, xᵀ @ dy: the rows contracted, widened to its fp32 master's dtype."""
     del w, bias
-    return x.T @ other
+    return (x.T @ other).astype(jnp.float32)
 
 
 SIZES = (96, 160)
@@ -110,11 +127,12 @@ def grouped(x, w, bias, other):
 
 
 def grouped_kernel_gradient(x, w, bias, other):
-    """Each group's rows of x contracted with its rows of dy: the grouped kernel gradient's form."""
+    """Each group's rows of x contracted with its rows of dy: the grouped kernel gradient's form, widened to
+    its fp32 master's dtype."""
     del w, bias
     numbers = jax.lax.RaggedDotDimensionNumbers(dot_dimension_numbers=(((0,), (0,)), ((), ())),
                                                lhs_ragged_dimensions=[0], rhs_group_dimensions=[])
-    return jax.lax.ragged_dot_general(x, other, jnp.asarray(SIZES, jnp.int32), numbers)
+    return jax.lax.ragged_dot_general(x, other, jnp.asarray(SIZES, jnp.int32), numbers).astype(jnp.float32)
 
 
 def scaled_by_its_first_bias(x, w, bias, other):
@@ -137,8 +155,9 @@ def formed_and_returned(x, w, bias, other):
     return (rows @ w) * bias[0], rows
 
 
-LAYERS = [biased, escaping, widened, chained, gated, self_gated_streams, bare, kernel_gradient, grouped,
-          grouped_kernel_gradient, scaled_by_its_first_bias, formed_and_added_back, formed_and_returned]
+LAYERS = [biased, mapped_biased, escaping, widened, chained, gated, row_summed, self_gated_streams, bare,
+          kernel_gradient, grouped, grouped_kernel_gradient, scaled_by_its_first_bias, formed_and_added_back,
+          formed_and_returned]
 
 
 def _compare(layer, *operands, kernels=True):
@@ -201,20 +220,33 @@ def test_a_layers_gradient_under_the_pass_is_its_gradient_as_written(layer):
 
 
 @pytest.mark.parametrize("forms", ["fast", "accurate"])
-@pytest.mark.parametrize("layer", [bare, kernel_gradient, grouped, grouped_kernel_gradient],
-                         ids=lambda layer: layer.__name__)
+@pytest.mark.parametrize("layer", [bare, kernel_gradient, grouped, grouped_kernel_gradient, row_summed,
+                                   mapped_biased], ids=lambda layer: layer.__name__)
 def test_a_plain_programs_product_runs_the_template_its_call_names(layer, forms):
     """Each product form the template takes runs its launch on an H100 naming it, where the program as written
-    runs XLA's dot; under the accurate forms too (row 4730)."""
+    runs XLA's dot; under the accurate forms too (row 4730). A kernel gradient widened to its master's dtype
+    is widened in its launch's epilogue (`fusion._gradient_chain`), no bf16 gradient stored and read back; a
+    row sum after a projection's epilogue is stored as its blocks' partials (`fusion._summing`,
+    `fused_gemm.SUMMED`); a projection's epilogue within a checked manual body is its launch's, the scalars
+    the body marks varying read beside its tiles."""
+    from dew.nn.kernels import fused_gemm, grouped_matmul, tuning
+
     operands = draw()
     with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
           generation.run_precision(Numerics(forms=forms))):
         with generation.routes() as written:
             jax.jit(layer).trace(*operands)
-        with generation.routes() as passed:
+        with generation.routes() as passed, tuning.seen() as launched:
             jax.jit(algebra.rewritten(layer, kernels=True)).trace(*operands)
     assert not any(route.choice == "grouped_matmul" for route in written)
     assert any(route.choice == "grouped_matmul" and route.kernel == "mosaic" for route in passed)
+    gradients = [getattr(each.arguments.arguments.get("hooks"), "epilogue", None) for each in launched
+                 if isinstance(each.op, grouped_matmul.MosaicTgmm)]
+    assert layer is not grouped_kernel_gradient or (gradients and None not in gradients), gradients
+    forms_stored = [getattr(each.arguments.arguments.get("hooks"), "out_forms", None) for each in launched]
+    assert layer is not row_summed or (fused_gemm.SUMMED,) in forms_stored, forms_stored
+    epilogues = [getattr(each.arguments.arguments.get("hooks"), "epilogue", None) for each in launched]
+    assert layer is not mapped_biased or (epilogues and None not in epilogues), epilogues
 
 
 @lowers("sm90")
@@ -465,6 +497,287 @@ def _stepped(layer, sizes, salt: int):
         assert_as_exact(jax.jit(rewritten), jax.jit(stepped), normal_drawn(salt, *sizes, dtype=jnp.bfloat16),
                         f"{layer.__name__} under the pass", seeds=8, truth_fn=wide)
         return jax.make_jaxpr(rewritten)(*(jax.ShapeDtypeStruct(size, jnp.bfloat16) for size in sizes))
+
+
+def momentum_updates(rate, *leaves):
+    """An optimizer's update of three leaves written a leaf at a time, as `jax.tree.map` writes it: each
+    leaf's moment decayed and its gradient added, its parameter moved against the moment by the rate every
+    leaf reads, the step shrunk where the moment is large."""
+    def updated(parameter, moment, gradient):
+        moment = 0.9 * moment + gradient
+        return parameter - rate * moment / (1.0 + jnp.abs(moment)), moment
+
+    return [made for at in range(0, len(leaves), 3) for made in updated(*leaves[at:at + 3])]
+
+
+def placed_momentum_updates(rate, *leaves):
+    """`momentum_updates` of leaves an FSDP mesh splits along their first axis, each gradient placed as its
+    parameter is, as a step places it (`transaction.placed_as`)."""
+    from jax.sharding import PartitionSpec
+
+    from dew.nn.sharding import constrained
+
+    return momentum_updates(rate, *(constrained(each, PartitionSpec("fsdp")) if at % 3 == 2 else each
+                                    for at, each in enumerate(leaves)))
+
+
+def leaf_launches(jaxpr, within=False):
+    """Each leaf-maps launch `jaxpr` runs (`leaves.leaf_maps`), at any depth: whether within a `shard_map`,
+    and how many of its outputs it writes in place of its operands."""
+    from jax.extend.core import jaxprs_in_params
+
+    from dew.nn.programs import NATIVE_KERNELS
+
+    for equation in jaxpr.eqns:
+        named = equation.params.get("name_and_src_info", equation.params.get("name", ""))
+        if equation.primitive in NATIVE_KERNELS and "leaf_maps" in str(named):
+            yield within, len(equation.params.get("input_output_aliases", ()))
+        for body in jaxprs_in_params(equation.params):
+            yield from leaf_launches(body, within or equation.primitive.name == "shard_map")
+
+
+@lowers("sm90")
+@pytest.mark.parametrize("devices", [1, pytest.param(8, marks=pytest.mark.mesh(devices=8))],
+                         ids=["one device", "fsdp"])
+def test_an_updates_maps_alike_over_its_leaves_run_as_one_launch(devices):
+    """An update written a leaf at a time runs on H100s as one launch over its leaves (`rows.leaves`), a leaf
+    of whole chunks and two with a tail among them, no map left to XLA, and holds check 1 against the update
+    as written: on one device (`momentum_updates`), and on each of an FSDP mesh's eight over its own shards
+    of every leaf (`placed_momentum_updates`, the launch within `manual_map`, each map placed as its
+    gradient), each map's outputs written in place of the arrays it reads last; and the same maps in a
+    program returning their old leaves too as one launch at its end, holding only what it returns."""
+    from contract_support import normal_drawn
+    from reference_error import assert_as_exact
+
+    from dew.nn.programs import entrywise
+
+    update = momentum_updates if devices == 1 else placed_momentum_updates
+    sizes = ((), *[(8192,)] * 3, *[(64, 104)] * 3, *[(8, 7, 50)] * 3)
+    placed = (jax.set_mesh(jax.make_mesh((devices,), ("fsdp",), axis_types=(jax.sharding.AxisType.Auto,)))
+              if devices > 1 else contextlib.nullcontext())
+    shapes = [jax.ShapeDtypeStruct(size, jnp.float32) for size in sizes]
+
+    def kept(*leaves):
+        return update(*leaves), leaves
+
+    with placed, generation.assumed("sm90"):
+        # The same maps in a program returning their old leaves too, rewritten first: its launch writes over
+        # none of them (over a placed gradient alone, a value the program makes for the maps), which the
+        # update's own launch does not inherit.
+        held = jax.make_jaxpr(algebra.rewritten(kept, kernels=True))(*shapes)
+        rewritten = algebra.rewritten(update, kernels=True)
+        assert_as_exact(jax.jit(rewritten), jax.jit(update), normal_drawn(16803, *sizes),
+                        f"{update.__name__} under the pass", seeds=8)
+        program = jax.make_jaxpr(rewritten)(*shapes)
+    assert not [each for each in program.jaxpr.eqns if entrywise(each.primitive)], program
+    # Each map's new parameter and moment written over its old ones: no second copy of the state.
+    assert list(leaf_launches(held.jaxpr)) == [(devices > 1, 3 if devices > 1 else 0)], held
+    assert list(leaf_launches(program.jaxpr)) == [(devices > 1, 6)], program
+
+
+def guarded_momentum_updates(rate, finite, *leaves, chosen=None):
+    """`momentum_updates` each of whose new parameters and moments a step keeps only where it was `finite`,
+    else the old one, leaf by leaf (`jnp.where`, a jit of JAX's own, as `transaction` keeps a step's
+    state), by `chosen` where given."""
+    def kept(new, old):
+        return jnp.where(finite, new, old)
+
+    return [(chosen or kept)(new, old) for at in range(0, len(leaves), 3)
+            for new, old in zip(momentum_updates(rate, *leaves[at:at + 3]), (leaves[at], leaves[at + 1]),
+                                strict=True)]
+
+
+@lowers("sm90")
+@pytest.mark.parametrize("placed", [False, True], ids=["plain", "placed"])
+def test_an_updates_maps_kept_where_finite_open_the_choice_a_plain_call_makes(placed):
+    """An update whose new parameters and moments a step keeps only where it was finite
+    (`guarded_momentum_updates`: `jnp.where` of a flag, a jit of JAX's own) runs on H100s as one launch
+    over its leaves, the choice opened within each leaf's map (`fusion.plain_call`) and the flag read as a
+    word beside each leaf, each output written in place of an array its map reads last, two a leaf, and
+    holds check 1 against the update as written; where the choice is a call stating its own placement (a
+    jit's `out_shardings`), it stays outside each map, reading the old leaves past it, so no launch can
+    write over them and the maps stay XLA's."""
+    from contract_support import normal_draw
+    from reference_error import assert_as_exact
+
+    sizes = ((), (), *[(8192,)] * 3, *[(64, 104)] * 3, *[(8, 7, 50)] * 3)
+    shapes = [jax.ShapeDtypeStruct((), jnp.float32), jax.ShapeDtypeStruct((), jnp.bool_),
+              *(jax.ShapeDtypeStruct(size, jnp.float32) for size in sizes[2:])]
+    choice = jax.jit(lambda new, old, finite: jnp.where(finite, new, old),
+                     out_shardings=jax.sharding.make_single_device_sharding(jax.devices()[0]))
+
+    def update(rate, finite, *leaves):
+        def placed_choice(new, old):
+            return choice(new, old, finite)
+
+        return guarded_momentum_updates(rate, finite, *leaves, chosen=placed_choice if placed else None)
+
+    def draw(seed):
+        rate, *leaves = normal_draw([16803, seed], (), *sizes[2:])
+        return rate, jnp.asarray(seed % 2 == 0), *leaves
+
+    with generation.assumed("sm90"):
+        rewritten = algebra.rewritten(update, kernels=True)
+        if not placed:
+            assert_as_exact(jax.jit(rewritten), jax.jit(update), draw, "an update kept where finite", seeds=8)
+        program = jax.make_jaxpr(rewritten)(*shapes)
+    assert list(leaf_launches(program.jaxpr)) == ([] if placed else [(False, 6)]), program
+
+
+@lowers("sm90")
+@pytest.mark.parametrize("barred", ["nothing", "its flag", "its state"])
+def test_a_steps_guards_over_state_a_barrier_holds_stay_xlas(barred):
+    """A step's guards keeping each leaf's new value where the step was finite and taken, else its old one
+    (`jnp.where` twice, jits of JAX's own): over new values the maps make (each leaf doubled), one launch
+    writes each in place of its leaf, its flag through an optimization barrier or not (a scalar, no leaf's
+    state); over new values a barrier holds (`jax.lax.optimization_barrier`, as a step updating in its
+    backward holds its state), no map reads them (`leaves._leaf_map`), and XLA's fusions read each leaf's
+    where the barrier leaves it."""
+    sizes = ((8192,), (64, 104), (8, 7, 50))
+
+    def guarded(finite, taken, *leaves):
+        made = [leaf * 2.0 for leaf in leaves]
+        made = jax.lax.optimization_barrier(made) if barred == "its state" else made
+        finite = jax.lax.optimization_barrier(finite) if barred == "its flag" else finite
+        return [jnp.where(taken, jnp.where(finite, new, leaf), leaf) for new, leaf in zip(made, leaves,
+                                                                                          strict=True)]
+
+    flag = jax.ShapeDtypeStruct((), jnp.bool_)
+    with generation.assumed("sm90"):
+        program = jax.make_jaxpr(algebra.rewritten(guarded, kernels=True))(
+            flag, flag, *(jax.ShapeDtypeStruct(size, jnp.float32) for size in sizes))
+    assert list(leaf_launches(program.jaxpr)) == ([] if barred == "its state" else [(False, 3)]), program
+
+
+@lowers("sm90")
+def test_a_steps_adamw_update_kept_where_finite_runs_as_one_launch_written_in_place():
+    """A step's AdamW update (`dew.optim.AdamW` as `OptimConfig` builds it, its gradients clipped by their
+    global norm) of three leaves, each new parameter and moment kept only where the step was finite
+    (`jnp.where` of a flag, a jit of JAX's own, as `transaction` keeps a step's state), runs on H100s as
+    one launch over its leaves, the choice opened within each leaf's map: each old parameter and moment
+    dies within it, so its three outputs are written in place of arrays it reads last; and holds check 1
+    against the update as written."""
+    import optax
+    from contract_support import normal_draw
+    from reference_error import assert_as_exact
+
+    from dew.optim import AdamW, OptimConfig
+    from dew.training.transaction import optimizer_update
+
+    optimizer = OptimConfig(optimizer=AdamW(), lr=1e-3).build(None)
+    params = {name: jax.ShapeDtypeStruct(size, jnp.float32)
+              for name, size in {"a": (128, 64), "b": (64, 104), "c": (8, 7, 50)}.items()}
+    leaves, tree = jax.tree.flatten((params, params, jax.eval_shape(optimizer.init, params)))
+
+    def update(finite, *flat):
+        params, gradients, state = jax.tree.unflatten(tree, flat)
+        updates, moved = optimizer_update(optimizer, gradients, state, params)
+        return jax.tree.leaves(jax.tree.map(lambda new, old: jnp.where(finite, new, old),
+                                            (optax.apply_updates(params, updates), moved), (params, state)))
+
+    def draw(seed):
+        # Parameters, gradients and moments drawn (a second moment's magnitude), each count a step's.
+        floats = iter(normal_draw([16803, seed], *(leaf.shape for leaf in leaves
+                                                   if jnp.issubdtype(leaf.dtype, jnp.floating))))
+        drawn = [jnp.abs(next(floats)) if jnp.issubdtype(leaf.dtype, jnp.floating)
+                 else jnp.full(leaf.shape, seed + 1, leaf.dtype) for leaf in leaves]
+        return jnp.asarray(seed % 2 == 0), *drawn
+
+    shapes = [jax.ShapeDtypeStruct((), jnp.bool_), *leaves]
+    with generation.assumed("sm90"):
+        rewritten = algebra.rewritten(update, kernels=True)
+        assert_as_exact(jax.jit(rewritten), jax.jit(update), draw, "AdamW kept where finite", seeds=8)
+        program = jax.make_jaxpr(rewritten)(*shapes)
+    assert list(leaf_launches(program.jaxpr)) == [(False, 3 * len(params))], program
+
+
+def crossed_maps(first, second, shared=None):
+    """Two maps alike over leaves a 2x2 mesh splits, each placed by its own constrained operand, `first`'s
+    placement then `second`'s; both reading `shared` where given (one operand of their launch)."""
+    from dew.nn.sharding import constrained
+
+    def maps(x, y, u, v):
+        u, v = constrained(u, first), constrained(v, second)
+        return (x + u) * u, ((x if shared else y) + v) * v
+
+    return maps
+
+
+@lowers("sm90")
+@pytest.mark.mesh(devices=4)
+def test_maps_alike_placed_two_ways_each_read_their_own_shards():
+    """Maps alike whose constraints place them two ways on a 2x2 mesh run as one launch reading each map's
+    own placement: sharing an operand, the launch reads it at each map's placement (an operand at each) and
+    computes as written; reading none, at each placement the same maps take, whichever they took first in
+    the process (the written call's identity holds its placements)."""
+    from contract_support import normal_drawn
+    from jax.sharding import PartitionSpec
+    from reference_error import assert_as_exact
+
+    from dew.nn import programs
+
+    rows, columns = PartitionSpec("fsdp", "tp"), PartitionSpec("tp", "fsdp")
+    shapes = [jax.ShapeDtypeStruct((64, 64), jnp.float32)] * 4
+    mesh = jax.make_mesh((2, 2), ("fsdp", "tp"), axis_types=(jax.sharding.AxisType.Auto,) * 2)
+
+    def mapped_specs(maps):
+        # The placements the launch's map reads its arrays at (its whole operands aside).
+        program = jax.make_jaxpr(algebra.rewritten(maps, kernels=True))(*shapes)
+        return {each for equation in programs.equations(program.jaxpr)
+                if equation.primitive.name == "shard_map"
+                for each in equation.params["in_specs"] if each != PartitionSpec()}
+
+    with jax.set_mesh(mesh), generation.assumed("sm90"):
+        crossed = crossed_maps(rows, columns, shared=True)
+        drawn = normal_drawn(16805, *(each.shape for each in shapes))
+        assert_as_exact(jax.jit(algebra.rewritten(crossed, kernels=True)), jax.jit(crossed), drawn,
+                        "maps sharing an operand placed two ways", seeds=8)
+        placed = [mapped_specs(maps)
+                  for maps in (crossed, crossed_maps(rows, rows), crossed_maps(columns, columns))]
+    assert placed == [{rows, columns}, {rows}, {columns}], placed
+
+
+def own_rate_steps(*leaves):
+    """Leaves each stepped by its own bf16 rate, as a per-parameter learning rate steps them: a scalar each
+    leaf reads its own of."""
+    return [parameter - rate * gradient
+            for parameter, gradient, rate in zip(leaves[0::3], leaves[1::3], leaves[2::3], strict=True)]
+
+
+def own_offset_steps(*leaves):
+    """Integer states each moved by its own int32 offset and doubled: a 32-bit scalar each leaf reads its
+    own of, which no fp32 holds past 2^24."""
+    return [(state + offset) * 2 for state, offset in zip(leaves[0::2], leaves[1::2], strict=True)]
+
+
+@lowers("sm90")
+def test_maps_alike_reading_their_own_scalars_run_as_one_launch():
+    """Leaves stepped each by a scalar of its own run on an H100 as one launch over them, each scalar carried
+    beside its leaf as a 32-bit word and restored bit for bit: bf16 rates (`own_rate_steps`) at check 1,
+    int32 offsets (`own_offset_steps`) exactly, their words a normal float past 2^24, a NaN and a denormal."""
+    from contract_support import normal_drawn
+    from kernel_outputs import launched_outputs
+    from reference_error import assert_as_exact
+
+    shapes = ((8192,), (64, 104), (8, 7, 50))
+    sizes = [size for shape in shapes for size in (shape, shape, ())]
+    drawn = normal_drawn(16806, *sizes, dtype=jnp.bfloat16)
+    rng = np.random.default_rng(16807)
+    # Offsets whose words are a normal float past 2^24, a NaN and a denormal: each carried bit for bit.
+    offsets = [2**29 + int(rng.integers(1, 2**20)), -int(rng.integers(1, 2**20)), int(rng.integers(1, 2**20))]
+    integers = [part for shape, offset in zip(shapes, offsets, strict=True)
+                for part in (jnp.asarray(rng.integers(-2**20, 2**20, shape), jnp.int32), jnp.int32(offset))]
+    with generation.assumed("sm90"):
+        rewritten = algebra.rewritten(own_rate_steps, kernels=True)
+        assert_as_exact(jax.jit(rewritten), jax.jit(own_rate_steps), drawn, "own-rate steps under the pass",
+                        seeds=8)
+        launches = [label for label, _ in launched_outputs(rewritten, *drawn(0))]
+        moved = algebra.rewritten(own_offset_steps, kernels=True)
+        stepped = jax.jit(own_offset_steps)(*integers)
+        for made, written in zip(jax.jit(moved)(*integers), stepped, strict=True):
+            np.testing.assert_array_equal(made, written)
+        launches += [label for label, _ in launched_outputs(moved, *integers)]
+    assert len(launches) == 2 and all("leaf_maps" in label for label in launches), launches
 
 
 @lowers("sm90")
@@ -1091,3 +1404,38 @@ def test_a_neighbour_costing_the_launch_a_program_stays_outside_it():
             jax.jit(algebra.rewritten(one_float32_term, kernels=True)).trace(x, w, term)
         assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), [
             (route.choice, route.kernel) for route in found]
+
+
+@lowers("sm90")
+def test_a_gated_sites_narrowed_read_is_xlas_where_its_call_names_xlas_epilogue():
+    """Row 16905: a bf16 gated site's read on an H100 under the pass (four streams of 512 read through a rank
+    of 256), its narrowed read (`fusion._narrowed_call`, `wide.Narrowed`) taken where nothing is named, is the
+    region as written where the call names XLA's for a product's epilogue
+    (`generation.chosen(gemm_epilogue="xla")`, `fused_gemm.EPILOGUE`): no launch stores a narrowed output,
+    the region left as written."""
+    from dew.nn import hyper_connections
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    hc, width, rank, bf16 = 4, 512, 256, jnp.bfloat16
+    spec = hyper_connections.HyperConnections(hc_mult=hc, hc_lowrank=rank, head="gated")
+    site = hyper_connections.GatedResidual(spec, width, dtype=bf16)
+    shape = (2, 128, hc, width)
+
+    def read(variables, streams):
+        out = site.apply(variables, streams)
+        assert isinstance(out, hyper_connections.GatedRead), out
+        return out.read
+
+    def narrowed(**named) -> list:
+        # Each Mosaic launch storing an output narrowed to a part of its tile (`wide.Narrowed.out_forms`).
+        streams = jax.ShapeDtypeStruct(shape, bf16)
+        variables = jax.eval_shape(site.init, jax.random.key(0), streams)
+        with generation.chosen(grouped_matmul="mosaic", **named), tuning.seen() as seen:
+            jax.eval_shape(algebra.rewritten(read, kernels=True), variables, streams)
+        return [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)
+                and any(getattr(form, "narrowed", 0) for form in
+                        getattr(each.arguments.arguments.get("hooks"), "out_forms", None) or ())]
+
+    with generation.assumed("sm90"):
+        assert narrowed(), "the narrowed read with nothing named"
+        assert not narrowed(gemm_epilogue="xla")

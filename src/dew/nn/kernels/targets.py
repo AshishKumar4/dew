@@ -42,6 +42,7 @@ class Architecture:
     whole_reduction_requests_per_clock: float | None = None
     pair_reduction_requests_per_clock: float | None = None
     l2_reduction_bytes_per_clock: float | None = None
+    l2_shares_reductions: bool = False
     control: Control | None = None
     tma: bool = False
     dependent_launch: bool = False
@@ -88,6 +89,7 @@ def architecture(generation: str) -> Architecture | None:
         whole_reduction_requests_per_clock=raw["whole_reduction_requests_per_clock"],
         pair_reduction_requests_per_clock=raw["pair_reduction_requests_per_clock"],
         l2_reduction_bytes_per_clock=raw["l2_reduction_bytes_per_clock"],
+        l2_shares_reductions=raw["l2_shares_reductions"],
         control=raw["control"],
         tma=raw["tma"],
         dependent_launch=raw["dependent_launch"],
@@ -130,6 +132,8 @@ class Clocked:
     copy: tuple[float, float] | None = None
     mma: tuple[float, float] | None = None
     fence: tuple[float, float] | None = None
+    store: tuple[float, float] | None = None
+    store_reduce: tuple[float, float] | None = None
 
 
 UNCLOCKED = Clocked()
@@ -245,7 +249,17 @@ class GpuTarget:
                 for k, m in self.measured.items()
             },
             {
-                k: (c.step, c.kernel_step, c.product, c.barrier, c.copy, c.mma, c.fence)
+                k: (
+                    c.step,
+                    c.kernel_step,
+                    c.product,
+                    c.barrier,
+                    c.copy,
+                    c.mma,
+                    c.fence,
+                    c.store,
+                    c.store_reduce,
+                )
                 for k, c in self.clocked.items()
             },
             self.int8_triton_gemm,
@@ -364,6 +378,18 @@ class GpuTarget:
     @property
     def mma_latency(self) -> tuple[float, float] | None:
         return self.clocks.mma
+
+    @property
+    def store_latency(self) -> tuple[float, float] | None:
+        """A waited TMA store's fixed seconds and seconds a byte on this die at its clock (`Clocked.store`);
+        None where unmeasured."""
+        return self.clocks.store
+
+    @property
+    def store_reduce_latency(self) -> tuple[float, float] | None:
+        """A waited TMA reduction's fixed seconds and seconds a byte on this die at its clock
+        (`Clocked.store_reduce`); None where unmeasured."""
+        return self.clocks.store_reduce
 
     @property
     def fence_latency(self) -> tuple[float, float] | None:

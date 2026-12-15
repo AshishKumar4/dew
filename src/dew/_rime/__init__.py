@@ -18,6 +18,7 @@ import json
 import math
 import os
 import struct
+import sys
 import tempfile
 import threading
 import weakref
@@ -1194,6 +1195,15 @@ class _RegionEncoder:
             return _NK_CLASS, f"{cur.__module__}.{cur.__qualname__}".encode()
         return self._array_fingerprint_bytes(cur)
 
+    @staticmethod
+    def _typed_scalar_le_bytes(value: float | complex, dtype) -> bytes:
+        import numpy as np
+
+        arr = np.asarray(value, dtype=np.dtype(dtype))
+        if arr.dtype.byteorder == ">" or (arr.dtype.byteorder == "=" and sys.byteorder == "big"):
+            arr = arr.byteswap()
+        return arr.tobytes()
+
     def _jax_flattree_or_literal_meta(self, cur) -> tuple[int, bytes, list[int]] | None:
         from jax._src import flattree, literals
 
@@ -1222,12 +1232,12 @@ class _RegionEncoder:
             ]
         if isinstance(cur, literals.TypedFloat):
             return _NK_RECORD, b"jax:TypedFloat", [
-                self._intern_param(float(cur)),
+                self._intern_param(self._typed_scalar_le_bytes(float(cur), cur.dtype)),
                 self._intern_param(cur.dtype),
             ]
         if isinstance(cur, literals.TypedComplex):
             return _NK_RECORD, b"jax:TypedComplex", [
-                self._intern_param(complex(cur)),
+                self._intern_param(self._typed_scalar_le_bytes(complex(cur), cur.dtype)),
                 self._intern_param(cur.dtype),
             ]
         kind = type(cur)

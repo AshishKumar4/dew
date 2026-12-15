@@ -198,6 +198,31 @@ def test_a_grouped_derivation_weighs_each_tile_once_a_call():
     assert weighed and max(weighed.values()) == 1, weighed.most_common(2)
 
 
+@pytest.mark.parametrize("arch", ["sm90", "sm100"])
+def test_a_grouped_call_bounded_by_its_tiles_shape_derives_the_tile_that_bound_as_a_rule_does(arch):
+    """A call's derivations bounding its tiles' area below the last tile's, as its filling does (`_filling`,
+    `derivation.derived`'s `fits`, each row of tiles placed once a call however many derivations weigh it:
+    a cold hybrid step's fillings took 11.6 s of its trace, 3.6 s so), each derive the tile a derivation
+    taking that bound as its own rule (`admits`, placing its rows afresh) does."""
+    launch = grouped_matmul.MosaicGmm()
+    operands = (jax.ShapeDtypeStruct((2048, 1024), jnp.bfloat16),
+                jax.ShapeDtypeStruct((1, 1024, 2560), jnp.bfloat16), jax.ShapeDtypeStruct((1,), jnp.int32))
+    bound = launch.bind(*operands, out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=True)
+
+    def bounded(target) -> list[tuple]:
+        found, tile = [], launch._derived(bound, target)
+        while tile is not None:
+            area = tile.block_m * tile.block_n
+            tile = launch._derived(bound, target, fits=lambda rows, columns, area=area: rows * columns < area)
+            found.append((tile, launch._derived(bound, target, admits=lambda each, area=area: (
+                each.block_m * each.block_n < area))))
+        return found
+
+    with generation.assumed(arch), generation.chosen(grouped_matmul="mosaic"):
+        found = tuning.one_call(bounded)(generation.gpu_target())
+    assert len(found) > 1 and all(tile == ruled for tile, ruled in found), found
+
+
 @lowers("sm90")
 @pytest.mark.parametrize("launch,trans_rhs", [(grouped_matmul.MosaicGmm(), False),
                                               (grouped_matmul.MosaicGmm(), True),

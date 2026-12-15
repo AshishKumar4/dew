@@ -123,3 +123,28 @@ def test_a_decayed_keys_launch_takes_the_issuer_chosen_for_its_own_kernel():
     families = {launch.name: launch.family.name for launch in launches if launch.family is not None}
     assert families.get('recurrence_decayed_keys') == synchronous, families
     assert families.get('recurrence_weighted') != synchronous, families
+
+
+@pytest.mark.parametrize('generation_name', ['sm90', 'sm100'])
+def test_each_walk_takes_the_issuer_chosen_for_its_own_kernel(generation_name):
+    """The 27B gated delta net's training on an H100 and a B200: its states and reverse walks, and its
+    forward alone's states walk, each issue by the bundle its tiles chose for its kernel (`mainloop.issuing`),
+    the other launches by their own: walking on the call's bundle whatever its tiles chose, a B200's reverse
+    walk ran 751 us on tcgen05 where mma.sync's ran it in 469, its states walk 396 against 270
+    (REC-states-ab3-b200-162e05ab)."""
+    name, dtype = 'qwen3.5-27b-gdn', jnp.bfloat16
+    bound = template.MOSAIC.bind(*resource_operands(name, dtype, 1, 256), None, max_segments=None, bound=1.0,
+                                 **_form(name, dtype))
+    synchronous = bundles.groups(generation_name, dtype, scoped=True)[1][0].name
+    walks = ('recurrence_states', 'recurrence_reverse', 'recurrence_alone_states')
+    with generation.assumed(generation_name):
+        target = generation.gpu_target()
+        tiles = template.MOSAIC.derived(bound, target)
+        assert tiles is not None
+        chosen = dataclasses.replace(tiles, forward=None, issuers=mainloop.Issuers(
+            tuple((walk, synchronous) for walk in walks)))
+        launches = [*template.MOSAIC.launches(bound, chosen, target, backward=True),
+                    *template.MOSAIC.launches(bound, chosen, target, backward=False)]
+    families = {launch.name: launch.family.name for launch in launches if launch.family is not None}
+    assert all(families.get(walk) == synchronous for walk in walks), families
+    assert families.get('recurrence_output') != synchronous, families
