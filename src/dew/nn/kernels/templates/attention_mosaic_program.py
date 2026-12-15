@@ -395,7 +395,7 @@ def _dkv_tiles(tiles: "BackwardTiles") -> "BackwardTiles":
         tiles.fused, family=tiles.dkv_family or tiles.family,
         columns=tiles.columns if tiles.dkv_columns is None else tiles.dkv_columns,
         staged_logits=tiles.staged_logits, shared_keys=tiles.shared_keys, narrow=tiles.narrow,
-        reader=tiles.reader)
+        reader=tiles.reader, lowered=tiles.lowered)
 
 
 @dataclasses.dataclass(frozen=True, order=True)
@@ -420,6 +420,9 @@ class BackwardTiles:
     reader: int | None = None
     """A fused placed dK/dV launch's dQ reader registers a thread (`attention_mosaic_dkv.dq_reader_budget`)
     where certification climbed to them (`MosaicBackward.rungs`); its derivation's own where None."""
+    lowered: int | None = None
+    """That launch's lowered warpgroup's registers a thread (its issuer's, loaders' and reducers' warps)
+    where certification climbed to them; its derivation's own where None."""
 
     @property
     def dq(self) -> "BackwardTiles":

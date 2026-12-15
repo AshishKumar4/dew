@@ -341,21 +341,21 @@ blocks' keys' columns, its right the exchanged score cotangents."""
 
 
 def dq_reader_budget(family: mosaic.Family, consumers: int, step: int, width: int,
-                     reader: int | None = None) -> tuple[float, int]:
+                     reader: int | None = None, lowered: int | None = None) -> tuple[float, int]:
     """The dQ reader's share of a fused placed launch's registers where its roles move them (setmaxnreg,
     `resources.moves_registers`): its own (`dq_reader_registers`, or `reader` where certification climbed
-    to it, `BackwardTiles.reader`), given back below the launch's entry share; the lowered warpgroup an even
-    share of the rest but at most the entry share, as setmaxnreg.dec raises none (PTX ISA 9.7.21.5) and
-    ptxas takes a drop past every raise nowhere (C7406); the compute warpgroups the rest. As
-    `(weight, floor)`: the reader's weight beside a compute warpgroup's stepped share, so its split
-    (`resources.role_registers`) gives the reader its own, and the lowered warpgroup's registers
-    (`scheduled_roles`, `_Backward.kernel`'s `producer`)."""
+    to it, `BackwardTiles.reader`); the lowered warpgroup an even share of the rest with the compute
+    warpgroups but at most the entry share, which it launches with (or `lowered` where certification raised
+    it, `BackwardTiles.lowered`); the compute warpgroups what is left. Each moves one way from the entry
+    share to its own (`handoffs.Schedule.run`). As `(weight, floor)`: the reader's weight
+    beside a compute warpgroup's stepped share, so its split (`resources.role_registers`) gives the reader
+    its own, and the lowered warpgroup's registers (`scheduled_roles`, `_Backward.kernel`'s `producer`)."""
     granule = resources.facts().raises().step
     reader = dq_reader_registers(family, step, width) if reader is None else reader
     warpgroups = consumers + len(dq_joined(reads=True)) + 1
-    entry = resources.entry_registers(warpgroups)
-    pool = entry * warpgroups
-    floor = min((pool - reader) // (consumers + 1) // granule * granule, entry)
+    pool = resources.entry_registers(warpgroups) * warpgroups
+    even = (pool - reader) // (consumers + 1) // granule * granule
+    floor = min(even, pool // warpgroups) if lowered is None else lowered
     share = (pool - reader - floor) // consumers // granule * granule
     return reader / share, floor
 
@@ -378,25 +378,33 @@ def dq_reader_joined(config: BackwardTiles, dtype, target: targets.GpuTarget) ->
 
 
 def dq_reader_rungs(config: BackwardTiles, query, target: targets.GpuTarget) -> Iterator[BackwardTiles]:
-    """A fused placed walk's refused `config`'s dQ reader budgets (`BackwardTiles.reader`) beside the one it
-    took (`dq_reader_budget`'s), a setmaxnreg step more, then one fewer, and so on outward, each moving its
-    compute and lowered warpgroups' shares the other way: from the block of dQ the reader holds at once and a
-    step (`dq_reader_registers`'s least) to an even share of its launch's warpgroups; then none
-    (`BackwardTiles.reader` 0), its compute warpgroups reading their own dQ, as where no budget fits the
-    assembler's registers (cuda13's fused pair at width 128). None for a launch without a reader."""
+    """A fused placed walk's refused `config`'s dQ reader and lowered warpgroup budgets
+    (`BackwardTiles.reader`, `.lowered`) past those it took (`dq_reader_budget`'s): its compute warpgroups'
+    share held, a setmaxnreg step at a time moved from its reader to its lowered warpgroup, whose warps' need
+    the assembler alone knows (cuda13's fused pair at width 128 holds its issuer at 152 a thread, jaxlib's at
+    128), down to the block of dQ the reader reads at once and a step (`dq_reader_registers`'s least); then
+    the compute warpgroups a step less, and so on while they hold the entry share; then none
+    (`BackwardTiles.reader` 0), its compute warpgroups reading their own dQ. None for a launch without a
+    reader."""
     if not (joined := dq_reader_joined(config, query.dtype, target)):
         return
     tiles, family = config.dkv, bundle_of(config.dkv, query.dtype, target=target)
-    granule = resources.facts().raises().step
-    start = dq_reader_registers(family, tiles.block_q, _width(query.shape[-1], family, query.dtype))
-    taken = start if config.reader is None else config.reader
-    least, most = (start - granule) // 2 + granule, resources.entry_registers(
-        family.warpgroups(tiles.consumers, joined=joined))
-    for distance in range(granule, most, granule):
-        for reader in (taken + distance, taken - distance):
-            if least <= reader <= most:
-                yield dataclasses.replace(config, reader=reader)
-    yield dataclasses.replace(config, reader=0)
+    step, consumers = resources.facts().raises().step, tiles.consumers
+    width = _width(query.shape[-1], family, query.dtype)
+    start = dq_reader_registers(family, tiles.block_q, width)
+    reader = config.reader or start
+    lowered = dq_reader_budget(family, consumers, tiles.block_q, width, config.reader, config.lowered)[1]
+    warpgroups = family.warpgroups(consumers, joined=joined)
+    entry = resources.entry_registers(warpgroups)
+    least, pool = (start - step) // 2 + step, entry * warpgroups
+    share = (pool - reader - lowered) // consumers // step * step
+    for held in range(share, entry - 1, -step):
+        for raised in range(lowered + step, resources.facts().raises().highest + 1, step):
+            if (given := pool - consumers * held - raised) < least:
+                break
+            if given <= reader:
+                yield dataclasses.replace(config, reader=given, lowered=raised)
+    yield dataclasses.replace(config, reader=0, lowered=None)
 
 
 def dq_widths(family: mosaic.Family, width: int, step: int) -> tuple[int, ...]:
@@ -868,7 +876,8 @@ def _reader_sized(walk: _Backward, width: int) -> dict:
     family, tiles = walk.program.family, walk.program.tiles
     if not reads_apart(walk):
         return {}
-    weight, floor = dq_reader_budget(family, walk.consumers, tiles.block_q, width, tiles.reader)
+    weight, floor = dq_reader_budget(family, walk.consumers, tiles.block_q, width, tiles.reader,
+                                     tiles.lowered)
     return {"joined": dq_joined(reads=True, weight=weight), "producer": floor}
 
 
@@ -990,7 +999,8 @@ def _keys_first_roles(walk: _Backward, consumer: Callable, streams, views: tuple
         reducer=None if ring is None else lambda role: ring.reduced(lo, hi, role),
         reader=None if reading is None else lambda: reading.read(lo, hi),
         budget=None if reading is None else dq_reader_budget(
-            family, walk.consumers, walk.program.tiles.block_q, reading.width, walk.program.tiles.reader))
+            family, walk.consumers, walk.program.tiles.block_q, reading.width, walk.program.tiles.reader,
+            walk.program.tiles.lowered))
 
 
 def _heads_walked(walk: _Backward, streams, views: tuple, step_of: Callable, heads: tuple, own: tuple,

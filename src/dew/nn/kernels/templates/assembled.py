@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from dew.nn.kernels.templates.report import Launch
 
 from dew.nn.kernels.templates.sass import (
+    moves_of,
     reconfigured,
     sass_findings_of,
     sass_listing,
@@ -134,6 +135,9 @@ class Binary:
     """The registers its producer lowers to and its consumers raise to, as its machine code reconfigures
     them (`reconfigured`: USETMAXREG's deallocation and allocation, its PTX's `setmaxnreg.dec` and `.inc`);
     None where it reconfigures none that way, or no disassembler read it."""
+    moved: tuple[int, ...] | None = None
+    """Every count its machine code moves a warp's registers to, either way (`moves_of`), in its order: a
+    lowered warpgroup raised past the entry share among them; None where no disassembler read it."""
     uses_tmem: bool | None = None
     """Whether its decoded SASS issues Blackwell tensor-memory ops (`sass.uses_tmem`); None undecoded."""
     index: str | None = None
@@ -226,6 +230,7 @@ def _sass_fields(elf: bytes, *, spilling: int, decoded: bool, spills: bool, regi
         "spilled_in": (None if listing is None else spilled_roles(listing)) if spilling else (),
         "decreased": decreased,
         "raised": raised,
+        "moved": None if listing is None else moves_of(listing),
         "uses_tmem": None if listing is None else uses_tmem(listing),
     }
 

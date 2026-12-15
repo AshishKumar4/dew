@@ -135,6 +135,12 @@ def spilled_roles(listing: str) -> tuple[str, ...]:
 _RECONFIGURED = re.compile(r"\bUSETMAXREG\.(DEALLOC|ALLOC|TRY_ALLOC)\S*\s+(?:UP\d+,\s*)?(0x[0-9a-f]+|\d+)")
 
 
+def moves_of(listing: str) -> tuple[int, ...]:
+    """Every count nvdisasm's `listing` moves a warp's registers to (USETMAXREG: its PTX's setmaxnreg), in
+    its order, whichever way."""
+    return tuple(int(count, 0) for _, count in _RECONFIGURED.findall(listing))
+
+
 def uses_tmem(listing: str) -> bool:
     """Whether nvdisasm's `listing` issues Blackwell tensor-memory ops (`LDTM`, `STTM`, `UTC*`)."""
     if not any(op in listing for op in _TMEM_OPS):

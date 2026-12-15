@@ -144,38 +144,44 @@ def test_a_ring_streams_tiles_of_their_own_trip_counts(consumers):
     _check_ring(consumers, native=False)
 
 
-def test_a_role_held_below_the_entry_share_gives_its_registers_back():
-    """A schedule's weighted role whose share falls below the registers its program launches with (a fraction
-    of a consumer's: a correction warpgroup's under a raised floor, a dQ reader's) lowers to it
-    (setmaxnreg.dec) as its consumers raise theirs: PTX leaves a raise below a warp's count undefined (ISA
-    9.7.21.5), a warp asking one free to spin for registers no warp gives back."""
+@pytest.mark.parametrize("floor", [None, 144], ids=["lowered", "raised-lowered"])
+def test_each_warpgroup_moves_one_way_to_its_own_budget(floor):
+    """Each of a schedule's warpgroups moves from the registers its program launches with to its own budget,
+    one way: a weighted role whose share falls below them (a fraction of a consumer's: a dQ reader's, a
+    correction warpgroup's) lowers to it (setmaxnreg.dec) as its consumers raise theirs, and a lowered
+    warpgroup whose warps hold more than them (`floor`) raises to it (setmaxnreg.inc): PTX leaves a raise
+    below a warp's count undefined, as a drop above it (ISA 9.7.21.5), a warp asking one free to spin for
+    registers no warp gives back."""
     roles = (handoffs.Role("consumer", 2), handoffs.Role("reader", weight=0.25),
              handoffs.Role("producer", weight=0))
+    schedule = handoffs.Schedule(roles, floor=floor)
 
     def body(out_gmem):
         del out_gmem
-        idle = {role.name: lambda index: None for role in roles}
-        handoffs.Schedule(roles).run(**idle)
+        schedule.run(**{role.name: lambda index: None for role in roles})
 
     with generation.assumed("sm100"):
         traced = jax.make_jaxpr(_warp_groups(body, (8, 128), interpret=False, groups=4))()
-        entry, budgets = resources.entry_registers(4), handoffs.Schedule(roles).registers()
-    assert budgets["producer"] <= budgets["reader"] < entry <= budgets["consumer"], budgets
+        entry, budgets = resources.entry_registers(4), schedule.registers()
+    assert budgets["reader"] < entry <= budgets["consumer"], budgets
+    assert (budgets["producer"] > entry) is (floor is not None), budgets
     moves = sorted((equation.params["n"], equation.params["action"])
                    for equation in equations(traced.jaxpr) if equation.primitive.name == "set_max_registers")
-    assert moves == sorted([(budgets["consumer"], "increase"), (budgets["reader"], "decrease"),
-                            (budgets["producer"], "decrease")]), moves
+    assert moves == sorted((budgets[name], "increase" if budgets[name] >= entry else "decrease")
+                           for name in budgets), moves
 
 
-def test_a_producer_floor_past_a_residencys_entry_share_takes_a_lower_residency():
-    """An H100's warpgroup MMA launch of two consumers at 64 registers beside a producer lowered to 88: two
-    programs a multiprocessor launch each thread at 80, below the producer's floor, which no setmaxnreg.dec
-    reaches, so one program holds it (168 a thread)."""
+def test_a_producer_floor_past_a_residencys_entry_share_raises_its_producer_there():
+    """An H100's warpgroup MMA launch of two consumers at 64 registers beside a producer held at 88: two
+    programs a multiprocessor launch each thread at 80, so the producer raises to 88 (setmaxnreg.inc) and the
+    consumers give back to 72, which holds their 64, within the pool; its residency search asks two and does
+    not fail on it (row 16925's review)."""
     from dew.nn.kernels.templates import mosaic_sm90
 
     with generation.assumed("sm90"):
-        assert resources.entry_registers(3, 2) < 88 <= resources.entry_registers(3, 1)
-        assert mosaic_sm90.WGMMA.programs(2, registers=64, producer=88) == 1
+        assert resources.entry_registers(3, 2) < 88
+        assert resources.role_registers((1, 1, 0), 2, floor=88) == (72, 72, 88)
+        assert mosaic_sm90.WGMMA.programs(2, registers=64, producer=88) == 2
 
 
 def test_a_joined_roles_share_below_setmaxnregs_least_takes_a_lower_residency():
@@ -191,25 +197,27 @@ def test_a_joined_roles_share_below_setmaxnregs_least_takes_a_lower_residency():
 
 
 @pytest.mark.parametrize("target", ["sm90", "sm100"])
-def test_a_programs_register_split_moves_each_warpgroup_one_way_within_its_launch(target):
+def test_a_programs_register_split_holds_within_its_launch(target):
     """Each split of a program's registers among its roles (`resources.role_registers`: consumers, a
-    correction warpgroup's half share, the lowered warpgroup's floor from setmaxnreg's least to the entry
-    share) holds within the registers the program launches with, its lowered warpgroup at most its entry
-    share, each count one setmaxnreg takes; a floor past the entry share is refused, as setmaxnreg.dec raises
-    none."""
+    correction warpgroup's half share, the lowered warpgroup's floor from setmaxnreg's least to four steps
+    past the entry share) holds within the registers the program launches with, each count one setmaxnreg
+    takes; a split leaving a role below setmaxnreg's least is refused, not clamped."""
     with generation.assumed(target):
         steps = resources.facts().raises()
         for consumers, joined in itertools.product((1, 2, 3), ((), (0.5,))):
             weights = (1,) * consumers + joined + (0,)
             entry = resources.entry_registers(len(weights))
-            for floor in range(steps.lowest, entry + 1, steps.step):
+            for floor in range(steps.lowest, min(entry + 4 * steps.step, steps.highest) + 1, steps.step):
                 budgets = resources.role_registers(weights, floor=floor)
                 assert budgets[-1] == floor, (weights, floor, budgets)
                 assert sum(budgets) <= entry * len(weights), (weights, floor, budgets)
                 assert all(steps.lowest <= budget <= steps.highest and budget % steps.step == 0
                            for budget in budgets), (weights, floor, budgets)
-            with pytest.raises(ValueError):
-                resources.role_registers(weights, floor=entry + steps.step)
+        # A dQ reader's 64 of the compute warpgroups' 144 beside a lowered warpgroup at 160: each its own,
+        # its weight split as the ratio it states (a float's 143.99 floored each a step short: 136 and 56).
+        assert resources.role_registers((1, 1, 64 / 144, 0), floor=160) == (144, 144, 64, 160)
+        with pytest.raises(ValueError):
+            resources.role_registers((1, 1, 0.1, 0))
 
 
 @pytest.mark.parametrize("consumers", [1, 2])

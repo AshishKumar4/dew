@@ -631,14 +631,21 @@ PAIRED_FUSED_STATES = 16_000_000
 both CTAs' compute warpgroups, issuers and reducers, the exchange's stores on both and the leader's dQᵀ."""
 
 
+# The rung cuda13's assembler holds the fused pair's four warpgroups at: its issuer's warpgroup raised to 152
+# a thread, its dQ reader lowered to 56, its compute warpgroups 152 (its derived 152 / 72 / 128 spills 520
+# bytes there, none under jaxlib's).
+HELD_PAIR = {"reader": 56, "lowered": 152}
+
+
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("target", ["sm100", "sm103"])
-def test_the_fused_paired_keys_walk_compiles_spill_free_on_blackwell(target):
+@pytest.mark.parametrize("rung", ["reader", "none"])
+def test_the_fused_paired_keys_walk_compiles_spill_free_on_blackwell(target, rung):
     """A width-128 training backward fused over a pair of CTAs as the derivation offers it
-    (`placed.Tcgen05PairedKeys`, its dQᵀ a product over the pair, its score cotangents exchanged), at the
-    last rung its certification climbs to (`MosaicBackward.rungs`: its compute warpgroups reading their own
-    dQ, `BackwardTiles.reader` 0, where no dQ reader budget fits an assembler's registers), compiles
-    spill-free on a B200 and a B300 under every build."""
+    (`placed.Tcgen05PairedKeys`, its dQᵀ a product over the pair, its score cotangents exchanged), at a rung
+    its certification climbs to (`MosaicBackward.rungs`) compiles spill-free on a B200 and a B300 under every
+    build: its dQ read on a warpgroup of its own at the budgets every assembler holds (`HELD_PAIR`), and at
+    its last rung, its compute warpgroups reading their own dQ (`BackwardTiles.reader` 0)."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
     from test_attention_mosaic_compile import _fast_backward_case
 
@@ -648,11 +655,12 @@ def test_the_fused_paired_keys_walk_compiles_spill_free_on_blackwell(target):
     offered = _paired_offer(query, key, lambda: spans, target, fused=True)
     with generation.assumed(target):
         op, ba = _bound_backward(query, key, spans, _abstract_residuals(query.shape))
-        tiles = list(op.rungs(ba, offered))[-1]
-    assert tiles.reader == 0, tiles
+        rungs = list(op.rungs(ba, offered))
+    tiles = dataclasses.replace(offered, **(HELD_PAIR if rung == "reader" else {"reader": 0}))
+    assert tiles in rungs and (rung == "reader" or tiles == rungs[-1]), (tiles, rungs)
     with generation.assumed(target):
-        case = _fast_backward_case("paired-fused-d128", query, key, spans, _abstract_residuals(query.shape),
-                                   tiles)
+        case = _fast_backward_case(f"paired-fused-d128-{rung}", query, key, spans,
+                                   _abstract_residuals(query.shape), tiles)
         found = compile_mosaic_kernels([case], target)
     assert not (failed := mosaic_failures(found)), "\n".join(failed)
 

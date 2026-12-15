@@ -132,7 +132,7 @@ def test_a_triton_template_binary_in_compile_mosaic_kernels_reports_shared_regis
     assert "binary" in missing["mosaic_gpu"].unread and not missing["triton"].unread
     mosaic = assembled.Binary(clean.kernel, tag, 64, 0, "mosaic_gpu", shared=1024)
     both = {r.kind: dataclasses.asdict(r) for r in kc.reports(estimate, [clean, mosaic])}
-    both["mosaic_gpu"].update(registers=64, spilled=0, decreased=40, cap=255)
+    both["mosaic_gpu"].update(registers=64, spilled=0, decreased=40, moved=(40,), cap=255)
     model = {"shared": 1024, "producer": 40, "moves": True}
     plans = [model]
     mixed = {**record, "kernels": [both["mosaic_gpu"], both["triton"]],
