@@ -138,8 +138,8 @@ HEAVY_TEXT = {"text": (np.arange(4 * (SEQ + 1)).reshape(4, SEQ + 1) * 7 % 256).a
 weights, as a 9B's step's are beside its block (the regime where a jump's place clears little)."""
 
 
-def looped_decoder(limit: int, policy=None, *, heavy: bool = False, gathered: bool = False
-                   ) -> tuple[Trainer, dict]:
+def looped_decoder(limit: int, policy=None, *, heavy: bool = False, gathered: bool = False,
+                   split: int | str = 1) -> tuple[Trainer, dict]:
     """A twice-looped block on two compile-only H100s. In the heavy variant weights dominate."""
     from dew.nn.backbones.decoder_stack import Loop
 
@@ -151,7 +151,7 @@ def looped_decoder(limit: int, policy=None, *, heavy: bool = False, gathered: bo
     # tile (`memory.tiled_start`), which holds less than these loops' tight starts are measured against.
     objective = LMObjective(model, seq_len=SEQ, pass_weights="mean", head_tile="whole")
     trainer = Trainer(objective, optax.sgd(1e-2), key=jax.random.key(0),
-                      mesh=MeshSpec(fsdp=2).build(gpus("sm90", 2, limit=limit)), split=1)
+                      mesh=MeshSpec(fsdp=2).build(gpus("sm90", 2, limit=limit)), split=split)
     return trainer, HEAVY_TEXT if heavy else TEXT
 
 
@@ -315,6 +315,23 @@ def test_a_tight_looped_start_reads_its_block_gathered_at_its_jump_where_the_pla
     plan = planned(*looped_decoder(room))
     assert read(plan) == [(False, False), (True, True)] and plan.get("loop_gathered") is True, plan
     assert plan["jump"]["jumped"] and plan["jump"]["rung"].get("loop_gathered") is True, plan["jump"]
+
+
+def test_a_looped_walk_stepping_down_to_room_for_its_gathered_copy_asks_it_gathered_first(tmp_path,
+                                                                                            monkeypatch):
+    """A looped start that misses at one microbatch, whose miss quotes room at two for its block read
+    gathered, asks two gathered first (`FitSearch.fold_gathered`): two compiles where its walk fitted two
+    with the block where it lies and asked it gathered after, three."""
+    monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path))
+    whole = planned(*looped_decoder(ROOMY))
+    halved = planned(*looped_decoder(ROOMY, split=2))
+    assert read(whole) == read(halved) == [(True, False), (True, True)], (read(whole), read(halved))
+    # Between the sharded block's need at one microbatch and the gathered one's at two.
+    short, held = (ROOMY - plan["probes"][at]["headroom"] for plan, at in ((whole, 0), (halved, 1)))
+    assert held < short, (held, short)
+    plan = planned(*looped_decoder((short + held) // 2, split="auto"))
+    assert read(plan) == [(False, False), (True, True)] and plan.get("loop_gathered") is True, plan
+    assert plan["probes"][-1]["split"] == 2 and not plan.get("jump", {}).get("jumped"), plan
 
 
 HYBRID_TEXT = {"text": (np.arange(16 * (SEQ + 1)).reshape(16, SEQ + 1) * 7 % 1024).astype(np.int32)}
