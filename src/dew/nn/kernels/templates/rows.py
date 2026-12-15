@@ -603,22 +603,36 @@ def leaves(groups, transform: Callable, *, dtypes: tuple, name: str, interpret: 
                                   for start, stop in itertools.pairwise(starts)])
 
 
-def _spread(array, size: int, width: int) -> tuple[int, bool]:
-    """How a row reduction over `size` rows `width` wide reads `array` (`reduce_rows`): `(n, scalar)`, each
-    of its rows `n` consecutive rows', `scalar` where it holds one value a row (`[size // n]`), else the
-    row's own columns (`[size // n, width]`); `(1, False)` for None."""
+def _spread(array, size: int, width: int, parts: int = 1) -> tuple[int, bool, bool]:
+    """How a row reduction over `size` rows `width` wide reads `array` (`reduce_rows`): `(n, scalar, parted)`,
+    each of its rows `n` consecutive rows', `scalar` where it holds one value a row (`[size // n]`), else the
+    row's own columns (`[size // n, width]`); with `parts` (more than one), `parted` where it holds the row's
+    `parts` columns side by side (`[size // n, parts * width]`) or a value a row a part (`[size // n, parts]`,
+    `scalar` too); `(1, False, False)` for None."""
     if array is None:
-        return 1, False
+        return 1, False, False
     held = array.shape[0] if array.ndim in (1, 2) else 0
-    if not held or size % held or (array.ndim == 2 and array.shape[1] != width):
+    columns = array.shape[1] if array.ndim == 2 else None
+    parted = parts > 1 and columns in (parts * width, parts)
+    if not held or size % held or (columns is not None and columns != width and not parted):
         raise ValueError(f"a row operand of shape {array.shape} spreads over none of {size} rows {width} "
-                         f"wide: its rows divide them, each a row's columns or one value a row")
-    return size // array.shape[0], array.ndim == 1
+                         f"wide: its rows divide them, each a row's columns, its {parts} parts' or one value "
+                         f"a row (a part)")
+    return size // held, array.ndim == 1 or (parted and columns == parts), parted
+
+
+@dataclasses.dataclass(frozen=True)
+class Parted:
+    """A row reduction's output of a row's `parts` side by side (`reduce_rows`' `parts`): `[rows, parts *
+    width]` of `dtype`, `finish` giving its value a tuple of a tile a part."""
+
+    dtype: Any
 
 
 def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str, dtypes: tuple,
                 interpret: bool, weight=None, statistics=None, row_block: int | None = None,
-                warps: int | None = None, programs: int | None = None, mosaic: bool = True, along: int = 0):
+                warps: int | None = None, programs: int | None = None, mosaic: bool = True, along: int = 0,
+                parts: int = 1):
     """Reduce each row and map the result back over its columns.
 
     For each tile, terms(*operands, weight=..., statistic=..., mask=...) returns the fp32
@@ -632,19 +646,26 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     The first operand holds every row. Another may hold fewer, each of its rows the next rows' in turn
     (`[rows // n, width]`: a branch every group of `n` rows of a grouped stream adds), or one value a row
     (`[rows // n]`), spread along it (`_spread`): each read where its row is, never materialized whole.
+    With `parts`, the first operand holds a row's `parts` side by side (`[rows, parts * width]`: a token's
+    streams), as an operand may, or a value a row a part (`[rows, parts]`), each read as a tuple of a tile
+    (a value) a part; an output `Parted` is written alike, `finish` giving its value a tile a part.
     """
     *arrays, weight, statistics = varied_alike((*operands, weight, statistics))
     x = arrays[0]
-    size, width = x.shape
-    spread = tuple(_spread(array, size, width) for array in arrays)
+    size, width = x.shape[0], x.shape[1] // parts
+    spread = tuple(_spread(array, size, width, parts) for array in arrays)
     # The operands a row's tiles read, whose rows a program stages; a value a row is read alone.
-    rowed = [array for array, (_, scalar) in zip(arrays, spread, strict=True)
+    rowed = [array for array, (_, scalar, _) in zip(arrays, spread, strict=True)
              if array is not None and not scalar]
     reverse = statistics is not None
     partial = reverse and weight is not None
     period = weight.shape[0] if weight is not None and weight.ndim == 2 else 1
     target = _target()
-    live = len(rowed) + sum(a is not None for a in (weight, *dtypes)) + int(partial)
+    # A parted operand's tiles, and a parted output's, live a part each.
+    held = sum(parts if parted else 1 for array, (_, scalar, parted) in zip(arrays, spread, strict=True)
+               if array is not None and not scalar)
+    live = held + sum(parts if isinstance(dt, Parted) else dt is not None for dt in (weight, *dtypes)) + int(
+        partial)
     capacity = _capacity(target, live)
     height = row_block or max(1, min(capacity, scan.THREADS) // pl.next_power_of_2(width))
     threads = _warps() if warps is None else warps
@@ -668,16 +689,19 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
         # takes the warpgroup's path and its staging rather than masking off part of each tile.
         columns = _dividing(width, columns) or columns
     direct = warpgroup and width % columns == 0 and columns % scan.THREADS == 0
-    m, n = outputs.axis(x, 0), outputs.axis(x, 1)
+    m, joined = outputs.axis(x, 0), outputs.axis(x, 1)
+    n = joined.sized(width)
     side = (outputs.output(jnp.float32, m.sized(count), n) if partial else
             None if reverse else outputs.output(jnp.float32, m))
-    out_type = (*(None if dt is None else outputs.output(dt, m, n) for dt in dtypes),
+    out_type = (*(None if dt is None else outputs.output(dt.dtype, m, joined) if isinstance(dt, Parted)
+                  else outputs.output(dt, m, n) for dt in dtypes),
                 *(outputs.output(jnp.float32, m) for _ in range(along)), side)
 
     # A row of several tiles read once (QuACK's): its sources staged in shared memory as its sum reads them,
     # its map reading them back, where they fit beside the reduction's scratch.
-    family = bundles.of(target.generation, jnp.bfloat16, scoped=True) if direct else None
-    staged = tuple(staged_row(width, a.dtype) for a in rowed) if direct else ()
+    # A parted row's sources are read again where its row takes several tiles: none staged.
+    family = bundles.of(target.generation, jnp.bfloat16, scoped=True) if direct and parts == 1 else None
+    staged = tuple(staged_row(width, a.dtype) for a in rowed) if family is not None else ()
     staging = family is not None and width > columns and _fits(family, target, staged)
     # A forward row too wide for one CTA's shared memory split over a pair where the GPU runs pairs, each
     # CTA staging its half and the pair's total handed between them (`across.total_across_pair`, QuACK's
@@ -692,7 +716,7 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     paired = bool(scratch) and not staging
     entry = _Reduction(size, width, height, columns, groups, period, trips, direct, terms, finish,
                        staged=len(rowed) if scratch else 0, scratched=len(scratch), paired=paired,
-                       spread=spread, along=along)
+                       spread=spread, along=along, parts=parts)
     args = (*arrays, weight, statistics)
     body = functools.partial(entry.run, len(arrays))
     if direct:
@@ -762,11 +786,12 @@ class _Reduction:
     direct: bool
     terms: Callable
     finish: Callable
-    spread: tuple[tuple[int, bool], ...]
+    spread: tuple[tuple[int, bool, bool], ...]
     staged: int = 0
     scratched: int = 0
     paired: bool = False
     along: int = 0
+    parts: int = 1
 
     def load(self, ref, row, start):
         if self.direct:
@@ -807,7 +832,10 @@ class _Reduction:
         def read(ref, stage, spread):
             if ref is None:
                 return None
-            rows, scalar = spread
+            rows, scalar, parted = spread
+            if parted:
+                # Each part's own value a row, or its own columns, read as a source's are.
+                return tuple(read_part(ref, rows, scalar, part) for part in range(self.parts))
             if scalar:
                 # One value a row, read as the row's statistic is and spread along its tile.
                 value = (ref[row // rows][None] if self.direct
@@ -829,9 +857,22 @@ class _Reduction:
                 value = triton.load(ref.at[place], mask=mask, other=0)
             return value.astype(jnp.float32)
 
+        def read_part(ref, rows, scalar, part):
+            if scalar:
+                value = (ref[row // rows, part][None] if self.direct
+                         else triton.load(ref.at[row // rows, part], mask=row < self.size, other=0))
+                return value.astype(jnp.float32)[:, None]
+            shift = part * self.width
+            if self.direct:
+                place = (pl.ds(row // rows, 1), pl.ds(start + shift, self.columns))
+                layout = gpu.Layout.WG_STRIDED((1, self.columns), vec_size=self.columns // scan.THREADS)
+                return gpu.load(ref.at[place], layout=layout, optimized=False).astype(jnp.float32)
+            shifted = (start + shift + jnp.arange(self.columns))[None, :]
+            return triton.load(ref.at[row[:, None] // rows, shifted], mask=mask, other=0).astype(jnp.float32)
+
         given = iter(stages or ())
         held_stages = [None if ref is None or scalar or not stages else next(given)
-                       for ref, (_, scalar) in zip(sources, self.spread, strict=True)]
+                       for ref, (_, scalar, _) in zip(sources, self.spread, strict=True)]
         weights = None
         if scale is not None:
             weight_row = None if len(scale.shape) == 1 else residue
@@ -876,11 +917,18 @@ class _Reduction:
                 values, other, *mapped = self.finish(carry, total)
                 sums = tuple(s + self.summed(each, mask) for s, each in zip(sums, *mapped, strict=True))
                 for out, value in zip(destinations, values, strict=True):
-                    if out is not None:
+                    # A parted output's tile a part, each at its part's own columns.
+                    for part, each in (enumerate(value) if isinstance(value, tuple) else ((0, value),)):
+                        if out is None:
+                            continue
+                        shift = part * self.width
+                        columns = (pl.ds(start + shift, self.columns) if self.direct
+                                   else (start + shift + jnp.arange(self.columns))[None, :])
+                        place = (at[0], columns) if part else at
                         if self.direct:
-                            gpu.store(out.at[at], value.astype(out.dtype), optimized=False)
+                            gpu.store(out.at[place], each.astype(out.dtype), optimized=False)
                         else:
-                            triton.store(out.at[at], value.astype(out.dtype), mask=mask)
+                            triton.store(out.at[place], each.astype(out.dtype), mask=mask)
                 if saved is None:
                     if self.direct and self.paired:
                         # A pair's two CTAs hold the row's statistic alike: its leader writes it.
