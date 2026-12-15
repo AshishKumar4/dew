@@ -1624,7 +1624,8 @@ def back_enclosures(step: BackStep, scale: float, lane: Lane, *, write: str = "d
     - `dq`, `dk`, `dw`: `scale (do h^T) exp2(E) + ds k`, `(c grad^T) exp2(E_last - E) (beta) + ds^T q`,
       `-du h^T` (`algebra.memory_gradients`, the memory and its gradient in their stored parts,
       `BackStep.limbs`; no `dw` without the delta rule);
-    - the delta rule's `d_l`: `-(X^T tril(dX, -1) X^T)` decayed, `dX = dw (k beta exp2 E)^T + du (v beta)^T`,
+    - the delta rule's `d_l`: `-(X^T tril(dX, -1) X^T)` decayed, `dX = (dw k^T) diag(beta exp2 E) + (du v^T)
+      diag(beta)`, each product's sum scaled in fp32,
       `X = I + a` (`algebra.system_gradient`); `values`: `(X^T du) beta` (`algebra.values_gradient`); and
       `keys`: `(X^T dw) exp2(E) beta + (d_l k) beta + (beta d_l)^T k` (`algebra.keys_gradient`)."""
     exponents = Exponents.of(step.g, rounded=lane.rounded_prefix, clamped=lane.clamped)
@@ -1683,11 +1684,12 @@ def back_enclosures(step: BackStep, scale: float, lane: Lane, *, write: str = "d
         return found
     dw = neg(dot(point(step.dv), entered, lane, parts=(held, limbs)))
     lower_t = tr(point(step.a))
+    # Each sum of the keys and of the values as streamed its own, scaled by its columns' scales in fp32.
     weighting = fp32(mul(point(np.asarray(step.beta)), raised), lane)
-    keyed = staged(fp32(mul(k, Iv(weighting.lo[:, None], weighting.hi[:, None])), lane), lane)
-    valued = staged(fp32(mul(v, point(beta)), lane), lane)
-    d_x = dot(point(step.dv), tr(valued), lane, parts=(held, held),
-              into=dot(point(step.dw), tr(keyed), lane, parts=(held, held)))
+    keyed = fp32(mul(dot(point(step.dw), tr(k), lane, parts=(held, given)),
+                     Iv(weighting.lo[None, :], weighting.hi[None, :])), lane)
+    valued = fp32(mul(dot(point(step.dv), tr(v), lane, parts=(held, given)), point(beta.T)), lane)
+    d_x = fp32(add(keyed, valued), lane)
     d_x = staged(where(lag > 0, d_x, zeros), lane)
     d_x = staged(fp32(add(d_x, dot(d_x, lower_t, lane, parts=(held, held))), lane), lane)
     d_x = fp32(add(d_x, dot(lower_t, d_x, lane, parts=(held, held))), lane)

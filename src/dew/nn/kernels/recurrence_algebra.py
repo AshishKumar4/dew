@@ -1671,30 +1671,29 @@ def memory_gradients(queries: TileLoad, keys: TileLoad, columns: int, values: Ti
 
 def system_gradient(lower, keys: TileLoad, columns: int, values: TileLoad, blocks: int, w_grads: TileLoad,
                     u_grads: TileLoad, beta, prefix: tuple, dtype, issue: Issue,
-                    summed: Callable[..., jax.Array], *, laid: tuple | None = None,
-                    plain: bool = False) -> jax.Array:
+                    summed_all: Callable[[list], tuple[Callable[[], jax.Array], ...]], *,
+                    laid: tuple | None = None, laid_beta=None, plain: bool = False) -> jax.Array:
     """The WY representation's backward (fla's prepare_wy_repr_bwd) under a decay a head, its system's part:
     with the inverse `X = I + lower` (`lower` its strictly lower part, a tile), `w = X (k beta exp2(g))` and
     `u = X (v beta)`, from `w`'s and `u`'s gradients `w_grads(c)` and `u_grads(j)`: `dX = dw (k beta
-    exp2 g)^T + du (v beta)^T` ('inverse_dx', 'inverse_du': a key block's and a value block's, each staged
-    at its own width) and `dL = -X^T tril(dX, -1) X^T` gated by `exp2(g_s - g_t)` ('inverse_t',
-    'inverse_l'), in `dtype`, which `keys_gradient` takes. `X^T dw` and `X^T du` and what
-    they give are `keys_gradient`'s and `values_gradient`'s. `dX`'s key and value blocks issued into one
-    accumulator (`summed`, the mainloop's), not an accumulator a block, which spills wide keys and
-    values. `prefix` is the rows' prefix's limbs, `laid` the columns' (`chunk_scores`', `plain` as its)."""
-    decay = raised_decay(prefix, plain=plain)
-
-    def scaled(load, scale):
-        return lambda: Transposed((load().value().astype(jnp.float32) * scale[:, None]).astype(dtype))
-
-    keyed = [("inverse_dx", w_grads(c), scaled(functools.partial(keys, c), beta * decay))
-             for c in range(columns)]
-    valued = [("inverse_du", u_grads(j), scaled(functools.partial(values, j), beta)) for j in range(blocks)]
-    d_x = summed(keyed + valued, shape=(lower.shape[0],) * 2)
+    exp2 g)^T + du (v beta)^T` and `dL = -X^T tril(dX, -1) X^T` gated by `exp2(g_s - g_t)` ('inverse_t',
+    'inverse_l'), in `dtype`, which `keys_gradient` takes. A token's scales are its column's of `dX`, so
+    `dX = (dw k^T) diag(beta exp2 g) + (du v^T) diag(beta)`: the keys' and the values' products read as
+    they are streamed ('inverse_dx', 'inverse_du', transposed), each summed into one fp32 accumulator of its
+    own, issued together (`summed_all`, the mainloop's `Issuer.summed_together`), and scaled in fp32 by
+    their columns' scales, not each key and value block widened, scaled, rounded and staged for its
+    product (fla's `k_beta_g` in `dtype`). `X^T dw` and `X^T du` and what they give are `keys_gradient`'s
+    and `values_gradient`'s. `prefix` is the rows' prefix's limbs, `laid` the columns' and `laid_beta`
+    beta as a column's vector (`chunk_scores`' `laid`, the rows' where None; `plain` as its)."""
+    laid = prefix if laid is None else laid
+    laid_beta = beta if laid_beta is None else laid_beta
+    keyed, valued = summed_all([[("inverse_dx", w_grads(c), keys(c).T) for c in range(columns)],
+                                [("inverse_du", u_grads(j), values(j).T) for j in range(blocks)]])
+    d_x = (keyed() * (laid_beta * raised_decay(laid, plain=plain))[None, :]
+           + valued() * laid_beta[None, :])
     strict = _lags(d_x.shape) > 0
     d_l = _wy_inverse_adjoint(d_x, lower, dtype, issue, right_label="inverse_l", left_label="inverse_t")
-    return jnp.where(strict, d_l * decayed(prefix, prefix if laid is None else laid, plain=plain),
-                     0.0).astype(dtype)
+    return jnp.where(strict, d_l * decayed(prefix, laid, plain=plain), 0.0).astype(dtype)
 
 
 def selective_step(pre, bias):
