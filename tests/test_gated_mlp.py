@@ -35,8 +35,10 @@ def _apart(activation, limit, *, truth: bool = False):
 
 
 def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_routes_it():
-    """Price the actual product dtype and retained outputs. The H100 layer, biased or not, at one price,
-    and ordinary Blackwell training fuse. An explicit separate route keeps them apart."""
+    """Price the actual product dtype and retained outputs. The H100 layer fuses biased or not, the biased
+    one priced with its biases' epilogue (its own price, row 16969), the unbiased one priced once however
+    often it is weighed, and ordinary Blackwell training fuse. An explicit separate route keeps them
+    apart."""
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.gated_mlp import _paired_price, gated_case
     from dew.nn.mlp import GatedMLP
@@ -66,10 +68,10 @@ def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_rout
         routed = [routes_of(layer, rows, choice="gated_mlp")
                   for layer in (step, step, step.clone(use_bias=True))]
     assert routed == [[("gated_mlp", "fused")]] * 3, routed
-    assert _paired_price.cache_info().misses == 1
+    assert _paired_price.cache_info().misses == 2
     with jax.default_matmul_precision("highest"):
         routes_of(step, rows, choice="gated_mlp")
-    assert _paired_price.cache_info().misses == 2
+    assert _paired_price.cache_info().misses == 3
     # A plain recompute context supplies no retained product. Training a decoder without
     # a checkpoint keeps the down projection's input, so its producer can write it.
     with jax.default_matmul_precision("default"), recomputing(()):
