@@ -91,6 +91,7 @@ from dew.nn.protocols import (
     logits_width,
     refuse_prefix,
 )
+from dew.nn.sharding import FORWARD, placing
 from dew.sampling import decoding, vocabulary
 from dew.sampling.decoding import Stopping, id_row
 from dew.sampling.solvers import Solver
@@ -1653,6 +1654,17 @@ class _NativeTextTask(SavedRunTask, InItsForm, _HeldWeights):
             held = _Held(self.model, _whole(self.variables), split=training_split(self.variables))
             object.__setattr__(self, "variables", held.variables)
             object.__setattr__(self, "_held", held)
+
+    @contextlib.contextmanager
+    def traced(self) -> Iterator[None]:
+        """`InItsForm.traced` on the mesh this task's weights lie on (`mesh`), its projections' weights each
+        whole on it (`placing`, `dew.nn.sharding.FORWARD`), as a scorer's pass and a server's step trace:
+        a layer that maps its kernel over the mesh's shards (attention's `on_attention_shards`) finds the
+        mesh, where under none it mapped nothing and the partitioner placed the kernel's operands apart."""
+        mesh = self.mesh
+        with (super().traced(), contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh),
+              placing(None if mesh is None else FORWARD)):
+            yield
 
     @property
     def placed(self) -> Variables:
