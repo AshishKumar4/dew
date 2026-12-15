@@ -186,13 +186,6 @@ def _calls() -> dict[str, _Call]:
 PALLAS = ("triton", "mosaic_gpu", "mosaic_tpu")
 """The kinds of custom call a Pallas kernel lowers to, whose work is the cost the kernel states."""
 
-_STATED = re.compile(r'cost_estimate_json\s*=\s*"((?:[^"\\]|\\.)*)"')
-"""A Mosaic GPU kernel's own cost as its call's backend config states it (`cost_estimate_json`), its quotes
-and other bytes escaped as an MLIR string writes them (`\\22`)."""
-
-_STATED_TPU = re.compile(r'cost_estimate\\?"\s*:\s*\{[^}]*?\bflops\\?"\s*:\s*(\d+)')
-"""A Mosaic TPU kernel's own FLOPs as its call's JSON config states them (`cost_estimate`)."""
-
 
 @dataclass(frozen=True)
 class _Convolution:
@@ -718,7 +711,7 @@ def _instruction_flops(instruction: _Instruction, shapes: dict[str, tuple[int, .
         # A Pallas kernel's work is the hardware's it states, the model's share where it declares one
         # (`MODEL_FLOPS`), at most its data's where it declares its statement the most (`BOUNDED`), and
         # unsized where it declares it its common walk's alone (`UNSIZED`).
-        hardware = _stated_flops(instruction.config)
+        hardware = _stated_flops(instruction.config, call.kind)
         if hardware is None or instruction.frontend.get(UNSIZED) == "1":
             return None
         declared = instruction.frontend.get(MODEL_FLOPS)
@@ -780,16 +773,19 @@ def _library_flops(call: _Call, instruction: _Instruction,
     return None
 
 
-def _stated_flops(config: str) -> float | None:
-    """The FLOPs a Pallas kernel's call states in its backend config (`_STATED`, `_STATED_TPU`), None where
-    it states none."""
-    if found := _STATED_TPU.search(config):
-        return float(found.group(1))
-    found = _STATED.search(config)
-    if found is None:
-        return None
-    text = re.sub(r'\\([0-9A-Fa-f]{2})', lambda escaped: chr(int(escaped.group(1), 16)), found.group(1))
-    flops = json.loads(text.replace('\\"', '"')).get('flops')
+def _stated_flops(config: str, kind: str) -> float | None:
+    """The FLOPs a Pallas kernel's call of `kind` states in its backend config as stored, None where it states
+    none: Mosaic TPU's JSON (`custom_call_config`'s `cost_estimate`), or a GPU kind's attribute dictionary
+    as XLA prints it, read as the lowered call's (`lowered.stated_flops`)."""
+    if kind == 'mosaic_tpu':
+        flops = json.loads(config)['custom_call_config'].get('cost_estimate', {}).get('flops')
+    else:
+        from jax.extend.mlir import ir
+
+        from dew.nn.kernels import lowered
+
+        with ir.Context():
+            flops = lowered.stated_flops(ir.DictAttr(ir.Attribute.parse(config)))
     return None if flops is None else float(flops)
 
 

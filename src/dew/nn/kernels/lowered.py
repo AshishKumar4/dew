@@ -166,7 +166,7 @@ class _Functions:
                 target = ir.StringAttr(op.attributes["call_target_name"]).value
                 kind = custom_call_kind(target)
                 if kind == "mosaic_gpu":
-                    return _stated_flops(ir.DictAttr(op.attributes["mhlo.backend_config"])) or 0.0
+                    return stated_flops(ir.DictAttr(op.attributes["mhlo.backend_config"])) or 0.0
                 if kind == "mosaic_tpu":
                     return _tpu_config(op.attributes).get("cost_estimate", {}).get("flops") or 0.0
             return 0.0
@@ -353,8 +353,10 @@ def kernel_call(target: str, operation: ir.Operation) -> KernelCall | None:
                                signature=(typed(operation.operands), typed(operation.results)))
 
 
-def _stated_flops(config: ir.DictAttr) -> float | None:
-    """Read a branch's cost without copying the GPU module or decoding its launch name."""
+def stated_flops(config: ir.DictAttr) -> float | None:
+    """The FLOPs a GPU Pallas call's backend config states (`cost_estimate_json`: Mosaic GPU's, and Triton's
+    as the fork lowers it), None where it states none; read without copying the GPU module or decoding its
+    launch name."""
     if "cost_estimate_json" not in config:
         return None
     return json.loads(ir.StringAttr(config["cost_estimate_json"]).value).get("flops")
@@ -367,19 +369,21 @@ def _tpu_config(attributes) -> dict:
 def _kernel_call(kind: str | None, target: str, operation: ir.Operation) -> KernelCall:
     """The `KernelCall` of a custom call `operation` of `kind` to `target`."""
     attributes = operation.attributes
+    metadata = _frontend(attributes)
     if kind == "triton":
+        # Its estimate as the fork's Pallas-Triton lowering states it, Mosaic GPU's way (`_stated_flops`).
         config = ir.DictAttr(attributes["mhlo.backend_config"])
         return KernelCall(kind, ir.StringAttr(config["name"]).value, ir.StringAttr(config["ir"]).value_bytes,
                           f"warps={ir.IntegerAttr(config['num_warps']).value} "
-                          f"stages={ir.IntegerAttr(config['num_stages']).value}", None)
-    metadata = _frontend(attributes)
+                          f"stages={ir.IntegerAttr(config['num_stages']).value}", stated_flops(config),
+                          model_flops=_model_flops(metadata))
     if kind == "mosaic_gpu":
         config = ir.DictAttr(attributes["mhlo.backend_config"])
         hashed = ir.StringAttr(config["kernel_hash"]).value_bytes.hex()[:16]
         named = _kernel_name(operation.location)
         # A call whose location names no kernel is named by its kernel's hash, apart from every other.
         return KernelCall(kind, named[0] if named else hashed, ir.StringAttr(config["module"]).value_bytes,
-                          hashed, _stated_flops(config), named[1] if named else None, _model_flops(metadata),
+                          hashed, stated_flops(config), named[1] if named else None, _model_flops(metadata),
                           bounded=metadata.get(BOUNDED) == "1", caller=metadata.get(LAUNCH))
     if kind == "mosaic_tpu":
         config = _tpu_config(attributes)
