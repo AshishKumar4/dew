@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 from jax.sharding import make_single_device_sharding
+from reference_error import assert_as_exact, dew_path
 
 from dew.training.inspection import Inspection, stacked, summaries
 from dew.training.staging import chunks, flattened, staged
@@ -78,30 +79,30 @@ def a_staged_commit_holds_two_layers_of_host_resident_moments_at_once():
 
 def test_a_staged_commit_over_a_stacked_leaf_takes_it_a_layer_at_a_time_as_the_whole_commit():
     """AdamW's commit over a scanned stack's leaf, its eight layers' moments in pinned host memory beside a
-    leaf of no layers, staged (`staged`: the stack's chunk a layer at a time, `layered`) is the commit over
-    the moments fetched whole, its parameters and both moments, but for float32's rounding of a product and
-    a sum, which XLA may contract into one in either program (the leaf of no layers, staged whole, too)."""
+    leaf of no layers, staged (`staged`: the stack's chunk a layer at a time, `layered`), is on par from
+    float64 with the commit over the moments fetched whole (check 1): its parameters and both moments."""
     device = jax.devices()[0]
     host = make_single_device_sharding(device, memory_kind="pinned_host")
-    rng = np.random.default_rng(3)
-    params = {"stack": jnp.asarray(rng.standard_normal((8, 16, 24)), jnp.float32),
-              "bias": jnp.asarray(rng.standard_normal((24,)), jnp.float32)}
-    gradients = jax.tree.map(lambda leaf: leaf * 0.5 + 0.25, params)
     optimizer = optax.adamw(1e-2)
-    state = optimizer.update(gradients, optimizer.init(params), params)[1]
-    shardings = jax.tree.map(lambda _: host, state)
+
+    def draw(seed):
+        rng = np.random.default_rng([7, seed])
+        params = {"stack": jnp.asarray(rng.standard_normal((8, 16, 24)), jnp.float32),
+                  "bias": jnp.asarray(rng.standard_normal((24,)), jnp.float32)}
+        gradients = jax.tree.map(lambda leaf: jnp.asarray(rng.standard_normal(leaf.shape), jnp.float32),
+                                 params)
+        return optimizer.update(gradients, optimizer.init(params), params)[1], gradients, params
 
     def commit(state, gradients, params):
         updates, new = optimizer.update(gradients, state, params)
         return new, optax.apply_updates(params, updates)
 
-    whole = jax.jit(commit)(state, gradients, params)
-    chunked = jax.jit(lambda resting, gradients, params: staged(commit, resting, shardings,
-                                                               (gradients, params), gradients))
-    taken = chunked(jax.device_put(state, host), gradients, params)
-    for held, given in zip(jax.tree.leaves(jax.device_get(taken)), jax.tree.leaves(jax.device_get(whole)),
-                           strict=True):
-        np.testing.assert_allclose(held, given, rtol=1e-6, atol=0)
+    def chunked(state, gradients, params):
+        shardings = jax.tree.map(lambda _: host, state)
+        return staged(commit, jax.device_put(state, host), shardings, (gradients, params), gradients)
+
+    assert_as_exact(jax.jit(chunked), dew_path(jax.jit(commit)), draw, "a stacked leaf's staged commit",
+                    seeds=16)
 
 
 def a_staged_commit_reads_a_stacked_leaf_a_layer_at_a_time():
