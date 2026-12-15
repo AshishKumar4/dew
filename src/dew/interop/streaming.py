@@ -113,8 +113,10 @@ class SourceLeaf:
 
     @property
     def stored(self) -> np.dtype:
-        """The dtype its stored tensors keep, which a read in it casts nothing."""
-        return np.dtype(self.members[0].dtype)
+        """The dtype its stored tensors keep, which a read in it casts nothing; where its members keep
+        several (a bank of experts kept in bfloat16 and float32), the one it is read in."""
+        kept = {np.dtype(member.dtype) for member in self.members}
+        return kept.pop() if len(kept) == 1 else self.dtype
 
     def astype(self, dtype: np.dtype) -> SourceLeaf:
         """The leaf read into `dtype`, which casts only the read part."""

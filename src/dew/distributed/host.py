@@ -210,11 +210,12 @@ def onto_default_device(tree: Variables, cast: Callable[[KeyPath, Leaf], Leaf] |
 def as_stored(leaf: Leaf) -> Leaf:
     """`leaf` read in the floating dtype it is kept in where that is narrower than the one it is read in,
     which widening it carries nothing more of (a bfloat16 tensor read in float32); any other leaf as it is:
-    one kept wider (a float32 decay a bfloat16 checkpoint keeps so) and any array already read."""
+    one kept wider (a float32 decay a bfloat16 checkpoint keeps so), one kept in float8, which no product
+    reads beside a wider operand without its scale (nor JAX promotes), and any array already read."""
     if not isinstance(leaf, HostSource):
         return leaf
     stored = np.dtype(leaf.stored)
-    if (stored == leaf.dtype or not jnp.issubdtype(stored, jnp.floating)
+    if (stored == leaf.dtype or not jnp.issubdtype(stored, jnp.floating) or stored.itemsize < 2
             or jnp.promote_types(stored, leaf.dtype) != leaf.dtype):
         return leaf
     return leaf.astype(stored)
