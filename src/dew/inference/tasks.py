@@ -270,11 +270,13 @@ def _bucketed(inputs: ModelInputs, budget: int, ceiling: int | None, opened: int
     does one carrying media or logical positions: a filler slot holds no
     media feature and no multi-axis coordinate. Either takes a cache of its
     own size (`_own_capacity`) where the model's default cache (`opened`,
-    its `max_seq_len`) does not hold it and the ceiling does; else a
-    capacity of None, the model's own cache, which refuses a request past it
-    where it is refused today. One-axis positions, which every source
-    processor's text rows carry, pad like validity: the filler is invalid,
-    so its position is never read, and the real tokens keep theirs.
+    its `max_seq_len`) does not hold it, within the ceiling; else a capacity
+    of None, the model's own cache. A request whose real tokens pass the
+    cache it is given is refused where it is refused today
+    (`dew.sampling.text`, which counts its real tokens, not its padding).
+    One-axis positions, which every source processor's text rows carry, pad
+    like validity: the filler is invalid, so its position is never read, and
+    the real tokens keep theirs.
     """
     if ceiling is None or budget < 1:
         return inputs, budget, None
@@ -295,11 +297,12 @@ def _bucketed(inputs: ModelInputs, budget: int, ceiling: int | None, opened: int
 
 
 def _own_capacity(need: int, ceiling: int, opened: int | None) -> int | None:
-    """The cache a request of `need` slots keeping its own shapes takes (`_bucketed`): whole 64-slot tiles
-    of it within the ceiling, where the model's default cache (`opened`) does not hold it; None, the
-    model's own cache, where that holds it (one program for every such request) or the ceiling does not
-    (refused where it is refused today)."""
-    if (opened is not None and need <= opened) or need > ceiling:
+    """The cache a request of `need` slots keeping its own shapes takes (`_bucketed`), its padding among
+    them: whole 64-slot tiles of it, the ceiling where they pass it (its real tokens, which a padded row
+    holds fewer of, checked against it as against any cache, `dew.sampling.text`), where the model's
+    default cache (`opened`) does not hold it; None, the model's own cache, where that holds it (one
+    program for every such request)."""
+    if opened is not None and need <= opened:
         return None
     return min(-(-need // 64) * 64, ceiling)
 
