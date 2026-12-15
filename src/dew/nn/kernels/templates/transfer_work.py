@@ -73,8 +73,14 @@ class StoreGroups:
         return functools.reduce(Chain.then, chains) if chains else None
 
     def copied(self) -> "StoreGroups":
-        """Its stores in flight, held apart: a conditional arm's start (`emission._Counting.cond`)."""
+        """Its stores in flight, held apart: a conditional arm's start (`emission._Counting.cond`), a scan's
+        count replayed (`scan_counts`)."""
         return StoreGroups(list(self.groups), self.open, self.reduced)
+
+    def state(self) -> tuple:
+        """Its stores in flight as a key states them (`scan_counts.key`): each group's bytes, reduction and
+        work since its commit, and its open group's."""
+        return tuple(self.groups), self.open, self.reduced
 
     @classmethod
     def joined(cls, arms: Sequence["StoreGroups"]) -> "StoreGroups":
