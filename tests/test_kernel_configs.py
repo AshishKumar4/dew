@@ -1413,7 +1413,8 @@ def test_a_hoppers_nvfp4_decode_tile_bands_its_columns_and_stages_unrestaged(dep
     every column tile a wave reaches (its one row tile spanned, `resources.band`: 64 column tiles a band at
     q/o and down, 128 of up's 224), as the parent of row 5874 did where the balanced band of 8 measured
     slower; at 1 and 16 rows, its swapped call's derived tile (`_swapped_tile`: warpgroup MMA's fed ring)
-    keeps its outputs unrestaged, which measured slower restaged to four stages at (32, 1)."""
+    keeps its outputs unrestaged at every height (`_swapped_tiles`), which measured slower restaged to four
+    stages at (32, 1)."""
     product, operands = _nvfp4_projected(rows, None, depth, width)
     with generation.assumed("sm90"):
         target = generation.gpu_target()
@@ -1424,13 +1425,13 @@ def test_a_hoppers_nvfp4_decode_tile_bands_its_columns_and_stages_unrestaged(dep
         assert packed, launches
         for op, config, ba in packed:
             assert isinstance(config, tiling.Tiles), config
-            swapped = op._swapped_tile(ba, target)
+            swapped = op._swapped_tiles(ba, target)
             if rows == 64:
                 columns = width // config.block_n
-                assert swapped is None and not config.swapped, config
+                assert not swapped and not config.swapped, config
                 assert config.grid_block_n == 1 << (min(columns, 132).bit_length() - 1), config
             else:
-                assert swapped is not None and swapped.staging is None, swapped
+                assert swapped and all(tile.staging is None for tile in swapped), swapped
 
 
 @pytest.mark.parametrize(("generation_name", "family", "cluster", "searched", "walked", "width", "band"), [

@@ -1302,14 +1302,6 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return config.cluster if interpret else self._programs(config, target)
 
 
-SWAPPED_ROWS = 128
-"""The most rows of the matrix a swapped decode tile takes (`MosaicGmm.derived`): its matrix's stream is the
-walk, which more, shorter tiles spread over more programs, where the derivation's fewest loads a FLOP took
-the widest rows its registers hold: an A100's 2048 x 2048 decode product with the matrix lying `[width,
-depth]` derived 384 x 32 x 32 at three stages, behind the other layout's 128 x 32 x 64 at four at the same
-96 programs, and far behind XLA's."""
-
-
 @dataclasses.dataclass(frozen=True)
 class MosaicGmm(_Mosaic):
     """A grouped product (`grouped_matmul.gmm_call`'s) through the template's mainloop (`mosaic_gpu.gmm`)
@@ -1572,19 +1564,39 @@ class MosaicGmm(_Mosaic):
     BLOCKS: ClassVar[dict[str, str]] = {'rows': 'block_m', 'depth': 'block_k', 'columns': 'block_n'}
 
 
-    def _swapped_tile(self, ba, target) -> tiling.Tiles | None:
-        """The tile `ba` runs swapped (`_swapped`), derived as the swapped call's own and priced as its walk
-        is (`_priced`: the call's own operands, swapped); None where it runs as it is."""
+    def _swapped_tiles(self, ba, target) -> tuple[tiling.Tiles, ...]:
+        """The tiles `ba` may run swapped (`_swapped`): the swapped call's own derivation at each height of
+        its matrix's rows a tile takes at most (a role's rows, doubled up to the tallest it derives), each
+        priced as its walk is (`_priced`: the call's own operands, swapped), which `_tile` ranks at its split.
+        A derivation's fewest reads a FLOP takes the tallest rows its registers hold, where the decode's
+        stream is spread over its programs: an A100's 2048 x 2048 decode product with its matrix lying
+        `[width, depth]` derived 384 x 32 x 32 at three stages (16 splits), behind 128 x 32 x 64 at four (6
+        splits) at the same 96 programs, and far behind XLA's; its walk prices them so at their splits. None
+        where it runs as it is."""
         swapped = self._swapped(ba, target)
+        if swapped is None:
+            return ()
         # No ping-pong tile: a swapped tile's rows are each consumer's half (`_pingpong_refuses`). Each tile
         # of one product walked alone ranked as the call's swapped launch walks it (`_priced`).
         walk = ((lambda tile: self._walk_seconds(ba, dataclasses.replace(tile, swapped=True), target))
                 if self._walks_alone(ba) else None)
-        tile = None if swapped is None else self._derived(swapped, target, admits=lambda tile: (
-            self._left_fits(ba, tile, target) and tile.block_m <= SWAPPED_ROWS and not tile.pingpong),
-            operands=lambda tile: self._operand_bytes(ba, dataclasses.replace(tile, swapped=True)),
-            walk=walk)
-        return None if tile is None else dataclasses.replace(tile, swapped=True)
+
+        def derived(tallest: int | None) -> tiling.Tiles | None:
+            return self._derived(swapped, target, admits=lambda tile: (
+                self._left_fits(ba, tile, target) and not tile.pingpong
+                and (tallest is None or tile.block_m <= tallest)),
+                operands=lambda tile: self._operand_bytes(ba, dataclasses.replace(tile, swapped=True)),
+                walk=walk)
+
+        found = [tile] if (tile := derived(None)) is not None else []
+        if found:
+            role = min(family.role_rows for family in self._families(swapped, target))
+            tallest = role
+            while tallest < found[0].block_m:
+                if (shorter := derived(tallest)) is not None and shorter not in found:
+                    found.append(shorter)
+                tallest *= 2
+        return tuple(dataclasses.replace(tile, swapped=True) for tile in found)
 
     def _tile(self, ba, target) -> tiling.Tiles | None:
         # A dense product of fewer rows than a role's (a decode step's) may run swapped: its matrix takes the
@@ -1618,8 +1630,7 @@ class MosaicGmm(_Mosaic):
                         alt, dtype, target)).loads_ahead + alt_fam.in_flight
                         and (split := self._decode_split(ba, alt, target)) is not None):
                     candidates.append(split)
-        tile = self._swapped_tile(ba, target)
-        if tile is not None:
+        for tile in self._swapped_tiles(ba, target):
             splits = (1 if ba.arguments['exact_sums'] or self._scaled
                       else pricing.best_splits(self._priced(ba, tile, target), tile.stages))
             split = dataclasses.replace(tile, splits=splits)
