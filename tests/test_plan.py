@@ -1181,12 +1181,12 @@ def windows(corpus, *, seq_len: int = 4):
 
 def kept_by_fit(objective) -> int:
     """How many steps one tiny fit of `objective` leaves kept whole for a trainer built anew
-    (`_candidates.candidate_for`'s), their lowerings held."""
+    (`_candidates.candidate_for`'s), their lowerings held, from none kept."""
     from dew.training import _candidates
 
-    before = set(_candidates._CANDIDATES)
+    _candidates.forget_unplanned([held.candidate.lowered for held in list(_candidates._CANDIDATES.values())])
     stepped(lm(objective=objective), steps=1)
-    return len(set(_candidates._CANDIDATES) - before)
+    return len(_candidates._CANDIDATES)
 
 class _TemplatedHead(LMObjective):
     """An LM whose whole head's tiled gradients take the template, as a GPU's plain bf16 head's do
