@@ -114,8 +114,17 @@ class _HeldPickler(pickle.Pickler):
             pickle.dumps(obj)
         # A closure holding what pickle refuses by type (a jaxlib Traceback a fused GEMM's hook keeps) too.
         except (pickle.PicklingError, AttributeError, TypeError):
-            return HeldName, (f"{obj.__module__}.{obj.__qualname__}",)
+            return HeldName, (_qualified(obj),)
         return NotImplemented
+
+
+def _qualified(held) -> str:
+    """A held callable's module and qualified name (`HeldName`'s): a function's own, a custom derivative's
+    function's, and a callable value's its type's (a derivative's span, `derivatives._BoundSpan`, whose
+    instance states no `__qualname__` a custom derivative's attributes forward to)."""
+    function = held.fun if isinstance(held, jax.custom_jvp | jax.custom_vjp) else held
+    named = function if isinstance(function, types.FunctionType) else type(function)
+    return f"{named.__module__}.{named.__qualname__}"
 
 
 def _held_bytes(held: dict) -> bytes:

@@ -405,8 +405,10 @@ def _identity(op, arguments: "tokamax.BoundArguments", target: "targets.GpuTarge
     they compute (`tuning.KernelOp.identified`: every launch reads it, so it traces nothing), and the
     capacities of the `target` it is for that size its generated program (None for no GPU's). Clock rates
     are not code inputs once its config is chosen: an attached device and its compile-only target may
-    report different rates while emitting exactly that config. Described once a kernel call's making
-    (`tuning.once_a_call`: a derivation reads it at each config it weighs), its arguments held no longer."""
+    report different rates while emitting exactly that config. Built once a kernel call's making for the
+    op and the arguments as described (`tuning.once_a_call`: a derivation reads it at each config it weighs),
+    keyed by that description, never by the bound arguments, whose arrays are a trace's tracers and which
+    take no weak reference: its arguments held no longer."""
     def described(name, value):
         if name in op.HOOKS:
             return op.identified(name, value)
@@ -416,9 +418,9 @@ def _identity(op, arguments: "tokamax.BoundArguments", target: "targets.GpuTarge
     from dew.nn.kernels import tuning
 
     hardware = _hardware(target)
-    return tuning.once_a_call(arguments, ("launch identity", id(op), hardware), lambda: repr((
-        hardware, tuning._identity(op),
-        tuple((name, described(name, value)) for name, value in sorted(arguments.arguments.items())))))
+    named = tuple((name, described(name, value)) for name, value in sorted(arguments.arguments.items()))
+    return tuning.once_a_call(op, ("launch identity", hardware, repr(named)),
+                              lambda: repr((hardware, tuning._identity(op), named)))
 
 
 def _hardware(target: "targets.GpuTarget | None") -> tuple:

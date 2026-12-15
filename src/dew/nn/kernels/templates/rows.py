@@ -50,10 +50,27 @@ def _target():
 
 def _capacity(target, vectors: int) -> int:
     """Power-of-two tile under the register budget for the live fp32 vectors."""
-    sm = target.multiprocessor
-    share = min(sm.thread_registers, sm.block_registers // scan.THREADS)
-    available = max(1, (share - resources.CONTROL_REGISTERS) // vectors)
+    available = max(1, _held(target, scan.THREADS) // vectors)
     return scan.THREADS << (available.bit_length() - 1)
+
+
+def _held(target, threads: int) -> int:
+    """The fp32 values a thread of a program of `threads` threads on `target` holds in registers beside its
+    control's (`resources.CONTROL_REGISTERS`): its share of the block's registers, at most a thread's."""
+    sm = target.multiprocessor
+    return min(sm.thread_registers, sm.block_registers // threads) - resources.CONTROL_REGISTERS
+
+
+def thread_registers(warps: int) -> int:
+    """The fp32 values a thread of a `warps`-warp program on the call's target (`_target`) holds in registers
+    (`_held`): what a launch holding a whole item a thread (a Sinkhorn matrix) fits its live values to."""
+    target = _target()
+    return _held(target, warps * target.multiprocessor.warp_threads)
+
+
+def warp_threads() -> int:
+    """The threads of a warp on the call's target (`_target`)."""
+    return _target().multiprocessor.warp_threads
 
 
 def _warpgroup(entry, operands, out_type, *, name, grid, width, vectors, interpret, scratch=(), cluster=1):

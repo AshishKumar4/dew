@@ -280,20 +280,6 @@ def _gate_function(activation: str, implementation: str) -> Callable[[jax.Array]
     return gates[activation]
 
 
-def _rounded(activate: Callable[[jax.Array], jax.Array], rounding: Callable = rounded_to
-             ) -> Callable[[jax.Array, jax.Array], jax.Array]:
-    """`gated_product`'s rounded arithmetic over `activate`, each rounding `rounding`'s (`rounded_to`, or a
-    kernel's `cast_rounded`)."""
-    def rounded(gate: jax.Array, up: jax.Array) -> jax.Array:
-        dtype = jnp.result_type(gate, up)
-        gate_fp32 = rounding(gate.astype(jnp.float32), gate.dtype)
-        up_fp32 = rounding(up.astype(jnp.float32), up.dtype)
-        activated = rounding(activate(gate_fp32), gate.dtype)
-        return rounding(activated * up_fp32, dtype).astype(dtype)
-
-    return rounded
-
-
 def cast_rounded(x: jax.Array, dtype: Dtype) -> jax.Array:
     """Round a kernel value and its cotangent by casting there and back. Casts preserve the
     target format's subnormal and NaN semantics, which can differ from `reduce_precision`."""
@@ -307,14 +293,21 @@ def gated_hook(activation: str, limit: float | None = None) -> Callable[[jax.Arr
     declared column-local (`templates.gemm.hooks.ColumnLocal`)."""
     from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 
-    product = _gated(_gate_function(activation, 'xla'), cast_rounded)
-
-    def hook(gate: jax.Array, up: jax.Array) -> jax.Array:
-        return product(*swiglu_clamped(gate, up, limit))
-
     # Entrywise in its operands, so a GEMM reads its tile, or its derivative's, out a chunk of columns at a
     # time (`ColumnLocal`: the paired backward's pulled d_hidden, row 1958).
-    return ColumnLocal(hook, rows_local=True)
+    return ColumnLocal(_ClampedGated(_Gated(_gate_function(activation, 'xla'), cast_rounded), limit),
+                       rows_local=True)
+
+
+@dataclasses.dataclass(frozen=True)
+class _ClampedGated:
+    """`gated_hook`'s product: the projections clamped by `limit` (`swiglu_clamped`), then `product`'s."""
+
+    product: Callable[[jax.Array, jax.Array], jax.Array]
+    limit: float | None
+
+    def __call__(self, gate: jax.Array, up: jax.Array) -> jax.Array:
+        return self.product(*swiglu_clamped(gate, up, self.limit))
 
 
 def rounded_gated(hook: Callable, dtype) -> Callable:
@@ -325,26 +318,40 @@ def rounded_gated(hook: Callable, dtype) -> Callable:
     consumer's budget, so its launch took 64 columns, gathering its rows twice as often."""
     from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 
-    def epilogue(first, second):
-        first, second = first.astype(dtype), second.astype(dtype)
-        return first, second, hook(first, second)
-
     # Entrywise in its two accumulators, so a GEMM reads its tile out a chunk of columns at a time.
-    return ColumnLocal(epilogue, rows_local=True)
+    return ColumnLocal(_RoundedPair(hook, jnp.dtype(dtype)), rows_local=True)
 
 
-def _gated(activate: Callable[[jax.Array], jax.Array], rounding: Callable = rounded_to
-           ) -> Callable[[jax.Array, jax.Array], jax.Array]:
+@dataclasses.dataclass(frozen=True)
+class _RoundedPair:
+    """`rounded_gated`'s epilogue: the two accumulators rounded to `dtype`, and `hook`'s product of them."""
+
+    hook: Callable[[jax.Array, jax.Array], jax.Array]
+    dtype: jnp.dtype
+
+    def __call__(self, first: jax.Array, second: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        first, second = first.astype(self.dtype), second.astype(self.dtype)
+        return first, second, self.hook(first, second)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Gated:
     """`gated_product`'s arithmetic of a gate and an up projection: `activate(gate) * up` at fp32 and wider,
-    else the rounded arithmetic (`_rounded`, each rounding `rounding`'s)."""
-    rounded = _rounded(activate, rounding)
+    else rounded where torch rounds it, each rounding `rounding`'s (`rounded_to`, or a kernel's
+    `cast_rounded`). A value, not a closure, as each gated hook of it is: a lowering keyed by it holds, and a
+    worker process takes it (`tuning.lowered_once`, `dew-certify`)."""
 
-    def product(gate: jax.Array, up: jax.Array) -> jax.Array:
+    activate: Callable[[jax.Array], jax.Array]
+    rounding: Callable = rounded_to
+
+    def __call__(self, gate: jax.Array, up: jax.Array) -> jax.Array:
         if _wide(gate, up):
-            return activate(gate) * up
-        return rounded(gate, up)
-
-    return product
+            return self.activate(gate) * up
+        dtype = jnp.result_type(gate, up)
+        gate_fp32 = self.rounding(gate.astype(jnp.float32), gate.dtype)
+        up_fp32 = self.rounding(up.astype(jnp.float32), up.dtype)
+        activated = self.rounding(self.activate(gate_fp32), gate.dtype)
+        return self.rounding(activated * up_fp32, dtype).astype(dtype)
 
 
 def _wide(*operands: jax.Array) -> bool:
@@ -415,9 +422,9 @@ def packed_gated_product(activation: str, *, implementation: str = 'auto',
 def _portable(activate, halves):
     """The XLA product of a gate and up projection that `halves(*operands)` reads from the operands
     (the two projections, or one packed output's two halves): `activate(gate) * up` at fp32 and
-    wider, else rounded where torch rounds it (`_rounded`) and recomputed from the operands
+    wider, else rounded where torch rounds it (`_Gated`) and recomputed from the operands
     themselves in the backward, so a packed output is never copied into halves."""
-    product = _gated(activate)
+    product = _Gated(activate)
     rounded_product = _recomputed(lambda *operands: product(*halves(*operands)))
 
     def portable(*operands: jax.Array) -> jax.Array:

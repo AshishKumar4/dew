@@ -1905,14 +1905,15 @@ class Transport[Allocated, Opened](abc.ABC):
         allocation (a GPU's barriers, a TPU's DMA semaphores)."""
         return plgpu.Barrier(num_barriers=count)
 
-    def staging(self, name: str, shaped) -> dict:
+    def staging(self, name: str, shaped, consumers: int) -> dict:
         """The scoped allocations of each consumer's staging of each operand a tile reads whole (`shaped`:
-        its tile's shape and its operand), one for each of up to two consumers, in the memory a program
+        its tile's shape and its operand), one for each of a launch's `consumers`, in the memory a program
         stages in (`staged_memory`), and the completion of its load (`loaded`'s barriers), as
         `{name}_smems` and `{name}_barriers`."""
         shaped = list(shaped)
-        return {f'{name}_smems': [self.staged_memory((2, *shape), gmem.dtype) for shape, gmem in shaped],
-                f'{name}_barriers': [self.load_barriers(2) for _ in shaped]}
+        return {f'{name}_smems': [self.staged_memory((consumers, *shape), gmem.dtype)
+                                  for shape, gmem in shaped],
+                f'{name}_barriers': [self.load_barriers(consumers) for _ in shaped]}
 
     def staged_memory(self, shape: tuple[int, ...], dtype, swizzle: int | None = None):
         """A scoped allocation of `shape` in the memory a program stages tiles in: a GPU's shared memory, its

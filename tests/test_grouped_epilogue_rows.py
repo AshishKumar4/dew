@@ -73,12 +73,10 @@ def test_a_grouped_epilogue_and_its_pullback_see_the_whole_product(operand, targ
         np.testing.assert_array_equal(o, w)
 
 
-def test_a_bare_calls_exact_pin_never_reaches_a_handed_off_epilogues_call():
-    """An exact pin taken for a bare grouped call's template launch, illegal on a Hopper (64 stages), never
-    reaches the same call with an epilogue no fragment computes (`a + a[:1]`), which hands its whole output
-    to XLA (row 15324: bound with no epilogue, it read the bare call's key and raised `Unpinnable`)."""
-    import dataclasses
-
+def test_a_handed_off_epilogues_products_run_as_the_bare_calls_launch():
+    """An epilogue no fragment computes (`a + a[:1]`) runs after its call's products, which are the bare
+    call's template launch (`grouped_matmul.APART`: its key, its pins), never XLA's whole program (an sm103
+    MoE step's four grouped calls ran there whole); the epilogue reads their whole fp32 sums."""
     from dew.nn.kernels import tuning
 
     x = jnp.ones((128, 128), jnp.bfloat16)
@@ -89,12 +87,12 @@ def test_a_bare_calls_exact_pin_never_reaches_a_handed_off_epilogues_call():
         return gemm.gemm(x, w, sizes, out_dtype=jnp.float32, interpret_on_cpu=True, **hooked)
 
     with generation.assumed('sm90'), generation.chosen(grouped_matmul='mosaic'):
-        with tuning.seen() as emitted:
+        with tuning.seen() as bare:
             jax.jit(run)(x, w)
-        pins = {tuning._launch_key(obs.keyed): dataclasses.replace(obs.config, stages=64) for obs in emitted}
-        assert pins
-        with tuning.pinned(pins):
+        with tuning.seen() as handed:
             got = jax.jit(lambda x, w: run(x, w, epilogue=Hook(lambda a: a + a[:1])))(x, w)
+    keys = {tuning._launch_key(observed.keyed) for observed in bare}
+    assert keys and {tuning._launch_key(observed.keyed) for observed in handed} == keys
     np.testing.assert_array_equal(np.asarray(got), np.full((128, 64), 256.0, np.float32))
 
 

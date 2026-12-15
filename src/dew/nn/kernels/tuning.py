@@ -2061,17 +2061,30 @@ def one_call[**P, R](function: Callable[P, R]) -> Callable[P, R]:
 def once_a_call[R](held, key: tuple, build: Callable[[], R]) -> R:
     """`build()` once a kernel call's making (`one_call`) for the object `held` (a hook, or a prepared
     hook's source), its `key` and the trace's context (`jax_config.trace_context()`: the assumption and
-    numerics a kernel is chosen in), `held` kept beside its result while the call lasts so its identity
-    names no other object; outside a call `build()` each time. `key`, hashable, holds everything `build`
-    reads besides `held` and the context: a key missing one replays a build made for another."""
+    numerics a kernel is chosen in), a reference to `held` kept beside its result while the call lasts
+    (`_referenced`), an entry whose referent is no longer `held` stale (its id another object's) and built
+    again; outside a call `build()` each time. `key`, hashable, holds everything `build` reads besides
+    `held` and the context: a key missing one replays a build made for another."""
     call = _CALL_SCOPED.get()
     if call is None:
         return build()
     place = (id(held), key, jax_config.trace_context())
     found = call.get(place)
-    if found is None:
-        found = call[place] = (held, build())
+    if found is None or found[0]() is not held:
+        found = call[place] = (_referenced(held), build())
     return found[1]
+
+
+def _referenced[T](held: T) -> Callable[[], T | None]:
+    """`held` as `once_a_call` keeps it: by a weak reference, so a call's table holds none of an inner trace's
+    values past that trace (a launch's bound arguments, whose arrays are its tracers: a call outlasting the
+    branch of a `lax.switch` it traced held them, which `jax.checking_leaks` reports)."""
+    try:
+        return weakref.ref(held)
+    except TypeError:
+        # A value no weak reference names (a tuple, a dict): held while the call lasts, so its id names no
+        # other object's entry.
+        return lambda: held
 
 
 class Seen(list[Observed]):
