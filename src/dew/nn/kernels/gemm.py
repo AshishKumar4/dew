@@ -380,7 +380,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
             # Each slot's token's cotangent through the matrix, wide, then weighed (`combined.pulled`).
             product = _input_cotangents(pulled_lhs, d_products, matrices, group_sizes, None, (), (), compute,
                                         {**options, 'gather': read}, wide_rows=True)[0]
-            rows = (applied if applied is not None else _meaning_of(prologue)(pulled_lhs, *prologue_arrays)
+            rows = (applied if call.keep_applied else _meaning_of(prologue)(pulled_lhs, *prologue_arrays)
                     if callable(prologue) else pulled_lhs)
             d_operand, d_weights = combined.pulled(product, rows.astype(compute), scatter)
             d_lhs, d_prologue = ((d_operand.astype(tokens.dtype), ()) if prologue is None else
