@@ -96,17 +96,18 @@ def forward_registers(lanes_: int, count: int, unrolled: int, dtype, *, normed: 
     """The registers a forward walk's thread holds at its turn's peak (`_walked`), a thread's
     `lanes_ // THREADS` channels a value: its carry, the window's `count - 1` inputs, and its `count` taps and
     its bias in fp32; the turn's `unrolled` inputs as loaded, `dtype`'s words (two 16-bit channels a
-    register, widened as each token's products read them: ptxas held a B300's and a B200's forward of
-    Qwen3.5's conv in 64 registers unspilled, its instructions as at 108); at a token, its pre-activation,
-    sigmoid and activation and a `normed` piece's head's sum; and its scalars, its window's and turn's
-    documents where `packed`, and `WALK_SCALARS`. The forward runs as many programs a multiprocessor as a
-    thread's share of its register file holds this (`resources.thread_programs`), each thread's registers
-    capped for that many: a program walks its tokens a turn at a time, each turn's loads waited for, which
-    the multiprocessor's other programs' turns hide; compiled uncapped, ptxas took 108 registers, four
-    programs a B300's multiprocessor, where 64 held the same instructions unspilled at eight."""
+    register, widened as each token's products read them); at a token, its pre-activation, its sigmoid's
+    denominator and the sigmoid (`_activated`: the reciprocal's operand and result both live), its activation
+    and a `normed` piece's head's sum; and its scalars, its window's and turn's documents where `packed`, and
+    `WALK_SCALARS`. The forward runs as many programs a multiprocessor as a thread's share of its register
+    file holds this (`resources.thread_programs`), each thread's registers capped for that many: a program
+    walks its tokens a turn at a time, each turn's loads waited for, which the multiprocessor's other
+    programs' turns hide. Compiled uncapped, ptxas took 104 registers for Qwen3.5's conv on a B300, four
+    programs a multiprocessor; its plan, 80 at six, compiles unspilled, and a ten-tap conv's at two channels a
+    thread, 72 at seven, where its sigmoid's denominator uncounted planned 64, and CUDA 13's ptxas spilled."""
     carried = (2 * count - 1 + biased) * lanes_ + unrolled * lanes_ * jnp.dtype(dtype).itemsize / 4
     scalars = (count - 1 + unrolled) * packed + WALK_SCALARS
-    return resources.peak_registers(carried, (3 + normed) * lanes_, overhead=scalars)
+    return resources.peak_registers(carried, (4 + normed) * lanes_, overhead=scalars)
 
 
 def lanes(parts, dtype, taps: int | None = None) -> int:
@@ -230,13 +231,29 @@ def _activated(pre, activation: bool, approx_math: bool):
 
 
 def _fast_logistic(pre):
-    """`1 / (1 + e^-pre)` under `approx_math`: the exp `ex2.approx`, and the reciprocal the square of
-    `rsqrt.approx`'s (one MUFU.RSQ). Mosaic GPU lowers an fp32 division to `div.full.f32` whatever
-    `approx_math` (`operation_work.MOSAIC_DIVISION`: a MUFU.RCP beside five FMULs and two FSETPs scaling
-    its range), so a B300's conv forward compiled 764 instructions an eight-token turn of a normalised piece
-    dividing and 678 so, 915 dividing without `approx_math`; its backward 4408 and 4136 in all, 4664. The sum
-    `1 + e^-pre` is at least one, its infinity (`pre` below -88) the sigmoid's zero."""
-    return jnp.square(lax.rsqrt(1.0 + jnp.exp(-pre)))
+    """`1 / (1 + e^-pre)` under `approx_math`: the exp `ex2.approx`, the reciprocal `rcp.approx.ftz`
+    (`FastReciprocal`). Mosaic GPU lowers an fp32 division to `div.full.f32` whatever `approx_math`
+    (`operation_work.MOSAIC_DIVISION`: a MUFU.RCP beside five FMULs and two FSETPs scaling its range), so a
+    B300's conv forward compiled 764 instructions an eight-token turn of a normalised piece dividing, 915
+    without `approx_math`, and 678 as the square of `rsqrt.approx` (its MUFU.RSQ beside a subnormal's FSETP
+    and two FMULs). The sum `1 + e^-pre` is at least one, its infinity (`pre` below -88) the sigmoid's zero; a
+    sigmoid below fp32's least normal (`pre` below -87) flushed to zero, a SiLU of -0 where it was -5e-37."""
+    total = 1.0 + jnp.exp(-pre)
+    layout = scan.blocked(pre.shape[0])
+    held = plgpu.ShapeDtypeStruct(pre.shape, jnp.dtype(jnp.float32), layout=layout)
+    return plgpu.inline_mgpu(arg_types=(layout,), return_type=held)(FastReciprocal())(total)
+
+
+@dataclasses.dataclass(frozen=True)
+class FastReciprocal:
+    """`_fast_logistic`'s reciprocal (`plgpu.inline_mgpu`'s body): each value's `rcp.approx.ftz.f32`, one
+    MUFU.RCP. A form of its own type, so a launch holding it is keyed by its fields (`kept_lowerings`), not
+    its identity."""
+
+    def __call__(self, ctx, value: fa.FragmentedArray) -> fa.FragmentedArray:
+        del ctx
+        reciprocal = fa.FragmentedArray._lift_fast_instr("rcp.approx.ftz.f32")
+        return value._pointwise(reciprocal)
 
 
 def read_taps(ref, columns, count: int, lanes_: int, *, interpret: bool) -> tuple:
