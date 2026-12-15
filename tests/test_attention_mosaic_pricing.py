@@ -289,10 +289,28 @@ def test_split_forward_pricing_traces_once():
         qb, kb = jnp.zeros((1, 64, 64, 128), jnp.bfloat16), _sd(1, 2048, 8, 128)
         spb = template.spans(64, 2048, 1, causal=False)
         rows, row_sp, _ = attention_decode.packed(qb, spb, 8)
+        # The accurate form's bf16 step rescues its sums: a walk that cannot decide in-kernel takes the
+        # scaled and bounded ones its values' bound chooses between; the fast form's walks once, deciding
+        # nothing in-kernel (`attention_decode.launched`).
         assert attention_decode.plan(rows, kb, kb, row_sp, template.Hooks(), scale=None, target=sm100,
-                                     walk="plain", require_decides=True) is None
-        work, *_ = attention_decode.planned(qb, kb, kb, spb, template.Hooks())
+                                     walk="plain", require_decides=True, accurate=True) is None
+        work, *_ = attention_decode.planned(qb, kb, kb, spb, template.Hooks(), accurate=True)
         assert work is not None and set(work) == {"scaled", "bounded"}
+        fast, *_ = attention_decode.planned(qb, kb, kb, spb, template.Hooks(), accurate=False)
+        assert fast is not None and set(fast) == {"plain"} and not fast["plain"].decides
+
+        def walks(*, accurate: bool) -> list[str]:
+            traced = jax.make_jaxpr(
+                lambda q, k: attention_decode.attend(q, k, k, spb, accurate=accurate))(qb, kb)
+            names = [str(eq.params["name"]) for eq in programs.equations(traced.jaxpr)
+                     if eq.primitive in programs.NATIVE_KERNELS]
+            return [name for name in names if "attention_forward" in name]
+
+        # The fast form's walk scales nothing it emits (its kernel's `headroom`, named `_scaled`); the
+        # accurate form's scaled arm does.
+        fast_walks, accurate_walks = walks(accurate=False), walks(accurate=True)
+        assert fast_walks and not any("_scaled" in name for name in fast_walks), fast_walks
+        assert any("_scaled" in name for name in accurate_walks), accurate_walks
 
 
 def test_a_fused_backwards_scope_is_its_own_forms_whether_or_not_it_folds():

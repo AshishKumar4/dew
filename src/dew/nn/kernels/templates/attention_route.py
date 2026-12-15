@@ -390,7 +390,7 @@ def _planned(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans
                                             target=generation.gpu_target())):
             return None
         return attention_decode.stepped(query, key, value, spans, taken(), scale=config.scale,
-                                        in_key=config.in_key)
+                                        in_key=config.in_key, accurate=config.accurate)
 
     def mosaic():
         if decode_step() is not None:
