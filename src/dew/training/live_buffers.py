@@ -1532,9 +1532,18 @@ def _custom(instruction, operands, shape):
     return _filled(shape, None)
 
 
+STATED_ROWS = (-1, 0)
+"""The dimension a stated value's axis names as the rows of the call it serves (`OUTPUT_DIMS`' "rows"):
+of no argument the walk reads, a row of the step's whatever argument its rows came from, which every set of
+the step's row dimensions holds (`dew.training.planning.batch_rows`). A grouped call's side taken to its
+rows through a slot table its program generates (`templates.axes.at_rows`) states its rows so."""
+
+
 def _stated_dims(entries: list, operands) -> tuple[frozenset[tuple[int, int]] | None, ...]:
-    """A stated value's dimensions (`_custom`), each as its [operand, axis] pairs descend, None where null."""
-    return tuple(None if entry is None else _from_operands(entry, operands) for entry in entries)
+    """A stated value's dimensions (`_custom`), each as its [operand, axis] pairs descend, the step's rows
+    where "rows" (`STATED_ROWS`), None where null."""
+    return tuple(None if entry is None else frozenset({STATED_ROWS}) if entry == "rows"
+                 else _from_operands(entry, operands) for entry in entries)
 
 
 def _from_operands(entry: list[list[int]], operands) -> frozenset[tuple[int, int]] | None:

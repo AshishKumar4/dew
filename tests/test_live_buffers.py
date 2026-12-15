@@ -175,9 +175,12 @@ def test_a_gather_through_a_generated_table_keeps_the_rows_its_caller_states():
     """A gather through a slot table its program generates (an expert dispatch's slots, an iota's, whose
     count its trace computed from the rows) leaves its slots' extent unknown, unless its caller states their
     rows as a launch states its outputs' (`output_dims`, through `set_xla_metadata`): then it reads as
-    stated. One stated unknown (an output's null), or stated at another rank than the gather's, is read as
-    any gather."""
+    stated, its slots the rows of the call it serves where it states "rows" (`STATED_ROWS`, a grouped call's
+    side taken to its rows, which no operand of the gather carries), which the step's rows hold. One stated
+    unknown (an output's null), or stated at another rank than the gather's, is read as any gather."""
     from live_buffers_support import descended
+
+    from dew.training.live_buffers import STATED_ROWS
 
     def gathered(stated: str | None) -> tuple:
         attributes = "" if stated is None else f", frontend_attributes={{output_dims=\"{stated}\"}}"
@@ -193,6 +196,7 @@ def test_a_gather_through_a_generated_table_keeps_the_rows_its_caller_states():
     assert gathered(None) == (None, frozenset({(0, 1)}))
     assert gathered("[null]") == gathered("[[[[0,0]]]]") == (None, frozenset({(0, 1)}))
     assert gathered("[[[[0,0]],[[0,1]]]]") == (frozenset({(0, 0)}), frozenset({(0, 1)}))
+    assert gathered('[[\\"rows\\",[[0,1]]]]') == (frozenset({STATED_ROWS}), frozenset({(0, 1)}))
 
 
 def test_a_loops_condition_reads_its_state_as_its_body_does():
