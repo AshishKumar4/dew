@@ -806,7 +806,7 @@ def narrow_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var], *,
     return [narrowed.dtype for narrowed in narrowed_reads(jaxpr, invars, taken=taken)]
 
 
-class Narrowed(NamedTuple):
+class NarrowRead(NamedTuple):
     """How a program reads one of its values (`narrowed_reads`)."""
 
     dtype: np.dtype | None
@@ -830,14 +830,14 @@ class _Walked(NamedTuple):
     found: frozenset
     """The narrower dtypes its reads convert it to, None for any other read, `_Returned(k)` where the
     program returns it as its `k`th result (its caller's)."""
-    count: _Reads | None
+    counted: _Reads | None
     """How often it is read through a narrowing conversion and the results it is returned as, None where a
     read is no one narrowing read."""
 
 
 def narrowed_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var], *,
-                   taken: Callable[[jcore.JaxprEqn], bool] | None = None) -> list[Narrowed]:
-    """For each of `invars`, how `jaxpr` reads it (`Narrowed`): the dtype every read narrows it to and
+                   taken: Callable[[jcore.JaxprEqn], bool] | None = None) -> list[NarrowRead]:
+    """For each of `invars`, how `jaxpr` reads it (`NarrowRead`): the dtype every read narrows it to and
     whether it is read once, through that narrowing, from one walk of its reads (row 16980: two walks of
     one read graph). Its reads are followed through what moves its elements unchanged (a rearrangement, a
     placement, a name: `MOVES`) and into the programs `jaxpr` runs: a call's, a loop's constants and inputs,
@@ -861,7 +861,7 @@ def narrowed_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var], *,
                 if narrow == wide:
                     within = walk(body, equation.outvars[0])
                     found |= within.found
-                    part = within.count
+                    part = within.counted
                 elif wide is not None and narrower(narrow, wide) and (taken is None or taken(equation)):
                     found.add(narrow)
                     part = _Reads(1, frozenset())
@@ -874,7 +874,7 @@ def narrowed_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var], *,
                          if len(equation.outvars) == len(equation.invars) else equation.outvars)
                 within = [walk(body, out) for out in moved]
                 found = found.union(*(each.found for each in within))
-                part = _joined([each.count for each in within])
+                part = _joined([each.counted for each in within])
             elif (inner := _within(equation, positions)) is None:
                 found.add(None)
                 part = None
@@ -889,26 +889,26 @@ def narrowed_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var], *,
                             found.add(read)
                         else:
                             found |= walk(body, equation.outvars[read.result]).found if passes else {None}
-                part = _read_within(equation, positions, [each.count for each in within])
+                part = _read_within(equation, positions, [each.counted for each in within])
                 if part is not None:
                     # What the programs return of it their equation's own results, which this one reads on.
                     part = _joined([_Reads(part.reads, frozenset()), *(
-                        walk(body, equation.outvars[index]).count for index in sorted(part.returned))])
+                        walk(body, equation.outvars[index]).counted for index in sorted(part.returned))])
             if part is None:
                 counted = False
             else:
                 total, returned = total + part.reads, returned | part.returned
         return _Walked(frozenset(found), _Reads(total, returned) if counted else None)
 
-    def narrowed(var: jcore.Var) -> Narrowed:
+    def narrowed(var: jcore.Var) -> NarrowRead:
         walked = walk(jaxpr, var)
         if taken is None:
             dtype = _narrowest(walked.found)
         else:
             held = {read for read in walked.found if isinstance(read, np.dtype)}
             dtype = next(iter(held)) if len(held) == 1 else None
-        count = walked.count
-        return Narrowed(dtype, count is not None and count.reads == 1 and not count.returned)
+        counted = walked.counted
+        return NarrowRead(dtype, counted is not None and counted.reads == 1 and not counted.returned)
 
     return [narrowed(var) for var in invars]
 
