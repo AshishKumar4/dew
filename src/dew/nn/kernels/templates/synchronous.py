@@ -6,6 +6,7 @@ them: a restaged accumulator, the next product's operand), each a `cost.Chain` e
 at the part's latencies (`GpuTarget.mma_latency`, `fence_latency`; REC-latencies-h100-e81d55e9: a product
 of 64 rows by four warps 1.675 ns a column, a restaged warpgroup product's fence 47 ns and 5.2 ps a byte)."""
 
+import copy
 import dataclasses
 
 import jax.numpy as jnp
@@ -48,11 +49,6 @@ _STORES = ("stored", "refs")
 """The fields of `Synchronous` holding its stores since its last fence (`Synchronous.apart`)."""
 
 
-def _own(value):
-    """`value` as a copy of its own where it is a list or a set (`Synchronous.copied`)."""
-    return list(value) if isinstance(value, list) else set(value) if isinstance(value, set) else value
-
-
 def _frozen(value):
     """`value` as a key states it (`Synchronous.state`): a list as a tuple, a set as a frozenset."""
     return tuple(value) if isinstance(value, list) else frozenset(value) if isinstance(value, set) else value
@@ -79,7 +75,7 @@ class Synchronous:
     def copied(self) -> "Synchronous":
         """Its copy, each field's list or set its own, so no two counts share one (a scan's count replayed,
         `scan_counts`)."""
-        return Synchronous(**{field.name: _own(getattr(self, field.name))
+        return Synchronous(**{field.name: copy.copy(getattr(self, field.name))
                               for field in dataclasses.fields(self)})
 
     def state(self, *, stores: bool = True) -> tuple:
