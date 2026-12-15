@@ -1908,10 +1908,16 @@ def _narrowed_takes(index: Index, region: Region) -> RegionDecision:
     (its selector's choice, nothing refused), and its price below the region apart (`fused_gemm.priced`): its
     launch at the tile it derives through the read (`fused_gemm.launch_seconds`, the epilogue's work and its
     sides' reads its own) against the product's plain launch and XLA's fusion of the stages after it, each
-    reading and writing what it does."""
+    reading and writing what it does. Its epilogue a product's (`fused_gemm.EPILOGUE`, as `fused_gemm._stage`
+    selects one): a call naming XLA's for it keeps the region as written."""
     from dew.nn.kernels import fused_gemm, gemm
-    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.kernels.selection import KernelRefused, select
 
+    plan = region.narrowed
+    assert plan is not None
+    if select(fused_gemm.EPILOGUE, fused_gemm.Tiling((plan.ways, plan.width))).kernel != 'fused':
+        named = fused_gemm.Analysis(None, None, None, refused="the call names XLA's for a product's epilogue")
+        return RegionDecision(taken=False, launchable=False, launched=True, analysis=named)
     shapes = _shapes(region.inputs)
     try:
         with (weighed_widths(region), forms.meshed((*region.inputs, *region.outputs)),
