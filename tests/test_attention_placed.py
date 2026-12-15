@@ -26,6 +26,7 @@ from test_attention_mosaic import (
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import assembled, attention as template, attention_mosaic, corrections
+from dew.nn.kernels.templates.attention_mosaic_program import dq_joined
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 pytestmark = pytest.mark.kernel
@@ -50,6 +51,12 @@ KEYS_TILES = {
                                                    dkv_family="tcgen05.keys.pair", dkv_consumers=2,
                                                    dkv_blocks=(64, 128)),
 }
+
+
+def _walked_warpgroups(tiles: attention_mosaic.BackwardTiles) -> int:
+    """A placed dK/dV launch's warpgroups: its compute warpgroups, a fused walk's dQ reader (`dq_joined`) and
+    the last one of its warp roles."""
+    return tiles.dkv_consumers + len(dq_joined(tiles.fused)) + 1
 
 
 def _placed_forward(tiles: attention_mosaic.Tiles, spans: template.KeySpans):
@@ -306,9 +313,10 @@ def test_placed_forward_uses_rounded_tmem_residency_for_query_placement():
     ba_192 = op_192.bind(q64, k64, v192, None, None, None, None, (), (), None,
                          residuals=template.Kept.NONE, interpret=False)
     with generation.assumed("sm100"):
-        assert op_192.joined_roles(ba_192, dataclasses.replace(ROWS_TILES, columns=192), target) == (
-            (corrections.CORRECTION, 1),)
-        assert op_192.joined_roles(ba_192, dataclasses.replace(ROWS_TILES, columns=128), target) == ()
+        assert op_192.planned_roles(ba_192, dataclasses.replace(ROWS_TILES, columns=192), target) == (
+            ((corrections.CORRECTION, 1),), None)
+        assert op_192.planned_roles(ba_192, dataclasses.replace(ROWS_TILES, columns=128), target) == (
+            (), None)
     bwd = attention_mosaic.MosaicBackward(scale=128 ** -0.5, keys=256, form="full")
     called = False
 
@@ -528,7 +536,7 @@ def test_a_fused_walks_dq_ring_and_its_reducer_hold_every_property_in_every_inte
 
     residuals = jax.tree.map(lambda shaped: jnp.zeros(shaped.shape, shaped.dtype), tuple(residuals))
     threads, arrivals = programs(_placed_backward(KEYS_TILES["fused"], spans), query, key, query, residuals,
-                                 threads=3)
+                                 threads=_walked_warpgroups(KEYS_TILES["fused"]))
     assert explore(threads, arrivals) > 0
 
 
@@ -547,7 +555,7 @@ def test_a_fused_walk_of_each_key_heads_group_holds_every_property_in_every_inte
     residuals = jax.tree.map(lambda shaped: jnp.zeros(shaped.shape, shaped.dtype), tuple(residuals))
     lone = dataclasses.replace(generation.gpu_target("sm100"), multiprocessors=1)
     threads, arrivals = programs(_placed_backward(KEYS_TILES["fused"], spans, lone), query, key, query,
-                                 residuals, threads=3)
+                                 residuals, threads=_walked_warpgroups(KEYS_TILES["fused"]))
     assert explore(threads, arrivals) > 0
 
 
@@ -583,12 +591,13 @@ def test_the_fused_paired_keys_walk_holds_every_property_in_every_interleaving()
     memory only once their reads of it are done, and each CTA's reducer adding its half of dQᵀ, hold every
     interleaving of a step; with the leader's wait for the slots withheld its products race the partner's
     stores."""
-    from ring_protocol import Violation, explore, programs
+    from ring_protocol import Violation, explore, programs, raced
 
     query, key = jnp.ones((1, 64, 1, 128), jnp.bfloat16), jnp.ones((1, 256, 1, 128), jnp.bfloat16)
     spans = template.spans(64, 256, 1)
     threads, arrivals = programs(_placed_backward(KEYS_TILES["paired fused"], spans), query, key, query,
-                                 _residuals(query.shape), threads=3, cluster=2)
+                                 _residuals(query.shape), cluster=2,
+                                 threads=_walked_warpgroups(KEYS_TILES["paired fused"]))
     assert explore(threads, arrivals, limit=PAIRED_FUSED_STATES) > 0
     # The leader's product warp's last wait before a product: the step's slots whole (`PeerRef.get`), past
     # its resident tiles' and its lefts' (`formed`).
@@ -598,9 +607,10 @@ def test_the_fused_paired_keys_walk_holds_every_property_in_every_interleaving()
     position = [at for at in range(len(issued) - 1)
                 if issued[at].kind == "wait" and issued[at + 1].kind == "product"][-1]
     withheld = [*threads[:thread], issued[:position] + issued[position + 1:], *threads[thread + 1:]]
+    # Its race in the happens-before order of one execution (`raced`), which any schedule keeps.
     with pytest.raises(Violation) as raised:
-        explore(withheld, arrivals, limit=PAIRED_FUSED_STATES)
-    assert raised.value.kind != "bounds", raised.value
+        raced(withheld, arrivals)
+    assert raised.value.kind == "unordered", raised.value
 
 
 def test_the_fused_paired_keys_walk_reuses_a_turn_once_both_ctas_read_its_dq():
@@ -613,7 +623,8 @@ def test_the_fused_paired_keys_walk_reuses_a_turn_once_both_ctas_read_its_dq():
     query, key = jnp.ones((1, 192, 1, 128), jnp.bfloat16), jnp.ones((1, 256, 1, 128), jnp.bfloat16)
     spans = template.spans(192, 256, 1)
     raced(*programs(_placed_backward(KEYS_TILES["paired fused"], spans), query, key, query,
-                    _residuals(query.shape), threads=3, cluster=2))
+                    _residuals(query.shape), cluster=2,
+                    threads=_walked_warpgroups(KEYS_TILES["paired fused"])))
 
 
 PAIRED_FUSED_STATES = 16_000_000
@@ -621,22 +632,58 @@ PAIRED_FUSED_STATES = 16_000_000
 both CTAs' compute warpgroups, issuers and reducers, the exchange's stores on both and the leader's dQᵀ."""
 
 
+# The rung cuda13's assembler holds the fused pair's four warpgroups at: its issuer's warpgroup raised to 152
+# a thread, its dQ reader lowered to 56, its compute warpgroups 152 (its derived 152 / 72 / 128 spills 520
+# bytes there, none under jaxlib's).
+HELD_PAIR = {"reader": 56, "lowered": 152}
+
+
+@pytest.mark.parametrize(("rung", "held"), [({}, (152, 128)), (HELD_PAIR, (152, 152))],
+                         ids=["derived", "held"])
+def test_the_fused_pairs_admission_models_the_registers_its_kernel_takes(rung, held):
+    """A width-128 training backward fused over a pair of CTAs, at its derived dQ reader budgets (152 / 72 /
+    128) and at a rung past them (`HELD_PAIR`, 152 / 56 / 152): the register model its admission and pricing
+    read (`_launch_models`: `_over_cap`, residency) holds its dK/dV launch's compute warpgroups at the share
+    its kernel moves them to beside its reader and its lowered warpgroup (`dq_reader_budget`), not a
+    quarter-weight reader's beside the least; its residency's model (`resident_model`, which deepening and
+    config preference read) its lowered warpgroup's too."""
+    tokens = 512
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    query, key = _sd(1, tokens, 4, 128), _sd(1, tokens, 2, 128)
+    tiles = dataclasses.replace(_paired_offer(query, key, lambda: spans, "sm100", fused=True), **rung)
+    with generation.assumed("sm100"):
+        op, ba = _bound_backward(query, key, spans, _abstract_residuals(query.shape))
+        launches = op._launch_models(ba, tiles, generation.gpu_target())
+        resident = op.resident_model(ba, tiles, generation.gpu_target())
+    models = [model for _, _, model in launches if model.joined]
+    assert [(model.cap(1), model.producer) for model in models] == [held], models
+    assert resident.producer == held[1], resident
+
+
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("target", ["sm100", "sm103"])
-def test_the_fused_paired_keys_walk_compiles_spill_free_on_blackwell(target):
+@pytest.mark.parametrize("rung", ["reader", "none"])
+def test_the_fused_paired_keys_walk_compiles_spill_free_on_blackwell(target, rung):
     """A width-128 training backward fused over a pair of CTAs as the derivation offers it
-    (`placed.Tcgen05PairedKeys`, its dQᵀ a product over the pair, its score cotangents exchanged) compiles
-    spill-free on a B200 and a B300."""
+    (`placed.Tcgen05PairedKeys`, its dQᵀ a product over the pair, its score cotangents exchanged), at a rung
+    its certification climbs to (`MosaicBackward.rungs`) compiles spill-free on a B200 and a B300 under every
+    build: its dQ read on a warpgroup of its own at the budgets every assembler holds (`HELD_PAIR`), and at
+    its last rung, its compute warpgroups reading their own dQ (`BackwardTiles.reader` 0)."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
     from test_attention_mosaic_compile import _fast_backward_case
 
     tokens = 512
     spans = template.spans(tokens, tokens, 1, causal=True)
     query, key = _sd(1, tokens, 4, 128), _sd(1, tokens, 2, 128)
-    tiles = _paired_offer(query, key, lambda: spans, target, fused=True)
+    offered = _paired_offer(query, key, lambda: spans, target, fused=True)
     with generation.assumed(target):
-        case = _fast_backward_case("paired-fused-d128", query, key, spans, _abstract_residuals(query.shape),
-                                   tiles)
+        op, ba = _bound_backward(query, key, spans, _abstract_residuals(query.shape))
+        rungs = list(op.rungs(ba, offered))
+    tiles = dataclasses.replace(offered, **(HELD_PAIR if rung == "reader" else {"reader": 0}))
+    assert tiles in rungs and (rung == "reader" or tiles == rungs[-1]), (tiles, rungs)
+    with generation.assumed(target):
+        case = _fast_backward_case(f"paired-fused-d128-{rung}", query, key, spans,
+                                   _abstract_residuals(query.shape), tiles)
         found = compile_mosaic_kernels([case], target)
     assert not (failed := mosaic_failures(found)), "\n".join(failed)
 

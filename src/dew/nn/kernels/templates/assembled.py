@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from dew.nn.kernels.templates.report import Launch
 
 from dew.nn.kernels.templates.sass import (
+    moves_of,
     reconfigured,
     sass_findings_of,
     sass_listing,
@@ -134,6 +135,9 @@ class Binary:
     """The registers its producer lowers to and its consumers raise to, as its machine code reconfigures
     them (`reconfigured`: USETMAXREG's deallocation and allocation, its PTX's `setmaxnreg.dec` and `.inc`);
     None where it reconfigures none that way, or no disassembler read it."""
+    moved: tuple[int, ...] | None = None
+    """Every count its machine code moves a warp's registers to, either way (`moves_of`), in its order: a
+    lowered warpgroup raised past the entry share among them; None where no disassembler read it."""
     uses_tmem: bool | None = None
     """Whether its decoded SASS issues Blackwell tensor-memory ops (`sass.uses_tmem`); None undecoded."""
     index: str | None = None
@@ -214,17 +218,19 @@ def carried_entries(thunks: list[tuple[str, bytes]]) -> list[tuple[Binary, bytes
     return found
 
 
-def _sass_fields(elf: bytes, *, spilling: int, decoded: bool, spills: bool,
+def _sass_fields(elf: bytes, *, spilling: int, decoded: bool, spills: bool, registers: int,
                  listing: str | None = None) -> dict:
-    """SASS-derived fields for a cubin (`decoded_entry`, `binary_of`), reusing `listing` where given."""
+    """SASS-derived fields for a cubin (`decoded_entry`, `binary_of`) launching at `registers` a thread,
+    reusing `listing` where given."""
     if listing is None:
         listing = sass_listing(elf) if decoded or (spills and spilling) else None
     decreased, raised = (None, None) if listing is None else reconfigured(listing)
     return {
-        "sass": (None if listing is None else sass_findings_of(listing)) if decoded else (),
+        "sass": (None if listing is None else sass_findings_of(listing, registers)) if decoded else (),
         "spilled_in": (None if listing is None else spilled_roles(listing)) if spilling else (),
         "decreased": decreased,
         "raised": raised,
+        "moved": None if listing is None else moves_of(listing),
         "uses_tmem": None if listing is None else uses_tmem(listing),
     }
 
@@ -233,7 +239,7 @@ def decoded_entry(binary: Binary, elf: bytes, *, decoded: bool = True, spills: b
     """`binary` decoded from its cubin `elf` (`_sass_fields`), preserving its metadata (`shared`, `caller`,
     `notes`, `spilled`) without re-parsing ELF headers or thunk protos."""
     return dataclasses.replace(binary, **_sass_fields(elf, spilling=binary.spills, decoded=decoded,
-                                                      spills=spills))
+                                                      spills=spills, registers=binary.registers))
 
 
 def decoded_entries(entries: list[tuple[Binary, bytes]], *, decoded: bool,
@@ -356,7 +362,7 @@ def binary_of(function: str, elf: bytes, decoded: bool = False, spills: bool = F
         raise ValueError(f"the binary of {function} states no registers")
     frame = stated.get(FRAME_SIZE, 0)
     fields = _sass_fields(elf, spilling=spilled_bytes(frame, spilled), decoded=decoded, spills=spills,
-                          listing=listing)
+                          registers=stated[REGISTER_COUNT], listing=listing)
     kernel, launch, index = kernel_of(function)
     return Binary(kernel, launch, stated[REGISTER_COUNT], frame, kind=kind,
                   threads=stated.get(MAX_THREADS), index=index, spilled=spilled, **fields)

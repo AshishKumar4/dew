@@ -143,7 +143,8 @@ class _Backward:
 
     def kernel(self, entry, query, *, out_type: tuple, grid: tuple, grid_names: tuple, name: str,
                tile_walk: TileWalk, widths: int, issued: int, asymmetric: bool = False, group: int = 1,
-               reduced: int | None = None, reduces: bool = True, tmem: int = 0) -> Callable:
+               reduced: int | None = None, reduces: bool = True, tmem: int = 0,
+               joined: tuple = (), producer: int | None = None) -> Callable:
         """Charge each launch for the products it owns (`widths`, `modelled`) and the tiles its programs
         walk; a spans call's launch, whose walk its data decides (`stated` None), XLA's estimate of its
         dense tiles at the `issued` product columns it computes, of the operands it is called with (its
@@ -165,6 +166,8 @@ class _Backward:
             consumers=self.consumers, cluster=family.cluster if family.pairs_product else 1,
             interpret=self.interpret, approx_math=self.approx_math, tmem=tmem, reduces=reduces,
             reducing_warpgroups=reduced, registers=resources.Counted(self.registers(dq=not tile_walk.keyed)),
+            # Its joined warpgroups' and its lowered one's registers (`producer`) where its roles move them.
+            joined=joined, producer=producer,
             model_flops=modelled(self.spec, batch, heads, self.spec.queries or queries, widths))
         if cost is not None:
             return built(cost=cost)

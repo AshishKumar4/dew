@@ -33,10 +33,10 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093]
 - kernel-templates.md's attention as built. [14191]
 - Hand the frameworks what they do well: JAX, Flax, XLA, Optax, Orbax, Grain, cuDNN and cuBLAS. [15448, 15464]
-- P2 findings. [16795, 16796, 16806]
+- P2 findings. [16796, 16806]
 - MoE transport, role-aware low precision and observability. [4515]
 - Carried upstream fixes, deleted with their releases. [15044, 15062, 15083]
-- Other findings. [16854, 16857, 16867, 16941]
+- Other findings. [16854, 16857, 16941]
 
 ## Models and interop
 

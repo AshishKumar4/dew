@@ -452,21 +452,14 @@ def test_a_gated_prologues_pullback_compiles_within_its_registers_at_every_tile_
     register model admits (`candidate`, `_holds`) compiles with no register spilled, and one does. The model
     of the tiles a hook states alone admitted tcgen05's at 208 registers, where ptxas held 255 and spilled 60
     to 268 bytes (a 40-layer step's launch stepping down, `pricing.TRACED_HELD`)."""
+    from algebra_support import swiglu_pulled
     from kernel_compile import lowered_for
 
-    from dew.nn.activations import gated_hook
     from dew.nn.kernels.templates import assembled
 
     rows, depth, width, experts = 131072, 512, 2048, 256
     bf16 = jnp.dtype(jnp.bfloat16)
-    meaning = gemm._meaning_of(gated_hook("swiglu"))
-
-    def formed(x, up):
-        return meaning(x.astype(bf16), up).astype(bf16)
-
-    def pulled(acc, gate, up, active):
-        gradients = jax.vjp(formed, gate, up)[1](acc.astype(bf16))
-        return tuple(jnp.where(active[:, None] != 0, each, 0) for each in gradients)
+    pulled = swiglu_pulled(bf16)
 
     shaped = functools.partial(jax.ShapeDtypeStruct, dtype=bf16)
     sides = (shaped((rows, depth)), shaped((rows, depth)), jax.ShapeDtypeStruct((rows,), jnp.int32))

@@ -5,7 +5,7 @@ import collections
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence, Set
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence, Set
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, overload
 
 import jax
@@ -78,10 +78,17 @@ from dew.nn.kernels.templates.attention_mosaic_derivation import (
     forward_price_work,
     keys_first_launch,
     one_launch,
+    producer_raised,
     ranks,
     shared_candidates,
 )
-from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_summed_allocations, dkv_allocations, dq_widths
+from dew.nn.kernels.templates.attention_mosaic_dkv import (
+    _dkv_summed_allocations,
+    dkv_allocations,
+    dq_reader_planned,
+    dq_reader_rungs,
+    dq_widths,
+)
 from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL, _dq_allocations, lane_partials
 from dew.nn.kernels.templates.attention_mosaic_forward import (
     NATURAL_NAME,
@@ -135,6 +142,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     placed_scratch,
     reducing,
     refused,
+    rescues,
     scaled_drop,
     scopes_products,
     score_places,
@@ -339,11 +347,12 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
         del ba, config, target
         return 0
 
-    def joined_roles(self, ba: tokamax.BoundArguments, config: Config,
-                     target: targets.GpuTarget) -> tuple:
-        """The raised warpgroup roles joined beside this launch's consumers (`MosaicForward` overrides)."""
+    def planned_roles(self, ba: tokamax.BoundArguments, config: Config,
+                      target: targets.GpuTarget) -> tuple[tuple, int | None]:
+        """The raised roles joined beside this launch's consumers and the registers its lowered warpgroup
+        takes (None: its family's floor), as its kernel runs them (`MosaicForward`, `MosaicBackward`)."""
         del ba, config, target
-        return ()
+        return (), None
 
     def _resident_resources(self, ba: tokamax.BoundArguments, config: Config,
                             target: targets.GpuTarget) -> tuple[int | None, int | None]:
@@ -351,16 +360,22 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
         staged = self.staged_bytes(ba, config, target) if target.shared_limit else None
         return staged, self.registers(ba, config, target=target)
 
-    def resident(self, ba: tokamax.BoundArguments, config: Config, target: targets.GpuTarget) -> int:
-        """Concurrent programs per SM at `config` from registers, SMEM, and rounded TMEM."""
+    def resident_model(self, ba: tokamax.BoundArguments, config: Config,
+                       target: targets.GpuTarget) -> resources.RegisterModel:
+        """The register model `config`'s residency reads (`resident`), beside its roles (`planned_roles`)."""
         family = bundle_of(config, ba.arguments["query"].dtype, target=target)
-        joined = self.joined_roles(ba, config, target)
-        if not family.budgets_registers:
-            return family.programs(config.consumers, joined=joined)
+        joined, lowered = self.planned_roles(ba, config, target)
         staged, regs = self._resident_resources(ba, config, target)
-        tmem = self.tmem_columns(ba, config, target)
-        return max(1, resources.register_model(family, config.consumers, regs,
-                                               shared=staged, target=target, tmem=tmem, joined=joined).most)
+        return resources.register_model(family, config.consumers, regs, shared=staged, target=target,
+                                        tmem=self.tmem_columns(ba, config, target), producer=lowered,
+                                        joined=joined)
+
+    def resident(self, ba: tokamax.BoundArguments, config: Config, target: targets.GpuTarget) -> int:
+        """Concurrent programs per SM at `config` from registers, SMEM and rounded TMEM (`resident_model`)."""
+        family = bundle_of(config, ba.arguments["query"].dtype, target=target)
+        if not family.budgets_registers:
+            return family.programs(config.consumers, joined=self.planned_roles(ba, config, target)[0])
+        return max(1, self.resident_model(ba, config, target).most)
 
 def launch_serial(named, *, consumers: int, ahead: bool, query_width: int, value_width: int) -> cost.Serial:
     """A priced launch's chain (`cost.Serial`): the share of its products its consumers may hide, its logits'
@@ -371,16 +386,6 @@ def launch_serial(named, *, consumers: int, ahead: bool, query_width: int, value
     walks = ahead and named is not None and named.kind != "peaks" and not named.scaled
     columns = value_width if named is None or named.columns is None else named.columns
     return cost.Serial(consumers, query_width / (query_width + columns) if walks else 0.0)
-
-
-def rescues(dtype, accurate: bool | None = None) -> bool:
-    """Whether a forward of `dtype` operands rescues sums or folded logits past fp32's range
-    (`MosaicForward.rescued`): in the accurate form, the call's `accurate` where it states one (an
-    explicit flag `attention_route.run_forms` resolved), else the run's (`generation.numerics`), or of fp32
-    operands."""
-    if accurate is None:
-        accurate = generation.numerics().forms == "accurate"
-    return accurate or jnp.dtype(dtype).itemsize > 2
 
 
 @dataclasses.dataclass(frozen=True)
@@ -488,11 +493,9 @@ class MosaicForward(_Mainloop[Tiles]):
     def _dispatched(self, query, key, value, start, end, query_ids, key_ids, score_params, output_params,
                     initial, drop=None, table=None, sources=None, scales=None, query_params=(), bits=None, *,
                     residuals: Kept, interpret: bool, config: Tiles, pricing: bool = False):
-        """Prepare a single walk shared by certification, pricing and execution.
-
-        Delay its arrays until the chosen branch traces. Pricing emits the main launch only.
-        A scaled rewalk can take over the raw buffers before the call finishes them.
-        """
+        """Prepare a single walk shared by certification, pricing and execution. Delay its arrays until the
+        chosen branch traces. Pricing emits the main launch only. A scaled rewalk can take over the raw
+        buffers before the call finishes them."""
         hooks = self._hooks(score_params, output_params, initial, drop, query_params)
         spans = self.spans(start, end, query_ids, key_ids, bits)
         target = self.launch_target()
@@ -631,9 +634,8 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def rewalks_in_place(self, family: mosaic.Family, config: Tiles, query, value,
                          target: targets.GpuTarget | None = None) -> bool:
-        """A masked or scaled rewalk uses uniform blocks in place. For a common walk,
-        keep its output buffers where copying them costs more than launching the rewalk.
-        """
+        """A masked or scaled rewalk uses uniform blocks in place. For a common walk, keep its output buffers
+        where copying them costs more than launching the rewalk."""
         if config.mode is not None:
             return config.mode[1]
         width = _width(value.shape[-1], family, query.dtype)
@@ -1026,9 +1028,8 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def _searched(self, ba: tokamax.BoundArguments, family: mosaic.Family, fits: Callable[[Tiles], bool], *,
                   choose: Callable[[list[Tiles]], Tiles] | None = None) -> Tiles | None:
-        """Try the full value width first, then column splits. A shared walk can also use
-        one stage when the same tile didn't fit at two.
-        """
+        """Try the full value width first, then column splits. A shared walk can also use one stage when the
+        same tile didn't fit at two."""
         query = ba.arguments["query"]
         search = functools.partial(
             _candidates, family, query.dtype, query.shape[1], _keys(ba), overlapped=True, walks=self._walked,
@@ -1120,8 +1121,7 @@ class MosaicForward(_Mainloop[Tiles]):
     def _in_flight(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> float | None:
         """The bytes a multiprocessor keeps in flight to stream its share of the device's memory rate for a
         call its memory bounds (`streams`: `GpuTarget.memory_rate` over its multiprocessors, for the part's
-        measured `Measured.fixed`); None where the call is not so bound or the part's stream is
-        unmeasured."""
+        measured `Measured.fixed`); None where the call is not so bound or the part's stream is unmeasured."""
         rate, fixed = target.memory_rate, target.fixed_seconds
         if not (streams(ba.arguments["query"], target) and rate and fixed and target.multiprocessors):
             return None
@@ -1346,11 +1346,11 @@ class MosaicForward(_Mainloop[Tiles]):
                     return with_query
         return base
 
-    def joined_roles(self, ba: tokamax.BoundArguments, config: Tiles,
-                     target: targets.GpuTarget) -> tuple:
+    def planned_roles(self, ba: tokamax.BoundArguments, config: Tiles,
+                      target: targets.GpuTarget) -> tuple[tuple, None]:
         family = bundle_of(config, ba.arguments["query"].dtype, target=target)
         return corrections.joined(family, config.consumers, self.tmem_columns(ba, config, target),
-                                  target.tmem_columns or 0)
+                                  target.tmem_columns or 0), None
 
     def tmem_columns(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget) -> int:
         family = bundle_of(config, ba.arguments["query"].dtype, target=target)
@@ -1624,16 +1624,6 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
         if proved:
             op = dataclasses.replace(op, query_trig=proved)
     return op, args
-
-
-def producer_raised(family: mosaic.Family, target: targets.GpuTarget) -> bool:
-    """Whether `family` runs a lowered producer warpgroup donating registers to consumers on `target`."""
-    warpgroups = family.roles(family.consumers).roles
-    if not any(role.weight == 0 and not role.warp for role in warpgroups):
-        return False
-    held = sum(role.count for role in warpgroups if not role.warp)
-    with generation.as_target(target):
-        return family.registers(family.consumers) > resources.entry_registers(held)
 
 
 def _over_cap(launches: Iterable[tuple[BackwardTiles, int, resources.RegisterModel]]) -> bool:
@@ -2064,6 +2054,15 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                             or bool(cost.spanned(work, latency)[1]))
         return unpriced, total
 
+    def planned_roles(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget):
+        return dq_reader_planned(config, ba.arguments["query"], target)
+
+    def rungs(self, ba: tokamax.BoundArguments, config: Hashable) -> Iterator[Hashable]:
+        """A fused placed walk's refused config's dQ reader budgets, then none (`dq_reader_rungs`)."""
+        if not isinstance(config, BackwardTiles):
+            return iter(())
+        return dq_reader_rungs(config, ba.arguments["query"], self.launch_target())
+
     def tmem_columns(self, ba: tokamax.BoundArguments, config: BackwardTiles,
                      target: targets.GpuTarget) -> int:
         if not config.shared_keys:
@@ -2081,10 +2080,12 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         its own shared memory (`resources.register_model`, each term `target`'s whatever GPU is in effect)."""
         dq_regs, dkv_regs = self._launch_registers(ba, config, target=target)
         tmem = self.tmem_columns(ba, config, target)
+        joined, floor = self.planned_roles(ba, config, target)
         return tuple(
             (entry.tiles, dq_regs if entry.dq else dkv_regs, resources.register_model(
                 entry.layout, entry.tiles.consumers, dq_regs if entry.dq else dkv_regs, target=target,
-                shared=entry.shared if target.shared_limit else None, tmem=0 if entry.dq else tmem))
+                shared=entry.shared if target.shared_limit else None, tmem=0 if entry.dq else tmem,
+                **({} if entry.dq else {"joined": joined, "producer": floor})))
             for entry in self._scopes_with_bytes(ba, config, target))
 
     def _deepened(self, ba: tokamax.BoundArguments, config: BackwardTiles,
