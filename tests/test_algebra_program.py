@@ -86,6 +86,70 @@ def test_a_scale_lifted_past_a_product_is_priced_at_its_shape():
     assert graph.check_bool(eq(algebra.rules.shape(broadcast)).to(Vec[i64](i64(64), i64(16))))
 
 
+def test_a_marked_span_reading_a_parameters_axes_holds_across_tables_that_box_it_alike():
+    """A marked span reading the axes a run's table boxes one parameter in (`sharding.declared_axes`, a
+    traced fact, `sharding.boxed_at`) is traced once under a table and held under another boxing that
+    parameter alike, whatever else the table boxes (a deeper model's: its key leaves the table out), and
+    traced again, computing by the new axes, under one boxing it otherwise."""
+    from dew.nn import derivatives, sharding
+    from dew.nn.derivative_kinds import Algebra
+
+    path, other = ("params", "layers_0", "mlp", "kernel"), ("params", "layers_1", "mlp", "kernel")
+
+    def scaled(x):
+        keys = tuple(jax.tree_util.DictKey(name) for name in path)
+        return x * (2.0 if sharding.declared_axes(keys, x.ndim) == ("embed", "mlp") else 3.0)
+
+    span = derivatives.marked(Algebra(), scaled)
+    x = jnp.ones((4, 8), jnp.float32)
+
+    def run(table) -> tuple[float, object]:
+        """The span's value under `table` and the held entry its call took, the one it last read."""
+        # Traced afresh at each run, a new function no trace of JAX's holds: the span's held program alone.
+        with sharding.boxed(table):
+            made = jax.jit(lambda value: span(value))(x)
+        return float(made[0, 0]), next(reversed(derivatives._SPANS.held.values()))
+
+    first, made = run({path: ("embed", "mlp")})
+    again, taken = run({path: ("embed", "mlp"), other: ("embed", "mlp")})
+    assert (first, again, taken is made) == (2.0, 2.0, True)
+    otherwise, remade = run({path: ("mlp", "embed")})
+    assert (otherwise, remade is made) == (3.0, False)
+
+
+@pytest.mark.parametrize("copied", [False, True], ids=["under its caller's table", "under its copy"])
+def test_a_marked_span_binding_its_own_table_holds_on_the_table_it_was_called_under(copied):
+    """A marked span reading a parameter's axes under its caller's table, or under a copy of it it binds
+    (`sharding.boxed(sharding.current_boxes())`), and again within two tables of its own (`sharding.boxed`
+    within it) holds on its caller's table, never on its own blocks' answers, the deepest one's table read
+    whole among them: called under a table boxing the parameter as its blocks do, it is traced again and
+    computes by its caller's axes."""
+    import contextlib
+
+    from dew.nn import derivatives, sharding
+    from dew.nn.derivative_kinds import Algebra
+
+    path = ("params", "layers_0", "mlp", "kernel")
+
+    def scaled(x):
+        keys = tuple(jax.tree_util.DictKey(name) for name in path)
+        with sharding.boxed(sharding.current_boxes()) if copied else contextlib.nullcontext():
+            outer = sharding.declared_axes(keys, x.ndim)
+            with sharding.boxed({path: ("mlp", "embed")}), sharding.boxed({path: ("mlp", "embed")}):
+                inner = sharding.declared_axes(keys, x.ndim)
+        return x * (2.0 if outer == ("embed", "mlp") else 3.0) * (5.0 if inner == ("mlp", "embed") else 7.0)
+
+    span = derivatives.marked(Algebra(), scaled)
+    x = jnp.ones((4, 8), jnp.float32)
+
+    def run(table) -> float:
+        # Traced afresh at each run, a new function no trace of JAX's holds: the span's held program alone.
+        with sharding.boxed(table):
+            return float(jax.jit(lambda value: span(value))(x)[0, 0])
+
+    assert (run({path: ("embed", "mlp")}), run({path: ("mlp", "embed")})) == (10.0, 15.0)
+
+
 def test_a_program_the_pass_rewrites_is_traced_once_at_the_compile_point():
     """The compile point lowers the rewritten program itself, never traced again (row 6977)."""
     from dew.telemetry.compiles import Compiles
