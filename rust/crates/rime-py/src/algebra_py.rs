@@ -453,7 +453,7 @@ fn parse_leaves(obj: &Bound<'_, PyDict>) -> PyResult<BTreeMap<i64, LeafPriceInfo
             .ok_or_else(|| val_err("leaf entry missing 'dtype'"))?
             .extract()?;
         let outside_work = match entry.get_item("outside_work")? {
-            Some(w) if !w.is_none() => Some(w.extract::<PyRef<'_, PyWork>>()?.inner),
+            Some(w) if !w.is_none() => Some(w.extract::<PyRef<'_, PyWork>>()?.inner.clone()),
             _ => None,
         };
         out.insert(
@@ -650,15 +650,15 @@ fn outcome_to_py<'py>(
                 None => d.set_item("before_cost", py.None())?,
             }
             match before_work {
-                Some(bw) => d.set_item("before_work", PyWork { inner: *bw })?,
+                Some(bw) => d.set_item("before_work", PyWork { inner: bw.clone() })?,
                 None => d.set_item("before_work", py.None())?,
             }
             d.set_item("total_cost", cost_to_py(py, total_cost)?)?;
-            d.set_item("total_work", PyWork { inner: *total_work })?;
+            d.set_item("total_work", PyWork { inner: total_work.clone() })?;
             d.set_item(
                 "total_seq_work",
                 PyWork {
-                    inner: *total_seq_work,
+                    inner: total_seq_work.clone(),
                 },
             )?;
             d.set_item("total_extra", *total_extra)?;
@@ -709,16 +709,16 @@ fn outcome_to_py<'py>(
                 None => d.set_item("before_cost", py.None())?,
             }
             match before_work {
-                Some(bw) => d.set_item("before_work", PyWork { inner: *bw })?,
+                Some(bw) => d.set_item("before_work", PyWork { inner: bw.clone() })?,
                 None => d.set_item("before_work", py.None())?,
             }
             d.set_item("greedy_arena", arena_to_py(py, greedy_arena)?)?;
             d.set_item("greedy_cost", cost_to_py(py, greedy_cost)?)?;
-            d.set_item("greedy_work", PyWork { inner: *greedy_work })?;
+            d.set_item("greedy_work", PyWork { inner: greedy_work.clone() })?;
             d.set_item(
                 "greedy_seq_work",
                 PyWork {
-                    inner: *greedy_seq_work,
+                    inner: greedy_seq_work.clone(),
                 },
             )?;
             d.set_item("greedy_extra", *greedy_extra)?;
@@ -732,10 +732,10 @@ fn outcome_to_py<'py>(
                 nd.set_item("op", n.op.as_str())?;
                 nd.set_item("children", n.children.clone())?;
                 nd.set_item("cost", cost_to_py(py, &n.cost)?)?;
-                if let Some(&(w, reads_state, extra)) = node_works.get(idx) {
-                    nd.set_item("work", PyWork { inner: w })?;
-                    nd.set_item("reads_state", reads_state)?;
-                    nd.set_item("extra", extra)?;
+                if let Some((w, reads_state, extra)) = node_works.get(idx) {
+                    nd.set_item("work", PyWork { inner: w.clone() })?;
+                    nd.set_item("reads_state", *reads_state)?;
+                    nd.set_item("extra", *extra)?;
                 }
                 nodes.append(nd)?;
             }
