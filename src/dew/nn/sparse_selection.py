@@ -297,9 +297,10 @@ def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:
     """Each query's keys packed as bits (`KeyBits`, `scaled_dot_product_attention`'s `key_runs`) from its
     selection `chosen` `[B, Q, T]` of a row's entries, `groups` `[B, K]` naming each key's entry (one entry a
     key, outside `[0, T)` none), and its own run `own` `[B, Q, 2]` where given: key k's bit its entry's
-    choice, or within its own run. One pass of each word's 32 keys a query, each key's choices one row of the
-    transposed selection (`[T, Q]`, a query block's contiguous), the words laid as the template's walks read
-    them: no run list, sort or scatter between a selection and its kernel (`selected_runs`' round trip).
+    choice, or within its own run. One pass of each word's 32 keys a query, read along the query's own row of
+    the selection, then its words laid as the template's walks read them (`[W, Q]`, a query block's
+    contiguous): no run list, sort or scatter between a selection and its kernel (`selected_runs`' round
+    trip).
     `documents`, the queries' and keys' ids `([B, Q], [B, K])` where given, the call's own documents and
     validity (`KeyBits.documented`): a key's bit set for the queries of its id alone, a key of id 0 none's.
     Each row by its own (`row_shards`); no gradient."""
@@ -318,19 +319,23 @@ def _row_selected_bits(chosen, groups, own=None, query_ids=None, key_ids=None):
     places = jnp.arange(32 * words, dtype=jnp.int32)
     entry = jnp.pad(groups.astype(jnp.int32), ((0, 0), (0, 32 * words - keys)), constant_values=-1)
     named = (entry >= 0) & (entry < entries)
-    seen = jax.vmap(lambda each, at: jnp.take(each.T, at, axis=0))(chosen, jnp.clip(entry, 0, entries - 1))
-    seen = seen & named[..., None]  # [B, 32 W, Q]
+    # Each query's choices read along its own row of the selection (`[Q, T]`, an entry's neighbours
+    # adjacent) and its words packed there; the packed words alone, 32 keys an element, laid as the walks
+    # read them (`[W, Q]`). A read of each key's choices down the selection's columns took every query's
+    # `T` entries apart (row 16974: 34 GB of traffic a call for its 268 MiB on a B300).
+    seen = jax.vmap(lambda each, at: jnp.take(each, at, axis=1))(chosen, jnp.clip(entry, 0, entries - 1))
+    seen = seen & named[:, None, :]  # [B, Q, 32 W]
     if own is not None:
-        at = places[None, :, None]
-        seen = seen | ((at >= own[:, None, :, 0]) & (at < own[:, None, :, 1]))
+        at = places[None, None, :]
+        seen = seen | ((at >= own[..., 0, None]) & (at < own[..., 1, None]))
     if query_ids is not None and key_ids is not None:
-        ids = jnp.pad(key_ids.astype(jnp.int32), ((0, 0), (0, 32 * words - keys)))
-        seen = seen & (ids[:, :, None] == query_ids.astype(jnp.int32)[:, None, :]) & (ids != 0)[..., None]
-    bit = jax.lax.shift_left(jnp.uint32(1), (places % 32).astype(jnp.uint32))[None, :, None]
+        ids = jnp.pad(key_ids.astype(jnp.int32), ((0, 0), (0, 32 * words - keys)))[:, None, :]
+        seen = seen & (ids == query_ids.astype(jnp.int32)[..., None]) & (ids != 0)
+    bit = jax.lax.shift_left(jnp.uint32(1), (places % 32).astype(jnp.uint32))
     # The bits of a word's keys are distinct powers of two: their sum is their or.
-    packed = jnp.sum(jnp.where(seen, bit, jnp.uint32(0)).reshape(rows, words, 32, queries), axis=2,
+    packed = jnp.sum(jnp.where(seen, bit, jnp.uint32(0)).reshape(rows, queries, words, 32), axis=3,
                      dtype=jnp.uint32)
-    return jax.lax.stop_gradient(jax.lax.bitcast_convert_type(packed, jnp.int32))
+    return jax.lax.stop_gradient(jax.lax.bitcast_convert_type(jnp.swapaxes(packed, 1, 2), jnp.int32))
 
 
 SPARSE_QUERY_BLOCK = 128
