@@ -364,17 +364,26 @@ def test_a_gated_sites_narrowed_read_is_as_exact_as_its_projections_own_calls(re
                     truth_fn=logits(loaded.model.clone(dtype=jnp.float64), capture=False))
 
 
-def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_template():
+@pytest.mark.parametrize("rematerialized", [False, True], ids=["kept", "rematerialized"])
+def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_template(rematerialized):
     """A bf16 gated site's training step on an H100 under the algebra pass, no kernel named: its read is one
     launch of the up projection's streams side by side, its epilogue the narrowed read (`fusion._narrowed`,
     `wide.Narrowed`), and its reverse reads the rounding that launch returns, so the up projection's product
     runs once, in its forward, and every product of its reverse is the 16-bit call's, each on the template;
     formed again in fp32, the reverse's products were fp32 and ran XLA's (`FP32_ALONE`), an H100 step's
-    three sites 13.8 ms longer (row 16793)."""
+    three sites 13.8 ms longer (row 16793). Compiled for a compile-only H100, the step holds no product of
+    XLA's: the read's product formed in fp32 and rounded after made its cotangent fp32, and its reverse's
+    weight gradient an fp32 product of XLA's, kept or rematerialized (`jax.checkpoint`, as a layer's remat
+    rung forms the read again in its reverse)."""
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
     from dew import algebra
+    from dew._cache import uncached
     from dew.nn import hyper_connections
     from dew.nn.kernels import generation, grouped_matmul, tuning
+    from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.templates.gemm import wide
+    from dew.telemetry.instrumentation import hlo_instructions
 
     hc, width, rank, bf16 = 4, 512, 256, jnp.bfloat16
     spec = hyper_connections.HyperConnections(hc_mult=hc, hc_lowrank=rank, head="gated")
@@ -388,7 +397,7 @@ def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_t
             assert isinstance(out, hyper_connections.GatedRead), out
             return out.read
 
-        out, pull = jax.vjp(read, variables, streams)
+        out, pull = jax.vjp(jax.checkpoint(read) if rematerialized else read, variables, streams)
         return pull(out)
 
     with generation.assumed("sm90"):
@@ -408,6 +417,16 @@ def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_t
     assert all(str(value.dtype) == "bfloat16" for each in products
                for name, value in each.arguments.arguments.items()
                if name in ("tokens", "kernel", "cotangent")), products
+    placed = NamedSharding(Mesh(compile_only_gpus("sm90", 1), ("x",)), PartitionSpec())
+    with uncached():
+        compiled = jax.jit(algebra.rewritten(step, kernels=True)).lower(*jax.tree.map(
+            lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=placed),
+            (variables, streams))).compile()
+    xla = sorted(name for name, each in hlo_instructions(compiled).items()
+                 if "dot" in {each.op, *each.fused} or each.target.startswith("__cublas"))
+    assert not xla, xla
+    if rematerialized:
+        return
     # Its stored output the streams' read, a `ways`-th of the product's width (`wide.Narrowed.out_forms`).
     stored = [getattr(each.arguments.arguments.get("hooks"), "out_forms", None) for each in up]
     assert len(up) == 1 and any(getattr(form, "narrowed", 0) == wide.run_columns(hc)
