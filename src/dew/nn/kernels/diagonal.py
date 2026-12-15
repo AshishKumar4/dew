@@ -51,7 +51,7 @@ def diagonal_scan(x, g, state=None, *, chunk_size: int = CHUNK_SIZE, starts=None
         return launches.diagonal_scan(x, g, state, given[0] if given else None, family=family,
                                       interpret=interpreted)
 
-    def run(kernel, x, g, state):
+    def run(kernel, x, g, state, starts):
         if kernel != 'mosaic_gpu':
             return _diagonal_portable(x, g, state, starts, chunk_size)
         rows, _ = grouped_heads((*x.shape[:2], 1, x.shape[-1]), 1)
@@ -63,8 +63,9 @@ def diagonal_scan(x, g, state=None, *, chunk_size: int = CHUNK_SIZE, starts=None
         return manual_map(template, (three, three, two, two)[:len(operands)], (three, two))(*operands)
 
     given = [operand for operand in (g, state, starts) if operand is not None]
+    # The starts among the operands, so the axes they vary over the others vary over too (`_per_product`).
     return _per_product(DIAGONAL_SCAN.bound(lambda product: diagonal_kernel(x, *given)), run, x, g, state,
-                        parameters=())
+                        starts, parameters=())
 
 
 def _diagonal_portable(x, g, state, starts, chunk_size: int):

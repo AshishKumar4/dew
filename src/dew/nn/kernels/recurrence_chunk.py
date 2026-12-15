@@ -774,18 +774,19 @@ class Varied(Protocol):
 
 
 def _varying[C: Varied]() -> Requirement[C]:
-    """A varying call in a checked `shard_map`, which natively launched kernels take, each typing its results
-    as its operands vary (`launches._typed`), its operands varied alike first (`_per_product`)."""
+    """A checked map's varying call, which native launches take (`launches._typed`, `_per_product`)."""
     return Requirement('varying', lambda case: not case.varying or generation.backend() in ('gpu', 'tpu'),
                        "a checked shard_map's varying operands, interpreted: Pallas's interpreter traces a "
                        "launch's body apart from the map, its axes bound to none", row=INHERENT)
+
+
 _TRITON = ("no CUDA GPU Dew's Triton kernels run on (sm80 or later): off one the port's kernels "
            "interpret, as the CPU suite runs them where a call names the port")
 
 
 @dataclasses.dataclass(frozen=True)
 class ChannelCase:
-    """The channel walks take whole warpgroups. A checked map must leave every launch operand invariant."""
+    """A channel walk's call as its selector reads it: varying operands, dtype, channels and device family."""
 
     varying: bool
     dtype: np.dtype
@@ -1672,8 +1673,7 @@ def _per_product(kernel_of: Callable[..., str], run, *operands, parameters: tupl
     forward = kernel_of('forward')
     if forward == 'xla' and _portable_training(kernel_of):
         return run(forward, *operands)
-    # Each operand varies as the call's do (a checked map's), its varying cast's transpose summing a
-    # replicated operand's cotangent over the map, where a kernel's pullback forms each shard's own.
+    # Operands varied alike: a varying cast's transpose sums a replicated operand's cotangent over the map.
     leaves, structure = jax.tree.flatten(operands)
     operands = jax.tree.unflatten(structure, varied_alike(leaves))
 
@@ -2370,9 +2370,8 @@ TEMPLATE_DTYPES = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jn
 """The operand dtypes the selective template takes: its operands' and B's and C's alike."""
 
 SELECTIVE_SUPPORTS: tuple[Requirement[SelectiveCase], ...] = (
-    Requirement('varying', lambda case: not case.varying, "a shard_map that checks varying axes holds the "
-                "operands: the backward adds into refs, which a Mosaic GPU launch takes no varying one of",
-                row=INHERENT),
+    Requirement('varying', lambda case: not case.varying, "a checked shard_map's varying operands: the "
+                "backward adds into refs, which no Mosaic GPU launch takes varying", row=INHERENT),
     Requirement('gpu', lambda case: case.family is not None,
                 "no GPU of an instruction family the template's bundles cover: off one the template "
                 "interprets, as the CPU suite runs it where a call names it", row=INHERENT, kind='measured'),
@@ -2475,7 +2474,7 @@ def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, load
                                    interpret=generation.backend() != 'gpu')
 
     def run(kernel, x, dt, A, B, C, D, *rest):
-        bias, (state, *walked) = (rest[0], rest[1:]) if biased else (None, rest)
+        bias, (state, starts, *walked) = (rest[0], rest[1:]) if biased else (None, rest)
         if kernel != 'mosaic_gpu':
             laid = {} if forked is None else {'forked': forked.carrying(*walked)}
             step = dt if bias is None else algebra.selective_step(dt, bias)
@@ -2494,7 +2493,8 @@ def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, load
                  P(rows, None))
         return manual_map(template, specs[:len(operands)], (three, three))(*operands)
 
-    # A, D and the step's bias (operands 2, 5 and 6) are the call's parameters.
+    # A, D and the step's bias (operands 2, 5 and 6) are the call's parameters, the starts an operand.
+    walked = () if forked is None else forked.walked
     return _per_product(SELECTIVE.bound(lambda product: selective_kernel(x, A, B, C)), run, x, dt, A, B, C, D,
-                        *((dt_bias,) if biased else ()), state, *(() if forked is None else forked.walked),
+                        *((dt_bias,) if biased else ()), state, starts, *walked,
                         parameters=(2, 5, 6) if biased else (2, 5))
