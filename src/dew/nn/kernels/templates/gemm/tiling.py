@@ -94,20 +94,22 @@ class Tiles:
         # A pair of multiprocessors shares a group's matrix block between two consumers' row tiles, or, on a
         # family whose products span the pair (`mosaic.Transport.pairs_product`, tcgen05's), one product.
         paired = self.cluster == 2 and self.warpgroups == 1 and not family.pairs_product
-        if self.warpgroups not in (1, 2) or self.cluster not in (1, 2) or paired:
-            raise ValueError(f"{self}: one warpgroup alone, or two in a cluster of one or two "
-                             "multiprocessors")
+        legal = 1 <= self.warpgroups <= family.shared_consumers and self.cluster in (1, 2)
+        if not legal or paired:
+            raise ValueError(f"{self}: one warpgroup alone, or up to its bundle's consumers "
+                             "(`mosaic.Family.shared_consumers`) in a cluster of one or two multiprocessors")
         if self.cluster > family.cluster:
             raise ValueError(f"{self}: a cluster of at most its bundle's (`mosaic.Family.cluster`)")
         if self.turns is not None and (self.turns >= family.turns or family.turned(self.turns) is None):
             raise ValueError(f"{self}: fewer accumulator turns than its bundle's, at a count it takes "
                              "(`mosaic.Family.turned`)")
         wide = family.widest_product is not None and self.block_n > family.widest_product
-        if self.warpgroups == 2 and (self.share % family.role_rows or wide):
+        if self.warpgroups > 1 and (self.share % family.role_rows or wide):
             # Each consumer's share of the rows is whole roles, and its columns at most one product's
             # (warpgroup MMA's 256).
-            raise ValueError(f"{self}: two warpgroups take whole roles of the tile's rows")
-        if self.pingpong and (self.warpgroups != 2 or self.splits != 1 or not family.takes_pingpong):
+            raise ValueError(f"{self}: its warpgroups take whole roles of the tile's rows")
+        if self.pingpong and (self.warpgroups != PINGPONG_CONSUMERS or self.splits != 1
+                              or not family.takes_pingpong):
             # Two consumers alternating whole tiles of one program's walk, each its own, on a family whose
             # producer loads every tile (`mosaic.Family.takes_pingpong`); on a cluster, each program's
             # producer loads its tiles' steps in the cluster's one order and its multicast blocks are
@@ -189,9 +191,10 @@ class Tiles:
             extent=extent)) is not None), None)
 
 
-CONSUMERS = 2
-"""The most consumer warpgroups a GEMM tile takes: CUTLASS's sm90 cooperative kernel's two; a family's third
-(wgmma's, FlashAttention 3's d64 forward's) unmeasured on a product."""
+PINGPONG_CONSUMERS = 2
+"""A ping-pong tile's consumer warpgroups (`Tiles.pingpong`, CUTLASS's sm90 ping-pong schedule): two, each its
+own tile in turn, one's epilogue under the other's products. A cooperative tile takes as many as its family
+runs (`mosaic.Family.consumers`), each a share of its rows."""
 
 
 @dataclasses.dataclass(frozen=True)

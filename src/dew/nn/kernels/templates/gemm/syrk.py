@@ -50,7 +50,7 @@ from dew.nn.kernels.templates.gemm.pricing import (
     tiled_walk,
 )
 from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS, row_unit
-from dew.nn.kernels.templates.gemm.tiling import CONSUMERS, Tiles
+from dew.nn.kernels.templates.gemm.tiling import Tiles
 
 SYRK = "dew_syrk"
 """The name of a symmetric Gram/polynomial kernel (`syrk`), its producer's registers keyed by it."""
@@ -565,7 +565,7 @@ def derive_syrk(shape: tuple[int, int, int], dtype, out_dtype, target, *, transp
     multiprocessors = target.multiprocessors or 1
     for tried in (tried for layouts in groups for tried in derivation.paired_first(layouts, m)):
         family0 = tried[0]
-        super_unit = family0.role_rows * min(family0.consumers, CONSUMERS) * family0.cluster
+        super_unit = family0.role_rows * family0.consumers * family0.cluster
         base_unit = math.lcm(family0.role_rows, family0.column_unit(dtype))
         align = min(super_unit, max(base_unit, 1 << max(0, m - 1).bit_length()))
         align = whole(align, base_unit)

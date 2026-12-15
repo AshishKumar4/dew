@@ -2350,7 +2350,7 @@ class MosaicTgmm(_Mosaic):
         from .templates.gemm import mosaic_tgmm
 
         rows, _, _ = self._generated_extents(ba)
-        cooperative = family.role_rows * min(family.consumers, tiling.CONSUMERS)
+        cooperative = family.role_rows * family.consumers
         prologue = ba.arguments['hooks'].prologue
         return (family.bounded_loads and rows % cooperative != 0
                 and mosaic_tgmm.ragged_rows(rows, prologue=prologue, k_major=self.K_MAJOR))

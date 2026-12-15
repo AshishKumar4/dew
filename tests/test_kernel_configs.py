@@ -350,7 +350,7 @@ def _consumer_tiles(launch, ba, tile, target):
     """Keep the derived step and residency where legal. Try half the columns first with
     multiple consumers, since the wide step can exhaust their registers (row 14297)."""
     family = pricing.family_of(tile, jnp.bfloat16)
-    for consumers in sorted({1, min(family.consumers, tiling.CONSUMERS)}):
+    for consumers in sorted({1, family.consumers}):
         widths = tile.block_n, tile.block_n // 2
         heights = dict.fromkeys((tile.block_m // tile.warpgroups * consumers, tile.block_m))
         proposals = itertools.product(widths[::-1] if consumers > 1 else widths, heights,
@@ -1028,7 +1028,7 @@ def _contract_cases(generation_name: str, form: str | None = None) -> dict:
                     label = f"{name} x{consumers} {legal}"
                     found[name, consumers] = legal, _pinned(label, launch, ba, legal)
             family = pricing.family_of(tile, jnp.bfloat16)
-            if all((name, n) in found for n in {1, min(family.consumers, tiling.CONSUMERS)}):
+            if all((name, n) in found for n in {1, family.consumers}):
                 pending.remove(name)
     return found
 
@@ -1058,7 +1058,7 @@ def test_each_family_emits_every_launch_form_at_each_consumer_count(generation_n
     launched = {name: pricing.family_of(tile, jnp.bfloat16) for (name, _), (tile, _) in cases.items()}
     assert set(launched) == _emitted_forms(family), sorted(_emitted_forms(family) ^ set(launched))
     expected = {(form, count) for form, emitting in launched.items()
-                for count in {1, min(emitting.consumers, tiling.CONSUMERS)}}
+                for count in {1, emitting.consumers}}
     got = set(cases)
     assert got == expected, (sorted(expected - got), sorted(got - expected))
 

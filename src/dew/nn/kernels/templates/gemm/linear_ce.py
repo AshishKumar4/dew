@@ -47,7 +47,7 @@ from dew.nn.kernels.templates.gemm.pricing import (
     tiled_walk,
 )
 from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS
-from dew.nn.kernels.templates.gemm.tiling import CONSUMERS, Tiles
+from dew.nn.kernels.templates.gemm.tiling import Tiles
 from dew.nn.precision import exact_products
 
 LINEAR_CE = "dew_linear_ce"
@@ -476,7 +476,7 @@ def derive_linear_ce(shape: tuple[int, int, int], dtype, target, *, transpose_rh
     multiprocessors = target.multiprocessors or 1
     for tried in (tried for layouts in groups for tried in derivation.paired_first(layouts, m)):
         family0 = tried[0]
-        row_unit = family0.role_rows * min(family0.consumers, CONSUMERS) * family0.cluster
+        row_unit = family0.role_rows * family0.consumers * family0.cluster
         col_unit = family0.column_unit(dtype) * (family0.cluster if family0.pairs_product else 1)
         step_unit = family0.depths(dtype)[-1]
         aligned_m = whole(m, row_unit)

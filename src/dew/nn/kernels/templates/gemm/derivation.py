@@ -28,7 +28,7 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.templates import axes, bundles, mosaic, resources, stores, swizzling
 from dew.nn.kernels.templates.cost import stored_bytes
 from dew.nn.kernels.templates.gemm import pricing
-from dew.nn.kernels.templates.gemm.tiling import CONSUMERS, Tiles
+from dew.nn.kernels.templates.gemm.tiling import PINGPONG_CONSUMERS, Tiles
 
 
 class Gathered(enum.Enum):
@@ -84,10 +84,11 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
       far more of the shared memory a FLOP. A tile its registers or a block cannot stage
       busy at its balanced rows (`holds`, `resources.tile_registers`) gives way to the next narrower one, and
       where none does, to shorter rows.
-    - Consumers: the most the family takes (`Family.consumers`, at most `CONSUMERS`), a warpgroup each,
-      whose cooperative tile holds each consumer's registers, so its balanced side and its reads a FLOP are
-      at least one consumer's; one where rows a tile must divide (not grouped) take no whole role for each,
-      where a group averages fewer rows than one role (grouped), or where no cooperative tile holds.
+    - Consumers: each count the family takes (`Family.consumers`), a warpgroup each, whose cooperative tile
+      holds each consumer's registers, so its balanced side and its reads a FLOP are at least one consumer's,
+      the held tile the cost model prices least (`_tile_cost`; of a tie, the most consumers'); one where rows
+      a tile must divide (not grouped) take no whole role for each, where a group averages fewer rows than
+      one role (grouped), or where no cooperative tile holds.
     - Programs: the most a multiprocessor runs at once that the family's registers hold at those
       consumers (`Family.programs`) and whose share of its shared memory (`resources.program_shared`)
       stages the balanced tile busy (`tiled`'s balanced pass); where no count does, the most whose share
@@ -183,12 +184,26 @@ def _derived_on(layouts: tuple, *, rows: int, depth: int | None, width: int, dty
     # further consumers would compute padding alone; where groups average a role's rows, a routing's groups
     # past it keep the further consumers' rows real. Row 3622, H100: one consumer ran faster than the
     # cooperative tile at 1 to 32 rows a group, and slower at 64.
-    most = min(family.consumers, CONSUMERS)
-    whole = rows >= family.role_rows if grouped else ragged or rows % (family.role_rows * most) == 0
+    def whole(consumers: int) -> bool:
+        return rows >= family.role_rows if grouped else ragged or rows % (family.role_rows * consumers) == 0
+
     # balanced side, and with it each operand's reads a FLOP, at least one consumer's (CUTLASS's split,
     # faster on every H100 scoreboard row); where no tile of theirs holds, one. Each at the most programs
+    counts = [count for count in range(family.consumers, 1, -1) if whole(count)] + [1]
     with generation.as_target(target):
-        return _first_held(scheduled, family, dict.fromkeys((most if whole else 1, 1)), programs)
+        tiles = [_first_held(scheduled, family, (count,), programs) for count in counts]
+        return _cheapest([tile for tile in tiles if tile is not None], price_of)
+
+
+def _cheapest(held: list[Tiles], price_of: Callable) -> Tiles | None:
+    """Dew: of `held` (each consumer count's tile, the most consumers' first), the one the cost model prices
+    least (`_tile_cost`), the first of a tie; the first where the target states no rate."""
+    if not held:
+        return None
+    prices = [price_of(tile) for tile in held]
+    if any(price is None for price in prices):
+        return held[0]
+    return held[min(range(len(held)), key=prices.__getitem__)]
 
 
 def _turned(layouts: tuple) -> tuple | None:
@@ -255,7 +270,7 @@ def _scheduled(tiled: Callable, layouts: tuple, consumers: int, programs: int, *
     idle while it stores."""
     cooperative = tiled(consumers, programs, consumers, layouts)
     alternating = tuple(layout for layout in layouts if layout.takes_pingpong)
-    if priced is None or consumers != CONSUMERS or not alternating:
+    if priced is None or consumers != PINGPONG_CONSUMERS or not alternating:
         return cooperative
     held = [(tile, balanced) for tile, balanced in (cooperative, tiled(consumers, programs, 1, alternating))
             if tile is not None]

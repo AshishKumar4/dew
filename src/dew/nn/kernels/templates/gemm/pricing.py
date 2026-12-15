@@ -700,16 +700,14 @@ def max_programs(family: mosaic.Family, consumers: int, target=None) -> int:
 
 
 def gemm_consumers(family: mosaic.Family) -> int:
-    """The compute roles a GEMM tile may name a program (`Tiles.warpgroups`, at most `CONSUMERS`), which its
+    """The compute roles a GEMM tile may name a program (`Tiles.warpgroups`), which its
     launch then names: the most its family runs where a launch names them (`Family.shared_consumers`:
     mma.sync's two over one collective cp.async pipeline on an A100), held legal so a tile pinned there runs
     (cuBLAS's 256 x 128 tiles two warpgroups each; one program at one warpgroup ran its tensor pipe far
     less active than two programs'). A derivation picks among its family's own (`Family.consumers`,
     `derivation.derived`), which stays one on an A100 until a receipt times the two (its price ties them,
     every A100 cell's derivation moving to two untimed)."""
-    from dew.nn.kernels.templates.gemm.tiling import CONSUMERS
-
-    return min(family.shared_consumers, CONSUMERS)
+    return family.shared_consumers
 
 
 def granular_tile(family: mosaic.Family, config: "Tiles", dtype, *, target,
