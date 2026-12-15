@@ -552,16 +552,18 @@ def test_region_capture_partial_and_unknown_jax_opaque() -> None:
     n_digests, _ = enc_n._param_session.finalize_many_digest_bytes(n_roots)
     assert n_digests[0] != n_digests[1]
 
-    # TypedFloat and TypedComplex literals must preserve exact NaN sign/payload bits in canonical
-    # byte order (never normalizing +NaN and -NaN together), while identical bits match across captures.
+
+def test_region_capture_typed_float_and_complex_nan_bits() -> None:
+    """`TypedFloat` and `TypedComplex` literals preserve exact NaN sign/payload bits in canonical
+    byte order while matching identical bits across captures."""
     from jax._src import flattree as jax_flattree, literals as jax_literals
 
     pos_nan = math.copysign(math.nan, 1.0)
     neg_nan = math.copysign(math.nan, -1.0)
 
-    def _scan_with_typed_nan(val: jax_literals.TypedFloat):
+    def _scan_with_typed_nan(scalar_lit: jax_literals.TypedFloat):
         def _body(carry, x):
-            return carry + jax.lax.bitcast_convert_type(val, jnp.uint32), x
+            return carry + jax.lax.bitcast_convert_type(scalar_lit, jnp.uint32), x
 
         return jax.make_jaxpr(
             lambda carry, xs: jax.lax.scan(_body, carry, xs)

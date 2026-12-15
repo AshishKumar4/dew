@@ -24,6 +24,7 @@ import types
 import weakref
 from collections.abc import Callable, Hashable, Mapping
 from pathlib import Path
+from typing import Literal
 
 import jax
 import jax.extend
@@ -35,7 +36,7 @@ from jaxlib import xla_client
 from jaxlib._jax import PjitFunction
 
 from dew import _hashing, _rime, _sources
-from dew._canonical import Graph, Marker, whole as written_whole
+from dew._canonical import Graph, Marker, canonical as legacy_canonical, whole as written_whole
 from dew._records import JSON
 from dew._rime import facts as _rime_facts
 
@@ -940,7 +941,7 @@ _LEGACY_CODES: weakref.WeakKeyDictionary[types.CodeType, str] = weakref.WeakKeyD
 
 
 def _legacy_code(code: types.CodeType) -> str:
-    """SHA-256 code-object digest preserved strictly for pre-plan-18 `stated(..., whole=True)` resumption."""
+    """SHA-256 code-object digest preserved for pre-plan-19 `stated(..., legacy=...)` resumption."""
     if (digest := _LEGACY_CODES.get(code)) is not None:
         return digest
     constants = [_legacy_code(constant) if isinstance(constant, types.CodeType)
@@ -984,7 +985,7 @@ def _legacy_plain(key: Hashable, at: str) -> JSON:
 
 
 class _WholeWalker:
-    """Legacy expanded-JSON walker preserved strictly for pre-plan-18 `stated(..., whole=True)` resumption."""
+    """Legacy JSON walker preserved for pre-plan-19 (`whole` / `shared`) data position resumption."""
 
     def __init__(self, known: Mapping[int, JSON], installed: bool) -> None:
         from dew.nn.kernels.options import OuterProgram
@@ -1043,7 +1044,9 @@ class _WholeWalker:
         if isinstance(value, PjitFunction):
             wrapped = getattr(value, "__wrapped__", None)
             if wrapped is None:
-                raise Unestablished(f"{at}: a jitted {type(value).__qualname__} recording no function it wraps")
+                raise Unestablished(
+                    f"{at}: a jitted {type(value).__qualname__} recording no function it wraps"
+                )
             if not _sources.hand_written(wrapped, _walked) and (named := _named(value, at)) is not None:
                 return ["named", named[0], named[1]]
             options = {k: self._jit_option(v, f"{at} (jit option {k})", entry)
@@ -1056,15 +1059,15 @@ class _WholeWalker:
         library = library_function(fn)
         cells, read = _sources.function_reads(fn)
 
-        def closed(name: str, val) -> JSON:
-            if library and type(val) is object:
+        def closed(name: str, bound) -> JSON:
+            if library and type(bound) is object:
                 return ["a library's sentinel", fn.__module__, named, name]
-            return self.visit(val, f"{at} ({named}'s closure, {name})", entry)
+            return self.visit(bound, f"{at} ({named}'s closure, {name})", entry)
 
         return {
-            "closure": {name: closed(name, val) for name, val in sorted(cells.items())},
-            "globals": {name: self.visit(val, f"{at} ({named}'s global {name})", entry)
-                        for name, val in sorted(read.items())} if not library else {},
+            "closure": {name: closed(name, bound) for name, bound in sorted(cells.items())},
+            "globals": {name: self.visit(bound, f"{at} ({named}'s global {name})", entry)
+                        for name, bound in sorted(read.items())} if not library else {},
             "defaults": self.visit((fn.__defaults__, fn.__kwdefaults__), f"{at} ({named}'s defaults)", entry),
         }
 
@@ -1085,8 +1088,8 @@ class _WholeWalker:
                     field.factory, f"{at} ({held.__name__}.{field.name} factory)", entry),
             ]
             if field.parts:
-                row.append({part: self.visit(val, f"{at} ({held.__name__}.{field.name} {part})", entry)
-                            for part, val in field.parts})
+                row.append({part: self.visit(part_value, f"{at} ({held.__name__}.{field.name} {part})", entry)
+                            for part, part_value in field.parts})
             fields.append(row)
         maker = type(held)
         made = (self.visit(maker, f"{at} ({held.__name__}'s metaclass)", entry)
@@ -1113,18 +1116,26 @@ class _WholeWalker:
         return [*stated_name, [self._class(held, at, entry, kept.get(held, frozenset())) for held in classes]]
 
     def _container(self, value, at: str, entry: tuple[type | None, frozenset[str]]) -> JSON | None:
-        if isinstance(value, tuple | list | set | frozenset | Mapping | functools.partial | types.MethodType) or (
-                _sources.generated_instance(value)):
+        container_types = (tuple, list, set, frozenset, Mapping, functools.partial, types.MethodType)
+        if isinstance(value, container_types) or _sources.generated_instance(value):
             kind = f"{type(value).__module__}.{type(value).__qualname__}"
             self._mark(lambda steps: ["again", kind, steps])
         if isinstance(value, tuple | list):
             return ["sequence", self.visit(type(value), at, entry),
                     [self.visit(each, f"{at}[{index}]", entry) for index, each in enumerate(value)]]
         if isinstance(value, set | frozenset):
-            return ["set", self.visit(type(value), at, entry), [self.visit(each, at, entry) for each in value]]
+            return [
+                "set",
+                self.visit(type(value), at, entry),
+                [self.visit(each, at, entry) for each in value],
+            ]
         if isinstance(value, Mapping):
-            return ["map", self.visit(type(value), at, entry),
-                    [[self.visit(k, at, entry), self.visit(v, f"{at}[{k!r}]", entry)] for k, v in value.items()]]
+            return [
+                "map",
+                self.visit(type(value), at, entry),
+                [[self.visit(k, at, entry), self.visit(v, f"{at}[{k!r}]", entry)]
+                 for k, v in value.items()],
+            ]
         if isinstance(value, functools.partial):
             return ["partial", self.visit(type(value), at, entry), self.visit(value.func, at, entry),
                     self.visit(value.args, at, entry), self.visit(value.keywords, at, entry)]
@@ -1179,16 +1190,25 @@ class _WholeWalker:
             if names:
                 unset = [name for name in names if not hasattr(value, name)]
                 if unset:
-                    raise Unestablished(f"{at}: a {t_val.__module__}.{t_val.__qualname__} leaves "
-                                        f"{', '.join(sorted(unset))} unset, which has no form an identity can state")
-                return ["object", self.visit(t_val, at, entry),
-                        [[name, self.visit(getattr(value, name), f"{at}.{name}", entry)] for name in sorted(names)]]
+                    missing = ", ".join(sorted(unset))
+                    raise Unestablished(
+                        f"{at}: a {t_val.__module__}.{t_val.__qualname__} leaves {missing} unset, "
+                        "which has no form an identity can state"
+                    )
+                return [
+                    "object",
+                    self.visit(t_val, at, entry),
+                    [[name, self.visit(getattr(value, name), f"{at}.{name}", entry)]
+                     for name in sorted(names)],
+                ]
         if (conv := _converter(value)) is not None:
             conv_fn, takes_self, takes_field = conv
             return ["converter", self.visit(conv_fn, f"{at}'s converter", entry), takes_self, takes_field]
         if _stateless(value):
             return ["stateless", self.visit(t_val, f"{at} (its type)", entry)]
-        raise Unestablished(f"{at}: a {t_val.__module__}.{t_val.__qualname__} has no form an identity can state")
+        raise Unestablished(
+            f"{at}: a {t_val.__module__}.{t_val.__qualname__} has no form an identity can state"
+        )
 
     def _statement(self, value, at: str, entry: tuple[type | None, frozenset[str]]) -> JSON:
         if (computed := self._computed(value, at, entry)) is not None:
@@ -1205,7 +1225,10 @@ class _WholeWalker:
             return self._own(value, at, entry)
         if (rule := _wrapping(value, at)) is not None:
             kind, parts = rule
-            return [kind, [[name, self.visit(part, f"{at} (its {name})", entry)] for name, part in parts.items()]]
+            return [
+                kind,
+                [[name, self.visit(part, f"{at} (its {name})", entry)] for name, part in parts.items()],
+            ]
         if isinstance(value, type) and "_dew_made" in vars(value):
             return ["made class", self.visit(vars(value)["_dew_made"], f"{at} (what made it)", entry)]
         if (named := _named(value, at)) is not None:
@@ -1239,18 +1262,23 @@ def stated_with_stats(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *
 
 
 def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed: bool = False,
-           whole: bool = False) -> JSON:
+           whole: bool = False, legacy: Literal["whole", "shared"] | None = None) -> JSON:
     """`value` as a canonical versioned identity string (`canon:v4:<blake3>`) equal in every process that
     holds an equal value, computed in `O(V + E + B)` via Rime (`dew._rime.CanonSession`).
 
-    With `whole`, writes the legacy expanded JSON form (`dew._canonical.whole`) for pre-plan-18 data
-    position resumption (`dew.data.plan`)."""
-    if whole:
+    With `whole` (or `legacy="whole"`), writes the legacy expanded JSON form (`dew._canonical.whole`) for
+    pre-plan-18 data position resumption; with `legacy="shared"`, writes the plan-18 shared canonical JSON
+    form (`dew._canonical.canonical`) for plan-18 data position resumption (`dew.data.plan`)."""
+    mode = "whole" if whole else legacy
+    if mode is not None:
+        if mode not in ("whole", "shared"):
+            raise ValueError(f"unknown legacy stated mode: {mode!r}")
         token = _INSTALLED.set(installed)
         try:
             walker = _WholeWalker(known, installed)
             root = walker.visit(value, at)
-            return written_whole(root, walker.graph, walker.markers)
+            return (written_whole(root, walker.graph, walker.markers)
+                    if mode == "whole" else legacy_canonical(root, walker.graph))
         finally:
             _INSTALLED.reset(token)
     digest, _ = stated_with_stats(value, at, known, installed=installed)

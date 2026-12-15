@@ -84,6 +84,7 @@ class ArchitectureRawDict(TypedDict):
     whole_reduction_requests_per_clock: float | None
     pair_reduction_requests_per_clock: float | None
     l2_reduction_bytes_per_clock: float | None
+    l2_shares_reductions: bool
     control: Control | None
     tma: bool
     dependent_launch: bool

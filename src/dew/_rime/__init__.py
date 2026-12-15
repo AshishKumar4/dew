@@ -1199,10 +1199,10 @@ class _RegionEncoder:
     def _typed_scalar_le_bytes(value: float | complex, dtype) -> bytes:
         import numpy as np
 
-        arr = np.asarray(value, dtype=np.dtype(dtype))
-        if arr.dtype.byteorder == ">" or (arr.dtype.byteorder == "=" and sys.byteorder == "big"):
-            arr = arr.byteswap()
-        return arr.tobytes()
+        scalar = np.asarray(value, dtype=np.dtype(dtype))
+        if scalar.dtype.byteorder == ">" or (scalar.dtype.byteorder == "=" and sys.byteorder == "big"):
+            scalar = scalar.byteswap()
+        return scalar.tobytes()
 
     def _jax_flattree_or_literal_meta(self, cur) -> tuple[int, bytes, list[int]] | None:
         from jax._src import flattree, literals

@@ -19,15 +19,7 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from dew._rime import facts as unit_cost
 from dew.nn import categorical
 from dew.nn.kernels import generation, grouped_launch, selection, targets, tuning, xla_products
-from dew.nn.kernels.templates import (
-    bundles,
-    mosaic,
-    mosaic_sm100,
-    outputs,
-    resources,
-    rings,
-    tail as tail_of,
-)
+from dew.nn.kernels.templates import bundles, mosaic, mosaic_sm100, outputs, resources, rings, tail as tail_of
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import derivation, launched_whole
 from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, typed
