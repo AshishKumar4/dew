@@ -165,7 +165,7 @@ class _Functions:
             if name == "stablehlo.custom_call":
                 target = ir.StringAttr(op.attributes["call_target_name"]).value
                 kind = custom_call_kind(target)
-                if kind == "mosaic_gpu":
+                if kind in ("mosaic_gpu", "triton"):
                     return stated_flops(ir.DictAttr(op.attributes["mhlo.backend_config"])) or 0.0
                 if kind == "mosaic_tpu":
                     return _tpu_config(op.attributes).get("cost_estimate", {}).get("flops") or 0.0
