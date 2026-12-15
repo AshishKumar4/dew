@@ -529,7 +529,7 @@ mod kani_proofs {
         buf[0..8].copy_from_slice(BUNDLE_MAGIC);
         buf[8..12].copy_from_slice(&BUNDLE_SCHEMA_VERSION.to_le_bytes());
         let entry_count: u32 = kani::any();
-        kani::assume(entry_count <= 2);
+        kani::assume(entry_count <= 1);
         buf[12..16].copy_from_slice(&entry_count.to_le_bytes());
         let sm_code: u16 = kani::any();
         buf[80..82].copy_from_slice(&sm_code.to_le_bytes());

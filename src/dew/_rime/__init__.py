@@ -1313,14 +1313,24 @@ class _RegionEncoder:
                     slots.append(raw_slots)
             else:
                 slots.extend(s for s in raw_slots if s not in ("__weakref__", "__dict__"))
-        names = [*slots, *vars(cur)] if hasattr(cur, "__dict__") else slots
-        if not names or any(not hasattr(cur, name) for name in names):
+        inst_dict = None
+        with contextlib.suppress(TypeError):
+            inst_dict = vars(cur)
+        names = [*slots, *inst_dict] if inst_dict is not None else slots
+        if not names:
             return None
+        missing = object()
+        values: list[tuple[str, object]] = []
+        for name in sorted(dict.fromkeys(names)):
+            val = getattr(cur, name, missing)
+            if val is missing:
+                return None
+            values.append((name, val))
         tag = f"jax:{kind.__module__}.{kind.__qualname__}".encode()
         field_nodes: list[int] = []
-        for name in sorted(dict.fromkeys(names)):
+        for name, val in values:
             fn_id = self._param_session.alloc_node(_NK_NAMED_FIELD, name.encode())
-            self._param_session.set_children(fn_id, [self._intern_param(getattr(cur, name))])
+            self._param_session.set_children(fn_id, [self._intern_param(val)])
             field_nodes.append(fn_id)
         return _NK_RECORD, tag, field_nodes
 

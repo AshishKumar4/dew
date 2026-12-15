@@ -73,11 +73,32 @@ struct EdgeSortKey {
 #[inline]
 fn bytes32_cmp(a: &[u8; 32], b: &[u8; 32]) -> i8 {
     let mut i = 0usize;
-    while i < 32 {
-        if a[i] < b[i] {
+    while i < 4 {
+        let base = i * 8;
+        let wa = u64::from_be_bytes([
+            a[base],
+            a[base + 1],
+            a[base + 2],
+            a[base + 3],
+            a[base + 4],
+            a[base + 5],
+            a[base + 6],
+            a[base + 7],
+        ]);
+        let wb = u64::from_be_bytes([
+            b[base],
+            b[base + 1],
+            b[base + 2],
+            b[base + 3],
+            b[base + 4],
+            b[base + 5],
+            b[base + 6],
+            b[base + 7],
+        ]);
+        if wa < wb {
             return -1;
         }
-        if a[i] > b[i] {
+        if wa > wb {
             return 1;
         }
         i += 1;
@@ -1087,7 +1108,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(34)]
+    #[kani::unwind(6)]
     fn verify_heapsort_edge_keys_4elems() {
         let mut arr = [
             EdgeSortKey {

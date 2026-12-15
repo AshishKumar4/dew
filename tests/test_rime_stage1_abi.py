@@ -485,7 +485,9 @@ def test_region_aval_placement_and_typed_axes() -> None:
     k_host = _capture_aval(base_aval.update(memory_space=jax.memory.Space.Host))
     k_lay01 = _capture_aval(base_aval.update(layout=Layout((0, 1))))
     k_lay10 = _capture_aval(base_aval.update(layout=Layout((1, 0))))
+    k_lay_tiled = _capture_aval(base_aval.update(layout=Layout((0, 1), tiling=((8, 128),))))
     k_lay_auto = _capture_aval(base_aval.update(layout=Layout.AUTO))
+    assert k_lay_auto == k_base
     k_spec_unred = _capture_aval(
         base_aval.update(sharding=NamedSharding(m2, P("data", None, unreduced={"x"})))
     )
@@ -502,7 +504,7 @@ def test_region_aval_placement_and_typed_axes() -> None:
         base_aval.update(manual_axis_type=jax.sharding.ManualAxisType(reduced=frozenset({"m"})))
     )
     assert len({
-        k_base, k_host, k_lay01, k_lay10, k_lay_auto,
+        k_base, k_host, k_lay01, k_lay10, k_lay_tiled,
         k_spec_unred, k_spec_red, k_mat_var, k_mat_unred, k_mat_red,
     }) == 10
 

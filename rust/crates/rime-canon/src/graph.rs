@@ -791,8 +791,8 @@ mod tests {
         // Equal acyclic keys (e.g. two distinct `float("nan")` dict keys) paired with cyclic
         // values whose 1-hop discriminators coincide MUST also trigger `unordered_cyclic_tie`.
         let mut nan_a = CanonArena::new();
-        let nan1 = nan_a.alloc_node(NodeKind::Float, b"nan");
-        let nan2 = nan_a.alloc_node(NodeKind::Float, b"nan");
+        let nan1 = nan_a.alloc_node(NodeKind::FloatBits, b"nan");
+        let nan2 = nan_a.alloc_node(NodeKind::FloatBits, b"nan");
         let mut mk_val = |lbl_b: &[u8]| -> NodeId {
             let outer = nan_a.alloc_node(NodeKind::Sequence, b"list");
             let inner = nan_a.alloc_node(NodeKind::Sequence, b"list");

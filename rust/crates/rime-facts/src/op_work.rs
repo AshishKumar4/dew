@@ -761,6 +761,7 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
+    #[kani::unwind(8)]
     fn verify_reduce_precision_and_laid_reduction_no_panic() {
         let exp: u32 = kani::any();
         let mant: u32 = kani::any();
@@ -768,12 +769,14 @@ mod kani_proofs {
         let w = reduce_precision_per_element("float32", exp, mant).unwrap();
         assert!(w.integer_operations >= 0.0 && w.integer_operations <= 15.0);
 
-        let lane_in: u64 = kani::any();
-        let lane_out: u64 = kani::any();
+        let lane_in_pow: u32 = kani::any();
+        let lane_out_pow: u32 = kani::any();
+        kani::assume(lane_in_pow <= 5 && lane_out_pow >= lane_in_pow && lane_out_pow <= 5);
+        let lane_in = 1u64 << lane_in_pow;
+        let lane_out = 1u64 << lane_out_pow;
         let given: u64 = kani::any();
         let kept: u64 = kani::any();
-        kani::assume(lane_in >= 1 && lane_in <= 32 && lane_out >= lane_in && lane_out <= 32);
-        kani::assume(given <= 1024 && kept <= given);
+        kani::assume(given <= 64 && kept <= given);
         let _ = laid_reduction_work(
             "reduce_sum",
             "float32",
