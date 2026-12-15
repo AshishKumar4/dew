@@ -15,7 +15,7 @@ from jax.experimental import pallas as pl
 from jax.extend import core as jax_core
 
 from dew.nn import programs
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, launches
 from dew.nn.kernels.templates import (
     attention_algebra as algebra,
     attention_gradient as gradient,
@@ -679,10 +679,6 @@ def step_live_tiles(block_q: int, block_k: int, *, spec: algebra.Forward, backwa
     return ((tile, jnp.float32),) * count
 
 
-CUDA_GRID_Z_MAX = 65_535
-"""Maximum extent of CUDA `gridDim.z`, where Mosaic GPU maps the leading axis of a 3D `grid`."""
-
-
 def kv_working_bytes(keys: int, width: int, value_width: int, k_dtype, v_dtype, *, group: int) -> int:
     """Per-query-head K/V bytes streamed by a `q_tiles` launch (`group` query heads share one KV head)."""
     return keys * (width * jnp.dtype(k_dtype).itemsize + value_width * jnp.dtype(v_dtype).itemsize) // group
@@ -718,12 +714,14 @@ def launch_grid(family: mosaic.Family, heads: int, batch: int, tiles: int, tile_
                 causal: bool, working_bytes: int = 0, unit: int = 1
                 ) -> tuple[tuple[int, int, int], tuple[str, str, str]]:
     """3D launch grid and axis names (L2-grouped head tiles on causal register-budgeted GPU launches)."""
-    if causal and family.budgets_registers and tiles <= CUDA_GRID_Z_MAX and batch <= CUDA_GRID_Z_MAX:
+    # Its tiles along z and its batch along y (Mosaic GPU's leading axes of a 3D grid), within CUDA's grid.
+    most = launches.CUDA_GRID[2]
+    if causal and family.budgets_registers and tiles <= most and batch <= most:
         l2 = generation.gpu_target().l2_bytes if working_bytes > 0 else None
         total = batch * heads
         if l2 is not None and total * working_bytes > l2:
             group_heads = _l2_head_group(total, l2 // working_bytes, unit)
-            if group_heads > 1 and total // group_heads <= CUDA_GRID_Z_MAX:
+            if group_heads > 1 and total // group_heads <= most:
                 return (total // group_heads, tiles, group_heads), ("groups", tile_name, "local_heads")
             return (heads, batch, tiles), ("heads", "batch", tile_name)
         return (tiles, batch, heads), (tile_name, "batch", "heads")
