@@ -41,11 +41,11 @@ def survived_validation(args) -> dict:
             raise RuntimeError("a row's token count this rank cannot read")
         return counted(objective, held, tokens)
 
-    def unplaced(evaluator, state, shardings):
+    def unplaced(self, state, shardings):
         if jax.process_index() == 1 and failed == ["counted"]:
             failed.append("averaged")
             raise RuntimeError("an average this rank cannot bring to its devices")
-        return averaged(evaluator, state, shardings)
+        return averaged(self, state, shardings)
 
     evaluation._counted_tokens, evaluation.Evaluator.averaged = failing, unplaced
     trainer = token_trainer(args.name, args.out.parent, fsdp=1, seq_len=args.seq_len, checkpoints=None)

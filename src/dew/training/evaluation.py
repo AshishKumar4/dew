@@ -270,11 +270,11 @@ class Evaluation:
         collective. An in-flight device failure requires ending the distributed runtime."""
         from dew.data.compile import held
         from dew.nn.inputs import request_key
-        key = request_key(key)
+        requested = request_key(key)
         if episodic(batches):
             # A policy flies off the mesh, reading a stage-local store as its layers (`off_stages`).
-            return cls._episodes(batches, averaged if averaged is not None else variables, key=key, step=step,
-                                 schedule_step=schedule_step, updates=updates, split=split, warm=warm,
+            return cls._episodes(batches, averaged if averaged is not None else variables, key=requested,
+                                 step=step, schedule_step=schedule_step, updates=updates, split=split, warm=warm,
                                  metrics=metrics or batches.metrics, training=training)
         if isinstance(batches, Dataset):
             batches = held(batches, objective=objective.data())
@@ -295,7 +295,7 @@ class Evaluation:
             return jax.random.wrap_key_data(words, impl=jax.random.key_impl(key))
 
         # Each a rank's own work, agreed before any collective after it: a failure one rank meets, the pool's.
-        key = agreed("evaluation key placement", lambda: placed(key))
+        key = agreed("evaluation key placement", lambda: placed(requested))
         event_step, context, event_words, training_scores = _event(
             key, step, schedule_step, averaged, training, updates)
         score_key, preview_key = agreed("evaluation keys folded", lambda: (
@@ -1391,7 +1391,7 @@ class Evaluator[L, E]:
         self.display.status("evaluating")
         mesh = self.mesh
 
-        def weighed() -> tuple[Variables, Variables | None, jax.Array]:
+        def weighed() -> tuple[Variables | None, Variables | None, jax.Array]:
             # The weights each rank brings to its devices (a host EMA's, a host-owned state's snapshot), its
             # own work, agreed before the evaluation's first collective: a rank's failure is the pool's.
             params, averaged, key = state.variables, self.averaged(state, shardings), state.key
