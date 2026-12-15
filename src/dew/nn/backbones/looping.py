@@ -27,7 +27,7 @@ of every pass the loop's `steps` allow, each pass a branch of `lax.cond` (`lax.s
 where its step is below the count, skipped otherwise, and before the cut the count's last passes leave,
 run passing no gradient back; one program for every count, each skipped pass costing nothing.
 
-An inference call's passes stop under an exit threshold at its gate (`loop_stopping.RowStop`, `_gate_stop`),
+An inference call's passes stop under an exit threshold at its gate (`loop_stopping.RowStop`, `gate_stop`),
 its state, schedule and compaction `loop_stopping`'s: the drivers here hand it their passes, exits and
 caches (`_Passes.stopping`). A caller stopping rows by a rule of its own drives the loop's pieces itself
 (`LoopPiece`).
@@ -101,7 +101,7 @@ from ..pass_rules import (
     walked_moved,
     walked_point,
 )
-from ..precision import at_least_fp32, softplus
+from ..precision import at_least_fp32
 from ..protocols import (
     COPIES,
     EXIT_PASSES,
@@ -130,17 +130,19 @@ from ..sharding import (
 from .decoder_stack import BY_CALL, WRITTEN, Loop, PassView, SharedPassView, banked_collections
 from .layer_names import group_layers
 from .loop_stopping import (
-    NEVER_EXITS,
     PassExit,
     RowStop,
     Stopped,
     Stopping,
     compactable,
     compacted,
+    exit_choice,
+    exit_log_distribution,
+    gate_stop,
     sown_switch,
     stopped_on,
 )
-from .loop_window import counted_branch, cut_window, window_taken
+from .loop_window import counted_branch, cut_window, sown_where, window_taken
 
 
 def _preamble(model, loop: Loop, x, injected, *, stop: bool, normed=None, theta=None):
@@ -194,37 +196,11 @@ def _theta(model, loop: Loop, steps: range, *, rows: bool = False):
                         held)
 
 
-def exit_log_distribution(logits: Sequence[jax.Array]) -> jax.Array:
-    """The log of each token's probability of exiting at each pass `[passes, B, S]`, from every pass's
-    exit-gate logit `[B, S, 1]`: a pass's its hazard `sigmoid(logit)` times the chance no pass before it
-    exited, the last pass's that chance after them all, its own logit read for nothing (Ouro's exit pdf,
-    OuroForCausalLM.forward). Summed from the logits' log-sigmoids in at least fp32, so a hazard that
-    rounds to one leaves the passes after it a finite log probability, whose gradient stays finite,
-    where the probability's own log would be log 0; a loop of one pass exits there surely."""
-    hazards = jnp.stack(logits)[:-1, ..., 0].astype(at_least_fp32(logits[0].dtype))
-    kept = jnp.cumsum(-softplus(hazards), axis=0)
-    before = jnp.concatenate([jnp.zeros_like(logits[0][None, ..., 0], kept.dtype), kept])
-    return before + jnp.concatenate([-softplus(-hazards), jnp.zeros_like(before[:1])])
-
-
 EXIT_ENTROPY = 0.1
 """The exit objective's entropy weight β (`exit_objective`) a run that draws a fresh exit gate trains it under
 where it states none: Ouro's for its first pretraining stage, which trained its gates from their
 initialization, before it lowered β to 0.05 for the stages after (arXiv 2510.25741 v4, section 4.3.1 and its
 training table)."""
-
-
-def never_exiting(logits: Sequence[jax.Array], ran: Sequence[jax.Array | bool]) -> tuple[jax.Array, ...]:
-    """Every pass's exit-gate `logits` (`Looped.exit_passes`), each earlier pass's at `NEVER_EXITS` where it
-    did not run (`ran`, a count of passes given per call, `run_loop`'s `passes`): its share the last
-    pass's, the pass the count stops at. A gate's last logit, the stack's own output's, is that pass's,
-    which always runs."""
-    if not logits or all(each is True for each in ran):
-        return tuple(logits)
-    if len(logits) - len(ran) not in (0, 1):
-        raise ValueError(f"{len(logits)} exit-gate logits for {len(ran)} passes' exits")
-    return (*(jnp.where(valid, logit, jnp.asarray(NEVER_EXITS, logit.dtype))
-              for logit, valid in zip(logits[:len(ran)], ran, strict=True)), *logits[len(ran):])
 
 
 def exit_objective(pass_losses: Sequence[jax.Array], logits: Sequence[jax.Array], entropy_weight: float,
@@ -239,43 +215,6 @@ def exit_objective(pass_losses: Sequence[jax.Array], logits: Sequence[jax.Array]
     expected = jnp.sum(chances * jnp.stack(pass_losses).astype(dtype), axis=0)
     entropy = -jnp.sum(chances * log_chances, axis=0)
     return expected - jnp.asarray(entropy_weight, dtype) * entropy, expected, entropy
-
-
-def exit_choice(logits: Sequence[jax.Array], threshold: float) -> jax.Array:
-    """The pass each token exits at under `threshold` (`Loop.exit_threshold`), from the exit-gate logits
-    of every pass before the last: the first whose cumulative exit probability
-    (`exit_log_distribution`) reaches it (`reached`), the last pass (`len(logits)`) where none before it does
-    (OuroForCausalLM.forward's `exit_threshold`). Each pass's reach is read from its own and the earlier
-    passes' logits alone, as a loop stopping its passes reads it (`_Passes.stopping`)."""
-    choice = jnp.full(logits[0].shape[:-1], len(logits))
-    for index in reversed(range(len(logits))):
-        choice = jnp.where(reached(logits[:index + 1], threshold), index, choice)
-    return choice
-
-
-def reached(logits: Sequence[jax.Array], threshold: float) -> jax.Array:
-    """Whether each token's cumulative exit probability through the last pass of `logits` (each earlier
-    pass's and its own exit-gate logit) reaches `threshold`: its chance of exiting at one of them
-    (`exit_log_distribution`, the pass after them read for nothing), summed."""
-    chances = jnp.exp(exit_log_distribution([*logits, logits[-1]]))
-    return jnp.sum(chances[:-1], axis=0) >= threshold
-
-
-def _gate_stop(loop: Loop) -> RowStop:
-    """The stop a loop under an exit threshold runs at (`Loop.exit_threshold`): after every pass but the
-    last, the tokens whose cumulative exit probability through it reaches the threshold (`reached`, as
-    `exit_choice` reads it), a row's alike where its gate pools the row (`Loop.exit_by='row'`)."""
-    assert loop.exit_threshold is not None, "a gate stops at its threshold"
-    return RowStop(functools.partial(_gate_reached, threshold=loop.exit_threshold),
-                   frozenset(range(1, loop.steps)), slotted=True)
-
-
-def _gate_reached(exits: Sequence[PassExit], *, threshold: float) -> jax.Array:
-    logits = []
-    for held in exits:
-        assert held.logit is not None, "a gate's stop reads each exit's gate logit"
-        logits.append(held.logit)
-    return reached(logits, threshold)
 
 
 def damped(x, out, steps: int):
@@ -800,9 +739,8 @@ def refuse_unexiting_reads(loop: Loop, owner: str) -> None:
 
 def _exit_state(model, x, step: int, *, train: bool, decode: bool, store=None, ran=None, **inputs):
     """A loop's pass `step`'s exit state (from 0): its output, or the coda run on it in the pass's own
-    cache (`exit_offset`), its layers reading the pass's publications (`store`, a copy). With `ran`
-    (whether a count given per call ran a later pass), what its coda sows of its weights' use (`BY_CALL`)
-    zero where none did, as a skipped pass's is (`sown_switch`), which its readers weigh by (`ROUTER_RAN`)."""
+    cache (`exit_offset`), its layers reading the pass's publications (`store`, a copy); what its coda sows
+    of its weights' use (`BY_CALL`) zero where `ran` is false (`sown_where`)."""
     loop, layers = model.loop, model.num_layers
     _, end = loop.span(layers)
     if end == layers:
@@ -813,12 +751,10 @@ def _exit_state(model, x, step: int, *, train: bool, decode: bool, store=None, r
         return _part(module, x, span=(end, layers), train=train, decode=decode,
                      kv_store=None if store is None else dict(store), **inputs)
 
-    sown = () if ran is None else tuple(name for name in BY_CALL if model.is_mutable_collection(name))
-    if sown:
+    if ran is not None:
         # Inside the pass's view each collection holds what this coda sows alone (`PassView.inside`).
-        def unpublished(variables):
-            return jax.tree.map(lambda leaf: jnp.where(ran, leaf, jnp.zeros_like(leaf)), variables)
-        pass_coda = nn.map_variables(pass_coda, sown, mutable=True, trans_out_fn=unpublished)
+        sown = tuple(name for name in BY_CALL if model.is_mutable_collection(name))
+        pass_coda = sown_where(pass_coda, sown, ran)
 
     coda = nn.map_variables(pass_coda, mapped_collections=WRITTEN, trans_in_fn=view.inside,
                             trans_out_fn=view.outside, mutable=True)
@@ -938,8 +874,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
         x, exited, held, stopped, first_exit = _placed_passes(
             model, every_pass, x, inputs, left, (passes, refining), gathered, train=train)
         if first_exit is not None:
-            # The first pass's exit, outside the passes and their gathered region, over the publications
-            # it left where the coda reads the block's, else the prelude's (`first_exit_apart`).
+            # The first pass's exit, outside the passes and their region (`first_exit_apart`).
             state, published = first_exit
             _first_exit(model, state, left if published is None else published, passes=passes, train=train,
                         **inputs)
@@ -1121,30 +1056,23 @@ def loop_gathers(loop: Loop, planned: bool | None = None) -> bool:
 
 
 def first_exit_apart(loop: Loop) -> bool:
-    """Whether a call that keeps no cache runs `loop`'s first pass's exit once after its passes, outside them
-    (`run_loop`, `_first_exit`): the one earlier exit it scores (`Loop.exits` of `(0,)`, a loss weighing
-    its first pass beside its last), which reads the state the first pass left before any later one runs.
-    Its coda and final norm then ride none of the later passes' programs, which run as one run alike in
-    their exits (`_Passes.exit_runs`: a count's held passes and window, `loop_window.cut_window`), nor their
-    gathered region (`gathered_span`, `gathered_reads`). One block's loop of later passes."""
+    """Whether a call keeping no cache runs `loop`'s first pass's exit once after its passes (`_first_exit`):
+    the one earlier exit it scores (`Loop.exits` of `(0,)`), read off the state the first pass left. Its coda
+    then rides neither the later passes, one run alike in their exits (`loop_window.cut_window`), nor their
+    gathered region (`gathered_span`). One block's loop."""
     return loop.exits == (0,) and loop.blocks is None and loop.steps > 1
 
 
 def _exits_inside(loop: Loop) -> bool:
-    """Whether a pass of `loop` before the last exits inside the passes (`Loop.exiting`): every exit but a
-    first pass's run after them (`first_exit_apart`)."""
+    """Whether a pass before the last exits inside the passes (`Loop.exiting`, but `first_exit_apart`)."""
     return loop.exiting and not first_exit_apart(loop)
 
 
 def _first_exit(model, x, store, *, passes, train: bool, **inputs) -> None:
-    """The first pass's exit run once after the passes (`first_exit_apart`), from its state `x` over the
-    publications `store` (its own where the coda reads the block's, else the prelude's): its coda in its own
-    collections (`_exit_state`) and its normed state sown as an exit inside the passes sows its own
-    (`_Passes.sown`). Cut from the block's gradient where the cut stops it (`Loop.backprop_steps` of fewer
-    passes than run, a pass at or before the cut exiting stopped: `_Passes.fixed`, `counted_branch`), its
-    coda and norm still trained by it. Under a count given per call (`passes`), an exit where the count runs a
-    later pass, sown beside whether it did (`ran`, `_sown_exits`), its state zero and what its coda sows of
-    its weights' use zero where none ran, as a skipped pass's are."""
+    """The first pass's exit run once after the passes (`first_exit_apart`) from its state `x` over the
+    publications `store`, its coda in its own collections, sown as `_Passes.sown` sows an exit: stopped where
+    the cut stops it (a pass at or before the cut, `counted_branch`), and under a count given per call
+    (`passes`) sown beside whether a later pass ran (`ran`), its state and sows zero where none did."""
     loop = model.loop
     count = loop.steps if passes is None else passes
     ran = None if passes is None else passes > 1
@@ -1579,16 +1507,13 @@ class _Passes:
     a chunk of passes `[n, ...]` cut from the gradient (`REFINEMENT`'s `estimates`); None where none is
     collected."""
     gathered: bool = False
-    """Whether the passes read their block gathered (`_placed_passes`): each matrix's gradient every device's
-    partial sum, reduced once after them, so no reduction lies in a pass's backward for a switch to hold
-    inside their loop (`loop_window.window_passes`)."""
+    """Whether the passes read their block gathered (`_placed_passes`), each matrix's gradient a partial sum
+    reduced once after them, none in a pass's backward (`loop_window.window_passes`)."""
     first_exit: tuple | None = None
-    """Under `exits_apart`, what the first pass's exit reads, which `run_loop` runs after the passes
-    (`_first_exit`): the first pass's state, and the publications it left where the coda reads the block's
-    (`_coda_reads_block`), else None."""
+    """What the first pass's exit run after the passes reads (`_first_exit`): its state, and the publications
+    it left where the coda reads the block's (`_coda_reads_block`), else None."""
     exits_apart: bool = dataclasses.field(init=False)
-    """Whether the first pass's exit, the one earlier exit, runs after the passes (`first_exit_apart`): a call
-    that keeps no cache, whose exit's cache entries a decode writes in pass order."""
+    """Whether the first pass's exit runs after the passes (`first_exit_apart`, a call keeping no cache)."""
     exiting: bool = dataclasses.field(init=False)
     """Whether a pass before the last exits inside the passes (`Loop.exiting`, but an exit run apart)."""
     span: tuple[int, int] = dataclasses.field(init=False)
@@ -1611,7 +1536,7 @@ class _Passes:
     """Whether the passes stop where every real token has stopped (`stopping`)."""
     halt: RowStop | None = dataclasses.field(init=False)
     """The stop the passes run under where they stop (`stops`): the call's own, or under an exit threshold its
-    gate's (`_gate_stop`)."""
+    gate's (`gate_stop`)."""
     compacts: bool = dataclasses.field(init=False)
     """Whether a stopping pass runs over the rows still looping alone where its call allows (`compactable`,
     `compacted`)."""
@@ -1633,7 +1558,7 @@ class _Passes:
         # exiting passes' (`stopping`); over per-pass caches every pass runs (`Loop` doc).
         gated = self.exit_states and (not self.decode or (loop.shared_cache and self.gates_block))
         self.stops = not self.train and loop.steps > 1 and gated
-        self.halt = _gate_stop(loop) if self.stops else None
+        self.halt = gate_stop(loop) if self.stops else None
         # Scoring stopping by row runs a pass over its rows still looping alone where its call allows
         # (`compactable`): a decision model's scoring opens the exit passes alone
         # (`DecisionModel.exit_logits`), sown once over every row after the passes.

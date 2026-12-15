@@ -74,7 +74,8 @@ from dew.data.chat import ROLES_KEY, Role
 from dew.inference import TextGeneration
 from dew.inference.tasks import Processor, TextSettings, processor_settings
 from dew.inputs import Field, InputSpec
-from dew.nn.backbones.looping import exit_objective, never_exiting, query_weights
+from dew.nn.backbones.loop_stopping import never_exiting
+from dew.nn.backbones.looping import exit_objective, query_weights
 from dew.nn.continuum import feedforward_levels
 from dew.nn.cross_attention import crosses_alone
 from dew.nn.flops import MissingFlopsCount, counted_flops, frozen_training_flops, parameter_flops

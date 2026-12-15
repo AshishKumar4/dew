@@ -1919,21 +1919,22 @@ def test_a_gathered_loops_step_over_four_devices_is_one_devices(case, count):
             yield lambda tree: jax.device_put(tree, layout.shardings(mesh, tree))
 
     def run(placed, tree, ids, cotangent):
-        step = stepping(x64())
+        step = stepping(wide=x64())
         if not placed[0]:
             return step(tree, ids, cotangent, passes)
         with placed_on(placed) as put:
             return step(put(tree), ids, cotangent, passes)
 
-    draw = with_logit_cotangent(drawn(model(False), *COUNTED_TOKENS), VOCAB, 0x7C3)
-    layouts_agree(run, draw, f"a gathered loop over four devices, {case}", four, ((), 1), seeds=GATHERED_SEEDS)
-    assert model(False).gathered_span() == (1, 3)
+    draw = with_logit_cotangent(drawn(model(wide=False), *COUNTED_TOKENS), VOCAB, 0x7C3)
+    layouts_agree(run, draw, f"a gathered loop over four devices, {case}", four, ((), 1),
+                  seeds=GATHERED_SEEDS)
+    assert model(wide=False).gathered_span() == (1, 3)
     window = GATHERED[case].get("backprop_steps")
     if window is None or count is None:
         return
     tree, ids, cotangent = draw(0)
     with placed_on(four) as put:
-        traced = jax.make_jaxpr(scoring(False))(put(tree), ids, cotangent, passes)
+        traced = jax.make_jaxpr(scoring(wide=False))(put(tree), ids, cotangent, passes)
     windows = [eqn for eqn in equations(traced.jaxpr) if eqn.primitive is jax.lax.scan_p
                and eqn.params["length"] == window and any(
                    _handing_on(switch.params["branches"][0].jaxpr)

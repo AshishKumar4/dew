@@ -265,16 +265,22 @@ def _merged(base, own, combine=None) -> dict | tuple | jax.Array | None:
 
 def _masked(looped, function, valid):
     """`function(module)` with what it sows beside its state (its routers' loads, its attention's maxima,
-    captures) zero where `valid` is false, as a skipped pass's are (`sown_switch`): a reader weighs a pass by
-    whether it ran (`ROUTER_RAN`)."""
+    captures) zero where `valid` is false (`sown_where`)."""
     _, mapped = looped.pass_stack(range(1, 2), stacked=True)
-    sown = tuple(collection for collection in mapped
-                 if collection != 'cache' and looped.model.is_mutable_collection(collection))
+    return sown_where(function, tuple(collection for collection in mapped if collection != 'cache'
+                                      and looped.model.is_mutable_collection(collection)), valid)
 
+
+def sown_where(function, collections: tuple[str, ...], valid: jax.Array):
+    """`function(module, *args)` with what it writes into `collections` (each holding its own writes alone, a
+    pass's view's) zero where `valid` is false, as a skipped pass's are (`sown_switch`): a reader weighs a
+    pass by whether it ran (`ROUTER_RAN`)."""
     def dropped(variables):
         return jax.tree.map(lambda leaf: jnp.where(valid, leaf, jnp.zeros_like(leaf)), variables)
 
-    return nn.map_variables(function, sown, trans_out_fn=dropped, mutable=True) if sown else function
+    if not collections:
+        return function
+    return nn.map_variables(function, collections, trans_out_fn=dropped, mutable=True)
 
 
 def _stopped(tree):
