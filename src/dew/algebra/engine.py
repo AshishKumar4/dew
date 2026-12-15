@@ -25,6 +25,7 @@ from jax._src import ad_util
 
 from dew.algebra import _bind, extract, rules, terms
 from dew.algebra.extract import Linear
+from dew.nn import programs
 
 
 @dataclasses.dataclass(frozen=True)
@@ -304,11 +305,31 @@ def counts_exactly(region: terms.Region, operand: terms.Term, dtype, length: int
             and 2 * length <= 2 ** min(limits.nmant + 1, limits.maxexp - 1))
 
 
+def _sums_exactly(params: Mapping, dtype) -> bool:
+    """Whether a product of `params` over two operands of `dtype` is its float32 sums rounded once, which
+    `rules._summed` writes: a float whose every product float32 holds exactly (twice its significand's digits
+    within float32's), multiplied at no fewer digits than its own in one primitive product and summed in
+    float32, precisely, by its mode (`params`' precision, `programs.dot_arithmetic`): an algorithm's by its
+    own facts (`F16_F16_F16` sums in float16, so its product stays); one naming none the backend's choice,
+    float32 sums of a 16-bit float (XLA's, as its DotStrengthReduction writes them), an 8-bit float's
+    accumulation unstated (`terms.contraction_slack`: FP8 fast accumulation); and summed in no order it
+    states (`reduction_order`, which the unordered sum does not keep)."""
+    if dtype is None or not jnp.issubdtype(dtype, jnp.floating) or params.get("reduction_order") is not None:
+        return False
+    digits = jnp.finfo(dtype).nmant + 1
+    if 2 * digits > jnp.finfo(jnp.float32).nmant + 1:
+        return False
+    arithmetic = programs.dot_arithmetic(params.get("precision"), dtype, dtype)
+    if arithmetic is None:
+        return jnp.finfo(dtype).bits == 16
+    return (min(arithmetic.significands) >= digits and arithmetic.accumulation_bits == 32
+            and arithmetic.operations == 1 and not arithmetic.imprecise)
+
+
 def _summed(region: terms.Region) -> list:
-    """The facts each of `region`'s products' sums read (`rules._summed`): where its operands are of one float
-    every product of which float32 holds exactly (twice its significand's bits within float32's), its plan
-    (`sums_plan`) at its operands' shapes, each operand's transpose and broadcast and the sum interned in the
-    region's table; none for any other product."""
+    """The facts each of `region`'s products' sums read (`rules._summed`): where it is its float32 sums
+    rounded once (`_sums_exactly`), its plan (`sums_plan`) at its operands' shapes, each operand's transpose
+    and broadcast and the sum interned in the region's table; none for any other product."""
     sets, shape_vec = _bind.sets, _bind.shape_vec
     facts = []
     planned = {terms.key(term): args for term, _ in region.shapes
@@ -316,9 +337,7 @@ def _summed(region: terms.Region) -> list:
     for args in planned.values():
         index = terms.integer(args[2])
         dtypes = set(region.products[index].operands)
-        dtype = dtypes.pop() if len(dtypes) == 1 else None
-        if dtype is None or not jnp.issubdtype(dtype, jnp.floating) or (
-                2 * (jnp.finfo(dtype).nmant + 1) > jnp.finfo(jnp.float32).nmant + 1):
+        if not _sums_exactly(region.params[index][1], dtypes.pop() if len(dtypes) == 1 else None):
             continue
         shapes = tuple(region.shape(operand) for operand in args[:2])
         plan = sums_plan(region.params[index][1]["dimension_numbers"], *shapes)

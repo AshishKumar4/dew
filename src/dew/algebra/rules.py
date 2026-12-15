@@ -718,7 +718,9 @@ def _summed() -> tuple[RuleFamily, ...]:
     8-bit float's, summed in float32 and rounded to its own once), as its sums (`engine.sums_plan`): each
     operand widened to float32, laid out first where its axes keep no order the other's and the result's
     keep (`summed_laid`), broadcast to the extent of every axis either holds, the two multiplied and summed
-    over the contracted axes, narrowed back to the product's float (`narrowed`). The same products, each
+    over the contracted axes, narrowed back to the product's float (`narrowed`). Of a product whose mode
+    sums in float32, precisely, and which states no order of its sums (`engine._sums_exactly`: none in
+    float16, as `F16_F16_F16` does, nor `linear`). The same products, each
     exact, summed in float32 in an order the product states none of, rounded once, as XLA's own strength
     reduction writes a vector's product (`DotStrengthReduction`,
     xla/backends/gpu/hlo/transforms/dot_strength_reduction.cc): it rounds as the product does. Taken where it
