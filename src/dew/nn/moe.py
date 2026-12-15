@@ -439,6 +439,28 @@ _FIXED: contextvars.ContextVar[FixedRouters | None] = _cache.outside_pricing(
 """The open `fixed_routers` block's findings, None outside one."""
 
 
+_PASS_WEIGHTS: contextvars.ContextVar[jax.Array | None] = contextvars.ContextVar(
+    "dew_router_pass_weights", default=None)
+"""The weights a loop's later pass gives its routers' pass rows (`passed_with`), None outside one."""
+
+
+@contextlib.contextmanager
+def passed_with(weights: jax.Array | None) -> Iterator[None]:
+    """Within the block, a loop's later pass's `weights` over its routers' pass rows (`Router.pass_delta`,
+    `Loop.router_deltas`): `[rows]` a pass's alike over its tokens, or `[..., rows]` a token's own; None,
+    a first pass's, which reads its routers as stored."""
+    token = _PASS_WEIGHTS.set(weights)
+    try:
+        yield
+    finally:
+        _PASS_WEIGHTS.reset(token)
+
+
+def pass_weights() -> jax.Array | None:
+    """The weights the open later pass gives its routers' pass rows (`passed_with`), None outside one."""
+    return _PASS_WEIGHTS.get()
+
+
 @contextlib.contextmanager
 def fixed_routers() -> Iterator[FixedRouters]:
     """Within the block, find the fixed routers a trace trains and whether its loss balances them
@@ -739,6 +761,10 @@ class Router(nn.Module):
 
     kernel_axes: LogicalAxes | None = None
     """Its kernel's logical axes, as its owner declares them where it makes it."""
+    pass_rows: int = 0
+    """The rows of its change on a loop's later passes (`pass_delta`, `Loop.router_deltas`), none for a router
+    no loop repeats."""
+
     def setup(self):
         if self.group_score not in ('top2', 'max'):
             raise ValueError(
@@ -799,6 +825,12 @@ class Router(nn.Module):
         self.kernel = self.param(
             'kernel', declared(normal_kernel(self.init_std, nn.initializers.lecun_normal())['kernel_init'],
                                self.kernel_axes), (self.in_features, self.num_experts), jnp.float32)
+        if self.pass_rows:
+            # A row a later pass of a loop (`Loop.router_deltas`), drawn at zero: a pretrained router routes
+            # every pass as it routed the first.
+            axes = None if self.kernel_axes is None else ('groups', *self.kernel_axes)
+            self.pass_delta = self.param('pass_delta', declared(nn.initializers.zeros, axes),
+                                         (self.pass_rows, self.in_features, self.num_experts), jnp.float32)
         if self.expert_bias:
             self.bias = self.variable(
                 EXPERT_BIAS_COLLECTION, EXPERT_BIAS, declared(jnp.zeros, ('exp',)),
@@ -922,8 +954,19 @@ class Router(nn.Module):
         (`exact_float32`): a top-k choice flips between experts whose logits TF32's rounding moves
         past each other, where the references' float32 routers multiply in IEEE float32. A
         `logit_softcap` caps them (`capped_logits`)."""
-        logits = float32_einsum('...d,de->...e', x.astype(at_least_fp32(x.dtype)), self.kernel,
-                                precision=exact_float32(self.precision))
+        wide, precision = x.astype(at_least_fp32(x.dtype)), exact_float32(self.precision)
+        weights = pass_weights() if self.pass_rows else None
+        kernel = self.kernel
+        if weights is not None and weights.ndim == 1:
+            # A pass's rows alike over its tokens: its change of the kernel, one product.
+            kernel = kernel + jnp.einsum('r,rde->de', weights, self.pass_delta)
+        logits = float32_einsum('...d,de->...e', wide, kernel, precision=precision)
+        if weights is not None and weights.ndim > 1:
+            # A token's own rows (its time's, `ResidualReads.row_weights`), or its row's over each of its
+            # tokens (`[B, 1, rows]`, a refined query's row times): each row's change of its logits.
+            changes = float32_einsum('...d,rde->...re', wide, self.pass_delta, precision=precision)
+            rows = jnp.broadcast_to(weights, (*logits.shape[:-1], weights.shape[-1]))
+            logits = logits + jnp.einsum('...r,...re->...e', rows, changes)
         return capped_logits(logits, self.logit_softcap)
 
     def _activated(self, logits):
@@ -2165,6 +2208,8 @@ class SparseMLP(nn.Module):
     latent_norm: Callable[..., nn.Module] | None = None
     dtype: Dtype | None = None
     precision: PrecisionLike = None
+    pass_rows: int = 0
+    """Its router's rows of change on a loop's later passes (`Router.pass_rows`), none outside a loop."""
 
     @nn.nowrap
     def model_flops(self, lengths) -> float:
@@ -2212,7 +2257,8 @@ class SparseMLP(nn.Module):
                            logit_softcap=self.router_softcap, excluded_group_score=self.excluded_group_score,
                            hash_vocab=self.hash_vocab, init_std=self.init_std,
                            # Its experts split as the experts it chooses do.
-                           kernel_axes=("embed", "exp"), precision=self.precision, name='gate')
+                           kernel_axes=("embed", "exp"), precision=self.precision,
+                           pass_rows=self.pass_rows, name='gate')
         width = self.out_features if self.latent_features is None else self.latent_features
         self.experts = ExpertMLP(
             num_experts=self.num_experts, hidden_features=self.hidden_features,

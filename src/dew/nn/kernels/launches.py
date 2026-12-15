@@ -16,7 +16,7 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew.nn import programs
-from dew.nn.kernels.templates import outputs
+from dew.nn.kernels.templates import kernel_names, outputs
 from dew.nn.sharding import checked, computed_from, per_shard
 
 _REGISTERING = threading.Lock()
@@ -227,8 +227,9 @@ def priced_trace(function: Callable, *operands, **keywords) -> jax_core.Jaxpr:
     candidates, `emission.launched_kernels`), with no mesh in context (`programs.meshless`): each launch
     traces as inside the `manual_map` that runs it, never at the caller's mesh, whose automatic axes it
     refuses (`per_shard`: a derivation pricing a gated delta net's chunks under an eight-device FSDP mesh
-    raised there)."""
-    with programs.meshless():
+    raised there). Its kernels' names state their identities as a pricing trace's (`kernel_names.pricing`),
+    which a run's naming them on its own mesh replaces."""
+    with programs.meshless(), kernel_names.pricing():
         return jax.make_jaxpr(function)(*operands, **keywords)
 
 

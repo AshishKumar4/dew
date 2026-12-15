@@ -507,6 +507,9 @@ def prologue_columns(block_q: int, width: int, dtype, hook: Callable, kinds: tup
 
 
 DQ_ROWS = 7
+KEYED_ROWS = 2
+"""The rows an accurate dQ walk carries beside `DQ_ROWS`: its keyed sums' mass and shift
+(`attention_gradient.DqSums.keyed_mass`, `keyed_shift`)."""
 TRAINING_ROWS = 5
 INFERENCE_ROWS = 5
 
@@ -514,35 +517,51 @@ INFERENCE_ROWS = 5
 def _dq_registers(family: mosaic.Family, config: BackwardTiles, width: int, value_width: int, dtype,
                   products: list, held: list, vectors: int, *, accurate: bool, slopes: int) -> int:
     """Structural dQ consumer register proposal: carried dQ (and accurate keyed) sums, step products and
-    cotangents, hook parameters/slopes, hardware product fragments, and per-query rows."""
+    cotangents, hook parameters/slopes, hardware product fragments, per-query rows, and the walk's control
+    where its products read shared memory into its registers (`_dq_control`)."""
     block_q, block_k = config.block_q, config.block_k
     logits = (block_q, block_k, jnp.float32)
-    products = products[:2]
+    # An accurate step's keyed parts (`attention_gradient.keyed_terms`), formed from its weights while its
+    # cotangents' logits are live and held until their products issue past dQ's.
+    keyed = [(block_q, block_k, dtype)] if accurate else []
+    products = products[:2] + keyed
     pullback = products[1:] + [logits] * slopes + held
     carried = [(block_q, width // config.columns, jnp.float32)] * (2 if accurate else 1)
     cotangents = [logits, (block_q, block_k, dtype)]
-    rows = DQ_ROWS * family.row_registers(block_q, jnp.float32)
+    rows = (DQ_ROWS + (KEYED_ROWS if accurate else 0)) * family.row_registers(block_q, jnp.float32)
     fragments = _products(
         family, dtype,
         resources.Product(block_q, width, block_k, beside=[logits], transposed=True, source="keys"),
         resources.Product(block_q, value_width, block_k,
                           beside=[logits] * 2, transposed=True, source="values"),
         resources.Product(block_q, block_k, width // config.columns,
-                          beside=cotangents[1:], held=True, source="keys"),
+                          beside=cotangents[1:] + keyed, held=True, source="keys"),
         narrow=config.narrow)
     hooked = [logits] * slopes + held
     if accurate and family.operands_in_registers:
         right = resources.operand_fragments(family, block_q, block_k, width // config.columns,
                                             resources.OperandRead(dtype, parts=0),
                                             resources.OperandRead(dtype, retained=True))
-        fragments.append([cotangents[0], logits, cotangents[1], *right, *hooked])
+        fragments.append([cotangents[0], logits, cotangents[1], *keyed, *right, *hooked])
     if jnp.dtype(dtype) == jnp.dtype(jnp.float16):
         fragments.append([cotangents[0], cotangents[1], cotangents[1],
                           (block_q, width // config.columns, jnp.float32)])
     if accurate and hooked:
-        fragments.append([cotangents[0], logits, *hooked])
-    return (resources.live_registers(family, carried, products, pullback, cotangents, *fragments)
-            + rows + vectors)
+        fragments.append([cotangents[0], logits, *keyed, *hooked])
+    return (resources.live_registers(family, carried, products, pullback, cotangents + keyed, *fragments)
+            + rows + vectors + _dq_control(family))
+
+
+def _dq_control(family: mosaic.Family) -> int:
+    """The registers a dQ consumer holds beside its tiles for its walk's control and its step's operand
+    descriptors where its products read shared memory into accumulators it holds (warpgroup MMA's): a plain
+    mainloop's (`resources.CONTROL_REGISTERS` twice, its step's descriptors too). An H100's dQ consumer at
+    64 x 64 held 50 registers past its tiles' count in its fast form, 71 in its accurate one (192 and 255
+    with 88 bytes spilled at width 128, 162 and an unspilled 248 at width 64); none where its products read
+    registers (mma.sync's, whose fragments its phases count) or scope their sums apart (tcgen05's)."""
+    if family.operands_in_registers or scopes_products(family):
+        return 0
+    return 2 * resources.CONTROL_REGISTERS
 
 
 def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int, value_width: int, dtype, *,

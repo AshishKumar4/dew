@@ -47,6 +47,7 @@ from dew.nn.kernels.templates import (
     ranges,
     report,
     resources,
+    synchronous,
     transfer_work,
 )
 from dew.nn.kernels.templates.cost import (
@@ -706,6 +707,7 @@ class _Counting:
         # each barrier it will wait on: products committed to it, copies arriving on it (`waited`), by the
         # barrier's allocation where the count holds it (`Barrier`).
         self.issued: list[float] = []
+        self.synchronous = synchronous.Synchronous()  # mma.sync's and a fence's (`synchronous`)
         self.landing: dict[Barrier | Groups | jax_core.Var, Chain] = {}
         # Its work since each one-slot cp.async group in flight was committed, which its copy runs under.
         self.tails: dict[Groups, Work] = {}
@@ -743,12 +745,14 @@ class _Counting:
         """A wait the warpgroup's path runs through: products drained (`wgmma_wait`, the oldest past the `n`
         it lets fly), or a barrier's phase (its committed products and copies; else what another warpgroup
         or an earlier trip lands on it, `Arrivals`; else another warpgroup's arrival, a round trip). What
-        lands on a barrier is recorded at commit or copy, by its allocation (`Barrier`, `values`'s). A
-        product waited a trip after it issued waits no path here: its trip's work hid it."""
+        lands on a barrier is recorded at commit or copy, by its allocation (`Barrier`, `values`'s). A product
+        waited a trip after it issued waits no path here: its trip's work hid it. Else `synchronous`'s."""
 
         def barrier(at: int):
             return values[at] if isinstance(values[at], Barrier) else equation.invars[at]
 
+        if (synchronized := self.synchronous.waited(equation, values)) is not None:
+            self.add(Work(chains=(synchronized,)))
         primitive = equation.primitive
         if primitive in _PRODUCTS:
             self.issued.append(_columns(equation))

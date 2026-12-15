@@ -734,6 +734,42 @@ def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name, coun
                                                                  range(1, COUNTED_CAP)]
 
 
+def _skips(jaxpr):
+    """Each switch's first branch (a drawn count's skipped pass, `counted_branch`) in `jaxpr` and every
+    program it calls, forward and transposed alike."""
+    for eqn in jaxpr.eqns:
+        if eqn.primitive.name == "cond":
+            yield eqn.params["branches"][0].jaxpr
+        for param in eqn.params.values():
+            for each in param if isinstance(param, tuple) else (param,):
+                if hasattr(inner := getattr(each, "jaxpr", each), "eqns"):
+                    yield from _skips(inner)
+
+
+def _zeros(branch) -> list:
+    """The type of each zero `branch` fills an output with."""
+    made = {id(out): each for each in branch.eqns for out in each.outvars}
+    return [(value.aval.shape, value.aval.dtype) for value in branch.outvars
+            if (filled := made.get(id(value))) is not None and filled.primitive.name == "broadcast_in_dim"
+            and hasattr(filled.invars[0], "val") and not np.any(filled.invars[0].val)]
+
+
+@pytest.mark.parametrize("name", sorted(COUNTED))
+def test_a_skipped_drawn_pass_writes_no_parameters_zero_in_its_step(name):
+    """A count of passes given per call skips a later pass by a switch whose skipped branch hands its carry
+    on (`_Passes.counted_step`), the parameters' gradients riding it (`pass_rules.gradient_taps`): no
+    switch's skipped branch, forward or transposed, fills an output with a zero of a parameter's type, where
+    the transposed skip wrote a zero gradient of each parameter its pass reads, every one a copy on a GPU
+    (an sm103 looped step's hundreds), and a tap read for its value would have saved each parameter beside
+    the pass's activations."""
+    capped, counted = _capped(name)
+    tree, *rest = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C0)(0)
+    typed = {(leaf.shape, leaf.dtype) for leaf in jax.tree.leaves(tree["params"])}
+    skips = list(_skips(jax.make_jaxpr(counted)(tree, *rest, jnp.int32(2)).jaxpr))
+    filled = [aval for skip in skips for aval in _zeros(skip) if aval in typed]
+    assert skips and not filled, filled
+
+
 def test_a_loop_whose_every_pass_exits_runs_under_a_capture_of_every_method():
     """A capture of every method works for unrolled passes but cannot stack non-arrays under a scan."""
     looped = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), exit_gate=True), dtype="float32")
@@ -944,17 +980,88 @@ def test_a_refined_gathered_loops_query_reads_its_blocks_copies_stacked_as_its_m
     assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(loss)), loss
 
 
+@pytest.mark.parametrize(("rule", "hashed"),
+                         [(None, False), (ResidualReads(1, TimeReads(3)), False), (None, True)],
+                         ids=["plain loop", "residual reads", "hash-routed"])
+def test_a_loops_routers_change_by_pass_from_their_stored_routing(rule, hashed):
+    """A looped MoE decoder whose routers change by pass (`Loop.router_deltas`, `moe.Router.pass_delta`,
+    drawn at zero) routes as the loop without them does, its logits bit for bit, at its drawn parameters,
+    under a plain loop and under residual reads; its changes, moved off zero, move its later passes' routing
+    and its logits, and a step's gradient reaches them, its first pass reading the routers as stored; a
+    hash-routed layer's router alike, which chooses a token's experts by its row of a table and weighs them
+    by its logits (row 16812)."""
+    from test_residual_reads import reached
+
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.moe import EXPERT_BIAS_COLLECTION
+
+    ids = tokens(jax.random.key(1))
+
+    def model(*, deltas: bool):
+        loop = Loop(3, layers=(1, 3), step_norm=False, router_deltas=deltas, rule=rule)
+        return tiny(num_layers=4, loop=loop, mixture=Mixture(experts=4, top_k=2, layers=(1, 2),
+                                                             hash_layers=(1, 2) if hashed else None))
+
+    changing, plain = model(deltas=True), model(deltas=False)
+    variables = nn.unbox(changing.init(jax.random.key(0), ids))
+    if hashed:
+        # Each token's two experts apart, so its weights are its logits' to move.
+        variables = {**variables, EXPERT_BIAS_COLLECTION: jax.tree.map(
+            lambda table: jnp.broadcast_to(jnp.arange(2, dtype=table.dtype), table.shape),
+            variables[EXPERT_BIAS_COLLECTION])}
+
+    def without(tree):
+        return ({name: without(value) for name, value in tree.items() if name != "pass_delta"}
+                if isinstance(tree, dict) else tree)
+
+    logits = changing.apply(variables, ids)
+    held = {**variables, "params": without(variables["params"])}
+    np.testing.assert_array_equal(logits, plain.apply(held, ids))
+
+    def moved(tree, key):
+        if not isinstance(tree, dict):
+            return tree
+        return {name: (jax.random.normal(jax.random.fold_in(key, index), value.shape, value.dtype)
+                       if name == "pass_delta" else moved(value, jax.random.fold_in(key, index)))
+                for index, (name, value) in enumerate(sorted(tree.items()))}
+
+    params = moved(variables["params"], jax.random.key(2))
+    assert np.any(np.asarray(changing.apply({**variables, "params": params}, ids)) != np.asarray(logits))
+    assert reached(changing, variables, variables["params"], ids, "pass_delta")
+
+
+def test_a_loop_whose_routers_change_by_pass_runs_any_count_over_the_rows_it_was_made_with():
+    """A plain loop's routers keep a row of change for each later pass of the count it is made at
+    (`Loop.router_passes`), held when a run sets another (`with_passes`, `Loop.PASSED`): a phase of one, two
+    or four passes runs over the three-pass loop's parameters, a pass past its rows reading the last, and one
+    of three is the loop it was made as (row 16812)."""
+    from dew.nn.backbones.decoder_block import Mixture
+
+    ids = tokens(jax.random.key(1))
+    model = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), step_norm=False, router_deltas=True),
+                 mixture=Mixture(experts=4, top_k=2, layers=(1, 2)))
+    variables = nn.unbox(model.init(jax.random.key(0), ids))
+    for count in (1, 2, 4):
+        assert np.isfinite(np.asarray(model.with_passes(count).apply(variables, ids))).all(), count
+    np.testing.assert_array_equal(model.with_passes(1).with_passes(3).apply(variables, ids),
+                                  model.apply(variables, ids))
+
+
 UNROLLED_SEEDS = 8
 """Paired draws of unrolled training and scanned inference against float64."""
 
 
 @attending("reference")
-@pytest.mark.parametrize("form", ["plain", "adapted", "residual reads", "residual reads over mixed storage"])
+@pytest.mark.parametrize("form", ["plain", "adapted", "residual reads", "residual reads over mixed storage",
+                                  "residual reads by sublayer"])
 def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_scan_computed(form):
     """Check memory and gradient parity for the unrolled and scanned passes. A residual-read loop's scanned
     step runs its first pass's sub-block as one scan of its four layers, as its later passes run the three
     past their first (row 16546), its carry entering as its first layer promotes it: over a bf16 embedding
-    table and fp32 layers of no dtype of their own, fp32 from the first layer on."""
+    table and fp32 layers of no dtype of their own, fp32 from the first layer on; and over six layers read
+    by sub-blocks of three whose feed-forwards read apart (`ResidualReads.sublayers`), each pass's sub-blocks
+    one scan of their period (`SpanReads`), their feed-forwards' rows beside their layers' (`LayerRows`),
+    their attention differenced against the stream before their reads (`differential_attention`)."""
     from model_support import scanning
     from test_residual_reads import moved_reads
 
@@ -963,9 +1070,11 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
     from dew.telemetry.instrumentation import hlo_instructions
 
     reads, mixed = form.startswith("residual reads"), form.endswith("mixed storage")
-    loop = (Loop(3, step_norm=False, rule=ResidualReads(4, TimeReads(3)), sampler="spread")
+    apart = form.endswith("by sublayer")
+    rule = ResidualReads(3 if apart else 4, TimeReads(3), sublayers=apart, differential_attention=apart)
+    loop = (Loop(3, step_norm=False, rule=rule, sampler="spread")
             if reads else Loop(3, layers=(1, 3)))
-    plain = tiny(num_layers=4, loop=loop, dtype=None if mixed else "float32")
+    plain = tiny(num_layers=6 if apart else 4, loop=loop, dtype=None if mixed else "float32")
     if form == "adapted":
         plain = LoRA(rank=2, modules=("q_proj",)).apply(
             plain, plain.init(jax.random.key(0), jnp.zeros((8, 16), jnp.int32)), key=0).model
@@ -992,7 +1101,8 @@ def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_s
         program = jax.make_jaxpr(evaluated)(*draw(0)).jaxpr
         lengths = {equation.params["length"] for equation in equations(program)
                    if equation.primitive is jax.lax.scan_p}
-        assert {3, 4} <= lengths, lengths
+        # A pass's sub-blocks scanned: four layers' one and their three past the first, or two of three.
+        assert ({2} if apart else {3, 4}) <= lengths, lengths
     assert_as_exact(evaluated, dew_path(_logits_and_gradients(plain, train=False)), draw,
                     f"training and inference passes, {form}",
                     seeds=UNROLLED_SEEDS, truth_fn=_logits_and_gradients(plain.clone(dtype=jnp.float64)))
@@ -1260,7 +1370,7 @@ def test_each_pass_of_a_shared_cache_step_starts_from_the_cache_the_step_found(r
 
 @pytest.mark.mesh(devices=4)
 def test_a_gathered_loops_like_layers_run_as_one_scan_in_each_pass():
-    """A gathered loop's block of eight like layers on four devices under the scanned layer scan (row 16551):
+    """A gathered loop's block of four like layers on four devices under the scanned layer scan (row 16551):
     its passes run them as one scan whose parameters are the gathered copies, their FSDP sums still to take
     (reduced), where its region once ran every layer of every pass unrolled, and its step is on par with one
     device's (check 1)."""
@@ -1268,11 +1378,11 @@ def test_a_gathered_loops_like_layers_run_as_one_scan_in_each_pass():
 
     from dew.nn.programs import equations
 
-    stepping = gathered_steps(lambda wide: tiny(num_layers=12, loop=Loop(2, layers=(2, 10), gathered=True),
+    stepping = gathered_steps(lambda wide: tiny(num_layers=6, loop=Loop(2, layers=(1, 5), gathered=True),
                                                 dtype="float64" if wide else "float32"),
                               {"fsdp": 4}, 4, "a gathered loop's scanned block", layer_scan="scanned")
     scans = [equation for equation in equations(stepping._compiled.planned.candidate.traced)
-             if equation.primitive is jax.lax.scan_p and equation.params["length"] == 8]
+             if equation.primitive is jax.lax.scan_p and equation.params["length"] == 4]
     assert any(isinstance(var.aval, ShapedArray) and "fsdp" in var.aval.sharding.spec.reduced
                for equation in scans for var in equation.invars), scans
 
@@ -1550,11 +1660,11 @@ def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
     stepping = gathered_steps(model, axes, devices, f"a gathered loop's experts over {axes}")
     if axes.get("fsdp", 1) == 1:
         return
-    # Three banks, the layer of experts', each a step's whole once and its gradient reduce-scattered along
-    # each axis that splits it once, whole or as a device's own experts' shard: the expert axis splits a
-    # bank's experts where the mesh has one, else fsdp does (`mesh.DEFAULT_RULES`).
-    whole, split = {(experts, 32, 64), (experts, 64, 32)}, 1 + ("expert" in axes)
-    shard = experts // axes.get("expert", axes.get("fsdp", 1))
+    # Three banks, the layer of experts', each a step's whole once and its gradient reduce-scattered once
+    # to a device's own experts: the expert axis and fsdp together split a bank's experts, fsdp alone where
+    # the mesh has no expert axis (`mesh.DEFAULT_RULES`).
+    whole = {(experts, 32, 64), (experts, 64, 32)}
+    shard = experts // (axes.get("expert", 1) * axes.get("fsdp", 1))
 
     def banks(moved):
         return [each for each in moved if len(each[1]) == 3 and each[1][0] in (experts, shard)]
@@ -1571,7 +1681,7 @@ def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
     assert all(dtype == (jnp.bfloat16 if name == "all_gather" else jnp.float32)
                for name, _, dtype in held), held
     assert sum(name == "all_gather" and shape in whole for name, shape, _ in held) == 3, held
-    assert sum(name == "reduce_scatter" for name, *_ in held) == 3 * split, held
+    assert sum(name == "reduce_scatter" for name, *_ in held) == 3, held
     router = {dtype for name, shape, dtype in traced if name == "all_gather" and shape == (32, experts)}
     assert router == {jnp.dtype(jnp.float32)}, traced
     # Every other matrix the block reads, its layers' attention kernels and the dense layer's feed-forward
@@ -1585,7 +1695,7 @@ def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:
                  if (kind := collective(op.op)) and not op.op.endswith("-start")
                  for shape, element in zip(op.shapes, op.arrays, strict=True)])
     assert sum(runs for kind, shape, _, runs in ran if kind == "all-gather" and shape in whole) == 3, ran
-    assert sum(runs for kind, *_, runs in ran if kind == "reduce-scatter") == 3 * split, ran
+    assert sum(runs for kind, *_, runs in ran if kind == "reduce-scatter") == 3, ran
     if jax.default_backend() == "gpu":
         assert {element for kind, _, element, _ in ran if kind == "all-gather"} == {"bf16"}, ran
 

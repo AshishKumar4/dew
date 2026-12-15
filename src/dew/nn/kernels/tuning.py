@@ -158,7 +158,7 @@ class Prepared:
 
     def __reduce__(self):
         # The pass's closure pickles as no function its module holds: a launch a GPU tier part's prepare held
-        # (`Seen.held`) is its run's.
+        # (`Seen`) is its run's.
         return (prepared_as if self.run is self.source else prepared, (self.source,))
 
 
@@ -704,7 +704,7 @@ class KernelOp(tokamax.Op):
                 # Recorded whole once its config resolves: its key, its config and the launch as its kernels
                 # name it, which `tune` joins to the calls a run may make.
                 knobs = self.tuning_config(config)
-                collected.found.append(Observed(self, keyed, knobs, ba, report.launch_digest(),
+                collected.found.append(Observed(self, keyed, knobs, shaped(ba), report.launch_digest(),
                                                 Placement.current(), admission))
             awaiting = report.awaiting()
             walk = None if awaiting is None else self.certified_walk(ba, config)
@@ -2037,16 +2037,12 @@ def once_a_call[R](held, key: tuple, build: Callable[[], R]) -> R:
 class Seen(list[Observed]):
     """The launches traced under `seen`, each as it was observed (`Observed`), in the order they traced."""
 
-    def held(self) -> Seen:
-        """These launches as a trace kept past its own keeps them (`dew.algebra.fusion`'s regions, replayed
-        by `noted`): each launch with its arguments keyed (`KernelOp.keyed`), each config with the arguments
-        it was taken for, their arrays as shapes and dtypes, so no tracer outlives the trace that made it."""
-        kept = Seen()
-        for observed in self:
-            shaped = tokamax.BoundArguments(observed.arguments.op, {
-                name: shapes(value) for name, value in observed.arguments.arguments.items()})
-            kept.append(observed._replace(arguments=shaped))
-        return kept
+
+def shaped(ba: tokamax.BoundArguments) -> tokamax.BoundArguments:
+    """`ba` as a record of its launch holds it (`Observed.arguments`): its arrays as their shapes and
+    dtypes (`shapes`), so no record holds a tracer of the trace it was made in, past that trace or within
+    it (a marked span's jit, traced within its caller's record, `dew.algebra.fusion.recorded`)."""
+    return tokamax.BoundArguments(ba.op, {name: shapes(value) for name, value in ba.arguments.items()})
 
 
 class _Seen:
@@ -2074,7 +2070,7 @@ def seen() -> Iterator[Seen]:
 
 
 def noted(found: Seen) -> None:
-    """Record `found`, the launches a trace took under `seen` and their configs (`Seen.held`), into the
+    """Record `found`, the launches a trace took under `seen` and their configs (`Observed`), into the
     collection open in this context, as its launches did as they traced: a held, reused trace
     (`dew.algebra.fusion`'s regions) records the launches it holds where its program is written.
     None where no collection is open."""

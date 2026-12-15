@@ -652,6 +652,23 @@ def test_a_derivation_kept_under_one_matmul_precision_answers_no_start_under_ano
     assert again == exact, (again, exact)
 
 
+def test_a_launch_record_holds_no_tracer_of_the_trace_it_records():
+    """A launch recorded as it traces within an inner trace of the record's block (`tuning.seen`, as a marked
+    span's jit traces within its caller's record, `dew.algebra.fusion.recorded`) holds its operands' shapes:
+    the record held the inner trace's tracers past that trace's end, which `jax.checking_leaks` reports, so
+    no kernel-cache leak witness ran within a session's record."""
+    from dew.nn import norms
+
+    def normed(x, scale):
+        return norms.rms_normalized(x, scale, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False,
+                                    fp32_statistics=True, implementation="pallas")
+
+    x, scale = jax.ShapeDtypeStruct((1024, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512,), jnp.float32)
+    with generation.assumed("sm90"), tuning.seen() as launches, jax.checking_leaks():
+        jax.eval_shape(jax.jit(normed), x, scale)
+    assert launches, "no launch recorded: the premise fails"
+
+
 def test_a_recording_a_cached_trace_keys_on_keeps_none_of_its_records_past_its_block():
     """The launches and routes a block recorded are the caller's alone once it ends: a function traced within
     it, whose trace JAX's cache keeps for as long as that function lives keyed on the block's collections,

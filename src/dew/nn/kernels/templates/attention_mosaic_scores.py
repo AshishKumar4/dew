@@ -195,6 +195,13 @@ class _Backward:
         return self.spec.prescale != 1.0 and not self.prescaled_queries and not self.unscaled_logits
 
     @property
+    def streams_logits(self) -> bool:
+        """Whether a keys-first walk reads its logits' queries (by its power, `by_power`) from a stream of
+        their own beside its queries: not where it takes each score by the power itself (`unscaled_logits`),
+        its queries then its logits' too."""
+        return not self.unscaled_logits
+
+    @property
     def unscaled_factor(self) -> float:
         """The power a walk of unscaled logits (`unscaled_logits`) takes its scores by where it scales them,
         else 1: a power of two, so each score's product with it is the prescaled queries' score."""

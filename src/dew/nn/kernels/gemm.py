@@ -69,6 +69,7 @@ from dew.nn.kernels.templates.gemm import (
     grouped_shape,
     grouped_spec,
     launched_whole,
+    quantized,
     rows_gathered_wide,
     rows_permuted,
     scattered,
@@ -131,7 +132,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
          prologue_meaning: Callable | None = None, prologue_tiling: Tiling | None = None, compute=None,
          layer: jax.Array | None = None, paired: jax.Array | None = None, gather: jax.Array | None = None,
          scatter: jax.Array | None = None, applied: jax.Array | None = None, applied_name: str | None = None,
-         named: tuple = (), beside: tuple = (), selected: generation.Route | None = None):
+         named: tuple = (), beside: tuple = (), selected: generation.Route | None = None,
+         summed_as: tuple = ()):
     """Each group's rows of `lhs` times its matrix of `rhs`, through the hooks (the module's docstring):
     `[rows, width]` in `out_dtype`, or a tuple in `out_dtypes`. A `precision` above the default (explicitly or
     through `jax_default_matmul_precision`) sums an fp32 output in IEEE fp32, in XLA as in the kernels: the
@@ -167,9 +169,9 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     remat policy may keep; a saved rounding can stand in for its accumulator in the epilogue's VJP (row 7131).
     `beside` puts matrices of the same groups and depth side by side in a launch, each with its own output and
     kernel gradient; the input gradient sums in one accumulator (row 6794). `selected` runs the route the
-    caller found (`side_by_side`)."""
+    caller found (`side_by_side`); `summed_as`, the dtypes its products sum as (a fused stage's)."""
     refused = ((transpose_rhs, prologue.fn, prologue.sides, paired, prologue_meaning, out_dtypes, applied,
-                beside, selected) if isinstance(rhs, PACKED_FORMATS) else ())
+                beside, selected, summed_as) if isinstance(rhs, PACKED_FORMATS) else ())
     rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,), (*refused, gather, layer))
     if isinstance(rhs, PACKED_FORMATS):
         return _packed_gemm(lhs, rhs, group_sizes, refused, epilogue=epilogue, out_dtype=out_dtype,
@@ -178,9 +180,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     epilogue_arrays, epilogue_axes = hook_sides.split(epilogue.sides, 'epilogue', group_sizes)
     before, after = prologue.fn, epilogue.fn
     _gemm_refused(group_sizes, gather=gather, scatter=scatter, compute=compute, applied=applied,
-                  prologue=before, lhs=lhs,
-                  beside=beside and (before, after, paired, gather, scatter, applied, compute, layer,
-                                     out_dtypes, *named))
+                  prologue=before, lhs=lhs, beside=beside and (before, after, paired, gather, scatter,
+                                                                applied, compute, layer, out_dtypes, *named))
     straight, compute = compute is not None, jnp.dtype(lhs.dtype if compute is None else compute)
     dense = group_sizes is None and layer is None
     before = _prologued(before, prologue_meaning, prologue_tiling)
@@ -200,11 +201,11 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
         if applied is not None:
             return _gemm(applied, rhs, held(group_sizes), None, (), (), epilogue, epilogue_arrays,
                          epilogue_axes, dtypes, several=several, paired=paired, first=first, scatter=scatter,
-                         visible_epilogue=not dense and epilogue is not None, **plain)
+                         summed_as=summed_as, visible_epilogue=not dense and epilogue is not None, **plain)
         return _gemm(lhs.astype(compute), rhs, held(group_sizes), before, prologue_arrays, prologue_axes,
                      epilogue, epilogue_arrays, epilogue_axes, dtypes, several=several, paired=paired,
                      first=first, gather=gather, scatter=scatter, beside=beside, selected=selected,
-                     visible_epilogue=not dense and epilogue is not None, **plain)
+                     summed_as=summed_as, visible_epilogue=not dense and epilogue is not None, **plain)
 
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                  applied, beside):
@@ -1297,8 +1298,6 @@ def _blockwise_fp8(lhs, kernel, group_sizes, row_scales, column_scales, *, dtype
     tuple's: the template's step-scaled walk where its selector names it, else XLA's."""
     from dew.nn.kernels import grouped_quantized
 
-    from .templates.gemm import quantized
-
     sizes_spec = jax.ShapeDtypeStruct(group_sizes.shape, jnp.int32)
     launch = grouped_quantized.MosaicStepScaledGmm()
     per = kernel.shape[1] // column_scales.shape[-1]
@@ -1344,7 +1343,6 @@ def _finished(summed: jax.Array, sides: tuple, epilogue: Callable | None, dtypes
     """A scaled product's fp32 sums in XLA through its launch's `epilogue` (none: the sums), each output in
     its dtype and form (`quantized.stored`): the template's epilogue's outputs, the same function of its
     sums (`blockwise_fp8_finished`'s, `nvfp4_block_finished`'s)."""
-    from .templates.gemm import quantized
 
     outputs = summed if epilogue is None else epilogue(summed, *sides)
     outputs = outputs if isinstance(outputs, tuple) else (outputs,)
@@ -1611,8 +1609,6 @@ def _scaled(lhs, matrices, group_blocks: jax.Array, interpret: bool,
     `matrices` arrays or `MxFp8.laid`'s abstract ones), placed `whole`."""
     from dew.nn.kernels import grouped_quantized
     from dew.nn.kernels.templates import mosaic_sm100
-
-    from .templates.gemm import quantized
 
     launch = grouped_quantized.MosaicMxGmm()
     tables = (() if gather is None else (gather,))
@@ -1969,7 +1965,6 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
     # space is float0's, so its zeros join no VJP.
     reached = tuple(at for at, cotangent in enumerate(cotangents)
                     if cotangent is not None and jnp.issubdtype(dtypes[at], jnp.inexact))
-    from .templates.gemm import quantized
 
     forms = stated_forms(epilogue) or (None,) * len(dtypes)
 

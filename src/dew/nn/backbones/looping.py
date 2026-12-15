@@ -59,7 +59,8 @@ from dew.nn.dense import captures_any_method, watched_or_owned
 
 from .. import programs
 from ..attention_residuals import (
-    DepthAttention,
+    LayerRows,
+    PassRead,
     ReadBank,
     SpanReads,
     SpanState,
@@ -68,27 +69,33 @@ from ..attention_residuals import (
 )
 from ..dropout import adapter_dropout
 from ..kv_cache import row_axis
+from ..moe import passed_with
 from ..nested import nested
 from ..pass_rules import (
-    AnchorShift,
-    CrossPassMemory,
     MemoryBank,
     ResidualReads,
-    StepGate,
     TimedStep,
     TimeReads,
     answers_refined,
     bank_lanes,
     bank_point,
     core_read,
+    draw_reads,
     evaluation_plan,
+    exit_buffers,
+    exits_filled,
     first_core_read,
+    gradient_taps,
     later_times,
     loop_keys,
     over_streams,
     plan_steps,
     refuse_refined,
+    scan_left,
     state_times,
+    taps_read,
+    taps_relayed,
+    taps_stopped,
     theta_moved,
     walk,
     walked_moved,
@@ -550,24 +557,31 @@ def _span_reads(module, reads: ResidualReads, span: tuple[int, int], fixed: tupl
     count = reads.source_count(span)
     assert count == len(fixed) + blocks, (count, len(fixed), blocks)
     wide = at_least_fp32(entered.dtype)
-    rows = []
-    for layer in range(first, end):
-        site = module.loop_reads[layer - first]
+
+    def row(site, layer: int, *, mid: bool = False):
         # Every slot's key, as every source's bias below is padded to every slot.
         tables = site.read_parameters(loop_keys(module, reads))
-        slots = list(reads.source_slots(span, layer))
+        slots = list(reads.source_slots(span, layer, mid=mid))
         if (bias := tables.bias) is not None:
             tables = tables._replace(
                 bias=jnp.zeros((bias.shape[0], count, bias.shape[2]), bias.dtype).at[:, slots].set(bias))
         starts = np.zeros(count, np.float64)
         starts[slots] = site.anchored
-        partial = jnp.asarray(float((layer - first) % reads.block_size > 0), wide)
-        rows.append((tables, jnp.asarray(starts, wide), partial))
-    parameters = jax.tree.map(lambda *each: jnp.stack(each), *rows)
+        partial = jnp.asarray(float(mid or (layer - first) % reads.block_size > 0), wide)
+        return tables, jnp.asarray(starts, wide), partial
+
+    def stacked(sites, *, mid: bool = False):
+        return jax.tree.map(lambda *each: jnp.stack(each),
+                            *(row(site, layer, mid=mid) for layer, site in zip(range(first, end), sites,
+                                                                               strict=True)))
+
+    parameters = LayerRows(stacked(module.loop_reads),
+                           stacked(module.loop_mid_reads, mid=True) if reads.sublayers else None)
     finished, written = _span_buffer(entered, blocks, entered.dtype), _span_buffer(entered, blocks, wide)
     state = SpanState(entered, finished, written, jnp.zeros((), jnp.int32))
     eps = module.loop_reads[0].norm_eps
-    return SpanReads(fixed, weights, parameters, state, first, reads.block_size, eps, reads.scaled)
+    return SpanReads(fixed, weights, parameters, state, first, reads.block_size, eps, reads.scaled,
+                     reads.differential_attention)
 
 
 def _scan_reads(module) -> bool:
@@ -578,7 +592,7 @@ def _scan_reads(module) -> bool:
     return (scanned() and not module.is_initializing() and not module.provides
             and not module.drops_masks and not adapter_dropout()
             and not on_host(module.variables.get("params", {}))
-            and not any(watched_or_owned(site) for site in module.loop_reads))
+            and not any(watched_or_owned(site) for site in (*module.loop_reads, *module.loop_mid_reads)))
 
 
 def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[int, int], stack):
@@ -588,7 +602,14 @@ def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[i
     and each layer runs on it plus its read's departure (`DepthAttention.anchored`) over its sources, the
     shift it was handed, as its input's dtype kept it, taken back off its output, so the stream keeps the
     layer's own update. Its state, `a` plus every layer's update, and its sub-blocks' offsets in at least
-    float32."""
+    float32. Its routers read the reads' row weights on their rows of change (`Loop.router_deltas`),
+    whoever evaluates it: a pass, a refined query."""
+    with passed_with(weights if module.loop.router_deltas else None):
+        return _evaluation(module, reads, a, incoming, weights, span, stack)
+
+
+def _evaluation(module, reads: ResidualReads, a, incoming, weights, span: tuple[int, int], stack):
+    """`_evaluated`'s evaluation, under its routers' weights."""
     first, _ = span
     stream = _stream_dtype(module, a)
     point, lanes = bank_point(incoming), bank_lanes(incoming)
@@ -621,16 +642,39 @@ def _evaluated(module, reads: ResidualReads, a, incoming, weights, span: tuple[i
             keys = loop_keys(module, reads, reads.source_slots(span, layer))
             departed = layers[layer - first](values, weights, keys)
             shifted, applied = shifted_input(state, departed)
-            state = unshifted_output(stack(shifted, span=(layer, layer + 1)), applied)
+            passed = _pass_read(module, reads, span, layer, (sources, opened, weights), applied)
+            # A stack whose layers read no pass read (a DiT's, a U-Net's) is handed none.
+            layered = stack if passed is None else functools.partial(stack, prior_bank=passed)
+            state = unshifted_output(layered(shifted, span=(layer, layer + 1)), applied)
         if grouped:
             sites = layers[start + 1 - first:end - first]
-            # The sub-block's later layers read alike: their sources' slots are its second layer's.
             keys = loop_keys(module, reads, reads.source_slots(span, start + 1))
-            bank = ReadBank.over(sources, opened, weights, start + 1, sites, keys)
+            bank = ReadBank.over(sources, opened, weights, start + 1, sites, keys,
+                                 module.loop_mid_reads[start + 1 - first:end - first],
+                                 differential=reads.differential_attention)
             state = stack(state, span=(start + 1, end), prior_bank=bank)
         finished.append(state - opened)
         written.append(_offset(state, opened))
     return _write_offsets(module, reads, point, lanes, anchor, entered, state, jnp.stack(written), weights)
+
+
+def _pass_read(module, reads: ResidualReads, span: tuple[int, int], layer: int, read, applied
+               ) -> PassRead | None:
+    """What `layer` reads of its read beside its shifted input (`PassRead`): the shift `applied`, its
+    feed-forward's read (`ResidualReads.sublayers`) of `read`'s sources and its sub-block's partial offset
+    from the stream it opened at, under its row weights, as a read bank's layers take theirs (`ReadBank`),
+    and whether its mixer differences against the stream before it (`differential_attention`); None where
+    it reads none of it."""
+    if not (reads.sublayers or reads.differential_attention):
+        return None
+    if not reads.sublayers:
+        return PassRead(applied, differential=True)
+    sources, opened, weights = read
+    site = module.loop_mid_reads[layer - span[0]]
+    tables = site.read_parameters(loop_keys(module, reads, reads.source_slots(span, layer, mid=True)))
+    bank = ReadBank(sources, opened, jnp.asarray(weights, jnp.float32), LayerRows(tables), layer,
+                    site.anchored, site.norm_eps, site.scaled)
+    return PassRead(applied, bank, tables, reads.differential_attention)
 
 
 def _write_offsets(module, reads, point, lanes, anchor, entered, state, offsets, weights):
@@ -740,68 +784,17 @@ def refined(model, anchor, offsets, tau, *, segments=None, train: bool = False, 
 
 def refuse_unexiting_reads(loop: Loop, owner: str) -> None:
     """Refuse a loop `owner` does not run: its stack loops by residual reads alone (`ResidualReads`), exits
-    at its last pass alone and reads its layers where they lie (no exits, exit gate or gathering)."""
-    if residual_reads(loop) is None:
+    at its last pass alone, reads its layers where they lie (no exits, exit gate or gathering) and reads its
+    sources once a layer, which their attention reads as it is (no sublayers or differential attention)."""
+    reads = residual_reads(loop)
+    if reads is None:
         raise ValueError(f"{owner} loops its layers by residual reads (Loop(rule=ResidualReads(...)))")
     if loop.exiting or loop.gathered is True:
         raise ValueError(f"{owner}'s loop exits at its last pass alone and reads its layers where they lie: "
                          "no exits, exit_gate or gathered")
-
-
-def read_modules(model, num_layers: int, features: int, norm_eps: float, stream) -> None:
-    """Declare the reads and optional pass controls in the looped module's own scope."""
-    loop = model.loop
-    reads = residual_reads(loop)
-    assert loop is not None and reads is not None
-    span = loop.span(num_layers)
-    rows = reads.read_at.rows
-    model.loop_reads = [
-        DepthAttention(emb_features=features, norm_eps=norm_eps, sources=reads.sources(span, layer),
-                       rows=rows, name=f'loop_read_{layer}', adapter_rank=reads.adapter_rank,
-                       anchored=tuple(float(np.asarray(w, stream)) for w in reads.starts(span, layer)),
-                       scaled=reads.scaled, identity_keys=reads.identity_keys, mixture=not reads.anchored)
-        for layer in range(*span)]
-    if reads.identity_keys:
-        # A key a source slot, drawn apart (N(0, I)), which each read's identity query, drawn at zero, scores.
-        model.loop_keys = model.param('loop_keys', nn.initializers.normal(1.0),
-                                      (reads.source_count(span), features), jnp.float32)
-    if reads.core_read:
-        starts = reads.core_starts(span)
-        model.loop_core_read = DepthAttention(
-            emb_features=features, norm_eps=norm_eps, sources=len(starts), rows=rows, name='loop_core_read',
-            anchored=starts, scaled=reads.scaled, identity_keys=reads.identity_keys,
-            mixture=not reads.anchored)
-        if reads.identity_keys:
-            model.loop_core_keys = model.param('loop_core_keys', nn.initializers.normal(1.0),
-                                               (len(starts), features), jnp.float32)
-    if isinstance(reads.read_at, TimeReads) and reads.read_at.anchor_shift:
-        model.loop_shift = AnchorShift(rows, features, name='loop_shift')
-    if reads.step_gate:
-        model.loop_step_gate = StepGate(rows, features, norm_eps, name='loop_step_gate')
-    if reads.memory_lanes:
-        model.loop_memory = CrossPassMemory(rows, reads.memory_lanes, features, norm_eps, name='loop_memory')
-
-
-def draw_reads(model, x) -> None:
-    """Draw every read of a residual-read loop (`ResidualReads`) on stand-in sources, each as many as its
-    layer reads, and its anchor shift where it holds one: a model drawn at any count of passes, one among
-    them, holds every parameter its loop reads at any other."""
-    reads = residual_reads(model.loop)
-    assert reads is not None
-    span = model.loop.span(model.num_layers)
-    rows = jnp.zeros((reads.read_at.rows,), jnp.float32)
-    for layer, read in zip(range(*span), model.loop_reads, strict=True):
-        keys = loop_keys(model, reads, reads.source_slots(span, layer))
-        read((x,) * reads.sources(span, layer), rows, keys)
-    if reads.core_read:
-        keys = model.loop_core_keys if reads.identity_keys else None
-        model.loop_core_read((x,) * len(reads.core_starts(span)), rows, keys)
-    if isinstance(reads.read_at, TimeReads) and reads.read_at.anchor_shift:
-        model.loop_shift(rows)
-    if reads.step_gate:
-        model.loop_step_gate(x, x, rows)
-    if reads.memory_lanes:
-        model.loop_memory.read(jnp.broadcast_to(x, (reads.memory_lanes, *x.shape)), rows)
+    if reads.sublayers or reads.differential_attention:
+        raise ValueError(f"{owner}'s blocks read their loop's sources once a layer, which their attention "
+                         "reads as it is: no sublayers or differential_attention")
 
 
 def _exit_state(model, x, step: int, *, train: bool, decode: bool, store=None, **inputs):
@@ -1764,7 +1757,8 @@ class _Passes:
         # The pass before's exit is read here only as the norm this pass enters by, which an exit hands on
         # where no coda runs after the block (`stepped`'s `normed`): a coda after it is the closing piece's,
         # over the publications the block's last pass leaves (`_piece`), and none runs here.
-        (x, bank), _, left = self.stepped(module, (x, bank), theta, exits=self.span[1] == module.num_layers)
+        (x, bank), _, left = self.stepped(module, (x, bank), theta, step=step,
+                                          exits=self.span[1] == module.num_layers)
         return x, bank, left
 
     def queried(self, module, last):
@@ -2162,7 +2156,8 @@ class _Passes:
         if view is not None:
             run = nn.map_variables(run, mapped_collections=WRITTEN, trans_in_fn=view.inside,
                                    trans_out_fn=view.outside, mutable=True)
-        out, bank, left = run(module, entered, bank, store=store, **inputs)
+        with passed_with(self.loop.router_weights(step)):
+            out, bank, left = run(module, entered, bank, store=store, **inputs)
         return (_stepped(self.loop, out, entered, injected), bank), exited, left
 
     def pass_stack(self, steps: range, *, stacked: bool, exits_after: bool = False
@@ -2235,16 +2230,18 @@ class _Passes:
                 x, (latest, slope) = carry
                 first = walk[0]
                 point = walked_point(row, first, latest, slope)
-                (x, offsets), exited, _ = self.stepped(module, (x, point), theta, exit_stop=exit_stop,
-                                                       enter_stop=enter_stop, exits=exits)
+                (x, offsets), exited, _ = self.stepped(module, (x, point), theta, step=step,
+                                                       exit_stop=exit_stop, enter_stop=enter_stop,
+                                                       exits=exits)
                 return (x, walked_moved(row, first, latest, slope, offsets)), exited
             if passes is not None:
-                return self.counted_step(module, carry, theta, step, passes, exits=exits)
+                return self.counted_step(module, carry, theta, step, passes, steps.start, exits=exits), None
             if entering_cache is None:
-                return self.stepped(module, carry, theta, exit_stop=exit_stop, enter_stop=enter_stop,
-                                    exits=exits)[:2]
+                return self.stepped(module, carry, theta, step=step, exit_stop=exit_stop,
+                                    enter_stop=enter_stop, exits=exits)[:2]
             reading = nn.map_variables(
-                functools.partial(self.stepped, exit_stop=exit_stop, enter_stop=enter_stop, exits=exits),
+                functools.partial(self.stepped, step=step, exit_stop=exit_stop, enter_stop=enter_stop,
+                                  exits=exits),
                 mapped_collections='cache', mutable=True,
                 trans_in_fn=lambda variables: {**variables, 'cache': entering_cache})
             return reading(module, carry, theta)[:2]
@@ -2260,6 +2257,10 @@ class _Passes:
             thetas = reads.row_weights(index=jnp.arange(steps.start - 1, steps.stop - 1), tau=rows.tau)
             bank = (latest, slope)
         xs = (thetas, jnp.arange(steps.start, steps.stop, dtype=jnp.int32), rows)
+        carry = (x, bank) if passes is None or walk is not None else (x, bank, exit_buffers(
+            model, x, len(steps), *(exits and kept for kept in (self.exit_states, self.exit_outputs,
+                                                                 self.gates_block))),
+            gradient_taps(model, self.pass_stack(steps, stacked=True)[0].views))
         if self.estimates is not None or self.mid is not None:
             # Carry the midpoint only for a shortcut query. The optional static
             # history contains the points that a best-pass target compares.
@@ -2271,12 +2272,12 @@ class _Passes:
                     take = step_inputs[1] == self.mid_step
                     mid = jax.tree.map(lambda new, old: jnp.where(take, new, old), current, mid)
                 return (ran, mid), (exited, current if self.estimates is not None else None)
-            ((x, bank), self.mid), (exited, estimates) = self.scan(keeping, steps, ((x, bank), self.mid), xs)
+            (state, self.mid), (exited, estimates) = self.scan(keeping, steps, (carry, self.mid), xs)
             if self.estimates is not None:
                 self.estimates.append(estimates)
-            leavings, outputs, gated = exited
         else:
-            (x, bank), (leavings, outputs, gated) = self.scan(later, steps, (x, bank), xs)
+            state, exited = self.scan(later, steps, carry, xs)
+        (x, bank), (leavings, outputs, gated) = scan_left(state, exited)
         if exits and (self.exit_outputs or gated is not None):
             ran = None if passes is None else jnp.arange(steps.start, steps.stop) < passes
             self.exited.extend(_sown_exits(model, leavings, outputs, gated, ran, self.valid))
@@ -2296,9 +2297,9 @@ class _Passes:
         return nn.map_variables(scan, mapped_collections=mapped, trans_in_fn=view.inside,
                                 trans_out_fn=view.outside, mutable=True)(self.model, carry, xs)
 
-    def counted_step(self, module, carry, theta, step, passes, *, exits: bool = True):
-        """Execute this pass only below the requested count. The switch also cuts gradients before
-        the requested backpropagation span."""
+    def counted_step(self, module, carry, theta, step, passes, first: int = 1, *, exits: bool = True):
+        """Run this pass below the count, its exit in row `step - first` of the carried exits, its parameters
+        read through their carried taps (`gradient_taps`); the switch cuts gradients before the backprop."""
         # The pass checkpointed whole, its branch among them, not its block within the branch: the scan
         # saves each step's entering carry alone, as a loop of every pass saves its block's. The pass the
         # cut stops exits and enters stopped, where a static cut stops them (`fixed`).
@@ -2307,31 +2308,20 @@ class _Passes:
         def branched(module, carry, step, passes):
             at_cut = False if backprop is None else step == passes - backprop
 
-            def run(module, carry):
-                return self.stepped(module, carry, theta, exit_stop=at_cut, enter_stop=at_cut,
-                                    block=self.pass_block, exits=exits)[:2]
+            def ran(module, carry, held: bool = False):
+                # A held pass, before the cut, passes no gradient back through its block; its exit, read from
+                # the state stopped where it enters the coda, still trains the coda, norm and gate (`fixed`).
+                state, exited, _ = taps_read(self.stepped, carry[3])(
+                    module, carry[:2], theta, step=step, exit_stop=held or at_cut,
+                    enter_stop=not held and at_cut, block=self.pass_block, exits=exits)
+                state = jax.lax.stop_gradient(state) if held else state
+                return (*state, exits_filled(carry[2], exited, step - first), taps_relayed(carry[3]))
 
-            def skip(module, carry):
-                if not (exits and self.loop.exiting):
-                    return carry, (None, None, None)
-                x, _ = carry
-                zero = jnp.zeros_like(x)
-                output = module.exit_states(zero) if self.exit_outputs else None
-                gated = module.exit_states(zero) if self.gates_block else None
-                return carry, (zero if self.exit_states else None, output, gated)
-
-            if backprop is None:
-                return sown_switch(counted_branch(step, passes, None), (skip, run), module, carry)
-
-            def held_back(module, carry):
-                # A pass before the cut passes no gradient back through its block, its state stopped where
-                # it leaves; its exit, read from the state stopped where it enters the coda, still trains
-                # the coda, the norm and the gate, as the static cut's exits do (`fixed`).
-                state, exited, _ = self.stepped(module, carry, theta, exit_stop=True, enter_stop=False,
-                                                block=self.pass_block, exits=exits)
-                return jax.lax.stop_gradient(state), exited
-
-            return sown_switch(counted_branch(step, passes, backprop), (skip, held_back, run), module, carry)
+            # A skipped pass hands its carry on: its exits' row as `exit_buffers` wrote it, its taps as is.
+            skip, held = (lambda module, carry: carry), (lambda module, carry: ran(module, carry, held=True))
+            branches = (skip, ran) if backprop is None else (skip, held, ran)
+            return taps_stopped(lambda module, carry: sown_switch(
+                counted_branch(step, passes, backprop), branches, module, carry), carry[3])(module, carry)
 
         stepping = nn.remat(fixed_remat(branched)) if self.loop.remat else branched
         return stepping(module, carry, step, passes)

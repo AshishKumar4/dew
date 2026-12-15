@@ -1695,13 +1695,23 @@ def cotangent_parts(cotangents: jax.Array, dtype, *, accurate: bool) -> Parts:
     return tuple(formed_parts(cotangents, dtype, accurate=accurate))
 
 
+def formed_part_count(dtype, *, accurate: bool) -> int:
+    """The products `formed_parts` issues a tile of fp32 cotangents in, at `dtype` operands: one fp32, the
+    bf16 split the form's fp32 product takes (`product.bf16_part_count`), two scaled fp16."""
+    if dtype == jnp.float32:
+        return 1
+    if dtype == jnp.bfloat16:
+        return product.bf16_part_count(accurate=accurate)
+    return 2
+
+
 def formed_parts(cotangents: jax.Array, dtype, *, accurate: bool, rows: bool = False
                  ) -> Iterator[jax.Array | product.Scaled]:
     if dtype == jnp.float32:
         yield cotangents
         return
     if dtype == jnp.bfloat16:
-        yield from product.bf16_parts(cotangents, product.bf16_part_count(accurate=accurate), saturating=1)
+        yield from product.bf16_parts(cotangents, formed_part_count(dtype, accurate=accurate), saturating=1)
         return
     scaled, high_exponent = _scaled(cotangents, rows)
     high = scaled.astype(dtype)

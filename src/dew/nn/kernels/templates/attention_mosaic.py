@@ -5,7 +5,7 @@ import collections
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Hashable, Mapping, Sequence, Set
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence, Set
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, overload
 
 import jax
@@ -76,11 +76,12 @@ from dew.nn.kernels.templates.attention_mosaic_derivation import (
     cheapest,
     cheapest_category,
     forward_price_work,
+    keys_first_launch,
     one_launch,
     ranks,
     shared_candidates,
 )
-from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_allocations, _dkv_summed_allocations, dq_widths
+from dew.nn.kernels.templates.attention_mosaic_dkv import _dkv_summed_allocations, dkv_allocations, dq_widths
 from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL, _dq_allocations, lane_partials
 from dew.nn.kernels.templates.attention_mosaic_forward import (
     NATURAL_NAME,
@@ -1471,11 +1472,16 @@ class MosaicForward(_Mainloop[Tiles]):
                            "cache, scaled, bounded, rounded or key-split walk")
         if not family.keeps_sums(value.shape[3]):
             return Refusal('dtype', f"{family.name} keeps the sums whole in tensor memory")
-        held = (arguments.get("residuals") not in (None, Kept.NONE) or hooks.output.fn is not None
-                or initial is not None or hooks.score.fn is not None)
+        residuals = arguments.get("residuals")
+        # An anchored training walk holds no more than its rows (its maximum known), but over documents its
+        # tile's key ids beside its step (`_ids`).
+        trained = residuals not in (None, Kept.NONE) and (residuals is not Kept.SPLIT or _ids(arguments))
+        held = (trained or hooks.output.fn is not None or initial is not None
+                or hooks.score.fn is not None)
         if held and value.shape[3] > ROWS_HELD_WIDTH:
-            return Refusal('hooks', f"{family.name}'s consumer holds a training, hooked or resumed walk's "
-                           f"state beside its blocks' reads to width {ROWS_HELD_WIDTH}")
+            return Refusal('hooks', f"{family.name}'s consumer holds a hooked, resumed, kept-output or "
+                           f"document training walk's state beside its blocks' reads to width "
+                           f"{ROWS_HELD_WIDTH}")
         return None
 
 
@@ -1485,9 +1491,11 @@ width-256 training walk deferring on two consumers at 64 x 16 counted 291 regist
 proposal held, and stepped down to three consumers, which ptxas refused (C7602: 158 of 128)."""
 
 ROWS_HELD_WIDTH = 128
-"""The widest value width at which `tcgen05.rows`' consumer holds a training, hooked or resumed walk's state
-beside the blocks its sums leave tensor memory in: a B200's gated width-256 forward spilled 68 and 152 bytes
-on one consumer (its register proposal 168, its count 453 and 901), where widths 64 compile spill-free."""
+"""The widest value width at which `tcgen05.rows`' consumer holds a hooked, resumed, kept-output or document
+training walk's state beside the blocks its sums leave tensor memory in: a B200's gated width-256 forward
+spilled 68 and 152 bytes on one consumer (its register proposal 168, its count 453 and 901), where widths 64
+compile spill-free; a B300's width-256 anchored training walk over documents 288 (its proposal 195), over
+causal spans none (168 registers, 128 x 64 on one consumer)."""
 
 
 def streams(query, target: targets.GpuTarget) -> bool:
@@ -1644,6 +1652,11 @@ def producer_raised(family: mosaic.Family, target: targets.GpuTarget) -> bool:
     held = sum(role.count for role in warpgroups if not role.warp)
     with generation.as_target(target):
         return family.registers(family.consumers) > resources.entry_registers(held)
+
+
+def _over_cap(launches: Iterable[tuple[BackwardTiles, int, resources.RegisterModel]]) -> bool:
+    """Whether a launch of `launches` (`MosaicBackward._launch_models`) holds more than its model's cap."""
+    return any(registers > model.cap(1) for _, registers, model in launches)
 
 
 class _LaunchScope(NamedTuple):
@@ -2002,10 +2015,15 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 shared = shared_candidates(family, query.dtype, key.shape[1], query.shape[1], stages, fits)
                 fused = one_launch(family, query.dtype, key.shape[1], query.shape[1], fed, dkv, stages=stages,
                                    raised=producer_raised(family, target), fits=fits)
+                # Its keys-first form (`keys_first_launch`) beside a queries-first one, priced against it.
+                keyed = (keys_first_launch(family, query.dtype, key.shape[1], query.shape[1], dkv,
+                                           stages=stages, fits=fits)
+                         if fused is not None and fused.queries_first else None)
             else:
-                shared, fused = [], None
+                shared, fused, keyed = [], None, None
             found = [self._deepened(ba, config, target) for config in (
                 fused,
+                keyed,
                 *shared,
                 self._two_launches(ba, target, family, dkv, stages=stages, fits=fits)) if config is not None]
             if found:
@@ -2038,7 +2056,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 return None
             budgeted = bundle_of(config, ba.arguments["query"].dtype, target=target).budgets_registers
             launches = self._launch_models(ba, config, target) if budgeted else ()
-            unpriced = any(registers > model.cap(1) for _, registers, model in launches)
+            unpriced = _over_cap(launches)
             residency = ({dq: max(1, launches[0 if dq else -1][2].most) for dq in (True, False)}
                          if launches else dict.fromkeys((True, False), self.resident(ba, config, target)))
             rates = [cost.rates(target, device=device) for device in (False, True)]
@@ -2143,13 +2161,19 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         if dq is None:
             return None
         want_residing = not dq.products_overlap and (dq.budgets_registers or dq.programs(1) >= 2)
+        # The accurate form's dQ launch carries its keyed sums beside dQ's, the ranking's widest tiles past
+        # its cap by kilobytes of spill each compile refuses (an H100's width 128 at 128 x 64: 11456 B, then
+        # 3376 B a column share), so it walks to the first config its launches' models hold (`_over_cap`),
+        # its first legal one where none does; the fast form ranks alone (`ranks_alone`).
+        want_held = self.accurate and dq.budgets_registers
         first_fit: BackwardTiles | None = None
 
         def wanted(config: BackwardTiles) -> bool:
             nonlocal first_fit
             if not fits(config):
                 return False
-            if not want_residing or self.resident(ba, config, target) >= 2:
+            if ((not want_residing or self.resident(ba, config, target) >= 2)
+                    and not (want_held and _over_cap(self._launch_models(ba, config, target)))):
                 return True
             if first_fit is None:
                 first_fit = config
@@ -2199,6 +2223,10 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         hooked = bool(self.score_kinds) or self.score_mod is not None
         lends = splits_scores(family, accurate=self.accurate, dropped=dropped, hooked=bool(self.score_kinds))
         folded = folds(family, dtype, accurate=self.accurate, dropped=dropped, hooked=hooked)
+        # A fused launch keys first in the folded form reads its logits from its queries
+        # (`_Backward.streams_logits`), no stream of them by the power beside.
+        logits = not (config.fused and folds(dkv_family, dtype, accurate=self.accurate, dropped=dropped,
+                                             hooked=hooked))
 
         spec = None if gpu else self._spec(
             query.shape[1], key.shape[1], ids=ba.arguments.get("query_ids") is not None,
@@ -2233,9 +2261,10 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 summed = _dkv_summed_allocations(
                     dkv_family, dkv, width, value_width, columns=dkv.columns,
                     key_grads=sum(kind == Kind.KEY for kind in self.score_kinds))
-                launches = [(False, dkv_family, dkv, _dkv_allocations(
-                    dkv_family, dkv, width, value_width, dtype, stages=dkv_stages, columns=dkv.columns,
-                    tiled=any(kind in TILED for kind in self.score_kinds), params=self.score_types), summed)]
+                launches = [(False, dkv_family, dkv, dkv_allocations(
+                    dkv_family, dkv, width, value_width, dtype, stages=dkv_stages, params=self.score_types,
+                    limit=targets.shared_budget(target), logits=logits, reduces=self.score_reduces,
+                    tiled=any(kind in TILED for kind in self.score_kinds)), summed)]
             if not config.fused:
                 dq = _dq_allocations(family, config, width, value_width, dtype, dq_stages,
                                      params=self.score_types)
@@ -2289,7 +2318,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         else:
             mode_key = ("split", 0 if self.query_only else dkv_stages, 0 if config.fused else dq_stages,
                         () if self.query_only else self.score_kinds,
-                        () if (self.query_only and config.fused) else self.score_types)
+                        () if (self.query_only and config.fused) else self.score_types, logits)
         scope_key = (target.generation, target.shared_limit, config, dtype, query.shape[-1], value.shape[-1],
                      self.query_only, self.score_reduces, mode_key, tpu_key)
         return _cache.holding(_BACKWARD_SCOPES, scope_key, build, DERIVATIONS_HELD)
@@ -2331,8 +2360,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                  self.score_reads, bounding_keys(self.form, self.keys), ids)
 
     def ranks_alone(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> bool:
-        # Backward takes its ranking's first legal config and lets the assembler refuse spills or serialized
-        # warpgroup MMAs (`assembled.Binary.refused`).
+        # Backward takes its ranking's first legal config, the assembler refusing spills or serialized MMAs
+        # (`assembled.Binary.refused`); the accurate form's launches walk to its models' (`_two_launches`).
         del ba, target
         return True
 

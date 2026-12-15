@@ -39,6 +39,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     fp32_operand,
     head_names,
     held_tile,
+    issuing,
     laid_launch,
     launch_fits,
     launch_kernel,
@@ -232,8 +233,8 @@ def kept_backward(q, k, v, g, beta, h0, do, dfinal, *, tiles: Tiles, starts=None
         rows_of = run.k if run.reads is None else run.reads
         d_l, dv, dbeta_u = _system_back(run.a, rows_of, run.v, dw, dv2, run.prefix, run.beta, run.taken,
                                         call)
-        dk_w, *rest = _keys_back(run.a, run.k, dw, d_l, run.prefix, run.beta, run.taken, call,
-                                 reads=run.reads)
+        dk_w, *rest = _keys_back(run.a, run.k, dw, d_l, run.prefix, run.beta, run.taken,
+                                 issuing(call, _keys_back), reads=run.reads)
         d_reads = rest.pop(0) if run.reads is not None else None
         dbeta_k, *decay_terms = rest
         after_w, decay_w = decay_terms if decayed else (None, None)
@@ -402,11 +403,12 @@ def _read_gradients(run, do, dv, dh, *, grouped):
         ds, pairs = None, None
     else:
         ds, pairs = _scores_back(run.q, run.k, run.corrected, do, run.prefix, run.taken, run.beta,
-                                 call, scale=run.scale)
+                                 issuing(call, _scores_back), scale=run.scale)
         ds = _grouped_scores(ds, call)
     loads = run.table.loads if run.table is not None and run.table.turning is not None else None
+    # On the issuer its tiles took for it (`issuing`), as its split above was chosen.
     grads = _query_key(run.q, run.k, run.corrected, do, dv, run.h, dh, ds, run.prefix, run.taken,
-                       run.beta, call, scale=run.scale, turn_loads=loads)
+                       run.beta, issuing(call, _query_key), scale=run.scale, turn_loads=loads)
     return *grads, ds, pairs
 
 
@@ -581,6 +583,7 @@ def _local_back(q, k, do, prefix: tuple, taken, call: Call, *, scale: float, dh=
     decayed to the chunk's end added, the values' gate taken where `v` and `beta` are given and the skip's
     where `skip` is (`_values_gated_back`), the gradient in `_local_values`' form beside each value block's
     part of beta's and the skip's sums `[Dv / BV, HV, R]` fp32, as the walk's gate formed them."""
+    call = issuing(call, _local_back)
     chunk, pair, blocks = call.chunk, call.pair, call.pair_blocks
     width, value_width, family = call.width, call.value_width, call.family
     gates, skips, whole = v is not None, skip is not None, not call.walks_values
@@ -1270,9 +1273,9 @@ def _memory_sum(call: Call, issue: Issuer, entered: Parts, leaving: Parts) -> ja
 
 
 def query_key_call(call: Call) -> Call:
-    """`call` as `_query_key`'s lowering gives it (`lowered_once`'s `Call.at`): its own producers', residents'
-    and keys' caps alone."""
-    return call.at([named("recurrence_query_key", call)])
+    """`call` as `_query_key`'s lowering gives it (`lowered_once`'s `Call.at`): its own producers',
+    residents', keys' and issuer's caps alone, on its issuer (`issuing`)."""
+    return issuing(call.at([named("recurrence_query_key", call)]), _query_key)
 
 
 QUERY_KEY_CHOSEN_KEPT = 64
@@ -2130,6 +2133,7 @@ def _system_back(a, k, v, dw, du, prefix: tuple, beta, taken, call: Call):
     `_keys_back` takes, then the values' gradient and beta's through `u` from the inverse, values and `du` the
     launch streamed for the system's, read once. Apart from `_keys_back`, whose tiles beside these a thread's
     registers do not hold."""
+    call = issuing(call, _system_back)
     chunk, vb = call.chunk, call.value_block
     width, value_width, family = call.width, call.value_width, call.family
     held, given = call.held, call.given

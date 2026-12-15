@@ -22,7 +22,7 @@ from kernel_compile import (
     runs,
     spills,
 )
-from test_attention_mosaic import _abstract_residuals, _bound_backward, _pinned, _residuals, _sd
+from test_attention_mosaic import WGMMA, _abstract_residuals, _bound_backward, _pinned, _residuals, _sd
 from test_attention_mosaic_pricing import _bound_forward
 from test_attention_template import CASES, ROWS, arguments, geometry as core_geometry
 from test_attention_triton import SCORE_HOOKS, score_hooks
@@ -50,10 +50,16 @@ GATED = gate_generations(scoped=True, tpu=True, by_facts=True,
 BACKWARD_GATED = gate_generations(tpu=True, by_facts=True,
                                   needs=lambda family, _: attention_mosaic_program.runs_backward(family))
 ULTRA = ("sm103",)
+FLAGSHIP_OF = {"sm100": "sm103"}
+"""A part whose family another's checks cover: B200's (sm100) on B300 (sm103), the target its family's rows
+compile for, B200 keeping its own cases and one sanity row."""
+GENS = tuple(dict.fromkeys(FLAGSHIP_OF.get(g, g) for g in (*GATED, *ULTRA)))
+HOOK_GENS = ("sm80", "sm90", "sm103")
+"""Each instruction family's flagship, which alone takes the per-hook and accurate-backward hook matrices."""
 FP32_GATED = gate_generations(scoped=True, tpu=True, by_facts=True,
                               needs=lambda family, _: (attention_mosaic_program.qualified(family)
                                                        and attention_mosaic_program.loads_parts(family)))
-DROPPING = tuple(g for g in GATED
+DROPPING = tuple(g for g in GENS
                  if (f := bundles.of(g, jnp.float16, scoped=True, tpu=True)) is not None
                  and not f.places_on_role)
 REPRESENTATIVE_HOOKS = ("tile-bias", "row-indexed")
@@ -77,35 +83,33 @@ def _takes(gen: str, accurate: bool, hooks: str) -> bool:
 # `test_attention_decode_template`'s per-generation inference row where that test compiles one.
 INFERRED = ("sm80", "sm90", "sm120")
 FORWARD_GATE = [(g, w, template.Kept.SPLIT, "none", jnp.bfloat16)
-                for g in (*GATED, *ULTRA) for w in ((64, 128, 256) if g in ULTRA else (128, 256))]
+                for g in GENS for w in ((64, 128, 256) if g in ULTRA else (128, 256))]
 FORWARD_GATE += [(g, 128, kept, "none", jnp.bfloat16)
-                 for g in (*GATED, *ULTRA) for kept in (template.Kept.NONE, template.Kept.OUTPUT)
+                 for g in GENS for kept in (template.Kept.NONE, template.Kept.OUTPUT)
                  if not (kept is template.Kept.NONE and g in INFERRED)]
 # Each hook once on an H100 in its inference walk (`Kept.NONE`), the representative pair in its training walk
-# too; each once another family in its training walk, the representative pair alone on most.
+# too; four in its training walk on each other family's flagship (`HOOK_GENS`).
 FORWARD_GATE += [("sm90", 128, template.Kept.NONE, h, jnp.bfloat16) for h in SM90_HOOKS]
 FORWARD_GATE += [("sm90", 128, template.Kept.SPLIT, h, jnp.bfloat16) for h in REPRESENTATIVE_HOOKS]
-FORWARD_GATE += [(g, 128, template.Kept.SPLIT, h, jnp.bfloat16)
-                 for g in ("sm80", "sm86", "sm100", "sm120", *ULTRA)
-                 for h in (("tile-bias", "band-bias", "row-indexed", "softcap-sinks-alibi")
-                           if g in ("sm80", "sm100") else REPRESENTATIVE_HOOKS)]
-FORWARD_GATE += [(g, 256, template.Kept.NONE, "softcap", jnp.bfloat16) for g in ("sm90", "sm100")]
-FORWARD_GATE += [(g, 64, template.Kept.SPLIT, "none", jnp.float16) for g in (*GATED, "sm89")]
+FORWARD_GATE += [(g, 128, template.Kept.SPLIT, h, jnp.bfloat16) for g in HOOK_GENS if g != "sm90"
+                 for h in ("tile-bias", "band-bias", "row-indexed", "softcap-sinks-alibi")]
+FORWARD_GATE += [(g, 256, template.Kept.NONE, "softcap", jnp.bfloat16) for g in ("sm90", "sm103")]
+FORWARD_GATE += [(g, 64, template.Kept.SPLIT, "none", jnp.float16) for g in GENS]
 FORWARD_GATE += [(g, 128, template.Kept.SPLIT, "dropout", jnp.float16) for g in DROPPING]
-FORWARD_GATE += [("sm89", 128, kept, "none", jnp.bfloat16)
-                 for kept in (template.Kept.SPLIT, template.Kept.NONE)]
+# Ada (sm89) runs Ampere's family at its own shared memory, and B200 B300's: a training walk each.
+FORWARD_GATE += [(g, 128, template.Kept.SPLIT, "none", jnp.bfloat16) for g in ("sm89", "sm100")]
 
-_BWD_GPUS = (*[x for x in GATED if x in BACKWARD_GATED], *ULTRA)
+_BWD_GPUS = tuple(dict.fromkeys(FLAGSHIP_OF.get(g, g) for g in (*GATED, *ULTRA)
+                                if g in BACKWARD_GATED or g in ULTRA))
 BACKWARD_GATE = [case for case in (
     *[(g, w, False, "none") for g in _BWD_GPUS for w in (64, 128, 256)],
     *[(g, 128, True, "none") for g in _BWD_GPUS],
     *[("sm90", 128, False, h) for h in SM90_BWD_HOOKS],
-    # The accurate pullback's hooks once a family: sm86 shares sm80's, sm103 sm100's.
-    *[(g, 128, acc, h) for g in _BWD_GPUS for acc in (False, True)
-      for h in ("row-indexed", "tile-bias")
-      if (g, acc) != ("sm90", False) and not (acc and g in ("sm86", "sm103"))],
+    # The accurate pullback's hooks on each family's flagship alone (`HOOK_GENS`).
+    *[(g, 128, acc, h) for g in HOOK_GENS for acc in (False, True)
+      for h in ("row-indexed", "tile-bias") if (g, acc) != ("sm90", False)],
     ("sm90", 256, False, "softcap"),
-    ("sm89", 128, False, "none"), ("sm89", 128, True, "none"),
+    ("sm89", 128, False, "none"),
 ) if _takes(case[0], case[2], case[3])]
 
 
@@ -296,9 +300,7 @@ def _forward_rows() -> list[Row]:
                 q, k, k)
 
         found.append(_row(gen, f"forward-{width}-{training.name}-{jnp.dtype(dtype).name}-{hooks}", call))
-    for gen in FP32_GATED:
-        if gen == "sm89":
-            continue
+    for gen in dict.fromkeys(FLAGSHIP_OF.get(g, g) for g in FP32_GATED if g != "sm89"):
         for width in (64, 128, 256) if gen == "sm90" else (64, 128):
             shape, kv = _sd(1, queries, 4, width, dtype=jnp.float32), _sd(1, queries, 2, width,
                                                                           dtype=jnp.float32)
@@ -373,8 +375,9 @@ def _decode_rows() -> list[Row]:
             assert all(any(r for _, _, r in c["kernels"].values()) for c in offered), failed
 
     found: list[Row] = []
-    decode_specs = [*[(g, 256 if g != "sm86" else 128, "bfloat16", "decode") for g in GATED],
-                    ("sm90", 32, "bfloat16", "prefill"), ("sm89", 128, "bfloat16", "prefill"),
+    # One decode a family (`GENS`): Ada's (sm89) is Ampere's.
+    decode_specs = [*[(g, 256 if g != "sm86" else 128, "bfloat16", "decode") for g in GENS],
+                    ("sm90", 32, "bfloat16", "prefill"),
                     ("sm90", 64, "int8", "decode"), ("sm90", 64, "float32", "decode")]
     for gen, width, stored, call in decode_specs:
         def build(gen=gen, width=width, stored=stored, call=call):
@@ -409,7 +412,7 @@ def _decode_rows() -> list[Row]:
     def _paged_fn(spans, ops):
         return lambda: (lambda q_, k_, v_, t_: attention_decode.attend(q_, k_, v_, spans, table=t_), ops)
 
-    for gen in GATED:
+    for gen in GENS:
         for page in (16, 1) if gen == "sm90" else (16,):
             rows, keys = (16, 4096) if page == 16 else (32, 512)
             q, pool = _sd(rows, 1, 32, 64), _sd(8, rows * keys // page, page, 64)
@@ -430,7 +433,7 @@ def _decode_rows() -> list[Row]:
     def _fp32_fn(sp, ops):
         return lambda: (lambda q_, k_, v_: attention_route.attend(q_, k_, v_, sp, natural=False), ops)
 
-    for gen, width in (("sm80", 64), ("sm100", 256)):
+    for gen, width in (("sm80", 64), ("sm103", 256)):
         q, k = _sd(2, 1, 32, width, dtype=jnp.float32), _sd(2, 4096, 8, width, dtype=jnp.float32)
         sp = template.spans(1, 4096, 2, causal=False)
         found.append(_row(gen, f"fp32-decode-fallback-{width}", _fp32_fn(sp, (q, k, k)),
@@ -574,14 +577,14 @@ def _schedule_rows() -> list[Row]:
     found: list[Row] = []
     sp512 = template.spans(512, 512, 1, causal=True)
     q512, k512 = _sd(1, 512, 4, 256), _sd(1, 512, 2, 256)
-    for gen in ("sm90", "sm100"):
+    for gen in ("sm90", "sm103"):
         def prescaled(gen=gen):
             ops = {n: attention_mosaic._forward_call(q512, k512, k512, sp512, None, scale=s, natural=nat)[0]
                    .registered(q512, k512, (), template.Kept.NONE)
                    for n, s, nat in (("folded", None, False), ("scaled", None, True), ("unit", 1.0, True))}
             assert not ops["folded"].prescaled and ops["folded"].rewalk_prescaled
             assert ops["scaled"].prescaled and not ops["unit"].prescaled
-            if gen == "sm100":
+            if gen == "sm103":
                 target = generation.gpu_target()
                 t64 = attention_mosaic.Tiles(128, 64, 2, 1, family="tcgen05.rows")
                 t128 = attention_mosaic.Tiles(128, 128, 2, 1, family="tcgen05.rows")
@@ -615,35 +618,35 @@ def _schedule_rows() -> list[Row]:
         found.append(Row("sm90", f"deferring-{label}", defer))
 
     qg, kg = _sd(1, 12288, 16, 256), _sd(1, 12288, 4, 256)
-    for gen in ("sm100", "sm103"):
-        for kept in (template.Kept.NONE, template.Kept.OUTPUT):
-            def gated_b200(gen=gen, kept=kept):
-                target = generation.gpu_target()
-                sp = _PACKED_12K if gen == "sm103" and kept is template.Kept.OUTPUT else _CAUSAL_12K
+    # B300's output kept over documents, B200's its own over causal spans (`FLAGSHIP_OF`).
+    for gen, kept in (("sm103", template.Kept.NONE), ("sm103", template.Kept.OUTPUT),
+                      ("sm100", template.Kept.OUTPUT)):
+        def gated_b200(gen=gen, kept=kept):
+            target = generation.gpu_target()
+            sp = _PACKED_12K if gen == "sm103" and kept is template.Kept.OUTPUT else _CAUSAL_12K
 
-                def build_hooks(side):
-                    return template.Hooks(output=Hook(lambda o, s: gate(o, s, "sigmoid"),
-                                                      (Side(side, template.Kind.OUTPUT),)))
+            def build_hooks(side):
+                return template.Hooks(output=Hook(lambda o, s: gate(o, s, "sigmoid"),
+                                                  (Side(side, template.Kind.OUTPUT),)))
 
-                bound = [attention_mosaic.bind_forward(
-                    qg, kg, kg, sp, build_hooks(qg), scale=None, natural=attention_mosaic.NATURAL,
-                    residuals=kept, scaled=sc, in_key=False) for sc in (False, True)]
-                cfg = bound[0][0].derived(bound[0][1], target)
-                assert isinstance(cfg, attention_mosaic.Tiles) and cfg.family == "tcgen05.chunks"
-                assert cfg.columns is None
-                regs = [op.registers(ba, cfg, target=target) for op, ba in bound]
-                assert None not in regs and regs[1] > regs[0]
-                _assert_common_walk_only(bound[0][0], bound[0][1], cfg)
+            bound = [attention_mosaic.bind_forward(
+                qg, kg, kg, sp, build_hooks(qg), scale=None, natural=attention_mosaic.NATURAL,
+                residuals=kept, scaled=sc, in_key=False) for sc in (False, True)]
+            cfg = bound[0][0].derived(bound[0][1], target)
+            assert isinstance(cfg, attention_mosaic.Tiles) and cfg.family == "tcgen05.chunks"
+            assert cfg.columns is None
+            regs = [op.registers(ba, cfg, target=target) for op, ba in bound]
+            assert None not in regs and regs[1] > regs[0]
+            _assert_common_walk_only(bound[0][0], bound[0][1], cfg)
 
-                judge = functools.partial(_spill_free_binaries, primary="attention_forward",
-                                          certified="MosaicForward")
+            judge = functools.partial(_spill_free_binaries, primary="attention_forward",
+                                      certified="MosaicForward")
 
-                return (KernelCase(f"d256-gated-{kept.name.lower()}", lambda: (
-                    lambda q, k, v, s: attention_mosaic.forward(q, k, v, sp, build_hooks(s),
-                                                                residuals=kept),
-                    (qg, kg, kg, qg))), judge)
+            return (KernelCase(f"d256-gated-{kept.name.lower()}", lambda: (
+                lambda q, k, v, s: attention_mosaic.forward(q, k, v, sp, build_hooks(s), residuals=kept),
+                (qg, kg, kg, qg))), judge)
 
-            found.append(Row(gen, f"d256-gated-{kept.name.lower()}", gated_b200))
+        found.append(Row(gen, f"d256-gated-{kept.name.lower()}", gated_b200))
     return found
 
 
@@ -699,7 +702,7 @@ def _prologue_and_ultra_rows() -> list[Row]:
             q, k, v, sp4k, qwen3_hooks(qw, kw, c, s, 4096, 128), residuals=template.Kept.OUTPUT),
         (q_p, k_p, k_p, v_p, v_p, a_p, a_p))))
     qg, kg, w256 = _sd(1, 12288, 16, 256), _sd(1, 12288, 4, 256), _sd(1, 256, dtype=jnp.float32)
-    for gen in ("sm100", "sm103"):
+    for gen in ULTRA:
         for name, kept in (("rotated", template.Kept.SPLIT), ("weighed", template.Kept.NONE)):
             fn = PROLOGUES[name]
             found.append(_row(gen, f"pro-b200-{name}-{kept.name.lower()}", lambda fn=fn, kept=kept: (
@@ -770,7 +773,7 @@ def _runs_and_walked_rows() -> list[Row]:
     bits_ops = (_sd(1, 2048, 8, 128), _sd(1, 2048, 2, 128), _sd(1, 2048, 2, 128), _sd(1, 2048, 8, 128),
                 _sd(1, 2048, 72, 2, dtype=jnp.int32))
     found.extend(_row(gen, "bits-72-runs", lambda: (bits_step, bits_ops), _spill_free)
-                 for gen in ("sm90", "sm100", "sm103"))
+                 for gen in ("sm90", *ULTRA))
 
     for gen, width, sp in (("sm100", 128, _CAUSAL_12K), ("sm100", 256, _CAUSAL_12K),
                            ("sm103", 256, _PACKED_12K)):
@@ -851,7 +854,7 @@ def _gated_coop_rows() -> list[Row]:
 
         return KernelCase("d256-coop-chunks-gated", lambda: (step, (qw, kw, kw, qw, qw))), judge
 
-    return [Row(gen, "d256-coop-chunks-gated", gated_coop_256, ops="without") for gen in ("sm100", "sm103")]
+    return [Row(gen, "d256-coop-chunks-gated", gated_coop_256, ops="without") for gen in ULTRA]
 
 
 def _edge_rows() -> list[Row]:
@@ -993,9 +996,9 @@ def test_bf16_template_compiles_for_a_v5e(gen):
         assert attention_mosaic_program.head_first(fam, jnp.bfloat16, 64)
         q64, k64 = _sd(1, 256, 4, 64), _sd(1, 256, 2, 64)
         ql, kl = _sd(1, 8192, 32, 128), _sd(1, 8192, 8, 128)
-        cases = [KernelCase("v5e-bf16-fwd", lambda: (fwd, (q256, k256, k256))),
-                 KernelCase("v5e-bf16-step", lambda: (step, (q256, k256, k256, q256))),
-                 KernelCase("v5e-bf16-fwd-d64", lambda: (fwd, (q64, k64, k64))),
+        # The 8192-token step lowers the forward and gradient a 256-token call does, at tiles its scoped VMEM
+        # holds (row 10152).
+        cases = [KernelCase("v5e-bf16-fwd-d64", lambda: (fwd, (q64, k64, k64))),
                  KernelCase("v5e-bf16-step-8192", lambda: (step, (ql, kl, kl, ql)))]
     else:
         q512, k512 = _sd(1, 512, 4, 128), _sd(1, 512, 2, 128)
@@ -1022,34 +1025,78 @@ def test_an_output_hook_taking_erf_lowers(backend, target):
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("width", [64, 128])
 def test_an_h100s_fused_backward_is_one_launch_weighing_each_score_by_one_fused_multiply_add(width):
-    """An H100's derived fused dK/dV (bf16, B2 H8 causal training) is the folded fast form's one launch: each
-    score's weight `exp2(s k - L)` an FFMA before its exponential (the call's scale and `log2(e)` in `k`, the
-    row's normalizer `L`), where the 4-statistic form's subtract, multiply and reciprocal took none. Over keys
-    no tile divides (8160 at width 64), whose consumers share no dQ by columns (`dq_shared`), a step's dQ adds
-    in two chunks, the second through the weights' stage dV has read (`FusedStaging.lent`): no bulk-copy wait
-    (`DEPBAR.LE SB0`) between its two TMA reduces, where one stage buffer waited on the first."""
+    """An H100's derived fused dK/dV (bf16, B2 H8 causal training) is the folded fast form's one launch, keys
+    first (`keys_first_launch`: its tile's Pᵀ and dSᵀ in registers the left operands of dV's and dK's
+    products, priced below the queries-first launch that stages P and dS for them): each score's weight
+    `exp2(s k - L)` an FFMA before its exponential (the call's scale and `log2(e)` in `k`, the row's
+    normalizer `L`), where the 4-statistic form's subtract, multiply and reciprocal took none. Queries first
+    over keys no tile divides (8160 at width 64), whose consumers share no dQ by columns (`dq_shared`), a
+    step's dQ adds in two chunks, the second through the weights' stage dV has read
+    (`FusedStaging.lent`): no bulk-copy wait (`DEPBAR.LE SB0`) between its two TMA reduces, where one stage
+    buffer waited on the first."""
     length = 8160 if width == 64 else 8192
     shape = _sd(2, length, 8, width)
-    step = _training_attention(template.spans(length, length, 2, causal=True))
-    with generation.assumed("sm90"), report.refusals():
-        compiled = compiling.xla_compiled(lowered_for(jax.jit(step), (shape,) * 4, "sm90"), None)
-    entries = [(binary.kernel.split("__")[0], elf)
-               for binary, elf in assembled.carried_entries(assembled.executable_thunks(compiled))]
-    assert sorted(name for name, _ in entries if name.startswith("attention_d")) == ["attention_dkv_fused"], [
-        name for name, _ in entries]
-    listings = [sass.sass_listing(elf) or "" for name, elf in entries if name == "attention_dkv_fused"]
-    assert listings
-    for listing in listings:
+    spans = template.spans(length, length, 2, causal=True)
+    step = _training_attention(spans)
+
+    def listings(config=None) -> list[str]:
+        with generation.assumed("sm90"), report.refusals(), tuning.pinned(
+                {attention_mosaic.MosaicBackward: config} if config is not None else {}):
+            compiled = compiling.xla_compiled(lowered_for(jax.jit(step), (shape,) * 4, "sm90"), None)
+        entries = [(binary.kernel.split("__")[0], elf)
+                   for binary, elf in assembled.carried_entries(assembled.executable_thunks(compiled))]
+        assert sorted(name for name, _ in entries if name.startswith("attention_d")) == [
+            "attention_dkv_fused"], [name for name, _ in entries]
+        return [sass.sass_listing(elf) or "" for name, elf in entries if name == "attention_dkv_fused"]
+
+    with generation.assumed("sm90"):
+        op, ba = _bound_backward(shape, shape, spans, _abstract_residuals(shape.shape), accurate=False)
+        derived = op.derived(ba, generation.gpu_target())
+    assert derived.fused and not derived.queries_first, derived
+    derived_listings = listings()
+    assert derived_listings
+    for listing in derived_listings:
         exponentials = listing.count("MUFU.EX2")
         assert exponentials and listing.count(" FFMA") >= exponentials, (exponentials, listing.count(" FFMA"))
-        if width != 64:
-            continue
+    if width != 64:
+        return
+    for listing in listings(attention_mosaic.BackwardTiles(128, 64, 2, 2, fused=True, family=WGMMA)):
         held = [line.strip() for line in listing.splitlines()
                 if "UTMAREDG" in line or "DEPBAR.LE SB0" in line]
         reduces = [index for index, line in enumerate(held) if "UTMAREDG" in line]
         assert reduces and len(reduces) % 2 == 0, held
         pairs = zip(reduces[::2], reduces[1::2], strict=True)
         assert all(second == first + 1 for first, second in pairs), held
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("width", [64, 128])
+def test_an_h100s_accurate_backward_derives_launches_its_assembler_takes_unspilled(width):
+    """An H100's accurate pullback (bf16, causal) runs two launches, its dQ one carrying the keyed sums beside
+    dQ's: it derives the first config each launch's register model holds, which ptxas assembles unspilled,
+    so its certification takes it first, where the ranking's widest (128 x 64 at width 128) spilled 11456 B
+    and the certification stepped through four refused configs to the fifth."""
+    queries = 512
+    spans = template.spans(queries, queries, 1, causal=True)
+    q, k = _sd(1, queries, 4, width), _sd(1, queries, 2, width)
+    shapes = _abstract_residuals(q.shape)
+    with generation.assumed("sm90"), report.refusals():
+        op, ba = _bound_backward(q, k, spans, shapes, accurate=True)
+        config = op.derived(ba, generation.gpu_target())
+    assert config is not None and not config.fused
+
+    def call():
+        def backward(q_, k_, v_, do, saved):
+            with _pinned(backward=config):
+                grads = attention_mosaic.backward(q_, k_, v_, spans, None, do, residuals=saved, accurate=True)
+            return grads.query, grads.key, grads.value
+        return backward, (q, k, k, q, shapes)
+
+    with generation.assumed("sm90"):
+        records = compile_mosaic_kernels([KernelCase(f"accurate-backward-{width}", call)], "sm90")
+    kernels = {entry.get("kernel"): entry.get("spilled") for run in runs(records)
+               for entry in run.get("binaries", ()) if str(entry.get("kernel")).startswith("attention_d")}
+    assert not mosaic_failures(records) and kernels and not any(kernels.values()), (config, kernels, records)
 
 
 @lowers("sm90")

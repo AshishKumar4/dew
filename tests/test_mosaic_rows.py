@@ -340,28 +340,33 @@ def test_an_ungated_norms_wide_rows_take_the_masked_launch_at_their_own_warps(st
         outs, pull = jax.vjp(forward, x, branch, scale)
         return outs, *pull((cotangent,) * len(outs))
 
-    found = {}
+    found, reverses = {}, {}
     for width in (2560, 4096, 256):
         rows = jax.ShapeDtypeStruct((12288, width), jnp.bfloat16)
         with generation.assumed("sm90"), tuning.seen() as seen:
             scale = jax.ShapeDtypeStruct((width,), jnp.float32)
             lowered = lowered_for(step, (rows, rows, scale, rows), "sm90")
-        configs = (norm_swiglu.RowsConfig, norm_swiglu.ReverseConfig)
-        found[width] = (sorted({(type(each.op).__name__, each.config.warps) for each in seen
-                                if isinstance(each.config, configs)}),
+            count = generation.gpu_target().multiprocessors
+        configs = [each.config for each in seen]
+        found[width] = ({config.warps for config in configs if isinstance(config, norm_swiglu.RowsConfig)},
+                        {config.warps for config in configs if isinstance(config, norm_swiglu.ReverseConfig)},
                         [call.kind for call in kernel_calls(lowered, unrun=True)])
-    assert found[2560] == ([("RmsBackward", 2), ("RmsForward", 2)], ["triton"] * 2), found
-    assert found[4096] == ([("RmsBackward", 8), ("RmsForward", 8)], ["triton"] * 2), found
-    assert found[256] == ([("RmsBackward", 4), ("RmsForward", 4)], ["triton"] * 2), found
+        reverses[width] = {config.programs for config in configs
+                           if isinstance(config, norm_swiglu.ReverseConfig)}
+    assert found == {2560: ({2}, {2}, ["triton"] * 2), 4096: ({8}, {8}, ["triton"] * 2),
+                     256: ({4}, {4}, ["triton"] * 2)}, found
+    if not stream:
+        # A plain norm's one-row reverse: two programs a multiprocessor at 4096 wide, four at 2560.
+        assert (reverses[4096], reverses[2560]) == ({2 * count}, {4 * count}), reverses
 
 
 def test_an_ungated_norms_one_row_reverse_takes_the_programs_its_multiprocessors_hold():
-    """An ungated norm's one-row reverse on the masked launch over 12288 bf16 rows on an sm90: two programs a
-    multiprocessor at eight warps (4096 wide, and 4032, a width the warpgroup walk refuses) and four at two
-    (2560), where 1024 programs, each's fp32 partial row a sixth of the bytes its rows moved, ran 4-10%
-    slower on an H100; a weight a row of each 4 (a hyper-connection's streams' norm), whose launch runs a
-    residue's programs 4 times over, a quarter of them each; over 1024 rows, fewer than such a grid walks
-    twelve each, twelve rows a program as before."""
+    """An ungated norm's one-row reverse on the masked launch over 12288 bf16 rows on an sm90 (4096 and 2560
+    wide, the wide rows' test's, `test_an_ungated_norms_wide_rows_take_the_masked_launch_at_their_own_warps`):
+    two programs a multiprocessor at eight warps at 4032, a width the warpgroup walk refuses; a weight a row
+    of each 4 (a hyper-connection's streams' norm), whose launch runs a residue's programs 4 times over, a
+    quarter of them each; over 1024 rows, fewer than such a grid walks twelve each, twelve rows a program as
+    before."""
     from dew.nn.kernels import norm_swiglu
     from dew.nn.norms import rms_normalized
 
@@ -373,14 +378,12 @@ def test_an_ungated_norms_one_row_reverse_takes_the_programs_its_multiprocessors
         return jax.vjp(forward, x, scale)[1](cotangent)
 
     found, count = {}, 0
-    for shape, weight in (((12288, 4096), (4096,)), ((12288, 2560), (2560,)), ((1024, 4096), (4096,)),
-                          ((12288, 4032), (4032,)), ((3072, 4, 4096), (4, 4096))):
+    for shape, weight in (((1024, 4096), (4096,)), ((12288, 4032), (4032,)), ((3072, 4, 4096), (4, 4096))):
         x = jax.ShapeDtypeStruct(shape, jnp.bfloat16)
         with generation.assumed("sm90"), tuning.seen() as seen:
             lowered_for(step, (x, jax.ShapeDtypeStruct(weight, jnp.float32), x), "sm90")
             count = generation.gpu_target().multiprocessors
         [config] = {each.config for each in seen if isinstance(each.config, norm_swiglu.ReverseConfig)}
         found[shape] = (config.programs, config.warps)
-    expected = {(12288, 4096): (2 * count, 8), (12288, 2560): (4 * count, 2), (1024, 4096): (86, 8),
-                (12288, 4032): (2 * count, 8), (3072, 4, 4096): (2 * count // 4, 8)}
+    expected = {(1024, 4096): (86, 8), (12288, 4032): (2 * count, 8), (3072, 4, 4096): (2 * count // 4, 8)}
     assert found == expected, found

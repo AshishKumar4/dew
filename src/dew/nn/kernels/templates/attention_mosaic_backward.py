@@ -141,9 +141,17 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
             dkv_spans, dkv_walk = key_gradient_walk()
             row_peak, inv_total, dkv_walk = _row_stats(dkv_walk, maximum, forward_total)
             # The fused launch keys first on its own layout (`BackwardTiles.dkv`): its consumers' shares of a
-            # slot's queries each a warpgroup MMA's rows, dQ added a tile at a time.
-            dq, dk, dv = _dkv_launch(query, key, value, dout, row_peak, inv_total, anchor, delta, chosen,
-                                     dkv_spans, score_params, drop, by_power(query, prescale), walk=dkv_walk)
+            # slot's queries each a warpgroup MMA's rows, dQ added a tile at a time; in the folded fast form
+            # where its walk takes it (`_fused_launch`'s), its logits its queries as the call took them, the
+            # power in each score's multiplier (`unscaled_logits`), no stream of them by the power beside.
+            folded = _folded_rows(dkv_walk, query.dtype, maximum, forward_total, anchor, delta)
+            if folded is None:
+                rows, logits = (row_peak, inv_total, anchor, delta), by_power(query, prescale)
+            else:
+                rows, logits = (folded[0], folded[0], folded[1], folded[1]), None
+                dkv_walk = dataclasses.replace(dkv_walk, folded=True, unscaled_logits=True)
+            dq, dk, dv = _dkv_launch(query, key, value, dout, *rows, chosen, dkv_spans, score_params, drop,
+                                     logits, walk=dkv_walk)
         else:
             row_peak, inv_total, fused_walk = _row_stats(walk, maximum, forward_total)
             # The folded fast form where its walk takes it, on the queries as the call took them, the power in

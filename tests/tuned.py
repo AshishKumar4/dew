@@ -47,7 +47,7 @@ def configs_by_kernel(function, *args, kernels: Collection[type] | None = None) 
     """`each_config` of every kernel `function(*args)` launches (of `kernels` alone where named, no other's
     candidates certified), traced once."""
     by_launch: dict = {}
-    for observed in _traced(function, *args).held():
+    for observed in _traced(function, *args):
         if kernels is None or type(observed.op) in kernels:
             # Each launch as the store keys it, its op whole: a scaled attention forward's tiles are not
             # its common op's at the same key.

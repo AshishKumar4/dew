@@ -155,42 +155,48 @@ def _striped_visibility(visibility: dict, shards: int, length: int, queries, row
     split as the queries' rows (`_row_leading`); documents and places their query's and key's apart
     (`CrossDocuments`, a pair); and each query's slot, its global place, `query_slots` (a cached call's own
     slots striped, else the striped indices), so the template reads the key-side ids at it and ends
-    causality there."""
+    causality there; packed keys' bits (`KeyBits`) striped by their queries, which their words lay last."""
     from dew.nn.documents import CrossDocuments
 
-    def split(name: str, leaf, query_axis: int | None):
-        """`leaf`'s spec: its rows as the queries' where it leads with them, its `query_axis` as theirs."""
+    def split(rank: int, leaf, query_axis: int | None):
+        """`leaf`'s spec: its rows as the queries' where it leads with them at its id's batched `rank`
+        (`_batched_rank`), its `query_axis` as theirs."""
         axis = None if query_axis is None else query_axis % jnp.ndim(leaf)
-        return P(*(_entry(queries, 0) if at == 0 and _row_leading(_batched_rank(name, leaf), leaf, rows)
+        return P(*(_entry(queries, 0) if at == 0 and _row_leading(rank, leaf, rows)
                    else _entry(queries, 1) if at == axis else None for at in range(jnp.ndim(leaf))))
 
-    def query_side(name: str, leaf, axis: int):
-        return stripe(leaf, shards, axis=axis), split(name, leaf, axis)
+    def query_side(rank: int, leaf, axis: int):
+        return stripe(leaf, shards, axis=axis), split(rank, leaf, axis)
 
-    def key_side(name: str, leaf):
-        return leaf, split(name, leaf, None)
+    def key_side(rank: int, leaf):
+        return leaf, split(rank, leaf, None)
 
     out = {}
     for name, ids in visibility.items():
+        rank = _batched_rank(name, ids)
         if name == "segment_ids":
             query_ids, key_ids = (ids.query, ids.key) if isinstance(ids, CrossDocuments) else (ids, ids)
-            (query_ids, query_spec), (key_ids, key_spec) = (query_side(name, query_ids, -1),
-                                                            key_side(name, key_ids))
+            (query_ids, query_spec), (key_ids, key_spec) = (query_side(rank, query_ids, -1),
+                                                            key_side(rank, key_ids))
             documents = CrossDocuments(query_ids, key_ids)
             out[name] = (documents, jax.tree.unflatten(jax.tree.structure(documents), [query_spec, key_spec]))
         elif name == "places":
             query_places, key_places = ids if isinstance(ids, tuple) else (ids, ids)
-            (query_places, query_spec), (key_places, key_spec) = (query_side(name, query_places, -1),
-                                                                  key_side(name, key_places))
+            (query_places, query_spec), (key_places, key_spec) = (query_side(rank, query_places, -1),
+                                                                  key_side(rank, key_places))
             out[name] = ((query_places, key_places), (query_spec, key_spec))
+        elif isinstance(ids, KeyBits):
+            # `[B, W, Q]` or every row's `[1, W, Q]`: each word's queries striped, every key's bit whole.
+            words, spec = query_side(rank, ids.words, -1)
+            out[name] = (KeyBits(words), jax.tree.unflatten(jax.tree.structure(ids), [spec]))
         elif name == "key_runs" and jnp.ndim(ids) >= 3:
             # `[B, Q, R, 2]` or every row's `[Q, R, 2]`, its queries third from last; `[R, 2]` every query's.
-            out[name] = query_side(name, ids, -3)
+            out[name] = query_side(rank, ids, -3)
         elif name != "query_slots":
-            out[name] = key_side(name, ids)
+            out[name] = key_side(rank, ids)
     slots = visibility.get("query_slots")
     slots = jnp.broadcast_to(jnp.arange(length, dtype=jnp.int32) if slots is None else slots, (rows, length))
-    out["query_slots"] = query_side("query_slots", slots, -1)
+    out["query_slots"] = query_side(_batched_rank("query_slots", slots), slots, -1)
     return out
 
 

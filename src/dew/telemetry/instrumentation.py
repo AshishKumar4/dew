@@ -21,7 +21,7 @@ import re
 import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import jax
 import numpy as np
@@ -1112,6 +1112,11 @@ class CompiledMemory(NamedTuple):
     `dew.training.memory.LIMIT_EXIT`): after buffer assignment, its memory stated whole, or before optimizing
     where its arguments alone are over the limit, its arguments alone stated; an executable that runs
     nowhere, loaded or compiled ahead alike."""
+    placed: int | None = None
+    """The bytes the allocations it places its outputs in take, each a granule of the allocator's (`GRANULE`):
+    every allocation its buffer assignment holds live out but an entry argument's (a donated one it writes
+    over), a constant's or a thread-local one (`placed_outputs`); None where it states no assignment, its
+    outputs then read as `output` less `alias`."""
 
     @property
     def summed(self) -> int:
@@ -1123,6 +1128,24 @@ class CompiledMemory(NamedTuple):
 
 _ANALYSED: weakref.WeakKeyDictionary[jax.stages.Compiled, CompiledMemory | None] = (
     weakref.WeakKeyDictionary())
+
+GRANULE = 256
+"""The bytes a GPU's allocator (XLA's BFC) rounds each allocation up to."""
+
+
+def placed_outputs(executable: jax.stages.Compiled) -> int | None:
+    """The bytes the allocations `executable` places its outputs in take (`CompiledMemory.placed`), each
+    rounded up to the allocator's granule (`GRANULE`), as its buffer assignment states them (JAX's
+    `Compiled.buffer_assignment()`, an `xla.BufferAssignmentProto` of no module's size limit); None where it
+    states none. XLA's output bytes count each output's own size and none of the granules a step of many small
+    outputs (its scalars, its norms' gradients) is placed in."""
+    stated = executable.buffer_assignment()
+    if stated is None:
+        return None
+    assignment: Any = hlo.message_class("xla.BufferAssignmentProto").FromString(stated)
+    return sum(-(-allocation.size // GRANULE) * GRANULE for allocation in assignment.buffer_allocations
+               if allocation.maybe_live_out and not (allocation.is_entry_computation_parameter
+                                                     or allocation.is_constant or allocation.is_thread_local))
 
 
 def compiled_memory(executable: jax.stages.Compiled) -> CompiledMemory | None:
@@ -1137,7 +1160,8 @@ def compiled_memory(executable: jax.stages.Compiled) -> CompiledMemory | None:
             int(stats.argument_size_in_bytes), int(stats.output_size_in_bytes),
             int(stats.alias_size_in_bytes), int(stats.temp_size_in_bytes),
             int(stats.generated_code_size_in_bytes),
-            int(stats.peak_memory_in_bytes) or None, bool(stats.stopped_at_memory_limit))
+            int(stats.peak_memory_in_bytes) or None, bool(stats.stopped_at_memory_limit),
+            placed_outputs(executable))
     return _ANALYSED[executable]
 
 

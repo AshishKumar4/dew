@@ -735,6 +735,21 @@ KERNEL_JUDGED = _context(None)
 (`dew.nn.kernels.templates.report.judging`), keyed on as `KERNEL_TUNES` is, so a program traced under one
 build's verdicts traces again under another's."""
 
+KERNEL_TRIAL = _context(None, priced=False)
+"""`trial` within a trace no program emits as traced (`trial`), else None."""
+
+
+@contextlib.contextmanager
+def trial() -> Iterator[None]:
+    """A block whose traces are trials no program emits as traced (`dew.nn.kernels.templates.report`'s
+    `certified`): a pass weighing a region's forms (`dew.algebra.fusion`'s `weighed`), a recognizer's probe
+    of a call, a route asking whether a launch keeps its tile; their launches certify nothing, a program
+    tracing them for itself certifying each. Keyed on as `KERNEL_TUNES` is (`KERNEL_TRIAL`), so a program
+    never takes a trial's trace and its launches uncertified; no price's or kernel's name's."""
+    with KERNEL_TRIAL("trial"):
+        yield
+
+
 KERNEL_CHOICES = _context(())
 """The `(choice, kernel)` pairs `dew.nn.kernels.generation.chosen` holds in
 this thread, keyed on as `KERNEL_TUNES` is, so a program traced before a

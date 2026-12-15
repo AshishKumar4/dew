@@ -18,9 +18,10 @@ from ..blocks import Downsample, FourierEmbedding, ResidualBlock, TimeProjection
 from ..conv import Conv
 from ..flops import MissingFlopsCount, patch_lengths
 from ..norms import GroupNorm, RMSNorm
+from ..pass_rules import read_modules
 from .decoder_counts import first_read_flops, read_flops
 from .decoder_stack import Loop
-from .looping import read_modules, refined, refuse_unexiting_reads, run_loop
+from .looping import refined, refuse_unexiting_reads, run_loop
 from .spatial import SpatialCount, SpatialForward, SpatialShape
 
 
@@ -293,7 +294,7 @@ def _time_embedding(features: int, dtype: Dtype | None, precision: PrecisionLike
 
 class _LoopedMiddle(nn.Module):
     """A U-Net's middle stage looped by residual reads (`Unet.loop`): its layers as the unlooped stage stores
-    them (`MiddleStage.layers`), and a read at each layer of the loop's block (`looping.read_modules`), run by
+    them (`MiddleStage.layers`), and a read at each layer of the loop's block (`read_modules`), run by
     the loops' one driver (`looping.run_loop`) over the bottleneck's tokens, each pass reading the noise
     time's embedding and the text."""
 

@@ -13,12 +13,13 @@ from dew.mesh import LayoutRefused
 from ..attention_residuals import AttentionResiduals, ResidualSite
 from ..dit import ROPE_THETA, ModulatedBlock, _DiTStackOptions, remat_block, rope_for_scan
 from ..flops import MissingFlopsCount, counted_flops, patch_lengths
+from ..pass_rules import read_modules
 from ..precision import at_least_fp32
 from ..rope import rotary_freqs
 from ..scatter import gather_positions
 from .decoder_counts import first_read_flops, read_flops
 from .decoder_stack import DecoderBank, Loop, block_sites, blocks_off_stages, pipelined_blocks, pipelines
-from .looping import read_modules, refined, refuse_unexiting_reads, run_loop
+from .looping import refined, refuse_unexiting_reads, run_loop
 
 
 def scatter_tokens(held: jax.Array, kept: jax.Array, tokens: jax.Array) -> jax.Array:

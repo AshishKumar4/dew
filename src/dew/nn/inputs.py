@@ -8,7 +8,7 @@ import itertools
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal, overload
+from typing import TYPE_CHECKING, Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -765,6 +765,22 @@ def intersected_runs(first, second):
     return runs.reshape(*runs.shape[:2], -1, 2)
 
 
+REFERENCE_START = 0.25
+"""The strength `λ₀` a looped pass's differential attention starts at (`Reference`): its heads `(M - λ R)
+/ (1 - λ₀)`, which are `M` exactly where its reference reads as the pass does and `λ` is `λ₀`."""
+
+
+class Reference(NamedTuple):
+    """A looped pass's reference for its attention's differential (`MixerCall.reference`,
+    `ResidualReads.differential_attention`): the stream before the layer's read, normed as the layer's input
+    is (`x`, `[B, S, D]`), whose queries the attention takes beside its own over the same keys and values,
+    and each token's and head's strength `λ` of their difference (`strength`, `[B, S, heads]`, at least
+    fp32)."""
+
+    x: jax.Array
+    strength: jax.Array
+
+
 @dataclass(frozen=True)
 class MixerCall:
     """Everything a token mixer is called with beside its input: the stack's
@@ -786,6 +802,10 @@ class MixerCall:
     """The inputs of a mixer's sites past its first (`dew.nn.protocols.InputSites`), by site, where a looped
     pass merges its message into each apart (`dew.nn.cross_pass`); None reads the call's input at every
     site."""
+    reference: Reference | None = None
+    """A looped later pass's reference for its attention's differential (`Reference`), where its mixer
+    differences its heads against the stream before the layer's read (`dew.nn.protocols.ReadsReference`);
+    None elsewhere."""
 
     def unread(self, reads: frozenset[str]) -> tuple[str, ...]:
         """The `MIXING` fields this call sets that a mixer reading `reads` does not read."""
