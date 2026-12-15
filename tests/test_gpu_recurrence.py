@@ -590,6 +590,28 @@ def test_the_recurrence_matrix_holds_on_this_gpu():
     run_cells(kernel_matrix.seeded_cells("recurrence"))
 
 
+@pytest.mark.gpu(reason="a Mosaic launch's exp2 flushes a subnormal natively; interpreted it keeps it anyway")
+def test_an_accurate_inference_keeps_a_decay_below_fp32s_least_normal():
+    """Kimi delta attention's bf16 inference on the template under the accurate forms: 32 tokens of key decays
+    e^-3 and no writes from a memory of ones leave it e^-96, a subnormal, which the accurate forms' exact
+    exponents keep where the fast forms' one exp2 a decay flushes it (`mainloop.Call.plain_decays`)."""
+    from dew.nn.kernels import recurrence_chunk
+    from dew.nn.numerics import Numerics
+
+    rows, length, heads, width = 1, 32, 2, 64
+    tokens = jnp.ones((rows, length, heads, width), jnp.bfloat16)
+    key = tokens * jnp.bfloat16(width ** -0.5)
+    decay = jnp.full((rows, length, heads, width), -3.0, jnp.float32)
+    state = jnp.ones((rows, heads, width, width), jnp.float32)
+    accurate = generation.run_precision(Numerics(forms="accurate"))
+    with accurate, generation.chosen(gated_delta_rule="mosaic_gpu"):
+        _, final = jax.jit(recurrence_chunk.chunk_gated_delta_rule)(
+            tokens, key, tokens, decay, jnp.zeros((rows, length, heads), jnp.bfloat16), state)
+    # e^-96 is below fp32's least normal, 2^-126: kept, every key's memory a subnormal, none flushed to zero.
+    held = np.asarray(final)
+    assert (held > 0).all() and (held < np.finfo(np.float32).tiny).all(), held.min()
+
+
 @pytest.mark.gpu(reason="the generated score tile has to hold on the native compiler, not only the CPU")
 @pytest.mark.generations("sm90")
 @generation_support.pinned("sm90")
