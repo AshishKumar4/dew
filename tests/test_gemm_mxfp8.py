@@ -94,6 +94,53 @@ def test_an_mxfp8_projections_training_step_is_on_par(blocks):
                     truth_fn=with_gradients(mx_matrix.recipe_truth(blocks)))
 
 
+@pytest.mark.parametrize("quantize", ["pallas", "xla"])
+def test_an_mxfp8_bank_rounded_where_its_quantize_reads_it_projects_as_its_rounded_copy(quantize):
+    """`projections.mxfp8_projection`'s `rounded_to`: an fp32 master bank taken in bf16 as its quantization
+    reads it (`mx_quantize`'s launch, interpreted as a B200's, or XLA's arithmetic) projects and
+    differentiates bitwise as the master's rounded copy does (`precision.rounded_operand`, an expert layer's),
+    its gradient fp32, where its quantization of the master's own values differs (a value past an E4M3
+    midpoint by less than bf16 resolves, so its bf16 value is that midpoint and rounds to even); the launch
+    makes no bf16 copy of the bank, the pair of converts a step paid before reading the master (an fp32 [8,
+    1024, 1024] gate and up and its [8, 512, 1024] down in a composed MX step)."""
+    from dew.nn.precision import rounded_operand
+
+    blocks = jnp.asarray([1, 2], jnp.int32)
+    rng = np.random.default_rng(16999)
+    x = jnp.asarray(rng.standard_normal((384, 128)), jnp.bfloat16)
+    w = rng.uniform(-0.5, 0.5, (2, 128, 64)).astype(np.float32)
+    w[:, ::32, :] = np.float32(1 + 2.0 ** -4 + 2.0 ** -20)
+    w = jnp.asarray(w)
+    cotangent = jnp.asarray(rng.standard_normal((384, 64)), jnp.bfloat16)
+
+    def step(rounded_to, rounded):
+        def project(x, w):
+            taken = rounded_operand(w, jnp.bfloat16) if rounded else w
+            return projections.mxfp8_projection(x, taken, blocks, out_dtype=jnp.float32,
+                                                rounded_to=rounded_to)
+
+        out, pull = jax.vjp(project, x, w)
+        return (out, *pull(cotangent.astype(jnp.float32)))
+
+    def run(*args):
+        with (generation.assumed("sm100", interpreted=True),
+              generation.chosen(mx_quantize=quantize, mxfp8="xla")):
+            return jax.jit(functools.partial(step, *args))(), jax.make_jaxpr(functools.partial(step, *args))()
+
+    (read, program), (copied, _) = run(jnp.bfloat16, False), run(None, True)
+    unrounded, _ = run(None, False)
+    for got, want in zip(read, copied, strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    assert read[2].dtype == jnp.float32 and not np.array_equal(np.asarray(read[1]), np.asarray(unrounded[1]))
+    if quantize == "pallas":
+        from dew.nn import programs
+
+        narrowed = [eqn for eqn in programs.equations(program.jaxpr)
+                    if eqn.primitive is jax.lax.convert_element_type_p and eqn.invars[0].aval.shape == w.shape
+                    and eqn.outvars[0].aval.dtype == jnp.bfloat16]
+        assert not narrowed, narrowed
+
+
 def test_a_block_scaled_product_runs_the_template_unnamed_wherever_it_plans_a_tile():
     """`gemm.MXFP8`'s and `NVFP4_BLOCK_OP`'s preference: on a Blackwell every call it plans a tile for the
     template's, one it plans none for XLA's. `dew.jit`'s algebra pass, rewriting a recipe's body, keeps the

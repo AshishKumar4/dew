@@ -369,6 +369,14 @@ def _staged_words(codes, xp=jnp):
     return xp.swapaxes(bits.packed(xp.swapaxes(nibbles, -1, -2), bits.E2M1, xp), -1, -2)
 
 
+def _rounding(x, rounded_to: DTypeLike | None) -> np.dtype | None:
+    """The dtype a quantization of `x` first rounds its values to (`MxFp8.quantized`'s `rounded_to`): None
+    where none is given or it is `x`'s own, whose values it holds already."""
+    if rounded_to is None or jnp.dtype(rounded_to) == jnp.dtype(x.dtype):
+        return None
+    return jnp.dtype(rounded_to)
+
+
 def _source_blocks(x, depth, transpose):
     """Split the contraction in place and return its within-block axis."""
     axis = x.ndim - (2 if transpose else 1)
@@ -399,30 +407,40 @@ class MxFp8:
     scales: jax.Array
 
     @classmethod
-    def quantized(cls, x: jax.Array, *, transpose: bool = False, live: jax.Array | None = None) -> "MxFp8":
+    def quantized(cls, x: jax.Array, *, transpose: bool = False, live: jax.Array | None = None,
+                  rounded_to: DTypeLike | None = None) -> "MxFp8":
         """OCP MX: scale each 32 values by their largest binary exponent less eight,
         then round and saturate to E4M3. Reduce in source layout, even when the product
         needs its last two axes transposed, and write the codes in contraction order.
-        `live`, an int32 scalar: the rows (the last axis but one) from it on read as zeros."""
+        `live`, an int32 scalar: the rows (the last axis but one) from it on read as zeros. `rounded_to`, a
+        dtype each value is first rounded to (a wider master's values in the compute dtype, as
+        `precision.rounded_operand` holds them), where the quantization reads it: no copy of them made."""
         from dew.nn import derivative_kinds
         from dew.nn.derivatives import marked
         from dew.nn.kernels import mx_quantize
 
+        rounded = _rounding(x, rounded_to)
+
         def quantize(x, live):
             # One launch where its selector takes the call (`mx_quantize.QUANTIZE`): the same bytes.
-            if (launched := mx_quantize.quantized(x, transpose=transpose, live=live)) is not None:
+            launched = mx_quantize.quantized(x, transpose=transpose, live=live, rounded_to=rounded)
+            if launched is not None:
                 return cls(*launched)
-            return cls._arithmetic(x, transpose=transpose, live=live)
+            return cls._arithmetic(x, transpose=transpose, live=live, rounded_to=rounded)
 
         # One stated span whichever route runs (`derivative_kinds.Quantized`), a product's epilogue to fuse.
-        kind = derivative_kinds.Quantized("mxfp8", formats_of.MXFP8.depth, transpose, masked=live is not None)
+        kind = derivative_kinds.Quantized("mxfp8", formats_of.MXFP8.depth, transpose, masked=live is not None,
+                                          rounded=None if rounded is None else rounded.name)
         return marked(kind, quantize)(jnp.asarray(x), live)
 
     @classmethod
-    def _arithmetic(cls, x: jax.Array, *, transpose: bool, live: jax.Array | None = None) -> "MxFp8":
+    def _arithmetic(cls, x: jax.Array, *, transpose: bool, live: jax.Array | None = None,
+                    rounded_to: np.dtype | None = None) -> "MxFp8":
         """`quantized`'s arithmetic in XLA, no selector asked."""
         from dew.nn import fake_quant
 
+        if rounded_to is not None:
+            x = x.astype(rounded_to).astype(x.dtype)
         if live is not None:
             x = jnp.where((jnp.arange(x.shape[-2], dtype=jnp.int32) < live)[:, None], x, 0)
         wide = at_least_fp32(x.dtype)
