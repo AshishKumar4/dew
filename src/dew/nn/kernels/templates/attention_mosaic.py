@@ -16,12 +16,12 @@ import tokamax
 from dew import _cache
 from dew._devices import deterministic_ops_requested
 from dew._facts import Held
+from dew._rime import facts as cost
 from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.selection import Refusal
 from dew.nn.kernels.templates import (
     attention_algebra as algebra,
     corrections,
-    cost,
     mosaic,
     mosaic_sm90,
     mosaic_sm100,

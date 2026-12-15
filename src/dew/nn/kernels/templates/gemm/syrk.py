@@ -26,17 +26,9 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir as mgpu_ir
 from jax.extend.mlir.dialects import arith as mgpu_arith, vector as mgpu_vector
 
+from dew._rime import facts as unit_cost
 from dew.nn.kernels import generation, grouped_launch, targets, tuning
-from dew.nn.kernels.templates import (
-    bundles,
-    cost as unit_cost,
-    mosaic,
-    outputs,
-    resources,
-    rings,
-    stores,
-    swizzling,
-)
+from dew.nn.kernels.templates import bundles, mosaic, outputs, resources, rings, stores, swizzling
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import derivation
 from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, operand_streams

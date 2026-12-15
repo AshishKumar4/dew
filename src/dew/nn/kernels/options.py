@@ -13,9 +13,7 @@ import contextvars
 import dataclasses
 import enum
 import functools
-import hashlib
 import importlib
-import json
 import logging
 import threading
 import types
@@ -216,7 +214,9 @@ def text_digest(lowered: jax.stages.Lowered) -> str:
     held = _identity(lowered)
     with held.lock:
         if held.text is None:
-            held.text = hashlib.sha256(lowered.as_text().encode()).hexdigest()
+            from dew import _rime
+
+            held.text = _rime.blake3_domain_bytes("dew.program.text.v1", lowered.as_text().encode())
         return held.text
 
 
@@ -230,22 +230,20 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     do not. Refused (`dew._stated.Unestablished`) where a tree holds a node no process names or the program
     calls a host callback (`host_callbacks`), which its text names by place alone: no file holds it, and each
     reader takes it as absent (`taken`) or, where it must keep it, refuses it naming why."""
+    from dew import _rime
     from dew.nn.kernels.templates import compiling
 
     if called := host_callbacks(lowered):
         raise Unestablished(f"the program calls {len(called)} host callbacks (`jax.pure_callback`, "
                             "`jax.debug.callback`), which no executable serializes, as JAX's persistent "
                             "cache keeps no program that calls one")
-    # Its trees node by node, each node's data by value as an identity states it (`dew._stated.stated`), never
-    # by the printed form JAX holds, which can differ by process (a checkified program's error tree holds a
-    # traceback printed by its address). A handed executable gives its results in its own output tree, so a
-    # node's data that labels its leaves is part of the program.
     types = jax.tree.map(_argument_type, lowered.in_avals)
-    trees = json.dumps([_stated.stated(lowered.in_tree, "a program's arguments' tree"),
-                        _stated.stated(lowered.out_tree, "a program's results' tree")], sort_keys=True)
-    stated = compiling.option_key(lowered, options)
+    in_tree_digest = _stated.stated(lowered.in_tree, "a program's arguments' tree")
+    out_tree_digest = _stated.stated(lowered.out_tree, "a program's results' tree")
+    stated_opts = compiling.option_key(lowered, options)
     held = "" if not constants(lowered) else f"\n{_constants_digest(lowered)}"
-    return hashlib.sha256(f"{text_digest(lowered)}\n{trees}\n{types}{stated}{held}".encode()).hexdigest()
+    payload = f"{text_digest(lowered)}\n{in_tree_digest}\n{out_tree_digest}\n{types}{stated_opts}{held}"
+    return _rime.blake3_domain_bytes("dew.program.digest.v2", payload.encode())
 
 
 def _constants_digest(lowered: jax.stages.Lowered) -> str:
@@ -255,16 +253,21 @@ def _constants_digest(lowered: jax.stages.Lowered) -> str:
     held = _identity(lowered)
     if held.constants is not None:
         return held.constants
-    digest = hashlib.sha256()
+    from dew import _rime
+
+    parts: list[str] = []
     for constant in constants(lowered):
         if isinstance(constant, jax.Array) and not constant.is_fully_addressable:
             raise Unestablished("the program runs over a constant JAX hoisted out of it that spans other "
                                 "hosts' devices, whose values this process cannot read to state it")
         keyed = jax.numpy.issubdtype(constant.dtype, jax.dtypes.prng_key)
         values = np.asarray(jax.random.key_data(constant) if keyed else constant)
-        digest.update(f"{constant.dtype}{values.shape}".encode())
-        digest.update(np.ascontiguousarray(values).tobytes())
-    held.constants = digest.hexdigest()
+        parts.append(_rime.blake3_array_fingerprint(
+            str(constant.dtype),
+            [int(d) for d in values.shape],
+            np.ascontiguousarray(values).tobytes(),
+        ))
+    held.constants = _rime.blake3_domain_bytes("dew.program.consts.v2", "\0".join(parts).encode())
     return held.constants
 
 

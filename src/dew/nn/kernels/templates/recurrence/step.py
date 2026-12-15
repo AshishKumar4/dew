@@ -23,9 +23,10 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew import _cache
+from dew._rime import facts as cost
 from dew.nn import norms, sharding
 from dew.nn.kernels import generation, recurrence, recurrence_algebra, short_conv, targets, tuning
-from dew.nn.kernels.templates import cost, mosaic, resources, scan
+from dew.nn.kernels.templates import mosaic, resources, scan
 from dew.nn.kernels.templates.recurrence.conv import read_taps
 from dew.nn.precision import (
     L2NORM_EPS,

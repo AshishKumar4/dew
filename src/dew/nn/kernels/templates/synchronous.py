@@ -15,9 +15,9 @@ from jax._src import core as jax_core
 from jax._src.pallas.mosaic_gpu import primitives as gpu
 from jax._src.state import primitives as state
 
+from dew._rime.facts import Chain
 from dew.nn import programs
 from dew.nn.kernels.templates import transfer_work
-from dew.nn.kernels.templates.cost import Chain
 
 WARPS = 4
 """A warpgroup's warps, along a synchronous product's rows where it states none (`plgpu.mma`'s `m_warps`)."""

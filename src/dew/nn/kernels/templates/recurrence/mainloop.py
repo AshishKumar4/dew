@@ -64,19 +64,10 @@ from jax._src.pallas import core as pallas_core
 from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax.experimental import pallas as pl
 
+from dew._rime import facts as cost
+from dew._rime.facts import Stated, stored
 from dew.nn.kernels import generation, recurrence_algebra as algebra, tables, targets, tuning
-from dew.nn.kernels.templates import (
-    axes,
-    bundles,
-    cost,
-    mosaic,
-    product,
-    resources,
-    ring_family,
-    rings,
-    swizzling,
-)
-from dew.nn.kernels.templates.cost import Stated, stored
+from dew.nn.kernels.templates import axes, bundles, mosaic, product, resources, ring_family, rings, swizzling
 from dew.nn.kernels.templates.operands import Issuer, Parts
 from dew.nn.kernels.templates.persistent import CLAIMING_REGISTERS, Scheduled
 from dew.nn.kernels.templates.recurrence.table import Table

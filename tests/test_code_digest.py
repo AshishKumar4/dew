@@ -107,7 +107,7 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
     assert {name for name in before if kept[name] != before[name]} - {"whole", "logged"} == {"computed"}, kept
     for parts, read in {("_spare.py",): True, ("algebra", "scan.py"): True,
                         ("nn", "kernels", "generation.py"): True, ("algebra", "rules.py"): False,
-                        ("nn", "kernels", "templates", "cost.py"): False}.items():
+                        ("_rime", "facts.py"): False}.items():
         now = digests(package.joinpath(*parts))
         assert (now["derivation"] == kept["derivation"]) == read, parts
         assert (now["stored"] == kept["stored"]) == read, parts
@@ -611,16 +611,16 @@ def test_a_deep_graph_of_shared_values_is_stated_once_a_value_and_written_once_a
 
     assert written(looped) == written(looped) != written([1, [1]])
     assert written(countdown) == written(countdown)
-    # A list holding itself and a list holding that list unfold alike; a literal ("same", 1) is no reference
-    # to an earlier part.
+    # Rime `CanonSession` v4 preserves exact cyclic topology (no bisimulation quotient collision) while
+    # staying O(V + E + B); a literal ("same", 1) is never confused with a reference.
     itself: list = []
     itself.append(itself)
-    assert written(itself) == written([itself])
+    assert written(itself) != written([itself])
     twice: list = []
     twice.extend((twice, twice))
     beside: list = []
     beside.extend((beside, twice))
-    assert written(twice) == written(beside) != written(itself)
+    assert written(twice) != written(beside) and written(twice) != written(itself)
     assert written(((), ())) != written(((), ("same", 1)))
 
     from dew.data.plan import by_content, structured
@@ -849,4 +849,5 @@ def test_a_statement_written_whole_marks_a_function_calling_itself_as_before_sha
     reference = json.dumps(SAME)[1:-1]
     written = json.dumps(stated(counted, "a step's code", whole=True))
     assert '"countdown", "itself"]' in written and reference not in written, written
-    assert reference in json.dumps(stated(counted, "a step's code"))
+    canonical_key = stated(counted, "a step's code")
+    assert isinstance(canonical_key, str) and canonical_key.startswith("canon:v4:"), canonical_key
