@@ -909,7 +909,7 @@ def scan_layout(x, key, query, state, starts, forked, chunk_size, work):
     per-shard scan. The caller supplies the rated or unrated operands in their own dtype.
     """
     from dew.nn.kernels.chunked_launch import zero_padded
-    from dew.nn.sharding import rows_like
+    from dew.nn.sharding import rows_like, varying_like
 
     batch, length, heads, values = x.shape
     columns, rows = scan_widths(values), scan_widths(key.shape[-1])
@@ -917,7 +917,7 @@ def scan_layout(x, key, query, state, starts, forked, chunk_size, work):
     docs = (None if state is None or forked is None else
             tpu_documents(state, forked, length, chunk_size, work, (columns, rows)))
     if state is None or docs is not None:
-        carried = rows_like(jnp.zeros((batch, heads, columns, rows), work), x)
+        carried = varying_like(rows_like(jnp.zeros((batch, heads, columns, rows), work), x), x, key, query)
     else:
         carried = zero_padded(zero_padded(jnp.swapaxes(state, -1, -2).astype(work), 2, columns), 3, rows)
     return wide, zero_padded(key, 3, rows), zero_padded(query, 3, rows), carried, docs, (

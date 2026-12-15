@@ -22,7 +22,7 @@ import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
 from dew.nn.precision import at_least_fp32
-from dew.nn.sharding import grouped_heads, manual_map
+from dew.nn.sharding import grouped_heads, manual_map, varying_like
 
 from .generation import Choice
 from .recurrence_chunk import ChannelCase, _per_product
@@ -81,8 +81,10 @@ def _parameters(time_decay, time_first, key, value, state):
     work = at_least_fp32(dtype)
     batch, _, channels = key.shape
     if state is None:
-        state = jnp.stack([jnp.zeros((batch, channels), work), jnp.zeros((batch, channels), work),
-                           jnp.full((batch, channels), EMPTY, work)], axis=1)
+        # An empty state enters as the call's operands vary (`varying_like`), a checked map's rows.
+        empty = (jnp.zeros((batch, channels), work), jnp.zeros((batch, channels), work),
+                 jnp.full((batch, channels), EMPTY, work))
+        state = varying_like(jnp.stack(empty, axis=1), key, value)
     return (-jnp.exp(jnp.asarray(time_decay, work)), jnp.asarray(time_first, work),
             jnp.asarray(state, work), dtype)
 
@@ -121,7 +123,7 @@ def wkv4(time_decay, time_first, key, value, state=None, starts=None):
         return launches.wkv4(decay, bonus, key, value, state, given[0] if given else None, family=family,
                              interpret=interpreted)
 
-    def run(kernel, time_decay, time_first, key, value, state):
+    def run(kernel, time_decay, time_first, key, value, state, starts):
         if kernel != 'mosaic_gpu':
             return scanned(time_decay, time_first, key, value, state, starts)
         decay, bonus, carry, _ = _parameters(time_decay, time_first, key, value, state)
@@ -135,7 +137,8 @@ def wkv4(time_decay, time_first, key, value, state=None, starts=None):
     # The decay and bonus (operands 0 and 1) are the call's parameters.
     given = [operand for operand in (time_decay, time_first, state, starts) if operand is not None]
     chooser = WKV4.bound(lambda product: wkv4_kernel(key, value, *given))
-    return _per_product(chooser, run, time_decay, time_first, key, value, state, parameters=(0, 1))
+    # The starts among the operands, so the axes they vary over the others vary over too.
+    return _per_product(chooser, run, time_decay, time_first, key, value, state, starts, parameters=(0, 1))
 
 
 def scanned(time_decay, time_first, key, value, state=None, starts=None):

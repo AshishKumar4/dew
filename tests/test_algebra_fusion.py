@@ -1069,16 +1069,19 @@ def test_a_neighbour_costing_a_selected_launch_a_program_stays_outside_it():
     w = jax.ShapeDtypeStruct((1024, 5120), jnp.bfloat16)
     term = jax.ShapeDtypeStruct((12288, 5120), jnp.float32)
     with generation.assumed("sm80"):
-        for terms, fuses in (((term,) * 4, False), ((term,), True)):
+        for terms, fuses in (((term,) * 6, False), ((term,), True)):
             with generation.routes() as found:
                 jax.jit(algebra.rewritten(normed_and_terms, kernels=True)).trace(x, scale, w, *terms)
             fused = any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found)
             assert fused == fuses, (len(terms), [(route.choice, route.kernel) for route in found])
 
 
-def four_float32_terms(x, w, a, b, c, d):
-    """A projection whose consumers read four float32 arrays of its product's shape."""
-    return ((x @ w).astype(jnp.float32) * a + b * c + d).astype(jnp.bfloat16)
+def float32_terms(x, w, *terms):
+    """A projection whose consumers add float32 arrays of its product's shape."""
+    out = (x @ w).astype(jnp.float32)
+    for term in terms:
+        out = out + term
+    return out.astype(jnp.bfloat16)
 
 
 def one_float32_term(x, w, a):
@@ -1268,13 +1271,13 @@ def test_a_neighbour_costing_the_launch_a_program_stays_outside_it():
     with generation.assumed("sm80"), generation.chosen(grouped_matmul="mosaic"):
         with tuning.seen() as alone:
             jax.jit(algebra.rewritten(lambda x, w: x @ w, kernels=True)).trace(x, w)
-        with generation.routes() as found, tuning.seen() as four:
-            terms = (term,) * 4
-            traced = jax.jit(algebra.rewritten(four_float32_terms, kernels=True)).trace(x, w, *terms)
+        with generation.routes() as found, tuning.seen() as apart:
+            terms = (term,) * 6
+            traced = jax.jit(algebra.rewritten(float32_terms, kernels=True)).trace(x, w, *terms)
         fused = [route for route in found if route.choice == "gemm_epilogue" and route.kernel == "fused"]
         assert not fused, [(route.choice, route.kernel) for route in found]
-        programs = [observed.config.programs for observed in four]
-        assert programs and programs == [observed.config.programs for observed in alone], (four, alone)
+        programs = [observed.config.programs for observed in apart]
+        assert programs and programs == [observed.config.programs for observed in alone], (apart, alone)
         program = traced.jaxpr.jaxpr
         (last,) = (equation for equation in program.eqns if set(equation.outvars) & set(program.outvars))
         assert last.primitive is jax.lax.convert_element_type_p, last.primitive

@@ -43,6 +43,7 @@ from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, op
 from dew.nn.kernels.templates.gemm.mosaic_gpu import APPROX_MATH, MOVES
 from dew.nn.kernels.templates.gemm.pricing import (
     TilesTemplate,
+    entry_floor,
     epilogue_registers,
     family_of,
     tile_columns,
@@ -50,7 +51,7 @@ from dew.nn.kernels.templates.gemm.pricing import (
     tiled_walk,
 )
 from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS, row_unit
-from dew.nn.kernels.templates.gemm.tiling import CONSUMERS, Tiles
+from dew.nn.kernels.templates.gemm.tiling import Tiles
 
 SYRK = "dew_syrk"
 """The name of a symmetric Gram/polynomial kernel (`syrk`), its producer's registers keyed by it."""
@@ -543,7 +544,8 @@ def syrk_launch_of(tiles: Tiles, shape: tuple[int, int, int], dtype, out_dtype, 
     most = min(shared // ((tiles.block_m + tiles.block_n) * tiles.block_k), max(2, steps))
     most = family.ring_slots or most
     regs = syrk_registers(tiles, dtype, out_dtype, transpose=transpose, polynomial=polynomial, target=target)
-    return resources.Launch(scope, tiles.warpgroups, regs, most=most, producer=tiles.producers.of(SYRK))
+    return resources.Launch(scope, tiles.warpgroups, regs, most=most, producer=tiles.producers.of(SYRK),
+                            entry=entry_floor(tiles, family))
 
 
 def derive_syrk(shape: tuple[int, int, int], dtype, out_dtype, target, *, transpose: bool = False,
@@ -565,7 +567,7 @@ def derive_syrk(shape: tuple[int, int, int], dtype, out_dtype, target, *, transp
     multiprocessors = target.multiprocessors or 1
     for tried in (tried for layouts in groups for tried in derivation.paired_first(layouts, m)):
         family0 = tried[0]
-        super_unit = family0.role_rows * min(family0.consumers, CONSUMERS) * family0.cluster
+        super_unit = family0.role_rows * family0.consumers * family0.cluster
         base_unit = math.lcm(family0.role_rows, family0.column_unit(dtype))
         align = min(super_unit, max(base_unit, 1 << max(0, m - 1).bit_length()))
         align = whole(align, base_unit)
