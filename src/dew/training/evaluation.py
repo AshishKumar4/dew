@@ -830,14 +830,21 @@ def _microbatch_shapes(batches: list[Batch], rows: int | None) -> list[Batch]:
 
 def _answering(mesh: Mesh) -> None:
     """Every device of `mesh` sums a word of its own with the others' and the sum is read back: what a
-    device whose context a failure broke, or a broken collective between them, cannot do."""
+    device whose context a failure broke, or a broken collective between them, cannot do. Its program is
+    admitted to the pool's communicators before it runs (`_admitting`), as every evaluation's is."""
     import jax.numpy as jnp
 
-    ones = jax.make_array_from_callback((mesh.size,), NamedSharding(mesh, P(mesh.axis_names)),
-                                        lambda index: np.ones(mesh.size, np.float32)[index])
-    total = float(jax.jit(jnp.sum)(ones))
-    if total != mesh.size:
-        raise RuntimeError(f"the mesh's {mesh.size} devices summed their words to {total}")
+    placed = NamedSharding(mesh, P(mesh.axis_names))
+    summed = _admitting(mesh, "devices answering past a failed evaluation", lambda: jax.jit(jnp.sum).lower(
+        jax.ShapeDtypeStruct((mesh.size,), np.float32, sharding=placed)).compile())
+
+    def answered() -> None:
+        words = np.ones(mesh.size, np.float32)
+        if (total := float(summed(jax.make_array_from_callback(words.shape, placed, words.__getitem__)))
+                != mesh.size):
+            raise RuntimeError(f"the mesh's {mesh.size} devices summed their words to {total}")
+
+    agreed("devices answered past a failed evaluation", answered)
 
 
 def _compile_scores(objective, variables, batches, context, mesh, loss, evaluate, key, *,
@@ -1212,7 +1219,7 @@ class Evaluator[L, E]:
     def _survived(self, failure: Exception, run: FitRun, step: int) -> None:
         """`midway`'s failure past which the run trains on, once its devices answer (`_answering`)."""
         try:
-            agreed("devices answering past a failed evaluation", lambda: _answering(self.mesh))
+            _answering(self.mesh)
         except Exception as gone:
             raise failure from gone
         run.evaluation_failures.append(step)
