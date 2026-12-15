@@ -32,6 +32,7 @@ import inspect
 import json
 import logging
 import math
+import weakref
 from collections.abc import Callable, Collection, Hashable, Sequence
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
@@ -1139,6 +1140,8 @@ def _traced_span(key: Hashable | None, trace: Callable, returned: dict) -> tuple
         fresh["traced"] = _HeldSpan(closed, returned["structure"], returned["zeros"], record)
         # A program that may not be held is kept as none (`_holdable`), so no later call takes it.
         if _holdable(closed):
+            # The pullbacks its outputs hold, which every call taking it holds alike (`_HELD_PULLBACKS`).
+            _HELD_PULLBACKS.update(_pullbacks(returned["structure"]))
             return fresh["traced"]
         records.record_span("unheld")
         return None
@@ -1176,6 +1179,12 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
         # launch's body, this span within it among its steps (a norm's activation glue recursed without end).
         return None
     pullbacks = _pullbacks(function, structure)
+    if any(program not in _HELD_PULLBACKS for program in pullbacks):
+        # A pullback no held span's outputs hold is its own trace's: keyed by it, the span would be traced
+        # afresh in a recording of its own at each call, its launches lowered again (two Mamba layers' scans).
+        _log.debug("a marked span reading a pullback no held span holds is traced at each call")
+        records.record_span("unkeyed")
+        return None
     known = {id(program): ["a pullback's program", index] for index, program in enumerate(pullbacks)}
     try:
         statement = json.dumps(stated(function, f"a marked span of {kind!r}", known), sort_keys=True)
@@ -1194,7 +1203,8 @@ def _pullbacks(*held) -> tuple[Callable, ...]:
     order met: what a span's key states of each by its place among them and holds by its identity
     (`_span_key`), so an equal key reads the very same programs. No statement states a program linearized
     through a custom rule (its `bwd`, a callable whose digest is its identity); a held forward's calls hold
-    its first trace's structure (`_HeldSpan.structure`), so a pullback of it is held across them."""
+    its first trace's structure (`_HeldSpan.structure`, `_HELD_PULLBACKS`), so a pullback of it is held
+    across them."""
     found: list[Callable] = []
 
     def walk(value) -> None:
@@ -1217,6 +1227,12 @@ def _pullbacks(*held) -> tuple[Callable, ...]:
     for value in held:
         walk(value)
     return tuple(found)
+
+
+_HELD_PULLBACKS: weakref.WeakSet[Callable] = weakref.WeakSet()
+"""The linearized programs of JAX's pullbacks a held span's outputs hold (`_HeldSpan.structure`, its first
+trace's): the ones a later call taking that span holds alike, so a span over one is keyed by it
+(`_span_key`). One no held span holds is its own trace's, which no later call's key holds."""
 
 
 _UNHELD_WHILE: list[contextvars.ContextVar] = []
