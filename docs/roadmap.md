@@ -76,10 +76,10 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Algebra
 
-- algebra.md and the engine agree. [15694, 16906]
-- P0 findings. [16803, 16905]
+- P0 findings. [16803]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
+- algebra.md and the engine agree. [15694]
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
 - Dory: the release qualified and its tests' oracles. [638]
 - Qwix's quantized convolution from its fork alone. [783]
