@@ -88,7 +88,7 @@ def main() -> None:
                 # (`weighed_rounded_bound`).
                 with jax.default_device(jax.local_devices()[0]):
                     routes = route_cotangents(model, parameters_, x_, weights_, ids_, out_)
-                    weighed = weighed_rounded_bound(model, parameters_, x_, weights_, ids_, out_,
+                    weighed = weighed_rounded_bound(wide, parameters_, x_, weights_, ids_, out_,
                                                     jnp.finfo(dtype).eps / 2)
                 allowed = routes_rounded_bound(routes, jnp.finfo(dtype).eps / 2) + weighed
             maxima += held_within(ours, whole, allowed)
@@ -145,20 +145,21 @@ def weights_rounded_bound(rows: np.ndarray, cotangent: np.ndarray, unit: float) 
     return 2 * unit * np.einsum("ktw,tw->tk", np.abs(rows), np.abs(cotangent)) + 3e-5
 
 
-def weighed_rounded_bound(model, parameters, x, weights, ids, out, unit: float) -> np.ndarray:
+def weighed_rounded_bound(wide, parameters, x, weights, ids, out, unit: float) -> np.ndarray:
     """How far the exchange's input cotangent may move from the one-process dispatch's by its rows'
     cotangents rounded, entry by entry (`[tokens, depth]`): each route's row's cotangent, its weight times
     its token's output cotangent, rounded to the rows' dtype (`unit` of each entry) where the exchange forms
-    it, the one-process dispatch weighing its products unrounded (`combined.pulled`); through the magnitude
-    of the route's layer's Jacobian at the rows, and once more for the rounding of the layer's own cotangent
-    either side may land across."""
+    it, the one-process dispatch weighing its products unrounded (`combined.pulled`), reaching the input
+    through the magnitude of the route's layer's Jacobian (the fp32 layer's, `wide`, each row its token's):
+    the first-order bound, doubled as slack, not proof, for a hidden cotangent's own rounding it may move
+    across (counted explicitly, unit times the down matrix's magnitude times it, should that ever bind)."""
     cotangent = np.abs(np.asarray(jnp.cos(out.astype(jnp.float32)).astype(out.dtype), np.float64))
     ones = jnp.ones((ids.shape[0], 1), jnp.float32)
     bound = np.zeros(x.shape)
     for k in range(ids.shape[-1]):
         jacobian = np.abs(np.asarray(jax.jacobian(
-            lambda rows, k=k: model.apply(parameters, rows, ones, ids[:, k:k + 1]).astype(jnp.float32))(
-                x.astype(jnp.float32)), np.float64))
+            lambda rows, k=k: wide.apply(parameters, rows, ones, ids[:, k:k + 1]))(x.astype(jnp.float32)),
+            np.float64))
         weighed = np.abs(np.asarray(weights[:, k], np.float64))[:, None] * cotangent
         bound += np.einsum("toti,to->ti", jacobian, weighed)
     return 2 * unit * bound
