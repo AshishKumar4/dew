@@ -644,8 +644,9 @@ def _schedule_rows() -> list[Row]:
             assert None not in regs and regs[1] > regs[0]
             _assert_common_walk_only(bound[0][0], bound[0][1], cfg)
 
-            judge = functools.partial(_spill_free_binaries, primary="attention_forward",
-                                      certified="MosaicForward")
+            # Its kernels as its derived family names them (`attention_forward_columns32` on tcgen05's rows
+            # at 32 columns), each spill-free and certified.
+            judge = functools.partial(_spill_free_binaries, certified="MosaicForward")
 
             return (KernelCase(f"d256-gated-{kept.name.lower()}", lambda: (
                 lambda q, k, v, s: attention_mosaic.forward(q, k, v, sp, build_hooks(s), residuals=kept),
