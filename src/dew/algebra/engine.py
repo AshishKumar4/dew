@@ -153,6 +153,9 @@ def graphed(region: terms.Region, graph: EGraph) -> tuple[terms.Term, list[terms
     the facts saturated."""
     roots: list[terms.Term] = region.roots()
     bound = stated(graph, region)
+    # Each product's sums (`rules._summed`), which XLA runs as one fusion: stated for a program XLA compiles,
+    # never for a template's tile walk (`derive`), whose products are its launch's own.
+    _bind.register(graph, *_summed(region, bound))
     bound_roots = [bound[named] if (named := terms.key(root)) in bound else root for root in roots]
     bundle = terms.Term.bundle(Vec[terms.Term](*bound_roots) if bound_roots else Vec[terms.Term].empty())
     graph.register(bundle)
@@ -300,14 +303,23 @@ def counts_exactly(region: terms.Region, operand: terms.Term, dtype, length: int
             and 2 * length <= 2 ** min(limits.nmant + 1, limits.maxexp - 1))
 
 
-def _summed(region: terms.Region, handle: terms.Term, args: tuple, params: Mapping,
-            product: terms.Product) -> list:
+def _summed(region: terms.Region, bound: Mapping[Hashable, terms.Term]) -> list:
+    """The facts each of `region`'s products' sums read (`rules._summed`, `_summed_plan`), by the handles
+    `bound` holds of its terms (`stated`'s)."""
+    planned = {terms.key(term): args for term, _ in region.shapes
+               if (args := terms.args_of(term, terms.Term.dot)) is not None}
+    return [fact for named, args in planned.items() for fact in _summed_plan(region, bound[named], args)]
+
+
+def _summed_plan(region: terms.Region, handle: terms.Term, args: tuple) -> list:
     """The facts a product's sums read (`rules._summed`), its parameters added to the region's table: where
     its operands are of one float every product of which float32 holds exactly (twice its significand's
     bits within float32's), the extent of every axis either holds (`rules.summed_extent`) in an order both
     operands and its result keep where one exists (`summed_direct`, `_sums_order`), else each operand laid
     out as batch, free and contracted axes (`summed_laid`); the broadcast of each to it, and the sum over its
     contracted axes. None for any other product."""
+    index = terms.integer(args[2])
+    params, product = region.params[index][1], region.products[index]
     dtypes = set(product.operands)
     dtype = dtypes.pop() if len(dtypes) == 1 else None
     if dtype is None or not jnp.issubdtype(dtype, jnp.floating) or (
@@ -395,7 +407,6 @@ def _products(region: terms.Region, bound: Callable[[terms.Term], terms.Term]) -
         handle = bound(term)
         index = terms.integer(args[2])
         _, params = region.params[index]
-        facts += _summed(region, handle, args, params, region.products[index])
         left, right = (region.dtypes.get(terms.key(operand)) for operand in args[:2])
         # Its mode's powers (`terms.product_slack`): a product whose rounding nothing states has no
         # bound, so nothing here says what a rule would need to factor it or to make another in its mode.

@@ -274,7 +274,7 @@ def test_a_pass_without_a_rule_set_leaves_its_rewrites_untaken():
         options.program(joined).compiled(x, y, a)
         [made] = report.rewrites()
     assert "linear" not in made.admitted and "linear" not in made.fired and made.fired.get("joined", 0) > 0
-    with report.refusals(), passes(without=("linear", "joined")):
+    with report.refusals(), passes(without=("linear", "joined", "summed")):
         computed = options.program(joined).compiled(x, y, a)(x, y, a)
         assert not report.rewrites()
     with passes(on=False):

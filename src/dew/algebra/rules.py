@@ -755,8 +755,9 @@ def _summed() -> tuple[RuleFamily, ...]:
             union(t).with_(written), *actions, set_(shape(product)).to(extent), set_(shape(summed)).to(made)))
     return (RuleFamily(
         "a product of narrow floats as its float32 sums", tuple(written_rules),
-        (lambda x, y: jax.lax.dot_general(x, y, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32),
-         lambda x, y: jnp.sum(x.astype(jnp.float32)[:, None, :] * y.astype(jnp.float32)[None, :, :], axis=-1),
+        (lambda x, y: jax.lax.dot_general(x, y, (((1,), (1,)), ((), ()))),
+         lambda x, y: jnp.sum(x.astype(jnp.float32)[:, None, :] * y.astype(jnp.float32)[None, :, :],
+                              axis=-1).astype(x.dtype),
          _FEW_STREAMS)),)
 
 
