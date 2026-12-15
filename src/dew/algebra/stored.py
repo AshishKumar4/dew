@@ -75,8 +75,8 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 
-FORMAT = 7
-"""The entries' layout and key, in every key: an entry of another is never read."""
+FORMAT = 8
+"""The entries' layout and key, in every key: an entry of another is never read (`RIMEDER1` framed)."""
 
 CONSTRUCTORS: Mapping[str, Callable] = {
     **{written.constructor: getattr(Term, written.constructor) for written in terms.WRITTEN.values()},
@@ -174,8 +174,13 @@ def written_digest(*written: list) -> str:
 
 @functools.cache
 def versions() -> tuple[str, str, str, tuple[int, ...]]:
-    """Rime's, JAX's, NumPy's and Python's versions (`key`), read once."""
-    return _rime.RIME_CORE_VERSION, jax.__version__, np.__version__, tuple(sys.version_info[:2])
+    """Rime's version + Rust algebra source digest, JAX's, NumPy's and Python's versions (`key`)."""
+    return (
+        f"{_rime.RIME_CORE_VERSION}+{_rime.RIME_ALGEBRA_SOURCE_DIGEST[:16]}",
+        jax.__version__,
+        np.__version__,
+        tuple(sys.version_info[:2]),
+    )
 
 
 def loaded(name: str, region: terms.Region, assembled: Callable[..., _Forms], *,
@@ -284,30 +289,28 @@ def entry(path: str | os.PathLike) -> bool:
     return True
 
 
+def _store_key(name: str) -> str:
+    """Domain-separated 32-byte BLAKE3 key hex binding `RIMEDER1` frames to `name`."""
+    return _rime.blake3_domain_bytes("dew.algebra.stored.v1", name.encode("utf-8"))
+
+
 def _record(name: str, text: bytes, layout: int = FORMAT) -> dict:
-    """The record an entry `name` of `text` holds, its digest checked before its body is parsed (`_summed`: a
-    text not its own is never read, `Torn`) and its format `layout`; `ValueError` otherwise
-    (`RecursionError` where a body of its own nests past Python's depth)."""
-    summed, _, body = text.decode(errors="replace").partition("\n")
-    if summed != _summed(name, body):
-        raise Torn("an entry whose digest is not its own")
-    record = json.loads(body)
+    """The record an entry `name` of `text` holds, BLAKE3-verified by `rime-algebra` (`RIMEDER1`)
+    before JSON decoding (`Torn` on checksum/magic/key failure) and checked against `layout`."""
+    try:
+        payload = _rime.algebra_store_decode(_store_key(name), text)
+    except _rime.StoreTornError as err:
+        raise Torn(str(err)) from None
+    record = json.loads(payload.decode("utf-8"))
     if not isinstance(record, dict) or record.get("format") != layout:
         raise ValueError("an entry of another layout")
     return record
 
 
-def _framed(name: str, record: Mapping) -> str:
-    """`record` as the text of the entry `name`: its body's digest (`_summed`), then its body, as `_record`
-    reads it."""
-    body = json.dumps(record, sort_keys=True)
-    return f"{_summed(name, body)}\n{body}"
-
-
-def _summed(name: str, body: str) -> str:
-    """The digest an entry `name` of text `body` is written under: an entry is read only where it is its
-    own."""
-    return hashlib.blake2b(f"{name}\n{body}".encode(), digest_size=20).hexdigest()
+def _framed(name: str, record: Mapping) -> bytes:
+    """`record` encoded as a self-verifying `RIMEDER1` BLAKE3 binary frame bound to `name`."""
+    body = json.dumps(record, sort_keys=True).encode("utf-8")
+    return _rime.algebra_store_encode(_store_key(name), body)
 
 
 def stored(name: str, region: terms.Region, params_from: int, literals_from: int, shapes_from: int,
@@ -360,7 +363,7 @@ def written(name: str, record: Mapping) -> None:
     _write(os.path.join(directory(), f"{name}.json"), _framed(name, record))
 
 
-def _write(path: str, text: str) -> None:
+def _write(path: str, text: str | bytes) -> None:
     if _one_directory(directory(), shipped()):
         raise Unstated("Dew's cache is the read-only store (`DEW_DERIVATIONS`), never written")
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -465,9 +468,12 @@ def verdict_code(*writers: Callable) -> str | None:
     the program's own arrays name) reads the verdicts kept before it (row 15797). None where that code's
     source cannot be read (a sourceless import, a checkout whose file is gone since it was imported): no
     verdict is named, read or kept then, and every program is solved."""
-    digest = hashlib.blake2b(f"{VERDICT_FORMAT}".encode(), digest_size=20)
+    digest = hashlib.blake2b(
+        f"{VERDICT_FORMAT}:{_rime.ALGEBRA_STORE_FORMAT_VERSION}:{_rime.RIME_ALGEBRA_SOURCE_DIGEST}".encode(),
+        digest_size=20,
+    )
     try:
-        for function in (*writers, verdict, keep_verdict, _verdict_path, _write, _record, _framed, _summed):
+        for function in (*writers, verdict, keep_verdict, _verdict_path, _write, _record, _framed, _store_key):
             digest.update(_syntax(function).encode())
     except (OSError, TypeError) as unread:
         _log.info("the oracle's verdicts are neither read nor kept: their code is unread: %s", unread)

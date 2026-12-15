@@ -38,9 +38,17 @@ use rime_facts::op_work::{DotArithmeticSpec, FormsTable};
 use crate::facts_py::{PyWork, extract_target};
 
 pyo3::create_exception!(_rime, GreedyDearerError, PyValueError);
+pyo3::create_exception!(_rime, StoreTornError, PyValueError);
 
 fn val_err(msg: impl ToString) -> PyErr {
     PyValueError::new_err(msg.to_string())
+}
+
+fn store_err(err: StoreError) -> PyErr {
+    match err {
+        StoreError::Torn(msg) => StoreTornError::new_err(msg),
+        other => PyValueError::new_err(other.to_string()),
+    }
 }
 
 fn alg_err(err: AlgebraError) -> PyErr {
@@ -1679,7 +1687,7 @@ fn algebra_store_decode<'py>(
     raw: &[u8],
 ) -> PyResult<Bound<'py, PyBytes>> {
     let key = parse_key32(key_hex)?;
-    let decoded = store::decode_entry(&key, raw).map_err(val_err)?;
+    let decoded = store::decode_entry(&key, raw).map_err(store_err)?;
     Ok(PyBytes::new(py, decoded))
 }
 
@@ -1702,7 +1710,7 @@ fn algebra_store_read<'py>(
     match store::read_entry(Path::new(primary_dir), shipped_dir.map(Path::new), &key) {
         Ok(bytes) => Ok(Some(PyBytes::new(py, &bytes))),
         Err(StoreError::NotFound(_)) => Ok(None),
-        Err(err) => Err(val_err(err)),
+        Err(err) => Err(store_err(err)),
     }
 }
 
@@ -2216,6 +2224,7 @@ pub fn register_algebra(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "GreedyDearerError",
         m.py().get_type::<GreedyDearerError>(),
     )?;
+    m.add("StoreTornError", m.py().get_type::<StoreTornError>())?;
     m.add_class::<PyApart>()?;
     m.add_class::<PyNormTrack>()?;
     m.add_class::<PySoftmaxTrack>()?;

@@ -1361,7 +1361,8 @@ def _inputs() -> list | None:
         _log.info("generation's inputs hold no closure, its texts kept for none: %s", unscoped)
         return None
     releases = [*((name, importlib.metadata.version(name)) for name in ("jax", "jaxlib", "numpy")),
-                ("rime", _rime.RIME_CORE_VERSION)]
+                ("rime", _rime.RIME_CORE_VERSION),
+                ("rime-algebra", _rime.RIME_ALGEBRA_SOURCE_DIGEST)]
     return [digest, releases, sys.version, jax.default_backend()]
 
 

@@ -342,7 +342,6 @@ pub struct ExtractionResult {
 pub fn extract_greedy_dag(graph: &ExtractGraph, root: usize) -> Option<ExtractionResult> {
     #[derive(Clone)]
     struct ClassChoice {
-        node_id: usize,
         /// Sorted unique `(class_id, node_id)` pairs in the extracted DAG rooted at this class.
         dag: Vec<(usize, usize)>,
         cost: MultiLevelCost,
@@ -411,7 +410,6 @@ pub fn extract_greedy_dag(graph: &ExtractGraph, root: usize) -> Option<Extractio
                 };
                 if take {
                     best[cls] = Some(ClassChoice {
-                        node_id: nid,
                         dag: pruned.into_iter().collect(),
                         cost: total,
                     });

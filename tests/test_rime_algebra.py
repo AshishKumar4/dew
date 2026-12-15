@@ -37,20 +37,23 @@ def test_algebra_runs_end_to_end_without_python_egglog():
 
 
 def test_rimeder1_binary_store_roundtrip_and_tamper_rejection(tmp_path):
-    """`RIMEDER1` binary frames roundtrip atomically, support shipped fallback, and reject any bit flip."""
-    key = hashlib.blake2b(b"rime-stage2b-entry", digest_size=32).digest()
+    """`RIMEDER1` binary frames power `dew.algebra.stored` directly and reject any bit flip as torn."""
+    from dew.algebra import stored
+
+    key = hashlib.blake2b(b"rime-stage2b-entry", digest_size=32).hexdigest()
     payload = b"derived-region-payload-v1\x00\xff\x10"
     encoded = _rime.algebra_store_encode(key, payload)
+    assert encoded.startswith(b"RIMEDER1")
     assert _rime.algebra_store_decode(key, encoded) == payload
 
-    wrong_key = hashlib.blake2b(b"wrong-key", digest_size=32).digest()
-    with pytest.raises(ValueError):
+    wrong_key = hashlib.blake2b(b"wrong-key", digest_size=32).hexdigest()
+    with pytest.raises(_rime.StoreTornError):
         _rime.algebra_store_decode(wrong_key, encoded)
 
     for offset in (0, 8, 12, 44, len(encoded) - 1):
         corrupted = bytearray(encoded)
         corrupted[offset] ^= 0x01
-        with pytest.raises(ValueError):
+        with pytest.raises(_rime.StoreTornError):
             _rime.algebra_store_decode(key, bytes(corrupted))
 
     primary = tmp_path / "primary"
@@ -62,6 +65,18 @@ def test_rimeder1_binary_store_roundtrip_and_tamper_rejection(tmp_path):
     updated = b"updated-primary-payload"
     _rime.algebra_store_write(str(primary), key, updated)
     assert _rime.algebra_store_read(str(primary), key, str(shipped)) == updated
+
+    # Verify production `dew.algebra.stored` uses `RIMEDER1` framing directly (zero parallel Python codec).
+    sample_name = "a" * 40
+    framed = stored._framed(sample_name, {"format": stored.FORMAT, "ok": True})
+    assert framed.startswith(b"RIMEDER1")
+    assert stored._record(sample_name, framed)["ok"] is True
+    tampered = bytearray(framed)
+    tampered[-1] ^= 0x01
+    with pytest.raises(stored.Torn):
+        stored._record(sample_name, bytes(tampered))
+    assert len(_rime.RIME_ALGEBRA_SOURCE_DIGEST) == 64
+    assert len(_rime.RIME_SOURCE_DIGEST) == 64
 
 
 def test_native_algebra_exact_milp_and_carry_split_parity():
