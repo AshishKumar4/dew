@@ -52,8 +52,11 @@ def _leaf_map(index: Index, start: int, claimed: set[int], lowered: Collection) 
     """The entrywise map holding the equation at `start` (`leaf_maps`): the equations of its value's shape
     connected through the values they make and read, each a member (`_member`); None where it is one
     equation, makes a scalar, reads no array of its shape, reads or makes an array of bits from or for
-    outside it (a launch reads and writes no bool, `fusion.is_bits`), or its leaf is one `rows.leaves`
-    refuses. Its key: its structure but its shape and placement (`_alike`), its inputs' dtypes and ranks."""
+    outside it (a launch reads and writes no bool, `fusion.is_bits`), reads a value an optimization barrier
+    holds (its operand's buffer, where the barrier pins it: XLA's fusions read each leaf's as the barrier
+    leaves it, where one launch holds every leaf's at once, a step updating in its backward guarding the
+    state its barrier holds with 15% more temporaries), or its leaf is one `rows.leaves` refuses. Its key:
+    its structure but its shape and placement (`_alike`), its inputs' dtypes and ranks."""
     from dew.nn.kernels.templates import rows
 
     jaxpr = index.jaxpr
@@ -91,11 +94,18 @@ def _leaf_map(index: Index, start: int, claimed: set[int], lowered: Collection) 
     outputs = tuple(var for equation in equations for var in equation.outvars if var in index.escaping
                     or any(reader not in found for reader in index.readers.get(var, ())))
     if (len(places) < 2 or not outputs or not any(shape_of(var) for var in inputs)
-            or any(is_bits(var) for var in (*inputs, *outputs) if shape_of(var))):
+            or any(is_bits(var) for var in (*inputs, *outputs) if shape_of(var))
+            or any(_barred(producer(var)) for var in inputs)):
         return None
     key = (_alike(equations, inputs, outputs),
            tuple((bool(shape_of(var)), str(forms.aval(var).dtype)) for var in inputs))
     return _LeafMap(places, inputs, outputs, key)
+
+
+def _barred(equation: jcore.JaxprEqn | None) -> bool:
+    """Whether `equation` is an optimization barrier (`jax.lax.optimization_barrier`), whose results are its
+    operands' buffers where it pins them."""
+    return equation is not None and equation.primitive is jax.lax.optimization_barrier_p
 
 
 def _member(equation: jcore.JaxprEqn, shape: tuple[int, ...], lowered: Collection,

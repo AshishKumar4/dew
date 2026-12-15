@@ -625,6 +625,29 @@ def test_an_updates_maps_kept_where_finite_open_the_choice_a_plain_call_makes(pl
 
 
 @lowers("sm90")
+@pytest.mark.parametrize("barred", [False, True], ids=["made", "behind a barrier"])
+def test_a_steps_guards_over_state_a_barrier_holds_stay_xlas(barred):
+    """A step's guards keeping each leaf's new value where the step was finite and taken, else its old one
+    (`jnp.where` twice, jits of JAX's own): over new values the maps make (each leaf doubled), one launch
+    writes each in place of its leaf; over new values an optimization barrier holds (`jax.lax.
+    optimization_barrier`, as a step updating in its backward holds its state), no map reads them
+    (`leaves._leaf_map`), and XLA's fusions read each leaf's where the barrier leaves it."""
+    sizes = ((8192,), (64, 104), (8, 7, 50))
+
+    def guarded(finite, taken, *leaves):
+        made = [leaf * 2.0 for leaf in leaves]
+        made = jax.lax.optimization_barrier(made) if barred else made
+        return [jnp.where(taken, jnp.where(finite, new, leaf), leaf) for new, leaf in zip(made, leaves,
+                                                                                          strict=True)]
+
+    flag = jax.ShapeDtypeStruct((), jnp.bool_)
+    with generation.assumed("sm90"):
+        program = jax.make_jaxpr(algebra.rewritten(guarded, kernels=True))(
+            flag, flag, *(jax.ShapeDtypeStruct(size, jnp.float32) for size in sizes))
+    assert list(leaf_launches(program.jaxpr)) == ([] if barred else [(False, 3)]), program
+
+
+@lowers("sm90")
 def test_a_steps_adamw_update_kept_where_finite_runs_as_one_launch_written_in_place():
     """A step's AdamW update (`dew.optim.AdamW` as `OptimConfig` builds it, its gradients clipped by their
     global norm) of three leaves, each new parameter and moment kept only where the step was finite
