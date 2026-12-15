@@ -11,6 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 import jax
 import jax.numpy as jnp
 from jax._src import config as jax_config, core as jax_core
+from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.experimental.xla_metadata import set_xla_metadata
@@ -102,7 +103,9 @@ def pallas_call(kernel: Callable, *, name: str, **params) -> Callable:
 def kernel(entry: Callable, *, name: str, out_type, **params) -> Callable:
     """`jax.experimental.pallas.mosaic_gpu.kernel(entry, out_type=out_type, **params)` held per shard
     (`_held`), named by `name`, its body traced as a launch's (`_traced`), its scratch refs noted with their
-    staging as it traces (`_scratch_noted`), its outputs typed as its operands make them (`_typed`)."""
+    staging as it traces (`_scratch_noted`), its outputs typed as its operands make them (`_typed`). A ref
+    among its operands (`jax.new_ref`: a buffer it adds or stores into in place, an accumulator's zeros)
+    goes in as its value aliased to an output of its own (`_in_place`)."""
     mosaic_gpu_rules()
     noted = _scratch_noted(entry, params.get("scratch_types", ()))
     laid = tuple(params.get("grid_names", ())), tuple(params.get("cluster", ()))
@@ -116,7 +119,60 @@ def kernel(entry: Callable, *, name: str, out_type, **params) -> Callable:
             _GRID.reset(token)
 
     traced = _traced(gridded, params.get("interpret"))
-    return _typed(lambda typed: plgpu.kernel(traced, out_type=typed, **params), out_type, name)
+    plain = _typed(lambda typed: plgpu.kernel(traced, out_type=typed, **params), out_type, name)
+    aliased: dict[tuple, Callable] = {}
+
+    def launched(*operands):
+        # The refs among its operands' leaves (an operand a pytree of arrays: `plgpu.kernel` flattens it).
+        leaves, tree = jax.tree.flatten(operands)
+        places = tuple(at for at, leaf in enumerate(leaves)
+                       if isinstance(jax.typeof(leaf), state_types.AbstractRef))
+        if not places:
+            return plain(*operands)
+        values = [leaf[...] if at in places else leaf for at, leaf in enumerate(leaves)]
+        held = tuple(jax.ShapeDtypeStruct(values[at].shape, values[at].dtype) for at in places)
+        if (tree, places, held) not in aliased:
+            aliased[tree, places, held] = _in_place(traced, tree, places, out_type, held, name, params)
+        written, added = aliased[tree, places, held](*jax.tree.unflatten(tree, values))
+        for at, value in zip(places, added, strict=True):
+            leaves[at][...] = value
+        return written
+
+    return launched
+
+
+def _in_place(body: Callable, operands, places: tuple[int, ...], out_type, held: tuple, name: str,
+              params: dict) -> Callable:
+    """`kernel`'s launch of `body` over operands laid as `operands` lays them whose leaves at `places` are
+    refs, each taken as its value aliased to an output of its own past the launch's `out_type`
+    (`input_output_aliases`, over the operands' and outputs' leaves; `held`, each such value's shape and
+    dtype), the body given that output's ref in the ref's place: the launch's outputs, as `out_type` lays
+    them, and the refs' values. Mosaic GPU's launch refuses a ref varying over a manual axis (a check_vma
+    shard_map's operand: an A100 GEMM's replay storing into the rows it was handed, row 16841); an array
+    aliased to an output it takes, the output varying as its operand."""
+    # The body takes its operands and outputs as the launch's top-level ones (`plgpu.kernel`).
+    count = len(operands.children())
+    tops = list(out_type) if isinstance(out_type, (tuple, list)) else [out_type]
+    aliases = {at: len(jax.tree.leaves(out_type)) + k for k, at in enumerate(places)}
+
+    @functools.wraps(body)
+    def program(*refs, **scratch):
+        given = operands.flatten_up_to(tuple(refs[:count]))
+        made = refs[count:]
+        for at, ref in zip(places, made[len(tops):len(tops) + len(places)], strict=True):
+            given[at] = ref
+        return body(*operands.unflatten(given), *made[:len(tops)], *made[len(tops) + len(places):],
+                    **scratch)
+
+    launch = _typed(lambda typed: plgpu.kernel(program, out_type=typed, input_output_aliases=aliases,
+                                               **params), (*tops, *held), name)
+
+    def launched(*values):
+        made = launch(*values)
+        written = jax.tree.unflatten(jax.tree.structure(out_type), jax.tree.leaves(made[:len(tops)]))
+        return written, made[len(tops):]
+
+    return launched
 
 
 _GRID: contextvars.ContextVar[tuple[tuple[str, ...], tuple[int, ...]]] = contextvars.ContextVar(
