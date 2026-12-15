@@ -77,6 +77,20 @@ def test_a_packed_flows_exact_banks_are_its_banks_values():
             np.testing.assert_array_equal(np.asarray(matrix), want)
 
 
+def test_the_flows_prepares_hold_every_program_once_each_in_one_variants_process():
+    """`model_flows.prepares`: every flow's every kind in exactly one process, each its test's own id, each
+    process of one variant under one set of flags (XLA reads a process's flags once), and a heavy flow's
+    kinds (`Flow.apart`) each alone."""
+    prepares = model_flows.prepares()
+    held = sorted(program for prepare in prepares for program in prepare.programs)
+    assert held == sorted((flow.name, kind) for flow in model_flows.FLOWS for kind in flow.kinds)
+    assert len({prepare.name for prepare in prepares}) == len(prepares)
+    for prepare in prepares:
+        flows = [model_flows.flow_named(name) for name, _ in prepare.programs]
+        assert len({(flow.lane, model_flows.flow_flags(flow)) for flow in flows}) == 1, prepare.name
+        assert len(prepare.programs) == 1 or not any(flow.apart for flow in flows), prepare.name
+
+
 @pytest.mark.parametrize("kind", model_flows.flow_named("dense fp32").kinds)
 def test_a_parts_prepare_compiles_a_flows_programs_and_its_truths_programs_for_its_nodes_gpu(kind, store,
                                                                                           monkeypatch):

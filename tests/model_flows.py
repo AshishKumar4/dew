@@ -105,6 +105,9 @@ class Flow:
     """Each kind's declared count (`KINDS`), as a qualification run sizes it on the GPUs
     (`reference_error._qualified`, row 6198): the larger of an A100's and a GH200's (DC-SIZE2-A100 and
     -SM90, 2026-11-14)."""
+    apart: bool = False
+    """Whether each of its kinds prepares in a process of its own (`prepares`): its kinds' prepares, one
+    after another, would near a dry prepare's bound (`tools/armada/prepares.py`'s `budget`) on a busy CPU."""
     @property
     def precision(self) -> str | None:
         """The default matmul precision its programs trace at (`jax_default_matmul_precision`): the lane's,
@@ -250,6 +253,8 @@ class ImageFlow:
     """Each program's kernels its Dew arm names (`Flow.chosen`)."""
     seeds: Mapping[str, int] = dataclasses.field(default_factory=lambda: {"train": 8, "forward": 8})
     """Each kind's declared count (`kinds`)."""
+    apart: bool = False
+    """As `Flow.apart`."""
 
     kinds = ("train", "forward")
     """The flow's programs: its training step's per-element losses and gradients, and its forward's output."""
@@ -483,19 +488,22 @@ FLOWS = (
     # A user's attention a native kernel's, the cell's own on each GPU: FlashAttention's, or on an A100
     # 'flash_inference' (its backward the template's, FlashAttention-2's failing check 1 there, row 13288).
     Flow("dense bf16, a user's", "llama-tiny", DENSE, "bfloat16",
-         {"train": {"attention": NATIVE}, "decode": {"attention": NATIVE, "decode": NATIVE}}, lane=False),
+         {"train": {"attention": NATIVE}, "decode": {"attention": NATIVE, "decode": NATIVE}}, lane=False,
+         apart=True),
     Flow("dense fp32", "llama-tiny", DENSE, "float32", {"train": {}, "decode": {}}),
     Flow("window and softcap, the lane's", "gemma2-tiny", GEMMA2, "bfloat16",
-         {"train": TEMPLATE, "decode": {**TEMPLATE, "decode": NATIVE}}),
+         {"train": TEMPLATE, "decode": {**TEMPLATE, "decode": NATIVE}}, apart=True),
     Flow("window and softcap, a user's", "gemma2-tiny", GEMMA2, "bfloat16",
-         {"train": TEMPLATE, "decode": {**TEMPLATE, "decode": NATIVE}}, lane=False),
+         {"train": TEMPLATE, "decode": {**TEMPLATE, "decode": NATIVE}}, lane=False, apart=True),
     Flow("sinks, the lane's", "gpt-oss-tiny", GPT_OSS, "bfloat16",
-         {"train": TEMPLATE, "decode": {**TEMPLATE, "decode": NATIVE}}, seeds={"train": 128, "decode": 8}),
+         {"train": TEMPLATE, "decode": {**TEMPLATE, "decode": NATIVE}}, seeds={"train": 128, "decode": 8},
+         apart=True),
     # Its experts packed NVFP4 banks (`GPT_OSS_PACKED`), its training named onto the packed GEMM, which its
     # selector takes at a decode step's rows alone.
     Flow("sinks, a user's", "gpt-oss-tiny", GPT_OSS_PACKED, "bfloat16",
          {"train": {**TEMPLATE, "nvfp4": EVERY}, "decode": {**TEMPLATE, "decode": NATIVE, "nvfp4": NATIVE}},
-         lane=False, packed=True, chosen={"train": {"nvfp4": "packed"}}, seeds={"train": 128, "decode": 8}),
+         lane=False, packed=True, chosen={"train": {"nvfp4": "packed"}}, seeds={"train": 128, "decode": 8},
+         apart=True),
     Flow("latent attention, the lane's", "deepseek-v2-tiny", MLA, "bfloat16",
          {"train": TEMPLATE, "decode": {}}),
     Flow("latent attention, a user's", "deepseek-v2-tiny", MLA, "bfloat16",
@@ -503,21 +511,21 @@ FLOWS = (
     Flow("delta attention (KDA)", "kimi-linear-tiny", KDA, "bfloat16",
          {"train": {**TEMPLATE, "gated_delta_rule": NATIVE, "short_conv": NATIVE},
           "decode": {"gated_delta_rule": NATIVE, "short_conv": NATIVE, "delta_decode": "step"}},
-         seeds={"train": 64, "decode": 8}),
+         seeds={"train": 64, "decode": 8}, apart=True),
     Flow("gated delta net and its short conv", "qwen3-next-tiny", GDN, "bfloat16",
          {"train": {**TEMPLATE, "gated_delta_rule": NATIVE, "short_conv": NATIVE},
           "decode": {**TEMPLATE, "decode": NATIVE, "gated_delta_rule": NATIVE, "short_conv": NATIVE,
-                     "delta_decode": "step"}}, seeds={"train": 64, "decode": 8}),
+                     "delta_decode": "step"}}, seeds={"train": 64, "decode": 8}, apart=True),
     Flow("state-space duality (SSD), bf16", "mamba2-tiny", SSD, "bfloat16",
          {kind: {"ssd": NATIVE, "short_conv": NATIVE} for kind in KINDS}, seeds={"train": 16, "decode": 8}),
     Flow("state-space duality (SSD), fp32, a user's", "mamba2-tiny", SSD, "float32",
          {kind: {"ssd": NATIVE, "short_conv": NATIVE} for kind in KINDS}, lane=False,
          seeds={"train": 32, "decode": 8}),
     Flow("selective scan", "mamba-tiny", SELECTIVE, "bfloat16",
-         {kind: {"selective_scan": NATIVE, "short_conv": NATIVE} for kind in KINDS}),
+         {kind: {"selective_scan": NATIVE, "short_conv": NATIVE} for kind in KINDS}, apart=True),
     Flow("lightning attention", "minimax-tiny", LIGHTNING, "bfloat16",
          {"train": {**TEMPLATE, "gated_delta_rule": NATIVE},
-          "decode": {**TEMPLATE, "decode": NATIVE, "gated_delta_rule": NATIVE}}),
+          "decode": {**TEMPLATE, "decode": NATIVE, "gated_delta_rule": NATIVE}}, apart=True),
     ImageFlow("UNet denoiser bf16", "bfloat16", {"train": {}, "forward": {}}),
     ImageFlow("UNet denoiser fp32", "float32", {"train": {}, "forward": {}}),
 )
@@ -538,19 +546,16 @@ diffusion run's default model) hold its convolutions', norms' and attention's de
 (row 7941): no native kernel claims a choice of theirs, so they run on every GPU."""
 
 
-APART = frozenset({"delta attention (KDA)", "dense bf16, a user's", "sinks, a user's"})
-"""The flows whose kinds' prepares, one after another, would near a prepare's deadline (490 s): each kind a
-process of its own (`prepares`)."""
-
 JOINED = (("UNet denoiser bf16", "UNet denoiser fp32"),)
-"""Light flows of one variant (`flow_flags`) whose prepares run in one process (`PREPARES`)."""
+"""Light flows of one variant, under one process's flags (`flow_flags`), whose prepares run in one process
+(`prepares`)."""
 
 
 @dataclasses.dataclass(frozen=True)
 class Prepare:
     """A process's prepares (`prepared_apart`): its programs, each a flow's `(name, kind)`, one after another
-    in one process, every later one's compile reading the certificates and lowerings the earlier ones
-    left (the node's own caches), where each in a process of its own started cold beside the others."""
+    in one process, every later one reusing what the process holds (its imports, its backends, what its
+    kernels' derivations memoized), which a process of its own starts without."""
 
     programs: tuple[tuple[str, str], ...]
 
@@ -569,14 +574,18 @@ class Prepare:
 
 def prepares() -> tuple[Prepare, ...]:
     """Every flow's programs as the processes that prepare them (`Prepare`): a flow's kinds in one process,
-    each apart where they would near a prepare's deadline together (`APART`), and light flows of one
-    variant joined (`JOINED`)."""
+    each in its own where they would near a prepare's bound together (`Flow.apart`), and light flows of one
+    variant and flags joined (`JOINED`), a group whose flows' variants or flags differ refused."""
     joined = {name: group for group in JOINED for name in group}
+    for group in JOINED:
+        flows = [flow_named(name) for name in group]
+        if len({(flow.lane, flow_flags(flow)) for flow in flows}) > 1:
+            raise ValueError(f"{group}: joined flows prepare in one process, under one variant's flags")
     seen, out = set(), []
     for flow in FLOWS:
         if flow.name in seen:
             continue
-        if flow.name in APART:
+        if flow.apart:
             out += [Prepare(((flow.name, kind),)) for kind in flow.kinds]
             continue
         names = joined.get(flow.name, (flow.name,))
