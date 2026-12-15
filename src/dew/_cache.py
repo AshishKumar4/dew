@@ -557,11 +557,15 @@ def _unpriced(context) -> None:
     UNPRICED_STATES.add(next(at for at, value in enumerate(states) if value is marker))
 
 
-KERNEL_TUNES = _context(0)
+KERNEL_TUNES = _context(0, priced=False)
 """How many times this process's kernel picks changed (`dew.nn.kernels.tuning.tune`):
 a context JAX keys its trace and compile caches on, so a program lowered
 after picks change traces again. Made at `import dew`, as JAX makes a user
-context only beside no other JAX call."""
+context only beside no other JAX call. A count no other process shares, it states
+nothing a store keeps (`priced=False`): a launch's picks are its configs, which its
+program and its kernels' names hold; counted in a price's context, a tuned cold
+start kept every body the pass left as written under names its warm restart never
+read (a B300 step walking its 450 bodies again before each compile-cache hit)."""
 
 @dataclasses.dataclass(frozen=True)
 class Passes:
