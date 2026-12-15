@@ -1066,9 +1066,10 @@ def test_an_a100s_deep_input_gradient_keeps_its_balanced_tile(width):
 
 
 def _two_consumer_seconds(launch, call, target, block_m: int, block_n: int) -> float:
-    """The walk's seconds of `call` at a two-consumer warpgroup MMA tile `block_m x block_n`, at the stages
-    its launch plans (`resources.plan`), which it holds (`legal`)."""
-    tile = tiling.Tiles(block_m, block_n, 64, 2, 1, warpgroups=2, family="wgmma")
+    """The walk's seconds of `call` at a two-consumer warpgroup MMA tile `block_m x block_n` on a pair of
+    multiprocessors, as its derivation forms one, at the stages its launch plans (`resources.plan`), which
+    it holds (`legal`)."""
+    tile = tiling.Tiles(block_m, block_n, 64, 2, 8, warpgroups=2, family="wgmma", cluster=2)
     family = pricing.family_of(tile, jnp.bfloat16, target)
     planned = resources.plan((launch.launch_of(call, tile, target),), family, target, programs=1)
     assert planned is not None, tile

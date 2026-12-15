@@ -528,9 +528,11 @@ def test_an_amperes_gpt_oss_forward_takes_a_half_swizzle_width_beside_its_odd_wi
     assert even.block_n % 64 == 0, even
 
 
-def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_leaves_partial():
-    """`mosaic_tgmm.ragged_rows`: each partial share's rows past the depth stored nowhere (row 2295:
-    one consumer's 64 x 192 tile ran behind Triton's). Its three 64-column atoms split two and one, so the
+def test_a_hoppers_kernel_gradient_takes_a_cooperative_tile_whole_or_its_depth_leaves_partial():
+    """`MosaicTgmm._ragged`: a depth some count of consumers' rows divides keeps whole tiles (GPT-OSS's
+    2880, fifteen of three consumers' 192), one no count divides (2752) a cooperative tile whose partial
+    share's rows past the depth are stored nowhere (`mosaic_tgmm.ragged_rows`; row 2295: one consumer's 64 x
+    192 tile ran behind Triton's). A 128-row tile's three 64-column atoms at 2880 split two and one, so the
     launch's own count, at the classes it states, is every place's over its walk (row 16238)."""
     bf16 = functools.partial(jax.ShapeDtypeStruct, dtype=jnp.bfloat16)
     sizes = jax.ShapeDtypeStruct((128,), jnp.int32)
@@ -542,9 +544,12 @@ def test_a_hoppers_gpt_oss_kernel_gradient_takes_a_cooperative_tile_its_depth_le
         tile = launch.derived(bound, target)
         assert tile is not None and launch.legal(bound, tile, target)
         assert launch.candidate(bound, tile, target)
+        assert tile.warpgroups > 1 and 2880 % tile.block_m == 0, tile
         cooperative = tiling.Tiles(128, 192, 64, 2, 1, warpgroups=2, family="wgmma")
-        assert 2880 % cooperative.block_m and launch.legal(bound, cooperative, target) and launch.candidate(
-            bound, cooperative, target)
+        ragged = launch.bind(bf16((32768, 2752)), bf16((32768, 2880)), sizes, (), out_dtype="float32",
+                             interpret=False)
+        assert 2752 % cooperative.block_m and 2752 % 192 and launch.legal(ragged, cooperative, target) and (
+            launch.candidate(ragged, cooperative, target))
         lowered = functools.partial(mosaic_tgmm.tgmm, tiles=cooperative, out_dtype=jnp.float32,
                                     multiprocessors=132, interpret=False)
         # Lowered for an H100 whatever the lane's GPU: Mosaic reads the architecture from the abstract
