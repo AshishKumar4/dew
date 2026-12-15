@@ -1496,13 +1496,18 @@ def sinkhorn_checkpoints(size: int, iters: int, warps: int) -> int | None:
     times, a matrix a thread of `warps` warps, so its live fp32 values fit the thread's registers
     (`rows.thread_registers`): its `WORKING` matrices, two lines' sums and its kept states, each three
     matrices (the state and the round recomputed from it, which ptxas forms ahead of the cotangent where it
-    unrolls a segment's short loops); None where even one kept state does not fit. A compile-only H100's
-    and B200's reverse at 20 iterations: [3, 3] keeping ten states (two rounds apart) spilled a kilobyte,
-    [4, 4] keeping four held 148 registers; [5, 5] at 5 iterations keeping two spilled 80 bytes."""
+    unrolls a segment's short loops); one where it replays no round (a single normalization, its working
+    matrices alone); None where those, or even one kept state, do not fit. A compile-only H100's and B200's
+    reverse at 20 iterations: [3, 3] keeping ten states (two rounds apart) spilled a kilobyte, [4, 4]
+    keeping four held 148 registers; [5, 5] at 5 iterations keeping two spilled 80 bytes; [6, 6] at one
+    held 158."""
     from dew.nn.kernels.templates import rows
 
-    rounds = max(iters - 1, 1)
-    kept = ((rows.thread_registers(warps) - 2 * size) // (size * size) - WORKING) // 3
+    rounds = iters - 1
+    spare = (rows.thread_registers(warps) - 2 * size) // (size * size) - WORKING
+    if rounds < 1:
+        return 1 if spare >= 0 else None
+    kept = spare // 3
     if kept < 1:
         return None
     return -(-rounds // min(kept, rounds))

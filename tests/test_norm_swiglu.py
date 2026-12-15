@@ -592,6 +592,16 @@ def test_a_sinkhorn_normalized_softmax_and_its_gradient_hold_the_float64_gate(si
             SEEDS[f"sinkhorn {size}"])
 
 
+@pytest.mark.parametrize(("iters", "kernel"), [(1, "pallas"), (2, "xla")])
+def test_a_six_by_six_sinkhorn_takes_its_launch_where_its_reverse_replays_no_round(iters, kernel):
+    """`sinkhorn_checkpoints`: a reverse of one normalization replays no round, so its working matrices alone
+    hold a thread's registers (a compile-only H100's [6, 6] held 158); past one, a kept state beside them
+    fits no thread, and XLA's loop takes the call."""
+    logits = jax.ShapeDtypeStruct((4096, 6, 6), jnp.float32)
+    with generation.assumed("sm90"):
+        assert norm_swiglu.sinkhorn_kernel("auto", logits, iters) == kernel
+
+
 def fused_blend(*, axes=None):
     """The memory blend's kernel called itself (`norm_swiglu.memory_blend`), as `fused_seam` is."""
     return lambda lanes, mixing, rate, total: norm_swiglu.memory_blend(lanes, mixing, rate, total,
