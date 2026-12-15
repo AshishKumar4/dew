@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 from blockwise_matrix import step_operands
 from generation_support import INTERPRETS
+from low_precision_support import split_and_alone
 from reference_error import assert_as_exact, with_gradients
 
 import dew
@@ -409,16 +410,17 @@ def _gated_experts(sizes):
     return operands, lambda gate, up: jax.nn.silu(gate) * up
 
 
-def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart():
+@pytest.mark.parametrize("sizes", [(100, 0, 200, 37), (128,)], ids=["banks", "one bank"])
+def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart(sizes):
     """`projections.recipe_chain`'s `group_sizes` under MXFP8: a gated expert MLP's rows laid in each group's
     blocks once, its gate and up one product, its hidden activation quantized from their halves
     (`MxFp8.gated`), value and gradients bitwise its projections apart as an expert layer runs them
     (`recipe_joined` of its gate and up, so the rows' gradient is one product of both cotangents, the
-    activation, `recipe_projection` of its down); a group empty, one ragged, and rows past every group zero.
-    Its banks' masters
+    activation, `recipe_projection` of its down); a group empty, one ragged, and rows past every group zero;
+    one bank's grouped call alike (row 17005: grouped by its call, not its count of banks). Its banks' masters
     taken in bf16 (`rounded_to`), fp32 but the up bank's, chain bitwise as their rounded copies, each
     gradient its master's dtype."""
-    sizes = jnp.asarray([100, 0, 200, 37], jnp.int32)
+    sizes = jnp.asarray(sizes, jnp.int32)
     (rows, gate, up, down, cotangent), activation = _gated_experts(sizes)
 
     def chained(rows, gate, up, down):
@@ -460,8 +462,6 @@ def test_a_gated_expert_mx_chain_of_rows_an_explicit_axis_splits_is_each_devices
     """`recipe_chain`'s `group_sizes` on rows an Explicit data axis splits: each device's chain over its
     share of each group (`projections._local_sizes`), value and row gradients its own, the banks' gradients
     summed over the devices. Integers: every product and every sum the devices' gradients add exact."""
-    from dew.distributed.placement import MeshSpec
-
     rng = np.random.default_rng(37)
     sizes = np.asarray([300, 0, 450, 150])
 
@@ -480,19 +480,7 @@ def test_a_gated_expert_mx_chain_of_rows_an_explicit_axis_splits_is_each_devices
             value, pull = jax.vjp(chained, rows, *banks)
             return (value, *pull(cotangent))
 
-    ends, starts = np.cumsum(sizes), np.cumsum(sizes) - sizes
-    alone = []
-    for device in range(8):
-        lo, hi = device * 128, (device + 1) * 128
-        local = np.clip(ends, lo, hi) - np.clip(starts, lo, hi)
-        alone.append([np.asarray(leaf) for leaf in jax.jit(pulled)(
-            rows[lo:hi], banks, cotangent[lo:hi], jnp.asarray(local, jnp.int32))])
-    mesh = MeshSpec(explicit=("data",)).build(jax.devices()[:8])
-    with jax.set_mesh(mesh):
-        split = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data", None))
-        value, d_rows, *d_banks = jax.jit(pulled)(jax.device_put(rows, split), banks,
-                                                  jax.device_put(cotangent, split),
-                                                  jnp.asarray(sizes, jnp.int32))
+    (value, d_rows, *d_banks), alone = split_and_alone(pulled, rows, banks, cotangent, sizes)
     for got, index in ((value, 0), (d_rows, 1)):
         np.testing.assert_array_equal(np.asarray(got), np.concatenate([leaves[index] for leaves in alone]))
     for got, index in zip(d_banks, (2, 3, 4), strict=True):
