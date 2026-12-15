@@ -1533,7 +1533,7 @@ def _sinkhorn_order(iters: int) -> list[bool]:
     return [True] + [False, True] * max(iters - 1, 0)
 
 
-def _normalized(cells: list, size: int, columns: bool, eps: float) -> tuple[list, list]:
+def _normalized(cells: list, size: int, eps: float, *, columns: bool) -> tuple[list, list]:
     """A tile of matrices (`cells`, `size * size` entries) with each entry over its line's sum plus `eps`
     (its column's where `columns`, else its row's), and those sums, a line each (`_lines`)."""
     lines = _lines(size, columns)
@@ -1549,11 +1549,11 @@ def _sinkhorn_steps(cells: list, size: int, iters: int, eps: float) -> list:
     """A tile of matrices (`cells`, `_softmaxed`'s plus `eps`) normalized as `hyper_connections.sinkhorn`
     normalizes one (`_sinkhorn_order`), each entry over its line's sum plus `eps`."""
     for columns in _sinkhorn_order(iters):
-        cells, _ = _normalized(cells, size, columns, eps)
+        cells, _ = _normalized(cells, size, eps, columns=columns)
     return cells
 
 
-def _pulled_line(cotangent: list, found: list, sums: list, size: int, columns: bool) -> list:
+def _pulled_line(cotangent: list, found: list, sums: list, size: int, *, columns: bool) -> list:
     """`cotangent` back through one normalization (an entry over its line's sum `s`, `y = x / s`: `(dy -
     sum(dy * y)) / s` along the line), `found` its result and `sums` its lines' sums."""
     pulled = list(cotangent)
@@ -1574,12 +1574,12 @@ def _sinkhorn_pulled(cotangent: list, softmax: list, size: int, iters: int, eps:
     straight-line recomputations behind fences into one: a [4, 4] reverse at 20 iterations compiled the same
     at every distance, 3 KB spilled). Its arithmetic and result are the same at every `every`."""
     def normalized_round(_, state):
-        state, _ = _normalized(state, size, False, eps)
-        return _normalized(state, size, True, eps)[0]
+        state, _ = _normalized(state, size, eps, columns=False)
+        return _normalized(state, size, eps, columns=True)[0]
 
     first = [each + eps for each in softmax]
     rounds = iters - 1
-    kept = [_normalized(first, size, True, eps)[0]]
+    kept = [_normalized(first, size, eps, columns=True)[0]]
     for start in range(every, rounds, every):
         kept.append(jax.lax.fori_loop(start - every, start, normalized_round, kept[-1]))
     for at in reversed(range(len(kept))):
@@ -1587,14 +1587,14 @@ def _sinkhorn_pulled(cotangent: list, softmax: list, size: int, iters: int, eps:
 
         def pulled_round(back, cotangent, start=start, stop=stop, at=at):
             state = jax.lax.fori_loop(start, stop - 1 - back, normalized_round, kept[at])
-            rowed, row_sums = _normalized(state, size, False, eps)
-            columned, column_sums = _normalized(rowed, size, True, eps)
-            cotangent = _pulled_line(cotangent, columned, column_sums, size, True)
-            return _pulled_line(cotangent, rowed, row_sums, size, False)
+            rowed, row_sums = _normalized(state, size, eps, columns=False)
+            columned, column_sums = _normalized(rowed, size, eps, columns=True)
+            cotangent = _pulled_line(cotangent, columned, column_sums, size, columns=True)
+            return _pulled_line(cotangent, rowed, row_sums, size, columns=False)
 
         cotangent = jax.lax.fori_loop(0, stop - start, pulled_round, cotangent)
-    found, sums = _normalized(first, size, True, eps)
-    cotangent = _pulled_line(cotangent, found, sums, size, True)
+    found, sums = _normalized(first, size, eps, columns=True)
+    cotangent = _pulled_line(cotangent, found, sums, size, columns=True)
     pulled = list(cotangent)
     for line in _lines(size, columns=False):
         along = functools.reduce(jnp.add, [cotangent[at] * softmax[at] for at in line])
