@@ -44,6 +44,65 @@ pub struct ImageEntry {
     pub cubin: Vec<u8>,
 }
 
+/// Zero-drop, stack-only wire decode error used inside `Cursor` and borrowed frame parsers.
+/// Converted once into `FfiError` at the owned public decoding boundary (`decode_frame`,
+/// `decode_frames`, `decode_body`), eliminating large error-enum copies and heap drop glue
+/// on every byte read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WireDecodeError {
+    CursorOverflow,
+    UnexpectedEof,
+    BadBundleMagic,
+    UnsupportedBundleSchema { got: u32, expected: u32 },
+    UnknownTargetSm(u16),
+    InvalidBundlePtxSymbol,
+    BadLaunchMagic,
+    UnsupportedLaunchAbi { got: u32, expected: u32 },
+    EntrySymbolTooLong { len: usize, max: usize },
+    InvalidLaunchPtxSymbol,
+    TrailingLaunchBytes,
+}
+
+impl From<WireDecodeError> for FfiError {
+    fn from(err: WireDecodeError) -> Self {
+        match err {
+            WireDecodeError::CursorOverflow => {
+                FfiError::InvalidBundle(Cow::Borrowed("cursor overflow"))
+            }
+            WireDecodeError::UnexpectedEof => {
+                FfiError::InvalidBundle(Cow::Borrowed("unexpected EOF"))
+            }
+            WireDecodeError::BadBundleMagic => {
+                FfiError::InvalidBundle(Cow::Borrowed("bad magic header"))
+            }
+            WireDecodeError::UnsupportedBundleSchema { got, expected } => {
+                FfiError::UnsupportedBundleSchema { got, expected }
+            }
+            WireDecodeError::UnknownTargetSm(code) => FfiError::UnknownTargetSm(code),
+            WireDecodeError::InvalidBundlePtxSymbol => {
+                FfiError::InvalidBundle(Cow::Borrowed("invalid PTX entry symbol"))
+            }
+            WireDecodeError::BadLaunchMagic => {
+                FfiError::InvalidLaunchDescriptor(Cow::Borrowed("bad launch magic"))
+            }
+            WireDecodeError::UnsupportedLaunchAbi { got, expected } => {
+                FfiError::UnsupportedLaunchAbi { got, expected }
+            }
+            WireDecodeError::EntrySymbolTooLong { len, max } => {
+                FfiError::EntrySymbolTooLong { len, max }
+            }
+            WireDecodeError::InvalidLaunchPtxSymbol => {
+                FfiError::InvalidLaunchDescriptor(Cow::Borrowed("invalid PTX entry symbol"))
+            }
+            WireDecodeError::TrailingLaunchBytes => {
+                FfiError::InvalidLaunchDescriptor(Cow::Borrowed(
+                    "trailing bytes in launch descriptor",
+                ))
+            }
+        }
+    }
+}
+
 /// Validates a PTX kernel entry symbol name (non-empty printable ASCII PTX identifier per PTX ISA
 /// §4.3: `[A-Za-z0-9_$.]+`). Single-pass O(L) with zero nested SWAR loops and guaranteed UTF-8.
 fn is_valid_ptx_symbol(bytes: &[u8]) -> bool {
@@ -79,11 +138,11 @@ struct ImageEntryFrame<'a> {
 }
 
 impl<'a> ImageEntryFrame<'a> {
-    fn decode_from(cur: &mut Cursor<'a>) -> Result<Self, FfiError> {
+    fn decode_from(cur: &mut Cursor<'a>) -> Result<Self, WireDecodeError> {
         let image_digest = cur.read_exact(32)?;
         let recipe_key = cur.read_exact(32)?;
         let sm_code = cur.read_u16()?;
-        let target_sm = TargetSm::from_u16(sm_code).ok_or(FfiError::UnknownTargetSm(sm_code))?;
+        let target_sm = TargetSm::from_u16(sm_code).ok_or(WireDecodeError::UnknownTargetSm(sm_code))?;
         let uses_pdl = cur.read_u8()? != 0;
         let _reserved = cur.read_u8()?;
         let smem_bytes = cur.read_u32()?;
@@ -92,9 +151,7 @@ impl<'a> ImageEntryFrame<'a> {
         let frame_bytes = cur.read_u32()?;
         let entry_symbol = cur.read_len_bytes()?;
         if !is_valid_ptx_symbol(entry_symbol) {
-            return Err(FfiError::InvalidBundle(Cow::Borrowed(
-                "invalid PTX entry symbol",
-            )));
+            return Err(WireDecodeError::InvalidBundlePtxSymbol);
         }
         let cubin = cur.read_len_bytes()?;
 
@@ -200,7 +257,7 @@ impl KernelBundle {
     }
 
     /// Decodes and validates the 16-byte `KernelBundle` header (`magic`, `schema_version`, `count`).
-    fn decode_header(cur: &mut Cursor<'_>) -> Result<(u32, usize), FfiError> {
+    fn decode_header(cur: &mut Cursor<'_>) -> Result<(u32, usize), WireDecodeError> {
         let magic = cur.read_exact(8)?;
         if magic[0] != BUNDLE_MAGIC[0]
             || magic[1] != BUNDLE_MAGIC[1]
@@ -211,11 +268,11 @@ impl KernelBundle {
             || magic[6] != BUNDLE_MAGIC[6]
             || magic[7] != BUNDLE_MAGIC[7]
         {
-            return Err(FfiError::InvalidBundle(Cow::Borrowed("bad magic header")));
+            return Err(WireDecodeError::BadBundleMagic);
         }
         let schema_version = cur.read_u32()?;
         if schema_version != BUNDLE_SCHEMA_VERSION {
-            return Err(FfiError::UnsupportedBundleSchema {
+            return Err(WireDecodeError::UnsupportedBundleSchema {
                 got: schema_version,
                 expected: BUNDLE_SCHEMA_VERSION,
             });
@@ -311,17 +368,25 @@ fn write_u32_le(dst: &mut [u8], off: usize, v: u32) {
     dst[off + 3] = b[3];
 }
 
+fn copy_32_bytes(dst: &mut [u8], off: usize, src: &[u8]) {
+    let mut i = 0usize;
+    while i < 32 {
+        dst[off + i] = src[i];
+        i += 1;
+    }
+}
+
 impl<'a> LaunchDescriptorRef<'a> {
     /// Writes the fixed 124-byte header directly into `dst[..LAUNCH_HEADER_BYTES]` (zero heap
-    /// allocations, zero `memcpy` loop on fixed scalar fields).
+    /// allocations, zero `memcpy` intrinsics).
     fn encode_header_into(&self, dst: &mut [u8]) {
         dst[0] = LAUNCH_MAGIC[0];
         dst[1] = LAUNCH_MAGIC[1];
         dst[2] = LAUNCH_MAGIC[2];
         dst[3] = LAUNCH_MAGIC[3];
         write_u32_le(dst, 4, self.abi_version);
-        dst[8..40].copy_from_slice(self.image_digest);
-        dst[40..72].copy_from_slice(self.recipe_key);
+        copy_32_bytes(dst, 8, self.image_digest);
+        copy_32_bytes(dst, 40, self.recipe_key);
         write_u16_le(dst, 72, self.target_sm.as_u16());
         dst[74] = self.expected_args;
         dst[75] = self.expected_rets;
@@ -340,7 +405,7 @@ impl<'a> LaunchDescriptorRef<'a> {
     }
 
     /// Decodes a launch descriptor body directly from `body` without heap allocations or `memcmp`.
-    fn decode_from(body: &'a [u8]) -> Result<Self, FfiError> {
+    fn decode_from(body: &'a [u8]) -> Result<Self, WireDecodeError> {
         let mut cur = Cursor::new(body);
         let magic = cur.read_exact(4)?;
         if magic[0] != LAUNCH_MAGIC[0]
@@ -348,13 +413,11 @@ impl<'a> LaunchDescriptorRef<'a> {
             || magic[2] != LAUNCH_MAGIC[2]
             || magic[3] != LAUNCH_MAGIC[3]
         {
-            return Err(FfiError::InvalidLaunchDescriptor(Cow::Borrowed(
-                "bad launch magic",
-            )));
+            return Err(WireDecodeError::BadLaunchMagic);
         }
         let abi_version = cur.read_u32()?;
         if abi_version != LAUNCH_ABI_VERSION {
-            return Err(FfiError::UnsupportedLaunchAbi {
+            return Err(WireDecodeError::UnsupportedLaunchAbi {
                 got: abi_version,
                 expected: LAUNCH_ABI_VERSION,
             });
@@ -362,7 +425,7 @@ impl<'a> LaunchDescriptorRef<'a> {
         let image_digest = cur.read_exact(32)?;
         let recipe_key = cur.read_exact(32)?;
         let sm_code = cur.read_u16()?;
-        let target_sm = TargetSm::from_u16(sm_code).ok_or(FfiError::UnknownTargetSm(sm_code))?;
+        let target_sm = TargetSm::from_u16(sm_code).ok_or(WireDecodeError::UnknownTargetSm(sm_code))?;
         let expected_args = cur.read_u8()?;
         let expected_rets = cur.read_u8()?;
         let grid = [cur.read_u32()?, cur.read_u32()?, cur.read_u32()?];
@@ -372,21 +435,17 @@ impl<'a> LaunchDescriptorRef<'a> {
         let flags = cur.read_u32()?;
         let sym_len = cur.read_u32()? as usize;
         if sym_len > MAX_ENTRY_SYMBOL_BYTES {
-            return Err(FfiError::EntrySymbolTooLong {
+            return Err(WireDecodeError::EntrySymbolTooLong {
                 len: sym_len,
                 max: MAX_ENTRY_SYMBOL_BYTES,
             });
         }
         let entry_symbol = cur.read_exact(sym_len)?;
         if !is_valid_ptx_symbol(entry_symbol) {
-            return Err(FfiError::InvalidLaunchDescriptor(Cow::Borrowed(
-                "invalid PTX entry symbol",
-            )));
+            return Err(WireDecodeError::InvalidLaunchPtxSymbol);
         }
         if !cur.is_empty() {
-            return Err(FfiError::InvalidLaunchDescriptor(Cow::Borrowed(
-                "trailing bytes in launch descriptor",
-            )));
+            return Err(WireDecodeError::TrailingLaunchBytes);
         }
         Ok(Self {
             abi_version,
@@ -549,41 +608,41 @@ impl<'a> Cursor<'a> {
         self.pos == self.bytes.len()
     }
 
-    fn read_exact(&mut self, n: usize) -> Result<&'a [u8], FfiError> {
+    fn read_exact(&mut self, n: usize) -> Result<&'a [u8], WireDecodeError> {
         let end = self
             .pos
             .checked_add(n)
-            .ok_or(FfiError::InvalidBundle(Cow::Borrowed("cursor overflow")))?;
+            .ok_or(WireDecodeError::CursorOverflow)?;
         let slice = self
             .bytes
             .get(self.pos..end)
-            .ok_or(FfiError::InvalidBundle(Cow::Borrowed("unexpected EOF")))?;
+            .ok_or(WireDecodeError::UnexpectedEof)?;
         self.pos = end;
         Ok(slice)
     }
 
-    fn read_u8(&mut self) -> Result<u8, FfiError> {
+    fn read_u8(&mut self) -> Result<u8, WireDecodeError> {
         Ok(self.read_exact(1)?[0])
     }
 
-    fn read_u16(&mut self) -> Result<u16, FfiError> {
+    fn read_u16(&mut self) -> Result<u16, WireDecodeError> {
         let s = self.read_exact(2)?;
         Ok(u16::from_le_bytes([s[0], s[1]]))
     }
 
-    fn read_u32(&mut self) -> Result<u32, FfiError> {
+    fn read_u32(&mut self) -> Result<u32, WireDecodeError> {
         let s = self.read_exact(4)?;
         Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
 
-    fn read_u64(&mut self) -> Result<u64, FfiError> {
+    fn read_u64(&mut self) -> Result<u64, WireDecodeError> {
         let s = self.read_exact(8)?;
         Ok(u64::from_le_bytes([
             s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
         ]))
     }
 
-    fn read_len_bytes(&mut self) -> Result<&'a [u8], FfiError> {
+    fn read_len_bytes(&mut self) -> Result<&'a [u8], WireDecodeError> {
         let len = self.read_u64()? as usize;
         self.read_exact(len)
     }

@@ -185,6 +185,30 @@ fn heapsort_bytes32(arr: &mut [[u8; 32]], sort_comparisons: &mut usize) {
     }
 }
 
+/// Swaps two `EdgeSortKey` entries field-by-field (same machine code under LLVM `--release`,
+/// Aeneas-clean, and avoids bytewise struct-`memcpy` loops in bounded model checkers).
+#[inline]
+fn swap_edge_keys(arr: &mut [EdgeSortKey], i: usize, j: usize) {
+    let sr = arr[i].sort_rank;
+    arr[i].sort_rank = arr[j].sort_rank;
+    arr[j].sort_rank = sr;
+    let p = arr[i].primary;
+    arr[i].primary = arr[j].primary;
+    arr[j].primary = p;
+    let s = arr[i].secondary;
+    arr[i].secondary = arr[j].secondary;
+    arr[j].secondary = s;
+    let ed = arr[i].extra_deg;
+    arr[i].extra_deg = arr[j].extra_deg;
+    arr[j].extra_deg = ed;
+    let op = arr[i].orig_pos;
+    arr[i].orig_pos = arr[j].orig_pos;
+    arr[j].orig_pos = op;
+    let ch = arr[i].child;
+    arr[i].child = arr[j].child;
+    arr[j].child = ch;
+}
+
 /// Pure safe sequential Aeneas-clean heapsort (`O(k log k)` worst-case, zero closures/breaks).
 fn sift_down_edge_keys(
     arr: &mut [EdgeSortKey],
@@ -212,9 +236,7 @@ fn sift_down_edge_keys(
             if swap == root {
                 cont = false;
             } else {
-                let tmp = arr[root];
-                arr[root] = arr[swap];
-                arr[swap] = tmp;
+                swap_edge_keys(arr, root, swap);
                 root = swap;
             }
         }
@@ -234,9 +256,7 @@ fn heapsort_edge_keys(arr: &mut [EdgeSortKey], sort_comparisons: &mut usize) {
     let mut end = len;
     while end > 1 {
         end -= 1;
-        let tmp = arr[0];
-        arr[0] = arr[end];
-        arr[end] = tmp;
+        swap_edge_keys(arr, 0, end);
         sift_down_edge_keys(arr, 0, end, sort_comparisons);
     }
 }
@@ -535,13 +555,28 @@ impl<'a> GraphView<'a> {
 }
 
 /// Output of iterative Tarjan SCC over the subgraph reachable from one or more roots.
+/// Stored as a flat CSR `(scc_offsets, scc_members)` so Tarjan performs zero per-SCC heap allocations.
 pub struct TarjanResult {
-    /// SCCs in reverse topological order (every child SCC appears before its parent).
-    pub sccs: Vec<Vec<usize>>,
+    /// CSR offsets into `scc_members` (length `num_sccs + 1`, reverse topological SCC order).
+    pub scc_offsets: Vec<usize>,
+    /// Flat packed SCC member vertices (`scc_offsets[id]..scc_offsets[id + 1]`).
+    pub scc_members: Vec<usize>,
     /// Map from node index to its SCC id (`u32::MAX` if unreachable from any root).
     pub node_scc: Vec<u32>,
     pub visited_nodes: usize,
     pub visited_edges: usize,
+}
+
+impl TarjanResult {
+    #[inline]
+    pub fn scc_count(&self) -> usize {
+        self.scc_offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn scc_slice(&self, scc_id: usize) -> &[usize] {
+        &self.scc_members[self.scc_offsets[scc_id]..self.scc_offsets[scc_id + 1]]
+    }
 }
 
 /// Output of single-pass `O(V + E + B)` ordered-root document canonicalization.
@@ -605,12 +640,16 @@ pub fn tarjan_multi_root(g: &GraphView<'_>, roots: &[usize]) -> TarjanResult {
     let mut lowlink: Vec<u32> = vec![0; n];
     let mut on_stack: Vec<bool> = vec![false; n];
     let mut tarjan_stack: Vec<usize> = Vec::with_capacity(n);
-    let mut sccs: Vec<Vec<usize>> = Vec::with_capacity(n);
+    let mut scc_offsets: Vec<usize> = Vec::with_capacity(n + 1);
+    scc_offsets.push(0);
+    let mut scc_members: Vec<usize> = Vec::with_capacity(n);
     let mut node_scc: Vec<u32> = vec![u32::MAX; n];
 
     let mut next_index: u32 = 0;
     let mut visited_edges: usize = 0;
     let mut call_stack: Vec<(usize, usize)> = Vec::with_capacity(n);
+    // Every vertex is popped once (<= n steps) and every edge advances edge_pos once (<= E steps).
+    let max_dfs_steps = n + g.edges.len();
 
     let mut ri = 0usize;
     while ri < roots.len() {
@@ -624,7 +663,9 @@ pub fn tarjan_multi_root(g: &GraphView<'_>, roots: &[usize]) -> TarjanResult {
             on_stack[root] = true;
             call_stack.push((root, 0));
 
-            while !call_stack.is_empty() {
+            let mut dfs_steps = 0usize;
+            while !call_stack.is_empty() && dfs_steps < max_dfs_steps {
+                dfs_steps += 1;
                 let top = call_stack.len() - 1;
                 let u_node = call_stack[top].0;
                 let edge_pos = call_stack[top].1;
@@ -646,14 +687,15 @@ pub fn tarjan_multi_root(g: &GraphView<'_>, roots: &[usize]) -> TarjanResult {
                 } else {
                     call_stack.pop();
                     if lowlink[u_node] == index[u_node] {
-                        let scc_id = sccs.len() as u32;
-                        let mut members = Vec::with_capacity(n);
+                        let scc_id = (scc_offsets.len() - 1) as u32;
+                        let mut popped = 0usize;
                         let mut done = false;
-                        while !done && members.len() < n {
+                        while !done && popped < n {
                             if let Some(w) = tarjan_stack.pop() {
                                 on_stack[w] = false;
                                 node_scc[w] = scc_id;
-                                members.push(w);
+                                scc_members.push(w);
+                                popped += 1;
                                 if w == u_node {
                                     done = true;
                                 }
@@ -661,7 +703,7 @@ pub fn tarjan_multi_root(g: &GraphView<'_>, roots: &[usize]) -> TarjanResult {
                                 done = true;
                             }
                         }
-                        sccs.push(members);
+                        scc_offsets.push(scc_members.len());
                     }
                     if !call_stack.is_empty() {
                         let parent = call_stack[call_stack.len() - 1].0;
@@ -675,7 +717,8 @@ pub fn tarjan_multi_root(g: &GraphView<'_>, roots: &[usize]) -> TarjanResult {
     }
 
     TarjanResult {
-        sccs,
+        scc_offsets,
+        scc_members,
         node_scc,
         visited_nodes: next_index as usize,
         visited_edges,
@@ -725,21 +768,18 @@ pub fn scc_reaches_cyclic_child(
 }
 
 /// Computes `reaches_cycle[scc_id]` in reverse topological SCC order.
-pub fn compute_reaches_cycle(
-    g: &GraphView<'_>,
-    sccs: &[Vec<usize>],
-    node_scc: &[u32],
-) -> Vec<bool> {
-    let mut scc_reaches_cycle = vec![false; sccs.len()];
+pub fn compute_reaches_cycle(g: &GraphView<'_>, tarjan: &TarjanResult) -> Vec<bool> {
+    let num_sccs = tarjan.scc_count();
+    let mut scc_reaches_cycle = vec![false; num_sccs];
     let mut scc_id = 0usize;
-    while scc_id < sccs.len() {
-        let members = &sccs[scc_id];
+    while scc_id < num_sccs {
+        let members = tarjan.scc_slice(scc_id);
         let cyclic = if members.len() > 1 {
             true
         } else if members.len() == 1 && node_has_self_loop(g, members[0]) {
             true
         } else {
-            scc_reaches_cyclic_child(g, members, node_scc, &scc_reaches_cycle)
+            scc_reaches_cyclic_child(g, members, &tarjan.node_scc, &scc_reaches_cycle)
         };
         scc_reaches_cycle[scc_id] = cyclic;
         scc_id += 1;
@@ -763,6 +803,7 @@ fn build_ordered_preorder_core(
 ) {
     order.clear();
     stack.clear();
+    let max_pops = g.node_count() + g.edges.len();
     let mut ri = 0usize;
     while ri < roots.len() {
         let root = roots[ri];
@@ -770,20 +811,24 @@ fn build_ordered_preorder_core(
         let root_scc = node_scc[root] as usize;
         if scc_reaches_cycle[root_scc] && local_ord[root] == u32::MAX {
             stack.push(root);
-            while let Some(u) = stack.pop() {
-                if local_ord[u] == u32::MAX {
-                    local_ord[u] = order.len() as u32;
-                    order.push(u);
-                    *work_nodes += 1;
-                    let children = g.children_of(u);
-                    let mut rev_idx = children.len();
-                    while rev_idx > 0 {
-                        rev_idx -= 1;
-                        *work_edges += 1;
-                        let ci = children[rev_idx] as usize;
-                        let c_scc = node_scc[ci] as usize;
-                        if scc_reaches_cycle[c_scc] && local_ord[ci] == u32::MAX {
-                            stack.push(ci);
+            let mut pops = 0usize;
+            while pops < max_pops && !stack.is_empty() {
+                pops += 1;
+                if let Some(u) = stack.pop() {
+                    if local_ord[u] == u32::MAX {
+                        local_ord[u] = order.len() as u32;
+                        order.push(u);
+                        *work_nodes += 1;
+                        let children = g.children_of(u);
+                        let mut rev_idx = children.len();
+                        while rev_idx > 0 {
+                            rev_idx -= 1;
+                            *work_edges += 1;
+                            let ci = children[rev_idx] as usize;
+                            let c_scc = node_scc[ci] as usize;
+                            if scc_reaches_cycle[c_scc] && local_ord[ci] == u32::MAX {
+                                stack.push(ci);
+                            }
                         }
                     }
                 }
@@ -910,7 +955,7 @@ pub fn canonicalize_graph_many(
     validate_graph_arena(g)?;
 
     let tarjan = tarjan_multi_root(g, roots);
-    let scc_reaches_cycle = compute_reaches_cycle(g, &tarjan.sccs, &tarjan.node_scc);
+    let scc_reaches_cycle = compute_reaches_cycle(g, &tarjan);
 
     let mut dag_hashes: Vec<[u8; 32]> = vec![[0u8; 32]; n];
     let mut disc_computed: Vec<bool> = vec![false; n];
@@ -923,9 +968,10 @@ pub fn canonicalize_graph_many(
     let mut sort_comparisons = 0usize;
     let mut unordered_cyclic_tie = false;
 
+    let num_sccs = tarjan.scc_count();
     let mut scc_id = 0usize;
-    while scc_id < tarjan.sccs.len() {
-        let members = &tarjan.sccs[scc_id];
+    while scc_id < num_sccs {
+        let members = tarjan.scc_slice(scc_id);
         if scc_reaches_cycle[scc_id] {
             cyclic_nodes += members.len();
         } else {
@@ -1141,7 +1187,7 @@ mod kani_proofs {
         let tarjan = tarjan_multi_root(&g, &[0, 1]);
         assert!(tarjan.visited_nodes == 2);
         assert!(tarjan.visited_edges == 2);
-        let reaches = compute_reaches_cycle(&g, &tarjan.sccs, &tarjan.node_scc);
+        let reaches = compute_reaches_cycle(&g, &tarjan);
         // Every vertex has out-degree 1 in a finite 2-node graph, so every root reaches a cycle.
         assert!(reaches[tarjan.node_scc[0] as usize]);
         assert!(reaches[tarjan.node_scc[1] as usize]);
@@ -1183,7 +1229,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(16)]
+    #[kani::unwind(6)]
     fn verify_heapsort_edge_keys_3elems() {
         let mut arr = [
             EdgeSortKey {
