@@ -265,22 +265,25 @@ def _priced_slices(query, value, spans: KeySpans, hooks: Hooks | None, single: a
             merge_cache[key_m] = 0.0 if seconds is None else seconds
         return merge_cache[key_m]
 
-    # The single tile priced as its one-slice launch runs (`single_launch`: its hooks, its initial state
-    # among them, and the dtype it writes, `plan`'s), only where it launches at these spans too. Its warps'
-    # issue hidden where the target states its interval, priced without it elsewhere: an sm100 states none,
+    # The single tile priced, where the plan may take it (`alone`), as its one-slice launch runs
+    # (`single_launch`: its hooks, its initial state among them, and the dtype it writes, `plan`'s), only
+    # where it launches at these spans too. Every launch's warps' issue hidden where the target states its
+    # interval, priced without it elsewhere: an sm100 states none,
     # and its plan fell back to sizing slices unpriced (a B8 K32768 width-128 step 2, its 128 programs short
     # of 148 multiprocessors).
     multiprocessor = target.architecture.multiprocessor
     issued = multiprocessor is not None and multiprocessor.issue_interval is not None
-    op, ba = single_launch
-    one = None if op._launchable(ba, single, target) is None else op.price_config(ba, single, target,
-                                                                                   issued=issued)
-    if one is None:
-        return None
-    # A deferred one-slice finish uses the same merge as a split walk.
-    if finished is not None and ba.arguments["residuals"] is Kept.OUTPUT:
-        one += merge_seconds(single, 1, ba.arguments["query"].dtype)
-    prices = {(1, single): one} if alone else {}
+    prices = {}
+    if alone:
+        op, ba = single_launch
+        one = None if op._launchable(ba, single, target) is None else op.price_config(ba, single, target,
+                                                                                       issued=issued)
+        if one is None:
+            return None
+        # A deferred one-slice finish uses the same merge as a split walk.
+        if finished is not None and ba.arguments["residuals"] is Kept.OUTPUT:
+            one += merge_seconds(single, 1, ba.arguments["query"].dtype)
+        prices[1, single] = one
     for count in counts:
         sliced_op, sliced_ba = bound(splits=count)
         derived = sliced_op.derived(sliced_ba, target)
