@@ -33,6 +33,13 @@ MATRIX_TAIL = 'matrix_tail'
 staged at its own swizzle beside the rest (`matrix`), its products into an accumulator of its own."""
 
 
+def formed_streams(count: int | None) -> tuple[str, ...]:
+    """Dew: the streams of an fp32 product's matrix's bf16 parts past its first (`mosaic_gpu.formed_count`,
+    `count` of them; none where None), each step's block of each staged beside `matrix`'s, its products
+    summed with the first's into its one accumulator."""
+    return tuple(f'matrix_{part}' for part in range(1, count or 1))
+
+
 @dataclasses.dataclass(frozen=True)
 class Allocations:
     """Dew: a GEMM launch's shared memory at its tile, as its kernel scopes it (`gmm_allocations`,
@@ -150,7 +157,7 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
                     packed_rows: bool = False, joined: bool = False,
                     packed_format: str | None = None, forms: tuple = (), products: int | None = None,
                     whole: bool = False, parts: tuple[int, int] | None = None,
-                    read: int | None = None) -> Allocations:
+                    read: int | None = None, formed: int | None = None) -> Allocations:
     """Dew: `gmm`'s allocations at `tiles` (`Allocations`), for rows of `dtype` and a matrix of `rhs_dtype`
     (two with `paired`), its side operands' axes and dtypes and its outputs' dtypes: a stream for the rows,
     each matrix and each prologue side operand that follows the steps (`stepped_sides`), each epilogue side
@@ -167,7 +174,9 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
     (`chained.guarded_walk`); `whole`, whether every store is a whole tile (`stores_whole`). `parts`, its
     matrix's columns in parts (`parts_staged`): a block (`MATRIX_TAIL` the rest's) and an accumulator each.
     `read`, the columns its epilogue reads out at a time (`hooks.read_out`), which its side tiles' staging
-    follows where its family loads them as it finishes (`side_columns`)."""
+    follows where its family loads them as it finishes (`side_columns`). `formed`, an fp32 product's bf16
+    parts (`mosaic_gpu.formed_count`): its rows staged fp32, `rhs_dtype` its matrix's parts', a stream each
+    (`formed_streams`)."""
     block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
     # A consumer's accumulators: its share of the rows by the tile's columns, a pair's both where its products
     # span it (`tile_columns`); each stream's slot a multiprocessor's block.
@@ -192,6 +201,7 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
     matrix = words(block_n) if is_packed and not packed_rows else {'matrix': (rhs_block, rhs_dtype)}
     blocks = {**(words(block_m) if packed_rows else {'rows': (lhs_block, dtype)}), **matrix,
               **({'paired': (rhs_block, rhs_dtype)} if paired else {}),
+              **dict.fromkeys(formed_streams(formed), (rhs_block, rhs_dtype)),
               **({JOINED: (lhs_block, dtype)} if joined else {}),
               **(scales_of.blocks(block_m, block_n) if step_scaled else {}),
               # A block-scaled product's rows' and matrix's scales, a step's tiles of each (`gmm`'s
@@ -224,7 +234,8 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
     return Allocations(blocks, (sides['side_smems'], sides['side_barriers'], held['fixed_smems'],
                                 held['fixed_barriers'], decoded),
                        quantized.outputs(part, dtypes, forms), accumulators,
-                       tuple(name for name in ('matrix', MATRIX_TAIL, 'paired') if name in blocks),
+                       tuple(name for name in ('matrix', MATRIX_TAIL, 'paired', *formed_streams(formed))
+                             if name in blocks),
                        GATHERED_STREAMS if gathered and not interpret else (),
                        copied=tuple(((block_m, block_k), dtype)
                                     for name in ('rows', JOINED) if name in blocks), whole=whole,

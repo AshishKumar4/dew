@@ -328,10 +328,11 @@ def test_fp32_tf32_grouped_and_dense_gemm_derives_and_compiles_on_mosaic(gpu: st
                                  interpret=False, dense=False, exact_sums=False)
         assert gmm_launch.derived(dx_ba, target) is not None
         assert tgmm_launch.derived(dw_ba, target) is not None
-        # Public HIGHEST precision on fp32 must refuse TF32 (`exact_sums=True` -> never TF32).
+        # Public HIGHEST precision on fp32 is never TF32 (`exact_sums=True`): warpgroup MMA's launch forms its
+        # bf16 parts (`mosaic_gpu.formed_count`), the other families' take none.
         high_ba = gmm_launch.bind(f32((256, 128)), f32((2, 128, 128)), sizes, out_dtype="float32",
                                   trans_rhs=(gpu == "sm90"), interpret=False, dense=False, exact_sums=True)
-        assert gmm_launch.derived(high_ba, target) is None
+        assert (gmm_launch.derived(high_ba, target) is not None) == (gpu == "sm90")
         from jax.core import ShapedArray
 
         with generation.chosen(grouped_matmul="mosaic"):
@@ -350,7 +351,9 @@ def test_fp32_tf32_grouped_and_dense_gemm_derives_and_compiles_on_mosaic(gpu: st
                     and jnp.issubdtype(v.aval.dtype, jnp.floating)
                 ]
                 if matrix_dtypes:
-                    assert len(matrix_dtypes) >= 2 and all(dt == jnp.bfloat16 for dt in matrix_dtypes[:2]), (
+                    # The matrix's bf16 parts beside the rows' parts or, formed in the launch, its fp32 rows.
+                    rows_dtype, matrix_dtype = matrix_dtypes[:2] if len(matrix_dtypes) >= 2 else (None, None)
+                    assert matrix_dtype == jnp.bfloat16 and rows_dtype in (jnp.bfloat16, jnp.float32), (
                         gpu, matrix_dtypes)
                     checked += 1
         assert checked > 0, f"expected lowered GEMM equations in CUDA branch for {gpu}"
