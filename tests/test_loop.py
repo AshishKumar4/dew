@@ -1273,8 +1273,9 @@ def test_a_residual_read_passs_reverse_keeps_each_sub_blocks_offset_once():
                  if equation.primitive is jax.lax.scan_p and equation.params["length"] == blocks
                  and not equation.params["reverse"]]
         assert scans
-        return sum(math.prod(out.aval.shape[1:]) for equation in scans
-                   for out in equation.outvars[equation.params["num_carry"]:])
+        # Each value the scans stack, a sub-block each, read a sub-block at a time.
+        return sum(math.prod(out.aval.shape[1:]) for equation in scans for out in equation.outvars
+                   if out.aval.shape[:1] == (blocks,))
 
     assert kept(4) == kept(6)
 

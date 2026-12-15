@@ -46,7 +46,6 @@ def spanned_run(run: nn.Module, carry: SpanCarry, bank: SpanReads, rows, *, atte
     alone, path, state = run.clone(parent=None), run.path, carry.state
     assert state.finished is not None, "a first pass's sub-blocks read no finished offsets"
     arrays, metadata_of = holes(attention_metadata, lambda leaf: isinstance(leaf, jax.Array | np.ndarray))
-    initial = state.finished
 
     def sub_block(weights_i, others_i, key_i, row_i, opened, finished, index, fixed, row_weights, metadata):
         reads = span_reading(bank, fixed, row_weights, opened, finished, index, row_i)
@@ -60,7 +59,7 @@ def spanned_run(run: nn.Module, carry: SpanCarry, bank: SpanReads, rows, *, atte
                                   mutable=sowing)
         return applied if sowing else (applied, {})
 
-    def scanned(weights, others, keys, rows, stream, fixed, row_weights, metadata, *, keeping: bool):
+    def scanned(weights, others, keys, rows, stream, initial, fixed, row_weights, metadata, *, keeping: bool):
         def step(carried, xs):
             opened, finished = carried
             index, weights_i, others_i, key_i, row_i = xs
@@ -75,16 +74,18 @@ def spanned_run(run: nn.Module, carry: SpanCarry, bank: SpanReads, rows, *, atte
             step, (stream, initial), (jnp.arange(count, dtype=jnp.int32), weights, others, keys, rows))
         return (stream, finished, written, sown), opened
 
-    def value(weights, others, keys, rows, stream, fixed, row_weights, metadata):
-        return scanned(weights, others, keys, rows, stream, fixed, row_weights, metadata, keeping=False)[0]
+    def value(weights, others, keys, rows, stream, initial, fixed, row_weights, metadata):
+        return scanned(weights, others, keys, rows, stream, initial, fixed, row_weights, metadata,
+                       keeping=False)[0]
 
-    def forward(weights, others, keys, rows, stream, fixed, row_weights, metadata):
-        out, opened = scanned(weights, others, keys, rows, stream, fixed, row_weights, metadata, keeping=True)
+    def forward(weights, others, keys, rows, stream, initial, fixed, row_weights, metadata):
+        out, opened = scanned(weights, others, keys, rows, stream, initial, fixed, row_weights, metadata,
+                              keeping=True)
         return out, (opened, out[1])
 
     def pulled(saved, operands, cotangent, live):
         opened_all, final = saved
-        weights, others, keys, rows, stream, fixed, row_weights, metadata = operands
+        weights, others, keys, rows, stream, initial, fixed, row_weights, metadata = operands
         d_stream, d_final, d_written, _ = cotangent
         sdt = stream.dtype
         slot = jnp.arange(count).reshape(-1, *(1,) * (final.ndim - 1))
@@ -119,13 +120,15 @@ def spanned_run(run: nn.Module, carry: SpanCarry, bank: SpanReads, rows, *, atte
         (d_stream, _, d_initial, d_fixed, d_row_weights), (d_weights, d_rows) = jax.lax.scan(
             back, start, (jnp.arange(count, dtype=jnp.int32), weights, others, keys, rows, opened_all),
             reverse=True)
-        del d_initial  # the initial buffer is the pass's zeros, an operand of no derivative
-        formed = {0: d_weights, 3: d_rows, 4: d_stream, 5: d_fixed, 6: d_row_weights}
-        return tuple(formed[index] if index in formed else _zeros(operands[index]) for index in live)
+        # Each operand's cotangent, its leaves in the operands' order, those of the `live` leaves returned.
+        formed = (d_weights, _zeros(others), _zeros(keys), d_rows, d_stream, d_initial, d_fixed, d_row_weights,
+                  _zeros(metadata))
+        leaves = jax.tree.leaves(formed)
+        return tuple(leaves[index] for index in live)
 
     spanned = bind(Statement(CONTRACT, meaning=value), Realization(value, forward=forward, pulled=pulled))
-    stream, finished, written, sown = spanned(weights, others, keys, rows, carry.stream, bank.fixed,
-                                              bank.weights, arrays)
+    stream, finished, written, sown = spanned(weights, others, keys, rows, carry.stream, state.finished,
+                                              bank.fixed, bank.weights, arrays)
     for name, tree in sown.items():
         for key, subtree in tree.items():
             run.put_variable(name, key, subtree)
