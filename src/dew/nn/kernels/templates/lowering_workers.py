@@ -471,24 +471,26 @@ def _recipe(taken: _Taken) -> Recipe:
     which costs its kernels' keys only (a lowering of another key is told, never read)."""
     from jax._src import config as jax_config
 
+    placement = Placement.of(taken.placement)
+    # The placement's own devices, by themselves: another client's device of the same id (a CPU's 0) is none.
+    placed = frozenset(taken.placement[0].devices.flat)
     states: list = []
     dew = 0
     for state, value in taken.states:
         named = ("jax", state.name) if isinstance(state, jax_config.State) else ("dew", dew)
         dew += not isinstance(state, jax_config.State)
-        _kept(states, named, value)
+        _kept(states, named, value, placed)
     names = _variable_names()
     variables: list = []
     for variable, value in taken.context.items():
         if variable not in _cache.UNTRACED and (named := names.get(variable)) is not None:
-            _kept(variables, named, value)
+            _kept(variables, named, value, placed)
     inputs = None if taken.inputs is None else {
         field.name: getattr(taken.inputs, field.name) for field in dataclasses.fields(taken.inputs)
         if field.name != "mesh"}
     arguments = jax.tree.map(lambda leaf: _Array(tuple(leaf.shape), str(leaf.dtype))
                              if hasattr(leaf, "shape") and hasattr(leaf, "dtype") else leaf,
                              dict(taken.arguments.arguments))
-    placement = Placement.of(taken.placement)
     return Recipe(taken.op, arguments, taken.config, taken.reverse, taken.target, placement, tuple(states),
                   tuple(variables), taken.axes, inputs, kept_lowerings.installed_directory())
 
@@ -505,9 +507,21 @@ def _pickled(value, named: tuple) -> bytes:
         raise _Unpicklable(f"{named}: {unpicklable}") from unpicklable
 
 
-def _kept(held: list, named: tuple, value) -> None:
-    """`value` pickled into `held` beside its name, or left out, told (`left out`): a state its kernels' keys
-    read then keys them apart from this process's, which reads none of them (`kept_lowerings.SHIPPED`)."""
+@dataclasses.dataclass(frozen=True)
+class _Placed:
+    """A device a launch's state holds (the device it certifies on, `report.certifying`) as its recipe carries
+    it, which no pickle does: by its id among its placement's devices, its worker's compile-only device of
+    that id in its place (`_unplaced`)."""
+
+    id: int
+
+
+def _kept(held: list, named: tuple, value, placed: frozenset) -> None:
+    """`value` pickled into `held` beside its name, one of the launch's placement's own devices (`placed`)
+    by its id (`_Placed`), or left out, told (`left out`): a state its kernels' keys read then keys them apart
+    from this process's, which reads none of them (`kept_lowerings.SHIPPED`)."""
+    if isinstance(value, jax.Device) and value in placed:
+        value = _Placed(value.id)
     try:
         held.append((*named, _pickled(value, named)))
     except _Unpicklable as left:
@@ -566,14 +580,16 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
         if isinstance(leaf, _Array) else leaf, recipe.arguments))
     provider = _Making(recipe.directory, report.kernel_identity)
 
+    devices = {device.id: device for device in mesh.devices.flat}
+
     def lower() -> None:
         for module, attribute, held in recipe.variables:
-            _variable(module, attribute).set(pickle.loads(held))
+            _variable(module, attribute).set(_unplaced(pickle.loads(held), devices))
         states = _states()
         with contextlib.ExitStack() as stack:
             stack.enter_context(nn.logical_axis_rules(recipe.axes))
             for kind, name, held in recipe.states:
-                stack.enter_context(states[kind, name](pickle.loads(held)))
+                stack.enter_context(states[kind, name](_unplaced(pickle.loads(held), devices)))
             stack.enter_context(generation.as_target(recipe.target))
             report.lowered_launch(recipe.op, arguments, recipe.config, (mesh, recipe.placement.manual),
                                   recipe.reverse, _facts(recipe.inputs, mesh))
@@ -637,6 +653,11 @@ def _facts(inputs: dict | None, mesh: jax.sharding.Mesh) -> Iterator[None]:
     with (lowering_inputs.using(lowering_inputs.LoweringInputs(**inputs, mesh=mesh)),
           mgpu_core.artificial_shared_memory_limit(inputs["smem_size_bound"])):
         yield
+
+
+def _unplaced(value, devices: dict):
+    """`value` as its recipe held it, a device its placement's by id (`_Placed`) the worker's of that id."""
+    return devices[value.id] if isinstance(value, _Placed) else value
 
 
 def _variable(module: str, attribute: str) -> contextvars.ContextVar:

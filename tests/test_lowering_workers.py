@@ -8,6 +8,7 @@ import time
 import jax
 import jax.numpy as jnp
 import kernel_compile as kc
+import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU
 
@@ -46,13 +47,15 @@ def _certified_aside(rows: int) -> collections.Counter:
 @COMPILES_ON_CPU
 def test_a_block_certifying_launches_beside_its_trace_reads_each_kernel_its_lowering_workers_lowered():
     """A grouped up and down projection's gradient, certified beside its trace on a compile-only sm90: its
-    block asks for six launches, ships those past its first few to processes of their own, and reads every
-    kernel they lowered, lowering none again (a cold sm103 step lowered each launch here, 57 s of its 171 s,
-    its trace waiting 23 s on them)."""
+    block asks for six launches, ships those past its first few to processes of their own, every state their
+    traces read carried (the device they certify on by its id), and reads every kernel they lowered, lowering
+    none again (a cold sm103 step lowered each launch here, 57 s of its 171 s, its trace waiting 23 s on
+    them)."""
     told = _certified_aside(4096)
     # Lowered by its workers, or read by them where they or another process lowered it before.
     assert told["workers/shipped"] >= 2 and told["workers/lowered"] + told["workers/read"] >= 2, told
-    assert not (told["workers/failed"] or told["workers/unshipped"] or told["lowerings/unshared"]), told
+    assert not (told["workers/failed"] or told["workers/unshipped"] or told["lowerings/unshared"]
+                or told["workers/left out"]), told
 
 
 @COMPILES_ON_CPU
@@ -87,3 +90,30 @@ def test_a_launch_offered_where_no_lowering_worker_can_start_is_lowered_here():
             offered.result(timeout=5)
     finally:
         pool.released()
+
+
+def test_a_recipe_carries_its_placements_own_device_and_none_of_another_clients_of_the_same_id():
+    """A shipped launch's states as its recipe carries them (`lowering_workers._recipe`): the compile-only GPU
+    its placement holds as the default device, carried by its id for its worker's device of that id, and a
+    CPU device of the same id, another client's, left out rather than taken for the GPU (a captured CPU 0
+    became the worker's GPU 0 where devices were matched by their ids alone)."""
+    import contextvars
+    import pickle
+    import types
+
+    from jax._src import config as jax_config
+
+    (gpu,) = generation.compile_only_gpus("sm90", 1)
+    cpu = jax.devices("cpu")[0]
+    assert cpu.id == gpu.id
+    mesh = jax.sharding.Mesh(np.array([gpu]), ("data",))
+
+    def carried(device):
+        taken = lowering_workers._Taken(
+            op=None, arguments=types.SimpleNamespace(arguments={}), config=None, reverse=False, target=None,
+            placement=(mesh, frozenset()), states=((jax_config.default_device, device),),
+            context=contextvars.Context(), axes=(), inputs=None)
+        return [pickle.loads(value) for *_, value in lowering_workers._recipe(taken).states]
+
+    assert carried(gpu) == [lowering_workers._Placed(gpu.id)]
+    assert carried(cpu) == []
