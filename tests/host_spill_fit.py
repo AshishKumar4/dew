@@ -1,7 +1,7 @@
 """A fit's report for `test_gpu_host_spill`, run as a process of its own (`python host_spill_fit.py MODE`) at
-the pool its environment's share states: in `needs` mode its step's need on that pool with Adam's moments on
-the GPU and in the host's memory, each read off a fit's plan; else a fresh fit's layout and the field sets
-its choice tried."""
+the pool its environment's share states: in `needs` mode its step's need with Adam's moments on the GPU and in
+the host's memory, each the bytes a fit's plan admitted its step by; else a fresh fit's layout and the field
+sets its choice tried."""
 
 import json
 import sys
@@ -40,7 +40,9 @@ def main(mode: str) -> dict:
             fitted = trainer(layout)
             fitted.fit(data(), steps=1, log_every=100)
             probe = next(probe for probe in fitted.plan["probes"] if probe["fits"])
-            needs[name] = limit - probe["headroom"]
+            # The bytes its fit check admitted the step by (`memory.admission`): its own, where the pool's
+            # headroom also reads what the process holds beside it (the fit before it's programs and state).
+            needs[name] = sum(probe["admitted"])
         return {"limit": limit, **needs}
     chosen = trainer(None)
     state = chosen.fit(data(), steps=2, log_every=100)
