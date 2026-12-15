@@ -1048,7 +1048,7 @@ class Trainer(Generic[Loss, Effects]):
         run.warmed = rung
         state = shapes_of(dataclasses.replace(state, opt_state=(), accumulation=None, scale=None,
                                               compute=None, inner=None))
-        warm = functools.partial(self._evaluator().warm, plan, state, shardings,
+        warm = functools.partial(self._evaluator().warmed, run, plan, state, shardings,
                                  self._compiler.links(self.device_mesh), batches)
         began = time.perf_counter()
         with contextlib.nullcontext() if background else run.held():

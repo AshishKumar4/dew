@@ -191,6 +191,35 @@ def test_a_run_trains_past_a_midway_evaluation_that_fails_unscored():
         strict.fit(dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=2)
 
 
+class FailingWarm(Regression):
+    """A regression whose validation programs fail to compile over shapes (a warm's), as a device refusing a
+    program would, and score as any do over the live weights."""
+
+    def _validation_report(self, variables, batch, step, *, loss, evaluate):
+        if any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(variables)):
+            raise RuntimeError("CUDA_ERROR_INVALID_VALUE at a validation graph's build")
+        return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
+
+
+def test_a_run_trains_past_a_validation_warm_that_fails_and_scores_its_evaluations():
+    """A run whose validation warm beside training fails (`Evaluator.warmed`) ends no run: the failure is
+    said where the run next waits for its evaluations, counted once to the tracker (`evaluation/failures`),
+    and every evaluation then compiles its programs itself and scores; with `evaluation_faults="raise"` the
+    warm's failure ends the run."""
+    tracker = RecordingTracker()
+    state = make_trainer(objective=FailingWarm(), tracker=tracker).fit(
+        dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=2)
+    assert int(state.step) == 6
+    failures = [scalars["evaluation/failures"] for _, scalars in tracker.scalars
+                if "evaluation/failures" in scalars]
+    scored = [step for step, scalars in tracker.scalars if "val/loss" in scalars]
+    assert failures == [1.0] and 2 in scored and 4 in scored, (failures, scored)
+    raising = dataclasses.replace(LOOSE, evaluation_faults="raise")
+    with pytest.raises(RuntimeError):
+        make_trainer(objective=FailingWarm(), advanced=raising).fit(dataset(val=val_batches(3)), steps=6,
+                                                                    log_every=1, eval_every=2)
+
+
 def test_a_runs_start_reports_each_phase_it_took_once(monkeypatch, tmp_path):
     """Compare phase offsets with the first dispatch and with the first result before warming."""
     from affine_run import FEATURES

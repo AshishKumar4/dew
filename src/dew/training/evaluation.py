@@ -283,16 +283,23 @@ class Evaluation:
         _agree_configuration(metrics, batches, split, loss=loss, training=training is not None, warm=warm)
         preview_enabled = bool(broadcast_from_process_zero(root and preview))
         pooled = (MeshSpec().build() if mesh is None else mesh) if jax.process_count() > 1 else None
-        if pooled is not None and not key.committed:
+
+        def placed(key: jax.Array) -> jax.Array:
+            if pooled is None or key.committed:
+                return key
             # On every device of the pass's mesh, as a run's state holds its key: the programs a pool compiles
             # alike over its folds (`_compile_scores`) are then those it runs, where an uncommitted key's fold
             # compiles placed and runs unplaced. Its words placed from the host, as JAX
             # places no device array on devices of other processes.
             words = jax.device_put(np.asarray(jax.random.key_data(key)), NamedSharding(pooled, P()))
-            key = jax.random.wrap_key_data(words, impl=jax.random.key_impl(key))
+            return jax.random.wrap_key_data(words, impl=jax.random.key_impl(key))
+
+        # Each a rank's own work, agreed before any collective after it: a failure one rank meets, the pool's.
+        key = agreed("evaluation key placement", lambda: placed(key))
         event_step, context, event_words, training_scores = _event(
             key, step, schedule_step, averaged, training, updates)
-        score_key, preview_key = _folded(context.key, _SCORE), _folded(context.key, _PREVIEW)
+        score_key, preview_key = agreed("evaluation keys folded", lambda: (
+            _folded(context.key, _SCORE), _folded(context.key, _PREVIEW)))
         scores: dict[str, float] = {}
         previews: tuple[Artifact, ...] = ()
         scored = records = 0
@@ -574,13 +581,16 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
             _admitted(objective, batch, seen)
             if not scored:
                 _metrics_read(metrics, batch, split)
-            # This rank's own real rows, counted on the host; the pool's count
-            # is summed once after the split.
-            records += int(np.sum(held[VALID_ROWS]))
-            tokens = _counted_tokens(objective, held, tokens)
+            def counted(held=held, batch=batch, tokens=tokens) -> tuple[int, list[int] | None, Batch | None]:
+                # This rank's own real rows and tokens, counted on the host (the objective's hooks), and the
+                # shapes its programs compile over: the pool's count is summed once after the split.
+                device = shapes_of(split_fields(batch)[0]) if alike else None
+                return int(np.sum(held[VALID_ROWS])), _counted_tokens(objective, held, tokens), device
+
+            real, tokens, device = agreed(f"batch {scored} counted", counted)
+            records += real
             produced = None
-            if alike:
-                device = shapes_of(split_fields(batch)[0])
+            if device is not None:
                 signature = batch_signature(device)
                 if scored == 1 or signature not in compiled:
                     compiled.add(signature)
@@ -1216,6 +1226,20 @@ class Evaluator[L, E]:
         run.scored = frozenset(plan.suites if names is None else names)
         run.other += run.evaluation.elapsed_seconds
         return True
+
+    def warmed(self, run: FitRun, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
+               links: Mapping[str, Link], batches: Mapping[str, list[Batch]]) -> None:
+        """`warm`, whose failure (its compile's or admission's, agreed on every process as `_admitting`
+        agrees it) the run trains past where `survives` says so, as a midway evaluation's (`midway`): kept
+        for the run's next wait for its evaluations (`FitRun.wait_for_evaluation`), which says it on every
+        process past the devices' answer (`_survived`), the evaluation then compiling its programs itself.
+        A warm beside training runs off the loop's thread, which says nothing and runs no collective."""
+        try:
+            self.warm(plan, state, shardings, links, batches)
+        except Exception as failure:
+            if not self.survives:
+                raise
+            run.warm_failed = functools.partial(self._survived, failure, run, run.current)
 
     def _survived(self, failure: Exception, run: FitRun, step: int) -> None:
         """`midway`'s failure past which the run trains on, once its devices answer (`_answering`)."""
