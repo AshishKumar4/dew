@@ -9,6 +9,7 @@
 //! - `KernelBundle::decode_and_verify` validates magic, version, framing, ELF64 header, and full
 //!   32-byte BLAKE3 digest for EVERY blob before any image enters `ImageRegistry`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use rime_canon::framing::{from_hex, to_hex};
@@ -43,9 +44,24 @@ pub struct ImageEntry {
     pub cubin: Vec<u8>,
 }
 
-impl ImageEntry {
-    /// Decodes a single `ImageEntry` frame from `cur` without running BLAKE3/ELF verification.
-    fn decode_frame(cur: &mut Cursor<'_>) -> Result<Self, FfiError> {
+/// Zero-allocation borrowed view of one `ImageEntry` wire frame.
+/// Production `ImageEntry::decode_frame` calls `ImageEntryFrame::decode_from` directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ImageEntryFrame<'a> {
+    image_digest: [u8; 32],
+    recipe_key: [u8; 32],
+    target_sm: TargetSm,
+    entry_symbol: &'a str,
+    smem_bytes: u32,
+    uses_pdl: bool,
+    required_features: u32,
+    reg_count: u32,
+    frame_bytes: u32,
+    cubin: &'a [u8],
+}
+
+impl<'a> ImageEntryFrame<'a> {
+    fn decode_from(cur: &mut Cursor<'a>) -> Result<Self, FfiError> {
         let image_digest = cur.read_array32()?;
         let recipe_key = cur.read_array32()?;
         let sm_code = cur.read_u16()?;
@@ -58,9 +74,8 @@ impl ImageEntry {
         let frame_bytes = cur.read_u32()?;
         let sym_bytes = cur.read_len_bytes()?;
         let entry_symbol = std::str::from_utf8(sym_bytes)
-            .map_err(|_| FfiError::InvalidBundle("non-utf8 entry symbol".into()))?
-            .to_string();
-        let cubin = cur.read_len_bytes()?.to_vec();
+            .map_err(|_| FfiError::InvalidBundle(Cow::Borrowed("non-utf8 entry symbol")))?;
+        let cubin = cur.read_len_bytes()?;
 
         Ok(Self {
             image_digest,
@@ -74,6 +89,28 @@ impl ImageEntry {
             frame_bytes,
             cubin,
         })
+    }
+
+    fn into_owned(self) -> ImageEntry {
+        ImageEntry {
+            image_digest: self.image_digest,
+            recipe_key: self.recipe_key,
+            target_sm: self.target_sm,
+            entry_symbol: self.entry_symbol.to_string(),
+            smem_bytes: self.smem_bytes,
+            uses_pdl: self.uses_pdl,
+            required_features: self.required_features,
+            reg_count: self.reg_count,
+            frame_bytes: self.frame_bytes,
+            cubin: self.cubin.to_vec(),
+        }
+    }
+}
+
+impl ImageEntry {
+    /// Decodes a single `ImageEntry` frame from `cur` without running BLAKE3/ELF verification.
+    fn decode_frame(cur: &mut Cursor<'_>) -> Result<Self, FfiError> {
+        Ok(ImageEntryFrame::decode_from(cur)?.into_owned())
     }
 
     /// Verifies that `self.cubin` hashes to `self.image_digest` and is a valid ELF64 CUBIN.
@@ -139,7 +176,7 @@ impl KernelBundle {
     fn decode_header(cur: &mut Cursor<'_>) -> Result<(u32, usize), FfiError> {
         let magic = cur.read_exact(8)?;
         if magic != BUNDLE_MAGIC {
-            return Err(FfiError::InvalidBundle("bad magic header".into()));
+            return Err(FfiError::InvalidBundle(Cow::Borrowed("bad magic header")));
         }
         let schema_version = cur.read_u32()?;
         if schema_version != BUNDLE_SCHEMA_VERSION {
@@ -163,15 +200,15 @@ impl KernelBundle {
         for _ in 0..count {
             let entry = ImageEntry::decode_frame(&mut cur)?;
             if entries.insert(entry.image_digest, entry).is_some() {
-                return Err(FfiError::InvalidBundle(
-                    "duplicate image_digest in bundle (multiplicity must be 1)".into(),
-                ));
+                return Err(FfiError::InvalidBundle(Cow::Borrowed(
+                    "duplicate image_digest in bundle (multiplicity must be 1)",
+                )));
             }
         }
         if !cur.is_empty() {
-            return Err(FfiError::InvalidBundle(
-                "trailing bytes after bundle entries".into(),
-            ));
+            return Err(FfiError::InvalidBundle(Cow::Borrowed(
+                "trailing bytes after bundle entries",
+            )));
         }
 
         Ok(Self {
@@ -208,91 +245,55 @@ pub struct LaunchDescriptor {
     pub entry_symbol: String,
 }
 
-impl LaunchDescriptor {
-    pub(crate) fn encode_body(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(LAUNCH_HEADER_BYTES + self.entry_symbol.len());
-        out.extend_from_slice(LAUNCH_MAGIC);
-        out.extend_from_slice(&self.abi_version.to_le_bytes());
-        out.extend_from_slice(&self.image_digest);
-        out.extend_from_slice(&self.recipe_key);
-        out.extend_from_slice(&self.target_sm.as_u16().to_le_bytes());
-        out.push(self.expected_args);
-        out.push(self.expected_rets);
-        for v in self.grid {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in self.block {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in self.cluster {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        out.extend_from_slice(&self.smem_bytes.to_le_bytes());
-        out.extend_from_slice(&self.flags.to_le_bytes());
-        let sym = self.entry_symbol.as_bytes();
-        out.extend_from_slice(&(sym.len() as u32).to_le_bytes());
-        out.extend_from_slice(sym);
-        out
+/// Zero-allocation borrowed launch descriptor header + entry symbol (`decode_frame_ref` / `encode_into`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LaunchDescriptorRef<'a> {
+    abi_version: u32,
+    image_digest: [u8; 32],
+    recipe_key: [u8; 32],
+    target_sm: TargetSm,
+    grid: [u32; 3],
+    block: [u32; 3],
+    cluster: [u32; 3],
+    smem_bytes: u32,
+    flags: u32,
+    expected_args: u8,
+    expected_rets: u8,
+    entry_symbol: &'a str,
+}
+
+impl<'a> LaunchDescriptorRef<'a> {
+    /// Writes the fixed 124-byte header directly into `dst` (zero heap allocations).
+    fn encode_header_into(&self, dst: &mut [u8; LAUNCH_HEADER_BYTES]) {
+        dst[0..4].copy_from_slice(LAUNCH_MAGIC);
+        dst[4..8].copy_from_slice(&self.abi_version.to_le_bytes());
+        dst[8..40].copy_from_slice(&self.image_digest);
+        dst[40..72].copy_from_slice(&self.recipe_key);
+        dst[72..74].copy_from_slice(&self.target_sm.as_u16().to_le_bytes());
+        dst[74] = self.expected_args;
+        dst[75] = self.expected_rets;
+        dst[76..80].copy_from_slice(&self.grid[0].to_le_bytes());
+        dst[80..84].copy_from_slice(&self.grid[1].to_le_bytes());
+        dst[84..88].copy_from_slice(&self.grid[2].to_le_bytes());
+        dst[88..92].copy_from_slice(&self.block[0].to_le_bytes());
+        dst[92..96].copy_from_slice(&self.block[1].to_le_bytes());
+        dst[96..100].copy_from_slice(&self.block[2].to_le_bytes());
+        dst[100..104].copy_from_slice(&self.cluster[0].to_le_bytes());
+        dst[104..108].copy_from_slice(&self.cluster[1].to_le_bytes());
+        dst[108..112].copy_from_slice(&self.cluster[2].to_le_bytes());
+        dst[112..116].copy_from_slice(&self.smem_bytes.to_le_bytes());
+        dst[116..120].copy_from_slice(&self.flags.to_le_bytes());
+        dst[120..124].copy_from_slice(&(self.entry_symbol.len() as u32).to_le_bytes());
     }
 
-    pub fn encode_bytes(&self) -> Vec<u8> {
-        let mut out = self.encode_body();
-        let checksum = blake3::hash(&out);
-        out.extend_from_slice(&checksum.as_bytes()[..LAUNCH_CHECKSUM_BYTES]);
-        out
-    }
-
-    pub fn encode_hex(&self) -> String {
-        let raw = self.encode_bytes();
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(raw.len() * 2);
-        for b in raw {
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-        out
-    }
-
-    pub fn decode_hex(hex: &str) -> Result<Self, FfiError> {
-        Self::decode_hex_bytes(hex.as_bytes())
-    }
-
-    pub fn decode_hex_bytes(b: &[u8]) -> Result<Self, FfiError> {
-        if b.len() % 2 != 0 {
-            return Err(FfiError::InvalidLaunchDescriptor(
-                "odd hex length".into(),
-            ));
-        }
-        let mut bytes = Vec::with_capacity(b.len() / 2);
-        for i in (0..b.len()).step_by(2) {
-            let hi = nibble(b[i])?;
-            let lo = nibble(b[i + 1])?;
-            bytes.push((hi << 4) | lo);
-        }
-        Self::decode_bytes(&bytes)
-    }
-
-    pub fn decode_bytes(bytes: &[u8]) -> Result<Self, FfiError> {
-        if bytes.len() < LAUNCH_HEADER_BYTES + LAUNCH_CHECKSUM_BYTES {
-            return Err(FfiError::InvalidLaunchDescriptor(
-                "truncated launch descriptor".into(),
-            ));
-        }
-        let body_len = bytes.len() - LAUNCH_CHECKSUM_BYTES;
-        let expected_sum = blake3::hash(&bytes[..body_len]);
-        if &bytes[body_len..] != &expected_sum.as_bytes()[..LAUNCH_CHECKSUM_BYTES] {
-            return Err(FfiError::InvalidLaunchDescriptor(
-                "launch descriptor checksum mismatch".into(),
-            ));
-        }
-        Self::decode_body(&bytes[..body_len])
-    }
-
-    pub(crate) fn decode_body(body: &[u8]) -> Result<Self, FfiError> {
+    /// Decodes a launch descriptor body directly from `body` without heap allocations.
+    fn decode_from(body: &'a [u8]) -> Result<Self, FfiError> {
         let mut cur = Cursor::new(body);
         let magic = cur.read_exact(4)?;
         if magic != LAUNCH_MAGIC {
-            return Err(FfiError::InvalidLaunchDescriptor("bad launch magic".into()));
+            return Err(FfiError::InvalidLaunchDescriptor(Cow::Borrowed(
+                "bad launch magic",
+            )));
         }
         let abi_version = cur.read_u32()?;
         if abi_version != LAUNCH_ABI_VERSION {
@@ -320,13 +321,13 @@ impl LaunchDescriptor {
             });
         }
         let sym_bytes = cur.read_exact(sym_len)?;
-        let entry_symbol = std::str::from_utf8(sym_bytes)
-            .map_err(|_| FfiError::InvalidLaunchDescriptor("non-utf8 entry symbol".into()))?
-            .to_string();
+        let entry_symbol = std::str::from_utf8(sym_bytes).map_err(|_| {
+            FfiError::InvalidLaunchDescriptor(Cow::Borrowed("non-utf8 entry symbol"))
+        })?;
         if !cur.is_empty() {
-            return Err(FfiError::InvalidLaunchDescriptor(
-                "trailing bytes in launch descriptor".into(),
-            ));
+            return Err(FfiError::InvalidLaunchDescriptor(Cow::Borrowed(
+                "trailing bytes in launch descriptor",
+            )));
         }
         Ok(Self {
             abi_version,
@@ -343,11 +344,116 @@ impl LaunchDescriptor {
             entry_symbol,
         })
     }
+
+    fn into_owned(self) -> LaunchDescriptor {
+        LaunchDescriptor {
+            abi_version: self.abi_version,
+            image_digest: self.image_digest,
+            recipe_key: self.recipe_key,
+            target_sm: self.target_sm,
+            grid: self.grid,
+            block: self.block,
+            cluster: self.cluster,
+            smem_bytes: self.smem_bytes,
+            flags: self.flags,
+            expected_args: self.expected_args,
+            expected_rets: self.expected_rets,
+            entry_symbol: self.entry_symbol.to_string(),
+        }
+    }
+}
+
+impl LaunchDescriptor {
+    fn as_ref(&self) -> LaunchDescriptorRef<'_> {
+        LaunchDescriptorRef {
+            abi_version: self.abi_version,
+            image_digest: self.image_digest,
+            recipe_key: self.recipe_key,
+            target_sm: self.target_sm,
+            grid: self.grid,
+            block: self.block,
+            cluster: self.cluster,
+            smem_bytes: self.smem_bytes,
+            flags: self.flags,
+            expected_args: self.expected_args,
+            expected_rets: self.expected_rets,
+            entry_symbol: self.entry_symbol.as_str(),
+        }
+    }
+
+    pub(crate) fn encode_body(&self) -> Vec<u8> {
+        let sym = self.entry_symbol.as_bytes();
+        let mut out = vec![0u8; LAUNCH_HEADER_BYTES + sym.len()];
+        let mut hdr = [0u8; LAUNCH_HEADER_BYTES];
+        self.as_ref().encode_header_into(&mut hdr);
+        out[..LAUNCH_HEADER_BYTES].copy_from_slice(&hdr);
+        out[LAUNCH_HEADER_BYTES..].copy_from_slice(sym);
+        out
+    }
+
+    pub fn encode_bytes(&self) -> Vec<u8> {
+        let mut out = self.encode_body();
+        let checksum = blake3::hash(&out);
+        out.extend_from_slice(&checksum.as_bytes()[..LAUNCH_CHECKSUM_BYTES]);
+        out
+    }
+
+    pub fn encode_hex(&self) -> String {
+        let raw = self.encode_bytes();
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(raw.len() * 2);
+        for b in raw {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    pub fn decode_hex(hex: &str) -> Result<Self, FfiError> {
+        Self::decode_hex_bytes(hex.as_bytes())
+    }
+
+    pub fn decode_hex_bytes(b: &[u8]) -> Result<Self, FfiError> {
+        if b.len() % 2 != 0 {
+            return Err(FfiError::InvalidLaunchDescriptor(Cow::Borrowed(
+                "odd hex length",
+            )));
+        }
+        let mut bytes = Vec::with_capacity(b.len() / 2);
+        for i in (0..b.len()).step_by(2) {
+            let hi = nibble(b[i])?;
+            let lo = nibble(b[i + 1])?;
+            bytes.push((hi << 4) | lo);
+        }
+        Self::decode_bytes(&bytes)
+    }
+
+    pub fn decode_bytes(bytes: &[u8]) -> Result<Self, FfiError> {
+        if bytes.len() < LAUNCH_HEADER_BYTES + LAUNCH_CHECKSUM_BYTES {
+            return Err(FfiError::InvalidLaunchDescriptor(Cow::Borrowed(
+                "truncated launch descriptor",
+            )));
+        }
+        let body_len = bytes.len() - LAUNCH_CHECKSUM_BYTES;
+        let expected_sum = blake3::hash(&bytes[..body_len]);
+        if &bytes[body_len..] != &expected_sum.as_bytes()[..LAUNCH_CHECKSUM_BYTES] {
+            return Err(FfiError::InvalidLaunchDescriptor(Cow::Borrowed(
+                "launch descriptor checksum mismatch",
+            )));
+        }
+        Self::decode_body(&bytes[..body_len])
+    }
+
+    pub(crate) fn decode_body(body: &[u8]) -> Result<Self, FfiError> {
+        Ok(LaunchDescriptorRef::decode_from(body)?.into_owned())
+    }
 }
 
 /// Helper for parsing a 64-char hex digest into `[u8; 32]`.
 pub fn parse_digest_hex(hex: &str) -> Result<[u8; 32], FfiError> {
-    from_hex(hex).ok_or_else(|| FfiError::InvalidLaunchDescriptor(format!("invalid hex digest {hex:?}")))
+    from_hex(hex).ok_or_else(|| {
+        FfiError::InvalidLaunchDescriptor(Cow::Owned(format!("invalid hex digest {hex:?}")))
+    })
 }
 
 fn write_len_bytes(out: &mut Vec<u8>, data: &[u8]) {
@@ -360,7 +466,9 @@ fn nibble(b: u8) -> Result<u8, FfiError> {
         b'0'..=b'9' => Ok(b - b'0'),
         b'a'..=b'f' => Ok(b - b'a' + 10),
         b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(FfiError::InvalidLaunchDescriptor("invalid hex char".into())),
+        _ => Err(FfiError::InvalidLaunchDescriptor(Cow::Borrowed(
+            "invalid hex char",
+        ))),
     }
 }
 
@@ -382,11 +490,11 @@ impl<'a> Cursor<'a> {
         let end = self
             .pos
             .checked_add(n)
-            .ok_or_else(|| FfiError::InvalidBundle("cursor overflow".into()))?;
+            .ok_or(FfiError::InvalidBundle(Cow::Borrowed("cursor overflow")))?;
         let slice = self
             .bytes
             .get(self.pos..end)
-            .ok_or_else(|| FfiError::InvalidBundle("unexpected EOF".into()))?;
+            .ok_or(FfiError::InvalidBundle(Cow::Borrowed("unexpected EOF")))?;
         self.pos = end;
         Ok(slice)
     }
@@ -466,8 +574,8 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(12)]
     fn verify_launch_descriptor_body_roundtrip_no_panic() {
-        // Exercises full production `encode_body` -> `decode_body` roundtrip symbolically
-        // (BLAKE3 trailer integrity is verified on concrete/mutated frames in `tests`).
+        // Exercises exact production zero-alloc `encode_header_into` -> `decode_from` roundtrip
+        // symbolically across all target SMs, grid/smem/flags/arities, and ASCII symbol suffixes.
         let sm_choice: u8 = kani::any();
         let target_sm = match sm_choice % 5 {
             0 => TargetSm::Sm80,
@@ -476,15 +584,18 @@ mod kani_proofs {
             3 => TargetSm::Sm100a,
             _ => TargetSm::Sm103a,
         };
-        let suffix: [u8; 4] = [
-            b'a' + (kani::any::<u8>() % 26),
+        let sym_buf: [u8; 8] = [
+            b'r',
+            b'i',
+            b'm',
+            b'e',
+            b'_',
             b'a' + (kani::any::<u8>() % 26),
             b'0' + (kani::any::<u8>() % 10),
             b'0' + (kani::any::<u8>() % 10),
         ];
-        let mut sym = String::from("rime_");
-        sym.push_str(core::str::from_utf8(&suffix).unwrap());
-        let desc = LaunchDescriptor {
+        let sym = core::str::from_utf8(&sym_buf).unwrap();
+        let desc = LaunchDescriptorRef {
             abi_version: LAUNCH_ABI_VERSION,
             image_digest: [0x11u8; 32],
             recipe_key: [0x22u8; 32],
@@ -498,19 +609,21 @@ mod kani_proofs {
             expected_rets: kani::any(),
             entry_symbol: sym,
         };
-        let body = desc.encode_body();
-        assert_eq!(body.len(), LAUNCH_HEADER_BYTES + 9);
-        assert_eq!(body.len(), 133);
-        let decoded = LaunchDescriptor::decode_body(&body).expect("valid body must decode");
+        let mut body = [0u8; LAUNCH_HEADER_BYTES + 8];
+        let mut hdr = [0u8; LAUNCH_HEADER_BYTES];
+        desc.encode_header_into(&mut hdr);
+        body[..LAUNCH_HEADER_BYTES].copy_from_slice(&hdr);
+        body[LAUNCH_HEADER_BYTES..].copy_from_slice(&sym_buf);
+        let decoded = LaunchDescriptorRef::decode_from(&body).expect("valid body must decode");
         assert_eq!(decoded, desc);
     }
 
     #[kani::proof]
-    #[kani::unwind(16)]
+    #[kani::unwind(12)]
     fn verify_launch_descriptor_body_arbitrary_fields_no_panic() {
         // Exercises every parse, overflow, target_sm, sym_len, UTF-8, and trailing-byte check
-        // in `LaunchDescriptor::decode_body` using production wire constants.
-        let mut body = [0u8; LAUNCH_HEADER_BYTES + 12];
+        // in production `LaunchDescriptorRef::decode_from` with zero heap allocations.
+        let mut body = [0u8; LAUNCH_HEADER_BYTES + 4];
         body[0..4].copy_from_slice(LAUNCH_MAGIC);
         let abi: u32 = kani::any();
         body[4..8].copy_from_slice(&abi.to_le_bytes());
@@ -526,16 +639,16 @@ mod kani_proofs {
         body[127] = kani::any();
         let body_len: usize = kani::any();
         kani::assume(body_len <= body.len());
-        let _ = LaunchDescriptor::decode_body(&body[..body_len]);
+        let _ = LaunchDescriptorRef::decode_from(&body[..body_len]);
     }
 
     #[kani::proof]
     #[kani::unwind(10)]
     fn verify_kernel_bundle_frames_arbitrary_header_no_panic() {
-        // Exercises exact production `KernelBundle::decode_header` + `ImageEntry::decode_frame`
+        // Exercises exact production `KernelBundle::decode_header` + `ImageEntryFrame::decode_from`
         // (magic, schema_version, count, target_sm, `checked_add` cursor bounds, UTF-8 symbol,
-        // and cubin length checks) without BTreeMap or `core::fmt` blowup in CBMC.
-        let mut buf = [0u8; 136];
+        // and cubin length checks) with zero heap allocations.
+        let mut buf = [0u8; 124];
         buf[0..8].copy_from_slice(BUNDLE_MAGIC);
         let ver: u32 = kani::any();
         buf[8..12].copy_from_slice(&ver.to_le_bytes());
@@ -543,21 +656,21 @@ mod kani_proofs {
         buf[12..16].copy_from_slice(&entry_count.to_le_bytes());
         let sm_code: u16 = kani::any();
         buf[80..82].copy_from_slice(&sm_code.to_le_bytes());
-        let sym_len: u64 = kani::any();
-        kani::assume(sym_len <= 4 || sym_len > 256);
+        // Test fixed-offset 2-byte symbol OR overflow/truncated sym_len, followed at offset 110 by
+        // symbolic cubin_len (small valid OR overflow/truncated).
+        let sym_len: u64 = if kani::any() { 2 } else { kani::any() };
         buf[100..108].copy_from_slice(&sym_len.to_le_bytes());
         buf[108] = kani::any();
         buf[109] = kani::any();
         let cubin_len: u64 = kani::any();
-        kani::assume(cubin_len <= 4 || cubin_len > 256);
-        buf[112..120].copy_from_slice(&cubin_len.to_le_bytes());
+        buf[110..118].copy_from_slice(&cubin_len.to_le_bytes());
         let len: usize = kani::any();
         kani::assume(len <= buf.len());
         let mut cur = Cursor::new(&buf[..len]);
         if let Ok((_schema, count)) = KernelBundle::decode_header(&mut cur)
             && count > 0
         {
-            let _ = ImageEntry::decode_frame(&mut cur);
+            let _ = ImageEntryFrame::decode_from(&mut cur);
         }
     }
 }

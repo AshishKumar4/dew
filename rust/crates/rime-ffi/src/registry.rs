@@ -13,6 +13,7 @@
 //!   compiler-free fresh process to hit both the verified image and XLA's persistent compilation
 //!   cache without invoking `ptxas`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -122,24 +123,26 @@ fn encode_schedule_ref(schedule_key: &[u8; 32], image_digest: &[u8; 32]) -> [u8;
 
 fn decode_schedule_ref(expected_schedule_key: &[u8; 32], bytes: &[u8]) -> Result<[u8; 32], FfiError> {
     if bytes.len() != SCHEDULE_REF_LEN {
-        return Err(FfiError::InvalidBundle(format!(
+        return Err(FfiError::InvalidBundle(Cow::Owned(format!(
             "schedule ref has invalid length {} (expected {SCHEDULE_REF_LEN})",
             bytes.len()
-        )));
+        ))));
     }
     if &bytes[0..8] != SCHEDULE_REF_MAGIC {
-        return Err(FfiError::InvalidBundle("invalid schedule ref magic".into()));
+        return Err(FfiError::InvalidBundle(Cow::Borrowed(
+            "invalid schedule ref magic",
+        )));
     }
     if &bytes[8..40] != expected_schedule_key {
-        return Err(FfiError::InvalidBundle(
-            "schedule ref key does not match requested schedule key".into(),
-        ));
+        return Err(FfiError::InvalidBundle(Cow::Borrowed(
+            "schedule ref key does not match requested schedule key",
+        )));
     }
     let expected_mac = blake3_domain(SCHEDULE_REF_DOMAIN, &bytes[0..72]);
     if bytes[72..104] != expected_mac {
-        return Err(FfiError::InvalidBundle(
-            "schedule ref MAC verification failed (corrupted or tampered)".into(),
-        ));
+        return Err(FfiError::InvalidBundle(Cow::Borrowed(
+            "schedule ref MAC verification failed (corrupted or tampered)",
+        )));
     }
     let mut digest = [0u8; 32];
     digest.copy_from_slice(&bytes[40..72]);
@@ -226,10 +229,10 @@ pub fn lookup_schedule_ref_verified(
         return Ok(None);
     }
     let bytes = std::fs::read(&ref_path).map_err(|err| {
-        FfiError::InvalidBundle(format!(
+        FfiError::InvalidBundle(Cow::Owned(format!(
             "failed reading persistent schedule ref {}: {err}",
             ref_path.display()
-        ))
+        )))
     })?;
     let digest = decode_schedule_ref(schedule_key, &bytes)?;
     let entry = get_verified(&digest)?;
@@ -273,18 +276,18 @@ pub fn get_verified(digest: &[u8; 32]) -> Result<Arc<ImageEntry>, FfiError> {
         let path = cache_entry_path(&dir, digest);
         if path.is_file() {
             let bytes = std::fs::read(&path).map_err(|err| {
-                FfiError::InvalidBundle(format!(
+                FfiError::InvalidBundle(Cow::Owned(format!(
                     "failed reading persistent image cache {}: {err}",
                     path.display()
-                ))
+                )))
             })?;
             let bundle = KernelBundle::decode_and_verify(&bytes)?;
             let entry = bundle.entries.get(digest).cloned().ok_or_else(|| {
-                FfiError::InvalidBundle(format!(
+                FfiError::InvalidBundle(Cow::Owned(format!(
                     "persistent image file {} does not hold requested digest {}",
                     path.display(),
                     to_hex(digest)
-                ))
+                )))
             })?;
             let arc = Arc::new(entry);
             let mut guard = table().write().expect("image registry lock poisoned");

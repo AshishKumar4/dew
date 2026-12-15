@@ -70,38 +70,29 @@ struct EdgeSortKey {
     child: u32,
 }
 
+/// Exact lexicographic comparison of two 32-byte digests (unrolled 4 fixed big-endian u64 words;
+/// Aeneas-clean and zero loop overhead in both native codegen and CBMC).
 #[inline]
 fn bytes32_cmp(a: &[u8; 32], b: &[u8; 32]) -> i8 {
-    let mut i = 0usize;
-    while i < 4 {
-        let base = i * 8;
-        let wa = u64::from_be_bytes([
-            a[base],
-            a[base + 1],
-            a[base + 2],
-            a[base + 3],
-            a[base + 4],
-            a[base + 5],
-            a[base + 6],
-            a[base + 7],
-        ]);
-        let wb = u64::from_be_bytes([
-            b[base],
-            b[base + 1],
-            b[base + 2],
-            b[base + 3],
-            b[base + 4],
-            b[base + 5],
-            b[base + 6],
-            b[base + 7],
-        ]);
-        if wa < wb {
-            return -1;
-        }
-        if wa > wb {
-            return 1;
-        }
-        i += 1;
+    let wa0 = u64::from_be_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
+    let wb0 = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    if wa0 != wb0 {
+        return if wa0 < wb0 { -1 } else { 1 };
+    }
+    let wa1 = u64::from_be_bytes([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]]);
+    let wb1 = u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    if wa1 != wb1 {
+        return if wa1 < wb1 { -1 } else { 1 };
+    }
+    let wa2 = u64::from_be_bytes([a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23]]);
+    let wb2 = u64::from_be_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]);
+    if wa2 != wb2 {
+        return if wa2 < wb2 { -1 } else { 1 };
+    }
+    let wa3 = u64::from_be_bytes([a[24], a[25], a[26], a[27], a[28], a[29], a[30], a[31]]);
+    let wb3 = u64::from_be_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]);
+    if wa3 != wb3 {
+        return if wa3 < wb3 { -1 } else { 1 };
     }
     0
 }
@@ -163,7 +154,9 @@ fn sift_down_bytes32(
             if swap == root {
                 cont = false;
             } else {
-                arr.swap(root, swap);
+                let tmp = arr[root];
+                arr[root] = arr[swap];
+                arr[swap] = tmp;
                 root = swap;
             }
         }
@@ -183,7 +176,9 @@ fn heapsort_bytes32(arr: &mut [[u8; 32]], sort_comparisons: &mut usize) {
     let mut end = len;
     while end > 1 {
         end -= 1;
-        arr.swap(0, end);
+        let tmp = arr[0];
+        arr[0] = arr[end];
+        arr[end] = tmp;
         sift_down_bytes32(arr, 0, end, sort_comparisons);
     }
 }
@@ -213,7 +208,9 @@ fn sift_down_edge_keys(
             if swap == root {
                 cont = false;
             } else {
-                arr.swap(root, swap);
+                let tmp = arr[root];
+                arr[root] = arr[swap];
+                arr[swap] = tmp;
                 root = swap;
             }
         }
@@ -233,7 +230,9 @@ fn heapsort_edge_keys(arr: &mut [EdgeSortKey], sort_comparisons: &mut usize) {
     let mut end = len;
     while end > 1 {
         end -= 1;
-        arr.swap(0, end);
+        let tmp = arr[0];
+        arr[0] = arr[end];
+        arr[end] = tmp;
         sift_down_edge_keys(arr, 0, end, sort_comparisons);
     }
 }
@@ -601,13 +600,13 @@ pub fn tarjan_multi_root(g: &GraphView<'_>, roots: &[usize]) -> TarjanResult {
     let mut index: Vec<u32> = vec![u32::MAX; n];
     let mut lowlink: Vec<u32> = vec![0; n];
     let mut on_stack: Vec<bool> = vec![false; n];
-    let mut tarjan_stack: Vec<usize> = Vec::new();
-    let mut sccs: Vec<Vec<usize>> = Vec::new();
+    let mut tarjan_stack: Vec<usize> = Vec::with_capacity(n);
+    let mut sccs: Vec<Vec<usize>> = Vec::with_capacity(n);
     let mut node_scc: Vec<u32> = vec![u32::MAX; n];
 
     let mut next_index: u32 = 0;
     let mut visited_edges: usize = 0;
-    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+    let mut call_stack: Vec<(usize, usize)> = Vec::with_capacity(n);
 
     let mut ri = 0usize;
     while ri < roots.len() {
@@ -644,7 +643,7 @@ pub fn tarjan_multi_root(g: &GraphView<'_>, roots: &[usize]) -> TarjanResult {
                     call_stack.pop();
                     if lowlink[u_node] == index[u_node] {
                         let scc_id = sccs.len() as u32;
-                        let mut members = Vec::new();
+                        let mut members = Vec::with_capacity(n);
                         let mut done = false;
                         while !done {
                             if let Some(w) = tarjan_stack.pop() {

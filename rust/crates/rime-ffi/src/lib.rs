@@ -8,6 +8,8 @@ pub mod handler;
 pub mod registry;
 pub mod xla_c_api;
 
+use std::borrow::Cow;
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -17,13 +19,13 @@ pub enum FfiError {
     #[error(transparent)]
     Ptx(#[from] rime_ptx::PtxError),
     #[error("invalid kernel bundle wire format: {0}")]
-    InvalidBundle(String),
+    InvalidBundle(Cow<'static, str>),
     #[error("unsupported bundle schema_version {got} (expected {expected})")]
     UnsupportedBundleSchema { got: u32, expected: u32 },
     #[error("unknown target_sm code {0}")]
     UnknownTargetSm(u16),
     #[error("invalid launch descriptor: {0}")]
-    InvalidLaunchDescriptor(String),
+    InvalidLaunchDescriptor(Cow<'static, str>),
     #[error("unsupported launch abi_version {got} (expected {expected})")]
     UnsupportedLaunchAbi { got: u32, expected: u32 },
     #[error("entry symbol length {len} exceeds limit {max}")]
