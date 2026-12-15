@@ -511,22 +511,26 @@ def _placed_step(walk: _Backward, rows_of, coords_of, dq_added, index, slots, ca
     # The sums its pass keeps (`placed.by_output`): dV's reads the weights it writes, dK's the score
     # cotangents, which a pass of dV alone neither reads (its scores alone issued ahead) nor forms.
     keys, values = (name in kept_outputs(family) for name in (placed.DK, placed.DV))
+    # A pass of dK alone reads its turns half a slice at a time: at `PART` a width-256 pair's (16 query heads
+    # over 4, 12288 tokens in two documents) held 8 to 60 bytes past its consumers' 168 registers, which its
+    # walk of both at the same tiles fits.
+    part = PART // 2 if keys and not values else PART
     q_first = index * tiles.block_q
     scores, cotangents = family.awaited(slots)
     weights = family.turn_of(placed.SCORES, slots.turn, narrowed=True)
     pulled = family.turn_of(placed.COTANGENTS, slots.turn, narrowed=True)
     read = walk.places_read(masked=masked)
-    for first in range(0, tiles.block_q, PART):
-        s = family.read(scores, first=first, columns=PART, layout=mosaic_sm100.TMEM)
-        dp = family.read(cotangents, first=first, columns=PART, layout=mosaic_sm100.TMEM) if keys else None
-        coords = coords_of(q_first + first, shape=(tiles.block_k, PART), read=read)
+    for first in range(0, tiles.block_q, part):
+        s = family.read(scores, first=first, columns=part, layout=mosaic_sm100.TMEM)
+        dp = family.read(cotangents, first=first, columns=part, layout=mosaic_sm100.TMEM) if keys else None
+        coords = coords_of(q_first + first, shape=(tiles.block_k, part), read=read)
         if dp is None:
-            peak, total, *_ = rows_of(q_first + first, PART)
+            peak, total, *_ = rows_of(q_first + first, part)
             _, alone, _, _ = _score_weights(walk, coords, (), s, peak, total, masked=masked)
             family.write(weights, mosaic.unscaled_part(algebra.value_parts(alone, weights.dtype)[0]),
                          first=first)
             continue
-        scored = _scores(walk, coords, (), s, dp, *rows_of(q_first + first, PART), masked=masked)
+        scored = _scores(walk, coords, (), s, dp, *rows_of(q_first + first, part), masked=masked)
         (narrowed,), logits, _ = _weighed(walk, coords, scored, (weights.dtype, pulled.dtype), one_part=False)
         if values:
             family.write(weights, mosaic.unscaled_part(narrowed), first=first)
