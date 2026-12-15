@@ -1207,6 +1207,35 @@ def test_an_expert_routes_combine_holds_every_order(kernel):
                         taking=BOUND_ORDERS)
 
 
+def test_a_combined_grouped_gemm_holds_every_order():
+    """`gemm.gemm` of a `combined.Combined` scatter, its rows weighed and summed into their tokens in its own
+    call: its reverse reads each token's cotangent through its slots' tokens, weighs each slot's product
+    with its matrix after, and takes each weight's against the operand's row, no `[slots, width]` cotangent
+    (`combined.pulled`), every order as the rows' product, its combine's meaning after
+    (`moe._combined_routes`)."""
+    from dew.nn.kernels.combined import Combined
+
+    inverse = jnp.argsort(ROUTES).astype(jnp.int32)
+    sizes = jnp.asarray([2, 3, 1], jnp.int32)
+    operands = normal_draw(16711, (6, 4), (3, 4, 5), (3, 2))
+    directions = normal_draw(16712, (6, 4), (3, 4, 5), (3, 2))
+    (cotangent,) = normal_draw(16713, (3, 5))
+
+    def combined(rows, matrices, weights):
+        scales = jax.lax.stop_gradient(weights.ravel()[ROUTES])
+        return gemm.gemm(rows, matrices, sizes, out_dtype=rows.dtype,
+                         scatter=Combined(jnp.asarray(ROUTES), inverse.reshape(3, 2), weights, scales))
+
+    def plain(rows, matrices, weights):
+        groups = jnp.repeat(jnp.arange(3), np.asarray(sizes), total_repeat_length=6)
+        products = jnp.einsum("rd,rdw->rw", rows, matrices[groups])
+        return jnp.einsum("tkw,tk->tw", products[inverse].reshape(3, 2, 5), weights)
+
+    with generation.assumed("sm90", interpreted=True):
+        assert_contract(combined, operands, directions, cotangent, "a combined grouped gemm", plain_fn=plain,
+                        taking=BOUND_ORDERS)
+
+
 @pytest.mark.mesh(devices=4)
 def test_an_expert_exchange_holds_every_order():
     """`moe._exchanged`, an exchange over the expert axis bound with its reverse over the runs each device

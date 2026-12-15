@@ -61,7 +61,9 @@ from dew.nn.kernels import generation, selection, targets, xla_products
 from dew.nn.kernels.formats import PACKED_FORMATS, Bf16Window, Laid, MxFp8, NvFp4, NvFp4Block, TernaryWeights
 from dew.nn.kernels.gemm_xla import XlaConfig, as_tuple, direct_dtype, xla_mainloop
 from dew.nn.kernels.grouped_cells import NVFP4_CELLS, NVFP4_DECODE_ROWS, PackedRows
-from dew.nn.kernels.routed import routes_summed
+from dew.nn.kernels import combined
+from dew.nn.kernels.combined import Combined
+from dew.nn.kernels.routed import tokens_summed
 from dew.nn.kernels.templates.axes import GROUPS
 from dew.nn.kernels.templates.gemm import (
     as_given,
@@ -154,24 +156,24 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     takes before its side operands (`epilogue(acc, paired_acc, *sides)`: a gate's and an up projection's
     SwiGLU), else an output. `gather`, int32 `[rows]` of a grouped call (a stack's layer's too), makes the
     product's rows `lhs[gather]`, read where they lie: a mixture of experts' tokens in their own order, the
-    router's sort fused into the rows' loads where Mosaic GPU's launch takes the call (its producer's gather,
-    row 1376), gathered by XLA elsewhere; the rows' cotangent is summed back into each token's (`lhs`'s, a
-    token every slot reads), wide, rounded once (row 12396; a narrow prologue's routes round at its dtype
-    first, row 13508), read at each token's rows and summed once each where `gathered` (int32 `[tokens, k]`)
-    states them (`routed.routes_summed`, row 16705). With a prologue, its side operands along the rows are the
-    product's rows' (`gather`'s order, a normalized stream's scale gathered with it), and the prologue runs
-    fused on the gathered rows where Mosaic GPU's launch takes both (row 5391: an expert projection over a
-    normalized or scaled token stream). `scatter`, int32 `[rows]` of a grouped call, a permutation, writes the
-    product's row `i` at each output's row `scatter[i]`: the slots in token order, the un-permute fused into
-    Mosaic GPU's stores (`stores.Scattered`), written by XLA elsewhere; the outputs' cotangents are read back
-    through it, a gather. `applied` is the producer's already formed `prologue(lhs, *sides)` rounded to
-    `lhs`'s dtype. The product multiplies it, but all derivatives are the prologue's; the transposed product's
-    epilogue forms its VJP. A retained `applied_name` lets dW read the sorted forward operand even if the
-    output is scattered. An NVFP4 `rhs` (possibly a stacked bank, row 4861) is frozen. `named` marks outputs a
-    remat policy may keep; a saved rounding can stand in for its accumulator in the epilogue's VJP (row 7131).
-    `beside` puts matrices of the same groups and depth side by side in a launch, each with its own output and
-    kernel gradient; the input gradient sums in one accumulator (row 6794). `selected` runs the route the
-    caller found (`side_by_side`); `summed_as`, the dtypes its products sum as (a fused stage's)."""
+    router's sort fused into the rows' loads where Mosaic GPU's launch takes the call (row 1376), gathered by
+    XLA elsewhere; the rows' cotangent is summed back into each token's, wide, rounded once (row 12396; a
+    narrow prologue's routes round at its dtype first, row 13508), read at each token's rows and summed once
+    each where `gathered` (int32 `[tokens, k]`) states them (`routed.routes_summed`, row 16705). With a
+    prologue, its side operands along the rows are the product's rows' (`gather`'s order, a normalized
+    stream's scale gathered with it), and the prologue runs fused on the gathered rows where Mosaic GPU's
+    launch takes both (row 5391: an expert projection over a normalized or scaled token stream). `scatter`,
+    int32 `[rows]` of a grouped call, a permutation, writes the product's row `i` at each output's row
+    `scatter[i]`: the slots in token order, the un-permute fused into Mosaic GPU's stores
+    (`stores.Scattered`), written by XLA elsewhere; the outputs' cotangents are read back through it, a gather
+    (a `combined.Combined`'s: its rows summed into their tokens). `applied` is the producer's already formed
+    `prologue(lhs, *sides)` rounded to `lhs`'s dtype. The product multiplies it, but all derivatives are the
+    prologue's; the transposed product's epilogue forms its VJP. A retained `applied_name` lets dW read the
+    sorted operand however the output is scattered. An NVFP4 `rhs` (row 4861) is frozen. `named` marks outputs
+    a remat policy may keep; a saved rounding can stand in for its accumulator in the epilogue's VJP (row
+    7131). `beside` puts matrices of the same groups and depth side by side in a launch, each with its own
+    output and kernel gradient; the input gradient sums in one accumulator (row 6794). `selected` runs the
+    route the caller found (`side_by_side`); `summed_as`, the dtypes its products sum as (a fused stage's)."""
     refused = ((transpose_rhs, prologue.fn, prologue.sides, paired, prologue_meaning, out_dtypes, applied,
                 beside, selected, summed_as) if isinstance(rhs, PACKED_FORMATS) else ())
     rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,), (*refused, gather, layer))
@@ -347,7 +349,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     # The matrices as the launches read them, each kernel gradient given back in its matrix's own shape.
     rhs, paired, beside = _matrices_grouped(own_rhs, own_paired, own_beside)
     # Gathered rows are read where they lie (row 1376), their cotangent summed back into the tokens.
-    cotangent, read = _scattered_cotangent(cotangent, scatter, epilogue=epilogue, first=first)
+    cotangent, read = combined.read(cotangent, scatter, epilogue=epilogue, first=first)
     # The named outputs the forward kept (`gemm`'s `named`, an epilogue's) were stored where their rows
     # landed: read back in the product's row order, as the epilogue's derivative reads its cotangent.
     saved = tuple(saved if scatter is None else (rows_permuted(value, scatter) for value in saved))
@@ -372,25 +374,35 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     # derivative has it: in `lhs`'s dtype where that holds it exactly (a cotangent no wider, passed
     # through), wide otherwise, each product rounding once.
     d_products, works = _worked(d_accs, narrow, compute)
-    d_lhs, d_prologue, operand = None, (), None
+    d_lhs, d_prologue, operand, d_weights = None, (), None, None
     if wanted & set(range(3 + len(prologue_arrays))) - {1, 2}:
         pulled_lhs = tokens if (gather is None or prologue is None) else tokens[gather]
-        d_lhs, d_prologue, operand = _input_cotangents(pulled_lhs, d_products, matrices, group_sizes,
-                                                       prologue, prologue_arrays, prologue_axes, compute,
-                                                       {**options, 'gather': read},
-                                                       wide_rows=gather is not None,
-                                                       emit_operand=not call.keep_applied)
+        if isinstance(scatter, Combined):
+            # Each slot's token's cotangent through the matrix, wide, then weighed (`combined.pulled`).
+            product = _input_cotangents(pulled_lhs, d_products, matrices, group_sizes, None, (), (), compute,
+                                        {**options, 'gather': read}, wide_rows=True)[0]
+            rows = (applied if applied is not None else pulled_lhs if prologue is None
+                    else _meaning_of(prologue)(pulled_lhs, *prologue_arrays))
+            d_operand, d_weights = combined.pulled(product, rows.astype(compute), scatter)
+            d_lhs, d_prologue = ((d_operand.astype(tokens.dtype), ()) if prologue is None else
+                                 _prologue_cotangents(prologue, pulled_lhs, prologue_arrays, prologue_axes,
+                                                      group_sizes, d_operand.astype(compute), compute))
+            d_prologue = tuple(_as_cotangent(d, a) for d, a in zip(d_prologue, prologue_arrays, strict=True))
+        else:
+            d_lhs, d_prologue, operand = _input_cotangents(pulled_lhs, d_products, matrices, group_sizes,
+                                                           prologue, prologue_arrays, prologue_axes, compute,
+                                                           {**options, 'gather': read},
+                                                           wide_rows=gather is not None,
+                                                           emit_operand=not call.keep_applied)
         if gather is not None:
-            # Each token's routes summed wide, then rounded once to its dtype, as the packed kernel's
-            # pullback sums them (row 12396: routes' 256 and -255.5, each rounded first, summed 0, not 0.5):
-            # read at each token's rows where the caller states them (`gathered`), else added in.
-            d_lhs = (jnp.zeros(tokens.shape, d_lhs.dtype).at[gather].add(d_lhs).astype(tokens.dtype)
-                     if gathered is None else routes_summed(d_lhs, gathered, tokens.dtype))
+            d_lhs = tokens_summed(d_lhs, tokens, gather, gathered)
     # Read the retained forward operand if there is one; otherwise use the VJP's side output or form
     # it through the existing prologue when the derivative ran apart.
     formed = applied if call.keep_applied else operand
     multiplied = ((formed, None, (), ()) if formed is not None
                   else (tokens, prologue, prologue_arrays, prologue_axes))
+    # A combined product's rows each weighed, its cotangent read as it lies (`combined.scaled_operand`).
+    multiplied = combined.scaled_operand(multiplied, scatter) if isinstance(scatter, Combined) else multiplied
     given = (own_rhs, *(() if own_paired is None else (own_paired,)), *own_beside)
     # A pair's or matrices side by side's kernel gradients, every one wanted, one launch where it takes them.
     unnarrowed = tuple(work if not each else None for work, each in zip(works, narrow, strict=True))
@@ -412,20 +424,11 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
               *d_sides,
               *gradients[1:], *(() if first is None else (zero_from_primal(first),)),
               *(() if gather is None else (zero_from_primal(gather),)),
-              *(() if scatter is None else (zero_from_primal(scatter),)),
+              *(() if scatter is None else combined.leaves(scatter, d_weights)),
               # Held still (`stop_gradient`): its derivative is the prologue's, through `lhs` and the sides.
               *(() if applied is None else (None,)),
               *(() if gathered is None else (zero_from_primal(gathered),))]
     return tuple(leaves[index] for index in live)
-
-
-def _scattered_cotangent(cotangent, scatter, *, epilogue, first) -> tuple:
-    """A scattered product's cotangent (`gemm`'s `scatter`) and the table its gradients' launches read it
-    through: read where its rows landed (row 1376), or gathered here for an epilogue's derivative, which
-    reads it row by row, or a stack's layer's input gradient, whose launch reads no slots, no table then."""
-    if scatter is None or (epilogue is None and first is None):
-        return cotangent, scatter
-    return jax.tree.map(lambda d: rows_permuted(d, scatter), cotangent), None
 
 
 def _gemm_refused(group_sizes, *, prologue, gather, scatter, compute, applied, lhs,
@@ -1795,6 +1798,7 @@ _CONTRACTED_ROWS = jax.lax.RaggedDotDimensionNumbers(
 grouped GEMM's weight gradient, `[rows, depth]` and `[rows, width]` to `[groups, depth, width]`."""
 
 
+@combined.through
 def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
           epilogue_axes, dtypes, *, several: bool, transpose_rhs: bool, interpret_on_cpu: bool,
           precision: PrecisionLike, dense: bool = False, paired: jax.Array | None = None,

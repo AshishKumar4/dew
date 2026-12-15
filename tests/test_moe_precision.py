@@ -500,3 +500,34 @@ def test_an_expert_layers_gate_and_up_launch_reads_each_routes_token_where_it_li
             and each.arguments.arguments["tokens"].shape[-1] == width]
     assert read and all(arguments["tokens"].shape == (tokens, width) and arguments["gather"] is not None
                         for arguments in read), [(each["tokens"].shape, each["gather"]) for each in read]
+
+
+def test_an_expert_layers_down_projection_reads_each_tokens_cotangent_where_it_lies():
+    """An expert layer's combined dispatch hands its down projection the weighed sum of its rows into their
+    tokens (`combined.Combined`): on an H100 the projection's input gradient reads each slot's token's
+    cotangent where it lies (`gemm.gemm`'s `scatter` read through the slots' tokens), no `[slots, width]`
+    cotangent formed ahead of it (`moe._combined_routes`' reverse wrote each slot's, weighed, 512 MB a layer
+    at a 2048-wide step's 131072 routes, which the launch read whole); its kernel gradient reads them so
+    too."""
+    from dew.nn.kernels import grouped_matmul
+    from dew.nn.moe import ExpertMLP
+
+    rng = np.random.default_rng(1377)
+    tokens, width, experts = 512, 256, 8
+    layer = ExpertMLP(num_experts=experts, hidden_features=128, out_features=width, dtype=jnp.bfloat16)
+    x = jnp.asarray(rng.normal(size=(tokens, width)), jnp.bfloat16)
+    indices = jnp.asarray(np.stack([rng.permutation(experts)[:2] for _ in range(tokens)]), jnp.int32)
+    weights = jnp.asarray(rng.uniform(0.1, 1.0, (tokens, 2)), jnp.float32)
+    params = layer.init(jax.random.key(0), x, weights, indices)["params"]
+
+    def loss(params, x, weights):
+        return jnp.sum(jnp.asarray(layer.apply({"params": params}, x, weights, indices), jnp.float32))
+
+    with generation.assumed("sm90"), kernel_choices(grouped_matmul="mosaic"), tuning.seen() as seen:
+        jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2)), params, x, weights)
+    # The down projection's input gradient: its cotangent through its matrix transposed, `width` deep.
+    read = [each.arguments.arguments for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)
+            and each.arguments.arguments["trans_rhs"]
+            and each.arguments.arguments["tokens"].shape[-1] == width]
+    assert read and all(arguments["tokens"].shape == (tokens, width) and arguments["gather"] is not None
+                        for arguments in read), [(each["tokens"].shape, each["gather"]) for each in read]

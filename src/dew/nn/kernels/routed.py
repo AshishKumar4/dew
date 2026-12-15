@@ -90,3 +90,14 @@ def routes_summed(cotangent: jax.Array, table: jax.Array, dtype) -> jax.Array:
     wide = jnp.promote_types(jnp.promote_types(jnp.dtype(dtype), jnp.float32), cotangent.dtype)
     slots = cotangent[table.ravel()].astype(wide)
     return jnp.sum(slots.reshape(*table.shape, cotangent.shape[-1]), axis=1).astype(dtype)
+
+
+def tokens_summed(rows: jax.Array, tokens: jax.Array, gather: jax.Array,
+                  table: jax.Array | None) -> jax.Array:
+    """A gathered product's rows' cotangent (`gemm.gemm`'s `gather`) summed into each token, wide, then
+    rounded once to the tokens' dtype, as the packed kernel's pullback sums them (row 12396: routes' 256 and
+    -255.5, each rounded first, summed 0, not 0.5): read at each token's rows where the caller states them
+    (`table`, `routes_summed`), else added in."""
+    if table is None:
+        return jnp.zeros(tokens.shape, rows.dtype).at[gather].add(rows).astype(tokens.dtype)
+    return routes_summed(rows, table, tokens.dtype)

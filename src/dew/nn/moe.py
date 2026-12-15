@@ -72,6 +72,7 @@ from .blocks import normal_kernel
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product
 from .kernels import formats, gemm, generation, projections
+from .kernels.combined import Combined
 from .kernels.routed import gather_sum, interpreted, routed_launch, routes_summed
 from .kernels.router import ROUTER, RouterCase, routed
 from .kernels.selection import select
@@ -327,6 +328,12 @@ def _combined_routes(projected: jax.Array, weights: jax.Array, order: jax.Array,
     read at their slots where it sums them, no `[tokens, top_k, width]` copy of them in slot order made, and
     its reverse reads the token's cotangent at each sorted row (`order`), no scatter of them either."""
     return _combined(projected, weights, order, inverse)
+
+
+def _combined_with(projected: jax.Array, combine: Combined) -> jax.Array:
+    """`projected`'s rows weighed and summed into their tokens as `combine` states them (`_combined_routes`):
+    a down projection's that takes no `combined.Combined` in its own call."""
+    return _combined_routes(projected, combine.weights, combine.order, combine.table.ravel())
 
 
 def _weighted_slots(slots: jax.Array, weights: jax.Array) -> jax.Array:
@@ -1120,14 +1127,16 @@ class Gathered(NamedTuple):
     GPU's producer reads each slot's token where it lies, no sorted copy of the tokens made, row 1376), a
     scale in the product's prologue on the rows so read (row 12306), any other use reading them gathered
     (`gathered`); the last projection writes each row at its slot (`gemm.gemm`'s `scatter`), the slots in
-    token order, or, with no `slots`, its rows in the experts' order as they lie (a combined dispatch's, which
-    sums them at their slots). `by_token`, `[tokens, top_k]`, each token's rows (the gather's inverse), where
-    the dispatch states it: the rows' cotangent read at them and summed back into each token wide
-    (`gemm.gemm`'s `gathered`, `routed.routes_summed`), no scatter of its routes' rows into it (row 16705)."""
+    token order, or, with no `slots`, its rows in the experts' order as they lie (a dropping combined
+    dispatch's, which sums them at their slots), or, `slots` a `combined.Combined`, its rows weighed and
+    summed into their tokens in its own call (a combined dispatch's). `by_token`, `[tokens, top_k]`, each
+    token's rows (the gather's inverse), where the dispatch states it: the rows' cotangent read at them and
+    summed back into each token wide (`gemm.gemm`'s `gathered`, `routed.routes_summed`), no scatter of its
+    routes' rows into it (row 16705)."""
 
     tokens: jax.Array
     rows: jax.Array
-    slots: jax.Array | None
+    slots: jax.Array | Combined | None
     scales: jax.Array | None = None
     by_token: jax.Array | None = None
 
@@ -1213,12 +1222,19 @@ def expert_projection(x: jax.Array | Gathered, kernel: jax.Array | formats.NvFp4
             out_dtype=compute, bias=None if bias is None else rounded_operand(bias, compute),
             tensor_scale=tensor_scale))
     if recipe is not None:
+        if isinstance(scatter, Combined):
+            return _combined_with(recipe, scatter)
         return recipe if scatter is None else jnp.zeros_like(recipe).at[scatter].set(recipe,
                                                                                     unique_indices=True)
     tokens, rows, prologue = _streamed(x, compute, hooked=not packed)
     with _named(implementation):
-        return gemm.gemm(tokens, stack, group_sizes, compute=compute, out_dtype=compute, precision=precision,
-                         layer=layer, gather=rows, scatter=scatter, **prologue, **_biased(bias, compute))
+        # A combined call's product weighs its rows in its own launch's call but where packed, of a stacked
+        # layer or biased (`combined.Combined`'s), whose rows are summed after (`_combined_with`).
+        apart = isinstance(scatter, Combined) and (packed or layer is not None or bias is not None)
+        out = gemm.gemm(tokens, stack, group_sizes, compute=compute, out_dtype=compute, precision=precision,
+                        layer=layer, gather=rows, scatter=None if apart else scatter, **prologue,
+                        **_biased(bias, compute))
+        return _combined_with(out, scatter) if apart else out
 
 
 def _biased(bias: jax.Array | None, compute) -> dict:
@@ -1336,11 +1352,12 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
     gate_rows, up_rows = (checkpoint_name(gate_rows, Residual.GATE_PROJ),
                           checkpoint_name(up_rows, Residual.UP_PROJ))
     with _named(implementation):
+        apart = isinstance(scatter, Combined) and down_layer is not None  # summed after (`_combined_with`)
         out = gemm.gemm(gate_rows, down_stack, group_sizes, compute=compute, out_dtype=compute,
-                        precision=precision, layer=down_layer, scatter=scatter,
+                        precision=precision, layer=down_layer, scatter=None if apart else scatter,
                         prologue=Hook(hook, (Side(up_rows, ('rows', 'depth')),)), applied=hidden,
                         applied_name=kept_gated_product(explicit=scatter is not None))
-    return _computed(out, compute)
+    return _computed(_combined_with(out, scatter) if apart else out, compute)
 
 
 def _apart(x: jax.Array | Gathered, kernels: tuple, group_sizes: jax.Array, compute: Dtype,
@@ -1908,13 +1925,21 @@ def _sorted_locally[Parameters](
         # The routes' rows read where they lie (`gathered_project`'s: no `[slots, width]` copy of the tokens),
         # their cotangent summed back into each token at its rows (`Gathered.by_token`), no slots (the down
         # projection's rows in the experts' order, summed at their slots below); else gathered ahead.
-        rows = Gathered(tokens, order // top_k, None, by_token=inverse().reshape(-1, top_k))
+        table, weights = inverse().reshape(-1, top_k), input_weights.reshape(-1, top_k)
+        if gathered_project is not None and not dropped:
+            # The down projection weighs and sums its rows into their tokens in its own call
+            # (`combined.Combined`), its reverse reading each token's cotangent where it lies.
+            combine = Combined(order, table, weights, jax.lax.stop_gradient(weights.ravel()[order]))
+            summed, observed = gathered_project(Gathered(tokens, order // top_k, combine, by_token=table),
+                                                sizes, experts[order], parameters)
+            return summed.reshape(*x.shape[:-1], summed.shape[-1]), observed
+        rows = Gathered(tokens, order // top_k, None, by_token=table)
         if gathered_project is None:
             projected, observed = project(gathered(rows), sizes, experts[order], parameters)
         else:
             projected, observed = gathered_project(rows, sizes, experts[order], parameters)
         projected = kept(projected, experts[order])
-        summed = _combined_routes(projected, input_weights.reshape(-1, top_k), order, inverse())
+        summed = _combined_routes(projected, weights, order, inverse())
         return summed.reshape(*x.shape[:-1], summed.shape[-1]), observed
     weights = None if input_weights is None else _permute(input_weights.ravel(), order, inverse())
     if gathered_project is not None:
