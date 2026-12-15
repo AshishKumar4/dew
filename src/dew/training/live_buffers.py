@@ -1429,7 +1429,11 @@ def _reduced(instruction, operands, shape):
 
 def _gathered(instruction, operands) -> Dims:
     """A gather's provenance: its offset dimensions the operand's it keeps, in order; its batch dimensions the
-    start indices', in order, with an operand batching dimension's beside its indices' own."""
+    start indices', in order, with an operand batching dimension's beside its indices' own; or as its
+    `output_dims` frontend attribute states it, as a custom call's (`_custom`): a gather through a slot
+    table its program generates, whose rows its caller proves (an expert dispatch's routes)."""
+    if (stated := instruction.frontend_attributes.map.get("output_dims")) is not None:
+        return _stated_dims(json.loads(stated)[0], operands)
     numbers, (operand, indices) = instruction.gather_dimension_numbers, operands[:2]
     offsets = list(numbers.offset_dims)
     dropped = set(numbers.collapsed_slice_dims) | set(numbers.operand_batching_dims)

@@ -18,6 +18,7 @@
 allocation's peak and each over its heap simulation, each by what made it, the `checkpoint_name` its value
 carries and its dimensions' provenance among the call's arguments; on every backend whose compile states an
 assignment (XLA:CPU's, and XLA:GPU's, tests/test_gpu_live_buffers.py)."""
+import contextlib
 from typing import Any
 
 import jax
@@ -169,6 +170,40 @@ def test_routed_rows_sorted_and_summed_on_a_gpu_scale_with_the_rows():
     unknown = [(interval.instruction, interval.op_name, interval.shape, interval.dims)
                for interval in intervals if interval.kind != "parameter" and interval.scales(scaled) is None]
     assert not unknown, unknown
+
+
+def test_a_gather_through_a_generated_table_keeps_the_rows_its_caller_states():
+    """A gather through a slot table its program generates (an expert dispatch's slots, whose count its trace
+    computed from the rows) leaves its slots' extent unknown, unless its caller states their rows as a
+    custom call states its outputs' (`output_dims`, through `set_xla_metadata`): then it and every value
+    made of it scale with the rows. Compiled for a compile-only GPU."""
+    import json
+
+    from jax.experimental.xla_metadata import set_xla_metadata
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    placed = NamedSharding(Mesh(compile_only_gpus("sm90", 1), ("x",)), PartitionSpec())
+    rows = jax.ShapeDtypeStruct((4096, 64), jnp.float32, sharding=placed)
+
+    def gathered(rows, stated: bool):
+        slots = jnp.arange(2 * rows.shape[0], dtype=jnp.int32) * 7919 % rows.shape[0]
+        with set_xla_metadata(output_dims=json.dumps([[[[0, 0]], [[0, 1]]]])) if stated else (
+                contextlib.nullcontext()):
+            routed = rows[slots]
+        return jnp.tanh(routed) * 2.0
+
+    scaled = frozenset({(0, 0)})
+    unknown = {}
+    for stated in (False, True):
+        with uncached():
+            compiled = jax.jit(gathered, static_argnums=1).lower(rows, stated).compile()
+        intervals = live_intervals(compiled)
+        assert intervals is not None
+        unknown[stated] = [(interval.instruction, interval.shape) for interval in intervals
+                           if interval.kind != "parameter" and interval.scales(scaled) is None]
+    assert unknown[False] and not unknown[True], unknown
 
 def test_a_value_named_past_a_nested_fusions_result_is_kept_inside():
     """Walk nested fusions through the output slot read by the caller."""
