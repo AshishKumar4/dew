@@ -488,20 +488,22 @@ class MxFp8:
 
     @classmethod
     def gated(cls, joined: jax.Array, activation, *, out_dtype, tiled: bool = False) -> "MxFp8":
-        """`quantized(activation(gate, up).astype(out_dtype), tiled=tiled)` of a joined product `[..., rows,
-        2 * width]`, its gate's columns then its up's (a gated MLP's first projections side by side): one
-        launch where the quantization's selector takes it (`mx_quantize.gated`), the activation never
-        stored; else the activation in XLA and its quantization. Its derivative is zero, a rounding's: a
-        caller's own differentiates the activation (`projections`' chain)."""
+        """`quantized(activation(gate, up).astype(out_dtype), tiled=tiled)` of a joined product
+        `[..., rows, 2 * width]`, its gate's columns then its up's (a gated MLP's first projections side by
+        side), each half taken in `out_dtype` and the activation computed there whichever route runs: one
+        launch where the quantization's selector takes it (`mx_quantize.gated`), the activation never stored;
+        else the activation in XLA and its quantization. Its derivative is zero, a rounding's: a caller's own
+        differentiates the activation (`projections`' chain)."""
         from dew.nn.kernels import mx_quantize
 
         joined = jnp.asarray(joined)
         launched = mx_quantize.gated(joined, activation, out_dtype=out_dtype, tiled=tiled)
         if launched is not None:
             return cls(*launched, tiled=tiled)
+        # Both halves in `out_dtype`, as the launch takes them: one arithmetic whichever route runs.
         width = joined.shape[-1] // 2
-        hidden = activation(joined[..., :width], joined[..., width:]).astype(out_dtype)
-        return cls.quantized(jax.lax.stop_gradient(hidden), tiled=tiled)
+        hidden = activation(*(each.astype(out_dtype) for each in (joined[..., :width], joined[..., width:])))
+        return cls.quantized(jax.lax.stop_gradient(hidden.astype(out_dtype)), tiled=tiled)
 
     @classmethod
     def _arithmetic(cls, x: jax.Array, *, transpose: bool, live: jax.Array | None = None,

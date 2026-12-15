@@ -336,8 +336,9 @@ def recipe_chain(rows: jax.Array, up: jax.Array, down: jax.Array, activation: Ca
     group's leading rows as `recipe_projection`'s): its rows laid in each group's whole blocks
     (`_laid_groups`), under MXFP8 alone (`_mx_gated_chain_value`: the hidden activation quantized in one
     launch reading the gate's and up's products), its activation one taking a zero up product to zero (a
-    gated MLP's, as its groups' padding rows need); the rows each device's own (an expert layer's map), None
-    where a mesh splits them. `rounded_to`, `recipe_projection`'s: the matrices' masters taken in that dtype,
+    gated MLP's, as its groups' padding rows need); rows a mesh splits each device's own chain over its share
+    of each group (`_local_sizes`), the sizes counting every device's rows. `rounded_to`,
+    `recipe_projection`'s: the matrices' masters taken in that dtype,
     each rounded as MXFP8's quantizations read it, no copy made, their gradients the masters' dtype; every
     other recipe's quantization, and a mesh-split chain's, reads them rounded first."""
     from dew.nn.numerics import recipe_role
@@ -347,7 +348,7 @@ def recipe_chain(rows: jax.Array, up: jax.Array, down: jax.Array, activation: Ca
     if (held is None or rows.shape[0] == 0 or up.ndim != 2 + grouped or down.ndim != 2 + grouped
             or recipe_refusal(*up.shape[-2:]) is not None or recipe_refusal(*down.shape[-2:]) is not None
             or (gate is not None and gate.shape != up.shape)
-            or (grouped and (gate is None or held[0].recipe != "mxfp8" or _recipe_axis(rows) is not None))):
+            or (grouped and (gate is None or held[0].recipe != "mxfp8"))):
         return None
     recipe = held[0]
     if tensor_scales is not None and recipe.tensor_scaling != "delayed":
@@ -374,6 +375,18 @@ def recipe_chain(rows: jax.Array, up: jax.Array, down: jax.Array, activation: Ca
         # A quantization that reads no rounding of its own takes the rounded values.
         up, down = rounded_operand(up, rounded), rounded_operand(down, rounded)
         gate, rounded = None if gate is None else rounded_operand(gate, rounded), None
+    if grouped and along is not None:
+        # Each device's rows its own chain over its share of each group (`_local_sizes`), as
+        # `_projected_apart` maps a projection's; the matrices and the sizes whole.
+        axes = mesh_axes(along)
+
+        def grouped_each(rows, up, down, gate, group_sizes):
+            sizes = _local_sizes(group_sizes, rows.shape[0], axes)
+            return _grouped_chain(rows, up, down, gate, activation, sizes, out_dtype=out_dtype, names=names,
+                                  rounded=None)
+
+        return on_shards(grouped_each, jax.sharding.PartitionSpec(along, None),
+                         (rows, up, down, gate, group_sizes), whole=(1, 2, 3, 4))
     if grouped:
         return _grouped_chain(rows, up, down, gate, activation, group_sizes, out_dtype=out_dtype, names=names,
                               rounded=rounded)

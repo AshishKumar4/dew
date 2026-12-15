@@ -268,10 +268,12 @@ def test_an_mx_quantization_writes_the_scale_tiles_its_products_read():
 @INTERPRETS
 def test_a_joined_products_gated_activation_quantizes_in_one_launch():
     """`rows.map_blocks`' `parts` (interpreted): a joined product's column ranges read by one launch, its
-    transform given each part's tile, codes and scales bitwise a one-part map's of their combination, a
-    matrix's leading axis and a ragged live bound too, refused transposed. `mx_quantize.gated_launch`: a
-    gated MLP's hidden activation of the joined product's halves, in the compute dtype, quantized in that one
-    launch (codes and scales, or tiles, bitwise the quantize launch's of the activation XLA forms)."""
+    transform given each part's tile, codes and scales bitwise a one-part map's of their combination, either
+    orientation, a matrix's leading axis and a ragged live bound too, refused decoded.
+    `mx_quantize.gated_launch`: a gated MLP's hidden activation of the joined product's halves, in the
+    compute dtype, quantized in that one launch (codes and scales, or tiles, bitwise the quantize launch's of
+    the activation XLA forms); `MxFp8.gated`'s XLA route forms it alike, its halves taken in the compute
+    dtype first (an fp32 activation of bf16 halves)."""
     from dew.nn.kernels import mx_quantize
     from dew.nn.kernels.templates import mosaic_sm100, rows
 
@@ -279,15 +281,16 @@ def test_a_joined_products_gated_activation_quantizes_in_one_launch():
     joined = rng.standard_normal((2, 256, 256)) * np.exp2(rng.integers(-6, 6, (2, 256, 1)))
     joined = jnp.asarray(joined, jnp.float32)
     gate, up = joined[..., :128], joined[..., 128:]
-    mapped = functools.partial(rows.map_blocks, block=32, name="parts", transpose=False, interpret=True,
-                               code_dtype=jnp.float8_e4m3fn, live=jnp.int32(200))
-    got = mapped(joined, lambda gate, up: mx_quantize._coded(gate * up), parts=2)
-    for got_each, want_each in zip(got, mapped(gate * up, mx_quantize._coded), strict=True):
-        np.testing.assert_array_equal(np.asarray(got_each).view(np.uint8),
-                                      np.asarray(want_each).view(np.uint8))
+    for transpose in (False, True):
+        mapped = functools.partial(rows.map_blocks, block=32, name="parts", transpose=transpose,
+                                   interpret=True, code_dtype=jnp.float8_e4m3fn, live=jnp.int32(200))
+        got = mapped(joined, lambda gate, up: mx_quantize._coded(gate * up), parts=2)
+        for got_each, want_each in zip(got, mapped(gate * up, mx_quantize._coded), strict=True):
+            np.testing.assert_array_equal(np.asarray(got_each).view(np.uint8),
+                                          np.asarray(want_each).view(np.uint8))
     with pytest.raises(ValueError):
-        rows.map_blocks(joined, mx_quantize._coded, block=32, name="parts", transpose=True, interpret=True,
-                        code_dtype=jnp.float8_e4m3fn, parts=2)
+        rows.map_blocks(joined, lambda gate, up: gate * up, block=32, name="parts", transpose=False,
+                        interpret=True, code_dtype=jnp.float32, decoded=True, parts=2)
 
     def activation(gate, up):
         return jax.nn.silu(gate) * up
@@ -303,6 +306,15 @@ def test_a_joined_products_gated_activation_quantizes_in_one_launch():
                                           np.asarray(want_each).view(np.uint8))
     np.testing.assert_array_equal(np.asarray(launched[True][1]).view(np.uint8),
                                   np.asarray(mosaic_sm100.scales_tiled(launched[False][1])).view(np.uint8))
+    # An fp32 activation of bf16 halves: each route multiplies the halves in fp32.
+    exact = 1.015625 + rng.integers(0, 4, joined.shape) / 64
+    joined = jnp.asarray(exact, jnp.bfloat16)
+    want = mx_quantize.gated_launch(joined, jnp.multiply, out_dtype=jnp.float32, interpret=True)
+    with generation.chosen(mx_quantize="xla"):
+        got = formats.MxFp8.gated(joined, jnp.multiply, out_dtype=jnp.float32)
+    for got_each, want_each in zip((got.codes, got.scales), want, strict=True):
+        np.testing.assert_array_equal(np.asarray(got_each).view(np.uint8),
+                                      np.asarray(want_each).view(np.uint8))
 
 
 def _scale_swizzles(lowered) -> list:
@@ -374,6 +386,49 @@ def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart():
         ran = [jax.jit(with_gradients(form))(rows, *masters, cotangent) for form in (read, copied)]
     for mine, theirs in zip(*ran, strict=True):
         np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
+
+
+def test_a_gated_expert_mx_chain_of_rows_an_explicit_axis_splits_is_each_devices_own():
+    """`recipe_chain`'s `group_sizes` on rows an Explicit data axis splits: each device's chain over its
+    share of each group (`projections._local_sizes`), value and row gradients its own, the banks' gradients
+    summed over the devices. Integers: every product and every sum the devices' gradients add exact."""
+    from dew.distributed.placement import MeshSpec
+
+    rng = np.random.default_rng(37)
+    sizes = np.asarray([300, 0, 450, 150])
+
+    def ints(*shape):
+        return jnp.asarray(rng.integers(-1, 2, size=shape), jnp.float32)
+
+    rows, cotangent = ints(1024, 128), ints(1024, 128)
+    banks = tuple(ints(4, 128, 128) for _ in range(3))
+
+    def pulled(rows, banks, cotangent, sizes):
+        def chained(rows, gate, up, down):
+            return projections.recipe_chain(rows, up, down, jnp.multiply, out_dtype=jnp.float32, gate=gate,
+                                            group_sizes=sizes)
+
+        with generation.run_precision(MXFP8), projection_role("mlp"):
+            value, pull = jax.vjp(chained, rows, *banks)
+            return (value, *pull(cotangent))
+
+    ends, starts = np.cumsum(sizes), np.cumsum(sizes) - sizes
+    alone = []
+    for device in range(8):
+        lo, hi = device * 128, (device + 1) * 128
+        local = np.clip(ends, lo, hi) - np.clip(starts, lo, hi)
+        alone.append([np.asarray(leaf) for leaf in jax.jit(pulled)(
+            rows[lo:hi], banks, cotangent[lo:hi], jnp.asarray(local, jnp.int32))])
+    mesh = MeshSpec(explicit=("data",)).build(jax.devices()[:8])
+    with jax.set_mesh(mesh):
+        split = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data", None))
+        value, d_rows, *d_banks = jax.jit(pulled)(jax.device_put(rows, split), banks,
+                                                  jax.device_put(cotangent, split),
+                                                  jnp.asarray(sizes, jnp.int32))
+    for got, index in ((value, 0), (d_rows, 1)):
+        np.testing.assert_array_equal(np.asarray(got), np.concatenate([leaves[index] for leaves in alone]))
+    for got, index in zip(d_banks, (2, 3, 4), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.sum([leaves[index] for leaves in alone], axis=0))
 
 
 def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_launch():

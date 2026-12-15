@@ -208,7 +208,7 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
     matrix's rows of the laid orientation whole 128s and its scales a row whole 4s. `parts`: the source
     `[..., rows, parts * depth]` its `parts` equal column ranges side by side (a joined product's gate and
     up), each tile read in each at its column, the hook given one fp32 tile a part and its codes and scales
-    one part's wide, `depth`; untransposed, its blocks along the columns."""
+    one part's wide, `depth`, in either orientation; none decoded."""
     from dew.nn.kernels.templates import mosaic_sm100
 
     height, width = block_shape(block) if tile is None else tile
@@ -216,10 +216,10 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
         raise ValueError("a tile must contain whole blocks and each block whole packed units")
     if tiled and decoded:
         raise ValueError("a decoded map stores values in the source's layout, no scales to tile")
-    if parts < 1 or (parts > 1 and (transpose or decoded)) or x.shape[-1] % parts:
+    if parts < 1 or (parts > 1 and decoded) or x.shape[-1] % parts:
         raise ValueError(f"a map of {parts} column ranges reads whole ranges of a source {x.shape} "
-                         f"(transpose={transpose}, decoded={decoded}): its blocks along its columns, its "
-                         "codes and scales stored")
+                         f"(decoded={decoded}): its codes and scales stored, one range wide, no values "
+                         "in the source's own layout")
     joined, total = x.shape[-1], math.prod(x.shape[:-1])
     depth = joined // parts
     period = x.shape[-2] if x.ndim > 1 else 1
