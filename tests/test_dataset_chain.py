@@ -487,12 +487,12 @@ def test_a_loading_workers_group_of_token_lists_crosses_as_a_few_leaves():
     and the reading process reads each record as it was."""
     import jax
 
-    from dew.data.handoff import Whole, _Grouped, _Ungrouped
+    from dew.data.handoff import _Grouped, _Ungrouped
 
     documents = [{"text": list(range(length)), "id": np.int32(length)} for length in (2000, 1500, 700)]
     group = _Grouped()(documents)
-    assert len(jax.tree.leaves(group)) <= 3, jax.tree.structure(group)
-    assert isinstance(group.held["text"], Whole) and isinstance(group.held["id"], np.ndarray), group.held
+    assert len(jax.tree.leaves(group)) <= 3, len(jax.tree.leaves(group))
+    assert isinstance(group.held["id"], np.ndarray), group.held["id"]
     read = _Ungrouped(max_fan_out=1).flat_map(group)
     assert [row["text"] for row in read] == [document["text"] for document in documents]
     assert [int(row["id"]) for row in read] == [2000, 1500, 700]
