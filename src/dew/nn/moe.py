@@ -879,7 +879,9 @@ class Router(nn.Module):
         logits = self.logits(x)
         if weighs_one(self.top_k, self.normalize_weights, self.weight_sum_min,
                       single_softmax=self.num_experts == 1 and self.score_function == 'softmax'):
-            fixed_router(self.path, self.kernel)
+            # Its kernel's scores, and its rows of change where a loop's later passes read them.
+            fixed_router(self.path, {'kernel': self.kernel, 'pass_delta': self.pass_delta} if self.pass_rows
+                         else self.kernel)
         rows = projections.rows_split(logits)
         case = RouterCase(whole=rows is not None or not automatic_axes(),
                           plain=self._plain(tokens, media, routes, blocks),

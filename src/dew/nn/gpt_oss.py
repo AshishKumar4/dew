@@ -189,18 +189,22 @@ class GptOssMLP(nn.Module):
             logits = Dense(self.num_local_experts, use_bias=True, dtype=self.dtype,
                            kernel_axes=("embed", "exp"), precision=self.precision, name="router",
                            dot_general=float32_dot_general)(x)
+        scored = {"router": self.variables["params"]["router"]}  # The parameters its scores read.
         if self.pass_rows:
             # A row a later pass of a loop, drawn at zero: a pretrained router routes every pass as it routed
-            # the first, its biased logits' change the pass's (`moe.pass_change`).
+            # the first, its biased logits' change the pass's (`moe.pass_change`), summed in fp32 and
+            # rounded once to the logits' own dtype, which the experts' weights and the layer's output keep.
             axes = ('groups', 'embed', 'exp')
             delta = self.param('router_pass_delta', declared(nn.initializers.zeros, axes),
                                (self.pass_rows, self.hidden_size, self.num_local_experts), jnp.float32)
+            scored["router_pass_delta"] = delta
             if (weights := pass_weights()) is not None:
                 wide = x.astype(at_least_fp32(x.dtype))
-                logits = logits + pass_change(wide, delta, weights, precision=exact_float32(self.precision))
+                change = pass_change(wide, delta, weights, precision=exact_float32(self.precision))
+                logits = (logits + change).astype(logits.dtype)
         k = self.num_experts_per_tok
         if weighs_one(k, normalized=True):  # Its weights renormalize over the chosen experts.
-            fixed_router((*self.path, "router"), self.variables["params"]["router"])
+            fixed_router((*self.path, "router"), scored)
         indices = chosen_experts(lambda: jax.lax.top_k(logits, k)[1], (*logits.shape[:-1], k), routes)
         return GptOssExperts(
             self.hidden_size, self.intermediate_size, self.num_local_experts,

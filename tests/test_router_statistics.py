@@ -87,6 +87,18 @@ def _frozen_but(name: str) -> LMObjective:
     return LMObjective(_fixed(), 8, variables=freeze(drawn, lambda path: name not in map(str, path)))
 
 
+def _changing_by_pass(delta: str, **fields) -> LMObjective:
+    """A loop of `_fixed`'s layer twice, its later pass's router its rows of change (`Loop.router_deltas`),
+    GPT OSS's biased router where `fields` name its feed-forward, its drawn tree frozen but those rows
+    (`delta`): a step trains them alone, and its loss reaches them no more than the router they change."""
+    from dew.nn.backbones.decoder_stack import Loop
+
+    looped = decoder().clone(loop=Loop(2, layers=(0, 1), step_norm=False, router_deltas=True),
+                             mixture=Mixture(experts=2, top_k=1, bias=not fields), **fields)
+    drawn = nn.unbox(LMObjective(looped, 8).init(jax.random.key(0)))
+    return LMObjective(looped, 8, variables=freeze(drawn, lambda path: delta in map(str, path)))
+
+
 def _routed_mixer(parallel: bool) -> nn.Module:
     """A decoder whose router sits in the mixer's slot: an MLP's there (Nemotron-H's), or a parallel mixer's
     routed branch."""
@@ -119,6 +131,9 @@ ROUTERS = {
     "a parallel mixer's routed branch": (lambda: LMObjective(_routed_mixer(parallel=True), 8), True),
     # A softmax over a single expert weighs it by 1, normalized or not.
     "one expert": (lambda: LMObjective(_fixed(bias=False, experts=1, norm_topk_prob=False), 8), True),
+    "a looped router's rows of change alone": (lambda: _changing_by_pass("pass_delta"), True),
+    "GPT OSS's looped router's rows of change alone": (
+        lambda: _changing_by_pass("router_pass_delta", mlp="swigluoai"), True),
 }
 """Each router's objective and whether a training step over it is refused."""
 
@@ -129,9 +144,10 @@ def test_a_router_no_loss_term_reaches_is_refused_where_its_run_trains(case):
     softmax's and a sigmoid's alike), so no term of a plain loss reaches it: a training step that trains it
     with no balance loss or z-loss is refused where the trainer traces it, naming norm_topk_prob=False
     (ledgers 4551, 4591-4593), wherever the router sits (a feed-forward's mixture, an MLP in the mixer's
-    slot, a parallel mixer's routed branch); every way its router learns or is left alone is not: weighed
-    by its score, a balance loss, a z-loss, its router frozen, top-2 routing. Each its own case (row 7469:
-    the fifteen lowerings in one case took 141 s alone)."""
+    slot, a parallel mixer's routed branch), and a loop's rows of change of its router trained alone, GPT
+    OSS's too (row 16910); every way its router learns or is left alone is not: weighed by its score, a
+    balance loss, a z-loss, its router frozen, top-2 routing. Each its own case (row 7469: the fifteen
+    lowerings in one case took 141 s alone)."""
     build, refused = ROUTERS[case]
     if refused:
         with pytest.raises(UntrainedRouter):

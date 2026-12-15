@@ -992,7 +992,7 @@ def test_a_loops_routers_change_by_pass_from_their_stored_routing(rule, hashed, 
     hash-routed layer's router alike, which chooses a token's experts by its row of a table and weighs them
     by its logits (row 16812); a loop of two blocks (`Loop.blocks`), each repeated layer's router its rows
     of change and the layer between them none (row 16909); and GPT OSS's biased router
-    (`mlp="swigluoai"`), its change of its logits beside its own kernel and bias (row 16910)."""
+    (`mlp="swigluoai"`), its change of its logits beside its own kernel and bias, in bf16 (row 16910)."""
     from test_residual_reads import reached
 
     from dew.nn.backbones.decoder_block import Mixture
@@ -1006,8 +1006,10 @@ def test_a_loops_routers_change_by_pass_from_their_stored_routing(rule, hashed, 
             return tiny(num_layers=5, loop=loop, mixture=Mixture(experts=4, top_k=2))
         loop = Loop(3, layers=(1, 3), step_norm=False, router_deltas=deltas, rule=rule)
         if shape == "gpt-oss":
-            # GPT OSS's experts on every layer, as its feed-forward is.
-            return tiny(num_layers=4, loop=loop, mixture=Mixture(experts=4, top_k=2), mlp="swigluoai")
+            # GPT OSS's experts on every layer, as its feed-forward is, in bf16: its router's logits keep
+            # their dtype through a pass's change, and so does the loop's carry.
+            return tiny(num_layers=4, loop=loop, mixture=Mixture(experts=4, top_k=2), mlp="swigluoai",
+                        dtype="bfloat16")
         return tiny(num_layers=4, loop=loop, mixture=Mixture(experts=4, top_k=2, layers=(1, 2),
                                                              hash_layers=(1, 2) if hashed else None))
 
