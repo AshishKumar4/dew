@@ -633,15 +633,20 @@ def _schedule_rows() -> list[Row]:
             bound = [attention_mosaic.bind_forward(
                 qg, kg, kg, sp, build_hooks(qg), scale=None, natural=attention_mosaic.NATURAL,
                 residuals=kept, scaled=sc, in_key=False) for sc in (False, True)]
+            # Its family a close call between tcgen05's chunks and rows (about 4% apart priced at a B200's
+            # and a B300's latencies), measured by none: the row holds its derived config spill-free.
             cfg = bound[0][0].derived(bound[0][1], target)
-            assert isinstance(cfg, attention_mosaic.Tiles) and cfg.family == "tcgen05.chunks"
-            assert cfg.columns is None
-            regs = [op.registers(ba, cfg, target=target) for op, ba in bound]
+            assert isinstance(cfg, attention_mosaic.Tiles) and cfg.family.startswith("tcgen05")
+            # The scaled form's registers past the plain one's, read at one consumer of 64 queries on
+            # tcgen05's chunks: the rows' config the derivation takes reads the two alike.
+            chunks = attention_mosaic.Tiles(64, cfg.block_k, cfg.stages, 1, family="tcgen05.chunks")
+            regs = [op.registers(ba, op.completed(ba, chunks), target=target) for op, ba in bound]
             assert None not in regs and regs[1] > regs[0]
             _assert_common_walk_only(bound[0][0], bound[0][1], cfg)
 
-            judge = functools.partial(_spill_free_binaries, primary="attention_forward",
-                                      certified="MosaicForward")
+            # Its kernels as its derived family names them (`attention_forward_columns32` on tcgen05's rows
+            # at 32 columns), each spill-free and certified.
+            judge = functools.partial(_spill_free_binaries, certified="MosaicForward")
 
             return (KernelCase(f"d256-gated-{kept.name.lower()}", lambda: (
                 lambda q, k, v, s: attention_mosaic.forward(q, k, v, sp, build_hooks(s), residuals=kept),
@@ -840,11 +845,12 @@ def _gated_coop_rows() -> list[Row]:
                                                     dkv_family="tcgen05.keys", dkv_consumers=2,
                                                     dkv_blocks=(64, 128))
         assert not op.legal(ba, fused_keys, target)
-        # The walked backward also covers long uninterrupted causal runs.
+        # The walked backward also covers long uninterrupted causal runs, its keys' walk on one multiprocessor
+        # (two columns) or a pair's, as its price takes it: no timing of either on a B200 or B300 ranks them.
         derived = op.derived(ba, target)
         assert (derived is not None and not derived.fused and derived.family == "tcgen05.queries"
-                and derived.columns == 1 and derived.dkv.family == "tcgen05.keys"
-                and derived.dkv.columns == 2)
+                and derived.columns == 1 and derived.dkv.family in ("tcgen05.keys", "tcgen05.keys.pair")
+                and (derived.dkv.family == "tcgen05.keys.pair" or derived.dkv.columns == 2)), derived
         for bad in (dataclasses.replace(coop, block_q=128), dataclasses.replace(coop, block_k=128),
                     dataclasses.replace(coop, shared_keys=False), dataclasses.replace(coop, columns=2)):
             assert not op.legal(ba, bad, target), bad
@@ -1043,11 +1049,15 @@ def test_an_output_hook_taking_erf_lowers(backend, target):
 def test_an_h100s_fused_backward_is_one_launch_weighing_each_score_by_one_fused_multiply_add(width):
     """An H100's derived fused dK/dV (bf16, B2 H8 causal training) is the folded fast form's one launch, keys
     first (`keys_first_launch`: its tile's Pᵀ and dSᵀ in registers the left operands of dV's and dK's
-    products, priced below the queries-first launch that stages P and dS for them): each score's weight
-    `exp2(s k - L)` an FFMA before its exponential (the call's scale and `log2(e)` in `k`, the row's
-    normalizer `L`), where the 4-statistic form's subtract, multiply and reciprocal took none. Queries first
-    over keys no tile divides (8160 at width 64), whose consumers share no dQ by columns (`dq_shared`), a
-    step's dQ adds in two chunks, the second through the weights' stage dV has read
+    products, priced below the queries-first launch that stages P and dS for them) at width 64, its dK/dV
+    three consumers over a slot of 192 queries (`Family.shared_consumers`, each a whole share of the slot,
+    its interpreted check `test_attention_mosaic.test_the_backward_is_on_par_interpreted`'s); at 128 its
+    consumers wait out each step's dQ strip's TMA reduction before restaging it (a 16 KiB reduction an H100
+    waits about 360 ns), which prices it above queries first, its form's listing read pinned. Keys first,
+    each score's weight `exp2(s k - L)` an FFMA before its exponential (the call's scale and `log2(e)` in
+    `k`, the row's normalizer `L`), where the 4-statistic form's subtract, multiply and reciprocal took none.
+    Queries first over keys no tile divides (8160 at width 64), whose consumers share no dQ by columns
+    (`dq_shared`), a step's dQ adds in two chunks, the second through the weights' stage dV has read
     (`FusedStaging.lent`): no bulk-copy wait (`DEPBAR.LE SB0`) between its two TMA reduces, where one stage
     buffer waited on the first."""
     length = 8160 if width == 64 else 8192
@@ -1066,12 +1076,19 @@ def test_an_h100s_fused_backward_is_one_launch_weighing_each_score_by_one_fused_
         return [sass.sass_listing(elf) or "" for name, elf in entries if name == "attention_dkv_fused"]
 
     with generation.assumed("sm90"):
+        target = generation.gpu_target()
         op, ba = _bound_backward(shape, shape, spans, _abstract_residuals(shape.shape), accurate=False)
-        derived = op.derived(ba, generation.gpu_target())
-    assert derived.fused and not derived.queries_first, derived
-    derived_listings = listings()
-    assert derived_listings
-    for listing in derived_listings:
+        derived = op.derived(ba, target)
+        keyed = next(config for config in op.candidates(ba, target)
+                     if config.fused and not config.queries_first)
+    if width == 64:
+        assert derived.fused and not derived.queries_first, derived
+        assert (derived.block_q, derived.dkv_consumers) == (192, 3), derived
+        keyed = derived
+    assert derived.fused, derived
+    keyed_listings = listings(keyed)
+    assert keyed_listings
+    for listing in keyed_listings:
         exponentials = listing.count("MUFU.EX2")
         assert exponentials and listing.count(" FFMA") >= exponentials, (exponentials, listing.count(" FFMA"))
     if width != 64:

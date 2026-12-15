@@ -76,7 +76,7 @@ def _operand(value) -> Hashable:
     if value is jax_config.config_ext.unset:
         # A config an equation's context holds unset (`terms.context_key`), as a price states it.
         return ("jax unset",)
-    if type(value) in (marks.TileVisit, marks.Streamed, marks.Rare, marks.Issued,
+    if type(value) in (marks.TileVisit, marks.Streamed, marks.Rare, marks.Issued, marks.Taken,
                        gpu.MemoryEffect, gpu.PdlEffect, gpu._WGMMAPipelineEffect):
         return ()
     if type(value) in (state.ReadEffect, state.WriteEffect, state.AccumEffect):

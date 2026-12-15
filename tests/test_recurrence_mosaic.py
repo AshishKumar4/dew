@@ -68,7 +68,7 @@ from dew.nn.kda import KimiDeltaAttention
 from dew.nn.kernels import generation, recurrence, recurrence_chunk, targets
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk, chunk_rounding, fast_rounding, simple_gla
 from dew.nn.kernels.selection import KernelRefused
-from dew.nn.kernels.templates import mosaic, product, report, resources
+from dew.nn.kernels.templates import assembled, emission, mosaic, product, report, resources
 from dew.nn.kernels.templates.base import Unfitted
 from dew.nn.kernels.templates.recurrence import chunk_forward, intra, mainloop, mainloop_backward, template
 from dew.nn.kernels.templates.recurrence.template import mosaic_rule
@@ -1366,6 +1366,14 @@ def test_a_compile_refusing_the_joined_tiles_steps_the_derivation_down(kernel):
         assert trained[0] == trained[1], (first, stepped)
 
 
+def own_reverse(tiles: mainloop.Tiles, bound, target) -> mainloop.Tiles:
+    """`tiles` with their training call's reverse walk on the device's own bundle (`template.bundle`),
+    whatever issuer its derivation priced it at (`Mosaic._issued`): a ladder stepping its producer, which
+    the walk moves on a producer-fed issuer alone (a B200's reverse walk priced on mma.sync moves none)."""
+    own = template.bundle(target, template._dtype(bound)).name
+    return template._issuing(tiles, mainloop.Issuers((("recurrence_reverse", own),)), training=True)
+
+
 def refused_ladder(identity: str, bound, tiles: mainloop.Tiles, kernels) -> list[mainloop.Tiles]:
     """`tiles` and each rung of its ladder (`Mosaic.rungs`) refused for `kernels`, as a compile spilling them
     at every rung refuses it (`tuning.KernelOp._climbed`): each rung's refusal recorded before the walk asks
@@ -1409,7 +1417,7 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike(ta
         # A shorter chunk can start with a deeper states ring. Each shallower ring can fit more
         # states programs, changing their producers' caps. The reverse walk has no ring and must
         # retain the same plan and starting cap through all the depths the tuner offers.
-        tiles = template.MOSAIC.derived(bound, target)
+        tiles = own_reverse(template.MOSAIC.derived(bound, target), bound, target)
         while tiles.stages != 2:
             step = tiles.stages - 1 if tiles.stages > 2 else 2
             wanted = dataclasses.replace(template._base(tiles), stages=step)
@@ -1954,6 +1962,40 @@ def test_the_query_key_launchs_value_split_holds_programs_at_its_tiles_and_under
             assert cap is None or launch.resident <= cap, (cap, launch)
 
 
+def test_the_query_key_gradients_count_the_reductions_their_walk_adds():
+    """Qwen3-Next's gated delta net layer's training over 12,288 tokens on an H100: its query/key gradient
+    launch, on the bundle its tiles take for it (`mainloop.issuing`), walks each key head's value heads (and
+    their value splits where its products read shared memory, `_walks_splits`), its fp32 queries' and keys'
+    sums stored at its first step and each later step's added, a walked split's scores' products added at a
+    value head's first split and its weights' gradient's later splits added, and its count of the launch's
+    TMA reductions is those adds' bytes (`mainloop_backward._step_held`). Charged at every step, warpgroup
+    MMA's 1.2 GB of adds counted 2, mma.sync's 0.2 counted 0.4."""
+    dtype, f32 = jnp.bfloat16, jnp.float32
+    length, keyed, heads, width = 12288, 16, 32, 128
+    operands = [*(jax.ShapeDtypeStruct((1, length, count, width), dtype) for count in (keyed, keyed, heads)),
+                *(jax.ShapeDtypeStruct((1, length, heads), each) for each in (f32, dtype))]
+
+    def loss(*arrays):
+        with generation.chosen(gated_delta_rule="mosaic_gpu"):
+            return recurrence_chunk.chunk_gated_delta_rule(*arrays)[0].astype(f32).sum()
+
+    with generation.assumed('sm90'), chunk_forward.observed() as calls:
+        traced = jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2)))(*operands)
+        # The backward's call (the last `prepared`), whose tiles name its launches' issuers.
+        call = mainloop_backward.query_key_call(mainloop.issuing(calls[-1], mainloop_backward._query_key))
+        vq, vb, launched = mainloop_backward._query_key_chosen(call)
+        steps, splits = mainloop_backward._query_key_steps(call, vq), call.value_width // vq
+        walked = mainloop_backward._walks_splits(call) and splits > 1
+        # Its sums added into the output, not held in shared memory.
+        assert not launched.holds, (call.family.name, vq, vb)
+    (work,) = [emission.work_of(kernel) for kernel in programs.equations(traced.jaxpr)
+               if kernel.primitive in programs.NATIVE_KERNELS
+               and assembled.kernel_of(kernel.params.get("name") or "")[0] == "recurrence_query_key"]
+    sums, weights = 2 * length * keyed * width * 4, length * heads * width * 4
+    adds = (steps - 1) * sums + walked * (call.group * sums + (splits - 1) * weights)
+    assert work is not None and work.bulk_reductions == adds, (call.family.name, vq, steps, work, adds)
+
+
 def stepped_down(target: str, group: tuple, refused: list, build: str) -> tuple:
     """Follow build-specific refusal roles. Recheck the entire program at the settled rung."""
     stepped, spilled = set(), set()
@@ -2121,10 +2163,15 @@ def _reverse_walk_certified(op=None) -> list:
 
 
 class PastItsTop(type(template.MOSAIC)):
-    """The template unstarted (no `Mosaic._started`), its ladders' first rung one the assembler rejects."""
+    """The template unstarted (no `Mosaic._started`), its ladders' first rung one the assembler rejects, its
+    reverse walk on the device's own bundle (`own_reverse`)."""
 
     def _started(self, ba, tiles, target):
         return tiles
+
+    def derived(self, ba, target):
+        tiles = super().derived(ba, target)
+        return None if tiles is None else own_reverse(tiles, ba, target)
 
     def rungs(self, ba, config):
         from dew.nn.kernels.templates import resources
