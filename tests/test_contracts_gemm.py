@@ -1207,10 +1207,9 @@ def test_an_expert_routes_combine_holds_every_order(kernel):
                         taking=BOUND_ORDERS)
 
 
-COMBINED_FORMS = ("rows", "gathered", "weights alone", "named")
+COMBINED_FORMS = ("rows", "gathered", "named")
 """A combined grouped gemm's calls: its rows its own, or gathered from its tokens (`gather`, a token's row per
-route, as an expert dispatch's), its routes' weights differentiated alone, its output named (`named`, kept
-for its reverse)."""
+route, as an expert dispatch's), its output named (`named`, kept for its reverse)."""
 
 
 @pytest.mark.parametrize("form", COMBINED_FORMS)
@@ -1243,13 +1242,36 @@ def test_a_combined_grouped_gemm_holds_every_order(kernel, form):
         products = jnp.einsum("rd,rdw->rw", rows if gather is None else rows[gather], matrices[groups])
         return jnp.einsum("tkw,tk->tw", products[inverse].reshape(3, 2, 5), weights)
 
-    fn, plain_fn = combined, plain
-    if form == "weights alone":
-        fn, plain_fn = (functools.partial(each, *operands[:2]) for each in (combined, plain))
-        operands, directions = operands[2:], directions[2:]
     with generation.assumed("sm90", interpreted=True), generation.chosen(routed_sum=kernel):
-        assert_contract(fn, operands, directions, cotangent, f"a combined grouped gemm, {form}",
-                        plain_fn=plain_fn, taking=BOUND_ORDERS)
+        assert_contract(combined, operands, directions, cotangent, f"a combined grouped gemm, {form}",
+                        plain_fn=plain, taking=BOUND_ORDERS)
+
+
+@pytest.mark.parametrize("kernel", ROUTED_KERNELS)
+def test_a_combined_grouped_gemms_routes_weights_differentiated_alone_take_their_gradient(kernel):
+    """`gemm.gemm` of a `combined.Combined` scatter, its rows and matrices held (a router's weights' gradient
+    alone): each route's weight's gradient is its row's product against its token's cotangent, the plain
+    formula's, exactly at integer draws (`combined.weighed`: none was formed where no rows' was asked)."""
+    from dew.nn.kernels.combined import Combined
+
+    inverse = jnp.argsort(ROUTES).astype(jnp.int32)
+    sizes = jnp.asarray([2, 3, 1], jnp.int32)
+    rng = np.random.default_rng(16714)
+    rows, matrices, weights, cotangent = (jnp.asarray(rng.integers(-3, 4, shape), jnp.float32)
+                                          for shape in ((6, 4), (3, 4, 5), (3, 2), (3, 5)))
+
+    def combined(weights):
+        scales = jax.lax.stop_gradient(weights.ravel()[ROUTES])
+        out = gemm.gemm(rows, matrices, sizes, out_dtype=rows.dtype,
+                        scatter=Combined(jnp.asarray(ROUTES), inverse.reshape(3, 2), weights, scales))
+        return jnp.vdot(out, cotangent)
+
+    groups = np.repeat(np.arange(3), np.asarray(sizes))
+    products = np.einsum("rd,rdw->rw", np.asarray(rows), np.asarray(matrices)[groups])
+    expected = np.einsum("tkw,tw->tk", products[np.asarray(inverse)].reshape(3, 2, 5), np.asarray(cotangent))
+    with generation.assumed("sm90", interpreted=True), generation.chosen(routed_sum=kernel):
+        got = jax.grad(combined)(weights)
+    np.testing.assert_array_equal(np.asarray(got), expected)
 
 
 @pytest.mark.mesh(devices=4)
