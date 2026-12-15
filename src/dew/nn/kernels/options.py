@@ -1678,7 +1678,6 @@ def price_context(*, _trace: TraceContext | None = None) -> PriceContext | None:
 @functools.lru_cache(maxsize=64)
 def _price_context_from(trace: TraceContext, names: tuple[str, ...]) -> PriceContext | None:
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
-    from dew.nn.kernels import generation
     from dew.nn.kernels.templates import report
 
     traced, mesh, placement, scoped, axes, environ, deterministic = trace
@@ -1689,8 +1688,7 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...]) -> PriceCon
     if unstated := [key.name for key in active if key not in settings and key not in _cache.OUTSIDE_PRICING]:
         _log.debug("selector context is not portable: settings %s are no price's", unstated)
         return None
-    assumed = generation.assumption()
-    assumed = None if assumed is None else (assumed.generation, assumed.interpreted, assumed.portable)
+    assumed = _lowering_mode()
     try:
         # tokamax's unset configuration, its ops' `user_context`, configures nothing: as no user context.
         states = tuple((name, () if name == "user_context" and unconfigured(value) else _price_state(value))
@@ -1702,6 +1700,21 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...]) -> PriceCon
     except Unestablished as refused:
         _log.debug("selector context is not portable: %s", refused)
         return None
+
+
+def _lowering_mode() -> tuple[str, bool, bool] | None:
+    """The mode a kernel lowers in, as its price context states it (`_price_context_from`): an assumption's
+    generation, `interpreted` and `portable`, or, with none, the GPU the call is placed on, its own lowering
+    neither interpreted nor portable, as an assumption of that GPU states it; None off a GPU. A lowering
+    worker assuming the target its parent's own GPU states (`lowering_workers`) names its kernels as its
+    parent does, where the parent's unassumed context stated none and every kernel it was sent was lowered
+    again."""
+    from dew.nn.kernels import generation
+
+    found = generation.assumption()
+    if found is not None:
+        return found.generation, found.interpreted, found.portable
+    return (generation.device_generation(), False, False) if generation.backend() == "gpu" else None
 
 
 def unconfigured(value) -> bool:
