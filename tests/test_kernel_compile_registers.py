@@ -415,6 +415,50 @@ def test_a_kernel_body_mapping_its_warps_keeps_a_program_every_process_states():
     assert portable
 
 
+def test_a_kernel_body_splitting_its_tiles_runs_keeps_a_program_every_process_states_by_its_runs():
+    """A kernel's body splitting a tile's registers into its interleaved runs (`inline_forms.split_groups`: a
+    gated product's gate and up columns) has a program every process states, by its runs: each grouped
+    matmul whose epilogue so split its tile was keyed by none, lowered again at every call (a delta-rule
+    model's gated MLP lowered 4 times in one compile, twice more in the next)."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import inline_forms, kept_lowerings
+
+    def program(group: int) -> tuple[str, bool]:
+        def body(x_ref, o_ref):
+            tile = plgpu.layout_cast(x_ref[...], plgpu.Layout.WGMMA)
+            first, second = inline_forms.split_groups(tile, group, plgpu.Layout.WGMMA)
+            o_ref[...] = first + second
+
+        kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((64, 64), jnp.float32))
+        closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((64, 128), jnp.float32))
+        launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
+        return kept_lowerings.hooked_program(launch.params["jaxprs"][0])
+
+    (eights, portable), (sixteens, also) = program(8), program(16)
+    assert portable and also and eights != sixteens, (eights, sixteens)
+
+
+def test_a_kernel_body_holding_a_custom_derivative_keeps_a_program_every_process_states():
+    """A kernel's body holding a function of a custom derivative (`jnp.logaddexp`'s, a gated delta rule's
+    softplus gate in a grouped matmul's epilogue) has a program every process states: its derivative's rule
+    is none of what its lowering reads, where its closure kept the kernel's lowering keyed by none."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import kept_lowerings
+
+    def body(x_ref, o_ref):
+        o_ref[...] = jnp.logaddexp(x_ref[...], 0.0)
+
+    kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((128, 128), jnp.float32))
+    closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((128, 128), jnp.float32))
+    launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
+    _, portable = kept_lowerings.hooked_program(launch.params["jaxprs"][0])
+    assert portable
+
+
 @COMPILES_ON_CPU
 def test_a_kernel_named_again_under_other_choices_and_recordings_reads_the_first_lowering():
     """A launch's kernel named first while a compile-only GPU certifies it for its binaries alone and a

@@ -54,7 +54,7 @@ def install(directory: str | None, *, identity: Callable[[str], str | None]) -> 
 def _operand(value) -> Hashable:
     """The Pallas-specific parts of a kernel's structural key. Effects refer to operand indices,
     never to the process's effect objects. Unknown parameters keep a kernel local."""
-    from jax._src import config as jax_config
+    from jax._src import config as jax_config, linear_util
     from jax._src.named_sharding import UNSPECIFIED
     from jax._src.pallas import core as pallas
     from jax._src.pallas.mosaic_gpu import core as gpu
@@ -79,6 +79,11 @@ def _operand(value) -> Hashable:
     if type(value) in (state.ReadEffect, state.WriteEffect, state.AccumEffect):
         # The owning equation records the operand positions below in canonical order.
         return ()
+    if type(value) is linear_util.WrappedFun:
+        # A custom derivative's rule (`custom_jvp_call`'s `jvp_jaxpr_fun`, `custom_vjp_call`'s `bwd`: a gated
+        # delta rule's softplus, `jnp.logaddexp`'s), which a kernel's body lowered or counted never reads: its
+        # body is lowered, not differentiated.
+        return ("derivative rule",)
     if type(value) is pallas.AbstractRefUnion:
         return structural((value.refs, value.kind))
     if type(value) in (state.AbstractRef, gpu.WGMMAAbstractAccumulatorRef, gpu.AbstractTMEMRef):
@@ -138,16 +143,17 @@ def _hook_key(body) -> tuple[Hashable, bool]:
     for position, eqn in enumerate(programs.equations(body, distinct=True)):
         _bind_axes(eqn, axes)
         if eqn.primitive in programs.HOST_CALLS:
-            return terms.opaque(key), False
+            return _local(key, "it calls the host", eqn)
         if refs := [eff for eff in eqn.effects if isinstance(eff, state.RefEffect)]:
             # JAX stores a ref effect's input as a Var, even though the primitive states an
             # operand number. Recover the number before sorting the unordered effect set.
             slots = {id(var): at for at, var in enumerate(eqn.invars)}
             if any(id(eff.input) not in slots for eff in refs):
-                return terms.opaque(key), False
+                return _local(key, "a ref it reads or writes is none of its operands", eqn)
             accesses.extend(sorted((position, type(eff).__name__, slots[id(eff.input)]) for eff in refs))
         if eqn.primitive is primitives.inline_mgpu_p and not _portable_inline(eqn.params["mgpu_fn"]):
-            return terms.opaque(key), False
+            unkept = _named(eqn.params["mgpu_fn"])
+            return _local(key, f"an inline Mosaic GPU function of no portable form, {unkept}", eqn)
     try:
         with _records.scoped(_AXES, axes):
             return (terms.opaque(key, resolve=_operand), tuple(accesses)), True
@@ -156,6 +162,24 @@ def _hook_key(body) -> tuple[Hashable, bool]:
             _log.debug("A hook's kernel is local: %s, held at %s", unknown.args[0],
                        _held_at(body, unknown.args[-1]))
         return terms.opaque(key), False
+
+
+def _named(fn) -> str:
+    """`fn`'s module and qualified name, its form's body's for a `inline_forms.RegisterForm`, a callable
+    object's type's."""
+    from dew.nn.kernels.templates import inline_forms
+
+    named = fn.body if isinstance(fn, inline_forms.RegisterForm) else fn
+    held = named if inspect.isfunction(named) else type(named)
+    return f"{held.__module__}.{held.__qualname__}"
+
+
+def _local(key, why: str, eqn) -> tuple[Hashable, bool]:
+    """`_hook_key`'s key of a body no process keys, logged with why and the equation that makes it so."""
+    from dew.algebra import terms
+
+    _log.debug("A hook's kernel is local: %s (%s, %s)", why, eqn.primitive.name, eqn.source_info.name_stack)
+    return terms.opaque(key), False
 
 
 _AXES: contextvars.ContextVar[dict[int, int] | None] = contextvars.ContextVar("hooked_axes", default=None)
@@ -200,7 +224,8 @@ def _portable_inline(fn) -> bool:
         operation = fn.body
         return (inspect.isfunction(operation) and operation.__module__ == inline_forms.__name__
                 and vars(inline_forms).get(operation.__name__) is operation
-                and not (operation.__closure__ or operation.__defaults__ or operation.__kwdefaults__))
+                and not (operation.__closure__ or operation.__defaults__ or operation.__kwdefaults__)
+                and all(type(value) in (int, str) for _, value in fn.given))
     params = vars(type(fn)).get("__dataclass_params__")
     return bool(params is not None and params.frozen and _code.provenance([fn])
                 and _code.states_its_code([fn]) and tuning.holdable(fn))
