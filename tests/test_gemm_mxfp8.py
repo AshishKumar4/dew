@@ -519,6 +519,35 @@ def test_a_b200s_dense_mx_chain_lays_out_only_its_hidden_activations_scales():
     assert set(moved) <= {512 * 16}, moved
 
 
+@pytest.mark.parametrize("split", ["gate", "up"])
+def test_a_dense_mx_chains_products_are_each_decided_on_the_operands_they_read(split):
+    """A B200's dense MX chain on an Explicit two-device mesh, one matrix split by its columns, the rest
+    whole: the template takes a product only where it reads each operand whole (`launched_whole`), each
+    decided on its own: a split gate's product, or the down product reading the hidden activation a split
+    up forms, is the partitioned route's, the other products the template's."""
+    from dew.distributed.placement import MeshSpec
+
+    mesh = MeshSpec(explicit=("data",)).build(generation.compile_only_gpus("sm100", 2))
+    shapes = {"rows": (512, 256), "gate": (256, 512), "up": (256, 512), "down": (512, 256)}
+
+    def placed(name):
+        spec = jax.sharding.PartitionSpec(None, "data") if name == split else jax.sharding.PartitionSpec()
+        return jax.ShapeDtypeStruct(shapes[name], jnp.bfloat16,
+                                    sharding=jax.sharding.NamedSharding(mesh, spec))
+
+    def step(rows, gate, up, down):
+        return projections.recipe_chain(rows, up, down, lambda g, u: jax.nn.silu(g) * u,
+                                        out_dtype=jnp.bfloat16, gate=gate)
+
+    with (jax.set_mesh(mesh), generation.assumed("sm100"), generation.run_precision(MXFP8),
+          projection_role("mlp"), generation.routes() as routes):
+        jax.jit(step).trace(*(placed(name) for name in shapes)).lower(lowering_platforms=("cuda",))
+    taken = [r.kernel for r in routes if r.choice == generation.Choice.MXFP8]
+    # The gate's product is the chain's first, the down product its last.
+    assert taken[0 if split == "gate" else -1] != "mosaic", taken
+    assert "mosaic" in taken, taken
+
+
 def test_a_stated_block_scaled_quantize_is_a_products_quantizing_epilogue_stage():
     """`formats.MxFp8.quantized` and `NvFp4Block.quantized` trace as one stated span
     (`derivative_kinds.Quantized`) whichever route runs, which `quantized.quantize_stage` takes as a
