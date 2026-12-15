@@ -1640,9 +1640,10 @@ def kernel_context() -> PriceContext | None:
     program traces them or certification replays them alone: inside a program (`_PASSING`), which changes no
     kernel's body but its hooks', whose traced programs their names hold (`report.called_name`), and under no
     judge (`report.judging`), whose verdicts pick a tile their names hold too and remake their binaries,
-    never the module a kernel lowers to; under no route choices, pins or tuned picks (`generation.chosen`,
-    `tuning.pinned`, `tuning.tune`) and lowered as written (`LOWERED_AS_REWRITTEN`), which choose a
-    program's launches and their configs, each a part of its kernels' names, never a launch's body;
+    never the module a kernel lowers to; under no route choices or pins (`generation.chosen`,
+    `tuning.pinned`; a tuned pick's count no price states, `_cache.KERNEL_TUNES`) and lowered as written
+    (`LOWERED_AS_REWRITTEN`), which choose a program's launches and their configs, each a part of its
+    kernels' names, never a launch's body;
     recording into none of a trace's collections (`_cache.RECORDING`: a certification's capture, a routes
     block), which a trace records its launches into, the program the same under any of them; and certified
     on no device, for no run's devices, read for no binaries (`report.certifying`, `report.targeting`,
@@ -1656,7 +1657,7 @@ def kernel_context() -> PriceContext | None:
     # Certifying a launch's reverse (`report._PULLED`) names its forward's kernels as the step does.
     with (_records.scoped(_PASSING, value=True), _records.scoped(report._PULLED, value=False),
           _records.scoped(LOWERED_AS_REWRITTEN, value=False), _cache.KERNEL_JUDGED(None),
-          _cache.KERNEL_CHOICES(()), _cache.KERNEL_PINS(()), _cache.KERNEL_TUNES(0), _cache.unrecorded(),
+          _cache.KERNEL_CHOICES(()), _cache.KERNEL_PINS(()), _cache.unrecorded(),
           _cache.KERNEL_WEIGHED(None), _records.scoped(report._CERTIFYING, None),
           _records.scoped(report._TARGETED, None), _records.scoped(compiling._FOR_DEVICES, value=False),
           _records.scoped(compiling._KERNELS_READ, value=False)):
@@ -1680,7 +1681,6 @@ def price_context(*, _trace: TraceContext | None = None) -> PriceContext | None:
 @functools.lru_cache(maxsize=64)
 def _price_context_from(trace: TraceContext, names: tuple[str, ...]) -> PriceContext | None:
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
-    from dew.nn.kernels import generation
     from dew.nn.kernels.templates import report
 
     traced, mesh, placement, scoped, axes, environ, deterministic = trace
@@ -1691,19 +1691,48 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...]) -> PriceCon
     if unstated := [key.name for key in active if key not in settings and key not in _cache.OUTSIDE_PRICING]:
         _log.debug("selector context is not portable: settings %s are no price's", unstated)
         return None
-    assumed = generation.assumption()
-    assumed = None if assumed is None else (assumed.generation, assumed.interpreted, assumed.portable)
+    assumed = _lowering_mode()
     try:
-        # tokamax's unset configuration, its ops' `user_context`, configures nothing: as no user context.
-        states = tuple((name, () if name == "user_context" and unconfigured(value) else _price_state(value))
-                       for at, (name, value) in enumerate(zip(names, traced, strict=True))
-                       if at not in _cache.UNPRICED_STATES)
+        states = price_states(traced, names)
         selector = tuple((setting.name, _price_state(active.get(setting))) for setting in settings)
         return PriceContext(states, _price_mesh(mesh), tuple(map(_price_state, placement)),
                             tuple(map(_price_state, axes)), assumed, selector, environ, deterministic)
     except Unestablished as refused:
         _log.debug("selector context is not portable: %s", refused)
         return None
+
+
+def price_states(traced: tuple, names: tuple[str, ...]) -> tuple[tuple[str, Hashable], ...]:
+    """JAX's trace states `traced` (named `names`) as a price states them, the same in every process whatever
+    order its modules registered them in: each named state by its name and each of Dew's contexts by its
+    label (`_cache.STATE_LABELS`), in the order of those; then each other library's context, in its order,
+    where it is configured (tokamax's unset configuration, its ops' `user_context`, configures nothing: as no
+    context); none Dew leaves unpriced (`_cache.UNPRICED_STATES`)."""
+    named, others = [], []
+    for at, (name, value) in enumerate(zip(names, traced, strict=True)):
+        if at in _cache.UNPRICED_STATES:
+            continue
+        label = _cache.STATE_LABELS.get(at, name)
+        if label != "user_context":
+            named.append((label, _price_state(value)))
+        elif not unconfigured(value):
+            others.append((label, _price_state(value)))
+    return (*sorted(named, key=lambda state: state[0]), *others)
+
+
+def _lowering_mode() -> tuple[str, bool, bool] | None:
+    """The mode a kernel lowers in, as its price context states it (`_price_context_from`): an assumption's
+    generation, `interpreted` and `portable`, or, with none, the GPU the call is placed on, its own lowering
+    neither interpreted nor portable, as an assumption of that GPU states it; None off a GPU. A lowering
+    worker assuming the target its parent's own GPU states (`lowering_workers`) names its kernels as its
+    parent does, where the parent's unassumed context stated none and every kernel it was sent was lowered
+    again."""
+    from dew.nn.kernels import generation
+
+    found = generation.assumption()
+    if found is not None:
+        return found.generation, found.interpreted, found.portable
+    return (generation.device_generation(), False, False) if generation.backend() == "gpu" else None
 
 
 def unconfigured(value) -> bool:
