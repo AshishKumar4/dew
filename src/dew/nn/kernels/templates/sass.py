@@ -250,16 +250,31 @@ def _reused_register_a(instructions: list[str], labels: dict[str, int]) -> int:
     return reused
 
 
-def sass_findings_of(listing: str) -> tuple[str, ...]:
+def moved_against(listing: str, registers: int) -> tuple[str, ...]:
+    """Each setmaxnreg of nvdisasm's `listing` that moves a warp's registers against the `registers` a thread
+    of its kernel launches with: an allocation (USETMAXREG's ALLOC or TRY_ALLOC, PTX's `setmaxnreg.inc`) to
+    fewer, or a deallocation (`.dec`) to more, which PTX leaves undefined (ISA 9.7.21.5): a warp whose raise
+    asks below its count may spin in its try for registers no warp gives back. Each warp of a template's
+    kernel moves once, from the entry (`handoffs.Schedule.run`), so its launch's count is each move's
+    start."""
+    moves = ((kind, int(count, 0)) for kind, count in _RECONFIGURED.findall(listing))
+    return tuple(f"a setmaxnreg.{'dec' if kind == 'DEALLOC' else 'inc'} to {count} registers from the "
+                 f"{registers} a thread launches with" for kind, count in moves
+                 if (count > registers if kind == "DEALLOC" else count < registers))
+
+
+def sass_findings_of(listing: str, registers: int | None = None) -> tuple[str, ...]:
     """What nvdisasm's `listing` of a kernel breaks of the kernel challenge's SASS rules (row 4071, its
     harness/ptxas checks; notes/ptxas-re.md §2): an elect waterfall (a backward BRA.U.ANY) holding an R2UR, a
     copy issued lane by lane because ptxas could not prove its operand uniform; a warpgroup MMA writing
-    no register (`_dead_mma`), a product ptxas dropped as never read (row 4346); and a loop writing a
-    pending warpgroup MMA's register operand A (`_reused_register_a`, row 5416)."""
+    no register (`_dead_mma`), a product ptxas dropped as never read (row 4346); a loop writing a
+    pending warpgroup MMA's register operand A (`_reused_register_a`, row 5416); and, where the `registers`
+    a thread launches with are given, a setmaxnreg moving against them (`moved_against`)."""
+    moved = () if registers is None else moved_against(listing, registers)
     has_waterfall = "BRA.U.ANY" in listing and "R2UR" in listing
     has_wgmma = any(op in listing for op in WARPGROUP_MMAS)
     if not has_waterfall and not has_wgmma:
-        return ()
+        return moved
     instructions, labels, pending = [], {}, []
     for line in listing.splitlines():
         if label := _LABEL.match(line):
@@ -285,4 +300,4 @@ def sass_findings_of(listing: str) -> tuple[str, ...]:
         found.append(f"{dead} warpgroup MMA writing no register, its products dropped as never read")
     if reused:
         found.append(f"{reused} write to a warpgroup MMA's register operand A before its group retired")
-    return tuple(found)
+    return (*moved, *found)
