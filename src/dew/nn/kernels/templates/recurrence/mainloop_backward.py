@@ -2137,18 +2137,20 @@ def _system_back(a, k, v, dw, du, prefix: tuple, beta, taken, call: Call):
     chunk, vb = call.chunk, call.value_block
     width, value_width, family = call.width, call.value_width, call.family
     held, given = call.held, call.given
-    # The square's operand, a key block's and a value tile's, each shape's tile one (a chunk as wide as a
-    # key block, a value tile as wide as one).
-    shapes = (chunk, chunk), (chunk, call.block), (chunk, vb)
+    # The square's operand and a value tile's, each shape's tile one (a chunk as wide as a value tile): the
+    # keys and values the inverse's gradient takes are read as they are streamed.
+    shapes = (chunk, chunk), (chunk, vb)
     staged = list(dict.fromkeys(shapes))
 
     def program(at, a_ref, k_ref, v_ref, dw_ref, du_ref, *refs, streams, staging, landing):
         limbs = call.prefix_limbs
         prefix_refs, (beta_ref, *refs) = refs[:limbs], refs[limbs:]
-        column_refs, (_taken_ref, dl_ref, dv_ref, dbeta_ref) = refs[:limbs], refs[limbs:]
+        # The prefix and beta read as a row's vectors and again as a column's, each from an operand of its
+        # own: one ref loaded in both layouts is refused by a cp.async family's layout inference (an A100's).
+        column_refs, (beta_column_ref, _taken_ref, dl_ref, dv_ref, dbeta_ref) = refs[:limbs], refs[limbs:]
         n, h = at["chunks"], at["heads"]
         row, span = n * chunk, pl.ds(n * chunk, chunk)
-        square, keyed, valued = (staging[staged.index(shape)] for shape in shapes)
+        square, valued = (staging[staged.index(shape)] for shape in shapes)
         views = stream_views(lower=held.views(a_ref, row, chunk, h * chunk, chunk),
                              keys=given.views(k_ref, row, chunk, h // call.group * width, width),
                              values=given.views(v_ref, row, chunk, h * value_width, value_width),
@@ -2163,15 +2165,14 @@ def _system_back(a, k, v, dw, du, prefix: tuple, beta, taken, call: Call):
 
             beta = family.rows_of(beta_ref.at[h, span])
             lower = stream_tile(slots, "lower", held)
-            issue = Issuer(call, {"inverse_t": square, "inverse_l": square, "inverse_dx": keyed,
-                                  "inverse_du": valued})
+            issue = Issuer(call, {"inverse_t": square, "inverse_l": square})
             d_l = algebra.system_gradient(
                 lower, functools.partial(column, "keys", given),
                 width // call.block, functools.partial(value_column, "values", given), value_width // vb,
                 functools.partial(column, "w_grads", held), functools.partial(value_column, "u_grads", held),
                 beta, tuple(family.rows_of(ref.at[h, span]) for ref in prefix_refs), held.dtype, issue,
-                issue.summed, laid=tuple(family.columns_of(ref.at[h, span]) for ref in column_refs),
-                plain=call.plain_decays)
+                issue.summed_together, laid=tuple(family.columns_of(ref.at[h, span]) for ref in column_refs),
+                laid_beta=family.columns_of(beta_column_ref.at[h, span]), plain=call.plain_decays)
             held.store(dl_ref, d_l, row, chunk, h * chunk, chunk, family=family, smem=landing["square"])
             stored = block_stored(call, dv_ref, row, h * value_width, landing["block"], width=vb)
             family.vector_written(dbeta_ref.at[h, span], algebra.values_gradient(
@@ -2194,15 +2195,16 @@ def _system_back(a, k, v, dw, du, prefix: tuple, beta, taken, call: Call):
     overlapping = ((held_tile(call.given, chunk, vb) if value_width // vb > 2 else []) + [f32(chunk, 4)] * 2
                    if call.family.products_overlap else [])
     held_tiles = Held(phases=(
-        # In turn: the weights' and the values' gradients against the scaled keys and values read transposed
-        # ('inverse_dx', 'inverse_du'); then the masked gradient against the inverse read transposed and the
-        # inverse read transposed against its product ('inverse_l', 'inverse_t'; `algebra.system_gradient`).
-        [f32(chunk, chunk), f32(chunk, call.block),
-         *largest_live_set(
-             product_fragments(call, (held, chunk, call.block), (held, call.block, chunk),
-                               rhs_transposed=True, rhs_staged=True),
-             product_fragments(call, (held, chunk, call.value_block), (held, call.value_block, chunk),
-                               rhs_transposed=True, rhs_staged=True))],
+        # In turn: the weights' and the values' gradients against the keys and values read transposed as
+        # streamed, each sum its own accumulator ('inverse_dx', 'inverse_du'); then the masked gradient
+        # against the inverse read transposed and the inverse read transposed against its product
+        # ('inverse_l', 'inverse_t'; `algebra.system_gradient`).
+        [f32(chunk, chunk)] * 2
+        + largest_live_set(
+            product_fragments(call, (held, chunk, call.block), (held, call.block, chunk),
+                              rhs_transposed=True),
+            product_fragments(call, (held, chunk, call.value_block), (held, call.value_block, chunk),
+                              rhs_transposed=True)),
         # The adjoint's (`_wy_inverse_adjoint`): each product's fp32 sum beside the narrow one it read, then
         # its result beside the pairs' decays; four fp32 squares counted here overstate the need and refuse
         # the launch at every value block (row 13064).
@@ -2219,10 +2221,10 @@ def _system_back(a, k, v, dw, du, prefix: tuple, beta, taken, call: Call):
                 jax.ShapeDtypeStruct((call.heads, call.rows), jnp.float32))
     return launch_kernel(program, call, rows=1, out_type=out_type, grid=(call.chunks, call.heads),
                          grid_names=("chunks", "heads"), blocks=tiles, stages=1,
-                         live=chunk_liveness(6 + 2 * len(prefix)), steps=1, model=model, held=held_tiles,
-                         staging=staging_tiles(call.family, held, *staged),
+                         live=chunk_liveness(7 + 2 * len(prefix)), steps=1, model=model, held=held_tiles,
+                         staging=staging_tiles(call.family, held, *staged), together=(chunk,) * 2,
                          landing={"square": held.landing(chunk, chunk), "block": held.landing(chunk, vb)})(
-        a, k, v, dw, du, *prefix, beta, *prefix, taken)
+        a, k, v, dw, du, *prefix, beta, *prefix, beta, taken)
 
 
 @lowered_once
