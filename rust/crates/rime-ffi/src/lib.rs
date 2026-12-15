@@ -13,9 +13,9 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum FfiError {
     #[error(transparent)]
-    Facts(#[from] dew_facts::FactsError),
+    Facts(#[from] rime_facts::FactsError),
     #[error(transparent)]
-    Ptx(#[from] dew_ptx::PtxError),
+    Ptx(#[from] rime_ptx::PtxError),
     #[error("invalid kernel bundle wire format: {0}")]
     InvalidBundle(String),
     #[error("invalid launch descriptor: {0}")]

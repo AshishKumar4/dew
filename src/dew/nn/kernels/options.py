@@ -214,9 +214,9 @@ def text_digest(lowered: jax.stages.Lowered) -> str:
     held = _identity(lowered)
     with held.lock:
         if held.text is None:
-            from dew import _rust
+            from dew import _rime
 
-            held.text = _rust.blake3_domain_bytes("dew.program.text.v1", lowered.as_text().encode())
+            held.text = _rime.blake3_domain_bytes("dew.program.text.v1", lowered.as_text().encode())
         return held.text
 
 
@@ -230,7 +230,7 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     do not. Refused (`dew._stated.Unestablished`) where a tree holds a node no process names or the program
     calls a host callback (`host_callbacks`), which its text names by place alone: no file holds it, and each
     reader takes it as absent (`taken`) or, where it must keep it, refuses it naming why."""
-    from dew import _rust
+    from dew import _rime
     from dew.nn.kernels.templates import compiling
 
     if called := host_callbacks(lowered):
@@ -243,7 +243,7 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     stated_opts = compiling.option_key(lowered, options)
     held = "" if not constants(lowered) else f"\n{_constants_digest(lowered)}"
     payload = f"{text_digest(lowered)}\n{in_tree_digest}\n{out_tree_digest}\n{types}{stated_opts}{held}"
-    return _rust.blake3_domain_bytes("dew.program.digest.v2", payload.encode())
+    return _rime.blake3_domain_bytes("dew.program.digest.v2", payload.encode())
 
 
 def _constants_digest(lowered: jax.stages.Lowered) -> str:
@@ -253,7 +253,7 @@ def _constants_digest(lowered: jax.stages.Lowered) -> str:
     held = _identity(lowered)
     if held.constants is not None:
         return held.constants
-    from dew import _rust
+    from dew import _rime
 
     parts: list[str] = []
     for constant in constants(lowered):
@@ -262,12 +262,12 @@ def _constants_digest(lowered: jax.stages.Lowered) -> str:
                                 "hosts' devices, whose values this process cannot read to state it")
         keyed = jax.numpy.issubdtype(constant.dtype, jax.dtypes.prng_key)
         values = np.asarray(jax.random.key_data(constant) if keyed else constant)
-        parts.append(_rust.blake3_array_fingerprint(
+        parts.append(_rime.blake3_array_fingerprint(
             str(constant.dtype),
             [int(d) for d in values.shape],
             np.ascontiguousarray(values).tobytes(),
         ))
-    held.constants = _rust.blake3_domain_bytes("dew.program.consts.v2", "\0".join(parts).encode())
+    held.constants = _rime.blake3_domain_bytes("dew.program.consts.v2", "\0".join(parts).encode())
     return held.constants
 
 

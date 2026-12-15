@@ -12,7 +12,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum PtxError {
     #[error(transparent)]
-    Facts(#[from] dew_facts::FactsError),
+    Facts(#[from] rime_facts::FactsError),
     #[error("failed to execute {tool} at {path}: {source}")]
     ToolSpawn {
         tool: &'static str,

@@ -1,4 +1,4 @@
-"""Thin Python seam over Dew's native Rust compiler core (`_dew_core`, separate `dew-core` distribution).
+"""Thin Python seam over Rime (`_rime`, separate `dew-rime` distribution), Dew's native Rust compiler core.
 
 Zero import-time side effects: JAX FFI target registration happens on first call to `registered()`
 (also exposed via the `dew.kernel_wheels` entry-point group in `dew.training.ahead`).
@@ -16,7 +16,7 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-import _dew_core
+import _rime
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -24,40 +24,40 @@ from jax._src import core as jax_core
 from jax.core import ShapedArray
 from jax.sharding import Mesh, NamedSharding
 
-CANON_VERSION: int = _dew_core.CANON_VERSION
-REGION_IR_VERSION: int = _dew_core.REGION_IR_VERSION
-BUNDLE_SCHEMA_VERSION: int = _dew_core.BUNDLE_SCHEMA_VERSION
-LAUNCH_ABI_VERSION: int = _dew_core.LAUNCH_ABI_VERSION
-CUDA_TARGET_NAME: str = _dew_core.CUDA_TARGET_NAME
-CPU_ABI_TARGET_NAME: str = _dew_core.CPU_ABI_TARGET_NAME
-GEMM_BF16_LEAF_SYMBOL: str = _dew_core.GEMM_BF16_LEAF_SYMBOL
-GEMM_LEAF_TILE: int = _dew_core.GEMM_LEAF_TILE
-GEMM_LEAF_SMEM_BYTES: int = _dew_core.GEMM_LEAF_SMEM_BYTES
-FLAG_ACCUMULATE_INPLACE: int = _dew_core.FLAG_ACCUMULATE_INPLACE
-FLAG_TRANSPOSE_A: int = _dew_core.FLAG_TRANSPOSE_A
-FLAG_TRANSPOSE_B: int = _dew_core.FLAG_TRANSPOSE_B
+CANON_VERSION: int = _rime.CANON_VERSION
+REGION_IR_VERSION: int = _rime.REGION_IR_VERSION
+BUNDLE_SCHEMA_VERSION: int = _rime.BUNDLE_SCHEMA_VERSION
+LAUNCH_ABI_VERSION: int = _rime.LAUNCH_ABI_VERSION
+CUDA_TARGET_NAME: str = _rime.CUDA_TARGET_NAME
+CPU_ABI_TARGET_NAME: str = _rime.CPU_ABI_TARGET_NAME
+GEMM_BF16_LEAF_SYMBOL: str = _rime.GEMM_BF16_LEAF_SYMBOL
+GEMM_LEAF_TILE: int = _rime.GEMM_LEAF_TILE
+GEMM_LEAF_SMEM_BYTES: int = _rime.GEMM_LEAF_SMEM_BYTES
+FLAG_ACCUMULATE_INPLACE: int = _rime.FLAG_ACCUMULATE_INPLACE
+FLAG_TRANSPOSE_A: int = _rime.FLAG_TRANSPOSE_A
+FLAG_TRANSPOSE_B: int = _rime.FLAG_TRANSPOSE_B
 
-CanonSession = _dew_core.CanonSession
-RegionBuilder = _dew_core.RegionBuilder
+CanonSession = _rime.CanonSession
+RegionBuilder = _rime.RegionBuilder
 
-blake3_array_fingerprint = _dew_core.blake3_array_fingerprint
-blake3_domain_bytes = _dew_core.blake3_domain_bytes
-derive_target_artifact_key = _dew_core.derive_target_artifact_key
-fresh_local_exec_key = _dew_core.fresh_local_exec_key
-emit_gemm_bf16_leaf = _dew_core.emit_gemm_bf16_leaf
-probe_ptxas_binary = _dew_core.probe_ptxas_binary
-assemble_and_inspect = _dew_core.assemble_and_inspect
-inspect_cubin_bytes = _dew_core.inspect_cubin_bytes
-install_verified_image = _dew_core.install_verified_image
-encode_launch_descriptor = _dew_core.encode_launch_descriptor
-extract_ir_image_digests = _dew_core.extract_ir_image_digests
-export_kernel_bundle = _dew_core.export_kernel_bundle
-install_kernel_bundle = _dew_core.install_kernel_bundle
-inspect_kernel_bundle = _dew_core.inspect_kernel_bundle
-clear_image_registry = _dew_core.clear_image_registry
-image_registry_count = _dew_core.image_registry_count
-reset_ffi_probe = _dew_core.reset_ffi_probe
-ffi_probe_snapshot = _dew_core.ffi_probe_snapshot
+blake3_array_fingerprint = _rime.blake3_array_fingerprint
+blake3_domain_bytes = _rime.blake3_domain_bytes
+derive_target_artifact_key = _rime.derive_target_artifact_key
+fresh_local_exec_key = _rime.fresh_local_exec_key
+emit_gemm_bf16_leaf = _rime.emit_gemm_bf16_leaf
+probe_ptxas_binary = _rime.probe_ptxas_binary
+assemble_and_inspect = _rime.assemble_and_inspect
+inspect_cubin_bytes = _rime.inspect_cubin_bytes
+install_verified_image = _rime.install_verified_image
+encode_launch_descriptor = _rime.encode_launch_descriptor
+extract_ir_image_digests = _rime.extract_ir_image_digests
+export_kernel_bundle = _rime.export_kernel_bundle
+install_kernel_bundle = _rime.install_kernel_bundle
+inspect_kernel_bundle = _rime.inspect_kernel_bundle
+clear_image_registry = _rime.clear_image_registry
+image_registry_count = _rime.image_registry_count
+reset_ffi_probe = _rime.reset_ffi_probe
+ffi_probe_snapshot = _rime.ffi_probe_snapshot
 
 
 @dataclasses.dataclass(frozen=True)
@@ -145,7 +145,7 @@ def _scratch_dir(explicit: str | Path | None = None) -> Path:
 
 
 def _register_bundle(name: str, platform: str, *, include_record: bool) -> None:
-    capsule = _dew_core.ffi_handler_capsule(name)
+    capsule = _rime.ffi_handler_capsule(name)
     # Register all execution stages explicitly so XLA invokes INSTANTIATE, PREPARE, INITIALIZE,
     # EXECUTE (and RECORD on CUDA when supported by the pinned JAX wheel).
     stages: dict[str, object] = {
@@ -292,7 +292,7 @@ def gemm_bf16_leaf(
 ) -> jax.Array:
     """Invokes the Vertical Slice #1 BF16 GEMM leaf through XLA FFI with content-addressed dedup.
 
-    Call sites carry only a ~130 B `dew_launch_desc` attribute (full 32-byte `image_digest` +
+    Call sites carry only a ~130 B `rime_launch_desc` attribute (full 32-byte `image_digest` +
     launch metadata); XLA's `input_layouts`, `output_layouts`, and `input_output_aliases` remain
     authoritative.
     """
@@ -370,7 +370,7 @@ def gemm_bf16_leaf(
         output_layouts=c_layout,
         input_output_aliases=aliases,
     )
-    return call(*operands, dew_launch_desc=launch_desc)
+    return call(*operands, rime_launch_desc=launch_desc)
 
 
 def bundle_for_compiled(compiled: jax.stages.Compiled) -> bytes | None:

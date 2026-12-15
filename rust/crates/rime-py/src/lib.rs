@@ -1,32 +1,32 @@
-//! Thin PyO3 `abi3-py312` bridge (`_dew_core`) exposing Dew's Rust compiler core and XLA FFI
-//! handlers to Python with zero compile-time CUDA or `jaxlib` linkage.
+//! Thin PyO3 `abi3-py312` bridge (`_rime`) exposing Rime (Dew's Rust compiler core) and its XLA
+//! FFI handlers to Python with zero compile-time CUDA or `jaxlib` linkage.
 
 use std::ffi::c_void;
 use std::path::Path;
 
-use dew_canon::framing::{DigestWriter, from_hex, to_hex};
-use dew_canon::graph::{CANON_VERSION, CanonArena, NodeId, NodeKind};
-use dew_canon::keys::{ArtifactRecipe, LocalExecKey, SemanticKey, TargetArtifactKey};
-use dew_canon::region::{
+use rime_canon::framing::{DigestWriter, from_hex, to_hex};
+use rime_canon::graph::{CANON_VERSION, CanonArena, NodeId, NodeKind};
+use rime_canon::keys::{ArtifactRecipe, LocalExecKey, SemanticKey, TargetArtifactKey};
+use rime_canon::region::{
     Atom, Aval, AvalId, AxisMode, ConstBinding, EqnNode, MeshAxis, OpaqueBoundary,
     OpaqueBoundaryId, OpaqueKind, REGION_IR_VERSION, RegionArena, RegionBody, RegionId, VarId,
 };
-use dew_facts::{AssemblerFingerprint, TargetSm};
-use dew_ffi::bundle::{
+use rime_facts::{AssemblerFingerprint, TargetSm};
+use rime_ffi::bundle::{
     BUNDLE_SCHEMA_VERSION, ImageEntry, KernelBundle, LAUNCH_ABI_VERSION, LaunchDescriptor,
     extract_digests_from_ir_text, parse_digest_hex,
 };
-use dew_ffi::handler::{
-    CPU_ABI_TARGET_NAME, CUDA_TARGET_NAME, dew_rust_cpu_abi_handler, dew_rust_cuda_handler,
-    probe_snapshot, reset_probe_counters,
+use rime_ffi::handler::{
+    CPU_ABI_TARGET_NAME, CUDA_TARGET_NAME, probe_snapshot, reset_probe_counters,
+    rime_cpu_abi_handler, rime_cuda_handler,
 };
-use dew_ffi::registry;
-use dew_ptx::cubin::{audit_sass, inspect_cubin};
-use dew_ptx::leaf::{
+use rime_ffi::registry;
+use rime_ptx::cubin::{audit_sass, inspect_cubin};
+use rime_ptx::leaf::{
     FLAG_ACCUMULATE_INPLACE, FLAG_TRANSPOSE_A, FLAG_TRANSPOSE_B, GEMM_BF16_LEAF_SYMBOL,
     GEMM_LEAF_SMEM_BYTES, GEMM_LEAF_TILE, emit_gemm_bf16_leaf_ptx,
 };
-use dew_ptx::ptxas::{assemble_ptx, fingerprint_ptxas};
+use rime_ptx::ptxas::{assemble_ptx, fingerprint_ptxas};
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -565,9 +565,9 @@ fn image_registry_count() -> usize {
 #[pyfunction]
 fn ffi_handler_capsule<'py>(py: Python<'py>, target_name: &str) -> PyResult<Bound<'py, PyAny>> {
     let ptr: *mut c_void = match target_name {
-        CUDA_TARGET_NAME => dew_rust_cuda_handler as *const () as *mut c_void,
-        CPU_ABI_TARGET_NAME => dew_rust_cpu_abi_handler as *const () as *mut c_void,
-        other => return Err(val_err(format!("unknown Dew Rust FFI target {other:?}"))),
+        CUDA_TARGET_NAME => rime_cuda_handler as *const () as *mut c_void,
+        CPU_ABI_TARGET_NAME => rime_cpu_abi_handler as *const () as *mut c_void,
+        other => return Err(val_err(format!("unknown Rime FFI target {other:?}"))),
     };
     // SAFETY: `ptr` is a static `extern "C"` XLA FFI handler pointer valid for the process
     // lifetime, and the C literal lives in static memory so it outlives the capsule.
@@ -607,7 +607,7 @@ fn ffi_probe_snapshot<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
 }
 
 #[pymodule]
-fn _dew_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CANON_VERSION", CANON_VERSION)?;
     m.add("REGION_IR_VERSION", REGION_IR_VERSION)?;
     m.add("BUNDLE_SCHEMA_VERSION", BUNDLE_SCHEMA_VERSION)?;

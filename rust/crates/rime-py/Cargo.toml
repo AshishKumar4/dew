@@ -1,12 +1,12 @@
 [package]
-name = "dew-py"
+name = "rime-py"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
 [lib]
-name = "_dew_core"
+name = "_rime"
 crate-type = ["cdylib"]
 test = false
 doctest = false
@@ -17,10 +17,10 @@ extension-module = ["pyo3/extension-module"]
 
 [dependencies]
 blake3.workspace = true
-dew-canon = { path = "../dew-canon" }
-dew-facts = { path = "../dew-facts" }
-dew-ffi = { path = "../dew-ffi" }
-dew-ptx = { path = "../dew-ptx" }
+rime-canon = { path = "../rime-canon" }
+rime-facts = { path = "../rime-facts" }
+rime-ffi = { path = "../rime-ffi" }
+rime-ptx = { path = "../rime-ptx" }
 pyo3.workspace = true
 
 [lints]

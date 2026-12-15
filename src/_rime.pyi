@@ -1,4 +1,4 @@
-"""Static type stubs for Dew's native Rust PyO3 extension (`_dew_core`)."""
+"""Static type stubs for Rime (`_rime`), Dew's native Rust PyO3 compiler core."""
 
 from collections.abc import Sequence
 from typing import TypedDict

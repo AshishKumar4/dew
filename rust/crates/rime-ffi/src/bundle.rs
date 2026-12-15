@@ -11,8 +11,8 @@
 
 use std::collections::BTreeMap;
 
-use dew_canon::framing::{from_hex, to_hex};
-use dew_facts::TargetSm;
+use rime_canon::framing::{from_hex, to_hex};
+use rime_facts::TargetSm;
 
 use crate::FfiError;
 
@@ -20,7 +20,7 @@ use crate::FfiError;
 pub const BUNDLE_SCHEMA_VERSION: u32 = 1;
 pub const LAUNCH_ABI_VERSION: u32 = 1;
 
-const BUNDLE_MAGIC: &[u8; 8] = b"DEWKB001";
+const BUNDLE_MAGIC: &[u8; 8] = b"RIMEKB01";
 const LAUNCH_MAGIC: &[u8; 4] = b"DWLD";
 
 /// One deduplicated compiled kernel binary inside a `KernelBundle`.
@@ -48,8 +48,8 @@ impl ImageEntry {
                 computed: to_hex(&computed),
             });
         }
-        // Verify ELF64 magic and structure via `dew_ptx::cubin::inspect_cubin`.
-        dew_ptx::cubin::inspect_cubin(&self.cubin)?;
+        // Verify ELF64 magic and structure via `rime_ptx::cubin::inspect_cubin`.
+        rime_ptx::cubin::inspect_cubin(&self.cubin)?;
         Ok(())
     }
 }
@@ -165,7 +165,7 @@ impl KernelBundle {
     }
 }
 
-/// Compact per-call-site launch descriptor carried as an HLO FFI attribute (`dew_launch_desc`).
+/// Compact per-call-site launch descriptor carried as an HLO FFI attribute (`rime_launch_desc`).
 /// Contains ZERO CUBIN bytes, ZERO filesystem paths, and ZERO process handles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchDescriptor {
@@ -286,11 +286,11 @@ impl LaunchDescriptor {
     }
 }
 
-/// Scans serialized HLO / StableHLO text for `dew_launch_desc` hex descriptors and returns the
+/// Scans serialized HLO / StableHLO text for `rime_launch_desc` hex descriptors and returns the
 /// deduplicated set of referenced 32-byte `image_digest`s.
 pub fn extract_digests_from_ir_text(text: &str) -> Result<Vec<[u8; 32]>, FfiError> {
     let mut found = std::collections::BTreeSet::new();
-    // Look for hex-encoded `LAUNCH_MAGIC` (`44574c44` = "DWLD") inside `dew_launch_desc` attrs.
+    // Look for hex-encoded `LAUNCH_MAGIC` (`44574c44` = "DWLD") inside `rime_launch_desc` attrs.
     let needle = "44574c44";
     let mut offset = 0usize;
     while let Some(pos) = text[offset..].find(needle) {
@@ -408,7 +408,7 @@ mod tests {
             flags: 0,
             expected_args: 2,
             expected_rets: 1,
-            entry_symbol: "dew_gemm_bf16_leaf".into(),
+            entry_symbol: "rime_gemm_bf16_leaf".into(),
         };
         let raw = desc.encode_bytes();
         assert!(raw.len() < 160, "launch descriptor bloated: {} B", raw.len());
@@ -417,8 +417,8 @@ mod tests {
         assert_eq!(decoded, desc);
 
         let fake_hlo = format!(
-            "custom-call(a, b), backend_config={{dew_launch_desc = \"{hex}\"}}\n\
-             custom-call(c, d), backend_config={{dew_launch_desc = \"{hex}\"}}"
+            "custom-call(a, b), backend_config={{rime_launch_desc = \"{hex}\"}}\n\
+             custom-call(c, d), backend_config={{rime_launch_desc = \"{hex}\"}}"
         );
         let digests = extract_digests_from_ir_text(&fake_hlo).unwrap();
         assert_eq!(digests, vec![[0xab; 32]]);

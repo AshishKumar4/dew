@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use dew_facts::{AssemblerFingerprint, FactsError, TargetSm};
+use rime_facts::{AssemblerFingerprint, FactsError, TargetSm};
 
 use crate::PtxError;
 use crate::cubin::{CubinInfo, inspect_cubin};

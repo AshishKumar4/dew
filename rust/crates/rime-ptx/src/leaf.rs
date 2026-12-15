@@ -5,17 +5,17 @@
 //! takes a 32-byte aligned by-value `HostValue` metadata struct (exercising the exact by-value
 //! host parameter ABI used by `CUtensorMap`), and uses dynamic shared memory tiling (`16x16`).
 
-use dew_facts::{FactsError, TargetSm};
+use rime_facts::{FactsError, TargetSm};
 
 use crate::PtxError;
 
 /// Entry symbol of the Vertical Slice #1 BF16 GEMM leaf kernel.
-pub const GEMM_BF16_LEAF_SYMBOL: &str = "dew_gemm_bf16_leaf";
+pub const GEMM_BF16_LEAF_SYMBOL: &str = "rime_gemm_bf16_leaf";
 
 /// Tile edge length (`16x16` threads per block = 256 threads, 1024 B dynamic SMEM).
 pub const GEMM_LEAF_TILE: u32 = 16;
 
-/// Dynamic shared memory bytes required by `dew_gemm_bf16_leaf` (2 x 16x16 bf16 tiles = 1024 B).
+/// Dynamic shared memory bytes required by `rime_gemm_bf16_leaf` (2 x 16x16 bf16 tiles = 1024 B).
 pub const GEMM_LEAF_SMEM_BYTES: u32 = 2 * GEMM_LEAF_TILE * GEMM_LEAF_TILE * 2;
 
 /// Flag bits in `GemmLeafMeta::flags`.
@@ -23,7 +23,7 @@ pub const FLAG_ACCUMULATE_INPLACE: u32 = 1 << 0;
 pub const FLAG_TRANSPOSE_A: u32 = 1 << 1;
 pub const FLAG_TRANSPOSE_B: u32 = 1 << 2;
 
-/// By-value 32-byte host metadata struct passed to `dew_gemm_bf16_leaf` as an XLA FFI `HostValue`.
+/// By-value 32-byte host metadata struct passed to `rime_gemm_bf16_leaf` as an XLA FFI `HostValue`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C, align(16))]
 pub struct GemmLeafMeta {
@@ -40,7 +40,7 @@ pub struct GemmLeafMeta {
 const _: () = assert!(std::mem::size_of::<GemmLeafMeta>() == 32);
 const _: () = assert!(std::mem::align_of::<GemmLeafMeta>() == 16);
 
-/// Emits pure-Rust PTX source for `dew_gemm_bf16_leaf` targeting an explicit CUDA `TargetSm`.
+/// Emits pure-Rust PTX source for `rime_gemm_bf16_leaf` targeting an explicit CUDA `TargetSm`.
 pub fn emit_gemm_bf16_leaf_ptx(target: TargetSm) -> Result<String, PtxError> {
     let arch = target
         .ptx_arch_name()

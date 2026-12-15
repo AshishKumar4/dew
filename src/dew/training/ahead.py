@@ -263,10 +263,10 @@ class Executable:
         (`kernel_bundle`, multiplicity 1 per digest), as a file holds them (`filed`); refused
         (ValueError) where a tree holds what no file holds, so a file that would hold it is never written
         short."""
-        from dew import _rust
+        from dew import _rime
 
         executable, in_tree, out_tree = serialize_executable.serialize(compiled)
-        bundle = _rust.bundle_for_compiled(compiled)
+        bundle = _rime.bundle_for_compiled(compiled)
         held = Executable(executable, (in_tree, out_tree), compiled_memory(compiled), bundle)
         try:
             filed(held)
@@ -282,10 +282,10 @@ class Executable:
         with measured("deserialized"):
             _wheel_targets_registered()
             if self.kernel_bundle is not None:
-                from dew import _rust
+                from dew import _rime
 
-                _rust.registered()
-                _rust.install_kernel_bundle(self.kernel_bundle)
+                _rime.registered()
+                _rime.install_kernel_bundle(self.kernel_bundle)
             in_tree, out_tree = self.trees
             loaded = serialize_executable.deserialize_and_load(
                 self.executable, in_tree, out_tree, backend=devices[0].client, execution_devices=devices)

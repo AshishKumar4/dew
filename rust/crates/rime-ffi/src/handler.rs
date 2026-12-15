@@ -1,10 +1,10 @@
 //! Pure-Rust XLA FFI v0.5 handlers for:
-//! 1. `dew_rust_kernel_launch` (CUDA): probes XLA `4816cb78`'s `KernelRegistry` (ext 130, exact 0.6)
+//! 1. `rime_kernel_launch` (CUDA): probes XLA `4816cb78`'s `KernelRegistry` (ext 130, exact 0.6)
 //!    and `Record` (ext 128, exact 0.7) extensions, verifies full 32-byte image digest in
 //!    `INSTANTIATE`, registers CUBIN once per executable/device in `INITIALIZE`, launches via
 //!    `KernelRegistry::launch_kernel` with `HostValue` by-value metadata in `EXECUTE`, and records
 //!    command buffers via `RecordApi` in `RECORD`.
-//! 2. `dew_rust_abi_verify_cpu` (CPU): runs the exact same `INSTANTIATE` / `INITIALIZE` / `EXECUTE`
+//! 2. `rime_cpu_abi_handler` (CPU): runs the exact same `INSTANTIATE` / `INITIALIZE` / `EXECUTE`
 //!    LaunchDescriptor + verified `ImageRegistry` + layout/alias validation pipeline on CPU CI,
 //!    verifying donated in-place buffer pointer aliasing (`rets[0].data == args[2].data`) and
 //!    computing exact BF16->FP32->BF16 GEMM reference arithmetic on CPU buffers.
@@ -15,15 +15,15 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use dew_ptx::leaf::{FLAG_ACCUMULATE_INPLACE, FLAG_TRANSPOSE_A, FLAG_TRANSPOSE_B, GemmLeafMeta};
+use rime_ptx::leaf::{FLAG_ACCUMULATE_INPLACE, FLAG_TRANSPOSE_A, FLAG_TRANSPOSE_B, GemmLeafMeta};
 
 use crate::bundle::{ImageEntry, LaunchDescriptor};
 use crate::registry;
 use crate::xla_c_api::*;
 use crate::xla_struct_size;
 
-pub const CUDA_TARGET_NAME: &str = "dew_rust_kernel_launch";
-pub const CPU_ABI_TARGET_NAME: &str = "dew_rust_abi_verify_cpu";
+pub const CUDA_TARGET_NAME: &str = "rime_kernel_launch";
+pub const CPU_ABI_TARGET_NAME: &str = "rime_cpu_abi_handler";
 
 /// Diagnostic telemetry captured during CUDA plugin extension probing.
 #[derive(Debug, Clone, Copy, Default)]
@@ -117,7 +117,7 @@ unsafe fn ensure_state_type_id(api: *const XLA_FFI_Api) -> Result<XLA_FFI_TypeId
             make_error(api, XLA_FFI_ERR_INTERNAL, "XLA_FFI_Type_Register missing")
         });
     };
-    let name_bytes = b"dew.ffi.SiteState.v1";
+    let name_bytes = b"rime.ffi.SiteState.v1";
     let mut type_id = XLA_FFI_TypeId { type_id: 0 };
     let type_info = XLA_FFI_TypeInfo {
         struct_size: xla_struct_size!(XLA_FFI_TypeInfo, deleter),
@@ -149,7 +149,7 @@ unsafe fn make_error(api: *const XLA_FFI_Api, code: i32, msg: &str) -> *mut XLA_
     let Some(create_fn) = (unsafe { (*api).error_create }) else {
         return ptr::null_mut();
     };
-    let cmsg = CString::new(msg).unwrap_or_else(|_| CString::new("dew-ffi error").unwrap());
+    let cmsg = CString::new(msg).unwrap_or_else(|_| CString::new("rime-ffi error").unwrap());
     let mut args = XLA_FFI_Error_Create_Args {
         struct_size: xla_struct_size!(XLA_FFI_Error_Create_Args, errc),
         extension_start: ptr::null_mut(),
@@ -189,7 +189,7 @@ unsafe fn handle_metadata_probe(frame: *mut XLA_FFI_CallFrame, traits: u32) -> b
     false
 }
 
-/// Extracts `dew_launch_desc` attribute (supports UTF-8 hex STRING or U8 ARRAY).
+/// Extracts `rime_launch_desc` attribute (supports UTF-8 hex STRING or U8 ARRAY).
 unsafe fn parse_launch_desc_attr(frame: *mut XLA_FFI_CallFrame) -> Result<LaunchDescriptor, String> {
     let attrs = unsafe { &(*frame).attrs };
     let count = attrs.size.max(0) as usize;
@@ -197,7 +197,7 @@ unsafe fn parse_launch_desc_attr(frame: *mut XLA_FFI_CallFrame) -> Result<Launch
         let name_span = unsafe { *attrs.names.add(i) };
         let name_slice =
             unsafe { std::slice::from_raw_parts((*name_span).ptr as *const u8, (*name_span).len) };
-        if name_slice != b"dew_launch_desc" {
+        if name_slice != b"rime_launch_desc" {
             continue;
         }
         let attr_type = unsafe { *attrs.types.add(i) };
@@ -206,21 +206,21 @@ unsafe fn parse_launch_desc_attr(frame: *mut XLA_FFI_CallFrame) -> Result<Launch
             let span = val_ptr as *const XLA_FFI_ByteSpan;
             let raw = unsafe { std::slice::from_raw_parts((*span).ptr as *const u8, (*span).len) };
             let hex = std::str::from_utf8(raw)
-                .map_err(|_| "dew_launch_desc attribute is not valid UTF-8".to_string())?;
+                .map_err(|_| "rime_launch_desc attribute is not valid UTF-8".to_string())?;
             return LaunchDescriptor::decode_hex(hex).map_err(|e| e.to_string());
         }
         if attr_type == XLA_FFI_ATTR_ARRAY {
             let arr = val_ptr as *const XLA_FFI_Array;
             let dtype = unsafe { (*arr).dtype };
             if dtype != XLA_FFI_DTYPE_U8 {
-                return Err(format!("dew_launch_desc array has dtype {dtype}, expected U8"));
+                return Err(format!("rime_launch_desc array has dtype {dtype}, expected U8"));
             }
             let raw = unsafe { std::slice::from_raw_parts((*arr).data as *const u8, (*arr).size) };
             return LaunchDescriptor::decode_bytes(raw).map_err(|e| e.to_string());
         }
-        return Err(format!("dew_launch_desc has unsupported attr type {attr_type}"));
+        return Err(format!("rime_launch_desc has unsupported attr type {attr_type}"));
     }
-    Err("missing required FFI attribute `dew_launch_desc`".into())
+    Err("missing required FFI attribute `rime_launch_desc`".into())
 }
 
 /// Common `INSTANTIATE` stage shared by both CUDA and CPU ABI handlers.
@@ -314,7 +314,7 @@ unsafe fn get_site_state<'a>(
             make_error(
                 api,
                 XLA_FFI_ERR_FAILED_PRECONDITION,
-                "dew-ffi SiteState not instantiated before execute/initialize",
+                "rime-ffi SiteState not instantiated before execute/initialize",
             )
         });
     }
@@ -458,7 +458,7 @@ unsafe fn extract_gemm_buffers_and_meta(
 }
 
 /// CUDA XLA FFI v0.5 handler bundle (`INSTANTIATE`, `PREPARE`, `INITIALIZE`, `EXECUTE`, `RECORD`).
-pub unsafe extern "C" fn dew_rust_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+pub unsafe extern "C" fn rime_cuda_handler(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
     let traits =
         XLA_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE | XLA_FFI_HANDLER_TRAITS_INSTANTIATE_CONCURRENTLY;
     if unsafe { handle_metadata_probe(frame, traits) } {
@@ -809,7 +809,7 @@ pub unsafe extern "C" fn dew_rust_cuda_handler(frame: *mut XLA_FFI_CallFrame) ->
 /// `INSTANTIATE` image-digest + ELF64 CUBIN verification, `SiteState` lifecycle, buffer
 /// donation aliasing check (`rets[0].data == args[2].data`), and transposed layout indexing
 /// directly on CPU workers (distinct from real GPU CUBIN execution).
-pub unsafe extern "C" fn dew_rust_cpu_abi_handler(
+pub unsafe extern "C" fn rime_cpu_abi_handler(
     frame: *mut XLA_FFI_CallFrame,
 ) -> *mut XLA_FFI_Error {
     let traits = XLA_FFI_HANDLER_TRAITS_INSTANTIATE_CONCURRENTLY;

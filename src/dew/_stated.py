@@ -6,7 +6,7 @@ and what holds a data step's own code (`dew.data.plan.StepIdentity`), which read
 This module owns the Python reflection and policy boundary (modules, MROs, closures, bytecode reads,
 generated fields, `known`/`installed`/`_ENTRY` contexts, and `Unestablished` refusals) using an explicit
 iterative stack (no host recursion depth limit). Graph interning, SCC decomposition, acyclic Merkle DAG
-hashing, and local-ordinal cyclic topology encoding run in Rust (`dew._rust.CanonSession`) in O(V + E + B).
+hashing, and local-ordinal cyclic topology encoding run in Rime (`dew._rime.CanonSession`) in O(V + E + B).
 """
 
 from __future__ import annotations
@@ -34,10 +34,10 @@ from jax.experimental.layout import Format, Layout
 from jaxlib import xla_client
 from jaxlib._jax import PjitFunction
 
-from dew import _rust, _sources
+from dew import _rime, _sources
 from dew._records import JSON
 
-# NodeKind tags matching `rust/crates/dew-canon/src/graph.rs`.
+# NodeKind tags matching `rust/crates/rime-canon/src/graph.rs`.
 _K_NULL = 0
 _K_BOOL = 1
 _K_INT = 2
@@ -178,7 +178,7 @@ def _code(code: types.CodeType) -> str:
     read = (code.co_code.hex(), constants, code.co_names, code.co_varnames, code.co_freevars,
             code.co_cellvars, code.co_argcount, code.co_posonlyargcount, code.co_kwonlyargcount,
             code.co_flags)
-    digest = _CODES[code] = _rust.blake3_domain_bytes("dew.pycode.v1", repr(read).encode())
+    digest = _CODES[code] = _rime.blake3_domain_bytes("dew.pycode.v1", repr(read).encode())
     return digest
 
 
@@ -319,7 +319,7 @@ def _array_leaf(value: np.generic | np.ndarray, at: str) -> tuple[int, bytes]:
         raise Unestablished(
             f"{at}: an array of {raw_array.dtype} holds pointers, whose bytes fingerprint nothing"
         )
-    digest_hex = _rust.blake3_array_fingerprint(
+    digest_hex = _rime.blake3_array_fingerprint(
         str(raw_array.dtype),
         [int(dim) for dim in raw_array.shape],
         np.ascontiguousarray(raw_array).tobytes(),
@@ -336,7 +336,7 @@ def _data_leaf(value, at: str) -> tuple[int, bytes] | None:
     if type(value) is complex:
         return _K_COMPLEX_BITS, f"{value.real.hex()}|{value.imag.hex()}".encode()
     if type(value) is bytes:
-        return _K_BYTES, _rust.blake3_domain_bytes("dew.bytes.v1", value).encode()
+        return _K_BYTES, _rime.blake3_domain_bytes("dew.bytes.v1", value).encode()
     if isinstance(value, np.dtype):
         return _K_DTYPE, str(value).encode()
     return None
@@ -552,7 +552,7 @@ class _CanonWalker:
         self.installed = installed
         self.outer_program_type = OuterProgram
         self.pytreedef_type = type(jax.tree.structure(()))
-        self.session = _rust.CanonSession()
+        self.session = _rime.CanonSession()
         self.pinned: list = []
         self.ctx_ids: dict[tuple[bool, int, frozenset[str]], int] = {}
         self.stack: list[tuple] = []
@@ -949,7 +949,7 @@ def stated_with_stats(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *
 
 def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed: bool = False) -> JSON:
     """`value` as a canonical versioned identity string (`canon:v2:<blake3>`) equal in every process that
-    holds an equal value, computed in `O(V + E + B)` via Rust `dew._rust.CanonSession`."""
+    holds an equal value, computed in `O(V + E + B)` via Rime (`dew._rime.CanonSession`)."""
     digest, _ = stated_with_stats(value, at, known, installed=installed)
     return digest
 

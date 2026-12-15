@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
-use dew_canon::framing::to_hex;
+use rime_canon::framing::to_hex;
 
 use crate::FfiError;
 use crate::bundle::{ImageEntry, KernelBundle};

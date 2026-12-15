@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use dew_facts::{AssemblerFingerprint, TargetSm};
+use rime_facts::{AssemblerFingerprint, TargetSm};
 
 use crate::framing::{DigestWriter, to_hex};
 
