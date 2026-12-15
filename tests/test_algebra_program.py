@@ -375,6 +375,24 @@ def test_a_program_the_rules_cannot_rewrite_is_kept_as_traced(tmp_path, monkeypa
     assert kept >= 1 and len(read) == kept == hits and wrote >= kept, (kept, len(read), wrote, hits)
 
 
+def test_like_bodies_reading_and_writing_refs_key_alike():
+    """Two traces of one body that reads and writes a ref of its own, whose effects name each trace's own
+    variable, key alike, the whole-body reuse key and the portable digest a stored derivation is named by."""
+    def traced():
+        def accumulated(x):
+            ref = jax.new_ref(jnp.zeros_like(x))
+            ref[...] += x
+            ref[...] += jnp.tanh(ref[...])
+            return ref[...]
+        return jax.make_jaxpr(accumulated)(jnp.ones((4, 8)))
+
+    first, second = traced(), traced()
+    assert any(equation.effects for equation in first.eqns), first
+    assert terms.body_key(first) == terms.body_key(second) is not None
+    (digest, opaques), (other, other_opaques) = terms.jaxpr_digest(first), terms.jaxpr_digest(second)
+    assert (digest, opaques) == (other, other_opaques)
+
+
 @jax.jit
 def _layer(x, w):
     """A jitted layer a model calls at each of its call sites: one body JAX shares across them."""
