@@ -1250,6 +1250,26 @@ def test_a_combined_grouped_gemm_holds_every_order(kernel, form):
                         plain_fn=plain, taking=BOUND_ORDERS)
 
 
+def test_a_packed_combined_grouped_gemm_starts_each_tokens_sum_from_its_initial():
+    """A packed bank's grouped gemm (`NvFp4`, `gemm._packed_gemm`, through `templates.gemm.scattered`) given a
+    `combined.Combined` holding an `initial` addend: each token's sum starts from it, as the combine of the
+    product's own rows does (`combined.weighted`), none of it dropped on the packed route."""
+    from dew.nn.kernels import combined
+    from dew.nn.kernels.formats import NvFp4
+
+    inverse = jnp.argsort(ROUTES).astype(jnp.int32)
+    sizes = jnp.asarray([2, 3, 1], jnp.int32)
+    rows, initial, matrices = normal_draw(17006, (6, 32), (3, 32), (3, 32, 32))
+    (weights,) = normal_draw(17007, (3, 2))
+    bank = NvFp4.quantized(matrices)
+    scales = weights.ravel()[ROUTES]
+    joined = combined.Combined(jnp.asarray(ROUTES), inverse.reshape(3, 2), weights, scales, initial)
+    got = gemm.gemm(rows, bank, sizes, out_dtype=jnp.float32, scatter=joined)
+    own = gemm.gemm(rows, bank, sizes, out_dtype=jnp.float32)
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(combined.weighted(
+        own, inverse.reshape(3, 2), weights, initial)))
+
+
 @pytest.mark.parametrize("kernel", ROUTED_KERNELS)
 def test_a_combined_grouped_gemms_routes_weights_differentiated_alone_take_their_gradient(kernel):
     """`gemm.gemm` of a `combined.Combined` scatter, its rows and matrices held (a router's weights' gradient
