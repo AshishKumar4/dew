@@ -1681,15 +1681,23 @@ def price_context(*, _trace: TraceContext | None = None, provenance: bool = True
     return _price_context_from(trace, names, provenance)
 
 
-@functools.lru_cache(maxsize=64)
-def _price_context_from(trace: TraceContext, names: tuple[str, ...], provenance: bool) -> PriceContext | None:
+def price_settings() -> tuple[contextvars.ContextVar, ...]:
+    """The context variables a price states by their values (its `selector`): whether a program lowers as
+    rewritten, its compile's options, whether a program's pass traces, and certification's
+    (`report.price_settings`). Any other set where a price is read is one it leaves out
+    (`_cache.outside_pricing`), or it states no price there (`price_context`'s None)."""
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
     from dew.nn.kernels.templates import report
 
+    return LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING, *report.price_settings()
+
+
+@functools.lru_cache(maxsize=64)
+def _price_context_from(trace: TraceContext, names: tuple[str, ...], provenance: bool) -> PriceContext | None:
     traced, mesh, placement, scoped, axes, environ, deterministic = trace
     # A name is not a ContextVar identity. Admit only the actual selector settings, never another
     # library's variable of the same name or a live callback in one of the settings.
-    settings = (LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING, *report.price_settings())
+    settings = price_settings()
     active = dict(scoped)
     if unstated := [key.name for key in active if key not in settings and key not in _cache.OUTSIDE_PRICING]:
         _log.debug("selector context is not portable: settings %s are no price's", unstated)
