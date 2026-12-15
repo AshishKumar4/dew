@@ -1555,16 +1555,15 @@ def _sinkhorn_steps(cells: list, size: int, iters: int, eps: float) -> list:
     return cells
 
 
-def _sinkhorn_pulled(cotangent: list, softmax: list, size: int, iters: int, eps: float, every: int,
-                     kept_apart: Callable[[list], list]) -> list:
+def _sinkhorn_pulled(cotangent: list, softmax: list, size: int, iters: int, eps: float, every: int) -> list:
     """The logits' cotangent of a tile of matrices from their result's (`cotangent`): back through each
     normalization of `_sinkhorn_steps` (an entry over its line's sum `s`, `y = x / s`: `(dy - sum(dy * y)) /
     s` along the line), then the softmax's rows (`softmax`, `_softmaxed`'s: `p * (dp - sum(dp * p))` along
     each row). Each normalization's input recomputed from the state kept before it (`every` normalizations
     apart, `sinkhorn_checkpoints`), so a thread holds those states, not every step's: the reverse's
-    arithmetic and result the same at every `every`. Each recomputation starts from its kept state as
-    `kept_apart` returns it (`_kept_apart`: an opaque copy in a launch), so no compiler merges it with the
-    forward's or another's and holds every state again."""
+    arithmetic and result the same at every `every`. Each recomputation starts from its kept state behind a
+    barrier (`_kept_apart`), so no compiler merges it with the forward's or another's and holds every state
+    again."""
     order = _sinkhorn_order(iters)
     kept, state = [], [each + eps for each in softmax]
     for at, columns in enumerate(order):
@@ -1573,7 +1572,7 @@ def _sinkhorn_pulled(cotangent: list, softmax: list, size: int, iters: int, eps:
         if at < len(order) - 1:
             state, _ = _normalized(state, size, columns, eps)
     for at in reversed(range(len(order))):
-        state = kept_apart(kept[at // every])
+        state = _kept_apart(kept[at // every])
         for earlier in range(at - at % every, at):
             state, _ = _normalized(state, size, order[earlier], eps)
         found, sums = _normalized(state, size, order[at], eps)
@@ -1591,21 +1590,14 @@ def _sinkhorn_pulled(cotangent: list, softmax: list, size: int, iters: int, eps:
     return found
 
 
-def _kept_apart(state: list, *, interpret: bool) -> list:
-    """A kept Sinkhorn state (`_sinkhorn_pulled`) as a recomputation reads it: in a launch each entry an
-    opaque copy (inline PTX, which no compiler merges or moves: Pallas Triton lowers it impure), so the
-    recomputation is its own values, as `jax.checkpoint`'s barrier keeps a rematerialization apart; as it is
-    where interpreted."""
-    if interpret:
-        return state
-    from jax.experimental.pallas import triton as pltriton
-
-    def copied(each):
-        typed = jax.ShapeDtypeStruct(each.shape, each.dtype)
-        return pltriton.elementwise_inline_asm("mov.b32 $0, $1;", args=[each], constraints="=r,r", pack=1,
-                                               result_shape_dtypes=[typed])[0]
-
-    return [copied(each) for each in state]
+def _kept_apart(state: list) -> list:
+    """A kept Sinkhorn state (`_sinkhorn_pulled`) as a recomputation reads it: behind an optimization barrier
+    (Pallas Triton fences each value with an impure move, which no compiler merges or moves), so the
+    recomputation is its own values, as `jax.checkpoint`'s barrier keeps a rematerialization apart; its
+    elementwise inline PTX (Pallas Triton's pure) was merged with the forward's and every state held again
+    (a compile-only H100's [4, 4] reverse at 20 iterations: the same 9976 instructions and 3 KB spilled at
+    four and at five normalizations apart)."""
+    return list(jax.lax.optimization_barrier(tuple(state)))
 
 
 @tuning.lowered_once(('name', 'size', 'iters', 'eps', 'reverse', 'every', 'config', 'interpret'))
@@ -1627,7 +1619,7 @@ def _sinkhorn_rows(*operands, name: str, size: int, iters: int, eps: float, reve
     def backward(*cells):
         softmax = _softmaxed([each.astype(jnp.float32) for each in cells[:entries]], size)
         return tuple(_sinkhorn_pulled([each.astype(jnp.float32) for each in cells[entries:]], softmax, size,
-                                      iters, eps, every, functools.partial(_kept_apart, interpret=interpret)))
+                                      iters, eps, every))
 
     (found,) = rows.pointwise(operands, backward if reverse else forward, name=name,
                               parts=(entries,) * len(operands), output_parts=(entries,),
