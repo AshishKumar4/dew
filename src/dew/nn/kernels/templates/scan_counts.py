@@ -192,9 +192,9 @@ class Recording:
         `count`'s peak and what it stored before restored past it, joined with the scan's own; None where it
         moved what no replay restores (`_moved`)."""
         peak, count.peak = count.peak, max(self.peak, count.peak)
-        synchronous = count.synchronous
-        stored = None if self.stored is None else (synchronous.stored, frozenset(synchronous.refs))
+        synchronous, stored = count.synchronous, None
         if self.stored is not None:
+            stored = synchronous.stored, frozenset(synchronous.refs)
             synchronous.stored, synchronous.refs = self.stored[0] + stored[0], set(self.stored[1] | stored[1])
         if _moved(count) != self.moved:
             return None
