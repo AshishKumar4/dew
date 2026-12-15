@@ -949,10 +949,11 @@ pub const fn spread(programs: i64, over: i64) -> i64 {
     }
 }
 
-pub fn waved_spans(blocks: i64, programs: i64, wave_size: i64) -> i64 {
-    let mut best_count = 1;
-    let mut best_cost = spread(programs, wave_size) * blocks;
-    for count in 2..=blocks {
+pub fn waved_spans(blocks: i64, programs: i64, wave_size: i64, fewest: i64) -> i64 {
+    let start = fewest.max(1);
+    let mut best_count = start;
+    let mut best_cost = spread(programs * start, wave_size) * spread(blocks, start);
+    for count in (start + 1)..=blocks {
         let cost = spread(programs * count, wave_size) * spread(blocks, count);
         if cost < best_cost {
             best_cost = cost;
@@ -1476,6 +1477,7 @@ mod tests {
             ..Work::default()
         };
         assert!(ws.price(&tpu_w) > 0.0);
-        assert_eq!(waved_spans(192, 32, 296), 64);
+        assert_eq!(waved_spans(192, 32, 296, 1), 64);
+        assert_eq!(waved_spans(192, 32, 296, 65), 192);
     }
 }

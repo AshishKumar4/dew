@@ -1195,7 +1195,7 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
     from dew.newton_schulz import ns_operands
     from dew.nn import precision, precision_values
     from dew.nn.attention import reference_only
-    from dew.nn.kernels import recurrence_chunk
+    from dew.nn.kernels import recurrence_chunk, recurrence_selective
     from dew.nn.numerics import Dtypes, Numerics
 
     def admits(supports, dtype) -> bool:
@@ -1232,7 +1232,7 @@ def test_a_routes_declaration_is_the_runs_configured_precision_where_the_call_st
         assert not admits(recurrence_chunk.TEMPLATE_SUPPORTS, np.float32)
     # The TPU scan and the selective template widen a 16-bit call's operands and multiply them in fp32,
     # which bf16 parts narrow.
-    widening = (recurrence_chunk.TPU_SCAN_SUPPORTS, recurrence_chunk.SELECTIVE_SUPPORTS)
+    widening = (recurrence_chunk.TPU_SCAN_SUPPORTS, recurrence_selective.SELECTIVE_SUPPORTS)
     with generation.run_precision(Numerics("32-true", matmul="BF16_BF16_F32")):
         assert not any(admits(supports, jnp.bfloat16) for supports in widening)
     with generation.run_precision(Numerics("32-true", matmul="highest")):

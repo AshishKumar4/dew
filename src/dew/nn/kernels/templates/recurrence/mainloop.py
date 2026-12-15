@@ -455,18 +455,6 @@ def prefix_limbs(per_key: bool, decay_bound: float | None, chunk: int, dtype, *,
     return 1 if jnp.dtype(dtype).itemsize == 2 else 2
 
 
-def plain_decays(dtype, *, rounded: bool, slope: bool, per_key: bool, alone: bool) -> bool:
-    """Whether a call's decays take one fp32 exponent each (`algebra.plain_decay`: a pair's, a range's and a
-    decay from its chunk's start, forward and backward, `Call.plain_decays`): under the run's fast forms
-    (`rounded`), as fla's and mamba_ssm's chunk kernels raise `exp(g_i - g_j)` of their one fp32 cumulative
-    sum, the reference's arithmetic at its instructions, where the accurate forms keep exact exponents
-    (`algebra.between`, `range_decay`, `raised`) at several instructions an exponent more; and in a call of
-    16-bit operands (`dtype`) a head's slope or a key dimension's decay (`per_key`) that no gradient reaches
-    (`alone`), as fla's `g_gamma` and chunk_kda's forward form them, its exponent's rounding below a 16-bit
-    operand's. An anchored pair's factors (`anchored`'s, either sign) keep their guarded form."""
-    return rounded or ((slope or per_key) and alone and jnp.dtype(dtype).itemsize == 2)
-
-
 def clamps(per_key: bool, decay_bound: float | None, chunk: int, dtype, *, rounded: bool = False) -> bool:
     """Whether a call's log decays are clamped at `LOG2_DECAY_FLOOR` before their prefix is summed: a decay a
     key dimension's rounded prefix (`prefix_limbs`, a `rounded` call's among them) that no bound holds within
@@ -664,9 +652,13 @@ class Call:
 
     @property
     def plain_decays(self) -> bool:
-        """Whether its decays take one fp32 exponent each (`plain_decays`)."""
-        return plain_decays(self.given.dtype, rounded=self.rounded, slope=self.head_slope,
-                            per_key=self.per_key, alone=self.alone or not self.decayed)
+        """Whether its decays take one fp32 exponent each (`algebra.plain_decay`: a pair's, a range's and a
+        decay from its chunk's start, forward and backward): under the run's fast forms (`rounded`), as fla's
+        and mamba_ssm's chunk kernels raise `exp(g_i - g_j)` of their one fp32 cumulative sum, its exp2
+        flushing below fp32's least normal as theirs does; the accurate forms keep exact exponents
+        (`algebra.between`, `range_decay`, `raised`), a subnormal decay among them, at several instructions
+        an exponent more. An anchored pair's factors (`anchored`'s, either sign) keep their guarded form."""
+        return self.rounded
 
     @property
     def decay_halves(self) -> int:

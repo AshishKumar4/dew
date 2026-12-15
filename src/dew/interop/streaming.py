@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol, runtime_checkable
 
 import jax
@@ -110,6 +110,17 @@ class SourceLeaf:
             return self._member(self.members[0], index)
         experts, rest = (index[0], index[1:]) if index else (slice(None), ())
         return np.stack([self._member(member, rest) for member in self.members[experts]])
+
+    @property
+    def stored(self) -> np.dtype:
+        """The dtype its stored tensors keep, which a read in it casts nothing; where its members keep
+        several (a bank of experts kept in bfloat16 and float32), the one it is read in."""
+        kept = {np.dtype(member.dtype) for member in self.members}
+        return kept.pop() if len(kept) == 1 else self.dtype
+
+    def astype(self, dtype: np.dtype) -> SourceLeaf:
+        """The leaf read into `dtype`, which casts only the read part."""
+        return replace(self, dtype=np.dtype(dtype))
 
     def release(self) -> None:
         """Give back the mapped pages the reads faulted in."""

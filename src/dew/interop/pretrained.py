@@ -745,7 +745,8 @@ class Pretrained(decoders.ReleaseRecord):
         cross-attention, so `save` and `export` refuse the result; a run's
         checkpoint keeps it.
         """
-        from dew.batch import freeze, merge
+        from dew.batch import merge
+        from dew.distributed.host import frozen_as_stored
         from dew.nn.cross_attention import NAME, crossing
         from dew.nn.protocols import CrossAttending
         from dew.optim import parameter_name
@@ -760,7 +761,8 @@ class Pretrained(decoders.ReleaseRecord):
         # Each block's module, its path under `params` to and with the block's own name.
         added = {"/".join(keys[1:keys.index(NAME) + 1]) for keys in (
             parameter_name(path).split("/") for path, _ in jax.tree_util.tree_leaves_with_path(blocks))}
-        return replace(self, model=model, variables=freeze(variables, crossing) if frozen else variables,
+        return replace(self, model=model,
+                       variables=frozen_as_stored(variables, crossing) if frozen else variables,
                        fresh=tuple(sorted({*self.fresh, *added})))
 
     def with_dex(self, extension: DifferentialExtension, *, key: int | jax.Array) -> Self:
@@ -774,7 +776,8 @@ class Pretrained(decoders.ReleaseRecord):
         extension: `save` and `export` write each layer's differential at its learned lambda folded into
         its output projection (`dew.nn.dex.folded`), what the model computes outside a run, and refuse a
         layer whose heads' outputs pass through more before it; a run's checkpoint keeps the extension."""
-        from dew.batch import FROZEN, freeze, merge
+        from dew.batch import FROZEN, merge
+        from dew.distributed.host import frozen_as_stored
         from dew.nn.dex import DEX_COLLECTION, DEX_CONSTANTS, DEX_PARAMETERS
         from dew.nn.protocols import Differential
 
@@ -799,7 +802,7 @@ class Pretrained(decoders.ReleaseRecord):
                 taken = extension.trainable(path, held, lambda name: _within(name, attention))
                 return taken and (training is None or path in training or path[-1] in DEX_PARAMETERS)
 
-            variables = freeze(variables, lambda path: trains(tuple(map(str, path))))
+            variables = frozen_as_stored(variables, lambda path: trains(tuple(map(str, path))))
         return replace(self, model=model, variables=variables)
 
     def export(self, variables: Mapping[str, object] | None = None) -> Mapping[str, np.ndarray]:

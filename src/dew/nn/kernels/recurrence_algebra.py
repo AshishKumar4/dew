@@ -804,8 +804,8 @@ def keys_gated_writes(keys: Callable[[int, int], Tile], values: Callable[[int], 
 def plain_decay(later: tuple, earlier: tuple = ()):
     """`exp2(later - earlier)` of a decay's prefix at two positions (broadcasting), each its limbs (an
     absent one zero), their differences summed into one fp32 exponent: fla's and mamba_ssm's `exp(g_i -
-    g_j)` of their chunks' one fp32 cumulative sum (`mainloop.Call.plain_decays`: the run's fast forms, and a
-    decay no gradient reaches in a 16-bit call), to the exponent's fp32 rounding at a chunk's span of it,
+    g_j)` of their chunks' one fp32 cumulative sum (`mainloop.Call.plain_decays`: the run's fast forms), to
+    the exponent's fp32 rounding at a chunk's span of it,
     where `range_decay`'s, `between`'s and `raised`'s exact exponents serve the accurate forms. Its range is
     theirs where a caller's exponent is a decay's, at most zero: it flushes where they flush. A pair past
     its token (a tile's upper triangle) may overflow to infinity, which every caller selects away; a factor
@@ -813,24 +813,12 @@ def plain_decay(later: tuple, earlier: tuple = ()):
     the references' (fla's, mamba_ssm's, and the portable math's on a TPU core, whose own exp2 is no
     closer): the accurate forms' exponents alone take fp32's rounding (`exp2`), whose polynomial on a TPU
     core slowed the template's 16-bit SSD forward by more than a third. A GPU's exp2 in a Mosaic launch
-    flushes a result below fp32's least normal to zero (`ex2.approx.ftz`), where the references' (Triton's
-    `ex2.approx`) and `raised`'s power of two keep it subnormal: an exponent below it is lifted into the
-    normals (`LIFT`) and its exp2 scaled back by a multiply, which keeps the subnormal, every other's exp2
-    as it was (row 16686: the rated scan's initial state's gradient under spread gates, its decays past
-    2^-126, flushed whole on an H100)."""
+    flushes a result below fp32's least normal to zero (`ex2.approx.ftz`, one instruction), as fla's
+    kernels' exp2 does: kept subnormal, each decay took four more (a compare, a lift, a select and a
+    multiply), a fifth of Kimi delta attention's weighted and output launches on an A100. A decay past fp32's
+    normals is the accurate forms' to keep, their exact exponents' power of two (`raised`)."""
     differences = [high - low for high, low in itertools.zip_longest(later, earlier, fillvalue=0.0)]
-    exponent = functools.reduce(operator.add, differences)
-    low = exponent < LEAST_NORMAL
-    return jnp.exp2(jnp.where(low, exponent + LIFT, exponent)) * jnp.where(low, 2.0 ** -LIFT, 1.0)
-
-
-LEAST_NORMAL = -126.0
-"""fp32's least normal exponent, below which a GPU's exp2 flushes (`plain_decay`)."""
-
-LIFT = 64.0
-"""The exponent `plain_decay` lifts one below `LEAST_NORMAL` by: every subnormal's exponent, down to fp32's
-least, -149, lifted into the normals and exact there (an exponent of at least 2^6 in fp32 moves by 64 with no
-rounding)."""
+    return jnp.exp2(functools.reduce(operator.add, differences))
 
 
 def raised_decay(limbs: tuple, *, plain: bool):

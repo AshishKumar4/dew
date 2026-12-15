@@ -392,7 +392,11 @@ def _token_ids(tokenizer: PreTrainedTokenizerBase, rows, tools: Sequence[Mapping
     return ids
 
 
-DEW_CONTROLS = frozenset({"enable_thinking"})
+THINKING = "enable_thinking"
+"""The column a row of conversations states its reasoning template's thinking in (`RenderChat`), named as
+the templates name it."""
+
+DEW_CONTROLS = frozenset({THINKING})
 """The template call's controls Dew owns beside the renderer's own (`renderer_controls`): thinking, which
 `_rendered` switches."""
 
@@ -763,7 +767,9 @@ def _turn_end(full: Sequence[int], following: _Ids, agreed: int, role: Role,
 class RenderChat(grain.MapTransform):
     """The conversation in `column` rendered through the chat template of the
     tokenizer `tokenizer` names: token ids under "text", each token's speaker
-    under "text_roles"."""
+    under "text_roles"; a row's "enable_thinking", where it holds one, its
+    reasoning template's thinking (`render_conversation`), the template's
+    default where it holds none."""
 
     tokenizer: str
     column: str = "messages"
@@ -779,14 +785,16 @@ class RenderChat(grain.MapTransform):
     def declared(self, facts: Mapping[str, object]) -> Mapping[str, object]:
         """Token ids under "text" and their speakers under "text_roles", each conversation's
         length, from `tokenizer`'s template, in place of its turns."""
-        rendered = unshaped(facts, self.column, "prompt", "tools", "text", ROLES_KEY)
+        rendered = unshaped(facts, self.column, "prompt", "tools", THINKING, "text", ROLES_KEY)
         return {**rendered, "tokenizer": self.tokenizer}
 
     def map(self, element: Batch) -> Batch:
         messages = element.get(self.column, element.get("prompt"))
         conversation = Conversation.parse(messages, element.get("tools"), self.tokenizer)
-        ids, roles = render_conversation(self.vocabulary.tokenizer, conversation, self.tokenizer)
-        kept = {key: value for key, value in element.items() if key not in (self.column, "prompt", "tools")}
+        thinking = None if (asked := element.get(THINKING)) is None else bool(asked)
+        ids, roles = render_conversation(self.vocabulary.tokenizer, conversation, self.tokenizer, thinking)
+        kept = {key: value for key, value in element.items()
+                if key not in (self.column, "prompt", "tools", THINKING)}
         return {**kept, "text": ids, "text_roles": roles}
 
 

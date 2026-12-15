@@ -9,22 +9,22 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Kernels and performance
 
 - GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 14297, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751]
-- One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427, 16586, 16587]
+- Model consumers fused through the template's hooks. [1376, 3422, 822, 14084, 16679, 16680, 16683, 16907, 16917]
+- One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427, 16586]
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12699, 12889, 2987, 6010, 14189, 14190, 14210, 14311, 14493]
 - The kernel challenge's lessons in the templates. [5271]
-- Carried JAX fixes upstream. [5486, 10742, 16682]
+- Carried JAX fixes upstream. [5486, 10742]
 - Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16500, 16506, 16511, 16564, 16566]
 - P0 findings. [16706, 16802]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518]
 - Performance measurements. [569, 1378]
-- Model consumers fused through the template's hooks. [1376, 3422, 822, 14084, 16679, 16680, 16683]
 - One attention algebra: state, visibility, hooks. [1293]
 - The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 6216, 5284, 5285, 5293]
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
 - The recurrence suite's wall: every case within CI's group target. [15232, 15261]
-- The full November-December audit's findings, each fixed at its cause. [16597, 16612]
-- P1 findings. [16798, 16821]
+- The full November-December audit's findings, each fixed at its cause. [16597]
+- P1 findings. [16798]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
 - Native TPU GEMM dispatch. [14327, 1560]
 - Exact on every path, every edge and every derivative order. [6267, 2656]
@@ -36,23 +36,23 @@ This page groups open public references under theme subjects or, when unthemed, 
 - P2 findings. [16795, 16796, 16806]
 - MoE transport, role-aware low precision and observability. [4515]
 - Carried upstream fixes, deleted with their releases. [15044, 15062, 15083]
-- Other findings. [16851, 16854]
+- Other findings. [16851, 16854, 16857, 16867, 16871, 16902]
 
 ## Models and interop
 
+- Generalized residual-write loop refinement and continuous endpoint fields across backbones and objectives. [16804, 16805, 16908, 16909, 16910, 16911]
 - Every recurrence transition and state family. [1300, 1450, 1451, 1452, 1456, 1457, 1459, 1460, 1646]
 - The suite's wall. [5478, 15245, 15248, 15253, 15254]
+- Every nn and interop primitive, seam, contract and derivative has one owner. [16913, 5625]
 - Stacks, scans and looped models. [15351]
-- Generalized residual-write loop refinement and continuous endpoint fields across backbones and objectives. [16804, 16805]
 - Formats read and written. [871, 2548, 2534, 2535, 13744]
 - The remaining releases' media towers. [851, 879]
 - Looped residuals: InfiLoop on Dory. [1314]
-- Every nn and interop primitive, seam, contract and derivative has one owner. [5625]
 
 ## Training and parallelism
 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
-- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16062, 16011, 16107, 16109, 16222, 16230, 16551]
+- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16062, 16011, 16107, 16109, 16222, 16230, 16551, 16868]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - P1 findings. [16822]
@@ -76,10 +76,10 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Algebra
 
-- P0 findings. [16803]
+- algebra.md and the engine agree. [15694, 16906]
+- P0 findings. [16803, 16905]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
-- algebra.md and the engine agree. [15694]
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
 - Dory: the release qualified and its tests' oracles. [638]
 - Qwix's quantized convolution from its fork alone. [783]
