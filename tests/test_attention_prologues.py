@@ -24,6 +24,8 @@ from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.mixer_base import MixerContext
 from dew.nn.mixers.attention import CausalSelfAttention
 from dew.nn.mla import MultiHeadLatentAttention
+from dew.nn.programs import equations
+from dew.nn.qsa import QSA
 from dew.nn.rope import YarnScaling
 
 ROWS, TOKENS, HEADS, KV_HEADS = 1, 64, 2, 1
@@ -423,6 +425,9 @@ MIXER_LAYERS = {
     "qwen3.5": lambda: CausalSelfAttention(_mixer_ctx(norm_eps=1e-6, scale_offset=True, output_gate=True,
                                                       partial_rotary_factor=0.25,
                                                       partial_rotary_type="default")),
+    # Two of 64 tokens' eight 8-key windows a query, its indexer's heads narrower than the layer's.
+    "qsa": lambda: CausalSelfAttention(_mixer_ctx(norm_eps=1e-6, partial_rotary_factor=0.25,
+                                                  partial_rotary_type="default"), qsa=QSA(2, 16, 16, 8)),
     "latent": lambda: MultiHeadLatentAttention(
         emb_features=128, num_heads=4, max_seq_len=TOKENS, q_lora_rank=48, kv_lora_rank=32,
         qk_nope_head_dim=32, qk_rope_head_dim=16, v_head_dim=32, rope_theta=10000.0, rope_interleave=False,
@@ -434,7 +439,7 @@ MIXER_LAYERS = {
 
 @pytest.mark.parametrize("family", MIXER_LAYERS)
 def test_a_prologued_mixer_call_is_on_par_with_its_heads_taken_before_it(family):
-    """Prologued Qwen3/Gemma/Qwen3.5/MLA mixers match eager pre-attention norm+RoPE on template and xla."""
+    """Prologued Qwen3/Gemma/Qwen3.5/QSA/MLA mixers match eager pre-attention norm+RoPE, template and xla."""
     layer = MIXER_LAYERS[family]()
     x = jnp.zeros((2, TOKENS, 128), jnp.bfloat16)
     params = nn.unbox(layer.init(jax.random.key(0), x))
@@ -467,6 +472,24 @@ def test_a_prologued_mixer_call_is_on_par_with_its_heads_taken_before_it(family)
                              for k in jax.random.split(jax.random.key(s)))),
         f"prologued {family} template and xla", seeds=SEEDS,
         truth_fn=lambda *xs: dict.fromkeys(routes, truth(*xs)))
+
+
+def test_a_qsa_layer_norms_and_turns_its_heads_in_its_attentions_prologues():
+    """A QSA layer's call on the template's route leaves its heads' norm and rotation, a quarter of each
+    turned, to its attention kernel's prologues as any layer's (`_defers`): no head-shaped join of the turned
+    and passed dims (`rope.rotate`'s concatenate) forms outside the kernel's tiles, forward or back."""
+    layer = MIXER_LAYERS["qsa"]()
+    x = jnp.zeros((2, TOKENS, 128), jnp.bfloat16)
+    params = nn.unbox(layer.init(jax.random.key(0), x))
+
+    def loss(p, inp):
+        with generation.chosen(attention="template"):
+            return jnp.sum(layer.apply(p, inp).astype(jnp.float32))
+
+    heads = {(2, TOKENS, layer.ctx.num_heads, 32), (2, TOKENS, layer.ctx.num_kv_heads, 32)}
+    joined = [eq.outvars[0].aval.shape for eq in equations(jax.make_jaxpr(jax.grad(loss))(params, x).jaxpr)
+              if eq.primitive.name == "concatenate" and eq.outvars[0].aval.shape in heads]
+    assert not joined, joined
 
 
 def test_a_declared_gate_rides_the_templates_launch_where_no_derivative_is_taken():
