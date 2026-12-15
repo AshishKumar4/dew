@@ -9,10 +9,11 @@
 //!    verifying donated in-place buffer pointer aliasing (`rets[0].data == args[2].data`) and
 //!    computing exact BF16->FP32->BF16 GEMM reference arithmetic on CPU buffers.
 
+use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use dew_ptx::leaf::{FLAG_ACCUMULATE_INPLACE, FLAG_TRANSPOSE_A, FLAG_TRANSPOSE_B, GemmLeafMeta};
 
@@ -89,11 +90,26 @@ unsafe extern "C" fn site_state_deleter(ptr: *mut c_void) {
     }
 }
 
-/// Cached XLA-assigned `TypeId` for `SiteState` (registered once per process via `XLA_FFI_Type_Register`).
-static SITE_STATE_TYPE_ID: OnceLock<i64> = OnceLock::new();
+/// Cached XLA-assigned `TypeId` for `SiteState`, keyed per PJRT `XLA_FFI_Api` pointer so CPU and
+/// CUDA plugins in the same process each maintain their own `TypeIdRegistry` entry safely under
+/// concurrent `INSTANTIATE`.
+static SITE_STATE_TYPE_IDS: OnceLock<RwLock<HashMap<usize, i64>>> = OnceLock::new();
+
+fn type_id_map() -> &'static RwLock<HashMap<usize, i64>> {
+    SITE_STATE_TYPE_IDS.get_or_init(|| RwLock::new(HashMap::new()))
+}
 
 unsafe fn ensure_state_type_id(api: *const XLA_FFI_Api) -> Result<XLA_FFI_TypeId, *mut XLA_FFI_Error> {
-    if let Some(&id) = SITE_STATE_TYPE_ID.get() {
+    let api_key = api as usize;
+    if let Ok(guard) = type_id_map().read()
+        && let Some(&id) = guard.get(&api_key)
+    {
+        return Ok(XLA_FFI_TypeId { type_id: id });
+    }
+    let mut guard = type_id_map()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(&id) = guard.get(&api_key) {
         return Ok(XLA_FFI_TypeId { type_id: id });
     }
     let Some(register_fn) = (unsafe { (*api).type_register }) else {
@@ -122,10 +138,8 @@ unsafe fn ensure_state_type_id(api: *const XLA_FFI_Api) -> Result<XLA_FFI_TypeId
     if !err.is_null() {
         return Err(err);
     }
-    let _ = SITE_STATE_TYPE_ID.set(type_id.type_id);
-    Ok(XLA_FFI_TypeId {
-        type_id: *SITE_STATE_TYPE_ID.get().unwrap_or(&type_id.type_id),
-    })
+    guard.insert(api_key, type_id.type_id);
+    Ok(type_id)
 }
 
 unsafe fn make_error(api: *const XLA_FFI_Api, code: i32, msg: &str) -> *mut XLA_FFI_Error {
@@ -159,10 +173,12 @@ unsafe fn handle_metadata_probe(frame: *mut XLA_FFI_CallFrame, traits: u32) -> b
                     (*meta).api_version.major_version = XLA_FFI_API_MAJOR;
                     (*meta).api_version.minor_version = XLA_FFI_API_MINOR;
                     (*meta).traits = traits;
-                    if (*meta).struct_size >= xla_struct_size!(XLA_FFI_Metadata, state_type_id)
-                        && let Some(&tid) = SITE_STATE_TYPE_ID.get()
+                    let api = (*frame).api;
+                    if !api.is_null()
+                        && (*meta).struct_size >= xla_struct_size!(XLA_FFI_Metadata, state_type_id)
+                        && let Ok(tid) = ensure_state_type_id(api)
                     {
-                        (*meta).state_type_id = XLA_FFI_TypeId { type_id: tid };
+                        (*meta).state_type_id = tid;
                     }
                 }
             }
@@ -325,7 +341,7 @@ unsafe fn find_extension(
     let err = unsafe { find_fn(&mut args) };
     if !err.is_null() {
         // Not found / unsupported extension returns an error from FindExtension; destroy it cleanly.
-        if let Some(destroy_fn) = (unsafe { (*api).error_destroy }) {
+        if let Some(destroy_fn) = unsafe { (*api).error_destroy } {
             #[repr(C)]
             struct DestroyArgs {
                 struct_size: usize,

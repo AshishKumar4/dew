@@ -1,7 +1,7 @@
 //! Thin PyO3 `abi3-py312` bridge (`_dew_core`) exposing Dew's Rust compiler core and XLA FFI
 //! handlers to Python with zero compile-time CUDA or `jaxlib` linkage.
 
-use std::ffi::{CString, c_void};
+use std::ffi::c_void;
 use std::path::Path;
 
 use dew_canon::framing::{DigestWriter, from_hex, to_hex};
@@ -30,7 +30,7 @@ use dew_ptx::ptxas::{assemble_ptx, fingerprint_ptxas};
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyCapsule, PyDict};
+use pyo3::types::{PyBytes, PyDict};
 
 fn val_err(msg: impl ToString) -> PyErr {
     PyValueError::new_err(msg.to_string())
@@ -564,15 +564,18 @@ fn image_registry_count() -> usize {
 
 /// Returns a PyCapsule (`"xla._CUSTOM_CALL_TARGET"`) wrapping the requested Rust XLA FFI handler.
 #[pyfunction]
-fn ffi_handler_capsule<'py>(py: Python<'py>, target_name: &str) -> PyResult<Bound<'py, PyCapsule>> {
+fn ffi_handler_capsule<'py>(py: Python<'py>, target_name: &str) -> PyResult<Bound<'py, PyAny>> {
     let ptr: *mut c_void = match target_name {
         CUDA_TARGET_NAME => dew_rust_cuda_handler as *const () as *mut c_void,
         CPU_ABI_TARGET_NAME => dew_rust_cpu_abi_handler as *const () as *mut c_void,
         other => return Err(val_err(format!("unknown Dew Rust FFI target {other:?}"))),
     };
-    let name = CString::new("xla._CUSTOM_CALL_TARGET").unwrap();
-    // SAFETY: `ptr` is a static `extern "C"` function pointer valid for the lifetime of the library.
-    unsafe { PyCapsule::new_with_pointer(py, ptr, name) }
+    // SAFETY: `ptr` is a static `extern "C"` XLA FFI handler pointer valid for the process
+    // lifetime, and the C literal lives in static memory so it outlives the capsule.
+    let raw = unsafe {
+        pyo3::ffi::PyCapsule_New(ptr, c"xla._CUSTOM_CALL_TARGET".as_ptr(), None)
+    };
+    unsafe { Bound::from_owned_ptr_or_err(py, raw) }
 }
 
 #[pyfunction]

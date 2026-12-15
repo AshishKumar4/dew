@@ -525,12 +525,12 @@ pub struct XLA_FFI_Record_Extension {
 macro_rules! xla_struct_size {
     ($ty:ty, $field:ident) => {{
         let offset = std::mem::offset_of!($ty, $field);
-        let dummy: std::mem::MaybeUninit<$ty> = std::mem::MaybeUninit::uninit();
-        // SAFETY: only used for `size_of_val` on field pointer via raw deref-less trick below.
+        #[allow(unused_unsafe)]
         let field_size = {
             fn size_of_ptr<U>(_: *const U) -> usize {
                 std::mem::size_of::<U>()
             }
+            let dummy: std::mem::MaybeUninit<$ty> = std::mem::MaybeUninit::uninit();
             let base = dummy.as_ptr();
             // SAFETY: raw field projection does not read uninitialized memory.
             unsafe { size_of_ptr(std::ptr::addr_of!((*base).$field)) }

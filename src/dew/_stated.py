@@ -523,80 +523,85 @@ def _pytreedef_synthetic(tree: object, at: str, entry: tuple[type | None, frozen
     return _Synthetic(_K_TREE_NODE, b"", children)
 
 
-def _canon_walk(value: object, at: str, known: Mapping[int, JSON], installed: bool) -> tuple[str, dict[str, int]]:
-    """Iteratively reflects `value` into Rust `CanonSession` in `O(V + E + B)` with zero recursion."""
-    from dew.nn.kernels.options import OuterProgram
+class _CanonWalker:
+    """Iterative reflection walker feeding Rust `CanonSession` in `O(V + E + B)` with zero recursion."""
 
-    session = _rust.CanonSession()
-    pytreedef_type = type(jax.tree.structure(()))
-    pinned: list[object] = []
-    ctx_ids: dict[tuple[bool, int, frozenset[str]], int] = {}
+    def __init__(self, known: Mapping[int, JSON], installed: bool) -> None:
+        from dew.nn.kernels.options import OuterProgram
 
-    def ctx_id_for(entry: tuple[type | None, frozenset[str]], use_known: bool) -> int:
+        self.known = known
+        self.installed = installed
+        self.outer_program_type = OuterProgram
+        self.pytreedef_type = type(jax.tree.structure(()))
+        self.session = _rust.CanonSession()
+        self.pinned: list[object] = []
+        self.ctx_ids: dict[tuple[bool, int, frozenset[str]], int] = {}
+        self.stack: list[tuple[object, ...]] = []
+
+    def _ctx_id(self, entry: tuple[type | None, frozenset[str]], use_known: bool) -> int:
         key = (use_known, 0 if entry[0] is None else id(entry[0]), entry[1])
-        cid = ctx_ids.get(key)
+        cid = self.ctx_ids.get(key)
         if cid is None:
-            cid = len(ctx_ids) + 1
-            ctx_ids[key] = cid
+            cid = len(self.ctx_ids) + 1
+            self.ctx_ids[key] = cid
         return cid
 
-    root_slot = [0]
-    # Explicit stack entries:
-    #   ("visit", value, at, entry, use_known, target_list, slot_idx)
-    #   ("finish", node_id, child_slots)
-    stack: list[tuple[object, ...]] = [("visit", value, at, _EMPTY_ENTRY, True, root_slot, 0)]
-
-    def push_children(node_id: int, children: list[tuple[object, str, tuple[type | None, frozenset[str]]]],
-                      use_known: bool) -> None:
+    def _push_children(
+        self,
+        node_id: int,
+        children: list[tuple[object, str, tuple[type | None, frozenset[str]]]],
+        use_known: bool,
+    ) -> None:
         if not children:
             return
         slots = [0] * len(children)
-        stack.append(("finish", node_id, slots))
+        self.stack.append(("finish", node_id, slots))
         for idx in range(len(children) - 1, -1, -1):
             c_val, c_at, c_entry = children[idx]
-            stack.append(("visit", c_val, c_at, c_entry, use_known, slots, idx))
+            self.stack.append(("visit", c_val, c_at, c_entry, use_known, slots, idx))
 
-    while stack:
-        frame = stack.pop()
-        if frame[0] == "finish":
-            _, node_id, slots = frame
-            session.set_children(node_id, slots)
-            continue
+    def _intern(
+        self,
+        cur: object,
+        entry: tuple[type | None, frozenset[str]],
+        use_known: bool,
+        kind: int,
+        payload: bytes,
+    ) -> tuple[int, bool]:
+        cid = self._ctx_id(entry, use_known)
+        nid, is_new = self.session.intern_or_alloc(id(cur), cid, kind, payload)
+        if is_new:
+            self.pinned.append(cur)
+        return nid, is_new
 
-        _, cur, cur_at, entry, use_known, target_list, slot_idx = frame
-
+    def _visit_scalar_or_array(
+        self,
+        cur: object,
+        cur_at: str,
+        entry: tuple[type | None, frozenset[str]],
+        use_known: bool,
+    ) -> int | None:
         if isinstance(cur, _Sentinel):
-            target_list[slot_idx] = session.alloc_node(cur.kind, cur.payload)
-            continue
+            return self.session.alloc_node(cur.kind, cur.payload)
         if isinstance(cur, _Synthetic):
-            nid = session.alloc_node(cur.kind, cur.payload)
-            target_list[slot_idx] = nid
-            push_children(nid, cur.children, use_known)
-            continue
-
-        if use_known and id(cur) in known:
-            nid = session.alloc_node(_K_KNOWN_OVERRIDE, b"")
-            target_list[slot_idx] = nid
-            push_children(nid, [(known[id(cur)], cur_at, entry)], False)
-            continue
-
+            nid = self.session.alloc_node(cur.kind, cur.payload)
+            self._push_children(nid, cur.children, use_known)
+            return nid
+        if use_known and id(cur) in self.known:
+            nid = self.session.alloc_node(_K_KNOWN_OVERRIDE, b"")
+            self._push_children(nid, [(self.known[id(cur)], cur_at, entry)], False)
+            return nid
         if (leaf := _data_leaf(cur, cur_at)) is not None:
-            target_list[slot_idx] = session.alloc_node(leaf[0], leaf[1])
-            continue
+            return self.session.alloc_node(leaf[0], leaf[1])
         if cur is None:
-            target_list[slot_idx] = session.alloc_node(_K_NULL, b"")
-            continue
+            return self.session.alloc_node(_K_NULL, b"")
         t_cur = type(cur)
         if t_cur is bool:
-            target_list[slot_idx] = session.alloc_node(_K_BOOL, b"\x01" if cur else b"\x00")
-            continue
+            return self.session.alloc_node(_K_BOOL, b"\x01" if cur else b"\x00")
         if t_cur is int:
-            target_list[slot_idx] = session.alloc_node(_K_INT, str(cur).encode())
-            continue
+            return self.session.alloc_node(_K_INT, str(cur).encode())
         if t_cur is str:
-            target_list[slot_idx] = session.alloc_node(_K_STR, cur.encode())
-            continue
-
+            return self.session.alloc_node(_K_STR, cur.encode())
         if isinstance(cur, Tracer):
             raise Unestablished(f"{cur_at}: a value of a trace in progress")
         if isinstance(cur, jax.Array):
@@ -606,191 +611,165 @@ def _canon_walk(value: object, at: str, known: Mapping[int, JSON], installed: bo
 
             dtype, bits = terms.held_bits(cur)
             bits_kind, bits_payload = _array_leaf(bits, cur_at)
-            nid = session.alloc_node(_K_JAX_ARRAY, b"\x01" if jax.typeof(cur).weak_type else b"\x00")
-            target_list[slot_idx] = nid
-            push_children(nid, [
+            nid = self.session.alloc_node(_K_JAX_ARRAY, b"\x01" if jax.typeof(cur).weak_type else b"\x00")
+            self._push_children(nid, [
                 (dtype, f"{cur_at}.dtype", entry),
                 (_Sentinel(bits_kind, bits_payload), cur_at, entry),
                 (cur.sharding, f"{cur_at}.sharding", entry),
             ], use_known)
-            continue
-        if isinstance(cur, OuterProgram):
-            cid = ctx_id_for(entry, use_known)
-            nid, is_new = session.intern_or_alloc(id(cur), cid, _K_OUTER_PROGRAM, b"")
-            target_list[slot_idx] = nid
+            return nid
+        return None
+
+    def _visit_program_or_code(
+        self,
+        cur: object,
+        cur_at: str,
+        entry: tuple[type | None, frozenset[str]],
+        use_known: bool,
+    ) -> int | None:
+        if isinstance(cur, self.outer_program_type):
+            nid, is_new = self._intern(cur, entry, use_known, _K_OUTER_PROGRAM, b"")
             if is_new:
-                pinned.append(cur)
-                push_children(nid, [
+                self._push_children(nid, [
                     (cur.function, f"{cur_at} (its function)", entry),
                     (cur.arguments, f"{cur_at} (its arguments)", entry),
                 ], use_known)
-            continue
+            return nid
         if isinstance(cur, PjitFunction):
             wrapped_fn = getattr(cur, "__wrapped__", None)
             if wrapped_fn is None:
                 raise Unestablished(f"{cur_at}: a jitted {type(cur).__qualname__} recording no function it wraps")
             if not _sources.hand_written(wrapped_fn, _walked) and (named := _named(cur, cur_at)) is not None:
-                target_list[slot_idx] = session.alloc_node(_K_NAMED, f"{named[0]}\0{named[1]}".encode())
-                continue
-            cid = ctx_id_for(entry, use_known)
-            nid, is_new = session.intern_or_alloc(id(cur), cid, _K_JIT, b"")
-            target_list[slot_idx] = nid
+                return self.session.alloc_node(_K_NAMED, f"{named[0]}\0{named[1]}".encode())
+            nid, is_new = self._intern(cur, entry, use_known, _K_JIT, b"")
             if is_new:
-                pinned.append(cur)
                 opts = _jit_options(cur)
-                children: list[tuple[object, str, tuple[type | None, frozenset[str]]]] = [
+                jchildren: list[tuple[object, str, tuple[type | None, frozenset[str]]]] = [
                     (wrapped_fn, cur_at, entry),
-                    *(_Synthetic(_K_NAMED_FIELD, f"opt:{k}".encode(), [(_jit_option_wrap(v), f"{cur_at} (jit option {k})", entry)])
+                    *((_Synthetic(_K_NAMED_FIELD, f"opt:{k}".encode(),
+                                  [(_jit_option_wrap(v), f"{cur_at} (jit option {k})", entry)]),
+                       cur_at, entry)
                       for k, v in sorted(opts.items())),
                 ]
-                wrapped_children = [
-                    c if isinstance(c, tuple) else (c, cur_at, entry) for c in children
-                ]
-                push_children(nid, wrapped_children, use_known)
-            continue
-
+                self._push_children(nid, jchildren, use_known)
+            return nid
         if isinstance(cur, types.ModuleType):
             mod_name = _coded(cur.__name__, cur_at)
             if not _walked(cur.__name__):
-                target_list[slot_idx] = session.alloc_node(_K_MODULE, f"{mod_name}\0unwalked".encode())
-                continue
-            cid = ctx_id_for(entry, use_known)
-            nid, is_new = session.intern_or_alloc(id(cur), cid, _K_MODULE, f"{mod_name}\0walked".encode())
-            target_list[slot_idx] = nid
+                return self.session.alloc_node(_K_MODULE, f"{mod_name}\0unwalked".encode())
+            nid, is_new = self._intern(cur, entry, use_known, _K_MODULE, f"{mod_name}\0walked".encode())
             if is_new:
-                pinned.append(cur)
                 mchildren = [
-                    (_Synthetic(_K_NAMED_FIELD, f"m:{mname}".encode(), [(member, f"{cur_at} ({cur.__name__}.{mname})", entry)]), cur_at, entry)
+                    (_Synthetic(_K_NAMED_FIELD, f"m:{mname}".encode(),
+                                [(member, f"{cur_at} ({cur.__name__}.{mname})", entry)]), cur_at, entry)
                     for mname, member in _sources.members(cur, _walked)
                 ]
-                push_children(nid, mchildren, use_known)
-            continue
-
+                self._push_children(nid, mchildren, use_known)
+            return nid
         if isinstance(cur, logging.Logger):
-            target_list[slot_idx] = session.alloc_node(_K_LOGGER, cur.name.encode())
-            continue
-
+            return self.session.alloc_node(_K_LOGGER, cur.name.encode())
         if isinstance(cur, (types.FunctionType, type)) and _walked(cur.__module__):
-            mod_name = _coded(cur.__module__, cur_at)
-            if isinstance(cur, types.FunctionType):
-                cid = ctx_id_for(entry, use_known)
-                payload = f"fn\0{mod_name}\0{cur.__qualname__}\0{_code(cur.__code__)}".encode()
-                nid, is_new = session.intern_or_alloc(id(cur), cid, _K_OWN, payload)
-                target_list[slot_idx] = nid
-                if is_new:
-                    pinned.append(cur)
-                    push_children(nid, [(_reads_synthetic(cur, cur_at, entry), cur_at, entry)], use_known)
-                continue
-            if "<locals>" in cur.__qualname__:
-                raise Unestablished(f"{cur_at}: the class {cur.__module__}.{cur.__qualname__}, made inside a function")
-            cid = ctx_id_for(entry, use_known)
-            payload = f"cls\0{mod_name}\0{cur.__qualname__}".encode()
-            nid, is_new = session.intern_or_alloc(id(cur), cid, _K_OWN, payload)
-            target_list[slot_idx] = nid
-            if is_new:
-                pinned.append(cur)
-                classes = [held for held in cur.__mro__ if _walked(held.__module__)]
-                if _sources.own_source(cur.__module__):
-                    cdefs = [(_class_def_synthetic(held, cur_at, entry, None), cur_at, entry) for held in classes]
-                else:
-                    kept_map = _reached(cur, entry)
-                    cdefs = [(_class_def_synthetic(held, cur_at, entry, kept_map.get(held, frozenset())), cur_at, entry)
-                             for held in classes]
-                push_children(nid, cdefs, use_known)
-            continue
-
+            return self._visit_walked_code(cur, cur_at, entry, use_known)
         if (wrapped_rule := _wrapping(cur, cur_at)) is not None:
             rule_kind, rule_parts = wrapped_rule
-            cid = ctx_id_for(entry, use_known)
-            nid, is_new = session.intern_or_alloc(id(cur), cid, _K_CUSTOM_RULE, rule_kind.encode())
-            target_list[slot_idx] = nid
+            nid, is_new = self._intern(cur, entry, use_known, _K_CUSTOM_RULE, rule_kind.encode())
             if is_new:
-                pinned.append(cur)
                 rchildren = [
-                    (_Synthetic(_K_NAMED_FIELD, pname.encode(), [(pval, f"{cur_at} (its {pname})", entry)]), cur_at, entry)
+                    (_Synthetic(_K_NAMED_FIELD, pname.encode(),
+                                [(pval, f"{cur_at} (its {pname})", entry)]), cur_at, entry)
                     for pname, pval in rule_parts.items()
                 ]
-                push_children(nid, rchildren, use_known)
-            continue
-
+                self._push_children(nid, rchildren, use_known)
+            return nid
         if isinstance(cur, type) and "_dew_made" in vars(cur):
-            cid = ctx_id_for(entry, use_known)
-            nid, is_new = session.intern_or_alloc(id(cur), cid, _K_MADE_CLASS, b"")
-            target_list[slot_idx] = nid
+            nid, is_new = self._intern(cur, entry, use_known, _K_MADE_CLASS, b"")
             if is_new:
-                pinned.append(cur)
-                push_children(nid, [(vars(cur)["_dew_made"], f"{cur_at} (what made it)", entry)], use_known)
-            continue
-
+                self._push_children(nid, [(vars(cur)["_dew_made"], f"{cur_at} (what made it)", entry)], use_known)
+            return nid
         if (named := _named(cur, cur_at)) is not None:
-            target_list[slot_idx] = session.alloc_node(_K_NAMED, f"{named[0]}\0{named[1]}".encode())
-            continue
-
+            return self.session.alloc_node(_K_NAMED, f"{named[0]}\0{named[1]}".encode())
         if isinstance(cur, type):
             if "<locals>" in cur.__qualname__:
                 raise Unestablished(f"{cur_at}: the class {cur.__module__}.{cur.__qualname__}, made inside a function")
-            target_list[slot_idx] = session.alloc_node(_K_CLASS, f"{_coded(cur.__module__, cur_at)}\0{cur.__qualname__}".encode())
-            continue
+            return self.session.alloc_node(_K_CLASS, f"{_coded(cur.__module__, cur_at)}\0{cur.__qualname__}".encode())
+        return None
 
-        # Internable container, callable, or generated record: visited at most once per `(id, policy_ctx)`.
-        if isinstance(cur, (tuple, list)):
-            cid = ctx_id_for(entry, use_known)
-            nid, is_new = session.intern_or_alloc(id(cur), cid, _K_SEQUENCE, b"")
-            target_list[slot_idx] = nid
+    def _visit_walked_code(
+        self,
+        cur: types.FunctionType | type,
+        cur_at: str,
+        entry: tuple[type | None, frozenset[str]],
+        use_known: bool,
+    ) -> int:
+        mod_name = _coded(cur.__module__, cur_at)
+        if isinstance(cur, types.FunctionType):
+            payload = f"fn\0{mod_name}\0{cur.__qualname__}\0{_code(cur.__code__)}".encode()
+            nid, is_new = self._intern(cur, entry, use_known, _K_OWN, payload)
             if is_new:
-                pinned.append(cur)
-                push_children(nid, [
+                self._push_children(nid, [(_reads_synthetic(cur, cur_at, entry), cur_at, entry)], use_known)
+            return nid
+        if "<locals>" in cur.__qualname__:
+            raise Unestablished(f"{cur_at}: the class {cur.__module__}.{cur.__qualname__}, made inside a function")
+        payload = f"cls\0{mod_name}\0{cur.__qualname__}".encode()
+        nid, is_new = self._intern(cur, entry, use_known, _K_OWN, payload)
+        if is_new:
+            classes = [held for held in cur.__mro__ if _walked(held.__module__)]
+            if _sources.own_source(cur.__module__):
+                cdefs = [(_class_def_synthetic(held, cur_at, entry, None), cur_at, entry) for held in classes]
+            else:
+                kept_map = _reached(cur, entry)
+                cdefs = [(_class_def_synthetic(held, cur_at, entry, kept_map.get(held, frozenset())), cur_at, entry)
+                         for held in classes]
+            self._push_children(nid, cdefs, use_known)
+        return nid
+
+    def _visit_container_or_callable(
+        self,
+        cur: object,
+        cur_at: str,
+        entry: tuple[type | None, frozenset[str]],
+        use_known: bool,
+    ) -> int | None:
+        t_cur = type(cur)
+        if isinstance(cur, (tuple, list)):
+            nid, is_new = self._intern(cur, entry, use_known, _K_SEQUENCE, b"")
+            if is_new:
+                self._push_children(nid, [
                     (t_cur, cur_at, entry),
                     *((each, f"{cur_at}[{idx}]", entry) for idx, each in enumerate(cur)),
                 ], use_known)
-            continue
-
+            return nid
         if isinstance(cur, (set, frozenset)):
-            cid = ctx_id_for(entry, use_known)
-            nid, is_new = session.intern_or_alloc(id(cur), cid, _K_SET, b"")
-            target_list[slot_idx] = nid
+            nid, is_new = self._intern(cur, entry, use_known, _K_SET, b"")
             if is_new:
-                pinned.append(cur)
-                push_children(nid, [(t_cur, cur_at, entry), *((each, cur_at, entry) for each in cur)], use_known)
-            continue
-
+                self._push_children(nid, [(t_cur, cur_at, entry), *((each, cur_at, entry) for each in cur)], use_known)
+            return nid
         if isinstance(cur, Mapping):
-            cid = ctx_id_for(entry, use_known)
-            nid, is_new = session.intern_or_alloc(id(cur), cid, _K_MAP, b"")
-            target_list[slot_idx] = nid
+            nid, is_new = self._intern(cur, entry, use_known, _K_MAP, b"")
             if is_new:
-                pinned.append(cur)
                 mchildren = [
                     (t_cur, cur_at, entry),
                     *((_Synthetic(_K_MAP_ENTRY, b"", [(k, cur_at, entry), (v, f"{cur_at}[{k!r}]", entry)]), cur_at, entry)
                       for k, v in cur.items()),
                 ]
-                push_children(nid, mchildren, use_known)
-            continue
-
+                self._push_children(nid, mchildren, use_known)
+            return nid
         if isinstance(cur, functools.partial):
-            cid = ctx_id_for(entry, use_known)
-            nid, is_new = session.intern_or_alloc(id(cur), cid, _K_PARTIAL, b"")
-            target_list[slot_idx] = nid
+            nid, is_new = self._intern(cur, entry, use_known, _K_PARTIAL, b"")
             if is_new:
-                pinned.append(cur)
-                push_children(nid, [
+                self._push_children(nid, [
                     (t_cur, cur_at, entry),
                     (cur.func, cur_at, entry),
                     (cur.args, cur_at, entry),
                     (cur.keywords, cur_at, entry),
                 ], use_known)
-            continue
-
+            return nid
         if isinstance(cur, types.MethodType):
-            cid = ctx_id_for(entry, use_known)
-            nid, is_new = session.intern_or_alloc(id(cur), cid, _K_METHOD, cur.__name__.encode())
-            target_list[slot_idx] = nid
+            nid, is_new = self._intern(cur, entry, use_known, _K_METHOD, cur.__name__.encode())
             if is_new:
-                pinned.append(cur)
                 function = cur.__func__
                 receiver = cur.__self__ if isinstance(cur.__self__, type) else type(cur.__self__)
-                walks = (installed and not _sources.own_source(receiver.__module__)
+                walks = (self.installed and not _sources.own_source(receiver.__module__)
                          and _walked(receiver.__module__) and isinstance(function, types.FunctionType))
                 body_names = _dispatched(function.__code__)[0] if walks else set()
                 child_entry = (receiver, frozenset({cur.__name__, *body_names}))
@@ -801,74 +780,61 @@ def _canon_walk(value: object, at: str, known: Mapping[int, JSON], installed: bo
                         and not _sources.own_source(function.__module__)
                         and _walked(function.__module__)):
                     mchildren.append((function, f"{cur_at}.{cur.__name__}", entry))
-                push_children(nid, mchildren, use_known)
-            continue
-
+                self._push_children(nid, mchildren, use_known)
+            return nid
         if isinstance(cur, types.FunctionType):
-            cid = ctx_id_for(entry, use_known)
             payload = f"{_coded(cur.__module__, cur_at)}\0{cur.__qualname__}\0{_code(cur.__code__)}".encode()
-            nid, is_new = session.intern_or_alloc(id(cur), cid, _K_FUNCTION, payload)
-            target_list[slot_idx] = nid
+            nid, is_new = self._intern(cur, entry, use_known, _K_FUNCTION, payload)
             if is_new:
-                pinned.append(cur)
-                push_children(nid, [(_reads_synthetic(cur, cur_at, entry), cur_at, entry)], use_known)
-            continue
-
+                self._push_children(nid, [(_reads_synthetic(cur, cur_at, entry), cur_at, entry)], use_known)
+            return nid
         if _sources.generated_instance(cur):
-            cid = ctx_id_for(entry, use_known)
-            nid, is_new = session.intern_or_alloc(id(cur), cid, _K_RECORD, b"")
-            target_list[slot_idx] = nid
+            nid, is_new = self._intern(cur, entry, use_known, _K_RECORD, b"")
             if is_new:
-                pinned.append(cur)
                 rchildren = [
                     (t_cur, cur_at, entry),
-                    *((_Synthetic(_K_NAMED_FIELD, fname.encode(), [(getattr(cur, fname, None), f"{cur_at}.{fname}", entry)]), cur_at, entry)
+                    *((_Synthetic(_K_NAMED_FIELD, fname.encode(),
+                                  [(getattr(cur, fname, None), f"{cur_at}.{fname}", entry)]), cur_at, entry)
                       for fname in _sources.field_names(t_cur)),
                 ]
-                push_children(nid, rchildren, use_known)
-            continue
+                self._push_children(nid, rchildren, use_known)
+            return nid
+        return None
 
-        # Algebra structural key (`terms.parameter_key`) for enums, meshes, shardings, partitions.
+    def _visit_library_value(
+        self,
+        cur: object,
+        cur_at: str,
+        entry: tuple[type | None, frozenset[str]],
+        use_known: bool,
+    ) -> int:
         from dew.algebra import terms
 
         key = terms.parameter_key(cur)
         if isinstance(key, tuple) and key[0] != "object":
-            target_list[slot_idx] = session.alloc_node(_K_NATIVE, _plain_check(key, cur_at))
-            continue
-
-        # Library values: tracebacks, PyTreeDefs, formats, layouts, devices, JAX objects, converters, stateless.
+            return self.session.alloc_node(_K_NATIVE, _plain_check(key, cur_at))
         if isinstance(cur, xla_client.Traceback):
-            payload = "\n".join(traceback_frames(cur)).encode()
-            target_list[slot_idx] = session.alloc_node(_K_TRACEBACK, payload)
-            continue
-        if isinstance(cur, pytreedef_type):
+            return self.session.alloc_node(_K_TRACEBACK, "\n".join(traceback_frames(cur)).encode())
+        if isinstance(cur, self.pytreedef_type):
             syn = _pytreedef_synthetic(cur, cur_at, entry)
-            nid = session.alloc_node(syn.kind, syn.payload)
-            target_list[slot_idx] = nid
-            push_children(nid, syn.children, use_known)
-            continue
+            nid = self.session.alloc_node(syn.kind, syn.payload)
+            self._push_children(nid, syn.children, use_known)
+            return nid
         if isinstance(cur, Format):
-            nid = session.alloc_node(_K_FORMAT, b"")
-            target_list[slot_idx] = nid
-            push_children(nid, [
-                (cur.layout, f"{cur_at}.layout", entry),
-                (cur.sharding, f"{cur_at}.sharding", entry),
-            ], use_known)
-            continue
+            nid = self.session.alloc_node(_K_FORMAT, b"")
+            self._push_children(nid, [(cur.layout, f"{cur_at}.layout", entry),
+                                      (cur.sharding, f"{cur_at}.sharding", entry)], use_known)
+            return nid
         if cur is Layout.AUTO:
-            target_list[slot_idx] = session.alloc_node(_K_LAYOUT_AUTO, b"")
-            continue
+            return self.session.alloc_node(_K_LAYOUT_AUTO, b"")
         if isinstance(cur, jax.Device):
-            target_list[slot_idx] = session.alloc_node(
-                _K_DEVICE, f"{cur.platform}\0{cur.id}\0{cur.device_kind}".encode()
-            )
-            continue
+            return self.session.alloc_node(_K_DEVICE, f"{cur.platform}\0{cur.id}\0{cur.device_kind}".encode())
         if isinstance(cur, jax.sharding.Sharding) and jax.sharding.is_single_device_sharding(cur):
             [device] = cur.device_set
-            nid = session.alloc_node(_K_DEVICE_SHARDING, str(cur.memory_kind).encode())
-            target_list[slot_idx] = nid
-            push_children(nid, [(device, cur_at, entry)], use_known)
-            continue
+            nid = self.session.alloc_node(_K_DEVICE_SHARDING, str(cur.memory_kind).encode())
+            self._push_children(nid, [(device, cur_at, entry)], use_known)
+            return nid
+        t_cur = type(cur)
         if t_cur.__module__.partition(".")[0] in ("jax", "jaxlib"):
             slots = [slot for held in t_cur.__mro__ for slot in getattr(held, "__slots__", ())
                      if slot not in ("__weakref__", "__dict__")]
@@ -878,33 +844,51 @@ def _canon_walk(value: object, at: str, known: Mapping[int, JSON], installed: bo
                 if unset:
                     raise Unestablished(f"{cur_at}: a {t_cur.__module__}.{t_cur.__qualname__} leaves "
                                         f"{', '.join(sorted(unset))} unset, which has no form an identity can state")
-                cid = ctx_id_for(entry, use_known)
-                nid, is_new = session.intern_or_alloc(id(cur), cid, _K_OBJECT, b"")
-                target_list[slot_idx] = nid
+                nid, is_new = self._intern(cur, entry, use_known, _K_OBJECT, b"")
                 if is_new:
-                    pinned.append(cur)
                     ochildren = [
                         (t_cur, cur_at, entry),
-                        *((_Synthetic(_K_NAMED_FIELD, oname.encode(), [(getattr(cur, oname), f"{cur_at}.{oname}", entry)]), cur_at, entry)
+                        *((_Synthetic(_K_NAMED_FIELD, oname.encode(),
+                                      [(getattr(cur, oname), f"{cur_at}.{oname}", entry)]), cur_at, entry)
                           for oname in sorted(names)),
                     ]
-                    push_children(nid, ochildren, use_known)
-                continue
+                    self._push_children(nid, ochildren, use_known)
+                return nid
         if (conv := _converter(cur)) is not None:
             conv_fn, takes_self, takes_field = conv
-            nid = session.alloc_node(_K_CONVERTER, bytes([int(takes_self), int(takes_field)]))
-            target_list[slot_idx] = nid
-            push_children(nid, [(conv_fn, f"{cur_at}'s converter", entry)], use_known)
-            continue
+            nid = self.session.alloc_node(_K_CONVERTER, bytes([int(takes_self), int(takes_field)]))
+            self._push_children(nid, [(conv_fn, f"{cur_at}'s converter", entry)], use_known)
+            return nid
         if _stateless(cur):
-            nid = session.alloc_node(_K_STATELESS, b"")
-            target_list[slot_idx] = nid
-            push_children(nid, [(t_cur, f"{cur_at} (its type)", entry)], use_known)
-            continue
-
+            nid = self.session.alloc_node(_K_STATELESS, b"")
+            self._push_children(nid, [(t_cur, f"{cur_at} (its type)", entry)], use_known)
+            return nid
         raise Unestablished(f"{cur_at}: a {t_cur.__module__}.{t_cur.__qualname__} has no form an identity can state")
 
-    return session.finalize(root_slot[0])
+    def walk(self, value: object, at: str) -> tuple[str, dict[str, int]]:
+        root_slot = [0]
+        self.stack = [("visit", value, at, _EMPTY_ENTRY, True, root_slot, 0)]
+        while self.stack:
+            frame = self.stack.pop()
+            if frame[0] == "finish":
+                _, node_id, slots = frame
+                self.session.set_children(node_id, slots)
+                continue
+            _, cur, cur_at, entry, use_known, target_list, slot_idx = frame
+            nid = self._visit_scalar_or_array(cur, cur_at, entry, use_known)
+            if nid is None:
+                nid = self._visit_program_or_code(cur, cur_at, entry, use_known)
+            if nid is None:
+                nid = self._visit_container_or_callable(cur, cur_at, entry, use_known)
+            if nid is None:
+                nid = self._visit_library_value(cur, cur_at, entry, use_known)
+            target_list[slot_idx] = nid
+        return self.session.finalize(root_slot[0])
+
+
+def _canon_walk(value: object, at: str, known: Mapping[int, JSON], installed: bool) -> tuple[str, dict[str, int]]:
+    """Iteratively reflects `value` into Rust `CanonSession` in `O(V + E + B)` with zero recursion."""
+    return _CanonWalker(known, installed).walk(value, at)
 
 
 def stated_with_stats(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *,

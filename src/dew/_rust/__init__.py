@@ -6,6 +6,7 @@ Zero import-time side effects: JAX FFI target registration happens on first call
 
 from __future__ import annotations
 
+import enum
 import functools
 import importlib.util
 import math
@@ -345,6 +346,68 @@ def _aval_mesh_info(aval: object) -> tuple[list[tuple[str, int, int | None]], li
     return mesh_axes, partition_spec, varying_axes, memory_kind
 
 
+def _encode_param_value(value: object) -> bytes:
+    """Deterministically encodes an equation parameter or literal scalar without relying on `repr()`
+    or host object addresses."""
+    parts: list[bytes] = []
+    stack: list[object] = [value]
+    while stack:
+        cur = stack.pop()
+        if cur is None:
+            parts.append(b"N")
+        elif type(cur) is bool:
+            parts.append(b"B1" if cur else b"B0")
+        elif type(cur) is int:
+            parts.append(f"I{cur}".encode())
+        elif type(cur) is float:
+            parts.append(f"F{cur.hex()}".encode())
+        elif type(cur) is complex:
+            parts.append(f"C{cur.real.hex()}|{cur.imag.hex()}".encode())
+        elif type(cur) is str:
+            raw = cur.encode()
+            parts.append(f"S{len(raw)}:".encode() + raw)
+        elif type(cur) is bytes:
+            parts.append(f"Y{len(cur)}:".encode() + cur)
+        elif isinstance(cur, enum.Enum):
+            parts.append(f"E{type(cur).__module__}.{type(cur).__qualname__}:{cur.name}".encode())
+        elif isinstance(cur, np.dtype):
+            parts.append(f"D{cur}".encode())
+        elif isinstance(cur, (np.ndarray, np.generic)):
+            arr = np.asarray(cur)
+            fp = blake3_array_fingerprint(
+                str(arr.dtype), [int(d) for d in arr.shape], np.ascontiguousarray(arr).tobytes()
+            )
+            parts.append(f"A{fp}".encode())
+        elif isinstance(cur, (tuple, list)):
+            tag = b"T" if isinstance(cur, tuple) else b"L"
+            parts.append(tag + f"{len(cur)}".encode())
+            for item in reversed(cur):
+                stack.append(item)
+        elif isinstance(cur, (set, frozenset)):
+            parts.append(f"Q{len(cur)}".encode())
+            for item in reversed(sorted((_encode_param_value(x) for x in cur))):
+                parts.append(item)
+        elif isinstance(cur, Mapping):
+            parts.append(f"M{len(cur)}".encode())
+            for k, v in reversed(sorted(cur.items(), key=lambda kv: str(kv[0]))):
+                stack.append(v)
+                stack.append(k)
+        elif isinstance(cur, type):
+            parts.append(f"K{cur.__module__}.{cur.__qualname__}".encode())
+        elif hasattr(cur, "mesh") and hasattr(cur, "spec"):
+            mesh_axes, pspec, _, mem_kind = _aval_mesh_info(type("_Holder", (), {"sharding": cur})())
+            parts.append(f"SH{mesh_axes}|{pspec}|{mem_kind}".encode())
+        elif hasattr(cur, "axis_names") and hasattr(cur, "axis_types"):
+            axes = [(str(n), str(t)) for n, t in zip(cur.axis_names, cur.axis_types, strict=False)]
+            parts.append(f"MS{axes}".encode())
+        else:
+            # Structural type+name identity (never fall back to `<obj at 0x...>` memory addresses).
+            mod = getattr(cur, "__module__", type(cur).__module__)
+            qname = getattr(cur, "__qualname__", getattr(cur, "__name__", type(cur).__qualname__))
+            parts.append(f"O{type(cur).__module__}.{type(cur).__qualname__}:{mod}.{qname}".encode())
+    return b"\0".join(parts)
+
+
 def capture_closed_jaxpr(
     closed: jcore.ClosedJaxpr,
     *,
@@ -407,7 +470,7 @@ def capture_closed_jaxpr(
                 ),
                 True,
             )
-        return blake3_domain_bytes("dew.const.scalar.v1", f"{type(value).__qualname__}:{value!r}".encode()), True
+        return blake3_domain_bytes("dew.const.scalar.v1", _encode_param_value(value)), True
 
     def encode_atom(atom: object) -> tuple[str, int, str | None]:
         if isinstance(atom, jcore.Var):
@@ -429,7 +492,7 @@ def capture_closed_jaxpr(
         for eqn in jaxpr.eqns:
             prim_name = eqn.primitive.name
             subregions: list[int] = []
-            scalar_params: list[str] = []
+            scalar_params: list[bytes] = []
             for pname, pval in sorted(eqn.params.items()):
                 if isinstance(pval, jcore.ClosedJaxpr):
                     subregions.append(encode_jaxpr(pval.jaxpr, pval.consts))
@@ -439,9 +502,9 @@ def capture_closed_jaxpr(
                     for branch in pval:
                         subregions.append(encode_jaxpr(branch.jaxpr, branch.consts))
                 else:
-                    scalar_params.append(f"{pname}={pval!r}")
+                    scalar_params.append(pname.encode() + b"=" + _encode_param_value(pval))
 
-            params_digest = blake3_domain_bytes("dew.eqn.params.v1", "\0".join(scalar_params).encode())
+            params_digest = blake3_domain_bytes("dew.eqn.params.v1", b"\0".join(scalar_params))
             eqn_effects = sorted(str(e) for e in eqn.effects)
             boundary_id: int | None = None
             okind = _opaque_kind_for(prim_name)
