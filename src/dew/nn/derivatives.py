@@ -39,8 +39,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax._src import util as jax_util
-from jax._src.api import VJP
 from jax._src.ad_checkpoint import name_p
+from jax._src.api import VJP
 from jax._src.core import InternalMutableArrayEffect, NamedAxisEffect
 from jax.ad_checkpoint import checkpoint_name
 from jax.core import Tracer, eval_context, eval_jaxpr
@@ -1202,9 +1202,9 @@ def _pullbacks(*held) -> tuple[Callable, ...]:
             node = value.node_data()
             if node is None:
                 return
-            kind, data = node
-            if kind is VJP and not any(program is data[0] for program in found):
-                found.append(data[0])
+            kind, pullback = node
+            if kind is VJP and not any(program is pullback[0] for program in found):
+                found.append(pullback[0])
             for child in value.children():
                 walk(child)
         elif isinstance(value, functools.partial):
