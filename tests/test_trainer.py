@@ -169,7 +169,8 @@ def test_a_run_trains_past_a_midway_evaluation_that_fails_unscored():
     scored = [step for step, scalars in tracker.scalars if "val/loss" in scalars]
     assert failures == [(2, 1.0)] and 2 not in scored and 4 in scored, (failures, scored)
     FailingOnce.failed = False
-    strict = make_trainer(objective=FailingOnce(), advanced=dataclasses.replace(LOOSE, evaluation_faults="raise"))
+    raising = dataclasses.replace(LOOSE, evaluation_faults="raise")
+    strict = make_trainer(objective=FailingOnce(), advanced=raising)
     with pytest.raises(RuntimeError):
         strict.fit(dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=2)
 
