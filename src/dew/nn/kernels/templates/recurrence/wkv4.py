@@ -48,16 +48,12 @@ from dew.nn.kernels.templates.recurrence.walks import (
 )
 from dew.nn.precision import compensated_add, compensated_sum
 
-MOST = 128
-"""The most tokens a program walks: the backward keeps a carry of three values a turn in shared memory,
-`MOST / TURN` of them, 24 KB at a warpgroup's channels."""
-
 
 def walk(rows: int, length: int, channels: int, family: mosaic.Family, interpret: bool) -> Walk:
     """The launches' facts for a call of `rows` rows of `length` tokens and `channels` channels: a channel a
     thread (the backward's walk holds a turn's carries and loads, three values a token), its tokens
-    `walks.walk`'s, at most `MOST`."""
-    return walks.walk(rows, length, channels, scan.THREADS, MOST, family, interpret)
+    `walks.walk`'s, the backward keeping its carry of three values a turn (three fields)."""
+    return walks.walk(rows, length, channels, scan.THREADS, 3, family, interpret)
 
 
 def _empty(like):
@@ -290,7 +286,7 @@ def walked_back(k, v, w, u, starts, alpha, beta, eps, dy, final_alpha, final_bet
     once = outputs.output(jnp.float32, outputs.axis(k, 0), 1, outputs.axis(k, 2))
     out_type = (per_token(k, k.dtype), per_token(v, v.dtype), per_span(k, shape), per_span(k, shape),
                 *(once for _ in range(3)))
-    return launch(entry, shape, "wkv4_walk_backward", out_type, operands, scratch=(shape.checkpoints(3),),
+    return launch(entry, shape, "wkv4_walk_backward", out_type, operands, scratch=(shape.checkpoints(),),
                   whole=True)
 
 
