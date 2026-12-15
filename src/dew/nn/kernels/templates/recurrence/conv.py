@@ -181,10 +181,13 @@ def _owner(documents_ref, row, token, length: int):
 
 
 def stored_where(ref, at: tuple, value, when) -> None:
-    """`value` stored at `ref[at]` in its dtype where `when` holds (a token inside the row, or its own)."""
+    """`value` stored at `ref[at]` in its dtype where `when` holds (a token inside the row, or its own): `ref`
+    a launch's output, which no thread of it reads, so the store waits on no warpgroup barrier
+    (`unsafe_no_auto_barrier`). With Pallas's barriers before and after it, a walk's every token stored
+    synchronised its warps twice, and the short conv's forward moved 1.15 TB/s of a B300's 8."""
     @pl.when(when)
     def _():
-        plgpu.store(ref.at[at], value.astype(ref.dtype), optimized=False)
+        plgpu.store(ref.at[at], value.astype(ref.dtype), optimized=False, unsafe_no_auto_barrier=True)
 
 
 def _activated(pre, activation: bool):
