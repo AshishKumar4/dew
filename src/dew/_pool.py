@@ -306,6 +306,35 @@ def sharing_key(root: Path = cgroups.ROOT, membership: Path = cgroups.MEMBERSHIP
     return {"host": host, "allowed": allowed, "levels": sorted({*quotas, *limits})}
 
 
+def host_resources(root: Path = cgroups.ROOT, membership: Path = cgroups.MEMBERSHIP,
+                   share: HostShare | None = None) -> tuple[int, int]:
+    """The CPUs and bytes of memory this process may take of its host, read through the cgroups `membership`
+    (/proc/self/cgroup) names it in under `root`, its own and every ancestor of it: a container's limit on a
+    parent binds an unlimited child, so each level's CPU quota and the memory its limit leaves
+    (`cgroups.memory_limits`, v2's and v1's) bound the host's. Under a memory limit the page cache the kernel
+    reclaims first (`inactive_file`) is room, as the kubelet counts a container's working set: a run that has
+    read its corpus once holds it in cache, charged to its cgroup, and counting that as taken left room for no
+    worker beside it. A level whose charge cannot be read (`cgroups.memory_held`) is bounded by its limit
+    alone. Each is this process's share among its pool's processes on its host (`share`, else as it joined
+    its pool, `SHARE`): the CPUs it is allowed, each over the processes allowed it; each quota and each limit
+    over the processes it bounds; the host's memory over the processes on it; at least one CPU. What a host's
+    loading workers (`dew.data.dataset.Host.current`) and its lowering workers
+    (`dew.nn.kernels.templates.lowering_workers`) are sized by."""
+    import psutil
+
+    share = SHARE if share is None else share
+    group = cgroups.own(root, membership)
+    cpus = cgroups.allowed_cpus() / share.processes if share.cpus is None else share.cpus
+    for level in cgroups.levels(group, root):
+        if (quota := cgroups.cpus(level)) is not None:
+            cpus = min(cpus, quota / share.bound.get(level_identity(level), 1))
+    memory = psutil.virtual_memory().available / share.processes
+    for level, limit in cgroups.memory_limits(root, membership):
+        left = max(0, limit - (cgroups.memory_held(level) or 0))
+        memory = min(memory, left / share.bound.get(level_identity(level), 1))
+    return max(1, int(cpus)), int(memory)
+
+
 def level_identity(level: Path) -> str:
     """A cgroup level as every process on its host names it: its directory's device and inode, which a
     process in a cgroup namespace of its own, seeing its level at another path (/sys/fs/cgroup), shares with
