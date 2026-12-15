@@ -169,7 +169,6 @@ def test_a_climb_past_a_walk_whose_gathered_fold_missed_names_each_rung_it_asked
 
     def climbed(candidates, rung, resumed, named):
         seen.append((list(fake.asked), list(named)))
-        return None
 
     fake.start_walked, fake.climbed = start_walked, climbed
     assert FitSearch.searched(fake, (1, 2, 4), 0) is None
