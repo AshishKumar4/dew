@@ -1,0 +1,1163 @@
+//! Native Rust DAG extraction (`greedy-dag` + exact multi-level DAG solver) over dense e-graphs.
+//!
+//! Replaces `dew.algebra.extract` Python loops and per-e-node `DagCostModel` callbacks with
+//! zero-callback dense arena extraction priced directly by `rime-facts::Work` (`Fused`/`Walk`),
+//! reusing `rime_canon::cert::tarjan_reachable` for SCC cycle detection.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use rime_canon::cert::{GraphView, tarjan_reachable};
+use rime_facts::catalog::TargetSpec;
+use rime_facts::work::{FusedSchedule, WalkSchedule, Work};
+
+/// Relative slack matching `extract.FEASIBLE` (1e-6) for lexicographic level bounds.
+pub const FEASIBLE_SLACK: f64 = 1e-6;
+
+/// One lexicographic level of a DAG's price (`extract.Level`):
+/// `valued = max(summed..., peak) + added`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Level {
+    pub summed: Vec<f64>,
+    pub peak: f64,
+    pub added: f64,
+}
+
+impl Default for Level {
+    fn default() -> Self {
+        Self {
+            summed: Vec::new(),
+            peak: 0.0,
+            added: 0.0,
+        }
+    }
+}
+
+impl Level {
+    pub fn new(summed: Vec<f64>, peak: f64, added: f64) -> Self {
+        Self { summed, peak, added }
+    }
+
+    /// Scalar value of this level: `max(summed..., peak) + added`.
+    pub fn valued(&self) -> f64 {
+        let mut best = self.peak;
+        for &v in &self.summed {
+            if v > best {
+                best = v;
+            }
+        }
+        best + self.added
+    }
+
+    /// Parallel composition of two levels (elementwise summed pieces, max peak, summed added).
+    pub fn add_level(&self, other: &Self) -> Self {
+        let len = self.summed.len().max(other.summed.len());
+        let mut summed = Vec::with_capacity(len);
+        for i in 0..len {
+            let a = self.summed.get(i).copied().unwrap_or(0.0);
+            let b = other.summed.get(i).copied().unwrap_or(0.0);
+            summed.push(a + b);
+        }
+        Self {
+            summed,
+            peak: self.peak.max(other.peak),
+            added: self.added + other.added,
+        }
+    }
+}
+
+/// Multi-level lexicographic price composed additively over unique chosen e-nodes.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MultiLevelCost {
+    pub levels: Vec<Level>,
+}
+
+impl MultiLevelCost {
+    pub fn zero(num_levels: usize) -> Self {
+        Self {
+            levels: vec![Level::default(); num_levels],
+        }
+    }
+
+    /// Builds the 2-level `Fused` schedule price directly from `rime-facts::Work`
+    /// (matching `cost.Seconds.levels()`).
+    pub fn from_fused(work: &Work, target: &TargetSpec, extra: f64) -> Self {
+        let sched = FusedSchedule {
+            facts: target.clone(),
+        };
+        let pieces = sched.pieces(work);
+        let peak = sched.spanned(work);
+        let tie = sched.tiebreak(work);
+        Self {
+            levels: vec![
+                Level::new(pieces, peak, extra),
+                Level::new(vec![tie], 0.0, 0.0),
+            ],
+        }
+    }
+
+    /// Builds the 2-level `Walk` schedule price directly from `rime-facts::Work`
+    /// (matching `cost.Seconds.levels()`).
+    pub fn from_walk(work: &Work, target: &TargetSpec, extra: f64) -> Self {
+        let sched = WalkSchedule {
+            facts: target.clone(),
+        };
+        let pieces = sched.pieces(work);
+        let peak = sched.spanned(work);
+        let tie = sched.tiebreak(work);
+        Self {
+            levels: vec![
+                Level::new(pieces, peak, extra),
+                Level::new(vec![tie], 0.0, 0.0),
+            ],
+        }
+    }
+
+    /// Concatenates two multi-level costs (e.g. `carry.Priced`: sequential levels then parallel).
+    pub fn concat(&self, other: &Self) -> Self {
+        let mut levels = Vec::with_capacity(self.levels.len() + other.levels.len());
+        levels.extend(self.levels.iter().cloned());
+        levels.extend(other.levels.iter().cloned());
+        Self { levels }
+    }
+
+    /// Composes two costs over disjoint sets of chosen e-nodes.
+    pub fn add_cost(&self, other: &Self) -> Self {
+        let len = self.levels.len().max(other.levels.len());
+        let mut levels = Vec::with_capacity(len);
+        for i in 0..len {
+            let a = self.levels.get(i).cloned().unwrap_or_default();
+            let b = other.levels.get(i).cloned().unwrap_or_default();
+            levels.push(a.add_level(&b));
+        }
+        Self { levels }
+    }
+
+    /// Exact lexicographic comparison of valued levels.
+    pub fn cmp_exact(&self, other: &Self) -> Ordering {
+        let len = self.levels.len().max(other.levels.len());
+        for i in 0..len {
+            let a = self.levels.get(i).map_or(0.0, Level::valued);
+            let b = other.levels.get(i).map_or(0.0, Level::valued);
+            if a.is_infinite() && b.is_infinite() && a.is_sign_positive() == b.is_sign_positive() {
+                continue;
+            }
+            if a < b {
+                return Ordering::Less;
+            }
+            if a > b {
+                return Ordering::Greater;
+            }
+        }
+        Ordering::Equal
+    }
+
+    /// Whether `self` is strictly dearer than `optimum` beyond `FEASIBLE_SLACK` (`extract._dearer`).
+    pub fn is_dearer_than(&self, optimum: &Self) -> bool {
+        for (mine, best) in self.levels.iter().zip(optimum.levels.iter()) {
+            let ours = mine.valued();
+            let theirs = best.valued();
+            if ours.is_infinite() && theirs.is_infinite() {
+                return false;
+            }
+            if ours > theirs + FEASIBLE_SLACK * theirs.abs() {
+                return true;
+            }
+            if theirs > ours + FEASIBLE_SLACK * ours.abs() {
+                return false;
+            }
+        }
+        false
+    }
+}
+
+/// One candidate e-node in the dense extraction graph.
+#[derive(Debug, Clone)]
+pub struct ExtractNode {
+    pub id: usize,
+    pub owner: usize,
+    pub op: String,
+    /// Ordered child class indices (may contain duplicates matching positional arguments).
+    pub children: Vec<usize>,
+    /// Unique child class indices in first-seen order (used for DAG constraints).
+    pub unique_children: Vec<usize>,
+    pub cost: MultiLevelCost,
+}
+
+/// Dense integer-indexed extraction graph built directly from an in-memory e-graph.
+#[derive(Debug, Clone)]
+pub struct ExtractGraph {
+    pub num_classes: usize,
+    pub nodes: Vec<ExtractNode>,
+    pub class_nodes: Vec<Vec<usize>>,
+    pub num_levels: usize,
+}
+
+impl ExtractGraph {
+    pub fn new(num_classes: usize, num_levels: usize) -> Self {
+        Self {
+            num_classes,
+            nodes: Vec::new(),
+            class_nodes: vec![Vec::new(); num_classes],
+            num_levels,
+        }
+    }
+
+    pub fn add_node(
+        &mut self,
+        owner: usize,
+        op: impl Into<String>,
+        children: Vec<usize>,
+        cost: MultiLevelCost,
+    ) -> usize {
+        assert!(owner < self.num_classes, "owner class out of bounds");
+        let mut unique_children = Vec::with_capacity(children.len());
+        if children.len() <= 8 {
+            for &c in &children {
+                assert!(c < self.num_classes, "child class out of bounds");
+                if !unique_children.contains(&c) {
+                    unique_children.push(c);
+                }
+            }
+        } else {
+            let mut seen = BTreeSet::new();
+            for &c in &children {
+                assert!(c < self.num_classes, "child class out of bounds");
+                if seen.insert(c) {
+                    unique_children.push(c);
+                }
+            }
+        }
+        let id = self.nodes.len();
+        self.nodes.push(ExtractNode {
+            id,
+            owner,
+            op: op.into(),
+            children,
+            unique_children,
+            cost,
+        });
+        self.class_nodes[owner].push(id);
+        id
+    }
+
+    /// Breadth-first list of classes reachable from `root`, `root` first.
+    pub fn reachable_classes(&self, root: usize) -> Vec<usize> {
+        let mut seen = vec![false; self.num_classes];
+        let mut order = Vec::new();
+        let mut q = VecDeque::new();
+        seen[root] = true;
+        q.push_back(root);
+        while let Some(cls) = q.pop_front() {
+            order.push(cls);
+            for &nid in &self.class_nodes[cls] {
+                for &child in &self.nodes[nid].unique_children {
+                    if !seen[child] {
+                        seen[child] = true;
+                        q.push_back(child);
+                    }
+                }
+            }
+        }
+        order
+    }
+
+    /// Computes cyclic SCC ids over reachable classes using `rime_canon::cert::tarjan_reachable`.
+    /// Returns `map[class_id] = Some(scc_id)` for classes belonging to a cycle (size > 1 or self-loop).
+    pub fn cyclic_class_sccs(&self, root: usize) -> BTreeMap<usize, u32> {
+        let n = self.num_classes;
+        let kinds = vec![0u8; n];
+        let payload_starts = vec![0usize; n];
+        let payload_ends = vec![0usize; n];
+        let payloads: Vec<u8> = Vec::new();
+        let mut edge_starts = vec![0usize; n];
+        let mut edge_ends = vec![0usize; n];
+        let mut edges = Vec::new();
+        let mut has_self_loop = vec![false; n];
+
+        let mut seen_stamp = vec![0usize; n];
+        for cls in 0..n {
+            edge_starts[cls] = edges.len();
+            let stamp = cls + 1;
+            for &nid in &self.class_nodes[cls] {
+                for &ch in &self.nodes[nid].unique_children {
+                    if ch == cls {
+                        has_self_loop[cls] = true;
+                    }
+                    if seen_stamp[ch] != stamp {
+                        seen_stamp[ch] = stamp;
+                        edges.push(ch as u32);
+                    }
+                }
+            }
+            edge_ends[cls] = edges.len();
+        }
+
+        let view = GraphView {
+            kinds: &kinds,
+            payload_starts: &payload_starts,
+            payload_ends: &payload_ends,
+            payloads: &payloads,
+            edge_starts: &edge_starts,
+            edge_ends: &edge_ends,
+            edges: &edges,
+        };
+        let tarjan = tarjan_reachable(&view, root);
+        let mut cyclic = BTreeMap::new();
+        for scc_idx in 0..tarjan.scc_count() {
+            let members = tarjan.scc_slice(scc_idx);
+            let is_cycle = members.len() > 1
+                || (members.len() == 1 && has_self_loop[members[0]]);
+            if is_cycle {
+                for &cls in members {
+                    cyclic.insert(cls, scc_idx as u32);
+                }
+            }
+        }
+        cyclic
+    }
+
+    /// Evaluates the exact deduplicated DAG cost of a chosen set of node IDs.
+    pub fn price_chosen(&self, chosen_nodes: &[usize]) -> MultiLevelCost {
+        let mut total = MultiLevelCost::zero(self.num_levels);
+        for &nid in chosen_nodes {
+            total = total.add_cost(&self.nodes[nid].cost);
+        }
+        total
+    }
+}
+
+/// Output of DAG extraction (greedy or exact).
+#[derive(Debug, Clone)]
+pub struct ExtractionResult {
+    /// Selected node ID per chosen class (`chosen_by_class[class] = Some(node_id)`).
+    pub chosen_by_class: BTreeMap<usize, usize>,
+    /// Sorted unique chosen node IDs reachable from `root`.
+    pub chosen_nodes: Vec<usize>,
+    /// Total deduplicated multi-level cost of `chosen_nodes`.
+    pub total_cost: MultiLevelCost,
+}
+
+/// Native Rust `greedy-dag` fixed-point extractor (zero callbacks, prices shared nodes once).
+pub fn extract_greedy_dag(graph: &ExtractGraph, root: usize) -> Option<ExtractionResult> {
+    #[derive(Clone)]
+    struct ClassChoice {
+        node_id: usize,
+        /// Sorted unique `(class_id, node_id)` pairs in the extracted DAG rooted at this class.
+        dag: Vec<(usize, usize)>,
+        cost: MultiLevelCost,
+    }
+
+    let reachable = graph.reachable_classes(root);
+    let mut is_reach = vec![false; graph.num_classes];
+    for &c in &reachable {
+        is_reach[c] = true;
+    }
+
+    let mut best: Vec<Option<ClassChoice>> = vec![None; graph.num_classes];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &cls in &reachable {
+            for &nid in &graph.class_nodes[cls] {
+                let node = &graph.nodes[nid];
+                // Skip self-loop nodes and nodes with unsettled children.
+                if node.unique_children.contains(&cls) {
+                    continue;
+                }
+                if !node
+                    .unique_children
+                    .iter()
+                    .all(|&ch| best[ch].is_some())
+                {
+                    continue;
+                }
+                // Merge child DAGs, rejecting any cycle or conflicting choice on a shared class.
+                let mut merged: BTreeMap<usize, usize> = BTreeMap::new();
+                merged.insert(cls, nid);
+                let mut valid = true;
+                for &ch in &node.unique_children {
+                    if let Some(ch_best) = &best[ch] {
+                        for &(sub_cls, sub_nid) in &ch_best.dag {
+                            if sub_cls == cls && sub_nid != nid {
+                                // Child transitively depends on `cls`: cycle!
+                                valid = false;
+                                break;
+                            }
+                            // In greedy-dag, if two branches pick different nodes for a shared
+                            // class, keep the deterministic first/canonical entry; check cycle-free.
+                            merged.entry(sub_cls).or_insert(sub_nid);
+                        }
+                        if !valid {
+                            break;
+                        }
+                    }
+                }
+                if !valid {
+                    continue;
+                }
+                // Verify merged choices form a cycle-free DAG rooted at `cls` AND prune any
+                // unreachable orphan classes left over from conflicting shared-class overrides.
+                let Some(pruned) = prune_and_check_acyclic(graph, cls, &merged) else {
+                    continue;
+                };
+                let mut total = MultiLevelCost::zero(graph.num_levels);
+                for &chosen_nid in pruned.values() {
+                    total = total.add_cost(&graph.nodes[chosen_nid].cost);
+                }
+                let take = match &best[cls] {
+                    None => true,
+                    Some(prev) => total.cmp_exact(&prev.cost) == Ordering::Less,
+                };
+                if take {
+                    best[cls] = Some(ClassChoice {
+                        node_id: nid,
+                        dag: pruned.into_iter().collect(),
+                        cost: total,
+                    });
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    let root_best = best[root].as_ref()?;
+    let chosen_by_class: BTreeMap<usize, usize> = root_best.dag.iter().copied().collect();
+    let mut chosen_nodes: Vec<usize> = chosen_by_class.values().copied().collect();
+    chosen_nodes.sort_unstable();
+    chosen_nodes.dedup();
+    let total_cost = graph.price_chosen(&chosen_nodes);
+    Some(ExtractionResult {
+        chosen_by_class,
+        chosen_nodes,
+        total_cost,
+    })
+}
+
+/// Dense, allocation-minimal 3-color iterative DFS cycle check over functional class->children choices
+/// (Aeneas-extractable pure safe sequential core). Returns `Some(visited_mask)` of classes reachable
+/// from `root` iff the induced subgraph is acyclic, or `None` if a cycle is encountered.
+pub fn check_acyclic_dense(
+    num_classes: usize,
+    root: usize,
+    children_of: &[&[usize]],
+    present: &[bool],
+) -> Option<Vec<bool>> {
+    if root >= num_classes || !present[root] {
+        return None;
+    }
+    // 0 = unvisited, 1 = on stack, 2 = done
+    let mut color = vec![0u8; num_classes];
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(num_classes.min(64));
+    color[root] = 1;
+    stack.push((root, 0));
+
+    while let Some((cls, idx)) = stack.last_mut() {
+        let cur_cls = *cls;
+        if !present[cur_cls] {
+            return None;
+        }
+        let children = children_of[cur_cls];
+        if *idx < children.len() {
+            let ch = children[*idx];
+            *idx += 1;
+            if ch >= num_classes || !present[ch] {
+                return None;
+            }
+            match color[ch] {
+                1 => return None, // back-edge -> cycle
+                0 => {
+                    color[ch] = 1;
+                    stack.push((ch, 0));
+                }
+                _ => {}
+            }
+        } else {
+            color[cur_cls] = 2;
+            stack.pop();
+        }
+    }
+    let mut reachable = vec![false; num_classes];
+    for i in 0..num_classes {
+        reachable[i] = color[i] == 2;
+    }
+    Some(reachable)
+}
+
+/// Checks acyclicity of a class->node assignment starting at `root` (3-color iterative DFS)
+/// and returns the minimal pruned map containing ONLY classes reachable from `root`.
+fn prune_and_check_acyclic(
+    graph: &ExtractGraph,
+    root: usize,
+    choices: &BTreeMap<usize, usize>,
+) -> Option<BTreeMap<usize, usize>> {
+    let n = graph.num_classes;
+    let mut present = vec![false; n];
+    let mut children_of: Vec<&[usize]> = vec![&[]; n];
+    for (&cls, &nid) in choices {
+        if cls < n {
+            present[cls] = true;
+            children_of[cls] = &graph.nodes[nid].unique_children;
+        }
+    }
+    let reachable = check_acyclic_dense(n, root, &children_of, &present)?;
+    let mut pruned: BTreeMap<usize, usize> = BTreeMap::new();
+    for (&cls, &nid) in choices {
+        if cls < n && reachable[cls] {
+            pruned.insert(cls, nid);
+        }
+    }
+    Some(pruned)
+}
+
+/// Checks acyclicity of a class->node assignment starting at `root`.
+fn is_choice_map_acyclic(
+    graph: &ExtractGraph,
+    root: usize,
+    choices: &BTreeMap<usize, usize>,
+) -> bool {
+    prune_and_check_acyclic(graph, root, choices).is_some()
+}
+
+/// One node in a reconstructed shared-DAG extracted term (`O(V+E)`, zero tree blowup).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedNode {
+    pub op: String,
+    /// Positional child node indices into `ExtractedTermArena::nodes`.
+    pub children: Vec<u32>,
+}
+
+/// Flat postorder-indexed shared DAG of an extracted term (eliminates exponential tree expansion
+/// and Python recursion-stack overflow on deep shared chunk/scan terms).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedTermArena {
+    pub nodes: Vec<ExtractedNode>,
+    pub root: u32,
+}
+
+/// Reconstructs an `ExtractedTermArena` in `O(V+E)` iterative postorder from `result`.
+pub fn reconstruct_term_dag(
+    graph: &ExtractGraph,
+    root: usize,
+    result: &ExtractionResult,
+) -> Option<ExtractedTermArena> {
+    let mut class_to_arena: BTreeMap<usize, u32> = BTreeMap::new();
+    let mut nodes: Vec<ExtractedNode> = Vec::with_capacity(result.chosen_by_class.len());
+    let mut stack: Vec<(usize, bool)> = vec![(root, false)];
+
+    while let Some((cls, ready)) = stack.pop() {
+        if class_to_arena.contains_key(&cls) {
+            continue;
+        }
+        let &nid = result.chosen_by_class.get(&cls)?;
+        let node = &graph.nodes[nid];
+        if ready {
+            let mut children = Vec::with_capacity(node.children.len());
+            for &ch_cls in &node.children {
+                children.push(*class_to_arena.get(&ch_cls)?);
+            }
+            let arena_id = nodes.len() as u32;
+            nodes.push(ExtractedNode {
+                op: node.op.clone(),
+                children,
+            });
+            class_to_arena.insert(cls, arena_id);
+        } else {
+            stack.push((cls, true));
+            for &ch_cls in node.unique_children.iter().rev() {
+                if !class_to_arena.contains_key(&ch_cls) {
+                    stack.push((ch_cls, false));
+                }
+            }
+        }
+    }
+
+    let root_id = *class_to_arena.get(&root)?;
+    Some(ExtractedTermArena {
+        nodes,
+        root: root_id,
+    })
+}
+
+/// Extracts up to `max_variants` distinct valid acyclic DAGs for `root` ordered by cost
+/// (native replacement for `EGraph.extract_multiple` in `dew.algebra.error`).
+pub fn extract_multiple(
+    graph: &ExtractGraph,
+    root: usize,
+    max_variants: usize,
+) -> Vec<ExtractionResult> {
+    if max_variants == 0 {
+        return Vec::new();
+    }
+    let Some(base) = extract_greedy_dag(graph, root) else {
+        return Vec::new();
+    };
+    let mut out = vec![base.clone()];
+    if max_variants == 1 {
+        return out;
+    }
+    let mut seen: BTreeSet<Vec<usize>> = BTreeSet::new();
+    seen.insert(base.chosen_nodes.clone());
+
+    // Precompute one greedy DAG per reachable class for fast variant assembly.
+    let reachable = graph.reachable_classes(root);
+    let mut per_class: BTreeMap<usize, ExtractionResult> = BTreeMap::new();
+    for &cls in &reachable {
+        if let Some(res) = extract_greedy_dag(graph, cls) {
+            per_class.insert(cls, res);
+        }
+    }
+
+    // Try alternate nodes at `root` first, then alternate nodes at each reachable class in `base`.
+    let mut candidate_classes = vec![root];
+    for &cls in base.chosen_by_class.keys() {
+        if cls != root {
+            candidate_classes.push(cls);
+        }
+    }
+
+    'outer: for cls in candidate_classes {
+        let mut alts = graph.class_nodes[cls].clone();
+        alts.sort_by(|&a, &b| graph.nodes[a].cost.cmp_exact(&graph.nodes[b].cost));
+        for alt_nid in alts {
+            if graph.nodes[alt_nid].unique_children.contains(&cls) {
+                continue;
+            }
+            let mut merged = base.chosen_by_class.clone();
+            merged.insert(cls, alt_nid);
+            let mut complete = true;
+            for &ch in &graph.nodes[alt_nid].unique_children {
+                if !merged.contains_key(&ch) {
+                    if let Some(sub) = per_class.get(&ch) {
+                        for (&sub_cls, &sub_nid) in &sub.chosen_by_class {
+                            merged.entry(sub_cls).or_insert(sub_nid);
+                        }
+                    } else {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if !complete {
+                continue;
+            }
+            let Some(pruned) = prune_and_check_acyclic(graph, root, &merged) else {
+                continue;
+            };
+            let mut chosen_nodes: Vec<usize> = pruned.values().copied().collect();
+            chosen_nodes.sort_unstable();
+            chosen_nodes.dedup();
+            if seen.insert(chosen_nodes.clone()) {
+                let total_cost = graph.price_chosen(&chosen_nodes);
+                out.push(ExtractionResult {
+                    chosen_by_class: pruned,
+                    chosen_nodes,
+                    total_cost,
+                });
+                if out.len() >= max_variants {
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    out.sort_by(|a, b| a.total_cost.cmp_exact(&b.total_cost));
+    out
+}
+
+/// Result of exact multi-level DAG extraction.
+#[derive(Debug, Clone)]
+pub enum ExactExtraction {
+    /// Proven globally optimal DAG solved natively in pure Rust.
+    Solved(ExtractionResult),
+    /// Branch-and-bound budget exceeded; sparse CSR MILP problem ready for external solver.
+    NeedsExternalMilp {
+        greedy_fallback: ExtractionResult,
+        milp: SparseMilpBase,
+    },
+}
+
+/// Canonical sparse CSR constraint formulation matching `extract._Program` (zero Python loops).
+#[derive(Debug, Clone)]
+pub struct SparseMilpBase {
+    pub candidate_node_ids: Vec<usize>,
+    pub num_order_vars: usize,
+    pub num_levels: usize,
+    pub width: usize,
+    pub row_indptr: Vec<usize>,
+    pub row_indices: Vec<usize>,
+    pub row_data: Vec<f64>,
+    pub row_lower: Vec<f64>,
+    pub row_upper: Vec<f64>,
+    pub var_upper: Vec<f64>,
+}
+
+/// Builds the exact sparse CSR MILP base constraints (`extract._Program.__init__`) in Rust.
+pub fn build_milp_base(graph: &ExtractGraph, root: usize) -> SparseMilpBase {
+    let reachable = graph.reachable_classes(root);
+    let mut reach_classes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut candidate_node_ids = Vec::new();
+    let mut node_pos: BTreeMap<usize, usize> = BTreeMap::new();
+    for &cls in &reachable {
+        let members = graph.class_nodes[cls].clone();
+        for &nid in &members {
+            let pos = candidate_node_ids.len();
+            node_pos.insert(nid, pos);
+            candidate_node_ids.push(nid);
+        }
+        reach_classes.insert(cls, members);
+    }
+
+    let cyclic = graph.cyclic_class_sccs(root);
+    let mut order_var: BTreeMap<usize, usize> = BTreeMap::new();
+    for (idx, &cls) in cyclic.keys().enumerate() {
+        order_var.insert(cls, candidate_node_ids.len() + idx);
+    }
+
+    let num_nodes = candidate_node_ids.len();
+    let num_order = order_var.len();
+    let num_levels = graph.num_levels;
+    let width = num_nodes + num_order + num_levels;
+    let mut var_upper = vec![1.0; width];
+    let big = (num_order + 1) as f64;
+    for u in &mut var_upper[num_nodes..num_nodes + num_order] {
+        *u = num_order as f64;
+    }
+    for u in &mut var_upper[num_nodes + num_order..] {
+        *u = f64::INFINITY;
+    }
+
+    let mut row_indptr = vec![0usize];
+    let mut row_indices = Vec::new();
+    let mut row_data = Vec::new();
+    let mut row_lower = Vec::new();
+    let mut row_upper = Vec::new();
+
+    let mut push_row = |entries: &BTreeMap<usize, f64>, low: f64, high: f64| {
+        for (&col, &val) in entries {
+            row_indices.push(col);
+            row_data.push(val);
+        }
+        row_indptr.push(row_indices.len());
+        row_lower.push(low);
+        row_upper.push(high);
+    };
+
+    // Root must choose exactly one node.
+    let mut root_row = BTreeMap::new();
+    for &nid in &reach_classes[&root] {
+        root_row.insert(node_pos[&nid], 1.0);
+    }
+    push_row(&root_row, 1.0, 1.0);
+
+    for &owner in &reachable {
+        let members = &reach_classes[&owner];
+        let mut cls_row = BTreeMap::new();
+        for &nid in members {
+            cls_row.insert(node_pos[&nid], 1.0);
+        }
+        push_row(&cls_row, 0.0, 1.0);
+
+        for &nid in members {
+            let npos = node_pos[&nid];
+            for &child in &graph.nodes[nid].unique_children {
+                if !reach_classes.contains_key(&child) {
+                    continue;
+                }
+                if child == owner {
+                    var_upper[npos] = 0.0;
+                    continue;
+                }
+                let mut dep_row = BTreeMap::new();
+                for &cm in &reach_classes[&child] {
+                    dep_row.insert(node_pos[&cm], 1.0);
+                }
+                *dep_row.entry(npos).or_insert(0.0) -= 1.0;
+                push_row(&dep_row, 0.0, f64::INFINITY);
+
+                if let (Some(&o_scc), Some(&c_scc)) = (cyclic.get(&owner), cyclic.get(&child))
+                    && o_scc == c_scc
+                {
+                    let mut ord_row = BTreeMap::new();
+                    ord_row.insert(order_var[&owner], 1.0);
+                    ord_row.insert(order_var[&child], -1.0);
+                    ord_row.insert(npos, -big);
+                    push_row(&ord_row, 1.0 - big, f64::INFINITY);
+                }
+            }
+        }
+    }
+
+    SparseMilpBase {
+        candidate_node_ids,
+        num_order_vars: num_order,
+        num_levels,
+        width,
+        row_indptr,
+        row_indices,
+        row_data,
+        row_lower,
+        row_upper,
+        var_upper,
+    }
+}
+
+/// Exact multi-level DAG extraction via native Rust branch-and-bound with greedy upper bound.
+///
+/// Exploits the fact that monotone additive/peak costs can be pruned immediately whenever the
+/// partial chosen DAG already equals or exceeds the best complete DAG found so far at the first
+/// differing lexicographic level. Falls back to returning `NeedsExternalMilp` cleanly if
+/// `step_budget` is exhausted on an unusually large cyclic e-graph.
+pub fn extract_exact_dag(
+    graph: &ExtractGraph,
+    root: usize,
+    step_budget: usize,
+) -> Option<ExactExtraction> {
+    let greedy = extract_greedy_dag(graph, root)?;
+    let mut best_cost = greedy.total_cost.clone();
+    let mut best_choices = greedy.chosen_by_class.clone();
+
+    // Sort candidate nodes per class by immediate cost ascending so optimal branches appear first.
+    let mut sorted_nodes: Vec<Vec<usize>> = graph.class_nodes.clone();
+    for (cls, members) in sorted_nodes.iter_mut().enumerate() {
+        members.retain(|&nid| !graph.nodes[nid].unique_children.contains(&cls));
+        members.sort_by(|&a, &b| graph.nodes[a].cost.cmp_exact(&graph.nodes[b].cost));
+    }
+
+    struct SearchState<'a> {
+        graph: &'a ExtractGraph,
+        sorted_nodes: &'a [Vec<usize>],
+        root: usize,
+        best_cost: MultiLevelCost,
+        best_choices: BTreeMap<usize, usize>,
+        steps: usize,
+        step_budget: usize,
+        exhausted: bool,
+    }
+
+    fn dfs(
+        st: &mut SearchState<'_>,
+        chosen: &mut BTreeMap<usize, usize>,
+        needed: &mut Vec<usize>,
+        cur_cost: &MultiLevelCost,
+    ) {
+        if st.exhausted {
+            return;
+        }
+        st.steps += 1;
+        if st.steps > st.step_budget {
+            st.exhausted = true;
+            return;
+        }
+
+        // Prune: all node costs are non-negative so `cur_cost` is a valid lower bound on completion.
+        if cur_cost.cmp_exact(&st.best_cost) != Ordering::Less {
+            return;
+        }
+
+        // Find next undecided needed class (prefer classes with smallest branching factor).
+        let mut pick_idx: Option<usize> = None;
+        let mut pick_branch = usize::MAX;
+        for (i, &cls) in needed.iter().enumerate() {
+            if !chosen.contains_key(&cls) {
+                let deg = st.sorted_nodes[cls].len();
+                if deg < pick_branch {
+                    pick_branch = deg;
+                    pick_idx = Some(i);
+                    if deg <= 1 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let Some(idx) = pick_idx else {
+            // Complete DAG! Check acyclicity and update incumbent.
+            if is_choice_map_acyclic(st.graph, st.root, chosen)
+                && cur_cost.cmp_exact(&st.best_cost) == Ordering::Less
+            {
+                st.best_cost = cur_cost.clone();
+                st.best_choices = chosen.clone();
+            }
+            return;
+        };
+
+        let cls = needed[idx];
+        let candidates = &st.sorted_nodes[cls];
+        for &nid in candidates {
+            chosen.insert(cls, nid);
+            let next_cost = cur_cost.add_cost(&st.graph.nodes[nid].cost);
+            if next_cost.cmp_exact(&st.best_cost) == Ordering::Less
+                && is_partial_acyclic(st.graph, cls, chosen)
+            {
+                let prev_len = needed.len();
+                for &ch in &st.graph.nodes[nid].unique_children {
+                    if !chosen.contains_key(&ch) && !needed.contains(&ch) {
+                        needed.push(ch);
+                    }
+                }
+                dfs(st, chosen, needed, &next_cost);
+                needed.truncate(prev_len);
+            }
+            chosen.remove(&cls);
+            if st.exhausted {
+                return;
+            }
+        }
+    }
+
+    let mut st = SearchState {
+        graph,
+        sorted_nodes: &sorted_nodes,
+        root,
+        best_cost,
+        best_choices,
+        steps: 0,
+        step_budget,
+        exhausted: false,
+    };
+    let mut chosen = BTreeMap::new();
+    let mut needed = vec![root];
+    let zero = MultiLevelCost::zero(graph.num_levels);
+    dfs(&mut st, &mut chosen, &mut needed, &zero);
+
+    if st.exhausted {
+        let milp = build_milp_base(graph, root);
+        return Some(ExactExtraction::NeedsExternalMilp {
+            greedy_fallback: greedy,
+            milp,
+        });
+    }
+
+    let mut chosen_nodes: Vec<usize> = st.best_choices.values().copied().collect();
+    chosen_nodes.sort_unstable();
+    chosen_nodes.dedup();
+    Some(ExactExtraction::Solved(ExtractionResult {
+        chosen_by_class: st.best_choices,
+        chosen_nodes,
+        total_cost: st.best_cost,
+    }))
+}
+
+/// Checks that inserting a choice at `start_cls` does not close any cycle in the partial choice map.
+fn is_partial_acyclic(
+    graph: &ExtractGraph,
+    start_cls: usize,
+    chosen: &BTreeMap<usize, usize>,
+) -> bool {
+    let mut visited = BTreeMap::new();
+    let mut stack = Vec::new();
+    if let Some(&nid) = chosen.get(&start_cls) {
+        for &ch in &graph.nodes[nid].unique_children {
+            if ch == start_cls {
+                return false;
+            }
+            if chosen.contains_key(&ch) {
+                stack.push(ch);
+            }
+        }
+    }
+    while let Some(cur) = stack.pop() {
+        if cur == start_cls {
+            return false;
+        }
+        if visited.insert(cur, ()).is_some() {
+            continue;
+        }
+        if let Some(&nid) = chosen.get(&cur) {
+            for &ch in &graph.nodes[nid].unique_children {
+                if ch == start_cls {
+                    return false;
+                }
+                if chosen.contains_key(&ch) && !visited.contains_key(&ch) {
+                    stack.push(ch);
+                }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn single_level(v: f64) -> MultiLevelCost {
+        MultiLevelCost {
+            levels: vec![Level::new(vec![v], 0.0, 0.0)],
+        }
+    }
+
+    #[test]
+    fn exact_beats_greedy_on_shared_node_diamond() {
+        // Classic greedy-dag trap:
+        // Root class 0 -> (class 1, class 2) [cost 0]
+        // Shared class 3 -> leaf [cost 10]
+        // Class 1 has two options:
+        //   - direct leaf [cost 7] (cheaper locally than 10 + 1 = 11!)
+        //   - uses shared class 3 [cost 1]
+        // Class 2 has two options:
+        //   - direct leaf [cost 7] (cheaper locally than 10 + 1 = 11!)
+        //   - uses shared class 3 [cost 1]
+        // Greedy picks direct leaf for both (7 + 7 = 14), missing shared class 3 (10 + 1 + 1 = 12)!
+        let mut g = ExtractGraph::new(4, 1);
+        g.add_node(0, "root", vec![1, 2], single_level(0.0));
+        g.add_node(1, "direct1", vec![], single_level(7.0));
+        g.add_node(1, "use_shared1", vec![3], single_level(1.0));
+        g.add_node(2, "direct2", vec![], single_level(7.0));
+        g.add_node(2, "use_shared2", vec![3], single_level(1.0));
+        g.add_node(3, "shared_heavy", vec![], single_level(10.0));
+
+        let greedy = extract_greedy_dag(&g, 0).unwrap();
+        assert_eq!(greedy.total_cost.levels[0].valued(), 14.0);
+
+        let ExactExtraction::Solved(exact) = extract_exact_dag(&g, 0, 10_000).unwrap() else {
+            panic!("expected native exact solution");
+        };
+        assert_eq!(exact.total_cost.levels[0].valued(), 12.0);
+        assert!(greedy.total_cost.is_dearer_than(&exact.total_cost));
+    }
+
+    #[test]
+    fn cyclic_egraph_breaks_cycles_cleanly() {
+        // Class 0 <-> Class 1 cycle, with escape leaf in Class 1 (cost 5) and Class 0 (cost 20).
+        let mut g = ExtractGraph::new(2, 1);
+        g.add_node(0, "c0_to_c1", vec![1], single_level(2.0));
+        g.add_node(0, "c0_leaf", vec![], single_level(20.0));
+        g.add_node(1, "c1_to_c0", vec![0], single_level(1.0));
+        g.add_node(1, "c1_leaf", vec![], single_level(5.0));
+
+        let sccs = g.cyclic_class_sccs(0);
+        assert_eq!(sccs.len(), 2);
+
+        let greedy = extract_greedy_dag(&g, 0).unwrap();
+        assert_eq!(greedy.total_cost.levels[0].valued(), 7.0);
+
+        let ExactExtraction::Solved(exact) = extract_exact_dag(&g, 0, 10_000).unwrap() else {
+            panic!("expected native exact solution");
+        };
+        assert_eq!(exact.total_cost.levels[0].valued(), 7.0);
+
+        let milp = build_milp_base(&g, 0);
+        assert_eq!(milp.candidate_node_ids.len(), 4);
+        assert_eq!(milp.num_order_vars, 2);
+    }
+
+    #[test]
+    fn multi_level_fused_and_walk_costs_compose_from_rime_facts() {
+        let h100 = rime_facts::catalog::target_by_generation("sm90").unwrap();
+        let w_cheap = Work {
+            flops: 1e9,
+            ..Work::default()
+        };
+        let w_dear = Work {
+            flops: 4e9,
+            ..Work::default()
+        };
+        let mut g = ExtractGraph::new(1, 2);
+        g.add_node(0, "dear", vec![], MultiLevelCost::from_fused(&w_dear, &h100, 0.0));
+        g.add_node(0, "cheap", vec![], MultiLevelCost::from_fused(&w_cheap, &h100, 0.0));
+
+        let ExactExtraction::Solved(exact) = extract_exact_dag(&g, 0, 1000).unwrap() else {
+            panic!("expected solved");
+        };
+        assert_eq!(exact.chosen_nodes, vec![1]);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves `check_acyclic_dense` rejects every cycle on 3-class graphs and accepts every
+    /// valid acyclic choice map, returning the exact reachable set with zero panics.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_acyclic_dense_rejects_cycles_and_accepts_dags() {
+        let c0: usize = kani::any();
+        let c1: usize = kani::any();
+        let c2: usize = kani::any();
+        let has0: bool = kani::any();
+        let has1: bool = kani::any();
+        let has2: bool = kani::any();
+        kani::assume(c0 < 3 && c1 < 3 && c2 < 3);
+
+        let e0_arr = [c0];
+        let e1_arr = [c1];
+        let e2_arr = [c2];
+        let empty: [usize; 0] = [];
+        let children_of: [&[usize]; 3] = [
+            if has0 { &e0_arr[..] } else { &empty[..] },
+            if has1 { &e1_arr[..] } else { &empty[..] },
+            if has2 { &e2_arr[..] } else { &empty[..] },
+        ];
+        let present = [true, true, true];
+
+        // Ground-truth cycle reachability from root 0 on this 3-vertex functional graph.
+        let mut cur = 0usize;
+        let mut visited = [false; 3];
+        let mut true_cycle = false;
+        for _ in 0..4 {
+            if visited[cur] {
+                true_cycle = true;
+                break;
+            }
+            visited[cur] = true;
+            let next = match cur {
+                0 if has0 => Some(c0),
+                1 if has1 => Some(c1),
+                2 if has2 => Some(c2),
+                _ => None,
+            };
+            match next {
+                Some(nx) => cur = nx,
+                None => break,
+            }
+        }
+
+        let res = check_acyclic_dense(3, 0, &children_of, &present);
+        assert_eq!(res.is_none(), true_cycle);
+        if let Some(reach) = res {
+            assert_eq!(reach.len(), 3);
+            assert!(reach[0]);
+            for cls in 0..3 {
+                assert_eq!(reach[cls], visited[cls]);
+            }
+        }
+    }
+
+    /// Proves the monotonicity invariant required by `extract_exact_dag`'s branch-and-bound
+    /// pruning (`valued(a + b) >= valued(a)` for all non-negative costs) and that
+    /// `is_dearer_than` strictly implies `cmp_exact == Ordering::Greater`.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_cost_monotonicity_and_dearer_soundness() {
+        let a0: u32 = kani::any();
+        let a1: u32 = kani::any();
+        let ap: u32 = kani::any();
+        let aa: u32 = kani::any();
+        let b0: u32 = kani::any();
+        let b1: u32 = kani::any();
+        let bp: u32 = kani::any();
+        let ba: u32 = kani::any();
+        kani::assume(a0 <= 1_000_000 && a1 <= 1_000_000 && ap <= 1_000_000 && aa <= 1_000_000);
+        kani::assume(b0 <= 1_000_000 && b1 <= 1_000_000 && bp <= 1_000_000 && ba <= 1_000_000);
+
+        let la = Level::new(vec![a0 as f64, a1 as f64], ap as f64, aa as f64);
+        let lb = Level::new(vec![b0 as f64, b1 as f64], bp as f64, ba as f64);
+        let sum = la.add_level(&lb);
+
+        // Monotonicity: adding any non-negative node cost never reduces level value.
+        assert!(sum.valued() >= la.valued());
+        assert!(sum.valued() >= lb.valued());
+
+        let ca = MultiLevelCost { levels: vec![la.clone()] };
+        let cb = MultiLevelCost { levels: vec![lb.clone()] };
+        let csum = ca.add_cost(&cb);
+        assert!(csum.cmp_exact(&ca) != Ordering::Less);
+        assert!(csum.cmp_exact(&cb) != Ordering::Less);
+        if ca.is_dearer_than(&cb) {
+            assert_eq!(ca.cmp_exact(&cb), Ordering::Greater);
+        }
+    }
+}

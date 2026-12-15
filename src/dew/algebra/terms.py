@@ -18,38 +18,12 @@ import hashlib
 import math
 import types
 import weakref
-from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from typing import Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from egglog import (
-    BaseExpr,
-    Expr,
-    String,
-    StringLike,
-    Vec,
-    builtins as egglog_builtins,
-    expr_parts,
-    f64,
-    f64Like,
-    get_callable_args,
-    get_literal_value,
-    i64,
-    i64Like,
-    method,
-)
-from egglog.declarations import (
-    CallDecl,
-    Declarations,
-    FunctionSignature,
-    HasDeclarations,
-    LitDecl,
-    TypeOrVarRef,
-    TypeRefWithVars,
-)
-from egglog.runtime import RuntimeClass, RuntimeFunction
 from jax._src import ad_util, config as jax_config, core as jax_core, effects as jax_effects
 from jax._src.literals import TypedNdArray
 from jax.core import ShapedArray
@@ -58,8 +32,9 @@ from jax.extend import core as jcore
 from jax.typing import DTypeLike
 
 from dew import _cache, _records
-from dew._rime import facts as _rime_facts
-from dew.algebra._proofs import (
+from dew._rime import algebra as _rime_algebra, facts as _rime_facts
+from dew._rime.algebra import AlgebraNode, Term
+from dew._rime.algebra_proofs import (
     APART_BOUNDED,
     NOTHING,
     NOWHERE,
@@ -93,18 +68,6 @@ from dew.algebra._proofs import (
     typed_key,
 )
 from dew.nn import programs
-
-
-def _declared_builtins() -> None:
-    """Every egglog builtin class's declarations read. Until they are first read each class holds the frame
-    of egglog's import, and a frame holds its callers: this module imported within a trace (a marked span's
-    statement reads it, `dew._stated`), those callers' tracers stayed referenced (`jax.checking_leaks`)."""
-    for held in vars(egglog_builtins).values():
-        if isinstance(held, RuntimeClass):
-            _ = held.__egg_decls__
-
-
-_declared_builtins()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -226,67 +189,6 @@ its second's where the declaration states its own (`derive.Reduction.rescale`), 
 (`walks.evaluator`) and priced as an exponential (`cost.work`); no rule rewrites it."""
 
 
-class Term(Expr):
-    """One value of a region: a leaf (an input, or an output of an equation outside the language), a literal,
-    or an equation of the language over other terms."""
-
-    @classmethod
-    def leaf(cls, index: i64Like) -> Term: ...
-
-    @classmethod
-    def literal(cls, index: i64Like) -> Term: ...
-
-    @classmethod
-    def bundle(cls, roots: Vec[Term]) -> Term: ...
-
-    @method(cost=1)
-    def binary(self, name: StringLike, other: Term, params: i64Like) -> Term: ...
-
-    @method(cost=1)
-    def compare(self, name: StringLike, other: Term, params: i64Like) -> Term: ...
-
-    @method(cost=1)
-    def unary(self, name: StringLike, params: i64Like) -> Term: ...
-
-    @method(cost=1)
-    def select(self, false: Term, true: Term) -> Term: ...
-
-    @method(cost=1)
-    def clamp(self, operand: Term, upper: Term) -> Term: ...
-
-    @method(cost=1)
-    def convert(self, params: i64Like) -> Term: ...
-
-    @method(cost=1)
-    def shaped(self, name: StringLike, params: i64Like) -> Term: ...
-
-    @method(cost=1)
-    def reduce(self, monoid: StringLike, axes: Vec[i64], params: i64Like) -> Term: ...
-
-    @method(cost=1)
-    def dot(self, other: Term, params: i64Like) -> Term: ...
-
-    # The derivation's (`dew.algebra.derive`, §6.9): a walked reduction's value over the tiles before the one
-    # a form reads (`state`, by the reduction's index, one side's of a merge), and a value as a step, a merge,
-    # a finish or a carried state reads it (`stepped`, `merged`, `finished`, `held`), each rewritten into the
-    # language by the derivation's rules and never extracted itself.
-
-    @classmethod
-    def state(cls, index: i64Like, side: i64Like) -> Term: ...
-
-    @method(cost=1)
-    def held(self, side: i64Like) -> Term: ...
-
-    @method(cost=1)
-    def stepped(self) -> Term: ...
-
-    @method(cost=1)
-    def merged(self) -> Term: ...
-
-    @method(cost=1)
-    def finished(self) -> Term: ...
-
-
 def reduce_of(term: Term) -> tuple[str, Hashable] | None:
     """A reduction's monoid and the key of its operand."""
     args = args_of(term, Term.reduce)
@@ -395,53 +297,43 @@ class Region:
         return list(seen.values())
 
 
-def key(term: BaseExpr) -> Hashable:
-    """Use the typed declaration as the term's key without formatting the expression."""
-    return expr_parts(term)
+def key(term: AlgebraNode) -> Hashable:
+    """Hash-consed O(1) identity key of `term` (`AlgebraNode` interns structurally equal nodes)."""
+    return term
 
 
-def made_by(term: BaseExpr) -> Hashable | None:
-    """The constructor `term` is a call of, as `ref` names a constructor, None where it is no call (a value):
-    its declaration's callable, read without deconstructing the term. egglog's `get_callable_args(term, f)`
-    builds an expression of each of the term's arguments to answer whether it is a call of `f`, which a
-    node's cost callback asked of a dozen constructors (two thirds of a moments derivation's extractions,
-    row 14214)."""
-    if not isinstance(term, BaseExpr):
-        raise TypeError(f"{term!r} is no egglog term")
-    declared = expr_parts(term).expr
-    return declared.callable if isinstance(declared, CallDecl) else None
+def made_by(term: AlgebraNode) -> str:
+    """The constructor tag `term` is a call of, matching `ref(constructor)`."""
+    if not isinstance(term, AlgebraNode):
+        raise TypeError(f"{term!r} is no algebra term")
+    return term.op
 
 
-def ref(constructor: Callable) -> Hashable:
-    """`constructor`'s reference, the one `made_by` reads off a call of it: a function's or a method's; a
-    class's own constructor (`Vec[i64]`'s) is refused, `get_callable_args` matching those."""
-    if not isinstance(constructor, RuntimeFunction):
-        raise TypeError(f"{constructor!r} is no egglog function or method")
-    return constructor.__egg_ref__
+def ref(constructor: Callable | str) -> str:
+    """`constructor`'s canonical tag, matching `made_by(term)`."""
+    return _rime_algebra.ref_of(constructor)
 
 
-def arguments(term: BaseExpr) -> tuple[BaseExpr, ...]:
-    """`term`'s arguments (`get_callable_args`'s), none for a value: the term deconstructed once."""
-    return get_callable_args(term) or ()
+def arguments(term: AlgebraNode) -> tuple[object, ...]:
+    """`term`'s direct arguments."""
+    if not isinstance(term, AlgebraNode):
+        raise TypeError(f"{term!r} is no algebra term")
+    return term.args
 
 
 @overload
-def args_of[Made: BaseExpr, *Read](term: Made,
-                                   constructor: Callable[[*Read], Made]) -> tuple[*Read] | None: ...
+def args_of(term: AlgebraNode, constructor: Callable | str) -> tuple[object, ...] | None: ...
 
 
 @overload
-def args_of(term: BaseExpr, constructor: frozenset[Hashable]) -> tuple[BaseExpr, ...] | None: ...
+def args_of(term: AlgebraNode, constructor: frozenset[str]) -> tuple[object, ...] | None: ...
 
 
-def args_of(term: BaseExpr, constructor: Callable | frozenset[Hashable]) -> tuple | None:
-    """`get_callable_args(term, constructor)` (`ref`'s constructors), typed as it types them: `term`'s
-    arguments where it is a call of `constructor`, or of one of a set of them by reference (`ref`), None
-    otherwise, the term's constructor compared once (`made_by`) and the term deconstructed only where it
-    matched (`arguments`), where asking egglog of each constructor in turn deconstructs it at every ask."""
-    if isinstance(constructor, frozenset):
-        return arguments(term) if made_by(term) in constructor else None
-    return arguments(term) if made_by(term) == ref(constructor) else None
+def args_of(term: AlgebraNode, constructor: Callable | str | frozenset[str]) -> tuple[object, ...] | None:
+    """`term`'s arguments where it matches `constructor` (or a set of `ref` tags), else None."""
+    if not isinstance(term, AlgebraNode):
+        raise TypeError(f"{term!r} is no algebra term")
+    return _rime_algebra.args_of(term, constructor)
 
 
 class Product(NamedTuple):
@@ -1378,14 +1270,6 @@ def _named(kind: type) -> str:
     return f"{kind.__module__}.{kind.__qualname__}"
 
 
-def declarations(language: object) -> Declarations:
-    """A language's declarations (egglog's `HasDeclarations`), which reading at import frees its defining
-    frame (`linear_scan._DECLARATIONS`)."""
-    if not isinstance(language, HasDeclarations):
-        raise TypeError(f"{language!r} declares no egglog language")
-    return language.__egg_decls__
-
-
 type Ranges = Mapping[int, float | tuple[float, float] | Proven] | None
 """Declared ranges by input index (`region`'s): a bound on an input's magnitude, an interval, or what a
 program around the input proves of it (`Proven`)."""
@@ -1788,7 +1672,7 @@ def _proven_walk(jaxpr: jcore.Jaxpr, *, consts: Mapping[jcore.Var, object] | Non
             continue
         if deep and norm_track is not None and _deep_nonlang(
                 equation, held, apart, magnitude_of, apart_of, norm_track, softmax_track, depth,
-                _proven_walk):
+                _proven_walk, programs.called):
             continue
         for var in equation.outvars:
             held[var] = None
@@ -2291,7 +2175,7 @@ def _term(equation: jcore.JaxprEqn, operation: Operation, read: Callable[..., Te
     if operation.kind == "cast":
         return write(param(primitive, equation.params))
     if operation.kind == "reduction":
-        axes = Vec[i64](*(i64(int(axis)) for axis in equation.params["axes"]))  # the reduced axes
+        axes = tuple(int(axis) for axis in equation.params["axes"])  # the reduced axes
         rank = len(programs.shape_of(equation.invars[0]))
         return write(operation.monoid, axes, param(primitive, equation.params, layout=(rank,)))
     if operation.kind == "product":
@@ -2312,111 +2196,40 @@ def _term(equation: jcore.JaxprEqn, operation: Operation, read: Callable[..., Te
     return write(operation.symbol, *others, param(primitive, equation.params))
 
 
-def _literal(argument: object, kind: type[i64] | type[String] | type[f64]) -> int | str | float:
-    """A literal argument's value: a term's argument as `get_callable_args` gives it, which egglog types by
-    its constructor's parameter (`i64Like`, `StringLike`), each a literal of `kind` in a term."""
-    if isinstance(argument, kind) and (value := get_literal_value(argument)) is not None:
-        return value
-    raise TypeError(f"{argument!r} is no {kind.__name__} literal")
+def integer(argument: object) -> int:
+    """An integer literal argument of a term."""
+    if isinstance(argument, int) and not isinstance(argument, bool):
+        return argument
+    raise TypeError(f"{argument!r} is no integer literal")
 
 
-def integer(argument: i64Like) -> int:
-    """An `i64` literal's value (`_literal`): a term's indices."""
-    return int(_literal(argument, i64))
+def text(argument: object) -> str:
+    """A string literal argument of a term."""
+    if isinstance(argument, str):
+        return argument
+    raise TypeError(f"{argument!r} is no string literal")
 
 
-def text(argument: StringLike) -> str:
-    """A `String` literal's value (`_literal`): a term's operation names."""
-    return str(_literal(argument, String))
+def real(argument: object) -> float:
+    """A floating literal argument of a term."""
+    if isinstance(argument, (int, float)) and not isinstance(argument, bool):
+        return float(argument)
+    raise TypeError(f"{argument!r} is no float literal")
 
 
-def real(argument: f64Like) -> float:
-    """An `f64` literal's value (`_literal`): a term's float constants."""
-    return float(_literal(argument, f64))
-
-
-_VECTOR = made_by(Vec[i64](i64(0)))
-"""A `Vec`'s constructor, as its declaration names it, typed or not (`integers`)."""
-
-
-def integers(argument: Vec[i64]) -> tuple[int, ...]:
-    """A `Vec[i64]` literal's values, read off its declaration (`expr_parts`): egglog's `.value` builds an
-    expression of each element first, dear across a cold derivation (an extraction asks each e-class's
-    shape, `cost.shape_of`)."""
-    declared = expr_parts(argument).expr
-    if isinstance(declared, CallDecl) and declared.callable == _VECTOR:
-        values: list[int] = []
-        for part in declared.args:
-            value = part.expr.value if isinstance(part.expr, LitDecl) else None
-            if not isinstance(value, int) or isinstance(value, bool):
-                break
-            values.append(value)
-        else:
-            return tuple(values)
-    raise TypeError(f"{argument!r} is no Vec[i64] literal")
-
-
-def _sort(declared: TypeOrVarRef) -> type[BaseExpr]:
-    """The sort an argument is declared of (egglog's type reference): its class by its module and name, a
-    parameterized one (`Vec[i64]`) given its parameters."""
-    import importlib
-
-    if not isinstance(declared, TypeRefWithVars):
-        raise TypeError(f"{declared} is a type variable, no sort a term's argument takes")
-    sort = getattr(importlib.import_module(declared.ident.module or "egglog"), declared.ident.name)
-    parameters = tuple(map(_sort, declared.args))
-    return sort[parameters[0] if len(parameters) == 1 else parameters] if parameters else sort
-
-
-def sorts_of(owner: type[BaseExpr], constructor) -> tuple[type[BaseExpr], ...]:
-    """The sorts of the arguments `constructor`, one of `owner`'s, takes, a method's the one it is called on
-    first, as `owner` declares it (egglog's signature of it): what a pattern over any sort's constructors is
-    made of (`pattern_of`: the language's, `Term`, and `dew.algebra.linear_scan`'s chunk language)."""
-    signature = declarations(owner).get_callable_decl(constructor.__egg_ref__).signature
-    if not isinstance(signature, FunctionSignature):
-        raise TypeError(f"{constructor} is declared by {signature!r}, no signature of its arguments")
-    return tuple(map(_sort, signature.arg_types))
+def integers(argument: object) -> tuple[int, ...]:
+    """A tuple of integer literals of a term (`Term.reduce`'s axes or a shape vector)."""
+    if isinstance(argument, tuple) and all(isinstance(part, int) and not isinstance(part, bool) for part in argument):
+        return argument
+    raise TypeError(f"{argument!r} is no integer vector literal")
 
 
 LANGUAGE = tuple(getattr(Term, written.constructor) for written in WRITTEN.values())
 """The language's constructors that read terms (a leaf's and a literal's none: each kind's, `WRITTEN`): the
-one inventory every reader of the language walks (`subterms`, `carry`'s state readers by `pattern_of`)."""
+one inventory every reader of the language walks (`subterms`)."""
 
 LANGUAGE_REFS = frozenset(map(ref, LANGUAGE))
 """`LANGUAGE` by reference, as `args_of` matches a term's constructor among a set."""
-
-
-def pattern_of[Sort: BaseExpr](owner: type[Sort], constructor, name: str) -> tuple[Sort, tuple[Sort, ...]]:
-    """`constructor`, one of `owner`'s, over fresh variables named from `name`, each of the sort its signature
-    declares (`sorts_of`): the pattern, and the variables of `owner`'s own sort it reads, in order."""
-    from egglog import var
-
-    arguments, read = [], []
-    for index, kind in enumerate(sorts_of(owner, constructor)):
-        if kind is owner:
-            own = var(f"{name}_{index}", owner)
-            read.append(own)
-            arguments.append(own)
-        else:
-            arguments.append(var(f"{name}_{index}", kind))
-    return constructor(*arguments), tuple(read)
-
-
-def propagated[Sort: BaseExpr](owner: type[Sort], constructors: Iterable, fact: Callable[[Sort], i64],
-                                name: str) -> list:
-    """The rules that carry a monotone fact of `owner`'s values (`fact`, 1 where it holds: a value reads the
-    state) from each operand to the value: one rule an operand of `owner`'s sort of each of `constructors`
-    (`pattern_of`), its variables named from `name`. A pass seeds the fact and schedules the rules itself
-    (`dew.algebra.carry`'s state readers, `dew.algebra.linear_scan`'s)."""
-    from egglog import eq, rule, set_, var
-
-    made_by = var(f"{name}_made", owner)
-    marked = []
-    for index, constructor in enumerate(constructors):
-        made, operands = pattern_of(owner, constructor, f"{name}{index}")
-        marked += [rule(eq(made_by).to(made), eq(fact(operand)).to(i64(1)))
-                   .then(set_(fact(made_by)).to(i64(1))) for operand in operands]
-    return marked
 
 
 def subterms(form: Term) -> Iterator[Term]:

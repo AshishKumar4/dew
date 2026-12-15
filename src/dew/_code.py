@@ -62,8 +62,6 @@ REVIEWED = {
     "dew.algebra:__getattr__:f'{__name__}.{_NAMED[name]}'":
         "the package's `_NAMED` value, each name a closure reads resolved to its module",
     "dew._devices:cublas_version:f'jax_{build}_plugin._versions'": "JAX's CUDA plugin's version reader",
-    "dew.algebra.terms:_sort:declared.ident.module or 'egglog'":
-        "the module of egglog's sort a term's argument declares, a library's",
     "dew.nn.kernels.tuning:_module:module":
         "the module a kernel's stored picks name, an op's class or a hook: a launch's records key on the "
         "code of each (`report.launch_code`)",

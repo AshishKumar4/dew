@@ -15,9 +15,10 @@ from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Seq
 
 import jax
 import jax.numpy as jnp
-from egglog import DagCostModel, Vec, union
 
+import _rime
 from dew._rime import op_work as product_modes
+from dew._rime.algebra import ProgramBuilder, decode_arena
 from dew.algebra import cost, engine, extract, factored, printed, rules, setting, terms, walks
 from dew.nn import programs
 from dew.nn.kernels import targets
@@ -103,22 +104,45 @@ def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, sa
     closed, shaped = jax.make_jaxpr(function, return_shape=True)(*operands)
     region = terms.region(closed)
     facts = setting.target()
-    timed = cost.model(region, cost.fused(facts))
     admitted = rules.admitted(accurate=False, dev=True)
     tree = jax.tree.structure(shaped)
-    with engine.fresh_graph(rules.FACTS, *(sets.ruleset for sets in admitted)) as graph:
-        bundle, roots = engine.graphed(region, graph)
-        for output, operand in equal:
-            if (made := region.outputs[output]) is not None:
-                graph.register(union(made).with_(terms.Term.leaf(len(closed.consts) + operand)))
-        _, written_seconds = extract.cheapest(graph, bundle, timed)
-        engine.saturate(graph, region, admitted, saturation, facts_settled=True)
-        cheapest, _ = engine.extracted(graph, bundle, timed)
-        proposed = {"cheapest": cheapest,
-                    "stable": engine.extracted(graph, bundle, cost.stable(region, cost.fused(facts)))[0]}
-        for index, forms in enumerate(graph.extract_multiple(list(roots), variants)):
-            for number, form in enumerate(forms):
-                proposed[f"root {index}'s form {number}"] = [*cheapest[:index], form, *cheapest[index + 1:]]
+    builder = ProgramBuilder()
+    _, roots = engine.emit_bundle(builder, region, root_name="main", include_summed=True)
+    for output, operand in equal:
+        if (made := region.outputs[output]) is not None:
+            builder.emit_union(made, terms.Term.leaf(len(closed.consts) + operand))
+    leaves_payload, params_payload = cost.region_payload(region, facts)
+    builtin, extra = engine.split_rulesets(admitted)
+    outcome = _rime.algebra_saturate_and_extract(
+        builder.build(),
+        region.equations,
+        region.depth,
+        builtin,
+        facts,
+        "fused",
+        leaves_payload,
+        params_payload,
+        growth=saturation.growth,
+        iter_depth=saturation.depth,
+        extra_rulesets=extra,
+        root_name="main",
+        compute_before=True,
+        also_extract_stable=True,
+        per_root_variants=variants,
+    )
+    written_seconds = float(outcome["before_cost"][0]["valued"])
+    cheapest_bundle, _, _, _, _ = extract.resolve_outcome(outcome)
+    cheapest = engine.extract_bundle_forms(cheapest_bundle)
+    proposed_forms: dict[str, list[terms.Term]] = {"cheapest": cheapest}
+    if (stable_pair := outcome.get("stable")) is not None:
+        proposed_forms["stable"] = engine.extract_bundle_forms(decode_arena(stable_pair[0]))
+    for index, root_forms in enumerate(outcome.get("per_root_variants", ())):
+        for number, (form_arena, _form_cost) in enumerate(root_forms):
+            form = decode_arena(form_arena)
+            if isinstance(form, terms.Term):
+                proposed_forms[f"root {index}'s form {number}"] = [
+                    *cheapest[:index], form, *cheapest[index + 1:]
+                ]
     # Each root's quotient with its numerator cancelled over the reals (`factored.normalized`): a quotient
     # rule's `N' D - N D'` exactly, which no rounded rewrite reaches; an operand equal to an output read as
     # that output's computation (a derived tangent's saved forward value, `equal`), each linear operand
@@ -128,20 +152,19 @@ def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, sa
                if (made := region.outputs[output]) is not None}
     moving = [terms.Term.leaf(leaves + operand) for operand in linear]
     if (normal := factored.normalized(region, roots, aliases=aliases, linear=moving)) is not None:
-        proposed["normalized"] = normal
-    written = _reprinted("as written", written_seconds.value, function, operands, tree)
+        proposed_forms["normalized"] = normal
+    written = _reprinted("as written", written_seconds, function, operands, tree)
     candidates, seen = [written], set()
-    for name, chosen in proposed.items():
+    for name, chosen in proposed_forms.items():
         if (key := tuple(map(terms.key, chosen))) in seen:
             continue
         seen.add(key)
         valued = _valued(region, closed.consts, dict(zip(map(terms.key, roots), chosen, strict=True)), tree)
-        candidates.append(_reprinted(name, _priced(region, chosen, timed), valued, operands, tree))
+        candidates.append(_reprinted(name, _priced(region, chosen, facts), valued, operands, tree))
     for name, law in laws:
         # A law's form priced as its own program, each of its values once.
         stated = terms.region(jax.make_jaxpr(law)(*operands))
-        price = _priced(stated, [term for term in stated.outputs if term is not None],
-                        cost.model(stated, cost.fused(facts)))
+        price = _priced(stated, [term for term in stated.outputs if term is not None], facts)
         candidates.append(_reprinted(name, price, law, operands, tree))
     candidates = _distinct(candidates)
     candidates = _distinct([*candidates, *(found for candidate in candidates
@@ -317,16 +340,24 @@ def _lowered(found: Sequence[jax.lax.DotAlgorithmPreset],
     return {preset: named[preset] for preset in found if preset in named}
 
 
-def _priced(region: terms.Region, chosen: list[terms.Term], model: DagCostModel[cost.Seconds]) -> float:
-    """The price of `chosen` together under `model`, each shared value once: extracted from an unsaturated
+def _priced(region: terms.Region, chosen: list[terms.Term], target) -> float:
+    """The price of `chosen` together on `target`, each shared value once: extracted from an unsaturated
     graph of `region`'s facts holding them, where no rule has made another form of theirs."""
-    with engine.fresh_graph(rules.FACTS) as graph:
-        engine.graphed(region, graph)
-        alone = terms.Term.bundle(Vec[terms.Term](*chosen))
-        graph.register(alone)
-        graph.run(rules.FACTS.saturate())
-        _, price = extract.cheapest(graph, alone, model)
-    return price.value
+    builder = ProgramBuilder()
+    engine.emit_bundle(builder, region, roots=chosen, root_name="main", include_summed=True)
+    leaves_payload, params_payload = cost.region_payload(region, target)
+    outcome = _rime.algebra_saturate_and_extract(
+        builder.build(),
+        region.equations,
+        region.depth,
+        [],
+        target,
+        "fused",
+        leaves_payload,
+        params_payload,
+        root_name="main",
+    )
+    return float(outcome["total_cost"][0]["valued"])
 
 
 def _valued(region: terms.Region, consts, chosen: dict[Hashable, terms.Term], tree) -> Callable:

@@ -32,12 +32,13 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
-from egglog import eq
 from jax._src import core as jax_core
 from jax.extend import core as jcore
 
+import _rime
 from dew import _cache
 from dew._facts import Held
+from dew._rime.algebra import ProgramBuilder
 from dew.algebra import SATURATION, engine, forms, fusion, normal_form, rules, setting, terms
 from dew.algebra.forms import aval, meshed, typed
 from dew.nn.kernels import generation
@@ -462,13 +463,39 @@ def _equalities(index: fusion.Index, places: tuple[int, ...], members: Sequence[
     region = terms.region(closed)
     admitted = rules.admitted(accurate)
     roots = region.outputs
-    with engine.fresh_graph(rules.FACTS, *(group.ruleset for group in admitted)) as graph:
-        engine.graphed(region, graph)
-        engine.saturate(graph, region, admitted, SATURATION, facts_settled=True)
-        matches = [number for number, at, to, width in pending
-                   if all(a is not None and b is not None and graph.check_bool(eq(a).to(b))
-                          for a, b in zip(roots[at:at + width], roots[to:to + width], strict=True))]
-    yield from matches
+    builder = ProgramBuilder()
+    engine.emit_region(builder, region, include_summed=True)
+    pairs: list[tuple[str, str]] = []
+    pair_map: list[tuple[int, int, int]] = []
+    for number, at, to, width in pending:
+        lhs = roots[at:at + width]
+        rhs = roots[to:to + width]
+        if any(a is None or b is None for a, b in zip(lhs, rhs, strict=True)):
+            continue
+        start = len(pairs)
+        for idx, (a, b) in enumerate(zip(lhs, rhs, strict=True)):
+            a_name = f"a_{number}_{idx}"
+            b_name = f"b_{number}_{idx}"
+            builder.emit_root("rime_root", a_name, a)
+            builder.emit_root("rime_root", b_name, b)
+            pairs.append((a_name, b_name))
+        pair_map.append((number, start, len(pairs)))
+    if not pairs:
+        return
+    builtin, extra = engine.split_rulesets(admitted)
+    equal = _rime.algebra_check_equivalences(
+        builder.build(),
+        region.equations,
+        region.depth,
+        builtin,
+        pairs,
+        growth=SATURATION.growth,
+        iter_depth=SATURATION.depth,
+        extra_rulesets=extra,
+    )
+    for number, start, end in pair_map:
+        if all(equal[start:end]):
+            yield number
 
 
 _DECLARATIONS: collections.OrderedDict[Hashable, Held[Callable]] = collections.OrderedDict()

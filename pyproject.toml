@@ -103,16 +103,6 @@ dependencies = [
     # (pypi.dewml.dev), makes its JAX user contexts importable without its
     # autotuner and ops, which `import dew` makes first (dew._cache).
     "tokamax==0.0.15.post1",
-    # The algebraic rewrite pass docs/design/algebra.md designs saturates an
-    # e-graph of each outer program's jaxpr with egglog's rules; 14.0.0 is the
-    # release it is written against. On Linux, Dew's build of it, which only
-    # Dew's package index serves (pypi.dewml.dev): 14.0.0.post1 registers the
-    # facts of a deep term with shared subterms in linear time, not cubic
-    # (ledger 3561: a recurrence chunk's rewrite 243 s on 14.0.0, 9.2 s on it);
-    # 14.0.0.post2 makes a repeated run cost what is new to it (row 13752: the
-    # attention derivations 4.069 s to 3.599 s CPU a round).
-    "egglog==14.0.0.post2; sys_platform == 'linux'",
-    "egglog==14.0.0; sys_platform != 'linux'",
     # dew._files.locked on Windows: LockFileEx's shared and exclusive locks, waited for or not, through
     # portalocker's Win32Locker, which needs pywin32 (its win32 extra); POSIX locks with fcntl.flock. A
     # maintained library's lock rather than Dew's own ctypes binding of kernel32's; 4.4's

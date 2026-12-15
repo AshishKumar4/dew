@@ -726,3 +726,293 @@ def facts_laid_reduction(
     reduced_vector_length: int,
     threads: int,
 ) -> Work | None: ...
+
+# Stage 2b: Native Rust algebra engine (`rime-algebra`)
+ALGEBRA_NOTHING: int
+ALGEBRA_UNIT: int
+ALGEBRA_NOWHERE: Apart
+ALGEBRA_WHOLE: Apart
+ALGEBRA_STORE_FORMAT_VERSION: int
+
+class GreedyDearerError(ValueError): ...
+
+class Apart:
+    floor: int | None
+    sign: int
+    number: bool
+    finite: bool
+    unit_norm: bool
+    dyadic_scale: bool
+    nonzero_floor: int | None
+    def __init__(
+        self,
+        floor: int | None = None,
+        sign: int = 0,
+        number: bool = True,
+        finite: bool = False,
+        unit_norm: bool = False,
+        dyadic_scale: bool = False,
+        nonzero_floor: int | None = None,
+    ) -> None: ...
+    def replace(
+        self,
+        *,
+        floor: int | None = ...,
+        sign: int | None = ...,
+        number: bool | None = ...,
+        finite: bool | None = ...,
+        unit_norm: bool | None = ...,
+        dyadic_scale: bool | None = ...,
+        nonzero_floor: int | None = ...,
+    ) -> Apart: ...
+
+class NormTrack:
+    sum_id: int
+    axes: tuple[int, ...]
+    root_id: int
+    root_kind: str
+    def __init__(self, sum_id: int, axes: Sequence[int], root_id: int, root_kind: str) -> None: ...
+
+class SoftmaxTrack:
+    operand_id: int
+    axes: tuple[int, ...]
+    sum_id: int
+    scale_id: int
+    def __init__(self, operand_id: int, axes: Sequence[int], sum_id: int, scale_id: int) -> None: ...
+
+class RimeEGraph:
+    def __init__(self, header: str) -> None: ...
+    def run(self, program: str) -> tuple[bool, int]: ...
+    def node_count(self) -> int: ...
+    def check(self, fact_expr: str) -> bool: ...
+    def has_value(self, call_expr: str) -> bool: ...
+    def lookup_i64(self, call_expr: str) -> int | None: ...
+    def saturate(
+        self,
+        facts_schedule: str,
+        rulesets: Sequence[tuple[str, str]],
+        equations: int,
+        depth: int,
+        always_run_facts: bool = True,
+        growth: int = ...,
+        iter_depth: int = ...,
+    ) -> dict[str, object]: ...
+    def extract_priced(
+        self,
+        target: object,
+        schedule: str,
+        leaves: Mapping[int, Mapping[str, object]],
+        params: Sequence[Mapping[str, object]],
+        root_name: str | None = None,
+        stable: bool = False,
+        forbid_derivation_markers: bool = False,
+        forms_kind: str | None = None,
+        exact: bool = False,
+        checked: bool = False,
+        exact_step_budget: int = ...,
+        max_variants: int = ...,
+        also_extract_stable: bool = False,
+        per_root_variants: int = ...,
+    ) -> dict[str, object]: ...
+    def extract_default(self, root_name: str | None = None) -> dict[str, object]: ...
+    def close(self) -> None: ...
+
+def algebra_rulesets_ast() -> list[dict[str, object]]: ...
+def algebra_facts_ruleset_ast() -> dict[str, object]: ...
+def algebra_scan_rulesets_ast(
+    coupled: bool = False,
+    corrects: bool = False,
+    scalar: bool = False,
+    values_read: bool = False,
+    apart: int = 0,
+    across: bool = False,
+    before: bool = False,
+    erased: bool = False,
+    tokens: int = 64,
+    keys: int = 64,
+    values: int = 64,
+    readout_stride: int = 1,
+) -> dict[str, object]: ...
+def algebra_root_patterns(admitted: Sequence[str]) -> dict[str, list[list[tuple[str, int]]]]: ...
+def algebra_smt_obligations(ruleset: str | None = None) -> list[dict[str, object]]: ...
+def algebra_term_header(admitted: Sequence[str]) -> str: ...
+def algebra_derive_header(
+    scaled: bool = True,
+    rescaling: bool = True,
+    include_moments: bool = True,
+    admitted: Sequence[str] = ...,
+    extra_rulesets: Sequence[tuple[str, str, str]] = ...,
+) -> str: ...
+def algebra_scan_token_header(coupled: bool = False) -> str: ...
+def algebra_scan_chunk_header(
+    corrects: bool = False,
+    scalar: bool = False,
+    values_read: bool = False,
+    apart: int = 0,
+    across: bool = False,
+    before: bool = False,
+    erased: bool = False,
+    tokens: int = 64,
+    keys: int = 64,
+    values: int = 64,
+    readout_stride: int = 1,
+) -> str: ...
+def algebra_product_work(
+    rows: int,
+    depth: int,
+    columns: int,
+    target: object,
+    dtype_name: str = "float32",
+    count: int = 1,
+    precision_names: Sequence[str] = ...,
+    asks_default: bool = True,
+    dot_arith: tuple[bool, int, int, int] | None = None,
+    dot_tpu_preset: str | None = None,
+) -> Work: ...
+def algebra_saturate_and_extract(
+    region_program: str,
+    equations: int,
+    depth: int,
+    admitted_rulesets: Sequence[str],
+    target: object,
+    schedule: str,
+    leaves: Mapping[int, Mapping[str, object]],
+    params: Sequence[Mapping[str, object]],
+    stable: bool = False,
+    forbid_derivation_markers: bool = False,
+    forms_kind: str | None = None,
+    exact: bool = False,
+    exact_if_fired: str | None = None,
+    checked: bool = False,
+    exact_step_budget: int = ...,
+    max_variants: int = ...,
+    compute_before: bool = False,
+    also_extract_stable: bool = False,
+    per_root_variants: int = ...,
+    growth: int = ...,
+    iter_depth: int = ...,
+    extra_rulesets: Sequence[tuple[str, str, str]] = ...,
+) -> dict[str, object]: ...
+def algebra_saturate_and_extract_batch(
+    jobs: Sequence[Mapping[str, object]],
+) -> list[dict[str, object]]: ...
+def algebra_saturate_and_extract_multi(
+    header: str,
+    facts_schedule: str,
+    rulesets: Sequence[tuple[str, str]],
+    region_program: str,
+    equations: int,
+    depth: int,
+    extractions: Sequence[Mapping[str, object]],
+    growth: int = ...,
+    iter_depth: int = ...,
+) -> dict[str, object]: ...
+def algebra_check_equivalences(
+    region_program: str,
+    equations: int,
+    depth: int,
+    admitted_rulesets: Sequence[str],
+    pairs: Sequence[tuple[str, str]],
+    growth: int = ...,
+    iter_depth: int = ...,
+    extra_rulesets: Sequence[tuple[str, str, str]] = ...,
+) -> list[bool]: ...
+def algebra_derive_scan_token(
+    coupled: bool,
+    program: str,
+    chain_depth: int,
+    root_names: Sequence[str],
+    sized_hint: int | None = None,
+    growth: int = ...,
+    iter_depth: int = ...,
+) -> dict[str, object]: ...
+def algebra_derive_scan_chunk(
+    corrects: bool,
+    values_read: bool,
+    apart: int,
+    across: bool,
+    before: bool,
+    erased: bool,
+    tokens: int,
+    keys: int,
+    values: int,
+    decay_keys: int,
+    readout_stride: int,
+    target: object,
+    schedule: str,
+    precision_names: Sequence[str],
+    asks_default: bool,
+    dot_arith: tuple[bool, int, int, int] | None,
+    program: str,
+    root_depth: int,
+    dot_tpu_preset: str | None = None,
+    growth: int = ...,
+    iter_depth: int = ...,
+    checked: bool = False,
+    exact_step_budget: int = ...,
+) -> dict[str, object]: ...
+def algebra_run_custom_saturation(
+    header: str,
+    facts_schedule: str,
+    rulesets: Sequence[tuple[str, str]],
+    region_program: str,
+    equations: int,
+    depth: int,
+    growth: int = ...,
+    iter_depth: int = ...,
+) -> dict[str, object]: ...
+def algebra_store_encode(key_digest: bytes, payload: bytes) -> bytes: ...
+def algebra_store_decode(key_digest: bytes, raw: bytes) -> bytes: ...
+def algebra_store_write(directory: str, key_digest: bytes, payload: bytes) -> str: ...
+def algebra_store_read(
+    primary_dir: str, key_digest: bytes, shipped_dir: str | None = None
+) -> bytes | None: ...
+def algebra_log2_ceil(value: float) -> int | None: ...
+def algebra_floor_log2(value: float) -> int | None: ...
+def algebra_count_log2_ceil(count: int) -> int: ...
+def algebra_within(power: int | None, dtype_name: str) -> bool: ...
+def algebra_held_apart(apart: Apart, dtype_name: str | None) -> Apart: ...
+def algebra_declared_interval_apart(
+    low: float, high: float, dtype_name: str | None
+) -> Apart: ...
+def algebra_constant_float_apart(
+    max_abs: float,
+    min_abs: float,
+    min_nonzero_abs: float,
+    all_positive: bool,
+    all_negative: bool,
+    all_finite: bool,
+    is_dyadic: bool,
+    dtype_name: str | None,
+) -> Apart: ...
+def algebra_side_matches(
+    prim_name: str, lhs_sign: int, rhs_sign: int
+) -> bool: ...
+def algebra_shared_sign(prim_name: str, lhs_sign: int, rhs_sign: int) -> int: ...
+def algebra_keeps_sign(prim_name: str, power: int | None) -> bool: ...
+def algebra_lossless_float_cast(src_dtype: str, dst_dtype: str) -> bool: ...
+def algebra_extremes(
+    prim_name: str, lhs: Apart, rhs: Apart, same_var: bool
+) -> Apart: ...
+def algebra_transcendental_apart(
+    prim_name: str, operand: Apart, bound: int | None, dtype_name: str
+) -> Apart: ...
+def algebra_power_apart(
+    power: int, operand: Apart, bound: int | None, dtype_name: str
+) -> Apart: ...
+def algebra_apart_bound(
+    apart: Apart, dtype_name: str | None, is_f32_target: bool
+) -> int | None: ...
+def algebra_concat_facts(
+    parts: Sequence[Apart], dtype_name: str | None
+) -> Apart: ...
+def algebra_reshape_kept(
+    kept: Sequence[int | None], in_shape: Sequence[int], out_shape: Sequence[int]
+) -> list[int | None]: ...
+def algebra_broadcast_kept(
+    kept: Sequence[int | None],
+    in_shape: Sequence[int],
+    out_shape: Sequence[int],
+    dims: Sequence[int],
+) -> list[int | None]: ...
+def algebra_aligned_unit_axes(kept: Sequence[int | None], rank: int) -> bool: ...

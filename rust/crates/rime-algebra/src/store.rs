@@ -1,0 +1,254 @@
+//! Binary content-addressed derivation store (`RIMEDER1`) for Rime's algebra engine.
+//!
+//! Replaces JSON/text derivation persistence in `dew.algebra.stored` with framed, BLAKE3-verified
+//! atomic entries (`RIMEDER1`), distinguishing `Torn` writes (safe to re-derive and overwrite)
+//! from valid entries and supporting writable cache + read-only shipped fallback directories.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rime_canon::framing::to_hex;
+use thiserror::Error;
+
+pub const STORE_MAGIC: &[u8; 8] = b"RIMEDER1";
+pub const STORE_FORMAT_VERSION: u32 = 1;
+const HEADER_BYTES: usize = 8 + 4 + 32 + 8;
+const CHECKSUM_BYTES: usize = 32;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("derivation entry {0} not found")]
+    NotFound(String),
+    #[error("torn derivation entry: {0}")]
+    Torn(String),
+    #[error("unsupported RIMEDER1 version {got} (expected {expected})")]
+    UnsupportedVersion { got: u32, expected: u32 },
+    #[error("RIMEDER1 payload length {claimed} does not match frame body {actual}")]
+    PayloadLengthMismatch { claimed: u64, actual: usize },
+    #[error("store I/O error: {0}")]
+    Io(String),
+}
+
+/// Encodes one derivation payload into a self-verifying `RIMEDER1` binary frame.
+pub fn encode_entry(key_digest: &[u8; 32], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEADER_BYTES + payload.len() + CHECKSUM_BYTES);
+    out.extend_from_slice(STORE_MAGIC);
+    out.extend_from_slice(&STORE_FORMAT_VERSION.to_le_bytes());
+    out.extend_from_slice(key_digest);
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(payload);
+    let sum = blake3::hash(&out);
+    out.extend_from_slice(sum.as_bytes());
+    out
+}
+
+/// Stack-only `Copy` frame decode error (zero heap allocation/drop glue in the certifying core;
+/// converted once to `StoreError` at `decode_entry`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameDecodeError {
+    TruncatedHeader,
+    BadMagic,
+    UnsupportedVersion { got: u32, expected: u32 },
+    KeyMismatch,
+    PayloadLengthMismatch { claimed: u64, actual: usize },
+}
+
+impl From<FrameDecodeError> for StoreError {
+    fn from(err: FrameDecodeError) -> Self {
+        match err {
+            FrameDecodeError::TruncatedHeader => Self::Torn("truncated entry header".into()),
+            FrameDecodeError::BadMagic => Self::Torn("bad RIMEDER1 magic".into()),
+            FrameDecodeError::UnsupportedVersion { got, expected } => {
+                Self::UnsupportedVersion { got, expected }
+            }
+            FrameDecodeError::KeyMismatch => Self::Torn("embedded key digest mismatch".into()),
+            FrameDecodeError::PayloadLengthMismatch { claimed, actual } => {
+                Self::PayloadLengthMismatch { claimed, actual }
+            }
+        }
+    }
+}
+
+/// Decodes and validates a `RIMEDER1` frame body (without the trailing 32-byte BLAKE3 checksum).
+/// Production callers MUST use `decode_entry`, which verifies the BLAKE3 trailer first.
+pub(crate) fn decode_frame_body<'a>(
+    expected_key: &[u8; 32],
+    body: &'a [u8],
+) -> Result<&'a [u8], FrameDecodeError> {
+    if body.len() < HEADER_BYTES {
+        return Err(FrameDecodeError::TruncatedHeader);
+    }
+    if &body[0..8] != STORE_MAGIC {
+        return Err(FrameDecodeError::BadMagic);
+    }
+    let ver = u32::from_le_bytes([body[8], body[9], body[10], body[11]]);
+    if ver != STORE_FORMAT_VERSION {
+        return Err(FrameDecodeError::UnsupportedVersion {
+            got: ver,
+            expected: STORE_FORMAT_VERSION,
+        });
+    }
+    if &body[12..44] != expected_key {
+        return Err(FrameDecodeError::KeyMismatch);
+    }
+    let payload_len = u64::from_le_bytes([
+        body[44], body[45], body[46], body[47], body[48], body[49], body[50], body[51],
+    ]);
+    let actual_len = body.len() - HEADER_BYTES;
+    if payload_len != actual_len as u64 {
+        return Err(FrameDecodeError::PayloadLengthMismatch {
+            claimed: payload_len,
+            actual: actual_len,
+        });
+    }
+    Ok(&body[HEADER_BYTES..])
+}
+
+/// Decodes and BLAKE3-verifies a `RIMEDER1` binary frame against the expected `key_digest`.
+pub fn decode_entry<'a>(
+    expected_key: &[u8; 32],
+    raw: &'a [u8],
+) -> Result<&'a [u8], StoreError> {
+    if raw.len() < HEADER_BYTES + CHECKSUM_BYTES {
+        return Err(StoreError::Torn("truncated entry header/trailer".into()));
+    }
+    let body_len = raw.len() - CHECKSUM_BYTES;
+    let computed = blake3::hash(&raw[..body_len]);
+    if computed.as_bytes() != &raw[body_len..] {
+        return Err(StoreError::Torn("BLAKE3 checksum mismatch".into()));
+    }
+    decode_frame_body(expected_key, &raw[..body_len]).map_err(StoreError::from)
+}
+
+/// Canonical two-level sharded path `<dir>/<hex[0..2]>/<hex>.rimeder` for `key_digest`.
+pub fn entry_path(dir: &Path, key_digest: &[u8; 32]) -> PathBuf {
+    let hex = to_hex(key_digest);
+    dir.join(&hex[..2]).join(format!("{hex}.rimeder"))
+}
+
+/// Atomically writes one verified `RIMEDER1` derivation entry into `dir`.
+pub fn write_entry(dir: &Path, key_digest: &[u8; 32], payload: &[u8]) -> Result<PathBuf, StoreError> {
+    let final_path = entry_path(dir, key_digest);
+    if let Some(parent) = final_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| StoreError::Io(e.to_string()))?;
+    }
+    let encoded = encode_entry(key_digest, payload);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.{}.{}.tmp",
+        to_hex(key_digest),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = final_path
+        .parent()
+        .unwrap_or(dir)
+        .join(tmp_name);
+    if let Err(err) = std::fs::write(&tmp_path, &encoded) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(StoreError::Io(err.to_string()));
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(StoreError::Io(err.to_string()));
+    }
+    Ok(final_path)
+}
+
+/// Reads and verifies one `RIMEDER1` derivation entry, checking `primary_dir` before optional
+/// read-only `shipped_dir`.
+pub fn read_entry(
+    primary_dir: &Path,
+    shipped_dir: Option<&Path>,
+    key_digest: &[u8; 32],
+) -> Result<Vec<u8>, StoreError> {
+    let primary = entry_path(primary_dir, key_digest);
+    if primary.is_file() {
+        let raw = std::fs::read(&primary).map_err(|e| StoreError::Io(e.to_string()))?;
+        return Ok(decode_entry(key_digest, &raw)?.to_vec());
+    }
+    if let Some(shipped) = shipped_dir {
+        let fallback = entry_path(shipped, key_digest);
+        if fallback.is_file() {
+            let raw = std::fs::read(&fallback).map_err(|e| StoreError::Io(e.to_string()))?;
+            return Ok(decode_entry(key_digest, &raw)?.to_vec());
+        }
+    }
+    Err(StoreError::NotFound(to_hex(key_digest)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_and_torn_detection() {
+        let key = *blake3::hash(b"sample-derivation-key").as_bytes();
+        let payload = b"derived-term-table-bytes";
+        let encoded = encode_entry(&key, payload);
+        assert_eq!(decode_entry(&key, &encoded).unwrap(), payload);
+
+        let wrong_key = *blake3::hash(b"other-key").as_bytes();
+        assert!(matches!(decode_entry(&wrong_key, &encoded), Err(StoreError::Torn(_))));
+
+        let mut flipped = encoded.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        assert!(matches!(decode_entry(&key, &flipped), Err(StoreError::Torn(_))));
+
+        assert!(matches!(decode_entry(&key, &encoded[..10]), Err(StoreError::Torn(_))));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn verify_decode_frame_body_arbitrary_header_no_panic() {
+        let mut body = [0u8; HEADER_BYTES + 8];
+        body[0..8].copy_from_slice(STORE_MAGIC);
+        let ver: u32 = kani::any();
+        body[8..12].copy_from_slice(&ver.to_le_bytes());
+        let key = [0x11u8; 32];
+        body[12..44].copy_from_slice(&key);
+        if kani::any::<bool>() {
+            body[12] ^= 1;
+        }
+        let claimed_len: u64 = kani::any();
+        body[44..52].copy_from_slice(&claimed_len.to_le_bytes());
+        let body_len: usize = kani::any();
+        kani::assume(body_len <= body.len());
+        let _ = decode_frame_body(&key, &body[..body_len]);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn verify_decode_frame_body_exact_roundtrip_and_header_tamper() {
+        let key: [u8; 32] = kani::any();
+        let payload_len: usize = kani::any();
+        kani::assume(payload_len <= 8);
+        let payload: [u8; 8] = kani::any();
+
+        let mut body = [0u8; HEADER_BYTES + 8];
+        body[0..8].copy_from_slice(STORE_MAGIC);
+        body[8..12].copy_from_slice(&STORE_FORMAT_VERSION.to_le_bytes());
+        body[12..44].copy_from_slice(&key);
+        body[44..52].copy_from_slice(&(payload_len as u64).to_le_bytes());
+        body[HEADER_BYTES..HEADER_BYTES + 8].copy_from_slice(&payload);
+
+        let valid = &body[..HEADER_BYTES + payload_len];
+        let decoded = decode_frame_body(&key, valid).expect("valid frame body must decode");
+        assert_eq!(decoded, &payload[..payload_len]);
+
+        // Any single-bit flip anywhere in the 52-byte header must be rejected.
+        let flip_byte: usize = kani::any();
+        let flip_bit: u8 = kani::any();
+        kani::assume(flip_byte < HEADER_BYTES && flip_bit < 8);
+        body[flip_byte] ^= 1u8 << flip_bit;
+        assert!(decode_frame_body(&key, &body[..HEADER_BYTES + payload_len]).is_err());
+    }
+}

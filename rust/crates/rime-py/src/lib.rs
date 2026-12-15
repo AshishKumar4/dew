@@ -1,6 +1,7 @@
 //! Thin PyO3 `abi3-py312` bridge (`_rime`) exposing Rime (Dew's Rust compiler core) and its XLA
 //! FFI handlers to Python with zero compile-time CUDA or `jaxlib` linkage.
 
+mod algebra_py;
 mod facts_py;
 
 use std::ffi::c_void;
@@ -847,5 +848,6 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(reset_ffi_probe, m)?)?;
     m.add_function(wrap_pyfunction!(ffi_probe_snapshot, m)?)?;
     facts_py::register_facts(m)?;
+    algebra_py::register_algebra(m)?;
     Ok(())
 }

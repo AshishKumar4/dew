@@ -1,0 +1,2265 @@
+//! PyO3 `abi3-py312` bindings for `rime-algebra` (Stage 2b):
+//! - Single-source-of-truth typed rule AST, window head patterns, and SMT-LIB2 obligations
+//! - Pooled in-process `egglog` saturation + `rayon` parallel multi-region batching (GIL released)
+//! - Native `rime-facts` DAG pricing & extraction (`Fused`/`Walk`/`Carry`, exact + greedy + variants)
+//! - Binary `RIMEDER1` derivation store (`store.rs`)
+//! - Native range/sign/norm/softmax proof analyzer (`proofs.rs`, replacing `dew.algebra._proofs`)
+
+use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
+
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict, PyList};
+
+use rime_algebra::ast::{Action, Expr, Fact, RuleFamilySpec, RuleSpec, RulesetSpec};
+use rime_algebra::derive_rules;
+use rime_algebra::engine::{
+    AlgebraError, ChunkDeriveOutcome, DEFAULT_SATURATION, EGraphSession, ExtractedRegionOutcome,
+    ExtractedRegionResult, RegionExtractJob, RegionSaturationInput, Saturation, SaturationReport,
+    check_equivalences, derive_scan_chunk, derive_scan_token, resolve_rulesets,
+    run_custom_saturation, saturate_and_extract_multi_roots, saturate_and_extract_region_full,
+    saturate_and_extract_regions_parallel,
+};
+use rime_algebra::extract::{ExtractedTermArena, MultiLevelCost, SparseMilpBase};
+use rime_algebra::pricing::{
+    ChunkPriceSpec, LeafPriceInfo, ParamPriceInfo, PriceSchedule, ProductParamInfo,
+    RegionPriceSpec, product_work,
+};
+use rime_algebra::proofs::{self, Apart, DtypeInfo, Magnitude, NormTrack, SoftmaxTrack};
+use rime_algebra::rules;
+use rime_algebra::scan_rules::{self, ChunkSpec};
+use rime_algebra::smt_cert;
+use rime_algebra::store::{self, StoreError};
+use rime_canon::framing::from_hex;
+use rime_facts::op_work::{DotArithmeticSpec, FormsTable};
+
+use crate::facts_py::{PyWork, extract_target};
+
+pyo3::create_exception!(_rime, GreedyDearerError, PyValueError);
+
+fn val_err(msg: impl ToString) -> PyErr {
+    PyValueError::new_err(msg.to_string())
+}
+
+fn alg_err(err: AlgebraError) -> PyErr {
+    match err {
+        AlgebraError::GreedyDearerThanExact { .. } => GreedyDearerError::new_err(err.to_string()),
+        other => PyValueError::new_err(other.to_string()),
+    }
+}
+
+fn parse_key32(hex: &str) -> PyResult<[u8; 32]> {
+    from_hex(hex).ok_or_else(|| val_err(format!("expected 64-char hex key digest, got {hex:?}")))
+}
+
+fn parse_dtype(name: &str) -> PyResult<DtypeInfo> {
+    DtypeInfo::from_name(name).ok_or_else(|| val_err(format!("unsupported dtype {name:?}")))
+}
+
+fn parse_opt_dtype(name: Option<&str>) -> PyResult<Option<DtypeInfo>> {
+    match name {
+        None => Ok(None),
+        Some(n) => Ok(Some(parse_dtype(n)?)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AST -> Python serialization (single source of truth for SymPy/Check-1 tests)
+// ---------------------------------------------------------------------------
+
+fn expr_to_py<'py>(py: Python<'py>, expr: &Expr) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    match expr {
+        Expr::Var(name) => {
+            d.set_item("kind", "var")?;
+            d.set_item("name", name)?;
+        }
+        Expr::Int(v) => {
+            d.set_item("kind", "int")?;
+            d.set_item("value", *v)?;
+        }
+        Expr::Float(v) => {
+            d.set_item("kind", "float")?;
+            d.set_item("value", *v)?;
+        }
+        Expr::Str(s) => {
+            d.set_item("kind", "str")?;
+            d.set_item("value", s)?;
+        }
+        Expr::Call { op, args } => {
+            d.set_item("kind", "call")?;
+            d.set_item("op", op)?;
+            let py_args = PyList::empty(py);
+            for arg in args {
+                py_args.append(expr_to_py(py, arg)?)?;
+            }
+            d.set_item("args", py_args)?;
+        }
+    }
+    Ok(d)
+}
+
+fn fact_to_py<'py>(py: Python<'py>, fact: &Fact) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    match fact {
+        Fact::Eq(lhs, rhs) => {
+            d.set_item("kind", "eq")?;
+            d.set_item("lhs", expr_to_py(py, lhs)?)?;
+            d.set_item("rhs", expr_to_py(py, rhs)?)?;
+        }
+        Fact::Expr(e) => {
+            d.set_item("kind", "expr")?;
+            d.set_item("expr", expr_to_py(py, e)?)?;
+        }
+    }
+    Ok(d)
+}
+
+fn action_to_py<'py>(py: Python<'py>, action: &Action) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    match action {
+        Action::Union(lhs, rhs) => {
+            d.set_item("kind", "union")?;
+            d.set_item("lhs", expr_to_py(py, lhs)?)?;
+            d.set_item("rhs", expr_to_py(py, rhs)?)?;
+        }
+        Action::Set { func, args, rhs } => {
+            d.set_item("kind", "set")?;
+            d.set_item("func", func)?;
+            let py_args = PyList::empty(py);
+            for arg in args {
+                py_args.append(expr_to_py(py, arg)?)?;
+            }
+            d.set_item("args", py_args)?;
+            d.set_item("rhs", expr_to_py(py, rhs)?)?;
+        }
+        Action::Expr(e) => {
+            d.set_item("kind", "expr")?;
+            d.set_item("expr", expr_to_py(py, e)?)?;
+        }
+    }
+    Ok(d)
+}
+
+fn rule_to_py<'py>(py: Python<'py>, rule: &RuleSpec) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    match rule {
+        RuleSpec::Rewrite { lhs, rhs, when } => {
+            d.set_item("kind", "rewrite")?;
+            d.set_item("lhs", expr_to_py(py, lhs)?)?;
+            d.set_item("rhs", expr_to_py(py, rhs)?)?;
+            let py_when = PyList::empty(py);
+            for f in when {
+                py_when.append(fact_to_py(py, f)?)?;
+            }
+            d.set_item("when", py_when)?;
+        }
+        RuleSpec::BiRewrite { lhs, rhs, when } => {
+            d.set_item("kind", "birewrite")?;
+            d.set_item("lhs", expr_to_py(py, lhs)?)?;
+            d.set_item("rhs", expr_to_py(py, rhs)?)?;
+            let py_when = PyList::empty(py);
+            for f in when {
+                py_when.append(fact_to_py(py, f)?)?;
+            }
+            d.set_item("when", py_when)?;
+        }
+        RuleSpec::Rule { facts, actions } => {
+            d.set_item("kind", "rule")?;
+            let py_facts = PyList::empty(py);
+            for f in facts {
+                py_facts.append(fact_to_py(py, f)?)?;
+            }
+            let py_actions = PyList::empty(py);
+            for a in actions {
+                py_actions.append(action_to_py(py, a)?)?;
+            }
+            d.set_item("facts", py_facts)?;
+            d.set_item("actions", py_actions)?;
+        }
+    }
+    Ok(d)
+}
+
+fn family_to_py<'py>(py: Python<'py>, fam: &RuleFamilySpec) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("name", fam.name)?;
+    let py_rules = PyList::empty(py);
+    for rule in &fam.rules {
+        py_rules.append(rule_to_py(py, rule)?)?;
+    }
+    d.set_item("rules", py_rules)?;
+    Ok(d)
+}
+
+fn ruleset_to_py<'py>(py: Python<'py>, rs: &RulesetSpec) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("name", rs.name)?;
+    d.set_item("egglog_id", rs.egglog_id)?;
+    d.set_item("rounding", rs.rounding.as_str())?;
+    d.set_item("dev", rs.dev)?;
+    d.set_item("aid", rs.aid)?;
+    d.set_item("max_lhs_depth", rs.max_lhs_depth())?;
+    d.set_item("root_primitives", rs.root_primitives())?;
+    let py_fams = PyList::empty(py);
+    for fam in &rs.families {
+        py_fams.append(family_to_py(py, fam)?)?;
+    }
+    d.set_item("families", py_fams)?;
+    Ok(d)
+}
+
+#[pyfunction]
+fn algebra_rulesets_ast<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+    let mut all = rules::sourced_rulesets();
+    let (carrying, carried) = rules::carry_rulesets();
+    all.push(carrying);
+    all.push(carried);
+    let out = PyList::empty(py);
+    for rs in &all {
+        out.append(ruleset_to_py(py, rs)?)?;
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+fn algebra_facts_ruleset_ast<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    ruleset_to_py(py, &rules::facts_ruleset())
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    coupled=false,
+    corrects=false,
+    scalar=false,
+    values_read=false,
+    apart=0,
+    across=false,
+    before=false,
+    erased=false,
+    tokens=64,
+    keys=64,
+    values=64,
+    readout_stride=1,
+))]
+#[allow(clippy::too_many_arguments)]
+fn algebra_scan_rulesets_ast<'py>(
+    py: Python<'py>,
+    coupled: bool,
+    corrects: bool,
+    scalar: bool,
+    values_read: bool,
+    apart: i64,
+    across: bool,
+    before: bool,
+    erased: bool,
+    tokens: i64,
+    keys: i64,
+    values: i64,
+    readout_stride: i64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let token_rs = scan_rules::token_affine_ruleset(coupled);
+    let spec = ChunkSpec {
+        corrects,
+        scalar,
+        values_read,
+        apart,
+        across,
+        before,
+        erased,
+        tokens,
+        keys,
+        values,
+        readout_stride,
+    };
+    let (chunk_id, chunk_shapes) = scan_rules::chunk_rulesets(spec).map_err(val_err)?;
+    let d = PyDict::new(py);
+    d.set_item("token_language", scan_rules::declare_token_language())?;
+    d.set_item("chunk_language", scan_rules::declare_chunk_language())?;
+    d.set_item("token_affine", ruleset_to_py(py, &token_rs)?)?;
+    d.set_item("chunk_identities", ruleset_to_py(py, &chunk_id)?)?;
+    d.set_item("chunk_shapes", ruleset_to_py(py, &chunk_shapes)?)?;
+    Ok(d)
+}
+
+#[pyfunction]
+fn algebra_root_patterns<'py>(
+    py: Python<'py>,
+    admitted: Vec<String>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let sets = resolve_rulesets(&admitted).map_err(val_err)?;
+    let mut merged: BTreeMap<&'static str, Vec<Vec<(&'static str, usize)>>> = BTreeMap::new();
+    for rs in &sets {
+        for (root, pats) in rs.head_patterns() {
+            let entry = merged.entry(root).or_default();
+            for pat in pats {
+                if !entry.contains(&pat) {
+                    entry.push(pat);
+                }
+            }
+        }
+    }
+    let out = PyDict::new(py);
+    for (root, mut pats) in merged {
+        pats.sort();
+        out.set_item(root, pats)?;
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (exact_only=false))]
+fn algebra_smt_obligations<'py>(py: Python<'py>, exact_only: bool) -> PyResult<Bound<'py, PyList>> {
+    let sets = rules::sourced_rulesets();
+    let obligations = if exact_only {
+        smt_cert::exact_rule_obligations(&sets)
+    } else {
+        smt_cert::all_algebraic_obligations(&sets)
+    };
+    let out = PyList::empty(py);
+    for ob in obligations {
+        let d = PyDict::new(py);
+        d.set_item("ruleset", ob.ruleset)?;
+        d.set_item("family", ob.family)?;
+        d.set_item("rule_index", ob.rule_index)?;
+        d.set_item("smtlib2", ob.smtlib2)?;
+        out.append(d)?;
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+fn algebra_term_header(admitted: Vec<String>) -> PyResult<String> {
+    let sets = resolve_rulesets(&admitted).map_err(val_err)?;
+    let mut out = rules::declare_term_language();
+    rules::facts_ruleset().write_egglog(&mut out);
+    for rs in &sets {
+        rs.write_egglog(&mut out);
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (scaled=true, rescaling=true, include_moments=true, admitted=vec![], extra_rulesets=vec![]))]
+fn algebra_derive_header(
+    scaled: bool,
+    rescaling: bool,
+    include_moments: bool,
+    admitted: Vec<String>,
+    extra_rulesets: Vec<(String, String, String)>,
+) -> PyResult<String> {
+    let active_sets = resolve_rulesets(&admitted).map_err(val_err)?;
+    let mut out = rules::declare_term_language();
+    rules::facts_ruleset().write_egglog(&mut out);
+    for rs in &active_sets {
+        rs.write_egglog(&mut out);
+    }
+    for (_, _, src) in &extra_rulesets {
+        out.push('\n');
+        out.push_str(src);
+    }
+    out.push_str(&derive_rules::declare_derive_language());
+    derive_rules::walking_ruleset(scaled).write_egglog(&mut out);
+    derive_rules::derived_shapes_ruleset().write_egglog(&mut out);
+    let (plain, floored) = derive_rules::plain_and_floored_rulesets();
+    plain.write_egglog(&mut out);
+    floored.write_egglog(&mut out);
+    derive_rules::decoupled_ruleset(rescaling).write_egglog(&mut out);
+    if include_moments {
+        let (m1, m2, m3) = derive_rules::moment_rulesets();
+        m1.write_egglog(&mut out);
+        m2.write_egglog(&mut out);
+        m3.write_egglog(&mut out);
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+fn algebra_scan_token_header(coupled: bool) -> String {
+    let mut out = scan_rules::declare_token_language();
+    scan_rules::token_affine_ruleset(coupled).write_egglog(&mut out);
+    out
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn algebra_scan_chunk_header(
+    corrects: bool,
+    scalar: bool,
+    values_read: bool,
+    apart: i64,
+    across: bool,
+    before: bool,
+    erased: bool,
+    tokens: i64,
+    keys: i64,
+    values: i64,
+    readout_stride: i64,
+) -> PyResult<String> {
+    let spec = ChunkSpec {
+        corrects,
+        scalar,
+        values_read,
+        apart,
+        across,
+        before,
+        erased,
+        tokens,
+        keys,
+        values,
+        readout_stride,
+    };
+    let (ids, shapes) = scan_rules::chunk_rulesets(spec).map_err(val_err)?;
+    let mut out = scan_rules::declare_chunk_language();
+    ids.write_egglog(&mut out);
+    shapes.write_egglog(&mut out);
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Native saturation + pricing + DAG extraction + parallel rayon batch
+// ---------------------------------------------------------------------------
+
+fn parse_schedule(name: &str) -> PyResult<PriceSchedule> {
+    match name {
+        "fused" => Ok(PriceSchedule::Fused),
+        "walk" => Ok(PriceSchedule::Walk),
+        "carry" => Ok(PriceSchedule::Carry),
+        other => Err(val_err(format!("unknown algebra price schedule {other:?}"))),
+    }
+}
+
+fn parse_leaves(obj: &Bound<'_, PyDict>) -> PyResult<BTreeMap<i64, LeafPriceInfo>> {
+    let mut out = BTreeMap::new();
+    for (k, v) in obj.iter() {
+        let idx: i64 = k.extract()?;
+        let entry = v.downcast::<PyDict>()?;
+        let shape: Vec<usize> = entry
+            .get_item("shape")?
+            .ok_or_else(|| val_err("leaf entry missing 'shape'"))?
+            .extract()?;
+        let dtype: String = entry
+            .get_item("dtype")?
+            .ok_or_else(|| val_err("leaf entry missing 'dtype'"))?
+            .extract()?;
+        let outside_work = match entry.get_item("outside_work")? {
+            Some(w) if !w.is_none() => Some(w.extract::<PyRef<'_, PyWork>>()?.inner),
+            _ => None,
+        };
+        out.insert(
+            idx,
+            LeafPriceInfo {
+                shape,
+                dtype,
+                outside_work,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn parse_params(obj: &Bound<'_, PyList>) -> PyResult<Vec<ParamPriceInfo>> {
+    let mut out = Vec::with_capacity(obj.len());
+    for item in obj.iter() {
+        let d = item.downcast::<PyDict>()?;
+        let prim_name: String = d
+            .get_item("prim_name")?
+            .ok_or_else(|| val_err("param entry missing 'prim_name'"))?
+            .extract()?;
+        let reduce_axes: Vec<usize> = match d.get_item("reduce_axes")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => Vec::new(),
+        };
+        let convert_new_dtype: Option<String> = match d.get_item("convert_new_dtype")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        };
+        let reduce_precision_bits: Option<(u32, u32)> = match d.get_item("reduce_precision_bits")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        };
+        let int_pow_exponent: Option<i64> = match d.get_item("int_pow_exponent")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        };
+        let product = match d.get_item("product")? {
+            Some(p) if !p.is_none() => {
+                let pd = p.downcast::<PyDict>()?;
+                let dot_arith = match pd.get_item("dot_arith")? {
+                    Some(a) if !a.is_none() => {
+                        let (tf32, lhs_bits, rhs_bits, operations): (bool, u8, u8, u32) =
+                            a.extract()?;
+                        Some(DotArithmeticSpec {
+                            tf32,
+                            lhs_bits,
+                            rhs_bits,
+                            operations,
+                        })
+                    }
+                    _ => None,
+                };
+                Some(ProductParamInfo {
+                    lhs_contracted: pd
+                        .get_item("lhs_contracted")?
+                        .ok_or_else(|| val_err("product missing 'lhs_contracted'"))?
+                        .extract()?,
+                    rhs_contracted: pd
+                        .get_item("rhs_contracted")?
+                        .ok_or_else(|| val_err("product missing 'rhs_contracted'"))?
+                        .extract()?,
+                    lhs_batch: pd
+                        .get_item("lhs_batch")?
+                        .ok_or_else(|| val_err("product missing 'lhs_batch'"))?
+                        .extract()?,
+                    rhs_batch: pd
+                        .get_item("rhs_batch")?
+                        .ok_or_else(|| val_err("product missing 'rhs_batch'"))?
+                        .extract()?,
+                    lhs_dtype: pd
+                        .get_item("lhs_dtype")?
+                        .ok_or_else(|| val_err("product missing 'lhs_dtype'"))?
+                        .extract()?,
+                    rhs_dtype: pd
+                        .get_item("rhs_dtype")?
+                        .ok_or_else(|| val_err("product missing 'rhs_dtype'"))?
+                        .extract()?,
+                    made_dtype: pd
+                        .get_item("made_dtype")?
+                        .ok_or_else(|| val_err("product missing 'made_dtype'"))?
+                        .extract()?,
+                    dot_arith,
+                    dot_tpu_preset: match pd.get_item("dot_tpu_preset")? {
+                        Some(v) if !v.is_none() => Some(v.extract()?),
+                        _ => None,
+                    },
+                    precision_names: match pd.get_item("precision_names")? {
+                        Some(v) if !v.is_none() => v.extract()?,
+                        _ => Vec::new(),
+                    },
+                    asks_default: match pd.get_item("asks_default")? {
+                        Some(v) if !v.is_none() => v.extract()?,
+                        _ => true,
+                    },
+                })
+            }
+            _ => None,
+        };
+        out.push(ParamPriceInfo {
+            prim_name,
+            reduce_axes,
+            convert_new_dtype,
+            reduce_precision_bits,
+            int_pow_exponent,
+            product,
+        });
+    }
+    Ok(out)
+}
+
+fn report_to_py<'py>(py: Python<'py>, rep: &SaturationReport) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("equations", rep.equations)?;
+    d.set_item("admitted", rep.admitted.clone())?;
+    let fired = PyDict::new(py);
+    for (k, v) in &rep.fired {
+        fired.set_item(k, *v)?;
+    }
+    d.set_item("fired", fired)?;
+    d.set_item("node_limit", rep.node_limit)?;
+    d.set_item("iter_limit", rep.iter_limit)?;
+    d.set_item("iterations", rep.iterations)?;
+    d.set_item("nodes", rep.nodes)?;
+    d.set_item("limited", rep.limited)?;
+    Ok(d)
+}
+
+fn cost_to_py<'py>(py: Python<'py>, cost: &MultiLevelCost) -> PyResult<Bound<'py, PyList>> {
+    let out = PyList::empty(py);
+    for lvl in &cost.levels {
+        let d = PyDict::new(py);
+        d.set_item("summed", lvl.summed.clone())?;
+        d.set_item("peak", lvl.peak)?;
+        d.set_item("added", lvl.added)?;
+        d.set_item("valued", lvl.valued())?;
+        out.append(d)?;
+    }
+    Ok(out)
+}
+
+fn arena_to_py<'py>(py: Python<'py>, arena: &ExtractedTermArena) -> PyResult<Bound<'py, PyDict>> {
+    let nodes = PyList::empty(py);
+    for n in &arena.nodes {
+        nodes.append((n.op.as_str(), n.children.clone()))?;
+    }
+    let d = PyDict::new(py);
+    d.set_item("root", arena.root)?;
+    d.set_item("nodes", nodes)?;
+    Ok(d)
+}
+
+fn milp_to_py<'py>(py: Python<'py>, milp: &SparseMilpBase) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("candidate_node_ids", milp.candidate_node_ids.clone())?;
+    d.set_item("num_order_vars", milp.num_order_vars)?;
+    d.set_item("num_levels", milp.num_levels)?;
+    d.set_item("width", milp.width)?;
+    d.set_item("row_indptr", milp.row_indptr.clone())?;
+    d.set_item("row_indices", milp.row_indices.clone())?;
+    d.set_item("row_data", milp.row_data.clone())?;
+    d.set_item("row_lower", milp.row_lower.clone())?;
+    d.set_item("row_upper", milp.row_upper.clone())?;
+    d.set_item("var_upper", milp.var_upper.clone())?;
+    Ok(d)
+}
+
+fn outcome_to_py<'py>(
+    py: Python<'py>,
+    outcome: &ExtractedRegionOutcome,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    match outcome {
+        ExtractedRegionOutcome::Complete(ExtractedRegionResult {
+            report,
+            before_cost,
+            before_work,
+            total_cost,
+            total_work,
+            total_seq_work,
+            total_extra,
+            arena,
+            stable_arena,
+            variant_arenas,
+            per_root_variants,
+            serialized_nodes,
+            serialized_classes,
+        }) => {
+            d.set_item("status", "complete")?;
+            d.set_item("report", report_to_py(py, report)?)?;
+            match before_cost {
+                Some(bc) => d.set_item("before_cost", cost_to_py(py, bc)?)?,
+                None => d.set_item("before_cost", py.None())?,
+            }
+            match before_work {
+                Some(bw) => d.set_item("before_work", PyWork { inner: *bw })?,
+                None => d.set_item("before_work", py.None())?,
+            }
+            d.set_item("total_cost", cost_to_py(py, total_cost)?)?;
+            d.set_item("total_work", PyWork { inner: *total_work })?;
+            d.set_item(
+                "total_seq_work",
+                PyWork {
+                    inner: *total_seq_work,
+                },
+            )?;
+            d.set_item("total_extra", *total_extra)?;
+            d.set_item("arena", arena_to_py(py, arena)?)?;
+            match stable_arena {
+                Some((sa, sc)) => {
+                    d.set_item("stable", (arena_to_py(py, sa)?, cost_to_py(py, sc)?))?;
+                }
+                None => d.set_item("stable", py.None())?,
+            }
+            let vars = PyList::empty(py);
+            for (va, vc) in variant_arenas {
+                vars.append((arena_to_py(py, va)?, cost_to_py(py, vc)?))?;
+            }
+            d.set_item("variants", vars)?;
+            let per_root = PyList::empty(py);
+            for forms in per_root_variants {
+                let fl = PyList::empty(py);
+                for (fa, fc) in forms {
+                    fl.append((arena_to_py(py, fa)?, cost_to_py(py, fc)?))?;
+                }
+                per_root.append(fl)?;
+            }
+            d.set_item("per_root_variants", per_root)?;
+            d.set_item("serialized_nodes", *serialized_nodes)?;
+            d.set_item("serialized_classes", *serialized_classes)?;
+        }
+        ExtractedRegionOutcome::NeedsExternalMilp {
+            report,
+            before_cost,
+            before_work,
+            greedy_arena,
+            greedy_cost,
+            greedy_work,
+            greedy_seq_work,
+            greedy_extra,
+            extract_graph,
+            node_works,
+            root_class,
+            milp,
+            serialized_nodes,
+            serialized_classes,
+        } => {
+            d.set_item("status", "needs_external_milp")?;
+            d.set_item("report", report_to_py(py, report)?)?;
+            match before_cost {
+                Some(bc) => d.set_item("before_cost", cost_to_py(py, bc)?)?,
+                None => d.set_item("before_cost", py.None())?,
+            }
+            match before_work {
+                Some(bw) => d.set_item("before_work", PyWork { inner: *bw })?,
+                None => d.set_item("before_work", py.None())?,
+            }
+            d.set_item("greedy_arena", arena_to_py(py, greedy_arena)?)?;
+            d.set_item("greedy_cost", cost_to_py(py, greedy_cost)?)?;
+            d.set_item("greedy_work", PyWork { inner: *greedy_work })?;
+            d.set_item(
+                "greedy_seq_work",
+                PyWork {
+                    inner: *greedy_seq_work,
+                },
+            )?;
+            d.set_item("greedy_extra", *greedy_extra)?;
+            d.set_item("root_class", *root_class)?;
+            d.set_item("milp", milp_to_py(py, milp)?)?;
+            let nodes = PyList::empty(py);
+            for (idx, n) in extract_graph.nodes.iter().enumerate() {
+                let nd = PyDict::new(py);
+                nd.set_item("id", n.id)?;
+                nd.set_item("owner", n.owner)?;
+                nd.set_item("op", n.op.as_str())?;
+                nd.set_item("children", n.children.clone())?;
+                nd.set_item("cost", cost_to_py(py, &n.cost)?)?;
+                if let Some(&(w, reads_state, extra)) = node_works.get(idx) {
+                    nd.set_item("work", PyWork { inner: w })?;
+                    nd.set_item("reads_state", reads_state)?;
+                    nd.set_item("extra", extra)?;
+                }
+                nodes.append(nd)?;
+            }
+            d.set_item("extract_nodes", nodes)?;
+            d.set_item("serialized_nodes", *serialized_nodes)?;
+            d.set_item("serialized_classes", *serialized_classes)?;
+        }
+    }
+    Ok(d)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    rows,
+    depth,
+    columns,
+    count,
+    dtype,
+    precision_names,
+    asks_default,
+    dot_arith,
+    target,
+    dot_tpu_preset=None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn algebra_product_work(
+    rows: usize,
+    depth: usize,
+    columns: usize,
+    count: usize,
+    dtype: &str,
+    precision_names: Vec<String>,
+    asks_default: bool,
+    dot_arith: Option<(bool, u8, u8, u32)>,
+    target: &Bound<'_, PyAny>,
+    dot_tpu_preset: Option<&str>,
+) -> PyResult<PyWork> {
+    let handle = extract_target(target)?;
+    let prec_refs: Vec<&str> = precision_names.iter().map(String::as_str).collect();
+    let arith = dot_arith.map(|(tf32, lhs_bits, rhs_bits, operations)| DotArithmeticSpec {
+        tf32,
+        lhs_bits,
+        rhs_bits,
+        operations,
+    });
+    let inner = product_work(
+        rows,
+        depth,
+        columns,
+        count,
+        dtype,
+        &prec_refs,
+        asks_default,
+        arith,
+        dot_tpu_preset,
+        &handle.spec,
+    )
+    .map_err(val_err)?;
+    Ok(PyWork { inner })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_price_spec(
+    target: &Bound<'_, PyAny>,
+    schedule: &str,
+    stable: bool,
+    forbid_derivation_markers: bool,
+    forms_kind: Option<&str>,
+    leaves: &Bound<'_, PyDict>,
+    params: &Bound<'_, PyList>,
+) -> PyResult<RegionPriceSpec> {
+    let handle = extract_target(target)?;
+    Ok(RegionPriceSpec {
+        target: handle.spec.clone(),
+        schedule: parse_schedule(schedule)?,
+        stable,
+        forbid_derivation_markers,
+        forms_table: FormsTable::from_name(forms_kind),
+        leaves: parse_leaves(leaves)?,
+        params: parse_params(params)?,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_job(
+    region_program: String,
+    equations: usize,
+    depth: usize,
+    admitted_rulesets: Vec<String>,
+    extra_rulesets: Vec<(String, String, String)>,
+    growth: usize,
+    iter_depth: usize,
+    target: &Bound<'_, PyAny>,
+    schedule: &str,
+    stable: bool,
+    forbid_derivation_markers: bool,
+    forms_kind: Option<&str>,
+    leaves: &Bound<'_, PyDict>,
+    params: &Bound<'_, PyList>,
+    root_name: Option<String>,
+    compute_before: bool,
+    also_extract_stable: bool,
+    exact: bool,
+    exact_if_fired: Option<String>,
+    checked: bool,
+    exact_step_budget: usize,
+    max_variants: usize,
+    per_root_variants: usize,
+) -> PyResult<RegionExtractJob> {
+    let sat = Saturation::new(growth, iter_depth).map_err(val_err)?;
+    let price_spec = build_price_spec(
+        target,
+        schedule,
+        stable,
+        forbid_derivation_markers,
+        forms_kind,
+        leaves,
+        params,
+    )?;
+    Ok(RegionExtractJob {
+        input: RegionSaturationInput {
+            region_program,
+            equations,
+            depth,
+            admitted_rulesets,
+            extra_rulesets,
+            saturation: sat,
+        },
+        price_spec,
+        root_name,
+        compute_before,
+        also_extract_stable,
+        exact,
+        exact_if_fired,
+        checked,
+        exact_step_budget,
+        max_variants,
+        per_root_variants,
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    region_program,
+    equations,
+    depth,
+    admitted_rulesets,
+    target,
+    schedule,
+    leaves,
+    params,
+    growth=DEFAULT_SATURATION.growth,
+    iter_depth=DEFAULT_SATURATION.depth,
+    stable=false,
+    forbid_derivation_markers=false,
+    forms_kind=None,
+    exact=false,
+    exact_if_fired=None,
+    checked=false,
+    exact_step_budget=50_000,
+    max_variants=1,
+    extra_rulesets=vec![],
+    root_name=None,
+    compute_before=false,
+    also_extract_stable=false,
+    per_root_variants=0,
+))]
+#[allow(clippy::too_many_arguments)]
+fn algebra_saturate_and_extract<'py>(
+    py: Python<'py>,
+    region_program: String,
+    equations: usize,
+    depth: usize,
+    admitted_rulesets: Vec<String>,
+    target: &Bound<'_, PyAny>,
+    schedule: &str,
+    leaves: &Bound<'_, PyDict>,
+    params: &Bound<'_, PyList>,
+    growth: usize,
+    iter_depth: usize,
+    stable: bool,
+    forbid_derivation_markers: bool,
+    forms_kind: Option<&str>,
+    exact: bool,
+    exact_if_fired: Option<String>,
+    checked: bool,
+    exact_step_budget: usize,
+    max_variants: usize,
+    extra_rulesets: Vec<(String, String, String)>,
+    root_name: Option<String>,
+    compute_before: bool,
+    also_extract_stable: bool,
+    per_root_variants: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let job = build_job(
+        region_program,
+        equations,
+        depth,
+        admitted_rulesets,
+        extra_rulesets,
+        growth,
+        iter_depth,
+        target,
+        schedule,
+        stable,
+        forbid_derivation_markers,
+        forms_kind,
+        leaves,
+        params,
+        root_name,
+        compute_before,
+        also_extract_stable,
+        exact,
+        exact_if_fired,
+        checked,
+        exact_step_budget,
+        max_variants,
+        per_root_variants,
+    )?;
+    let outcome = py
+        .allow_threads(move || {
+            saturate_and_extract_region_full(
+                &job.input,
+                &job.price_spec,
+                job.root_name.as_deref(),
+                job.compute_before,
+                job.also_extract_stable,
+                job.exact,
+                job.exact_if_fired.as_deref(),
+                job.checked,
+                job.exact_step_budget,
+                job.max_variants,
+                job.per_root_variants,
+            )
+        })
+        .map_err(alg_err)?;
+    outcome_to_py(py, &outcome)
+}
+
+#[pyfunction]
+fn algebra_saturate_and_extract_batch<'py>(
+    py: Python<'py>,
+    jobs: &Bound<'_, PyList>,
+) -> PyResult<Bound<'py, PyList>> {
+    let mut prepared = Vec::with_capacity(jobs.len());
+    for item in jobs.iter() {
+        let d = item.downcast::<PyDict>()?;
+        let region_program: String = d
+            .get_item("region_program")?
+            .ok_or_else(|| val_err("batch item missing 'region_program'"))?
+            .extract()?;
+        let equations: usize = d
+            .get_item("equations")?
+            .ok_or_else(|| val_err("batch item missing 'equations'"))?
+            .extract()?;
+        let depth: usize = d
+            .get_item("depth")?
+            .ok_or_else(|| val_err("batch item missing 'depth'"))?
+            .extract()?;
+        let admitted_rulesets: Vec<String> = d
+            .get_item("admitted_rulesets")?
+            .ok_or_else(|| val_err("batch item missing 'admitted_rulesets'"))?
+            .extract()?;
+        let target = d
+            .get_item("target")?
+            .ok_or_else(|| val_err("batch item missing 'target'"))?;
+        let schedule: String = d
+            .get_item("schedule")?
+            .ok_or_else(|| val_err("batch item missing 'schedule'"))?
+            .extract()?;
+        let leaves_obj = d
+            .get_item("leaves")?
+            .ok_or_else(|| val_err("batch item missing 'leaves'"))?;
+        let leaves = leaves_obj.downcast::<PyDict>()?;
+        let params_obj = d
+            .get_item("params")?
+            .ok_or_else(|| val_err("batch item missing 'params'"))?;
+        let params = params_obj.downcast::<PyList>()?;
+        let growth: usize = match d.get_item("growth")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => DEFAULT_SATURATION.growth,
+        };
+        let iter_depth: usize = match d.get_item("iter_depth")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => DEFAULT_SATURATION.depth,
+        };
+        let stable: bool = match d.get_item("stable")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => false,
+        };
+        let forbid_derivation_markers: bool = match d.get_item("forbid_derivation_markers")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => false,
+        };
+        let forms_kind: Option<String> = match d.get_item("forms_kind")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        };
+        let exact: bool = match d.get_item("exact")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => false,
+        };
+        let exact_if_fired: Option<String> = match d.get_item("exact_if_fired")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        };
+        let checked: bool = match d.get_item("checked")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => false,
+        };
+        let exact_step_budget: usize = match d.get_item("exact_step_budget")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => 50_000,
+        };
+        let max_variants: usize = match d.get_item("max_variants")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => 1,
+        };
+        let extra_rulesets: Vec<(String, String, String)> = match d.get_item("extra_rulesets")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => Vec::new(),
+        };
+        let root_name: Option<String> = match d.get_item("root_name")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        };
+        let compute_before: bool = match d.get_item("compute_before")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => false,
+        };
+        let also_extract_stable: bool = match d.get_item("also_extract_stable")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => false,
+        };
+        let per_root_variants: usize = match d.get_item("per_root_variants")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => 0,
+        };
+        prepared.push(build_job(
+            region_program,
+            equations,
+            depth,
+            admitted_rulesets,
+            extra_rulesets,
+            growth,
+            iter_depth,
+            &target,
+            &schedule,
+            stable,
+            forbid_derivation_markers,
+            forms_kind.as_deref(),
+            leaves,
+            params,
+            root_name,
+            compute_before,
+            also_extract_stable,
+            exact,
+            exact_if_fired,
+            checked,
+            exact_step_budget,
+            max_variants,
+            per_root_variants,
+        )?);
+    }
+
+    let results = py.allow_threads(move || saturate_and_extract_regions_parallel(&prepared));
+
+    let out = PyList::empty(py);
+    for res in results {
+        let outcome = res.map_err(alg_err)?;
+        out.append(outcome_to_py(py, &outcome)?)?;
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    header,
+    facts_schedule,
+    rulesets,
+    region_program,
+    equations,
+    depth,
+    growth=DEFAULT_SATURATION.growth,
+    iter_depth=DEFAULT_SATURATION.depth,
+))]
+#[allow(clippy::too_many_arguments)]
+fn algebra_run_custom_saturation<'py>(
+    py: Python<'py>,
+    header: String,
+    facts_schedule: String,
+    rulesets: Vec<(String, String)>,
+    region_program: String,
+    equations: usize,
+    depth: usize,
+    growth: usize,
+    iter_depth: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let sat = Saturation::new(growth, iter_depth).map_err(val_err)?;
+    let (serialized, report) = py
+        .allow_threads(move || {
+            let pairs: Vec<(&str, &str)> = rulesets
+                .iter()
+                .map(|(a, b)| (a.as_str(), b.as_str()))
+                .collect();
+            run_custom_saturation(
+                &header,
+                &facts_schedule,
+                &pairs,
+                &region_program,
+                equations,
+                depth,
+                sat,
+            )
+        })
+        .map_err(val_err)?;
+
+    let nodes = PyDict::new(py);
+    for (nid, node) in &serialized.egraph.nodes {
+        let nd = PyDict::new(py);
+        nd.set_item("op", node.op.as_str())?;
+        nd.set_item("eclass", node.eclass.as_ref())?;
+        let ch: Vec<&str> = node.children.iter().map(|c| c.as_ref()).collect();
+        nd.set_item("children", ch)?;
+        nd.set_item("cost", node.cost.into_inner())?;
+        nodes.set_item(nid.as_ref(), nd)?;
+    }
+    let root_eclasses: Vec<&str> = serialized
+        .egraph
+        .root_eclasses
+        .iter()
+        .map(|c| c.as_ref())
+        .collect();
+
+    let out = PyDict::new(py);
+    out.set_item("report", report_to_py(py, &report)?)?;
+    out.set_item("nodes", nodes)?;
+    out.set_item("root_eclasses", root_eclasses)?;
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    header,
+    facts_schedule,
+    rulesets,
+    region_program,
+    equations,
+    depth,
+    extractions,
+    growth=DEFAULT_SATURATION.growth,
+    iter_depth=DEFAULT_SATURATION.depth,
+))]
+#[allow(clippy::too_many_arguments)]
+fn algebra_saturate_and_extract_multi<'py>(
+    py: Python<'py>,
+    header: String,
+    facts_schedule: String,
+    rulesets: Vec<(String, String)>,
+    region_program: String,
+    equations: usize,
+    depth: usize,
+    extractions: &Bound<'_, PyList>,
+    growth: usize,
+    iter_depth: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let sat = Saturation::new(growth, iter_depth).map_err(val_err)?;
+    let mut parsed_ext = Vec::with_capacity(extractions.len());
+    for item in extractions.iter() {
+        let d = item.downcast::<PyDict>()?;
+        let root_name: String = d
+            .get_item("root_name")?
+            .ok_or_else(|| val_err("extraction missing 'root_name'"))?
+            .extract()?;
+        let target = d
+            .get_item("target")?
+            .ok_or_else(|| val_err("extraction missing 'target'"))?;
+        let schedule: String = d
+            .get_item("schedule")?
+            .ok_or_else(|| val_err("extraction missing 'schedule'"))?
+            .extract()?;
+        let leaves_obj = d
+            .get_item("leaves")?
+            .ok_or_else(|| val_err("extraction missing 'leaves'"))?;
+        let params_obj = d
+            .get_item("params")?
+            .ok_or_else(|| val_err("extraction missing 'params'"))?;
+        let stable: bool = match d.get_item("stable")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => false,
+        };
+        let forbid_derivation_markers: bool = match d.get_item("forbid_derivation_markers")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => false,
+        };
+        let forms_kind: Option<String> = match d.get_item("forms_kind")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        };
+        let exact: bool = match d.get_item("exact")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => false,
+        };
+        let exact_if_fired: Option<String> = match d.get_item("exact_if_fired")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        };
+        let checked: bool = match d.get_item("checked")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => false,
+        };
+        let budget: usize = match d.get_item("exact_step_budget")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => 50_000,
+        };
+        let spec = build_price_spec(
+            &target,
+            &schedule,
+            stable,
+            forbid_derivation_markers,
+            forms_kind.as_deref(),
+            leaves_obj.downcast::<PyDict>()?,
+            params_obj.downcast::<PyList>()?,
+        )?;
+        parsed_ext.push((root_name, spec, exact, exact_if_fired, checked, budget));
+    }
+    let (report, outcomes) = py
+        .allow_threads(move || {
+            let pairs: Vec<(&str, &str)> = rulesets
+                .iter()
+                .map(|(a, b)| (a.as_str(), b.as_str()))
+                .collect();
+            saturate_and_extract_multi_roots(
+                &header,
+                &facts_schedule,
+                &pairs,
+                &region_program,
+                equations,
+                depth,
+                sat,
+                &parsed_ext,
+            )
+        })
+        .map_err(alg_err)?;
+    let out = PyDict::new(py);
+    out.set_item("report", report_to_py(py, &report)?)?;
+    let outs = PyList::empty(py);
+    for o in &outcomes {
+        outs.append(outcome_to_py(py, o)?)?;
+    }
+    out.set_item("outcomes", outs)?;
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    region_program,
+    equations,
+    depth,
+    admitted_rulesets,
+    pairs,
+    growth=DEFAULT_SATURATION.growth,
+    iter_depth=DEFAULT_SATURATION.depth,
+    extra_rulesets=vec![],
+))]
+#[allow(clippy::too_many_arguments)]
+fn algebra_check_equivalences(
+    py: Python<'_>,
+    region_program: String,
+    equations: usize,
+    depth: usize,
+    admitted_rulesets: Vec<String>,
+    pairs: Vec<(String, String)>,
+    growth: usize,
+    iter_depth: usize,
+    extra_rulesets: Vec<(String, String, String)>,
+) -> PyResult<Vec<bool>> {
+    let sat = Saturation::new(growth, iter_depth).map_err(val_err)?;
+    let input = RegionSaturationInput {
+        region_program,
+        equations,
+        depth,
+        admitted_rulesets,
+        extra_rulesets,
+        saturation: sat,
+    };
+    py.allow_threads(move || check_equivalences(&input, &pairs))
+        .map_err(val_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    coupled,
+    program,
+    chain_depth,
+    root_names,
+    sized_hint=None,
+    growth=DEFAULT_SATURATION.growth,
+    iter_depth=DEFAULT_SATURATION.depth,
+))]
+#[allow(clippy::too_many_arguments)]
+fn algebra_derive_scan_token<'py>(
+    py: Python<'py>,
+    coupled: bool,
+    program: String,
+    chain_depth: usize,
+    root_names: Vec<String>,
+    sized_hint: Option<usize>,
+    growth: usize,
+    iter_depth: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let sat = Saturation::new(growth, iter_depth).map_err(val_err)?;
+    let (report, arenas) = py
+        .allow_threads(move || {
+            derive_scan_token(coupled, &program, sized_hint, chain_depth, sat, &root_names)
+        })
+        .map_err(val_err)?;
+    let d = PyDict::new(py);
+    d.set_item("report", report_to_py(py, &report)?)?;
+    let list = PyList::empty(py);
+    for a in &arenas {
+        match a {
+            Some(arena) => list.append(arena_to_py(py, arena)?)?,
+            None => list.append(py.None())?,
+        }
+    }
+    d.set_item("arenas", list)?;
+    Ok(d)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    corrects,
+    values_read,
+    apart,
+    across,
+    before,
+    erased,
+    tokens,
+    keys,
+    values,
+    decay_keys,
+    readout_stride,
+    target,
+    schedule,
+    precision_names,
+    asks_default,
+    dot_arith,
+    program,
+    root_depth,
+    dot_tpu_preset=None,
+    growth=DEFAULT_SATURATION.growth,
+    iter_depth=DEFAULT_SATURATION.depth,
+    checked=false,
+    exact_step_budget=50_000,
+))]
+#[allow(clippy::too_many_arguments)]
+fn algebra_derive_scan_chunk<'py>(
+    py: Python<'py>,
+    corrects: bool,
+    values_read: bool,
+    apart: usize,
+    across: bool,
+    before: bool,
+    erased: bool,
+    tokens: usize,
+    keys: usize,
+    values: usize,
+    decay_keys: usize,
+    readout_stride: usize,
+    target: &Bound<'_, PyAny>,
+    schedule: &str,
+    precision_names: Vec<String>,
+    asks_default: bool,
+    dot_arith: Option<(bool, u8, u8, u32)>,
+    program: String,
+    root_depth: usize,
+    dot_tpu_preset: Option<String>,
+    growth: usize,
+    iter_depth: usize,
+    checked: bool,
+    exact_step_budget: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let sat = Saturation::new(growth, iter_depth).map_err(val_err)?;
+    let handle = extract_target(target)?;
+    let chunk_spec = ChunkSpec {
+        corrects,
+        scalar: decay_keys == 1,
+        values_read,
+        apart: apart as i64,
+        across,
+        before,
+        erased,
+        tokens: tokens as i64,
+        keys: keys as i64,
+        values: values as i64,
+        readout_stride: readout_stride as i64,
+    };
+    let price_spec = ChunkPriceSpec {
+        tokens,
+        keys,
+        values,
+        decay_keys,
+        apart,
+        across,
+        readout_stride,
+        target: handle.spec.clone(),
+        schedule: parse_schedule(schedule)?,
+        precision_names,
+        asks_default,
+        dot_arith: dot_arith.map(|(tf32, lhs_bits, rhs_bits, operations)| DotArithmeticSpec {
+            tf32,
+            lhs_bits,
+            rhs_bits,
+            operations,
+        }),
+        dot_tpu_preset,
+    };
+    let outcome = py
+        .allow_threads(move || {
+            derive_scan_chunk(
+                chunk_spec,
+                &price_spec,
+                &program,
+                root_depth,
+                sat,
+                checked,
+                exact_step_budget,
+            )
+        })
+        .map_err(alg_err)?;
+    let d = PyDict::new(py);
+    match outcome {
+        ChunkDeriveOutcome::Complete {
+            report,
+            arena,
+            critical_work,
+        } => {
+            d.set_item("status", "complete")?;
+            d.set_item("report", report_to_py(py, &report)?)?;
+            d.set_item("arena", arena_to_py(py, &arena)?)?;
+            d.set_item("critical_work", PyWork { inner: critical_work })?;
+        }
+        ChunkDeriveOutcome::NeedsExternalMilp {
+            report,
+            greedy_arena,
+            greedy_cost,
+            critical_work,
+            extract_graph,
+            root_class,
+            milp,
+        } => {
+            d.set_item("status", "needs_external_milp")?;
+            d.set_item("report", report_to_py(py, &report)?)?;
+            d.set_item("greedy_arena", arena_to_py(py, &greedy_arena)?)?;
+            d.set_item("greedy_cost", cost_to_py(py, &greedy_cost)?)?;
+            d.set_item("critical_work", PyWork { inner: critical_work })?;
+            d.set_item("root_class", root_class)?;
+            d.set_item("milp", milp_to_py(py, &milp)?)?;
+            let nodes = PyList::empty(py);
+            for n in &extract_graph.nodes {
+                let nd = PyDict::new(py);
+                nd.set_item("id", n.id)?;
+                nd.set_item("owner", n.owner)?;
+                nd.set_item("op", n.op.as_str())?;
+                nd.set_item("children", n.children.clone())?;
+                nd.set_item("cost", cost_to_py(py, &n.cost)?)?;
+                nodes.append(nd)?;
+            }
+            d.set_item("extract_nodes", nodes)?;
+        }
+    }
+    Ok(d)
+}
+
+#[pyclass(name = "RimeEGraph", module = "_rime", unsendable)]
+pub struct PyRimeEGraph {
+    inner: EGraphSession,
+}
+
+#[pymethods]
+impl PyRimeEGraph {
+    #[new]
+    fn new(header: &str) -> PyResult<Self> {
+        let inner = EGraphSession::open(header).map_err(val_err)?;
+        Ok(Self { inner })
+    }
+
+    fn run(&mut self, program: &str) -> PyResult<(bool, usize)> {
+        self.inner.run_program(program).map_err(val_err)
+    }
+
+    fn node_count(&mut self) -> PyResult<usize> {
+        self.inner.node_count().map_err(val_err)
+    }
+
+    fn check(&mut self, fact_expr: &str) -> PyResult<bool> {
+        self.inner.check(fact_expr).map_err(val_err)
+    }
+
+    fn has_value(&mut self, call_expr: &str) -> PyResult<bool> {
+        self.inner.has_value(call_expr).map_err(val_err)
+    }
+
+    fn lookup_i64(&mut self, call_expr: &str) -> PyResult<Option<i64>> {
+        self.inner.lookup_i64(call_expr).map_err(val_err)
+    }
+
+    #[pyo3(signature = (
+        facts_schedule,
+        rulesets,
+        equations,
+        depth,
+        always_run_facts=true,
+        growth=DEFAULT_SATURATION.growth,
+        iter_depth=DEFAULT_SATURATION.depth,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn saturate<'py>(
+        &mut self,
+        py: Python<'py>,
+        facts_schedule: &str,
+        rulesets: Vec<(String, String)>,
+        equations: usize,
+        depth: usize,
+        always_run_facts: bool,
+        growth: usize,
+        iter_depth: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let sat = Saturation::new(growth, iter_depth).map_err(val_err)?;
+        let pairs: Vec<(&str, &str)> = rulesets
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let rep = self
+            .inner
+            .saturate(facts_schedule, always_run_facts, &pairs, equations, depth, sat)
+            .map_err(val_err)?;
+        report_to_py(py, &rep)
+    }
+
+    #[pyo3(signature = (
+        target,
+        schedule,
+        leaves,
+        params,
+        root_name=None,
+        stable=false,
+        forbid_derivation_markers=false,
+        forms_kind=None,
+        exact=false,
+        checked=false,
+        exact_step_budget=50_000,
+        max_variants=1,
+        also_extract_stable=false,
+        per_root_variants=0,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn extract_priced<'py>(
+        &mut self,
+        py: Python<'py>,
+        target: &Bound<'_, PyAny>,
+        schedule: &str,
+        leaves: &Bound<'_, PyDict>,
+        params: &Bound<'_, PyList>,
+        root_name: Option<&str>,
+        stable: bool,
+        forbid_derivation_markers: bool,
+        forms_kind: Option<&str>,
+        exact: bool,
+        checked: bool,
+        exact_step_budget: usize,
+        max_variants: usize,
+        also_extract_stable: bool,
+        per_root_variants: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let spec = build_price_spec(
+            target,
+            schedule,
+            stable,
+            forbid_derivation_markers,
+            forms_kind,
+            leaves,
+            params,
+        )?;
+        let out = self
+            .inner
+            .extract_priced(
+                &spec,
+                root_name,
+                exact,
+                checked,
+                exact_step_budget,
+                max_variants,
+                also_extract_stable,
+                per_root_variants,
+            )
+            .map_err(alg_err)?;
+        outcome_to_py(py, &out)
+    }
+
+    #[pyo3(signature = (root_name=None))]
+    fn extract_default<'py>(
+        &mut self,
+        py: Python<'py>,
+        root_name: Option<&str>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let arena = self.inner.extract_default(root_name).map_err(val_err)?;
+        arena_to_py(py, &arena)
+    }
+
+    fn close(&mut self) {
+        self.inner.close();
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
+    fn __exit__(
+        &mut self,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_val: Option<&Bound<'_, PyAny>>,
+        _exc_tb: Option<&Bound<'_, PyAny>>,
+    ) {
+        self.inner.close();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RIMEDER1 binary derivation store
+// ---------------------------------------------------------------------------
+
+#[pyfunction]
+fn algebra_store_encode<'py>(
+    py: Python<'py>,
+    key_hex: &str,
+    payload: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let key = parse_key32(key_hex)?;
+    Ok(PyBytes::new(py, &store::encode_entry(&key, payload)))
+}
+
+#[pyfunction]
+fn algebra_store_decode<'py>(
+    py: Python<'py>,
+    key_hex: &str,
+    raw: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let key = parse_key32(key_hex)?;
+    let decoded = store::decode_entry(&key, raw).map_err(val_err)?;
+    Ok(PyBytes::new(py, decoded))
+}
+
+#[pyfunction]
+fn algebra_store_write(dir: &str, key_hex: &str, payload: &[u8]) -> PyResult<String> {
+    let key = parse_key32(key_hex)?;
+    let path = store::write_entry(Path::new(dir), &key, payload).map_err(val_err)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[pyfunction]
+#[pyo3(signature = (primary_dir, key_hex, shipped_dir=None))]
+fn algebra_store_read<'py>(
+    py: Python<'py>,
+    primary_dir: &str,
+    key_hex: &str,
+    shipped_dir: Option<&str>,
+) -> PyResult<Option<Bound<'py, PyBytes>>> {
+    let key = parse_key32(key_hex)?;
+    match store::read_entry(Path::new(primary_dir), shipped_dir.map(Path::new), &key) {
+        Ok(bytes) => Ok(Some(PyBytes::new(py, &bytes))),
+        Err(StoreError::NotFound(_)) => Ok(None),
+        Err(err) => Err(val_err(err)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native proof analyzer (`proofs.rs` replacing `dew.algebra._proofs`)
+// ---------------------------------------------------------------------------
+
+#[pyclass(name = "Apart", module = "_rime", frozen)]
+#[derive(Clone, Copy)]
+pub struct PyApart {
+    pub inner: Apart,
+}
+
+#[pymethods]
+impl PyApart {
+    #[new]
+    #[pyo3(signature = (
+        floor=None,
+        sign=0,
+        number=false,
+        finite=false,
+        unit_norm=false,
+        dyadic_scale=false,
+        nonzero_floor=None,
+    ))]
+    fn new(
+        floor: Option<i64>,
+        sign: i8,
+        number: bool,
+        finite: bool,
+        unit_norm: bool,
+        dyadic_scale: bool,
+        nonzero_floor: Option<i64>,
+    ) -> Self {
+        Self {
+            inner: Apart {
+                floor,
+                sign,
+                number,
+                finite,
+                unit_norm,
+                dyadic_scale,
+                nonzero_floor,
+            },
+        }
+    }
+
+    #[getter]
+    fn floor(&self) -> Option<i64> {
+        self.inner.floor
+    }
+    #[getter]
+    fn sign(&self) -> i8 {
+        self.inner.sign
+    }
+    #[getter]
+    fn number(&self) -> bool {
+        self.inner.number
+    }
+    #[getter]
+    fn finite(&self) -> bool {
+        self.inner.finite
+    }
+    #[getter]
+    fn unit_norm(&self) -> bool {
+        self.inner.unit_norm
+    }
+    #[getter]
+    fn dyadic_scale(&self) -> bool {
+        self.inner.dyadic_scale
+    }
+    #[getter]
+    fn nonzero_floor(&self) -> Option<i64> {
+        self.inner.nonzero_floor
+    }
+
+    #[getter]
+    fn above(&self) -> Option<i64> {
+        self.inner.above()
+    }
+
+    #[getter]
+    fn positive(&self) -> bool {
+        self.inner.positive()
+    }
+
+    #[pyo3(signature = (**kwargs))]
+    fn _replace(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        let mut next = self.inner;
+        if let Some(kw) = kwargs {
+            for (k, v) in kw.iter() {
+                let name: String = k.extract()?;
+                match name.as_str() {
+                    "floor" => next.floor = v.extract()?,
+                    "sign" => next.sign = v.extract()?,
+                    "number" => next.number = v.extract()?,
+                    "finite" => next.finite = v.extract()?,
+                    "unit_norm" => next.unit_norm = v.extract()?,
+                    "dyadic_scale" => next.dyadic_scale = v.extract()?,
+                    "nonzero_floor" => next.nonzero_floor = v.extract()?,
+                    other => {
+                        return Err(val_err(format!("Apart._replace got unknown field {other:?}")));
+                    }
+                }
+            }
+        }
+        Ok(Self { inner: next })
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        other
+            .extract::<PyRef<'_, PyApart>>()
+            .is_ok_and(|o| self.inner == o.inner)
+    }
+
+    fn __hash__(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.inner.hash(&mut h);
+        h.finish()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Apart(floor={:?}, sign={}, number={}, finite={}, unit_norm={}, dyadic_scale={}, nonzero_floor={:?})",
+            self.inner.floor,
+            self.inner.sign,
+            self.inner.number,
+            self.inner.finite,
+            self.inner.unit_norm,
+            self.inner.dyadic_scale,
+            self.inner.nonzero_floor
+        )
+    }
+}
+
+#[pyclass(name = "NormTrack", module = "_rime")]
+pub struct PyNormTrack {
+    inner: NormTrack,
+}
+
+#[pymethods]
+impl PyNormTrack {
+    #[new]
+    fn new() -> Self {
+        Self {
+            inner: NormTrack::default(),
+        }
+    }
+
+    fn record_lossless_cast(&mut self, src: usize, out: usize) {
+        self.inner.record_lossless_cast(src, out);
+    }
+
+    fn record_square(&mut self, src: usize, out: usize, minexp: i64) {
+        self.inner.record_square(src, out, minexp);
+    }
+
+    fn record_reduce_sum(
+        &mut self,
+        src: usize,
+        out: usize,
+        in_rank: usize,
+        axes: Vec<usize>,
+        out_minexp: i64,
+    ) {
+        self.inner
+            .record_reduce_sum(src, out, in_rank, &axes, out_minexp);
+    }
+
+    #[pyo3(signature = (src, out, in_shape, out_shape, broadcast_dims=None))]
+    fn propagate_layout(
+        &mut self,
+        src: usize,
+        out: usize,
+        in_shape: Vec<i64>,
+        out_shape: Vec<i64>,
+        broadcast_dims: Option<Vec<usize>>,
+    ) {
+        self.inner.propagate_layout(
+            src,
+            out,
+            &in_shape,
+            &out_shape,
+            broadcast_dims.as_deref(),
+        );
+    }
+
+    fn record_add_or_max(
+        &mut self,
+        is_max: bool,
+        cand: usize,
+        other_apart: PyRef<'_, PyApart>,
+        out: usize,
+    ) {
+        self.inner
+            .record_add_or_max(is_max, cand, other_apart.inner, out);
+    }
+
+    fn record_root(&mut self, is_rsqrt: bool, src: usize, out: usize) {
+        self.inner.record_root(is_rsqrt, src, out);
+    }
+
+    fn check_unit_scale(
+        &self,
+        is_mul: bool,
+        scaled: usize,
+        scaled_shape: Vec<i64>,
+        divisor: usize,
+        out_shape: Vec<i64>,
+        out_dtype: &str,
+    ) -> PyResult<Option<(Magnitude, PyApart)>> {
+        let dt = parse_dtype(out_dtype)?;
+        Ok(self
+            .inner
+            .check_unit_scale(is_mul, scaled, &scaled_shape, divisor, &out_shape, dt)
+            .map(|(m, a)| (m, PyApart { inner: a })))
+    }
+
+    fn child(&self, pairs: Vec<(usize, usize)>) -> Self {
+        Self {
+            inner: self.inner.child(&pairs),
+        }
+    }
+}
+
+#[pyclass(name = "SoftmaxTrack", module = "_rime")]
+pub struct PySoftmaxTrack {
+    inner: SoftmaxTrack,
+}
+
+#[pymethods]
+impl PySoftmaxTrack {
+    #[new]
+    fn new() -> Self {
+        Self {
+            inner: SoftmaxTrack::default(),
+        }
+    }
+
+    fn mark_neg_inf(&mut self, var: usize) {
+        self.inner.mark_neg_inf(var);
+    }
+
+    fn is_neg_inf(&self, var: usize) -> bool {
+        self.inner.is_neg_inf(var)
+    }
+
+    fn passthrough(&mut self, src: usize, out: usize) {
+        self.inner.passthrough(src, out);
+    }
+
+    fn record_reduce_max(&mut self, src: usize, out: usize, in_rank: usize, axes: Vec<usize>) {
+        self.inner.record_reduce_max(src, out, in_rank, &axes);
+    }
+
+    fn record_max_with_neg_inf(&mut self, cand: usize, out: usize) {
+        self.inner.record_max_with_neg_inf(cand, out);
+    }
+
+    #[pyo3(signature = (src, out, in_shape, out_shape, broadcast_dims=None))]
+    fn propagate_layout(
+        &mut self,
+        src: usize,
+        out: usize,
+        in_shape: Vec<i64>,
+        out_shape: Vec<i64>,
+        broadcast_dims: Option<Vec<usize>>,
+    ) {
+        self.inner.propagate_layout(
+            src,
+            out,
+            &in_shape,
+            &out_shape,
+            broadcast_dims.as_deref(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_sub(
+        &mut self,
+        left: usize,
+        left_shape: Vec<i64>,
+        right: usize,
+        out: usize,
+        out_shape: Vec<i64>,
+        out_dtype: &str,
+        bound: Option<Magnitude>,
+        proved: PyRef<'_, PyApart>,
+    ) -> PyResult<(Option<Magnitude>, PyApart)> {
+        let dt = parse_dtype(out_dtype)?;
+        let (b, a) = self.inner.step_sub(
+            left,
+            &left_shape,
+            right,
+            out,
+            &out_shape,
+            dt,
+            bound,
+            proved.inner,
+        );
+        Ok((b, PyApart { inner: a }))
+    }
+
+    fn record_exp(&mut self, src: usize, out: usize) {
+        self.inner.record_exp(src, out);
+    }
+
+    fn step_reduce_sum(
+        &self,
+        src: usize,
+        axes: Vec<usize>,
+        out_dtype: &str,
+        bound: Option<Magnitude>,
+        proved: PyRef<'_, PyApart>,
+    ) -> PyResult<(Option<Magnitude>, PyApart)> {
+        let dt = parse_dtype(out_dtype)?;
+        let (b, a) = self
+            .inner
+            .step_reduce_sum(src, &axes, dt, bound, proved.inner);
+        Ok((b, PyApart { inner: a }))
+    }
+
+    fn child(&self, pairs: Vec<(usize, usize)>) -> Self {
+        Self {
+            inner: self.inner.child(&pairs),
+        }
+    }
+}
+
+#[pyfunction]
+fn algebra_log2_ceil(value: f64) -> Magnitude {
+    proofs::log2_ceil(value)
+}
+
+#[pyfunction]
+fn algebra_floor_log2(value: f64) -> i64 {
+    proofs::floor_log2(value)
+}
+
+#[pyfunction]
+fn algebra_count_log2_ceil(n: u64) -> i64 {
+    proofs::count_log2_ceil(n)
+}
+
+#[pyfunction]
+fn algebra_within(bound: Option<Magnitude>, dtype: &str) -> PyResult<bool> {
+    let dt = parse_dtype(dtype)?;
+    Ok(proofs::within(bound, &dt))
+}
+
+#[pyfunction]
+#[pyo3(signature = (apart, dtype=None))]
+fn algebra_held_apart(apart: PyRef<'_, PyApart>, dtype: Option<&str>) -> PyResult<PyApart> {
+    let dt = parse_opt_dtype(dtype)?;
+    Ok(PyApart {
+        inner: proofs::held_apart(apart.inner, dt),
+    })
+}
+
+#[pyfunction]
+fn algebra_declared_interval_apart(low: f64, high: f64) -> PyApart {
+    PyApart {
+        inner: proofs::declared_interval_apart(low, high),
+    }
+}
+
+#[pyfunction]
+fn algebra_constant_float_apart(values: Vec<f64>, is_scalar_f32: bool) -> PyApart {
+    PyApart {
+        inner: proofs::constant_float_apart(&values, is_scalar_f32),
+    }
+}
+
+#[pyfunction]
+fn algebra_side_matches(
+    held: PyRef<'_, PyApart>,
+    bound: Option<Magnitude>,
+    side: i8,
+) -> bool {
+    proofs::side_matches(held.inner, bound, side)
+}
+
+#[pyfunction]
+fn algebra_shared_sign(
+    operands: Vec<PyRef<'_, PyApart>>,
+    bounds: Vec<Option<Magnitude>>,
+) -> PyResult<i8> {
+    if operands.len() != bounds.len() {
+        return Err(val_err("operands and bounds must have the same length"));
+    }
+    let ops: Vec<Apart> = operands.iter().map(|a| a.inner).collect();
+    Ok(proofs::shared_sign(&ops, &bounds))
+}
+
+#[pyfunction]
+fn algebra_keeps_sign(given: &str, made: &str) -> PyResult<bool> {
+    let g = parse_dtype(given)?;
+    let m = parse_dtype(made)?;
+    Ok(proofs::keeps_sign(&g, &m))
+}
+
+#[pyfunction]
+fn algebra_lossless_float_cast(given: &str, made: &str) -> PyResult<bool> {
+    let g = parse_dtype(given)?;
+    let m = parse_dtype(made)?;
+    Ok(g.lossless_float_in(&m))
+}
+
+#[pyfunction]
+fn algebra_extremes(
+    name: &str,
+    operands: Vec<PyRef<'_, PyApart>>,
+    bounds: Vec<Option<Magnitude>>,
+) -> PyResult<PyApart> {
+    if operands.len() != bounds.len() {
+        return Err(val_err("operands and bounds must have the same length"));
+    }
+    let ops: Vec<Apart> = operands.iter().map(|a| a.inner).collect();
+    Ok(PyApart {
+        inner: proofs::extremes(name, &ops, &bounds),
+    })
+}
+
+#[pyfunction]
+fn algebra_transcendental_apart(
+    name: &str,
+    first: PyRef<'_, PyApart>,
+    bound: Option<Magnitude>,
+) -> PyApart {
+    PyApart {
+        inner: proofs::transcendental_apart(name, first.inner, bound),
+    }
+}
+
+#[pyfunction]
+fn algebra_power_apart(
+    power: i64,
+    operand: PyRef<'_, PyApart>,
+    bound: Option<Magnitude>,
+    dtype: &str,
+) -> PyResult<PyApart> {
+    let dt = parse_dtype(dtype)?;
+    Ok(PyApart {
+        inner: proofs::power_apart(power, operand.inner, bound, &dt),
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (name, operands, apart, dtype, int_power=None))]
+fn algebra_apart_bound(
+    name: &str,
+    operands: Vec<Option<Magnitude>>,
+    apart: Vec<PyRef<'_, PyApart>>,
+    dtype: &str,
+    int_power: Option<i64>,
+) -> PyResult<Option<Magnitude>> {
+    let dt = parse_dtype(dtype)?;
+    let ops: Vec<Apart> = apart.iter().map(|a| a.inner).collect();
+    Ok(proofs::apart_bound(name, &operands, &ops, &dt, int_power))
+}
+
+#[pyfunction]
+#[pyo3(signature = (operands, bounds, dtype=None, keep_unit=false))]
+fn algebra_concat_facts(
+    operands: Vec<PyRef<'_, PyApart>>,
+    bounds: Vec<Option<Magnitude>>,
+    dtype: Option<&str>,
+    keep_unit: bool,
+) -> PyResult<(Option<Magnitude>, PyApart)> {
+    if operands.len() != bounds.len() {
+        return Err(val_err("operands and bounds must have the same length"));
+    }
+    let dt = parse_opt_dtype(dtype)?;
+    let ops: Vec<Apart> = operands.iter().map(|a| a.inner).collect();
+    let (b, a) = proofs::concat_facts(&ops, &bounds, dt, keep_unit);
+    Ok((b, PyApart { inner: a }))
+}
+
+#[pyfunction]
+fn algebra_reshape_kept(
+    kept: Vec<Option<usize>>,
+    in_shape: Vec<i64>,
+    out_shape: Vec<i64>,
+) -> Option<Vec<Option<usize>>> {
+    proofs::reshape_kept(&kept, &in_shape, &out_shape)
+}
+
+#[pyfunction]
+fn algebra_broadcast_kept(
+    kept: Vec<Option<usize>>,
+    in_shape: Vec<i64>,
+    out_shape: Vec<i64>,
+    dims: Vec<usize>,
+) -> Vec<Option<usize>> {
+    proofs::broadcast_kept(&kept, &in_shape, &out_shape, &dims)
+}
+
+#[pyfunction]
+fn algebra_aligned_unit_axes(kept: Vec<Option<usize>>, rank: usize) -> bool {
+    proofs::aligned_unit_axes(&kept, rank)
+}
+
+pub fn register_algebra(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("ALGEBRA_NOTHING", proofs::NOTHING)?;
+    m.add("ALGEBRA_UNIT", proofs::UNIT)?;
+    m.add("ALGEBRA_NOWHERE", PyApart { inner: proofs::NOWHERE })?;
+    m.add("ALGEBRA_WHOLE", PyApart { inner: proofs::WHOLE })?;
+    m.add("ALGEBRA_STORE_FORMAT_VERSION", store::STORE_FORMAT_VERSION)?;
+
+    m.add(
+        "GreedyDearerError",
+        m.py().get_type::<GreedyDearerError>(),
+    )?;
+    m.add_class::<PyApart>()?;
+    m.add_class::<PyNormTrack>()?;
+    m.add_class::<PySoftmaxTrack>()?;
+    m.add_class::<PyRimeEGraph>()?;
+
+    m.add_function(wrap_pyfunction!(algebra_rulesets_ast, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_facts_ruleset_ast, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_scan_rulesets_ast, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_root_patterns, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_smt_obligations, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_term_header, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_derive_header, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_scan_token_header, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_scan_chunk_header, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_product_work, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_saturate_and_extract, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_saturate_and_extract_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_saturate_and_extract_multi, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_check_equivalences, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_derive_scan_token, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_derive_scan_chunk, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_run_custom_saturation, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_store_encode, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_store_decode, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_store_write, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_store_read, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_log2_ceil, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_floor_log2, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_count_log2_ceil, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_within, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_held_apart, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_declared_interval_apart, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_constant_float_apart, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_side_matches, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_shared_sign, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_keeps_sign, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_lossless_float_cast, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_extremes, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_transcendental_apart, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_power_apart, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_apart_bound, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_concat_facts, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_reshape_kept, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_broadcast_kept, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_aligned_unit_axes, m)?)?;
+    Ok(())
+}

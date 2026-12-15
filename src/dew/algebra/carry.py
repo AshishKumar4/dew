@@ -1,18 +1,8 @@
 """A chunk's forms split by extraction into the work a walk does for every chunk at once and the work its
 carry does in sequence (docs/design/algebra.md §6.9, `split`).
 
-A function of a carried state and a chunk's operands, traced at one chunk, enters the e-graph as terms
-(`terms.region`, Dew's products as their default branch's, `forms.inlined`). The values that read the state
-are marked (`reads`), and the products' linear algebra saturates over them (`CARRIED`): a product of a
-transposed operand as a plain product of its transpose, a product distributed over a sum or a difference that
-reads the state, two products associated so the state is the last operand, two products of one right operand
-factored, each where the region's range facts bound the operands its new intermediates read
-(`rules.reorderable`): no form is infinite where the function is finite. Extraction prices the carried
-outputs' forms by the work that reads the state first and the rest second (`Priced`), so the carry reads the
-state through the fewest products its facts allow. The other outputs, emitted from each chunk's entering state
-once the carry has run, take the program's cost (`cost.model`). The forms' largest terms that read no state
-are the walk's prepared values, computed for every chunk at once (`Split.prepare`); the carry and the emitted
-outputs read the state and those alone (`Split.carry`, `Split.emit`). The association reorders rounding."""
+Saturates and prices carried-state splits natively in Rust (`rime_algebra`, `carrying` + `carried`
+rulesets, `PriceSchedule::Carry`) with zero Python e-graph rules or callbacks."""
 
 from __future__ import annotations
 
@@ -22,123 +12,31 @@ from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import NamedTuple
 
 import jax
-from egglog import (
-    DagCostModel,
-    EGraph,
-    String,
-    Vec,
-    eq,
-    function,
-    i64,
-    rule,
-    ruleset,
-    seq,
-    set_,
-    union,
-    var,
-    vars_,
-)
+import jax.numpy as jnp
 
+import _rime
 from dew._cache import ALGEBRA
-from dew.algebra import cost, engine, forms, records, rules, setting, terms, walks
-from dew.algebra.cost import Work
+from dew._rime.algebra import ProgramBuilder
+from dew.algebra import cost, engine, extract, forms, records, rules, setting, terms, walks
 from dew.algebra.extract import Level
 from dew.algebra.forms import Refused
 from dew.algebra.terms import Term
 
-
-@function(merge=lambda old, new: old)
-def reads(term: Term) -> i64: ...
-"""1 for a value that reads the carried state."""
-
-
-@function(merge=lambda old, new: old)
-def plain_of(params: i64) -> i64: ...
-"""A product's parameters of `x^T @ y` (both operands' first axes contracted, no batch): the parameters of the
-plain product (`matrix_product`) its transpose's operand takes, of the same precision and dtype."""
-
-
-@function(merge=lambda old, new: old)
-def swap_of(params: i64) -> i64: ...
-"""For `x^T @ y`'s parameters, the parameters of the transpose that lays its left operand as `x^T`."""
-
-
-def _carried():
-    """The products' linear algebra over values that read the state (the module's account), each over
-    matrices (`matrix`), products and sums in their operands' dtype (`matrix_product`, `rules.plain`) and
-    summands of one shape, each firing only where every intermediate it makes is under a magnitude the
-    function as written reaches (`rules.dominated`, §6.3), each stating its own (`rules.made`): each
-    reorders rounding."""
-    x, y, z, t = vars_("x y z t", Term)
-    p, m, s, q = vars_("p m s q", i64)
-    left = var("left", Vec[i64])
-    length = var("length", i64)
-    one = i64(1)
-    shape = rules.shape
-    # A matrix product's contraction's length's power: its left operand's columns'.
-    # of the mode the plain products run in (`rules.mode_power`), as every product a rule here makes does.
-    contracted = (eq(left).to(shape(x)),
-                  eq(length).to(rules.log2_of(left[i64(1)]) + rules.mode_power(m)))
-    transposed = x.shaped(String("transpose"), s)
-    power = var("power", i64)
-    sets = [
-        # x^T @ y as transpose(x) @ y, so it associates and factors with plain products: exact, a layout of
-        # x, whose magnitude it takes where x has one.
-        rule(eq(t).to(x.dot(y, p)), eq(m).to(plain_of(p)), eq(s).to(swap_of(p)), rules.matrix(x),
-             rules.matrix(y), eq(reads(y)).to(one)).then(union(t).with_(transposed.dot(y, m))),
-        rule(eq(t).to(x.shaped(String("transpose"), s)), eq(power).to(rules.log2_bound(x))).then(
-            *rules.made(t, power)),
-    ]
-    # x @ (y @ z) as (x @ y) @ z, the state's product last: x @ y new, and its product with z, each under
-    # the program's reach (the new outer product contracting y's columns, as y @ z does).
-    facts, power = rules.product_magnitude(rules.magnitude(x, "x"), rules.magnitude(y, "y"), length)
-    inner = var("inner", Vec[i64])
-    outer = rules.product_magnitude(([], power), rules.magnitude(z, "z"), var("outer_length", i64))
-    sets.append(rule(eq(t).to(x.dot(y.dot(z, m), m)), eq(rules.matrix_product(m)).to(i64(1)), rules.matrix(x),
-                     rules.matrix(y), rules.matrix(z), eq(reads(z)).to(one), *contracted, *facts,
-                     *rules.dominated(power, "new"),
-                     eq(inner).to(shape(y)),
-                     eq(var("outer_length", i64)).to(rules.log2_of(inner[i64(1)]) + rules.mode_power(m)),
-                     *outer[0],
-                     *rules.dominated(outer[1], "outer")).then(
-        union(t).with_(x.dot(y, m).dot(z, m)), *rules.made(x.dot(y, m), power)))
-    for combined in ("add", "sub"):
-        plain = (eq(rules.matrix_product(m)).to(i64(1)), rules.plain(q),
-                 rules.matrix(x), rules.matrix(y), rules.matrix(z))
-        # x @ (y +- z) as x @ y +- x @ z: both new.
-        with_y = rules.product_magnitude(rules.magnitude(x, "x"), rules.magnitude(y, "y"), length)
-        with_z = rules.product_magnitude(rules.magnitude(x, "x2"), rules.magnitude(z, "z"), length)
-        sets.append(rule(eq(t).to(x.dot(y.binary(combined, z, q), m)), *plain, eq(shape(y)).to(shape(z)),
-                         eq(reads(y.binary(combined, z, q))).to(one), *contracted, *with_y[0], *with_z[0],
-                         *rules.dominated(with_y[1], "y"), *rules.dominated(with_z[1], "z")).then(
-            union(t).with_(x.dot(y, m).binary(combined, x.dot(z, m), q)),
-            *rules.made(x.dot(y, m), with_y[1]), *rules.made(x.dot(z, m), with_z[1])))
-        # x @ z +- y @ z as (x +- y) @ z (`rules.shared_factored`, the linear set's declaration), over
-        # matrices and a z that reads the state; the new product contracts x's columns, as x @ z does
-        # (`contracted`).
-        conditions, actions = rules.shared_factored(t, x, y, z, m, q, combined=combined, side="right",
-                                                    length=(list(contracted), length))
-        sets.append(rule(*conditions, *plain, eq(reads(z)).to(one)).then(*actions))
-    return ruleset(*sets, name="carried")
-
-
-CARRYING = ruleset(*terms.propagated(Term, terms.LANGUAGE, reads, "c"), name="carrying")
-"""Which values read the state (`reads`): a term of the language (`terms.LANGUAGE`, every constructor) any of
-whose operands reads it, a reduction's among them."""
-CARRIED = rules.Rules("carried", "reorders", _carried(), receipt="docs/design/algebra.md §6.9; "
-                      "tests/test_algebra_scan.py; measured on the recurrence flows' train and decode "
-                      "programs with it and without (GH200 and A100): every cell within its A/A")
-"""The split's rules, never among the engine's sets (`rules.admitted`), which a receipt's arm may leave out
-(`program.ARMS`): the split then extracts its traced forms."""
+CARRIED = rules.Rules(
+    "carried",
+    "reorders",
+    "carried",
+    receipt="docs/design/algebra.md §6.9; tests/test_algebra_scan.py; measured on the recurrence flows' "
+    "train and decode programs with it and without (GH200 and A100): every cell within its A/A",
+)
+"""The split's rules, owned by Rust `rime-algebra` (`carry_rulesets`), never among the engine's sets
+(`rules.admitted`), which a receipt's arm may leave out (`program.ARMS`)."""
 
 
 @dataclasses.dataclass(frozen=True, order=True)
 class Priced:
     """A carried form's price, compared in order: its work that reads the state (once a chunk, in sequence),
-    then the rest (every chunk's at once), each in seconds under XLA's schedule (`cost.fused`), where the
-    carry runs (a `lax.scan` step a chunk, recurrence_chunk's derived walk): its span at a loop iteration's
-    latency, as `linear_scan`'s; a tile walk prices its span at an in-kernel step's, a dependent reduction's
-    (`templates.cost.step_latency`), which the carry, a loop XLA lowers, does not run."""
+    then the rest (every chunk's at once), each in seconds under XLA's schedule (`cost.fused`)."""
 
     sequential: cost.Seconds
     parallel: cost.Seconds
@@ -151,30 +49,10 @@ class Priced:
         return self.sequential.levels() + self.parallel.levels()
 
 
-def _carry_priced(region: terms.Region, schedule) -> DagCostModel[Priced]:
-    """`Priced` per node: its work (`cost.work`) sequential where an operand reads the state (the e-classes
-    the extractor hands the callback, which alone it may look up), its span the carry's loop's one iteration
-    (spans on one path compose to their peak), parallel otherwise."""
-    none = cost.Seconds(Work(), schedule)
-    held: dict = {}
-
-    def marginal(graph: EGraph, node) -> Priced:
-        work = cost.work(graph, node, region, held, on=schedule.facts)
-        operands = terms.args_of(node, terms.LANGUAGE_REFS) or ()
-        if any(isinstance(operand, Term) and cost.fact_holds(graph, reads, operand, "reads", held)
-               for operand in operands):
-            # of it, its span at least the loop's one iteration, priced at that loop's step (`Priced`).
-            return Priced(cost.Seconds(work.replace(span=max(work.span, 1.0)), schedule), none)
-        return Priced(none, cost.Seconds(work, schedule))
-
-    return DagCostModel(marginal_cost=marginal, identity=Priced(none, none))
-
-
 class Split(NamedTuple):
     """A function of a carried state split (`split`): `prepare(*operands, issue=None)` the values its carry
     and its emitted outputs read that read no state, `carry(prepared, state, issue=None)` its carried
-    outputs and `emit(prepared, state, issue=None)` its others, each a tuple in the function's order, each
-    product a mainloop's own where it gives one (`issue(role, lhs, rhs)`, `CARRY_ROLES`, `EMIT_ROLES`)."""
+    outputs and `emit(prepared, state, issue=None)` its others."""
 
     prepare: Callable
     carry: Callable
@@ -185,10 +63,9 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
           saturation: engine.Saturation, ranges: Mapping[int, float] | None = None,
           state_range: float | None = None) -> Split:
     """`function(state, *operands)`, a tuple of outputs, at `state`'s and `operands`' shapes and dtypes, split
-    by extraction (the module's account): its outputs at `carried` the carry's, its others emitted, the
-    operands' magnitudes bounded by `ranges` (by place among `operands`) and the state's by `state_range`,
-    which the reorderings' new intermediates are held under (§6.3). Refused (`Refused`) where an equation
-    outside the language reads the state."""
+    by extraction: its outputs at `carried` the carry's, its others emitted, the operands' magnitudes bounded
+    by `ranges` and the state's by `state_range`. Refused (`Refused`) where an equation outside the language
+    reads the state."""
     with jax.disable_jit():
         closed = jax.make_jaxpr(forms.inlined(function))(state, *operands)
     declared = {1 + index: bound for index, bound in (ranges or {}).items()}
@@ -203,36 +80,67 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     if any(output is None for output in outputs):
         raise Refused("a literal output of a carried function")
     roots = [term for term in outputs if term is not None]
-    emitted = [index for index in range(len(roots)) if index not in carried]
-    facts = seq(rules.FACTS.saturate(), CARRYING.saturate())
-    admitted = (CARRIED,) if rules.admits(CARRIED) else ()
-    schedule = cost.fused(setting.target())
-    # The extractor oracle where it is on (`Passes.checked`), as every derivation's (`derive._derived`).
+    emitted_indices = [index for index in range(len(roots)) if index not in carried]
+    target = setting.target()
+    schedule = cost.fused(target)
     checked = ALGEBRA.value.checked
-    # Its saturation's rule sets declared once a thread (`engine.fresh_graph`).
-    with engine.fresh_graph(rules.FACTS, CARRYING, CARRIED.ruleset) as graph:
-        bound = engine.stated(graph, region)
-        _products(graph, region)
-        state_leaf = Term.leaf(i64(first))
-        sequential = Term.bundle(Vec[Term](*(bound.get(terms.key(roots[index]), roots[index])
-                                             for index in carried)))
-        others = Term.bundle(Vec[Term](*(bound.get(terms.key(roots[index]), roots[index])
-                                         for index in emitted)) if emitted else Vec[Term].empty())
-        graph.register(set_(reads(bound.get(terms.key(state_leaf), state_leaf))).to(i64(1)),
-                       sequential, others)
-        began, sized = time.perf_counter(), engine.node_count(graph)
-        saturated = engine.saturate(graph, region, admitted, saturation, facts)
-        carry_forms, carried_price = engine.extracted(graph, sequential, _carry_priced(region, schedule),
-                                                       checked=checked)
-        emit_forms, _ = engine.extracted(graph, others, cost.model(region, schedule), checked=checked)
-        # Recorded with its carry's price, its extraction's (each value it shares once): the work that reads
-        # the state in sequence and the rest, a chunk's; the emitted outputs, extracted apart, are none of it.
-        after = carried_price.sequential.value + carried_price.parallel.value
-        records.record_rewrite(engine.reported(graph, sized, saturated, began, after))
+
+    began = time.perf_counter()
+    builder = ProgramBuilder()
+    engine.emit_region(builder, region, include_summed=False)
+    _emit_carry_products(builder, region)
+    sequential = Term.bundle(tuple(roots[index] for index in carried))
+    others = Term.bundle(tuple(roots[index] for index in emitted_indices))
+    builder.emit_set("reads", (Term.leaf(first),), 1)
+    builder.emit_root("rime_root", "carry", sequential)
+    builder.emit_root("rime_root", "emit", others)
+
+    leaves_payload, params_payload = cost.region_payload(region, target)
+    header = _rime.algebra_term_header(["carrying", "carried"])
+    active = [("carried", "carried")] if rules.admits(CARRIED) else []
+    result = _rime.algebra_saturate_and_extract_multi(
+        header,
+        "(run-schedule (saturate facts) (saturate carrying))",
+        active,
+        builder.build(),
+        region.equations,
+        region.depth,
+        [
+            {
+                "root_name": "carry",
+                "target": target,
+                "schedule": "carry",
+                "leaves": leaves_payload,
+                "params": params_payload,
+                "exact": False,
+                "checked": checked,
+            },
+            {
+                "root_name": "emit",
+                "target": target,
+                "schedule": "fused",
+                "leaves": leaves_payload,
+                "params": params_payload,
+                "exact": False,
+                "checked": checked,
+            },
+        ],
+        growth=saturation.growth,
+        iter_depth=saturation.depth,
+    )
+    carry_out, emit_out = result["outcomes"]
+    carry_bundle, _, par_work, seq_work, _ = extract.resolve_outcome(
+        carry_out, exact=False, checked=checked, carry_mode=True
+    )
+    emit_bundle, _, _, _, _ = extract.resolve_outcome(emit_out, exact=False, checked=checked)
+    carry_forms = engine.extract_bundle_forms(carry_bundle)
+    emit_forms = engine.extract_bundle_forms(emit_bundle)
+    carried_price = Priced(cost.Seconds(seq_work, schedule), cost.Seconds(par_work, schedule))
+    after = carried_price.sequential.value + carried_price.parallel.value
+    records.record_rewrite(engine.report_from_rust(result["report"], began, after=after))
+
     prepared = list({terms.key(term): term for form in (*carry_forms, *emit_forms)
                      for term in _free(form, reading)}.values())
-    # Each prepared value's products named by the forms that read it: an emitted output's a local readout's,
-    # a pairing of two of the chunk's operands among them its scores (`C Bᵀ`); every other the carry's write.
     emitted = {terms.key(term) for form in emit_forms for term in _free(form, reading)}
     consts = list(closed.consts)
 
@@ -253,12 +161,11 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
 
         return tuple(evaluated(term) for term in prepared)
 
-    state = terms.key(Term.leaf(i64(first)))
+    state_key = terms.key(Term.leaf(first))
 
     def reading_forms(chosen: list[Term], roles: tuple[str, str]) -> Callable:
-        # A product of the state itself takes the side's first role, every other its second.
         def named(left: Term, right: Term) -> str:
-            return roles[0] if state in (terms.key(left), terms.key(right)) else roles[1]
+            return roles[0] if state_key in (terms.key(left), terms.key(right)) else roles[1]
 
         def run(given: tuple, h, issue=None) -> tuple:
             known = {terms.key(term): value for term, value in zip(prepared, given, strict=True)}
@@ -281,11 +188,8 @@ EMIT_ROLES = ("readout_memory", "readout_local")
 other (the chunk's scores against its corrected values)."""
 
 
-def _products(graph: EGraph, region: terms.Region) -> None:
-    """For each `x^T @ y` of the region's (both operands' first axes contracted, in their dtype,
-    `rules.plain`), the plain product and the transpose its rewrite takes (`plain_of`, `swap_of`), their
-    parameters added to the region's table where it holds none; the plain products' facts are the program's
-    (`engine.stated`)."""
+def _emit_carry_products(builder: ProgramBuilder, region: terms.Region) -> None:
+    """For each plain `x^T @ y` of `region`, emits `plain_of` and `swap_of` plus the plain product's facts."""
     plain = (((1,), (0,)), ((), ()))
     transposed = (((0,), (0,)), ((), ()))
     for term, _ in region.shapes:
@@ -295,18 +199,21 @@ def _products(graph: EGraph, region: terms.Region) -> None:
         primitive, params = region.params[index]
         if jax.tree.map(int, params["dimension_numbers"]) != transposed:
             continue
-        # In its operands' dtype, and of a mode whose rounding is stated (`rules.mode_power`), which the
-        # plain product it becomes runs in.
         slack = terms.product_slack(region, index)
-        if slack is None or not graph.check_bool(rules.plain(i64(index))):
+        left, right = (region.dtypes.get(terms.key(operand)) for operand in args[:2])
+        wanted = params.get("preferred_element_type")
+        operands = {left, right}
+        is_plain = len(operands) == 1 and (wanted is None or operands == {jnp.dtype(wanted)})
+        if slack is None or not is_plain:
             continue
-        # The plain product multiplies the transposed one's operands (`terms.Region.products`).
         made = region.interned(primitive, {**params, "dimension_numbers": plain}, region.products.get(index),
                                layout=(2, 2))
         swapped = region.interned(jax.lax.transpose_p, {"permutation": (1, 0)})
-        graph.register(rules.plain(i64(made)), set_(rules.matrix_product(i64(made))).to(i64(1)),
-                       set_(rules.mode_power(i64(made))).to(i64(slack)),
-                       set_(plain_of(i64(index))).to(i64(made)), set_(swap_of(i64(index))).to(i64(swapped)))
+        builder.emit_relation("plain", made)
+        builder.emit_set("matrix_product", (made,), 1)
+        builder.emit_set("mode_power", (made,), slack)
+        builder.emit_set("plain_of", (index,), made)
+        builder.emit_set("swap_of", (index,), swapped)
 
 
 def _reads(term: Term, reading: set[int]) -> bool:
@@ -316,19 +223,17 @@ def _reads(term: Term, reading: set[int]) -> bool:
 
 
 def _free(form: Term, reading: set[int]) -> list[Term]:
-    """`form`'s largest terms that read none of the `reading` leaves, but its literals, in its order: each
-    distinct term walked once, whether it reads them its operands' (a token loop's terms share their
-    subterms, and walking every path of them anew held an A10's chunk form past fifteen minutes)."""
+    """`form`'s largest terms that read none of the `reading` leaves, but its literals, in its order."""
     operands: dict[Hashable, list[Term]] = {}
-    reads: dict[Hashable, bool] = {}
+    reads_map: dict[Hashable, bool] = {}
     pending: list[tuple[Term, bool]] = [(form, False)]
     while pending:
         term, ready = pending.pop()
         named = terms.key(term)
         if ready:
             leaf = terms.args_of(term, Term.leaf)
-            reads[named] = (leaf is not None and terms.integer(leaf[0]) in reading) or any(
-                reads[terms.key(operand)] for operand in operands[named])
+            reads_map[named] = (leaf is not None and terms.integer(leaf[0]) in reading) or any(
+                reads_map[terms.key(operand)] for operand in operands[named])
             continue
         if named in operands:
             continue
@@ -343,7 +248,7 @@ def _free(form: Term, reading: set[int]) -> list[Term]:
         if (named := terms.key(term)) in walked:
             continue
         walked.add(named)
-        if reads[named]:
+        if reads_map[named]:
             below.extend(reversed(operands[named]))
         elif terms.args_of(term, Term.literal) is None:
             found.setdefault(named, term)

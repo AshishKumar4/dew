@@ -48,7 +48,6 @@ import dataclasses
 import enum
 import functools
 import hashlib
-import importlib.metadata
 import inspect
 import json
 import logging
@@ -62,13 +61,13 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import numpy as np
-from egglog import ConvertError, String, Vec, f64, get_callable_args, i64
 from jax.core import ShapedArray
 from jax.extend.core import Jaxpr, Primitive, primitives
 
+import _rime
 from dew import _code, _environment, _files
 from dew._builds import dew_cache_dir
-from dew.algebra import _bind, records, rules, terms
+from dew.algebra import records, rules, terms
 from dew.algebra.terms import Term
 
 if TYPE_CHECKING:
@@ -76,7 +75,7 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 
-FORMAT = 6
+FORMAT = 7
 """The entries' layout and key, in every key: an entry of another is never read."""
 
 CONSTRUCTORS: Mapping[str, Callable] = {
@@ -124,7 +123,8 @@ def shipped() -> str:
 
 
 DERIVING = ("dew.algebra", "dew.nn.programs", "dew.nn.precision_values", "dew.nn.division_primitive",
-            "dew.nn.kernels.targets", "dew._rime.facts", "dew._rime.op_work")
+            "dew.nn.kernels.targets", "dew._rime.facts", "dew._rime.op_work",
+            "dew._rime.algebra", "dew._rime.algebra_proofs")
 """The packages and modules whose code in `derive`'s closure a derivation runs, keyed (`key`): the algebra's
 (its rules, engine, extractor, codec and pricing), the dtype and precision tables its proofs and prices
 read, and the templates' pricing, product modes, device facts and the program forms it prices. What else
@@ -174,9 +174,8 @@ def written_digest(*written: list) -> str:
 
 @functools.cache
 def versions() -> tuple[str, str, str, tuple[int, ...]]:
-    """egglog's, JAX's, NumPy's and Python's versions (`key`), read once: egglog's package metadata is a
-    millisecond's file reading at each ask."""
-    return importlib.metadata.version("egglog"), jax.__version__, np.__version__, tuple(sys.version_info[:2])
+    """Rime's, JAX's, NumPy's and Python's versions (`key`), read once."""
+    return _rime.RIME_CORE_VERSION, jax.__version__, np.__version__, tuple(sys.version_info[:2])
 
 
 def loaded(name: str, region: terms.Region, assembled: Callable[..., _Forms], *,
@@ -207,8 +206,7 @@ def loaded(name: str, region: terms.Region, assembled: Callable[..., _Forms], *,
     except Torn:
         _log.info("the stored derivation %s is torn: derived afresh and written whole", path)
         return None
-    except (KeyError, TypeError, ValueError, IndexError, OverflowError, RecursionError,
-            ConvertError) as failed:
+    except (KeyError, TypeError, ValueError, IndexError, OverflowError, RecursionError) as failed:
         raise ValueError(f"the stored derivation {path} fails to read: {failed}") from failed
     records.record_stored("hit")
     return made, record
@@ -236,7 +234,7 @@ def bound(record: Mapping, region: terms.Region, assembled: Callable[..., _Forms
                        states=len(_listed(record["steps"])), rescaled=rescaled)
     made = assembled(record, decoded=decoded, value=_value)
     # Each literal a derivation appends is shaped as it is (`_appended`).
-    shapes = [(Term.literal(i64(index)), literal.shape)
+    shapes = [(Term.literal(index), literal.shape)
               for index, literal in enumerate(literals, start=len(region.literals))]
     region.params.extend(params)
     region.literals.extend(literals)
@@ -492,7 +490,7 @@ def _appended(region: terms.Region, literals_from: int, shapes_from: int) -> Non
     `literals_from`, each in its order at its own shape, as a reading replays them (`loaded`); `Unstated`
     otherwise."""
     held = [(terms.key(term), tuple(extent)) for term, extent in region.shapes[shapes_from:]]
-    if held != [(terms.key(Term.literal(i64(index))), np.shape(region.literals[index]))
+    if held != [(terms.key(Term.literal(index)), np.shape(region.literals[index]))
                 for index in range(literals_from, len(region.literals))]:
         raise Unstated("a derivation's appended shapes are not its appended literals'")
 
@@ -536,17 +534,14 @@ class _Writer:
     def _argument(self, argument) -> list:
         if isinstance(argument, Term):
             return ["t", self.at[terms.key(argument)]]
-        if isinstance(argument, i64):
-            return ["i", terms.integer(argument)]
-        if isinstance(argument, String):
-            return ["s", terms.text(argument)]
-        if isinstance(argument, f64):
-            return ["f", terms.real(argument).hex()]
-        if (axes := get_callable_args(argument, Vec[i64])) is not None:
-            # egglog writes a vector typed or not, each a term of its own: kept as written, told by its
-            # declaration (its text is black's formatting of it, dear across a cold derivation).
-            typed = terms.key(argument) == terms.key(Vec[i64](*axes))
-            return ["v" if typed else "u", [self._argument(axis) for axis in axes]]
+        if integral(argument):
+            return ["i", int(argument)]
+        if isinstance(argument, str):
+            return ["s", argument]
+        if isinstance(argument, float):
+            return ["f", float(argument).hex()]
+        if isinstance(argument, tuple) and all(integral(axis) for axis in argument):
+            return ["v", [["i", int(axis)] for axis in argument]]
         raise Unstated(f"an argument of no stored kind: {str(argument)[:80]}")
 
 
@@ -604,7 +599,7 @@ def _decoded(table: list, *, leaves: int, literals: int, primitives: Sequence[Pr
             # A leaf's and a literal's index, its first argument.
             if not 0 <= terms.integer(values[0]) < (leaves if name == "leaf" else literals):
                 raise ValueError(f"a {name} past its region's")
-        elif values and isinstance(values[-1], i64):
+        elif values and integral(values[-1]):
             # An operation's parameters by index, its last argument where it is one.
             if not 0 <= (index := terms.integer(values[-1])) < len(primitives):
                 raise ValueError(f"a {name}'s parameters past its region's")
@@ -622,7 +617,7 @@ def _operated(name: str, values: list, primitive: Primitive, rescaled: frozenset
     (`terms.RESCALE`), no program's operation, reads an exponential's (`derive.scales`) of `rescaled`, those
     its declaration's own rescale reads: none where it states no rescale, whose walk writes none. `ValueError`
     otherwise."""
-    named = terms.text(values[1]) if len(values) > 1 and isinstance(values[1], String) else None
+    named = terms.text(values[1]) if len(values) > 1 and isinstance(values[1], str) else None
     operation = terms.OPERATIONS.get(primitive)
     if name == "binary" and named == terms.RESCALE:
         if operation is None or operation.symbol not in rescaled:
@@ -637,19 +632,17 @@ def _operated(name: str, values: list, primitive: Primitive, rescaled: frozenset
 def _argument(kind: str, value):
     """A term's argument other than a term, of its `kind`, checked of its type."""
     if kind == "i" and integral(value):
-        return _bind.int_lit(value)
+        return int(value)
     if kind == "s" and isinstance(value, str):
-        return _bind.str_lit(value)
+        return value
     if kind == "f" and isinstance(value, str):
-        return f64(float.fromhex(value))
+        return float.fromhex(value)
     if kind in ("v", "u"):
-        # A vector of integers, as `_Writer` writes one; egglog types an untyped one by its first axis.
         axes = [_listed(axis) for axis in _listed(value)]
         if not all(len(axis) == 2 and axis[0] == "i" and integral(axis[1]) for axis in axes) or (
                 kind == "u" and not axes):
             raise ValueError(f"a vector {value!r} of no integers")
-        sizes = tuple(axis[1] for axis in axes)
-        return _bind.shape_vec(sizes) if kind == "v" else Vec(*map(_bind.int_lit, sizes))
+        return tuple(int(axis[1]) for axis in axes)
     raise ValueError(f"an argument of no stored kind {kind!r}")
 
 

@@ -1,0 +1,1474 @@
+//! Native Rust e-graph node pricing (`dew.algebra.cost` replacement).
+//!
+//! Reads `shape`, `dtype`, and `param_dtype` tables directly out of an in-memory
+//! `egraph_serialize::EGraph` in one linear pass and computes every `Term` node's exact
+//! `rime_facts::work::Work` and `MultiLevelCost` via `rime_facts::op_work::operation_work_rules`
+//! and `rime_facts::work::{FusedSchedule, WalkSchedule}` — zero Python callbacks, zero repeated
+//! e-graph lookups, zero shadow cost formulas.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rime_facts::catalog::TargetSpec;
+use rime_facts::op_work::{
+    DotArithmeticSpec, FormsTable, OpWorkRequest, dtype_itemsize, operation_work_rules,
+    product_mode_rules,
+};
+use rime_facts::work::{Work, multiplied};
+
+use crate::extract::{ExtractGraph, MultiLevelCost};
+use crate::rules::{CONTRACTED_MUL, bound_as};
+
+/// Vector-lane byte width for a reduction's on-chip intermediate (`cost.LANE_BYTES`).
+pub const LANE_BYTES: f64 = 4.0;
+
+/// Special rescale marker emitted by template reduction derivations (`terms.RESCALE`).
+pub const RESCALE_OP: &str = "rescale";
+
+/// Rounding-risk surcharge for `stable` candidate proposals (`cost.RISK`).
+pub fn stable_risk(op_name: &str) -> f64 {
+    match op_name {
+        "log" => 1.0,
+        "sub" => 1e-3,
+        _ => 0.0,
+    }
+}
+
+/// On-chip bytes moved by a kernel result written once and read once (`cost.kept`).
+pub const fn kept_bytes(elements: f64, itemsize: f64) -> f64 {
+    2.0 * elements * itemsize
+}
+
+/// Prices `count` matrix products `[rows, depth] @ [depth, columns]` at `dtype` and `precision`
+/// on `target` (`cost.product_work`).
+pub fn product_work(
+    rows: usize,
+    depth: usize,
+    columns: usize,
+    count: usize,
+    dtype: &str,
+    precision_names: &[&str],
+    asks_default: bool,
+    dot_arith: Option<DotArithmeticSpec>,
+    dot_tpu_preset: Option<&str>,
+    target: &TargetSpec,
+) -> Result<Work, String> {
+    let (field, passes) = product_mode_rules(
+        target,
+        dot_arith,
+        dot_tpu_preset,
+        dtype,
+        dtype,
+        precision_names,
+        asks_default,
+    )
+    .map_err(|err| err.to_string())?;
+    let itemsize = f64::from(dtype_itemsize(dtype).unwrap_or(4));
+    let held = Work {
+        kernels: count as f64,
+        kept_bytes: kept_bytes((rows * columns * count) as f64, itemsize),
+        ..Work::default()
+    };
+    let flops =
+        2.0 * (rows as f64) * (depth as f64) * (columns as f64) * (count as f64) * (passes as f64);
+    let mul_work = multiplied(field, flops).map_err(|err| err.to_string())?;
+    Ok(held.add_parallel(&mul_work))
+}
+
+/// Schedule family used to turn `Work` into `MultiLevelCost`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PriceSchedule {
+    /// 2-level XLA fusion schedule (`cost.Fused`).
+    Fused,
+    /// 2-level template tile-walk schedule (`cost.Walk`).
+    Walk,
+    /// 4-level carried-state split schedule (`carry.Priced`: sequential Fused then parallel Fused).
+    Carry,
+}
+
+/// Per-leaf metadata captured once from the region before saturation.
+#[derive(Debug, Clone)]
+pub struct LeafPriceInfo {
+    pub shape: Vec<usize>,
+    pub dtype: String,
+    /// Optional precomputed work of an entrywise non-language equation represented by this leaf.
+    pub outside_work: Option<Work>,
+}
+
+/// Product metadata for a `dot_general` parameter slot (`terms.Product`).
+#[derive(Debug, Clone)]
+pub struct ProductParamInfo {
+    pub lhs_contracted: Vec<usize>,
+    pub rhs_contracted: Vec<usize>,
+    pub lhs_batch: Vec<usize>,
+    pub rhs_batch: Vec<usize>,
+    pub lhs_dtype: String,
+    pub rhs_dtype: String,
+    pub made_dtype: String,
+    pub dot_arith: Option<DotArithmeticSpec>,
+    pub dot_tpu_preset: Option<String>,
+    pub precision_names: Vec<String>,
+    pub asks_default: bool,
+}
+
+/// Per-parameter metadata captured once from `Region.params`.
+#[derive(Debug, Clone)]
+pub struct ParamPriceInfo {
+    pub prim_name: String,
+    pub reduce_axes: Vec<usize>,
+    pub convert_new_dtype: Option<String>,
+    pub reduce_precision_bits: Option<(u32, u32)>,
+    pub int_pow_exponent: Option<i64>,
+    pub product: Option<ProductParamInfo>,
+}
+
+/// Region-scoped pricing inputs passed once from the caller (zero per-node FFI callbacks).
+#[derive(Debug, Clone)]
+pub struct RegionPriceSpec {
+    pub target: TargetSpec,
+    pub schedule: PriceSchedule,
+    pub stable: bool,
+    /// When true (`derive._priced`), unreduced derivation markers (`TermStepped`, `TermMerged`,
+    /// `TermFinished`, `TermHeld`) carry `f64::INFINITY` extra cost so only rewritten language
+    /// forms can be extracted.
+    pub forbid_derivation_markers: bool,
+    pub forms_table: FormsTable,
+    pub leaves: BTreeMap<i64, LeafPriceInfo>,
+    pub params: Vec<ParamPriceInfo>,
+}
+
+impl RegionPriceSpec {
+    pub const fn num_levels(&self) -> usize {
+        match self.schedule {
+            PriceSchedule::Fused | PriceSchedule::Walk => 2,
+            PriceSchedule::Carry => 4,
+        }
+    }
+
+    /// Converts one node's `Work` + optional `extra` into the 2-level or 4-level `MultiLevelCost`
+    /// matching `dew.algebra.cost.Seconds.levels()` and `dew.algebra.carry.Priced.levels()`.
+    pub fn work_to_cost(&self, done: &Work, extra: f64, reads_state: bool) -> MultiLevelCost {
+        match self.schedule {
+            PriceSchedule::Fused => MultiLevelCost::from_fused(done, &self.target, extra),
+            PriceSchedule::Walk => MultiLevelCost::from_walk(done, &self.target, extra),
+            PriceSchedule::Carry => {
+                let zero = MultiLevelCost::from_fused(&Work::default(), &self.target, 0.0);
+                if reads_state {
+                    let mut seq_work = done.clone();
+                    if seq_work.span < 1.0 {
+                        seq_work.span = 1.0;
+                    }
+                    let seq_cost = MultiLevelCost::from_fused(&seq_work, &self.target, extra);
+                    seq_cost.concat(&zero)
+                } else {
+                    let par_cost = MultiLevelCost::from_fused(done, &self.target, extra);
+                    zero.concat(&par_cost)
+                }
+            }
+        }
+    }
+}
+
+/// Decoded e-graph fact tables extracted in one linear pass over `egraph_serialize::EGraph`.
+#[derive(Debug, Default)]
+pub struct EGraphFactTables {
+    /// `eclass_str -> shape`
+    pub shapes: BTreeMap<String, Vec<usize>>,
+    /// `eclass_str -> dtype_name`
+    pub dtypes: BTreeMap<String, String>,
+    /// `param_index -> dtype_name`
+    pub param_dtypes: BTreeMap<i64, String>,
+    /// `node_id_str -> i64 literal`
+    pub int_lits: BTreeMap<String, i64>,
+    /// `eclass_str -> i64 literal` (O(1) fallback for merged primitive classes)
+    pub int_classes: BTreeMap<String, i64>,
+    /// `node_id_str -> string literal (unescaped)`
+    pub str_lits: BTreeMap<String, String>,
+    /// `eclass_str -> string literal (unescaped)` (eliminates O(N^2) class scans)
+    pub str_classes: BTreeMap<String, String>,
+    /// `eclass_str -> vec of i64 literals`
+    pub int_vecs: BTreeMap<String, Vec<i64>>,
+    /// `node_id_str -> owning eclass_str`
+    pub node_class: BTreeMap<String, String>,
+    /// E-classes proven to read carried state (`(reads x) -> 1`, `carry.py`).
+    pub reads_classes: BTreeSet<String>,
+    /// Named root anchors (`(rime_root "name")`, `(rime_token_root "name")`, `(rime_chunk_root "name")`)
+    /// mapping anchor name -> target e-class string.
+    pub named_roots: BTreeMap<String, String>,
+    /// `Chunk` row extents (`(rows_of x) -> i64`).
+    pub rows_of: BTreeMap<String, i64>,
+    /// `Chunk` column extents (`(columns_of x) -> i64`).
+    pub columns_of: BTreeMap<String, i64>,
+    /// `Chunk` e-classes proven to read entering state (`(stateful x) -> 1`).
+    pub stateful_classes: BTreeSet<String>,
+}
+
+fn parse_i64_op(op: &str) -> Option<i64> {
+    op.trim().parse::<i64>().ok()
+}
+
+fn parse_f64_op(op: &str) -> Option<f64> {
+    let t = op.trim();
+    let first = t.as_bytes().first().copied()?;
+    if !(first.is_ascii_digit() || first == b'-' || first == b'+') {
+        return None;
+    }
+    t.parse::<f64>().ok()
+}
+
+fn parse_string_op(op: &str) -> Option<String> {
+    let trimmed = op.trim();
+    if trimmed.len() < 2 || !trimmed.starts_with('"') || !trimmed.ends_with('"') {
+        return None;
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+/// Returns whether an e-graph node op is an extractable datatype/vector constructor or literal
+/// (strictly excluding analysis/fact functions like `shape`, `dtype`, `log2_bound`, `stock`,
+/// `reads`, `plain`, etc. so primitive e-classes never form spurious cycles into `Term` classes).
+pub fn is_extractable_op(op: &str) -> bool {
+    op.starts_with("Term")
+        || op.starts_with("Token")
+        || op.starts_with("Affine")
+        || op.starts_with("Chunk")
+        || op == "vec-of"
+        || op == "vec-empty"
+        || parse_i64_op(op).is_some()
+        || parse_f64_op(op).is_some()
+        || parse_string_op(op).is_some()
+}
+
+/// Extracts `shape`, `dtype`, `param_dtype`, `reads`, integer/string literals, and `vec-of`
+/// integer vectors directly from `ser_eg` in strict O(V+E).
+pub fn extract_fact_tables(ser_eg: &egraph_serialize::EGraph) -> EGraphFactTables {
+    let mut tables = EGraphFactTables::default();
+
+    // Pass 1: primitive literals, class caches, and node -> class map.
+    for (nid, node) in &ser_eg.nodes {
+        let nid_s = nid.to_string();
+        let cls_s = node.eclass.to_string();
+        tables.node_class.insert(nid_s.clone(), cls_s.clone());
+        if node.children.is_empty() {
+            if let Some(val) = parse_i64_op(&node.op) {
+                tables.int_lits.insert(nid_s, val);
+                tables.int_classes.entry(cls_s).or_insert(val);
+            } else if let Some(text) = parse_string_op(&node.op) {
+                tables.str_lits.insert(nid_s, text.clone());
+                tables.str_classes.entry(cls_s).or_insert(text);
+            }
+        }
+    }
+
+    // Pass 2: integer vectors (`vec-of`, `vec-empty`).
+    for node in ser_eg.nodes.values() {
+        if node.op == "vec-empty" && node.children.is_empty() {
+            tables
+                .int_vecs
+                .entry(node.eclass.to_string())
+                .or_default();
+        } else if node.op == "vec-of" {
+            let mut vals = Vec::with_capacity(node.children.len());
+            let mut all_ints = true;
+            for ch in &node.children {
+                let ch_s = ch.to_string();
+                let resolved = tables.int_lits.get(&ch_s).copied().or_else(|| {
+                    tables
+                        .node_class
+                        .get(&ch_s)
+                        .and_then(|cls| tables.int_classes.get(cls).copied())
+                });
+                if let Some(v) = resolved {
+                    vals.push(v);
+                } else {
+                    all_ints = false;
+                    break;
+                }
+            }
+            if all_ints {
+                tables.int_vecs.insert(node.eclass.to_string(), vals);
+            }
+        }
+    }
+
+    // Pass 3: `shape`, `dtype`, `param_dtype`, and `reads` function rows in O(1) per row.
+    for node in ser_eg.nodes.values() {
+        let out_cls = node.eclass.to_string();
+        if node.op == "shape" && node.children.len() == 1 {
+            if let Some(arg_cls) = tables.node_class.get(&node.children[0].to_string())
+                && let Some(raw_dims) = tables.int_vecs.get(&out_cls)
+            {
+                let dims: Vec<usize> = raw_dims
+                    .iter()
+                    .map(|&d| if d < 0 { 0 } else { d as usize })
+                    .collect();
+                tables.shapes.insert(arg_cls.clone(), dims);
+            }
+        } else if node.op == "dtype" && node.children.len() == 1 {
+            if let Some(arg_cls) = tables.node_class.get(&node.children[0].to_string())
+                && let Some(dt) = tables.str_classes.get(&out_cls)
+            {
+                tables.dtypes.insert(arg_cls.clone(), dt.clone());
+            }
+        } else if node.op == "param_dtype" && node.children.len() == 1 {
+            let arg_s = node.children[0].to_string();
+            let param_idx = tables.int_lits.get(&arg_s).copied().or_else(|| {
+                tables
+                    .node_class
+                    .get(&arg_s)
+                    .and_then(|c| tables.int_classes.get(c).copied())
+            });
+            if let Some(idx) = param_idx
+                && let Some(dt) = tables.str_classes.get(&out_cls)
+            {
+                tables.param_dtypes.insert(idx, dt.clone());
+            }
+        } else if node.op == "reads"
+            && node.children.len() == 1
+            && tables.int_classes.get(&out_cls) == Some(&1)
+            && let Some(arg_cls) = tables.node_class.get(&node.children[0].to_string())
+        {
+            tables.reads_classes.insert(arg_cls.clone());
+        } else if matches!(
+            node.op.as_str(),
+            "rime_root" | "rime_token_root" | "rime_chunk_root"
+        ) && node.children.len() == 1
+        {
+            let arg_s = node.children[0].to_string();
+            let root_name = tables.str_lits.get(&arg_s).or_else(|| {
+                tables
+                    .node_class
+                    .get(&arg_s)
+                    .and_then(|c| tables.str_classes.get(c))
+            });
+            if let Some(name) = root_name {
+                tables.named_roots.insert(name.clone(), out_cls);
+            }
+        } else if node.op == "rows_of" && node.children.len() == 1 {
+            if let Some(arg_cls) = tables.node_class.get(&node.children[0].to_string())
+                && let Some(&rows) = tables.int_classes.get(&out_cls)
+            {
+                tables.rows_of.insert(arg_cls.clone(), rows);
+            }
+        } else if node.op == "columns_of" && node.children.len() == 1 {
+            if let Some(arg_cls) = tables.node_class.get(&node.children[0].to_string())
+                && let Some(&cols) = tables.int_classes.get(&out_cls)
+            {
+                tables.columns_of.insert(arg_cls.clone(), cols);
+            }
+        } else if node.op == "stateful"
+            && node.children.len() == 1
+            && tables.int_classes.get(&out_cls) == Some(&1)
+            && let Some(arg_cls) = tables.node_class.get(&node.children[0].to_string())
+        {
+            tables.stateful_classes.insert(arg_cls.clone());
+        }
+    }
+
+    tables
+}
+
+fn broadcast_shapes(shapes: &[&[usize]]) -> Option<Vec<usize>> {
+    let max_rank = shapes.iter().map(|s| s.len()).max().unwrap_or(0);
+    let mut out = vec![1usize; max_rank];
+    for shape in shapes {
+        let offset = max_rank - shape.len();
+        for (i, &dim) in shape.iter().enumerate() {
+            let slot = &mut out[offset + i];
+            if *slot == 1 {
+                *slot = dim;
+            } else if dim != 1 && dim != *slot {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+fn num_elements(shape: &[usize]) -> f64 {
+    shape.iter().fold(1.0, |acc, &d| acc * (d as f64))
+}
+
+fn price_elementwise(
+    spec: &RegionPriceSpec,
+    prim_name: &str,
+    param_info: Option<&ParamPriceInfo>,
+    operand_classes: &[&str],
+    param_idx: Option<i64>,
+    predicate: bool,
+    tables: &EGraphFactTables,
+) -> Work {
+    let mut shapes: Vec<&[usize]> = Vec::with_capacity(operand_classes.len());
+    for &cls in operand_classes {
+        let Some(sh) = tables.shapes.get(cls) else {
+            return Work::default();
+        };
+        shapes.push(sh.as_slice());
+    }
+    let Some(made) = broadcast_shapes(&shapes) else {
+        return Work::default();
+    };
+    let in_dts: Vec<Option<&str>> = operand_classes
+        .iter()
+        .map(|&cls| tables.dtypes.get(cls).map(String::as_str))
+        .collect();
+    let stated = param_idx.and_then(|idx| tables.param_dtypes.get(&idx).map(String::as_str));
+    let out_dt_opt: Option<&str> = if let Some(dt) = stated {
+        Some(dt)
+    } else if predicate {
+        Some("bool")
+    } else {
+        let slice = if prim_name == "select_n" && in_dts.len() > 1 {
+            &in_dts[1..]
+        } else if prim_name == "clamp" && in_dts.len() > 1 {
+            &in_dts[1..2]
+        } else {
+            &in_dts[..]
+        };
+        let first = slice.first().copied().flatten();
+        if first.is_some() && slice.iter().all(|&d| d == first) {
+            first
+        } else {
+            None
+        }
+    };
+
+    let out_dt = out_dt_opt.unwrap_or("float32");
+    let resolved_in_dts: Vec<&str> = in_dts.iter().map(|d| d.unwrap_or(out_dt)).collect();
+    let in_elems: Vec<f64> = shapes.iter().map(|s| num_elements(s)).collect();
+    let out_elems = [num_elements(&made)];
+    let req = OpWorkRequest {
+        prim_name,
+        in_dtypes: &resolved_in_dts,
+        in_elements: &in_elems,
+        out_dtypes: &[out_dt],
+        out_elements: &out_elems,
+        forms_table: spec.forms_table,
+        custom_form_override: None,
+        fp32_override: Some(out_dt_opt == Some("float32")),
+        reduce_precision_bits: param_info.and_then(|p| p.reduce_precision_bits),
+        int_pow_exponent: param_info.and_then(|p| p.int_pow_exponent),
+        convert_new_dtype: param_info.and_then(|p| p.convert_new_dtype.as_deref()),
+        dot_contracted_elements: None,
+        dot_arith: None,
+        dot_tpu_preset: None,
+        dot_precision_names: &[],
+        dot_asks_default: true,
+    };
+    operation_work_rules(&req, &spec.target).unwrap_or_default()
+}
+
+/// XLA `CublasPadForGemms` copy overhead (`dew.algebra.cost._cublas`) for non-multiple matrix
+/// axes on CUDA targets (`int8` -> 4, `float16` -> 8 on sm70+, `bfloat16` -> 8 on sm80+).
+fn cublas_padding_work(
+    left: &[usize],
+    right: &[usize],
+    prod: &ProductParamInfo,
+    target: &TargetSpec,
+) -> Work {
+    let Some(cap) = rime_facts::catalog::capability(&target.generation) else {
+        return Work::default();
+    };
+    if prod.lhs_dtype != prod.rhs_dtype {
+        return Work::default();
+    }
+    let multiple = match prod.lhs_dtype.as_str() {
+        "int8" if cap >= (7, 0) => 4usize,
+        "float16" if cap >= (7, 0) => 8usize,
+        "bfloat16" if cap >= (8, 0) => 8usize,
+        _ => return Work::default(),
+    };
+    let rows: usize = left
+        .iter()
+        .enumerate()
+        .filter(|(ax, _)| !prod.lhs_contracted.contains(ax) && !prod.lhs_batch.contains(ax))
+        .map(|(_, &d)| d)
+        .product();
+    let cols: usize = right
+        .iter()
+        .enumerate()
+        .filter(|(ax, _)| !prod.rhs_contracted.contains(ax) && !prod.rhs_batch.contains(ax))
+        .map(|(_, &d)| d)
+        .product();
+    if rows == 1 || cols == 1 {
+        return Work::default();
+    }
+    let batched: usize = prod
+        .lhs_batch
+        .iter()
+        .filter_map(|&ax| left.get(ax).copied())
+        .product();
+    let depth: usize = prod
+        .lhs_contracted
+        .iter()
+        .filter_map(|&ax| left.get(ax).copied())
+        .product();
+    let pad = |s: usize| s.div_ceil(multiple) * multiple;
+    let op_item = f64::from(dtype_itemsize(&prod.lhs_dtype).unwrap_or(2));
+    let made_item = f64::from(dtype_itemsize(&prod.made_dtype).unwrap_or(2));
+    let mut copy_bytes = 0.0f64;
+    let mut kernels = 0.0f64;
+    for (a, b, item) in [
+        (rows, depth, op_item),
+        (depth, cols, op_item),
+        (rows, cols, made_item),
+    ] {
+        let (pa, pb) = (pad(a), pad(b));
+        if (pa, pb) != (a, b) {
+            copy_bytes += (batched as f64) * (pa as f64) * (pb as f64) * item;
+            kernels += 1.0;
+        }
+    }
+    Work {
+        device_bytes: 2.0 * copy_bytes,
+        kernels,
+        ..Work::default()
+    }
+}
+
+/// Computes `(Work, stable_risk_extra)` for a single serialized e-graph node (`cost.work` + `cost.stable`).
+pub fn node_work_and_extra(
+    node: &egraph_serialize::Node,
+    spec: &RegionPriceSpec,
+    tables: &EGraphFactTables,
+) -> (Work, f64) {
+    let ch_class = |idx: usize| -> Option<&str> {
+        node.children
+            .get(idx)
+            .and_then(|nid| tables.node_class.get(&nid.to_string()))
+            .map(String::as_str)
+    };
+    let ch_int = |idx: usize| -> Option<i64> {
+        let nid_s = node.children.get(idx)?.to_string();
+        tables.int_lits.get(&nid_s).copied().or_else(|| {
+            tables
+                .node_class
+                .get(&nid_s)
+                .and_then(|c| tables.int_classes.get(c).copied())
+        })
+    };
+    let ch_str = |idx: usize| -> Option<&str> {
+        let nid_s = node.children.get(idx)?.to_string();
+        tables
+            .str_lits
+            .get(&nid_s)
+            .or_else(|| {
+                tables
+                    .node_class
+                    .get(&nid_s)
+                    .and_then(|c| tables.str_classes.get(c))
+            })
+            .map(String::as_str)
+    };
+
+    match node.op.as_str() {
+        "TermLeaf" => {
+            let Some(leaf_idx) = ch_int(0) else {
+                return (Work::default(), 0.0);
+            };
+            let Some(info) = spec.leaves.get(&leaf_idx) else {
+                return (Work::default(), 0.0);
+            };
+            let itemsize = f64::from(dtype_itemsize(&info.dtype).unwrap_or(4));
+            let stored = num_elements(&info.shape) * itemsize;
+            let mut work = Work {
+                device_bytes: stored,
+                kept_bytes: stored,
+                ..Work::default()
+            };
+            if let Some(out_w) = &info.outside_work {
+                work = work.add_parallel(out_w);
+            }
+            (work, 0.0)
+        }
+        "TermReduce" => {
+            let Some(op_cls) = ch_class(0) else {
+                return (Work { kernels: 1.0, ..Work::default() }, 0.0);
+            };
+            let Some(operand_shape) = tables.shapes.get(op_cls) else {
+                return (Work { kernels: 1.0, ..Work::default() }, 0.0);
+            };
+            let Some(p_idx) = ch_int(3).and_then(|v| usize::try_from(v).ok()) else {
+                return (Work { kernels: 1.0, ..Work::default() }, 0.0);
+            };
+            let Some(p_info) = spec.params.get(p_idx) else {
+                return (Work { kernels: 1.0, ..Work::default() }, 0.0);
+            };
+            let unreduced: Vec<usize> = operand_shape
+                .iter()
+                .enumerate()
+                .filter(|(ax, _)| !p_info.reduce_axes.contains(ax))
+                .map(|(_, &sz)| sz)
+                .collect();
+            let in_dt_opt = tables.dtypes.get(op_cls).map(String::as_str);
+            let out_dt = in_dt_opt.unwrap_or("float32");
+            let in_elems = [num_elements(operand_shape)];
+            let out_elems = [num_elements(&unreduced)];
+            let req = OpWorkRequest {
+                prim_name: &p_info.prim_name,
+                in_dtypes: &[out_dt],
+                in_elements: &in_elems,
+                out_dtypes: &[out_dt],
+                out_elements: &out_elems,
+                forms_table: spec.forms_table,
+                custom_form_override: None,
+                fp32_override: Some(in_dt_opt == Some("float32")),
+                reduce_precision_bits: None,
+                int_pow_exponent: None,
+                convert_new_dtype: None,
+                dot_contracted_elements: None,
+                dot_arith: None,
+                dot_tpu_preset: None,
+                dot_precision_names: &[],
+                dot_asks_default: true,
+            };
+            let mut work = operation_work_rules(&req, &spec.target).unwrap_or_default();
+            work.kernels += 1.0;
+            work.kept_bytes += kept_bytes(out_elems[0], LANE_BYTES);
+            (work, 0.0)
+        }
+        "TermDot" => {
+            let (Some(l_cls), Some(r_cls)) = (ch_class(0), ch_class(1)) else {
+                return (Work::default(), 0.0);
+            };
+            let (Some(left), Some(right)) = (tables.shapes.get(l_cls), tables.shapes.get(r_cls))
+            else {
+                return (Work::default(), 0.0);
+            };
+            let Some(p_idx) = ch_int(2).and_then(|v| usize::try_from(v).ok()) else {
+                return (Work::default(), 0.0);
+            };
+            let Some(prod) = spec.params.get(p_idx).and_then(|p| p.product.as_ref()) else {
+                return (Work::default(), 0.0);
+            };
+            let mut out_shape = Vec::new();
+            for &ax in &prod.lhs_batch {
+                if let Some(&d) = left.get(ax) {
+                    out_shape.push(d);
+                }
+            }
+            for (ax, &d) in left.iter().enumerate() {
+                if !prod.lhs_contracted.contains(&ax) && !prod.lhs_batch.contains(&ax) {
+                    out_shape.push(d);
+                }
+            }
+            for (ax, &d) in right.iter().enumerate() {
+                if !prod.rhs_contracted.contains(&ax) && !prod.rhs_batch.contains(&ax) {
+                    out_shape.push(d);
+                }
+            }
+            let contracted_elems = prod
+                .lhs_contracted
+                .iter()
+                .filter_map(|&ax| left.get(ax))
+                .fold(1.0, |acc, &d| acc * (d as f64));
+            let lhs_item = f64::from(dtype_itemsize(&prod.lhs_dtype).unwrap_or(4));
+            let rhs_item = f64::from(dtype_itemsize(&prod.rhs_dtype).unwrap_or(4));
+            let made_item = f64::from(dtype_itemsize(&prod.made_dtype).unwrap_or(4));
+            let read_bytes = num_elements(left) * lhs_item + num_elements(right) * rhs_item;
+            let out_elems_val = num_elements(&out_shape);
+            let prec_refs: Vec<&str> = prod.precision_names.iter().map(String::as_str).collect();
+            let in_elems = [num_elements(left), num_elements(right)];
+            let out_elems = [out_elems_val];
+            let req = OpWorkRequest {
+                prim_name: "dot_general",
+                in_dtypes: &[&prod.lhs_dtype, &prod.rhs_dtype],
+                in_elements: &in_elems,
+                out_dtypes: &[&prod.made_dtype],
+                out_elements: &out_elems,
+                forms_table: spec.forms_table,
+                custom_form_override: None,
+                fp32_override: None,
+                reduce_precision_bits: None,
+                int_pow_exponent: None,
+                convert_new_dtype: None,
+                dot_contracted_elements: Some(contracted_elems),
+                dot_arith: prod.dot_arith,
+                dot_tpu_preset: prod.dot_tpu_preset.as_deref(),
+                dot_precision_names: &prec_refs,
+                dot_asks_default: prod.asks_default,
+            };
+            let mut work = operation_work_rules(&req, &spec.target).unwrap_or_default();
+            let pad_w = cublas_padding_work(left, right, prod, &spec.target);
+            work = work.add_parallel(&pad_w);
+            work.shared_bytes += read_bytes;
+            work.kernels += 1.0;
+            work.kept_bytes += kept_bytes(out_elems_val, made_item);
+            (work, 0.0)
+        }
+        "TermBinary" => {
+            let op_name = ch_str(1).unwrap_or("");
+            let extra = if spec.stable {
+                stable_risk(bound_as(op_name))
+            } else {
+                0.0
+            };
+            if op_name == RESCALE_OP {
+                let (Some(l_cls), Some(r_cls)) = (ch_class(0), ch_class(2)) else {
+                    return (Work::default(), extra);
+                };
+                let (Some(ls), Some(rs)) = (tables.shapes.get(l_cls), tables.shapes.get(r_cls))
+                else {
+                    return (Work::default(), extra);
+                };
+                let work = broadcast_shapes(&[ls.as_slice(), rs.as_slice()])
+                    .map(|sh| Work {
+                        exponentials: num_elements(&sh),
+                        ..Work::default()
+                    })
+                    .unwrap_or_default();
+                return (work, extra);
+            }
+            if op_name == CONTRACTED_MUL {
+                return (Work::default(), extra);
+            }
+            let (Some(l_cls), Some(r_cls)) = (ch_class(0), ch_class(2)) else {
+                return (Work::default(), extra);
+            };
+            let param_idx = ch_int(3);
+            let p_info = param_idx
+                .and_then(|v| usize::try_from(v).ok())
+                .and_then(|idx| spec.params.get(idx));
+            let prim = p_info.map(|p| p.prim_name.as_str()).unwrap_or(op_name);
+            let work =
+                price_elementwise(spec, prim, p_info, &[l_cls, r_cls], param_idx, false, tables);
+            (work, extra)
+        }
+        "TermCompare" => {
+            let (Some(l_cls), Some(r_cls)) = (ch_class(0), ch_class(2)) else {
+                return (Work::default(), 0.0);
+            };
+            let op_name = ch_str(1).unwrap_or("eq");
+            let param_idx = ch_int(3);
+            let p_info = param_idx
+                .and_then(|v| usize::try_from(v).ok())
+                .and_then(|idx| spec.params.get(idx));
+            let prim = p_info.map(|p| p.prim_name.as_str()).unwrap_or(op_name);
+            let work =
+                price_elementwise(spec, prim, p_info, &[l_cls, r_cls], param_idx, true, tables);
+            (work, 0.0)
+        }
+        "TermUnary" => {
+            let op_name = ch_str(1).unwrap_or("");
+            let extra = if spec.stable {
+                stable_risk(op_name)
+            } else {
+                0.0
+            };
+            let Some(x_cls) = ch_class(0) else {
+                return (Work::default(), extra);
+            };
+            let param_idx = ch_int(2);
+            let p_info = param_idx
+                .and_then(|v| usize::try_from(v).ok())
+                .and_then(|idx| spec.params.get(idx));
+            let prim = p_info.map(|p| p.prim_name.as_str()).unwrap_or(op_name);
+            let work = price_elementwise(spec, prim, p_info, &[x_cls], param_idx, false, tables);
+            (work, extra)
+        }
+        "TermConvert" => {
+            let Some(x_cls) = ch_class(0) else {
+                return (Work::default(), 0.0);
+            };
+            let param_idx = ch_int(1);
+            let p_info = param_idx
+                .and_then(|v| usize::try_from(v).ok())
+                .and_then(|idx| spec.params.get(idx));
+            let prim = p_info
+                .map(|p| p.prim_name.as_str())
+                .unwrap_or("convert_element_type");
+            let work = price_elementwise(spec, prim, p_info, &[x_cls], param_idx, false, tables);
+            (work, 0.0)
+        }
+        "TermSelect" => {
+            let (Some(c0), Some(c1), Some(c2)) = (ch_class(0), ch_class(1), ch_class(2)) else {
+                return (Work::default(), 0.0);
+            };
+            let work =
+                price_elementwise(spec, "select_n", None, &[c0, c1, c2], None, false, tables);
+            (work, 0.0)
+        }
+        "TermClamp" => {
+            let (Some(c0), Some(c1), Some(c2)) = (ch_class(0), ch_class(1), ch_class(2)) else {
+                return (Work::default(), 0.0);
+            };
+            let work = price_elementwise(spec, "clamp", None, &[c0, c1, c2], None, false, tables);
+            (work, 0.0)
+        }
+        "TermStepped" | "TermMerged" | "TermFinished" | "TermHeld" => {
+            let extra = if spec.forbid_derivation_markers {
+                f64::INFINITY
+            } else {
+                0.0
+            };
+            (Work::default(), extra)
+        }
+        _ => (Work::default(), 0.0),
+    }
+}
+
+/// Shared single-source-of-truth builder converting an in-memory `egraph_serialize::EGraph` into
+/// a filtered `ExtractGraph` (keeping ONLY extractable constructors/literals so non-constructor
+/// analysis functions never pollute primitive e-classes with false cycles).
+///
+/// Also returns the dense `eclass_str -> class_id` mapping so callers can resolve multiple named
+/// roots (`tables.named_roots`) or inspect `TermBundle` element classes without rebuilding.
+pub fn build_extract_graph_with_map<F>(
+    ser_eg: &egraph_serialize::EGraph,
+    tables: &EGraphFactTables,
+    num_levels: usize,
+    root_name: Option<&str>,
+    mut cost_fn: F,
+) -> (ExtractGraph, Option<usize>, BTreeMap<String, usize>)
+where
+    F: FnMut(&egraph_serialize::Node, usize) -> MultiLevelCost,
+{
+    let mut class_map: BTreeMap<String, usize> = BTreeMap::new();
+    for node in ser_eg.nodes.values() {
+        if is_extractable_op(&node.op) {
+            class_map.entry(node.eclass.to_string()).or_insert(0);
+        }
+    }
+    for (idx, val) in class_map.values_mut().enumerate() {
+        *val = idx;
+    }
+
+    let num_classes = class_map.len();
+    let mut graph = ExtractGraph::new(num_classes, num_levels);
+
+    let mut ordered: Vec<(String, &egraph_serialize::Node)> = ser_eg
+        .nodes
+        .iter()
+        .filter(|(_, node)| is_extractable_op(&node.op))
+        .map(|(nid, node)| (nid.to_string(), node))
+        .collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut bundle_class: Option<usize> = None;
+    for (_, node) in ordered {
+        let owner = class_map[&node.eclass.to_string()];
+        let mut children = Vec::with_capacity(node.children.len());
+        for ch_nid in &node.children {
+            if let Some(ch_cls_s) = tables.node_class.get(&ch_nid.to_string())
+                && let Some(&ch_cls) = class_map.get(ch_cls_s)
+            {
+                children.push(ch_cls);
+            }
+        }
+        if node.op == "TermBundle" {
+            bundle_class = Some(owner);
+        }
+        let cost = cost_fn(node, children.len());
+        graph.add_node(owner, node.op.as_str(), children, cost);
+    }
+
+    let named_root = root_name
+        .and_then(|name| tables.named_roots.get(name))
+        .or_else(|| tables.named_roots.get("main"))
+        .and_then(|cls_s| class_map.get(cls_s).copied());
+
+    let root_class = named_root
+        .or(bundle_class)
+        .or_else(|| {
+            ser_eg
+                .root_eclasses
+                .first()
+                .and_then(|r| class_map.get(&r.to_string()).copied())
+        });
+
+    (graph, root_class, class_map)
+}
+
+/// Convenience wrapper preserving the 3-tuple `(graph, root_class, num_classes)` signature.
+pub fn build_extract_graph_with<F>(
+    ser_eg: &egraph_serialize::EGraph,
+    tables: &EGraphFactTables,
+    num_levels: usize,
+    cost_fn: F,
+) -> (ExtractGraph, Option<usize>, usize)
+where
+    F: FnMut(&egraph_serialize::Node, usize) -> MultiLevelCost,
+{
+    let (graph, root_class, class_map) =
+        build_extract_graph_with_map(ser_eg, tables, num_levels, None, cost_fn);
+    (graph, root_class, class_map.len())
+}
+
+/// Returns the ordered element e-classes inside a `TermBundle`'s `vec-of` child
+/// (used by `dew.algebra.error` for per-root variant enumeration).
+pub fn bundle_element_classes(graph: &ExtractGraph, bundle_root: usize) -> Vec<usize> {
+    for &nid in &graph.class_nodes[bundle_root] {
+        let node = &graph.nodes[nid];
+        if node.op == "TermBundle"
+            && let Some(&vec_cls) = node.children.first()
+        {
+            for &vnid in &graph.class_nodes[vec_cls] {
+                let vnode = &graph.nodes[vnid];
+                if vnode.op == "vec-of" {
+                    return vnode.children.clone();
+                }
+                if vnode.op == "vec-empty" {
+                    return Vec::new();
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Builds a priced `ExtractGraph` directly from `ser_eg` using `rime-facts` `Work` and schedule
+/// rates, also recording each extract node's `(Work, reads_state, extra)` for exact DAG work
+/// aggregation (`sum_chosen_work`).
+pub fn build_priced_extract_graph_with_works(
+    ser_eg: &egraph_serialize::EGraph,
+    tables: &EGraphFactTables,
+    spec: &RegionPriceSpec,
+    root_name: Option<&str>,
+) -> (
+    ExtractGraph,
+    Option<usize>,
+    BTreeMap<String, usize>,
+    Vec<(Work, bool, f64)>,
+) {
+    let mut node_works = Vec::new();
+    let (graph, root_class, class_map) = build_extract_graph_with_map(
+        ser_eg,
+        tables,
+        spec.num_levels(),
+        root_name,
+        |node, _arity| {
+            let (done, extra) = node_work_and_extra(node, spec, tables);
+            let reads_state = spec.schedule == PriceSchedule::Carry
+                && node.children.iter().any(|ch_nid| {
+                    tables
+                        .node_class
+                        .get(&ch_nid.to_string())
+                        .is_some_and(|cls| tables.reads_classes.contains(cls))
+                });
+            node_works.push((done, reads_state, extra));
+            spec.work_to_cost(&done, extra, reads_state)
+        },
+    );
+    (graph, root_class, class_map, node_works)
+}
+
+/// Sums `(Work, extra)` across every unique node reachable from `root_class` in `chosen_by_class`.
+///
+/// For `Fused` / `Walk`, returns `(total_work, Work::default(), total_extra)`.
+/// For `Carry`, returns `(parallel_work, sequential_work, total_extra)` where each sequential node's
+/// span is clamped to at least 1.0 (matching `carry._carry_priced`).
+pub fn sum_chosen_work(
+    graph: &ExtractGraph,
+    node_works: &[(Work, bool, f64)],
+    chosen_by_class: &BTreeMap<usize, usize>,
+    root_class: usize,
+    carry_mode: bool,
+) -> (Work, Work, f64) {
+    let mut visited = vec![false; graph.num_classes];
+    let mut stack = vec![root_class];
+    let mut main_work = Work::default();
+    let mut seq_work = Work::default();
+    let mut total_extra = 0.0f64;
+    while let Some(cls) = stack.pop() {
+        if cls >= graph.num_classes || visited[cls] {
+            continue;
+        }
+        visited[cls] = true;
+        let Some(&nid) = chosen_by_class.get(&cls) else {
+            continue;
+        };
+        if let Some(&(done, reads_state, extra)) = node_works.get(nid) {
+            if carry_mode && reads_state {
+                let mut w = done;
+                if w.span < 1.0 {
+                    w.span = 1.0;
+                }
+                seq_work = seq_work.add_parallel(&w);
+            } else {
+                main_work = main_work.add_parallel(&done);
+            }
+            total_extra += extra;
+        }
+        for &child in &graph.nodes[nid].children {
+            if child < graph.num_classes && !visited[child] {
+                stack.push(child);
+            }
+        }
+    }
+    (main_work, seq_work, total_extra)
+}
+
+/// Builds a priced `ExtractGraph` directly from `ser_eg` using `rime-facts` `Work` and schedule
+/// rates (zero Python callbacks, zero non-constructor fact pollution).
+pub fn build_priced_extract_graph_for_root(
+    ser_eg: &egraph_serialize::EGraph,
+    tables: &EGraphFactTables,
+    spec: &RegionPriceSpec,
+    root_name: Option<&str>,
+) -> (ExtractGraph, Option<usize>, BTreeMap<String, usize>) {
+    let (graph, root_class, class_map, _works) =
+        build_priced_extract_graph_with_works(ser_eg, tables, spec, root_name);
+    (graph, root_class, class_map)
+}
+
+/// Builds a priced `ExtractGraph` directly from `ser_eg` using `rime-facts` `Work` and schedule
+/// rates (zero Python callbacks, zero non-constructor fact pollution).
+pub fn build_priced_extract_graph(
+    ser_eg: &egraph_serialize::EGraph,
+    spec: &RegionPriceSpec,
+) -> (ExtractGraph, Option<usize>, usize) {
+    let tables = extract_fact_tables(ser_eg);
+    let (graph, root_class, class_map) =
+        build_priced_extract_graph_for_root(ser_eg, &tables, spec, None);
+    (graph, root_class, class_map.len())
+}
+
+// ---------------------------------------------------------------------------
+// Native `Chunk` pricing & critical-path work (`dew.algebra.linear_scan`)
+// ---------------------------------------------------------------------------
+
+/// Pricing inputs for chunked linear-scan extraction (`linear_scan.derive`).
+#[derive(Debug, Clone)]
+pub struct ChunkPriceSpec {
+    pub tokens: usize,
+    pub keys: usize,
+    pub values: usize,
+    pub decay_keys: usize,
+    pub apart: usize,
+    pub across: bool,
+    pub readout_stride: usize,
+    pub target: TargetSpec,
+    pub schedule: PriceSchedule,
+    pub precision_names: Vec<String>,
+    pub asks_default: bool,
+    pub dot_arith: Option<DotArithmeticSpec>,
+    pub dot_tpu_preset: Option<String>,
+}
+
+impl ChunkPriceSpec {
+    fn chunk_product(&self, rows: usize, depth: usize, cols: usize, count: usize) -> Work {
+        let prec_refs: Vec<&str> = self.precision_names.iter().map(String::as_str).collect();
+        product_work(
+            rows,
+            depth,
+            cols,
+            count,
+            "float32",
+            &prec_refs,
+            self.asks_default,
+            self.dot_arith,
+            self.dot_tpu_preset.as_deref(),
+            &self.target,
+        )
+        .unwrap_or_default()
+    }
+}
+
+/// Prices a single `Chunk` e-graph node (`linear_scan._work` + `marginal` infinities).
+pub fn chunk_node_work_and_extra(
+    node: &egraph_serialize::Node,
+    spec: &ChunkPriceSpec,
+    tables: &EGraphFactTables,
+) -> (Work, f64) {
+    let ch_shape = |idx: usize| -> (usize, usize) {
+        let Some(nid) = node.children.get(idx) else {
+            return (0, 0);
+        };
+        let Some(cls) = tables.node_class.get(&nid.to_string()) else {
+            return (0, 0);
+        };
+        let r = tables.rows_of.get(cls).copied().unwrap_or(0).max(0) as usize;
+        let c = tables.columns_of.get(cls).copied().unwrap_or(0).max(0) as usize;
+        (r, c)
+    };
+    let ch_str = |idx: usize| -> Option<&str> {
+        let nid_s = node.children.get(idx)?.to_string();
+        tables
+            .str_lits
+            .get(&nid_s)
+            .or_else(|| {
+                tables
+                    .node_class
+                    .get(&nid_s)
+                    .and_then(|c| tables.str_classes.get(c))
+            })
+            .map(String::as_str)
+    };
+    let ch_stateful = |idx: usize| -> bool {
+        node.children
+            .get(idx)
+            .and_then(|nid| tables.node_class.get(&nid.to_string()))
+            .is_some_and(|cls| tables.stateful_classes.contains(cls))
+    };
+
+    let c = spec.tokens as f64;
+    let k = spec.keys as f64;
+    let v = spec.values as f64;
+    let d = spec.decay_keys as f64;
+    let r = (spec.tokens / spec.readout_stride.max(1)) as f64;
+
+    match node.op.as_str() {
+        "ChunkSolve" => (Work::default(), f64::INFINITY),
+        "ChunkSubstituted" => {
+            if ch_stateful(1) {
+                return (Work::default(), f64::INFINITY);
+            }
+            let (_, cols) = ch_shape(1);
+            let cols_f = cols as f64;
+            (
+                Work {
+                    operations: 2.0 * c * c * cols_f,
+                    span: 2.0 * c,
+                    kept_bytes: c * kept_bytes(c * cols_f, LANE_BYTES),
+                    ..Work::default()
+                },
+                0.0,
+            )
+        }
+        "ChunkLoop" | "ChunkPlain" => {
+            let corrected = node.op == "ChunkLoop";
+            let update_ops =
+                k * v * (if corrected { 6.0 } else { 3.0 }) + if spec.across { k * v } else { 0.0 };
+            let states = if spec.apart > 1 { 2.0 } else { 1.0 };
+            (
+                Work {
+                    operations: c * update_ops + r * 2.0 * k * v,
+                    exponentials: c * (d + if spec.across { v } else { 0.0 }),
+                    span: 2.0 * c,
+                    kept_bytes: kept_bytes(c * states * k * v, LANE_BYTES),
+                    ..Work::default()
+                },
+                0.0,
+            )
+        }
+        "ChunkPrefix" => (
+            Work {
+                operations: c * d,
+                kernels: 1.0,
+                kept_bytes: kept_bytes(c * d, LANE_BYTES),
+                ..Work::default()
+            },
+            0.0,
+        ),
+        "ChunkAcrossPrefix" => (
+            Work {
+                operations: c * v,
+                kernels: 1.0,
+                kept_bytes: kept_bytes(c * v, LANE_BYTES),
+                ..Work::default()
+            },
+            0.0,
+        ),
+        "ChunkDecay" | "ChunkAcross" => {
+            let width = if node.op == "ChunkDecay" { d } else { v };
+            let part = ch_str(0).unwrap_or("");
+            if part.ends_with("_readout") {
+                return (Work::default(), 0.0);
+            }
+            let factors = match part {
+                "entering" | "to_last" | "entering_before" => c * width,
+                "whole" => width,
+                "between" | "between_before" => c * c * width,
+                _ => 0.0,
+            };
+            if part.ends_with("_before") {
+                (
+                    Work {
+                        operations: factors,
+                        kept_bytes: kept_bytes(factors, LANE_BYTES),
+                        ..Work::default()
+                    },
+                    0.0,
+                )
+            } else {
+                (
+                    Work {
+                        operations: factors,
+                        exponentials: factors,
+                        ..Work::default()
+                    },
+                    0.0,
+                )
+            }
+        }
+        "ChunkGram" => {
+            let (rows, _) = ch_shape(0);
+            let (cols, _) = ch_shape(1);
+            if spec.decay_keys == 1 {
+                let prod = spec.chunk_product(rows, spec.keys, cols, 1);
+                let extra_ops = Work {
+                    operations: 2.0 * (rows as f64) * (cols as f64),
+                    ..Work::default()
+                };
+                (prod.add_parallel(&extra_ops), 0.0)
+            } else {
+                (
+                    Work {
+                        operations: 3.0 * (rows as f64) * (cols as f64) * k,
+                        kernels: 1.0,
+                        kept_bytes: kept_bytes((rows as f64) * (cols as f64), LANE_BYTES),
+                        ..Work::default()
+                    },
+                    0.0,
+                )
+            }
+        }
+        "ChunkSpread" => {
+            let reads = spec.chunk_product(spec.tokens, spec.values, spec.tokens, 1);
+            let rest = if spec.decay_keys == 1 {
+                spec.chunk_product(spec.tokens, spec.tokens, spec.keys, 1)
+            } else {
+                Work {
+                    operations: 3.0 * c * c * k,
+                    kernels: 1.0,
+                    kept_bytes: kept_bytes(c * k, LANE_BYTES),
+                    ..Work::default()
+                }
+            };
+            (reads.add_parallel(&rest), 0.0)
+        }
+        "ChunkApplied" => (spec.chunk_product(spec.tokens, spec.values, spec.keys, 1), 0.0),
+        "ChunkWeighed" => (
+            Work {
+                operations: 3.0 * c * c * v,
+                kernels: 1.0,
+                kept_bytes: kept_bytes(c * v, LANE_BYTES),
+                ..Work::default()
+            },
+            0.0,
+        ),
+        "ChunkColumns" | "ChunkDecayed" => (
+            Work {
+                operations: k * v,
+                ..Work::default()
+            },
+            0.0,
+        ),
+        "ChunkDoubled" => {
+            let levels = ((spec.tokens.max(2) as f64).log2().ceil() as usize).max(1);
+            let prod = spec.chunk_product(spec.tokens, spec.tokens, spec.tokens, 2 * levels);
+            let extra_ops = Work {
+                operations: (levels as f64) * c * c,
+                ..Work::default()
+            };
+            (prod.add_parallel(&extra_ops), 0.0)
+        }
+        "ChunkMatmul" => {
+            let (l_rows, l_cols) = ch_shape(0);
+            let (_, r_cols) = ch_shape(1);
+            (spec.chunk_product(l_rows, l_cols, r_cols, 1), 0.0)
+        }
+        "ChunkWritten" => {
+            let prod = spec.chunk_product(spec.keys, spec.tokens, spec.values, 1);
+            let extra_ops = Work {
+                operations: c * k,
+                ..Work::default()
+            };
+            (prod.add_parallel(&extra_ops), 0.0)
+        }
+        "ChunkRows" | "ChunkTimes" | "ChunkPlus" | "ChunkMinus" => {
+            let (rows, cols) = ch_shape(0);
+            (
+                Work {
+                    operations: (rows as f64) * (cols as f64),
+                    ..Work::default()
+                },
+                0.0,
+            )
+        }
+        _ => (Work::default(), 0.0),
+    }
+}
+
+/// Builds a priced `ExtractGraph` for a `Chunk` e-graph AND returns per-node `Work` so
+/// `linear_scan.derive` can compute exact critical-path `span` (`linear_scan._priced`) directly.
+pub fn build_priced_chunk_graph(
+    ser_eg: &egraph_serialize::EGraph,
+    tables: &EGraphFactTables,
+    spec: &ChunkPriceSpec,
+    root_name: Option<&str>,
+) -> (ExtractGraph, Option<usize>, Vec<Work>) {
+    let mut node_works: Vec<Work> = Vec::new();
+    let (graph, root_class, _map) =
+        build_extract_graph_with_map(ser_eg, tables, 2, root_name, |node, _arity| {
+            let (done, extra) = chunk_node_work_and_extra(node, spec, tables);
+            node_works.push(done.clone());
+            match spec.schedule {
+                PriceSchedule::Walk => MultiLevelCost::from_walk(&done, &spec.target, extra),
+                PriceSchedule::Fused | PriceSchedule::Carry => {
+                    MultiLevelCost::from_fused(&done, &spec.target, extra)
+                }
+            }
+        });
+    (graph, root_class, node_works)
+}
+
+/// Computes exact deduplicated work + critical-path `span` summed along longest chains
+/// over an extracted `Chunk` DAG (`linear_scan._priced`).
+pub fn chunk_critical_path_work(
+    graph: &ExtractGraph,
+    node_works: &[Work],
+    chosen_by_class: &BTreeMap<usize, usize>,
+    root_class: usize,
+) -> Work {
+    let mut visited: BTreeMap<usize, f64> = BTreeMap::new();
+    let mut total = Work::default();
+    let mut stack: Vec<(usize, bool)> = vec![(root_class, false)];
+
+    while let Some((cls, ready)) = stack.pop() {
+        if visited.contains_key(&cls) {
+            continue;
+        }
+        let Some(&nid) = chosen_by_class.get(&cls) else {
+            continue;
+        };
+        let node = &graph.nodes[nid];
+        if ready {
+            let own = &node_works[nid];
+            let mut own_no_span = own.clone();
+            own_no_span.span = 0.0;
+            total = total.add_parallel(&own_no_span);
+            let mut max_child_span = 0.0f64;
+            for &ch_cls in &node.unique_children {
+                if let Some(&s) = visited.get(&ch_cls)
+                    && s > max_child_span
+                {
+                    max_child_span = s;
+                }
+            }
+            visited.insert(cls, own.span + max_child_span);
+        } else {
+            stack.push((cls, true));
+            for &ch_cls in node.unique_children.iter().rev() {
+                if !visited.contains_key(&ch_cls) {
+                    stack.push((ch_cls, false));
+                }
+            }
+        }
+    }
+
+    total.span = visited.get(&root_class).copied().unwrap_or(0.0);
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{DEFAULT_SATURATION, RegionSaturationInput, saturate_and_price_region};
+    use crate::extract::{ExactExtraction, extract_exact_dag};
+    use rime_facts::catalog::target_by_sku;
+
+    #[test]
+    fn prices_distributivity_on_real_h100_target_and_picks_factored_form() {
+        let h100 = target_by_sku("h100", "sm_90a").expect("H100 SXM present");
+
+        let mut leaves = BTreeMap::new();
+        for idx in 0..3 {
+            leaves.insert(
+                idx,
+                LeafPriceInfo {
+                    shape: vec![1024, 1024],
+                    dtype: "float32".to_string(),
+                    outside_work: None,
+                },
+            );
+        }
+        let params = vec![
+            ParamPriceInfo {
+                prim_name: "mul".to_string(),
+                reduce_axes: Vec::new(),
+                convert_new_dtype: None,
+                reduce_precision_bits: None,
+                int_pow_exponent: None,
+                product: None,
+            },
+            ParamPriceInfo {
+                prim_name: "add".to_string(),
+                reduce_axes: Vec::new(),
+                convert_new_dtype: None,
+                reduce_precision_bits: None,
+                int_pow_exponent: None,
+                product: None,
+            },
+        ];
+
+        let price_spec = RegionPriceSpec {
+            target: h100,
+            schedule: PriceSchedule::Fused,
+            stable: false,
+            forbid_derivation_markers: false,
+            forms_table: FormsTable::Xla,
+            leaves,
+            params,
+        };
+
+        let region_program = r#"
+(set (reach) 100)
+(plain 0)
+(plain 1)
+(let a (TermLeaf 0))
+(let x (TermLeaf 1))
+(let y (TermLeaf 2))
+(set (shape a) (vec-of 1024 1024))
+(set (shape x) (vec-of 1024 1024))
+(set (shape y) (vec-of 1024 1024))
+(set (dtype a) "float32")
+(set (dtype x) "float32")
+(set (dtype y) "float32")
+(set (log2_bound a) 4)
+(set (log2_bound x) 4)
+(set (log2_bound y) 4)
+(let ax (TermBinary a "mul" x 0))
+(let ay (TermBinary a "mul" y 0))
+(let root_expr (TermBinary ax "add" ay 1))
+(let root (TermBundle (vec-of root_expr)))
+"#
+        .to_string();
+
+        let inp = RegionSaturationInput {
+            region_program,
+            equations: 3,
+            depth: 2,
+            admitted_rulesets: vec!["identities".into(), "linear".into()],
+            extra_rulesets: Vec::new(),
+            saturation: DEFAULT_SATURATION,
+        };
+
+        let sat = saturate_and_price_region(&inp, &price_spec).unwrap();
+        let root_cls = sat.root_class.expect("root class");
+        let ExactExtraction::Solved(ext) = extract_exact_dag(&sat.extract_graph, root_cls, 50_000)
+            .expect("exact extraction")
+        else {
+            panic!("expected solved");
+        };
+        // Three 1024x1024 float32 leaf reads (12 MiB) + 2 elementwise ops (factored a*(x+y))
+        // must be strictly cheaper than 3 elementwise ops (a*x + a*y) and > 0 seconds!
+        assert!(ext.total_cost.levels[0].valued() > 0.0);
+        // Verify factored choice uses 2 TermBinary nodes instead of 3.
+        let binary_count = ext
+            .chosen_nodes
+            .iter()
+            .filter(|&&nid| sat.extract_graph.nodes[nid].op == "TermBinary")
+            .count();
+        assert_eq!(binary_count, 2);
+    }
+}

@@ -77,10 +77,10 @@ def test_each_rewrites_right_side_holds_check_2():
 
 
 EXTRACTED_IN_A_PROCESS = """import dataclasses, hashlib, json, os, sys
-import scipy.optimize
-from egglog import DagCostModel, EGraph, Expr, StringLike, union
+import jax, jax.numpy as jnp, scipy.optimize
+import _rime
 from dew._cache import ALGEBRA
-from dew.algebra import extract
+from dew.algebra import cost, engine, extract, setting, terms
 
 # A function of the extraction's, its code changed (`CHANGED_CODE`'s, `CHANGED_AS` where named): the class or
 # module it is of given it.
@@ -90,43 +90,35 @@ if (changed := os.environ.get("CHANGED_FUNCTION")):
     setattr(getattr(extract, owner) if owner else extract, function,
             getattr(changed_code, os.environ.get("CHANGED_AS", function)))
 
-@dataclasses.dataclass(frozen=True, order=True)
-class Price:
-    value: float
-    def __add__(self, other):
-        return Price(self.value + other.value)
-    def levels(self):
-        return (extract.Level(added=self.value),)
-
-class Value(Expr):
-    def __init__(self, name: StringLike) -> None: ...
-    def joined(self, a: "Value", b: "Value", c: "Value") -> "Value": ...
-
 programs = []
 solve = scipy.optimize.milp
 
-def milp(cost, *, constraints, integrality, bounds, options):
+def milp(cost_vec, *, constraints, integrality, bounds, options):
     matrix, lower, upper = constraints
     digest = hashlib.sha256()
-    for array in (cost, matrix.data, matrix.indices, matrix.indptr, lower, upper, integrality, *bounds):
+    for array in (cost_vec, matrix.data, matrix.indices, matrix.indptr, lower, upper, integrality, *bounds):
         digest.update(memoryview(array.astype(float, copy=False).tobytes()))
     programs.append(digest.hexdigest())
-    return solve(cost, constraints=constraints, integrality=integrality, bounds=bounds, options=options)
+    return solve(cost_vec, constraints=constraints, integrality=integrality, bounds=bounds, options=options)
 
 scipy.optimize.milp = milp
-graph = EGraph()
-leaves = [Value(name) for name in "abcd"]
-for name, leaf in zip("abcd", leaves):
-    graph.register(union(leaf).with_(Value(name + "'")))
-root = leaves[0].joined(leaves[1], leaves[2], leaves[3])
-graph.register(root, union(root).with_(leaves[3].joined(leaves[2], leaves[1], leaves[0])))
-model = DagCostModel(marginal_cost=lambda _, node: Price(1.0), identity=Price(0.0))
+closed = jax.make_jaxpr(lambda a, b, c, d: (a + b) + (c + d))(
+    *(jax.ShapeDtypeStruct((16,), jnp.float32) for _ in range(4)))
+region = terms.region(closed)
+target = setting.target("sm90")
+leaves, params = cost.region_payload(region, target)
+program_src, equations, depth = engine.emit_bundle(region)
+# Force branch-and-bound budget=0 so the production Rust SparseMilpBase -> HiGHS + verdict store path runs.
+raw = _rime.algebra_saturate_and_extract(
+    program_src, equations, depth, ["identities"], target, "fused", leaves, params,
+    exact=True, exact_step_budget=0,
+)
 # A time limit as its argument names one: another option of its solves (`extract.oracle`).
 limited = (("time_limit", float(sys.argv[1])),) if len(sys.argv) > 1 else ()
 with ALGEBRA(dataclasses.replace(ALGEBRA.value, oracle=(*ALGEBRA.value.oracle, *limited))):
-    form, price = extract.extracted(graph, root, model)
+    form, levels, *_ = extract.resolve_outcome(raw, exact=True)
 from dew.algebra import records
-print(json.dumps([programs, str(form), price.value, records.verdicts()]))
+print(json.dumps([programs, repr(form), float(levels[0]["valued"]), records.verdicts()]))
 """
 
 
@@ -162,7 +154,7 @@ def _ran_in_a_process(store, *arguments, seed: str = "1", changed: tuple[str, Pa
 
 CHANGED_CODE = '''from dew.algebra import extract
 
-_solved_before, _least_before = extract._solved, extract._Program._least
+_solved_before, _build_before = extract._solved, extract._build_level_problem
 
 
 def _solved(*arguments):
@@ -170,9 +162,9 @@ def _solved(*arguments):
     return _solved_before(*arguments)
 
 
-def _least(self, objective):
-    """The program's statement (`extract._Program._least`), its code changed and its behaviour not."""
-    return _least_before(self, objective)
+def _build_level_problem(*arguments):
+    """The level constraint builder, its code changed and its behaviour not."""
+    return _build_before(*arguments)
 
 
 # The verdict's writer as a sourceless import holds it: its code runs, its source is nowhere to read.
@@ -201,7 +193,7 @@ def test_an_exact_extractions_verdict_is_read_only_where_its_solve_would_be_the_
     assert _extracted_in_a_process(store, "1e6")[0] == programs
     assert _extracted_in_a_process(tmp_path / "elsewhere")[0] == programs
     assert _extracted_in_a_process(store, changed=("_solved", tmp_path))[0] == programs
-    assert _extracted_in_a_process(store, changed=("_Program._least", tmp_path)) == [[], form, price]
+    assert _extracted_in_a_process(store, changed=("_build_level_problem", tmp_path)) == [[], form, price]
     kept = sorted((store / "verdicts").iterdir())
     unsourced = _ran_in_a_process(store, changed=("_solved", tmp_path), changed_as="_solved_unsourced")
     assert unsourced == [*made, {"unkeyable": cold["solved"]}]

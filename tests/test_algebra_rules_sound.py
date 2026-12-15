@@ -13,12 +13,15 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import sympy
-from egglog import EGraph, Ruleset, String, Vec, declarations as decl, i64, set_
 from jax import lax
 from reference_error import assert_as_exact
 from sympy.core.sympify import sympify
 
-from dew.algebra import carry, cost, engine, rules, terms
+import _rime
+from dew._rime.algebra import ProgramBuilder, Term, shape_sexpr
+from dew.algebra import engine, rules, terms
+
+_TERM_METHOD = {op: name for name, op in Term._CONSTRUCTOR_OPS.items()}
 
 SHAPES = ((), (2,), (3,), (2, 3), (3, 2), (2, 2), (2, 3, 2), (2, 2, 3))
 DOTS = ({"dimension_numbers": (((1,), (0,)), ((), ()))},
@@ -111,16 +114,13 @@ def _summed(name: str, params, left, right, *side):
     return tuple((left, right)[side[0]][axis] for axis in permutation)
 
 
-TERM_METHODS = frozenset(form.constructor for form in terms.WRITTEN.values())
+TERM_METHODS = frozenset(form.constructor for form in terms.WRITTEN.values()) | {
+    "held", "stepped", "merged", "finished"
+}
 
 
-def _inner(expr):
-    """`expr` unwrapped of its type."""
-    return expr.expr if isinstance(expr, decl.TypedExprDecl) else expr
-
-
-def _sides(fact):
-    return (fact.left, fact.right) if hasattr(fact, "left") else fact.exprs
+def _sides(fact: dict) -> tuple[dict, dict]:
+    return fact["lhs"], fact["rhs"]
 
 
 class Evaluated:
@@ -130,30 +130,38 @@ class Evaluated:
     def __init__(self, arrays: dict, params: dict, symbolic: bool):
         self.arrays, self.params, self.bound, self.symbolic = arrays, params, {}, symbolic
 
-    def value(self, expr):
-        if isinstance(expr, decl.TypedExprDecl):
-            return self.value(expr.expr)
-        if isinstance(expr, decl.UnboundVarDecl):
+    def value(self, expr: dict):
+        kind = expr["kind"]
+        if kind == "var":
+            name = expr["name"]
             for held in (self.arrays, self.params, self.bound):
-                if expr.name in held:
-                    return held[expr.name]
-            raise KeyError(expr.name)
-        if isinstance(expr, decl.LitDecl):
-            return expr.value
-        if isinstance(expr, decl.CallDecl):
+                if name in held:
+                    return held[name]
+            raise KeyError(name)
+        if kind in ("int", "float", "str"):
+            return expr["value"]
+        if kind == "call":
             return self.call(expr)
-        raise TypeError(f"no value of a {type(expr).__name__}")
+        raise TypeError(f"no value of a {kind!r}")
 
-    def call(self, expr):
-        ref, args = expr.callable, expr.args
-        if isinstance(ref, decl.MethodRef):
-            return self.method(ref.method_name, args)
-        name = ref.ident.name if hasattr(ref, "ident") else ref.class_ident.name
-        if isinstance(ref, decl.InitRef):
+    def call(self, expr: dict):
+        op, args = expr["op"], expr["args"]
+        if op in _TERM_METHOD:
+            return self.method(_TERM_METHOD[op], args)
+        if op == "vec-of":
             return tuple(self.value(arg) for arg in args)
-        if isinstance(ref, decl.ClassMethodRef):
+        if op == "vec-empty":
             return ()
-        return self.function(name, args)
+        if op == "vec-get":
+            return self.value(args[0])[self.value(args[1])]
+        if op == "vec-length":
+            return len(self.value(args[0]))
+        if op == "vec-remove":
+            vec, idx = self.value(args[0]), self.value(args[1])
+            return tuple(size for index, size in enumerate(vec) if index != idx)
+        if op in ("+", "max", "<="):
+            return MAGNITUDE
+        return self.function(op, args)
 
     def method(self, name: str, args):
         values = [self.value(arg) for arg in args]
@@ -166,6 +174,8 @@ class Evaluated:
         return found
 
     def _method(self, name: str, values: list):
+        if name in ("held", "stepped", "merged", "finished"):
+            return values[0]
         if name == "binary":
             x, op, y, _ = values
             return _binary(op, x, y)
@@ -213,21 +223,13 @@ class Evaluated:
             # XLA's clamp: the minimum of its upper bound and the maximum of its operand and lower bound.
             lower, operand, upper = values
             return _binary("min", _binary("max", operand, lower), upper)
-        if name in ("__getitem__",):
-            return values[0][values[1]]
-        if name == "length":
-            return len(values[0])
-        if name == "remove":
-            return tuple(size for index, size in enumerate(values[0]) if index != values[1])
-        if name in ("__add__", "max", "__le__"):
-            return MAGNITUDE
         raise TypeError(f"no method {name}")
 
     def function(self, name: str, args):
         if name in RANGE_FACTS:
             return MAGNITUDE
         values = [self.value(arg) for arg in args]
-        if name == "dtype":
+        if name in ("dtype", "param_dtype"):
             # The symbolic operands are widened for solving; both sides instantiate the float32 law.
             return "float32"
         if name == "shape":
@@ -271,17 +273,16 @@ class Evaluated:
             return True
         raise TypeError(f"no function {name}")
 
-    def holds(self, fact) -> bool:
+    def holds(self, fact: dict) -> bool:
         """Whether `fact`, a condition, holds, binding a variable it names."""
-        if isinstance(fact, decl.ExprFactDecl):
-            found = self.value(fact.typed_expr)
+        if fact["kind"] == "expr":
+            found = self.value(fact["expr"])
             return True if found is MAGNITUDE else bool(found)
         left, right = _sides(fact)
         for side, other in ((left, right), (right, left)):
-            named = _inner(side)
-            if isinstance(named, decl.UnboundVarDecl) and not any(
-                    named.name in held for held in (self.arrays, self.params, self.bound)):
-                self.bound[named.name] = self.value(other)
+            if side["kind"] == "var" and not any(
+                    side["name"] in held for held in (self.arrays, self.params, self.bound)):
+                self.bound[side["name"]] = self.value(other)
                 return True
         found, other = self.value(left), self.value(right)
         if found is MAGNITUDE or other is MAGNITUDE:
@@ -291,71 +292,68 @@ class Evaluated:
         return found == other
 
 
-SETS = {name: entry.ruleset for name, entry in rules.qualified().items()}
-SETS.update(facts=rules.FACTS, carried=carry.CARRIED.ruleset, carrying=carry.CARRYING)
+_ALL_AST = {rs["name"]: rs for rs in _rime.algebra_rulesets_ast()}
+_ALL_AST["facts"] = _rime.algebra_facts_ruleset_ast()
+SETS = {name: _ALL_AST[name] for name in (*rules.qualified(), "facts", "carried", "carrying")}
 
 
-def _parts(rule) -> tuple:
+def _parts(rule: dict) -> tuple:
     """A rule's matched term, its conditions and its actions: a rewrite's sides as a match and a union."""
-    if isinstance(rule, (decl.RewriteDecl, decl.BiRewriteDecl)):
-        return ("", rule.lhs), list(rule.conditions), [("union", rule.rhs)]
+    if rule["kind"] in ("rewrite", "birewrite"):
+        return ("", rule["lhs"]), list(rule["when"]), [("union", rule["rhs"])]
     matched, conditions = None, []
-    for fact in rule.body:
-        if matched is None and not isinstance(fact, decl.ExprFactDecl):
+    for fact in rule["facts"]:
+        if matched is None and fact["kind"] == "eq":
             left, right = _sides(fact)
-            named = _inner(left)
-            if isinstance(named, decl.UnboundVarDecl) and _is_term(right):
-                matched = named.name, right
+            if left["kind"] == "var" and _is_term(right):
+                matched = left["name"], right
                 continue
         conditions.append(fact)
     actions = []
-    for action in rule.head:
-        if isinstance(action, decl.UnionDecl):
-            actions.append(("union", action.rhs))
-        elif isinstance(action, decl.SetDecl):
+    for action in rule["actions"]:
+        if action["kind"] == "union":
+            actions.append(("union", action["rhs"]))
+        elif action["kind"] == "set":
             actions.append(("set", action))
         else:
-            actions.append(("do", action.typed_expr))
+            actions.append(("do", action["expr"]))
     return matched, conditions, actions
 
 
-def _is_term(expr) -> bool:
-    """Whether `expr` is a term's call (a `Term` method)."""
-    inner = _inner(expr)
-    return isinstance(inner, decl.CallDecl) and isinstance(inner.callable, decl.MethodRef) and (
-        inner.callable.ident.name == "Term")
+def _is_term(expr: dict) -> bool:
+    """Whether `expr` is a term's call (a `Term` constructor)."""
+    return expr["kind"] == "call" and expr["op"] in _TERM_METHOD
 
 
-def _variables(expr, found: dict) -> dict:
+def _variables(expr: dict, found: dict) -> dict:
     """Each variable `expr` reads, by its role: a term's, an operation's name (by the method naming it), a
     reduction's axes, or a parameter's of a product, a broadcast, a transpose or an elementwise equation."""
-    inner = _inner(expr)
-    if isinstance(inner, decl.UnboundVarDecl):
-        found.setdefault(inner.name, "term")
+    if expr["kind"] == "var":
+        found.setdefault(expr["name"], "term")
         return found
-    if not isinstance(inner, decl.CallDecl):
+    if expr["kind"] != "call":
         return found
-    args = [_inner(arg) for arg in inner.args]
-    if isinstance(inner.callable, decl.MethodRef) and inner.callable.ident.name == "Term":
-        method = inner.callable.method_name
+    op, args = expr["op"], expr["args"]
+    if op in _TERM_METHOD:
+        method = _TERM_METHOD[op]
         role = {"dot": "dot", "binary": "elementwise", "unary": "elementwise", "convert": "elementwise",
-                "compare": "elementwise", "reduce": "elementwise"}.get(method)
+                "compare": "elementwise", "reduce": "elementwise", "held": "axis"}.get(method)
         if method == "shaped":
             kind = args[1]
-            role = ({"broadcast_in_dim": "broadcast", "transpose": "transpose"}[kind.value]
-                    if isinstance(kind, decl.LitDecl) else "layout")
+            role = ({"broadcast_in_dim": "broadcast", "transpose": "transpose"}[kind["value"]]
+                    if kind["kind"] == "str" else "layout")
         named = {"binary": 1, "compare": 1, "unary": 1, "reduce": 1, "shaped": 1}.get(method)
         for place, arg in enumerate(args):
-            if not isinstance(arg, decl.UnboundVarDecl):
+            if arg["kind"] != "var":
                 _variables(arg, found)
             elif place == len(args) - 1 and role:
-                found[arg.name] = role
+                found[arg["name"]] = role
             elif place == named:
-                found[arg.name] = f"{method} name"
+                found[arg["name"]] = f"{method} name"
             elif method == "reduce" and place == 2:
-                found[arg.name] = "axes"
+                found[arg["name"]] = "axes"
             else:
-                found.setdefault(arg.name, "term")
+                found.setdefault(arg["name"], "term")
         return found
     for arg in args:
         _variables(arg, found)
@@ -367,12 +365,12 @@ def _free(conditions, roles: dict, matched: str) -> set[str]:
     bound = set(roles) | {matched}
     used = {}
     for fact in conditions:
-        if isinstance(fact, decl.ExprFactDecl):
-            _variables(fact.typed_expr, used)
+        if fact["kind"] == "expr":
+            _variables(fact["expr"], used)
         else:
             for side in _sides(fact):
-                if isinstance(variable := _inner(side), decl.UnboundVarDecl):
-                    bound.add(variable.name)
+                if side["kind"] == "var":
+                    bound.add(side["name"])
                 else:
                     _variables(side, used)
     return used.keys() - bound
@@ -427,15 +425,14 @@ def _named(conditions, fact: str) -> set[str]:
     """The terms `conditions` ask `fact` of (`unit`: be the literal 1; `positive_scale`: be past zero)."""
     found = set()
     for condition in conditions:
-        inner = _inner(condition.typed_expr) if isinstance(condition, decl.ExprFactDecl) else None
-        named = getattr(inner.callable, "ident", None) if isinstance(inner, decl.CallDecl) else None
-        if isinstance(inner, decl.CallDecl) and named is not None and named.name == fact:
-            argument = _inner(inner.args[0])
-            if fact == "counting_sum" and isinstance(argument, decl.CallDecl):
-                argument = _inner(argument.args[0])
-            if not isinstance(argument, decl.UnboundVarDecl):
+        inner = condition["expr"] if condition["kind"] == "expr" else None
+        if inner is not None and inner["kind"] == "call" and inner["op"] == fact:
+            argument = inner["args"][0]
+            if fact == "counting_sum" and argument["kind"] == "call":
+                argument = argument["args"][0]
+            if argument["kind"] != "var":
                 raise TypeError(f"expected a variable for {fact}, got {argument}")
-            found.add(argument.name)
+            found.add(argument["name"])
     return found
 
 
@@ -458,25 +455,23 @@ def _positive(conditions, pattern) -> set[str]:
             | _named(conditions, "positive") | _logged(pattern))
 
 
-def _logged(expr) -> set[str]:
-    call = _inner(expr)
-    if not isinstance(call, decl.CallDecl):
+def _logged(expr: dict) -> set[str]:
+    if expr["kind"] != "call":
         return set()
-    if (isinstance(call.callable, decl.MethodRef) and call.callable.method_name == "unary"
-            and getattr(_inner(call.args[1]), "value", None) == "log"):
-        return {name for name, role in _variables(call.args[0], {}).items() if role == "term"}
-    return set().union(*map(_logged, call.args))
+    if (expr["op"] == "TermUnary" and expr["args"][1]["kind"] == "str"
+            and expr["args"][1]["value"] == "log"):
+        return {name for name, role in _variables(expr["args"][0], {}).items() if role == "term"}
+    return set().union(*map(_logged, expr["args"]))
 
 
-def _converts(expr) -> bool:
+def _converts(expr: dict) -> bool:
     """Whether `expr` holds a conversion (`Term.convert`): its formats are exercised at the narrow floats
     (`terms.WIDENED`), where a conversion to float32 and back is not the identity it is at float32."""
-    call = _inner(expr)
-    if not isinstance(call, decl.CallDecl):
+    if expr["kind"] != "call":
         return False
-    if isinstance(call.callable, decl.MethodRef) and call.callable.method_name == "convert":
+    if expr["op"] == "TermConvert":
         return True
-    return any(map(_converts, call.args))
+    return any(map(_converts, expr["args"]))
 
 
 def _extreme(x: np.ndarray, axes, monoid: str, *, symbolic: bool) -> np.ndarray:
@@ -504,21 +499,21 @@ def _ordered(expression):
         yield decided
 
 
-def _set_name(action) -> str:
+def _set_name(action: dict) -> str:
     """The function a `set` action writes."""
-    return action.call.callable.ident.name
+    return action["func"]
 
 
 def _bound(conditions) -> dict:
     """Each variable a rule's conditions bind, by the expression they bind it to (`Evaluated.holds`)."""
     found: dict = {}
     for fact in conditions:
-        if isinstance(fact, decl.ExprFactDecl):
+        if fact["kind"] == "expr":
             continue
         left, right = _sides(fact)
         for side, other in ((left, right), (right, left)):
-            if isinstance(variable := _inner(side), decl.UnboundVarDecl):
-                found.setdefault(variable.name, other)
+            if side["kind"] == "var":
+                found.setdefault(side["name"], other)
                 break
     return found
 
@@ -535,11 +530,10 @@ class Traced(Evaluated):
                       if not isinstance(value, np.ndarray)}
         self.named = named
 
-    def value(self, expr):
-        inner = _inner(expr)
-        if isinstance(inner, decl.UnboundVarDecl) and not any(
-                inner.name in held for held in (self.arrays, self.params, self.bound)):
-            return self.value(self.named[inner.name])
+    def value(self, expr: dict):
+        if expr["kind"] == "var" and not any(
+                expr["name"] in held for held in (self.arrays, self.params, self.bound)):
+            return self.value(self.named[expr["name"]])
         return super().value(expr)
 
     def _method(self, name: str, values: list):
@@ -575,34 +569,34 @@ class Traced(Evaluated):
         return super()._method(name, values)
 
 
-def _power(expr, bound, powers: dict, evaluated: Evaluated) -> int:
+def _power(expr: dict, bound, powers: dict, evaluated: Evaluated) -> int:
     """A stated power's value: each term's `log2_bound` its assigned power, `log2_of(n)` `ceil(log2 n)`."""
-    inner = _inner(expr)
-    if isinstance(inner, decl.LitDecl):
-        return inner.value
-    if isinstance(inner, decl.UnboundVarDecl):
-        return _power(bound[inner.name], bound, powers, evaluated)
-    ref, args = inner.callable, inner.args
-    if isinstance(ref, decl.MethodRef):
+    kind = expr["kind"]
+    if kind == "int":
+        return expr["value"]
+    if kind == "var":
+        return _power(bound[expr["name"]], bound, powers, evaluated)
+    op, args = expr["op"], expr["args"]
+    if op in ("+", "max"):
         values = [_power(arg, bound, powers, evaluated) for arg in args]
-        return {"__add__": sum, "max": max}[ref.method_name](values)
-    if ref.ident.name == "log2_bound":
-        return powers[args[0].expr.name]
-    if ref.ident.name == "log2_of":
+        return {"+": sum, "max": max}[op](values)
+    if op == "log2_bound":
+        return powers[args[0]["name"]]
+    if op == "log2_of":
         return max(int(evaluated.value(args[0])) - 1, 0).bit_length()
-    if ref.ident.name == "sum_length":
-        reduced = _inner(args[0])
-        operand, axes = evaluated.value(reduced.args[0]), evaluated.value(reduced.args[2])
+    if op == "sum_length":
+        reduced = args[0]
+        operand, axes = evaluated.value(reduced["args"][0]), evaluated.value(reduced["args"][2])
         return max(math.prod(np.shape(operand)[axis] for axis in axes) - 1, 0).bit_length()
-    if ref.ident.name == "contracted_length":
+    if op == "contracted_length":
         # The elements each output of the product sums: its left operand's contracted axes.
-        product = _inner(args[0])
-        (contracting, _), _ = evaluated.value(product.args[2])["dimension_numbers"]
-        length = math.prod(np.shape(evaluated.value(product.args[0]))[axis] for axis in contracting)
-        return max(length - 1, 0).bit_length() + _mode_power(evaluated.value(product.args[2]))
-    if ref.ident.name == "mode_power":
+        product = args[0]
+        (contracting, _), _ = evaluated.value(product["args"][2])["dimension_numbers"]
+        length = math.prod(np.shape(evaluated.value(product["args"][0]))[axis] for axis in contracting)
+        return max(length - 1, 0).bit_length() + _mode_power(evaluated.value(product["args"][2]))
+    if op == "mode_power":
         return _mode_power(evaluated.value(args[0]))
-    raise TypeError(ref.ident.name)
+    raise TypeError(op)
 
 
 def _mode_power(params) -> int:
@@ -617,18 +611,24 @@ def _mode_power(params) -> int:
 def _shape_fact(matched, conditions, actions):
     if matched is None:
         # A value is a matrix exactly when the array has two axes.
+        header = _rime.algebra_term_header([])
         for shape in SHAPES:
-            graph = EGraph()
-            term = terms.Term.leaf(i64(0))
-            graph.register(set_(rules.shape(term)).to(Vec[i64](*(i64(extent) for extent in shape))))
-            graph.run(rules.FACTS.saturate())
-            assert graph.check_bool(rules.matrix(term)) == (np.ones(shape).ndim == 2), shape
+            session = _rime.RimeEGraph(header)
+            try:
+                builder = ProgramBuilder()
+                term = terms.Term.leaf(0)
+                builder.emit_set("shape", (term,), shape_sexpr(shape))
+                session.run(builder.build())
+                session.run("(run-schedule (saturate facts))")
+                assert session.check(f"(matrix {builder.handle_of(term)})") == (np.ones(shape).ndim == 2), shape
+            finally:
+                session.close()
         return
     proven = False
     for evaluated, value in _instantiations(matched, conditions, symbolic=False):
         for kind, action in actions:
             if kind == "set":
-                assert tuple(evaluated.value(action.rhs)) == np.shape(value)
+                assert tuple(evaluated.value(action["rhs"])) == np.shape(value)
         proven = True
     assert proven, "no admissible shapes"
 
@@ -659,20 +659,26 @@ def _dtypes(dtype):
     with jax.enable_x64(new_val=True):
         region = terms.region(jax.make_jaxpr(layer)(jax.ShapeDtypeStruct((4, 8), dtype),
                                                     jax.ShapeDtypeStruct((8, 4), dtype)))
-    graph = EGraph()
-    facts = []
-    for term, _ in region.shapes:
-        if terms.key(term) in region.literal_keys or terms.args_of(term, terms.Term.leaf) is not None:
-            facts.append(set_(rules.dtype(term)).to(String(np.dtype(region.dtypes[terms.key(term)]).name)))
-    graph.register(*facts, *(term for term, _ in region.shapes),
-                   *(fact for i, (primitive, params) in enumerate(region.params)
-                     if (fact := engine.dtype_parameter(region, i, primitive, params)) is not None))
-    graph.run(rules.FACTS.saturate())
-    for term, _ in region.shapes:
-        assert cost.dtype_of(graph, term) == region.dtypes[terms.key(term)], (dtype, term)
+    session = _rime.RimeEGraph(_rime.algebra_term_header([]))
+    try:
+        builder = ProgramBuilder()
+        for term, _ in region.shapes:
+            builder.bind(term)
+            if terms.key(term) in region.literal_keys or terms.args_of(term, terms.Term.leaf) is not None:
+                builder.emit_set("dtype", (term,), np.dtype(region.dtypes[terms.key(term)]).name)
+        for i, (primitive, params) in enumerate(region.params):
+            if (dt_name := engine.dtype_parameter(region, i, primitive, params)) is not None:
+                builder.emit_set("param_dtype", (i,), dt_name)
+        session.run(builder.build())
+        session.run("(run-schedule (saturate facts))")
+        for term, _ in region.shapes:
+            expected = np.dtype(region.dtypes[terms.key(term)]).name
+            assert session.check(f'(= (dtype {builder.handle_of(term)}) "{expected}")'), (dtype, term, expected)
+    finally:
+        session.close()
 
 
-def _magnitude(action, evaluated, matched, conditions):
+def _magnitude(action: dict, evaluated, matched, conditions):
     """A rewrite's new intermediate fits the range it publishes under every assignment of its inputs' bounds
     (a counting sum's operands bounded by one), all read from one traced region, each assignment's operands
     its own."""
@@ -685,14 +691,14 @@ def _magnitude(action, evaluated, matched, conditions):
 
     def compute(*operands):
         return [Traced(evaluated, dict(zip(names, operands[at:at + len(names)], strict=True)), bound).value(
-            action.call.args[0]) for at in range(0, len(operands), len(names))]
+            action["args"][0]) for at in range(0, len(operands), len(names))]
 
     inputs = [jax.ShapeDtypeStruct(evaluated.arrays[name].shape, jnp.float32) for name in names]
     shapes = inputs * len(assignments)
     limits = {at: 2.0 ** power for at, power in enumerate(itertools.chain(*assignments))}
     proof = terms.analyze(jax.make_jaxpr(compute)(*shapes), limits)
     for required, powers in zip(proof.output_bounds(), assignments, strict=True):
-        stated = _power(action.rhs, bound, dict(zip(names, powers, strict=True)), evaluated)
+        stated = _power(action["rhs"], bound, dict(zip(names, powers, strict=True)), evaluated)
         assert required is not None and stated >= required, (stated, required, powers)
 
 
@@ -730,8 +736,7 @@ def _on_par(label, matched, conditions, unions, admitted, both):
     # Bind their actual parameter slots, including the return to the source dtype.
     rounds = _named(conditions, "exact_roundtrip")
     narrow = {name for name, expr in named.items()
-              if isinstance(call := _inner(expr), decl.CallDecl)
-              and getattr(getattr(call.callable, "ident", None), "name", None) == "narrowed"}
+              if expr["kind"] == "call" and expr["op"] == "narrowed"}
 
     def draw(seed, dtype):
         rng = np.random.default_rng(seed)
@@ -758,15 +763,15 @@ def _on_par(label, matched, conditions, unions, admitted, both):
         for name in narrow:
             wide.bound[name] = dtype
         for name in rounds:
-            outer = _inner(named[name])
-            if not isinstance(outer, decl.CallDecl) or not isinstance(
-                    inner := _inner(outer.args[0]), decl.CallDecl):
+            outer = named[name]
+            if outer["kind"] != "call" or outer["args"][0]["kind"] != "call":
                 raise TypeError("a round trip needs two conversions")
+            inner = outer["args"][0]
             for cast, target in ((inner, jnp.float32), (outer, dtype)):
-                slot = _inner(cast.args[1])
-                if not isinstance(slot, decl.UnboundVarDecl):
+                slot = cast["args"][1]
+                if slot["kind"] != "var":
                     raise TypeError("a conversion needs a dtype parameter")
-                wide.params[slot.name] = target
+                wide.params[slot["name"]] = target
         drawn = functools.partial(draw, dtype=dtype)
         case = f"{label} {jnp.dtype(dtype).name}"
         left = side(matched[1])
@@ -799,11 +804,11 @@ def _check_rule(name, index, rule):
     reader = None
     if name == "carrying":
         dependency, = conditions
-        source = _inner(_sides(dependency)[0])
-        if not isinstance(source, decl.CallDecl) or not isinstance(
-                operand := _inner(source.args[0]), decl.UnboundVarDecl):
+        left_side, right_side = _sides(dependency)
+        source = left_side if left_side["kind"] == "call" else right_side
+        if source["kind"] != "call" or source["args"][0]["kind"] != "var":
             raise TypeError(f"no operand of {dependency}")
-        reader = operand.name
+        reader = source["args"][0]["name"]
     largest = None
     size = ()
     for number, (evaluated, value) in enumerate(_instantiations(matched, conditions, symbolic=True)):
@@ -823,7 +828,7 @@ def _check_rule(name, index, rule):
                 _magnitude(action, evaluated, matched, conditions)
     assert largest is not None, label
     if unions:
-        _on_par(label, matched, conditions, unions, largest, isinstance(rule, decl.BiRewriteDecl))
+        _on_par(label, matched, conditions, unions, largest, rule["kind"] == "birewrite")
 
 
 @pytest.mark.parametrize("name", SETS)
@@ -832,7 +837,6 @@ def test_each_rule_holds_at_its_admitted_shapes(name):
         for dtype in DTYPES:
             _dtypes(dtype)
     group = SETS[name]
-    if not isinstance(group, Ruleset):
-        raise TypeError(f"{name} contains a schedule instead of rule declarations")
-    for index, rule in enumerate(group.__egg_ruleset__.rules):
+    all_rules = [rule for family in group["families"] for rule in family["rules"]]
+    for index, rule in enumerate(all_rules):
         _check_rule(name, index, rule)
