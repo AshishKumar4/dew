@@ -138,6 +138,36 @@ def test_a_marked_span_no_statement_holds_is_traced_at_each_call_and_counted():
         assert (made, records.spans()) == ([2.0, 2.0], {"unkeyed": 2})
 
 
+def test_a_marked_span_reading_a_manual_axis_is_held_for_its_next_call():
+    """A marked span reading its index along a manual mesh axis (`jax.lax.axis_index`, its program's named
+    axis effect, as an expert layer's spans in a manual region read theirs) is held for its next call under
+    that mesh, computing by the index, never traced afresh at each call (`records.spans`)."""
+    from jax.sharding import PartitionSpec as P
+
+    from dew.algebra import records
+    from dew.nn import derivatives
+    from dew.nn.derivative_kinds import Algebra
+
+    def indexed(x):
+        return x + jax.lax.axis_index("expert").astype(x.dtype)
+
+    span = derivatives.marked(Algebra(), indexed)
+    mesh = jax.make_mesh((1,), ("expert",))
+
+    def run() -> list[float]:
+        """The span's values, its caller traced afresh at each run (a new function)."""
+        mapped = jax.shard_map(lambda value: span(value), mesh=mesh, in_specs=P("expert"),
+                               out_specs=P("expert"))
+        return np.asarray(jax.jit(mapped)(jnp.full((4,), 2.0, jnp.float32))).tolist()
+
+    before = set(derivatives._SPANS.held)
+    with records.scope():
+        assert (run(), run()) == ([2.0] * 4, [2.0] * 4)
+        assert records.spans() == {}, records.spans()
+    held = [derivatives._SPANS.held[key][0] for key in set(derivatives._SPANS.held) - before]
+    assert held and all(entry is not None for entry in held), held
+
+
 @pytest.mark.parametrize("copied", [False, True], ids=["under its caller's table", "under its copy"])
 def test_a_marked_span_binding_its_own_table_holds_on_the_table_it_was_called_under(copied):
     """A marked span reading a parameter's axes under its caller's table, or under a copy of it it binds

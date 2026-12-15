@@ -32,11 +32,12 @@ StoredOutcome = Literal["hit", "miss", "unstorable"]
 derived afresh past an entry that failed to read, or derived afresh and not written (a program or a value
 its key or codec does not state)."""
 
-SpanOutcome = Literal["unkeyed", "identified", "undeclared"]
+SpanOutcome = Literal["unkeyed", "unheld", "identified", "undeclared"]
 """A marked span that falls short of being shared (`dew.nn.derivatives`): traced at each call, no statement
-holding its function (`_span_key`); a protected statement keyed by its identity alone, so no equal one shares
-its span (`Statement.key`); or a protected span's statics no statement holds, its declaration left out
-(`_called`). Each keeps its result right and loses work, so each is counted where the records are read."""
+holding its function (`_span_key`) or its program one no later call may take (`_holdable`); a
+protected statement keyed by its identity alone, so no equal one shares its span (`Statement.key`); or a
+protected span's statics no statement holds, its declaration left out (`_called`). Each keeps its result
+right and loses work, so each is counted where the records are read."""
 
 VerdictOutcome = Literal["held", "solved", "refused", "unkeyable"]
 """An exact extraction's integer program at its solve (`dew.algebra.extract._solved`): its verdict read from

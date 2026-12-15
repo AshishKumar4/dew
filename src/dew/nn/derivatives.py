@@ -40,6 +40,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax._src import util as jax_util
 from jax._src.ad_checkpoint import name_p
+from jax._src.core import InternalMutableArrayEffect, NamedAxisEffect
 from jax.ad_checkpoint import checkpoint_name
 from jax.core import Tracer, eval_context, eval_jaxpr
 from jax.custom_derivatives import CustomVJPPrimal, SymbolicZero, zero_from_primal
@@ -1094,11 +1095,21 @@ SPAN_CONSTANTS_HELD = 1 << 20
 array (a model's weights) is traced at each call rather than pinning its buffers."""
 
 
+HELD_EFFECTS = (NamedAxisEffect, InternalMutableArrayEffect)
+"""The effects a held span's program may have (`_holdable`), each its trace's alike wherever its key is:
+a named axis's (a collective's or an axis index's over a manual or mapped axis, which JAX's axis environment
+and abstract mesh in the key's trace context hold, `options.trace_context`) and an array made and consumed
+within it (a kernel's scratch). Traced at each call, an expert layer's spans in a manual region were
+retraced 328 times a 12-layer frontier step."""
+
+
 def _holdable(closed) -> bool:
     """Whether a marked span's traced program may be held for its next call (`_SPANS`): none that closes over
-    the enclosing trace's values (that trace's alone), none with effects (a callback's function is the one
-    its first trace made), and none whose constants pass `SPAN_CONSTANTS_HELD` bytes."""
-    if closed.effects or any(isinstance(const, Tracer) for const in closed.consts):
+    the enclosing trace's values (that trace's alone), none with an effect but those its key holds alike
+    (`HELD_EFFECTS`; a callback's function is the one its first trace made), and none whose constants pass
+    `SPAN_CONSTANTS_HELD` bytes."""
+    if (any(not isinstance(effect, HELD_EFFECTS) for effect in closed.effects)
+            or any(isinstance(const, Tracer) for const in closed.consts)):
         return False
     return sum(math.prod(var.aval.shape) * var.aval.dtype.itemsize
                for var in closed.jaxpr.constvars) <= SPAN_CONSTANTS_HELD
@@ -1126,7 +1137,10 @@ def _traced_span(key: Hashable | None, trace: Callable, returned: dict) -> tuple
         closed, record = recorded(trace)
         fresh["traced"] = _HeldSpan(closed, returned["structure"], returned["zeros"], record)
         # A program that may not be held is kept as none (`_holdable`), so no later call takes it.
-        return fresh["traced"] if _holdable(closed) else None
+        if _holdable(closed):
+            return fresh["traced"]
+        records.record_span("unheld")
+        return None
 
     entry = _cache.holding(_SPANS.held, key, made, SPANS_HELD)
     # A trace made here is this call's, held or not; a held one taken is its first trace's. One held as none
