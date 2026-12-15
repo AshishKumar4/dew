@@ -279,14 +279,23 @@ def device_flags(devices: int, flags: str | None = None) -> str:
     return f"{without_flags(given, count)} {count}={devices}".strip()
 
 
+VOTE_TIMEOUT_MS = 240_000
+"""How long a worker waits on its peers' statements of what their persistent compilation caches hold before
+JAX's own error names the program and vote it waited on (`jax_agree_cache_reads_between_hosts_timeout_ms`,
+whose 20 minutes outlast a pool's 600 s without progress, which kills its ranks with no such word: row
+16850, two ranks each waiting in a vote on `jit_step`)."""
+
+
 def worker_env(devices: int) -> dict[str, str]:
     """This checkout's source, `devices` CPU devices (`device_flags`) and faulthandler in each worker, which
     reaches this host's own servers (a test's, `serving`) past any proxy its environment names: so a worker
-    reading one needs no environment of its own, and runs on a shared pool (`shares`)."""
+    reading one needs no environment of its own, and runs on a shared pool (`shares`). Its cache votes wait
+    `VOTE_TIMEOUT_MS`."""
     loopback = {name: ",".join(filter(None, (os.environ.get(name), "127.0.0.1")))
                 for name in ("NO_PROXY", "no_proxy")}
     return {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(REPO_ROOT / "src"),
-            "PYTHONFAULTHANDLER": "1", "XLA_FLAGS": device_flags(devices), **loopback}
+            "PYTHONFAULTHANDLER": "1", "XLA_FLAGS": device_flags(devices),
+            "JAX_AGREE_CACHE_READS_BETWEEN_HOSTS_TIMEOUT_MS": str(VOTE_TIMEOUT_MS), **loopback}
 
 
 class Drained:
