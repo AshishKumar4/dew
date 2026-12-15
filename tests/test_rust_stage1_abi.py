@@ -227,14 +227,14 @@ def test_abi_proof_multi_site_dedup_and_bundle_integrity(tmp_path) -> None:
     _rust.clear_image_registry()
     _rust.reset_ffi_probe()
     with pytest.raises(ValueError):
-        tampered_pkg.loaded(jax.devices("cpu"))
+        tampered_pkg.loaded(jax.devices("cpu")[:1])
     assert _rust.ffi_probe_snapshot()["execute_calls"] == 0
 
     missing_pkg = dataclasses.replace(exec_pkg, kernel_bundle=None)
     _rust.clear_image_registry()
     _rust.reset_ffi_probe()
     with pytest.raises((ValueError, RuntimeError)):
-        missing_pkg.loaded(jax.devices("cpu"))
+        missing_pkg.loaded(jax.devices("cpu")[:1])
     assert _rust.ffi_probe_snapshot()["execute_calls"] == 0
 
 
@@ -264,7 +264,7 @@ def test_abi_proof_donate_transpose_repeated_and_fresh_rank_ahead(tmp_path) -> N
     assert _rust.image_registry_count() == 0
     _rust.reset_ffi_probe()
 
-    fresh_compiled = reloaded_pkg.loaded(jax.devices("cpu"))
+    fresh_compiled = reloaded_pkg.loaded(jax.devices("cpu")[:1])
     assert _rust.image_registry_count() == 1
 
     rng = np.random.default_rng(7)
@@ -379,12 +379,16 @@ def test_cold_deviceless_cuda_aot_lowering_and_two_rank_replay(tmp_path) -> None
     a_val = jnp.asarray(rng.standard_normal((32, 48)), dtype=jnp.bfloat16)
     b_val = jnp.asarray(rng.standard_normal((48, 32)), dtype=jnp.bfloat16)
 
+    cpu_devices = jax.devices("cpu")
     outputs = []
-    for _rank in range(2):
+    for rank in range(2):
         _rust.clear_image_registry()
         assert _rust.image_registry_count() == 0
         pkg: ahead.Executable = pickle.loads(wire)
-        loaded = pkg.loaded(jax.devices("cpu"))
-        outputs.append(np.asarray(loaded(a_val, b_val)))
+        target_dev = cpu_devices[rank % len(cpu_devices)]
+        loaded = pkg.loaded([target_dev])
+        a_dev = jax.device_put(a_val, target_dev)
+        b_dev = jax.device_put(b_val, target_dev)
+        outputs.append(np.asarray(loaded(a_dev, b_dev)))
 
     assert np.array_equal(outputs[0], outputs[1])

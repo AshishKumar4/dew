@@ -49,7 +49,8 @@ pub fn emit_gemm_bf16_leaf_ptx(target: TargetSm) -> Result<String, PtxError> {
         .min_ptx_isa()
         .ok_or(FactsError::NotCudaTarget { target })?;
 
-    // Emit clean SSA-style PTX with zero local memory/frame usage and explicit .maxntid 16, 16, 1.
+    // Emit clean SSA-style PTX with 32-bit shared offsets, strength-reduced tile pointers,
+    // zero local memory/spills (`frame_bytes == 0`), and explicit `.maxntid 16, 16, 1`.
     // All arithmetic accumulates in FP32 with a single RN conversion to BF16 on store.
     let ptx = format!(
         r#".version {isa_major}.{isa_minor}
@@ -68,9 +69,9 @@ pub fn emit_gemm_bf16_leaf_ptx(target: TargetSm) -> Result<String, PtxError> {
 {{
     .reg .pred %p<12>;
     .reg .b16 %h<6>;
-    .reg .b32 %r<44>;
-    .reg .f32 %f<8>;
-    .reg .b64 %rd<16>;
+    .reg .b32 %r<36>;
+    .reg .f32 %f<6>;
+    .reg .b64 %rd<8>;
 
     ld.param.u64 %rd0, [param_a];
     ld.param.u64 %rd1, [param_b];
@@ -99,17 +100,24 @@ pub fn emit_gemm_bf16_leaf_ptx(target: TargetSm) -> Result<String, PtxError> {
     and.b32 %r16, %r6, 4;                 // transpose_b
     setp.ne.u32 %p2, %r16, 0;
 
-    // Shared memory bases: tile_a at smem + 0 (512 B), tile_b at smem + 512 (512 B).
+    // 32-bit shared memory base offset (`tile_a` at +0 [512 B], `tile_b` at +512 [512 B]).
     mov.u64 %rd3, smem;
-    add.u64 %rd4, %rd3, 512;
+    cvt.u32.u64 %r17, %rd3;               // smem_base (u32)
 
-    // Thread's SMEM write offset: (ty * 16 + tx) * 2
-    shl.b32 %r17, %r8, 4;
-    add.u32 %r17, %r17, %r7;
-    shl.b32 %r18, %r17, 1;
-    cvt.u64.u32 %rd5, %r18;
-    add.u64 %rd6, %rd3, %rd5;             // &smem_a[ty][tx]
-    add.u64 %rd7, %rd4, %rd5;             // &smem_b[ty][tx]
+    // Thread's SMEM write offset: smem_base + (ty * 16 + tx) * 2
+    shl.b32 %r18, %r8, 4;
+    add.u32 %r18, %r18, %r7;
+    shl.b32 %r18, %r18, 1;
+    add.u32 %r18, %r17, %r18;             // wr_a = &smem_a[ty][tx] (wr_b = wr_a + 512)
+
+    // Strength-reduced inner-loop read bases:
+    //   rd_a_base = smem_base + ty * 32      (step +2 per kk)
+    //   rd_b_base = smem_base + 512 + tx * 2 (step +32 per kk)
+    shl.b32 %r25, %r8, 5;
+    add.u32 %r25, %r17, %r25;             // rd_a_base
+    shl.b32 %r26, %r7, 1;
+    add.u32 %r26, %r17, %r26;
+    add.u32 %r26, %r26, 512;              // rd_b_base
 
     mov.f32 %f0, 0f00000000;              // acc = 0.0f
     mov.u32 %r19, 0;                      // k0 = 0
@@ -131,11 +139,11 @@ LOOP_K:
 A_TRANSPOSED:
     mad.lo.u32 %r21, %r20, %r3, %r12;     // ka * lda + row
 A_ADDR_DONE:
-    mul.wide.u32 %rd8, %r21, 2;
-    add.u64 %rd8, %rd0, %rd8;
-    ld.global.u16 %h0, [%rd8];
+    mul.wide.u32 %rd4, %r21, 2;
+    add.u64 %rd4, %rd0, %rd4;
+    ld.global.u16 %h0, [%rd4];
 SKIP_LOAD_A:
-    st.shared.u16 [%rd6], %h0;
+    st.shared.u16 [%r18], %h0;
 
     // Load B[k0 + ty, col] -> smem_b[ty][tx]
     add.u32 %r22, %r19, %r8;              // kb = k0 + ty
@@ -150,47 +158,38 @@ SKIP_LOAD_A:
 B_TRANSPOSED:
     mad.lo.u32 %r23, %r14, %r4, %r22;     // col * ldb + kb
 B_ADDR_DONE:
-    mul.wide.u32 %rd9, %r23, 2;
-    add.u64 %rd9, %rd1, %rd9;
-    ld.global.u16 %h1, [%rd9];
+    mul.wide.u32 %rd5, %r23, 2;
+    add.u64 %rd5, %rd1, %rd5;
+    ld.global.u16 %h1, [%rd5];
 SKIP_LOAD_B:
-    st.shared.u16 [%rd7], %h1;
+    st.shared.u16 [%r18 + 512], %h1;
 
     bar.sync 0;
 
-    // Inner K-tile dot product: kk in [0, 16)
+    // Inner K-tile dot product: kk in [0, 16), strength-reduced shared pointers (zero address-reg bloat).
     mov.u32 %r24, 0;
+    mov.u32 %r27, %r25;                   // cur_a = rd_a_base
+    mov.u32 %r28, %r26;                   // cur_b = rd_b_base
 LOOP_KK:
     setp.ge.u32 %p7, %r24, 16;
     @%p7 bra LOOP_KK_END;
 
-    // smem_a[ty][kk]
-    shl.b32 %r25, %r8, 4;
-    add.u32 %r25, %r25, %r24;
-    shl.b32 %r25, %r25, 1;
-    cvt.u64.u32 %rd10, %r25;
-    add.u64 %rd10, %rd3, %rd10;
-    ld.shared.u16 %h2, [%rd10];
-
-    // smem_b[kk][tx]
-    shl.b32 %r26, %r24, 4;
-    add.u32 %r26, %r26, %r7;
-    shl.b32 %r26, %r26, 1;
-    cvt.u64.u32 %rd11, %r26;
-    add.u64 %rd11, %rd4, %rd11;
-    ld.shared.u16 %h3, [%rd11];
+    ld.shared.u16 %h2, [%r27];
+    ld.shared.u16 %h3, [%r28];
 
     // Exact BF16 -> FP32 bit promotion (shift left 16 bits).
-    cvt.u32.u16 %r27, %h2;
-    shl.b32 %r27, %r27, 16;
-    mov.b32 %f1, %r27;
+    cvt.u32.u16 %r29, %h2;
+    shl.b32 %r29, %r29, 16;
+    mov.b32 %f1, %r29;
 
-    cvt.u32.u16 %r28, %h3;
-    shl.b32 %r28, %r28, 16;
-    mov.b32 %f2, %r28;
+    cvt.u32.u16 %r30, %h3;
+    shl.b32 %r30, %r30, 16;
+    mov.b32 %f2, %r30;
 
     fma.rn.f32 %f0, %f1, %f2, %f0;
 
+    add.u32 %r27, %r27, 2;
+    add.u32 %r28, %r28, 32;
     add.u32 %r24, %r24, 1;
     bra LOOP_KK;
 LOOP_KK_END:
@@ -206,23 +205,23 @@ LOOP_K_END:
     and.pred %p8, %p8, %p9;
     @!%p8 bra DONE;
 
-    mad.lo.u32 %r29, %r12, %r5, %r14;     // row * ldc + col
-    mul.wide.u32 %rd12, %r29, 2;
-    add.u64 %rd12, %rd2, %rd12;
+    mad.lo.u32 %r31, %r12, %r5, %r14;     // row * ldc + col
+    mul.wide.u32 %rd6, %r31, 2;
+    add.u64 %rd6, %rd2, %rd6;
 
     // Optional in-place accumulation (`flags & 1`).
-    and.b32 %r30, %r6, 1;
-    setp.ne.u32 %p10, %r30, 0;
+    and.b32 %r32, %r6, 1;
+    setp.ne.u32 %p10, %r32, 0;
     @!%p10 bra STORE_OUT;
-    ld.global.u16 %h4, [%rd12];
-    cvt.u32.u16 %r31, %h4;
-    shl.b32 %r31, %r31, 16;
-    mov.b32 %f3, %r31;
+    ld.global.u16 %h4, [%rd6];
+    cvt.u32.u16 %r33, %h4;
+    shl.b32 %r33, %r33, 16;
+    mov.b32 %f3, %r33;
     add.f32 %f0, %f0, %f3;
 
 STORE_OUT:
     cvt.rn.bf16.f32 %h5, %f0;
-    st.global.u16 [%rd12], %h5;
+    st.global.u16 [%rd6], %h5;
 
 DONE:
     ret;
