@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 blake3.workspace = true
 egglog = "3.0"
-egraph-serialize = "0.2"
+egraph-serialize = "0.3"
 rayon = "1.10"
 rime-canon = { path = "../rime-canon" }
 rime-facts = { path = "../rime-facts" }

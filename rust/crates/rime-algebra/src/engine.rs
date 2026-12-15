@@ -888,7 +888,8 @@ pub fn derive_scan_chunk(
     checked: bool,
     exact_step_budget: usize,
 ) -> Result<ChunkDeriveOutcome, AlgebraError> {
-    let (id_rs, sh_rs) = chunk_rulesets(chunk_spec).map_err(AlgebraError::Egglog)?;
+    let (id_rs, sh_rs) =
+        chunk_rulesets(chunk_spec).map_err(|err| AlgebraError::Egglog(err.to_string()))?;
     let st_rs = chunk_stateful_ruleset();
     let mut header = declare_chunk_language();
     id_rs.write_egglog(&mut header);
@@ -1110,7 +1111,7 @@ impl EGraphSession {
             .map_err(|err| AlgebraError::Egglog(err.to_string()))?;
         for out in outputs {
             if let CommandOutput::ExtractBest(termdag, _cost, term) = out {
-                let text = termdag.to_string(&term);
+                let text = termdag.to_string(term);
                 if let Ok(v) = text.trim().parse::<i64>() {
                     return Ok(Some(v));
                 }

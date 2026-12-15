@@ -552,7 +552,7 @@ impl RuleSpec {
                 _ => 0,
             }
         }
-        self.lhs_expr().map_or(0, expr_depth)
+        self.left_side().map_or(0, expr_depth)
     }
 }
 

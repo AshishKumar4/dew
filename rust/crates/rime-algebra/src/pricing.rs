@@ -1417,7 +1417,7 @@ mod tests {
             schedule: PriceSchedule::Fused,
             stable: false,
             forbid_derivation_markers: false,
-            forms_table: FormsTable::Xla,
+            forms_table: FormsTable::None,
             leaves,
             params,
         };

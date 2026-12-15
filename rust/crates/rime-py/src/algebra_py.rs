@@ -1149,17 +1149,17 @@ fn algebra_run_custom_saturation<'py>(
     for (nid, node) in &serialized.egraph.nodes {
         let nd = PyDict::new(py);
         nd.set_item("op", node.op.as_str())?;
-        nd.set_item("eclass", node.eclass.as_ref())?;
-        let ch: Vec<&str> = node.children.iter().map(|c| c.as_ref()).collect();
+        nd.set_item("eclass", node.eclass.to_string())?;
+        let ch: Vec<String> = node.children.iter().map(|c| c.to_string()).collect();
         nd.set_item("children", ch)?;
         nd.set_item("cost", node.cost.into_inner())?;
-        nodes.set_item(nid.as_ref(), nd)?;
+        nodes.set_item(nid.to_string(), nd)?;
     }
-    let root_eclasses: Vec<&str> = serialized
+    let root_eclasses: Vec<String> = serialized
         .egraph
         .root_eclasses
         .iter()
-        .map(|c| c.as_ref())
+        .map(|c| c.to_string())
         .collect();
 
     let out = PyDict::new(py);
