@@ -274,8 +274,8 @@ class Evaluation:
         if episodic(batches):
             # A policy flies off the mesh, reading a stage-local store as its layers (`off_stages`).
             return cls._episodes(batches, averaged if averaged is not None else variables, key=requested,
-                                 step=step, schedule_step=schedule_step, updates=updates, split=split, warm=warm,
-                                 metrics=metrics or batches.metrics, training=training)
+                                 step=step, schedule_step=schedule_step, updates=updates, split=split,
+                                 warm=warm, metrics=metrics or batches.metrics, training=training)
         if isinstance(batches, Dataset):
             batches = held(batches, objective=objective.data())
         started = time.perf_counter()
