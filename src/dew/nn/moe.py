@@ -283,9 +283,10 @@ def _inverted(order: jax.Array) -> jax.Array:
 
 @dataclasses.dataclass(frozen=True)
 class RoutedCase:
-    """A routed sum as its selector reads it (`ROUTED`): whether the target is a CUDA GPU the rows' launches
-    lower for (`placed`), whether every device reads the routes whole (`whole`: no mesh axis splits them, as a
-    token's table reads its rows across one), and the rows' dtype."""
+    """A routed sum as its selector reads it (`ROUTED`): whether the target's generation is a CUDA GPU of
+    sm80 or later, which the rows' launches lower for (`placed`, an interpreted check's assumed one among
+    them), whether every device reads the routes whole (`whole`: no mesh axis splits them, as a token's
+    table reads its rows across one), and the rows' dtype."""
 
     placed: bool
     whole: bool
@@ -318,7 +319,9 @@ routes' reverse (`_routes_pulled`), the combine (`_combined_value`) and its weig
 def _routed_launch(rows: jax.Array, *operands: jax.Array) -> bool:
     """Whether a routed sum over `rows` (and its table and weights, `operands`) runs on the rows' launch, as
     its selector decides (`ROUTED`), its route reported."""
-    case = RoutedCase(generation.cuda_at_least(8, 0), launched_whole(rows, *operands), jnp.dtype(rows.dtype))
+    cuda = generation.capability(generation.device_generation())
+    case = RoutedCase(cuda is not None and cuda >= (8, 0), launched_whole(rows, *operands),
+                      jnp.dtype(rows.dtype))
     return select(ROUTED, case).kernel == 'pallas'
 
 
