@@ -130,7 +130,8 @@ def _formed(tokens: jax.Array, prologue_operands: tuple, hooks: Hooks) -> jax.Ar
     (`Hooks.prologue_broadcast`) come back as dimensions of one, the arrays the call was given, where a
     kernel's tile broadcasts them across its own (`Hooks.before`): a `[rows, 1]` side a hook reduces along
     its singleton reads one value a row, as the portable program's. As that program, it
-    forms the whole array at once, every row through the hook (`gemm`'s hooks act on each row's values)."""
+    forms the whole array at once, every row through the hook (`gemm`'s hooks act on each row's values);
+    rows in column ranges (`Hooks.ranges`) each range's, its further ranges' sides dropped (the rows)."""
     prologue = hooks.prologue
     if prologue is None:
         return tokens
@@ -138,7 +139,8 @@ def _formed(tokens: jax.Array, prologue_operands: tuple, hooks: Hooks) -> jax.Ar
     positions = hooks.prologue_broadcast or ((),) * len(prologue_operands)
     sides = tuple(jnp.expand_dims(side, where) if where else side
                   for side, where in zip(prologue_operands, positions, strict=True))
-    return jnp.asarray(prologue(tokens, *sides), tokens.dtype)
+    ranges = jnp.split(tokens, hooks.ranges, axis=-1)
+    return jnp.asarray(prologue(*ranges, *sides[hooks.ranges - 1:]), tokens.dtype)
 
 
 @dataclasses.dataclass(frozen=True)

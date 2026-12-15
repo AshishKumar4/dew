@@ -81,6 +81,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
     NO_HOOKS,
     ColumnLocal,
     Hooks,
+    Parted,
     PulledPrologue,
     Residualized,
     StatedPrologue,
@@ -88,6 +89,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
     given_hook,
     held_outputs,
     kept_outputs,
+    launch_parts,
     stated_forms,
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook
@@ -129,8 +131,7 @@ def _formed_alone(epilogue, out_dtypes, beside) -> bool:
 def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
          group_sizes: jax.Array | np.ndarray | None = None, *,
          transpose_rhs: bool = False, prologue: Hook = NO_HOOK, epilogue: Hook = NO_HOOK, out_dtype,
-         out_dtypes: tuple | None = None,
-         precision: PrecisionLike = None, interpret_on_cpu: bool = False,
+         out_dtypes: tuple | None = None, precision: PrecisionLike = None, interpret_on_cpu: bool = False,
          prologue_meaning: Callable | None = None, prologue_tiling: Tiling | None = None, compute=None,
          layer: jax.Array | None = None, paired: jax.Array | None = None, gather: jax.Array | None = None,
          scatter: jax.Array | combined.Combined | None = None, applied: jax.Array | None = None,
@@ -172,7 +173,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     a remat policy may keep; a saved rounding can stand in for its accumulator in the epilogue's VJP (row
     7131). `beside` puts matrices of the same groups and depth side by side in a launch, each with its own
     output and kernel gradient; the input gradient sums in one accumulator (row 6794). `selected` runs the
-    route the caller found (`side_by_side`); `summed_as`, the dtypes its products sum as (a fused stage's)."""
+    route the caller found (`side_by_side`); `summed_as`, the dtypes its products sum as (a fused stage's).
+    A `hooks.Parted` prologue reads `lhs`'s column ranges, each where it lies (a model's streams summed)."""
     refused = ((transpose_rhs, prologue.fn, prologue.sides, paired, prologue_meaning, out_dtypes, applied,
                 beside, selected, summed_as) if isinstance(rhs, PACKED_FORMATS) else ())
     rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,), (*refused, gather, layer))
@@ -794,12 +796,13 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         group_sizes = held(group_sizes)
         tabled = any(table is not None for table in tables)
         whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, tables)
-        sides, axes, broadcast = hook_sides.launchable(prologue_arrays, prologue_axes)
+        fn, ops, along, parts = launch_parts(prologue, lhs, prologue_arrays, prologue_axes, tabled or None)
+        sides, axes, broadcast = hook_sides.launchable(ops, along)
         # The rows widen to the product's dtype after the prologue, which reads and rounds them in their own
         # (as the portable program's: `prologue(lhs).astype(lhs.dtype)`, then the product).
-        rewrite = (prologue if prologue is None or compute == jnp.dtype(lhs.dtype)
-                   else functools.partial(_in_dtype, prologue, jnp.dtype(lhs.dtype)))
-        hooks = Hooks(rewrite, axes, prologue_broadcast=broadcast, epilogue=epilogue)
+        rewrite = (fn if fn is None or compute == jnp.dtype(lhs.dtype)
+                   else functools.partial(_in_dtype, fn, jnp.dtype(lhs.dtype)))
+        hooks = Hooks(rewrite, axes, prologue_broadcast=broadcast, epilogue=epilogue, ranges=parts)
         summed = _summed_dtype(epilogue, out_dtype)  # promoted and summed as a rounding epilogue stores
         called = functools.partial(grouped_matmul.tgmm_call, sizes=group_sizes, prologue_operands=sides,
                                    gather=tables if tabled else None, interpret=interpret, dense=dense)
@@ -815,7 +818,8 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
             parted = declared(jnp.bfloat16, precision, outputs=(jnp.float32,))
             if (prologue is None or counts[0] == 1) and _parts_launched(called(
                     lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), out_dtype=jnp.float32,
-                    hooks=Hooks(prologue, axes, prologue_broadcast=broadcast), promoted=parted.promoted),
+                    hooks=Hooks(fn, axes, prologue_broadcast=broadcast, ranges=parts),
+                    promoted=parted.promoted),
                     parted, whole=whole):
                 def part(left, right, epilogue, prior, axes, dtypes):
                     # A kernel gradient takes no epilogue: the earlier parts' sum is added after.
@@ -1202,9 +1206,8 @@ def _packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Arr
         # The cotangent at its own precision times the decoded values' transpose, rounded once to the rows',
         # each gathered row's summed back into the row it read: the fp32 cotangent as its bfloat16 parts
         # (`_bf16_parts`: their sum it exactly, a finite value past bfloat16's largest saturating into the
-        # parts, not rounding to infinity), each part's product with the bfloat16
-        # values exact and summed in fp32, the parts' sums added in fp32 (narrowed to bfloat16 first,
-        # 1 - 511/512 summed to 0).
+        # parts, not rounding to infinity), each part's product with the bfloat16 values exact and summed in
+        # fp32, the parts' sums added in fp32 (narrowed to bfloat16 first, 1 - 511/512 summed to 0).
         del saved
         rows, words, scales, sizes, gather, first = operands
         matrices = _layer_decoded(words, scales, sizes, first)
@@ -1929,15 +1932,16 @@ def _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, 
     (`product.declared`'s)."""
     from dew.nn.kernels import grouped_matmul
 
-    before_sides, before_axes, before_broadcast = hook_sides.launchable(prologue_arrays, prologue_axes)
+    prologue, *launched, parts = launch_parts(prologue, lhs, prologue_arrays, prologue_axes, gather)
+    before_sides, before_axes, before_broadcast = hook_sides.launchable(*launched)
     after_sides, after_axes, after_broadcast = hook_sides.launchable(epilogue_arrays, epilogue_axes)
     # Matrices side by side state one dtype, each one's output's (`gmm_call`'s `beside`); an epilogue stating
     # its outputs' forms (`hooks.Formed`: a wide product's narrowed gated product, a fused quantize's codes
     # and block scales), each stored so.
     stated = tuple(dtype.name for dtype in dtypes) if several and not beside else None
-    hooks = Hooks(prologue, before_axes, epilogue, after_axes, stated,
-                  prologue_broadcast=before_broadcast, epilogue_broadcast=after_broadcast,
-                  out_forms=stated_forms(epilogue) if stated else None)
+    hooks = Hooks(prologue, before_axes, epilogue, after_axes, stated, prologue_broadcast=before_broadcast,
+                  epilogue_broadcast=after_broadcast, out_forms=stated_forms(epilogue) if stated else None,
+                  ranges=parts)
     product = declared(lhs.dtype, precision, outputs=summed_as or dtypes, operands=(lhs.dtype, rhs.dtype),
                        formed=formed)
     def cast(matrix):
@@ -2124,8 +2128,9 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
 
 def _entrywise(lhs, prologue, arrays: tuple, axes_of: tuple, plain: dict) -> bool:
     """The tile's prologue VJP, without a gather and with one floating side entry per input entry.
-    A grouped launch also needs row locality: dropping its unrouted rows must not change the VJP."""
-    return (prologue is not None and plain['gather'] is None
+    A grouped launch also needs row locality: dropping its unrouted rows must not change the VJP. A parted
+    prologue's (`Parted`) operand is narrower than its rows: its VJP runs in XLA."""
+    return (prologue is not None and plain['gather'] is None and not isinstance(prologue, Parted)
             and (plain['dense'] or (isinstance(prologue, ColumnLocal) and prologue.rows_local))
             and all(tuple(axes) == ('rows', 'depth') and array.shape == lhs.shape
                     and jnp.issubdtype(array.dtype, jnp.floating)
@@ -2196,8 +2201,8 @@ def side_by_side(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *,
     case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
     forward = selection.decided(grouped_matmul.GROUPED, case)
     if forward.kernel == grouped_matmul.MosaicGmm.name:
-        # Its forward a launch's, which runs where its pin does (a forward the
-        # pin refused raised where its input gradient alone was asked).
+        # Its forward a launch's, which runs where its pin does (a forward the pin refused raised where its
+        # input gradient alone was asked).
         return None if _pin_refuses(call) else forward
     reached = [(jax.ShapeDtypeStruct((rows.shape[0], matrix.shape[-1]), out_dtype), matrix)
                for matrix in grouped]
@@ -2322,6 +2327,8 @@ def _prologued(prologue, prologue_meaning, prologue_tiling):
     (`StatedPrologue`, `fused_gemm`'s) kept stated, as a receipt keys its cell by it."""
     if prologue is None or prologue_meaning is None:
         return prologue
+    if isinstance(prologue, Parted):  # each range's tile its function's, a meaning of the rows whole none
+        raise ValueError("a parted prologue (`hooks.Parted`) is differentiated as its function is")
     derived = bind(Statement("test_a_gemm_prologue_holds_every_order", meaning=prologue_meaning),
                    Realization(prologue, kind=KernelGlue(), tile=prologue_tiling))
     _PROLOGUE_MEANINGS[derived] = prologue_meaning

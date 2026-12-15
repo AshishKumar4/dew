@@ -13,7 +13,7 @@ import jax.numpy as jnp
 
 from . import generation
 from .grouped_launch import INTERPRETED, _gradient_sides, walked_rows
-from .grouped_mosaic import _Mosaic, _multiprocessors, _PaddedArgument, _side_dims
+from .grouped_mosaic import _Mosaic, _multiprocessors, _PaddedArgument, _ranged_dims, _side_dims
 from .templates.gemm import tiling
 from .templates.gemm.hooks import NO_HOOKS, Hooks
 
@@ -32,7 +32,8 @@ class MosaicTgmm(_Mosaic):
     KERNEL: ClassVar[str] = tiling.TGMM
 
     def output_sides(self, ba) -> tuple[int, int]:
-        return _gradient_sides(ba)
+        rows, width = _gradient_sides(ba)
+        return rows // ba.arguments['hooks'].ranges, width  # rows in column ranges one range's gradient
 
     EXACT_SUMS: ClassVar[bool] = True
     STAGED_ROWS: ClassVar[bool] = True
@@ -91,8 +92,10 @@ class MosaicTgmm(_Mosaic):
     def _generated_extents(self, ba) -> tuple[int, int | None, int]:
         # A gradient tile's rows are the tokens' width; its steps run over a group's rows, padded to whole
         # steps (`mosaic_tgmm.tgmm`); its columns every cotangent's side by side (`tgmm_call`'s `beside`).
+        # Rows in column ranges (`Hooks.ranges`) one range's width, their prologue's operand's.
         cotangents = (ba.arguments['cotangent'], *(ba.arguments.get('beside') or ()))
-        return ba.arguments['tokens'].shape[1], None, sum(each.shape[1] for each in cotangents)
+        rows = ba.arguments['tokens'].shape[1] // ba.arguments['hooks'].ranges
+        return rows, None, sum(each.shape[1] for each in cotangents)
 
     def _depth_unit(self, ba, family: mosaic.Family, dtype) -> int:
         # A tile's rows take whole roles of the depth, but where its last row tile may be partial
@@ -115,11 +118,12 @@ class MosaicTgmm(_Mosaic):
 
     def _padded_dims(self, ba) -> list[_PaddedArgument]:
         hooks, beside = ba.arguments['hooks'], ba.arguments.get('beside') or ()
-        return [('tokens', ba.arguments['tokens'], {1: 'depth'}),
-                ('cotangent', ba.arguments['cotangent'], {} if beside else {1: 'width'}),
-                ('prologue_operands', ba.arguments['prologue_operands'],
-                 _side_dims(ba.arguments['prologue_operands'], hooks.prologue_axes, {'depth': 'depth'})),
-                *([('beside', beside, ({},) * len(beside))] if beside else [])]
+        return _ranged_dims([('tokens', ba.arguments['tokens'], {1: 'depth'}),
+                             ('cotangent', ba.arguments['cotangent'], {} if beside else {1: 'width'}),
+                             ('prologue_operands', ba.arguments['prologue_operands'],
+                              _side_dims(ba.arguments['prologue_operands'], hooks.prologue_axes,
+                                         {'depth': 'depth'})),
+                             *([('beside', beside, ({},) * len(beside))] if beside else [])], hooks.ranges)
 
     def _tile(self, ba, target) -> tiling.Tiles | None:
         # The derived tile, split where its output tiles underfill a wave (`_split_tile`). An exact sum splits
@@ -261,7 +265,9 @@ class MosaicTgmm(_Mosaic):
         tail = self._planned_tail(ba, tile, target)
         ba = self._aligned(ba, target, config=tile)
         depth, _, width = self._generated_extents(ba)
-        itemsizes = tuple(ba.arguments[name].dtype.itemsize for name in ('tokens', 'cotangent'))
+        # Rows in column ranges (`Hooks.ranges`) read each range's an element of the gradient's depth.
+        itemsizes = (ba.arguments['tokens'].dtype.itemsize * ba.arguments['hooks'].ranges,
+                     ba.arguments['cotangent'].dtype.itemsize)
         step = pricing.step_seconds(tile, target, itemsizes, issued=self._operand_dtype(ba),
                                     terms=mosaic_gpu.formed_terms(self._formed(ba)))
         rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=True)
@@ -325,8 +331,10 @@ class MosaicTgmm(_Mosaic):
 
         rows, _, _ = self._generated_extents(ba)
         counts = range(min(2, family.consumers), family.consumers + 1)
-        prologue = ba.arguments['hooks'].prologue
-        return (family.bounded_loads and all(rows % (family.role_rows * count) for count in counts)
+        prologue, ranges = ba.arguments['hooks'].prologue, ba.arguments['hooks'].ranges
+        # Rows in column ranges (`Hooks.ranges`) take whole row tiles: a partial one would read the next.
+        return (family.bounded_loads and ranges == 1
+                and all(rows % (family.role_rows * count) for count in counts)
                 and mosaic_tgmm.ragged_rows(rows, prologue=prologue, k_major=self.K_MAJOR))
 
     def _legal(self, ba, config: tiling.Tiles, target) -> bool:
@@ -339,10 +347,10 @@ class MosaicTgmm(_Mosaic):
                                or self._refused(ba, config, target)):
             return False
         # A split judged as its unsplit runs (`_ran`), so refused here what those cannot see: a
-        # rows-contiguous call's, a pair's products', cotangents side by side (`beside.refusal`), past the
-        # workspace budget.
+        # rows-contiguous call's, a pair's products', cotangents side by side (`beside.refusal`), rows in
+        # column ranges (`Hooks.ranges`, `mosaic_gpu.ranged_extent`), past the workspace budget.
         if config.splits > 1 and (
-                self.K_MAJOR or ba.arguments.get('beside')
+                self.K_MAJOR or ba.arguments.get('beside') or ba.arguments['hooks'].ranges > 1
                 or pricing.family_of(config, self._operand_dtype(ba), target).pairs_product
                 or not pricing.within_split_budget(target,
                                                    config.splits * self._slice_bytes(ba, config, target))):
@@ -407,7 +415,7 @@ class MosaicTgmm(_Mosaic):
             assert not isinstance(out, tuple)  # one gradient: no cotangents side by side swap
             return jnp.swapaxes(out, 1, 2), None
         target = generation.gpu_target()
-        depth, width = tokens.shape[1], cotangent.shape[1]
+        depth, width = tokens.shape[1] // hooks.ranges, cotangent.shape[1]
         # Its launch's statement read from the call as bound (`_stated` aligns it as the planner does): a
         # receipt's timed tail matches the call's own extents, not its padded ones.
         bound = self.bind(tokens, cotangent, sizes, prologue_operands, gather, beside, out_dtype=out_dtype,
@@ -420,7 +428,7 @@ class MosaicTgmm(_Mosaic):
             multiprocessors=self._programs(config, target), interpret=INTERPRETED if interpret else False,
             prologue=hooks.before(), prologue_operands=call['prologue_operands'],
             prologue_axes=hooks.prologue_axes, exact_sums=exact_sums, dense=dense, gather=gather,
-            whole_steps=whole_steps, beside=tuple(call.get('beside') or ()),
+            whole_steps=whole_steps, beside=tuple(call.get('beside') or ()), ranges=hooks.ranges,
             epilogue=None if hooks.epilogue is None else hooks.after(), **self._stated(bound, config, target))
         if isinstance(out, tuple):
             return tuple(each[:, :depth] for each in out), None
