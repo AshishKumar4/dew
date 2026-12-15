@@ -18,7 +18,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from kernel_matrix import AXES, matrix_cell
-from reference_error import FEWEST_SEEDS, assert_as_exact
+from reference_error import FEWEST_SEEDS, assert_as_exact, with_gradients
 
 from dew.nn import moe
 from dew.nn.kernels import generation
@@ -113,6 +113,11 @@ def supported(case: dict[str, str]) -> bool:
     return _taken(tuple(case.items()))
 
 
+def _dispatched(module, params, x, weights, *, indices):
+    """An expert layer's output over `x` routed to `indices` at `weights` (`moe.ExpertMLP`'s call)."""
+    return module.apply(params, x, weights, indices)
+
+
 def per_shard(choice: str, kernel: str) -> dict:
     """`kernel`'s per-shard cells (`sharded.Shard`, tests/test_per_shard.py): an expert layer's dispatch
     (`moe.ExpertMLP`, its slots combined) over rows a data axis splits, each device's routes summed where
@@ -131,9 +136,9 @@ def per_shard(choice: str, kernel: str) -> dict:
 
     def step(module):
         def call(params, x, weights, indices, cotangent):
-            out, pull = jax.vjp(lambda params, x, weights: module.apply(params, x, weights, indices),
-                                params, x, weights)
-            return out, pull(cotangent)
+            # Each slot's expert as drawn: the routes the dispatch sums, read, not differentiated.
+            applied = functools.partial(_dispatched, module, indices=indices)
+            return with_gradients(applied)(params, x, weights, cotangent)
 
         return call
 
