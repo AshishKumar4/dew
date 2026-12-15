@@ -44,6 +44,24 @@ pub struct ImageEntry {
     pub cubin: Vec<u8>,
 }
 
+/// Validates a PTX kernel entry symbol name (non-empty printable ASCII PTX identifier per PTX ISA
+/// §4.3: `[A-Za-z0-9_$.]+`). Single-pass O(L) with zero nested SWAR loops and guaranteed UTF-8.
+fn is_valid_ptx_symbol(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > MAX_ENTRY_SYMBOL_BYTES {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let ok = b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b == b'.';
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Zero-allocation borrowed view of one `ImageEntry` wire frame.
 /// Production `ImageEntry::decode_frame` calls `ImageEntryFrame::decode_from` directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +69,7 @@ struct ImageEntryFrame<'a> {
     image_digest: [u8; 32],
     recipe_key: [u8; 32],
     target_sm: TargetSm,
-    entry_symbol: &'a str,
+    entry_symbol: &'a [u8],
     smem_bytes: u32,
     uses_pdl: bool,
     required_features: u32,
@@ -72,9 +90,12 @@ impl<'a> ImageEntryFrame<'a> {
         let required_features = cur.read_u32()?;
         let reg_count = cur.read_u32()?;
         let frame_bytes = cur.read_u32()?;
-        let sym_bytes = cur.read_len_bytes()?;
-        let entry_symbol = std::str::from_utf8(sym_bytes)
-            .map_err(|_| FfiError::InvalidBundle(Cow::Borrowed("non-utf8 entry symbol")))?;
+        let entry_symbol = cur.read_len_bytes()?;
+        if !is_valid_ptx_symbol(entry_symbol) {
+            return Err(FfiError::InvalidBundle(Cow::Borrowed(
+                "invalid PTX entry symbol",
+            )));
+        }
         let cubin = cur.read_len_bytes()?;
 
         Ok(Self {
@@ -92,11 +113,13 @@ impl<'a> ImageEntryFrame<'a> {
     }
 
     fn into_owned(self) -> ImageEntry {
+        let entry_symbol =
+            String::from_utf8(self.entry_symbol.to_vec()).expect("validated ASCII PTX symbol");
         ImageEntry {
             image_digest: self.image_digest,
             recipe_key: self.recipe_key,
             target_sm: self.target_sm,
-            entry_symbol: self.entry_symbol.to_string(),
+            entry_symbol,
             smem_bytes: self.smem_bytes,
             uses_pdl: self.uses_pdl,
             required_features: self.required_features,
@@ -245,7 +268,7 @@ pub struct LaunchDescriptor {
     pub entry_symbol: String,
 }
 
-/// Zero-allocation borrowed launch descriptor header + entry symbol (`decode_frame_ref` / `encode_into`).
+/// Zero-allocation borrowed launch descriptor header + entry symbol (`decode_from` / `encode_header_into`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LaunchDescriptorRef<'a> {
     abi_version: u32,
@@ -259,7 +282,7 @@ struct LaunchDescriptorRef<'a> {
     flags: u32,
     expected_args: u8,
     expected_rets: u8,
-    entry_symbol: &'a str,
+    entry_symbol: &'a [u8],
 }
 
 impl<'a> LaunchDescriptorRef<'a> {
@@ -320,10 +343,12 @@ impl<'a> LaunchDescriptorRef<'a> {
                 max: MAX_ENTRY_SYMBOL_BYTES,
             });
         }
-        let sym_bytes = cur.read_exact(sym_len)?;
-        let entry_symbol = std::str::from_utf8(sym_bytes).map_err(|_| {
-            FfiError::InvalidLaunchDescriptor(Cow::Borrowed("non-utf8 entry symbol"))
-        })?;
+        let entry_symbol = cur.read_exact(sym_len)?;
+        if !is_valid_ptx_symbol(entry_symbol) {
+            return Err(FfiError::InvalidLaunchDescriptor(Cow::Borrowed(
+                "invalid PTX entry symbol",
+            )));
+        }
         if !cur.is_empty() {
             return Err(FfiError::InvalidLaunchDescriptor(Cow::Borrowed(
                 "trailing bytes in launch descriptor",
@@ -346,6 +371,8 @@ impl<'a> LaunchDescriptorRef<'a> {
     }
 
     fn into_owned(self) -> LaunchDescriptor {
+        let entry_symbol =
+            String::from_utf8(self.entry_symbol.to_vec()).expect("validated ASCII PTX symbol");
         LaunchDescriptor {
             abi_version: self.abi_version,
             image_digest: self.image_digest,
@@ -358,7 +385,7 @@ impl<'a> LaunchDescriptorRef<'a> {
             flags: self.flags,
             expected_args: self.expected_args,
             expected_rets: self.expected_rets,
-            entry_symbol: self.entry_symbol.to_string(),
+            entry_symbol,
         }
     }
 }
@@ -377,7 +404,7 @@ impl LaunchDescriptor {
             flags: self.flags,
             expected_args: self.expected_args,
             expected_rets: self.expected_rets,
-            entry_symbol: self.entry_symbol.as_str(),
+            entry_symbol: self.entry_symbol.as_bytes(),
         }
     }
 
@@ -572,10 +599,10 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(36)]
     fn verify_launch_descriptor_body_roundtrip_no_panic() {
         // Exercises exact production zero-alloc `encode_header_into` -> `decode_from` roundtrip
-        // symbolically across all target SMs, grid/smem/flags/arities, and ASCII symbol suffixes.
+        // symbolically across all target SMs, grid/smem/flags/arities, and PTX symbol suffixes.
         let sm_choice: u8 = kani::any();
         let target_sm = match sm_choice % 5 {
             0 => TargetSm::Sm80,
@@ -594,7 +621,6 @@ mod kani_proofs {
             b'0' + (kani::any::<u8>() % 10),
             b'0' + (kani::any::<u8>() % 10),
         ];
-        let sym = core::str::from_utf8(&sym_buf).unwrap();
         let desc = LaunchDescriptorRef {
             abi_version: LAUNCH_ABI_VERSION,
             image_digest: [0x11u8; 32],
@@ -607,7 +633,7 @@ mod kani_proofs {
             flags: kani::any(),
             expected_args: kani::any(),
             expected_rets: kani::any(),
-            entry_symbol: sym,
+            entry_symbol: &sym_buf,
         };
         let mut body = [0u8; LAUNCH_HEADER_BYTES + 8];
         let mut hdr = [0u8; LAUNCH_HEADER_BYTES];
@@ -619,9 +645,9 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(36)]
     fn verify_launch_descriptor_body_arbitrary_fields_no_panic() {
-        // Exercises every parse, overflow, target_sm, sym_len, UTF-8, and trailing-byte check
+        // Exercises every parse, overflow, target_sm, sym_len, PTX symbol, and trailing-byte check
         // in production `LaunchDescriptorRef::decode_from` with zero heap allocations.
         let mut body = [0u8; LAUNCH_HEADER_BYTES + 4];
         body[0..4].copy_from_slice(LAUNCH_MAGIC);
@@ -643,10 +669,10 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(36)]
     fn verify_kernel_bundle_frames_arbitrary_header_no_panic() {
         // Exercises exact production `KernelBundle::decode_header` + `ImageEntryFrame::decode_from`
-        // (magic, schema_version, count, target_sm, `checked_add` cursor bounds, UTF-8 symbol,
+        // (magic, schema_version, count, target_sm, `checked_add` cursor bounds, PTX symbol,
         // and cubin length checks) with zero heap allocations.
         let mut buf = [0u8; 124];
         buf[0..8].copy_from_slice(BUNDLE_MAGIC);
@@ -656,8 +682,6 @@ mod kani_proofs {
         buf[12..16].copy_from_slice(&entry_count.to_le_bytes());
         let sm_code: u16 = kani::any();
         buf[80..82].copy_from_slice(&sm_code.to_le_bytes());
-        // Test fixed-offset 2-byte symbol OR overflow/truncated sym_len, followed at offset 110 by
-        // symbolic cubin_len (small valid OR overflow/truncated).
         let sym_len: u64 = if kani::any() { 2 } else { kani::any() };
         buf[100..108].copy_from_slice(&sym_len.to_le_bytes());
         buf[108] = kani::any();

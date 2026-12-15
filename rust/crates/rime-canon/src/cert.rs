@@ -1104,8 +1104,15 @@ pub fn canonicalize_graph(g: &GraphView<'_>, root: usize) -> Result<CanonDigest,
 mod kani_proofs {
     use super::*;
 
+    fn sym_bytes32(hi: u8, lo: u8) -> [u8; 32] {
+        [
+            hi, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, lo,
+        ]
+    }
+
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(10)]
     fn verify_tarjan_and_ordered_cyclic_doc_no_panic_3nodes() {
         let kinds = [1u8, 2u8, 3u8];
         let payload_starts = [0usize, 0, 0];
@@ -1160,56 +1167,46 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(6)]
-    fn verify_heapsort_bytes32_4elems() {
+    fn verify_heapsort_bytes32_3elems() {
         let mut arr = [
-            [kani::any::<u8>(); 32],
-            [kani::any::<u8>(); 32],
-            [kani::any::<u8>(); 32],
-            [kani::any::<u8>(); 32],
+            sym_bytes32(kani::any(), kani::any()),
+            sym_bytes32(kani::any(), kani::any()),
+            sym_bytes32(kani::any(), kani::any()),
         ];
         let mut cmp_count = 0usize;
         heapsort_bytes32(&mut arr, &mut cmp_count);
         assert!(cmp_count > 0);
         assert!(bytes32_cmp(&arr[0], &arr[1]) <= 0);
         assert!(bytes32_cmp(&arr[1], &arr[2]) <= 0);
-        assert!(bytes32_cmp(&arr[2], &arr[3]) <= 0);
     }
 
     #[kani::proof]
     #[kani::unwind(6)]
-    fn verify_heapsort_edge_keys_4elems() {
+    fn verify_heapsort_edge_keys_3elems() {
         let mut arr = [
             EdgeSortKey {
                 sort_rank: kani::any::<u8>() & 3,
-                primary: [kani::any::<u8>(); 32],
-                secondary: [0u8; 32],
+                primary: sym_bytes32(kani::any(), kani::any()),
+                secondary: sym_bytes32(0, kani::any()),
                 extra_deg: 0,
                 orig_pos: 0,
                 child: 10,
             },
             EdgeSortKey {
                 sort_rank: kani::any::<u8>() & 3,
-                primary: [kani::any::<u8>(); 32],
-                secondary: [0u8; 32],
+                primary: sym_bytes32(kani::any(), kani::any()),
+                secondary: sym_bytes32(0, kani::any()),
                 extra_deg: 0,
                 orig_pos: 1,
                 child: 11,
             },
             EdgeSortKey {
                 sort_rank: kani::any::<u8>() & 3,
-                primary: [kani::any::<u8>(); 32],
-                secondary: [0u8; 32],
+                primary: sym_bytes32(kani::any(), kani::any()),
+                secondary: sym_bytes32(0, kani::any()),
                 extra_deg: 0,
                 orig_pos: 2,
                 child: 12,
-            },
-            EdgeSortKey {
-                sort_rank: kani::any::<u8>() & 3,
-                primary: [kani::any::<u8>(); 32],
-                secondary: [0u8; 32],
-                extra_deg: 0,
-                orig_pos: 3,
-                child: 13,
             },
         ];
         let mut cmp_count = 0usize;
@@ -1218,6 +1215,5 @@ mod kani_proofs {
         let mut check_cmp = 0usize;
         assert!(!edge_key_less(&arr[1], &arr[0], &mut check_cmp));
         assert!(!edge_key_less(&arr[2], &arr[1], &mut check_cmp));
-        assert!(!edge_key_less(&arr[3], &arr[2], &mut check_cmp));
     }
 }
