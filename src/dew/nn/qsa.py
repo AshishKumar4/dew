@@ -41,8 +41,10 @@ from dew.nn.dense import Dense
 from .attention_masks import KeyBits
 from .documents import document_windows
 from .flops import real_lengths
+from .joined import members_apart
 from .norms import RMSNorm
 from .precision import float32_dot_general
+from .protocols import ProjectionGroup
 from .residuals import SELECTION
 from .sharding import HEADS, RESIDUAL, row_shards
 from .sparse_selection import index_agreements, selected_bits, top_k_keys
@@ -104,12 +106,15 @@ class QSAIndexer(nn.Module):
         self.q_layernorm = norm()
         self.k_layernorm = norm()
 
-    def __call__(self, x):
-        """The normed query heads `[B, S, heads, width]` and the raw key `[B, S, width]` of `x`."""
+    def __call__(self, x, keys=None):
+        """The normed query heads `[B, S, heads, width]` of `x` and the raw key `[B, S, width]` of `keys`: the
+        input of its layer's keys' site where the layer reads them at one of their own (`InputSites`, a
+        looped pass's cross-pass merge), `x` where None; each its projection's own columns of its input
+        (`members_apart`: one product where both read one)."""
         heads, width = self.spec.indexer_n_heads, self.spec.indexer_head_dim
-        projected = self.index_qk_proj(x)
-        query = projected[..., :heads * width].reshape(*x.shape[:2], heads, width)
-        return self.q_layernorm(query, axes=HEADS), projected[..., heads * width:]
+        group = ProjectionGroup((), 'index_qk_proj', ('query', 'key'), (heads * width, width))
+        query, key = members_apart(self.index_qk_proj, group, (x, x if keys is None else keys))
+        return self.q_layernorm(query.reshape(*x.shape[:2], heads, width), axes=HEADS), key
 
     def pooled(self, keys):
         """A block's key from its raw keys' mean, normed: `[B, G, width]`."""

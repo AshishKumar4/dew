@@ -181,6 +181,20 @@ def test_a_qsa_layer_turning_more_dims_than_its_indexer_heads_hold_refuses_them(
     built(partial_rotary_factor=0.25, partial_rotary_type="default")
 
 
+def test_a_qsa_indexer_reads_its_keys_at_their_own_site():
+    """QSA's indexer under a layer reading its keys at a site of their own (`protocols.InputSites`, a looped
+    pass's cross-pass merge): its query heads its projection of the query's input and its keys its
+    projection of the keys' input, each as it projects that input alone."""
+    from dew.nn.qsa import QSA, QSAIndexer
+
+    indexer = QSAIndexer(QSA(2, 16, 256, 4))
+    x, keys = jax.random.normal(jax.random.key(0), (2, 1, 8, 32))
+    params = indexer.init(jax.random.key(1), x)
+    query, key = indexer.apply(params, x, keys)
+    np.testing.assert_allclose(query, indexer.apply(params, x)[0], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(key, indexer.apply(params, keys)[1], rtol=1e-6, atol=1e-6)
+
+
 @pytest.mark.check1_shards(seeds=64, per_task=8)
 def test_a_packed_row_of_kimi_delta_attention_computes_what_its_documents_compute_alone():
     """`assert_packs_as_alone` over Kimi delta attention, whose 64 seeds took 60 s of 120 cold on
