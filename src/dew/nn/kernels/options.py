@@ -1693,16 +1693,31 @@ def _price_context_from(trace: TraceContext, names: tuple[str, ...]) -> PriceCon
         return None
     assumed = _lowering_mode()
     try:
-        # tokamax's unset configuration, its ops' `user_context`, configures nothing: as no user context.
-        states = tuple((name, () if name == "user_context" and unconfigured(value) else _price_state(value))
-                       for at, (name, value) in enumerate(zip(names, traced, strict=True))
-                       if at not in _cache.UNPRICED_STATES)
+        states = price_states(traced, names)
         selector = tuple((setting.name, _price_state(active.get(setting))) for setting in settings)
         return PriceContext(states, _price_mesh(mesh), tuple(map(_price_state, placement)),
                             tuple(map(_price_state, axes)), assumed, selector, environ, deterministic)
     except Unestablished as refused:
         _log.debug("selector context is not portable: %s", refused)
         return None
+
+
+def price_states(traced: tuple, names: tuple[str, ...]) -> tuple[tuple[str, Hashable], ...]:
+    """JAX's trace states `traced` (named `names`) as a price states them, the same in every process whatever
+    order its modules registered them in: each named state by its name and each of Dew's contexts by its
+    label (`_cache.STATE_LABELS`), in the order of those; then each other library's context, in its order,
+    where it is configured (tokamax's unset configuration, its ops' `user_context`, configures nothing: as no
+    context); none Dew leaves unpriced (`_cache.UNPRICED_STATES`)."""
+    named, others = [], []
+    for at, (name, value) in enumerate(zip(names, traced, strict=True)):
+        if at in _cache.UNPRICED_STATES:
+            continue
+        label = _cache.STATE_LABELS.get(at, name)
+        if label != "user_context":
+            named.append((label, _price_state(value)))
+        elif not unconfigured(value):
+            others.append((label, _price_state(value)))
+    return (*sorted(named, key=lambda state: state[0]), *others)
 
 
 def _lowering_mode() -> tuple[str, bool, bool] | None:
