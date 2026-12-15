@@ -2091,7 +2091,7 @@ class _Laid(NamedTuple):
             return jax.make_jaxpr(evaluated)(*(forms.typed(self.aval(aval)) for aval in program.in_avals
                                                if isinstance(aval, ShapedArray)))
 
-        return bound(equation, operands, with_bodies(params, retraced))
+        return bound(equation, operands, with_bodies(params, retraced), here=self.local is not None)
 
 
 def _laid_plan(jaxpr: jcore.Jaxpr, region: Region, rows: tuple[int, ...]) -> _Laid | None:

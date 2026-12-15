@@ -1605,15 +1605,19 @@ def interpreted(jaxpr: jcore.Jaxpr, consts: Sequence, given: Sequence,
     return [read(atom) for atom in jaxpr.outvars]
 
 
-def bound(equation: jcore.JaxprEqn, operands: Sequence, params: Mapping | None = None) -> list:
+def bound(equation: jcore.JaxprEqn, operands: Sequence, params: Mapping | None = None, *,
+          here: bool = False) -> list:
     """`equation` bound over `operands` as JAX evaluates one (`jax.core.eval_jaxpr`): its parameters as its
     primitive binds them (`get_bind_params`: a staged custom rule's functions rebuilt from its programs) under
-    its own context; `params` in place of its own where given. Its results as a list: each evaluator of a
-    program's equations binds them here (`on_first_read`, `on_tile`, `dew.nn.widening`,
-    `dew.algebra.forms`)."""
+    its own context; `params` in place of its own where given; on the mesh in force where `here`, its other
+    context its own (a region replayed on each device's rows, its values typed on its map's manual axes,
+    `dew.algebra.shards`). Its results as a list: each evaluator of a program's equations binds them here
+    (`on_first_read`, `on_tile`, `dew.nn.widening`, `dew.algebra.forms`)."""
     primitive = equation.primitive
     stated = primitive.get_bind_params(equation.params if params is None else params)
-    with equation.ctx.manager, typed_widths(equation):
+    mesh = jax.sharding.get_abstract_mesh()
+    with (equation.ctx.manager, jax.sharding.use_abstract_mesh(mesh) if here else contextlib.nullcontext(),
+          typed_widths(equation)):
         made = primitive.bind(*operands, **stated)
     return list(made) if primitive.multiple_results else [made]
 
