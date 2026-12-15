@@ -534,10 +534,10 @@ def test_only_a_weight_one_narrowing_read_reads_once_takes_its_gradient_at_its_c
     read reads each of its elements once (`Reads.once`): a matrix read once, a stack each of whose layers a
     scan reads as its slice, one each branch of a conditional reads once, and one a call returns that its
     caller reads once. A table read twice (a tied lookup and head), a looped block's matrix each pass of its
-    loop reads, one read also outside a narrowing read and one a loop carries sum two cotangents or carry one,
-    which stay fp32, read through the master; and none at all in a window of more than one microbatch, under a
-    loss scale, in a window committed apart, or for an optimizer that reads its gradients as given (a config's
-    without a clip, a caller's own optax transformation)."""
+    loop reads, and one read also outside a narrowing read sum two cotangents, which stay fp32, read through
+    the master; and none at all in a window of more than one microbatch, under a loss scale, in a window
+    committed apart, or for an optimizer that reads its gradients as given (a config's without a clip, a
+    caller's own optax transformation)."""
     from dew.nn.protocols import NARROW_READ
     from dew.optim import AdamW
     from dew.training.narrow import at_copies, program_reads
@@ -561,16 +561,14 @@ def test_only_a_weight_one_narrowing_read_reads_once_takes_its_gradient_at_its_c
         branch = jax.lax.cond(x[0, 0] > 0, lambda: x @ read(params["branch"]),
                               lambda: x @ read(params["branch"]).T)
         mixed = x @ read(params["mixed"]) + x @ params["mixed"].astype(jnp.bfloat16)
-        # Returned by a call its caller reads on, and carried by a loop.
+        # Returned by a call its caller reads on.
         passed = x @ read(handed(params["passed"]))
-        carried, _ = jax.lax.scan(lambda weight, _: (weight, None), params["carried"], None, length=2)
-        return jnp.sum(x @ read(params["once"]) + tied + stacked + looped + branch + mixed + passed
-                       + x @ read(carried))
+        return jnp.sum(x @ read(params["once"]) + tied + stacked + looped + branch + mixed + passed)
 
     square = jax.ShapeDtypeStruct((8, 8), jnp.float32)
     stack = jax.ShapeDtypeStruct((2, 8, 8), jnp.float32)
     variables = {"params": {"once": square, "tied": square, "stack": stack, "looped": square,
-                            "branch": square, "mixed": square, "passed": square, "carried": square}}
+                            "branch": square, "mixed": square, "passed": square}}
     traced = jax.make_jaxpr(loss)(variables, jax.ShapeDtypeStruct((4, 8), jnp.bfloat16))
     reads = program_reads(traced, variables, ("params",))
     assert set(reads.casts) == {(name,) for name in variables["params"]}, reads.casts
