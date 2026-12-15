@@ -334,6 +334,10 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
     if valid is not None:
         query_ids, key_ids = _valid_ids(query_ids, key_ids, jnp.asarray(valid, bool), batch, queries)
     bits = clipped_bits(runs.words, start, end) if packed else None
+    if packed and runs.documented:
+        # Bits holding the documents and validity the ids would (`KeyBits.documented`): the walks read
+        # none, a padding query's interval already empty.
+        query_ids = key_ids = None
     # The call's lengths as given where they alone bound its keys, its intervals `[0, min(keys, length))`.
     alone = (lengths is not None and not causal and all(x is None for x in others)
              and positions is None and block_groups is None and image_groups is None)

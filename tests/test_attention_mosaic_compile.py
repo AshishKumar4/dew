@@ -29,6 +29,7 @@ from test_attention_triton import SCORE_HOOKS, score_hooks
 
 from dew._devices import cuda_builds
 from dew.nn.attention import scaled_dot_product_attention
+from dew.nn.attention_masks import KeyBits
 from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.templates import (
     assembled,
@@ -745,6 +746,21 @@ def _runs_and_walked_rows() -> list[Row]:
         lambda q, k, v: _pinned_fwd(fed, q, k, v, rsp, template.Kept.SPLIT), (r_q, r_k, r_k)),
         _spill_free_binaries))
     q_runs = _sd(2, 2048, 8, 64)
+
+    def documented_bits():
+        # QSA's keys' bits beside its documents at a B300's 24 over 2 heads, width 256, S32768 B4: bits
+        # holding the documents (`KeyBits.documented`, `qsa_bits`') leave its walks no ids to read beside
+        # them, whose dK/dV consumers spilled 8 B past their 168 registers reading both.
+        tokens, rows = 32768, 4
+        q, k = _sd(rows, tokens, 24, 256), _sd(rows, tokens, 2, 256)
+        ids = jnp.where(jnp.arange(tokens)[None] < tokens // 3, 1, 2).astype(jnp.int32)
+        bits = KeyBits(jnp.zeros((1, tokens // 32, tokens), jnp.int32), documented=True)
+        spans = template.spans(tokens, tokens, rows, causal=True,
+                               segment_ids=jnp.broadcast_to(ids, (rows, tokens)), runs=bits)
+        case = _fast_backward_case("qsa-documented", q, k, spans, _abstract_residuals(q.shape))
+        return case, _spill_free_binaries
+
+    found.append(Row("sm103", "qsa-documented", documented_bits))
 
     def certs_unspilled(record: dict):
         _spill_free(record)

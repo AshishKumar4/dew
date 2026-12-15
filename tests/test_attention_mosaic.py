@@ -865,13 +865,18 @@ def test_the_backward_is_on_par_interpreted():
     pytest.param(False, marks=pytest.mark.gpu(reason="native indexed attention"), id="native")])
 def test_qsa_selected_windows_and_unfinished_tail(interpret):
     """QSA's keys' bits (`qsa_bits`: its sort-free top-k, each key off its own window) are its explicit
-    ranking's mask, and the walks reading them as given (`KeySpans.bits`) are on par with the reference
-    forward and backward."""
+    ranking's mask over documents, a padding tail and invalid keys, the bits alone holding them
+    (`KeyBits.documented`: the walks read no ids), and the walks reading them as given (`KeySpans.bits`)
+    are on par with the reference forward and backward."""
     from dew.nn.qsa import QSA, QSAIndexer, qsa_bits, qsa_selection
 
     spec = QSA(2, 16, 256, 4)
     with on_the_host():
-        docs = jnp.where(jnp.arange(512)[None] < 101, 1, 2).astype(jnp.int32)
+        place = jnp.arange(512)[None]
+        # Two documents, the second's unfinished prefix past the first's keys, and a padding tail; keys
+        # invalid within both documents' windows and the second's prefix.
+        docs = jnp.where(place < 101, 1, jnp.where(place < 480, 2, 0)).astype(jnp.int32)
+        valid = (place % 37 != 5) & (place != 103)
 
     def choose(indexer, x):
         qi, ki = indexer(x)
@@ -879,8 +884,8 @@ def test_qsa_selected_windows_and_unfinished_tail(interpret):
         def turn(keys, first):
             return keys
 
-        visible = template.dense(template.spans(512, 512, 1, causal=True, segment_ids=docs))
-        return (qsa_bits(spec, qi, ki, docs, None, turn, indexer, kept=x.size * x.dtype.itemsize),
+        visible = template.dense(template.spans(512, 512, 1, causal=True, segment_ids=docs, valid=valid))
+        return (qsa_bits(spec, qi, ki, docs, valid, turn, indexer, kept=x.size * x.dtype.itemsize),
                 qsa_selection(spec, qi, ki, visible, turn, indexer))
 
     # Its selection found on the host: a GPU tier's prepare computes on no device (`on_the_host`), and its
@@ -888,7 +893,8 @@ def test_qsa_selected_windows_and_unfinished_tail(interpret):
     with on_the_host(), generation.chosen(top_k="xla"):
         x = jax.random.normal(jax.random.key(22), (1, 512, 64))
         (bits, expected), _ = QSAIndexer(spec).init_with_output(jax.random.key(9), x, method=choose)
-        selected = template.spans(512, 512, 1, causal=True, segment_ids=docs, runs=bits)
+        selected = template.spans(512, 512, 1, causal=True, segment_ids=docs, valid=valid, runs=bits)
+        assert selected.query_ids is None and selected.key_ids is None
         np.testing.assert_array_equal(template.dense(selected), expected)
     targets_ = ("sm90", "sm103") if interpret else (here(),)
     _check_spans("selected windows", selected, (1, 512, 2, 1), [(gen, None) for gen in targets_],

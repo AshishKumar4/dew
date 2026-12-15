@@ -126,9 +126,12 @@ class KeyBits:
     builds it at once (`dew.nn.sparse_selection.selected_bits`), no run list or scatter between them. The
     call's other bounds (causality, documents, lengths, starts, validity) still narrow it; it takes no chunk,
     window over places or block and image groups, whose narrowings read runs. Every route but the template
-    writes out its mask (`template.dense`)."""
+    writes out its mask (`template.dense`). `documented` bits already hold the call's documents and key
+    validity, each set for a valid key of the query's own document alone (`selected_bits` given them), so
+    the template's walks read no ids beside them (`template.spans`)."""
 
     words: jax.Array
+    documented: bool = dataclasses.field(default=False, metadata={"static": True})
 
 
 def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: int | None,
@@ -183,9 +186,12 @@ def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: 
                      jnp.broadcast_to(jnp.atleast_2d(pair[1]), (rows, key_length)))
     valid = None if key_valid is None else jnp.broadcast_to(key_valid, (rows, key_length))
     slots = None if query_slots is None else jnp.broadcast_to(query_slots, (rows, query_length))
-    runs = (KeyBits(jnp.broadcast_to(key_runs.words, (rows, *key_runs.words.shape[1:]))) if packed
-            else None if key_runs is None else jnp.broadcast_to(
-                key_runs, (rows, query_length, *jnp.shape(key_runs)[-2:])))
+    if packed:
+        runs = dataclasses.replace(key_runs, words=jnp.broadcast_to(key_runs.words,
+                                                                    (rows, *key_runs.words.shape[1:])))
+    else:
+        runs = None if key_runs is None else jnp.broadcast_to(
+            key_runs, (rows, query_length, *jnp.shape(key_runs)[-2:]))
     return template.spans(query_length, key_length, rows, causal=causal, sliding_window=sliding_window,
                           chunk=chunk, positions=positions, segment_ids=segment_ids, lengths=lengths,
                           starts=starts, block_groups=block_groups, image_groups=image_groups, valid=valid,

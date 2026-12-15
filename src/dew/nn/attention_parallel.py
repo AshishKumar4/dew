@@ -4,6 +4,7 @@
 shard does equal work (`stripe`).
 """
 
+import dataclasses
 import math
 
 import jax
@@ -188,7 +189,8 @@ def _striped_visibility(visibility: dict, shards: int, length: int, queries, row
         elif isinstance(ids, KeyBits):
             # `[B, W, Q]` or every row's `[1, W, Q]`: each word's queries striped, every key's bit whole.
             words, spec = query_side(rank, ids.words, -1)
-            out[name] = (KeyBits(words), jax.tree.unflatten(jax.tree.structure(ids), [spec]))
+            out[name] = (dataclasses.replace(ids, words=words),
+                         jax.tree.unflatten(jax.tree.structure(ids), [spec]))
         elif name == "key_runs" and jnp.ndim(ids) >= 3:
             # `[B, Q, R, 2]` or every row's `[Q, R, 2]`, its queries third from last; `[R, 2]` every query's.
             out[name] = query_side(rank, ids, -3)
