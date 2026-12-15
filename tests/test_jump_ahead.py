@@ -98,11 +98,13 @@ def test_a_tight_start_keeps_its_compute_copies_where_a_head_route_with_them_cle
     assert plan["narrow"] and plan["head_tile"] is not None, plan["probes"]
 
 
-def test_a_start_whose_head_the_template_tiles_lays_no_tile_of_that_head_on_its_ladder():
-    """A start whose whole head the linear-CE template would take tiled (`Candidate.head_templated`, what a
-    GPU's lowering of the start reads; a CPU's selector takes no template, so the search's own lowering reads
-    none here) holds a tile of its logits already: its ladder lays no tile of that head (`FitSearch.ladder`),
-    where a start the template would not take tiled lays the generation's tile, as every remat rung's head."""
+def test_a_start_whose_tiled_head_the_template_takes_lays_no_other_head_on_its_ladder():
+    """A start whose head is tiled and whose tiles the linear-CE template takes (`Candidate.head_templated`,
+    what a GPU's lowering of the start reads; a CPU's selector takes no template, so the search's own
+    lowering reads none here) holds a tile of its logits already: its ladder lays no other head of it
+    (`FitSearch.ladder`), where a start the template would not take lays the whole head it may return to;
+    and a start whose head is whole lays its tile whatever the template would take, the whole logits that
+    tile frees being what a template's eligibility does not."""
     from types import SimpleNamespace
 
     from dew.nn.kernels import generation
@@ -110,19 +112,23 @@ def test_a_start_whose_head_the_template_tiles_lays_no_tile_of_that_head_on_its_
 
     model = CausalTransformer(vocab_size=VOCAB, emb_features=128, num_layers=2, num_heads=2, mlp_features=256,
                               max_seq_len=SEQ, dtype="bfloat16")
-    objective = LMObjective(model, seq_len=SEQ)
 
-    def tiles(templated: bool) -> set:
+    def heads(templated: bool, *, tiled: bool) -> set:
+        objective = LMObjective(model, seq_len=SEQ)
+        if tiled:
+            objective.tile_head()
         start = Rung.of(objective, xla_defaults=False, narrow=True)
         fake = SimpleNamespace(objective=objective, base=None, rung=lambda: "start",
                                lowered={(1, "start"): SimpleNamespace(head_templated=templated)},
                                past_selective=lambda: False, at=lambda rung: rung.put(objective))
         ladder = FitSearch.ladder(fake, start, narrow=True, ns_group=None, remat_set=False, defaults=(False,))
-        return {rung.tile and tuple(rung.tile) for rungs in ladder for rung in rungs} - {start.tile}
+        return {rung.tile and tuple(rung.tile) for rungs in ladder for rung in rungs} - {
+            start.tile and tuple(start.tile)}
 
     with generation.assumed("sm90"):
-        assert tiles(templated=False), "the generation's tile is a place of an untemplated whole head"
-        assert not tiles(templated=True)
+        assert heads(templated=False, tiled=True), "an untemplated tile's start may return to its whole head"
+        assert not heads(templated=True, tiled=True)
+        assert heads(templated=True, tiled=False), "a whole head's start lays its tile"
 
 
 def test_a_jump_priced_to_fit_at_more_microbatches_asks_no_fewer_past_its_fit(tmp_path, monkeypatch):
