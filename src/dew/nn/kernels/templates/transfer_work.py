@@ -1,18 +1,23 @@
 """Issue and multicast traffic of a global/shared copy, as Mosaic GPU lowers it on Hopper, and the ring slot
-it lands in; a thread's shared-memory reads and writes, and cp.async groups waited together."""
+it lands in; a thread's shared-memory reads and writes, cp.async groups waited together, and TMA stores
+waited on."""
 
+import dataclasses
+import functools
 import math
 from collections.abc import Callable, Hashable, Mapping, Sequence
 
+import jax
 import numpy as np
 from jax._src import core as jax_core
+from jax._src.pallas import core as pallas_core
 from jax._src.pallas.mosaic_gpu import core as gpu_core, primitives as gpu
 from jax._src.state import indexing, primitives as state, types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu.launch_context import CopyPartition, OOBFillMode
 
 from dew.nn.kernels import multiprocessor
-from dew.nn.kernels.templates.cost import Chain, Work
+from dew.nn.kernels.templates.cost import Chain, Unpriced, Work, stored_bytes
 
 ACCESSES = frozenset({state.get_p, gpu.load_p, state.swap_p, gpu.store_p})
 """A thread's reads of a ref into registers and its writes of one from them (`accessed`)."""
@@ -20,6 +25,115 @@ ACCESSES = frozenset({state.get_p, gpu.load_p, state.swap_p, gpu.store_p})
 ACCESS_BYTES = 16
 """The most bytes one thread's shared-memory instruction moves: `ld.shared.v4`'s, `ldmatrix.x4`'s four
 registers, `st.shared.v4`'s."""
+
+
+@dataclasses.dataclass
+class StoreGroups:
+    """A warpgroup's TMA stores from shared to device memory in flight: each committed group's bytes in
+    commit order, whether it reduces into its destination and the work the warpgroup issued since its commit
+    (`groups`, `tailed`), and the bytes its stores since its last commit hold (`open`, `reduced`). A wait for
+    all but its newest `n` groups (`plgpu.wait_smem_to_gmem`) waits out the rest on its path, each as its
+    count prices it past the work issued since (`after`'s `waited`), whole or for their shared-memory reads
+    alone alike (an H100 waits both out in one step)."""
+
+    groups: list[tuple[float, bool, Work | None]] = dataclasses.field(default_factory=list)
+    open: float = 0.0
+    reduced: bool = False
+
+    def stored(self, equation, copied: float) -> None:
+        """A store's `copied` bytes held in its group (none where its predicate skips it, `emission`'s copy),
+        its group closed where it commits one."""
+        self.open += copied
+        self.reduced |= equation.params.get("reduction_op") is not None
+        if equation.params["commit_group"]:
+            self.closed()
+
+    def closed(self) -> None:
+        # Its tail starts past the work of the equation closing it (the store's own copy, a commit).
+        self.groups.append((self.open, self.reduced, None))
+        self.open, self.reduced = 0.0, False
+
+    def tailed(self, work: Work) -> None:
+        """`work` issued past every group in flight, a group's own closing equation's none."""
+        if self.groups:
+            self.groups = [(held, reduced, Work() if tail is None else tail.then(work))
+                           for held, reduced, tail in self.groups]
+
+    def after(self, equation, waited: Callable[[float, bool, Work | None], Chain]) -> Chain | None:
+        """The stores `equation` waits out, None where none: a commit's group closed; a wait's groups past its
+        newest `n` drained, each as `waited(bytes, reduced, issued since its commit)` prices it."""
+        if equation.primitive is gpu.commit_group_p:
+            self.closed()
+        if equation.primitive is not gpu.wait_smem_to_gmem_p:
+            return None
+        drained = self.groups[:max(0, len(self.groups) - equation.params["n"])]
+        self.groups = self.groups[len(drained):]
+        # A group of no bytes (its stores' predicates skipping them) waits out nothing.
+        chains = [waited(held, reduced, tail) for held, reduced, tail in drained if held]
+        return functools.reduce(Chain.then, chains) if chains else None
+
+    def copied(self) -> "StoreGroups":
+        """Its stores in flight, held apart: a conditional arm's start (`emission._Counting.cond`)."""
+        return StoreGroups(list(self.groups), self.open, self.reduced)
+
+    @classmethod
+    def joined(cls, arms: Sequence["StoreGroups"]) -> "StoreGroups":
+        """A conditional's arms' stores in flight past it, oldest first as each arm holds them: each group the
+        most bytes of any arm holding one there, reducing where any arm's does, past the work every arm
+        holding one issued since alike (none where they differ), so a wait after it waits out the most any
+        arm left (an arm storing a grouped GEMM's chunk under its own predicate, `stores.store_rows`, drained
+        after it, `stores.staged`)."""
+        held = max((len(arm.groups) for arm in arms), default=0)
+        groups = []
+        for at in range(held):
+            holding = [arm.groups[at] for arm in arms if at < len(arm.groups)]
+            tail = holding[0][2]
+            groups.append((max(stored for stored, _, _ in holding), any(reduced for _, reduced, _ in holding),
+                           tail if all(each == tail for _, _, each in holding) else Work()))
+        return cls(groups, max((arm.open for arm in arms), default=0.0), any(arm.reduced for arm in arms))
+
+
+def unreffed(aval) -> jax_core.ShapedArray:
+    """A ref's value's aval (`AbstractRef.inner_aval`), a value's its own: an array's, shaped."""
+    found = aval.inner_aval if isinstance(aval, state_types.AbstractRef) else aval
+    if not isinstance(found, jax_core.ShapedArray):
+        raise Unpriced(f"a product or copy of no array: {found}")
+    return found
+
+
+@functools.lru_cache(maxsize=4096)
+def transformed(aval, tree, leaves: tuple) -> jax_core.ShapedArray:
+    """A ref's aval through its transforms (`tree` of `leaves`' avals, which alone decide it: walked once for
+    them, as a count reads a product or copy at each place, trip and arm), applied in order by JAX's walk
+    (`state_types.transform_type`), a ref union's member taken from the union first (`ExtractAliasedRef`)."""
+    transforms = () if tree is None else tuple(jax.tree.unflatten(tree, leaves))
+    if transforms and isinstance(transforms[0], pallas_core.ExtractAliasedRef):
+        aval, transforms = transforms[0].transform_type(aval), transforms[1:]
+    shaped = unreffed(aval)
+    return unreffed(state_types.transform_type(transforms, shaped)) if transforms else shaped
+
+
+def copied_bytes(equation) -> int:
+    """A copy's bytes between memories: its shared-memory side's, as its transforms slice it; the operands
+    after its source and destination are its barrier (`has_barrier`), then its source's and its destination's
+    transforms' leaves."""
+    params, avals = equation.params, tuple(variable.aval for variable in equation.invars)
+    at = 2 + bool(params.get("has_barrier"))
+    sources = params["src_transforms_treedef"].num_leaves
+    leaves = {"src": avals[at:at + sources],
+              "dst": avals[at + sources:at + sources + params["dst_transforms_treedef"].num_leaves]}
+    side = "dst" if equation.primitive is gpu.copy_gmem_to_smem_p else "src"
+    shaped = transformed(avals[side == "dst"], params[f"{side}_transforms_treedef"], leaves[side])
+    return stored_bytes(shaped.shape, shaped.dtype)
+
+
+def smem_to_tmem_bytes(equation) -> int:
+    """A copy into tensor memory's shared-memory read bytes (`emission._TO_TENSOR_MEMORY`): its SMEM source's,
+    as its transforms slice it (`smem_tree` leaves after `(smem_ref, tmem_ref)`, rows 9106, 9476)."""
+    params, avals = equation.params, tuple(variable.aval for variable in equation.invars)
+    smem_tree = params["smem_tree"]
+    shaped = transformed(avals[0], smem_tree, avals[2:2 + smem_tree.num_leaves])
+    return stored_bytes(shaped.shape, shaped.dtype)
 
 
 def staged(ref: jax_core.Var) -> bool:

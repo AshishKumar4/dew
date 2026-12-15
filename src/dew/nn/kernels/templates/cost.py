@@ -119,6 +119,11 @@ class Stated:
         return self.segments
 
 
+class Unpriced(ValueError):
+    """A primitive in a kernel's body no rule of a count prices (`emission.emitted`), or a product or copy of
+    no array (`transfer_work.unreffed`)."""
+
+
 @dataclasses.dataclass(frozen=True)
 class Chain:
     """One dependent path through a tile walk, counted, its latencies a part's (`chained`): its dependent
@@ -126,17 +131,20 @@ class Chain:
     and their columns (`columns`, each a 16-bit step of 64 of their depth), the synchronous warp products it
     waits on, each reading the last's accumulator (`mma_products`, `mma_columns`, at `GpuTarget.mma_latency`),
     the shared-memory fences it waits on and the bytes stored since each (`fences`, `fence_bytes`, at
-    `GpuTarget.fence_latency`), its warpgroups' barrier round trips (`barriers`), the tile copies it waits on
-    (`copies`, their `copy_bytes`) through a ring of `stages`, two or more, whose S - 1 steps ahead hide what
-    of a copy a step outlasts, and those it waits on whole (`whole_copies`, their `whole_copy_bytes`: a copy
-    no slot ahead hides, landing on a barrier of its own or waited at once, `emission._Counting.waited`), and
-    the seconds it waits on copies past the work they ran under (`exposed`: a one-slot ring's copy issued
-    before its step's last products, priced at the part it is counted for, `emission._Counting.exposed`); and
-    `seconds` already priced, paths of launches one after another each priced at its own rings (`path`),
-    whatever events they were. A walk of K such steps counts K times each and keeps its stages. A ring's
-    copies at one stage are refused (`ValueError`): a path of them followed by a walk's ring read that ring at
-    one stage (row 14308: a GH200 forward's queries' copy read its walk's copies through its three-stage ring
-    as waited whole, its 64-key tiles priced far past their time)."""
+    `GpuTarget.fence_latency`), the TMA stores to device memory it waits on and their bytes (`stores`,
+    `store_bytes`, at `GpuTarget.store_latency`) and those reducing into it (`reduced_stores`,
+    `reduced_store_bytes`, at `GpuTarget.store_reduce_latency`; `transfer_work.StoreGroups`), its warpgroups'
+    barrier round trips (`barriers`), the tile copies it waits on (`copies`, their `copy_bytes`) through a
+    ring of `stages`, two or more, whose S - 1 steps ahead hide what of a copy a step outlasts, and those it
+    waits on whole (`whole_copies`, their `whole_copy_bytes`: a copy no slot ahead hides, landing on a barrier
+    of its own or waited at once, `emission._Counting.waited`), and the seconds it waits on copies past the
+    work they ran under (`exposed`: a one-slot ring's copy issued before its step's last products, priced at
+    the part it is counted for, `emission._Counting.exposed`); and `seconds` already priced, paths of launches
+    one after another each priced at its own rings (`path`), whatever events they were. A walk of K such steps
+    counts K times each and keeps its stages. A ring's copies at one stage are refused (`ValueError`): a path
+    of them followed by a walk's ring read that ring at one stage (row 14308: a GH200 forward's queries' copy
+    read its walk's copies through its three-stage ring as waited whole, its 64-key tiles priced far past
+    their time)."""
 
     span: float = 0.0
     products: float = 0.0
@@ -150,6 +158,10 @@ class Chain:
     copy_bytes: float = 0.0
     whole_copies: float = 0.0
     whole_copy_bytes: float = 0.0
+    stores: float = 0.0
+    store_bytes: float = 0.0
+    reduced_stores: float = 0.0
+    reduced_store_bytes: float = 0.0
     exposed: float = 0.0
     seconds: float = 0.0
     stages: int = 1
@@ -643,6 +655,8 @@ def chained(work: Work, target: targets.GpuTarget) -> float:
     fixed, per_column = target.product_latency or (0.0, 0.0)
     mma_fixed, mma_per_column = target.mma_latency or (0.0, 0.0)
     fence, per_fenced = target.fence_latency or (0.0, 0.0)
+    stored, per_stored = target.store_latency or (0.0, 0.0)
+    reduced, per_reduced = target.store_reduce_latency or (0.0, 0.0)
     barrier = target.barrier_seconds or 0.0
     copied, per_byte = target.copy_latency or (0.0, 0.0)
 
@@ -650,6 +664,8 @@ def chained(work: Work, target: targets.GpuTarget) -> float:
         waited = (chain.span * step + chain.products * fixed + chain.columns * per_column
                   + chain.mma_products * mma_fixed + chain.mma_columns * mma_per_column
                   + chain.fences * fence + chain.fence_bytes * per_fenced
+                  + chain.stores * stored + chain.store_bytes * per_stored
+                  + chain.reduced_stores * reduced + chain.reduced_store_bytes * per_reduced
                   + chain.barriers * barrier + chain.exposed
                   + max(0.0, chain.whole_copies * copied + chain.whole_copy_bytes * per_byte))
         # Seconds already priced (`Chain.seconds`: launches one after another, each at its own rings) wait
@@ -698,10 +714,17 @@ def copy_exposed(copied: float, ran: float, target: targets.GpuTarget) -> float:
 
 def grouped(on_units: UnitSeconds, target: targets.GpuTarget) -> UnitSeconds:
     """`on_units` as the units that issue apart take them (`overlapped`, an algebra walk's pieces): each its
-    own on a GPU; on a TPU core its vector and transcendental units' together (one VLIW sequencer issuing
-    both), stated as the vector unit's."""
+    own on a GPU but its L2's where its slices take a launch's device traffic and its reductions into L2 (each
+    a sector's read-modify-write there) one after the other (`Architecture.l2_shares_reductions`), stated as
+    device memory's: every multiprocessor
+    of an H100 loading fresh tiles from HBM beside reducing into tiles L2 holds by TMA took 4.47 us a step,
+    2.64 and 2.76 apart, near their sum; priced as the longer, a gated delta query/key gradient's walk adding
+    0.40 GB into L2 beside 0.42 GB of device traffic priced at half the 279 us it ran. A program's own units
+    hold no device traffic (`rates`' `device`), its reductions their own. On a TPU core its vector and
+    transcendental units' together (one VLIW sequencer issuing both), stated as the vector unit's."""
     if not targets.tpu(target):
-        return on_units
+        shared = target.architecture.l2_shares_reductions
+        return on_units._replace(device=on_units.device + on_units.reductions) if shared else on_units
     return on_units._replace(cuda=on_units.cuda + on_units.special, special=0.0)
 
 
@@ -829,7 +852,14 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
     of it held together on a multiprocessor overlap each other's turns, each wave at the programs it holds
     (`resident_wave`): one alone adds its two and the copies it waits whole (`waited_whole`), two or more
     share each unit and compute through each other's waits; elsewhere each program its two added, as before
-    (unmeasured: a Hopper's WGMMA forward at two resident programs kept at its sum)."""
+    (unmeasured: a Hopper's WGMMA forward at two resident programs kept at its sum). A program issuing from
+    no more warps than its multiprocessor's schedulers (`warps`, a recurrence's one warpgroup) has no warp of
+    its own to issue while its dependent path waits: each wave at least its own issue, at its own warps'
+    interval, and then its path, which only another program beside it issues through: an H100's gated delta
+    solve on warpgroup MMAs, 264 programs two to a multiprocessor, ran 241 us, priced at 157, the longer of
+    its issue and its path, where on mma.sync, 6,144 programs of all but no path, it ran 158 us, priced at
+    193, so the slower issuer was taken (REC-states-ab3-h100). A program of more warps hides its path behind
+    theirs (`path`'s waves)."""
     count = max(programs, 1)
     shared = {unit: getattr(work, unit) / count for unit in (*ISSUED_UNITS, "device_bytes")}
     per_program = dataclasses.replace(work, **shared, kernels=0)
@@ -847,6 +877,11 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
 
     multiprocessor = target.architecture.multiprocessor
     share = 1.0 if multiprocessor is None else multiprocessor.resident_issue_share
+    walked = path(per_program, target)
+    # Its own issue, at its own warps' interval, and its path one after the other where each scheduler holds
+    # at most one of its warps.
+    lone = (max(throughput, latency_bound(per_program, at, target, held=warps)) + walked
+            if multiprocessor is not None and 0 < warps <= multiprocessor.issue_per_clock / 32 else 0.0)
 
     def resident_wave(held: int) -> float:
         # `held` programs at once on a multiprocessor: their units shared, their warps hiding each other's
@@ -859,7 +894,7 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
         # at one program and two stages 30.8; its dK/dV at one program, one stage 50.9, two 40.1).
         bound = latency_bound(per_program, at, target, held=(1 + share * (held - 1)) * warps)
         if not turns:
-            return held * max(throughput, bound)
+            return max(held * max(throughput, bound), lone)
         alone = chain + (exposed if held == 1 else 0.0)
         return max(held * max(taken, bound), alone)
 
@@ -867,5 +902,5 @@ def launch_seconds(work: Work, programs: int, target: targets.GpuTarget, *,
     # lane/toolkit 61dd3c7d2: three programs at two resident are a wave of two and one of one).
     full, left = divmod(per_sm, max(1, min(resident, per_sm)))
     busiest = full * resident_wave(min(resident, per_sm)) + (resident_wave(left) if left else 0.0)
-    wave_seconds = max(busiest, waves * path(per_program, target))
+    wave_seconds = max(busiest, waves * walked)
     return max(wave_seconds + (target.launch_seconds or 0.0), seconds(work, target))

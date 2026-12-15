@@ -61,6 +61,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     stream_views,
     widest_layout,
 )
+from dew.nn.kernels.templates.recurrence.token_outputs import TokenLaid
 from dew.nn.precision import compensated_add
 
 
@@ -778,7 +779,7 @@ def key_pairs_own(q, k, prefix, beta, d_scores, d_system, taken, factored, memor
     tiles = _keypair_streams(call, keys, reads=reading)
     staging, landing = _key_own_staged(call, keys, summed=summed)
     fp32_rows, summed_rows = square.shape(call.heads * width), summed.shape(call.heads * width)
-    betas = jax.ShapeDtypeStruct((call.heads, call.rows), jnp.float32)
+    betas = TokenLaid((call.heads, call.rows))
     out_type = (summed_rows, summed_rows, *((summed_rows,) if reading else ()),
                 *((fp32_rows,) if call.decayed else ()), betas)
     # Each offset's two pairs' terms a key, forward and moved up: the model's.

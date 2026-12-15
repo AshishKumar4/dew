@@ -12,7 +12,7 @@ from jax.experimental import pallas as pl
 from dew.nn.kernels import launches
 
 from . import tuning
-from .decode_attention import MAX_SPLITS, QUERIES, WARPS, Split, _spans, step_pages
+from .decode_attention import WARPS, Split, _spans, page_steps, step_block, step_pages
 from .generation import gpu_target
 from .templates.attention import Capped, kernel_dot, prescaled
 
@@ -49,8 +49,9 @@ def _run_slice(spans_ref, query_ref, read, block: int, refs, *, spec: "algebra.F
     end = jnp.minimum(begin + per, last)
     sink = None if sinks_ref is None else jnp.where(pl.program_id(2) == 0, sinks_ref[...], -jnp.inf)
     query = query_ref[...]
-    rows = jnp.arange(QUERIES)
-    spans = ((jnp.full((QUERIES,), span[0]), jnp.full((QUERIES,), span[1])),)
+    held = query.shape[0]
+    rows = jnp.arange(held)
+    spans = ((jnp.full((held,), span[0]), jnp.full((held,), span[1])),)
 
     def keys_at(step):
         key, value = read(step)
@@ -59,7 +60,7 @@ def _run_slice(spans_ref, query_ref, read, block: int, refs, *, spec: "algebra.F
         return algebra.Keys(coords, logits, algebra.Operand(value.shape, value.dtype, lambda: value),
                             functools.partial(kernel_dot, interpret=interpret))
 
-    start = algebra.empty(QUERIES, query.shape[-1], scaled=spec.headroom)
+    start = algebra.empty(held, query.shape[-1], scaled=spec.headroom)
     if sink is not None:
         start = algebra.resumed(spec, sink, (sink > -jnp.inf).astype(jnp.float32), start.acc)
     # Rows' sums scale in the walk where they could pass fp32's largest (`algebra.SCALED_WALK`); a merge of
@@ -102,13 +103,14 @@ class PagedDecodeAttention(tuning.Relieved[Split]):
              return_residuals: bool = False):
         from jax.experimental.pallas import triton as plgpu
 
-        rows, kv_heads, _, width = query.shape
+        rows, kv_heads, held, width = query.shape
         count, page_size = key_pages.shape[1:3]
         query, scale, power = prescaled(query, 1 / math.sqrt(width))
-        splits, pages = config.splits, step_pages(value_pages)
+        splits, pages, sliced = config.splits, step_pages(value_pages), page_steps(value_pages)
+        block = step_block(value_pages)
         pooled = pl.BlockSpec((None, count, page_size, width), lambda row, head, split: (head, 0, 0, 0))
-        queried = pl.BlockSpec((None, None, QUERIES, width), lambda row, head, split: (row, head, 0, 0))
-        sunk = [] if sinks is None else [pl.BlockSpec((None, QUERIES), lambda row, head, split: (head, 0))]
+        queried = pl.BlockSpec((None, None, held, width), lambda row, head, split: (row, head, 0, 0))
+        sunk = [] if sinks is None else [pl.BlockSpec((None, held), lambda row, head, split: (head, 0))]
         spec = _spec(scale, power, softcap, value_pages.dtype, sinks is not None, query.dtype)
         if splits == 1:
             out_shape = jax.ShapeDtypeStruct(query.shape, query.dtype)
@@ -117,24 +119,28 @@ class PagedDecodeAttention(tuning.Relieved[Split]):
             from .templates import attention_algebra as algebra
 
             count_rows = algebra.exported_rows(spec.headroom)
-            shape = (rows, kv_heads, splits, QUERIES)
+            shape = (rows, kv_heads, splits, held)
             out_shape = [jax.ShapeDtypeStruct((*shape, width), jnp.float32),
                          *[jax.ShapeDtypeStruct(shape, jnp.float32)] * count_rows]
-            summed = pl.BlockSpec((None, None, None, QUERIES, width),
+            summed = pl.BlockSpec((None, None, None, held, width),
                                   lambda row, head, split: (row, head, split, 0, 0))
-            reduced = pl.BlockSpec((None, None, None, QUERIES),
+            reduced = pl.BlockSpec((None, None, None, held),
                                    lambda row, head, split: (row, head, split, 0))
             out_specs = [summed, *[reduced] * count_rows]
 
         def body(spans_ref, table_ref, query_ref, key_ref, value_ref, *refs):
-            page_size_r, width_r = key_ref.shape[-2:]
+            width_r = key_ref.shape[-1]
 
             def read(step):
-                held = table_ref[pl.ds(step * pages, pages)]
-                return (key_ref[held].reshape(pages * page_size_r, width_r),
-                        value_ref[held].reshape(pages * page_size_r, width_r))
+                if sliced > 1:
+                    # A page of more keys than a step reads, a slice of it a step.
+                    page, keys = table_ref[step // sliced], pl.ds((step % sliced) * block, block)
+                    return key_ref[page, keys], value_ref[page, keys]
+                read_pages = table_ref[pl.ds(step * pages, pages)]
+                return (key_ref[read_pages].reshape(block, width_r),
+                        value_ref[read_pages].reshape(block, width_r))
 
-            _run_slice(spans_ref, query_ref, read, pages * page_size_r, refs, spec=spec, splits=splits,
+            _run_slice(spans_ref, query_ref, read, block, refs, spec=spec, splits=splits,
                        interpret=interpret, sinks=sinks is not None)
 
         out = launches.pallas_call(
@@ -162,8 +168,11 @@ class PagedDecodeAttention(tuning.Relieved[Split]):
         return (config,)
 
     def variants(self, ba) -> tuple[Split, ...]:
-        """The largest resident power-of-two split count and its immediate neighbors."""
-        from .templates import resources
+        """The largest resident power-of-two split count and its immediate neighbors, each slice walking
+        more key and value bytes than the partials it hands the merge (`_combined`: its query rows' sums and
+        statistics in fp32, as many as `_fwd` exports, `algebra.exported_rows`), at most a step a slice and a
+        multiprocessor a slice."""
+        from .templates import attention_algebra as algebra, resources
 
         target = gpu_target()
         query, pages = ba.arguments["query"], ba.arguments["value_pages"]
@@ -172,9 +181,12 @@ class PagedDecodeAttention(tuning.Relieved[Split]):
         if not processors or programs >= 0.8 * processors:
             return (Split(1),)
         per_step = step_pages(pages)
-        steps = pl.cdiv(ba.arguments["table"].shape[1], per_step)
-        limit = min(steps, processors, MAX_SPLITS)
-        step_bytes = per_step * pages.shape[2] * query.shape[-1] * jnp.dtype(pages.dtype).itemsize
+        steps = pl.cdiv(ba.arguments["table"].shape[1], per_step) * page_steps(pages)
+        held, width = query.shape[2:]
+        step_bytes = step_block(pages) * width * jnp.dtype(pages.dtype).itemsize
+        statistics = algebra.exported_rows(algebra.headroom(pages.dtype))
+        merged = steps * 2 * step_bytes // (held * (width + statistics) * jnp.dtype(jnp.float32).itemsize)
+        limit = max(1, min(steps, processors, merged))
         resident = resources.thread_programs(target, WARPS * target.multiprocessor.warp_threads, 0)
         if target.shared_limit:
             resident = resources.shared_programs(resident, 4 * step_bytes, target.shared_limit)

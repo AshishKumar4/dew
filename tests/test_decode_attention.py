@@ -15,7 +15,7 @@ from sharded import assert_runs_per_shard
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.attention_masks import with_key_lengths
 from dew.nn.decode_geometry import folded_attention
-from dew.nn.kernels import decode_attention, decode_launch
+from dew.nn.kernels import decode_attention, decode_launch, tuning
 from dew.nn.kernels.generation import chosen
 
 pytestmark = pytest.mark.kernel
@@ -287,11 +287,44 @@ def test_a_grouped_query_keeps_the_tensor_axis_split_and_lowers_for_gpu():
                 lowering_platforms=("cuda",))
 
 
+@pytest.mark.parametrize(("heads", "kv_heads", "page", "splits"), [(32, 1, 64, 1), (4, 2, 64, 2)],
+                         ids=["wide-group", "split"])
+def test_a_paged_decode_over_pages_past_a_step_is_on_par_interpreted(heads, kv_heads, page, splits):
+    """Paged decode over pages of 64 keys at width 128, two of `step_keys`' 32-key steps each (`page_steps`,
+    read a slice of a page a step), on par with the gathered reference interpreted: a key head's 32 query
+    heads held as 32 rows (`query_rows`) on one slice, and two query heads a key head over two slices."""
+    width, per_row, rows = 128, 5, 2
+    lengths = np.asarray([per_row * page, 2 * page + 7], np.int32)
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        pool = (kv_heads, rows * per_row, page, width)
+        return (rng.standard_normal((rows, heads, width)).astype(jnp.bfloat16),
+                *(rng.standard_normal(pool).astype(jnp.bfloat16) for _ in range(2)))
+
+    table = np.arange(rows * per_row, dtype=np.int32)[::-1].reshape(rows, per_row)
+
+    def ours(query, key_pages, value_pages):
+        with tuning.pinned({decode_launch.PagedDecodeAttention: decode_attention.Split(splits)}):
+            return decode_attention.attend_paged(query, key_pages, value_pages, jnp.asarray(table),
+                                                 jnp.asarray(lengths), interpret=True)
+
+    def reference(query, key_pages, value_pages):
+        def gathered(pages):
+            return jnp.moveaxis(pages[:, table].reshape(kv_heads, rows, per_row * page, width), 0, 2)
+
+        return scaled_dot_product_attention(query[:, None], gathered(key_pages), gathered(value_pages),
+                                            key_value_seq_lengths=jnp.asarray(lengths),
+                                            implementation="reference")[:, 0]
+
+    assert_as_exact(jax.jit(ours), jax.jit(reference), draw,
+                    f"paged decode over sliced pages ({heads} heads)", seeds=8)
+
+
 _PAGED_COMPILED = {
-    "sm80": ((16, decode_attention.MAX_SPLITS, 128), (32, 1, 128), (64, 1, 64)),
-    "sm90": ((16, 1, 128), (16, decode_attention.MAX_SPLITS, 128), (32, 1, 128),
-             (32, decode_attention.MAX_SPLITS, 128)),
-    "sm120": ((16, 1, 128), (32, decode_attention.MAX_SPLITS, 128)),
+    "sm80": ((16, 32, 128), (32, 1, 128), (64, 1, 64)),
+    "sm90": ((16, 1, 128), (16, 32, 128), (32, 1, 128), (32, 32, 128), (64, 2, 128)),
+    "sm120": ((16, 1, 128), (32, 32, 128)),
 }
 
 
@@ -317,8 +350,9 @@ def test_a_paged_decode_launch_refused_at_its_split_keeps_it():
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("target", ["sm80", "sm90", "sm120"])
 def test_the_paged_decode_kernel_compiles_on_tritons_compiler_within_each_gpus_block(target):
-    """Triton paged decode compiles within SMEM for pages 16/32 and unsplit/max-split across generations, and
-    for a page of a whole step's keys (64 at width 64, `step_keys`), which the paged selector gives it."""
+    """Triton paged decode compiles within SMEM for pages 16/32 unsplit and at 32 splits across generations,
+    for a page of a whole step's keys (64 at width 64, `step_keys`) and for a page of two steps' (64 at width
+    128, read a slice a step, `page_steps`), each of which the paged selector gives it."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_kernels, failures
 
@@ -349,6 +383,5 @@ def test_the_paged_decode_kernel_compiles_on_tritons_compiler_within_each_gpus_b
                          softcap=None, arithmetic=False, named="triton", rows=8, queries=1, keys=1024)
 
     with generation.assumed(target):
-        assert selection.select(PAGED, stepped(64, 64), "triton").kernel == "triton"
-        with pytest.raises(selection.KernelRefused):
-            selection.select(PAGED, stepped(64, 128), "triton")
+        assert all(selection.select(PAGED, stepped(page, width), "triton").kernel == "triton"
+                   for page, width in ((64, 64), (64, 128)))

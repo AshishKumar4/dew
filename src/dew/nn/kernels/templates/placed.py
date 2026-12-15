@@ -44,12 +44,14 @@ class _PlacedSlots:
     """A consumer step's place where its family issues its products on a role of their own
     (`Tcgen05Placed.walk`): its ordinal `n` in its walk (its signals' turn), the constant `turn` of the two
     tiles of logits and weights it reads and writes (the walk steps two a trip; a traced turn picks no
-    allocation), whether it is the walk's peeled `first` (a constant) and whether `more` follow. It reads no
-    ring slot (`Tcgen05Placed.issuing` does): its slot release is nothing and its value tile none."""
+    allocation), whether it is the walk's peeled `first` (a constant) and whether `more` follow, and the pass
+    of its segments it is in (`repeat`, `Tcgen05Walked.walk`'s `repeats`). It reads no ring slot
+    (`Tcgen05Placed.issuing` does): its slot release is nothing and its value tile none."""
     n: Any
     turn: int
     first: bool
     more: Any
+    repeat: Any = 0
 
     def release(self, name: str) -> None:
         del name
@@ -775,12 +777,14 @@ class Tcgen05Walked(Tcgen05Placed):
                 first: jax.Array | int = 0, in_flight: int = 0, initial: tuple | None = None,
                 unrolled: bool = False, products: Sequence[mosaic.Product] = (),
                 reads_ahead: tuple[str, ...] = (), deferred: Sequence[str] = (),
-                drain: Callable | None = None) -> tuple[C, tuple]:
+                drain: Callable | None = None, repeats: int = 1) -> tuple[C, tuple]:
         # A compute warpgroup's steps of the walk's one segment, those whose ordinal is its own among the
         # `consumers` (its role `mosaic.ROLE`): a trip over `TURNS` in turn (each turn a constant: a traced
         # turn picks no allocation), each step at its ordinal (its signals' turn), past the walk's end not
         # taken (`rings.taken`), and marked (`mosaic.stepped`); then the issuer's last products awaited
-        # (`finished`), whose sums the epilogue reads, zeros where the walk has no step.
+        # (`finished`), whose sums the epilogue reads, zeros where the walk has no step. With `repeats`, the
+        # segments' steps walked that many times in a loop, each pass's ordinals from where the last's left
+        # (`_PlacedSlots.repeat` its pass): one walk of their steps as the issuer and loader take them.
         if reads_ahead or deferred or drain is not None:
             raise NotImplementedError(f"{self.name} issues its products on a role: none read early or late")
         del streams, first, in_flight, unrolled, products
@@ -792,16 +796,18 @@ class Tcgen05Walked(Tcgen05Placed):
                              f"got {self.consumers}")
         own = mosaic.ROLE.get()
         lo, hi = segments[0][1], segments[-1][2]
-        count = hi - lo
-        def make_loop(step, seg_lo, seg_hi):
+        count = (hi - lo) * repeats
+        def make_loop(step, seg_lo, seg_hi, repeat=0):
+            shift = repeat * (hi - lo)
+
             def placed(trip, carry, accumulators):
                 for turn in range(own, TURNS, self.consumers):
                     n = TURNS * trip + turn
 
                     def stepped(carry, n=n, turn=turn):
                         # No step's first is a constant here (the walk's trips are its compute warpgroups').
-                        slots = _PlacedSlots(n, turn, first=False, more=n + 1 < count)
-                        return step(lo + n, slots, carry, accumulators)[0]
+                        slots = _PlacedSlots(n, turn, first=False, more=n + 1 < count, repeat=repeat)
+                        return step(lo + n - shift, slots, carry, accumulators)[0]
 
                     if turn == own:
                         carry = stepped(carry)
@@ -810,11 +816,16 @@ class Tcgen05Walked(Tcgen05Placed):
                                                 carry)
                 return carry, accumulators
 
-            first_trip = lax.div(jnp.maximum(seg_lo - lo - own, 0) + TURNS - 1, TURNS)
-            end_trip = lax.div(jnp.maximum(seg_hi - lo - own, 0) + TURNS - 1, TURNS)
+            first_trip = lax.div(jnp.maximum(seg_lo + shift - lo - own, 0) + TURNS - 1, TURNS)
+            end_trip = lax.div(jnp.maximum(seg_hi + shift - lo - own, 0) + TURNS - 1, TURNS)
             return rings.Loop(placed, first_trip, end_trip)
 
-        loops = tuple(make_loop(*segment) for segment in segments)
+        def passed(repeat, carry, accumulators):
+            loops = tuple(make_loop(step, seg_lo, seg_hi, repeat) for step, seg_lo, seg_hi in segments)
+            return rings.looped(loops, carry, accumulators), accumulators
+
+        loops = ((rings.Loop(passed, 0, repeats),) if repeats > 1
+                 else tuple(make_loop(*segment) for segment in segments))
         carry, kept = self.accumulated(loops, start, shapes, interpret, initial)
         finished = self._hand_offs().finished
         finished.wait(finished.turn(0))

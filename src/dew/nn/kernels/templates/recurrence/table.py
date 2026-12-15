@@ -15,6 +15,8 @@ import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 
+from dew.nn.kernels.templates.recurrence.token_outputs import TokenLaid
+
 if TYPE_CHECKING:
     from dew.nn.kernels.templates.recurrence.mainloop import Call
 
@@ -352,8 +354,8 @@ def table_returned(call: "Call", table: Table, batch: int) -> tuple:
     """A reverse walk's table outputs (`Returning`): the gradient of the memory each chunk takes up
     `[chunks * HV * Dk, Dv]` fp32 (a chunk that takes nothing up written by none), and its stored slots'
     gathered gradients where the table holds any, as `table_stored` lays them."""
-    return (jax.ShapeDtypeStruct((call.chunks * call.heads * call.width + 2 * table.pad, call.value_width),
-                                 jnp.float32), *table_stored(call, table, batch))
+    return (TokenLaid((call.chunks * call.heads * call.width + 2 * table.pad, call.value_width), 0),
+            *table_stored(call, table, batch))
 
 
 def table_stored(call: "Call", table: Table | None, batch: int) -> tuple:
@@ -361,8 +363,7 @@ def table_stored(call: "Call", table: Table | None, batch: int) -> tuple:
     fp32, as the memories are laid."""
     if table is None or not table.held:
         return ()
-    return (jax.ShapeDtypeStruct((batch * table.held * call.heads * call.width + 2 * table.pad,
-                                  call.value_width), jnp.float32),)
+    return (TokenLaid((batch * table.held * call.heads * call.width + 2 * table.pad, call.value_width), 0),)
 
 
 def table_landing(call: "Call", keeps: bool, bv: int) -> dict:

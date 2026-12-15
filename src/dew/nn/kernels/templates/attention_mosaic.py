@@ -107,7 +107,6 @@ from dew.nn.kernels.templates.attention_mosaic_fused import (
     staged_parts,
 )
 from dew.nn.kernels.templates.attention_mosaic_program import (
-    BACKWARD_CONSUMERS,
     ROUNDED,
     BackwardTiles,
     Tiles,
@@ -131,7 +130,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     layouts,
     loads_parts,
     mixed_operands,
-    most_consumers,
     named_layouts,
     peaks_tiles,
     placed_scratch,
@@ -257,8 +255,9 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
         family = self._bundle(target.generation, query.dtype)
         if family is None:
             return Refusal('family', self.UNBUNDLED.format(name=name or target.generation))
-        if (reason := self.refusal(ba, family)) is not None:
-            return reason
+        # Where no family it takes takes the call (`_family`), its bundle's reason.
+        if self._family(ba, target) is None:
+            return self.refusal(ba, family)
         if ba.arguments["interpret"] and jax.default_backend() != "cpu":
             return Refusal('interpret', "an interpreted Mosaic launch runs in a CPU process alone")
         if not self._has_config(ba, target):
@@ -297,6 +296,7 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
                 and self.refusal(ba, family) is None and super().legal(ba, config, target))
 
     def _family(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> mosaic.Family | None:
+        """The family its launch takes `ba` on: its bundle, none where the bundle refuses the call."""
         query = ba.arguments["query"]
         family = self._bundle(target.generation, query.dtype)
         return None if family is None or self.refusal(ba, family) is not None else family
@@ -320,14 +320,14 @@ class _Mainloop[Config: (Tiles, BackwardTiles)](AttentionLaunch, Template[Config
         return tuple(dataclasses.replace(config, **change) for change in changes
                      if all(value > 0 for value in change.values())
                      and change.get("stages", 2) >= 2
-                     and change.get("consumers", 1) <= most_consumers(family, config))
+                     and change.get("consumers", 1) <= family.shared_consumers)
 
     def remaining(self, ba: tokamax.BoundArguments) -> Config | None:
         # Its derived config, none where it derives none; a call it refuses refused (`refusal`).
         target = self.launch_target()
         family = self._bundle(target.generation, ba.arguments["query"].dtype)
-        if family is not None and (reason := self.refusal(ba, family)):
-            raise NotImplementedError(reason)
+        if family is not None and self._family(ba, target) is None:
+            raise NotImplementedError(self.refusal(ba, family))
         return self.derived(ba, target)
 
     def refusal(self, ba: tokamax.BoundArguments, family: mosaic.Family) -> Refusal | None:
@@ -675,9 +675,6 @@ class MosaicForward(_Mainloop[Tiles]):
         if ring_stages(family, config, self.keys) < 2:
             # A deferring walk holds two ring slots (the previous step's values beside the next step's keys):
             # a single-slot walk has no second stage to overlap.
-            return config
-        if (ba.arguments.get("residuals") is Kept.SPLIT
-                and ba.arguments["value"].shape[-1] > DEFERRED_TRAINING_WIDTH):
             return config
         deferring = dataclasses.replace(config, ahead=True)
         ahead = self._ahead(ba, deferring, target)
@@ -1472,30 +1469,8 @@ class MosaicForward(_Mainloop[Tiles]):
                            "cache, scaled, bounded, rounded or key-split walk")
         if not family.keeps_sums(value.shape[3]):
             return Refusal('dtype', f"{family.name} keeps the sums whole in tensor memory")
-        residuals = arguments.get("residuals")
-        # An anchored training walk holds no more than its rows (its maximum known), but over documents its
-        # tile's key ids beside its step (`_ids`).
-        trained = residuals not in (None, Kept.NONE) and (residuals is not Kept.SPLIT or _ids(arguments))
-        held = (trained or hooks.output.fn is not None or initial is not None
-                or hooks.score.fn is not None)
-        if held and value.shape[3] > ROWS_HELD_WIDTH:
-            return Refusal('hooks', f"{family.name}'s consumer holds a hooked, resumed, kept-output or "
-                           f"document training walk's state beside its blocks' reads to width "
-                           f"{ROWS_HELD_WIDTH}")
         return None
 
-
-DEFERRED_TRAINING_WIDTH = 128
-"""The widest value width an anchored training walk defers its PV at (`MosaicForward._deferring`): an H100's
-width-256 training walk deferring on two consumers at 64 x 16 counted 291 registers against the 167 its
-proposal held, and stepped down to three consumers, which ptxas refused (C7602: 158 of 128)."""
-
-ROWS_HELD_WIDTH = 128
-"""The widest value width at which `tcgen05.rows`' consumer holds a hooked, resumed, kept-output or document
-training walk's state beside the blocks its sums leave tensor memory in: a B200's gated width-256 forward
-spilled 68 and 152 bytes on one consumer (its register proposal 168, its count 453 and 901), where widths 64
-compile spill-free; a B300's width-256 anchored training walk over documents 288 (its proposal 195), over
-causal spans none (168 registers, 128 x 64 on one consumer)."""
 
 
 def streams(query, target: targets.GpuTarget) -> bool:
@@ -1834,6 +1809,13 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 return False
         if not queries_first and split_queries(dq_family):
             return False
+        # A keys-first dK/dV launch's consumers split each slot's queries (`split_queries`), each share a
+        # whole number of its products' depth steps (`Family.walked_depth`): three consumers split a 64-query
+        # slot 21 queries a share, an accurate form's error 30 to 290 times the reference's (row 1299). A
+        # queries-first launch's consumers each hold its slot's every query.
+        if (not queries_first and split_queries(dkv_family)
+                and dkv.block_q % (dkv.consumers * dkv_family.walked_depth(jnp.bfloat16))):
+            return False
         if not config.fused and dq_family.places_on_role and not self._walked_legal(
                 ba, config, dq_family, config, target):
             return False
@@ -1999,33 +1981,35 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                     return [self._deepened(ba, config, target)]
             return []
         query = ba.arguments["query"]
-        # The dK/dV launch on the layout whose consumers feed their rings where one is, its two consumers
-        # splitting each slot's queries (`split_queries`); else on the dQ launch's.
+        # The dK/dV launch on the layout whose consumers feed their rings where one is, its consumers
+        # splitting each slot's queries (`split_queries`), each count from two (one alone hides none of its
+        # loads under another's products) to its every consumer, whole shares each (`legal`), priced
+        # against each other; else on the dQ launch's.
         fed = [layout for layout in backward_layouts(target.generation, query.dtype) if split_queries(layout)]
-        # The dK/dV launch's consumers a backward's at most (`BACKWARD_CONSUMERS`), whatever its layout's.
-        dkv = ({"dkv_family": fed[0].name, "dkv_consumers": min(fed[0].consumers, BACKWARD_CONSUMERS)}
-               if fed else {})
+        dkvs = ([{"dkv_family": fed[0].name, "dkv_consumers": count}
+                 for count in range(2, fed[0].shared_consumers + 1)] if fed else [{}])
         key = ba.arguments["key"]
         can_fuse = (family.atomic_adds
                     and fuses(self.accurate, bool(self.score_kinds))
                     and query.shape[-1] == ba.arguments["value"].shape[-1]
                     and not deterministic_ops_requested())
         for stages in (2, 1):
-            if can_fuse:
-                shared = shared_candidates(family, query.dtype, key.shape[1], query.shape[1], stages, fits)
-                fused = one_launch(family, query.dtype, key.shape[1], query.shape[1], fed, dkv, stages=stages,
-                                   raised=producer_raised(family, target), fits=fits)
-                # Its keys-first form (`keys_first_launch`) beside a queries-first one, priced against it.
-                keyed = (keys_first_launch(family, query.dtype, key.shape[1], query.shape[1], dkv,
-                                           stages=stages, fits=fits)
-                         if fused is not None and fused.queries_first else None)
-            else:
-                shared, fused, keyed = [], None, None
-            found = [self._deepened(ba, config, target) for config in (
-                fused,
-                keyed,
-                *shared,
-                self._two_launches(ba, target, family, dkv, stages=stages, fits=fits)) if config is not None]
+            shared = (shared_candidates(family, query.dtype, key.shape[1], query.shape[1], stages, fits)
+                      if can_fuse else [])
+            configs: dict[BackwardTiles, None] = {}
+            for at, dkv in enumerate(dkvs):
+                fused = keyed = None
+                if can_fuse:
+                    fused = one_launch(family, query.dtype, key.shape[1], query.shape[1], fed, dkv,
+                                       stages=stages, raised=producer_raised(family, target), fits=fits)
+                    # Its keys-first form (`keys_first_launch`) beside a queries-first one, priced against it.
+                    keyed = (keys_first_launch(family, query.dtype, key.shape[1], query.shape[1], dkv,
+                                               stages=stages, fits=fits)
+                             if fused is not None and fused.queries_first else None)
+                two = self._two_launches(ba, target, family, dkv, stages=stages, fits=fits)
+                configs.update(dict.fromkeys(config for config in (fused, keyed, *(() if at else shared), two)
+                                             if config is not None))
+            found = [self._deepened(ba, config, target) for config in configs]
             if found:
                 return found + [held for held in (self._shallower(ba, c, target) for c in found) if held]
         return []
@@ -2365,6 +2349,14 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         del ba, target
         return True
 
+
+    def _family(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> mosaic.Family | None:
+        """The family its dQ launch takes: the device's first backward layout whose form takes the call
+        (`refusal`), a B200's producer-fed mma.sync where the accurate form or a hook refuses its fed one,
+        whose dQ launch streams through no producer."""
+        query = ba.arguments["query"]
+        return next((family for family in backward_layouts(target.generation, query.dtype)
+                     if self.refusal(ba, family) is None), None)
 
     def refusal(self, ba: tokamax.BoundArguments, family: mosaic.Family) -> Refusal | None:
         query, value = ba.arguments["query"], ba.arguments["value"]
