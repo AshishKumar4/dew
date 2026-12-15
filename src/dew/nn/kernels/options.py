@@ -1640,9 +1640,10 @@ def kernel_context() -> PriceContext | None:
     program traces them or certification replays them alone: inside a program (`_PASSING`), which changes no
     kernel's body but its hooks', whose traced programs their names hold (`report.called_name`), and under no
     judge (`report.judging`), whose verdicts pick a tile their names hold too and remake their binaries,
-    never the module a kernel lowers to; under no route choices, pins or tuned picks (`generation.chosen`,
-    `tuning.pinned`, `tuning.tune`) and lowered as written (`LOWERED_AS_REWRITTEN`), which choose a
-    program's launches and their configs, each a part of its kernels' names, never a launch's body;
+    never the module a kernel lowers to; under no route choices or pins (`generation.chosen`,
+    `tuning.pinned`; a tuned pick's count no price states, `_cache.KERNEL_TUNES`) and lowered as written
+    (`LOWERED_AS_REWRITTEN`), which choose a program's launches and their configs, each a part of its
+    kernels' names, never a launch's body;
     recording into none of a trace's collections (`_cache.RECORDING`: a certification's capture, a routes
     block), which a trace records its launches into, the program the same under any of them; and certified
     on no device, for no run's devices, read for no binaries (`report.certifying`, `report.targeting`,
@@ -1656,7 +1657,7 @@ def kernel_context() -> PriceContext | None:
     # Certifying a launch's reverse (`report._PULLED`) names its forward's kernels as the step does.
     with (_records.scoped(_PASSING, value=True), _records.scoped(report._PULLED, value=False),
           _records.scoped(LOWERED_AS_REWRITTEN, value=False), _cache.KERNEL_JUDGED(None),
-          _cache.KERNEL_CHOICES(()), _cache.KERNEL_PINS(()), _cache.KERNEL_TUNES(0), _cache.unrecorded(),
+          _cache.KERNEL_CHOICES(()), _cache.KERNEL_PINS(()), _cache.unrecorded(),
           _cache.KERNEL_WEIGHED(None), _records.scoped(report._CERTIFYING, None),
           _records.scoped(report._TARGETED, None), _records.scoped(compiling._FOR_DEVICES, value=False),
           _records.scoped(compiling._KERNELS_READ, value=False)):
