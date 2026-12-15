@@ -21,7 +21,7 @@ from dew.nn.float_bits import exact_power2, largest_magnitude, quiet_nan, raw_fi
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import product as formats_of
 from dew.nn.kernels.templates.gemm import packed
-from dew.nn.precision import at_least_fp32
+from dew.nn.precision import at_least_fp32, rounded_operand
 
 NVFP4_STAGE = packed.NVFP4_STEP
 """The depths a stage of the mainloop's NVFP4 decode reads: two groups, so each column's scales are a
@@ -440,7 +440,8 @@ class MxFp8:
         from dew.nn import fake_quant
 
         if rounded_to is not None:
-            x = x.astype(rounded_to).astype(x.dtype)
+            # Its barrier keeps XLA's excess precision from erasing the round trip (`rounded_operand`'s).
+            x = rounded_operand(x, rounded_to)
         if live is not None:
             x = jnp.where((jnp.arange(x.shape[-2], dtype=jnp.int32) < live)[:, None], x, 0)
         wide = at_least_fp32(x.dtype)
