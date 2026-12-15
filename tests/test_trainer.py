@@ -8,6 +8,7 @@ import dataclasses
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from threading import Barrier
@@ -162,28 +163,43 @@ class FailingOnce(Regression):
     """A regression whose first live validation batch fails as a device refusing a program would."""
 
     failed = False
+    seconds = 0.0
 
     def _validation_report(self, variables, batch, step, *, loss, evaluate):
         if not self.failed and not any(isinstance(leaf, jax.ShapeDtypeStruct)
                                        for leaf in jax.tree.leaves(variables)):
             type(self).failed = True
+            time.sleep(self.seconds)
             raise RuntimeError("CUDA_ERROR_INVALID_VALUE at a validation graph's build")
         return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
 
 
+class SlowlyFailing(FailingOnce):
+    """`FailingOnce`, its failing batch failing seconds after it is read."""
+
+    seconds = 5.0
+
+
 def test_a_run_trains_past_a_midway_evaluation_that_fails_unscored():
     """A midway evaluation that fails (`Evaluator.midway`) ends no run: it trains on to its last step, the
-    failed evaluation's step unscored and counted to the tracker (`evaluation/failures`), a later one scored;
-    with `evaluation_faults="raise"` the failure ends the run."""
+    failed evaluation's step unscored and counted to the tracker (`evaluation/failures`), a later one scored,
+    and its seconds counted outside the run's steps (`goodput/step_fraction`, row 17013); with
+    `evaluation_faults="raise"` the failure ends the run."""
     tracker = RecordingTracker()
-    FailingOnce.failed = False
-    state = make_trainer(objective=FailingOnce(), tracker=tracker).fit(
+    SlowlyFailing.failed = False
+    began = time.perf_counter()
+    state = make_trainer(objective=SlowlyFailing(), tracker=tracker).fit(
         dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=2)
+    wall = time.perf_counter() - began
     assert int(state.step) == 6
     failures = [(step, scalars["evaluation/failures"]) for step, scalars in tracker.scalars
                 if "evaluation/failures" in scalars]
     scored = [step for step, scalars in tracker.scalars if "val/loss" in scalars]
     assert failures == [(2, 1.0)] and 2 not in scored and 4 in scored, (failures, scored)
+    # The steps' seconds (the fraction of a wall within the test's) hold none of the failed evaluation's.
+    fraction = next(scalars["goodput/step_fraction"] for _, scalars in tracker.scalars
+                    if "goodput/step_fraction" in scalars)
+    assert fraction * wall < SlowlyFailing.seconds, (fraction, wall)
     FailingOnce.failed = False
     raising = dataclasses.replace(LOOSE, evaluation_faults="raise")
     strict = make_trainer(objective=FailingOnce(), advanced=raising)

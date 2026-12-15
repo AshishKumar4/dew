@@ -1214,7 +1214,10 @@ class Evaluator[L, E]:
         once every device of the mesh still answers a collective (`_answering`; one that does not ends the
         run, its failure the cause), the failure said whole (its traceback logged, shown, and counted to the
         tracker, `evaluation/failures`) and the step unscored: no ranking or stopping reads a score its
-        evaluation did not make. A run's final evaluation and `Evaluation.run` raise as they fail."""
+        evaluation did not make; its seconds, to its failure and past the devices' answer, the run's outside
+        its steps as a scored evaluation's are (`FitRun.other`, row 17013). A run's final evaluation and
+        `Evaluation.run` raise as they fail."""
+        began = time.perf_counter()
         try:
             run.evaluation = self.evaluation(plan, state, shardings, links, run.training, names,
                                              examples=examples)
@@ -1222,6 +1225,7 @@ class Evaluator[L, E]:
             if not self.survives:
                 raise
             self._survived(failure, run, int(state.step))
+            run.other += time.perf_counter() - began
             return False
         run.scored = frozenset(plan.suites if names is None else names)
         run.other += run.evaluation.elapsed_seconds

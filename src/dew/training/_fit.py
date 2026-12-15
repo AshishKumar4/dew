@@ -643,8 +643,10 @@ class FitRun:
             if interval is not None:
                 interval.compiling += waited
         if (failed := self.warm_failed) is not None:
-            self.warm_failed = None
+            # A failed warm said past the devices' answer (`Evaluator.warmed`), outside the run's steps.
+            self.warm_failed, began = None, time.perf_counter()
             failed()
+            self.other += time.perf_counter() - began
 
     def open_window(self, profile: ProfileWindow | None, profiler: Profiler | None, seen: int,
                     compiled: bool) -> None:
