@@ -58,6 +58,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     stream_tile,
     stream_views,
 )
+from dew.nn.kernels.templates.recurrence.token_outputs import TokenLaid
 from dew.nn.precision import compensated_add
 
 
@@ -81,7 +82,7 @@ def own_shape(call: Call, form: Operand):
     each head's apart, `[HV, R, SUB]` (`own_at`)."""
     if call.family.addresses_threads:
         return form.shape(call.heads * algebra.SUB)
-    return jax.ShapeDtypeStruct((call.heads, form.parts * form.rows, algebra.SUB), form.stored)
+    return TokenLaid((call.heads, form.parts * form.rows, algebra.SUB), 1, jnp.dtype(form.stored))
 
 
 def own_at(call: Call, ref, head) -> tuple:

@@ -25,7 +25,6 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     Held,
     Laid,
     Operand,
-    Rows,
     Tiles,
     Walked,
     block_stored,
@@ -75,6 +74,7 @@ from dew.nn.kernels.templates.recurrence.table import (
     table_returned,
     turn_load_scale,
 )
+from dew.nn.kernels.templates.recurrence.token_outputs import TokenLaid
 from dew.nn.kernels.templates.resources import largest_live_set
 from dew.nn.precision import compensated_sum, issued_total, two_product
 
@@ -667,9 +667,8 @@ def _local_back(q, k, do, prefix: tuple, taken, call: Call, *, scale: float, dh=
 
     model = pair * pair * blocks * (blocks + 1) * (width + slab) + 2 * chunk * width * slab * whole
     out_type = (grads.shape(call.heads * value_width),
-                *((jax.ShapeDtypeStruct((value_width // vb, call.heads, call.rows), jnp.float32),) * gates),
-                *((jax.ShapeDtypeStruct((2 * (value_width // vb), call.heads, call.rows), jnp.float32),)
-                  * skips))
+                *((TokenLaid((value_width // vb, call.heads, call.rows)),) * gates),
+                *((TokenLaid((2 * (value_width // vb), call.heads, call.rows)),) * skips))
     inputs = (q, k, do, *prefix, *prefix, taken, *((dh,) if whole else ()), *((v, beta) if gates else ()),
               *(() if skip is None else (skip.astype(jnp.float32),)))
     grid = {'chunks': call.chunks, 'heads': call.heads}
@@ -887,9 +886,8 @@ def _reverse_launched(program, call: Call, tiles: Tiles, batch: int, sequences: 
     key_decays = call.per_key and call.decayed
     out_type = (call.memories.shape(value_width),
                 *((values.shape(call.heads * value_width),) if call.walks_values else ()),
-                jax.ShapeDtypeStruct((batch * call.heads * width, value_width), jnp.float32),
-                *((jax.ShapeDtypeStruct((value_width // bv, call.chunks * call.heads * width), jnp.float32),)
-                  * key_decays))
+                TokenLaid((batch * call.heads * width, value_width), 0),
+                *((TokenLaid((value_width // bv, call.chunks * call.heads * width)),) * key_decays))
     keyed = _reverse_keyed(call, 0)[0]
     valued = {"keys": ((chunk, width), keyed), "local": ((chunk, walked_width), _value_grads(call))}
     blocks = stream_blocks(queries=((chunk, width), keyed), **(valued if call.walks_values else {}),
@@ -1572,13 +1570,12 @@ def _query_key_outputs(call: Call, vq: int, summed: jnp.dtype) -> tuple:
     width = call.width
     splits = call.value_width // vq
     apart = 1 if _walks_splits(call) else splits
-    keyed_out = Rows(call.rows, apart * call.heads // call.group * width, jnp.dtype(summed))
-    terms = jax.ShapeDtypeStruct((apart * width // call.block, call.heads, call.rows), jnp.float32)
+    keyed_out = TokenLaid((call.rows, apart * call.heads // call.group * width), 0, jnp.dtype(summed))
+    terms = TokenLaid((apart * width // call.block, call.heads, call.rows))
     weights = (call.held.shape(call.heads * width) if splits == 1
-               else Rows(call.rows, apart * call.heads * width, jnp.dtype(jnp.float32)))
+               else TokenLaid((call.rows, apart * call.heads * width), 0))
     # The decay's terms where a gradient reaches it (`Call.decayed`).
-    decayed = (terms, terms, jax.ShapeDtypeStruct((apart * width // call.block, call.heads,
-                                                   call.chunks * call.block), jnp.float32))
+    decayed = (terms, terms, TokenLaid((apart * width // call.block, call.heads, call.chunks * call.block)))
     return (keyed_out, keyed_out, *((weights,) if call.delta else ()), *(decayed if call.decayed else ()))
 
 
@@ -2101,7 +2098,7 @@ def _scores_back(q, k, corrected, do, prefix: tuple, taken, beta, call: Call, *,
     tiles |= vector_blocks(call, *head_names(call), *head_names(call, column=True))
     # The pairs' decay sums where a gradient reaches the decay (`Call.decayed`).
     out_type = (grads.shape(call.heads * chunk),
-                *((jax.ShapeDtypeStruct((blocks, call.heads, call.rows), jnp.float32),) * call.decayed))
+                *((TokenLaid((blocks, call.heads, call.rows)),) * call.decayed))
     # The scores' gradient, scores and pairs' sums a block of pairs each up to the diagonal, each value
     # head's: the model's.
     model = pair * pair * blocks * (blocks + 1) * (value_width + (width + pair) * call.decayed)
@@ -2214,7 +2211,7 @@ def _system_back(a, k, v, dw, du, prefix: tuple, beta, taken, call: Call):
         [f32(chunk, vb)] * 3 + held_tile(held, chunk, vb) + overlapping
         + product_fragments(call, (held, chunk, chunk), (held, chunk, vb))))
     out_type = (held.shape(call.heads * chunk), held.shape(call.heads * value_width),
-                jax.ShapeDtypeStruct((call.heads, call.rows), jnp.float32))
+                TokenLaid((call.heads, call.rows)))
     return launch_kernel(program, call, rows=1, out_type=out_type, grid=(call.chunks, call.heads),
                          grid_names=("chunks", "heads"), blocks=tiles, stages=1,
                          live=chunk_liveness(6 + 2 * len(prefix)), steps=1, model=model, held=held_tiles,
@@ -2311,7 +2308,7 @@ def _keys_back(a, k, dw, dl, prefix: tuple, beta, taken, call: Call, summed, rea
                           summed=((chunk, block), fp32_operand(call)),
                           **({"reads": ((chunk, block), given)} if reading else {}))
     blocks = width // block
-    terms = jax.ShapeDtypeStruct((blocks, call.heads, call.rows), jnp.float32)
+    terms = TokenLaid((blocks, call.heads, call.rows))
     out_type = (*(finished.shape(call.heads // group * width),) * len(kinds), terms,
                 *((terms, terms) * call.decayed))
     # A value head's key block's products through `w` and the system, and (where decayed) its keys' own pairs.
