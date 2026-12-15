@@ -56,11 +56,18 @@ def summed(out, combined: Combined | None):
 
 
 def weighted(rows: jax.Array, table: jax.Array, weights: jax.Array) -> jax.Array:
-    """Each token's `rows` at its slots (`table`, `[tokens, top_k]`) weighed by `weights` and summed, at least
-    fp32 and the weights' width, rounded once to the rows' dtype: a combine's meaning, as XLA sums it."""
-    wide = jnp.result_type(at_least_fp32(rows.dtype), weights.dtype)
-    slots = rows[table.ravel()].reshape(*table.shape, rows.shape[-1]).astype(wide)
-    return jnp.sum(slots * weights.astype(wide)[..., None], axis=-2).astype(rows.dtype)
+    """Each token's `rows` at its slots (`table`, `[tokens, top_k]`) weighed and summed (`weighted_slots`):
+    a combine's meaning, as XLA sums it."""
+    return weighted_slots(rows[table.ravel()].reshape(*table.shape, rows.shape[-1]), weights)
+
+
+def weighted_slots(slots: jax.Array, weights: jax.Array) -> jax.Array:
+    """Each token's slots `[..., top_k, width]` weighed by their `weights` `[..., top_k]` and summed over the
+    slots, in at least fp32 (the weights' dtype where wider), rounded once to the slots' dtype: an expert
+    dispatch's combine, a device's own slots' (`weighted`) and an exchange's landed back
+    (`moe._dispatched`)."""
+    wide = jnp.result_type(at_least_fp32(slots.dtype), weights.dtype)
+    return jnp.sum(slots.astype(wide) * weights.astype(wide)[..., None], axis=-2).astype(slots.dtype)
 
 
 def scaled(rows: jax.Array, scales: jax.Array) -> jax.Array:

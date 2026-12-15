@@ -72,7 +72,7 @@ from .blocks import normal_kernel
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product
 from .kernels import formats, gemm, generation, projections
-from .kernels.combined import Combined, weighted
+from .kernels.combined import Combined, weighted, weighted_slots
 from .kernels.routed import gather_sum, interpreted, routed_launch, routes_summed
 from .kernels.router import ROUTER, RouterCase, routed
 from .kernels.selection import select
@@ -341,15 +341,6 @@ def _combined_with(projected: jax.Array, combine: Combined) -> jax.Array:
     """`projected`'s rows weighed and summed into their tokens as `combine` states them (`_combined_routes`):
     a down projection's that takes no `combined.Combined` in its own call."""
     return _combined_routes(projected, combine.weights, combine.order, combine.table.ravel())
-
-
-def _weighted_slots(slots: jax.Array, weights: jax.Array) -> jax.Array:
-    """Each token's slots `[..., top_k, width]` weighed by their `weights` `[..., top_k]` and summed over the
-    slots, in at least fp32 (the weights' dtype where wider), rounded once to the slots' dtype: an expert
-    dispatch's combine, a device's own slots' (`_combined_routes`) and an exchange's landed back
-    (`_dispatched`)."""
-    wide = jnp.result_type(at_least_fp32(slots.dtype), weights.dtype)
-    return jnp.sum(slots.astype(wide) * weights.astype(wide)[..., None], axis=-2).astype(slots.dtype)
 
 
 def _combined_meaning(projected: jax.Array, weights: jax.Array, order: jax.Array,
@@ -1768,7 +1759,7 @@ def _dispatched[Parameters](
                                       None, parameter_axes=parameter_axes, num_experts=num_experts,
                                       dispatch=dispatch, output_dtype=output_dtype, initializing=initializing,
                                       capacity=capacity)
-        return _weighted_slots(slots, input_weights), observed
+        return weighted_slots(slots, input_weights), observed
     rows = x.shape[0]
     if exchanging:
         # Each expert shard sends tokens of its own: the rows are padded until
