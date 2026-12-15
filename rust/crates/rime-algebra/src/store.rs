@@ -112,6 +112,19 @@ pub(crate) fn decode_frame_body<'a>(
     Ok(&body[HEADER_BYTES..])
 }
 
+/// Verifies the BLAKE3 checksum trailer against `body` and decodes the `RIMEDER1` frame.
+pub(crate) fn decode_entry_parts<'a>(
+    expected_key: &[u8; 32],
+    body: &'a [u8],
+    checksum: &[u8; CHECKSUM_BYTES],
+) -> Result<&'a [u8], StoreError> {
+    let computed = blake3::hash(body);
+    if computed.as_bytes() != checksum {
+        return Err(StoreError::Torn("BLAKE3 checksum mismatch".into()));
+    }
+    decode_frame_body(expected_key, body).map_err(StoreError::from)
+}
+
 /// Decodes and BLAKE3-verifies a `RIMEDER1` binary frame against the expected `key_digest`.
 pub fn decode_entry<'a>(
     expected_key: &[u8; 32],
@@ -121,11 +134,10 @@ pub fn decode_entry<'a>(
         return Err(StoreError::Torn("truncated entry header/trailer".into()));
     }
     let body_len = raw.len() - CHECKSUM_BYTES;
-    let computed = blake3::hash(&raw[..body_len]);
-    if computed.as_bytes() != &raw[body_len..] {
-        return Err(StoreError::Torn("BLAKE3 checksum mismatch".into()));
-    }
-    decode_frame_body(expected_key, &raw[..body_len]).map_err(StoreError::from)
+    let checksum: &[u8; CHECKSUM_BYTES] = raw[body_len..]
+        .try_into()
+        .map_err(|_| StoreError::Torn("truncated BLAKE3 trailer".into()))?;
+    decode_entry_parts(expected_key, &raw[..body_len], checksum)
 }
 
 /// Atomically encodes and writes one verified `RIMEDER1` frame to `final_path` via a unique
@@ -298,7 +310,7 @@ mod kani_proofs {
         let key = [0xA5u8; 32];
         let payload = [0x12u8, 0x34, 0x56, 0x78];
 
-        let mut encoded = encode_entry(&key, &payload);
+        let encoded = encode_entry(&key, &payload);
         assert_eq!(encoded.len(), HEADER_BYTES + payload.len() + CHECKSUM_BYTES);
         let decoded = decode_entry(&key, &encoded).expect("valid BLAKE3 frame must decode");
         assert_eq!(decoded, &payload);
@@ -317,11 +329,15 @@ mod kani_proofs {
         assert!(decode_entry(&key, &encoded[..trunc_len]).is_err());
 
         // Any symbolic single-bit flip anywhere in the 32-byte BLAKE3 checksum trailer must fail.
+        // Keep `body` separate from the symbolic trailer copy so CBMC does not symbolically taint
+        // `body` through an indexed Vec write and re-bitblast BLAKE3.
         let trailer_start = HEADER_BYTES + payload.len();
+        let mut trailer = [0u8; CHECKSUM_BYTES];
+        trailer.copy_from_slice(&encoded[trailer_start..]);
         let flip_offset: usize = kani::any();
         let flip_bit: u8 = kani::any();
         kani::assume(flip_offset < CHECKSUM_BYTES && flip_bit < 8);
-        encoded[trailer_start + flip_offset] ^= 1u8 << flip_bit;
-        assert!(decode_entry(&key, &encoded).is_err());
+        trailer[flip_offset] ^= 1u8 << flip_bit;
+        assert!(decode_entry_parts(&key, &encoded[..trailer_start], &trailer).is_err());
     }
 }

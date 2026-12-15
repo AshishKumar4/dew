@@ -776,10 +776,10 @@ def shape_sexpr(extent: Sequence[int]) -> RawSExpr:
 def _as_node_arg(value: ArenaValue) -> NodeArg:
     if isinstance(value, (AlgebraNode, int, float, str, bool)):
         return value
-    if all(isinstance(item, AlgebraNode) for item in value):
-        return tuple(item for item in value if isinstance(item, AlgebraNode))
-    if all(isinstance(item, int) for item in value):
-        return tuple(item for item in value if isinstance(item, int))
+    if all(isinstance(child, AlgebraNode) for child in value):
+        return tuple(child for child in value if isinstance(child, AlgebraNode))
+    if all(isinstance(child, int) for child in value):
+        return tuple(child for child in value if isinstance(child, int))
     raise TypeError(f"unsupported extracted arena tuple child {value!r}")
 
 
@@ -843,8 +843,6 @@ class _PriceableRegion(Protocol):
     @property
     def dtypes(self) -> Mapping[Hashable, _rime_proofs.ProofDType]: ...
     @property
-    def made_by(self) -> Mapping[int, _OutsideEq]: ...
-    @property
     def leaves(self) -> int: ...
     @property
     def products(self) -> Mapping[int, _ProductMeta]: ...
@@ -860,14 +858,19 @@ def _req_int(raw: object) -> int:
 
 def _req_int_list(raw: object) -> list[int]:
     if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
-        return [_req_int(item) for item in raw]
+        return [_req_int(entry) for entry in raw]
     raise TypeError(f"expected integer sequence parameter, got {type(raw).__name__}: {raw!r}")
 
 
 def _req_dim_numbers(raw: object) -> tuple[tuple[list[int], list[int]], tuple[list[int], list[int]]]:
     if isinstance(raw, tuple) and len(raw) == 2:
         contract, batch = raw
-        if isinstance(contract, tuple) and len(contract) == 2 and isinstance(batch, tuple) and len(batch) == 2:
+        if (
+            isinstance(contract, tuple)
+            and len(contract) == 2
+            and isinstance(batch, tuple)
+            and len(batch) == 2
+        ):
             return (
                 (_req_int_list(contract[0]), _req_int_list(contract[1])),
                 (_req_int_list(batch[0]), _req_int_list(batch[1])),
@@ -899,6 +902,7 @@ def build_region_price_payload(
     region: _PriceableRegion,
     target: GpuTarget,
     *,
+    made_by: Mapping[int, _OutsideEq],
     entrywise_fn: Callable[[jcore.Primitive], bool],
     operation_work_fn: Callable[..., Work],
 ) -> tuple[dict[int, LeafPricePayload], list[ParamPricePayload]]:
@@ -906,7 +910,6 @@ def build_region_price_payload(
     leaves: dict[int, LeafPricePayload] = {}
     extents = region.extents
     dtypes = region.dtypes
-    made_by = region.made_by
     leaf_count = int(region.leaves)
     for leaf_index in range(leaf_count):
         leaf_term = Term.leaf(leaf_index)

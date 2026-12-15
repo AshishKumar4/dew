@@ -95,6 +95,7 @@ def region_payload(
     return _rime_algebra.build_region_price_payload(
         region,
         target,
+        made_by=region.made_by,
         entrywise_fn=programs.entrywise,
         operation_work_fn=operation_work.operation_work,
     )

@@ -638,7 +638,7 @@ def _deep_nonlang(
     softmax_track: _SoftmaxTrack,
     depth: int,
     walk_fn: Callable,
-    called_fn: Callable[[jcore.JaxprEqn], jax_core.ClosedJaxpr | None],
+    called_fn: Callable[[jcore.JaxprEqn], jcore.Jaxpr | None],
 ) -> bool:
     prim = equation.primitive
     if prim in (jax.lax.slice_p, jax.lax.dynamic_slice_p) and len(equation.outvars) == 1:
