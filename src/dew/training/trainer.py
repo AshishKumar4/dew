@@ -1027,10 +1027,8 @@ class Trainer(Generic[Loss, Effects]):
                 interval: Interval) -> None:
         """Warm validation over its shapes once a rung: beside training where it may, else once the first
         checkpoint is saved; one with no shapes, or no save before its first evaluation, compiles there."""
-        if not plan.evaluates_midway or (rung := self._compiler.current()) == run.warmed:
-            return
-        if (batches := run.validation_shapes) is None:
-            run.warmed = rung
+        if (not plan.evaluates_midway or (rung := self._compiler.current()) == run.warmed
+                or (batches := run.validation_shapes) is None):
             return
         from dew.nn.kernels.templates.compiling import autotuned
         from dew.telemetry.profile import active_profile
@@ -1042,6 +1040,8 @@ class Trainer(Generic[Loss, Effects]):
                       and self.profile is None and (devices[0].platform == "cpu" or not autotuned(devices)))
         if not background and run.saved is None:
             return
+        if not background and self.checkpoints is not None:
+            self.checkpoints.wait()  # The first save lands before a warm that may fail takes the step.
         run.warmed = rung
         state = shapes_of(dataclasses.replace(state, opt_state=(), accumulation=None, scale=None,
                                               compute=None, inner=None))
