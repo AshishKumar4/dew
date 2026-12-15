@@ -1858,6 +1858,9 @@ def _parameter_specs(parameters, parameter_axes: Sequence[LogicalAxes], manual: 
             stack = spec(parameter.stack, (None, *axes))
             stored += [stack, P()]
             experts.append(stack.update(partitions=stack.partitions[1:]))
+        elif not axes:
+            # A projection's state beside its experts (a delayed tensor scale, `delayed_scales`): whole.
+            stored.append(P())
         else:
             stored.append(spec(parameter, axes))
             experts.append(stored[-1])
@@ -2066,6 +2069,76 @@ EXPERT_AXES: Mapping[str, LogicalAxes] = {
 """The stacked expert kernels' axes, in the order `ExpertMLP` projects through them."""
 
 
+@dataclasses.dataclass(frozen=True)
+class ExpertProjection:
+    """`ExpertMLP`'s projections of its dispatched rows (`expert_dispatch`'s `project`), a record of what
+    they read: its activation, its grouped products' implementation and precision, its gate's clamp, the
+    compute dtype, and which of its projections hold a delayed-scaling NVFP4 history (`ExpertLinear.history`,
+    row 12721), whose tensor scales the parameters it is handed hold after its kernels. A record is its
+    program's statement, so the dispatch's span (`_stored_primal`) keys every layer's alike; a method of the
+    layer bound to its variables stated none, and each call, derivative, rung and plan traced every expert
+    layer afresh (row 16953)."""
+
+    activation: GatedActivation
+    implementation: str
+    precision: PrecisionLike
+    swiglu_limit: float | None
+    dtype: Dtype
+    delayed: tuple[bool, ...]
+
+    def __call__(self, tokens: jax.Array | Gathered, sizes: jax.Array, _expert_ids: jax.Array,
+                 parameters: tuple) -> Projected:
+        kernels = _one_layer(parameters[:len(self.delayed)])
+        held = iter(parameters[len(self.delayed):])
+        # Each projection's delayed-scaling tensor scale, and the largest magnitude among the rows it
+        # quantizes for each holding one, the dispatch's to return (`Projected`): the gate and up
+        # projections' its rows', the down projection's its hidden rows'.
+        scales = tuple(next(held) if delayed else None for delayed in self.delayed)
+        hidden_rows: list[jax.Array] = []
+
+        def observed() -> tuple[jax.Array, ...]:
+            if not any(self.delayed):
+                return ()
+            read = admitted_amax(tokens, sizes, self.dtype)
+            last = len(self.delayed) - 1
+            return tuple(admitted_amax(hidden_rows[0], sizes, self.dtype) if index == last else read
+                         for index, delayed in enumerate(self.delayed) if delayed)
+
+        def linear(x: jax.Array | Gathered, kernel: jax.Array, scatter: jax.Array | Combined | None = None,
+                   tensor_scale: jax.Array | None = None) -> jax.Array:
+            return jnp.asarray(expert_projection(
+                x, kernel, sizes, self.dtype, self.implementation, self.precision, scatter=scatter,
+                tensor_scale=tensor_scale))
+
+        # Gathered rows' slots: the last projection writes each row at its slot (`Gathered`).
+        slots = tokens.slots if isinstance(tokens, Gathered) else None
+
+        # The same residual names as the dense MLP's, so one remat policy
+        # covers both (residuals.RESIDUALS).
+        if self.activation == 'relu2':
+            up_scale, down_scale = scales
+            up = checkpoint_name(linear(tokens, kernels[0], tensor_scale=up_scale), Residual.UP_PROJ)
+            hidden_rows.append(relu2(up))
+            out = checkpoint_name(linear(hidden_rows[0], kernels[1], slots, down_scale), Residual.DOWN_PROJ)
+            return out, observed()
+        # The gate and up projections read the same rows: one paired product, their gated product its
+        # epilogue and the down projection's prologue (`gated_experts`).
+        gate, up, down = kernels
+        out = checkpoint_name(gated_experts(
+            tokens, gate, up, down, sizes, self.dtype, self.implementation, self.precision, self.activation,
+            self.swiglu_limit, slots, scales=scales if any(self.delayed) else None,
+            noted=hidden_rows.append if self.delayed[-1] else None), Residual.DOWN_PROJ)
+        return out, observed()
+
+
+def delayed_scales(holders: Iterable) -> tuple[jax.Array, ...]:
+    """The delayed-scaling NVFP4 tensor scale of each of `holders`' histories that holds one (`None` where
+    none), outside every derivative (an expert projection's state, no parameter of it): what an expert
+    dispatch hands its projections beside their kernels (`ExpertProjection`), each axes `()`."""
+    return tuple(jax.lax.stop_gradient(projections.delayed_tensor_scale(history.value))
+                 for history in holders if history is not None)
+
+
 class ExpertMLP(nn.Module):
     """The routed experts of one layer: each token through the MLPs its
     router chose.
@@ -2147,54 +2220,6 @@ class ExpertMLP(nn.Module):
             return self.up_proj, self.down_proj
         return self.gate_proj, self.up_proj, self.down_proj
 
-    def _project(self, tokens: jax.Array | Gathered, sizes: jax.Array, _expert_ids: jax.Array,
-                 kernels: tuple[jax.Array, ...], *, dtype: Dtype) -> Projected:
-        kernels = _one_layer(kernels)
-        layers = self._projections()
-        # Each projection's delayed-scaling NVFP4 tensor scale, its history's (`ExpertLinear.history`, row
-        # 12721), and the largest magnitude among the rows it quantizes for each holding one, the dispatch's
-        # to return (`Projected`): the gate and up projections' its rows', the down projection's its hidden
-        # rows'.
-        scales = tuple(None if layer.history is None
-                       else projections.delayed_tensor_scale(layer.history.value) for layer in layers)
-        delayed = any(scale is not None for scale in scales)
-        hidden_rows: list[jax.Array] = []
-
-        def observed() -> tuple[jax.Array, ...]:
-            held = [layer for layer in layers if layer.history is not None]
-            if not held:
-                return ()
-            read = admitted_amax(tokens, sizes, dtype)
-            return tuple(admitted_amax(hidden_rows[0], sizes, dtype) if layer is layers[-1] else read
-                         for layer in held)
-
-        def linear(x: jax.Array | Gathered, kernel: jax.Array, scatter: jax.Array | Combined | None = None,
-                   tensor_scale: jax.Array | None = None) -> jax.Array:
-            return jnp.asarray(expert_projection(
-                x, kernel, sizes, dtype, self.implementation, self.precision, scatter=scatter,
-                tensor_scale=tensor_scale))
-
-        # Gathered rows' slots: the last projection writes each row at its slot (`Gathered`).
-        slots = tokens.slots if isinstance(tokens, Gathered) else None
-
-        # The same residual names as the dense MLP's, so one remat policy
-        # covers both (residuals.RESIDUALS).
-        if self.activation == 'relu2':
-            up_scale, down_scale = scales
-            up = checkpoint_name(linear(tokens, kernels[0], tensor_scale=up_scale), Residual.UP_PROJ)
-            hidden_rows.append(relu2(up))
-            out = checkpoint_name(linear(hidden_rows[0], kernels[1], slots, down_scale), Residual.DOWN_PROJ)
-            return out, observed()
-        # The gate and up projections read the same rows: one paired product, their gated product its
-        # epilogue and the down projection's prologue (`gated_experts`).
-        gate, up, down = kernels
-        out = checkpoint_name(gated_experts(
-            tokens, gate, up, down, sizes, dtype, self.implementation, self.precision, self.activation,
-            self.swiglu_limit, slots, scales=scales if delayed else None,
-            noted=hidden_rows.append if layers[-1].history is not None else None), Residual.DOWN_PROJ)
-        return out, observed()
-
-
     def __call__(self, x: jax.Array, weights: jax.Array, indices: jax.Array,
                  sizes: jax.Array | None = None) -> jax.Array:
         """The routed experts' rows of `x` weighed and summed, each slot of `indices` its expert's; `sizes`,
@@ -2210,13 +2235,16 @@ class ExpertMLP(nn.Module):
         kernels = tuple(read_narrow(getattr(self, name), 'kernel', kernel, compute)
                         if narrowed_before_dispatch(kernel, compute) else kernel
                         for name, kernel in zip(names, kernels, strict=True))
-        project = functools.partial(self._project, dtype=compute)
-        # Each leaf's axes: a packed bank's four its own (`quantization.expert_leaf_axes`).
-        axes = tuple(leaf for kernel, name in zip(kernels, names, strict=True)
-                     for leaf in quantization.expert_leaf_axes(kernel, EXPERT_AXES[name]))
+        histories = tuple(layer.history for layer in self._projections())
+        project = ExpertProjection(self.activation, self.implementation, self.precision, self.swiglu_limit,
+                                   compute, tuple(history is not None for history in histories))
+        scales = delayed_scales(histories)
+        # Each leaf's axes: a packed bank's four its own (`quantization.expert_leaf_axes`), a scale's none.
+        axes = (*(leaf for kernel, name in zip(kernels, names, strict=True)
+                  for leaf in quantization.expert_leaf_axes(kernel, EXPERT_AXES[name])), *((),) * len(scales))
         slots, observed = expert_dispatch(
-            project, x, indices, kernels, axes, num_experts=self.num_experts, dispatch=self.dispatch,
-            initializing=self.is_initializing(), output_dtype=compute,
+            project, x, indices, (*kernels, *scales), axes, num_experts=self.num_experts,
+            dispatch=self.dispatch, initializing=self.is_initializing(), output_dtype=compute,
             input_weights=weights, capacity_factor=self.capacity_factor, gathered_project=project,
             sizes=sizes, combined=not self.scale_inputs)
         # What each projection holding a history quantized, the largest over the dispatch's calls, rounds and
