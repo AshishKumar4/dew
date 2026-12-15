@@ -483,6 +483,30 @@ def unsynced_commits(module: bytes) -> list[str]:
     return mosaic_launch(module)[1]
 
 
+def mosaic_grid(module: bytes) -> tuple[int, int, int]:
+    """The blocks one Mosaic module launches along CUDA's x, y and z: its `gpu.launch`'s grid, the constants
+    Mosaic GPU builds its launch with (`mosaic.gpu.core._launch`), as CUDA takes them
+    (`launches.CUDA_GRID`)."""
+    kernel = mgpu.deserialized(module)
+    with kernel.context:
+        launches: list[gpu.LaunchOp] = []
+
+        def inspect(op):
+            if op.name == "gpu.launch":
+                launches.append(op.opview)
+            return ir.WalkResult.ADVANCE
+
+        for function in _functions(kernel).values():
+            function.walk(inspect, ir.WalkOrder.PRE_ORDER)
+        if len(launches) != 1:
+            raise ValueError(f"a Mosaic module of {len(launches)} launches, not one")
+        (launch,) = launches
+        x, y, z = (_value(size, None) for size in (launch.gridSizeX, launch.gridSizeY, launch.gridSizeZ))
+    if x is None or y is None or z is None:
+        raise ValueError(f"a Mosaic launch of no constant grid: {(x, y, z)}")
+    return x, y, z
+
+
 def mosaic_launch(module: bytes) -> tuple[int | None, list[str]]:
     """Read the typed launch allocation and the commit hazards from one Mosaic module.
     An array scratch estimate excludes the allocation for barriers. A tensor-core commit can

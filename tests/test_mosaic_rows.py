@@ -8,8 +8,8 @@ from generation_support import COMPILES_ON_CPU
 from kernel_compile import lowered_for
 
 from dew.nn import programs
-from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.lowered import kernel_calls
+from dew.nn.kernels import generation, launches, tuning
+from dew.nn.kernels.lowered import kernel_calls, mosaic_grid
 from dew.nn.kernels.templates import assembled, emission, outputs, report, rows
 
 pytestmark = [pytest.mark.kernel, COMPILES_ON_CPU]
@@ -409,6 +409,33 @@ def test_a_gathered_sum_adds_each_rows_routes_in_order_and_rounds_once(width, we
         return rows.gather_sum(*operands, name="combine", interpret=interpret)
 
     _check(call, (source, table, weights) if weighted else (source, table), total.astype(jnp.bfloat16), chip)
+
+
+def test_a_gathered_sum_over_more_tokens_than_a_grids_y_takes_launches_them_along_its_x():
+    """A routed combine over 65,536 tokens (two 32,768-token sequences a GPU, as a validation step's), its
+    tokens a program each: launched along its blocks' x, the axis CUDA takes past 65,535 blocks
+    (`launches.CUDA_GRID`), and nothing past y's or z's. Laid as its body names its axes, tokens first, Mosaic
+    GPU launched them along y, which CUDA refused (`CUDA_ERROR_INVALID_VALUE`)."""
+    tokens, routes, width = 65_536, 4, 2048
+    args = (jax.ShapeDtypeStruct((tokens * routes, width), jnp.bfloat16),
+            jax.ShapeDtypeStruct((tokens, routes), jnp.int32),
+            jax.ShapeDtypeStruct((tokens, routes), jnp.float32))
+
+    def combined(*operands):
+        return rows.gather_sum(*operands, name="combine", interpret=False)
+
+    with generation.assumed("sm100"), report.refusals():
+        lowered = lowered_for(combined, args, "sm100")
+    grids = [mosaic_grid(call.ir) for call in kernel_calls(lowered, unrun=True) if call.kind == "mosaic_gpu"]
+    assert grids and all(x >= tokens and y <= launches.CUDA_GRID[1] and z <= launches.CUDA_GRID[2]
+                         for x, y, z in grids), grids
+
+
+def test_a_mosaic_grid_no_order_launches_within_cudas_grid_is_refused():
+    """A Mosaic GPU grid of two axes past 65,535 blocks, which no order of its axes launches within CUDA's
+    grid (one axis alone past y's and z's bound): refused as it is laid, never launched."""
+    with pytest.raises(ValueError):
+        launches.launch_order((70_000, 70_000), ("tokens", "experts"))
 
 
 @pytest.mark.parametrize(("width", "chip"), [(256, "sm90"), (8192, "sm100"), (200, "sm90")])
