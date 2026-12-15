@@ -810,49 +810,60 @@ def read_once(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var], *,
             elif (inner := _within(equation, positions)) is None:
                 return None
             else:
-                within = [count(program, value) for program, value in inner]
-                if None in within or (equation.primitive is jax.lax.scan_p
-                                      and any(read.returned for read in within)):
-                    return None
-                reads = [read.count for read in within]
-                if equation.primitive is jax.lax.cond_p:
-                    taking = len(positions)
-                    made = max(sum(reads[at:at + taking]) for at in range(0, len(reads), taking))
-                elif equation.primitive is jax.lax.scan_p:
-                    consts, length = scan_counts(equation)[0], equation.params["length"]
-                    made = sum(found * (length if index < consts else 1)
-                               for found, index in zip(reads, positions, strict=True))
-                else:
-                    made = sum(reads)
-                # What the program returns of it its equation's own results, which this program reads on.
-                onward = frozenset().union(*(read.returned for read in within))
-                found = _joined([_Reads(made, frozenset()),
-                                 *(count(body, equation.outvars[index]) for index in sorted(onward))])
+                found = _read_within(equation, positions, [count(program, value) for program, value in inner])
+                if found is not None:
+                    # What the programs return of it their equation's own results, which this one reads on.
+                    found = _joined([_Reads(found.reads, frozenset()), *(
+                        count(body, equation.outvars[index]) for index in sorted(found.returned))])
             if found is None:
                 return None
-            total, returned = total + found.count, returned | found.returned
+            total, returned = total + found.reads, returned | found.returned
         return _Reads(total, returned)
 
     def once(var: jcore.Var) -> bool:
         found = count(jaxpr, var)
-        return found is not None and found.count == 1 and not found.returned
+        return found is not None and found.reads == 1 and not found.returned
 
     return [once(var) for var in invars]
+
+
+def _read_within(equation: jcore.JaxprEqn, positions: Sequence[int], inner: Sequence[_Reads | None]
+                 ) -> _Reads | None:
+    """The reads `equation`'s programs make of its operands at `positions` (`read_once`), each program's
+    `inner` (`_within`'s order), and the results they return them as: a branch's the most one branch makes,
+    a scan's input once (each iteration its slice) and its constant once an iteration; None where any read
+    is none, or a scan returns it (its carry or its stacked output, read whole)."""
+    found = [read for read in inner if read is not None]
+    if len(found) != len(inner) or (equation.primitive is jax.lax.scan_p
+                                    and any(read.returned for read in found)):
+        return None
+    reads = [read.reads for read in found]
+    if equation.primitive is jax.lax.cond_p:
+        taking = len(positions)
+        made = max(sum(reads[at:at + taking]) for at in range(0, len(reads), taking))
+    elif equation.primitive is jax.lax.scan_p:
+        consts, length = scan_counts(equation)[0], equation.params["length"]
+        made = sum(read * (length if index < consts else 1)
+                   for read, index in zip(reads, positions, strict=True))
+    else:
+        made = sum(reads)
+    return _Reads(made, frozenset().union(*(read.returned for read in found)))
 
 
 class _Reads(NamedTuple):
     """How often a program reads a value (`read_once`), and the results it returns it as, which its
     caller reads on."""
 
-    count: int
+    reads: int
     returned: frozenset[int]
 
 
 def _joined(reads: Sequence[_Reads | None]) -> _Reads | None:
     """`reads` together, None where any is (`read_once`: a read that is no one narrowing read)."""
-    if None in reads:
+    found = [read for read in reads if read is not None]
+    if len(found) != len(reads):
         return None
-    return _Reads(sum(read.count for read in reads), frozenset().union(*(read.returned for read in reads)))
+    return _Reads(sum(read.reads for read in found), frozenset().union(*(read.returned for read in found)))
 
 
 def formed_outputs(equation: jcore.JaxprEqn) -> dict[int, int]:

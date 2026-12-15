@@ -1083,7 +1083,8 @@ class Transaction:
                  record: bool = False, resting: Mapping[str, object] | None = None,
                  inspection: Inspection | None = None, examples: int | None = None, placed=None,
                  skip: bool = False, calls: bool = False, apart: bool = False,
-                 handed: HandedCopies | None = None, at_copy: frozenset[tuple[str, ...]] = frozenset()):
+                 handed: HandedCopies | None = None,
+                 copy_gradients: frozenset[tuple[str, ...]] = frozenset()):
         """Hold the objective, the optimizer and the shapes a step traces for.
 
         `accumulation` is the microbatches a window pools, and `split` the
@@ -1116,8 +1117,8 @@ class Transaction:
         scale, no held updates and no skipped steps (`commits_apart`). `handed` is the looped block's copies
         the state holds a window (`narrow.HandedCopies`), each one's gradient a stacked partial sum its
         commit reduces once (`folded_partials`) and the copies made again from the updated parameters.
-        `at_copy` are the parameters whose gradient the step takes at their compute copies, in the copy's
-        dtype (`dew.training.narrow.at_copies`).
+        `copy_gradients` are the parameters whose gradient the step takes at their compute copies, in the
+        copy's dtype (`dew.training.narrow.at_copies`).
         """
         if apart and not (accumulation > 1 and pooled_by_mean(shapes[0]) and not skip and inspection is None
                           and examples is None):
@@ -1141,7 +1142,7 @@ class Transaction:
         self.objective = objective
         self.optimizer = optimizer
         self.copies = copies or {}
-        self.at_copy = at_copy
+        self.copy_gradients = copy_gradients
         self.size = accumulation
         self.split = split
         stats_shape, self.aux_shape = shapes
@@ -1188,15 +1189,15 @@ class Transaction:
         return Realization(stats, aux, lambda cotangent: back(cotangent)[0], back)
 
     def _at_copies(self, variables: Variables) -> Variables:
-        """The parameters the step differentiates: each of `at_copy` as its compute copy (`COPIES`), which
-        its one narrowing read reads as it is (`dew.nn.copies.read_narrow`), so its cotangent, in the copy's
-        dtype, is its gradient, as exact as the master's widening of it; every other as it is."""
-        if not self.at_copy:
+        """The parameters the step differentiates: each of `copy_gradients` as its compute copy (`COPIES`),
+        which its one narrowing read reads as it is (`dew.nn.copies.read_narrow`), so its cotangent, in the
+        copy's dtype, is its gradient, as exact as the master's widening of it; every other as it is."""
+        if not self.copy_gradients:
             return variables["params"]
         copies = {dict_keys(path): copy
                   for path, copy in jax.tree_util.tree_leaves_with_path(variables[COPIES])}
         return jax.tree_util.tree_map_with_path(
-            lambda path, leaf: copies[keys] if (keys := dict_keys(path)) in self.at_copy else leaf,
+            lambda path, leaf: copies[keys] if (keys := dict_keys(path)) in self.copy_gradients else leaf,
             variables["params"])
 
     def local_reduction(self, stats, factor):

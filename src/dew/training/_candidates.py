@@ -204,7 +204,7 @@ class Stepping[LossT, EffectsT]:
                            apart=separate, resting=resting, calls=self.sampled_passes,
                            placed=None if shardings is None else shardings.variables["params"],
                            handed=None if shardings is None else handed_in(shardings.compute),
-                           at_copy=at_copies(once, copies or {}, window=split * settings.accumulation,
+                           copy_gradients=at_copies(once, copies or {}, window=split * settings.accumulation,
                                              scaled=settings.dynamic_scale, apart=separate,
                                              optimizer=settings.optimizer))
 

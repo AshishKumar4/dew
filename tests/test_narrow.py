@@ -595,9 +595,9 @@ def test_a_step_taking_its_gradients_at_its_copies_updates_as_their_widening_did
     from dew.optim import AdamW, Muon
 
     config = OptimConfig(optimizer=Muon() if optimizer == "muon" else AdamW(), lr=1e-2, clip=1.0)
-    at_copy, _, _ = _trained(config, copies=True)
+    taken, _, _ = _trained(config, copies=True)
     widened, _, _ = _trained(optax.chain(config.build(3)), copies=True)
-    for ours, theirs in zip(jax.tree.leaves((at_copy.variables, at_copy.compute, at_copy.opt_state)),
+    for ours, theirs in zip(jax.tree.leaves((taken.variables, taken.compute, taken.opt_state)),
                             jax.tree.leaves((widened.variables, widened.compute, widened.opt_state)),
                             strict=True):
         np.testing.assert_array_equal(np.asarray(ours), np.asarray(theirs))
