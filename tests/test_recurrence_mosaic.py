@@ -1366,6 +1366,14 @@ def test_a_compile_refusing_the_joined_tiles_steps_the_derivation_down(kernel):
         assert trained[0] == trained[1], (first, stepped)
 
 
+def own_reverse(tiles: mainloop.Tiles, bound, target) -> mainloop.Tiles:
+    """`tiles` with their training call's reverse walk on the device's own bundle (`template.bundle`),
+    whatever issuer its derivation priced it at (`Mosaic._issued`): a ladder stepping its producer, which
+    the walk moves on a producer-fed issuer alone (a B200's reverse walk priced on mma.sync moves none)."""
+    own = template.bundle(target, template._dtype(bound)).name
+    return template._issuing(tiles, mainloop.Issuers((("recurrence_reverse", own),)), training=True)
+
+
 def refused_ladder(identity: str, bound, tiles: mainloop.Tiles, kernels) -> list[mainloop.Tiles]:
     """`tiles` and each rung of its ladder (`Mosaic.rungs`) refused for `kernels`, as a compile spilling them
     at every rung refuses it (`tuning.KernelOp._climbed`): each rung's refusal recorded before the walk asks
@@ -1409,7 +1417,7 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike(ta
         # A shorter chunk can start with a deeper states ring. Each shallower ring can fit more
         # states programs, changing their producers' caps. The reverse walk has no ring and must
         # retain the same plan and starting cap through all the depths the tuner offers.
-        tiles = template.MOSAIC.derived(bound, target)
+        tiles = own_reverse(template.MOSAIC.derived(bound, target), bound, target)
         while tiles.stages != 2:
             step = tiles.stages - 1 if tiles.stages > 2 else 2
             wanted = dataclasses.replace(template._base(tiles), stages=step)
@@ -2155,10 +2163,15 @@ def _reverse_walk_certified(op=None) -> list:
 
 
 class PastItsTop(type(template.MOSAIC)):
-    """The template unstarted (no `Mosaic._started`), its ladders' first rung one the assembler rejects."""
+    """The template unstarted (no `Mosaic._started`), its ladders' first rung one the assembler rejects, its
+    reverse walk on the device's own bundle (`own_reverse`)."""
 
     def _started(self, ba, tiles, target):
         return tiles
+
+    def derived(self, ba, target):
+        tiles = super().derived(ba, target)
+        return None if tiles is None else own_reverse(tiles, ba, target)
 
     def rungs(self, ba, config):
         from dew.nn.kernels.templates import resources
