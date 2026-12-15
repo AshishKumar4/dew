@@ -22,6 +22,8 @@ from rime_abi_helpers import (
     assert_gemm_leaf_check1,
     compile_and_verify_single_bundle,
     make_repeated_gemm_chain,
+    persistent_cache_consumer_script,
+    persistent_cache_producer_script,
     run_raw_export_sidecar_roundtrip,
     save_ab_inputs,
 )
@@ -32,117 +34,15 @@ from dew.training import ahead
 
 _M, _K, _N = 48, 64, 32
 
-_PERSISTENT_CACHE_PRODUCER = """
-import json, sys
-from pathlib import Path
-import jax, jax.numpy as jnp, numpy as np
-from dew import _rime
-
-jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
-jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
-
-target_sm = sys.argv[1]
-out_npy = Path(sys.argv[2])
-a_npy = Path(sys.argv[3])
-b_npy = Path(sys.argv[4])
-scratch = sys.argv[5]
-
-@jax.jit
-def fn(a, b):
-    return _rime.gemm_bf16_leaf(a, b, target_sm=target_sm, platform="cpu", scratch_dir=scratch)
-
-compiled = fn.lower(
-    jax.ShapeDtypeStruct((48, 64), jnp.bfloat16),
-    jax.ShapeDtypeStruct((64, 32), jnp.bfloat16),
-).compile()
-a = jnp.asarray(np.load(a_npy), dtype=jnp.bfloat16)
-b = jnp.asarray(np.load(b_npy), dtype=jnp.bfloat16)
-res = np.asarray(compiled(a, b), dtype=np.float32)
-np.save(out_npy, res)
-sched_key = _rime.gemm_bf16_leaf_schedule_key(target_sm)
-entry = _rime.lookup_schedule_ref_verified(sched_key)
-assert entry is not None
-print(json.dumps({
-    "digest": entry["image_digest"],
-    "schedule_key": sched_key,
-    "shape": list(res.shape),
-}))
-"""
-
-_PERSISTENT_CACHE_HIT_CONSUMER = """
-import importlib.metadata, importlib.util, json, os, sys
-from pathlib import Path
-import jax, jax.numpy as jnp, numpy as np
-from dew import _rime
-from dew.training import ahead
-
-jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
-jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
-
-# Truly compiler-free host simulation: hide ALL assembler wheel distributions and packages
-# (and unset DEW_PTXAS) so neither metadata nor specs exist on this consumer.
-os.environ.pop("DEW_PTXAS", None)
-_orig_version = importlib.metadata.version
-_orig_find_spec = importlib.util.find_spec
-_HIDDEN_DISTS = {"nvidia-cuda-nvcc", "nvidia-cuda-nvcc-cu12", "jax-cuda12-pjrt"}
-_HIDDEN_PKGS = {"nvidia.cu13", "nvidia.cuda_nvcc"}
-
-def _runtime_only_version(name):
-    if name in _HIDDEN_DISTS:
-        raise importlib.metadata.PackageNotFoundError(name)
-    return _orig_version(name)
-
-def _runtime_only_find_spec(name, *args, **kwargs):
-    if name in _HIDDEN_PKGS:
-        return None
-    return _orig_find_spec(name, *args, **kwargs)
-
-importlib.metadata.version = _runtime_only_version
-importlib.util.find_spec = _runtime_only_find_spec
-assert _rime.image_registry_count() == 0
-
-target_sm = sys.argv[1]
-a_npy = Path(sys.argv[2])
-b_npy = Path(sys.argv[3])
-out_npy = Path(sys.argv[4])
-
-# Prepare input arrays BEFORE registering the cache-hit listener so unrelated bfloat16 conversion
-# compiles cannot inflate the hit count; bracket ONLY `fn.lower(a, b).compile()`.
-a = jax.block_until_ready(jnp.asarray(np.load(a_npy), dtype=jnp.bfloat16))
-b = jax.block_until_ready(jnp.asarray(np.load(b_npy), dtype=jnp.bfloat16))
-
-# Exact same ordinary jax.jit call — ZERO compiled_image arg, ZERO sidecar ref JSON, ZERO manual install.
-@jax.jit
-def fn(x, y):
-    return _rime.gemm_bf16_leaf(x, y, target_sm=target_sm, platform="cpu")
-
-hits = [0]
-def _on_event(name):
-    if name == "/jax/compilation_cache/cache_hits":
-        hits[0] += 1
-
-jax.monitoring.register_event_listener(_on_event)
-compiled = fn.lower(a, b).compile()
-compile_hits = hits[0]
-
-# Prove Executable.of extracts manifest strictly from typed HLO custom-call protos, never as_text().
-compiled.as_text = lambda *_a, **_kw: None
-exec_pkg = ahead.Executable.of(compiled)
-assert exec_pkg.kernel_bundle is not None
-schema_ver, digests = _rime.inspect_kernel_bundle(exec_pkg.kernel_bundle)
-assert schema_ver == _rime.BUNDLE_SCHEMA_VERSION
-assert len(digests) == 1
-
-res = np.asarray(compiled(a, b), dtype=np.float32)
-np.save(out_npy, res)
-print(json.dumps({
-    "cache_hits": compile_hits,
-    "digest": digests[0],
-    "registry": _rime.image_registry_count(),
-    "toolchain": _rime.resolve_cuda_toolchain(require_compiler=False).identity,
-    "shape": list(res.shape),
-}))
-"""
+_PERSISTENT_CACHE_PRODUCER = persistent_cache_producer_script(
+    platform="cpu",
+    include_schedule_key=True,
+)
+_PERSISTENT_CACHE_HIT_CONSUMER = persistent_cache_consumer_script(
+    platform="cpu",
+    hidden_dists=("nvidia-cuda-nvcc", "nvidia-cuda-nvcc-cu12", "jax-cuda12-pjrt"),
+    check_ahead_bundle=True,
+)
 
 _PERSISTENT_CACHE_FAIL_CONSUMER = """
 import json, sys
