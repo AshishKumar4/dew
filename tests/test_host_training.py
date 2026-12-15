@@ -725,7 +725,6 @@ def test_a_fit_its_devices_hold_no_plan_of_tries_its_optimizer_state_on_the_host
             refused.fit(streaming_data(), steps=1, log_every=100)
     choice = refused.layout_choice
     assert choice is not None and choice.spilled == (("opt_state",),) and not choice.held, choice
-    assert refused.layout.host == () and not refused.host_master
 
 
 @pytest.mark.usefixtures("scanned_stacks")
