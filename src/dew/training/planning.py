@@ -2064,7 +2064,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             if following is not None and not predicted:
                 resumed = following, index
                 return None
-            if following == index + 1:
+            if following is not None and following == index + 1:
                 # The next split, no coarser one between for the walk to ask back up at the sharded place.
                 self.fold_gathered(candidates[index], candidates[following])
             return following
@@ -2082,9 +2082,10 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         gathered = dataclasses.replace(start, loop_gathered=True)
         copy = (None if miss is None or candidate is None or start.loop_gathered or self.resumed is not None
                 or gathered in self.asked else self.gathered_copy(candidate))
-        if all(self.gather(copy is not None and miss.room_at(split) >= copy * self.factor)):
+        room = None if copy is None or miss is None else miss.room_at(split)
+        if all(self.gather(room is not None and copy is not None and room >= copy * self.factor)):
             self.folded.add(split)
-            self.kernels["loop_gather_folded"] = {"split": split, "full": copy, "room": miss.room_at(split),
+            self.kernels["loop_gather_folded"] = {"split": split, "full": copy, "room": room,
                                                   "factor": self.factor}
 
     def fits_folded(self, split: int) -> bool:
